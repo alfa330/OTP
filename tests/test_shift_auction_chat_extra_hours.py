@@ -158,12 +158,14 @@ class FrontendMirrorTests(unittest.TestCase):
 
     def test_daily_lock_is_not_applied_to_chat(self):
         # Несколько смен в день — у чата и у линий Тез КЦ (#124), правило с сервера.
-        opener = "if (isTopupActive || supportsPartialClaim || allowsSeveralShiftsPerDay) {"
+        # Часть смены лимит дня не снимает: «Основа ОП» берёт смену частью, но в день одну.
+        opener = "if (isTopupActive || allowsSeveralShiftsPerDay) {"
         self.assertIn(opener, self.region)
         self.assertIn("const allowsSeveralShiftsPerDay = Boolean(directionRules.several_shifts_per_day);", self.source)
         lock = self.region[self.region.index(opener):]
         lock = lock[:lock.index("const netMinutes")]
         self.assertIn("} else if (lot.shift_date && myClaimedDateSet.has(lot.shift_date)) {", lock)
+        self.assertIn("} else if (supportsPartialClaim && auctionPartialClaimOptionsByLotId.get(lotId)?.canClaim === false) {", lock)
 
     def test_chat_keeps_the_norm_reasons(self):
         """Из чатовой ветки нельзя выходить: ниже считается недельный потолок."""

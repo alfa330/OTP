@@ -69,6 +69,8 @@ _REGISTRY_CONSTANTS = (
     "SHIFT_AUCTION_UPLOAD_MODES",
     "SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES",
     "SHIFT_AUCTION_NIGHT_SHIFTS",
+    "SHIFT_AUCTION_PARTIAL_CLAIM_MODES",
+    "SHIFT_AUCTION_NIGHT_ACCESS_MODES",
     "SHIFT_AUCTION_DEPARTMENT_LABELS",
     "SHIFT_AUCTION_SETTINGS_ROW_ID",
 )
@@ -198,9 +200,12 @@ class ChatPartialClaimTests(unittest.TestCase):
     """Чат разбирает смену по частям прямо в ходе аукциона."""
 
     def test_partial_claim_is_chat_only(self):
+        """Частью в ходе аукциона берут чат и «Основа ОП» (с 30.11.2026); линия и Тез — целиком."""
         source = _method_source("claim_shift_auction_test_lot")
-        self.assertIn("wants_partial and mode != SHIFT_AUCTION_MODE_CHAT", source)
+        self.assertIn("wants_partial and mode not in SHIFT_AUCTION_PARTIAL_CLAIM_MODES", source)
         self.assertIn('raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")', source)
+        ns = _exec_module_helpers()
+        self.assertEqual(ns["SHIFT_AUCTION_PARTIAL_CLAIM_MODES"], ("chat", "op_osnova"))
         # Ответ на этот код у API должен быть человеческим, а не «ошибка аукциона».
         self.assertIn('"PARTIAL_SHIFT_NOT_ALLOWED"', BOT_SOURCE)
 
@@ -341,7 +346,7 @@ class ChatAuctionFrontendTests(unittest.TestCase):
         # Правило приходит с сервера (shift_auction_direction_rules: partial_claims только
         # у чата), экран не сравнивает направление со словом 'chat' сам.
         self.assertIn("const supportsPartialClaim = Boolean(directionRules.partial_claims);", VIEW_SOURCE)
-        self.assertIn("partial_claims: key === AUCTION_DIRECTION_CHAT,", VIEW_SOURCE)
+        self.assertIn("partial_claims: key === AUCTION_DIRECTION_CHAT || isOpOsnova,", VIEW_SOURCE)
         self.assertIn("if (supportsPartialClaim && !selection) {", VIEW_SOURCE)
         self.assertIn("auctionPartialClaimOptionsByLotId", VIEW_SOURCE)
         # Кнопка добора у оператора — тоже только в чате.

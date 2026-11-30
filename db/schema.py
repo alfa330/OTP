@@ -4635,6 +4635,11 @@ class SchemaMixin:
             # Rate lock: when enabled, operators may claim only lots whose rate
             # group (derived from shift duration) matches their own users.rate.
             cursor.execute("ALTER TABLE shift_auction_test_access ADD COLUMN IF NOT EXISTS rate_lock_enabled BOOLEAN NOT NULL DEFAULT FALSE;")
+            # Ночные смены прогона (у «Основы ОП», владелец 30.11.2026): берут только целиком,
+            # а при «Только выбранные» — лишь люди из списка. Настройка своя у каждой строки
+            # прогона; направления вне SHIFT_AUCTION_NIGHT_ACCESS_MODES эти колонки не читают.
+            cursor.execute("ALTER TABLE shift_auction_test_access ADD COLUMN IF NOT EXISTS night_shifts_selected_only BOOLEAN NOT NULL DEFAULT FALSE;")
+            cursor.execute("ALTER TABLE shift_auction_test_access ADD COLUMN IF NOT EXISTS night_shift_operator_ids INTEGER[] NOT NULL DEFAULT '{}';")
             # Аукцион перестал быть одним на компанию: линия и чат — два независимых
             # прогона. Настройки каждого лежат своей строкой, поэтому singleton-CHECK
             # (id = 1) снимается, а направление пишем явной колонкой — по ней, а не по

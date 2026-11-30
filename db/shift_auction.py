@@ -36,6 +36,8 @@ from db.core import (  # noqa: F401
     SHIFT_AUCTION_DEPARTMENT_CODE,
     shift_auction_modes_for_departments,
     shift_auction_night_shifts,
+    SHIFT_AUCTION_NIGHT_ACCESS_MODES,
+    SHIFT_AUCTION_PARTIAL_CLAIM_MODES,
     SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES,
     SHIFT_AUCTION_UPLOAD_MODES,
     SHIFT_AUCTION_PARTICIPANT_CACHE_LOCK,
@@ -1280,6 +1282,7 @@ class ShiftAuctionMixin:
             )
             rate_lock_row = cursor.fetchone()
             rate_lock_enabled = bool(rate_lock_row[0]) if rate_lock_row else False
+            night_selected_only, night_operator_ids = self._get_shift_auction_night_access_tx(cursor, mode)
             selected_period_row = self._get_shift_auction_period_row_tx(cursor, settings_row[6], direction_mode=mode)
             time_groups = self._get_shift_auction_time_groups_tx(cursor, settings_row[6], direction_mode=mode)
 
@@ -1297,6 +1300,8 @@ class ShiftAuctionMixin:
             "ends_at": settings_row[3].isoformat() if settings_row and settings_row[3] else None,
             "time_groups": time_groups,
             "rate_lock_enabled": rate_lock_enabled,
+            "night_shifts_selected_only": night_selected_only,
+            "night_shift_operator_ids": night_operator_ids,
             "paused_at": settings_row[4].isoformat() if settings_row and settings_row[4] else None,
             "finished_at": settings_row[5].isoformat() if settings_row and settings_row[5] else None,
             "selected_schedule_plan_id": settings_row[6] if settings_row else None,
@@ -1484,12 +1489,30 @@ class ShiftAuctionMixin:
         schedule_plan_id=None,
         time_groups=None,
         direction_mode=SHIFT_AUCTION_MODE_LINE,
+        night_shifts_selected_only=None,
+        night_shift_operator_ids=None,
     ):
         mode = normalize_shift_auction_mode(direction_mode)
         settings_id = shift_auction_settings_row_id(mode)
         scope_sql, scope_params = shift_auction_direction_scope_sql(mode)
         if starts_at and ends_at and ends_at <= starts_at:
             raise ValueError("AUCTION_END_BEFORE_START")
+        # Кто берёт ночные смены — только у прогонов с этим правилом. None — поле не
+        # прислали (прежний клиент, другой прогон): настройку не трогаем.
+        night_selected_only = None
+        night_ids = None
+        if mode in SHIFT_AUCTION_NIGHT_ACCESS_MODES:
+            if night_shifts_selected_only is not None:
+                night_selected_only = bool(night_shifts_selected_only)
+            if night_shift_operator_ids is not None:
+                night_ids = []
+                for raw_id in (night_shift_operator_ids or []):
+                    try:
+                        night_id = int(raw_id)
+                    except Exception:
+                        continue
+                    if night_id > 0 and night_id not in night_ids:
+                        night_ids.append(night_id)
         normalized_groups = self._normalize_shift_auction_time_groups(time_groups, starts_at, ends_at)
         normalized_ids = []
         seen = set()
@@ -1565,6 +1588,35 @@ class ShiftAuctionMixin:
                     *scope_params,
                 ))
                 valid_ids = [int(row[0]) for row in (cursor.fetchall() or [])]
+
+            # Ночь открывают людям своего направления; уволенных и чужих молча
+            # отбрасываем, как и у участников. Порядок — порядок выбора в форме.
+            saved_night_ids = None
+            if night_ids is not None:
+                saved_night_ids = []
+                if night_ids:
+                    cursor.execute(f"""
+                        SELECT u.id
+                        FROM users u
+                        JOIN directions d ON d.id = u.direction_id
+                        JOIN departments dep ON dep.id = d.department_id
+                        WHERE u.id = ANY(%s)
+                          AND LOWER(COALESCE(u.role, '')) = 'operator'
+                          AND COALESCE(u.status, '') NOT IN ('fired', 'dismissal')
+                          AND {scope_sql}
+                    """, (
+                        night_ids,
+                        *scope_params,
+                    ))
+                    allowed_night_ids = {int(row[0]) for row in (cursor.fetchall() or [])}
+                    saved_night_ids = [night_id for night_id in night_ids if night_id in allowed_night_ids]
+            if night_selected_only is not None or saved_night_ids is not None:
+                cursor.execute("""
+                    UPDATE shift_auction_test_access
+                    SET night_shifts_selected_only = COALESCE(%s, night_shifts_selected_only),
+                        night_shift_operator_ids = COALESCE(%s::integer[], night_shift_operator_ids)
+                    WHERE id = %s
+                """, (night_selected_only, saved_night_ids, settings_id))
 
             should_refresh_lots = False
             if selected_plan_id is not None:
@@ -1729,6 +1781,9 @@ class ShiftAuctionMixin:
                     for group in (saved_groups or [])
                 ],
                 "selected_operator_ids": valid_ids,
+                # Событие уходит и операторам: список тех, кому открыта ночь, сюда не кладём —
+                # его видит только руководитель в форме настроек.
+                "night_shifts_selected_only": night_selected_only,
                 "selected_schedule_plan_id": next_selected_plan_id,
                 "lots_refreshed": should_refresh_lots,
                 "run_state_reset": should_reset_run_state,
@@ -2155,6 +2210,39 @@ class ShiftAuctionMixin:
         if direction_mode is None:
             return False
         return (start, end) in shift_auction_night_shifts(direction_mode)
+
+    @classmethod
+    def _is_shift_auction_whole_night(cls, start_time, end_time, direction_mode):
+        """Ночь, которую у этого прогона берут только целиком (у «Основы ОП» — «20*08» и «21*09»)."""
+        mode = normalize_shift_auction_mode(direction_mode)
+        return mode in SHIFT_AUCTION_NIGHT_ACCESS_MODES and cls._is_shift_auction_night(start_time, end_time, mode)
+
+    def _get_shift_auction_night_access_tx(self, cursor, direction_mode):
+        """Кто берёт ночные смены прогона: (только выбранные?, их id по порядку выбора)."""
+        mode = normalize_shift_auction_mode(direction_mode)
+        if mode not in SHIFT_AUCTION_NIGHT_ACCESS_MODES:
+            return False, []
+        cursor.execute("""
+            SELECT COALESCE(night_shifts_selected_only, FALSE),
+                   COALESCE(night_shift_operator_ids, '{}'::integer[])
+            FROM shift_auction_test_access
+            WHERE id = %s
+        """, (shift_auction_settings_row_id(mode),))
+        row = cursor.fetchone()
+        if not row:
+            return False, []
+        return bool(row[0]), [int(item) for item in (row[1] or []) if item is not None]
+
+    def _require_shift_auction_night_access_tx(self, cursor, operator_id, direction_mode):
+        """Ночь прогона берёт только выбранный в настройках человек, если выбрано «Только выбранные».
+
+        Проверку зовут на каждом пути, где оператор берёт смену сам: в ходе аукциона, в
+        доборе после него и в «своём графике». Иначе ночь, закрытую в аукционе, забрал бы
+        добором любой. Назначение руководителем идёт мимо: руководитель и решает, кому ночь.
+        """
+        selected_only, operator_ids = self._get_shift_auction_night_access_tx(cursor, direction_mode)
+        if selected_only and int(operator_id) not in set(operator_ids):
+            raise ValueError("NIGHT_SHIFT_NOT_ALLOWED")
 
     @classmethod
     def _shift_auction_adjacent_night_date(cls, claimed_rows, shift_date, start_time, end_time,
@@ -3272,6 +3360,7 @@ class ShiftAuctionMixin:
             )
             rate_lock_row = cursor.fetchone()
             rate_lock_enabled = bool(rate_lock_row[0]) if rate_lock_row else False
+            night_selected_only, night_operator_ids = self._get_shift_auction_night_access_tx(cursor, mode)
 
         selected_operator_ids = [int(row[0]) for row in participant_rows if row and row[0] is not None]
         time_groups = common_snapshot.get("time_groups") or []
@@ -3337,6 +3426,14 @@ class ShiftAuctionMixin:
             "topup_started_by": settings_row[14] if settings_row and len(settings_row) > 14 else None,
             "topup_started_by_name": (settings_row[15] or "") if settings_row and len(settings_row) > 15 else "",
             "rate_lock_enabled": rate_lock_enabled,
+            # Кто берёт ночные смены: список видит только руководитель (форма настроек),
+            # оператору — лишь его собственное право.
+            "night_shifts_selected_only": night_selected_only,
+            "night_shift_operator_ids": night_operator_ids if include_admin_fields else [],
+            "can_take_night_shifts": bool(
+                not night_selected_only
+                or (current_id is not None and current_id in set(night_operator_ids))
+            ),
             "selected_operator_ids": selected_operator_ids,
             "selected_operators": [
                 {
@@ -4385,7 +4482,7 @@ class ShiftAuctionMixin:
 
     def claim_shift_auction_test_lot(self, operator_id, lot_id,
                                      claim_start_time=None, claim_end_time=None):
-        """Взять смену аукциона — целиком или (в чате) выбранной частью.
+        """Взять смену аукциона — целиком или выбранной частью (чат и «Основа ОП», кроме её ночей).
 
         Направление НЕ приходит с клиента: оно выводится из карточки оператора, иначе
         подменённым параметром можно было бы забрать смену чужого аукциона.
@@ -4401,8 +4498,8 @@ class ShiftAuctionMixin:
                 raise ValueError("NOT_TEST_PARTICIPANT")
             settings_id = shift_auction_settings_row_id(mode)
             wants_partial = bool(claim_start_time) and bool(claim_end_time)
-            if wants_partial and mode != SHIFT_AUCTION_MODE_CHAT:
-                # Частями смену разбирает только чат: у линии лот берётся целиком.
+            if wants_partial and mode not in SHIFT_AUCTION_PARTIAL_CLAIM_MODES:
+                # Частями смену разбирают чат и «Основа ОП»: у линии лот берётся целиком.
                 raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")
             timings["lock"] = (time.perf_counter() - lock_started_at) * 1000
             started_at = time.perf_counter()
@@ -4484,6 +4581,11 @@ class ShiftAuctionMixin:
                 raise ValueError("LOT_ALREADY_CLAIMED")
             source_plan_id = int(lot[9]) if lot[9] is not None else None
             source_shift_id = int(lot[10]) if lot[10] is not None else None
+            # Ночь «Основы ОП» — только целиком и, если так выбрано, только выбранным
+            # людям. Людей сверяем сразу: «ночь не ваша» понятнее отказа по кускам.
+            whole_night = self._is_shift_auction_whole_night(lot[2], lot[3], mode)
+            if whole_night:
+                self._require_shift_auction_night_access_tx(cursor, operator_id, mode)
             if wants_partial and not (source_plan_id and source_shift_id):
                 # Часть можно взять только у смены из плана: занятые куски хранятся
                 # парой (план, смена), а у ручного лота её нет.
@@ -4573,8 +4675,10 @@ class ShiftAuctionMixin:
                 # единственный свободный кусок, иначе просим выбрать.
                 if len(free_gaps) != 1:
                     raise ValueError("INVALID_PARTIAL_SHIFT_RANGE")
-                claim_start_time = _minutes_to_time(free_gaps[0][0] % (24 * 60)).strftime('%H:%M')
-                claim_end_time = _minutes_to_time(free_gaps[0][1] % (24 * 60)).strftime('%H:%M')
+                # _minutes_to_time уже отдаёт «ЧЧ:ММ» строкой: прежний .strftime поверх неё
+                # ронял этот путь в 500 (стенд IC-1, 30.11.2026).
+                claim_start_time = _minutes_to_time(free_gaps[0][0] % (24 * 60))
+                claim_end_time = _minutes_to_time(free_gaps[0][1] % (24 * 60))
                 wants_partial = True
 
             claim_range = self._normalize_post_auction_claim_range(
@@ -4586,6 +4690,8 @@ class ShiftAuctionMixin:
             candidate_end_min = claim_range["end_minute"]
             is_partial_claim = bool(wants_partial and claim_range["is_partial"])
             if is_partial_claim and not (source_plan_id and source_shift_id):
+                raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")
+            if is_partial_claim and whole_night:
                 raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")
             # Кусок обязан лечь в свободную часть смены целиком.
             for busy_start, busy_end in busy_ranges:
@@ -4984,6 +5090,10 @@ class ShiftAuctionMixin:
             elif any(str(item.get('shift_date') or '') == date_key for item in own_claims):
                 raise ValueError("DAY_ALREADY_HAS_SHIFT")
 
+            # Ночь «Основы ОП» и в «своём графике» ставит себе только тот, кому её открыли.
+            if self._is_shift_auction_whole_night(start_obj, end_obj, mode):
+                self._require_shift_auction_night_access_tx(cursor, operator_id, mode)
+
             # «Свой график» тоже не даёт поставить себе две ночи 20:00–08:00 подряд.
             if self._shift_auction_adjacent_night_date(
                     own_claims, date_obj,
@@ -5154,6 +5264,12 @@ class ShiftAuctionMixin:
             )
             selected_start_time = claim_range["start_time"]
             selected_end_time = claim_range["end_time"]
+            # Ночь «Основы ОП» и в доборе — только целиком и только тем, кому её открыли:
+            # иначе ночь, закрытую в аукционе, после него забрал бы кусками любой.
+            if self._is_shift_auction_whole_night(start_time, end_time, mode):
+                self._require_shift_auction_night_access_tx(cursor, operator_id, mode)
+                if claim_range["is_partial"]:
+                    raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")
 
             # День, в котором кусок реально НАЧИНАЕТСЯ: у ночи 20:00–08:00 хвост
             # 00:00–08:00 принадлежит следующему дню. В график, выходные, перерывы и
@@ -5476,6 +5592,12 @@ class ShiftAuctionMixin:
             )
             selected_start_time = claim_range["start_time"]
             selected_end_time = claim_range["end_time"]
+            # Ночь «Основы ОП» и в доборе — только целиком и только тем, кому её открыли:
+            # иначе ночь, закрытую в аукционе, после него забрал бы кусками любой.
+            if self._is_shift_auction_whole_night(start_time, end_time, mode):
+                self._require_shift_auction_night_access_tx(cursor, operator_id, mode)
+                if claim_range["is_partial"]:
+                    raise ValueError("PARTIAL_SHIFT_NOT_ALLOWED")
 
             # День, в котором кусок реально НАЧИНАЕТСЯ: у ночи 20:00–08:00 хвост
             # 00:00–08:00 принадлежит следующему дню. В график, выходные, перерывы и

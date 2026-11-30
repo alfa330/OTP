@@ -89,6 +89,8 @@ from db.core import (  # noqa: F401 — реэкспорт модульных и
     SHIFT_AUCTION_DEPARTMENT_LABELS,
     SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES,
     SHIFT_AUCTION_NIGHT_SHIFTS,
+    SHIFT_AUCTION_PARTIAL_CLAIM_MODES,
+    SHIFT_AUCTION_NIGHT_ACCESS_MODES,
     SHIFT_AUCTION_SETTINGS_ROW_ID,
     normalize_shift_auction_mode,
     shift_auction_settings_row_id,

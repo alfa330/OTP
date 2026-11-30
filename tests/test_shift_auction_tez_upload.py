@@ -163,6 +163,8 @@ _REGISTRY_CONSTANTS = (
     "SHIFT_AUCTION_UPLOAD_MODES",
     "SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES",
     "SHIFT_AUCTION_NIGHT_SHIFTS",
+    "SHIFT_AUCTION_PARTIAL_CLAIM_MODES",
+    "SHIFT_AUCTION_NIGHT_ACCESS_MODES",
     "SHIFT_AUCTION_DEPARTMENT_LABELS",
     "SHIFT_AUCTION_SETTINGS_ROW_ID",
 )
@@ -204,6 +206,15 @@ class DirectionRegistryTests(unittest.TestCase):
         # Ночь СЗоВ — ровно «20*08» (решение 29.08.2026): «21*09» туда не добавлена.
         self.assertEqual(line["night_shifts"], [{"start": "20:00", "end": "08:00"}])
         self.assertEqual(chat["night_shifts"], [{"start": "20:00", "end": "08:00"}])
+        # «Основа ОП» (владелец 30.11.2026): смену берут частью, в день одну; ночи «20*08» и
+        # «21*09» — только целиком, а кто их берёт, решают настройки. СЗоВ и Тез КЦ этого не получили.
+        osnova = rules("op_osnova")
+        self.assertEqual(
+            (osnova["shift_source"], osnova["partial_claims"], osnova["several_shifts_per_day"], osnova["night_shift_access"]),
+            ("plan", True, False, True))
+        self.assertEqual(osnova["night_shifts"], [{"start": "20:00", "end": "08:00"}, {"start": "21:00", "end": "09:00"}])
+        for item in (line, chat, tp, op):
+            self.assertFalse(item["night_shift_access"], item["key"])
 
     def test_modes_follow_the_department(self):
         modes = self.ns["shift_auction_modes_for_departments"]

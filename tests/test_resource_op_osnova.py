@@ -371,7 +371,10 @@ class AuctionCatalogTests(unittest.TestCase):
         self.assertEqual(core.SHIFT_AUCTION_MODE_DIRECTION_NAME[mode], m.OP_DIRECTION_NAME)
         self.assertNotIn(mode, core.SHIFT_AUCTION_UPLOAD_MODES)
         self.assertNotIn(mode, core.SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES)
-        self.assertEqual(core.shift_auction_night_shifts(mode), (('20:00', '08:00'),))
+        # Ночи «Основы» — «20*08» и «21*09» (владелец 30.11.2026): только целиком, кто берёт — настройки.
+        self.assertEqual(core.shift_auction_night_shifts(mode), (('20:00', '08:00'), ('21:00', '09:00')))
+        self.assertIn(mode, core.SHIFT_AUCTION_PARTIAL_CLAIM_MODES)
+        self.assertEqual(core.SHIFT_AUCTION_NIGHT_ACCESS_MODES, (mode,))
 
     def test_settings_rows_stay_unique(self):
         from db import core

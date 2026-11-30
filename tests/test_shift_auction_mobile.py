@@ -165,7 +165,9 @@ class PhoneGridTests(unittest.TestCase):
     def test_tap_on_a_cell_goes_through_one_decision(self):
         """Что откроет нажатие, решает проверенный модуль, а не разметка: линия —
         лист с «Взять», чат и добор — экран выбора, своя смена — «Вернуть»."""
-        self.assertIn('pickAuctionPhoneCellAction({ kind: row.kind, canManage: canMonitor, supportsPartialClaim, releasable })', VIEW)
+        self.assertIn('const action = pickAuctionPhoneCellAction({', VIEW)
+        # Ночь «Основы ОП» берут только целиком — выбора части у её ячейки нет.
+        self.assertIn('supportsPartialClaim: supportsPartialClaim && !isWholeNightLot(lot),', VIEW)
         self.assertIn('label: `Взять смену ${cellStart}–${cellEnd}`', VIEW)
 
     def test_norm_is_pinned_above_the_days(self):

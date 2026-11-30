@@ -20,6 +20,7 @@ import {
   ListChecks,
   Lock,
   Minus,
+  Moon,
   MousePointerClick,
   PauseCircle,
   PlayCircle,
@@ -42,6 +43,7 @@ import {
   X
 } from 'lucide-react';
 import { isAdminLikeRole, isSupervisorRole, normalizeRole } from '../../utils/roles';
+import InfoHint, { InfoHintLines } from '../common/InfoHint';
 import { APPLE_FONT, IosModal, IosBadge, IosSegmented, IosToggle, iosCard, iosGroupLabel } from '../ui/ios';
 import {
   filterOperationalShiftAuctionOperators,
@@ -54,6 +56,13 @@ import {
 import { collectMyAuctionDayClaims } from './shiftAuctionDayClaims';
 import { mergeRealtimeAuctionLot } from './shiftAuctionRealtimeLots';
 import { findAuctionClaimConflict } from './shiftAuctionClaimRules';
+import {
+  AUCTION_NIGHT_ACCESS_HINT_LINES,
+  AUCTION_NIGHT_ACCESS_OPTIONS,
+  auctionAdjacentDates,
+  formatAuctionNightShiftLabels,
+  keepWholeAuctionClaimOption
+} from './shiftAuctionNightRules';
 import {
   AUCTION_PHONE_CELL_ACTION,
   AUCTION_PHONE_ROW_KIND,
@@ -136,6 +145,7 @@ const normalizeAuctionDirection = (value) => {
 const fallbackAuctionDirectionRules = (value) => {
   const key = normalizeAuctionDirection(value);
   const isTez = key === AUCTION_DIRECTION_TEZ_TP || key === AUCTION_DIRECTION_TEZ_OP;
+  const isOpOsnova = key === AUCTION_DIRECTION_OP_OSNOVA;
   const departmentCode = auctionDirectionDepartmentCode(key);
   return {
     key,
@@ -143,11 +153,13 @@ const fallbackAuctionDirectionRules = (value) => {
     department_code: departmentCode,
     department_label: AUCTION_DEPARTMENT_LABELS[departmentCode],
     shift_source: isTez ? 'upload' : 'plan',
-    partial_claims: key === AUCTION_DIRECTION_CHAT,
+    partial_claims: key === AUCTION_DIRECTION_CHAT || isOpOsnova,
     several_shifts_per_day: key === AUCTION_DIRECTION_CHAT || isTez,
-    night_shifts: isTez
+    night_shifts: isTez || isOpOsnova
       ? [{ start: '20:00', end: '08:00' }, { start: '21:00', end: '09:00' }]
       : [{ start: '20:00', end: '08:00' }],
+    // Ночь только целиком, а кто её берёт — решают настройки прогона («Основа ОП»).
+    night_shift_access: isOpOsnova,
   };
 };
 
@@ -179,6 +191,7 @@ const normalizeAuctionDirectionCatalog = (raw) => {
         partial_claims: Boolean(item?.partial_claims),
         several_shifts_per_day: Boolean(item?.several_shifts_per_day),
         night_shifts: nights.length ? nights : fallback.night_shifts,
+        night_shift_access: Boolean(item?.night_shift_access),
       };
     })
     .filter(Boolean);
@@ -935,18 +948,6 @@ const isAuctionNightShift = (startTime, endTime, nightShifts = null) => {
 const formatAuctionShortDate = (dateStr) => {
   const parts = String(dateStr || '').slice(0, 10).split('-');
   return parts.length === 3 ? `${parts[2]}.${parts[1]}` : String(dateStr || '');
-};
-
-// Соседний день по календарю: ±1 сутки от даты смены.
-const auctionAdjacentDates = (dateStr) => {
-  const parsed = new Date(`${String(dateStr || '').slice(0, 10)}T00:00:00`);
-  if (Number.isNaN(parsed.getTime())) return [];
-  const shift = (days) => {
-    const next = new Date(parsed);
-    next.setDate(next.getDate() + days);
-    return next.toISOString().slice(0, 10);
-  };
-  return [shift(-1), shift(1)];
 };
 
 const getAuctionLotActionKey = (lotOrId) => {
@@ -3392,6 +3393,9 @@ const PostAuctionPartialClaimModal = ({
   if (!lot) return null;
 
   const safeOption = option || buildPostAuctionClaimOption(lot, [], []);
+  // Ночь «Основы ОП» берут только целиком: своё время у неё не выбирается.
+  const wholeOnly = Boolean(safeOption?.wholeOnly);
+  const wholeOnlyNote = 'Ночную смену берут только целиком — частью её не разбирают.';
   const sourceStart = safeOption?.sourceStart ?? 0;
   const sourceEnd = safeOption?.sourceEnd ?? sourceStart + Math.max(1, getAuctionLotDurationMinutes(lot));
   const sourceMinutes = Math.max(1, sourceEnd - sourceStart);
@@ -3495,6 +3499,7 @@ const PostAuctionPartialClaimModal = ({
             </p>
           )}
 
+          {wholeOnly ? null : (
           <div>
             <AuctionPhoneGroup label="Своё время">
               <AuctionPhoneField label="Начало">
@@ -3522,15 +3527,16 @@ const PostAuctionPartialClaimModal = ({
               {isValid ? `Выбрано ${selectedLabel}` : 'Интервал пересекается с занятым временем'}
             </p>
           </div>
+          )}
 
           <div className="sa-m-footnote px-1">
-            {footnote || (
+            {wholeOnly ? <p>{wholeOnlyNote}</p> : (footnote || (
               <p>
                 {selectedIsPartial
                   ? 'Будет сохранена выбранная часть исходной смены. Если она стыкуется с вашей сменой, график объединится автоматически.'
                   : 'Будет сохранена вся дополнительная смена. Если она стыкуется с вашей сменой, график объединится автоматически.'}
               </p>
-            )}
+            ))}
           </div>
         </div>
       </IosModal>
@@ -3644,6 +3650,7 @@ const PostAuctionPartialClaimModal = ({
             </div>
           )}
 
+          {wholeOnly ? null : (
           <div className="mt-4 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 sm:grid-cols-[1fr_1fr_auto] sm:items-end sm:p-4">
             <label className="block text-xs font-semibold text-slate-700">
               Начало
@@ -3671,14 +3678,17 @@ const PostAuctionPartialClaimModal = ({
               {isValid ? selectedLabel : 'Интервал пересекается'}
             </div>
           </div>
+          )}
 
-          {footnote || (
+          {wholeOnly ? (
+            <p className="mt-3 text-xs leading-5 text-slate-600">{wholeOnlyNote}</p>
+          ) : (footnote || (
             <p className="mt-3 text-xs leading-5 text-slate-600">
               {selectedIsPartial
                 ? 'Будет сохранена выбранная часть исходной смены. Если она стыкуется с вашей сменой, график объединится автоматически.'
                 : 'Будет сохранена вся дополнительная смена. Если она стыкуется с вашей сменой, график объединится автоматически.'}
             </p>
-          )}
+          ))}
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-white px-4 py-3 sm:px-5">
@@ -4717,6 +4727,9 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
     topup_started_at: null,
     topup_started_by_name: '',
     rate_lock_enabled: false,
+    night_shifts_selected_only: false,
+    night_shift_operator_ids: [],
+    can_take_night_shifts: true,
     post_auction_active: false,
     has_period_history_access: false
   });
@@ -4733,6 +4746,11 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
   const [draftEndsAt, setDraftEndsAt] = useState('');
   const [draftSchedulePlanId, setDraftSchedulePlanId] = useState('');
   const [selectedIds, setSelectedIds] = useState(() => new Set());
+  // Кто берёт ночные смены (у «Основы ОП»): «Только выбранные» и сам список людей.
+  // Сохраняются кнопкой «Сохранить» вместе с участниками.
+  const [draftNightSelectedOnly, setDraftNightSelectedOnly] = useState(false);
+  const [draftNightIds, setDraftNightIds] = useState(() => new Set());
+  const [nightPickerQuery, setNightPickerQuery] = useState('');
   // Week time groups. The ref keeps the groups of every configurable week (the
   // form needs those of whichever week is picked); the draft holds the week being
   // edited. Reloading the draft is driven by an explicit token, so an arriving
@@ -4831,6 +4849,15 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
   // День не запирается первой сменой (чат, Тез КЦ): ещё смена в тот же день
   // берётся, если не пересекается с уже взятым; потолок держит норма.
   const allowsSeveralShiftsPerDay = Boolean(directionRules.several_shifts_per_day);
+  // Ночь «Основы ОП» (владелец 30.11.2026): только целиком и, если в настройках
+  // выбрано «Только выбранные», только этим людям. Остальные смены — частью.
+  const nightShiftAccess = Boolean(directionRules.night_shift_access);
+  const nightShiftLabels = formatAuctionNightShiftLabels(directionNightShifts);
+  const isWholeNightLot = useCallback(
+    (lot) => nightShiftAccess && Boolean(lot) && isAuctionNightShift(lot.start_time, lot.end_time, directionNightShifts),
+    [directionNightShifts, nightShiftAccess]
+  );
+  const canTakeNightShifts = !nightShiftAccess || settings.can_take_night_shifts !== false;
   // Прогоны по отделам. Отделов больше одного — у суперадмина (СЗоВ и Тез КЦ):
   // отдел он выбирает в сайдбаре меню «Аукцион смен» (как линию и чат в «Расчете
   // ресурсов»), тумблер показывает направления только этого отдела. У руководства
@@ -5072,6 +5099,23 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
     setDraftSchedulePlanId(value == null ? '' : String(value));
   }, [markAuctionDraftDirty]);
 
+  const updateDraftNightSelectedOnly = useCallback((value) => {
+    markAuctionDraftDirty();
+    setDraftNightSelectedOnly(value === 'selected');
+  }, [markAuctionDraftDirty]);
+
+  const toggleDraftNightOperator = useCallback((operatorId) => {
+    const id = normalizeOperatorId(operatorId);
+    if (!id) return;
+    markAuctionDraftDirty();
+    setDraftNightIds((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, [markAuctionDraftDirty]);
+
   const postClaimLot = useCallback(async (lotId, selection = null) => {
     const body = withDirection({ lot_id: lotId, action: 'claim' });
     // Чат разбирает смену частями прямо в ходе аукциона — интервал едет сюда же.
@@ -5159,6 +5203,10 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       topup_started_at: safe.topup_started_at || null,
       topup_started_by_name: safe.topup_started_by_name || '',
       rate_lock_enabled: Boolean(safe.rate_lock_enabled),
+      night_shifts_selected_only: Boolean(safe.night_shifts_selected_only),
+      night_shift_operator_ids: (safe.night_shift_operator_ids || []).map(normalizeOperatorId).filter(Boolean),
+      // Нет поля (старый ответ) — ночь не закрыта: решает всё равно сервер.
+      can_take_night_shifts: safe.can_take_night_shifts !== false,
       has_period_history_access: Boolean(safe.has_period_history_access),
       post_auction_active: Boolean(safe.post_auction_active)
     });
@@ -5206,6 +5254,8 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       setDraftStartsAt(toDateTimeInputValue(safe.starts_at));
       setDraftEndsAt(toDateTimeInputValue(safe.ends_at));
       setSelectedIds(new Set(ids));
+      setDraftNightSelectedOnly(Boolean(safe.night_shifts_selected_only));
+      setDraftNightIds(new Set((safe.night_shift_operator_ids || []).map(normalizeOperatorId).filter(Boolean)));
       // Groups are re-derived for whichever week the form ends up on (below).
       setTimeGroupsResetToken((token) => token + 1);
       setDraftSchedulePlanId((current) => {
@@ -5626,6 +5676,25 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
   const selectedOperators = useMemo(
     () => operatorOptions.filter((operator) => selectedIds.has(operator.id)),
     [operatorOptions, selectedIds]
+  );
+  // Кому открыть ночь: участники аукциона (как в форме сейчас) и те, кому ночь уже
+  // открыта, даже если их потом сняли с участия, — скрытых записей в списке нет.
+  const nightCandidates = useMemo(
+    () => (nightShiftAccess
+      ? operatorOptions.filter((operator) => selectedIds.has(operator.id) || draftNightIds.has(operator.id))
+      : []),
+    [draftNightIds, nightShiftAccess, operatorOptions, selectedIds]
+  );
+  const nightPickerOperators = useMemo(() => {
+    const needle = nightPickerQuery.trim().toLowerCase();
+    if (!needle) return nightCandidates;
+    return nightCandidates.filter((operator) => (
+      `${operator.name} ${operator.supervisor_name || ''}`.toLowerCase().includes(needle)
+    ));
+  }, [nightCandidates, nightPickerQuery]);
+  const nightPickedOperators = useMemo(
+    () => nightCandidates.filter((operator) => draftNightIds.has(operator.id)),
+    [draftNightIds, nightCandidates]
   );
   const restartablePeriods = useMemo(
     () => availablePeriods.filter((period) => period?.can_restart !== false),
@@ -6380,6 +6449,8 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       // Часть можно взять только у смены из плана графика: занятые куски
       // хранятся парой (план, смена), а у добавленного вручную лота её нет.
       if (!lot.source_schedule_plan_id || !lot.source_schedule_shift_id) return;
+      // Ночь «Основы ОП» берут только целиком: окна выбора части у неё нет.
+      if (isWholeNightLot(lot)) return;
       const lotId = getAuctionLotActionKey(lot);
       if (!lotId) return;
       const option = buildPostAuctionClaimOption(
@@ -6390,7 +6461,7 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       if (option) map.set(lotId, option);
     });
     return map;
-  }, [canClaim, canMonitor, monitoredLots, myClaimedLotsByDate, supportsPartialClaim]);
+  }, [canClaim, canMonitor, isWholeNightLot, monitoredLots, myClaimedLotsByDate, supportsPartialClaim]);
 
   const postAuctionClaimOptionsByLotId = useMemo(() => {
     const map = new Map();
@@ -6404,10 +6475,11 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
         myWorkShiftsByDate.get(lot.shift_date) || [],
         myClaimedLotsByDate.get(lot.shift_date) || []
       );
-      if (option) map.set(lotId, option);
+      // Ночь «Основы ОП» и в доборе берут только целиком.
+      if (option) map.set(lotId, isWholeNightLot(lot) ? keepWholeAuctionClaimOption(option) : option);
     });
     return map;
-  }, [canMonitor, monitoredLots, myClaimedLotsByDate, myWorkShiftsByDate, selectedViewPostAuctionActive]);
+  }, [canMonitor, isWholeNightLot, monitoredLots, myClaimedLotsByDate, myWorkShiftsByDate, selectedViewPostAuctionActive]);
 
   const claimBlockReasonByLotId = useMemo(() => {
     const reasons = new Map();
@@ -6428,6 +6500,12 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       const blockedPeriod = myBlockedDateMap.get(lot.shift_date);
       if (blockedPeriod) {
         reasons.set(lotId, `День закрыт: ${getAuctionBlockedDateLabel(blockedPeriod)}`);
+        return;
+      }
+      // Ночь «Основы ОП» берут только выбранные в настройках люди — и в ходе
+      // аукциона, и в доборе после него (сервер держит то же правило).
+      if (!canTakeNightShifts && isWholeNightLot(lot)) {
+        reasons.set(lotId, 'Ночные смены берут только выбранные сотрудники');
         return;
       }
       if (postAuctionActive) {
@@ -6462,7 +6540,9 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       //    29.08.2026) и Тез КЦ (12.11.2026, клетка «11*15 18*20» — две смены) —
       //    ещё смена в тот же день берётся, если не перекрывает уже взятое; норма
       //    при этом остаётся, поэтому ниже мы НЕ выходим и потолок проверяется.
-      if (isTopupActive || supportsPartialClaim || allowsSeveralShiftsPerDay) {
+      // Часть смены этот лимит не снимает: у «Основы ОП» смену берут частью, но в
+      // день по-прежнему одну (сервер — DAY_ALREADY_HAS_SHIFT).
+      if (isTopupActive || allowsSeveralShiftsPerDay) {
         // В чате смену берут частью, поэтому пересечение целого окна — ещё не
         // отказ: отказ, когда свободного куска не осталось вовсе. Свободные куски
         // уже посчитаны с вычетом взятого мной и коллегами.
@@ -6483,6 +6563,9 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
         if (isTopupActive) return;
       } else if (lot.shift_date && myClaimedDateSet.has(lot.shift_date)) {
         reasons.set(lotId, 'На этот день уже выбрана смена');
+        return;
+      } else if (supportsPartialClaim && auctionPartialClaimOptionsByLotId.get(lotId)?.canClaim === false) {
+        reasons.set(lotId, 'Нет свободного интервала без пересечения');
         return;
       }
       const netMinutes = getAuctionLotNetMinutes(lot);
@@ -6507,7 +6590,7 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       }
     });
     return reasons;
-  }, [allowsSeveralShiftsPerDay, auctionPartialClaimOptionsByLotId, canMonitor, directionNightShifts, isTester, isTopupActive, isViewingActivePeriod, monitoredLots, myAuctionWorkload, myBlockedDateMap, myClaimedDateSet, myClaimedIntervals, myClaimedNightDates, postAuctionClaimOptionsByLotId, selectedViewPostAuctionActive, selfScheduleAllowanceMinutes, settings.has_period_history_access, settings.rate_lock_enabled, supportsPartialClaim, userRate]);
+  }, [allowsSeveralShiftsPerDay, auctionPartialClaimOptionsByLotId, canMonitor, canTakeNightShifts, directionNightShifts, isTester, isTopupActive, isViewingActivePeriod, isWholeNightLot, monitoredLots, myAuctionWorkload, myBlockedDateMap, myClaimedDateSet, myClaimedIntervals, myClaimedNightDates, postAuctionClaimOptionsByLotId, selectedViewPostAuctionActive, selfScheduleAllowanceMinutes, settings.has_period_history_access, settings.rate_lock_enabled, supportsPartialClaim, userRate]);
 
   useEffect(() => {
     if (!canUseAuction || !lotDates.length || typeof window === 'undefined') return undefined;
@@ -6745,6 +6828,10 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
           // nothing to attach them to, so the field is left out entirely.
           ...(selectedDraftPeriod?.id
             ? { time_groups: buildTimeGroupsPayload(draftTimeGroupsForSave, draftStartsAt, draftEndsAt) }
+            : {}),
+          // Кто берёт ночные смены — только у прогона с этим правилом («Основа ОП»).
+          ...(nightShiftAccess
+            ? { night_shifts_selected_only: draftNightSelectedOnly, night_shift_operator_ids: Array.from(draftNightIds) }
             : {})
         },
         { headers: buildHeaders() }
@@ -6773,7 +6860,7 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
     } finally {
       setIsSaving(false);
     }
-  }, [apiRoot, buildHeaders, canManage, direction, draftEnabled, draftEndsAt, draftNote, draftRangeInvalid, draftSchedulePlanId, draftStartsAt, draftTimeGroupsForSave, timeGroupIssues, fetchSnapshot, notify, selectedDraftPeriod, selectedIds]);
+  }, [apiRoot, buildHeaders, canManage, direction, draftEnabled, draftEndsAt, draftNightIds, draftNightSelectedOnly, draftNote, draftRangeInvalid, draftSchedulePlanId, draftStartsAt, draftTimeGroupsForSave, nightShiftAccess, timeGroupIssues, fetchSnapshot, notify, selectedDraftPeriod, selectedIds]);
 
   const handleRestartAuction = useCallback(async () => {
     if (!canManage || !apiRoot) return;
@@ -7659,6 +7746,13 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       settings.rate_lock_enabled && !canMonitor ? (
         <span key="rate">Можно брать только смены своей ставки — <b className="font-semibold text-slate-900">{formatRate(rateBucket)}</b>.</span>
       ) : null,
+      nightShiftAccess && !canMonitor ? (
+        <span key="night">
+          {canTakeNightShifts
+            ? <>Ночные смены {nightShiftLabels} — только целиком, остальные можно брать частью.</>
+            : <>Ночные смены {nightShiftLabels} берут только выбранные сотрудники; остальные смены можно брать частью.</>}
+        </span>
+      ) : null,
       settings.my_time_group && !canMonitor ? (
         <span key="group">
           Группа <b className="font-semibold text-slate-900">«{settings.my_time_group.name}»</b>: выбор с {formatDateTimeLabel(operatorEffectiveStartsAt)}
@@ -8152,6 +8246,40 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
           </div>
         </AuctionPhoneGroup>
 
+        {nightShiftAccess ? (
+          <AuctionPhoneGroup
+            label="Ночные смены"
+            right={(
+              <InfoHint side="left" title="Кто берёт ночные смены">
+                <InfoHintLines lines={AUCTION_NIGHT_ACCESS_HINT_LINES} />
+              </InfoHint>
+            )}
+            hint={`${nightShiftLabels} берут только целиком, остальные смены — можно частью.`}
+          >
+            <div className="sa-m-row px-4 py-2.5">
+              <IosSegmented
+                value={draftNightSelectedOnly ? 'selected' : 'all'}
+                options={AUCTION_NIGHT_ACCESS_OPTIONS}
+                onChange={updateDraftNightSelectedOnly}
+                ariaLabel="Кто берёт ночные смены"
+                stretch
+                slide
+              />
+            </div>
+            {draftNightSelectedOnly ? (
+              <AuctionPhoneRow
+                title={<span className="font-normal">Берут ночь</span>}
+                subtitle={nightPickedOperators.length
+                  ? nightPickedOperators.slice(0, 3).map((operator) => operator.name).join(', ') + (nightPickedOperators.length > 3 ? '…' : '')
+                  : <span className="text-rose-600">Никто не выбран — ночь никто не возьмёт</span>}
+                trailing={<span className="shrink-0 text-[16px] tabular-nums text-slate-500">{nightPickedOperators.length}</span>}
+                onClick={() => setPhoneSettingsScreen('night')}
+                chevron
+              />
+            ) : null}
+          </AuctionPhoneGroup>
+        ) : null}
+
         <AuctionPhoneGroup label="Участники">
           <AuctionPhoneRow
             title={<span className="font-normal">Выбрано</span>}
@@ -8221,6 +8349,37 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
               </AuctionPhoneGroup>
             ) : (
               <p className={`${iosCard} px-4 py-6 text-center text-[15px] text-slate-500`}>Операторы не найдены.</p>
+            )}
+          </div>
+        </IosModal>
+
+        <IosModal
+          open={phoneSettingsScreen === 'night'}
+          onClose={() => {
+            setPhoneSettingsScreen('');
+            setNightPickerQuery('');
+          }}
+          title="Ночные смены"
+          subtitle={`Берут ночь: ${nightPickedOperators.length}`}
+        >
+          <div className="space-y-3">
+            <AuctionPhoneSearch value={nightPickerQuery} onChange={setNightPickerQuery} placeholder="Найти участника" />
+            {nightPickerOperators.length ? (
+              <AuctionPhoneGroup hint={`${nightShiftLabels} — только целиком. Применяется после «Сохранить».`}>
+                {nightPickerOperators.map((operator) => (
+                  <AuctionPhoneCheckRow
+                    key={`phone-night-${operator.id}`}
+                    title={operator.name}
+                    subtitle={`ставка ${Number(operator.rate || 1).toFixed(2)}${selectedIds.has(operator.id) ? '' : ' · не участник аукциона'}`}
+                    checked={draftNightIds.has(operator.id)}
+                    onClick={() => toggleDraftNightOperator(operator.id)}
+                  />
+                ))}
+              </AuctionPhoneGroup>
+            ) : (
+              <p className={`${iosCard} px-4 py-6 text-center text-[15px] text-slate-500`}>
+                {nightCandidates.length ? 'Никого не нашли.' : 'Сначала выберите участников аукциона — ночь открывают им.'}
+              </p>
             )}
           </div>
         </IosModal>
@@ -8475,7 +8634,13 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
       && !isPartialPostAuctionClaim(mine.claimLot)
       && Number.isFinite(Number(mine.lot.id))
     );
-    const action = pickAuctionPhoneCellAction({ kind: row.kind, canManage: canMonitor, supportsPartialClaim, releasable });
+    // Ночь «Основы ОП» берут только целиком — у её ячейки нет выбора части.
+    const action = pickAuctionPhoneCellAction({
+      kind: row.kind,
+      canManage: canMonitor,
+      supportsPartialClaim: supportsPartialClaim && !isWholeNightLot(lot),
+      releasable
+    });
     const segments = Array.isArray(lot.claim_segments) ? lot.claim_segments : [];
     let marker = null;
     if (segments.length && (lot.status !== 'claimed' || segments.length > 1)) marker = 'parts';
@@ -9145,6 +9310,11 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
                 }
                 {settings.rate_lock_enabled && !canMonitor
                   ? <> Сейчас можно брать <b className="text-sky-800">только смены своей ставки ({formatRate(userRate <= 0.5 ? 0.5 : (userRate <= 0.75 ? 0.75 : 1))})</b>.</>
+                  : null}
+                {nightShiftAccess && !canMonitor
+                  ? (canTakeNightShifts
+                    ? <> Ночные смены {nightShiftLabels} берут <b className="text-slate-900">только целиком</b>, остальные смены — можно частью.</>
+                    : <> Ночные смены {nightShiftLabels} берут <b className="text-slate-900">только выбранные сотрудники</b>, остальные смены — можно брать и частью.</>)
                   : null}
                 {settings.my_time_group && !canMonitor
                   ? <> Вы в группе <b className="text-slate-900">«{settings.my_time_group.name}»</b>: выбор смен с {formatDateTimeLabel(operatorEffectiveStartsAt)}{operatorEffectiveEndsAt ? <> до {formatDateTimeLabel(operatorEffectiveEndsAt)}</> : null}.</>
@@ -10433,6 +10603,83 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
                   )}
                 </div>
 
+                {nightShiftAccess ? (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 sm:p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                          <Moon size={16} className="text-blue-700" />
+                          Ночные смены
+                          <InfoHint title="Кто берёт ночные смены">
+                            <InfoHintLines lines={AUCTION_NIGHT_ACCESS_HINT_LINES} />
+                          </InfoHint>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-500">
+                          {nightShiftLabels} берут только целиком, остальные смены — можно частью. Применяется после «Сохранить».
+                        </p>
+                      </div>
+                      <IosSegmented
+                        value={draftNightSelectedOnly ? 'selected' : 'all'}
+                        options={AUCTION_NIGHT_ACCESS_OPTIONS}
+                        onChange={updateDraftNightSelectedOnly}
+                        ariaLabel="Кто берёт ночные смены"
+                        slide
+                      />
+                    </div>
+                    {draftNightSelectedOnly ? (
+                      <div className="mt-3 overflow-hidden rounded-xl bg-white ring-1 ring-slate-200/70">
+                        <div className="flex items-center gap-2 border-b border-slate-100 px-3 py-2">
+                          <Search size={15} className="shrink-0 text-slate-400" />
+                          <input
+                            value={nightPickerQuery}
+                            onChange={(event) => setNightPickerQuery(event.target.value)}
+                            placeholder="Найти участника"
+                            className="h-8 min-w-0 flex-1 border-0 bg-transparent p-0 text-sm text-slate-800 outline-none placeholder:text-slate-400"
+                          />
+                          <span className="shrink-0 text-xs text-slate-500">
+                            Берут ночь: <b className="font-semibold tabular-nums text-slate-900">{nightPickedOperators.length}</b>
+                          </span>
+                        </div>
+                        <div className="max-h-[280px] overflow-auto">
+                          {nightPickerOperators.length ? nightPickerOperators.map((operator) => {
+                            const active = draftNightIds.has(operator.id);
+                            return (
+                              <button
+                                key={`night-${operator.id}`}
+                                type="button"
+                                onClick={() => toggleDraftNightOperator(operator.id)}
+                                aria-pressed={active}
+                                className={`flex w-full items-center gap-3 border-b border-slate-100 px-3 py-2.5 text-left transition last:border-b-0 ${active ? 'bg-blue-50' : 'bg-white hover:bg-slate-50'}`}
+                              >
+                                <span className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border ${active ? 'border-blue-700 bg-blue-700 text-white' : 'border-slate-300 bg-white'}`}>
+                                  {active ? <CheckCircle2 size={14} /> : null}
+                                </span>
+                                <span className="min-w-0 flex-1">
+                                  <span className="block truncate text-sm font-semibold text-slate-900">{operator.name}</span>
+                                  <span className="mt-0.5 block truncate text-xs text-slate-500">
+                                    ставка {Number(operator.rate || 1).toFixed(2)}
+                                    {operator.supervisor_name ? ` · ${operator.supervisor_name}` : ''}
+                                    {selectedIds.has(operator.id) ? '' : ' · не участник аукциона'}
+                                  </span>
+                                </span>
+                              </button>
+                            );
+                          }) : (
+                            <div className="px-3 py-4 text-center text-xs text-slate-500">
+                              {nightCandidates.length ? 'Никого не нашли.' : 'Сначала выберите участников аукциона — ночь открывают им.'}
+                            </div>
+                          )}
+                        </div>
+                        {nightPickedOperators.length ? null : (
+                          <div className="border-t border-rose-100 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700">
+                            Никто не выбран — ночные смены никто не сможет взять.
+                          </div>
+                        )}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+
                 <div>
                   <label className="mb-2 block text-sm font-semibold text-slate-800">Текст для тестовой группы</label>
                   <textarea
@@ -10557,6 +10804,15 @@ const ShiftAuctionView = ({ user, operators = [], apiBaseUrl, withAccessTokenHea
                               className="max-w-[7rem] shrink-0 truncate rounded-md bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-600"
                             >
                               {operatorTimeGroup.title}
+                            </span>
+                          ) : null}
+                          {nightShiftAccess && draftNightSelectedOnly && draftNightIds.has(operator.id) ? (
+                            <span
+                              title="Берёт ночные смены"
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-50 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700"
+                            >
+                              <Moon size={11} />
+                              Ночь
                             </span>
                           ) : null}
                         </div>

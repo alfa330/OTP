@@ -182,6 +182,7 @@ def _shift_auction_test_error_response(error):
         "DAY_HAS_CLAIMED_SHIFT": ("На этот день уже выбрана смена", 409),
         "SHIFT_OVERLAPS_EXISTING": ("Эта смена пересекается по времени с уже взятой", 409),
         "NIGHT_SHIFT_ALREADY_ADJACENT": ("Две ночные смены подряд брать нельзя — соседняя ночь уже ваша", 409),
+        "NIGHT_SHIFT_NOT_ALLOWED": ("Ночные смены берут только сотрудники, выбранные в настройках аукциона", 403),
         "TOPUP_NOT_ACTIVE": ("Режим добора ещё не включён", 409),
         "TOPUP_ALREADY_ACTIVE": ("Режим добора уже включён", 409),
         "DAY_OFF_LIMIT": ("Лимит выходных уже занят статусными периодами или выбранными выходными", 409),
@@ -659,6 +660,15 @@ def build_shift_auction_blueprint(
                 schedule_plan_id=payload.get('schedule_plan_id') or payload.get('selected_schedule_plan_id'),
                 time_groups=_parse_shift_auction_time_groups(payload.get('time_groups')),
                 direction_mode=direction_mode,
+                # Кто берёт ночные смены (у «Основы ОП»). Нет поля — настройку не трогаем.
+                night_shifts_selected_only=(
+                    bool(payload.get('night_shifts_selected_only'))
+                    if 'night_shifts_selected_only' in payload else None
+                ),
+                night_shift_operator_ids=(
+                    payload.get('night_shift_operator_ids') or []
+                    if 'night_shift_operator_ids' in payload else None
+                ),
             )
             updated["direction_mode"] = direction_mode
             updated.update(_shift_auction_direction_payload(requester_id, requester_role, direction_mode))

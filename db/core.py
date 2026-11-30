@@ -177,9 +177,11 @@ SHIFT_AUCTION_MODE_CHAT = 'chat'
 SHIFT_AUCTION_MODE_TEZ_TP = 'tez_tp'
 SHIFT_AUCTION_MODE_TEZ_OP = 'tez_op'
 # Отдел продаж (IC-1, #470): входящая линия «Основа ОП». Смены строит «Расчет ресурсов ·
-# Основа ОП» тем же генератором, что у линии СЗоВ, и правила те же, что у линии: смена
-# целиком, одна в день, две ночи «20*08» подряд нельзя. Запускают аукцион руководители
-# отдела сами, как у СЗоВ (решение владельца 27.11.2026).
+# Основа ОП» тем же генератором, что у линии СЗоВ: одна смена в день, две ночи подряд
+# нельзя. Запускают аукцион руководители отдела сами, как у СЗоВ (решение владельца
+# 27.11.2026). С 30.11.2026 смену можно взять частью, кроме ночей «20*08» и «21*09»:
+# их берут только целиком и, если так выбрано в настройках, только выбранные люди
+# (SHIFT_AUCTION_PARTIAL_CLAIM_MODES, SHIFT_AUCTION_NIGHT_ACCESS_MODES).
 SHIFT_AUCTION_MODE_OP_OSNOVA = 'op_osnova'
 SHIFT_AUCTION_MODES = (
     SHIFT_AUCTION_MODE_LINE,
@@ -244,9 +246,23 @@ SHIFT_AUCTION_NIGHT_SHIFTS = {
     SHIFT_AUCTION_MODE_CHAT: (('20:00', '08:00'),),
     SHIFT_AUCTION_MODE_TEZ_TP: (('20:00', '08:00'), ('21:00', '09:00')),
     SHIFT_AUCTION_MODE_TEZ_OP: (('20:00', '08:00'), ('21:00', '09:00')),
-    # Ночь «Основы ОП» по её графикам октября–ноября 2026 — та же «20*08».
-    SHIFT_AUCTION_MODE_OP_OSNOVA: (('20:00', '08:00'),),
+    # Ночи «Основы ОП» — «20*08» и «21*09»: обе есть в её шаблонах смен, и обе владелец
+    # назвал ночными (30.11.2026).
+    SHIFT_AUCTION_MODE_OP_OSNOVA: (('20:00', '08:00'), ('21:00', '09:00')),
 }
+# Где смену можно взять ЧАСТЬЮ прямо в ходе аукциона. Чат — правило 28.08.2026;
+# «Основа ОП» — владелец 30.11.2026: «остальные смены можно брать частями во время
+# аукциона». У линии СЗоВ и у Тез КЦ смена в ходе аукциона берётся только целиком.
+SHIFT_AUCTION_PARTIAL_CLAIM_MODES = (
+    SHIFT_AUCTION_MODE_CHAT,
+    SHIFT_AUCTION_MODE_OP_OSNOVA,
+)
+# Где ночные смены прогона (SHIFT_AUCTION_NIGHT_SHIFTS) берут только целиком, а кто их
+# берёт — решают настройки прогона: «Все участники» или «Только выбранные» со списком
+# людей. «Основа ОП», владелец 30.11.2026: «ночные смены 20*08 и 21*09 нужно сделать
+# чтобы их нельзя было взять по частям, только полная смена определенным людям, в
+# настройках аукциона сделать такую возможность».
+SHIFT_AUCTION_NIGHT_ACCESS_MODES = (SHIFT_AUCTION_MODE_OP_OSNOVA,)
 # Настройки каждого направления — своя строка бывшей singleton-таблицы
 # shift_auction_test_access. Строка линии остаётся первой, чат получает вторую.
 SHIFT_AUCTION_SETTINGS_ROW_ID = {
@@ -342,12 +358,14 @@ def shift_auction_direction_rules(direction_mode):
         "department_code": SHIFT_AUCTION_MODE_DEPARTMENT_CODE[mode],
         "department_label": SHIFT_AUCTION_DEPARTMENT_LABELS.get(SHIFT_AUCTION_MODE_DEPARTMENT_CODE[mode], ''),
         "shift_source": "upload" if mode in SHIFT_AUCTION_UPLOAD_MODES else "plan",
-        "partial_claims": mode == SHIFT_AUCTION_MODE_CHAT,
+        "partial_claims": mode in SHIFT_AUCTION_PARTIAL_CLAIM_MODES,
         "several_shifts_per_day": mode in SHIFT_AUCTION_SEVERAL_SHIFTS_PER_DAY_MODES,
         "night_shifts": [
             {"start": start, "end": end}
             for start, end in SHIFT_AUCTION_NIGHT_SHIFTS[mode]
         ],
+        # Ночь только целиком, а брать её — всем участникам или выбранным (настройки).
+        "night_shift_access": mode in SHIFT_AUCTION_NIGHT_ACCESS_MODES,
     }
 
 # Отдел, чьи менеджеры считаются в обзвоне регионов (задача #159).
