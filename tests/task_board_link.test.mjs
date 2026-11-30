@@ -104,7 +104,12 @@ test('«Скопировать ссылку» и адрес открытой к�
   const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
   const builder = /const buildTaskDeepLink = \(task\) => \{([\s\S]*?)\n\};/.exec(view);
   assert.ok(builder, 'buildTaskDeepLink не найден');
-  assert.match(builder[1], /stripTasksLink\(url\);\s*\n\s*setTaskInUrl\(url, task\);/);
+  // Короткая ссылка собирается с нуля: адрес портала и метка задачи (utils/taskLink.js).
+  assert.match(builder[1], /buildShortTaskLink\(window\.location\.href, \{ key: taskKeyOf\(task\), id: normalizedTaskId \}\)/);
+  // В адресной строке номер задачи — последней меткой: снять и поставить заново.
+  const setter = /const setTaskInUrl = \(url, task\) => \{([\s\S]*?)\n\};/.exec(view);
+  assert.ok(setter, 'setTaskInUrl не найден');
+  assert.match(setter[1], /delete\(TASK_KEY_QUERY_PARAM\);\s*\n\s*url\.searchParams\.delete\(TASK_ID_QUERY_PARAM\);\s*\n\s*if \(key\) url\.searchParams\.set\(TASK_KEY_QUERY_PARAM, key\);/);
   // Эффект адреса: при задаче в адресе — только снять метки, и он перезапускается от карточки.
   assert.match(view, /if \(linksToTask\(url\.searchParams\)\) \{\s*\n\s*stripTasksLink\(url\);/);
   assert.match(view, /drawerTask\?\.id, drawerTask\?\.key, isMobileShell,\s*\n\s*\]\);/);

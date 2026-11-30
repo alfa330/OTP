@@ -82,6 +82,7 @@ import {
   taskAssigneesLabel,
 } from './taskAssignees';
 import { stripTechnicalQueryParams } from '../../utils/urlHygiene';
+import { buildShortTaskLink } from '../../utils/taskLink';
 import {
   TASK_PROJECT_ALL,
   TASK_SECTION_ALL,
@@ -4149,28 +4150,23 @@ const setTaskInUrl = (url, task) => {
   const key = taskKeyOf(task);
   const taskId = Number(task?.id || 0);
   url.searchParams.set(TASK_VIEW_QUERY_PARAM, 'tasks');
-  if (key) {
-    url.searchParams.set(TASK_KEY_QUERY_PARAM, key);
-    url.searchParams.delete(TASK_ID_QUERY_PARAM);
-  } else {
-    url.searchParams.set(TASK_ID_QUERY_PARAM, String(taskId));
-    url.searchParams.delete(TASK_KEY_QUERY_PARAM);
-  }
+  /* Номер задачи — последней меткой (владелец 30.11.2026): в конце адреса его
+     видно сразу. Снимаем и ставим заново — set() оставил бы метку на старом месте. */
+  url.searchParams.delete(TASK_KEY_QUERY_PARAM);
+  url.searchParams.delete(TASK_ID_QUERY_PARAM);
+  if (key) url.searchParams.set(TASK_KEY_QUERY_PARAM, key);
+  else url.searchParams.set(TASK_ID_QUERY_PARAM, String(taskId));
 };
 
+/* Ссылку копируют и отправляют людям — она короткая и номер в конце:
+   https://icorehub.kz/?task=HR-2 (без проекта — ?task_id=N). Ни меток доски, ни
+   технических меток (urlHygiene.js), ни view: «Задачи» App узнаёт по метке задачи. */
 const buildTaskDeepLink = (task) => {
   if (typeof window === 'undefined') return '';
   const normalizedTaskId = Number(task?.id || 0);
   if (!Number.isInteger(normalizedTaskId) || normalizedTaskId <= 0) return '';
   try {
-    const url = new URL(window.location.href);
-    /* Ссылку копируют и отправляют людям: метки перезагрузки (?v=, ?auth_reload=)
-       в ней не нужны — см. utils/urlHygiene.js. */
-    stripTechnicalQueryParams(url);
-    // Ссылка на задачу — только задача (?view=tasks&task=HR-2): выбор доски ей не нужен.
-    stripTasksLink(url);
-    setTaskInUrl(url, task);
-    return url.toString();
+    return buildShortTaskLink(window.location.href, { key: taskKeyOf(task), id: normalizedTaskId });
   } catch (error) {
     return '';
   }

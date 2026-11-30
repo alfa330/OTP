@@ -172,6 +172,7 @@ import { getHoursGroupLeave } from './components/hours/hoursGroupLeave';
 import { calculateOperatorSalary, calculateChatSalary, resolveMonthlySalaryQuality, calculateTezOpMonthlyPlan, calculateTezOpSalary, calculateTezLineSalary, calculateOsnovaSalary, calculatePotokSalary, calculateVerificatorSalary, calculateYandexRegSalary } from './utils/salaryFormula';
 import { calculateWeightedChatAverage, getChatScoreContribution } from './utils/chatScore';
 import { stripTechnicalQueryParams } from './utils/urlHygiene';
+import { viewFromSearchParams } from './utils/taskLink';
 import { AUTH_REFRESH_OUTCOME, createAuthRetryingFetch, createAxiosAuthErrorHandler, createSharedAuthRefresh, watchAuthTokensFromOtherTabs } from './utils/authRefresh';
 import { applyDarkTheme, canUseDarkTheme, readStoredDarkTheme, storeDarkTheme } from './utils/darkTheme';
 import { startFileDownload } from './utils/fileDownload';
@@ -3415,7 +3416,8 @@ const readAppViewFromUrl = (locationLike = null) => {
         }
         const search = locationLike?.search ?? window.location.search;
         const searchParams = new URLSearchParams(search || '');
-        return String(searchParams.get(APP_VIEW_QUERY_PARAM) || '').trim();
+        // Короткая ссылка на задачу (?task=HR-2) — «Задачи» и без view (utils/taskLink.js).
+        return viewFromSearchParams(searchParams);
     } catch (error) {
         console.warn('Failed to read app view from URL', error);
         return '';
