@@ -1250,6 +1250,44 @@ class CardPoolAccountsTest(unittest.TestCase):
         self.assertIs(retired[0][0], helper)
         self.assertIsInstance(retired[0][1], FleetSessionExpired)
 
+    def test_account_connected_mid_run_joins_the_cards(self):
+        """27.11.2026: учётку подключили, пока выгрузка шла одной, — она встаёт в
+        карточки сразу, а не со следующей попытки. Отданную второй раз не берут."""
+        main, newcomer = self._Card(), self._Card()
+        offered = []
+
+        def more():
+            offered.append(1)
+            return [newcomer]                     # пул сам отсеет уже взятую
+
+        pool = engine.CardPool([main], more=more, top_up_every=0)
+        for i in range(20):
+            pool.driver_card(PARK_A, _driver_id(i))
+        self.assertEqual((len(main.calls), len(newcomer.calls)), (10, 10))
+        self.assertGreater(len(offered), 1)
+        self.assertEqual(pool.concurrency, 4)     # две учётки, а не три копии
+        self.assertEqual(pool.requests_count, 0)  # у подставных учёток счётчика нет
+
+    def test_top_up_is_rare_and_its_failure_is_harmless(self):
+        main = self._Card()
+        calls = []
+
+        def broken():
+            calls.append(1)
+            raise RuntimeError('база моргнула')
+
+        rare = engine.CardPool([main], more=broken, top_up_every=3600)
+        for i in range(5):
+            rare.driver_card(PARK_A, _driver_id(i))
+        self.assertEqual(calls, [])               # час не прошёл — базу не спрашивали
+        pool = engine.CardPool([main], more=broken, top_up_every=0)
+        with self.assertLogs(level='ERROR'):
+            for i in range(3):
+                self.assertEqual(pool.driver_card(PARK_A, _driver_id(i))['edm_provider'],
+                                 'Sapar')
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(main.calls), 8)
+
     def test_candidate_names_of_accounts(self):
         self.assertEqual(accounts.candidate_name({'kind': 'mailings', 'account': 'ooz@'}),
                          accounts.MAILINGS)
@@ -1793,6 +1831,27 @@ class AccessDeniedAnswerTest(unittest.TestCase):
         def request(self, method, url, headers=None, data=None, timeout=None):
             return AccessDeniedAnswerTest._Response()
 
+    def test_unconfirmed_phone_is_a_login_problem_not_a_closed_park(self):
+        """27.11.2026, новая учётка без телефона: список диспетчерских — 200, всё
+        остальное — 403 unauthorized_no_phone_confirmed. Это «нужен вход человеком»,
+        а не «нет прав на парк»: иначе каждая диспетчерская ушла бы в «нет доступа»."""
+        class Blocked(self._Response):
+            content = b'{"code": "unauthorized_no_phone_confirmed", "message": "Unauthorized"}'
+
+            def json(self):
+                return {'code': 'unauthorized_no_phone_confirmed', 'message': 'Unauthorized'}
+
+        class Session(self._Session):
+            def request(self, method, url, headers=None, data=None, timeout=None):
+                return Blocked()
+
+        client = FleetClient({'Session_id': 'x'}, 'UA', session=Session())
+        for call in (lambda: client.profile(PARK_C),
+                     lambda: client.contractors(PARK_C, contractor_ids=[_driver_id(1)])):
+            with self.assertRaises(FleetSessionExpired) as caught:
+                call()
+            self.assertIn('телефон', str(caught.exception))
+
     def test_json_403_is_access_denied(self):
         client = FleetClient({'Session_id': 'x'}, 'UA', session=self._Session())
         with self.assertRaises(FleetAccessDenied) as caught:
@@ -1854,6 +1913,75 @@ class ReportTest(unittest.TestCase):
         self._build(text_warning_patch=fake_patch)
         self.assertEqual(seen['sheet'], 'xl/worksheets/sheet2.xml')
         self.assertTrue(seen['sqref'].startswith('B2:'))
+
+    def test_streamed_ignored_errors_land_in_the_drivers_sheet(self):
+        """Своя потоковая вставка (30.11.2026): тег встаёт в «Водители» после
+        данных и перед </worksheet>, другие листы и части книги не тронуты, книга
+        открывается, повторная вставка тега не дублирует."""
+        import zipfile
+        _rows, _resolution, plain = self._build()
+        _rows, _resolution, stream = self._build(text_warning_patch=report.suppress_text_warning)
+        book = zipfile.ZipFile(stream)
+        sheet = book.read('xl/worksheets/sheet2.xml')
+        self.assertEqual(sheet.count(b'<ignoredErrors>'), 1)
+        self.assertRegex(sheet, rb'</sheetData>.*<ignoredErrors><ignoredError sqref="B2:E5" '
+                                rb'numberStoredAsText="1"/></ignoredErrors></worksheet>$')
+        before = zipfile.ZipFile(plain)
+        for name in before.namelist():
+            if name != 'xl/worksheets/sheet2.xml':
+                self.assertEqual(before.read(name), book.read(name), name)
+        again = report.suppress_text_warning(stream, 'B2:E5', sheet_path='xl/worksheets/sheet2.xml')
+        self.assertEqual(zipfile.ZipFile(again).read('xl/worksheets/sheet2.xml').count(
+            b'<ignoredErrors>'), 1)
+        self.assertEqual(load_workbook(again)['Водители'].max_row, 5)
+
+    def test_streamed_insert_survives_chunk_boundaries_and_tail_nodes(self):
+        """Маркер </sheetData> разрезан между кусками, а в хвосте стоит узел, который
+        по схеме идёт ПОСЛЕ <ignoredErrors> (<drawing>) — тег встаёт перед ним."""
+        import zipfile
+        from unittest import mock
+        body = (b'<worksheet><sheetData>' + b'<row r="1"/>' * 50 + b'</sheetData>'
+                b'<pageMargins/><drawing r:id="x"/></worksheet>')
+        source = BytesIO()
+        with zipfile.ZipFile(source, 'w') as book:
+            book.writestr('xl/worksheets/sheet2.xml', body)
+            book.writestr('[Content_Types].xml', b'<Types/>')
+        for size in (1, 5, 7, 13, 64):
+            with mock.patch.object(report, '_CHUNK', size):
+                patched = report.suppress_text_warning(BytesIO(source.getvalue()), 'B2:E9',
+                                                       sheet_path='xl/worksheets/sheet2.xml')
+            sheet = zipfile.ZipFile(patched).read('xl/worksheets/sheet2.xml')
+            self.assertEqual(
+                sheet, body.replace(b'<drawing', b'<ignoredErrors><ignoredError sqref="B2:E9" '
+                                                 b'numberStoredAsText="1"/></ignoredErrors><drawing'),
+                size)
+            self.assertEqual(zipfile.ZipFile(patched).read('[Content_Types].xml'), b'<Types/>')
+
+    def test_big_file_is_written_without_holding_every_cell(self):
+        """28.11.2026: обычная книга openpyxl на 244 616 строк добавляла к памяти
+        1,6 ГБ, и Kubernetes 40 раз убил процесс портала (OOMKilled). Потоковая
+        сборка держит не ячейки, а строку за строкой: на 6 000 строк — единицы
+        мегабайт, тогда как прежняя занимала десятки."""
+        import tracemalloc
+        rows, results = [], {}
+        for index in range(6000):
+            cid = _driver_id(10 ** 6 + index)
+            rows.append({'contractor_id': cid, 'park_id': PARK_A, 'row_number': index + 2,
+                         'source_park_name': 'Парк', 'source_full_name': 'Ф', 'source_phone': ''})
+            results[cid] = {'contractor_id': cid, 'park_id': PARK_A, 'provider_id': '2KZSP',
+                            'provider_name': 'Sapar', 'full_name': 'Фамилия Имя %d' % index,
+                            'phone': '+7701%07d' % index, 'work_status': 'working',
+                            'employment_type': 'individual_entrepreneur', 'source': 'list'}
+        resolution = {'results': results, 'providers': PROVIDERS, 'park_names': {}}
+        tracemalloc.start()
+        try:
+            stream = report.build_workbook(rows, resolution,
+                                           text_warning_patch=report.suppress_text_warning)
+            _current, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 12 * 2 ** 20, '{:.1f} МБ'.format(peak / 2 ** 20))
+        self.assertEqual(load_workbook(stream, read_only=True)['Водители'].max_row or 6001, 6001)
 
     def test_context_sheet_states_the_date_and_caveats(self):
         _rows, _resolution, stream = self._build()
@@ -2239,6 +2367,80 @@ class RunJobAccountTest(unittest.TestCase):
                          ['extra1@'])
         self.assertEqual([call.get('error_code') for call in self.calls['finish']],
                          ['session_expired'])
+
+    def test_account_connected_mid_run_joins_the_running_export(self):
+        """Учётку подключили, когда выгрузка уже шла (27.11.2026, №65): её карточки
+        начинаются в этом же прогоне. Клиент на каждую учётку создаётся один раз —
+        уже занятые (основная, помощницы) второй копией не встают."""
+        from unittest import mock
+
+        from fleet_edm import engine as engine_module
+        from fleet_edm import routes as routes_module
+
+        self.drivers = {_driver_id(i): {'park': PARK_A, 'provider': 'paperdo'}
+                        for i in range(1, 25)}
+        self.source = _xlsx([('Парк', PARK_A, cid, 'ФИО', '+77000000000')
+                             for cid in self.drivers])
+        cards_started = threading.Event()
+
+        class Marking(FakeClient):
+            def driver_card(self, park_id, driver_id):
+                cards_started.set()
+                return super().driver_card(park_id, driver_id)
+
+        # Как у №65: своя мертва, выгрузка идёт одной учёткой «Рассылок» — без
+        # помощниц, то есть и без пула, если его не завести заранее.
+        self.clients = {'own': _Expired(self.drivers), 'mailings': Marking(self.drivers),
+                        'extra1': FakeClient(self.drivers)}
+        at_start = [dict(self.mailings_row, kind='mailings')]
+        # Учётку подключают, когда карточки уже пошли.
+        later = at_start + [dict(_cookie_row('extra1', 'extra1@'), kind='extra')]
+
+        def load_helper_sessions(cursor):
+            return [dict(row) for row in (later if cards_started.is_set() else at_start)]
+
+        made = []
+
+        def make_client(cookies, user_agent=None):
+            made.append(cookies[0]['value'])
+            return self.clients[cookies[0]['value']]
+
+        from fleet_edm import queries as queries_module
+        for target, name, value in (
+                (queries_module, 'load_helper_sessions', load_helper_sessions),
+                (routes_module, 'FleetClient', make_client),
+                (engine_module, 'HELPERS_TOP_UP_SECONDS', 0)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self._overview_and_run()
+        self.assertNotIn('error_code', self.calls['finish'][0])
+        self.assertGreater(len(self.clients['extra1'].card_calls), 0)
+        self.assertEqual(sorted(made), ['extra1', 'mailings', 'own'])
+        asked = sum(len(client.card_calls) for client in self.clients.values())
+        self.assertEqual(asked, 24)                      # каждая «бумажная» — один раз
+        self.assertEqual(self.calls['finish'][0]['requests_count'],
+                         sum(client.requests_count for client in self.clients.values()))
+
+    def test_phone_blocked_only_account_mid_run_is_an_honest_error(self):
+        """Учётку кабинет посреди обхода перестал пускать никуда, кроме списка
+        диспетчерских (не подтверждён телефон). Список ей отвечает, но вход —
+        мёртв: не подхват по кругу до «слишком много перезапусков», а честное
+        «нужен вход»."""
+        blocked = FleetSessionExpired('Кабинет не пускает учётку: у неё не подтверждён телефон.')
+
+        class PhoneBlocked(FakeClient):
+            def contractors_all(self, *args, **kwargs):
+                raise blocked
+
+            def profile(self, park_id=None):
+                raise blocked
+
+        self.clients = {'own': _Expired(self.drivers), 'mailings': PhoneBlocked(self.drivers)}
+        self._overview_and_run()
+        self.assertEqual([call.get('error_code') for call in self.calls['finish']],
+                         ['session_expired'])
+        self.assertEqual(self.calls['release'], [])
 
     def test_helper_dying_mid_run_is_marked_and_the_run_goes_on(self):
         self.drivers = {_driver_id(i): {'park': PARK_A, 'provider': 'paperdo'}

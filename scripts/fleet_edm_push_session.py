@@ -88,6 +88,13 @@ TARGETS = {
 }
 PARKS_PATH = '/api/fleet/ui/v1/user/parks'
 PROFILE_PATH = '/api/fleet/ui/v1/parks/users/profile'
+# Почему вход есть, а кабинет не пускает: код из ответа 403 на профиль.
+BLOCKED_HINTS = {
+    'unauthorized_no_phone_confirmed': 'подтвердите номер телефона в окне (номер и код из СМС)',
+    # 30.11.2026, bot_1: после телефона кабинет потребовал ещё и вход с подтверждением.
+    'unauthorized_multi_factor_auth_disabled': 'включите в окне вход с подтверждением '
+                                               '(двухфакторный), как просит кабинет',
+}
 
 
 def load_env(path='.env.codex.local'):
@@ -181,14 +188,30 @@ def grab_cookies(profile_dir, wait_minutes=15, headless=False,
         )
         try:
             page = context.pages[0] if context.pages else context.new_page()
+            # До перехода в кабинет: после входа страница сама переходит дальше
+            # (?park_id=…), и evaluate посреди перехода падает «Execution context was
+            # destroyed» — 30.11.2026 так закрылось окно с уже готовым входом.
+            user_agent = page.evaluate('() => navigator.userAgent')
             page.goto(FLEET_URL, wait_until='domcontentloaded', timeout=120000)
 
             deadline = time.time() + wait_minutes * 60
             checked = None
             while True:
                 checked = _probe(page)
-                if checked:
+                if checked and not checked.get('blocked'):
                     break
+                if checked:
+                    # Вход есть, но кабинет его ещё не пускает (чаще всего — просит
+                    # подтвердить телефон). Забрать куки сейчас — значит закрыть окно
+                    # посреди подтверждения, а сервер такую учётку всё равно не примет.
+                    if time.time() > deadline:
+                        raise SystemExit('Кабинет так и не пустил учётку ({})'.format(
+                            checked['blocked']))
+                    print('Кабинет пока не пускает учётку ({}): {}. Жду...'.format(
+                        checked['blocked'], BLOCKED_HINTS.get(
+                            checked['blocked'], 'закончите вход в окне')), flush=True)
+                    time.sleep(5)
+                    continue
                 if headless:
                     raise SystemExit(
                         'Сессия в профиле мертва, а окно скрыто. Запустите без --headless '
@@ -200,7 +223,6 @@ def grab_cookies(profile_dir, wait_minutes=15, headless=False,
                 time.sleep(5)
 
             cookies = context.cookies(FLEET_URL)
-            user_agent = page.evaluate('() => navigator.userAgent')
             return cookies, user_agent, checked.get('account'), checked.get('parks')
         finally:
             context.close()
@@ -225,6 +247,13 @@ def _probe(page):
                     headers: Object.assign({'x-park-id': parks[0].id}, head),
                     credentials: 'include',
                 });
+                if (profileResponse.status === 403) {
+                    // Список парков отдаётся и недовошедшей учётке; профиль и всё
+                    // остальное — 403 (27.11.2026: unauthorized_no_phone_confirmed).
+                    let code = '';
+                    try { code = ((await profileResponse.json()) || {}).code || ''; } catch (e) {}
+                    return {parks: parks.length, blocked: code || 'forbidden'};
+                }
                 let account = '';
                 if (profileResponse.status === 200) {
                     const user = (await profileResponse.json()).user || {};

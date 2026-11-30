@@ -373,6 +373,28 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                              job_id, len(clients), ', '.join(selection.helper_names))
             helper_keys = {id(helper): key
                            for helper, key in zip(helpers, selection.helper_keys)}
+            in_use = {selection.name} | set(selection.helper_keys)
+
+            def more_helpers():
+                # Учётка, подключённая посреди обхода (POST /accounts, 27.11.2026),
+                # встаёт в карточки сразу — engine.CardPool спрашивает раз в минуту.
+                # Кого уже брали в этот прогон, второй раз не берём: две копии одной
+                # учётки — это два темпа на один лимит, то есть отказы.
+                with db._get_cursor() as cursor:
+                    rows = queries.load_helper_sessions(cursor)
+                fresh = []
+                for row in rows:
+                    key = accounts.candidate_name(row)
+                    if key in in_use or not row.get('cookies'):
+                        continue
+                    in_use.add(key)
+                    helper = FleetClient(row['cookies'], row.get('user_agent'))
+                    helper_keys[id(helper)] = key
+                    clients.append(helper)
+                    fresh.append(helper)
+                    logging.info('Провайдер ЭДО: задание %s — к карточкам подключилась '
+                                 'учётка %s', job_id, accounts.title(key))
+                return fresh
 
             def helper_retired(helper, error):
                 # Помощница выбыла посреди обхода: протухший вход дополнительной
@@ -395,14 +417,18 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 helpers=helpers,
                 parks=selection.parks,
                 on_helper_retire=helper_retired,
+                more_helpers=more_helpers,
             )
             requests_count = requests_before + (
                 resolution.get('requests') or sum(each.requests_count for each in clients))
 
             emit(percent=98, note='Собираем файл', requests=requests_count)
+            # Уголок «число как текст» — своей потоковой вставкой, а не функцией
+            # монолита (excel_text_warning): та распаковывает лист целиком, а лист
+            # №65 — 244 тысячи строк (см. шапку report.py, OOMKilled 28.11.2026).
             stream = report.build_workbook(
                 rows, resolution, source_name=source_name,
-                text_warning_patch=excel_text_warning,
+                text_warning_patch=report.suppress_text_warning,
             )
             file_bytes_out = stream.getvalue()
             file_name = report.report_filename(source_name)
@@ -531,15 +557,27 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
         кабинет сказал «нужен новый вход», None — не знаем (сеть, 5xx, 429).
 
         Одна ручка без парка и без лимита карточек — тот же вопрос, с которого
-        начинается выбор учётки (accounts.choose)."""
+        начинается выбор учётки (accounts.choose). Но список отвечает и учётке,
+        которую кабинет никуда больше не пускает (27.11.2026: не подтверждён
+        телефон — см. client.ACCOUNT_BLOCK_CODES), поэтому следом — профиль в
+        первой диспетчерской: «нужен вход» оттуда — тоже False."""
         try:
-            return bool(client.parks())
+            parks = client.parks()
         except FleetSessionExpired:
             return False
         except Exception:  # noqa: BLE001 — любой другой ответ значит «не знаем»
             logging.warning("Провайдер ЭДО: не удалось перепроверить вход учётки",
                             exc_info=True)
             return None
+        if not parks:
+            return False
+        try:
+            client.profile(str(parks[0].get('id')))
+        except FleetSessionExpired:
+            return False
+        except Exception:  # noqa: BLE001 — нет прав на профиль или сбой: список ответил
+            pass
+        return True
 
     def _fail(job_id, error, code, requests_count):
         try:

@@ -242,6 +242,11 @@ FAILED_PARK_PAUSE = 8.0
 # «40 из 99» — выгрузка шла, но выглядела мёртвой.
 PROGRESS_EVERY = 10
 
+# Как часто идущий обход спрашивает, не подключили ли новых учёток для карточек
+# (CardPool.more): один лёгкий запрос в базу в минуту против часов, которые новая
+# учётка иначе простояла бы до следующей попытки.
+HELPERS_TOP_UP_SECONDS = 60
+
 WORK_STATUS_LABELS = {
     'working': 'Работает',
     'not_working': 'Не работает',
@@ -501,13 +506,25 @@ class CardPool:
     закрылась по лимиту — выбывает до конца прогона, нет доступа к парку —
     спрашиваем основную. Кого спросить первым, решает ближайший свободный слот
     (card_slot_at), при равенстве — по кругу.
+
+    more() — учётки, подключённые уже посреди прогона (27.11.2026): пул
+    спрашивает его не чаще раза в top_up_every секунд и ставит новых помощниц в
+    очередь сразу, без перезапуска. Выгрузка №65 шла сутки одной учёткой, и
+    учётка, которую владелец заводил в разгар обхода, без этого помогала бы
+    только со следующей попытки — то есть после ближайшей выкладки. Новых он
+    возвращает только новых: кого он уже отдал, второй раз не отдаёт.
     """
 
-    def __init__(self, clients, on_retire=None):
+    def __init__(self, clients, on_retire=None, more=None, top_up_every=None):
         self._clients = [client for client in clients if client is not None]
         if not self._clients:
             raise ValueError('CardPool: нужна хотя бы одна учётка')
         self._main = self._clients[0]
+        self._more = more
+        self._top_up_every = float(HELPERS_TOP_UP_SECONDS if top_up_every is None
+                                   else top_up_every)
+        self._top_up_at = time.time() + self._top_up_every
+        self._topping_up = False
         self._dead = set()
         # (id учётки, парк) — помощнице в этой диспетчерской отказано в правах:
         # дальше её карточки этого парка идут мимо неё. Учётки добавляют в парки
@@ -525,12 +542,42 @@ class CardPool:
 
     @property
     def requests_count(self):
-        return sum(int(getattr(client, 'requests_count', 0) or 0) for client in self._clients)
+        with self._lock:
+            clients = list(self._clients)
+        return sum(int(getattr(client, 'requests_count', 0) or 0) for client in clients)
 
     def _alive(self):
-        return [client for client in self._clients if id(client) not in self._dead]
+        with self._lock:
+            return [client for client in self._clients if id(client) not in self._dead]
+
+    def _top_up(self):
+        """Подключить учётки, заведённые посреди прогона (см. more в шапке).
+        Спрашивает один поток, остальные в это время идут дальше теми, что есть;
+        сбой чтения — не повод ронять карточку: спросим через top_up_every."""
+        if self._more is None:
+            return
+        with self._lock:
+            if self._topping_up or time.time() < self._top_up_at:
+                return
+            self._topping_up = True
+        fresh = []
+        try:
+            fresh = [client for client in (self._more() or ()) if client is not None]
+        except Exception:  # noqa: BLE001
+            logging.exception('Провайдер ЭДО: не удалось проверить, не подключили ли новых учёток')
+        finally:
+            with self._lock:
+                known = {id(client) for client in self._clients}
+                fresh = [client for client in fresh if id(client) not in known]
+                self._clients.extend(fresh)
+                self._top_up_at = time.time() + self._top_up_every
+                self._topping_up = False
+        if fresh:
+            logging.info('Провайдер ЭДО: к карточкам подключились ещё %s учёток — '
+                         'теперь их %s', len(fresh), len(self._alive()))
 
     def _order(self, park_id=None):
+        self._top_up()
         key_park = _park_key(park_id)
         with self._lock:
             denied = set(self._denied)
@@ -627,7 +674,7 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
             max_orphan_lookups=MAX_ORPHAN_CARD_LOOKUPS, rng=None,
             checkpoint=None, resume=None, should_stop=None,
             verify_providers=VERIFY_BY_CARD, card_cache=None, helpers=(), parks=None,
-            on_helper_retire=None):
+            on_helper_retire=None, more_helpers=None):
     """Главная функция: заполняет провайдера по строкам. Возвращает словарь с
     результатом по каждому уникальному ID и статистикой прогона.
 
@@ -643,6 +690,8 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
     см. accounts.choose): второй раз тот же запрос не шлём.
     on_helper_retire(клиент, ошибка) — помощница выбыла до конца прогона (вход
     протух, закрылась по лимиту): вызывающий отмечает учётку у себя.
+    more_helpers() — новые учётки, подключённые посреди прогона (CardPool.more);
+    с ним пул заводится даже при одной учётке: вторую могут подключить в любой миг.
     """
     progress = Progress(progress) if not isinstance(progress, Progress) else progress
     save = checkpoint if isinstance(checkpoint, Checkpoint) else Checkpoint(checkpoint)
@@ -650,8 +699,9 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
     rng = rng or random.Random(20260820)
     resume = resume or {}
     # Карточки — через пул учёток; список по-прежнему ходит основной.
-    cards = (CardPool([client] + list(helpers or ()), on_retire=on_helper_retire)
-             if helpers else client)
+    cards = (CardPool([client] + list(helpers or ()), on_retire=on_helper_retire,
+                      more=more_helpers)
+             if helpers or more_helpers else client)
     stages = dict(resume.get('stages') or {})
     done_rounds = set(stages.get('rounds') or ())
 

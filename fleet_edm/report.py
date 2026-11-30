@@ -8,15 +8,27 @@
 Телефоны и идентификаторы лежат ТЕКСТОМ: числом номер теряет ведущие нули и
 уезжает в экспоненту, а 32-значный hex Excel и вовсе округлит. Зелёный уголок
 «Число сохранено как текст» гасится тем же приёмом, что и в остальных выгрузках
-портала (тег <ignoredErrors>) — сама функция приходит аргументом, потому что
-живёт в монолите, а импортировать монолит из пакета нельзя.
+портала (тег <ignoredErrors>); функция приходит аргументом — раздел передаёт
+свою потоковую suppress_text_warning (см. ниже).
+
+КНИГА ПИШЕТСЯ ПОТОКОМ (30.11.2026, выгрузка №65 на 244 616 строк). Обычная книга
+openpyxl держит в памяти каждую ячейку, и сборка этого файла добавляла 1,6 ГБ
+(замерено: пик 1 955 МБ против 338 МБ до сборки); вместе с самим порталом это
+больше лимита пода в 2 ГБ. 28.11 Kubernetes 40 раз убивал процесс на «Собираем
+файл» (OOMKilled — и оба api, и воркер, три с половиной часа), пока выгрузку не
+закрыли «прерывали слишком часто». Поэтому: книга write_only, таблица листа не
+копируется в список, а дважды проходится генератором (итоги, потом строки), и
+<ignoredErrors> вставляется кусками, а не распаковкой листа в строку.
 """
 
+import shutil
 from datetime import datetime
 from io import BytesIO
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
 
 from openpyxl import Workbook
+from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -59,35 +71,32 @@ def build_workbook(rows, resolution, *, source_name='', generated_at=None,
     results = resolution.get('results') or {}
     park_names = resolution.get('park_names') or {}
     providers = resolution.get('providers') or []
+    no_access_parks = resolution.get('no_access_parks') or ()
 
-    table = _rows_for_sheet(rows, results, park_names,
-                            no_access_parks=resolution.get('no_access_parks') or ())
-    counts = _provider_counts(table)
-    by_park = _park_counts(table, providers)
+    def table():
+        # Каждый раз заново: список на 244 тысячи словарей стоил бы сотни мегабайт.
+        return _iter_rows_for_sheet(rows, results, park_names, no_access_parks=no_access_parks)
 
-    workbook = Workbook()
-    context_sheet = workbook.active
-    context_sheet.title = 'Контекст'
-    _fill_context(context_sheet, table, resolution, source_name, generated_at)
+    summary = _summarize(table())
 
-    drivers_sheet = workbook.create_sheet('Водители')
-    _fill_drivers(drivers_sheet, table)
-
-    summary_sheet = workbook.create_sheet('Свод по провайдерам')
-    _fill_summary(summary_sheet, counts, len(table))
-
-    parks_sheet = workbook.create_sheet('Провайдеры по паркам')
-    _fill_parks(parks_sheet, by_park, providers)
+    # Листы в порядке создания — sheet1.xml, sheet2.xml…: «Водители» второй.
+    workbook = Workbook(write_only=True)
+    _fill_context(workbook.create_sheet('Контекст'), summary, resolution, source_name,
+                  generated_at)
+    _fill_drivers(workbook.create_sheet('Водители'), table(), summary['total'])
+    _fill_summary(workbook.create_sheet('Свод по провайдерам'), summary['counts'],
+                  summary['total'])
+    _fill_parks(workbook.create_sheet('Провайдеры по паркам'), summary['by_park'], providers)
 
     stream = BytesIO()
     workbook.save(stream)
     stream.seek(0)
 
-    if text_warning_patch and table:
+    if text_warning_patch and summary['total']:
         # Лист «Водители» — второй в книге, поэтому sheet2.xml.
         first_text_column = get_column_letter(_column_index('park_id'))
         last_text_column = get_column_letter(_column_index('phone'))
-        sqref = '{}2:{}{}'.format(first_text_column, last_text_column, len(table) + 1)
+        sqref = '{}2:{}{}'.format(first_text_column, last_text_column, summary['total'] + 1)
         try:
             stream = text_warning_patch(stream, sqref, sheet_path='xl/worksheets/sheet2.xml')
         except Exception:
@@ -101,6 +110,73 @@ def report_filename(source_name='', generated_at=None):
     return 'Провайдер ЭДО — {}.xlsx'.format(generated_at.strftime('%d.%m.%Y %H-%M'))
 
 
+# Узлы листа, которые по схеме OOXML идут ПОСЛЕ <ignoredErrors>: перед первым из
+# них и вставляем, иначе Excel объявит книгу повреждённой (тот же список, что у
+# _excel_suppress_number_as_text_warning в bot_schedule2.py).
+_TAGS_AFTER = (b'<smartTags', b'<drawing', b'<legacyDrawing', b'<picture', b'<oleObjects',
+               b'<controls', b'<webPublishItems', b'<tableParts', b'<extLst')
+_SHEET_DATA_END = b'</sheetData>'
+_CHUNK = 1 << 20
+
+
+def suppress_text_warning(stream, sqref, sheet_path='xl/worksheets/sheet1.xml'):
+    """То же, что _excel_suppress_number_as_text_warning монолита, но потоком.
+
+    Монолит читает лист целиком и собирает его заново строкой — на «Водителях»
+    в 244 тысячи строк это сотни мегабайт сверху. Здесь лист идёт кусками по
+    мегабайту, а в памяти остаётся только хвост после </sheetData>: всё, что
+    стоит после данных, — несколько коротких узлов, и тег встаёт среди них.
+    """
+    node = ('<ignoredErrors><ignoredError sqref="%s" numberStoredAsText="1"/>'
+            '</ignoredErrors>' % sqref).encode('utf-8')
+    stream.seek(0)
+    patched = BytesIO()
+    with ZipFile(stream) as source, ZipFile(patched, 'w', ZIP_DEFLATED) as target:
+        for item in source.infolist():
+            info = ZipInfo(item.filename, date_time=item.date_time)
+            info.compress_type = ZIP_DEFLATED
+            info.external_attr = item.external_attr
+            with source.open(item) as reader, target.open(info, 'w') as writer:
+                if item.filename == sheet_path:
+                    _copy_inserting(reader, writer, node)
+                else:
+                    shutil.copyfileobj(reader, writer, _CHUNK)
+    patched.seek(0)
+    return patched
+
+
+def _copy_inserting(reader, writer, node):
+    pending, tail = b'', None
+    while True:
+        chunk = reader.read(_CHUNK)
+        if not chunk:
+            break
+        if tail is not None:
+            tail += chunk
+            continue
+        pending += chunk
+        at = pending.find(_SHEET_DATA_END)
+        if at == -1:
+            # Маркер может разрезаться между кусками — его начало придерживаем.
+            keep = len(_SHEET_DATA_END) - 1
+            if len(pending) > keep:
+                writer.write(pending[:-keep])
+                pending = pending[-keep:]
+            continue
+        cut = at + len(_SHEET_DATA_END)
+        writer.write(pending[:cut])
+        tail, pending = pending[cut:], b''
+    if tail is None:
+        # Пустой лист (<sheetData/>): весь он и есть хвост.
+        tail = pending
+    if b'<ignoredErrors' not in tail:
+        positions = [pos for pos in (tail.find(tag) for tag in _TAGS_AFTER) if pos != -1]
+        at = min(positions) if positions else tail.rfind(b'</worksheet>')
+        if at != -1:
+            tail = tail[:at] + node + tail[at:]
+    writer.write(tail)
+
+
 # ── листы ────────────────────────────────────────────────────────────────────
 
 def _column_index(key):
@@ -111,6 +187,10 @@ def _column_index(key):
 
 
 def _rows_for_sheet(rows, results, park_names, no_access_parks=()):
+    return list(_iter_rows_for_sheet(rows, results, park_names, no_access_parks))
+
+
+def _iter_rows_for_sheet(rows, results, park_names, no_access_parks=()):
     from .engine import (EMPLOYMENT_LABELS, PARK_EMPLOYEE, SOURCE_NO_ACCESS,
                          SOURCE_NO_PROVIDER, WORK_STATUS_LABELS)
 
@@ -119,7 +199,6 @@ def _rows_for_sheet(rows, results, park_names, no_access_parks=()):
     not_found_comment = ('Водитель не найден ни в одной доступной диспетчерской'
                          if no_access_parks else
                          'Водитель не найден ни в одной диспетчерской')
-    table = []
     for row in rows:
         contractor_id = row.get('contractor_id') or ''
         entry = results.get(contractor_id) or {}
@@ -145,7 +224,7 @@ def _rows_for_sheet(rows, results, park_names, no_access_parks=()):
             # Пусто в карточке — это не «нет провайдера», а «поле не про него»:
             # у сотрудников парка провайдера ЭДО не бывает вовсе.
             comment = 'Провайдер не указан в кабинете'
-        table.append({
+        yield {
             'park_name': park_names.get(park_id) or row.get('source_park_name') or '',
             'park_id': park_id,
             'contractor_id': contractor_id,
@@ -161,34 +240,54 @@ def _rows_for_sheet(rows, results, park_names, no_access_parks=()):
             # колонке провайдера, как у «не найден».
             'source': '' if no_access else (entry.get('source') or ''),
             'comment': comment,
-        })
-    return table
+        }
 
 
-def _provider_counts(table):
-    counts = {}
+def _summarize(table):
+    """Итоги листа за один проход: сколько строк, свод по провайдерам и по
+    паркам, сколько определено / не найдено / без доступа."""
+    counts, parks = {}, {}
+    total = resolved = not_found = no_access = 0
     for row in table:
-        name = row['provider_name'] or 'не указан'
+        total += 1
+        provider = row['provider_name']
+        name = provider or 'не указан'
         counts[name] = counts.get(name, 0) + 1
-    return dict(sorted(counts.items(), key=lambda item: -item[1]))
-
-
-def _park_counts(table, providers):
-    parks = {}
-    for row in table:
-        key = (row['park_name'] or '—', row['park_id'])
-        bucket = parks.setdefault(key, {'total': 0, 'providers': {}})
+        bucket = parks.setdefault((row['park_name'] or '—', row['park_id']),
+                                  {'total': 0, 'providers': {}})
         bucket['total'] += 1
-        name = row['provider_name'] or 'не указан'
         bucket['providers'][name] = bucket['providers'].get(name, 0) + 1
-    return dict(sorted(parks.items(), key=lambda item: -item[1]['total']))
+        if provider == NOT_FOUND:
+            not_found += 1
+        elif provider == NO_ACCESS:
+            no_access += 1
+        elif provider:
+            resolved += 1
+    return {
+        'total': total, 'resolved': resolved, 'not_found': not_found, 'no_access': no_access,
+        'counts': dict(sorted(counts.items(), key=lambda item: -item[1])),
+        'by_park': dict(sorted(parks.items(), key=lambda item: -item[1]['total'])),
+    }
 
 
-def _fill_context(sheet, table, resolution, source_name, generated_at):
+def _styled(sheet, value, font=None, fill=None, alignment=None, number_format=None):
+    cell = WriteOnlyCell(sheet, value=value)
+    if font is not None:
+        cell.font = font
+    if fill is not None:
+        cell.fill = fill
+    if alignment is not None:
+        cell.alignment = alignment
+    if number_format is not None:
+        cell.number_format = number_format
+    return cell
+
+
+def _fill_context(sheet, summary, resolution, source_name, generated_at):
     check = resolution.get('check') or {}
     stats = resolution.get('stats') or {}
-    resolved = sum(1 for row in table
-                   if row['provider_name'] and row['provider_name'] not in (NOT_FOUND, NO_ACCESS))
+    total = summary['total']
+    resolved = summary['resolved']
     lines = [
         ('Выгрузка «Провайдер ЭДО»', None),
         ('', None),
@@ -196,10 +295,10 @@ def _fill_context(sheet, table, resolution, source_name, generated_at):
         ('Данные собраны из диспетчерских Яндекс.Fleet', None),
         ('Дата и время сборки', generated_at.strftime('%d.%m.%Y %H:%M') + ' (Алматы)'),
         ('Исходный файл', source_name or '—'),
-        ('Строк в файле', len(table)),
+        ('Строк в файле', total),
         ('Провайдер определён', '{} ({:.3f}%)'.format(
-            resolved, (resolved / len(table) * 100) if table else 0)),
-        ('Не найдено в кабинете', sum(1 for row in table if row['provider_name'] == NOT_FOUND)),
+            resolved, (resolved / total * 100) if total else 0)),
+        ('Не найдено в кабинете', summary['not_found']),
         ('Запросов в кабинет', resolution.get('requests') or 0),
         ('', None),
         ('2. Как это проверялось', None),
@@ -249,7 +348,7 @@ def _fill_context(sheet, table, resolution, source_name, generated_at):
     no_access_parks = resolution.get('no_access_parks') or []
     # По строкам файла, а не по уникальным ID обхода: число обязано сойтись со
     # сводом по провайдерам, где один ID дважды — это две строки.
-    no_access_rows = sum(1 for row in table if row['provider_name'] == NO_ACCESS)
+    no_access_rows = summary['no_access']
     if no_access_rows:
         lines.append(('НЕТ ДОСТУПА К ДИСПЕТЧЕРСКИМ',
                       '{} строк: у учётки кабинета нет прав на их парки, провайдера '
@@ -288,54 +387,46 @@ def _fill_context(sheet, table, resolution, source_name, generated_at):
                       '{}: список «{}», карточка «{}»'.format(
                           mismatch['contractor_id'], mismatch['list'], mismatch['card'])))
 
-    for index, (left, right) in enumerate(lines, start=1):
-        sheet.cell(row=index, column=1, value=left)
-        if right is not None:
-            sheet.cell(row=index, column=2, value=right)
-        if left and right is None and not left.startswith(' '):
-            sheet.cell(row=index, column=1).font = TITLE_FONT
+    # Книга пишется потоком: ширины, закрепление и высоты — до первой строки.
     sheet.column_dimensions['A'].width = 46
     sheet.column_dimensions['B'].width = 76
-    for row in sheet.iter_rows(min_col=2, max_col=2):
-        for cell in row:
-            cell.alignment = Alignment(vertical='top', wrap_text=True)
+    wrap = Alignment(vertical='top', wrap_text=True)
+    for left, right in lines:
+        title = bool(left) and right is None and not left.startswith(' ')
+        sheet.append([_styled(sheet, left, font=TITLE_FONT if title else None),
+                      _styled(sheet, right, alignment=wrap)])
 
 
-def _fill_drivers(sheet, table):
-    for index, (_key, title, width) in enumerate(COLUMNS, start=1):
-        cell = sheet.cell(row=1, column=index, value=title)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal='center', vertical='center')
+def _fill_drivers(sheet, table, total):
+    for index, (_key, _title, width) in enumerate(COLUMNS, start=1):
         sheet.column_dimensions[get_column_letter(index)].width = width
-
-    for row_index, row in enumerate(table, start=2):
-        for col_index, (key, _title, _width) in enumerate(COLUMNS, start=1):
-            cell = sheet.cell(row=row_index, column=col_index, value=row.get(key, ''))
-            if key in TEXT_COLUMNS:
-                cell.data_type = 's'
-                cell.number_format = '@'
     sheet.freeze_panes = 'A2'
-    sheet.auto_filter.ref = 'A1:{}{}'.format(
-        get_column_letter(len(COLUMNS)), max(1, len(table) + 1))
+    sheet.auto_filter.ref = 'A1:{}{}'.format(get_column_letter(len(COLUMNS)), max(1, total + 1))
     sheet.row_dimensions[1].height = 24
+    centered = Alignment(horizontal='center', vertical='center')
+    sheet.append([_styled(sheet, title, font=HEADER_FONT, fill=HEADER_FILL, alignment=centered)
+                  for _key, title, _width in COLUMNS])
+    text_keys = frozenset(TEXT_COLUMNS)
+    for row in table:
+        values = []
+        for key, _title, _width in COLUMNS:
+            value = row.get(key, '')
+            if key in text_keys:
+                # Текстом всегда, даже если значение пришло числом (см. шапку модуля).
+                value = _styled(sheet, '' if value is None else str(value), number_format='@')
+            values.append(value)
+        sheet.append(values)
 
 
 def _fill_summary(sheet, counts, total):
-    headers = ('Провайдер ЭДО', 'Водителей', 'Доля, %')
-    for index, title in enumerate(headers, start=1):
-        cell = sheet.cell(row=1, column=index, value=title)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-    for row_index, (name, count) in enumerate(counts.items(), start=2):
-        sheet.cell(row=row_index, column=1, value=name)
-        sheet.cell(row=row_index, column=2, value=count)
-        sheet.cell(row=row_index, column=3,
-                   value=round(count / total * 100, 2) if total else 0)
     sheet.column_dimensions['A'].width = 30
     sheet.column_dimensions['B'].width = 12
     sheet.column_dimensions['C'].width = 10
     sheet.freeze_panes = 'A2'
+    sheet.append([_styled(sheet, title, font=HEADER_FONT, fill=HEADER_FILL)
+                  for title in ('Провайдер ЭДО', 'Водителей', 'Доля, %')])
+    for name, count in counts.items():
+        sheet.append([name, count, round(count / total * 100, 2) if total else 0])
 
 
 def _fill_parks(sheet, by_park, providers):
@@ -346,20 +437,6 @@ def _fill_parks(sheet, by_park, providers):
     if any(bucket['providers'].get(NO_ACCESS) for bucket in by_park.values()):
         tail.append(NO_ACCESS)
     headers = ['Парк', 'ID парка', 'Водителей'] + names + tail
-    for index, title in enumerate(headers, start=1):
-        cell = sheet.cell(row=1, column=index, value=title)
-        cell.fill = HEADER_FILL
-        cell.font = HEADER_FONT
-        cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
-    for row_index, ((park_name, park_id), bucket) in enumerate(by_park.items(), start=2):
-        sheet.cell(row=row_index, column=1, value=park_name)
-        cell = sheet.cell(row=row_index, column=2, value=park_id)
-        cell.data_type = 's'
-        cell.number_format = '@'
-        sheet.cell(row=row_index, column=3, value=bucket['total'])
-        for offset, name in enumerate(names + tail, start=4):
-            value = bucket['providers'].get(name, 0)
-            sheet.cell(row=row_index, column=offset, value=value or None)
     sheet.column_dimensions['A'].width = 32
     sheet.column_dimensions['B'].width = 34
     sheet.column_dimensions['C'].width = 12
@@ -367,3 +444,10 @@ def _fill_parks(sheet, by_park, providers):
         sheet.column_dimensions[get_column_letter(index)].width = 15
     sheet.freeze_panes = 'C2'
     sheet.row_dimensions[1].height = 30
+    header = Alignment(horizontal='center', vertical='center', wrap_text=True)
+    sheet.append([_styled(sheet, title, font=HEADER_FONT, fill=HEADER_FILL, alignment=header)
+                  for title in headers])
+    for (park_name, park_id), bucket in by_park.items():
+        sheet.append([park_name, _styled(sheet, str(park_id or ''), number_format='@'),
+                      bucket['total']]
+                     + [bucket['providers'].get(name, 0) or None for name in names + tail])
