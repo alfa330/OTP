@@ -7,10 +7,12 @@ import {
   applyTasksLink,
   boardScopeFromLink,
   boardScopeToLink,
+  linksToTask,
   projectFromLink,
   projectToLink,
   readTasksLink,
   sectionToLink,
+  stripTasksLink,
 } from '../src/components/tasks/taskBoardLink.js';
 
 const PROJECTS = [
@@ -82,6 +84,30 @@ test('запись в адрес ставит заполненные метки 
   assert.equal(url.searchParams.get('tasks_project'), 'HR');
   assert.equal(url.searchParams.has('tasks_section'), false);
   assert.equal(url.searchParams.has('tasks_board'), false);
+});
+
+test('ссылка на задачу — только задача, как до 30.11: метки доски не читаются и не пишутся', () => {
+  // Ссылки, скопированные с меткой доски, открывают задачу, а доску — свою.
+  const empty = { tab: '', project: '', section: '', board: '' };
+  assert.deepEqual(readTasksLink('?view=tasks&tasks_tab=board&tasks_project=IT&tasks_board=55&task=HR-2'), empty);
+  assert.deepEqual(readTasksLink('?view=tasks&tasks_project=IT&task_id=17'), empty);
+  assert.equal(linksToTask(new URLSearchParams('?view=tasks&task=HR-2')), true);
+  assert.equal(linksToTask(new URLSearchParams('?view=tasks&task_id=17')), true);
+  assert.equal(linksToTask(new URLSearchParams('?view=tasks&tasks_project=HR')), false);
+
+  const url = new URL('https://portal.example/?view=tasks&tasks_tab=board&tasks_project=HR&tasks_section=4&tasks_board=55&task=HR-2');
+  stripTasksLink(url);
+  assert.equal(url.search, '?view=tasks&task=HR-2');
+});
+
+test('«Скопировать ссылку» и адрес открытой карточки снимают метки доски (TasksView.jsx)', () => {
+  const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
+  const builder = /const buildTaskDeepLink = \(task\) => \{([\s\S]*?)\n\};/.exec(view);
+  assert.ok(builder, 'buildTaskDeepLink не найден');
+  assert.match(builder[1], /stripTasksLink\(url\);\s*\n\s*setTaskInUrl\(url, task\);/);
+  // Эффект адреса: при задаче в адресе — только снять метки, и он перезапускается от карточки.
+  assert.match(view, /if \(linksToTask\(url\.searchParams\)\) \{\s*\n\s*stripTasksLink\(url\);/);
+  assert.match(view, /drawerTask\?\.id, drawerTask\?\.key, isMobileShell,\s*\n\s*\]\);/);
 });
 
 test('уход из «Задач» снимает все метки ссылки (список в App.jsx совпадает)', () => {

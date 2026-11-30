@@ -117,10 +117,12 @@ import {
   applyTasksLink,
   boardScopeFromLink,
   boardScopeToLink,
+  linksToTask,
   projectFromLink,
   projectToLink,
   readTasksLink,
   sectionToLink,
+  stripTasksLink,
 } from './taskBoardLink';
 import TaskProjectsSheet from './TaskProjectsSheet';
 import TaskWatchersSheet from './TaskWatchersSheet';
@@ -4165,6 +4167,8 @@ const buildTaskDeepLink = (task) => {
     /* Ссылку копируют и отправляют людям: метки перезагрузки (?v=, ?auth_reload=)
        в ней не нужны — см. utils/urlHygiene.js. */
     stripTechnicalQueryParams(url);
+    // Ссылка на задачу — только задача (?view=tasks&task=HR-2): выбор доски ей не нужен.
+    stripTasksLink(url);
     setTaskInUrl(url, task);
     return url.toString();
   } catch (error) {
@@ -10392,20 +10396,30 @@ const TasksView = ({
       const viewParam = url.searchParams.get(TASK_VIEW_QUERY_PARAM);
       if (viewParam && viewParam !== 'tasks') return;
       stripTechnicalQueryParams(url);
-      applyTasksLink(url, {
-        tab: workspaceTab,
-        project: projectToLink(projectFilter, projects),
-        section: sectionToLink(effectiveSectionFilter),
-        // На «Обзоре» выбора доски нет — и метки нет.
-        board: workspaceTab === 'overview' ? '' : boardScopeToLink(boardScope),
-      });
+      /* Открыта карточка задачи — в адресе только она, как раньше (?view=tasks&task=HR-2):
+         ссылку на задачу копируют из строки браузера. Карточку закрыли — метки доски
+         возвращаются. Номер задачи в адрес ставит эффект выше, он срабатывает раньше. */
+      if (linksToTask(url.searchParams)) {
+        stripTasksLink(url);
+      } else {
+        applyTasksLink(url, {
+          tab: workspaceTab,
+          project: projectToLink(projectFilter, projects),
+          section: sectionToLink(effectiveSectionFilter),
+          // На «Обзоре» выбора доски нет — и метки нет.
+          board: workspaceTab === 'overview' ? '' : boardScopeToLink(boardScope),
+        });
+      }
       const next = `${url.pathname}${url.search}${url.hash}`;
       const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
       if (next !== current) window.history.replaceState(window.history.state, '', next);
     } catch (error) {
       // В урезанных браузерных контекстах адресная строка недоступна — не беда.
     }
-  }, [workspaceTab, projectFilter, projects, effectiveSectionFilter, boardScope]);
+  }, [
+    workspaceTab, projectFilter, projects, effectiveSectionFilter, boardScope,
+    drawerTask?.id, drawerTask?.key, isMobileShell,
+  ]);
 
   const fetchPagedTasks = useCallback(async () => {
     const requestId = ++pagedRequestIdRef.current;

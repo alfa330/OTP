@@ -27,12 +27,25 @@ export const TASKS_PROJECT_PARAM = 'tasks_project';
 export const TASKS_SECTION_PARAM = 'tasks_section';
 export const TASKS_BOARD_PARAM = 'tasks_board';
 export const TASKS_LINK_PARAMS = [TASKS_TAB_PARAM, TASKS_PROJECT_PARAM, TASKS_SECTION_PARAM, TASKS_BOARD_PARAM];
+/* Ссылка на задачу (?view=tasks&task=HR-2 или task_id=N) — только задача, как до 30.11:
+   меток доски в ней нет, а пришедшие вместе с задачей не читаются (владелец 30.11:
+   «испортилась ссылки на задачах в проектах по типу HR-2 … сохранить как было до»). */
+export const TASK_LINK_PARAMS = ['task', 'task_id'];
+
+const EMPTY_LINK = Object.freeze({ tab: '', project: '', section: '', board: '' });
+
+/** В адресе ссылка на задачу? */
+export const linksToTask = (searchParams) => TASK_LINK_PARAMS.some((name) => Boolean(searchParams?.get?.(name)));
 
 export const BOARD_SCOPE_MY = 'my';
 const SHARED_SCOPES = new Set(['assigned', 'all']);
 const PERSON_PREFIX = 'person:';
 
-/** Метки ссылки из адреса — как есть: проверять их не по чему, списков ещё нет. */
+/**
+ * Метки ссылки из адреса — как есть: проверять их не по чему, списков ещё нет.
+ * В ссылке на задачу метки доски не читаются: она открывает задачу, а доску
+ * человек видит свою, как раньше.
+ */
 export const readTasksLink = (search) => {
   let params;
   try {
@@ -40,6 +53,7 @@ export const readTasksLink = (search) => {
   } catch (error) {
     params = new URLSearchParams();
   }
+  if (linksToTask(params)) return { ...EMPTY_LINK };
   const read = (name) => String(params.get(name) || '').trim();
   return {
     tab: read(TASKS_TAB_PARAM),
@@ -115,3 +129,6 @@ export const applyTasksLink = (url, { tab = '', project = '', section = '', boar
   });
   return url;
 };
+
+/** Снять все метки доски — ссылка на задачу остаётся только задачей. */
+export const stripTasksLink = (url) => applyTasksLink(url, EMPTY_LINK);
