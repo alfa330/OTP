@@ -257,7 +257,9 @@ class ResolveTest(unittest.TestCase):
             _driver_id(2): {'park': PARK_A, 'provider': '2KZSP', 'archive': True},
             _driver_id(3): {'park': PARK_A, 'provider': 'paperdo'},
         }
-        result = engine.resolve(_park_rows(drivers), FakeClient(drivers), control_sample=0)
+        # Ответ самого фильтра (без проверки карточкой) — тест про сегмент архива.
+        result = engine.resolve(_park_rows(drivers), FakeClient(drivers), control_sample=0,
+                                verify_providers=())
         self.assertEqual(result['results'][_driver_id(2)]['provider_name'], 'Sapar')
         self.assertEqual(result['results'][_driver_id(2)]['source'], 'архив')
 
@@ -402,7 +404,8 @@ class ResolveTest(unittest.TestCase):
                                    'provider': 'paperdo' if i <= 6 else '2KZSP'}
                    for i in range(1, 13)}
         client = FakeClient(drivers, concurrency=1)
-        result = engine.resolve(_park_rows(drivers), client, control_sample=100)
+        result = engine.resolve(_park_rows(drivers), client, control_sample=100,
+                                verify_providers=('paperdo',))
         controlled = {cid for cid, entry in result['results'].items() if entry.get('control')}
         self.assertEqual(controlled, {_driver_id(i) for i in range(7, 13)})
         self.assertEqual(result['check']['checked'], 6)
@@ -459,7 +462,10 @@ class VerifyByCardTest(unittest.TestCase):
                                    'provider': 'paperdo' if i <= 5 else '2KZVZ'}
                    for i in range(1, 9)}
         rows = _park_rows(drivers)
-        result = engine.resolve(rows, FakeClient(drivers), control_sample=3)
+        # Только «Бумажный» карточкой: нужна смесь — часть строк остаётся ответом
+        # фильтра и попадает в контрольную сверку.
+        result = engine.resolve(rows, FakeClient(drivers), control_sample=3,
+                                verify_providers=('paperdo',))
         self.assertIsInstance(result['verify'], dict)
         self.assertEqual(result['verify']['checked'], 5)
         # И файл обязан собраться — именно здесь падало.
@@ -477,50 +483,107 @@ class VerifyByCardTest(unittest.TestCase):
             self.assertEqual(entry['provider_name'], 'Бумажный документооборот')
             self.assertEqual(entry['source'], engine.SOURCE_VERIFIED)
 
-    def test_cache_replaces_requests(self):
-        # Смысл кеша: цену подтверждения платит первый прогон. Люди в файлах
-        # повторяются почти полностью, поэтому второй прогон не спрашивает никого.
+    class _Cache:
+        def __init__(self):
+            self.store = {}
+
+        def get(self, ids):
+            return {cid: self.store[cid] for cid in ids if cid in self.store}
+
+        def put(self, entries):
+            for cid, _park, name in entries:
+                self.store[cid] = name
+
+    def test_cache_confirms_without_asking_again(self):
+        # Повтор того же дня: карточку спросили утром, она совпала со списком — днём
+        # второй прогон её не спрашивает.
         drivers = self._drivers()
         rows = _park_rows(drivers)
-
-        class Cache:
-            def __init__(self):
-                self.store = {}
-
-            def get(self, ids):
-                return {cid: self.store[cid] for cid in ids if cid in self.store}
-
-            def put(self, entries):
-                for cid, _park, name in entries:
-                    self.store[cid] = name
-
-        cache = Cache()
-        first = engine.resolve(rows, self.LyingClient(drivers), control_sample=0,
-                               card_cache=cache)
-        self.assertEqual(first['verify']['checked'], 4)
-        self.assertEqual(first['verify']['from_cache'], 0)
+        cache = self._Cache()
+        first = engine.resolve(rows, FakeClient(drivers), control_sample=0, card_cache=cache)
+        self.assertEqual((first['verify']['checked'], first['verify']['from_cache']), (4, 0))
         self.assertEqual(len(cache.store), 4)
 
-        client = self.LyingClient(drivers)
+        client = FakeClient(drivers)
         second = engine.resolve(rows, client, control_sample=0, card_cache=cache)
         self.assertEqual(second['verify']['asked'], 0)
         self.assertEqual(second['verify']['checked'], 4)
         self.assertEqual(second['verify']['from_cache'], 4)
-        self.assertEqual(second['verify']['requests'], 0)
-        for entry in second['results'].values():
-            self.assertEqual(entry['provider_name'], 'Sapar')
+        self.assertEqual(client.card_calls, [])
 
-    def test_other_providers_are_not_re_asked(self):
-        # Расхождение одностороннее: список держит человека в «бумажном» после
-        # перехода. Остальные шесть корзин перепроверять незачем — это лишние
-        # тысячи запросов в чужой кабинет.
+    def test_prior_row_checked_by_card_loses_its_no_card_comment(self):
+        """Строка из прежней выгрузки (контрольная точка старого прогона) в режиме
+        «каждая строка» идёт в карточку, и комментарий «карточку заново не спрашивали»
+        после подтверждения уже неправда."""
+        cid = _driver_id(7)
+        results = {cid: {'contractor_id': cid, 'park_id': PARK_A, 'provider_id': '2KZSP',
+                         'provider_name': 'Sapar', 'source': engine.SOURCE_PRIOR,
+                         'comment': 'Провайдер по данным кабинета от 25.09.2026: … карточку '
+                                    'заново не спрашивали'}}
+        client = FakeClient({cid: {'park': PARK_A, 'provider': '2KZSP'}})
+        outcome = engine._verify_by_card(client, results, PROVIDERS, ('2KZSP',),
+                                         engine.Progress(None), every=True)
+        self.assertEqual(client.card_calls, [(PARK_A, cid)])
+        self.assertEqual(results[cid]['source'], engine.SOURCE_VERIFIED)
+        self.assertEqual(results[cid]['comment'], 'Подтверждено карточкой')
+        self.assertEqual(outcome['checked'], 1)
+        quiet = {cid: dict(results[cid], source=engine.SOURCE_PRIOR)}
+        engine._verify_by_card(FakeClient({}), quiet, PROVIDERS, ('2KZSP',), engine.Progress(None))
+        self.assertEqual(quiet[cid]['source'], engine.SOURCE_PRIOR)   # не «каждая строка» — не трогаем
+
+    def test_card_cache_lives_one_day(self):
+        from fleet_edm import queries
+        self.assertEqual(queries.CARD_CACHE_DAYS, 1)
+
+    def test_cache_never_overrides_todays_list(self):
+        """30.11.2026: прежняя карточка «Бумажный», а сегодня список уже Sapar (так ~21
+        тыс. водителей за 27–30.11). Кеш, расходящийся с сегодняшним списком, только
+        повод спросить карточку заново — а не переписать сегодняшний ответ вчерашним."""
+        drivers = self._drivers()
+        rows = _park_rows(drivers)
+        cache = self._Cache()
+        engine.resolve(rows, self.LyingClient(drivers), control_sample=0, card_cache=cache)
+        self.assertEqual(set(cache.store.values()), {'Sapar'})
+
+        client = FakeClient(drivers)                  # сегодня карточка снова «Бумажный»
+        second = engine.resolve(rows, client, control_sample=0, card_cache=cache)
+        self.assertEqual(second['verify']['from_cache'], 0)
+        self.assertEqual(len(client.card_calls), 4)
+        for entry in second['results'].values():
+            self.assertEqual(entry['provider_name'], 'Бумажный документооборот')
+
+    def test_paper_only_mode_leaves_other_providers_to_the_filter(self):
+        # Явный режим «только Бумажный» (до 30.11.2026 он был единственным):
+        # остальные корзины карточкой не спрашиваются.
         drivers = self._drivers(provider='2KZVZ')
         client = self.LyingClient(drivers)
-        result = engine.resolve(_park_rows(drivers), client, control_sample=0)
+        result = engine.resolve(_park_rows(drivers), client, control_sample=0,
+                                verify_providers=('paperdo',))
         self.assertEqual(result['verify']['checked'], 0)
         self.assertEqual(result['verify']['requests'], 0)
         for entry in result['results'].values():
             self.assertEqual(entry['source'], 'список')
+
+    def test_default_checks_every_row_by_card(self):
+        """Владелец 30.11.2026: «Каждую строку, и Sapar тоже». Фильтр «Бухта» отдал 94
+        строки, и все 94 на деле Sapar/Vezunchik.Pro — по умолчанию карточкой
+        проверяется каждая строка любого провайдера."""
+        self.assertEqual(engine.VERIFY_BY_CARD, engine.VERIFY_ALL)
+        drivers = self._drivers(provider='2KZVZ')
+        client = self.LyingClient(drivers)            # список Vezunchik.Pro, карточка Sapar
+        notes = []
+        result = engine.resolve(_park_rows(drivers), client, control_sample=0,
+                                progress=lambda **payload: notes.append(payload.get('note') or ''))
+        self.assertTrue(any(note.startswith('Проверяем карточкой каждую строку: 4 из 4')
+                            for note in notes), notes)
+        self.assertEqual(len(client.card_calls), 4)
+        self.assertTrue(result['verify']['every'])
+        self.assertEqual(result['verify']['checked'], 4)
+        self.assertEqual(result['verify']['pairs'],
+                         [{'list': 'Vezunchik.Pro', 'card': 'Sapar', 'count': 4}])
+        for entry in result['results'].values():
+            self.assertEqual(entry['provider_name'], 'Sapar')
+            self.assertEqual(entry['source'], engine.SOURCE_CORRECTED)
 
     def test_silent_card_keeps_list_value_and_no_mark(self):
         # Молчащая карточка — это «мы не спросили», а не «провайдера нет».
@@ -606,7 +669,8 @@ class ParkEmployeeTest(unittest.TestCase):
         }
         rows = [{'contractor_id': cid, 'park_id': ''} for cid in drivers]  # нет ID парка
         client = FakeClient(drivers)
-        result = engine.resolve(rows, client, control_sample=0)
+        # Режим «только Бумажный»: тест про то, что перебор снимает сотрудника сам.
+        result = engine.resolve(rows, client, control_sample=0, verify_providers=('paperdo',))
 
         entry = result['results'][_driver_id(9)]
         self.assertEqual(entry['provider_name'], '')
@@ -624,7 +688,8 @@ class ParkEmployeeTest(unittest.TestCase):
                                           'provider': 'paperdo'}
         drivers[_driver_id(99)] = {'park': PARK_A, 'provider': '2KZSP'}
         client = FakeClient(drivers)
-        result = engine.resolve(_park_rows(drivers), client, control_sample=0)
+        result = engine.resolve(_park_rows(drivers), client, control_sample=0,
+                                verify_providers=('paperdo',))
 
         self.assertEqual(result['stats'].get('no_provider_by_kind'), 25)
         # Ни одного сотрудника парка не спрашивали карточкой.
@@ -632,6 +697,45 @@ class ParkEmployeeTest(unittest.TestCase):
         self.assertGreater(result['stats'].get('classified', 0), 0)
         # ИП всё равно определился провайдером.
         self.assertEqual(result['results'][_driver_id(99)]['provider_name'], 'Sapar')
+
+    def test_every_row_mode_checks_park_employees_too(self):
+        """«Каждую строку»: и сотрудника парка — его «провайдера не бывает» выведено из
+        типа занятости, а не из карточки. Пустая карточка подтверждает (и отмечена —
+        после перезапуска не спрашивается), провайдер в карточке — исправляет строку."""
+        # 25 сотрудников — столько, чтобы их тип занятости дал разбор списка (как в
+        # боевом файле), а не добор карточкой поштучно.
+        drivers = {_driver_id(i): {'park': PARK_A, 'employment_type': 'park_employee',
+                                   'provider': 'paperdo'} for i in range(1, 26)}
+        drivers[_driver_id(99)] = {'park': PARK_A, 'provider': '2KZSP'}
+        with_provider = _driver_id(25)
+
+        class OneHasProvider(FakeClient):
+            def driver_card(self, park_id, driver_id):
+                card = super().driver_card(park_id, driver_id)
+                if card is not None and driver_id == with_provider:
+                    card['edm_provider'] = 'Sapar'
+                return card
+
+        client = OneHasProvider(drivers)
+        result = engine.resolve(_park_rows(drivers), client, control_sample=0)
+        self.assertEqual(sorted(cid for _park, cid in client.card_calls), sorted(drivers))
+        for index in range(1, 25):
+            entry = result['results'][_driver_id(index)]
+            self.assertEqual(entry['source'], engine.SOURCE_NO_PROVIDER)
+            self.assertTrue(entry['card_blank'])
+        fixed = result['results'][with_provider]
+        self.assertEqual((fixed['provider_name'], fixed['source']), ('Sapar', engine.SOURCE_CORRECTED))
+        self.assertIn('сотрудник парка', fixed['comment'])
+        self.assertEqual(result['verify']['blank'], 24)
+        self.assertEqual(result['results'][_driver_id(99)]['source'], engine.SOURCE_VERIFIED)
+
+        # Перезапуск с контрольной точки: ни одну строку второй раз не спрашивают —
+        # и сотрудников с пустой карточкой тоже (они остаются «сотрудник парка»).
+        resume = {'results': {cid: dict(entry) for cid, entry in result['results'].items()},
+                  'parks': {}, 'stages': {}}
+        again = OneHasProvider(drivers)
+        engine.resolve(_park_rows(drivers), again, control_sample=0, resume=resume)
+        self.assertEqual(again.card_calls, [])
 
     def test_park_employee_is_checked_every_run(self):
         """Ярлык «провайдера не бывает» — наше утверждение о чужой системе, и
@@ -1146,7 +1250,8 @@ class SegmentTest(unittest.TestCase):
                    _driver_id(2): {'park': PARK_A, 'provider': '2KZSP', 'archive': True},
                    _driver_id(3): {'park': PARK_A, 'provider': 'paperdo'}}
         rows = [{'contractor_id': cid, 'park_id': ''} for cid in drivers]
-        result = engine.resolve(rows, FakeClient(drivers), control_sample=0)
+        # Ответ самого фильтра — тест про сегмент, а не про проверку карточкой.
+        result = engine.resolve(rows, FakeClient(drivers), control_sample=0, verify_providers=())
         self.assertEqual(result['results'][_driver_id(2)]['provider_name'], 'Sapar')
         self.assertEqual(result['results'][_driver_id(2)]['source'], 'архив')
 
@@ -1248,14 +1353,16 @@ class ResumeTest(unittest.TestCase):
                     raise FleetSessionExpired('обрыв посреди контрольной сверки')
                 return super().driver_card(park_id, driver_id)
 
+        # Без проверки карточкой — иначе все карточки уйдут на неё, а не на контроль.
         with self.assertRaises(FleetSessionExpired):
             engine.resolve(rows, DiesInControl(drivers, concurrency=1), control_sample=30,
-                           checkpoint=sink.save)
+                           checkpoint=sink.save, verify_providers=())
         controlled = {cid for cid, entry in sink.results.items() if entry.get('control')}
         self.assertEqual(len(controlled), 12)
 
         client = FakeClient(drivers, concurrency=1)
-        result = engine.resolve(rows, client, control_sample=30, resume=sink.resume())
+        result = engine.resolve(rows, client, control_sample=30, resume=sink.resume(),
+                                verify_providers=())
         asked = {cid for _park, cid in client.card_calls}
         self.assertEqual(len(client.card_calls), 18)
         self.assertFalse(asked & controlled)
@@ -1392,6 +1499,43 @@ class RunParallelTest(unittest.TestCase):
     class _Threads:
         def __init__(self, concurrency):
             self.concurrency = concurrency
+
+    def test_tasks_go_to_the_pool_in_chunks(self):
+        """С 30.11.2026 карточкой — каждая строка: 249 тыс. задач разом — 249 тыс. Future
+        в памяти пода. В пуле одновременно не больше PARALLEL_CHUNK, отчёт — о каждой."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest import mock
+
+        class Counting(ThreadPoolExecutor):
+            outstanding, peak = 0, 0
+            lock = threading.Lock()
+
+            def submit(self, fn, *args, **kwargs):
+                with Counting.lock:
+                    Counting.outstanding += 1
+                    Counting.peak = max(Counting.peak, Counting.outstanding)
+                future = super().submit(fn, *args, **kwargs)
+                future.add_done_callback(Counting.done)
+                return future
+
+            @staticmethod
+            def done(_future):
+                with Counting.lock:
+                    Counting.outstanding -= 1
+
+        def slow(task):
+            time.sleep(0.01)
+            return task * 2
+
+        seen = []
+        with mock.patch.object(engine, 'PARALLEL_CHUNK', 3), \
+                mock.patch.object(engine, 'ThreadPoolExecutor', Counting):
+            out = engine._run_parallel(self._Threads(2), list(range(10)), slow,
+                                       on_result=lambda outcome, done, total: seen.append((done, total)))
+        self.assertEqual(sorted(out), [task * 2 for task in range(10)])
+        self.assertEqual(seen, [(done, 10) for done in range(1, 11)])
+        self.assertLessEqual(Counting.peak, 3)
 
     def test_failed_task_cancels_the_rest(self):
         import time
@@ -1735,7 +1879,11 @@ class CardPoolTest(unittest.TestCase):
 
 class PriorKnownTest(unittest.TestCase):
     """Фильтр списка сломан (28.10.2026): настоящий провайдер из прежних выгрузок
-    заменяет карточку, «бумажный» — нет (см. engine.SOURCE_PRIOR)."""
+    заменяет карточку, «бумажный» — нет (см. engine.SOURCE_PRIOR). С 30.11.2026 это
+    только режим «проверять карточкой не всех» (verify_providers явно); по умолчанию
+    карточкой проверяется каждая строка, и прежние выгрузки её не заменяют."""
+
+    VERIFY = ('paperdo',)
 
     class _Cache:
         def __init__(self, known):
@@ -1764,8 +1912,18 @@ class PriorKnownTest(unittest.TestCase):
         })
         client = FakeClient(drivers, provider_filter_broken=True)
         rows = _park_rows(drivers)
-        resolution = engine.resolve(rows, client, control_sample=0, card_cache=cache)
+        resolution = engine.resolve(rows, client, control_sample=0, card_cache=cache,
+                                    verify_providers=self.VERIFY)
         return rows, client, cache, resolution, sapar, paper
+
+    def test_every_row_mode_does_not_take_prior_exports_on_trust(self):
+        """По умолчанию (каждая строка карточкой) прежняя выгрузка карточку не
+        заменяет: «настоящий провайдер не меняется» опровергли сами данные 30.11."""
+        self.VERIFY = engine.VERIFY_ALL
+        _rows, client, _cache, resolution, sapar, _paper = self._setup()
+        self.assertIn(sapar, {cid for _park, cid in client.card_calls})
+        self.assertNotEqual(resolution['results'][sapar]['source'], engine.SOURCE_PRIOR)
+        self.assertNotIn('from_prior', resolution['stats'])
 
     def test_known_real_provider_skips_the_card(self):
         _rows, client, cache, resolution, sapar, paper = self._setup()
@@ -2095,6 +2253,25 @@ class ReportTest(unittest.TestCase):
         self.assertIn('фильтр «Sapar», карточка «Бумажный документооборот» — 4 строк', dirty)
         self.assertIn('Без карточки в этом парке', dirty)
         self.assertIn('Карточка не ответила', dirty)
+
+    def test_verify_lines_when_every_row_is_carded(self):
+        """«Контекст» при проверке каждой строки говорит именно это, с числами «что ÷
+        что» и тем, чем ошибался фильтр; контрольная сверка тогда «не понадобилась»."""
+        text = '\n'.join('{} {}'.format(left, right) for left, right in report._verify_lines({
+            'every': True, 'checked': 100, 'blank': 2, 'fixed_total': 5, 'from_cache': 3,
+            'silent': 1, 'pairs': [{'list': 'Бухта', 'card': 'Sapar', 'count': 4}]}))
+        self.assertIn('каждая строка — прямым запросом карточки', text)
+        self.assertIn('102 строк: провайдер подтверждён у 95, исправлен у 5, в карточке пусто у 2',
+                      text)
+        self.assertIn('фильтр «Бухта», карточка «Sapar» — 4 строк', text)
+        self.assertIn('Из карточек за сутки 3 строк', text)
+        self.assertIn('НЕ ПРОВЕРЕНО КАРТОЧКОЙ 1 строк', text)
+        paper = '\n'.join('{} {}'.format(l, r) for l, r in report._verify_lines({'checked': 10}))
+        self.assertIn('Подтверждено карточками 10 строк со значением «Бумажный', paper)
+        self.assertNotIn('каждая строка', paper)
+        control = report._control_lines({'sample': 1000, 'population': 0, 'checked': 0}, every=True)
+        self.assertEqual(len(control), 1)
+        self.assertIn('не понадобилась', control[0][1])
 
     def test_job_list_drops_row_lists_from_stats(self):
         """Список выгрузок опрашивается каждые 5 секунд: перечни исправлений с ID в нём

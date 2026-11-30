@@ -287,7 +287,46 @@ def _percent_text(part, whole):
     return '{:.1f} %'.format(part / whole * 100).replace('.', ',') if whole else '0 %'
 
 
-def _control_lines(check):
+def _verify_lines(verify):
+    """Строки «Контекста» про проверку карточкой (engine._verify_by_card). С 30.11.2026
+    по умолчанию — каждая строка (verify['every']); иначе — только «Бумажные»."""
+    checked = int(verify.get('checked') or 0)          # подтверждено + исправлено
+    blank = int(verify.get('blank') or 0)
+    fixed = int(verify.get('fixed_total', len(verify.get('fixed') or [])) or 0)
+    lines = []
+    if verify.get('every'):
+        lines.append(('Проверка', 'каждая строка — прямым запросом карточки водителя. Фильтр '
+                                  'списка кабинета только находит, в какой диспетчерской '
+                                  'человек, и даёт ФИО, телефон и статус'))
+        if checked or blank:
+            lines.append(('Проверено карточкой',
+                          '{} строк: провайдер подтверждён у {}, исправлен у {}, в карточке '
+                          'пусто у {}'.format(checked + blank, checked - fixed, fixed, blank)))
+    elif checked:
+        lines.append(('Подтверждено карточками',
+                      '{} строк со значением «Бумажный документооборот». Фильтр списка '
+                      'кабинета по такой строке иногда расходится с карточкой того же '
+                      'кабинета, поэтому каждую спросили у первоисточника'.format(checked)))
+    if verify.get('from_cache'):
+        lines.append(('Из карточек за сутки',
+                      '{} строк: карточку уже спрашивали за последние сутки, и она совпала с '
+                      'сегодняшним списком'.format(verify['from_cache'])))
+    if fixed:
+        lines.append(('Исправлено по карточке',
+                      '{} строк: фильтр списка показывал другое, в файле — значение карточки'
+                      .format(fixed)))
+        for pair in (verify.get('pairs') or [])[:7]:
+            lines.append(('Чем фильтр ошибался', 'фильтр «{}», карточка «{}» — {} строк'.format(
+                pair.get('list') or 'провайдера не бывает', pair.get('card') or '—',
+                pair.get('count'))))
+    if verify.get('silent'):
+        lines.append(('НЕ ПРОВЕРЕНО КАРТОЧКОЙ',
+                      '{} строк: карточка не ответила — у них ответ фильтра; повторите '
+                      'выгрузку позже'.format(verify['silent'])))
+    return lines
+
+
+def _control_lines(check, every=False):
     """Строки «Контекста» про контрольную сверку (engine._control_check): сколько
     строк спросили прямым запросом карточки, что нашли и что из этого следует для
     всего файла — простыми словами, с долей «что ÷ что»."""
@@ -295,6 +334,9 @@ def _control_lines(check):
     mismatches = int(check.get('mismatches', len(check.get('mismatched') or [])) or 0)
     population = int(check.get('population') or 0)
     sample = int(check.get('sample') or 0)
+    if every and not population and not checked:
+        return [('Контрольная сверка', 'не понадобилась: ответа фильтра не осталось ни в одной '
+                                       'строке — каждую проверили карточкой')]
     lines = [
         ('Контрольная сверка',
          'прямой запрос карточки водителя у {}случайных строк, ответ которых дал фильтр '
@@ -349,7 +391,8 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         ('Запросов в кабинет', resolution.get('requests') or 0),
         ('', None),
         ('2. Как это проверялось', None),
-    ] + _control_lines(check) + [
+    ] + _verify_lines(resolution.get('verify') or {}) + _control_lines(
+        check, every=bool((resolution.get('verify') or {}).get('every'))) + [
         ('', None),
         ('3. Что важно знать про эти данные', None),
         ('«Бумажный документооборот» — это выбранный провайдер, а не пропуск.',
@@ -360,25 +403,6 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         ('Соединение по ID водителя, а не по ФИО.', 'Совпадение точное.'),
     ]
     verify = resolution.get('verify') or {}
-    verified_total = (verify.get('checked') or 0) + (verify.get('from_cache') or 0)
-    if verified_total:
-        lines.append(('Подтверждено карточками',
-                      '{} строк со значением «Бумажный документооборот». Фильтр '
-                      'списка кабинета по такой строке иногда расходится с '
-                      'карточкой того же кабинета, поэтому каждую спросили у '
-                      'первоисточника'.format(verified_total)))
-        if verify.get('asked') is not None:
-            lines.append(('Спрошено в этот раз',
-                          '{} карточек. Остальное — подтверждения прошлых выгрузок '
-                          '(срок годности неделя) и прошлых попыток этой'
-                          .format(verify.get('asked') or 0)))
-        lines.append(('Исправлено после подтверждения',
-                      '{} строк: список отставал, в карточке стоит другой '
-                      'провайдер'.format(len(verify.get('fixed') or []))))
-    if verify.get('silent'):
-        lines.append(('НЕ подтверждено',
-                      '{} строк: карточка не ответила, оставлено значение списка'
-                      .format(verify['silent'])))
     for fixed in (verify.get('fixed') or [])[:10]:
         lines.append(('Поправлено по карточке',
                       '{}: список «{}», карточка «{}»'.format(

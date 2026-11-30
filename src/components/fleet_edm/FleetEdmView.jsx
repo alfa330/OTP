@@ -91,11 +91,12 @@ const formatSize = (bytes) => {
  * на учётку, — и время решает их число: 2 429 строк шли 32 минуты, 244 616 — сутки
  * (27.11.2026). Поэтому в фазе карточек сервер пишет в строку хода живой темп и
  * остаток («~22/мин, осталось ~3 ч»), а подсказка лишь называет, от чего зависит
- * время, и при живом темпе молчит. */
+ * время, и при живом темпе молчит. С 30.11.2026 карточкой проверяется КАЖДАЯ строка
+ * (владелец: «Каждую строку, и Sapar тоже»), поэтому время — это число строк. */
 const etaHint = (rowsTotal, note = '') => {
     if (!rowsTotal || /осталось ~/.test(String(note || ''))) return '';
     if (rowsTotal <= 300) return 'обычно несколько минут';
-    return 'время зависит от числа «Бумажных» — их сверяем карточкой, ~22 в минуту на учётку';
+    return 'каждую строку сверяем карточкой — ~22 строки в минуту на учётку';
 };
 
 export default function FleetEdmView({ apiBaseUrl, withAccessTokenHeader, showToast }) {
@@ -627,6 +628,10 @@ function JobRow({ job, busy, menuOpen, deleteAsked, blocked, onMenu, onDownload,
     const meta = badgeFor(job);
     const stats = job.stats || {};
     const check = stats.check || {};
+    // С 30.11.2026 карточкой проверяется каждая строка (stats.verify.every).
+    const verify = stats.verify || {};
+    const carded = (verify.checked || 0) + (verify.blank || 0);
+    const cardFixed = verify.fixed_total ?? (verify.fixed || []).length;
     const stopped = isStopped(job);
     const working = busy.endsWith(`:${job.id}`);
 
@@ -725,6 +730,14 @@ function JobRow({ job, busy, menuOpen, deleteAsked, blocked, onMenu, onDownload,
                         <CheckCircle2 size={13} />
                         Провайдер найден у {num(job.rows_resolved)} из {num(job.rows_total)}
                     </span>
+                    {verify.every && carded > 0 && (
+                        <span title="Каждая строка проверена прямым запросом карточки водителя; фильтр кабинета только нашёл, в какой диспетчерской человек. Где фильтр ошибся — в файле значение карточки.">
+                            проверено карточкой: {num(carded)}
+                            {cardFixed > 0 && (
+                                <span className="text-amber-700"> · исправлено {num(cardFixed)}</span>
+                            )}
+                        </span>
+                    )}
                     {check.checked > 0 && (
                         <span title="Случайные строки, ответ которых дал фильтр кабинета, перепроверены прямым запросом карточки водителя. Расхождения исправлены в файле по карточке.">
                             выборочная проверка: {num(check.matched)} из {num(check.checked)}

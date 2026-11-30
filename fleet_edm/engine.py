@@ -189,7 +189,18 @@ KNOWN_PROVIDER_DAYS = 35
 # Цена: карточка — один запрос на строку, пачкой кабинет её не отдаёт (проверено:
 # driver_ids, список в driver_id, ids → 400). Значением в списке провайдера тоже
 # нет: 37 имён в projection дают 400 invalid field. Другого пути к правде нет.
-VERIFY_BY_CARD = ('paperdo',)
+#
+# 30.11.2026 «одностороннее» опровергнуто. Проверка 6 000 случайных водителей
+# файла №67 прямым запросом карточки: Sapar, Payda, Vezunchik.Pro, ЦНТ, Partners
+# Pay — 794 из 794 верны, «Бумажный» — 3 из 32 на деле Sapar (как и знали), а
+# «Бухта» — ВСЕ 94 строки файла неверны (93 на деле Sapar, 1 Vezunchik.Pro), и
+# 25 случайных строк контроля такую корзину не задевают никогда. Владелец: «Каждую
+# строку, и Sapar тоже» — фильтр списка больше не источник ответа, а только способ
+# найти, в какой диспетчерской человек (и взять ФИО, телефон, статус); провайдер в
+# каждой строке — из карточки. Цена — запрос на строку: файл в 249 тыс. строк это
+# ~32 часа шестью учётками (~130 карточек в минуту, каждая учётка — ещё ~22).
+VERIFY_ALL = '*'
+VERIFY_BY_CARD = VERIFY_ALL
 
 # Сколько «ничьих» строк (парк не определился) готовы искать карточкой по всем
 # паркам. Каждая такая строка стоит до 86 запросов.
@@ -258,6 +269,9 @@ FAILED_PARK_PAUSE = 8.0
 # перебирает диспетчерские), и на живой выгрузке 24.08.2026 экран полчаса показывал
 # «40 из 99» — выгрузка шла, но выглядела мёртвой.
 PROGRESS_EVERY = 10
+
+# Сколько задач _run_parallel держит поставленными в пул разом (см. там).
+PARALLEL_CHUNK = 5000
 
 # Как часто идущий обход спрашивает, не подключили ли новых учёток для карточек
 # (CardPool.more): один лёгкий запрос в базу в минуту против часов, которые новая
@@ -818,6 +832,12 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
             'кабинета нет прав ни в одной из них')
     if not providers:
         raise FleetError('Кабинет не отдал справочник провайдеров ЭДО')
+    # «Проверять всех» — это все коды справочника (см. VERIFY_BY_CARD). Дальше по
+    # обходу verify_providers — уже настоящий список кодов: и подтверждение, и отказ
+    # от прежних выгрузок (SOURCE_PRIOR) решают по нему.
+    verify_all = verify_providers == VERIFY_ALL
+    if verify_all:
+        verify_providers = tuple(provider['id'] for provider in providers)
 
     stats = Counter()
     park_probe_requests = 0
@@ -1068,12 +1088,13 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
         if card_cache is not None and fresh_cards:
             card_cache.put(list(fresh_cards))
 
-    # ── шаг 4½: подтверждение «бумажных» карточками ──────────────────────────
+    # ── шаг 4½: подтверждение карточками ─────────────────────────────────────
     # Зачем это вообще есть — см. VERIFY_BY_CARD. Коротко: фильтр списка врёт про
-    # часть людей, и врёт всегда в одну сторону.
+    # часть людей («Бумажный», «Бухта»), и с 30.11.2026 карточкой проверяется
+    # каждая строка, вместе с сотрудниками парка.
     verify = _verify_by_card(
         cards, results, providers, verify_providers, progress,
-        stop=stop, save=save, cache=card_cache)
+        stop=stop, save=save, cache=card_cache, every=verify_all)
     stats['verified'] = verify['checked']
     stats['verify_fixed'] = len(verify['fixed'])
 
@@ -1172,7 +1193,7 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
 
 
 def _verify_by_card(client, results, providers, verify_providers, progress,
-                    *, stop=None, save=None, cache=None):
+                    *, stop=None, save=None, cache=None, every=False):
     """Подтверждает карточкой значения, которым фильтр списка доверять нельзя.
 
     Возвращает {'checked', 'fixed', 'silent', 'blank', 'requests'} — сколько
@@ -1191,7 +1212,7 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
     """
     verify_ids = tuple(verify_providers or ())
     outcome = {'checked': 0, 'fixed': [], 'silent': 0, 'blank': 0,
-               'requests': 0, 'from_cache': 0, 'asked': 0}
+               'requests': 0, 'from_cache': 0, 'asked': 0, 'every': bool(every)}
 
     def finish():
         """Итоговые числа считаем ПО РЕЗУЛЬТАТУ, а не счётчиками этого захода.
@@ -1211,6 +1232,10 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
         outcome['asked'] = outcome['checked']
         outcome['checked'] = confirmed + len(corrected)
         outcome['fixed'] = corrected
+        outcome['blank'] = sum(1 for entry in results.values() if entry.get('card_blank'))
+        outcome['pairs'] = [{'list': listed, 'card': card, 'count': count}
+                            for (listed, card), count in Counter(
+                                (item['list'], item['card']) for item in corrected).most_common(10)]
         return outcome
 
     if not verify_ids:
@@ -1219,13 +1244,23 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
     by_name = {provider['name']: provider['id'] for provider in providers}
     names = {provider['id']: provider['name'] for provider in providers}
 
-    pending = [contractor_id for contractor_id, entry in results.items()
-               if entry.get('provider_id') in verify_ids
-               and entry.get('source') in LIST_SOURCES]
+    def wanted(entry):
+        if entry.get('card_blank'):
+            return False                     # карточку уже спрашивали — в ней пусто
+        if entry.get('source') in LIST_SOURCES:
+            return entry.get('provider_id') in verify_ids
+        # «Каждую строку»: и сотрудников парка (их «провайдера не бывает» — вывод из
+        # типа занятости, а не из карточки), и строки из прежних выгрузок.
+        return every and entry.get('source') in (SOURCE_NO_PROVIDER, SOURCE_PRIOR)
+
+    pending = [contractor_id for contractor_id, entry in results.items() if wanted(entry)]
     if not pending:
         return finish()
 
     label = ', '.join(names.get(code, code) for code in verify_ids)
+    say = (('Проверяем карточкой каждую строку', 'Проверка карточкой')
+           if every else ('Подтверждаем «{}» карточками'.format(label),
+                          'Подтверждение «{}»'.format(label)))
     before = client.requests_count
 
     def apply(contractor_id, card_value):
@@ -1234,10 +1269,14 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
         entry = results[contractor_id]
         if not card_value:
             # Пусто в карточке — «поле не про него». Списку тут верить не в чем,
-            # но и переписывать нечем: оставляем как есть и считаем.
-            outcome['blank'] += 1
+            # но и переписывать нечем: оставляем как есть и считаем. Отметка — в
+            # строку: после перезапуска её не спрашивают снова.
+            entry['card_blank'] = True
             return False
         if card_value == entry.get('provider_name'):
+            if entry.get('source') == SOURCE_PRIOR:
+                # Комментарий «карточку заново не спрашивали» стал неправдой.
+                entry['comment'] = 'Подтверждено карточкой'
             entry['source'] = SOURCE_VERIFIED
             return False
         outcome['fixed'].append({
@@ -1245,9 +1284,14 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
             'list': entry.get('provider_name') or '',
             'card': card_value,
         })
-        entry['comment'] = (
-            'Список кабинета отставал: показывал «{}», в карточке «{}»'
-            .format(entry.get('provider_name') or '—', card_value))
+        if entry.get('source') == SOURCE_NO_PROVIDER:
+            entry['comment'] = ('По типу занятости в кабинете — сотрудник парка, но в '
+                                'карточке провайдер «{}» — стоит значение карточки'
+                                .format(card_value))
+        else:
+            entry['comment'] = (
+                'Список кабинета отставал: показывал «{}», в карточке «{}»'
+                .format(entry.get('provider_name') or '—', card_value))
         # Прежнее значение храним В СТРОКЕ: после перезапуска список исправлений
         # той попытки остаётся в умершем процессе, а отчёт обязан говорить про
         # файл целиком — значит восстанавливать его придётся из results.
@@ -1266,24 +1310,29 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
         if known:
             rows = []
             for contractor_id, card_value in known.items():
-                if contractor_id not in results:
+                entry = results.get(contractor_id)
+                if entry is None:
+                    continue
+                if (card_value or '') != (entry.get('provider_name') or ''):
+                    # Прежняя карточка расходится с сегодняшним списком: кто прав —
+                    # неизвестно (провайдера меняют), значит спрашиваем карточку заново,
+                    # а не переписываем сегодняшний ответ вчерашним.
                     continue
                 apply(contractor_id, card_value)
                 outcome['from_cache'] += 1
-                rows.append((contractor_id, results[contractor_id].get('park_id'),
-                             results[contractor_id]))
+                rows.append((contractor_id, entry.get('park_id'), entry))
             save(rows=rows)
-            pending = [contractor_id for contractor_id in pending
-                       if contractor_id not in known]
+            used = {contractor_id for contractor_id, _park, _entry in rows}
+            pending = [contractor_id for contractor_id in pending if contractor_id not in used]
             progress(percent=91, requests=client.requests_count,
-                     note='Подтверждение «{}»: {} строк уже сверено раньше, '
-                          'спрашиваем {}'.format(label, outcome['from_cache'], len(pending)))
+                     note='{}: {} строк уже сверено раньше, спрашиваем {}'.format(
+                         say[1], outcome['from_cache'], len(pending)))
     if not pending:
         outcome['requests'] = client.requests_count - before
         return finish()
 
     progress(percent=91, requests=client.requests_count,
-             note='Подтверждаем «{}» карточками: {} строк'.format(label, len(pending)))
+             note='{}: {} строк'.format(say[0], len(pending)))
 
     def ask(contractor_id):
         if stop:
@@ -1330,8 +1379,8 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
             # нужно видеть, сколько ещё ждать и что дают дополнительные учётки.
             progress(percent=_percent(done, total, low=91, high=94),
                      requests=client.requests_count,
-                     note='Подтверждаем «{}» карточками: {} из {}, поправлено {}{}'
-                          .format(label, done, total, len(outcome['fixed']),
+                     note='{}: {} из {}, поправлено {}{}'
+                          .format(say[0], done, total, len(outcome['fixed']),
                                   _pace_note(verify_started, done, total)))
 
     verify_started = time.time()
@@ -1635,12 +1684,17 @@ def _run_parallel(client, tasks, worker, *, stop=None, on_result=None):
         return collected
     pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='fleet-edm-io')
     try:
-        futures = [pool.submit(worker, task) for task in tasks]
-        for done, future in enumerate(as_completed(futures), start=1):
-            outcome = future.result()
-            collected.append(outcome)
-            if on_result:
-                on_result(outcome, done, len(tasks))
+        # Кусками: с 30.11.2026 карточкой проверяется каждая строка, и файл в 249 тыс.
+        # строк — это 249 тыс. Future разом в памяти пода (лимит 2 ГБ, см. report.py).
+        done = 0
+        for start in range(0, len(tasks), PARALLEL_CHUNK):
+            futures = [pool.submit(worker, task) for task in tasks[start:start + PARALLEL_CHUNK]]
+            for future in as_completed(futures):
+                outcome = future.result()
+                done += 1
+                collected.append(outcome)
+                if on_result:
+                    on_result(outcome, done, len(tasks))
     except BaseException:
         pool.shutdown(wait=True, cancel_futures=True)
         raise
