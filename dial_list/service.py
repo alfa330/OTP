@@ -10688,6 +10688,27 @@ class DialListService:
                  len(body))
         return {"lead_id": lead_id, **fields}
 
+    # ------------------------------------------------------------ журнал звонков Тез КЦ (#469, п. 2)
+    def call_journal(self, *, masked, **filters):
+        """Страница журнала звонков Тез (call_journal.list_calls) своей транзакцией; masked — номер хвостом
+        (руководитель), иначе целиком (оператор Тез). Неверный фильтр — DialListError с его статусом."""
+        from . import call_journal
+        try:
+            with self.db._get_cursor() as cur:
+                return call_journal.list_calls(cur, masked=masked, **filters)
+        except call_journal.JournalError as exc:
+            raise DialListError(str(exc), exc.status)
+
+    def call_journal_call(self, general_call_id):
+        """Звонок журнала для записи: (generalCallID, длительность) или DialListError — нет такого или разговора не
+        было (записи у недозвона нет)."""
+        from . import call_journal
+        try:
+            with self.db._get_cursor() as cur:
+                return call_journal.call_for_recording(cur, general_call_id)
+        except call_journal.JournalError as exc:
+            raise DialListError(str(exc), exc.status)
+
     # ------------------------------------------------------------ дополнительные номера водителя (#469, п. 5)
     _EXTRA_PHONES_SQL = """
         SELECT e.id, e.extra_phone, e.added_at, COALESCE(u.name, ''), e.added_by
