@@ -1052,6 +1052,35 @@ def test_worked_tabs_show_the_driver_number_to_a_direct_dial_phone(env, settle_n
     assert all('phone' not in i for i in env.svc.operator_worked(OPERATOR)["items"])
 
 
+def test_worked_search_finds_the_driver_by_number_too(env, settle_now):
+    """#469, п. 3: «поиск водителей в базе не только по ФИО, но и по номеру телефона». Поиск вкладок итогов (q) у
+    телефона с прямым звонком находит водителя и по номеру — любым куском, с 8 или 7, с пробелами и скобками;
+    по ФИО — как раньше. Старому телефону (номер в строки не ходит) поиск по номеру не отвечает."""
+    env.enroll()
+    env.leads(2)
+    for _ in range(2):
+        nxt = env.svc.auto_next(OPERATOR, status='active', phone_version=GUARDED)["next"]
+        call = env.svc.start_call(OPERATOR, nxt["assignment_id"], auto=True, operator_status='active')
+        env.finish(call, 'ANSWER', 30)
+        env.svc.set_attempt_outcome(OPERATOR, call["attempt_id"], env.outcome('Отказ'), '')
+    direct = '3.22.68'
+
+    def found(q, version=direct):
+        worked = env.svc.operator_worked(OPERATOR, q=q, phone_version=version)
+        return sorted(i["full_name"] for i in worked["items"]), sum(t["count"] for t in worked["tabs"])
+
+    assert found('') == (['Водитель1 Имя1', 'Водитель2 Имя2'], 2)
+    assert found('87010000002') == (['Водитель2 Имя2'], 1)
+    assert found('+7 (701) 000-00-01') == (['Водитель1 Имя1'], 1)
+    assert found('000 00') == (['Водитель1 Имя1', 'Водитель2 Имя2'], 2)
+    assert found('0002') == (['Водитель2 Имя2'], 1)
+    assert found('99') == ([], 0)          # меньше трёх цифр — не номер, и в ФИО его нет
+    assert found('имя2') == (['Водитель2 Имя2'], 1)
+    assert found('Водитель 0002') == ([], 0)  # смесь букв и цифр — поиск по ФИО
+    # Телефон без номера в строках — по номеру не ищем.
+    assert found('87010000002', version=GUARDED) == ([], 0)
+
+
 def test_requeue_takes_off_the_own_deadline(env, settle_now):
     env.enroll()
     lead = env.leads(1)['77010000001']

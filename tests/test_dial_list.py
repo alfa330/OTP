@@ -1912,12 +1912,13 @@ class WorkedTabsTests(unittest.TestCase):
         res = self._worked_q(rows, outcomes, 'семен ' + 'я' * 300)
         self.assertLessEqual(len(res['q']), dial_service.WORKED_QUERY_MAX)
         self.assertEqual(dial_service.WORKED_QUERY_MAX, 100)
-        # Ищем только по ФИО: ни номера, ни ИИН в отборе нет (и SQL не меняется). Номер у Тез уходит
-        # строкой (with_phone, 20.11.2026), но в отбор по q не входит: отбор — одно условие по ФИО.
+        # Ищем по ФИО, а по номеру — только там, где номер и так уходит оператору строкой (with_phone: автообзвон
+        # Тез с прямым звонком, задача #469, п. 3); по ИИН — никогда (и SQL не меняется).
         src = inspect.getsource(dial_service.DialListService.operator_worked)
         search = src[src.index('full_name = r[2] or "Без имени"'):src.index('at = (r[8] or r[5] or r[6])')]
-        self.assertIn('if query and not name_matches(full_name, query):', search)
-        self.assertNotIn('phone', search)
+        self.assertIn('if query and not name_matches(full_name, query) and not (', search)
+        self.assertIn('with_phone and len(r) > 30 and phone_matches(r[30], query)):', search)
+        self.assertEqual(search.count('phone_matches('), 1)
         self.assertNotIn('iin', src)
         self.assertNotIn('ILIKE', dial_service.DialListService._WORKED_SQL)
 

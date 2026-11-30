@@ -747,5 +747,29 @@ class NumberNeverReachesOperatorTezTests(unittest.TestCase):
         self.assertIn('scrub_digits(', src)
 
 
+class PhoneSearchTests(unittest.TestCase):
+    """#469, п. 3: поиск водителя по номеру во вкладках итогов телефона."""
+
+    def test_query_digits(self):
+        cases = {'87012345678': '77012345678', '+7 (701) 234-56-78': '77012345678', '701 234': '701234',
+                 '  0002 ': '0002', '123': '123', '12': '', 'Иванов': '', 'Иван 701': '', '': '', None: '',
+                 '8701': '8701', '8 7012345678': '77012345678', '+': ''}
+        for query, digits in cases.items():
+            with self.subTest(query=query):
+                self.assertEqual(dial_service.phone_query_digits(query), digits)
+
+    def test_matches(self):
+        self.assertTrue(dial_service.phone_matches('77012345678', '87012345678'))
+        self.assertTrue(dial_service.phone_matches('77012345678', '234 56'))
+        self.assertTrue(dial_service.phone_matches('+7 701 234 56 78', '701-234'))
+        # Кусок с ведущей 8 — как набранный через 8.
+        self.assertTrue(dial_service.phone_matches('77012345678', '8701234'))
+        self.assertFalse(dial_service.phone_matches('77012345678', '8709'))
+        self.assertFalse(dial_service.phone_matches('77012345678', '99'))
+        self.assertFalse(dial_service.phone_matches('', '701'))
+        self.assertFalse(dial_service.phone_matches(None, '701'))
+        self.assertFalse(dial_service.phone_matches('77012345678', 'Иванов'))
+
+
 if __name__ == '__main__':
     unittest.main()

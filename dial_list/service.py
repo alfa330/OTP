@@ -1784,6 +1784,36 @@ def name_matches(name, query):
     return all(word in key for word in words)
 
 
+# Поиск водителя по номеру (задача #469, п. 3: «поиск водителей в базе не только по ФИО, но и по номеру телефона»):
+# запрос из одних цифр (пробелы, «+», скобки и дефисы допустимы) не короче стольких цифр ищется в номере водителя.
+PHONE_QUERY_MIN_DIGITS = 3
+_PHONE_QUERY_RE = re.compile(r"^[+0-9\s().-]+$")
+
+
+def phone_query_digits(query):
+    """Цифры запроса, если он — номер или его кусок: «8 701 234» → «8701234», «+7 (701) 234-56-78» → «77012345678»;
+    11 цифр с ведущей 8 — как с 7 (так номер хранится). Короче PHONE_QUERY_MIN_DIGITS цифр или с буквами — ''."""
+    text = str(query or "").strip()
+    if not text or not _PHONE_QUERY_RE.match(text):
+        return ""
+    digits = re.sub(r"\D", "", text)
+    if len(digits) == 11 and digits[0] == "8":
+        digits = "7" + digits[1:]
+    return digits if len(digits) >= PHONE_QUERY_MIN_DIGITS else ""
+
+
+def phone_matches(phone, query):
+    """Подходит ли номер водителя под поиск по номеру: цифры запроса — подряд в его цифрах. Пустой номер или запрос не
+    номером — нет. Кусок «8701…» ищется и как «7701…»: в начале номер мог быть набран через 8."""
+    digits = phone_query_digits(query)
+    if not digits:
+        return False
+    own = re.sub(r"\D", "", str(phone or ""))
+    if not own:
+        return False
+    return digits in own or (digits[0] == "8" and "7" + digits[1:] in own)
+
+
 def operator_sign_status(sign_status, signed_at):
     """Подписание для телефона из строки лида → (status, signed, label): status —
     'signed' | 'processing' | 'not_signed' | 'unknown', signed — True / False / None (не
@@ -7402,9 +7432,10 @@ class DialListService:
         (11.10.2026, телефон 3.22.33) — прежняя кнопка «Перезвонить»: то же решение, но
         только у строки с итогом «перезвонить».
 
-        q — поиск по ФИО (search_key, name_matches), не по номеру и не по ИИН: отбор — до
-        подсчёта вкладок и до WORKED_TAB_LIMIT, поэтому count — сколько нашлось, а набор
-        вкладок тот же, что без поиска. В ответе q — запрос после нормализации.
+        q — поиск по ФИО (search_key, name_matches), а у автообзвона Тез с номером в строках (with_phone) — и по
+        номеру (phone_matches, задача #469, п. 3); не по ИИН: отбор — до подсчёта вкладок и до WORKED_TAB_LIMIT,
+        поэтому count — сколько нашлось, а набор вкладок тот же, что без поиска. В ответе q — запрос после
+        нормализации. Удалённому КЦ номера нет — и по номеру он не ищет.
 
         last_comment, last_comment_label, last_comment_outcome (12.10.2026) — последний
         непустой комментарий этого оператора по водителю, из любой его строки: на вкладке
@@ -7449,7 +7480,8 @@ class DialListService:
                 extra.setdefault(tab, {"key": tab, "name": r[11] or "Итог", "color": r[12] or WORKED_NO_ANSWER_COLOR,
                                        "position": int(r[13] or 0), "count": 0})
             full_name = r[2] or "Без имени"
-            if query and not name_matches(full_name, query):
+            if query and not name_matches(full_name, query) and not (
+                    with_phone and len(r) > 30 and phone_matches(r[30], query)):
                 # Вкладка выключенного итога уже заведена выше: поиск набор вкладок не меняет.
                 continue
             at = (r[8] or r[5] or r[6]) if tab != WORKED_NO_ANSWER else (r[5] or r[6])
