@@ -283,6 +283,53 @@ def _styled(sheet, value, font=None, fill=None, alignment=None, number_format=No
     return cell
 
 
+def _percent_text(part, whole):
+    return '{:.1f} %'.format(part / whole * 100).replace('.', ',') if whole else '0 %'
+
+
+def _control_lines(check):
+    """Строки «Контекста» про контрольную сверку (engine._control_check): сколько
+    строк спросили прямым запросом карточки, что нашли и что из этого следует для
+    всего файла — простыми словами, с долей «что ÷ что»."""
+    checked = int(check.get('checked') or 0)
+    mismatches = int(check.get('mismatches', len(check.get('mismatched') or [])) or 0)
+    population = int(check.get('population') or 0)
+    sample = int(check.get('sample') or 0)
+    lines = [
+        ('Контрольная сверка',
+         'прямой запрос карточки водителя у {}случайных строк, ответ которых дал фильтр '
+         'списка, — независимый путь, не тот, которым собирались данные'.format(
+             '{} '.format(sample) if sample else '')),
+        ('Сверено строк', checked),
+        ('Совпало', int(check.get('matched') or 0)),
+        ('Расхождений', '{} ({} от сверенных) — исправлены в файле по карточке'.format(
+            mismatches, _percent_text(mismatches, checked)) if mismatches else 0),
+    ]
+    if checked >= 100 and not mismatches:
+        lines.append(('Что это значит',
+                      'Ошибок фильтра в выборке нет: доля неверных ответов фильтра во всём '
+                      'файле, вероятнее всего (95 %), меньше {}'.format(
+                          _percent_text(3, checked))))
+    elif mismatches:
+        estimate = round(mismatches / checked * population) if checked else 0
+        lines.append(('ВНИМАНИЕ: ФИЛЬТР ОШИБАЕТСЯ',
+                      'в {} строк из {} сверенных. Ответ фильтра стоит у {} строк файла — по этой '
+                      'доле неверными среди них могут быть ~{}; исправлены только сверенные'.format(
+                          mismatches, checked, population, estimate)))
+        for pair in (check.get('pairs') or [])[:5]:
+            lines.append(('Расхождение', 'фильтр «{}», карточка «{}» — {} строк'.format(
+                pair.get('list') or 'провайдера не бывает', pair.get('card') or '—',
+                pair.get('count'))))
+    if check.get('not_found'):
+        lines.append(('Без карточки в этом парке',
+                      '{} строк выборки: водителя в диспетчерской уже нет, сравнивать не с чем'
+                      .format(check['not_found'])))
+    if check.get('silent'):
+        lines.append(('Карточка не ответила',
+                      '{} строк выборки — в сверку не вошли'.format(check['silent'])))
+    return lines
+
+
 def _fill_context(sheet, summary, resolution, source_name, generated_at):
     check = resolution.get('check') or {}
     stats = resolution.get('stats') or {}
@@ -302,11 +349,7 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         ('Запросов в кабинет', resolution.get('requests') or 0),
         ('', None),
         ('2. Как это проверялось', None),
-        ('Контрольная сверка', 'по карточкам водителей — независимый путь, не тот, '
-                               'которым собирались данные'),
-        ('Сверено строк', check.get('checked') or 0),
-        ('Совпало', check.get('matched') or 0),
-        ('Расхождений', len(check.get('mismatched') or [])),
+    ] + _control_lines(check) + [
         ('', None),
         ('3. Что важно знать про эти данные', None),
         ('«Бумажный документооборот» — это выбранный провайдер, а не пропуск.',

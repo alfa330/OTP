@@ -355,6 +355,61 @@ class ResolveTest(unittest.TestCase):
         self.assertEqual(result['check']['checked'], 5)
         self.assertEqual(result['check']['matched'], 0)
         self.assertEqual(len(result['check']['mismatched']), 5)
+        self.assertEqual(result['check']['mismatches'], 5)
+        self.assertEqual(result['check']['pairs'],
+                         [{'list': 'Vezunchik.Pro', 'card': 'Sapar', 'count': 5}])
+        # 30.11.2026: расхождение не только считается — строка исправляется по
+        # карточке, со своим ярлыком и объяснением в комментарии.
+        for entry in result['results'].values():
+            self.assertEqual(entry['provider_name'], 'Sapar')
+            self.assertEqual(entry['provider_id'], '2KZSP')
+            self.assertEqual(entry['was_provider_name'], 'Vezunchik.Pro')
+            self.assertEqual(entry['source'], engine.SOURCE_CONTROL_FIXED)
+            self.assertIn('Контрольная сверка', entry['comment'])
+
+    def test_blank_card_is_not_a_mismatch_in_control(self):
+        """Карточка с пустым полем ЭДО там, где фильтр назвал провайдера, — «поле не
+        про него», а не расхождение: строку не трогаем и в сверку не считаем."""
+        drivers = {_driver_id(i): {'park': PARK_A, 'provider': '2KZSP'} for i in range(1, 6)}
+        blank = _driver_id(3)
+
+        class BlankOne(FakeClient):
+            def driver_card(self, park_id, driver_id):
+                card = super().driver_card(park_id, driver_id)
+                if card and driver_id == blank:
+                    card['edm_provider'] = ''
+                return card
+
+        result = engine.resolve(_park_rows(drivers), BlankOne(drivers), control_sample=5,
+                                verify_providers=())
+        self.assertEqual((result['check']['checked'], result['check']['mismatches']), (4, 0))
+        self.assertEqual(result['results'][blank]['provider_name'], 'Sapar')
+        self.assertNotEqual(result['results'][blank].get('source'), engine.SOURCE_CONTROL_FIXED)
+
+    def test_default_control_sample_is_a_thousand(self):
+        """Владелец 30.11.2026: «надо сделать 1000 контрольных случайных проверок
+        прямого запроса» — по умолчанию, а не только в тестах."""
+        import inspect
+        self.assertEqual(engine.CONTROL_SAMPLE, 1000)
+        self.assertEqual(inspect.signature(engine.resolve).parameters['control_sample'].default,
+                         1000)
+
+    def test_control_sample_is_drawn_only_from_filter_answers(self):
+        """Строки, которые уже ответила карточка (подтверждённые «Бумажные»), в
+        контрольную выборку не идут — их проверять второй раз незачем; подтверждённая
+        контролем строка помечена в комментарии файла."""
+        drivers = {_driver_id(i): {'park': PARK_A,
+                                   'provider': 'paperdo' if i <= 6 else '2KZSP'}
+                   for i in range(1, 13)}
+        client = FakeClient(drivers, concurrency=1)
+        result = engine.resolve(_park_rows(drivers), client, control_sample=100)
+        controlled = {cid for cid, entry in result['results'].items() if entry.get('control')}
+        self.assertEqual(controlled, {_driver_id(i) for i in range(7, 13)})
+        self.assertEqual(result['check']['checked'], 6)
+        self.assertEqual(result['check']['population'], 6)
+        for cid in controlled:
+            self.assertEqual(result['results'][cid]['comment'],
+                             'Контрольная сверка: карточка подтвердила')
 
 
 class VerifyByCardTest(unittest.TestCase):
@@ -1125,11 +1180,15 @@ class ResumeTest(unittest.TestCase):
             self.stages = {}
 
         def save(self, rows=(), stages=None):
+            import copy
             for cid, park, payload in rows or ():
                 if park:
                     self.parks[cid] = park
                 if payload:
-                    self.results[cid] = payload
+                    # Копией, как пишет база (JSON в момент записи): ссылка на ту
+                    # же строку тихо «сохраняла» и то, что обход дописал в неё
+                    # потом, без записи, — и тест такое не ловил.
+                    self.results[cid] = copy.deepcopy(payload)
             if stages is not None:
                 self.stages = dict(stages)
 
@@ -1174,6 +1233,34 @@ class ResumeTest(unittest.TestCase):
         # Раунд «Бумажного» второй раз не запрашивался — его сняла контрольная точка.
         paperdo_calls = [c for c in client2.list_calls if c['provider'] == 'paperdo']
         self.assertEqual(paperdo_calls, [])
+
+    def test_control_check_survives_restart_without_asking_again(self):
+        """1 000 карточек контроля одной учёткой — ~45 минут, а деплой разрешения не
+        спрашивает: проверенное уезжает в контрольную точку, и следующая попытка
+        добирает выборку до размера, не спрашивая уже проверенных."""
+        drivers = {_driver_id(i): {'park': PARK_A, 'provider': '2KZSP'} for i in range(1, 41)}
+        rows = _park_rows(drivers)
+        sink = self._CheckpointSink()
+
+        class DiesInControl(FakeClient):
+            def driver_card(self, park_id, driver_id):
+                if len(self.card_calls) >= 12:
+                    raise FleetSessionExpired('обрыв посреди контрольной сверки')
+                return super().driver_card(park_id, driver_id)
+
+        with self.assertRaises(FleetSessionExpired):
+            engine.resolve(rows, DiesInControl(drivers, concurrency=1), control_sample=30,
+                           checkpoint=sink.save)
+        controlled = {cid for cid, entry in sink.results.items() if entry.get('control')}
+        self.assertEqual(len(controlled), 12)
+
+        client = FakeClient(drivers, concurrency=1)
+        result = engine.resolve(rows, client, control_sample=30, resume=sink.resume())
+        asked = {cid for _park, cid in client.card_calls}
+        self.assertEqual(len(client.card_calls), 18)
+        self.assertFalse(asked & controlled)
+        self.assertEqual((result['check']['checked'], result['check']['matched']), (30, 30))
+        self.assertEqual(result['check']['population'], 40)
 
     def test_stopper_halts_the_walk(self):
         """Стоп-кран: если карточку подхватил другой процесс, обход обязан встать
@@ -1982,6 +2069,61 @@ class ReportTest(unittest.TestCase):
             tracemalloc.stop()
         self.assertLess(peak, 12 * 2 ** 20, '{:.1f} МБ'.format(peak / 2 ** 20))
         self.assertEqual(load_workbook(stream, read_only=True)['Водители'].max_row or 6001, 6001)
+
+    def test_control_lines_say_what_the_sample_means(self):
+        """Итог контрольной сверки в «Контексте» — простыми словами: при нуле
+        расхождений из 1 000 — верхняя граница доли ошибок фильтра; при расхождениях —
+        предупреждение с оценкой на весь файл и парами «фильтр → карточка»."""
+        def text(check):
+            return '\n'.join('{} {}'.format(left, right) for left, right
+                             in report._control_lines(check))
+
+        clean = text({'sample': 1000, 'population': 247000, 'checked': 1000, 'matched': 1000,
+                      'mismatches': 0, 'mismatched': [], 'pairs': []})
+        self.assertIn('у 1000 случайных строк', clean)
+        self.assertIn('меньше 0,3 %', clean)
+        self.assertNotIn('ВНИМАНИЕ', clean)
+        dirty = text({'sample': 1000, 'population': 200000, 'checked': 1000, 'matched': 996,
+                      'mismatches': 4, 'mismatched': [{'contractor_id': 'x', 'list': 'Sapar',
+                                                       'card': 'Бумажный документооборот'}] * 4,
+                      'pairs': [{'list': 'Sapar', 'card': 'Бумажный документооборот',
+                                 'count': 4}],
+                      'not_found': 2, 'silent': 1})
+        self.assertIn('4 (0,4 % от сверенных) — исправлены в файле по карточке', dirty)
+        self.assertIn('ВНИМАНИЕ', dirty)
+        self.assertIn('~800', dirty)
+        self.assertIn('фильтр «Sapar», карточка «Бумажный документооборот» — 4 строк', dirty)
+        self.assertIn('Без карточки в этом парке', dirty)
+        self.assertIn('Карточка не ответила', dirty)
+
+    def test_job_list_drops_row_lists_from_stats(self):
+        """Список выгрузок опрашивается каждые 5 секунд: перечни исправлений с ID в нём
+        не едут (30.11.2026 обзор весил 3,5 МБ, 1,7 МБ — исправления №65)."""
+        from fleet_edm import queries
+        executed = []
+
+        class Cursor:
+            description = []
+
+            def execute(self, sql, params=None):
+                executed.append(sql)
+
+            def fetchall(self):
+                return []
+
+        queries.list_jobs(Cursor())
+        self.assertIn("(j.stats #- '{verify,fixed}' #- '{check,mismatched}') AS stats",
+                      executed[0])
+        self.assertNotIn('j.stats,', executed[0])
+
+    def test_stored_verify_keeps_count_not_every_row(self):
+        from fleet_edm.routes import _compact_verify
+        fixed = [{'contractor_id': str(i), 'list': 'Бумажный документооборот', 'card': 'Sapar'}
+                 for i in range(15694)]
+        compact = _compact_verify({'checked': 37571, 'fixed': fixed, 'blank': 79})
+        self.assertEqual(len(compact['fixed']), engine.CONTROL_LIST_LIMIT)
+        self.assertEqual(compact['fixed_total'], 15694)
+        self.assertEqual((compact['checked'], compact['blank']), (37571, 79))
 
     def test_context_sheet_states_the_date_and_caveats(self):
         _rows, _resolution, stream = self._build()

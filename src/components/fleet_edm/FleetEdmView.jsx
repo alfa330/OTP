@@ -726,8 +726,11 @@ function JobRow({ job, busy, menuOpen, deleteAsked, blocked, onMenu, onDownload,
                         Провайдер найден у {num(job.rows_resolved)} из {num(job.rows_total)}
                     </span>
                     {check.checked > 0 && (
-                        <span title="Случайные строки перепроверены по карточкам водителей — независимым способом">
-                            выборочная проверка: {check.matched} из {check.checked}
+                        <span title="Случайные строки, ответ которых дал фильтр кабинета, перепроверены прямым запросом карточки водителя. Расхождения исправлены в файле по карточке.">
+                            выборочная проверка: {num(check.matched)} из {num(check.checked)}
+                            {check.mismatches > 0 && (
+                                <span className="text-amber-700"> · исправлено {num(check.mismatches)}</span>
+                            )}
                         </span>
                     )}
                     {stats.no_provider_by_kind > 0 && (

@@ -455,7 +455,7 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 'classify_requests': resolution.get('classify_requests') or 0,
                 'skipped_orphans': resolution.get('skipped_orphans') or 0,
                 'parks_total': resolution.get('parks_total') or 0,
-                'verify': resolution.get('verify') or {},
+                'verify': _compact_verify(resolution.get('verify') or {}),
             }
             with db._get_cursor() as cursor:
                 queries.finish_job(
@@ -1095,6 +1095,17 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
         return jsonify({'status': 'success', 'accounts': listed}), 200
 
     return bp
+
+
+def _compact_verify(verify):
+    """Итог подтверждения «Бумажных» для карточки выгрузки: исправления — числом и
+    первыми engine.CONTROL_LIST_LIMIT строками. Полный список (у №65 — 15 694 с ID)
+    уже лежит в файле, а итоги едут в интерфейс каждым опросом раздела (5 с)."""
+    fixed = list(verify.get('fixed') or [])
+    compact = dict(verify)
+    compact['fixed'] = fixed[:engine.CONTROL_LIST_LIMIT]
+    compact['fixed_total'] = len(fixed)
+    return compact
 
 
 def _own_alive(session):

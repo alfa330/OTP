@@ -53,6 +53,8 @@
    же урезанный срез. Дефект нашла только сверка карточками. В выборку намеренно
    попадают и сотрудники парка — тот самый ярлык «провайдера не бывает» из
    пункта 3 обязан проверяться каждым прогоном, а не один раз при разработке.
+   С 30.11.2026 выборка — 1 000 строк, расхождение исправляет строку по карточке,
+   а проверенное переживает перезапуск (см. CONTROL_SAMPLE, _control_check).
 
 ПРО ПЕРЕЗАПУСКИ. Обход умеет продолжаться с середины: найденное отдаётся наружу
 контрольной точкой (`checkpoint`), а прерванная выгрузка приходит обратно с
@@ -88,10 +90,21 @@ LIST_PROJECTION = ['id', 'full_name', 'phone', 'work_status', 'employment_type']
 
 ID_RE = re.compile(r'^[0-9a-f]{32}$', re.I)
 
-# Сколько строк перепроверяем карточкой в конце. 25 — это ~30 секунд на любом
-# объёме и при этом достаточно, чтобы поймать системную ошибку вроде потерянного
-# архива (она бьёт не по одной строке, а по каждой десятой).
-CONTROL_SAMPLE = 25
+# Сколько строк, чей ответ дал фильтр списка, перепроверяем прямым запросом
+# карточки. Было 25 — хватало поймать системную ошибку вроде потерянного архива
+# (она бьёт по каждой десятой строке), но не тихую: при 25 строках ошибка фильтра
+# в 9 % проходит незамеченной в каждом восьмом прогоне. Владелец 30.11.2026, после
+# того как фильтр за два дня переложил ~20 тыс. водителей из «Бумажного» в Sapar:
+# «надо сделать 1000 контрольных случайных проверок прямого запроса». 1 000 строк —
+# это ~8 минут шестью учётками (~45 одной); ноль расхождений из 1 000 значит, что
+# фильтр ошибается меньше чем в 0,3 % строк (95 %), а найденное расхождение сразу
+# исправляет строку по карточке (SOURCE_CONTROL_FIXED).
+CONTROL_SAMPLE = 1000
+
+# Сколько расхождений контрольной сверки держим списком в итогах выгрузки.
+# Остальные — числом: итоги едут в интерфейс каждым опросом раздела, и список на
+# тысячи строк с ID (у №65 — 15 694 исправления, 1,7 МБ) делал опрос тяжёлым.
+CONTROL_LIST_LIMIT = 20
 
 # Источники, полученные фильтром списка. Значение из карточки в перепроверке не
 # нуждается — она и есть первоисточник.
@@ -104,7 +117,11 @@ LIST_SOURCES = ('список', 'архив')
 # строки, которые он прекрасно отдал, просто неверно.
 SOURCE_VERIFIED = 'список · сверено'
 SOURCE_CORRECTED = 'карточка · расхождение'
-CARD_SOURCES = ('карточка', SOURCE_VERIFIED, SOURCE_CORRECTED)
+# Строка, которую поправила контрольная сверка: фильтр списка дал один ответ,
+# прямой запрос карточки — другой. Свой ярлык, а не SOURCE_CORRECTED: тот считает
+# исправления «Бумажных», и в отчёте это две разные строки.
+SOURCE_CONTROL_FIXED = 'карточка · контроль'
+CARD_SOURCES = ('карточка', SOURCE_VERIFIED, SOURCE_CORRECTED, SOURCE_CONTROL_FIXED)
 
 # Ярлык строки, про которую кабинет отказался отвечать. Отдельный от «не найден»:
 # см. _entry_unverified.
@@ -1098,53 +1115,9 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
             if entry.get('source') == SOURCE_UNVERIFIED:
                 stats['unverified'] += 1
 
-    # ── шаг 5: контрольная сверка ────────────────────────────────────────────
-    check = {'checked': 0, 'matched': 0, 'mismatched': []}
-    sample = []
-    if control_sample:
-        from_list = [contractor_id for contractor_id, entry in results.items()
-                     if entry.get('provider_name')
-                     and entry.get('source') not in CARD_SOURCES]
-        sample += rng.sample(from_list, min(control_sample, len(from_list)))
-        # И отдельно — те, кому мы САМИ поставили «провайдера не бывает». Это
-        # наше утверждение о чужой системе, и проверять его надо каждый прогон.
-        no_provider = [contractor_id for contractor_id, entry in results.items()
-                       if entry.get('source') == SOURCE_NO_PROVIDER]
-        sample += rng.sample(no_provider,
-                             min(CONTROL_NO_PROVIDER_SAMPLE, len(no_provider)))
-    if sample:
-        progress(percent=95, requests=cards.requests_count,
-                 note='Контрольная сверка {} строк по карточкам'.format(len(sample)))
-
-        def check_card(contractor_id):
-            stop()
-            entry = results[contractor_id]
-            try:
-                profile = cards.driver_card(entry.get('park_id'), contractor_id)
-            except (FleetSessionExpired, FleetThrottled):
-                raise
-            except FleetError:
-                return None
-            if profile is None:
-                return None
-            return (contractor_id, entry.get('provider_name') or '',
-                    FleetClient.card_provider(profile))
-
-        for outcome in _run_parallel(cards, sample, check_card, stop=stop):
-            if not outcome:
-                continue
-            contractor_id, listed, card_value = outcome
-            if not card_value and listed:
-                # Карточка молчит там, где список ответил: это «поле не про
-                # него», а не расхождение.
-                continue
-            check['checked'] += 1
-            if card_value == listed:
-                check['matched'] += 1
-            else:
-                check['mismatched'].append({
-                    'contractor_id': contractor_id, 'list': listed, 'card': card_value,
-                })
+    # ── шаг 5: контрольная сверка прямым запросом карточки ───────────────────
+    check = _control_check(cards, results, providers, control_sample, progress, rng,
+                           stop=stop, save=save, cache=card_cache)
 
     # Итоговые числа считаем ПО РЕЗУЛЬТАТУ, а не счётчиками по ходу дела: после
     # перезапуска половина строк приезжает из контрольной точки, и счётчик той
@@ -1371,6 +1344,141 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
              note='Подтверждение по карточкам: проверено {}, поправлено {}'
                   .format(outcome['checked'], len(outcome['fixed'])))
     return outcome
+
+
+def _control_check(cards, results, providers, control_sample, progress, rng, *,
+                   stop=None, save=None, cache=None):
+    """Шаг 5: случайные строки, чей ответ дал фильтр списка, — прямым запросом
+    карточки (первоисточник). Плюс до CONTROL_NO_PROVIDER_SAMPLE сотрудников парка:
+    ярлык «провайдера не бывает» — наше утверждение о чужой системе.
+
+    Расхождение ИСПРАВЛЯЕТ строку: карточка — правда, а держать в файле значение,
+    про которое мы знаем, что оно неверно, ради чистоты статистики нельзя.
+
+    Перезапуск сверку не начинает заново: проверенная строка уносит отметку
+    entry['control'] в контрольную точку, и следующая попытка добирает выборку до
+    размера, а не спрашивает всё снова — 1 000 карточек одной учёткой это ~45 минут,
+    а деплой разрешения не спрашивает. Итог считаем ПО РЕЗУЛЬТАТУ (как finish() у
+    _verify_by_card), а не счётчиками этой попытки.
+    """
+    stop = stop or (lambda: None)
+    save = save or Checkpoint(None)
+    by_name = {provider['name']: provider['id'] for provider in providers}
+
+    def done(kind):
+        return sum(1 for entry in results.values()
+                   if (entry.get('control') or {}).get('kind') == kind)
+
+    population = done('list')
+    sample = []
+    if control_sample:
+        eligible = [contractor_id for contractor_id, entry in results.items()
+                    if entry.get('provider_name') and 'control' not in entry
+                    and entry.get('source') not in CARD_SOURCES]
+        population += len(eligible)
+        need = max(0, int(control_sample) - done('list'))
+        sample += [(contractor_id, 'list')
+                   for contractor_id in rng.sample(eligible, min(need, len(eligible)))]
+        staff = [contractor_id for contractor_id, entry in results.items()
+                 if entry.get('source') == SOURCE_NO_PROVIDER and 'control' not in entry]
+        need = max(0, CONTROL_NO_PROVIDER_SAMPLE - done('staff'))
+        sample += [(contractor_id, 'staff')
+                   for contractor_id in rng.sample(staff, min(need, len(staff)))]
+
+    silent = []
+    if sample:
+        progress(percent=95, requests=cards.requests_count,
+                 note='Контрольная сверка карточками: {} строк'.format(len(sample)))
+
+        def ask(task):
+            contractor_id, kind = task
+            stop()
+            entry = results[contractor_id]
+            try:
+                profile = cards.driver_card(entry.get('park_id'), contractor_id)
+            except (FleetSessionExpired, FleetThrottled):
+                raise
+            except FleetError as error:
+                logging.warning('Провайдер ЭДО: карточка %s… не ответила при контрольной '
+                                'сверке (%s)', contractor_id[:8], str(error)[:80])
+                return contractor_id, kind, False, False, ''
+            if profile is None:
+                return contractor_id, kind, True, False, ''
+            return contractor_id, kind, True, True, FleetClient.card_provider(profile)
+
+        fresh = []
+        fixed = [0]
+        started = time.time()
+
+        def tick(outcome, done_count, total):
+            contractor_id, kind, answered, found, card_value = outcome
+            if not answered:
+                # Не спросили — строка остаётся непроверенной и может попасть в
+                # выборку следующей попытки.
+                silent.append(contractor_id)
+            else:
+                entry = results[contractor_id]
+                listed = entry.get('provider_name') or ''
+                entry['control'] = {'kind': kind, 'listed': listed, 'found': found,
+                                    'card': card_value}
+                if found and card_value and card_value != listed:
+                    fixed[0] += 1
+                    entry['was_provider_name'] = listed
+                    entry['provider_name'] = card_value
+                    entry['provider_id'] = by_name.get(card_value, '')
+                    entry['source'] = SOURCE_CONTROL_FIXED
+                    entry['comment'] = ('Контрольная сверка: фильтр списка показывал «{}», в '
+                                        'карточке «{}» — стоит значение карточки'
+                                        .format(listed or 'провайдера не бывает', card_value))
+                elif found and card_value and kind == 'list' and not entry.get('comment'):
+                    # Видно в файле, какие строки проверены прямым запросом.
+                    entry['comment'] = 'Контрольная сверка: карточка подтвердила'
+                save(rows=[(contractor_id, entry.get('park_id'), entry)])
+                if found:
+                    fresh.append((contractor_id, entry.get('park_id'), card_value))
+            if done_count % PROGRESS_EVERY == 0 or done_count == total:
+                if cache is not None and fresh:
+                    cache.put(list(fresh))
+                    del fresh[:]
+                progress(percent=_percent(done_count, total, low=95, high=97),
+                         requests=cards.requests_count,
+                         note='Контрольная сверка карточками: {} из {}, расхождений {}{}'
+                              .format(done_count, total, fixed[0],
+                                      _pace_note(started, done_count, total)))
+
+        _run_parallel(cards, sample, ask, stop=stop, on_result=tick)
+        if cache is not None and fresh:
+            cache.put(list(fresh))
+
+    counted, mismatched, not_found = 0, [], 0
+    for contractor_id, entry in results.items():
+        control = entry.get('control') or {}
+        if not control:
+            continue
+        if not control.get('found'):
+            not_found += 1
+            continue
+        if not control.get('card') and control.get('listed'):
+            # Карточка молчит там, где список ответил: «поле не про него», а не
+            # расхождение (см. FleetClient.card_provider).
+            continue
+        counted += 1
+        if control.get('card') != control.get('listed'):
+            mismatched.append({'contractor_id': contractor_id, 'list': control.get('listed') or '',
+                               'card': control.get('card') or ''})
+    pairs = Counter((item['list'], item['card']) for item in mismatched)
+    return {
+        'sample': int(control_sample or 0),
+        'population': population,
+        'checked': counted,
+        'matched': counted - len(mismatched),
+        'mismatches': len(mismatched),
+        'mismatched': mismatched[:CONTROL_LIST_LIMIT],
+        'pairs': [{'list': listed, 'card': card, 'count': count}
+                  for (listed, card), count in pairs.most_common(10)],
+        'not_found': not_found,
+        'silent': len(silent),
+    }
 
 
 def _entry_without_provider(contractor_id, info):

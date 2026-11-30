@@ -164,9 +164,19 @@ def finish_job(cursor, job_id, *, file_bytes=None, file_name=None, stats=None,
         )
 
 
+# Итоги выгрузки в СПИСКЕ — без построчных перечней: исправления «Бумажных» и
+# расхождения контрольной сверки нужны файлу и карточке выгрузки (get_job), а не
+# экрану со списком, который опрашивает раздел каждые 5 секунд. 30.11.2026 ответ
+# обзора весил 3,5 МБ, из них 1,7 МБ — 15 694 исправления выгрузки №65. Режем в
+# запросе, а не в Python: так и старые строки не тянут мегабайты из базы.
+LIST_STATS_SQL = "(j.stats #- '{verify,fixed}' #- '{check,mismatched}') AS stats"
+
+
 def list_jobs(cursor, limit=50, offset=0):
     limit = max(1, min(int(limit or 50), 200))
     offset = max(0, int(offset or 0))
+    columns = ', '.join(LIST_STATS_SQL if name == 'stats' else 'j.' + name
+                        for name in JOB_COLUMNS)
     cursor.execute(
         """
         SELECT {columns},
@@ -175,7 +185,7 @@ def list_jobs(cursor, limit=50, offset=0):
           FROM fleet_edm_jobs j
          ORDER BY created_at DESC, id DESC
          LIMIT %s OFFSET %s
-        """.format(columns=', '.join('j.' + name for name in JOB_COLUMNS)),
+        """.format(columns=columns),
         (limit, offset),
     )
     columns = _columns(cursor)
