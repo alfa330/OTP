@@ -1230,8 +1230,9 @@ def test_tez_seed_clears_activation_tabs(env):
 # они обнуляют попытки, и без доли такой водитель стоял в пуле раньше недозвонов. Новые и недозвоны — «другие».
 
 def _drivers(prefix, n):
-    """n выдуманных водителей: ID — 32 hex, номер — 7701<prefix><6 цифр>, 10 поездок, ИИН не нужен."""
-    return [(f'{prefix}{i:04d}'.rjust(32, 'f'), f'7701{prefix}{i:06d}') for i in range(1, n + 1)]
+    """n выдуманных водителей: ID — 32 hex, номер — 7701<префикс числом, 2 цифры><5 цифр>, 10 поездок, ИИН не нужен.
+    Префикс — шестнадцатеричная цифра: буква в номере пропала бы при нормализации, и номера групп склеились бы."""
+    return [(f'{prefix}{i:04d}'.rjust(32, 'f'), f'7701{int(prefix, 16):02d}{i:05d}') for i in range(1, n + 1)]
 
 
 def _upload_drivers(env, *groups):
@@ -1459,3 +1460,93 @@ def test_activation_exports_calls_with_three_tabs_and_drivers_of_the_base(env):
     assert env.svc.activation_base_export(ACT, datetime(2026, 1, 1).date())[:2] == (None, 0)
     assert env.refused(env.svc.activation_base_export, RCC)[:2] == (
         'Выгрузка водителей базы есть только в разделе «Активация водителей»', 409)
+
+
+# ── перезвоны только, когда необработанных не осталось (владелец 30.11.2026) ──────────────────────────────────────
+# «Когда в базе нету уже не обработанных — переход на перезвоны только»; пока недозвоны ждут своего часа, а готовых нет,
+# — «звонить им раньше срока» (сначала те, чей срок ближе; не ближе EARLY_RETRY_MIN_GAP_MIN к прошлому звонку).
+
+def _as_waiting_no_answer(env, group, called_minutes_ago, due_in_minutes):
+    """Недозвон, чей повтор ещё не наступил: звонили called_minutes_ago назад, срок — через due_in_minutes."""
+    for (d, _p), due in zip(group, due_in_minutes):
+        env.q("""
+            UPDATE dial_list_leads SET status = 'in_progress', attempts_total = 1,
+                   last_attempt_at = now() - make_interval(mins => %s), next_call_at = now() + make_interval(mins => %s)
+            WHERE driver_id = %s
+        """, (called_minutes_ago, due, d))
+
+
+def test_activation_early_no_answers_come_before_callbacks(env, caplog):
+    env.enroll(portion_size=5)
+    fresh, waiting, recent, talked = _drivers('a', 3), _drivers('b', 4), _drivers('c', 2), _drivers('d', 6)
+    talked_waiting, held = _drivers('e', 2), _drivers('f', 1)
+    _upload_drivers(env, fresh, waiting, recent, talked, talked_waiting, held)
+    _as_waiting_no_answer(env, waiting, 120, [90, 30, 60, 150])       # сроки: b2 (30), b3 (60), b1 (90), b4 (150)
+    _as_waiting_no_answer(env, recent, 10, [50, 50])                  # звонили 10 мин назад — рано даже «раньше срока»
+    _as_talked_and_returned(env, talked)
+    # С этими уже говорили, их повтор ещё не наступил: «раньше срока» — только для необработанных.
+    _as_talked_and_returned(env, talked_waiting)
+    env.q("UPDATE dial_list_leads SET next_call_at = now() + interval '10 minutes' WHERE driver_id = ANY(%s)",
+          ([d for d, _p in talked_waiting],))
+    # Недозвон с самым близким сроком — в открытой пачке другого оператора: второй раз его не выдают.
+    _as_waiting_no_answer(env, held, 120, [5])
+    _second_operator(env)
+    portion = env.one("INSERT INTO dial_list_portions (operator_id, department_id, size) VALUES (%s, %s, 1) "
+                      "RETURNING id", (SECOND, ACT))[0]
+    env.q("INSERT INTO dial_list_assignments (portion_id, lead_id, operator_id, position) VALUES (%s, %s, %s, 1)",
+          (portion, env.lead(held[0][0]), SECOND))
+    kind = {d: k for k, group in (('fresh', fresh), ('wait', waiting), ('recent', recent), ('talk', talked),
+                                  ('talk_wait', talked_waiting), ('held', held)) for d, _p in group}
+    w = [d for d, _p in waiting]
+
+    # Готовых новых три — пачку добирают два недозвона с ближайшим сроком; повторов нет.
+    with caplog.at_level('INFO', logger='dial_list.service'):
+        got = _issue_drivers(env)
+    assert sorted(kind[d] for d in got) == ['fresh'] * 3 + ['wait'] * 2
+    assert {d for d in got if kind[d] == 'wait'} == {w[1], w[2]}
+    assert any('повторов 0 (доля не больше 5 %), недозвонов раньше срока 2' in r.getMessage() for r in caplog.records)
+
+    # Готовых нет — оставшиеся два недозвона раньше срока; перезвонов всё ещё нет.
+    _close_portion(env)
+    got = _issue_drivers(env)
+    assert sorted(got) == sorted([w[0], w[3]])
+
+    # Необработанных для пачки не осталось (двоим звонили только что) — перезвоны только.
+    _close_portion(env)
+    got = _issue_drivers(env)
+    assert len(got) == 5 and all(kind[d] == 'talk' for d in got)
+    # Звонок «только что», ждущие повтора перезвоны и чужая строка так и не выданы этому оператору.
+    assert not env.q("SELECT 1 FROM dial_list_assignments a JOIN dial_list_leads l ON l.id = a.lead_id "
+                     "WHERE l.driver_id = ANY(%s) AND a.operator_id = %s",
+                     ([d for d, _p in recent + talked_waiting + held], OPERATOR))
+
+
+def test_activation_precheck_asks_about_early_no_answers_too(env):
+    env.enroll(portion_size=5)
+    waiting, talked = _drivers('e', 3), _drivers('f', 4)
+    _upload_drivers(env, waiting, talked)
+    _as_waiting_no_answer(env, waiting, 120, [30, 60, 90])
+    _as_talked_and_returned(env, talked)
+    env.crm.asked.clear()
+    got = _issue_drivers(env)
+    # Пачка — три недозвона раньше срока, и CRM перед выдачей спрошена о них же (а не о голове пула из повторов).
+    assert sorted(got) == sorted(d for d, _p in waiting)
+    asked = {d for kind, *rest in env.crm.asked if kind == 'orders' for d in rest[0]}
+    assert set(got) <= asked
+    assert not asked & {d for d, _p in talked}
+
+
+def test_activation_rows_without_a_call_for_8_hours_go_back(env):
+    env.enroll(portion_size=3)
+    drivers = _drivers('0', 3)
+    _upload_drivers(env, drivers)
+    got = _issue_drivers(env)
+    assert len(got) == 3
+    ctx = env.svc.operator_context(OPERATOR)
+    # Выдано недавно — не трогаем.
+    assert env.svc._release_idle_rows_for(ctx, force=True) == 0
+    env.q("UPDATE dial_list_assignments SET created_at = now() - interval '9 hours'")
+    assert env.svc._release_idle_rows_for(ctx, force=True) == 3
+    assert env.q("SELECT 1 FROM dial_list_assignments WHERE state = 'issued'") == []
+    # Водители снова в общем списке — следующая пачка их берёт.
+    assert sorted(_issue_drivers(env)) == sorted(got)

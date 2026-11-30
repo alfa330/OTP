@@ -851,6 +851,17 @@ ACTIVATION_DEFAULT_SETTINGS = {
 # каждым «Ещё».
 IDLE_ROW_RELEASE_HOURS = 8
 IDLE_ROW_SWEEP_SEC = 300
+# «Активация водителей» — то же правило (владелец, 30.11.2026: «Да, через 8 часов»): 103 новых водителя с 27–28.11 лежали в
+# пачках у шести операторов, которые им не звонили, и другим их было не дать. У Тез — нет: свои сроки перезвона.
+IDLE_RELEASE_PROFILES = (PROFILE_REMOTE_CC, PROFILE_ACTIVATION)
+# «Активация водителей»: недозвоны раньше срока (владелец, 30.11.2026: «когда в базе нету уже не обработанных, нужно, чтобы
+# был переход на перезвоны только»; пока недозвоны ждут своего часа, а готовых нет, — «звонить им раньше срока»).
+# Необработанный — водитель, с которым ещё не говорили и у которого остались попытки. Выдача берёт сначала готовых, не
+# хватает — недозвоны, чей повтор ещё не наступил (сначала те, чей срок ближе), и только когда необработанных для пачки
+# нет вовсе — перезвоны (доля повторов — от всех необработанных пачки). Не раньше EARLY_RETRY_MIN_GAP_MIN после прошлого
+# звонка: иначе при пустом пуле один водитель получал бы три звонка за пять минут от разных операторов.
+EARLY_RETRY_PROFILES = (PROFILE_ACTIVATION,)
+EARLY_RETRY_MIN_GAP_MIN = 30
 # Итог с датой (dial_list_outcomes.due_kind): 'callback' — «Перезвонить» (дата и время перезвона),
 # 'online' — «Согласен выйти на линию» (когда выйдет); '' — без даты. Итог с датой всегда
 # «перезвонить» (requeue): водитель ждёт своего срока, а не уходит в «обработанные».
@@ -6441,6 +6452,30 @@ class DialListService:
     _POOL_SPLIT_SQL = _POOL_SQL.replace("SELECT l.id", "SELECT " + _POOL_KEY_COLUMNS + "{extra}", 1).replace(
         "        ORDER BY", "          AND l.answered_at IS {answered}\n        ORDER BY", 1)
     _PRECHECK_EXTRA_COLUMNS = ", l.iin, l.period, l.sign_checked_at, l.sign_error"
+    # Недозвоны раньше срока («Активация водителей», EARLY_RETRY_PROFILES): необработанные (answered_at пуст, попытки
+    # остались), свободные (не в чьей-то открытой выдаче), по месяцу, отметкам файлов и закреплениям — как пул оператора
+    # (pins.pool_sql), но повтор ещё НЕ наступил (то, что пул _POOL_READY_SQL пропускает по времени), и прошлый звонок не
+    # ближе %(gap)s минут. Сначала те, чей срок ближе. Колонки — как у _POOL_SPLIT_SQL (pool_order_key + {extra}).
+    _POOL_EARLY_SQL = """
+        SELECT """ + _POOL_KEY_COLUMNS + """{extra}
+        FROM dial_list_leads l
+        WHERE l.department_id = %(department_id)s
+          AND l.period = %(period)s
+          AND l.status IN ('new', 'in_progress')
+          AND l.signed_at IS NULL
+          AND l.sign_status <> 'processing'
+          AND l.answered_at IS NULL
+          AND l.attempts_total < %(max_attempts)s
+          AND NOT EXISTS (SELECT 1 FROM dial_list_assignments a
+                          WHERE a.lead_id = l.id AND a.state = 'issued')
+          AND l.last_attempt_at IS NOT NULL
+          AND l.last_attempt_at < CURRENT_TIMESTAMP - make_interval(mins => %(gap)s)
+          AND (l.last_attempt_at >= CURRENT_TIMESTAMP - make_interval(hours => %(retry_hours)s)
+               OR l.next_call_at > CURRENT_TIMESTAMP)
+          AND """ + pins.pool_sql("l", "%(operator)s") + """
+        ORDER BY l.next_call_at ASC NULLS LAST, l.last_attempt_at ASC, l.created_at ASC
+        LIMIT %(limit)s {lock}
+    """
 
     # ------------------------------------------------------------ оператор
     def operator_context(self, user_id):
@@ -7799,13 +7834,14 @@ class DialListService:
                         cur.execute("UPDATE dial_list_portions SET closed_at = CURRENT_TIMESTAMP WHERE id = %s",
                                     (portion["id"],))
                     repeats = None
+                    early = 0
                     if self._repeat_share(ctx) >= REPEAT_SHARE_OFF:
                         cur.execute(self._POOL_SQL.format(lock="FOR UPDATE SKIP LOCKED"), (
                             ctx["department_id"], settings["_period"], settings["retry_after_hours"],
                             settings["max_attempts"], ctx["user_id"], ctx["user_id"], settings["portion_size"]))
                         lead_ids = [str(r[0]) for r in cur.fetchall()]
                     else:
-                        lead_ids, repeats = self._claim_with_repeat_share(cur, ctx)
+                        lead_ids, repeats, early = self._claim_with_repeat_share(cur, ctx)
                     if not lead_ids:
                         raise DialListError("Список пуст: водителей для обзвона сейчас нет", 404)
                     cur.execute("""
@@ -7827,8 +7863,9 @@ class DialListService:
                     raise
                 log.warning("dial_list: выдача оператору %s встретила взаимную блокировку — повторяем",
                             ctx["user_id"])
-        log.info("dial_list: оператору %s выдано %d строк (порция %s)%s%s", ctx["user_id"], len(lead_ids), portion_id,
+        log.info("dial_list: оператору %s выдано %d строк (порция %s)%s%s%s", ctx["user_id"], len(lead_ids), portion_id,
                  "" if repeats is None else f", повторов {repeats} (доля не больше {self._repeat_share(ctx)} %)",
+                 f", недозвонов раньше срока {early}" if early else "",
                  f", из прошлой выдачи переехало {len(carried)} — ждут исхода от АТС" if carried else "")
         return self.get_state(user_id, phone_version=phone_version, **qr_state_kw(qr_granted))
 
@@ -7899,7 +7936,7 @@ class DialListService:
         не чаще IDLE_ROW_SWEEP_SEC на отдел (состояние телефона спрашивают каждые несколько секунд), force — сейчас
         же («Ещё»). Сбой не мешает тому, ради чего вызвали: в журнал и дальше."""
         settings = ctx.get("settings") or {}
-        if str(settings.get("profile") or "").strip().lower() != PROFILE_REMOTE_CC:
+        if str(settings.get("profile") or "").strip().lower() not in IDLE_RELEASE_PROFILES:
             return 0
         department_id = int(ctx["department_id"])
         now = time.monotonic()
@@ -7935,20 +7972,50 @@ class DialListService:
                      settings["max_attempts"], ctx["user_id"], ctx["user_id"], int(limit)))
         return cur.fetchall()
 
+    @staticmethod
+    def _early_retry(ctx):
+        """Добирать ли пачку недозвонами раньше срока (EARLY_RETRY_PROFILES — «Активация водителей»)."""
+        return str((ctx.get("settings") or {}).get("profile") or "").strip().lower() in EARLY_RETRY_PROFILES
+
+    def _pool_early(self, cur, ctx, limit, lock="", extra=""):
+        """Недозвоны раньше срока (_POOL_EARLY_SQL), не больше limit, в транзакции вызывающего."""
+        if limit <= 0:
+            return []
+        settings = ctx["settings"]
+        cur.execute(self._POOL_EARLY_SQL.format(lock=lock, extra=extra), {
+            "department_id": ctx["department_id"], "period": settings["_period"],
+            "max_attempts": settings["max_attempts"], "retry_hours": settings["retry_after_hours"],
+            "gap": EARLY_RETRY_MIN_GAP_MIN, "operator": ctx["user_id"], "limit": int(limit)})
+        return cur.fetchall()
+
+    def _pool_others(self, cur, ctx, limit, lock="", extra=""):
+        """Водители, с которыми ещё не говорили, для пачки на limit строк: готовые (пул), а у «Активации», если их не
+        хватает, — недозвоны раньше срока (_pool_early). Порядок — готовые первыми."""
+        others = self._pool_part(cur, ctx, False, limit, lock=lock, extra=extra)
+        if len(others) < limit and self._early_retry(ctx):
+            others = list(others) + list(self._pool_early(cur, ctx, limit - len(others), lock=lock, extra=extra))
+        return others
+
     def _claim_with_repeat_share(self, cur, ctx):
-        """Строки новой пачки при доле повторов меньше 100 %: сначала водители, с которыми ещё не говорили, затем
-        повторы — сколько позволяет repeat_quota (других нет вовсе — повторами до полной пачки). Обе выборки под
-        FOR UPDATE SKIP LOCKED, как у _POOL_SQL. Возвращает (id водителей в порядке пула, сколько среди них повторов)."""
+        """Строки новой пачки при доле повторов меньше 100 %: сначала водители, с которыми ещё не говорили (у «Активации»
+        — и недозвоны раньше срока, _pool_others), затем повторы — сколько позволяет repeat_quota (других нет вовсе —
+        повторами до полной пачки). Выборки под FOR UPDATE SKIP LOCKED, как у _POOL_SQL. Возвращает (id водителей в
+        порядке пула, сколько среди них повторов, сколько недозвонов раньше срока)."""
         size = int(ctx["settings"]["portion_size"])
         share = self._repeat_share(ctx)
         lock = "FOR UPDATE SKIP LOCKED"
-        others = self._pool_part(cur, ctx, False, size, lock=lock)
+        ready = self._pool_part(cur, ctx, False, size, lock=lock)
+        early = (self._pool_early(cur, ctx, size - len(ready), lock=lock)
+                 if len(ready) < size and self._early_retry(ctx) else [])
+        others = list(ready) + list(early)
         quota = repeat_quota(size, len(others), share)
         repeats = self._pool_part(cur, ctx, True, size if quota is None else quota, lock=lock)
         chosen = compose_portion(others, repeats, size, share, ctx["user_id"])
         repeat_ids = {str(r[0]) for r in repeats}
+        early_ids = {str(r[0]) for r in early}
         lead_ids = [str(r[0]) for r in chosen]
-        return lead_ids, sum(1 for lead_id in lead_ids if lead_id in repeat_ids)
+        return (lead_ids, sum(1 for lead_id in lead_ids if lead_id in repeat_ids),
+                sum(1 for lead_id in lead_ids if lead_id in early_ids))
 
     def _precheck_candidates(self, cur, ctx, size, limit):
         """Кандидаты проверки перед «Ещё» при доле повторов меньше 100 % — подписания (удалённый КЦ) и поездок
@@ -7957,7 +8024,7 @@ class DialListService:
         sign_checked_at, sign_error), как у _POOL_CANDIDATES_SQL. Без блокировки."""
         share = self._repeat_share(ctx)
         extra = self._PRECHECK_EXTRA_COLUMNS
-        others = self._pool_part(cur, ctx, False, limit, extra=extra)
+        others = self._pool_others(cur, ctx, limit, extra=extra)
         repeats = self._pool_part(cur, ctx, True, limit, extra=extra)
         rows = compose_portion(others, repeats, limit, share, ctx["user_id"])
         head = {str(r[0]) for r in compose_portion(others, repeats, size, share, ctx["user_id"])}
