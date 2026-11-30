@@ -22912,6 +22912,54 @@ app.register_blueprint(build_sip_config_blueprint(
 
 
 
+def _phone_transfer_directions():
+    """{user_id: 'ОП' | 'ТП'} — направление сотрудника Тез КЦ по модели расчёта (состав табло Тез): строка перевода
+    звонка помечена им (#469, п. 9 — перевод из автообзвона на ТП). Сбой или не Тез — пусто."""
+    try:
+        people = _tez_wallboard_people()
+    except Exception:
+        logging.exception("Перевод звонка: состав Тез КЦ не прочитан — без разметки ОП/ТП")
+        return {}
+    out = {}
+    for key, label in (('op', 'ОП'), ('tp', 'ТП')):
+        for row in people.get(key) or []:
+            if row.get('id') is not None:
+                out[int(row['id'])] = label
+    return out
+
+
+@app.route('/api/operator/transfer_targets', methods=['GET', 'OPTIONS'])
+@require_api_key
+def operator_transfer_targets_endpoint():
+    """Коллеги для перевода звонка из iCORE Phone (#365, #469 п. 9): сотрудники с внутренним номером на той же АТС, что
+    и линия оператора, с живым статусом телефона — свободные сверху; у Тез КЦ — направление ОП / ТП. Сам перевод делает
+    телефон (SIP-перевод на внутренний номер). Описание — phone_transfer/__init__.py."""
+    if request.method == 'OPTIONS':
+        return _build_cors_preflight_response()
+    try:
+        requester_id, requester, auth_error = _get_authenticated_requester()
+        if auth_error:
+            message, status_code = auth_error
+            return jsonify({"error": message}), status_code
+        from phone_transfer import build_targets, list_colleagues
+        # Линия — та, на которой телефон зарегистрирован сейчас (сидящий на линии другого отдела — её АТС).
+        account = _dial_list_line_account(requester_id) or db.get_user_sip_account(requester_id)
+        provider = account.get("provider") or 'asterisk'
+        server = (account.get("main") or {}).get("server") or ''
+        with db._get_cursor() as cursor:
+            colleagues = list_colleagues(cursor, requester_id, provider, server)
+        try:
+            live = db.get_operator_live_statuses([row[0] for row in colleagues])
+        except Exception:
+            logging.exception("Перевод звонка: живые статусы не прочитаны — без них")
+            live = {}
+        targets = build_targets(colleagues, live, _phone_transfer_directions() if colleagues else {})
+        return jsonify({"status": "success", "targets": targets}), 200
+    except Exception as e:
+        logging.error(f"Error in operator transfer_targets: {e}", exc_info=True)
+        return jsonify({"error": "Internal server error"}), 500
+
+
 @app.route('/api/operator/sip_settings', methods=['GET', 'OPTIONS'])
 @require_api_key
 def operator_sip_settings_endpoint():

@@ -8,7 +8,14 @@ import { recoverFromStaleBundle } from '../staleBundleRecovery';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import '../styles.css';
+import { applyDarkTheme } from '../utils/darkTheme';
 import TezCallsEmbed from './TezCallsEmbed';
+
+// Тёмная тема iCORE Phone (#469): телефон в тёмной теме открывает страницу с ?theme=dark — тот же тёмный слой, что у
+// портала (src/theme-dark.css). Экран журнала просмотрен в нём глазами; остальные встроенные страницы его не берут.
+if (new URLSearchParams(window.location.search).get('theme') === 'dark') {
+    applyDarkTheme(true);
+}
 
 class CallsErrorBoundary extends React.Component {
     state = { error: null };
