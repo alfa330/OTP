@@ -1443,6 +1443,9 @@ def _validate_authenticated_identity_header():
     embed_refusal = wazzup_embed_auth.scope_refusal(getattr(g, 'auth_scope', None), request.path)
     if embed_refusal:
         return jsonify({"error": embed_refusal, "code": "EMBED_SCOPE"}), 403
+    video_refusal = video_tts_scope.scope_refusal(getattr(g, 'auth_scope', None), request.path)
+    if video_refusal:
+        return jsonify({"error": video_refusal, "code": "VIDEO_TTS_SCOPE"}), 403
 
     original_header = _get_original_request_user_id_header()
     if not original_header:
@@ -4620,6 +4623,10 @@ def enforce_embed_session_scope():
     refusal = wazzup_embed_auth.scope_refusal(getattr(g, 'auth_scope', None), request.path)
     if refusal and request.method != 'OPTIONS':
         return jsonify({"error": refusal, "code": "EMBED_SCOPE"}), 403
+    # Сессия MCP «Видеоролики» — только озвучка роликов (video_tts/scope.py).
+    refusal = video_tts_scope.scope_refusal(getattr(g, 'auth_scope', None), request.path)
+    if refusal and request.method != 'OPTIONS':
+        return jsonify({"error": refusal, "code": "VIDEO_TTS_SCOPE"}), 403
     return None
 
 
@@ -8841,6 +8848,7 @@ from wazzup import syntony as wazzup_syntony  # noqa: E402
 from wazzup import voice as wazzup_voice  # noqa: E402
 from wazzup.pilot import build_pilot_blueprint  # noqa: E402
 from wazzup import embed_auth as wazzup_embed_auth  # noqa: E402
+from video_tts import scope as video_tts_scope  # noqa: E402
 
 # Обработка чатов (отправка, живые обновления, заметки, вложения). Гард — тот
 # же, что у ленты: пройти его мало, право писать решает _wazzup_chat_access.
@@ -8929,6 +8937,49 @@ app.register_blueprint(wazzup_embed_auth.build_embed_blueprint(
     load_user=lambda user_id: db.get_user(id=user_id),
     issue_session=_issue_embed_session_response, client_ip=_client_ip,
 ))
+
+
+def _issue_video_tts_session(user_id, client):
+    """Сессия MCP «Видеоролики» (video_tts/): обычная сессия портала — видна и отзывается в «Сессиях»,
+    гаснет при увольнении и «Выйти везде», — но со scope video_tts: только озвучка роликов. Без кук: MCP
+    живёт на токенах. Подпись клиента — вместо User-Agent, чтобы в «Сессиях» было видно, что это MCP."""
+    user = db.get_user(id=int(user_id))
+    if not user or str(user[11] or '').strip().lower() in ('fired', 'dismissal'):
+        raise PermissionError('user inactive')
+    session_id = str(uuid.uuid4())
+    scope = video_tts_scope.SCOPE
+    access_token = _build_access_token(user, session_id, scope=scope)
+    refresh_token = _build_refresh_token(user[0], session_id, scope=scope)
+    db.create_user_session(
+        session_id=session_id,
+        user_id=user[0],
+        refresh_token_hash=_hash_token(refresh_token),
+        expires_at=datetime.utcnow() + timedelta(days=JWT_REFRESH_TOKEN_DAYS),
+        user_agent=client,
+        ip_address=_client_ip()
+    )
+    return {'session_id': session_id, 'access_token': access_token, 'refresh_token': refresh_token,
+            'user': {'id': int(user[0]), 'name': user[2]}}
+
+
+# Озвучка роликов для MCP «Видеоролики iCORE» (video_tts/): вход MCP кодом, подтверждённым в портале; доступ
+# выдаёт суперадмин («Сессии» → «Видеоролики»), лимит 1 $ в день на человека. Схема — своей транзакцией, сбой не
+# роняет приложение (ручки ответят 503).
+try:
+    from video_tts import schema as _video_tts_schema  # noqa: E402
+    from video_tts.routes import build_video_tts_blueprints  # noqa: E402
+    from voice_trainer.env_local import env as _video_tts_env  # noqa: E402
+
+    _video_tts_schema.ensure_schema(db)
+    for _video_tts_bp in build_video_tts_blueprints(
+            db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+            env=_video_tts_env, client_ip=_client_ip, issue_session=_issue_video_tts_session,
+            revoke_session=lambda session_id, user_id: db.revoke_user_session(session_id=session_id, user_id=user_id),
+            is_super_admin_role=_is_super_admin_role, portal_base_url=TASK_WEB_APP_BASE_URL):
+        app.register_blueprint(_video_tts_bp)
+    logging.info("Озвучка роликов: Blueprint подключён на /api/video-tts и /api/admin/video-tts")
+except Exception:
+    logging.exception("Озвучка роликов: Blueprint НЕ подключён")
 # Карточка водителя в чатах Верификаторов: свой поток пишет её поля в сделку
 # amoCRM этого чата (wazzup/driver_cards_sync.py), не занимая общий пул бота.
 from wazzup import driver_cards_sync as wazzup_driver_cards_sync  # noqa: E402

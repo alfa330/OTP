@@ -11,6 +11,7 @@ import pytest
 from flask import Flask, g, jsonify, request
 
 from tests.test_wazzup_chat_access import BOT_SOURCE, _load
+from video_tts import scope as video_tts_scope
 from wazzup import embed_auth
 
 # Подпись тут не проверяется — только поля токена; PyJWT для этого не нужен.
@@ -59,7 +60,7 @@ def test_scope_survives_refresh_and_reaches_the_request():
 
 def test_window_session_is_refused_outside_chats_with_403_not_401():
     ns = _load(('enforce_embed_session_scope',), {
-        'wazzup_embed_auth': embed_auth, 'g': g, 'jsonify': jsonify,
+        'wazzup_embed_auth': embed_auth, 'video_tts_scope': video_tts_scope, 'g': g, 'jsonify': jsonify,
         'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn)})
     app = Flask(__name__)
     for path, scope, expected in (('/api/admin/users', embed_auth.SCOPE, 403), ('/api/wazzup/chats', embed_auth.SCOPE, None),

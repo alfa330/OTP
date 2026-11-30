@@ -45,7 +45,9 @@ export function parseUserAgent(ua) {
     else if (/chromeos|cros/.test(u)) os = 'ChromeOS';
 
     let browser = '—';
-    if (/edg\/|edge\//.test(u)) browser = 'Edge';
+    // Сессия MCP «Видеоролики iCORE» (video_tts/): только озвучка роликов из Claude.
+    if (/icore-video-mcp/.test(u)) browser = 'MCP «Видеоролики»';
+    else if (/edg\/|edge\//.test(u)) browser = 'Edge';
     else if (/opr\/|opera/.test(u)) browser = 'Opera';
     else if (/yabrowser/.test(u)) browser = 'Яндекс';
     else if (/firefox\//.test(u)) browser = 'Firefox';

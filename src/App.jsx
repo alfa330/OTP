@@ -286,6 +286,8 @@ const UserEditModal = lazyWithRetry(() => import('./components/modals/UserEditMo
 const SessionUserModal = lazyWithRetry(() => import('./components/sessions/SessionUserModal'));
 const SessionsMobileView = lazyWithRetry(() => import('./components/sessions/SessionsMobileView'));
 const PartnerKeysPanel = lazyWithRetry(() => import('./components/partner_keys/PartnerKeysPanel'));
+/* Вкладка «Видеоролики» раздела «Сессии»: кому суперадмин открыл озвучку роликов MCP (video_tts/). */
+const VideoTtsAccessPanel = lazyWithRetry(() => import('./components/videoTts/VideoTtsAccessPanel'));
 const RegContestCeremony = lazyWithRetry(() => import('./components/contests/RegContestCeremony'));
 const EmployeesMobileView = lazyWithRetry(() => import('./components/employees/EmployeesMobileView'));
 const EmployeeCardPage = lazyWithRetry(() => import('./components/employees/EmployeeCardPage'));
@@ -399,6 +401,10 @@ const PinnedTaskWidget = (props) => (
         <PinnedTaskWidgetLazy {...props} />
     </Suspense>
 );
+/* «Разрешить вход» MCP «Видеоролики iCORE» (video_tts/): MCP открывает портал адресом ?mcp_login=КОД.
+   Модуль приезжает только по такому адресу; метку окно снимает само. */
+const McpLoginPromptLazy = lazyWithRetry(() => import('./components/videoTts/McpLoginPrompt'));
+const MCP_LOGIN_AT_START = typeof window !== 'undefined' && /[?&]mcp_login=/.test(window.location.search || '');
 
 
 if (typeof window !== 'undefined') {
@@ -43981,12 +43987,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
         // остальным админам виден как раньше.
         const [panelTab, setPanelTab] = React.useState('sessions');
         const showKeys = Boolean(canManageKeys) && panelTab === 'keys';
+        const showVideo = Boolean(canManageKeys) && panelTab === 'video';
         const tabsBar = canManageKeys ? (
             <IosSegmented
                 ariaLabel="Раздел"
                 value={panelTab}
                 onChange={setPanelTab}
-                options={[{ value: 'sessions', label: 'Сессии' }, { value: 'keys', label: 'Ключи' }]}
+                options={[{ value: 'sessions', label: 'Сессии' }, { value: 'keys', label: 'Ключи' },
+                    { value: 'video', label: 'Видеоролики' }]}
             />
         ) : null;
 
@@ -44432,6 +44440,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     {tabsBar}
                     <Suspense fallback={null}>
                         <PartnerKeysPanel base={API_BASE_URL} headers={apiHeaders || {}} formatDate={formatDate} />
+                    </Suspense>
+                </div>
+            );
+        }
+
+        if (showVideo) {
+            return (
+                <div className={isMobileShell ? 'space-y-4 px-4 pb-6 pt-3' : 'space-y-4'}>
+                    {tabsBar}
+                    <Suspense fallback={null}>
+                        <VideoTtsAccessPanel base={API_BASE_URL} headers={apiHeaders || {}} formatDate={formatDate} />
                     </Suspense>
                 </div>
             );
@@ -66095,6 +66114,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             onSelectTask={handlePinTask}
                             onStateChange={setPinnedTaskWidgetState}
                         />
+                    )}
+
+                    {MCP_LOGIN_AT_START && (
+                        <Suspense fallback={null}>
+                            <McpLoginPromptLazy />
+                        </Suspense>
                     )}
 
                     {showSensitiveQrModal && (

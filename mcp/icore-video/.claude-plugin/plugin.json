@@ -1,0 +1,15 @@
+{
+  "name": "icore-video",
+  "version": "0.1.0",
+  "description": "Обучающие видеоролики с озвучкой через портал iCORE: вход своей учёткой (без пароля в чате), выбор из нескольких голосов, доступ выдаёт суперадмин, лимит $1 в день.",
+  "author": {
+    "name": "iCORE"
+  },
+  "keywords": ["video", "tts", "icore", "обучение"],
+  "mcpServers": {
+    "icore-video": {
+      "command": "uvx",
+      "args": ["--from", "${CLAUDE_PLUGIN_ROOT}", "icore-video-mcp"]
+    }
+  }
+}
