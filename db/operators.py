@@ -500,6 +500,7 @@ class OperatorsMixin:
                     (SELECT COUNT(*) FROM calls
                       WHERE operator_id = %s AND month = %s AND is_draft = FALSE
                         AND survey_response_id IS NULL
+                        AND ai_subject_kind IS NULL
                         AND """ + not_test_calls + """) AS call_count,
                     (SELECT AVG(score) FROM calls
                       WHERE operator_id = %s AND month = %s AND is_draft = FALSE
@@ -702,7 +703,8 @@ class OperatorsMixin:
             params.append(normalized_ids)
 
         # call_count — только прослушанные звонки: оценка «Тестирование знаний»
-        # даёт средний балл, но плана по звонкам не закрывает.
+        # и оценка ИИ в качестве (SZOV-7) дают средний балл, но плана по звонкам
+        # не закрывают. ai_count — сколько в среднем оценок ИИ.
         query = f"""
             WITH latest_calls AS (
                 SELECT DISTINCT ON (operator_id, phone_number, month, appeal_date)
@@ -711,7 +713,8 @@ class OperatorsMixin:
                     month,
                     appeal_date,
                     score,
-                    survey_response_id
+                    survey_response_id,
+                    ai_subject_kind
                 FROM calls
                 WHERE {filter_clause}
                 ORDER BY operator_id, phone_number, month, appeal_date, created_at DESC, id DESC
@@ -720,8 +723,9 @@ class OperatorsMixin:
                 SELECT
                     operator_id,
                     COUNT(*) AS evaluation_row_count,
-                    COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL) AS call_count,
-                    AVG(score)::float AS avg_score
+                    COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL AND ai_subject_kind IS NULL) AS call_count,
+                    AVG(score)::float AS avg_score,
+                    COUNT(*) FILTER (WHERE score IS NOT NULL AND ai_subject_kind IS NOT NULL) AS ai_count
                 FROM latest_calls
                 GROUP BY operator_id
             )
@@ -729,7 +733,8 @@ class OperatorsMixin:
                 operator_id,
                 call_count,
                 avg_score,
-                evaluation_row_count
+                evaluation_row_count,
+                ai_count
             FROM call_aggregates ca
         """
 
@@ -738,7 +743,8 @@ class OperatorsMixin:
             rows = cursor.fetchall()
 
         result = {}
-        for operator_id, call_count, avg_score, evaluation_row_count in rows:
+        for row in rows:
+            operator_id, call_count, avg_score, evaluation_row_count = row[:4]
             op_id = int(operator_id)
             evaluation_rows = int(evaluation_row_count or 0)
             avg_score_raw = float(avg_score) if avg_score is not None else None
@@ -747,7 +753,8 @@ class OperatorsMixin:
                 "avg_score": round(avg_score_raw, 2) if avg_score_raw is not None else None,
                 "avg_score_raw": avg_score_raw,
                 "evaluation_row_count": evaluation_rows,
-                "has_evaluation_data": evaluation_rows > 0
+                "has_evaluation_data": evaluation_rows > 0,
+                "ai_count": int(row[4] or 0) if len(row) > 4 else 0,
             }
         return result
 
@@ -803,16 +810,18 @@ class OperatorsMixin:
                     month,
                     appeal_date,
                     score,
-                    survey_response_id
+                    survey_response_id,
+                    ai_subject_kind
                 FROM calls
                 WHERE {filter_clause}
                 ORDER BY operator_id, phone_number, month, appeal_date, created_at DESC, id DESC
             )
             SELECT
                 operator_id,
-                COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL) AS call_count,
+                COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL AND ai_subject_kind IS NULL) AS call_count,
                 AVG(score)::float AS avg_score,
-                COUNT(*) AS evaluation_row_count
+                COUNT(*) AS evaluation_row_count,
+                COUNT(*) FILTER (WHERE score IS NOT NULL AND ai_subject_kind IS NOT NULL) AS ai_count
             FROM latest_calls
             GROUP BY operator_id
         """
@@ -822,7 +831,8 @@ class OperatorsMixin:
             rows = cursor.fetchall()
 
         result = {}
-        for operator_id, call_count, avg_score, evaluation_row_count in rows:
+        for row in rows:
+            operator_id, call_count, avg_score, evaluation_row_count = row[:4]
             evaluation_rows = int(evaluation_row_count or 0)
             avg_score_raw = float(avg_score) if avg_score is not None else None
             result[int(operator_id)] = {
@@ -830,7 +840,8 @@ class OperatorsMixin:
                 "avg_score": round(avg_score_raw, 2) if avg_score_raw is not None else None,
                 "avg_score_raw": avg_score_raw,
                 "evaluation_row_count": evaluation_rows,
-                "has_evaluation_data": evaluation_rows > 0
+                "has_evaluation_data": evaluation_rows > 0,
+                "ai_count": int(row[4] or 0) if len(row) > 4 else 0,
             }
         return result
 
@@ -940,11 +951,12 @@ class OperatorsMixin:
         ),
         counts AS (
             -- считаем количество последних версий звонков по оператору;
-            -- оценка «Тестирование знаний» звонком не считается
+            -- оценка «Тестирование знаний» и оценка ИИ в качестве (SZOV-7)
+            -- звонком не считаются, в средний балл входят
             SELECT
                 operator_id,
                 COUNT(*) AS evaluation_row_count,
-                COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL) AS call_count,
+                COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL AND ai_subject_kind IS NULL) AS call_count,
                 AVG(score)::float AS avg_score
             FROM latest_calls
             GROUP BY operator_id

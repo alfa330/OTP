@@ -253,6 +253,8 @@ class CallsMixin:
                     FROM calls c
                     JOIN users u ON u.id = c.operator_id
                     WHERE c.is_draft = FALSE AND u.department_id IS NOT NULL
+                      -- Оценка ИИ в качестве (SZOV-7) — не «слушают звонки».
+                      AND c.ai_subject_kind IS NULL
                     UNION
                     SELECT u.department_id
                     FROM imported_calls ic
@@ -489,6 +491,20 @@ class CallsMixin:
                 }
             return None
 
+    @staticmethod
+    def _audio_path_referenced(cursor, path) -> bool:
+        """Запись ещё нужна: на неё ссылается строка журнала или звонок АТС.
+
+        Запись звонка из АТС общая у строки imported_calls, черновика по нему и
+        строки оценки ИИ этого разговора (SZOV-7), поэтому «заменили у черновика»
+        ещё не значит «ничья». Правило то же, что у удаления звонка из пула
+        (delete_draft_evaluation): точное совпадение пути."""
+        cursor.execute("""SELECT EXISTS (SELECT 1 FROM calls WHERE audio_path = %s)
+                              OR EXISTS (SELECT 1 FROM imported_calls WHERE audio_path = %s)""",
+                       (path, path))
+        row = cursor.fetchone()
+        return bool(row and row[0])
+
     def add_call_evaluation(self,
                             evaluator_id,
                             operator_id,
@@ -618,8 +634,10 @@ class CallsMixin:
                     AND is_draft = TRUE
                     
                     UNION ALL
-                    
-                    -- Проверка на существующую оценку (не черновик)
+
+                    -- Проверка на существующую оценку (не черновик). Строка ИИ
+                    -- (SZOV-7) сюда не попадает: черновик человека правил бы её на
+                    -- месте, и оценка человека осталась бы с пометкой ИИ.
                     SELECT id, NULL AS audio_path, TRUE AS is_existing_eval, created_at
                     FROM calls
                     WHERE operator_id = %s
@@ -627,6 +645,7 @@ class CallsMixin:
                     AND phone_number = %s
                     AND appeal_date IS NOT DISTINCT FROM %s::timestamp
                     AND is_draft = FALSE
+                    AND ai_subject_kind IS NULL
                 )
                 SELECT id, audio_path, is_existing_eval
                 FROM existing_data
@@ -662,7 +681,7 @@ class CallsMixin:
                             chat_quotes = COALESCE(%s::jsonb, chat_quotes),
                             call_end_party = %s,
                             imported_call_id = %s
-                        WHERE id = %s
+                        WHERE id = %s AND ai_subject_kind IS NULL
                         RETURNING id
                     """, (
                         phone_number, score, comment, bool(comment_visible_to_operator),
@@ -678,8 +697,11 @@ class CallsMixin:
                     ))
                     call_id = cursor.fetchone()[0]
 
-                    # Удаляем старый аудиофайл если он был заменен
-                    if old_audio_path and audio_path and old_audio_path != audio_path:
+                    # Удаляем старый аудиофайл если он был заменен — только ничей:
+                    # запись звонка АТС общая у черновика, строки АТС и оценки ИИ
+                    # этого звонка (SZOV-7), и удалить её значило бы оставить их без звука.
+                    if old_audio_path and audio_path and old_audio_path != audio_path \
+                            and not self._audio_path_referenced(cursor, old_audio_path):
                         try:
                             bucket_name = os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET')
                             client = get_gcs_client()
@@ -739,6 +761,35 @@ class CallsMixin:
                     if chat_quotes_json is None and prev_chat[1]:
                         chat_quotes_json = json.dumps(prev_chat[1])
 
+            # Разговор уже оценил ИИ и его оценка лежит в журнале (SZOV-7, строка с
+            # пометкой ИИ): оценка человека того же звонка или переписки — переоценка
+            # этой строки, с её ключом журнала. «Случайный чат» строит ключ иначе, чем
+            # оценка ИИ (месяц экрана, начало заявки), и без этого обе оценки разговора
+            # считались бы в качестве; так последней версией становится человек.
+            if not is_correction and not is_draft and (
+                    linked_imported_call_id or c2d_snapshot_id is not None):
+                cursor.execute("""
+                    SELECT id, phone_number, month,
+                           TO_CHAR(appeal_date, 'YYYY-MM-DD"T"HH24:MI:SS')
+                      FROM calls
+                     WHERE ai_subject_kind IS NOT NULL AND operator_id = %s
+                       AND ((%s::int IS NOT NULL AND imported_call_id = %s::int)
+                         OR (%s::int IS NOT NULL AND c2d_snapshot_id = %s::int))
+                     ORDER BY created_at DESC, id DESC
+                     LIMIT 1
+                """, (
+                    operator_id,
+                    linked_imported_call_id, linked_imported_call_id,
+                    int(c2d_snapshot_id) if c2d_snapshot_id is not None else None,
+                    int(c2d_snapshot_id) if c2d_snapshot_id is not None else None,
+                ))
+                ai_row = cursor.fetchone()
+                if ai_row:
+                    is_correction = True
+                    previous_version_id = ai_row[0]
+                    phone_number, month = ai_row[1], ai_row[2]
+                    appeal_date = ai_row[3]
+
             # Создаем новую запись (для новой оценки, переоценки или если нет черновика)
             cursor.execute("""
                 INSERT INTO calls (
@@ -760,8 +811,9 @@ class CallsMixin:
             ))
             call_id = cursor.fetchone()[0]
 
-            # Удаляем старый аудиофайл, если он был заменен
-            if old_audio_path and audio_path and old_audio_path != audio_path:
+            # Удаляем старый аудиофайл, если он был заменен — только ничей (см. выше).
+            if old_audio_path and audio_path and old_audio_path != audio_path \
+                    and not self._audio_path_referenced(cursor, old_audio_path):
                 try:
                     bucket_name = os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET')
                     client = get_gcs_client()
@@ -1771,7 +1823,9 @@ class CallsMixin:
                 ts.title AS knowledge_test_title,
                 tr.earned_points AS knowledge_test_earned_points,
                 tr.max_points AS knowledge_test_max_points,
-                tr.is_auto_submitted AS knowledge_test_auto_submitted
+                tr.is_auto_submitted AS knowledge_test_auto_submitted,
+                c.ai_subject_kind,
+                c.ai_subject_id
             FROM calls c
             JOIN latest_calls lc ON c.id::text = lc.id_text
             LEFT JOIN directions d ON c.direction_id = d.id
@@ -1854,7 +1908,9 @@ class CallsMixin:
                 NULL::text AS knowledge_test_title,
                 NULL::numeric AS knowledge_test_earned_points,
                 NULL::numeric AS knowledge_test_max_points,
-                NULL::boolean AS knowledge_test_auto_submitted
+                NULL::boolean AS knowledge_test_auto_submitted,
+                NULL::text AS ai_subject_kind,
+                NULL::bigint AS ai_subject_id
             FROM imported_calls ic
             WHERE ic.operator_id = %s AND ic.status = 'not_evaluated'
               AND """ + test_keys.sql_not_test(
@@ -1920,8 +1976,11 @@ class CallsMixin:
                 )
 
                 feedback_date_source = row[39] if row[39] is not None else None
+                # Оценка ИИ в качестве (SZOV-7) — не прослушанный звонок: ОС по ней СВ
+                # не обязан, и срока у неё нет.
+                is_ai = len(row) > 59 and row[59] is not None
                 feedback_sla_payload = None
-                if not bool(row[34]) and not bool(row[7]):
+                if not bool(row[34]) and not bool(row[7]) and not is_ai:
                     feedback_sla_payload = self._build_feedback_sla_payload(
                         evaluation_date_source=row[17],
                         score_value=row[4],
@@ -1958,7 +2017,7 @@ class CallsMixin:
                         }
                         if row[12]
                         else None,
-                        "evaluator": row[16] if row[16] else None,
+                        "evaluator": self.AI_EVALUATOR_LABEL if is_ai else (row[16] if row[16] else None),
                         "created_at": row[17],
                         "sv_request": bool(row[18]),
                         "sv_request_comment": row[19],
@@ -1996,7 +2055,12 @@ class CallsMixin:
                             "is_auto_submitted": bool(row[58]) if row[58] is not None else False
                         } if row[53] is not None else None,
                         "feedback": feedback_payload,
-                        "feedback_sla": feedback_sla_payload
+                        "feedback_sla": feedback_sla_payload,
+                        # Оценка ИИ, перенесённая в качество (SZOV-7): входит в средний
+                        # балл, прослушанным звонком не считается, оспаривается как обычная.
+                        "is_ai": is_ai,
+                        "ai_subject_kind": row[59] if is_ai else None,
+                        "ai_subject_id": row[60] if is_ai else None,
                     }
                 )
 
@@ -2061,7 +2125,8 @@ class CallsMixin:
                 corr.evaluator_name AS correction_evaluator_name,
                 TO_CHAR(corr.created_at, 'YYYY-MM-DD HH24:MI') AS correction_created_at,
                 c.sv_request_approve_comment,
-                c.call_end_party
+                c.call_end_party,
+                c.ai_subject_kind
             FROM calls c
             JOIN users op ON op.id = c.operator_id
             LEFT JOIN users sv ON sv.id = op.supervisor_id
@@ -2149,13 +2214,15 @@ class CallsMixin:
                         "id": row[25],
                         "name": row[26]
                     } if row[25] else None,
-                    "evaluator": row[27],
+                    # Оспорена оценка ИИ (SZOV-7): в строке стоит СВ оператора, на экране — ИИ.
+                    "evaluator": self.AI_EVALUATOR_LABEL if row[34] is not None else row[27],
                     "correction_call_id": row[28],
                     "correction_score": float(row[29]) if row[29] is not None else None,
                     "correction_evaluator_name": row[30],
                     "correction_created_at": row[31],
                     "sv_request_approve_comment": row[32],
-                    "call_end_party": row[33]
+                    "call_end_party": row[33],
+                    "is_ai": row[34] is not None,
                 }
             )
 
@@ -2361,6 +2428,9 @@ class CallsMixin:
                 WHERE {latest_period_sql}
                   AND c.is_draft = FALSE
                   AND c.score IS NOT NULL
+                  -- Оценка ИИ в качестве (SZOV-7) — не прослушанный звонок: ОС по ней
+                  -- СВ не обязан, просрочки у неё нет. Переоценка человеком — уже его.
+                  AND c.ai_subject_kind IS NULL
             )
             SELECT
                 c.id AS call_id,
@@ -2540,6 +2610,8 @@ class CallsMixin:
                 WHERE c.month = %s
                   AND c.is_draft = FALSE
                   AND c.score IS NOT NULL
+                  -- Оценка ИИ в качестве (SZOV-7) ОС не требует (см. за период).
+                  AND c.ai_subject_kind IS NULL
             )
             SELECT
                 c.id AS call_id,
@@ -2595,7 +2667,8 @@ class CallsMixin:
                     SELECT
                         c.id,
                         c.score,
-                        c.survey_response_id
+                        c.survey_response_id,
+                        c.ai_subject_kind
                     FROM calls c
                     JOIN latest_versions lv ON
                         c.operator_id = lv.operator_id AND
@@ -2609,7 +2682,7 @@ class CallsMixin:
                     WHERE c.operator_id = %s
                     AND c.is_draft = FALSE
                 )
-                SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL), AVG(score)::float
+                SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL AND ai_subject_kind IS NULL), AVG(score)::float
                 FROM latest_calls
             """
             cursor.execute(query, (operator_id, start_date, end_date, operator_id))
@@ -2655,7 +2728,7 @@ class CallsMixin:
             )
             SELECT
                 c.operator_id,
-                COUNT(*) FILTER (WHERE c.survey_response_id IS NULL) AS cnt,
+                COUNT(*) FILTER (WHERE c.survey_response_id IS NULL AND c.ai_subject_kind IS NULL) AS cnt,
                 AVG(c.score)::float AS avg_score
             FROM calls c
             JOIN latest_versions lv

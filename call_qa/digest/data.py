@@ -331,6 +331,7 @@ _JOURNAL_BATCH_SQL = {
           FROM calls c
           JOIN imported_calls ic ON ic.id = c.imported_call_id
          WHERE c.imported_call_id = ANY(%s) AND COALESCE(c.is_draft, FALSE) = FALSE
+           AND c.ai_subject_kind IS NULL
            AND """ + journal_same_scale_sql("c", "ic") + """
          ORDER BY c.imported_call_id, c.created_at DESC""",
     config.SUBJECT_C2D_SNAPSHOT: """
@@ -338,6 +339,7 @@ _JOURNAL_BATCH_SQL = {
                c.direction_id
           FROM calls c
          WHERE c.c2d_snapshot_id = ANY(%s) AND COALESCE(c.is_draft, FALSE) = FALSE
+           AND c.ai_subject_kind IS NULL
          ORDER BY c.c2d_snapshot_id, c.created_at DESC""",
     config.SUBJECT_WZ_EPISODE: """
         SELECT DISTINCT ON (e.id) e.id, c.scores, c.score, c.comment, c.criterion_comments,
@@ -348,6 +350,7 @@ _JOURNAL_BATCH_SQL = {
                AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
           JOIN calls c ON c.c2d_snapshot_id = s.id
          WHERE e.id = ANY(%s) AND COALESCE(c.is_draft, FALSE) = FALSE
+           AND c.ai_subject_kind IS NULL
          ORDER BY e.id, c.created_at DESC""",
     config.SUBJECT_CA_EPISODE: """
         SELECT DISTINCT ON (e.id) e.id, c.scores, c.score, c.comment, c.criterion_comments,
@@ -359,8 +362,12 @@ _JOURNAL_BATCH_SQL = {
                AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
           JOIN calls c ON c.c2d_snapshot_id = s.id
          WHERE e.id = ANY(%s) AND COALESCE(c.is_draft, FALSE) = FALSE
+           AND c.ai_subject_kind IS NULL
          ORDER BY e.id, c.created_at DESC""",
 }
+# Строка журнала с пометкой ИИ (SZOV-7) — сама оценка ИИ, перенесённая в качество:
+# в сводке она не «подтверждение человеком», иначе сводка хвалила бы ИИ за согласие
+# с самим собой. Переоценка такой строки человеком — без пометки, она здесь видна.
 
 
 def _human_verdict(value) -> str | None:

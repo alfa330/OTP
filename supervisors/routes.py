@@ -216,7 +216,10 @@ def build_supervisors_blueprint(
                 operator_ids=[operator_id],
             ) or {}
             aggregate = aggregates.get(int(operator_id)) or {}
-            quality_count = int(aggregate.get("call_count") or 0)
+            # Прослушанные звонки и оценки ИИ в качестве (SZOV-7): месяц, где качество
+            # сложили только оценки ИИ, — тоже месяц с качеством.
+            quality_count = (int(aggregate.get("call_count") or 0)
+                             + int(aggregate.get("ai_count") or 0))
             quality_average = aggregate.get("avg_score_raw")
             if quality_average is None:
                 quality_average = aggregate.get("avg_score")

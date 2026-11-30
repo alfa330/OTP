@@ -9,9 +9,11 @@
 модели его не возвращают. Из раздела он уходит одним условием —
 api._SUBJECT_NOT_EXCLUDED внутри api._SUBJECT_EXISTS, тем же местом, что и
 номера «Реестра тестовых номеров», — то есть сразу из очереди, «Звонков» и
-«Чатов», «Обзора» и «Сводки». Журнал оценок не трогается: исключение — решение
-о ИИ-оценке, а не о качестве сотрудника. Вернуть можно в любой момент —
-строка остаётся в таблице с отметкой restored_*.
+«Чатов», «Обзора» и «Сводки». Оценки людей в журнале не трогаются: исключение —
+решение о ИИ-оценке. Уходит только сама оценка ИИ, перенесённая в качество
+(строка журнала с пометкой ИИ, SZOV-7 — call_qa/ai_journal.py), и возвращается
+вместе с оценкой. Вернуть можно в любой момент — строка остаётся в таблице с
+отметкой restored_*.
 
 ПРИЧИНА И КАТЕГОРИИ. Причина обязательна: категория из списка ИЛИ свои слова.
 Свои слова без категории разбирает модель (categorize_pending): относит к
@@ -180,9 +182,10 @@ def exclude(*, subject_kind: str, call_id: int, department: str, direction_id, u
             error = ExclusionError("Эту оценку уже исключили", 409, "already_excluded")
             error.state = state
             raise error
-        return state
     finally:
         conn.close()
+    _sync_quality_row(subject_kind, call_id)
+    return state
 
 
 def restore(*, subject_kind: str, call_id: int, user_id: int) -> bool:
@@ -194,9 +197,23 @@ def restore(*, subject_kind: str, call_id: int, user_id: int) -> bool:
                               SET restored_at = now(), restored_by = %s
                             WHERE subject_kind = %s AND call_id = %s AND restored_at IS NULL""",
                         (int(user_id), str(subject_kind), int(call_id)))
-            return cur.rowcount > 0
+            restored = cur.rowcount > 0
     finally:
         conn.close()
+    if restored:
+        _sync_quality_row(subject_kind, call_id)
+    return restored
+
+
+def _sync_quality_row(subject_kind, call_id) -> None:
+    """Исключённая оценка ИИ уходит и из качества оператора (строка журнала с
+    пометкой ИИ, SZOV-7), возвращённая — возвращается. Строку, которой уже коснулся
+    человек (переоценка, ОС, запрос на переоценку), синхронизация не трогает:
+    журнал оценок людей исключение по-прежнему не меняет."""
+    if str(subject_kind) == config.SUBJECT_CALL:
+        return
+    from . import ai_journal
+    ai_journal.sync_subject_safely(subject_kind, call_id)
 
 
 def categories(department: str, subject_kind: str | None = None) -> dict:

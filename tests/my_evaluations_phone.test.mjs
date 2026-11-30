@@ -57,6 +57,18 @@ test('что оценено: тест, чат или звонок', () => {
   assert.equal(describeEvaluationSubject({}).title, '—');
 });
 
+test('оценка ИИ в качестве (SZOV-7) подписана «· ИИ», вид разговора тот же', () => {
+  const call = describeEvaluationSubject({ phone_number: '+7700', is_ai: true });
+  assert.equal(call.kind, 'call');
+  assert.equal(call.typeLabel, 'Звонок · ИИ');
+  const chat = describeEvaluationSubject({ c2d_snapshot_id: 3, phone_number: '+7700', is_ai: true });
+  assert.equal(chat.kind, 'chat');
+  assert.equal(chat.typeLabel, 'Чат · ИИ');
+  assert.equal(describeEvaluationSubject({ phone_number: '+7700' }).typeLabel, 'Звонок');
+  // Оспорить оценку ИИ можно, как любую.
+  assert.equal(canRequestReevaluation({ score: 60, is_ai: true }, 'none'), true);
+});
+
 test('импортированный звонок не оценён — просить переоценку нечего', () => {
   const imported = { call: { is_imported: true }, score: 50 };
   assert.equal(evaluationIsImported(imported), true);

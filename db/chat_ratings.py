@@ -2289,10 +2289,11 @@ class ChatRatingsMixin:
             where.append("r.request_id != ALL(%s)")
             params.append([int(v) for v in exclude_request_ids])
         exclude = str(exclude or 'none').strip().lower()
+        # Оценка ИИ в качестве (SZOV-7) — не «оценён»: прослушка СВ остаётся прежней.
         evaluated_exists = """NOT EXISTS (
             SELECT 1 FROM calls c
             JOIN c2d_chat_snapshots s ON s.id = c.c2d_snapshot_id
-            WHERE s.request_id = r.request_id{extra})"""
+            WHERE s.request_id = r.request_id AND c.ai_subject_kind IS NULL{extra})"""
         if exclude == 'mine' and evaluator_id is not None:
             where.append(evaluated_exists.format(extra=" AND c.evaluator_id = %s"))
             params.append(int(evaluator_id))

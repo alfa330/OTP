@@ -8279,14 +8279,16 @@ def _ai_qa_journal_target(subject, journal_row, requester_id):
         }
     if kind == call_qa_config.SUBJECT_CALL:
         # Звонок журнала без «человеческой» строки — это черновик-якорь (см.
-        # разовые оценки из CDR): реквизиты берём у него самого.
+        # разовые оценки из CDR): реквизиты берём у него самого. Строка ИИ журнала
+        # (SZOV-7) субъектом-звонком не бывает — её здесь не подставить.
         conn = call_qa_config.connect_ro()
         try:
             cur = conn.cursor()
             cur.execute("SET client_encoding TO 'UTF8'")
             cur.execute("""SELECT operator_id, phone_number, month,
                                   TO_CHAR(appeal_date, 'YYYY-MM-DD"T"HH24:MI:SS'), audio_path
-                             FROM calls WHERE id = %s""", (int(subject['id']),))
+                             FROM calls WHERE id = %s AND ai_subject_kind IS NULL""",
+                        (int(subject['id']),))
             row = cur.fetchone()
             cur.close()
         finally:
@@ -8296,57 +8298,16 @@ def _ai_qa_journal_target(subject, journal_row, requester_id):
         return {'operator_id': row[0], 'phone_number': row[1], 'month': row[2],
                 'appeal_date': row[3], 'audio_path': row[4], 'is_correction': False,
                 'previous_version_id': None, 'imported_call_id': None, 'c2d_snapshot_id': None}
-    if kind == call_qa_config.SUBJECT_IMPORTED_CALL:
-        if subject.get('operator_user_id') is None:
-            raise ValueError("звонок из АТС не привязан к сотруднику портала — в журнал его не положить")
-        conn = call_qa_config.connect_ro()
-        try:
-            cur = conn.cursor()
-            cur.execute("SET client_encoding TO 'UTF8'")
-            cur.execute("""SELECT ic.month,
-                                  TO_CHAR(ic.datetime_raw AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS'),
-                                  ic.phone_number, ic.audio_path
-                             FROM imported_calls ic WHERE ic.id = %s""", (int(subject['id']),))
-            row = cur.fetchone()
-            cur.close()
-        finally:
-            conn.close()
-        if not row:
-            raise ValueError("звонок из АТС не найден")
-        return {'operator_id': int(subject['operator_user_id']), 'phone_number': row[2] or '—',
-                'month': row[0], 'appeal_date': row[1], 'audio_path': row[3],
-                'is_correction': False, 'previous_version_id': None,
-                'imported_call_id': int(subject['id']), 'c2d_snapshot_id': None}
-    # Переписка: Wazzup / Chat2Desk / ChatApp.
-    if subject.get('operator_user_id') is None:
-        raise ValueError("переписка не привязана к сотруднику портала — в журнал её не положить")
-    snapshot_id = _ai_qa_chat_snapshot_id(subject, requester_id)
-    if kind == call_qa_config.SUBJECT_C2D_SNAPSHOT:
-        appeal = None
-        if subject.get('started_at') is not None:
-            # Эпизод Syntony (SZOV-9): заявки нет — дата обращения = начало эпизода, как у Wazzup.
-            appeal = _ai_qa_local_iso(subject.get('started_at'))
-        if not appeal and subject.get('request_id'):
-            try:
-                request_row = db.get_c2d_request(subject['request_id']) or {}
-                appeal = _ai_qa_local_iso(request_row.get('request_start'))
-            except Exception:
-                logging.exception("ai-qa: не удалось прочитать заявку Chat2Desk %s", subject.get('request_id'))
-        if not appeal and subject.get('day') is not None:
-            appeal = f"{subject['day'].isoformat()}T00:00:00"
-        key = subject.get('request_id') or subject['id']
-    else:
-        appeal = _ai_qa_local_iso(subject.get('started_at'))
-        key = subject.get('chat_id') or subject['id']
-    if not appeal:
-        raise ValueError("у переписки нет даты начала")
-    phone_number = (str(subject.get('contact_phone') or '').strip()
-                    or str(subject.get('contact_name') or '').strip()
-                    or f"chat_{key}")
-    return {'operator_id': int(subject['operator_user_id']), 'phone_number': phone_number,
-            'month': appeal[:7], 'appeal_date': appeal, 'audio_path': None,
-            'is_correction': False, 'previous_version_id': None,
-            'imported_call_id': None, 'c2d_snapshot_id': snapshot_id}
+    # Звонок из АТС и переписка — реквизитами строки ИИ журнала (call_qa.ai_journal):
+    # оценка человека ложится тем же ключом журнала, что и оценка ИИ того же разговора.
+    from call_qa import ai_journal as _qa_ai_journal
+    target = _qa_ai_journal.journal_target(
+        subject, snapshot_resolver=lambda s: _ai_qa_chat_snapshot_id(s, requester_id))
+    return {'operator_id': target['operator_id'], 'phone_number': target['phone_number'],
+            'month': target['month'], 'appeal_date': target['appeal_date'],
+            'audio_path': target['audio_path'], 'is_correction': False,
+            'previous_version_id': None, 'imported_call_id': target['imported_call_id'],
+            'c2d_snapshot_id': target['c2d_snapshot_id']}
 
 
 def _ai_qa_write_journal(target, *, requester, requester_id, direction_id, scores, comments,
@@ -8461,10 +8422,15 @@ def api_ai_qa_human_review():
         score = _qa_human_review.score_of(criteria, scores)
 
         requester = db.get_user(id=requester_id)
-        journal_row = _qa_api.journal_review_for_subject(subject_kind, call_id)
+        # Последняя строка журнала разговора — и строка ИИ тоже (SZOV-7): оценка
+        # человека ложится её переоценкой, иначе обе считались бы в качестве. Оценку
+        # ИИ человек вправе поправить без запроса — замок журнала только у оценок людей.
+        journal_row = _qa_api.journal_review_for_subject(subject_kind, call_id, include_ai=True)
+        journal_is_ai = bool(journal_row and journal_row.get('ai_subject_kind'))
         target = None
         if count_in_quality:
-            if journal_row and not _ai_qa_can_correct_journal(requester_id, requester):
+            if journal_row and not journal_is_ai \
+                    and not _ai_qa_can_correct_journal(requester_id, requester):
                 return jsonify({"error": "В журнале уже есть оценка этого разговора; переоценить её из "
                                          "карточки может админ или глава отдела — супервайзеру нужен "
                                          "запрос на переоценку в «Журнале оценок»",
@@ -8482,8 +8448,9 @@ def api_ai_qa_human_review():
         journal_call_id = review.get('journal_call_id')
         if count_in_quality:
             # Переоценка без единого изменения — не переоценка: журнал отверг бы
-            # её уникальным ключом, а Telegram получил бы пустое уведомление.
-            unchanged = bool(journal_row) and target['is_correction'] and (
+            # её уникальным ключом, а Telegram получил бы пустое уведомление. Кроме
+            # строки ИИ: согласие человека с ИИ — уже оценка человека, её и пишем.
+            unchanged = bool(journal_row) and not journal_is_ai and target['is_correction'] and (
                 list(journal_row.get('scores') or []) == list(scores)
                 and [str(x or '').strip() for x in (journal_row.get('criterion_comments') or [''] * len(comments))] == comments
                 and journal_row.get('score') is not None and float(journal_row['score']) == float(score)
@@ -8510,6 +8477,109 @@ def api_ai_qa_human_review():
     except Exception:
         logging.exception("ai-qa human-review failed")
         return jsonify({"error": "не удалось сохранить оценку (детали в логах сервера)"}), 500
+
+
+# ── Оценки ИИ в качестве оператора (SZOV-7, call_qa/ai_journal.py) ─────────────
+#
+# Настройка отдела — отдельно для звонков и для переписки: «Все» — каждая оценка ИИ
+# разговора с указанной даты ложится в «Журнал оценок» строкой с пометкой ИИ и
+# входит в качество оператора, «Не учитывать» — нет. Перенос делает синхронизация:
+# после каждой оценки ИИ (call_qa.api.review_payload), разбора, исключения, раз в
+# 15 минут по расписанию и сразу после правки настройки. Менять настройку — глобальный
+# админ и глава отдела; смотреть — все, кому раздел открыт.
+
+# Пул синхронизации после правки настройки: одна задача за раз, ответ ручки не ждёт.
+ai_qa_quality_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ai-qa-quality')
+
+
+def _ai_qa_chat_snapshot_for_quality(subject):
+    """Снапшот эпизода Wazzup/ChatApp для строки оценки ИИ — теми же функциями, что
+    «Моя оценка» и «Случайный чат» (снимок без автора)."""
+    return _ai_qa_chat_snapshot_id(subject, None)
+
+
+# Синхронизация после оценки (call_qa.api.review_payload, пакет, исключение) идёт
+# внутри call_qa и bot_schedule2 не видит: снимать снапшоты ей отдаём здесь.
+try:
+    from call_qa import ai_journal as _qa_ai_journal_boot
+    _qa_ai_journal_boot.set_snapshot_resolver(_ai_qa_chat_snapshot_for_quality)
+except Exception:  # pragma: no cover — без снапшотов эпизоды Wazzup/ChatApp пропустятся
+    logging.exception("ai-qa качество: снятие снапшотов для строк ИИ не подключено")
+
+
+def ai_qa_quality_sync_job(triggered_by='scheduler'):
+    """Привести строки оценок ИИ в журнале к настройкам отделов (call_qa.ai_journal.sync).
+
+    Под замком в базе: второй процесс (на проде их несколько) в это время пропускает
+    проход. Идемпотентно — проход без изменений ничего не пишет."""
+    from call_qa import ai_journal as qa_ai_journal
+    try:
+        result = qa_ai_journal.sync(snapshot_resolver=_ai_qa_chat_snapshot_for_quality)
+    except Exception:
+        logging.exception("ai-qa качество: синхронизация упала (%s)", triggered_by)
+        return {'status': 'failed'}
+    if result.get('status') == 'success' and (
+            result.get('inserted') or result.get('updated') or result.get('deleted')):
+        logging.info("ai-qa качество (%s): +%s, обновлено %s, убрано %s, всего в плане %s",
+                     triggered_by, result.get('inserted'), result.get('updated'),
+                     result.get('deleted'), result.get('wanted'))
+    return result
+
+
+def _ai_qa_quality_can_manage(requester_id, department):
+    """Менять настройку отдела: глобальный админ — любого, глава — своего."""
+    user = db.get_user(id=requester_id) if requester_id else None
+    role = _normalize_user_role(user[3]) if user else None
+    if _is_global_admin_requester(role, requester_id):
+        return True
+    return bool(department) and department in set(_headed_department_codes(requester_id) or [])
+
+
+@app.route('/api/ai-qa/quality-settings', methods=['GET', 'PUT', 'OPTIONS'])
+@require_api_key
+def api_ai_qa_quality_settings():
+    """Настройка «оценки ИИ в качестве оператора» отдела (SZOV-7).
+
+    GET ?department= — {settings: {calls, chats}, stats, can_manage}.
+    PUT {department, family: calls|chats, mode: all|none, since: ГГГГ-ММ-ДД} —
+    записать и сразу запустить перенос (фоном)."""
+    if request.method == 'OPTIONS':
+        return _build_cors_preflight_response()
+    requester_id, err = _ai_qa_guard()
+    if err:
+        return err
+    from call_qa import ai_journal as qa_ai_journal
+    try:
+        body = {}
+        if request.method == 'PUT':
+            body = request.get_json(silent=True) or {}
+        department, dept_err = _ai_qa_requested_department(
+            requester_id, body.get('department') if request.method == 'PUT' else None)
+        if dept_err:
+            return dept_err
+        if not department:
+            return jsonify({"error": "Выберите отдел"}), 400
+        can_manage = _ai_qa_quality_can_manage(requester_id, department)
+        if request.method == 'PUT':
+            if not can_manage:
+                return jsonify({"error": "Настройку отдела меняют администратор и глава отдела"}), 403
+            settings = qa_ai_journal.save_setting(
+                department, body.get('family'), body.get('mode'), body.get('since'),
+                user_id=requester_id)
+            logging.info("ai-qa качество: %s %s → %s с %s (сотрудник %s)", department,
+                         body.get('family'), body.get('mode'), body.get('since'), requester_id)
+            ai_qa_quality_pool.submit(ai_qa_quality_sync_job, f"settings:{requester_id}")
+            return jsonify({"status": "success", "department": department, "settings": settings,
+                            "can_manage": can_manage, "sync": "queued"}), 200
+        return jsonify({"status": "success", "department": department,
+                        "settings": qa_ai_journal.get_settings(department),
+                        "stats": qa_ai_journal.stats(department),
+                        "can_manage": can_manage}), 200
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except Exception:
+        logging.exception("ai-qa quality settings failed")
+        return jsonify({"error": "не удалось прочитать или сохранить настройку"}), 500
 
 
 @app.route('/api/ai-qa/find', methods=['GET', 'OPTIONS'])
@@ -18268,7 +18338,8 @@ def _get_call_reevaluation_context(call_id):
                 c.sv_request_approved_by,
                 c.sv_request_rejected,
                 c.sv_request_rejected_by,
-                c.sv_request_reject_comment
+                c.sv_request_reject_comment,
+                c.ai_subject_kind
             FROM calls c
             JOIN users op ON op.id = c.operator_id
             LEFT JOIN users sv ON sv.id = op.supervisor_id
@@ -18282,6 +18353,9 @@ def _get_call_reevaluation_context(call_id):
     if not row:
         return None
 
+    # Оспорена оценка ИИ в качестве (SZOV-7): в строке стоит СВ оператора, а оценил
+    # ИИ — так и подписываем, и отдельным «оценщиком» СВ не уведомляем.
+    is_ai = len(row) > 27 and row[27] is not None
     return {
         "call_id": int(row[0]),
         "operator_id": int(row[1]),
@@ -18291,8 +18365,9 @@ def _get_call_reevaluation_context(call_id):
         "supervisor_name": row[5],
         "supervisor_tg_id": row[6],
         "evaluator_id": int(row[7]) if row[7] is not None else None,
-        "evaluator_name": row[8],
-        "evaluator_tg_id": row[9],
+        "evaluator_name": db.AI_EVALUATOR_LABEL if is_ai else row[8],
+        "evaluator_tg_id": None if is_ai else row[9],
+        "is_ai": is_ai,
         "month": row[10],
         "phone_number": row[11],
         "appeal_date_text": row[12],
@@ -20401,6 +20476,10 @@ def handle_monthly_report():
                     return 'Не оценён', g_status_imported
                 if evaluation.get('is_draft'):
                     return 'Черновик', g_status_draft
+                # Оценка ИИ в качестве (SZOV-7): в среднем балле она есть, а
+                # прослушанным звонком не считается — статус говорит, кто оценил.
+                if evaluation.get('is_ai'):
+                    return 'Оценён ИИ', g_status_evaluated
                 return 'Оценён', g_status_evaluated
 
             def _group_resolution(evaluation):
@@ -20466,12 +20545,17 @@ def handle_monthly_report():
                 evaluated_count = len(evaluated)
                 avg_score = (sum(float(ev['score']) for ev in evaluated) / evaluated_count) if evaluated_count else None
                 avg_text = f"{avg_score:.1f}" if avg_score is not None else '—'
+                # Оценки ИИ в качестве (SZOV-7) — отдельным числом рядом: средний балл
+                # их включает, а «Оценок» — прослушанное людьми.
+                ai_count = sum(1 for ev in evaluated if ev.get('is_ai'))
+                human_count = evaluated_count - ai_count
+                count_text = f"{human_count} (+ ИИ: {ai_count})" if ai_count else f"{evaluated_count}"
 
                 display_name = sheet_title
                 worksheet.merge_range(0, 0, 0, len(group_headers) - 1, display_name, g_title_format)
                 subtitle = (
                     f"Супервайзер: {group_sv_name}  ·  Месяц: {month}  ·  "
-                    f"Оценок: {evaluated_count}  ·  Средний балл: {avg_text}"
+                    f"Оценок: {count_text}  ·  Средний балл: {avg_text}"
                 )
                 worksheet.merge_range(1, 0, 1, len(group_headers) - 1, subtitle, g_subtitle_format)
 
@@ -20610,7 +20694,7 @@ def handle_monthly_report():
             with db._get_cursor() as cursor:
                 if evaluator_id is None:
                     cursor.execute("""
-                        SELECT c.score, c.created_at, c.survey_response_id
+                        SELECT c.score, c.created_at, c.survey_response_id, c.ai_subject_kind
                         FROM calls c
                         JOIN (
                             SELECT phone_number, appeal_date, MAX(created_at) as max_date
@@ -20628,13 +20712,16 @@ def handle_monthly_report():
                         ORDER BY c.created_at ASC
                     """, (target_user_id, target_month, target_user_id, target_month))
                 else:
+                    # Оценки конкретного проверяющего — только его собственные: в
+                    # строке оценки ИИ (SZOV-7) стоит СВ оператора, но оценил её ИИ.
                     cursor.execute("""
-                        SELECT c.score, c.created_at, c.survey_response_id
+                        SELECT c.score, c.created_at, c.survey_response_id, c.ai_subject_kind
                         FROM calls c
                         JOIN (
                             SELECT phone_number, appeal_date, MAX(created_at) as max_date
                             FROM calls
                             WHERE operator_id = %s AND month = %s AND is_draft = FALSE AND evaluator_id = %s
+                              AND ai_subject_kind IS NULL
                               AND """ + test_keys.sql_calls_not_test() + """
                             GROUP BY phone_number, appeal_date
                         ) lv ON c.phone_number = lv.phone_number
@@ -20644,6 +20731,7 @@ def handle_monthly_report():
                             )
                             AND c.created_at = lv.max_date
                         WHERE c.is_draft = FALSE AND c.operator_id = %s AND c.month = %s AND c.evaluator_id = %s
+                          AND c.ai_subject_kind IS NULL
                         ORDER BY c.created_at ASC
                     """, (target_user_id, target_month, evaluator_id, target_user_id, target_month, evaluator_id))
                 result = []
@@ -20661,7 +20749,9 @@ def handle_monthly_report():
                         "date": score_date,
                         # Оценка «Тестирование знаний» идёт в средний балл, но
                         # не в «Кол-во» — план по прослушке она не закрывает.
-                        "is_knowledge_test": row[2] is not None
+                        "is_knowledge_test": row[2] is not None,
+                        # Оценка ИИ в качестве (SZOV-7) — так же: балл есть, звонка нет.
+                        "is_ai": len(row) > 3 and row[3] is not None
                     })
                 return result
 
@@ -20766,8 +20856,10 @@ def handle_monthly_report():
                     'special_score_rows': special_score_rows,
                     'scores': scores,
                     'special_scores': special_scores,
-                    'score_count': sum(1 for row in score_rows if not row.get('is_knowledge_test')),
-                    'special_score_count': sum(1 for row in special_score_rows if not row.get('is_knowledge_test')),
+                    'score_count': sum(1 for row in score_rows
+                                       if not row.get('is_knowledge_test') and not row.get('is_ai')),
+                    'special_score_count': sum(1 for row in special_score_rows
+                                               if not row.get('is_knowledge_test') and not row.get('is_ai')),
                     'avg_score': (sum(scores) / len(scores)) if scores else 0.0,
                     'special_avg_score': (sum(special_scores) / len(special_scores)) if special_scores else 0.0
                 })
@@ -20791,8 +20883,10 @@ def handle_monthly_report():
                     'special_score_rows': sv_special_score_rows,
                     'scores': sv_scores,
                     'special_scores': sv_special_scores,
-                    'score_count': sum(1 for row in sv_score_rows if not row.get('is_knowledge_test')),
-                    'special_score_count': sum(1 for row in sv_special_score_rows if not row.get('is_knowledge_test')),
+                    'score_count': sum(1 for row in sv_score_rows
+                                       if not row.get('is_knowledge_test') and not row.get('is_ai')),
+                    'special_score_count': sum(1 for row in sv_special_score_rows
+                                               if not row.get('is_knowledge_test') and not row.get('is_ai')),
                     'avg_score': (sum(sv_scores) / len(sv_scores)) if sv_scores else 0.0,
                     'special_avg_score': (sum(sv_special_scores) / len(sv_special_scores)) if sv_special_scores else 0.0
                 })
@@ -20904,13 +20998,17 @@ def handle_monthly_report():
                     else:
                         worksheet.write(special_row_idx, col, '', float_format)
 
-                # Итоговые колонки
+                # Итоговые колонки. «Кол-во оцененных звонков» рядом с планом — только
+                # прослушанные: тест и оценка ИИ в качестве (SZOV-7) в среднем балле
+                # есть, а плана прослушки не закрывают.
                 worksheet.write(row_idx, avg_score_col, avg_score, total_format)
-                worksheet.write(row_idx, evaluated_calls_col, count, total_int_format)
+                worksheet.write(row_idx, evaluated_calls_col, int(op_row.get('score_count', count) or 0),
+                                total_int_format)
                 worksheet.write(row_idx, planned_calls_col, planned_calls, total_int_format)
 
                 worksheet.write(special_row_idx, avg_score_col, special_avg_score, total_format)
-                worksheet.write(special_row_idx, evaluated_calls_col, special_count, total_int_format)
+                worksheet.write(special_row_idx, evaluated_calls_col,
+                                int(op_row.get('special_score_count', special_count) or 0), total_int_format)
                 worksheet.write(special_row_idx, planned_calls_col, planned_calls, total_int_format)
 
             worksheet.set_column('A:A', 30)
@@ -21065,21 +21163,24 @@ def get_call_versions(call_id):
             current_id = call_id
             
             while current_id:
+                # Первая версия может быть оценкой ИИ в качестве (SZOV-7): в строке
+                # стоит СВ оператора, а оценил её ИИ — так и подписываем.
                 cursor.execute("""
-                    SELECT 
-                        c.id, c.score, c.comment, c.phone_number, c.month, 
+                    SELECT
+                        c.id, c.score, c.comment, c.phone_number, c.month,
                         c.audio_path, c.created_at, c.is_correction,
-                        u.name as evaluator_name,
+                        CASE WHEN c.ai_subject_kind IS NOT NULL THEN %s ELSE u.name END as evaluator_name,
                         c.previous_version_id,
-                        c.call_end_party
+                        c.call_end_party,
+                        c.ai_subject_kind
                     FROM calls c
-                    JOIN users u ON c.evaluator_id = u.id
+                    LEFT JOIN users u ON c.evaluator_id = u.id
                     WHERE c.id = %s
-                """, (current_id,))
+                """, (db.AI_EVALUATOR_LABEL, current_id))
                 version = cursor.fetchone()
                 if not version:
                     break
-                    
+
                 versions.append({
                     "id": version[0],
                     "score": float(version[1]),
@@ -21091,6 +21192,7 @@ def get_call_versions(call_id):
                     "is_correction": version[7],
                     "evaluator_name": version[8],
                     "call_end_party": version[10],
+                    "is_ai": version[11] is not None,
                     "audio_url": None  # Будет заполнено позже
                 })
                 
@@ -46729,10 +46831,12 @@ async def show_sv_evaluations(callback: types.CallbackQuery, state: FSMContext):
         op_id = op.get('id')
         op_name = op.get('name')
         with db._get_cursor() as cursor:
-            # Оценка «Тестирование знаний» звонком не считается — иначе план
-            # прослушки выглядел бы выполненным без прослушанных звонков.
+            # Оценка «Тестирование знаний» и оценка ИИ в качестве (SZOV-7) звонком
+            # не считаются — иначе план прослушки выглядел бы выполненным без
+            # прослушанных звонков. В средний балл они входят.
             cursor.execute("""
-                SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL), AVG(score)
+                SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL AND ai_subject_kind IS NULL),
+                       AVG(score)
                 FROM calls
                 WHERE operator_id = %s AND month=%s
                   AND """ + test_keys.sql_calls_not_test() + """
@@ -47666,9 +47770,11 @@ async def show_operator_evaluations(message: types.Message):
         message_text = "<b>Ваши последние оценки:</b>\n\n"
         for eval in evaluations[:5]:  # Показываем последние 5 оценок (уже только последние версии)
             correction_mark = " (корректировка)" if eval['is_correction'] else ""
+            # Оценка ИИ в качестве (SZOV-7) — так и подписана.
+            ai_mark = " (оценка ИИ)" if eval.get('is_ai') else ""
             masked_phone = eval.get('phone_number_masked') or _mask_phone_number(eval.get('phone_number'))
             message_text += (
-                f"📞 <b>Звонок {eval['id']}{correction_mark}</b>\n"
+                f"📞 <b>Звонок {eval['id']}{correction_mark}{ai_mark}</b>\n"
                 f"   📅 {eval['month']}\n"
                 f"   📱 {masked_phone}\n"
                 f"   ⭐ Оценка: <b>{eval['score']}</b>\n"
@@ -61910,6 +62016,20 @@ if __name__ == '__main__':
         misfire_grace_time=3600,
         max_instances=2,
         coalesce=True
+    )
+    # Оценки ИИ в качестве оператора (SZOV-7): сверка строк ИИ журнала с настройками
+    # отделов. Новая оценка попадает в журнал сразу (call_qa.api.review_payload), а
+    # проход по расписанию догоняет пропущенное и после выкладки переносит уже
+    # сделанные оценки: первый — через полторы минуты после старта, чтобы не
+    # толкаться с миграциями. Проход без изменений ничего не пишет.
+    scheduler.add_job(
+        ai_qa_quality_sync_job,
+        CronTrigger(minute='*/15', timezone=ZoneInfo('Asia/Almaty')),
+        id='ai_qa_quality_sync',
+        misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(seconds=90),
     )
     # Слепки дней для периода «Сводки»: при старте (через минуту, чтобы не
     # толкаться с миграциями) и раз в сутки перед ночной выборкой. Сама задача

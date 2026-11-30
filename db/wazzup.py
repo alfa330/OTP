@@ -928,7 +928,8 @@ class WazzupMixin:
             JOIN c2d_chat_snapshots s ON s.id = c.c2d_snapshot_id
             WHERE s.source = 'wazzup'
               AND s.wz_channel_id = e.channel_id AND s.wz_chat_id = e.chat_id
-              AND s.episode_start = e.started_at{extra})"""
+              AND s.episode_start = e.started_at
+              AND c.ai_subject_kind IS NULL{extra})"""
         if exclude == 'mine' and evaluator_id is not None:
             where.append(evaluated_exists.format(extra=" AND c.evaluator_id = %s"))
             params.append(int(evaluator_id))

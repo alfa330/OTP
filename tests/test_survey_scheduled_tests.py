@@ -303,16 +303,19 @@ class KnowledgeTestQualityIntegrationTests(unittest.TestCase):
         self.app_src = _read(APP_PATH)
 
     def test_call_count_excludes_test_evaluations(self):
+        # Тест и оценка ИИ в качестве (SZOV-7) звонком не считаются — оба выпадают из счёта.
         self.assertIn(
-            "COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL) AS call_count",
+            "COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL"
+            " AND ai_subject_kind IS NULL) AS call_count",
             self.src,
         )
         self.assertIn(
-            "COUNT(*) FILTER (WHERE c.survey_response_id IS NULL) AS cnt",
+            "COUNT(*) FILTER (WHERE c.survey_response_id IS NULL AND c.ai_subject_kind IS NULL) AS cnt",
             self.src,
         )
         self.assertIn(
-            "SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL), AVG(score)::float",
+            "SELECT COUNT(*) FILTER (WHERE survey_response_id IS NULL AND ai_subject_kind IS NULL),"
+            " AVG(score)::float",
             self.src,
         )
 
@@ -320,6 +323,9 @@ class KnowledgeTestQualityIntegrationTests(unittest.TestCase):
         # Средняя считается по всем строкам журнала — фильтра по тесту в AVG быть не должно.
         self.assertNotIn("AVG(score) FILTER (WHERE survey_response_id IS NULL)", self.src)
         self.assertNotIn("AVG(c.score) FILTER (WHERE c.survey_response_id IS NULL)", self.src)
+        # И по оценке ИИ в качестве (SZOV-7): она входит в средний балл оператора.
+        self.assertNotIn("AVG(score) FILTER (WHERE ai_subject_kind", self.src)
+        self.assertNotIn("AVG(c.score) FILTER (WHERE c.ai_subject_kind", self.src)
 
     def test_profile_monthly_call_count_excludes_tests(self):
         block_start = self.src.index("(SELECT COUNT(*) FROM calls")
@@ -374,10 +380,13 @@ class KnowledgeTestQualityIntegrationTests(unittest.TestCase):
 
     def test_sv_excel_report_counts_only_listened_calls(self):
         self.assertIn('"is_knowledge_test": row[2] is not None', self.app_src)
+        # «Кол-во» — только прослушанные: без теста и без оценки ИИ в качестве (SZOV-7).
         self.assertIn(
-            "'score_count': sum(1 for row in score_rows if not row.get('is_knowledge_test'))",
+            "'score_count': sum(1 for row in score_rows\n"
+            "                                       if not row.get('is_knowledge_test') and not row.get('is_ai'))",
             self.app_src,
         )
+        self.assertIn('"is_ai": len(row) > 3 and row[3] is not None', self.app_src)
 
 
 class SurveyTestApiTests(unittest.TestCase):

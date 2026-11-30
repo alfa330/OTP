@@ -1151,6 +1151,11 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
     # отличает такие строки в выгрузках, где нет технических полей.
     KNOWLEDGE_TEST_EVALUATION_PREFIX = 'Тестирование знаний: '
 
+    # Подпись проверяющего у оценки ИИ, перенесённой в качество (SZOV-7): в строке
+    # журнала стоит СВ оператора (evaluator_id обязателен), а на экранах и в
+    # выгрузках — ИИ. Та же подпись — call_qa.ai_journal.AI_EVALUATOR_LABEL.
+    AI_EVALUATOR_LABEL = 'ИИ'
+
     # Потолок состава. Держится и во фронте (src/components/tasks/taskAssignees.js):
     # задача на пятнадцать человек — это рассылка, а не задача, и такой список
     # уже не читается ни в карточке, ни в выгрузке. Сверх него — только

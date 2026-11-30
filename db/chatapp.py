@@ -381,7 +381,8 @@ class ChatappMixin:
             WHERE s.source = 'chatapp'
               AND s.wz_channel_id = e.license_id::text || ':' || e.messenger_type
               AND s.wz_chat_id = e.chat_id
-              AND s.episode_start = e.started_at{extra})"""
+              AND s.episode_start = e.started_at
+              AND c.ai_subject_kind IS NULL{extra})"""
         if exclude == 'mine' and evaluator_id is not None:
             where.append(evaluated_exists.format(extra=" AND c.evaluator_id = %s"))
             params.append(int(evaluator_id))

@@ -4,6 +4,7 @@ import { motion } from 'framer-motion';
 import {
     Sparkles, ListChecks, SlidersHorizontal, Database, ChevronLeft, Gauge,
     Loader2, AlertCircle, RotateCcw, CheckCircle2, MessageSquare, PhoneCall, ScrollText, Ban, Link2,
+    Settings2,
 } from 'lucide-react';
 import { APPLE_FONT, iosCard, iosBtnGhost, iosBtnSecondary, IosBadge, IosSegmented } from '../ui/ios';
 import { isDepartmentHead, normalizeRole } from '../../utils/roles';
@@ -29,6 +30,7 @@ import QaFilters, { QaPeriodField } from './QaFilters';
 import FindSubjectModal from './FindSubjectModal';
 import AudioPendingCard from './AudioPendingCard';
 import ExcludeModal from './ExcludeModal';
+import QualitySettings from './QualitySettings';
 import { exclusionAuthor, exclusionLabel } from './exclusionRules';
 import { buildEvalLink, copyText, readEvalLink, syncEvalLink } from './evalLink';
 import {
@@ -60,6 +62,9 @@ const TABS = [
     { key: 'evals',     label: 'Звонки',         Icon: PhoneCall },
     { key: 'criteria',  label: 'Критерии',       Icon: SlidersHorizontal },
     { key: 'rag',       label: 'База разборов',  Icon: Database },
+    // Оценки ИИ в качестве оператора (SZOV-7): «Все / Не учитывать» для звонков и
+    // переписки отдела. Менять — админ и глава отдела, решает сервер.
+    { key: 'settings',  label: 'Настройки',      Icon: Settings2 },
 ];
 
 /* Где под панелью фильтров есть список, который она сужает. У обзора,
@@ -150,7 +155,7 @@ export default function CallQaView(props) {
     // ему не показываются (бэкенд их тоже ограничивает/запрещает).
     const isScopedSupervisor = normalizeRole(user?.role) === 'sv' && !isDepartmentHead(user);
     const visibleTabs = isScopedSupervisor
-        ? TABS.filter((t) => t.key !== 'criteria' && t.key !== 'rag')
+        ? TABS.filter((t) => t.key !== 'criteria' && t.key !== 'rag' && t.key !== 'settings')
         : TABS;
 
     /* Селектор отдела. Раздел оценивает три отдела (ОП, СЗоВ, Тез КЦ), и у
@@ -856,6 +861,9 @@ export default function CallQaView(props) {
                     human_review: state.human_review || null,
                     previous_scale_review: state.previous_scale_review || null,
                     my_review: state.my_review || null,
+                    // Оценка ИИ в качестве (SZOV-7): после «учитывать в качестве» её место
+                    // заняла оценка человека — подсказка переключателя меняется.
+                    ai_in_quality: state.ai_in_quality ?? null,
                     criteria: (current.criteria || []).map((c) => {
                         const h = humanByIdx.get(c.idx);
                         return h ? { ...c, human: h.human ?? null, human_comment: h.human_comment ?? null } : c;
@@ -1250,6 +1258,9 @@ export default function CallQaView(props) {
                                         withAccessTokenHeader={withAccessTokenHeader} directions={props.directions}
                                         department={department}
                                         onInteractionChange={setSectionInteraction} />
+            ) : tab === 'settings' ? (
+                <QualitySettings apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
+                                 department={department} showToast={showToast} />
             ) : (
                 <AdjudicationsRag key={department} apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
                                    showToast={showToast} canManage={canManageRag}

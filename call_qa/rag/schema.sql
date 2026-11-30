@@ -1545,3 +1545,29 @@ CREATE TABLE IF NOT EXISTS qa_direction_guidance (
     updated_by   integer,
     updated_at   timestamptz NOT NULL DEFAULT now()
 );
+
+-- ---------------------------------------------------------------------------
+-- Оценки ИИ в качестве оператора (SZOV-7, call_qa/ai_journal.py)
+-- ---------------------------------------------------------------------------
+-- Настройка отдела отдельно для звонков и для переписки: «all» — каждая оценка ИИ
+-- разговора с since_date ложится в «Журнал оценок» строкой с пометкой ИИ
+-- (calls.ai_subject_kind / ai_subject_id) и входит в качество оператора; «none» —
+-- не учитывается. Нет строки — «none». Перенос в журнал делает синхронизация
+-- (ai_journal.sync): после каждой оценки ИИ, после разбора и исключения, по
+-- расписанию и сразу после правки настройки.
+CREATE TABLE IF NOT EXISTS ai_qa_quality_settings (
+    department_code text NOT NULL,
+    family          text NOT NULL CHECK (family IN ('calls', 'chats')),
+    mode            text NOT NULL DEFAULT 'none' CHECK (mode IN ('all', 'none')),
+    since_date      date,
+    updated_by      integer,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (department_code, family)
+);
+-- Решение владельца 30.11.2026 (SZOV-7): СЗоВ — все оценки ИИ звонков (и «Обзвон —
+-- подписание АВР») и переписки с 16.11.2026. Повторное применение схемы настройку,
+-- поменянную в разделе, не перетирает.
+INSERT INTO ai_qa_quality_settings (department_code, family, mode, since_date)
+VALUES ('szov', 'calls', 'all', DATE '2026-11-16'),
+       ('szov', 'chats', 'all', DATE '2026-11-16')
+ON CONFLICT (department_code, family) DO NOTHING;

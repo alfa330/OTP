@@ -228,6 +228,7 @@ _CRITERIA_FOR_REASONS = """(CASE WHEN jsonb_typeof(rc.payload->'criteria') = 'ar
 _SUBJECT_JOIN = """
                  LEFT JOIN calls c
                         ON rc.subject_kind = 'call' AND c.id = rc.call_id
+                           AND c.ai_subject_kind IS NULL
                  LEFT JOIN wazzup_episodes e
                         ON rc.subject_kind = 'wz_episode' AND e.id = rc.call_id
                  LEFT JOIN imported_calls ic
@@ -330,16 +331,20 @@ def _human_same_criteria(direction: str) -> str:
     return subjects_mod.same_criteria_sql(direction, "rc.payload->'criteria'")
 
 
+# Строки журнала с пометкой ИИ (calls.ai_subject_kind, SZOV-7 — call_qa/ai_journal.py)
+# — это сама оценка ИИ, перенесённая в качество: «баллом человека» они не бывают,
+# иначе согласие ИИ↔человек считалось бы с самим собой. Переоценка такой строки
+# человеком — строка без пометки, она человеческая.
 _SUBJECT_HUMAN_SCORE = """COALESCE(c.score,
                  (SELECT hc.score FROM calls hc
                    WHERE rc.subject_kind = 'imported_call' AND hc.imported_call_id = ic.id
-                     AND COALESCE(hc.is_draft, FALSE) = FALSE
+                     AND COALESCE(hc.is_draft, FALSE) = FALSE AND hc.ai_subject_kind IS NULL
                      AND """ + subjects_mod.journal_same_scale_sql("hc", "ic") + """
                      AND """ + _human_same_criteria("hc.direction_id") + """
                    ORDER BY hc.created_at DESC LIMIT 1),
                  (SELECT hc.score FROM calls hc
                    WHERE rc.subject_kind = 'c2d_snapshot' AND hc.c2d_snapshot_id = cs.id
-                     AND COALESCE(hc.is_draft, FALSE) = FALSE
+                     AND COALESCE(hc.is_draft, FALSE) = FALSE AND hc.ai_subject_kind IS NULL
                      AND """ + _human_same_criteria("hc.direction_id") + """
                    ORDER BY hc.created_at DESC LIMIT 1),
                  (SELECT hc.score FROM c2d_chat_snapshots s
@@ -347,7 +352,7 @@ _SUBJECT_HUMAN_SCORE = """COALESCE(c.score,
                   WHERE rc.subject_kind = 'wz_episode' AND s.source = 'wazzup'
                     AND s.wz_channel_id = e.channel_id AND s.wz_chat_id = e.chat_id
                     AND s.episode_start = e.started_at
-                    AND COALESCE(hc.is_draft, FALSE) = FALSE
+                    AND COALESCE(hc.is_draft, FALSE) = FALSE AND hc.ai_subject_kind IS NULL
                     AND """ + _human_same_criteria("hc.direction_id") + """
                   ORDER BY hc.created_at DESC LIMIT 1),
                  (SELECT hc.score FROM c2d_chat_snapshots s
@@ -355,7 +360,7 @@ _SUBJECT_HUMAN_SCORE = """COALESCE(c.score,
                   WHERE rc.subject_kind = 'ca_episode' AND s.source = 'chatapp'
                     AND s.wz_channel_id = ce.license_id::text || ':' || ce.messenger_type
                     AND s.wz_chat_id = ce.chat_id AND s.episode_start = ce.started_at
-                    AND COALESCE(hc.is_draft, FALSE) = FALSE
+                    AND COALESCE(hc.is_draft, FALSE) = FALSE AND hc.ai_subject_kind IS NULL
                     AND """ + _human_same_criteria("hc.direction_id") + """
                   ORDER BY hc.created_at DESC LIMIT 1),
                  (SELECT hr.score FROM ai_human_reviews hr
@@ -1190,7 +1195,7 @@ def _recent_calls_fallback(limit: int, allowed_direction_ids=None, department=No
              LEFT JOIN directions d ON c.direction_id = d.id
              LEFT JOIN users u ON c.operator_id = u.id
             WHERE c.direction_id = ANY(%s) AND c.audio_path IS NOT NULL AND c.audio_path <> ''
-              AND COALESCE(c.is_draft, FALSE) = FALSE
+              AND COALESCE(c.is_draft, FALSE) = FALSE AND c.ai_subject_kind IS NULL
             ORDER BY c.created_at DESC LIMIT %s""",
         (family, limit),
     )
@@ -1712,74 +1717,96 @@ def _human_display_verdict(v):
 _JOURNAL_ROW_KEYS = ("scores", "criterion_comments", "score", "id", "evaluator_id",
                      "datetime", "evaluator", "operator_id", "phone_number", "month",
                      "appeal_date", "audio_path", "comment", "comment_visible_to_operator",
-                     "question_resolved", "resolved_first_contact", "direction_id")
+                     "question_resolved", "resolved_first_contact", "direction_id",
+                     "ai_subject_kind")
 _JOURNAL_ROW_COLUMNS = f"""c.scores, c.criterion_comments, c.score, c.id, c.evaluator_id,
                       TO_CHAR({_local_from_utc('c.created_at')}, 'DD.MM.YYYY HH24:MI'), ju.name,
                       c.operator_id, c.phone_number, c.month,
                       TO_CHAR(c.appeal_date, 'YYYY-MM-DD"T"HH24:MI:SS'), c.audio_path,
                       c.comment, COALESCE(c.comment_visible_to_operator, TRUE),
                       COALESCE(c.question_resolved, FALSE), c.resolved_first_contact,
-                      c.direction_id"""
-_HUMAN_REVIEW_SQL = {
-    # У звонка журнала «человеческая оценка» — ПОСЛЕДНЯЯ ВЕРСИЯ: переоценка
-    # кладётся новой строкой с previous_version_id на прежнюю, и читать надо
-    # хвост цепочки, иначе после переоценки из карточки в ней оставалась бы
-    # старая оценка. Глубина ограничена — цикл в данных не должен вешать запрос.
-    config.SUBJECT_CALL:
-        f"""WITH RECURSIVE chain AS (
-                SELECT c0.id, 0 AS depth FROM calls c0 WHERE c0.id = %s
-                UNION ALL
-                SELECT n.id, chain.depth + 1
-                  FROM calls n JOIN chain ON n.previous_version_id = chain.id
-                 WHERE chain.depth < 32
-            )
-            SELECT {_JOURNAL_ROW_COLUMNS}
-              FROM chain JOIN calls c ON c.id = chain.id
-              LEFT JOIN users ju ON ju.id = c.evaluator_id
-             WHERE COALESCE(c.is_draft, FALSE) = FALSE
-             ORDER BY c.created_at DESC, c.id DESC LIMIT 1""",
-    config.SUBJECT_IMPORTED_CALL:
-        f"""SELECT {_JOURNAL_ROW_COLUMNS}
-             FROM calls c
-             JOIN imported_calls ic ON ic.id = c.imported_call_id
-             LEFT JOIN users ju ON ju.id = c.evaluator_id
-            WHERE c.imported_call_id = %s AND COALESCE(c.is_draft, FALSE) = FALSE
-              AND {subjects_mod.journal_same_scale_sql('c', 'ic')}
-            ORDER BY c.created_at DESC LIMIT 1""",
-    config.SUBJECT_WZ_EPISODE:
-        f"""SELECT {_JOURNAL_ROW_COLUMNS}
-             FROM wazzup_episodes e
-             JOIN c2d_chat_snapshots s
-               ON s.source = 'wazzup' AND s.wz_channel_id = e.channel_id
-                  AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
-             JOIN calls c ON c.c2d_snapshot_id = s.id
-             LEFT JOIN users ju ON ju.id = c.evaluator_id
-            WHERE e.id = %s AND COALESCE(c.is_draft, FALSE) = FALSE
-            ORDER BY c.created_at DESC LIMIT 1""",
-    config.SUBJECT_CA_EPISODE:
-        f"""SELECT {_JOURNAL_ROW_COLUMNS}
-             FROM chatapp_episodes e
-             JOIN c2d_chat_snapshots s
-               ON s.source = 'chatapp'
-                  AND s.wz_channel_id = e.license_id::text || ':' || e.messenger_type
-                  AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
-             JOIN calls c ON c.c2d_snapshot_id = s.id
-             LEFT JOIN users ju ON ju.id = c.evaluator_id
-            WHERE e.id = %s AND COALESCE(c.is_draft, FALSE) = FALSE
-            ORDER BY c.created_at DESC LIMIT 1""",
-    config.SUBJECT_C2D_SNAPSHOT:
-        f"""SELECT {_JOURNAL_ROW_COLUMNS}
-             FROM calls c
-             LEFT JOIN users ju ON ju.id = c.evaluator_id
-            WHERE c.c2d_snapshot_id = %s AND COALESCE(c.is_draft, FALSE) = FALSE
-            ORDER BY c.created_at DESC LIMIT 1""",
-}
+                      c.direction_id, c.ai_subject_kind"""
 
 
-def journal_review_for_subject(subject_kind: str, call_id: int) -> dict | None:
+def _journal_row_sql(include_ai: bool) -> dict:
+    """Последняя строка журнала у субъекта — по виду субъекта.
+
+    include_ai=False — «оценка человека» (карточка, согласие, «Моя оценка» как своя):
+    строка с пометкой ИИ (SZOV-7) — это сама оценка ИИ, перенесённая в качество, и
+    человеческой не считается. include_ai=True — для «Моей оценки» → «учитывать в
+    качестве»: оценка человека ложится ПЕРЕОЦЕНКОЙ последней строки журнала, в том
+    числе строки ИИ, — иначе две оценки одного разговора считались бы обе."""
+    ai = "" if include_ai else " AND c.ai_subject_kind IS NULL"
+    return {
+        # У звонка журнала «человеческая оценка» — ПОСЛЕДНЯЯ ВЕРСИЯ: переоценка
+        # кладётся новой строкой с previous_version_id на прежнюю, и читать надо
+        # хвост цепочки, иначе после переоценки из карточки в ней оставалась бы
+        # старая оценка. Глубина ограничена — цикл в данных не должен вешать запрос.
+        # Строка ИИ субъектом-звонком не бывает (subjects._load_call), а переоценки
+        # от неё — человеческие: фильтр пометки здесь не нужен.
+        config.SUBJECT_CALL:
+            f"""WITH RECURSIVE chain AS (
+                    SELECT c0.id, 0 AS depth FROM calls c0 WHERE c0.id = %s
+                    UNION ALL
+                    SELECT n.id, chain.depth + 1
+                      FROM calls n JOIN chain ON n.previous_version_id = chain.id
+                     WHERE chain.depth < 32
+                )
+                SELECT {_JOURNAL_ROW_COLUMNS}
+                  FROM chain JOIN calls c ON c.id = chain.id
+                  LEFT JOIN users ju ON ju.id = c.evaluator_id
+                 WHERE COALESCE(c.is_draft, FALSE) = FALSE
+                 ORDER BY c.created_at DESC, c.id DESC LIMIT 1""",
+        config.SUBJECT_IMPORTED_CALL:
+            f"""SELECT {_JOURNAL_ROW_COLUMNS}
+                 FROM calls c
+                 JOIN imported_calls ic ON ic.id = c.imported_call_id
+                 LEFT JOIN users ju ON ju.id = c.evaluator_id
+                WHERE c.imported_call_id = %s AND COALESCE(c.is_draft, FALSE) = FALSE{ai}
+                  AND {subjects_mod.journal_same_scale_sql('c', 'ic')}
+                ORDER BY c.created_at DESC LIMIT 1""",
+        config.SUBJECT_WZ_EPISODE:
+            f"""SELECT {_JOURNAL_ROW_COLUMNS}
+                 FROM wazzup_episodes e
+                 JOIN c2d_chat_snapshots s
+                   ON s.source = 'wazzup' AND s.wz_channel_id = e.channel_id
+                      AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
+                 JOIN calls c ON c.c2d_snapshot_id = s.id
+                 LEFT JOIN users ju ON ju.id = c.evaluator_id
+                WHERE e.id = %s AND COALESCE(c.is_draft, FALSE) = FALSE{ai}
+                ORDER BY c.created_at DESC LIMIT 1""",
+        config.SUBJECT_CA_EPISODE:
+            f"""SELECT {_JOURNAL_ROW_COLUMNS}
+                 FROM chatapp_episodes e
+                 JOIN c2d_chat_snapshots s
+                   ON s.source = 'chatapp'
+                      AND s.wz_channel_id = e.license_id::text || ':' || e.messenger_type
+                      AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
+                 JOIN calls c ON c.c2d_snapshot_id = s.id
+                 LEFT JOIN users ju ON ju.id = c.evaluator_id
+                WHERE e.id = %s AND COALESCE(c.is_draft, FALSE) = FALSE{ai}
+                ORDER BY c.created_at DESC LIMIT 1""",
+        config.SUBJECT_C2D_SNAPSHOT:
+            f"""SELECT {_JOURNAL_ROW_COLUMNS}
+                 FROM calls c
+                 LEFT JOIN users ju ON ju.id = c.evaluator_id
+                WHERE c.c2d_snapshot_id = %s AND COALESCE(c.is_draft, FALSE) = FALSE{ai}
+                ORDER BY c.created_at DESC LIMIT 1""",
+    }
+
+
+_HUMAN_REVIEW_SQL = _journal_row_sql(include_ai=False)
+_JOURNAL_TARGET_SQL = _journal_row_sql(include_ai=True)
+
+
+def journal_review_for_subject(subject_kind: str, call_id: int, *,
+                               include_ai: bool = False) -> dict | None:
     """Строка журнала, которая считается оценкой человека у этого субъекта
-    (см. _HUMAN_REVIEW_SQL), или None, если человек его в журнале не оценивал."""
-    sql = _HUMAN_REVIEW_SQL.get(subject_kind)
+    (см. _HUMAN_REVIEW_SQL), или None, если человек его в журнале не оценивал.
+
+    include_ai=True — последняя строка журнала вообще, и строка ИИ тоже (у неё
+    ключ 'ai_subject_kind' не пуст): по ней «Моя оценка» пишет переоценку."""
+    sql = (_JOURNAL_TARGET_SQL if include_ai else _HUMAN_REVIEW_SQL).get(subject_kind)
     if sql is None:
         raise ValueError(f"нет запроса человеческой оценки для субъекта {subject_kind!r}")
     conn = config.connect_ro()
@@ -1978,6 +2005,19 @@ def _attach_human_review(payload: dict, reviewer_id=None) -> dict:
     _attach_scale(payload)
     if reviewer_id is not None:
         payload["my_review"] = _my_review(own, journal, int(reviewer_id))
+    # Оценка ИИ этого разговора уже в качестве оператора (SZOV-7): строка журнала с
+    # пометкой ИИ — последняя версия. Карточке это нужно, чтобы подсказать: «учитывать
+    # в качестве» поставит оценку человека вместо оценки ИИ, а без него в качестве ИИ.
+    payload["ai_in_quality"] = None
+    if not journal and subject_kind != config.SUBJECT_CALL:
+        try:
+            latest = journal_review_for_subject(subject_kind, call_id, include_ai=True)
+        except Exception:
+            logging.exception("ai-qa: не удалось проверить оценку ИИ в журнале %s %s",
+                              subject_kind, call_id)
+            latest = None
+        if latest and latest.get("ai_subject_kind"):
+            payload["ai_in_quality"] = {"call_id": latest.get("id"), "score": latest.get("score")}
     return payload
 
 
@@ -2057,6 +2097,7 @@ def human_review_state(subject_kind: str, call_id: int, direction_id: int,
         "human_review": payload.get("human_review"),
         "previous_scale_review": payload.get("previous_scale_review"),
         "my_review": payload.get("my_review"),
+        "ai_in_quality": payload.get("ai_in_quality"),
         "criteria": [{"idx": c["idx"], "human": c.get("human"),
                       "human_comment": c.get("human_comment")} for c in payload["criteria"]],
     }
@@ -2442,6 +2483,12 @@ def review_payload(call_id: int, refresh: bool = False,
                 raise RuntimeError("не удалось заблокировать субъект для безопасной оценки")
             payload = _evaluate_and_cache(call_id, config.CLAUDE_MODEL, refresh,
                                          subject_kind=subject_kind)
+    # Оценка ИИ в качестве оператора (SZOV-7): строка журнала разговора догоняет
+    # его последнюю оценку — новую, «Переоценить», ночную выборку и проекцию после
+    # правки старого прогона. Сбой здесь оценку не роняет: догонит расписание.
+    if subject_kind != config.SUBJECT_CALL:
+        from . import ai_journal
+        ai_journal.sync_subject_safely(subject_kind, call_id)
     # Пер-критерийная оценка человека, «Моя оценка» проверяющего, итог ревью
     # прогона и стороны звонка — поверх результата, вне immutable-кэша.
     _attach_human_review(payload, reviewer_id=reviewer_id)
@@ -4046,12 +4093,18 @@ def save_adjudications(call_id, direction_id, items, reviewer_id=None, *,
             locked_call_id, subject_kind=subject_kind) as lock_acquired:
         if not lock_acquired:
             raise RuntimeError("не удалось заблокировать evaluation_run для безопасного разбора")
-        return _save_adjudications_locked(
+        result = _save_adjudications_locked(
             locked_call_id, direction_id, items, reviewer_id=reviewer_id,
             evaluation_run_id=evaluation_run_id,
             scale_revision_id=scale_revision_id,
             evaluation_fingerprint=evaluation_fingerprint,
             subject_kind=subject_kind)
+    # Исправления модератора — итог оценки разговора: строка ИИ в журнале (SZOV-7)
+    # берёт поправленные вердикты (ai_journal.final_verdicts).
+    if subject_kind != config.SUBJECT_CALL:
+        from . import ai_journal
+        ai_journal.sync_subject_safely(subject_kind, locked_call_id)
+    return result
 
 
 def _save_adjudications_locked(call_id, direction_id, items, reviewer_id=None, *,
@@ -5429,7 +5482,8 @@ def random_call(allowed_direction_ids=None, department=None, filters=None) -> di
                          AND COALESCE(ic.status, '') <> 'evaluated'
                          AND NOT EXISTS (SELECT 1 FROM calls c
                                           WHERE c.imported_call_id = ic.id
-                                            AND COALESCE(c.is_draft, FALSE) = FALSE)
+                                            AND COALESCE(c.is_draft, FALSE) = FALSE
+                                            AND c.ai_subject_kind IS NULL)
                          AND """ + test_keys.sql_not_test(
                              "COALESCE(NULLIF(ic.phone_normalized, ''), ic.phone_number)")
         # Исключённый («Исключить оценку») второй раз не предлагается — и после
@@ -5476,6 +5530,9 @@ def random_call(allowed_direction_ids=None, department=None, filters=None) -> di
                    WHERE c.direction_id = ANY(%s) AND c.audio_path IS NOT NULL
                      AND c.audio_path <> ''
                      AND COALESCE(c.is_draft, FALSE) = FALSE AND c.score IS NOT NULL"""
+        # Строка ИИ журнала (SZOV-7) — это сама оценка ИИ звонка из АТС: субъектом
+        # «звонок журнала» она не бывает, иначе ИИ оценивал бы собственную оценку.
+        base += " AND c.ai_subject_kind IS NULL"
         base += " AND " + test_keys.sql_not_test('c.phone_number')
         # Исключённый звонок («Исключить оценку») второй раз не предлагается — ни сам,
         # ни как звонок из АТС, у которого потом появилась оценка в журнале: это один
@@ -5619,6 +5676,8 @@ def _find_journal_calls(cur, family, suffix, operator_id, date_from, date_to, li
              WHERE c.direction_id = ANY(%s)
                AND c.audio_path IS NOT NULL AND c.audio_path <> ''
                AND COALESCE(c.is_draft, FALSE) = FALSE
+               -- Строка ИИ журнала (SZOV-7) — оценка звонка из АТС, не звонок.
+               AND c.ai_subject_kind IS NULL
                -- Звонок, оценённый ИИ ещё как строка АТС (imported_call), в
                -- разделе живёт под тем видом — покажем его оттуда, не дважды.
                AND NOT EXISTS (SELECT 1 FROM ai_review_cache rc2
@@ -5654,6 +5713,7 @@ def _find_imported_calls(cur, family, suffix, operator_id, date_from, date_to, l
               LEFT JOIN LATERAL (
                   SELECT c.score FROM calls c
                    WHERE c.imported_call_id = ic.id AND COALESCE(c.is_draft, FALSE) = FALSE
+                     AND c.ai_subject_kind IS NULL
                      AND {subjects_mod.journal_same_scale_sql('c', 'ic')}
                    ORDER BY c.created_at DESC LIMIT 1
               ) hc ON TRUE
@@ -5742,7 +5802,7 @@ def _find_episodes(cur, kind, family, suffix, operator_id, date_from, date_to, l
                     JOIN calls hc ON hc.c2d_snapshot_id = s.id
                    WHERE s.source = '{source}' AND s.wz_channel_id = {channel}
                      AND s.wz_chat_id = e.chat_id AND s.episode_start = e.started_at
-                     AND COALESCE(hc.is_draft, FALSE) = FALSE
+                     AND COALESCE(hc.is_draft, FALSE) = FALSE AND hc.ai_subject_kind IS NULL
                    ORDER BY hc.created_at DESC LIMIT 1
               ) hs ON TRUE
               {_find_ai_lateral(kind, 'e.id')}
@@ -5775,6 +5835,7 @@ def _find_c2d_snapshots(cur, family, suffix, operator_id, date_from, date_to, li
               LEFT JOIN LATERAL (
                   SELECT hc.score FROM calls hc
                    WHERE hc.c2d_snapshot_id = cs.id AND COALESCE(hc.is_draft, FALSE) = FALSE
+                     AND hc.ai_subject_kind IS NULL
                    ORDER BY hc.created_at DESC LIMIT 1
               ) hs ON TRUE
               {_find_ai_lateral(config.SUBJECT_C2D_SNAPSHOT, 'cs.id')}
@@ -5969,7 +6030,8 @@ CA_IN_JOURNAL_SQL = """EXISTS (SELECT 1 FROM c2d_chat_snapshots s
                                                        || {alias}.messenger_type
                                  AND s.wz_chat_id = {alias}.chat_id
                                  AND s.episode_start = {alias}.started_at
-                                 AND COALESCE(c.is_draft, FALSE) = FALSE)"""
+                                 AND COALESCE(c.is_draft, FALSE) = FALSE
+                                 AND c.ai_subject_kind IS NULL)"""
 
 
 def _ca_candidates(family):
@@ -6012,7 +6074,8 @@ def _c2d_candidates(family):
                   AND NOT """ + _C2D_SPLIT_SQL + """
                   AND NOT EXISTS (SELECT 1 FROM calls c
                                    WHERE c.c2d_snapshot_id = t.id
-                                     AND COALESCE(c.is_draft, FALSE) = FALSE)
+                                     AND COALESCE(c.is_draft, FALSE) = FALSE
+                                     AND c.ai_subject_kind IS NULL)
                   AND """ + _C2D_NOT_TEST.format(alias='t'),
             (family, config.C2D_MIN_OPERATOR_MESSAGES))
 
@@ -6185,7 +6248,8 @@ def _c2d_eligibility_counts(cur, family) -> dict:
                       """ + _C2D_OPERATOR_MESSAGES_SQL + """ AS op_msgs,
                       """ + _C2D_SPLIT_SQL + """ AS split,
                       EXISTS (SELECT 1 FROM calls c WHERE c.c2d_snapshot_id = t.id
-                                AND COALESCE(c.is_draft, FALSE) = FALSE) AS in_journal,
+                                AND COALESCE(c.is_draft, FALSE) = FALSE
+                                AND c.ai_subject_kind IS NULL) AS in_journal,
                       EXISTS (SELECT 1 FROM ai_review_cache rc
                                WHERE rc.subject_kind = 'c2d_snapshot'
                                  AND rc.call_id = t.id AND rc.model = %s) AS ai_done
@@ -7089,6 +7153,7 @@ _RAW_BENCHMARK_SQL = """SELECT t.criteria, COALESCE(c.scores, hwz.scores, himp.s
                         ORDER BY rc.subject_kind, rc.call_id, rc.created_at DESC) t
                  LEFT JOIN calls c
                         ON t.subject_kind = 'call' AND c.id = t.call_id
+                           AND c.ai_subject_kind IS NULL
                  LEFT JOIN wazzup_episodes e
                         ON t.subject_kind = 'wz_episode' AND e.id = t.call_id
                  LEFT JOIN imported_calls ic
@@ -7109,6 +7174,7 @@ _RAW_BENCHMARK_SQL = """SELECT t.criteria, COALESCE(c.scores, hwz.scores, himp.s
                         AND s.wz_channel_id = e.channel_id AND s.wz_chat_id = e.chat_id
                         AND s.episode_start = e.started_at
                         AND COALESCE(hcalls.is_draft, FALSE) = FALSE
+                        AND hcalls.ai_subject_kind IS NULL
                         AND """ + subjects_mod.same_criteria_sql("hcalls.direction_id", "t.criteria") + """
                       ORDER BY hcalls.created_at DESC LIMIT 1
                  ) hwz ON true
@@ -7116,6 +7182,7 @@ _RAW_BENCHMARK_SQL = """SELECT t.criteria, COALESCE(c.scores, hwz.scores, himp.s
                      SELECT hcalls.scores FROM calls hcalls
                       WHERE ic.id IS NOT NULL AND hcalls.imported_call_id = ic.id
                         AND COALESCE(hcalls.is_draft, FALSE) = FALSE
+                        AND hcalls.ai_subject_kind IS NULL
                         AND """ + subjects_mod.journal_same_scale_sql("hcalls", "ic") + """
                         AND """ + subjects_mod.same_criteria_sql("hcalls.direction_id", "t.criteria") + """
                       ORDER BY hcalls.created_at DESC LIMIT 1
@@ -7124,6 +7191,7 @@ _RAW_BENCHMARK_SQL = """SELECT t.criteria, COALESCE(c.scores, hwz.scores, himp.s
                      SELECT hcalls.scores FROM calls hcalls
                       WHERE cs.id IS NOT NULL AND hcalls.c2d_snapshot_id = cs.id
                         AND COALESCE(hcalls.is_draft, FALSE) = FALSE
+                        AND hcalls.ai_subject_kind IS NULL
                         AND """ + subjects_mod.same_criteria_sql("hcalls.direction_id", "t.criteria") + """
                       ORDER BY hcalls.created_at DESC LIMIT 1
                  ) hc2d ON true
@@ -7135,6 +7203,7 @@ _RAW_BENCHMARK_SQL = """SELECT t.criteria, COALESCE(c.scores, hwz.scores, himp.s
                         AND s.wz_channel_id = ce.license_id::text || ':' || ce.messenger_type
                         AND s.wz_chat_id = ce.chat_id AND s.episode_start = ce.started_at
                         AND COALESCE(hcalls.is_draft, FALSE) = FALSE
+                        AND hcalls.ai_subject_kind IS NULL
                         AND """ + subjects_mod.same_criteria_sql("hcalls.direction_id", "t.criteria") + """
                       ORDER BY hcalls.created_at DESC LIMIT 1
                  ) hca ON true
@@ -7299,7 +7368,8 @@ def stats(allowed_direction_ids=None, department=None, filters=None) -> dict:
             cur.execute(
                 """SELECT COUNT(*) FROM calls
                     WHERE direction_id = ANY(%s) AND audio_path IS NOT NULL AND audio_path <> ''
-                      AND COALESCE(is_draft, FALSE) = FALSE AND created_at > NOW() - INTERVAL '7 days'""",
+                      AND COALESCE(is_draft, FALSE) = FALSE AND ai_subject_kind IS NULL
+                      AND created_at > NOW() - INTERVAL '7 days'""",
                 (family or [-1],))
             out["queue"] = cur.fetchone()[0]
 

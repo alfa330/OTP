@@ -248,11 +248,16 @@ class PeriodAggregatesTests(unittest.TestCase):
         self.assertIn('SELECT DISTINCT ON (operator_id, phone_number, month, appeal_date)', flat)
         self.assertIn('ORDER BY operator_id, phone_number, month, appeal_date, created_at DESC, id DESC', flat)
         self.assertIn('appeal_date >= %s AND appeal_date < %s AND is_draft = FALSE', flat)
-        self.assertIn('COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL)', flat)
+        self.assertIn('COUNT(*) FILTER (WHERE score IS NOT NULL AND survey_response_id IS NULL'
+                      ' AND ai_subject_kind IS NULL)', flat)
         self.assertIn('operator_id = ANY(%s)', flat)
         self.assertEqual(params, (date(2026, 11, 4), date(2026, 11, 11), [17]))
         self.assertEqual(result[17], {'call_count': 3, 'avg_score': 91.23, 'avg_score_raw': 91.234,
-                                      'evaluation_row_count': 4, 'has_evaluation_data': True})
+                                      'evaluation_row_count': 4, 'has_evaluation_data': True,
+                                      'ai_count': 0})
+        # Оценка ИИ в качестве (SZOV-7) — в среднем, но не в счёте прослушанных.
+        self.assertIn('survey_response_id IS NULL AND ai_subject_kind IS NULL) AS call_count', flat)
+        self.assertNotIn('AVG(score)::float AS avg_score FILTER', flat)
 
     def test_months_and_all_time(self):
         db = _Db()

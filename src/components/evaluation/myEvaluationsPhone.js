@@ -66,15 +66,17 @@ export const evaluationIsImported = (evaluation) => (
   evaluation?.call?.is_imported === true || evaluation?.is_imported === true
 );
 
-/* Что оценено: пройденный тест, чат Chat2Desk или звонок. */
+/* Что оценено: пройденный тест, чат Chat2Desk или звонок. Оценку ИИ в качестве
+   (SZOV-7) подписываем «· ИИ»: вид разговора тот же, оценил его ИИ. */
 export const describeEvaluationSubject = (evaluation) => {
   if (evaluation?.knowledge_test) {
     return { kind: 'test', title: evaluation.knowledge_test.title || 'Тест', typeLabel: 'Тестирование знаний' };
   }
+  const byAi = Boolean(evaluation?.is_ai);
   if (evaluation?.c2d_snapshot_id) {
-    return { kind: 'chat', title: evaluation.phone_number || 'Чат', typeLabel: 'Чат' };
+    return { kind: 'chat', title: evaluation.phone_number || 'Чат', typeLabel: byAi ? 'Чат · ИИ' : 'Чат', byAi };
   }
-  return { kind: 'call', title: evaluation?.phone_number || '—', typeLabel: 'Звонок' };
+  return { kind: 'call', title: evaluation?.phone_number || '—', typeLabel: byAi ? 'Звонок · ИИ' : 'Звонок', byAi };
 };
 
 /* Условие «можно запросить переоценку» — дословно из настольной разметки:

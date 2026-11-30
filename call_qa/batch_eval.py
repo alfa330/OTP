@@ -65,6 +65,16 @@ def _subject_key(subject: dict) -> str:
     """Ключ чекпоинта: id звонка и id эпизода — независимые последовательности."""
     return f"{subject.get('subject_kind') or config.SUBJECT_CALL}:{subject['id']}"
 
+
+def _sync_quality_row(subject_kind, subject_id) -> None:
+    """Оценка ИИ в качестве оператора (SZOV-7): строка журнала разговора догоняет
+    свежую оценку пакета. Звонок журнала строкой ИИ не бывает; сбой здесь прогон не
+    роняет — догонит расписание."""
+    if subject_kind == config.SUBJECT_CALL:
+        return
+    from . import ai_journal
+    ai_journal.sync_subject_safely(subject_kind, subject_id)
+
 # Ставки для итоговой строки прогона. У Anthropic отдельный набор со скидкой батча;
 # у Vertex и Z.ai наш прогон идёт обычными вызовами (_run_locally), скидки нет, и
 # считать его по CLAUDE_BATCH_* значило бы завысить счёт в десятки раз.
@@ -168,6 +178,9 @@ def select_calls(month: str, fallback_month: str | None, min_calls: int, limit: 
                 WHERE c.direction_id = ANY(%s) AND c.score IS NOT NULL
                   AND c.audio_path IS NOT NULL AND c.audio_path <> ''
                   AND COALESCE(c.is_draft, FALSE) = FALSE
+                  -- Строка ИИ журнала (SZOV-7) — оценка звонка из АТС, а не звонок:
+                  -- её «балл человека» был бы баллом самого ИИ.
+                  AND c.ai_subject_kind IS NULL
                   AND c.created_at >= %s AND c.created_at < %s
                   -- Номер из «Реестра тестовых номеров» — проверка линии, не разговор.
                   AND """ + test_keys.sql_not_test('c.phone_number') + """
@@ -991,6 +1004,7 @@ def process_results(batch: dict, calls: list[dict], transcripts: dict, workdir: 
                                           subject_kind=subject_kind),
                        what=f"восстановление кэша {subject_kind} {cid}")
                 _meta_upsert(cid, cache_model, compatibility, subject_kind=subject_kind)
+                _sync_quality_row(subject_kind, cid)
                 terminal.add(custom_id)
                 continue
             run_id = runtime_store.new_run_id()
@@ -1125,6 +1139,7 @@ def process_results(batch: dict, calls: list[dict], transcripts: dict, workdir: 
                                       subject_kind=subject_kind),
                    what=f"запись кэша {subject_kind} {cid}")
             _meta_upsert(cid, cache_model, payload, subject_kind=subject_kind)
+            _sync_quality_row(subject_kind, cid)
             terminal.add(custom_id)
             stats["ok"] += 1
             if score is None:

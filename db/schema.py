@@ -745,6 +745,31 @@ class SchemaMixin:
                 ALTER TABLE calls
                 ADD COLUMN IF NOT EXISTS call_end_party VARCHAR(16);
             """)
+            # Оценка ИИ в качестве оператора (SZOV-7, call_qa/ai_journal.py): разговор,
+            # который оценил ИИ, лежит в журнале обычной строкой с пометкой субъекта
+            # оценки — вид и id (imported_call / c2d_snapshot / wz_episode / ca_episode).
+            # Как тест «Опросов», такая строка входит в средний балл качества, но не в план
+            # прослушки, ОС и нагрузку проверяющего. NULL — оценка человека. Колонки
+            # простые, без внешнего ключа: субъект в разных таблицах, а SET NULL сделал бы
+            # строку ИИ неотличимой от прослушанного звонка. Выше стартовых UPDATE ниже —
+            # они уже обходят строки ИИ.
+            cursor.execute("""
+                ALTER TABLE calls
+                ADD COLUMN IF NOT EXISTS ai_subject_kind TEXT;
+            """)
+            cursor.execute("""
+                ALTER TABLE calls
+                ADD COLUMN IF NOT EXISTS ai_subject_id BIGINT;
+            """)
+            cursor.execute("""
+                ALTER TABLE calls
+                ADD COLUMN IF NOT EXISTS ai_synced_at TIMESTAMPTZ;
+            """)
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_calls_ai_subject
+                ON calls(ai_subject_kind, ai_subject_id)
+                WHERE ai_subject_kind IS NOT NULL;
+            """)
 
             # Идемпотентная миграция уникального ключа оценок: добавляем appeal_date,
             # чтобы один и тот же номер за месяц можно было оценить по разным
@@ -877,6 +902,7 @@ class SchemaMixin:
                 )
                 WHERE c.imported_call_id IS NULL
                   AND c.appeal_date IS NOT NULL
+                  AND c.ai_subject_kind IS NULL
                   AND 1 = (
                       SELECT COUNT(*)
                       FROM imported_calls AS ic
@@ -899,6 +925,7 @@ class SchemaMixin:
                 SET call_end_party = 'unknown'
                 WHERE c.call_end_party IS NULL
                   AND c.appeal_date IS NOT NULL
+                  AND c.ai_subject_kind IS NULL
                   AND EXISTS (
                       SELECT 1
                       FROM imported_calls AS ic

@@ -64127,6 +64127,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                     {!ev.knowledge_test && ev.c2d_snapshot_id && (
                                                                         <span className="inline-flex items-center rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-700">Чат</span>
                                                                     )}
+                                                                    {/* Оценка ИИ в качестве (SZOV-7): входит в средний балл, оспаривается как обычная. */}
+                                                                    {ev.is_ai && (
+                                                                        <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">Оценка ИИ</span>
+                                                                    )}
                                                                 </div>
                                                                 
                                                                 {/* Dates row */}
@@ -64402,6 +64406,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                             )}
                                                             {!ev.knowledge_test && ev.c2d_snapshot_id && (
                                                                 <span className="inline-flex items-center rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-semibold text-blue-700">Чат</span>
+                                                            )}
+                                                            {ev.is_ai && (
+                                                                <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">Оценка ИИ</span>
                                                             )}
                                                             {isImported && (
                                                                 <span className="text-xs px-2 py-0.5 rounded-full bg-gray-100 text-gray-600">Не оценено</span>

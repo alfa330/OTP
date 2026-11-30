@@ -117,6 +117,7 @@ class OperatorScoreAggregateTests(unittest.TestCase):
                 "avg_score_raw": 94.995,
                 "evaluation_row_count": 2,
                 "has_evaluation_data": True,
+                "ai_count": 0,
             },
         )
 
@@ -210,6 +211,25 @@ class OperatorHoursSalaryMetricsBackendTests(unittest.TestCase):
                 "quality_average": None,
                 "quality_evaluation_count": 0,
                 "quality_available": False,
+            },
+        )
+
+    def test_month_with_only_ai_evaluations_has_quality(self):
+        # SZOV-7: оценки ИИ в качестве не закрывают план прослушки (call_count 0), но
+        # средний балл складывают — месяц с одними оценками ИИ тоже месяц с качеством.
+        class FakeDatabase:
+            def get_operator_score_aggregates_for_month(self, **_kwargs):
+                return {9: {"call_count": 0, "ai_count": 5, "avg_score": 81.0,
+                            "avg_score_raw": 80.6}}
+
+        helper = _load_salary_metrics_helper(FakeDatabase())
+        self.assertEqual(
+            helper(9, "2026-11"),
+            {
+                "month": "2026-11",
+                "quality_average": 80.6,
+                "quality_evaluation_count": 5,
+                "quality_available": True,
             },
         )
 

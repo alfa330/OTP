@@ -4919,6 +4919,8 @@ const App = ({ user, initialSelection }) => {
         feedback: ev.feedback || null,
         feedbackSla: ev.feedback_sla || ev?.feedback?.sla || null,
         checkpoint: ev.checkpoint || null,
+        // Оценка ИИ в качестве (SZOV-7): в средний балл входит, прослушанным звонком не считается.
+        isAi: Boolean(ev.is_ai),
         _rawEvaluation: ev
     }), []);
 
@@ -6110,7 +6112,9 @@ const App = ({ user, initialSelection }) => {
         if (Number.isFinite(parsed) && parsed >= 0) return parsed;
         return DEFAULT_MAX_EVALS;
     })();
-    const totalEvaluatedInMonth = callsByMonth.filter(c=>!c.isDraft&&!c.is_imported).length;
+    // «Прослушано / нужно» — только оценки людей: оценка ИИ в качестве (SZOV-7) в средний
+    // балл входит, а план прослушки не закрывает (как и на сервере, call_count).
+    const totalEvaluatedInMonth = callsByMonth.filter(c=>!c.isDraft&&!c.is_imported&&!c.isAi).length;
     const progressPercent = targetEvalCount > 0
         ? Math.min((totalEvaluatedInMonth / targetEvalCount) * 100, 100)
         : 100;
@@ -7039,7 +7043,7 @@ const App = ({ user, initialSelection }) => {
                                                 ) : (
                                                     <span className={`badge ${call.is_imported ? 'badge-amber' : call.isDraft ? 'badge-blue' : 'badge-green'}`}>
                                                         <span className="badge-dot" />
-                                                        {call.is_imported ? 'Не оценён' : call.isDraft ? 'Черновик' : 'Оценён'}
+                                                        {call.is_imported ? 'Не оценён' : call.isDraft ? 'Черновик' : call.isAi ? 'Оценён ИИ' : 'Оценён'}
                                                     </span>
                                                 )}
                                             </td>

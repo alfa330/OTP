@@ -538,7 +538,9 @@ def pick(cursor, *, date_from=None, date_to=None, operator_id=None, min_messages
     if is_test_sql:
         where.append("NOT " + is_test_sql('s.client_phone'))
     exclude = str(exclude or 'none').strip().lower()
-    evaluated = "NOT EXISTS (SELECT 1 FROM calls c WHERE c.c2d_snapshot_id = s.id{extra})"
+    # Оценка ИИ в качестве (SZOV-7) — не «оценён»: чат остаётся в прослушке СВ.
+    evaluated = ("NOT EXISTS (SELECT 1 FROM calls c WHERE c.c2d_snapshot_id = s.id"
+                 " AND c.ai_subject_kind IS NULL{extra})")
     if exclude == 'mine' and evaluator_id is not None:
         where.append(evaluated.format(extra=" AND c.evaluator_id = %s"))
         params.append(int(evaluator_id))

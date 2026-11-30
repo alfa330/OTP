@@ -287,7 +287,8 @@ def _load_call(call_id: int) -> dict:
             """SELECT c.id, c.direction_id, d.name, u.name,
                       TO_CHAR(c.created_at,'DD.MM.YYYY, HH24:MI'), c.score, c.audio_path,
                       dep.code, c.call_end_party, ic.call_end_party,
-                      """ + test_keys.sql_is_test('c.phone_number') + """
+                      """ + test_keys.sql_is_test('c.phone_number') + """,
+                      c.ai_subject_kind, c.ai_subject_id
                  FROM calls c
                  LEFT JOIN imported_calls ic ON ic.id = c.imported_call_id
                  LEFT JOIN directions d ON c.direction_id = d.id
@@ -300,6 +301,14 @@ def _load_call(call_id: int) -> dict:
         conn.close()
     if not row:
         raise SubjectNotFound("звонок не найден")
+    if len(row) > 11 and row[11]:
+        # Строка журнала с пометкой ИИ (SZOV-7, call_qa/ai_journal.py) — это сама
+        # оценка ИИ разговора, перенесённая в качество, а не звонок: оценивать её
+        # ИИ значило бы оценивать собственную оценку. Карточка — у исходного разговора.
+        raise SubjectNotEvaluable(
+            "это оценка ИИ, перенесённая в журнал, — откройте исходный разговор",
+            reason="ai_journal_row",
+            detail={"subject_kind": row[11], "id": int(row[12]) if row[12] is not None else None})
     if not row[6]:
         # Обычный ValueError, а не SubjectNotEvaluable: маршрут отдаёт на это 404,
         # как и раньше — «нет записи» это отсутствие данных, а не отказ по существу.
@@ -413,6 +422,7 @@ def _load_imported_call(imported_call_id: int) -> dict:
                      SELECT c.score FROM calls c
                       WHERE c.imported_call_id = ic.id
                         AND COALESCE(c.is_draft, FALSE) = FALSE
+                        AND c.ai_subject_kind IS NULL
                         AND """ + journal_same_scale_sql("c", "ic") + """
                         AND """ + same_criteria_sql("c.direction_id",
                                                     "COALESCE(dq.criteria, d.criteria)") + """
