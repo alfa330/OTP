@@ -151,7 +151,7 @@ export const serverHasSubtypes = (list) => {
  * groups — вкладки отдела (27.11.2026), когда они есть: у каждого итога тогда ключ group (нет своей — главная).
  * Без вкладок ключа нет: запрос прежний.
  */
-export const serializeOutcomes = (items, { dueKinds = false, groups = null } = {}) => (Array.isArray(items) ? items : [])
+export const serializeOutcomes = (items, { dueKinds = false, groups = null, requeueCounts = false } = {}) => (Array.isArray(items) ? items : [])
     .filter((o) => !isDraftOutcome(o))
     .map((o) => {
         const dueKind = dueKinds ? normalizeDueKind(o.due_kind) : '';
@@ -164,10 +164,11 @@ export const serializeOutcomes = (items, { dueKinds = false, groups = null } = {
             ...(dueKinds ? { due_kind: dueKind } : {}),
             ...(Array.isArray(groups) && groups.length ? { group: outcomeGroupOf(o, groups) } : {}),
             // «В счёт попыток» (владелец, 24.11.2026: «Сброс тоже нужно перевести на 3 попытки»): возврат в список без
-            // обнуления попыток. Ключ — только когда сервер его прислал (знает поле) и не у Тез (у Тез свои сроки);
-            // без «перезвонить» не имеет смысла и уходит false.
-            ...(!dueKinds && o && 'requeue_counts' in o
-                ? { requeue_counts: (!!o.requeue || dueKind !== '') && !!o.requeue_counts } : {}),
+            // обнуления попыток. Ключ — только когда сервер его прислал (знает поле) и не у Тез (у Тез свои сроки); у
+            // «Активации водителей» — тоже (requeueCounts, владелец 30.11.2026: «Сброс звонка» и «Отказался» — в счёт 3
+            // попыток). Без «перезвонить» и у итога с датой (он ведёт к сроку своего оператора) — false.
+            ...((!dueKinds || requeueCounts) && o && 'requeue_counts' in o
+                ? { requeue_counts: !!o.requeue && dueKind === '' && !!o.requeue_counts } : {}),
             subtypes: (Array.isArray(o.subtypes) ? o.subtypes : []).filter((s) => !isDraftSubtype(s)).map((s) => ({
                 id: isNewId(s.id) ? undefined : s.id,
                 name: cleanName(s.name),

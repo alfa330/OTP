@@ -397,7 +397,7 @@ test('«в счёт попыток» (24.11.2026): ключ — только к�
     assert.notEqual(outcomesSnapshot(items), saved);
     const panel = readFileSync(new URL('../src/components/dial_list/DialListOutcomesPanel.jsx', import.meta.url), 'utf8');
     // drivesDial — итог главной вкладки (вкладки итогов, 27.11.2026); без вкладок — любой итог.
-    assert.match(panel, /\{drivesDial && !dueKinds && 'requeue_counts' in o && !!o\.requeue && \(/);
+    assert.match(panel, /\{drivesDial && \(!dueKinds \|\| requeueCounts\) && !requeueForced && 'requeue_counts' in o && !!o\.requeue && \(/);
     assert.match(panel, /onChange=\{\(v\) => patch\(idx, \{ requeue_counts: v \}\)\}/);
     assert.match(panel, /в счёт попыток/);
 });
@@ -500,4 +500,32 @@ test('вкладки в редакторе: полоса вкладок, «об�
     assert.match(panel, /\{drivesDial && \(\s*<label className="flex shrink-0 items-center gap-2 text-\[12px\] text-slate-600" title=\{requeueTitle\}>/);
     // Вкладки уходят только у отдела с вкладками.
     assert.match(panel, /\.\.\.\(tabsNow \? \{ groups: serializeGroups\(gs\) \} : \{\}\)/);
+});
+
+/* «Активация водителей» (владелец, 30.11.2026: «Сброс звонка» и «Отказался выходить на линию» — в счёт 3 попыток):
+   у отдела с датами итогов переключатель «в счёт попыток» есть, но только у «перезвонить» без даты — итог с датой ведёт
+   водителя к сроку своего оператора, и счёт попыток его сломал бы. У Тез (без requeueCounts) — как было. */
+test('«в счёт попыток» у «Активации»: ключ уходит, у итога с датой и без «перезвонить» — false, у Тез ключа нет', () => {
+    const items = toEditable([
+        { id: 'o-1', name: 'Сброс звонка', color: '#FF3B30', requeue: true, requeue_counts: true, due_kind: '', is_active: true, subtypes: [] },
+        { id: 'o-2', name: 'Перезвон', color: '#FF9F0A', requeue: true, requeue_counts: true, due_kind: 'callback', is_active: true, subtypes: [] },
+        { id: 'o-3', name: 'Отказ', color: '#FF3B30', requeue: false, requeue_counts: true, due_kind: '', is_active: true, subtypes: [] },
+        { id: 'o-4', name: 'Отказался выходить на линию', color: '#FF3B30', requeue: true, requeue_counts: false, due_kind: '', is_active: true, subtypes: [] },
+    ]);
+    const payload = serializeOutcomes(items, { dueKinds: true, requeueCounts: true });
+    assert.deepEqual(payload.map((o) => o.requeue_counts), [true, false, false, false]);
+    assert.deepEqual(payload.map((o) => o.due_kind), ['', 'callback', '', '']);
+    assert.equal(serializeOutcomes(items, { dueKinds: true }).some((o) => 'requeue_counts' in o), false);
+    // Удалённый КЦ — как было: ключ есть, решает «перезвонить».
+    assert.deepEqual(serializeOutcomes(items).map((o) => o.requeue_counts), [true, true, false, false]);
+    // Снимок видит переключение: «изменено» и автосохранение.
+    const saved = outcomesSnapshot(items, { dueKinds: true, requeueCounts: true });
+    items[3].requeue_counts = true;
+    assert.notEqual(outcomesSnapshot(items, { dueKinds: true, requeueCounts: true }), saved);
+    const view = readFileSync(new URL('../src/components/dial_list/DialListView.jsx', import.meta.url), 'utf8');
+    assert.match(view, /dueKinds=\{tez\}\s*requeueCounts=\{activation\}/);
+    const panel = readFileSync(new URL('../src/components/dial_list/DialListOutcomesPanel.jsx', import.meta.url), 'utf8');
+    // Запрос и снимок «сохранено» — с той же опцией, иначе вечное «изменено».
+    assert.equal((panel.match(/requeueCounts: rc \}/g) || []).length, 4);
+    assert.match(panel, /setSaved\(outcomesSnapshot\(list, \{ dueKinds, groups: tabs, requeueCounts \}\)\)/);
 });

@@ -717,6 +717,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                         canEdit={canEdit}
                                         showToast={showToast}
                                         dueKinds={tez}
+                                        requeueCounts={activation}
                                     />
                                     {tez && (
                                         <TezOffersPanel

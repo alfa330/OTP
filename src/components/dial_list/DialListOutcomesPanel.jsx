@@ -265,7 +265,8 @@ const withServerUsage = (items, serverOutcomes) => {
     }));
 };
 
-const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit = true, showToast, dueKinds = false }) => {
+/* requeueCounts — «в счёт попыток» и у отдела с датами итогов: «Активация водителей» (владелец 30.11.2026). */
+const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit = true, showToast, dueKinds = false, requeueCounts = false }) => {
     const [items, setItems] = useState(null);     // рабочая копия
     const [saved, setSaved] = useState(null);     // что на сервере (для «есть изменения»)
     const [error, setError] = useState('');
@@ -290,7 +291,7 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
     // Ушли со вкладки, пока шёл запрос: досохранить, когда он вернётся.
     const flushAfterRef = useRef(false);
     // Последнее, что на экране, — для сохранения из таймера, при уходе со вкладки и закрытии страницы.
-    const latestRef = useRef({ items: null, saved: null, dueKinds, canEdit, groups: null });
+    const latestRef = useRef({ items: null, saved: null, dueKinds, requeueCounts, canEdit, groups: null });
     const sendRef = useRef(null);
 
     const toast = useCallback((msg, kind = 'success') => {
@@ -315,32 +316,33 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
             setItems(list);
             setGroups(tabs);
             setTab((cur) => ((tabs || []).some((g) => g.key === cur) ? cur : mainGroupKey(tabs)));
-            setSaved(outcomesSnapshot(list, { dueKinds, groups: tabs }));
+            setSaved(outcomesSnapshot(list, { dueKinds, groups: tabs, requeueCounts }));
             setError('');
         } catch (e) {
             setError(e.message || 'Не удалось загрузить итоги');
         }
-    }, [apiBaseUrl, authHeaders, departmentId, dueKinds]);
+    }, [apiBaseUrl, authHeaders, departmentId, dueKinds, requeueCounts]);
 
     useEffect(() => { load(); }, [load]);
 
     // Один и тот же снимок для сохранённого и для рабочей копии (outcomeFormat.js); вкладки — его часть.
-    const snapshot = useMemo(() => (items ? outcomesSnapshot(items, { dueKinds, groups }) : null), [items, dueKinds, groups]);
+    const snapshot = useMemo(() => (items ? outcomesSnapshot(items, { dueKinds, groups, requeueCounts }) : null),
+        [items, dueKinds, groups, requeueCounts]);
     const dirty = !!items && snapshot !== saved;
     // Что не даст сохранить (те же правила, что у сервера) — показываем сразу, запрос не шлём.
     const problem = useMemo(() => (items
-        ? validateOutcomes(serializeOutcomes(items, { dueKinds, groups }), tabsOn ? groups : null) : ''),
-    [items, dueKinds, groups, tabsOn]);
-    latestRef.current = { items, saved, dueKinds, canEdit, groups };
+        ? validateOutcomes(serializeOutcomes(items, { dueKinds, groups, requeueCounts }), tabsOn ? groups : null) : ''),
+    [items, dueKinds, groups, tabsOn, requeueCounts]);
+    latestRef.current = { items, saved, dueKinds, requeueCounts, canEdit, groups };
 
     // Отправить рабочую копию. keepalive — запрос переживёт закрытие страницы.
     const send = useCallback(async ({ keepalive = false } = {}) => {
-        const { items: current, saved: savedNow, dueKinds: dk, canEdit: editable, groups: gs } = latestRef.current;
+        const { items: current, saved: savedNow, dueKinds: dk, requeueCounts: rc, canEdit: editable, groups: gs } = latestRef.current;
         if (!current || !editable || inFlightRef.current) return;
         const tabsNow = Array.isArray(gs) && gs.length > 0;
-        const payload = serializeOutcomes(current, { dueKinds: dk, groups: gs });
+        const payload = serializeOutcomes(current, { dueKinds: dk, groups: gs, requeueCounts: rc });
         if (validateOutcomes(payload, tabsNow ? gs : null)) return;
-        if (outcomesSnapshot(current, { dueKinds: dk, groups: gs }) === savedNow) return;
+        if (outcomesSnapshot(current, { dueKinds: dk, groups: gs, requeueCounts: rc }) === savedNow) return;
         inFlightRef.current = true;
         // Видно панели, рождённой заново для этого отдела (load ждёт его).
         const deptKey = String(departmentId);
@@ -366,7 +368,7 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
             versionRef.current = data.version ?? null;
             // Рабочую копию ответом не заменяем: пока он шёл, могли печатать дальше.
             const idMap = savedIdMap(current, data.outcomes, tabsNow ? gs : null);
-            const nowSaved = outcomesSnapshot(applyIdMap(current, idMap), { dueKinds: dk, groups: gs });
+            const nowSaved = outcomesSnapshot(applyIdMap(current, idMap), { dueKinds: dk, groups: gs, requeueCounts: rc });
             if (!mountedRef.current) {
                 latestRef.current = { ...latestRef.current, items: applyIdMap(latestRef.current.items || [], idMap), saved: nowSaved };
                 return;
@@ -418,8 +420,8 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
     useEffect(() => {
         mountedRef.current = true;
         const flush = () => {
-            const { items: current, saved: savedNow, dueKinds: dk, canEdit: editable, groups: gs } = latestRef.current;
-            if (!current || !editable || outcomesSnapshot(current, { dueKinds: dk, groups: gs }) === savedNow) return;
+            const { items: current, saved: savedNow, dueKinds: dk, requeueCounts: rc, canEdit: editable, groups: gs } = latestRef.current;
+            if (!current || !editable || outcomesSnapshot(current, { dueKinds: dk, groups: gs, requeueCounts: rc }) === savedNow) return;
             if (inFlightRef.current) { flushAfterRef.current = true; return; }
             sendRef.current?.({ keepalive: true });
         };
@@ -610,7 +612,7 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
                                                     перезвонить
                                                 </label>
                                             )}
-                                            {drivesDial && !dueKinds && 'requeue_counts' in o && !!o.requeue && (
+                                            {drivesDial && (!dueKinds || requeueCounts) && !requeueForced && 'requeue_counts' in o && !!o.requeue && (
                                                 <label
                                                     className="flex shrink-0 items-center gap-2 text-[12px] text-slate-600"
                                                     title="Водитель возвращается в список, но каждый такой итог — попытка: когда попытки на номер кончились, ему больше не звонят. Выключено — попытки после итога с нуля."
