@@ -367,6 +367,16 @@ const PHONE_SHIFT_MENU_ITEMS = PHONE_SHIFT_TEMPLATES.map((template) => {
 // выводим из apiPrefix тем же приёмом, что ключ хранилища, ставки и аукцион выше.
 const phoneShiftsEnabledFor = (apiPrefix) => auctionDirectionFor(apiPrefix) === 'chat';
 
+// Шаблоны «Основы ОП» — общие на сервере: их видят все, кому открыт её расчёт, а пока их не
+// сохраняли, сервер собирает их из нынешнего графика «Основы» (владелец 30.11.2026). У линии и
+// чата — по-прежнему в браузере каждого. Направление — тем же приёмом, что ключ хранилища выше.
+const sharedTemplatesFor = (apiPrefix) => plannerDirectionFor(apiPrefix) === 'op';
+// Правка поля «Шаблон» идёт на каждое нажатие клавиши: на сервер — после паузы.
+const SHARED_TEMPLATES_SAVE_DELAY_MS = 800;
+
+// Прироста (инцидентов) у «Основы ОП» нет — его переключатель и плитка были бы вечным «+0,0».
+const incidentUpliftShownFor = (apiPrefix) => plannerDirectionFor(apiPrefix) !== 'op';
+
 const loadStoredTemplates = (apiPrefix) => {
   if (typeof window === 'undefined') return [];
   try {
@@ -1589,7 +1599,7 @@ const ResourceSchedulePlanner = ({
   // хватает истории; на компьютере то же показывает WeekForecastPicker).
   phoneDayTone = null,
 }) => {
-  const [templates, setTemplates] = useState(() => loadStoredTemplates(apiPrefix));
+  const [templates, setTemplates] = useState(() => (sharedTemplatesFor(apiPrefix) ? [] : loadStoredTemplates(apiPrefix)));
   const [selectedTemplateId, setSelectedTemplateId] = useState('');
   const [plannerDays, setPlannerDays] = useState([]);
   const [savedSchedule, setSavedSchedule] = useState(null);
@@ -1690,7 +1700,41 @@ const ResourceSchedulePlanner = ({
     });
   }, []);
 
-  const applyTemplates = useCallback((nextTemplates) => {
+  // Общий набор «Основы»: сохраняется на сервер, когда читаются все шаблоны (недописанный
+  // «14*2» не уходит), последняя правка перед уходом со страницы не теряется.
+  const sharedTemplatesTimerRef = useRef(null);
+  const sharedTemplatesPendingRef = useRef(null);
+  // Направление, чей общий набор уже загружен: дальше пустой список — правка руководителя.
+  const sharedTemplatesLoadedRef = useRef('');
+  const saveSharedTemplates = useCallback(async (list) => {
+    if (!apiRoot || !list.every((item) => parseTemplateLabel(item?.label))) return;
+    try {
+      await axios.put(`${apiRoot}${apiPrefix}/shift_templates`, {
+        templates: list.map((item) => ({
+          id: item.id, rate: Number(item.rate || 1), label: item.label, enabled: item.enabled !== false,
+        })),
+      }, { headers: buildHeaders() });
+    } catch (error) {
+      setErrorText(error?.response?.data?.error || 'Не удалось сохранить шаблоны смен');
+    }
+  }, [apiRoot, apiPrefix, buildHeaders]);
+  const scheduleSharedTemplatesSave = useCallback((list) => {
+    sharedTemplatesPendingRef.current = list;
+    if (sharedTemplatesTimerRef.current) clearTimeout(sharedTemplatesTimerRef.current);
+    sharedTemplatesTimerRef.current = setTimeout(() => {
+      sharedTemplatesTimerRef.current = null;
+      sharedTemplatesPendingRef.current = null;
+      saveSharedTemplates(list);
+    }, SHARED_TEMPLATES_SAVE_DELAY_MS);
+  }, [saveSharedTemplates]);
+  useEffect(() => () => {
+    if (!sharedTemplatesTimerRef.current) return;
+    clearTimeout(sharedTemplatesTimerRef.current);
+    sharedTemplatesTimerRef.current = null;
+    if (sharedTemplatesPendingRef.current) saveSharedTemplates(sharedTemplatesPendingRef.current);
+  }, [saveSharedTemplates]);
+
+  const applyTemplates = useCallback((nextTemplates, { persist = true } = {}) => {
     const normalized = (nextTemplates || []).map((item, index) => {
       const parsed = normalizeTemplateForLocalUse(item);
       if (parsed) return parsed;
@@ -1702,9 +1746,10 @@ const ResourceSchedulePlanner = ({
       };
     });
     setTemplates(normalized);
-    storeTemplates(normalized, apiPrefix);
+    if (!sharedTemplatesFor(apiPrefix)) storeTemplates(normalized, apiPrefix);
+    else if (persist) scheduleSharedTemplatesSave(normalized);
     setSelectedTemplateId((current) => (normalized.some((item) => item.id === current) ? current : normalized[0]?.id || ''));
-  }, [apiPrefix]);
+  }, [apiPrefix, scheduleSharedTemplatesSave]);
 
   // Направление, чей сервер ответил ПУСТЫМ набором умолчаний. У «Основы ОП» так и
   // задумано — шаблоны вносит руководитель (решение владельца 27.11.2026), и без этой
@@ -1722,7 +1767,9 @@ const ResourceSchedulePlanner = ({
       });
       const defaults = response.data?.templates || [];
       emptyDefaultTemplatesRef.current = defaults.length ? '' : apiPrefix;
-      applyTemplates(defaults);
+      // Загрузка — не правка: общий набор «Основы» обратно на сервер не пишется.
+      applyTemplates(defaults, { persist: false });
+      if (sharedTemplatesFor(apiPrefix)) sharedTemplatesLoadedRef.current = apiPrefix;
     } catch (error) {
       setErrorText(error?.response?.data?.error || 'Не удалось загрузить шаблоны смен');
     } finally {
@@ -1733,6 +1780,9 @@ const ResourceSchedulePlanner = ({
   useEffect(() => {
     if (!templates.length) {
       if (emptyDefaultTemplatesRef.current === apiPrefix) return;
+      // У «Основы» пустой набор после загрузки — руководитель снял все шаблоны. Подтянуть их
+      // заново значило бы спорить с отложенным сохранением пустого набора.
+      if (sharedTemplatesFor(apiPrefix) && sharedTemplatesLoadedRef.current === apiPrefix) return;
       loadDefaultTemplates();
     } else if (!selectedTemplateId) {
       setSelectedTemplateId(templates[0]?.id || '');
@@ -2103,6 +2153,7 @@ const ResourceSchedulePlanner = ({
     )) || null
   ), [scheduleVariants, selectedBaseVariantKey]);
   const incidentUpliftAvailable = Boolean(matchingIncidentUpliftVariant);
+  const incidentUpliftShown = incidentUpliftShownFor(apiPrefix);
   const displayedIncidentUpliftFteHours = Number(
     includeIncidentUplift
       ? summary.incidentUpliftFteHours
@@ -2616,10 +2667,24 @@ const ResourceSchedulePlanner = ({
     );
   }, [activeDayIndex, activeDayIsReadOnly, applyPlannerDaysUpdate, pushHistorySnapshot]);
 
-  const resetTemplates = useCallback(() => {
-    if (typeof window !== 'undefined') window.localStorage.removeItem(templateStorageKey(apiPrefix));
+  const resetTemplates = useCallback(async () => {
+    if (sharedTemplatesFor(apiPrefix)) {
+      // «Сброс» у «Основы» — для всех: сохранённый набор снимается, шаблоны снова из графика.
+      if (sharedTemplatesTimerRef.current) clearTimeout(sharedTemplatesTimerRef.current);
+      sharedTemplatesTimerRef.current = null;
+      sharedTemplatesPendingRef.current = null;
+      try {
+        await axios.delete(`${apiRoot}${apiPrefix}/shift_templates`, { headers: buildHeaders() });
+      } catch (error) {
+        setErrorText(error?.response?.data?.error || 'Не удалось сбросить шаблоны смен');
+        return;
+      }
+      sharedTemplatesLoadedRef.current = '';
+    } else if (typeof window !== 'undefined') {
+      window.localStorage.removeItem(templateStorageKey(apiPrefix));
+    }
     loadDefaultTemplates();
-  }, [apiPrefix, loadDefaultTemplates]);
+  }, [apiRoot, apiPrefix, buildHeaders, loadDefaultTemplates]);
 
   // ── Телефон ───────────────────────────────────────────────────────────────
   // На компьютере смены тянут мышью по полотну суток шириной 980 px на день, с
@@ -2719,7 +2784,7 @@ const ResourceSchedulePlanner = ({
         tone: Number(summary.deficitFteHours || 0) > 0.05 ? 'rose' : 'slate',
       },
       { key: 'coverage', label: 'Закрытие', value: `${formatNumber(summary.coveragePercent, 1)}%`, tone: 'emerald' },
-    ];
+    ].filter((tile) => incidentUpliftShown || tile.key !== 'uplift');
 
     const coverageHours = activeDay?.coverage || [];
     const auctionTotal = auctionClaimedCount + auctionAvailableCount;
@@ -2769,8 +2834,9 @@ const ResourceSchedulePlanner = ({
           ) : null}
         </RfPhoneGroup>
 
-        {scheduleVariants.length ? (
+        {scheduleVariants.length && (incidentUpliftShown || visibleScheduleVariants.length > 1) ? (
           <RfPhoneGroup>
+            {incidentUpliftShown ? (
             <RfPhoneToggleRow
               title="С учетом прироста"
               subtitle={`+${formatNumber(displayedIncidentUpliftFteHours, 1)} FTE-ч${incidentUpliftAvailable ? '' : ' · прироста нет'}`}
@@ -2782,6 +2848,7 @@ const ResourceSchedulePlanner = ({
                 />
               )}
             />
+            ) : null}
             {visibleScheduleVariants.length > 1 ? (
               <div className="rf-m-row px-3 py-2.5">
                 <div className="overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
@@ -3269,8 +3336,9 @@ const ResourceSchedulePlanner = ({
           </div>
         ) : null}
 
-        {scheduleVariants.length ? (
+        {scheduleVariants.length && (incidentUpliftShown || visibleScheduleVariants.length > 1) ? (
           <div className="mt-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+            {incidentUpliftShown ? (
             <label className={`inline-flex max-w-max items-center gap-3 rounded-lg border px-3 py-2 text-sm font-semibold transition ${
               includeIncidentUplift
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -3291,6 +3359,7 @@ const ResourceSchedulePlanner = ({
                 +{formatNumber(displayedIncidentUpliftFteHours, 1)} FTE-ч
               </span>
             </label>
+            ) : null}
 
             {visibleScheduleVariants.length > 1 ? (
               <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-50 p-1">
@@ -3316,7 +3385,7 @@ const ResourceSchedulePlanner = ({
           </div>
         ) : null}
 
-        <div className="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-5">
+        <div className={`mt-4 grid gap-3 md:grid-cols-2 ${incidentUpliftShown ? 'xl:grid-cols-5' : 'xl:grid-cols-4'}`}>
           <div className="rounded-lg bg-slate-50 px-3 py-2">
             <div className="text-xs text-slate-500">Покрыто</div>
             <FteSumValue
@@ -3331,6 +3400,7 @@ const ResourceSchedulePlanner = ({
               real={summary.realNeededFteHours ?? summary.neededFteHours}
             />
           </div>
+          {incidentUpliftShown ? (
           <div className={`rounded-lg px-3 py-2 ${includeIncidentUplift ? 'bg-emerald-50' : 'bg-slate-50'}`}>
             <div className={`text-xs ${includeIncidentUplift ? 'text-emerald-700' : 'text-slate-500'}`}>
               {includeIncidentUplift ? 'Прирост учтен' : 'Риск прироста'}
@@ -3344,6 +3414,7 @@ const ResourceSchedulePlanner = ({
                 : 'не включен в основной график'}
             </div>
           </div>
+          ) : null}
           <div className="rounded-lg bg-slate-50 px-3 py-2">
             <div className="text-xs text-slate-500">Дефицит</div>
             <b className="text-rose-700">{formatNumber(summary.deficitFteHours, 1)} FTE-ч</b>

@@ -55,11 +55,12 @@ from resource_fte.common import (
     WEEKDAYS_RU,
     _json_safe,
     _parse_report_date,
+    _resource_rate_value,
     _round_value,
     _to_float,
     _to_int,
 )
-from resource_fte.schedule_generation import _generate_schedule_preview_from_forecast
+from resource_fte.schedule_generation import _generate_schedule_preview_from_forecast, _normalize_shift_templates
 
 # Направление и отдел прогона аукциона «Основы ОП» — те же строки, что в каталоге
 # аукциона (db/core.py, SHIFT_AUCTION_MODE_DIRECTION_NAME / _DEPARTMENT_CODE): состав,
@@ -70,6 +71,19 @@ OP_DIRECTION_NAME = 'Основа ОП'
 OP_AUCTION_MODE = 'op_osnova'
 
 SETTINGS_TABLE = 'resource_op_settings'
+# Шаблоны смен «Основы» — общие на сервере (у линии — в браузере каждого): их видят все, кому
+# открыт расчёт. Пока их не сохраняли, они собираются из нынешнего графика (владелец 30.11:
+# «сделай шаблоны из их нынешнего графика основы ОП»).
+TEMPLATES_TABLE = 'resource_op_shift_templates'
+TEMPLATE_HISTORY_DAYS = 28
+TEMPLATE_AHEAD_DAYS = 7
+TEMPLATE_MIN_COUNT = 3
+TEMPLATE_MAX_COUNT = 200
+TEMPLATE_RATES = (
+    {'rate': 1.0, 'label': '1'},
+    {'rate': 0.75, 'label': '0.75'},
+    {'rate': 0.5, 'label': '0.5'},
+)
 # Комментарии «Биллинг → Группировка» «Основы»: своя таблица — у линии она одна на дату и
 # час без отдела, и комментарий СВ ОП лёг бы в «Группировку» СЗоВ (resource_fte/op_billing.py).
 COMMENTS_TABLE = 'resource_op_billing_hour_comments'
@@ -293,6 +307,14 @@ SCHEMA_SQL = (
     )
     """,
     f"INSERT INTO {SETTINGS_TABLE} (id) VALUES (1) ON CONFLICT (id) DO NOTHING",
+    f"""
+    CREATE TABLE IF NOT EXISTS {TEMPLATES_TABLE} (
+        id SMALLINT PRIMARY KEY CHECK (id = 1),
+        templates JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
     f"""
     CREATE TABLE IF NOT EXISTS {COMMENTS_TABLE} (
         report_date DATE NOT NULL,
@@ -1025,18 +1047,159 @@ def build_schedule_preview(db, payload: Optional[Dict[str, Any]] = None) -> Dict
     )
 
 
-def get_shift_templates() -> Dict[str, Any]:
-    """Шаблонов по умолчанию у «Основы» нет: их вносит руководитель (решение владельца
-    27.11.2026 — «шаблоны я буду вносить вручную»). Ставки — все три, как в отделе."""
-    return {
-        'templates': [],
-        'rates': [
-            {'rate': 1.0, 'label': '1'},
-            {'rate': 0.75, 'label': '0.75'},
-            {'rate': 0.5, 'label': '0.5'},
-        ],
-        'source': 'manual',
+# ── шаблоны смен ────────────────────────────────────────────────────────────────
+
+def template_label(start_minute: int, end_minute: int) -> str:
+    """Подпись шаблона в виде линии: «8*12», «20*08», «14/40*18/40» — начало без ведущего нуля,
+    конец двумя цифрами, минуты через «/»."""
+    def part(minute: int, pad: bool) -> str:
+        hour, rest = divmod(int(minute) % (24 * 60), 60)
+        text = f'{hour:02d}' if pad else str(hour)
+        return f'{text}/{rest:02d}' if rest else text
+    return f'{part(start_minute, False)}*{part(end_minute, True)}'
+
+
+def templates_from_shifts(rows: Iterable[Sequence[Any]], min_count: int = TEMPLATE_MIN_COUNT) -> List[Dict[str, Any]]:
+    """[(начало, конец — минуты суток, ставка человека, сколько раз)] → шаблоны.
+
+    Чистая функция. Шаблон — форма смены вместе со ставкой тех, кто на ней работает (генератор
+    и аукцион раздают смены по ставкам); разовые формы (меньше min_count раз) не берутся. Порядок —
+    ставка по убыванию, затем частые раньше, затем по времени начала."""
+    counts: Dict[Tuple[int, int, float], int] = defaultdict(int)
+    for start, end, rate, count in rows:
+        if start is None or end is None or int(start) == int(end):
+            continue
+        counts[(int(start), int(end), _resource_rate_value(rate))] += int(count or 0)
+    picked = sorted(
+        ((key, count) for key, count in counts.items() if count >= min_count),
+        key=lambda item: (-item[0][2], -item[1], item[0][0], item[0][1]),
+    )
+    return [{'rate': rate, 'label': template_label(start, end), 'enabled': True}
+            for (start, end, rate), _count in picked]
+
+
+def _schedule_shape_rows_tx(cursor, direction_ids: Sequence[int], date_from: date, date_to: date) -> List[Tuple]:
+    """Смены людей «Основы» за отрезок: (начало, конец, ставка, сколько раз). Уволенные не в счёт —
+    это шаблоны нынешнего графика; учебные смены тоже."""
+    if not direction_ids:
+        return []
+    cursor.execute(
+        """
+        SELECT EXTRACT(HOUR FROM ws.start_time)::int * 60 + EXTRACT(MINUTE FROM ws.start_time)::int,
+               EXTRACT(HOUR FROM ws.end_time)::int * 60 + EXTRACT(MINUTE FROM ws.end_time)::int,
+               COALESCE(u.rate, 1), COUNT(*)
+          FROM work_shifts ws
+          JOIN users u ON u.id = ws.operator_id
+         WHERE u.direction_id = ANY(%s)
+           AND LOWER(COALESCE(u.role, '')) = 'operator'
+           AND COALESCE(u.status, '') <> 'fired'
+           AND ws.shift_date BETWEEN %s AND %s
+           AND COALESCE(ws.shift_type, 'regular') = 'regular'
+         GROUP BY 1, 2, 3
+        """,
+        (list(direction_ids), date_from, date_to),
+    )
+    return cursor.fetchall()
+
+
+def _templates_table_ready(cursor) -> bool:
+    cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (TEMPLATES_TABLE,))
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def _saved_templates_tx(cursor) -> Optional[Dict[str, Any]]:
+    """Сохранённые шаблоны или None, если их не сохраняли (тогда — из графика)."""
+    if not _templates_table_ready(cursor):
+        return None
+    cursor.execute(
+        f"""
+        SELECT t.templates, t.updated_at, u.name
+          FROM {TEMPLATES_TABLE} t
+          LEFT JOIN users u ON u.id = t.updated_by
+         WHERE t.id = 1
+        """
+    )
+    row = cursor.fetchone()
+    if not row:
+        return None
+    value = row[0]
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = []
+    return {'templates': value if isinstance(value, list) else [], 'updated_at': row[1], 'updated_by_name': row[2]}
+
+
+def get_shift_templates(db, today: Optional[date] = None) -> Dict[str, Any]:
+    """Шаблоны смен «Основы»: сохранённые руководителем, а пока их нет — из нынешнего графика
+    (TEMPLATE_HISTORY_DAYS назад и TEMPLATE_AHEAD_DAYS вперёд, форма со ставкой — от
+    TEMPLATE_MIN_COUNT раз)."""
+    with db._get_cursor() as cursor:
+        saved = _saved_templates_tx(cursor)
+        if saved is not None:
+            templates, source, period = saved['templates'], 'saved', None
+        else:
+            today = today or _today_tx(cursor)
+            date_from = today - timedelta(days=TEMPLATE_HISTORY_DAYS)
+            date_to = today + timedelta(days=TEMPLATE_AHEAD_DAYS - 1)
+            rows = _schedule_shape_rows_tx(cursor, osnova_direction_ids_tx(cursor), date_from, date_to)
+            templates, source = templates_from_shifts(rows), 'schedule'
+            period = {'date_from': date_from.isoformat(), 'date_to': date_to.isoformat(),
+                      'min_count': TEMPLATE_MIN_COUNT}
+    payload = {
+        'templates': _normalize_shift_templates(templates),
+        'rates': [dict(item) for item in TEMPLATE_RATES],
+        'source': source,
+        'shared': True,
     }
+    if period:
+        payload['schedule_period'] = period
+    if saved is not None:
+        payload['updated_at'] = saved['updated_at'].isoformat() if saved['updated_at'] else None
+        payload['updated_by_name'] = saved['updated_by_name']
+    return payload
+
+
+def save_shift_templates(db, templates: Any, user_id: Optional[int] = None) -> Dict[str, Any]:
+    """Сохранить общий набор шаблонов «Основы». Каждый шаблон обязан читаться: «начало*конец»."""
+    if not isinstance(templates, list):
+        raise ValueError('Шаблоны смен должны прийти списком')
+    if len(templates) > TEMPLATE_MAX_COUNT:
+        raise ValueError(f'Шаблонов смен не больше {TEMPLATE_MAX_COUNT}')
+    stored = []
+    for index, item in enumerate(templates):
+        try:
+            normalized = _normalize_shift_templates([item])[0]
+        except ValueError:
+            label = item.get('label') if isinstance(item, dict) else item
+            raise ValueError(f'Шаблон «{label}» не читается: нужно «начало*конец», например 14*20') from None
+        stored.append({'id': normalized['id'], 'rate': normalized['rate'], 'label': normalized['label'],
+                       'enabled': normalized['enabled'], 'sortOrder': index})
+    if not ensure_schema_db(db):
+        raise RuntimeError('Таблица шаблонов «Основы ОП» недоступна — попробуйте позже')
+    with db._get_cursor() as cursor:
+        cursor.execute(
+            f"""
+            INSERT INTO {TEMPLATES_TABLE} (id, templates, updated_by, updated_at)
+            VALUES (1, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (id) DO UPDATE
+               SET templates = EXCLUDED.templates,
+                   updated_by = EXCLUDED.updated_by,
+                   updated_at = EXCLUDED.updated_at
+            """,
+            (Json(stored), user_id),
+        )
+    return get_shift_templates(db)
+
+
+def reset_shift_templates(db) -> Dict[str, Any]:
+    """«Сброс»: сохранённый набор убирается, и шаблоны снова собираются из нынешнего графика."""
+    with db._get_cursor() as cursor:
+        if _templates_table_ready(cursor):
+            cursor.execute(f"DELETE FROM {TEMPLATES_TABLE} WHERE id = 1")
+    return get_shift_templates(db)
 
 
 def get_operator_availability(db, as_of_date_value=None, forecast_week_start_value=None,

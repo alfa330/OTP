@@ -266,10 +266,97 @@ class SettingsTests(unittest.TestCase):
             self.assertTrue(low <= m.DEFAULT_SETTINGS[key] <= high, key)
             self.assertTrue(message)
 
-    def test_owner_enters_templates_by_hand(self):
-        payload = m.get_shift_templates()
-        self.assertEqual(payload['templates'], [])
+
+
+class ShiftTemplatesTests(unittest.TestCase):
+    """Шаблоны смен «Основы» — общие на сервере; пока их не сохраняли — из нынешнего графика
+    (владелец 30.11: «сделай шаблоны из их нынешнего графика основы ОП»)."""
+
+    class _Db:
+        def __init__(self):
+            self.statements = []
+
+        def _get_cursor(self):
+            db = self
+
+            class _Cursor:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_args):
+                    return False
+
+                def execute(self, sql, params=None):
+                    db.statements.append((' '.join(str(sql).split()), params))
+
+            return _Cursor()
+
+    def test_label_reads_like_the_line(self):
+        self.assertEqual(m.template_label(8 * 60, 12 * 60), '8*12')
+        self.assertEqual(m.template_label(20 * 60, 8 * 60), '20*08')
+        self.assertEqual(m.template_label(15 * 60, 0), '15*00')
+        self.assertEqual(m.template_label(14 * 60 + 40, 18 * 60 + 40), '14/40*18/40')
+
+    def test_templates_keep_steady_shapes_with_the_rate_of_their_people(self):
+        rows = [
+            (14 * 60, 20 * 60, 0.75, 22), (20 * 60, 8 * 60, 1, 13), (14 * 60, 18 * 60, '0.5', 13),
+            (15 * 60, 21 * 60, 0.75, 2), (15 * 60, 21 * 60, 0.75, 1),   # одна форма двумя строками — 3 раза
+            (17 * 60 + 30, 21 * 60 + 30, 0.75, 1),                     # разовая — не шаблон
+            (14 * 60, 20 * 60, 1.0, 5), (10 * 60, 10 * 60, 1.0, 9),    # нулевая длина — не смена
+            (12 * 60, 16 * 60, None, 4),                               # ставки нет — 1,0
+        ]
+        templates = m.templates_from_shifts(rows)
+        self.assertEqual([(item['rate'], item['label']) for item in templates], [
+            (1.0, '20*08'), (1.0, '14*20'), (1.0, '12*16'),
+            (0.75, '14*20'), (0.75, '15*21'),
+            (0.5, '14*18'),
+        ])
+        # Каждый шаблон читает тот же разбор, что генератор смен.
+        from resource_fte.schedule_generation import _normalize_shift_templates
+        self.assertEqual(len(_normalize_shift_templates(templates)), 6)
+
+    def test_unsaved_templates_come_from_the_current_schedule(self):
+        db = self._Db()
+        rows = [(20 * 60, 8 * 60, 1.0, 3), (14 * 60, 18 * 60, 0.5, 2)]
+        with mock.patch.object(m, '_saved_templates_tx', return_value=None), \
+                mock.patch.object(m, 'osnova_direction_ids_tx', return_value=[73, 91]), \
+                mock.patch.object(m, '_schedule_shape_rows_tx', return_value=rows) as shapes:
+            payload = m.get_shift_templates(db, today=date(2026, 11, 30))
+        self.assertEqual(payload['source'], 'schedule')
+        self.assertTrue(payload['shared'])
+        self.assertEqual(shapes.call_args[0][1:], ([73, 91], date(2026, 11, 2), date(2026, 12, 6)))
+        self.assertEqual(payload['schedule_period'], {'date_from': '2026-11-02', 'date_to': '2026-12-06', 'min_count': 3})
+        self.assertEqual([item['label'] for item in payload['templates']], ['20*08'])
         self.assertEqual([item['rate'] for item in payload['rates']], [1.0, 0.75, 0.5])
+
+    def test_saved_templates_win_over_the_schedule(self):
+        db = self._Db()
+        saved = {'templates': [{'id': 'a', 'rate': 0.75, 'label': '10*16', 'enabled': False}],
+                 'updated_at': datetime(2026, 11, 30, 10, 0), 'updated_by_name': 'Глава ОП'}
+        with mock.patch.object(m, '_saved_templates_tx', return_value=saved), \
+                mock.patch.object(m, '_schedule_shape_rows_tx') as shapes:
+            payload = m.get_shift_templates(db, today=date(2026, 11, 30))
+        shapes.assert_not_called()
+        self.assertEqual(payload['source'], 'saved')
+        self.assertEqual([(item['label'], item['enabled']) for item in payload['templates']], [('10*16', False)])
+        self.assertEqual(payload['updated_by_name'], 'Глава ОП')
+
+    def test_save_refuses_unreadable_templates_in_plain_words(self):
+        with self.assertRaisesRegex(ValueError, '«14\\*2x» не читается'):
+            m.save_shift_templates(self._Db(), [{'rate': 1, 'label': '14*2x'}])
+        with self.assertRaisesRegex(ValueError, 'списком'):
+            m.save_shift_templates(self._Db(), {'label': '14*20'})
+
+    def test_save_stores_the_whole_set_once(self):
+        db = self._Db()
+        with mock.patch.object(m, 'ensure_schema_db', return_value=True), \
+                mock.patch.object(m, 'get_shift_templates', return_value={'source': 'saved'}):
+            result = m.save_shift_templates(db, [{'rate': 0.5, 'label': '14*18'}, {'rate': 1, 'label': '20*08'}], 313)
+        self.assertEqual(result, {'source': 'saved'})
+        sql, params = db.statements[-1]
+        self.assertIn('INSERT INTO resource_op_shift_templates', sql)
+        self.assertEqual([(item['label'], item['sortOrder']) for item in params[0].adapted], [('14*18', 0), ('20*08', 1)])
+        self.assertEqual(params[1], 313)
 
 
 class AuctionCatalogTests(unittest.TestCase):
@@ -547,6 +634,15 @@ class BackendRoutesTests(unittest.TestCase):
         self.assertIn('op_osnova.optional_tx(', body)
         self.assertNotIn('except Exception', body)
 
+    def test_shift_templates_route_saves_and_resets(self):
+        routes = self._route_functions('/api/resource_fte/op/')
+        body = ast.get_source_segment(self.source, routes['/api/resource_fte/op/shift_templates'])
+        self.assertIn("methods=['GET', 'PUT', 'DELETE', 'OPTIONS']", self.source)
+        self.assertIn('_resource_fte_op_route_guard()', body)
+        for call in ('op_osnova.save_shift_templates(db,', 'op_osnova.reset_shift_templates(db)',
+                     'op_osnova.get_shift_templates(db)'):
+            self.assertIn(call, body)
+
     def test_export_route_passes_the_osnova_labels(self):
         export = self._route_functions('/api/resource_fte/op/')['/api/resource_fte/op/billing_export']
         body = ast.get_source_segment(self.source, export)
@@ -822,6 +918,25 @@ class FrontendWiringTests(unittest.TestCase):
         self.assertIn('{billingLineLabel(item.line) && billingLineDisplayNumber(item.line) '
                       '? `${billingLineDisplayNumber(item.line)} · ${billingParkLabel(item.park)}` '
                       ': billingParkLabel(item.park)}', source)
+
+    def test_osnova_planner_templates_are_shared_on_the_server(self):
+        planner = _read('src/components/resources/ResourceSchedulePlanner.jsx')
+        self.assertIn("const sharedTemplatesFor = (apiPrefix) => plannerDirectionFor(apiPrefix) === 'op';", planner)
+        self.assertIn('useState(() => (sharedTemplatesFor(apiPrefix) ? [] : loadStoredTemplates(apiPrefix)))', planner)
+        # Линия и чат — по-прежнему в браузере; «Основа» — на сервер, и только по правке.
+        self.assertIn('if (!sharedTemplatesFor(apiPrefix)) storeTemplates(normalized, apiPrefix);', planner)
+        self.assertIn('else if (persist) scheduleSharedTemplatesSave(normalized);', planner)
+        self.assertIn('applyTemplates(defaults, { persist: false });', planner)
+        self.assertIn('if (!apiRoot || !list.every((item) => parseTemplateLabel(item?.label))) return;', planner)
+        self.assertIn("await axios.delete(`${apiRoot}${apiPrefix}/shift_templates`", planner)
+
+    def test_osnova_planner_has_no_uplift_noise(self):
+        # Прироста у «Основы» нет: переключатель и плитка «+0,0 FTE-ч» — шум; у линии — как было.
+        planner = _read('src/components/resources/ResourceSchedulePlanner.jsx')
+        self.assertIn("const incidentUpliftShownFor = (apiPrefix) => plannerDirectionFor(apiPrefix) !== 'op';", planner)
+        self.assertEqual(planner.count('scheduleVariants.length && (incidentUpliftShown || visibleScheduleVariants.length > 1) ? ('), 2)
+        self.assertIn(".filter((tile) => incidentUpliftShown || tile.key !== 'uplift');", planner)
+        self.assertIn("incidentUpliftShown ? 'xl:grid-cols-5' : 'xl:grid-cols-4'", planner)
 
     def test_auction_screen_knows_the_run(self):
         view = _read('src/components/resources/ShiftAuctionView.jsx')

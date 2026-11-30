@@ -12613,17 +12613,32 @@ def api_resource_fte_op_recalculate():
     return jsonify({"status": "success", "stored": False}), 200
 
 
-@app.route('/api/resource_fte/op/shift_templates', methods=['GET', 'OPTIONS'])
+@app.route('/api/resource_fte/op/shift_templates', methods=['GET', 'PUT', 'DELETE', 'OPTIONS'])
 @require_api_key
 def api_resource_fte_op_shift_templates():
-    """Шаблонов по умолчанию нет: их вносит руководитель (решение владельца 27.11.2026)."""
+    """Шаблоны смен «Основы» — общие на сервере: GET — сохранённые или собранные из нынешнего
+    графика (владелец 30.11), PUT — сохранить набор, DELETE — «Сброс» к шаблонам из графика."""
     if request.method == 'OPTIONS':
         return _build_cors_preflight_response()
     requester_id, guard_response, guard_status = _resource_fte_op_route_guard()
     if guard_response is not None:
         return guard_response, guard_status
     from resource_fte import op_osnova
-    return jsonify({"status": "success", **op_osnova.get_shift_templates()}), 200
+    try:
+        if request.method == 'PUT':
+            payload = request.get_json(silent=True) or {}
+            result = op_osnova.save_shift_templates(db, payload.get('templates'), requester_id)
+        elif request.method == 'DELETE':
+            result = op_osnova.reset_shift_templates(db)
+        else:
+            result = op_osnova.get_shift_templates(db)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    except RuntimeError as error:
+        return jsonify({"error": str(error)}), 503
+    except Exception as error:
+        return _resource_fte_error_response(error)
+    return jsonify({"status": "success", **op_osnova._json_safe(result)}), 200
 
 
 @app.route('/api/resource_fte/op/schedule_preview', methods=['POST', 'OPTIONS'])
