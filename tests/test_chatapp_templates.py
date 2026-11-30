@@ -180,6 +180,54 @@ class ChatAppTemplatesTests(unittest.TestCase):
                 client.set_chat_responsible(70651, chat, employee)
         self.assertEqual(session.sent, [])
 
+    def test_set_chat_name_patches_the_chat_with_the_driver_full_name(self):
+        """#469, п. 7: имя чата — ФИО водителя: PATCH …/chats/<номер цифрами>/name {name} (v1.chats.name.edit), без
+        лишних пробелов и не длиннее 250 знаков."""
+        session = _Session(patches=[_Resp({"success": True, "data": []}), _Resp({"success": True, "data": []})])
+        client, _store = _client(session)
+        self.assertTrue(client.set_chat_name(70651, '+7 701 000 00 01', '  Иванов   Иван\tИванович ', timeout=15))
+        method, url, payload, headers = session.sent[0]
+        self.assertEqual((method, url), ('PATCH', 'https://api.example/v1/licenses/70651/messengers/caWhatsApp'
+                                                  '/chats/77010000001/name'))
+        self.assertEqual(payload, {"name": "Иванов Иван Иванович"})
+        self.assertEqual(headers["Authorization"], 'tok-1')
+        self.assertEqual(session.timeouts, [15])
+        client.set_chat_name(70651, '77010000001', 'Я' * 400)
+        self.assertEqual(len(session.sent[1][2]["name"]), chatapp_client.CHAT_NAME_MAX)
+
+    def test_set_chat_name_retries_busy_answers_and_stale_token_and_stops_on_a_refusal(self):
+        future = int(time.time()) + 3600
+        session = _Session(
+            patches=[_Resp({}, 503), requests.ConnectionError('reset'),
+                     _Resp({"success": False, "error": {"code": "ApiInvalidTokenError", "message": "token"}}, 401),
+                     _Resp({"success": True, "data": []})],
+            posts=[_Resp({"success": True, "data": {"accessToken": "tok-2", "accessTokenEndTime": future,
+                                                    "refreshToken": "ref-2"}})])
+        client, _store = _client(session)
+        original_sleep = chatapp_client.time.sleep
+        chatapp_client.time.sleep = lambda _s: None
+        try:
+            self.assertTrue(client.set_chat_name(70651, '77010000001', 'Иванов Иван'))
+        finally:
+            chatapp_client.time.sleep = original_sleep
+        self.assertEqual([s[0] for s in session.sent], ['PATCH', 'PATCH', 'PATCH', 'POST', 'PATCH'])
+        self.assertEqual(session.sent[-1][3]["Authorization"], 'tok-2')
+        session = _Session(patches=[_Resp({"success": False, "error": {"code": "ApiChatError",
+                                                                       "message": "Чат не найден"}}, 404)])
+        client, _store = _client(session)
+        with self.assertRaises(chatapp_client.ChatAppError) as ctx:
+            client.set_chat_name(70651, '77010000001', 'Иванов Иван')
+        self.assertIn('Чат не найден', str(ctx.exception))
+        self.assertEqual(len(session.sent), 1)
+
+    def test_set_chat_name_without_a_chat_or_name_makes_no_request(self):
+        session = _Session()
+        client, _store = _client(session)
+        for chat, name in (('', 'Иванов'), ('77010000001', ''), ('77010000001', '   '), ('77010000001', None)):
+            with self.assertRaises(chatapp_client.ChatAppError):
+                client.set_chat_name(70651, chat, name)
+        self.assertEqual(session.sent, [])
+
     def test_list_templates(self):
         items = [{"id": "t1", "elementName": "bonus", "data": "Привет, {{1}}", "status": "APPROVED",
                   "templateType": "TEXT"}, "мусор"]

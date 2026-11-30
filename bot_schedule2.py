@@ -61363,6 +61363,15 @@ if __name__ == '__main__':
         except Exception as e:
             logging.exception(f"Error scheduling dial_list trips check: {e}")
 
+    async def dial_list_wa_names_job():
+        # Автообзвон Тез (#469, п. 7): ФИО водителя — именем чата в ChatApp у тех, кому уходил шаблон, а имени ещё
+        # нет (отправки до правки) или поставить не удалось. Своим потоком, вторая доводка поверх первой не идёт.
+        try:
+            if _dial_list_service is not None:
+                _dial_list_service.request_wa_name_sweep('планировщик')
+        except Exception as e:
+            logging.exception(f"Error scheduling dial_list WhatsApp chat names: {e}")
+
     async def dial_list_activation_check_job():
         # «Активация водителей» СЗоВ (26.11.2026): поездки водителей базы в CRM и провайдер ЭДО по карточкам Fleet.
         # Джоба ставит прогон в поток раздела и не ждёт; кому пора — решает dial_list/activation_check.py, а идёт
@@ -61526,6 +61535,16 @@ if __name__ == '__main__':
         CronTrigger(minute='27,57', timezone=ZoneInfo('Asia/Almaty')),
         id='dial_list_trips_check',
         misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Автообзвон Тез: ФИО водителя в имени чата ChatApp — раз в час, в стороне от прогонов TEZ APP и Sapar.
+    scheduler.add_job(
+        dial_list_wa_names_job,
+        CronTrigger(minute='38', timezone=ZoneInfo('Asia/Almaty')),
+        id='dial_list_wa_names',
+        misfire_grace_time=900,
         max_instances=1,
         coalesce=True
     )

@@ -57,6 +57,7 @@ HTTP_TIMEOUT = 60
 PAGE_LIMIT = 100          # потолок ChatApp и для чатов, и для сообщений
 MAX_PAGES = 200           # предохранитель от бесконечного листания
 RETRY_STATUSES = (429, 500, 502, 503, 504)
+CHAT_NAME_MAX = 250       # v1.chats.name.edit: «Must not be greater than 250 characters»
 # Запас, с которым считаем accessToken протухшим (часы/минуты у нас и у них плывут).
 TOKEN_SKEW_SECONDS = 120
 
@@ -337,6 +338,48 @@ class ChatAppClient:
                 continue
             raise error
         raise last_error or ChatAppError('ChatApp: ответственный не назначен')
+
+    def set_chat_name(self, license_id, chat_id, name, messenger_type='caWhatsApp', timeout=None):
+        """Имя чата (v1.chats.name.edit, PATCH …/chats/{chatId}/name, тело {name}, не длиннее 250 знаков).
+        chat_id у caWhatsApp — номер цифрами без «+».
+
+        Чат, заведённый нашим шаблоном, ChatApp называет номером или именем из профиля WhatsApp — ФИО водителя
+        из базы там не было (задача #469, п. 7: «не у всех контактов отображается ФИО»). Запрос идемпотентный:
+        при 429/5xx и обрыве сети повторяем, как set_chat_responsible; протухший токен — refresh и повтор."""
+        chat = ''.join(ch for ch in str(chat_id or '') if ch.isdigit())
+        if not chat:
+            raise ChatAppError('ChatApp: пустой номер чата')
+        name = ' '.join(str(name or '').split())[:CHAT_NAME_MAX]
+        if not name:
+            raise ChatAppError('ChatApp: пустое имя чата')
+        path = (f'/v1/licenses/{int(license_id)}/messengers/{messenger_type}'
+                f'/chats/{chat}/name')
+        token = self.access_token()
+        retry_auth = True
+        last_error = None
+        for attempt in range(4):
+            try:
+                r = self.session.patch(f'{self.api_url}{path}', json={'name': name},
+                                       headers={'Authorization': token, 'Lang': 'ru'},
+                                       timeout=timeout or HTTP_TIMEOUT)
+            except requests.RequestException as exc:
+                last_error = ChatAppError(f'ChatApp: нет ответа ({exc.__class__.__name__})')
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if r.status_code in RETRY_STATUSES:
+                last_error = ChatAppError(f'ChatApp HTTP {r.status_code}', status=r.status_code)
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            body = _json_or_raise(r)
+            if body.get('success'):
+                return True
+            error = _error_from_body(body, r.status_code)
+            if error.code == 'ApiInvalidTokenError' and retry_auth:
+                token = self.access_token(force_new=True)
+                retry_auth = False
+                continue
+            raise error
+        raise last_error or ChatAppError('ChatApp: имя чата не задано')
 
     # ── чаты и сообщения ─────────────────────────────────────────────────────
 

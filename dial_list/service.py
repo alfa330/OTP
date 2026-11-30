@@ -958,6 +958,16 @@ WA_RESENT_TODAY = "Сообщение этому водителю уже отп�
 WA_RESPONSIBLE_AT_SEC = (0, 5)
 WA_RESPONSIBLE_TIMEOUT_SEC = 15
 WA_EMPLOYEES_REFRESH_SEC = 600
+# Имя чата в ChatApp — ФИО водителя из базы (задача #469, п. 7): ставится сразу после отправки шаблона в те же
+# секунды, что ответственный (WA_RESPONSIBLE_AT_SEC). Фоновая доводка (sweep_wa_chat_names, раз в час) ставит его
+# чатам отправок не старше WA_NAME_SWEEP_DAYS, где имени ещё нет, и повторяет неудачные через WA_NAME_RETRY_HOURS;
+# за прогон — не больше WA_NAME_SWEEP_LIMIT чатов и WA_NAME_SWEEP_BUDGET_SEC, между запросами — пауза.
+WA_NAME_SWEEP_DAYS = 60
+WA_NAME_RETRY_HOURS = 6
+WA_NAME_SWEEP_LIMIT = 1000
+WA_NAME_SWEEP_BUDGET_SEC = 15 * 60
+WA_NAME_SWEEP_PAUSE_SEC = 0.3
+WA_CHAT_NAME_MAX = 250
 # Своя маршрутизация исходящих Тез (#451, владелец 20.11.2026: «давай просто свою маршрутизацию делаем
 # только у тез… эти два номера заведены в тез»; префикс — 4 цифры, 1111 или 2222). Оператор Тез набирает в
 # iCORE Phone префикс и номер — телефон снимает префикс и просит сервер (route_call); сервер просит Binotel
@@ -1188,6 +1198,12 @@ def driver_block(month_first_order_at, last_order_before_at, checked_at, driver_
             "registered": (True if isinstance(registered_at, datetime)
                            else False if account_checked_at is not None else None),
             "registration_label": registration_label(registered_at, account_checked_at)}
+
+
+def wa_chat_name(full_name):
+    """Имя чата водителя в ChatApp — ФИО из базы как есть, без лишних пробелов, не длиннее WA_CHAT_NAME_MAX; нет
+    ФИО — '' (имя чата не трогаем)."""
+    return " ".join(str(full_name or "").split())[:WA_CHAT_NAME_MAX]
 
 
 def first_name_of(full_name):
@@ -2176,6 +2192,7 @@ class DialListService:
         self._wa_employees_refreshed_at = None
         self._wa_employees_lock = threading.Lock()
         self._wa_spawn = wa_spawn or _spawn_daemon
+        self._wa_name_sweep_lock = threading.Lock()
         # Живые звонки у Binotel: опрос call-details и его кэш — по одному на компанию
         # (live_calls.CompanyCalls). Сервис в процессе один (bot_schedule2 собирает один
         # blueprint), поэтому кэш сервиса и есть общий кэш процесса. calls_submit — где
@@ -10615,9 +10632,20 @@ class DialListService:
         log.info("dial_list: WhatsApp водителю %s отправлен (оператор %s, шаблон %s)", lead_id, ctx["user_id"], title)
         # Ответственный в чате ChatApp — этот оператор (20.11.2026). После ответа телефону: отправка уже
         # удалась, назначение её не задерживает и не отменяет.
+        # Имя чата — ФИО водителя из базы (#469, п. 7): ChatApp сам называет чат номером или именем из профиля WhatsApp.
         operator_id = ctx["user_id"]
-        self._wa_spawn(lambda: self._assign_wa_responsible(message_id, int(license_id), phone, operator_id))
+        self._wa_spawn(lambda: self._after_wa_sent(message_id, int(license_id), phone, full_name, lead_id,
+                                                   operator_id))
         return {"sent": True, "sent_at": _iso(sent_at), "template_title": title}
+
+    def _after_wa_sent(self, message_id, license_id, phone, full_name, lead_id, operator_id):
+        """После отправки шаблона, своим потоком: имя чата = ФИО водителя, затем ответственный — оператор.
+        Сбой одного не отменяет другого и саму отправку."""
+        try:
+            self._set_wa_chat_name(message_id, license_id, phone, full_name, lead_id)
+        except Exception:
+            log.exception("dial_list: ChatApp — имя чата отправки %s не поставлено", message_id)
+        self._assign_wa_responsible(message_id, license_id, phone, operator_id)
 
     def _wa_employee_of(self, user_id):
         """Сотрудник ChatApp оператора по привязке chatapp_operator_map (is_bot — не человек) или None.
@@ -10707,6 +10735,116 @@ class DialListService:
             log.warning("dial_list: ChatApp — ответственный в чате отправки %s не назначен (оператор %s, "
                         "сотрудник %s): %s", message_id, user_id, employee, error)
         return status
+
+    def _set_wa_chat_name(self, message_id, license_id, phone, full_name, lead_id, sleep=time.sleep,
+                          attempts_at=None):
+        """Имя чата водителя в ChatApp — его ФИО из базы (задача #469, п. 7: «при отправке маркетинговых шаблонов
+        через ChatApp не у всех контактов отображается ФИО»). Чат появляется у ChatApp вместе с сообщением, поэтому
+        попытки — в секунды attempts_at от отправки (по умолчанию как у ответственного). Итог — в строке отправки
+        (name_status 'set' | 'no_name' | 'failed', причина без длинных чисел), удавшееся — во всех отправленных
+        строках этого чата: доводке переставлять нечего. Возвращает статус."""
+        name = wa_chat_name(full_name)
+        status, error = "failed", ""
+        if not name:
+            status = "no_name"
+        else:
+            try:
+                client = self._wa_client()
+                waited = 0
+                for at in (attempts_at if attempts_at is not None else WA_RESPONSIBLE_AT_SEC):
+                    if at > waited:
+                        sleep(at - waited)
+                        waited = at
+                    try:
+                        client.set_chat_name(int(license_id), phone, name, timeout=WA_RESPONSIBLE_TIMEOUT_SEC)
+                        status, error = "set", ""
+                        break
+                    except Exception as exc:
+                        error = scrub_digits(str(exc))[:500] or exc.__class__.__name__
+            except Exception as exc:
+                error = scrub_digits(str(exc))[:500] or exc.__class__.__name__
+        try:
+            with self.db._get_cursor() as cur:
+                cur.execute("""
+                    UPDATE dial_list_wa_messages
+                    SET name_status = %s, name_error = %s, name_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                """, (status, error, message_id))
+                if status == "set" and lead_id:
+                    cur.execute("""
+                        UPDATE dial_list_wa_messages
+                        SET name_status = 'set', name_error = '', name_at = CURRENT_TIMESTAMP
+                        WHERE lead_id = %s AND license_id = %s AND status = 'sent' AND name_status <> 'set'
+                    """, (str(lead_id), int(license_id)))
+        except Exception:
+            log.exception("dial_list: итог имени чата ChatApp (отправка %s) не записан", message_id)
+        if status == "failed":
+            log.warning("dial_list: ChatApp — имя чата отправки %s не поставлено: %s", message_id, error)
+        return status
+
+    # Чаты отправок, где ФИО ещё не ставили (отправки до #469, п. 7) или поставить не удалось давно: последняя
+    # отправленная строка каждого чата (водитель + лицензия).
+    _WA_NAME_DUE_SQL = """
+        SELECT DISTINCT ON (m.lead_id, m.license_id) m.id, m.license_id, l.phone_norm, l.full_name, m.lead_id
+        FROM dial_list_wa_messages m
+        JOIN dial_list_leads l ON l.id = m.lead_id
+        WHERE m.status = 'sent' AND m.license_id IS NOT NULL
+          AND m.created_at > CURRENT_TIMESTAMP - make_interval(days => %(days)s)
+          AND (m.name_status = ''
+               OR (m.name_status = 'failed' AND m.name_at < CURRENT_TIMESTAMP - make_interval(hours => %(retry)s)))
+        ORDER BY m.lead_id, m.license_id, m.created_at DESC
+        LIMIT %(limit)s
+    """
+
+    def sweep_wa_chat_names(self, limit=WA_NAME_SWEEP_LIMIT, budget_sec=WA_NAME_SWEEP_BUDGET_SEC, sleep=time.sleep):
+        """Доводка имён чатов ChatApp (задача #469, п. 7): чатам, куда уходили шаблоны, но ФИО водителя имя чата ещё
+        не стало, — поставить его. По одному запросу на чат, с паузой; итог — в строках отправок. Возвращает сводку."""
+        summary = {"due": 0, "set": 0, "failed": 0, "no_name": 0, "stopped": ""}
+        if self._wa_client_factory is None:
+            summary["stopped"] = "not_configured"
+            return summary
+        with self.db._get_cursor() as cur:
+            cur.execute(self._WA_NAME_DUE_SQL, {"days": WA_NAME_SWEEP_DAYS, "retry": WA_NAME_RETRY_HOURS,
+                                                "limit": int(limit)})
+            due = cur.fetchall()
+        summary["due"] = len(due)
+        started = time.monotonic()
+        for position, (message_id, license_id, phone, full_name, lead_id) in enumerate(due):
+            if time.monotonic() - started > budget_sec:
+                summary["stopped"] = "budget"
+                break
+            if position and WA_NAME_SWEEP_PAUSE_SEC:
+                sleep(WA_NAME_SWEEP_PAUSE_SEC)
+            status = self._set_wa_chat_name(str(message_id), license_id, phone, full_name, str(lead_id), sleep=sleep,
+                                            attempts_at=(0,))
+            summary[status] = summary.get(status, 0) + 1
+        if due:
+            log.info("dial_list: ChatApp — ФИО в именах чатов: к доводке %d, поставлено %d, без ФИО %d, сбоев %d%s",
+                     summary["due"], summary["set"], summary["no_name"], summary["failed"],
+                     f", остановлена: {summary['stopped']}" if summary["stopped"] else "")
+        return summary
+
+    def request_wa_name_sweep(self, reason=""):
+        """Доводка имён чатов своим потоком (планировщик). Идёт прошлая — не запускаем вторую."""
+        if self._wa_client_factory is None:
+            return False
+        if not self._wa_name_sweep_lock.acquire(blocking=False):
+            return False
+
+        def work():
+            try:
+                self.sweep_wa_chat_names()
+            except Exception:
+                log.exception("dial_list: доводка имён чатов ChatApp упала (%s)", reason)
+            finally:
+                self._wa_name_sweep_lock.release()
+
+        try:
+            self._wa_spawn(work)
+        except Exception:
+            self._wa_name_sweep_lock.release()
+            raise
+        return True
 
     # ------------------------------------------------------------ своя маршрутизация исходящих (#451)
     def _route_operator(self, user_id):

@@ -508,6 +508,15 @@ DDL = [
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS responsible_employee_id BIGINT",
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS responsible_error TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS responsible_at TIMESTAMP WITH TIME ZONE",
+    # Имя чата в ChatApp — ФИО водителя из базы (задача #469, п. 7: «при отправке маркетинговых шаблонов через
+    # ChatApp не у всех контактов отображается ФИО»; прод 30.11: из 712 таких чатов 421 назван номером, 291 —
+    # именем из профиля WhatsApp, ФИО — ни один). После отправки сервер задаёт имя чата; чатам отправок до этой
+    # правки и неудавшимся попыткам его ставит фоновая доводка (service.sweep_wa_chat_names).
+    #   name_status   '' — не ставили, 'set' — поставлено, 'no_name' — у водителя в базе нет ФИО,
+    #                 'failed' — ChatApp отказал или не ответил (текст — name_error; доводка повторит)
+    "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_status VARCHAR(16) NOT NULL DEFAULT ''",
+    "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_error TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_at TIMESTAMP WITH TIME ZONE",
     # Звонки с префиксом (#451, своя маршрутизация исходящих Тез, 20.11.2026): оператор набрал префикс и номер,
     # сервер попросил Binotel позвонить с номера Тез этого префикса (service.route_call). Строка — на каждый
     # запрос, и удавшийся, и нет: сколько так звонят и сколько ждал ответа Binotel (api_ms — «никаких задержек»).

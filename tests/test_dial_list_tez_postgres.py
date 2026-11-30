@@ -115,6 +115,8 @@ class _ChatApp:
         # Назначения ответственного: (лицензия, чат, сотрудник, таймаут); responsible_errors — что бросить
         # на очередной вызов (по порядку; пусто — успех).
         self.responsible, self.responsible_errors = [], []
+        # Имена чатов (#469, п. 7): (лицензия, чат, имя, таймаут); name_errors — что бросить на очередной вызов.
+        self.names, self.name_errors = [], []
         self.templates = [{"id": "tpl-bonus", "elementName": "bonus", "data": "Здравствуйте, {{1}}! Бонус за выход",
                            "languageCode": "ru", "status": "APPROVED", "templateType": "TEXT"}]
 
@@ -134,6 +136,12 @@ class _ChatApp:
         self.responsible.append((license_id, chat_id, employee_id, timeout))
         if self.responsible_errors:
             raise self.responsible_errors.pop(0)
+        return True
+
+    def set_chat_name(self, license_id, chat_id, name, messenger_type='caWhatsApp', timeout=None):
+        self.names.append((license_id, chat_id, name, timeout))
+        if self.name_errors:
+            raise self.name_errors.pop(0)
         return True
 
 
@@ -820,6 +828,87 @@ def test_whatsapp_sender_becomes_the_responsible_in_chatapp(env):
     assert env.chatapp.responsible == [(70651, '77010000001', 103888, dial_service.WA_RESPONSIBLE_TIMEOUT_SEC)]
     assert _responsible_rows(env) == [('set', 103888, '', True)]
     assert env.refresh.calls == 0
+
+
+def _name_rows(env):
+    return env.q("SELECT name_status, name_error, name_at IS NOT NULL FROM dial_list_wa_messages ORDER BY created_at")
+
+
+def test_whatsapp_chat_is_named_with_the_driver_full_name(env):
+    """#469, п. 7: «при отправке маркетинговых шаблонов через ChatApp не у всех контактов отображается ФИО». ChatApp
+    сам называет чат номером или именем из профиля WhatsApp; после отправки сервер задаёт имя чата — ФИО водителя из
+    базы — и только потом ответственного. Итог — в строке отправки."""
+    env.enroll()
+    lead = env.leads(1)['77010000001']
+    env.q("UPDATE dial_list_leads SET full_name = '  Иванов   Иван Иванович ' WHERE id = %s", (lead,))
+    _allow_bonus(env)
+    env.q("INSERT INTO chatapp_operator_map (employee_id, employee_name, user_id) VALUES (103888, 'Айгерим', 530)")
+    env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)
+    assert env.svc.send_whatsapp(OPERATOR, lead, 'tpl-bonus')["sent"] is True
+    assert env.chatapp.names == [(70651, '77010000001', 'Иванов Иван Иванович', dial_service.WA_RESPONSIBLE_TIMEOUT_SEC)]
+    assert _name_rows(env) == [('set', '', True)]
+    # Ответственный — как и раньше.
+    assert env.chatapp.responsible == [(70651, '77010000001', 103888, dial_service.WA_RESPONSIBLE_TIMEOUT_SEC)]
+
+
+def test_whatsapp_chat_name_failure_does_not_stop_the_responsible_and_is_retried_by_the_sweep(env, monkeypatch):
+    """Не поставили имя — повтор через 5 с; не поставили вовсе — 'failed' (без номера в тексте), ответственный всё равно
+    назначается. Доводка повторяет неудачные не раньше чем через WA_NAME_RETRY_HOURS и проставляет имя чатам
+    отправок до правки (name_status ''): по одному запросу на чат, итог — во всех строках этого чата."""
+    monkeypatch.setattr(dial_service, 'WA_RESPONSIBLE_AT_SEC', (0, 0))
+    monkeypatch.setattr(dial_service, 'WA_NAME_SWEEP_PAUSE_SEC', 0)
+    env.enroll()
+    leads = env.leads(3)
+    _allow_bonus(env)
+    env.q("INSERT INTO chatapp_operator_map (employee_id, employee_name, user_id) VALUES (103888, 'Айгерим', 530)")
+    env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)
+    env.chatapp.name_errors = [RuntimeError('чат 77010000001 не найден')] * 2
+    env.svc.send_whatsapp(OPERATOR, leads['77010000001'], 'tpl-bonus')
+    assert len(env.chatapp.names) == 2 and len(env.chatapp.responsible) == 1
+    status, error, at = _name_rows(env)[0]
+    assert (status, at) == ('failed', True) and '77010000001' not in error and 'не найден' in error
+    # Отправки до правки: имени не ставили (как у строк, созданных до появления колонки).
+    env.svc.send_whatsapp(OPERATOR, leads['77010000002'], 'tpl-bonus')
+    env.q("UPDATE dial_list_wa_messages SET name_status = '', name_at = NULL "
+          "WHERE lead_id = %s", (leads['77010000002'],))
+    env.q("INSERT INTO dial_list_wa_messages (department_id, lead_id, operator_id, license_id, template_id, status, "
+          "created_at) VALUES (%s, %s, %s, 70651, 'tpl-bonus', 'sent', now() - interval '3 days')",
+          (TEZ, leads['77010000002'], OPERATOR))
+    # Третий водитель без ФИО — имя чата не трогаем.
+    env.svc.send_whatsapp(OPERATOR, leads['77010000003'], 'tpl-bonus')
+    env.q("UPDATE dial_list_leads SET full_name = ' ' WHERE id = %s", (leads['77010000003'],))
+    env.q("UPDATE dial_list_wa_messages SET name_status = '' WHERE lead_id = %s", (leads['77010000003'],))
+    env.chatapp.names.clear()
+    summary = env.svc.sweep_wa_chat_names(sleep=lambda _s: None)
+    # Неудачный — ещё рано (6 ч не прошло); чат второго — один запрос на две строки; третий — без ФИО.
+    assert (summary["due"], summary["set"], summary["no_name"], summary["failed"]) == (2, 1, 1, 0)
+    assert env.chatapp.names == [(70651, '77010000002', 'Водитель2 Имя2', dial_service.WA_RESPONSIBLE_TIMEOUT_SEC)]
+    by_lead = dict(env.q("SELECT lead_id::text, array_agg(name_status ORDER BY created_at) FROM dial_list_wa_messages "
+                         "GROUP BY 1"))
+    assert by_lead[leads['77010000002']] == ['set', 'set']
+    assert by_lead[leads['77010000003']] == ['no_name']
+    # Повторная доводка ничего не спрашивает; неудачный — после WA_NAME_RETRY_HOURS.
+    assert env.svc.sweep_wa_chat_names(sleep=lambda _s: None)["due"] == 0
+    env.q("UPDATE dial_list_wa_messages SET name_at = name_at - interval '7 hours' WHERE name_status = 'failed'")
+    summary = env.svc.sweep_wa_chat_names(sleep=lambda _s: None)
+    assert (summary["due"], summary["set"]) == (1, 1)
+    assert env.chatapp.names[-1][1:3] == ('77010000001', 'Водитель1 Имя1')
+    # Отправки старше WA_NAME_SWEEP_DAYS доводка не трогает.
+    env.q("UPDATE dial_list_wa_messages SET name_status = '', created_at = now() - interval '61 days'")
+    assert env.svc.sweep_wa_chat_names(sleep=lambda _s: None)["due"] == 0
+
+
+def test_whatsapp_name_sweep_runs_in_its_own_thread_once_at_a_time(env):
+    """Планировщик ставит доводку своим потоком; пока идёт прошлая — вторая не запускается; без ChatApp — no-op."""
+    spawned = []
+    env.svc._wa_spawn = spawned.append
+    assert env.svc.request_wa_name_sweep('планировщик') is True
+    assert env.svc.request_wa_name_sweep('планировщик') is False
+    spawned[0]()
+    assert env.svc.request_wa_name_sweep('планировщик') is True
+    off = dial_service.DialListService(env.db)
+    assert off.request_wa_name_sweep('планировщик') is False
+    assert off.sweep_wa_chat_names()["stopped"] == 'not_configured'
 
 
 def test_whatsapp_responsible_for_an_unmapped_operator_refreshes_employees_at_most_every_10_minutes(env):
