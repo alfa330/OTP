@@ -693,6 +693,25 @@ def no_active_enabled():
     return (os.getenv(NO_ACTIVE_ENV) or "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+# Автообзвон Тез: «Офлайн» за простой в «Исходе» (владелец 30.11.2026: «ограничение Исхода в тез почему то не работает,
+# надо подправить»). Правило отделу продаж Тез включают в карточке Тез КЦ «Настроек SIP» («Простой в «Исходе» · отдел
+# продаж», sip_department_config.idle_offline_*), но обычному телефону (settings.idle_offline, 3.22.57): в режиме
+# обзвона телефон его не применял, а у автообзвона Тез своего правила не было — продавцы работают в обзвоне (личное
+# включение), и «Исход» у них не ограничивался вовсе (прод 21–29.11: 31–123 отрезка «Исхода» без звонка дольше
+# 3 минут в день, 3–22 ч сверх трёх минут в день, выбросов «простой» — ни одного). Теперь та же настройка уходит и в
+# блок dial_list (idle_offline_sec) — телефону 3.22.68+, который применяет её и к автообзвону Тез. «Активный» остаётся
+# (статус автоцикла), предупреждение — как у обычного телефона продавцов (TEZ_OP_IDLE_OFFLINE_WARN_SEC).
+TEZ_IDLE_OFFLINE_WARN_ENV = "TEZ_OP_IDLE_OFFLINE_WARN_SEC"
+
+
+def tez_idle_offline_warn_seconds(limit):
+    """За сколько секунд до «Офлайн» предупреждать продавца Тез в обзвоне: всегда меньше срока; 0 — правила нет."""
+    limit = int(limit or 0)
+    if limit <= 0:
+        return 0
+    return _env_seconds(TEZ_IDLE_OFFLINE_WARN_ENV, IDLE_OFFLINE_WARN_DEFAULT_SEC, limit - 1)
+
+
 # Защита линии (владелец 18.11.2026: «много подобных ошибок… операторы теряют время»). За 17–18.11
 # «Линия не на связи» получал каждый пятый запрос звонка удалённого КЦ (715 из 3 297 и 409 из 2 214).
 # По журналам восьми телефонов, сессиям и попыткам причин две:
@@ -3609,6 +3628,26 @@ class DialListService:
                 """, (int(user_id), bool(enabled), changed_by))
         return {"user_id": int(user_id), "enabled": enabled}
 
+    def _tez_idle_offline_seconds(self, department_id):
+        """Срок «Офлайн» за простой «Исхода» у автообзвона Тез, секунды: настройка карточки отдела в «Настройках SIP»
+        (get_sip_department_idle_offline; выключено — 0). Не прочиталась — 0: телефон без правила работает как раньше,
+        а выдуманный срок выбросил бы людей в неоплачиваемый «Офлайн»."""
+        getter = getattr(getattr(self, "db", None), "get_sip_department_idle_offline", None)
+        if getter is None:
+            return 0
+        try:
+            rule = getter(department_id) or {}
+        except Exception:
+            log.exception("dial_list: правило простоя «Исхода» отдела %s не прочитано — без правила", department_id)
+            return 0
+        if not rule.get("enabled"):
+            return 0
+        try:
+            seconds = int(rule.get("seconds") or 0)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(seconds, IDLE_OFFLINE_MAX_SEC))
+
     def phone_settings(self, user_id, operator=None, member=MEMBER_NOT_GIVEN):
         """Блок `dial_list` для GET /api/operator/sip_settings.
 
@@ -3628,6 +3667,12 @@ class DialListService:
         # (Тез, «Активация водителей»: там «Активный» — автоцикл).
         remote_cc_rules = bool(enabled and not is_autodial(dept))
         idle_offline_sec = idle_offline_seconds() if remote_cc_rules else 0
+        idle_offline_warn_sec = idle_offline_warn_seconds(idle_offline_sec)
+        # Автообзвон Тез (владелец 30.11.2026, TEZ_IDLE_OFFLINE_WARN_ENV): простой «Исхода» — по настройке карточки
+        # Тез КЦ «Настроек SIP», той же, что у обычного телефона продавцов. «Активный» не убираем.
+        if enabled and is_tez(dept):
+            idle_offline_sec = self._tez_idle_offline_seconds(department_id)
+            idle_offline_warn_sec = tez_idle_offline_warn_seconds(idle_offline_sec)
         return {
             "enabled": enabled,
             # Телефон показывает переключатель «Удалённый КЦ» в меню статуса (3.22.45+).
@@ -3640,7 +3685,7 @@ class DialListService:
             # Удалённый КЦ (3.22.55+): «Офлайн» за простой в «Исходе» без звонка и меню статусов
             # без «Активного». Ключи есть всегда: 0 и false — «правила нет».
             "idle_offline_sec": idle_offline_sec,
-            "idle_offline_warn_sec": idle_offline_warn_seconds(idle_offline_sec),
+            "idle_offline_warn_sec": idle_offline_warn_sec,
             "no_active": bool(remote_cc_rules and no_active_enabled()),
             "portion_size": dept["portion_size"],
             "leg_timeout_sec": LEG_TIMEOUT_SEC,

@@ -82,11 +82,61 @@ class RemoteCcIdleRuleTests(unittest.TestCase):
         self.assertEqual(rule(block(department=dict(DEPT, enabled=False))), (0, 0, False))
         self.assertEqual(rule(block(department=dict(DEPT, enabled=False), personal=True)), (180, 30, True))
 
-    def test_tez_autodial_keeps_its_own_statuses(self):
-        """Автообзвон Тез: «Активный» — статус автоцикла, «Офлайн» — за итог, не заполненный в срок."""
+    def test_tez_autodial_keeps_active_and_takes_the_idle_term_from_the_tez_card(self):
+        """Автообзвон Тез: «Активный» — статус автоцикла, его не убираем; рубильники удалённого КЦ сюда не доезжают.
+        «Офлайн» за простой «Исхода» (владелец 30.11.2026: «ограничение Исхода в тез почему то не работает») — по
+        настройке карточки Тез КЦ «Настроек SIP» («Простой в «Исходе» · отдел продаж»): выключена — правила нет."""
         tez = dict(DEPT, profile='tez', auto_dial=True)
         self.assertEqual(rule(block(department=tez)), (0, 0, False))
         self.assertEqual(rule(block(department=tez, operator=OWN, own_code='')), (0, 0, False))
+        self.assertEqual(rule(block(department=tez, env={dial_service.IDLE_OFFLINE_ENV: '600'})), (0, 0, False))
+
+    def test_tez_autodial_idle_offline_from_the_department_card(self):
+        tez = dict(DEPT, profile='tez', auto_dial=True)
+
+        def tez_block(rule_row, personal=None, env=None, department=tez):
+            service = _Service(OWN, department, personal, '')
+            asked = []
+
+            class _Db:
+                def get_sip_department_idle_offline(self, department_id):
+                    asked.append(department_id)
+                    if isinstance(rule_row, Exception):
+                        raise rule_row
+                    return rule_row
+
+            service.db = _Db()
+            with mock.patch.dict('os.environ', dict(env or {})):
+                for name in RULE_ENVS + (dial_service.TEZ_IDLE_OFFLINE_WARN_ENV,):
+                    if name not in (env or {}):
+                        os.environ.pop(name, None)
+                return service.phone_settings(701), asked
+
+        settings, asked = tez_block({'enabled': True, 'seconds': 180})
+        self.assertEqual(rule(settings), (180, 30, False))   # «Активный» остаётся
+        self.assertEqual(asked, [1954])
+        self.assertIs(type(settings['idle_offline_sec']), int)
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 300})[0]), (300, 30, False))
+        self.assertEqual(rule(tez_block({'enabled': False, 'seconds': 300})[0]), (0, 0, False))
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 99999})[0]), (3600, 30, False))
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 'abc'})[0]), (0, 0, False))
+        self.assertEqual(rule(tez_block({})[0]), (0, 0, False))
+        self.assertEqual(rule(tez_block(None)[0]), (0, 0, False))
+        # Сбой чтения — без правила (выдуманный срок выбросил бы людей в неоплачиваемый «Офлайн»).
+        self.assertEqual(rule(tez_block(RuntimeError('база недоступна'))[0]), (0, 0, False))
+        # Предупреждение — как у обычного телефона продавцов Тез, всегда меньше срока.
+        warn = dial_service.TEZ_IDLE_OFFLINE_WARN_ENV
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 180}, env={warn: '60'})[0]), (180, 60, False))
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 60}, env={warn: '500'})[0]), (60, 59, False))
+        self.assertEqual(rule(tez_block({'enabled': True, 'seconds': 180},
+                                        env={dial_service.IDLE_OFFLINE_WARN_ENV: '90'})[0]), (180, 30, False))
+        # Обзвон человеку выключен — обычный телефон со своим правилом (settings.idle_offline), здесь — ничего.
+        settings, asked = tez_block({'enabled': True, 'seconds': 180}, personal=False)
+        self.assertEqual((rule(settings), asked), ((0, 0, False), []))
+        # «Активация водителей» (движок Тез, но не Тез КЦ) настройку Тез не берёт.
+        activation = dict(DEPT, profile='activation', auto_dial=True)
+        settings, asked = tez_block({'enabled': True, 'seconds': 180}, department=activation)
+        self.assertEqual((rule(settings), asked), ((0, 0, False), []))
 
     def test_department_without_a_profile_is_remote_cc(self):
         legacy = {key: value for key, value in DEPT.items() if key != 'profile'}
