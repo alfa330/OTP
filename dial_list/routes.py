@@ -627,6 +627,28 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         return jsonify({"status": "success", **svc.route_call(user_id, payload.get('prefix'),
                                                               payload.get('number'))}), 200
 
+    @bp.route('/api/operator/dial_list/leads/<lead_id>/phones', methods=['GET', 'POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_driver_phones(lead_id):
+        """Дополнительные номера своего водителя (#469, п. 5): список и добавить ({phone}) — водитель работает с другого
+        номера, его заказы тоже засчитываются. Ответ — номера водителя (как в строке телефона), mine — добавил сам."""
+        user_id, _ = _operator_data()
+        if request.method == 'POST':
+            payload = request.get_json(silent=True) or {}
+            return jsonify({"status": "success",
+                            **svc.add_driver_phone(user_id, lead_id, payload.get('phone'), operator=True)}), 200
+        return jsonify({"status": "success", **svc.driver_phones(lead_id, operator_id=user_id)}), 200
+
+    @bp.route('/api/operator/dial_list/leads/<lead_id>/phones/<int:phone_id>', methods=['DELETE', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_driver_phone_remove(lead_id, phone_id):
+        """Убрать свой дополнительный номер своего водителя (ошибся при вводе)."""
+        user_id, _ = _operator_data()
+        return jsonify({"status": "success",
+                        **svc.remove_driver_phone(user_id, lead_id, phone_id, operator=True)}), 200
+
     @bp.route('/api/operator/dial_list/leads/<lead_id>/comment', methods=['POST', 'OPTIONS'])
     @require_api_key
     @_guard
@@ -1419,6 +1441,26 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             what = request.args.get('what') or (request.get_json(silent=True) or {}).get('what') or ''
             return jsonify({"status": "success", "lead": svc.check_lead_activation(lead_id, what)}), 200
         return jsonify({"status": "success", "lead": svc.check_lead_signature(lead_id)}), 200
+
+    @bp.route('/api/dial_list/leads/<lead_id>/phones', methods=['GET', 'POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def lead_phones(lead_id):
+        """Дополнительные номера водителя (#469, п. 5): список хвостами и добавить ({phone}) — руководителю отдела."""
+        lead_id = _uuid_or_404(lead_id, "Водитель")
+        requester_id, _scope = _manager(svc.lead_department(lead_id))
+        if request.method == 'POST':
+            payload = request.get_json(silent=True) or {}
+            return jsonify({"status": "success", **svc.add_driver_phone(requester_id, lead_id, payload.get('phone'))}), 200
+        return jsonify({"status": "success", **svc.driver_phones(lead_id)}), 200
+
+    @bp.route('/api/dial_list/leads/<lead_id>/phones/<int:phone_id>', methods=['DELETE', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def lead_phone_remove(lead_id, phone_id):
+        lead_id = _uuid_or_404(lead_id, "Водитель")
+        requester_id, _scope = _manager(svc.lead_department(lead_id))
+        return jsonify({"status": "success", **svc.remove_driver_phone(requester_id, lead_id, phone_id)}), 200
 
     @bp.route('/api/dial_list/leads/<lead_id>/note', methods=['PUT', 'OPTIONS'])
     @require_api_key

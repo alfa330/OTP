@@ -45,6 +45,21 @@ from tez.op_leads import (
 
 log = logging.getLogger(__name__)
 
+
+def _fetch_first_orders(db, first_orders_client, phones, year, month):
+    """Поездки водителей у TEZ APP по всем их номерам (задача #469, п. 5, common/driver_phones.py): основной и
+    дополнительные — одним ответом на основной номер, по которому живёт лид. Сбой чтения дополнительных — по основным."""
+    from common import driver_phones
+    try:
+        extras = db.get_tez_extra_phones(phones, year, month) or {}
+    except Exception:
+        log.exception('Успешки TEZ ОП: дополнительные номера водителей не прочитаны — сверка по основным')
+        extras = {}
+    answers = first_orders_client.fetch_first_orders(
+        driver_phones.phones_with_extras(phones, extras), month=f"{int(year)}-{int(month):02d}"
+    )
+    return driver_phones.merge_answers(answers, extras) if extras else answers
+
 # Сколько последних дней окна перекачиваем заново при каждом прогоне: день, за
 # который синхронизировались «сегодня», в тот момент ещё не закончился, а
 # вчерашний мог дописаться поздними звонками.
@@ -118,9 +133,7 @@ def check_batch_already_working(db, batch_id, year, month, first_orders_client, 
     try:
         phones = db.get_tez_phones_pending_first_order(year, month, batch_id=batch_id)
         if phones:
-            first_orders = first_orders_client.fetch_first_orders(
-                phones, month=f"{int(year)}-{int(month):02d}"
-            )
+            first_orders = _fetch_first_orders(db, first_orders_client, phones, year, month)
             db.save_tez_first_orders(year, month, first_orders)
         outcomes = recompute_outcomes(db, year, month, min_billsec=min_billsec)
         db.set_tez_lead_batch_check_state(
@@ -143,9 +156,7 @@ def sync_first_orders(db, year, month, first_orders_client):
     phones = db.get_tez_phones_pending_first_order(year, month)
     if not phones:
         return {'checked': 0, 'found': 0}
-    first_orders = first_orders_client.fetch_first_orders(
-        phones, month=f"{int(year)}-{int(month):02d}"
-    )
+    first_orders = _fetch_first_orders(db, first_orders_client, phones, year, month)
     found = db.save_tez_first_orders(year, month, first_orders)
     return {'checked': len(phones), 'found': found}
 
@@ -163,9 +174,7 @@ def sync_carry_first_orders(db, year, month, first_orders_client):
     phones = db.get_tez_carry_phones_pending_first_order(year, month)
     if not phones:
         return {'checked': 0, 'found': 0}
-    first_orders = first_orders_client.fetch_first_orders(
-        phones, month=f"{int(year)}-{int(month):02d}"
-    )
+    first_orders = _fetch_first_orders(db, first_orders_client, phones, year, month)
     found = db.save_tez_carry_first_orders(year, month, first_orders)
     return {'checked': len(phones), 'found': found}
 

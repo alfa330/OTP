@@ -80,6 +80,18 @@ class _Svc:
         return {"lead_id": lead_id, "last_comment": text, "last_comment_label": "сегодня, 10:00",
                 "last_comment_outcome": "без звонка"}
 
+    def driver_phones(self, lead_id, masked=True, operator_id=None):
+        self.calls.append(('phones', lead_id, operator_id))
+        return {"lead_id": lead_id, "phones": []}
+
+    def add_driver_phone(self, actor_id, lead_id, raw_phone, operator=False):
+        self.calls.append(('phone_add', actor_id, lead_id, raw_phone, operator))
+        return {"lead_id": lead_id, "phones": [{"id": 1, "phone": "+7 705 000 00 02", "mine": True}]}
+
+    def remove_driver_phone(self, actor_id, lead_id, phone_id, operator=False):
+        self.calls.append(('phone_remove', actor_id, lead_id, phone_id, operator))
+        return {"lead_id": lead_id, "phones": []}
+
     def route_call(self, user_id, prefix, number):
         self.calls.append(('route_call', user_id, prefix, number))
         return {"general_call_id": "gc-1", "prefix": prefix, "from_title": "8 707 080 00 80 (пассажиры)",
@@ -226,8 +238,13 @@ class OperatorRoutesTests(unittest.TestCase):
         for method, url in (('post', '/api/operator/dial_list/items/asg-1/call'),
                             ('post', '/api/operator/dial_list/auto/next'),
                             ('post', '/api/operator/dial_list/leads/lead-1/whatsapp'),
-                            ('post', '/api/operator/dial_list/leads/lead-1/comment')):
-            self.assertEqual(getattr(client, method)(url, json={}).status_code, 403, url)
+                            ('post', '/api/operator/dial_list/leads/lead-1/comment'),
+                            ('get', '/api/operator/dial_list/leads/lead-1/phones'),
+                            ('post', '/api/operator/dial_list/leads/lead-1/phones'),
+                            ('delete', '/api/operator/dial_list/leads/lead-1/phones/5')):
+            kwargs = {} if method in ('get', 'delete') else {'json': {}}
+            self.assertEqual(getattr(client, method)(url, **kwargs).status_code, 403, url)
+        self.assertFalse([c for c in svc.calls if c[0].startswith('phone')])
         self.assertNotIn('state', [c[0] for c in svc.calls])
         self.assertNotIn('call', [c[0] for c in svc.calls])
         # Итог разговора — без замка: идущий звонок замок не обрывает.
@@ -485,6 +502,21 @@ class OperatorRoutesTests(unittest.TestCase):
         self.assertIn(('comment', 7, 'lead-1', 'договорились в переписке'), svc.calls)
         client.post('/api/operator/dial_list/leads/lead-2/comment', data='не json')
         self.assertIn(('comment', 7, 'lead-2', None), svc.calls)
+
+    def test_extra_driver_phone_routes(self):
+        """#469, п. 5: номера своего водителя из телефона — список, добавить, убрать свой; всё от имени оператора
+        (operator=True: сервис проверит, что водитель свой, и вернёт номера как в строке)."""
+        svc = _Svc()
+        client = _client(svc, user_id=7)
+        self.assertEqual(client.get('/api/operator/dial_list/leads/lead-1/phones').status_code, 200)
+        resp = client.post('/api/operator/dial_list/leads/lead-1/phones', json={"phone": "8 705 000 00 02"})
+        self.assertEqual((resp.status_code, resp.get_json()["phones"][0]["mine"]), (200, True))
+        self.assertEqual(client.delete('/api/operator/dial_list/leads/lead-1/phones/5').status_code, 200)
+        self.assertEqual(client.delete('/api/operator/dial_list/leads/lead-1/phones/x').status_code, 404)
+        self.assertEqual([c for c in svc.calls if c[0].startswith('phone')], [
+            ('phones', 'lead-1', 7),
+            ('phone_add', 7, 'lead-1', '8 705 000 00 02', True),
+            ('phone_remove', 7, 'lead-1', 5, True)])
 
     def test_service_refusal_reaches_the_phone_with_its_kind(self):
         svc = _Svc()

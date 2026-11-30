@@ -732,6 +732,21 @@ DDL = [
         created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # Дополнительные номера водителя (задача #469, п. 5: «несколько контактных номеров в одну карточку водителя… учитывать
+    # каждый при сверке с админ-панелью… заказы с любого из привязанных номеров — в успешные сделки оператору… без
+    # дублей»). Водитель — основной номер в базе отдела (phone_norm, как у dial_list_leads): номера живут при водителе,
+    # а не при строке месяца, и действуют во всех его месяцах. Дополнительный номер в отделе — у одного водителя
+    # (uq_dial_list_driver_phones_extra). Сверку поездок в TEZ APP сводит common/driver_phones.py.
+    """
+    CREATE TABLE IF NOT EXISTS dial_list_driver_phones (
+        id BIGSERIAL PRIMARY KEY,
+        department_id INTEGER NOT NULL,
+        phone_norm VARCHAR(16) NOT NULL,
+        extra_phone VARCHAR(16) NOT NULL,
+        added_by INTEGER,
+        added_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
     # Индексов по отметкам проверок (sign_checked_at, trip_checked_at) нет НАМЕРЕННО.
     # Отметку пишет каждая проверка подписи и поездок — у каждого неподписавшего раз в
     # час-три, ~100 тыс. обновлений в сутки. Пока отметка стояла в индексе, обновление было
@@ -843,6 +858,9 @@ DDL = [
     "CREATE INDEX IF NOT EXISTS idx_dial_list_attempt_outcomes_outcome ON dial_list_attempt_outcomes(outcome_id)",
     # Комментарии без звонка: последний своего оператора по водителю (строки телефона) и история водителя.
     "CREATE INDEX IF NOT EXISTS idx_dial_list_lead_comments_lead ON dial_list_lead_comments(lead_id, author_id, created_at)",
+    # Дополнительный номер — у одного водителя отдела; водителя ищут по основному номеру.
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_dial_list_driver_phones_extra ON dial_list_driver_phones(department_id, extra_phone)",
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_driver_phones_main ON dial_list_driver_phones(department_id, phone_norm)",
 ]
 
 

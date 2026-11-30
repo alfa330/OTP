@@ -48,6 +48,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg2.extras import execute_values
 
+from common import driver_phones
 from test_numbers import keys as test_keys
 from . import signing
 from .sign_check import SignChecker
@@ -130,6 +131,60 @@ class TripChecker:
         self.last_run = None
         self._now_backoff_until = 0.0
         self._now_slots = threading.BoundedSemaphore(NOW_CONCURRENT)
+
+    # Дополнительные номера водителей (задача #469, п. 5): основной → [доп.] у отделов Тез; номер, который в базе месяца
+    # сам стоит отдельным водителем, не берём — его поездки остаются его строке, дублей нет.
+    _EXTRA_PHONES_SQL = """
+        SELECT e.phone_norm, e.extra_phone
+        FROM dial_list_driver_phones e
+        JOIN dial_list_department_settings s ON s.department_id = e.department_id AND s.profile = %(profile)s
+        WHERE e.phone_norm = ANY(%(phones)s)
+          AND NOT EXISTS (SELECT 1 FROM dial_list_leads x
+                          WHERE x.department_id = e.department_id AND x.period = %(period)s
+                            AND x.phone_norm = e.extra_phone)
+        ORDER BY e.phone_norm, e.id
+    """
+
+    def _extra_phones(self, phones, month):
+        """{основной номер: [дополнительные]} для этих номеров базы месяца month ('YYYY-MM'). Сбой — без них."""
+        if not phones:
+            return {}
+        try:
+            period = datetime.strptime(str(month) + "-01", "%Y-%m-%d").date()
+            with self.db._get_cursor() as cur:
+                cur.execute(self._EXTRA_PHONES_SQL, {"profile": PROFILE_TEZ, "phones": list(phones), "period": period})
+                rows = cur.fetchall()
+        except Exception:
+            log.exception("dial_list: дополнительные номера водителей не прочитаны — сверка по основным")
+            return {}
+        extras = {}
+        for main, extra in rows:
+            extras.setdefault(str(main), []).append(str(extra))
+        return extras
+
+    def _fetch_merged(self, phones, month, timeout=None):
+        """Поездки водителей по всем их номерам (common/driver_phones.py): основной и дополнительные — одним ответом
+        на основной номер. Пачки — не больше BATCH_SIZE номеров (предел TEZ APP)."""
+        extras = self._extra_phones(phones, month)
+        asked = driver_phones.phones_with_extras(phones, extras)
+        answers = {}
+        for start in range(0, len(asked), BATCH_SIZE):
+            part = asked[start:start + BATCH_SIZE]
+            answer = (self._fetch(part, month, timeout=timeout) if timeout is not None
+                      else self._fetch(part, month))
+            answers.update(answer or {})
+        return driver_phones.merge_answers(answers, extras) if extras else answers
+
+    def recheck_leads_soon(self, lead_ids):
+        """Новый номер водителя (#469, п. 5): его заказ мог уже быть — отметку проверки сбрасываем, прогон спросит TEZ APP
+        первым делом (их сортировка — «не проверяли» сначала) и сразу ставится в очередь."""
+        ids = [str(x) for x in (lead_ids or []) if x]
+        if not ids:
+            return False
+        with self.db._get_cursor() as cur:
+            cur.execute("UPDATE dial_list_leads SET trip_checked_at = NULL WHERE id = ANY(%s::uuid[]) AND signed_at IS NULL",
+                        (ids,))
+        return self.request("новый номер водителя") if self.configured() else False
 
     def configured(self):
         """Есть ли доступ к TEZ APP (фабрика передана и говорит, что токен задан)."""
@@ -239,7 +294,7 @@ class TripChecker:
                 first = False
                 chunk = leads[start:start + BATCH_SIZE]
                 try:
-                    answer = self._fetch([phone for _, phone in chunk], month)
+                    answer = self._fetch_merged([phone for _, phone in chunk], month)
                 except Exception as exc:
                     summary["errors"] += len(chunk)
                     errors_in_row += 1
@@ -321,7 +376,7 @@ class TripChecker:
             try:
                 for month, chunk in work:
                     try:
-                        result = self._fetch([phone for _, phone in chunk], month, timeout=timeout)
+                        result = self._fetch_merged([phone for _, phone in chunk], month, timeout=timeout)
                     except Exception as exc:
                         answers.put((chunk, exc))
                         return

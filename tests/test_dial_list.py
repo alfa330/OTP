@@ -792,8 +792,9 @@ class LeadsJournalTests(unittest.TestCase):
         journal_part = src[src.index('# ── журнал водителей'):src.index("@bp.route('/api/dial_list/overview'")]
         routes = [chunk for chunk in journal_part.split('@bp.route(')[1:]]
         # Карточка, «вернуть», «исключить», «проверить подписание», заметка, запись, список,
-        # починка автосброса (13.10.2026) и детализация звонков (15.10.2026).
-        self.assertEqual(len(routes), 9)
+        # починка автосброса (13.10.2026), детализация звонков (15.10.2026) и дополнительные номера
+        # водителя — список с добавлением и удаление (#469, п. 5).
+        self.assertEqual(len(routes), 11)
         for chunk in routes:
             self.assertIn('_manager(', chunk, 'ручка журнала без проверки зоны руководителя')
             self.assertIn('@require_api_key', chunk)

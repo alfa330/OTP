@@ -1127,6 +1127,83 @@ def test_comment_without_a_call_reaches_the_rows_and_the_history(env, settle_now
     assert all(str(c["id"]).startswith('c-') for c in comments)
 
 
+def test_extra_driver_numbers_count_orders_and_keep_one_driver(env, settle_now, monkeypatch):
+    """#469, п. 5: «несколько контактных номеров в одну карточку водителя… система должна учитывать каждый из указанных
+    номеров при сверке с админ-панелью; если водитель выполняет заказы с любого из привязанных номеров — в успешные
+    сделки… исключить дублирование». Номер добавляет оператор своему водителю (телефон) или руководитель (журнал);
+    номер другого водителя базы, чужой доп. номер, основной, шестой — нельзя. Заказ с доп. номера выводит водителя на
+    линию — строкой основного номера, одной; строки телефона с номером несут доп. номера."""
+    env.enroll()
+    leads = env.leads(3)
+    mine, second = leads['77010000001'], leads['77010000002']
+    rechecks = []
+    monkeypatch.setattr(env.svc.trip_checker, 'request', lambda reason='': rechecks.append(reason) or True)
+    env.svc.issue_next_portion(OPERATOR, phone_version=DIRECT)
+
+    # Оператор — своему водителю: номер любым видом, ответ — номера целиком, «mine» — добавил сам.
+    res = env.svc.add_driver_phone(OPERATOR, mine, '8 (705) 000-00-02', operator=True)
+    assert [(p["phone"], p["mine"]) for p in res["phones"]] == [('+7 705 000 00 02', True)]
+    assert env.one("SELECT department_id, phone_norm, extra_phone, added_by FROM dial_list_driver_phones") == (
+        TEZ, '77010000001', '77050000002', OPERATOR)
+    assert rechecks == ['новый номер водителя']
+    assert env.one("SELECT trip_checked_at FROM dial_list_leads WHERE id = %s", (mine,))[0] is None
+    # Повтор — без изменений и без новой сверки.
+    assert len(env.svc.add_driver_phone(OPERATOR, mine, '+77050000002', operator=True)["phones"]) == 1
+    assert len(rechecks) == 1
+    # Отказы: основной, не номер, номер другого водителя базы, чужой водитель, чужой доп. номер.
+    assert env.refused(env.svc.add_driver_phone, OPERATOR, mine, '87010000001', operator=True)[1] == 400
+    assert env.refused(env.svc.add_driver_phone, OPERATOR, mine, '12345', operator=True)[1] == 400
+    refusal = env.refused(env.svc.add_driver_phone, OPERATOR, mine, '87010000002', operator=True)
+    assert refusal[1] == 409 and 'отдельный водитель' in refusal[0]
+    assert env.refused(env.svc.add_driver_phone, OTHER, mine, '87050000003', operator=True)[1] == 403
+    refusal = env.refused(env.svc.add_driver_phone, 1, second, '87050000002')
+    assert refusal[1] == 409 and 'другому водителю' in refusal[0]
+    assert env.refused(env.svc.add_driver_phone, OPERATOR, 'abc', '87050000003', operator=True)[1] == 404
+    # Руководитель добавляет ещё до пяти; шестой — нельзя.
+    for n in range(3, 7):
+        env.svc.add_driver_phone(1, mine, f'8705000000{n}')
+    refusal = env.refused(env.svc.add_driver_phone, 1, mine, '87050000009')
+    assert refusal[1] == 409 and str(dial_service.EXTRA_PHONES_MAX) in refusal[0]
+    # Руководителю — хвостом номера; оператору — целиком, mine только у своего.
+    assert [p["phone"] for p in env.svc.driver_phones(mine)["phones"]][:2] == ['+7 ••• ••• 00 02', '+7 ••• ••• 00 03']
+    own = env.svc.driver_phones(mine, operator_id=OPERATOR)["phones"]
+    assert [(p["phone"], p["mine"]) for p in own][:2] == [('+7 705 000 00 02', True), ('+7 705 000 00 03', False)]
+    assert env.refused(env.svc.driver_phones, mine, operator_id=OTHER)[1] == 403
+
+    # Убрать: оператор — только свой номер своего водителя; руководитель — любой.
+    ids = {p["phone"]: p["id"] for p in own}
+    assert env.refused(env.svc.remove_driver_phone, OPERATOR, mine, ids['+7 705 000 00 03'], operator=True)[1] == 403
+    assert env.refused(env.svc.remove_driver_phone, OTHER, mine, ids['+7 705 000 00 02'], operator=True)[1] == 403
+    assert env.refused(env.svc.remove_driver_phone, 1, second, ids['+7 705 000 00 02'])[1] == 404
+    for n in range(4, 7):
+        env.svc.remove_driver_phone(1, mine, ids[f'+7 705 000 00 0{n}'])
+    left = env.svc.remove_driver_phone(OPERATOR, mine, ids['+7 705 000 00 02'], operator=True)["phones"]
+    assert [p["phone"] for p in left] == ['+7 705 000 00 03']
+    env.svc.add_driver_phone(OPERATOR, mine, '87050000002', operator=True)
+
+    # Строки телефона с номером (прямой звонок) — с доп. номерами; старому телефону номеров нет вовсе.
+    items = {i["lead_id"]: i for i in env.svc.get_state(OPERATOR, phone_version=DIRECT)["portion"]["items"]}
+    assert items[mine]["extra_phones"] == ['+7 705 000 00 03', '+7 705 000 00 02']
+    assert 'extra_phones' not in items[second]
+    old = env.svc.get_state(OPERATOR, phone_version=GUARDED)
+    assert all('extra_phones' not in i for i in old["portion"]["items"])
+    assert '7050000000' not in json.dumps(old, ensure_ascii=False)
+
+    # Сверка с TEZ APP: заказ с доп. номера — водитель на линии (строка основного), заказ второго номера — только его.
+    env.q("UPDATE dial_list_leads SET trip_checked_at = NULL")
+    env.tez.asked = []
+    went = _now() - timedelta(hours=2)
+    env.tez.answers = {'77010000001': {'month': None, 'last_before': None},
+                       '77050000002': {'month': went, 'last_before': went - timedelta(days=60)},
+                       '77010000002': {'month': None, 'last_before': None}}
+    summary = env.svc.trip_checker.run(reason='тест')
+    assert (summary["checked"], summary["online"]) == (3, 1)
+    asked = sorted(p for phones, _month, _t in env.tez.asked for p in phones)
+    assert asked == ['77010000001', '77010000002', '77010000003', '77050000002', '77050000003']
+    online = env.q("SELECT id FROM dial_list_leads WHERE sign_status = 'online'")
+    assert [str(r[0]) for r in online] == [mine]
+
+
 class _Cur:
     """Курсор одного запроса для _last_comment в тесте."""
 

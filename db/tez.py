@@ -1959,6 +1959,37 @@ class TezMixin:
             )
         return len(deduped)
 
+    def _tez_extra_phones_tx(self, cursor, phones, year, month):
+        """Дополнительные номера водителей Тез (задача #469, п. 5): {основной: [доп.]} из базы обзвона
+        (dial_list_driver_phones). Номер, который сам стоит лидом базы успешек этого месяца, не берём — одни поездки
+        не засчитываются двум лидам. Таблицы нет (стенд без раздела обзвона) — пусто."""
+        phones = [p for p in (phones or []) if p]
+        if not phones:
+            return {}
+        cursor.execute("SELECT to_regclass('dial_list_driver_phones') IS NOT NULL")
+        if not cursor.fetchone()[0]:
+            return {}
+        cursor.execute(
+            """
+            SELECT e.phone_norm, e.extra_phone
+            FROM dial_list_driver_phones e
+            WHERE e.phone_norm = ANY(%s)
+              AND NOT EXISTS (SELECT 1 FROM tez_leads t
+                              WHERE t.year = %s AND t.month = %s AND t.phone_norm = e.extra_phone)
+            ORDER BY e.phone_norm, e.id
+            """,
+            (phones, int(year), int(month))
+        )
+        extras = {}
+        for main, extra in cursor.fetchall():
+            extras.setdefault(main, []).append(extra)
+        return extras
+
+    def get_tez_extra_phones(self, phones, year, month):
+        """_tez_extra_phones_tx отдельной транзакцией — для сверки поездок (tez/lead_service.py)."""
+        with self._get_cursor() as cursor:
+            return self._tez_extra_phones_tx(cursor, phones, year, month)
+
     def get_tez_leads_for_recompute(self, year, month, min_billsec=None):
         """Лиды месяца вместе с первой поездкой и их квалифицирующими звонками.
 
@@ -2023,6 +2054,12 @@ class TezMixin:
             by_phone = {}
             for lead in leads:
                 by_phone.setdefault(lead['phone_norm'], []).append(lead)
+            # Звонки на дополнительные номера водителя (#469, п. 5) — его звонки: оператор мог дозвониться по другому номеру.
+            alias = {}
+            for main, extras in self._tez_extra_phones_tx(cursor, list(by_phone.keys()), year, month).items():
+                for extra in extras:
+                    if extra not in by_phone:
+                        alias[extra] = main
 
             calls_sql = """
                 SELECT c.phone_norm, c.general_call_id, c.started_at, c.call_type,
@@ -2030,7 +2067,7 @@ class TezMixin:
                 FROM tez_lead_calls c
                 WHERE c.phone_norm = ANY(%s)
             """
-            calls_params = [list(by_phone.keys())]
+            calls_params = [list(by_phone.keys()) + list(alias.keys())]
             if min_billsec is not None:
                 calls_sql += """
                   AND c.call_type = 1
@@ -2049,7 +2086,7 @@ class TezMixin:
                     'operator_id': int(r[5]) if r[5] is not None else None,
                     'employee_name': r[6] or '',
                 }
-                for lead in by_phone.get(r[0], []):
+                for lead in by_phone.get(r[0], by_phone.get(alias.get(r[0]), [])):
                     lead['calls'].append(call)
         return leads
 

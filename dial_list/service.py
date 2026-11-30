@@ -133,6 +133,7 @@ from psycopg2.extras import execute_values
 
 from binotel import client as binotel
 from common.kz_phone import normalize_kz_phone  # noqa: F401 — нормализация номеров списка
+from common import driver_phones
 # Проверка ИИН — та же, что у «Ссылки на подписание»: 12 цифр, дата, контрольная
 # цифра. Чистая логика без базы и сети, двойник на фронте сторожит её тест.
 from sign_links import iin as iin_rules
@@ -534,6 +535,8 @@ OUTCOMES_MAX = 30
 COMMENT_MAX = 500
 # Комментарий без звонка (#469, п. 6): в телефоне на месте названия итога — так, а длина — как у комментария итога.
 LEAD_COMMENT_OUTCOME = "без звонка"
+# Дополнительные номера водителя (#469, п. 5) — не больше стольких у одного водителя (common/driver_phones.py).
+EXTRA_PHONES_MAX = driver_phones.MAX_EXTRA_PHONES
 # Типы итога (запрос владельца 29.09.2026): «Отказ» → «Дорого», «Уже работает в
 # другом парке»… Выключенные тоже считаются в лимит — список один на итог.
 SUBTYPE_NAME_MAX = 64
@@ -6671,6 +6674,9 @@ class DialListService:
                 items[-1]["driver"] = activation.driver_block(r[34], goal, r[35], r[36], r[37], city=r[31] or "",
                                                               park=(r[38] if len(r) > 38 else "") or "",
                                                               driver_id=r[30], id_in_label=driver_id_in_label)
+        # Дополнительные номера водителей (#469, п. 5) — туда же, где виден основной.
+        if with_phone:
+            self._attach_extra_phones(cur, items)
         return items
 
     # «Активация водителей» (26.11.2026): поездки, добрал ли и провайдер ЭДО — для строки водителя телефону.
@@ -6831,6 +6837,7 @@ class DialListService:
                                                         driver_id_in_label=id_in_label))
                     if direct:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
+                        self._attach_extra_phones(cur, [active])
             offers = self._offer_rows(cur, ctx["department_id"], active_only=True) if tez else []
             # «В базе ещё» — пул ЭТОГО оператора: свои закреплённые и общие, без чужих закреплённых (pins.py).
             cur.execute(self._POOL_SQL.format(lock="").replace("LIMIT %s", ""), (
@@ -7598,6 +7605,10 @@ class DialListService:
             tab["count"] += 1
             if tab["count"] <= WORKED_TAB_LIMIT:
                 shown.append(item)
+        if with_phone and shown:
+            # Дополнительные номера водителей (#469, п. 5) — к номеру строки.
+            with self.db._get_cursor() as cur:
+                self._attach_extra_phones(cur, shown)
         return {
             "period": month.isoformat(),
             "period_label": period_label(month),
@@ -10670,6 +10681,180 @@ class DialListService:
         log.info("dial_list: комментарий без звонка к водителю %s (оператор %s, %d симв.)", lead_id, ctx["user_id"],
                  len(body))
         return {"lead_id": lead_id, **fields}
+
+    # ------------------------------------------------------------ дополнительные номера водителя (#469, п. 5)
+    _EXTRA_PHONES_SQL = """
+        SELECT e.id, e.extra_phone, e.added_at, COALESCE(u.name, ''), e.added_by
+        FROM dial_list_driver_phones e
+        LEFT JOIN users u ON u.id = e.added_by
+        WHERE e.department_id = %s AND e.phone_norm = %s
+        ORDER BY e.added_at, e.id
+    """
+
+    def _lead_driver(self, cur, lead_id):
+        """(отдел, основной номер, месяц базы) водителя строки или 404."""
+        try:
+            lead_id = str(uuid.UUID(str(lead_id)))
+        except (ValueError, AttributeError, TypeError):
+            raise DialListError("Водитель не найден", 404)
+        cur.execute("SELECT department_id, phone_norm, period FROM dial_list_leads WHERE id = %s", (lead_id,))
+        row = cur.fetchone()
+        if not row:
+            raise DialListError("Водитель не найден", 404)
+        return lead_id, int(row[0]), str(row[1] or ""), row[2]
+
+    def _operator_driver(self, cur, user_id, lead_id):
+        """Оператор и свой водитель для ручек номеров телефона: водитель хоть раз был в списке этого оператора (как у
+        комментария без звонка). Номера целиком — только автообзвону Тез, который их и так видит в строках (прямой
+        звонок); «Активации водителей» и удалённому КЦ номер водителя не показывается — им хвостом. → (lead_id, отдел,
+        основной номер, masked)."""
+        ctx = self.operator_context(user_id)
+        settings = ctx.get("settings") or {}
+        if not is_autodial(settings):
+            raise DialListError("Номера водителей добавляют в автообзвоне Тез", 403)
+        lead_id, department_id, main, _period = self._lead_driver(cur, lead_id)
+        cur.execute("SELECT 1 FROM dial_list_assignments WHERE lead_id = %s AND operator_id = %s LIMIT 1",
+                    (lead_id, ctx["user_id"]))
+        if not cur.fetchone():
+            raise DialListError("Это не ваш водитель: номер можно добавить тем, кто был у вас в списке", 403)
+        return lead_id, department_id, main, is_activation(settings)
+
+    @staticmethod
+    def _extra_phone_rows(rows, masked, viewer_id=None):
+        """Номера для ответа: оператору Тез — как в строке (phone_display), руководителю — хвостом (mask_phone).
+        Оператору ещё mine — номер добавил он сам (убрать может только такой)."""
+        out = []
+        for r in rows:
+            item = {"id": int(r[0]), "phone": mask_phone(r[1]) if masked else phone_display(r[1]),
+                    "added_at": _iso(r[2]), "added_by": r[3] or ""}
+            if viewer_id is not None:
+                item["mine"] = r[4] is not None and int(r[4]) == int(viewer_id)
+            out.append(item)
+        return out
+
+    def driver_phones(self, lead_id, masked=True, operator_id=None):
+        """Дополнительные номера водителя строки: журнал руководителя — хвостом номера; оператор (operator_id) — только
+        своего водителя, Тез — целиком (_operator_driver)."""
+        with self.db._get_cursor() as cur:
+            if operator_id is not None:
+                lead_id, department_id, phone, masked = self._operator_driver(cur, operator_id, lead_id)
+            else:
+                lead_id, department_id, phone, _period = self._lead_driver(cur, lead_id)
+            cur.execute(self._EXTRA_PHONES_SQL, (department_id, phone))
+            rows = cur.fetchall()
+        return {"lead_id": lead_id, "phones": self._extra_phone_rows(rows, masked, viewer_id=operator_id)}
+
+    def add_driver_phone(self, actor_id, lead_id, raw_phone, operator=False):
+        """Дополнительный номер водителю (задача #469, п. 5). operator=True — из iCORE Phone: только своему водителю (был в
+        списке оператора, автообзвон). Номер — казахстанский мобильный; не основной этого водителя; не дополнительный
+        другого водителя отдела; не отдельный водитель в базе отдела (иначе одни поездки засчитались бы двум строкам); не
+        больше EXTRA_PHONES_MAX. Уже привязан к этому водителю — без изменений."""
+        phone = normalize_kz_phone(raw_phone)
+        if not phone:
+            raise DialListError("Номер не похож на казахстанский мобильный", 400)
+        added = False
+        with self.db._get_cursor() as cur:
+            if operator:
+                lead_id, department_id, main, masked = self._operator_driver(cur, actor_id, lead_id)
+            else:
+                lead_id, department_id, main, _period = self._lead_driver(cur, lead_id)
+                masked = True
+            if phone == main:
+                raise DialListError("Это основной номер водителя", 400)
+            cur.execute("SELECT phone_norm FROM dial_list_driver_phones WHERE department_id = %s AND extra_phone = %s",
+                        (department_id, phone))
+            owner = cur.fetchone()
+            if owner and owner[0] != main:
+                raise DialListError("Этот номер уже привязан к другому водителю", 409)
+            if not owner:
+                cur.execute("SELECT 1 FROM dial_list_leads WHERE department_id = %s AND phone_norm = %s LIMIT 1",
+                            (department_id, phone))
+                if cur.fetchone():
+                    raise DialListError("Этот номер есть в базе как отдельный водитель", 409)
+                cur.execute("SELECT COUNT(*) FROM dial_list_driver_phones WHERE department_id = %s AND phone_norm = %s",
+                            (department_id, main))
+                if int(cur.fetchone()[0]) >= EXTRA_PHONES_MAX:
+                    raise DialListError(f"У водителя уже {EXTRA_PHONES_MAX} дополнительных номеров", 409)
+                cur.execute("""
+                    INSERT INTO dial_list_driver_phones (department_id, phone_norm, extra_phone, added_by)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (department_id, extra_phone) DO NOTHING
+                    RETURNING id
+                """, (department_id, main, phone, actor_id))
+                added = cur.fetchone() is not None
+                if not added:
+                    # Тот же номер в ту же секунду привязали другому водителю — отказ, как и без гонки.
+                    cur.execute("SELECT phone_norm FROM dial_list_driver_phones "
+                                "WHERE department_id = %s AND extra_phone = %s", (department_id, phone))
+                    raced = cur.fetchone()
+                    if raced and raced[0] != main:
+                        raise DialListError("Этот номер уже привязан к другому водителю", 409)
+            cur.execute(self._EXTRA_PHONES_SQL, (department_id, main))
+            rows = cur.fetchall()
+        if added:
+            log.info("dial_list: водителю %s добавлен дополнительный номер …%s (%s %s)", lead_id, phone[-2:],
+                     "оператор" if operator else "руководитель", actor_id)
+            # Новый номер — сразу к сверке поездок: заказ с него мог уже быть.
+            with contextlib.suppress(Exception):
+                self.trip_checker.recheck_leads_soon([lead_id])
+        return {"lead_id": lead_id,
+                "phones": self._extra_phone_rows(rows, masked, viewer_id=actor_id if operator else None)}
+
+    def remove_driver_phone(self, actor_id, lead_id, phone_id, operator=False):
+        """Убрать дополнительный номер водителя: руководитель (журнал) — любой; оператор (телефон) — только свой
+        номер своего водителя (ошибся при вводе)."""
+        with self.db._get_cursor() as cur:
+            if operator:
+                lead_id, department_id, main, masked = self._operator_driver(cur, actor_id, lead_id)
+            else:
+                lead_id, department_id, main, _period = self._lead_driver(cur, lead_id)
+                masked = True
+            cur.execute("SELECT added_by FROM dial_list_driver_phones "
+                        "WHERE id = %s AND department_id = %s AND phone_norm = %s FOR UPDATE",
+                        (int(phone_id), department_id, main))
+            row = cur.fetchone()
+            if not row:
+                raise DialListError("Такого номера у водителя нет", 404)
+            if operator and (row[0] is None or int(row[0]) != int(actor_id)):
+                raise DialListError("Убрать можно только номер, который добавили вы", 403)
+            cur.execute("DELETE FROM dial_list_driver_phones WHERE id = %s RETURNING extra_phone", (int(phone_id),))
+            removed = cur.fetchone()
+            cur.execute(self._EXTRA_PHONES_SQL, (department_id, main))
+            rows = cur.fetchall()
+        log.info("dial_list: у водителя %s убран дополнительный номер …%s (%s %s)", lead_id,
+                 str(removed[0] if removed else "")[-2:], "оператор" if operator else "руководитель", actor_id)
+        return {"lead_id": lead_id,
+                "phones": self._extra_phone_rows(rows, masked, viewer_id=actor_id if operator else None)}
+
+    def _attach_extra_phones(self, cur, items):
+        """Дополнительные номера водителей — в строки телефона Тез с номерами (очередь, вкладки итогов, идущий звонок):
+        extra_phones ["+7 705 …"] у строк, где они есть. Один запрос на все строки, по lead_id. Таблицы нет (стенд без
+        схемы раздела) — без них."""
+        leads = sorted({str(item.get("lead_id")) for item in items if item.get("lead_id")})
+        if not leads:
+            return items
+        cur.execute("SAVEPOINT extra_phones")
+        try:
+            cur.execute("""
+                SELECT l.id, e.extra_phone
+                FROM dial_list_leads l
+                JOIN dial_list_driver_phones e ON e.department_id = l.department_id AND e.phone_norm = l.phone_norm
+                WHERE l.id = ANY(%s::uuid[])
+                ORDER BY e.added_at, e.id
+            """, (leads,))
+            rows = cur.fetchall()
+            cur.execute("RELEASE SAVEPOINT extra_phones")
+        except psycopg2.errors.UndefinedTable:
+            cur.execute("ROLLBACK TO SAVEPOINT extra_phones")
+            rows = []
+        by_lead = {}
+        for lead_id, extra in rows:
+            by_lead.setdefault(str(lead_id), []).append(phone_display(extra))
+        for item in items:
+            extras = by_lead.get(str(item.get("lead_id") or ""))
+            if extras:
+                item["extra_phones"] = extras
+        return items
 
     def send_whatsapp(self, user_id, lead_id, template_id, attempt_id=None):
         """Оператор шлёт водителю шаблон WhatsApp (ТЗ руководителя Тез, п. 12). Номер — только здесь.
