@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Ban, CalendarClock, CarFront, Check, ChevronRight, CirclePause, Clock3, FileCheck2, FileClock, Hourglass, Loader2, PhoneCall,
-    PhoneMissed, PhoneOff, PhoneOutgoing, Play, Plus, RefreshCw, Search, SlidersHorizontal, StickyNote, TriangleAlert,
+    Ban, CalendarClock, CarFront, Check, ChevronRight, CirclePause, Clock3, FileCheck2, FileClock, Hourglass, Loader2, MessageSquareText,
+    PhoneCall, PhoneMissed, PhoneOff, PhoneOutgoing, Play, Plus, RefreshCw, Search, SlidersHorizontal, StickyNote, TriangleAlert,
     Undo2, X,
 } from 'lucide-react';
 import {
@@ -701,6 +701,8 @@ const EVENT_META = {
     restore: { label: 'Вернули в обзвон', Icon: Undo2 },
     exclude: { label: 'Исключили из обзвона', Icon: Ban },
     note: { label: 'Заметка', Icon: StickyNote },
+    // #469, п. 6: оператор записал из iCORE Phone, что было без звонка (переписка, согласие, решённый вопрос).
+    comment: { label: 'Комментарий без звонка', Icon: MessageSquareText },
 };
 
 const EventItem = ({ event, last = false }) => {

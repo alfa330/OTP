@@ -126,6 +126,9 @@
     POST /api/operator/dial_list/attempts/<attempt_id>/phone_event
                                                              ещё event wrapup_expired — время на итог вышло,
                                                              телефон перевёл оператора в «Офлайн»
+    POST /api/operator/dial_list/leads/<lead_id>/comment     {text} — комментарий к своему водителю без звонка
+                                                             (#469, п. 6); ответ — последний комментарий оператора
+                                                             по водителю (last_comment, _label, _outcome)
     POST /api/operator/dial_list/leads/<lead_id>/whatsapp    {template_id, attempt_id?} — шаблон WhatsApp своему
                                                              водителю (ChatApp); не чаще раза в сутки водителю
     POST /api/operator/dial_list/route_call                  {prefix, number} — звонок с номера Тез этого
@@ -623,6 +626,16 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         payload = request.get_json(silent=True) or {}
         return jsonify({"status": "success", **svc.route_call(user_id, payload.get('prefix'),
                                                               payload.get('number'))}), 200
+
+    @bp.route('/api/operator/dial_list/leads/<lead_id>/comment', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_lead_comment(lead_id):
+        """Комментарий к своему водителю без звонка ({text}, #469, п. 6) — договорились в переписке, решили вопрос.
+        Замок до QR — как у остальных ручек с данными водителя."""
+        user_id, _ = _operator_data()
+        payload = request.get_json(silent=True) or {}
+        return jsonify({"status": "success", **svc.add_lead_comment(user_id, lead_id, payload.get('text'))}), 200
 
     @bp.route('/api/operator/dial_list/leads/<lead_id>/whatsapp', methods=['POST', 'OPTIONS'])
     @require_api_key

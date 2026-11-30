@@ -532,6 +532,8 @@ OUTCOME_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
 OUTCOME_NAME_MAX = 64
 OUTCOMES_MAX = 30
 COMMENT_MAX = 500
+# Комментарий без звонка (#469, п. 6): в телефоне на месте названия итога — так, а длина — как у комментария итога.
+LEAD_COMMENT_OUTCOME = "без звонка"
 # Типы итога (запрос владельца 29.09.2026): «Отказ» → «Дорого», «Уже работает в
 # другом парке»… Выключенные тоже считаются в лимит — список один на итог.
 SUBTYPE_NAME_MAX = 64
@@ -5755,6 +5757,16 @@ class DialListService:
             """, (lead_id,))
             events = [{"id": int(r[0]), "kind": r[1], "note": r[2] or "", "at": _iso(r[3]),
                        "actor": {"id": r[4], "name": r[5]}} for r in cur.fetchall()]
+            # Комментарии без звонка (#469, п. 6) — строками истории: кто, когда и что записал.
+            cur.execute("""
+                SELECT c.id, c.body, c.created_at, c.author_id, COALESCE(u.name, '')
+                FROM dial_list_lead_comments c
+                LEFT JOIN users u ON u.id = c.author_id
+                WHERE c.lead_id = %s ORDER BY c.created_at DESC
+            """, (lead_id,))
+            events += [{"id": "c-" + _sid(r[0]), "kind": "comment", "note": r[1] or "", "at": _iso(r[2]),
+                        "actor": {"id": r[3], "name": r[4]}} for r in cur.fetchall()]
+            events.sort(key=lambda e: e["at"] or "", reverse=True)
             cur.execute("""
                 SELECT a.id, a.created_at, a.state, a.result, a.done_at, a.operator_id, COALESCE(u.name, ''),
                        a.attempts
@@ -6505,20 +6517,33 @@ class DialListService:
     # кусок SQL для строк пачки, вкладок итогов, идущего звонка и ответа «Позвонить»;
     # {lead} и {operator} — выражения водителя и оператора в запросе вызывающего. Чужих
     # комментариев здесь нет; данных водителя из базы — тоже.
+    # Последний комментарий — из итога звонка или без звонка (#469, п. 6, dial_list_lead_comments; вместо названия итога —
+    # LEAD_COMMENT_OUTCOME): что свежее. Каждая ветка берёт свой последний сама — по индексу, без сортировки всех.
     _LAST_COMMENT_JOIN_SQL = """
         LEFT JOIN LATERAL (
-            SELECT ct.operator_comment AS last_comment,
-                   COALESCE(ct.outcome_at, ct.requested_at) AS last_comment_at,
-                   co.name AS last_comment_outcome
-            FROM dial_list_attempts ct
-            JOIN dial_list_assignments ca ON ca.id = ct.assignment_id
-            LEFT JOIN dial_list_outcomes co ON co.id = ct.outcome_id
-            WHERE ca.lead_id = {lead} AND ct.operator_id = {operator}
-              AND ct.operator_comment <> ''
-            ORDER BY COALESCE(ct.outcome_at, ct.requested_at) DESC
+            SELECT lx.last_comment, lx.last_comment_at, lx.last_comment_outcome FROM (
+                (SELECT ct.operator_comment AS last_comment,
+                        COALESCE(ct.outcome_at, ct.requested_at) AS last_comment_at,
+                        co.name AS last_comment_outcome
+                 FROM dial_list_attempts ct
+                 JOIN dial_list_assignments ca ON ca.id = ct.assignment_id
+                 LEFT JOIN dial_list_outcomes co ON co.id = ct.outcome_id
+                 WHERE ca.lead_id = {lead} AND ct.operator_id = {operator}
+                   AND ct.operator_comment <> ''
+                 ORDER BY COALESCE(ct.outcome_at, ct.requested_at) DESC
+                 LIMIT 1)
+                UNION ALL
+                (SELECT cm.body, cm.created_at, '""" + "{no_call}" + """'
+                 FROM dial_list_lead_comments cm
+                 WHERE cm.lead_id = {lead} AND cm.author_id = {operator}
+                 ORDER BY cm.created_at DESC
+                 LIMIT 1)
+            ) lx
+            ORDER BY lx.last_comment_at DESC
             LIMIT 1
         ) lc ON TRUE
     """
+    _LAST_COMMENT_JOIN_SQL = _LAST_COMMENT_JOIN_SQL.replace("{no_call}", "без звонка")
     # Колонки к нему — в том порядке, в каком их разбирает _last_comment_fields.
     _LAST_COMMENT_COLUMNS = "lc.last_comment, lc.last_comment_at, lc.last_comment_outcome"
     # Тот же кусок отдельным запросом — по одному водителю (_last_comment).
@@ -10610,6 +10635,41 @@ class DialListService:
         log.info("dial_list: WhatsApp отдела %s: лицензия %s, разрешено шаблонов %d (пользователь %s)",
                  department_id, license_id, len(allowed), changed_by)
         return self.whatsapp_settings(department_id)
+
+    def add_lead_comment(self, user_id, lead_id, text):
+        """Комментарий к своему водителю без звонка (задача #469, п. 6: «если оператор связался с водителем через
+        переписку, получил согласие или решил вопрос, информация должна фиксироваться в карточке. Желательно сохранять
+        дату, время и автора»). Свой — водитель, которого этому оператору хоть раз выдавали (очередь, вкладки итогов);
+        текст — до COMMENT_MAX знаков, пустой — 400. Возвращает последний комментарий оператора по водителю — тот же,
+        что строки телефона (last_comment, _label, _outcome): телефон кладёт его в строку сразу."""
+        ctx = self.operator_context(user_id)
+        body = str(text or "").strip()[:COMMENT_MAX]
+        if not body:
+            raise DialListError("Напишите комментарий", 400)
+        try:
+            lead_id = str(uuid.UUID(str(lead_id)))
+        except (ValueError, AttributeError, TypeError):
+            raise DialListError("Водитель не найден", 404)
+        with self.db._get_cursor() as cur:
+            cur.execute("""
+                SELECT l.department_id,
+                       EXISTS (SELECT 1 FROM dial_list_assignments a
+                               WHERE a.lead_id = l.id AND a.operator_id = %(me)s)
+                FROM dial_list_leads l WHERE l.id = %(lead)s
+            """, {"me": ctx["user_id"], "lead": lead_id})
+            row = cur.fetchone()
+            if not row:
+                raise DialListError("Водитель не найден", 404)
+            if not row[1]:
+                raise DialListError("Это не ваш водитель: комментарий можно оставить тем, кто был у вас в списке", 403)
+            cur.execute("""
+                INSERT INTO dial_list_lead_comments (lead_id, department_id, author_id, body)
+                VALUES (%s, %s, %s, %s)
+            """, (lead_id, int(row[0]), ctx["user_id"], body))
+            fields = self._last_comment(cur, ctx["user_id"], lead_id)
+        log.info("dial_list: комментарий без звонка к водителю %s (оператор %s, %d симв.)", lead_id, ctx["user_id"],
+                 len(body))
+        return {"lead_id": lead_id, **fields}
 
     def send_whatsapp(self, user_id, lead_id, template_id, attempt_id=None):
         """Оператор шлёт водителю шаблон WhatsApp (ТЗ руководителя Тез, п. 12). Номер — только здесь.

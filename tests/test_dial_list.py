@@ -5419,7 +5419,14 @@ class LastCommentTests(unittest.TestCase):
         self.assertIn("WHERE ca.lead_id = {lead} AND ct.operator_id = {operator} AND ct.operator_comment <> ''", join)
         self.assertIn("ORDER BY COALESCE(ct.outcome_at, ct.requested_at) DESC LIMIT 1", join)
         self.assertNotIn('portion', join)
-        self.assertNotIn('created_at', join)
+        # И комментарий без звонка (#469, п. 6): свой, этого водителя, любое время — без окна по датам; на месте итога —
+        # «без звонка». Из двух веток — свежее.
+        self.assertIn("SELECT cm.body, cm.created_at, 'без звонка' FROM dial_list_lead_comments cm "
+                      "WHERE cm.lead_id = {lead} AND cm.author_id = {operator} ORDER BY cm.created_at DESC LIMIT 1", join)
+        self.assertIn("ORDER BY lx.last_comment_at DESC LIMIT 1", join)
+        self.assertEqual(join.count('created_at'), 2)
+        for window in ('created_at >', 'created_at <', 'requested_at >', 'requested_at <', 'interval'):
+            self.assertNotIn(window, join)
         # Один кусок — во всех трёх запросах; водитель и оператор — выражения вызывающего.
         portion_sql = inspect.getsource(svc._portion_items)
         self.assertIn('self._LAST_COMMENT_JOIN_SQL.format(lead="a.lead_id", operator="a.operator_id")', portion_sql)

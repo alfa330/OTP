@@ -75,6 +75,11 @@ class _Svc:
         self.calls.append(('wa', lead_id, template_id, attempt_id))
         return {"sent": True, "template_title": "Бонус"}
 
+    def add_lead_comment(self, user_id, lead_id, text):
+        self.calls.append(('comment', user_id, lead_id, text))
+        return {"lead_id": lead_id, "last_comment": text, "last_comment_label": "сегодня, 10:00",
+                "last_comment_outcome": "без звонка"}
+
     def route_call(self, user_id, prefix, number):
         self.calls.append(('route_call', user_id, prefix, number))
         return {"general_call_id": "gc-1", "prefix": prefix, "from_title": "8 707 080 00 80 (пассажиры)",
@@ -220,7 +225,8 @@ class OperatorRoutesTests(unittest.TestCase):
             self.assertIn('обновите', resp.get_json()["error"], headers)
         for method, url in (('post', '/api/operator/dial_list/items/asg-1/call'),
                             ('post', '/api/operator/dial_list/auto/next'),
-                            ('post', '/api/operator/dial_list/leads/lead-1/whatsapp')):
+                            ('post', '/api/operator/dial_list/leads/lead-1/whatsapp'),
+                            ('post', '/api/operator/dial_list/leads/lead-1/comment')):
             self.assertEqual(getattr(client, method)(url, json={}).status_code, 403, url)
         self.assertNotIn('state', [c[0] for c in svc.calls])
         self.assertNotIn('call', [c[0] for c in svc.calls])
@@ -466,6 +472,19 @@ class OperatorRoutesTests(unittest.TestCase):
         self.assertEqual(resp.get_json()["sent"], True)
         self.assertIn(('auto_next', 'active', '3.22.37'), svc.calls)
         self.assertIn(('wa', 'lead-1', 'tpl', 'att-9'), svc.calls)
+
+    def test_comment_without_a_call_route(self):
+        """#469, п. 6: комментарий к своему водителю без звонка — {text} уходит сервису как есть, ответ — последний
+        комментарий для строки телефона."""
+        svc = _Svc()
+        client = _client(svc, user_id=7)
+        resp = client.post('/api/operator/dial_list/leads/lead-1/comment', json={"text": "договорились в переписке"})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual((resp.get_json()["last_comment"], resp.get_json()["last_comment_outcome"]),
+                         ('договорились в переписке', 'без звонка'))
+        self.assertIn(('comment', 7, 'lead-1', 'договорились в переписке'), svc.calls)
+        client.post('/api/operator/dial_list/leads/lead-2/comment', data='не json')
+        self.assertIn(('comment', 7, 'lead-2', None), svc.calls)
 
     def test_service_refusal_reaches_the_phone_with_its_kind(self):
         svc = _Svc()

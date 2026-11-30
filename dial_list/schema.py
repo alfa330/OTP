@@ -717,6 +717,21 @@ DDL = [
     # Индекса по отметке нет — по той же причине, что у trip_checked_at (см. ниже про HOT-обновления).
     "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS tez_account_checked_at TIMESTAMP WITH TIME ZONE",
     "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS tez_account_error TEXT NOT NULL DEFAULT ''",
+    # Комментарий к водителю без звонка (задача #469, п. 6: «если оператор связался с водителем через переписку,
+    # получил согласие или решил вопрос, информация должна фиксироваться в карточке… дата, время и автор»). Пишет
+    # оператор из iCORE Phone (POST …/leads/<id>/comment); в телефоне он становится «прошлым комментарием» водителя
+    # (_LAST_COMMENT_JOIN_SQL — вместе с комментариями к итогам звонков), в журнале на сайте — строкой истории.
+    # Только пополняется. FK на users нет намеренно (как у pinned_by): стартовый DDL не должен ждать блокировки users.
+    """
+    CREATE TABLE IF NOT EXISTS dial_list_lead_comments (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        lead_id UUID NOT NULL REFERENCES dial_list_leads(id) ON DELETE CASCADE,
+        department_id INTEGER NOT NULL,
+        author_id INTEGER,
+        body TEXT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+    """,
     # Индексов по отметкам проверок (sign_checked_at, trip_checked_at) нет НАМЕРЕННО.
     # Отметку пишет каждая проверка подписи и поездок — у каждого неподписавшего раз в
     # час-три, ~100 тыс. обновлений в сутки. Пока отметка стояла в индексе, обновление было
@@ -826,6 +841,8 @@ DDL = [
     # Режим линий: кто сейчас работает в обзвоне отдела (сводка «Операторы», вкладка «Линии»).
     "CREATE INDEX IF NOT EXISTS idx_dial_list_operator_modes_department ON dial_list_operator_modes(department_id)",
     "CREATE INDEX IF NOT EXISTS idx_dial_list_attempt_outcomes_outcome ON dial_list_attempt_outcomes(outcome_id)",
+    # Комментарии без звонка: последний своего оператора по водителю (строки телефона) и история водителя.
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_lead_comments_lead ON dial_list_lead_comments(lead_id, author_id, created_at)",
 ]
 
 

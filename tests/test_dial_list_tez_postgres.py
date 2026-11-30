@@ -1081,6 +1081,65 @@ def test_worked_search_finds_the_driver_by_number_too(env, settle_now):
     assert found('87010000002', version=GUARDED) == ([], 0)
 
 
+def test_comment_without_a_call_reaches_the_rows_and_the_history(env, settle_now):
+    """#469, п. 6: «добавить возможность оставлять комментарии в карточке контакта без обязательного совершения
+    звонка… сохранять дату, время и автора». Свой водитель (был в списке оператора) — комментарий сохраняется и
+    становится «прошлым комментарием» в строках телефона с пометкой «без звонка»; чужой — 403; пустой — 400. Свежее
+    из двух лент побеждает: комментарий к итогу позже — он, комментарий без звонка позже — он. В журнале на сайте —
+    строка истории с автором и временем."""
+    env.enroll()
+    leads = env.leads(2)
+    nxt = env.svc.auto_next(OPERATOR, status='active', phone_version=GUARDED)["next"]
+    call = env.svc.start_call(OPERATOR, nxt["assignment_id"], auto=True, operator_status='active')
+    env.finish(call, 'ANSWER', 30)
+    env.svc.set_attempt_outcome(OPERATOR, call["attempt_id"], env.outcome('Перезвонить'), 'перезвонить вечером',
+                                due_at=(_now() + timedelta(hours=3)).isoformat())
+    mine = nxt["lead_id"]
+
+    res = env.svc.add_lead_comment(OPERATOR, mine, '  Договорились в WhatsApp: выйдет завтра  ')
+    assert (res["lead_id"], res["last_comment"], res["last_comment_outcome"]) == (
+        mine, 'Договорились в WhatsApp: выйдет завтра', 'без звонка')
+    assert res["last_comment_label"].startswith('сегодня, ')
+    stored = env.one("SELECT author_id, body, department_id FROM dial_list_lead_comments")
+    assert stored == (OPERATOR, 'Договорились в WhatsApp: выйдет завтра', TEZ)
+    # Строки телефона: вкладка итога и поиск видят новый комментарий.
+    worked = {i["lead_id"]: i for i in env.svc.operator_worked(OPERATOR, phone_version=GUARDED)["items"]}
+    assert (worked[mine]["last_comment"], worked[mine]["last_comment_outcome"]) == (
+        'Договорились в WhatsApp: выйдет завтра', 'без звонка')
+    # Комментарий к итогу позже — снова он «последний».
+    env.q("UPDATE dial_list_lead_comments SET created_at = created_at - interval '1 hour'")
+    worked = {i["lead_id"]: i for i in env.svc.operator_worked(OPERATOR, phone_version=GUARDED)["items"]}
+    assert (worked[mine]["last_comment"], worked[mine]["last_comment_outcome"]) == ('перезвонить вечером', 'Перезвонить')
+    # Чужой водитель (ни разу не был в списке) — нельзя; пустой текст и мусорный id — понятные ответы.
+    assert env.refused(env.svc.add_lead_comment, OTHER, mine, 'текст')[1] == 403
+    assert env.refused(env.svc.add_lead_comment, OPERATOR, mine, '   ')[1] == 400
+    assert env.refused(env.svc.add_lead_comment, OPERATOR, 'abc', 'текст')[1] == 404
+    assert env.refused(env.svc.add_lead_comment, OPERATOR, str(uuid.uuid4()), 'текст')[1] == 404
+    long_text = 'я' * 900
+    assert len(env.svc.add_lead_comment(OPERATOR, mine, long_text)["last_comment"]) == dial_service.COMMENT_MAX
+    # Другой оператор своего комментария не видит в «прошлом» — у него свой.
+    assert env.svc._last_comment(_Cur(env), OTHER, mine)["last_comment"] == ''
+    # История на сайте: две строки «comment» с автором, свежие сверху, вместе с остальными событиями.
+    card = env.svc.lead_card(mine)
+    comments = [e for e in card["events"] if e["kind"] == 'comment']
+    assert [c["note"][:10] for c in comments] == ['я' * 10, 'Договорили']
+    assert all(c["actor"] == {"id": OPERATOR, "name": 'Ашимова Айгерим'} and c["at"] for c in comments)
+    assert all(str(c["id"]).startswith('c-') for c in comments)
+
+
+class _Cur:
+    """Курсор одного запроса для _last_comment в тесте."""
+
+    def __init__(self, env):
+        self.env, self.rows = env, []
+
+    def execute(self, sql, params=None):
+        self.rows = self.env.q(sql, params) or []
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+
 def test_requeue_takes_off_the_own_deadline(env, settle_now):
     env.enroll()
     lead = env.leads(1)['77010000001']
