@@ -126,7 +126,7 @@ PORTRAIT_FIELDS = (
     ('experience', 'Опыт: минимальный и обязательный', 1000, (L, N), (N,)),
     ('experience_extra', 'Желательный и отраслевой опыт, компании-источники', 1000, (N,), ()),
     ('skills_hard', 'Навыки: обязательные / hard skills', 1500, (L, N), (N,)),
-    ('skills_soft', 'Soft skills', 1000, (N,), (N,)),
+    ('skills_soft', 'Soft skills', 1000, (L, N), (N,)),
     ('languages', 'Языки и уровень', 300, (L, N), ()),
     ('schedule_requirements', 'Требования к графику (сменность, ночные смены)', 500, (L,), ()),
     ('systems_education', 'Системы и технологии, образование', 1000, (N,), ()),
@@ -178,7 +178,7 @@ MONTHLY_STATUS_LABELS = {
 ACTIVE_MONTHLY_STATUSES = (M_OPEN, M_SELECTION, M_OFFER)
 # Переходы рекрутера по ходу подбора (ТЗ раздел 4: «Открыта → Подбор → Оффер → Закрыта»;
 # «Закрыта» ставит система при остатке 0).
-RECRUITER_MOVES = {M_OPEN: (M_SELECTION,), M_SELECTION: (M_OFFER,), M_OFFER: (M_SELECTION,)}
+RECRUITER_MOVES = {M_OPEN: (M_SELECTION,), M_SELECTION: (M_OFFER,)}
 # «Открыта/Подбор → Приостановлена / Отменена: HR, причина обязательна».
 PAUSABLE = (M_OPEN, M_SELECTION)
 CANCELLABLE = (M_OPEN, M_SELECTION)
@@ -236,6 +236,8 @@ EVENT_LABELS = {
     'monthly_status': 'Статус задачи',
     'monthly_carried': 'Перенос на следующий месяц',
     'sla_overdue': 'Просрочен SLA',
+    'monitoring_overdue': 'Просрочен мониторинг ЗП',
+    'approver_changed': 'Сменился согласующий',
     'position_saved': 'Должность сохранена',
     'settings_saved': 'Справочник изменён',
 }
@@ -732,6 +734,19 @@ def monthly_numbers(items, fact=0):
     return {'plan': plan, 'structure': structure, 'fact': fact, 'remainder': max(plan - fact, 0)}
 
 
+def allocate_fact(requests, fact):
+    """Факт месячной задачи по её заявкам: раньше плановая дата — раньше закрывается. requests — [(id, FTE)]
+    в порядке плановой даты; ответ — {id: сколько FTE заявки закрыл факт}."""
+    left = max(float(fact or 0), 0.0)
+    covered = {}
+    for request_id, fte in requests or ():
+        take = min(max(float(fte or 0), 0.0), left)
+        covered[request_id] = take
+        left -= take
+    return covered
+
+
 def monthly_overdue(task, today):
-    due = task.get('due_date')
+    """Просрочена ли месячная задача. Срок у строки плана — planned_date (hiring_plans), у сводки — due_date."""
+    due = task.get('due_date') or task.get('planned_date')
     return bool(due and task.get('status') in ACTIVE_MONTHLY_STATUSES and due < today)

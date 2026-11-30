@@ -208,6 +208,31 @@ def test_plan_moves(no_pilot):
     assert not access.can_move_plan(HEAD, plan, 'selection')
 
 
+def test_returned_draft_waits_for_author_side_only(no_pilot):
+    request = {'status': 'draft', 'created_by': 30, 'manager_id': 30, 'department_id': 367,
+               'returned_at': datetime(2026, 12, 3, 10, 0)}
+    assert access.waits_for(HEAD, request) and not access.waits_for(HR, request)
+    assert not access.waits_for(HEAD, dict(request, returned_at=None))
+
+
+def test_observers_and_participants_see_request(no_pilot):
+    plain = {'user_id': 60, 'role': 'operator', 'status': 'working'}
+    request = {'status': 'draft', 'created_by': 30, 'department_id': 367, 'observer_ids': [], 'participant_ids': []}
+    assert not access.can_view(plain, request)
+    assert access.can_view(plain, dict(request, observer_ids=[60]))
+    assert access.can_view(plain, dict(request, participant_ids=[60]))
+    assert access.can_view(plain, request, approver_ids=[60])
+    # Уволенный не видит и свою заявку.
+    assert not access.can_view(dict(plain, status='fired'), dict(request, participant_ids=[60]))
+
+
+def test_fact_closes_requests_by_plan_date():
+    assert rules.allocate_fact([(1, 1), (2, 2)], 2) == {1: 1, 2: 1}
+    assert rules.allocate_fact([(1, 1), (2, 2)], 0) == {1: 0, 2: 0}
+    assert rules.allocate_fact([(1, 1), (2, 2)], 5) == {1: 1, 2: 2}
+    assert rules.allocate_fact([], 3) == {}
+
+
 def test_event_labels_cover_kinds_written_by_service():
     import inspect
     from hr_process import service

@@ -41,7 +41,7 @@ import { Loading } from './hiringUi';
 
 const TAB_STORAGE_KEY = 'hiring.tab';
 const CARD_QUERY_PARAM = 'card';
-const REQUEST_QUERY_PARAM = 'request';
+const REQUEST_QUERY_PARAM = 'hr_request';
 
 const HOW_IT_WORKS =
     'Контакты и отклики из всех источников попадают в общий пул. «Взять в работу» закрепляет карточку за одним '
@@ -98,7 +98,7 @@ const cardFromLocation = () => {
     }
 };
 
-/* Заявка на найм по ссылке ?view=hiring&request=<id> (Telegram о просрочке SLA): вкладка «Заявки» с её карточкой. */
+/* Заявка на найм по ссылке ?view=hiring&hr_request=<id> (Telegram о просрочке SLA): вкладка «Заявки» с её карточкой. Не «request»: эту метку снимает «Оплата счетов». */
 const requestFromLocation = () => {
     try {
         const value = new URLSearchParams(window.location.search).get(REQUEST_QUERY_PARAM);

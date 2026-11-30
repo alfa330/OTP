@@ -3541,7 +3541,7 @@ const buildAppViewUrl = (nextView) => {
             url.searchParams.delete('disc_tab');
         }
         /* И метки «Воронки найма»: карточка (card=…, ссылка из колокола и Telegram) и резюме «Базы hh» (hh_resume=…). */
-        if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));
+        if (nextView !== 'hiring') ['card', 'hh_resume', 'hr_request'].forEach((name) => url.searchParams.delete(name));
         /* И метки «Карточки клиента» (cc_request=…, cc_tab=… — ссылки из группы и алерта). */
         if (nextView !== 'client_cards') {
             url.searchParams.delete('cc_request');
@@ -3624,7 +3624,7 @@ const syncAppViewWithUrl = (nextView) => {
             url.searchParams.delete('disc_tab');
         }
         /* И метки «Воронки найма»: карточка (card=…, ссылка из колокола и Telegram) и резюме «Базы hh» (hh_resume=…). */
-        if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));
+        if (nextView !== 'hiring') ['card', 'hh_resume', 'hr_request'].forEach((name) => url.searchParams.delete(name));
         /* И метки «Карточки клиента» (cc_request=…, cc_tab=… — ссылки из группы и алерта). */
         if (nextView !== 'client_cards') {
             url.searchParams.delete('cc_request');

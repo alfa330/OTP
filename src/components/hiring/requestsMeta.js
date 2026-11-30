@@ -80,7 +80,7 @@ export const PORTRAIT_FIELDS = [
     { key: 'experience', label: 'Опыт: минимальный и обязательный', shown: ['linear', 'nonlinear'], required: ['nonlinear'] },
     { key: 'experience_extra', label: 'Желательный и отраслевой опыт, компании-источники', shown: ['nonlinear'], required: [] },
     { key: 'skills_hard', label: 'Навыки: обязательные / hard skills', shown: ['linear', 'nonlinear'], required: ['nonlinear'] },
-    { key: 'skills_soft', label: 'Soft skills', shown: ['nonlinear'], required: ['nonlinear'] },
+    { key: 'skills_soft', label: 'Soft skills', shown: ['linear', 'nonlinear'], required: ['nonlinear'] },
     { key: 'languages', label: 'Языки и уровень', shown: ['linear', 'nonlinear'], required: [] },
     { key: 'schedule_requirements', label: 'Требования к графику (сменность, ночные смены)', shown: ['linear'], required: [] },
     { key: 'systems_education', label: 'Системы и технологии, образование', shown: ['nonlinear'], required: [] },
@@ -125,20 +125,25 @@ export const tabOfField = (key) => {
 };
 export const tabsWithProblems = (problems = {}) => new Set(Object.keys(problems || {}).map(tabOfField));
 
-// ФТ-2: что подставляет выбранная должность — минимум ручного ввода. Пустое у должности не затирает поле.
+// ФТ-2: что подставляет выбранная должность — минимум ручного ввода. Смена должности заменяет ВСЕ её поля (у новой
+// должности поля нет — поле пустеет): иначе в заявке оставались бы оклад и портрет прежней должности.
 const POSITION_KEYS = ['staff_type', 'salary', 'salary_min', 'salary_max', 'motivation', 'contract_type', 'schedule',
     'work_format', 'probation', 'probation_days'];
+const asField = (key, value) => {
+    if (value === null || value === undefined) return EMPTY_FORM[key];
+    return ['salary', 'salary_min', 'salary_max', 'probation_days'].includes(key) ? String(value) : value;
+};
 export const applyPosition = (form, position) => {
     if (!position) return form;
     const next = { ...form };
-    POSITION_KEYS.forEach((key) => {
-        const value = position[key];
-        if (value !== null && value !== undefined && value !== '') next[key] = value;
-    });
-    if (position.portrait && Object.keys(position.portrait).length) next.portrait = { ...position.portrait };
-    if (position.selection && Object.keys(position.selection).length) next.selection = { ...position.selection };
+    POSITION_KEYS.forEach((key) => { next[key] = asField(key, position[key]); });
+    next.portrait = { ...(position.portrait || {}) };
+    next.selection = { ...(position.selection || {}) };
     return next;
 };
+
+/** Сумма в поле ввода: только цифры и пробелы-разряды («300,000» и «280 000 тг» иначе читались бы неверно). */
+export const moneyInput = (value) => String(value || '').replace(/[^\d ]/g, '').replace(/\s{2,}/g, ' ');
 
 export const EMPTY_FORM = {
     department_id: null, vacancy_id: null, staff_type: null, company_id: null, city: '', subdivision: '',

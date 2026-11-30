@@ -55682,7 +55682,13 @@ def _hiring_section_open_for(user_id):
     try:
         from hiring import access as hiring_access
         ctx = service.context(user_id)
-        return bool(ctx) and hiring_access.can_open_section(ctx)
+        if not ctx:
+            return False
+        if hiring_access.can_open_section(ctx):
+            return True
+        # После пилота заявок на найм — и участнику заявок (согласующий, наблюдатель) без ролей воронки.
+        hr_service = _HIRING.get('hr_service')
+        return bool(hr_service is not None and hr_service.opens_section(ctx))
     except Exception:
         logging.exception("Не удалось определить доступ к «Воронке найма» пользователя %s", user_id)
         return False

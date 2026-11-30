@@ -80,7 +80,8 @@ def is_head(ctx):
 
 
 def can_see_requests(ctx, *, approver=False):
-    """Вкладка «Заявки». approver — человек стоит согласующим в маршруте или настройках."""
+    """Вкладка «Заявки». approver — участник заявок: согласующий в маршруте или настройках, наблюдатель или
+    решавший по незакрытой заявке (queries.is_request_participant)."""
     if not is_working(ctx):
         return False
     if is_super(ctx) or is_hr(ctx):
@@ -129,13 +130,18 @@ def _is_author_side(ctx, request):
 
 
 def can_view(ctx, request, *, approver_ids=()):
-    """Видит ли человек заявку. approver_ids — кто согласовывал или согласует её (шаги маршрута)."""
-    if not can_see_requests(ctx, approver=bool(approver_ids)):
+    """Видит ли человек заявку. approver_ids — кто согласовывал или согласует её (шаги маршрута); наблюдатели
+    и участники (кто решал, кто прикладывал мониторинг) — в самой заявке."""
+    if not ctx:
         return False
-    if sees_all(ctx) or _is_author_side(ctx, request):
-        return True
     user_id = int(ctx['user_id'])
-    if user_id in _int_set(approver_ids) or user_id in _int_set(request.get('observer_ids')):
+    # Сторона заявителя тоже «участник»: руководителем HR может поставить не главу отдела, а глава мог смениться —
+    # заявку, которая ждёт их («Вернули вам»), они должны открыть.
+    involved = (user_id in _int_set(approver_ids) or user_id in _int_set(request.get('observer_ids'))
+                or user_id in _int_set(request.get('participant_ids')) or _is_author_side(ctx, request))
+    if not can_see_requests(ctx, approver=involved):
+        return False
+    if sees_all(ctx) or involved:
         return True
     # Рекрутер видит утверждённые заявки — это его план найма.
     return is_recruiter(ctx) and request.get('status') in rules.PLANNED_REQUEST_STATUSES
@@ -203,6 +209,9 @@ def waits_for(ctx, request, approver_id=None):
     любого сотрудника HR, если ответственный не назначен), но не суперадмина."""
     if can_decide(ctx, request, approver_id):
         return True
+    # Вернули на доработку — черновик снова ждёт заявителя, пока его не отправят заново.
+    if request.get('status') == rules.R_DRAFT and request.get('returned_at'):
+        return _is_author_side(ctx, request)
     if not can_attach_monitoring(ctx, request):
         return False
     responsible = request.get('monitoring_hr_id')

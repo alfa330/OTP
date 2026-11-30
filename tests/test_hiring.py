@@ -1005,9 +1005,9 @@ class WiringTests(unittest.TestCase):
         self.assertIn("{view === 'hiring' && canAccessHiringSection && (", self.app)
         self.assertIn('|| canAccessHiringSection\n', self.app)
         # Уход из раздела снимает его метки: карточку (card=…), резюме «Базы hh» (hh_resume=…, владелец 26.11.2026) и
-        # заявку на найм вкладки «Заявки» (request=…, HR-процесс).
+        # заявку на найм вкладки «Заявки» (hr_request=… — не request: эту метку снимает «Оплата счетов»).
         self.assertEqual(self.app.count(
-            "if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));"), 2)
+            "if (nextView !== 'hiring') ['card', 'hh_resume', 'hr_request'].forEach((name) => url.searchParams.delete(name));"), 2)
         self.assertIn("if (nextView === 'hiring' && Number(target)) {", self.app)
         # Колокол заявки на найм ведёт на неё: target «request:<id>» (notifications/sources.py: hiring).
         self.assertIn("/^request:(\\d+)$/.exec(String(target || ''))", self.app)

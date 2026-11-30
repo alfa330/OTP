@@ -735,6 +735,8 @@ _STATEMENTS = [
     """,
     # Заявку отменили после утверждения — её строка гаснет (cancelled_at), план уменьшается; история остаётся.
     "ALTER TABLE hiring_plan_items ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP",
+    # Срок строки (плановая дата заявки по SLA): срок задачи — самый ранний среди живых строк, отмена его пересчитывает.
+    "ALTER TABLE hiring_plan_items ADD COLUMN IF NOT EXISTS due_date DATE",
     "CREATE INDEX IF NOT EXISTS idx_hiring_plan_items_plan ON hiring_plan_items (plan_id)",
     "CREATE INDEX IF NOT EXISTS idx_hiring_plan_items_request ON hiring_plan_items (request_id) WHERE request_id IS NOT NULL",
     # Колокол по заявке на найм (согласование, мониторинг ЗП, просрочка SLA) — ссылка на заявку, а не на карточку.

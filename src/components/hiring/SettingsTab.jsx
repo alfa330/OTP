@@ -480,7 +480,14 @@ const VacanciesSection = ({ api, toast, boot, reloadBoot }) => {
             {position && (
                 <PositionSheet key={position.id} open row={position} api={api} toast={toast} departments={departments} contractTypes={contractTypes}
                                onClose={() => setPosition(null)}
-                               onSaved={() => { setPosition(null); loadPositions(); reloadBoot(); }} />
+                               onSaved={() => {
+                                   setPosition(null);
+                                   loadPositions();
+                                   // Список вакансий берётся из экрана раздела: после сохранения — свежий (имя, «Действует»).
+                                   Promise.resolve(reloadBoot()).then((data) => {
+                                       if (data?.dictionaries?.vacancies) setItems(data.dictionaries.vacancies);
+                                   });
+                               }} />
             )}
         </div>
     );

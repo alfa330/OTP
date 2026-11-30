@@ -59,19 +59,25 @@ class HrProcessService:
     # ─── Общее ───────────────────────────────────────────────────────────────
 
     def _link(self, request_id):
-        return '%s/?view=hiring&request=%s' % (self._base_url, int(request_id)) if self._base_url else None
+        return '%s/?view=hiring&hr_request=%s' % (self._base_url, int(request_id)) if self._base_url else None
 
-    def _telegram(self, cursor, user_ids, html_text, link=None):
-        """Telegram — только нарушения сроков (ТЗ 6): просрочка SLA. Ошибка отправки процесс не роняет."""
+    def _telegram(self, chats, html_text, link=None):
+        """Telegram — только нарушения сроков (ТЗ 6): просрочка SLA и мониторинга ЗП. chats — {user_id: chat_id},
+        собранные в транзакции; шлётся ПОСЛЕ коммита: сеть не держит соединение с базой и замок строки плана.
+        Отправка прода — _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=None): только
+        ключами, иначе кнопка уйдёт в parse_mode и Telegram ответит 400. Ошибка отправки процесс не роняет."""
         if not self._send_telegram:
             return 0
         sent = 0
         markup = {'inline_keyboard': [[{'text': 'Открыть в iCore', 'url': link}]]} if link else None
-        for user_id, chat_id in queries.telegram_chats(cursor, user_ids).items():
+        for user_id, chat_id in (chats or {}).items():
             try:
-                response = self._send_telegram(chat_id, html_text, markup)
-                if getattr(response, 'status_code', 200) == 200:
+                response = self._send_telegram(chat_id, html_text, parse_mode='HTML', reply_markup=markup)
+                status = getattr(response, 'status_code', 200)
+                if status == 200:
                     sent += 1
+                else:
+                    log.warning('HR-процесс: Telegram %s ответил %s', user_id, status)
             except Exception:  # noqa: BLE001
                 log.exception('HR-процесс: Telegram не отправлен (%s)', user_id)
         return sent
@@ -79,6 +85,18 @@ class HrProcessService:
     @staticmethod
     def _actor(ctx):
         return ctx['user_id'], ctx.get('name') or ''
+
+    @staticmethod
+    def _reachable(cursor, user_ids):
+        """Кому уведомление дойдёт по делу: пока идёт пилот (access.PILOT) вкладка «Заявки» открыта только
+        суперадминам и HR — руководителю отдела колокол со ссылкой, которая не открывается, не шлём."""
+        ids = [user_id for user_id in (user_ids or ()) if user_id]
+        if not access.PILOT or not ids:
+            return ids
+        return queries.pilot_user_ids(cursor, ids)
+
+    def _push(self, cursor, user_ids, kind, title, body, request_id, now, **kwargs):
+        return queries.push(cursor, self._reachable(cursor, user_ids), kind, title, body, request_id, now, **kwargs)
 
     def _approver_map(self, cursor, request, settings=None, route_map=None):
         settings = settings or queries.load_settings(cursor)
@@ -106,16 +124,28 @@ class HrProcessService:
 
     # ─── Экран вкладки ───────────────────────────────────────────────────────
 
-    def is_approver(self, user_id):
-        with self._cursor() as cursor:
-            return queries.is_any_approver(cursor, user_id)
+    def opens_section(self, ctx):
+        """После пилота раздел открывается и участнику заявок без ролей воронки: согласующему маршрута,
+        наблюдателю, тому, кто решал по заявке. Карточки воронки ему не видны (scope_clause: ничего).
+        Сбой — раздел не открывается, как и без HR-процесса."""
+        if access.PILOT or not access.is_working(ctx):
+            return False
+        try:
+            with self._cursor() as cursor:
+                return queries.is_request_participant(cursor, ctx['user_id'])
+        except Exception:  # noqa: BLE001
+            log.exception('HR-процесс: не проверено участие в заявках (%s)', ctx.get('user_id'))
+            return False
 
     def capabilities(self, ctx, cursor=None):
         if cursor is None:
             with self._cursor() as own:
                 return self.capabilities(ctx, own)
-        approver = queries.is_any_approver(cursor, ctx['user_id']) if ctx else False
-        return access.capabilities(ctx, approver=approver)
+        # Участник (согласующий, наблюдатель, решавший) — только после пилота и только если иначе вкладки нет.
+        participant = False
+        if ctx and not access.PILOT and not access.sees_all(ctx):
+            participant = queries.is_request_participant(cursor, ctx['user_id'])
+        return access.capabilities(ctx, approver=participant)
 
     def meta(self, ctx):
         """Справочники вкладки «Заявки»: отделы, должности, компании, типы договоров, SLA."""
@@ -126,7 +156,9 @@ class HrProcessService:
             departments = queries.departments(cursor)
             creatable = set(access.creatable_department_ids(ctx, [d['id'] for d in departments]))
             settings = queries.load_settings(cursor)
-            positions = queries.positions(cursor, active_only=True)
+            # Оклады и мотивация должностей чужих отделов руководителю не нужны: ему — свои отделы и общие.
+            positions = queries.positions(cursor, active_only=True,
+                                          department_ids=None if access.sees_all(ctx) else sorted(creatable))
             return {
                 'capabilities': caps,
                 'departments': [dict(d, can_create=d['id'] in creatable) for d in departments],
@@ -197,6 +229,7 @@ class HrProcessService:
             'desired_start': row['desired_start'], 'individual_conditions': row['individual_conditions'],
             'plan_recruiter_name': row['plan_recruiter_name'], 'company_name': row['company_name'],
             'updated_at': row['updated_at'], 'waiting': row['waiting'],
+            'returned': row['status'] == rules.R_DRAFT and bool(row.get('returned_at')),
         }
 
     def waiting_count(self, ctx):
@@ -289,7 +322,8 @@ class HrProcessService:
             for key, value in rules.position_defaults(vacancy).items():
                 if fields.get(key) is None or fields.get(key) == '' or fields.get(key) == {}:
                     fields[key] = value
-        if not fields.get('staff_type') and vacancy and vacancy.get('staff_type'):
+        if vacancy and vacancy.get('staff_type'):
+            # Тип персонала задаёт должность: от него SLA и мониторинг ЗП — заявитель его не переписывает.
             fields['staff_type'] = vacancy['staff_type']
         head = queries.department_head(cursor, department_id)
         manager_id = fields.get('manager_id')
@@ -366,10 +400,13 @@ class HrProcessService:
         """Черновик → «На согласовании» (ФТ-3), для нелинейного — сначала «Мониторинг ЗП» (ФТ-41)."""
         if not access.can_submit(ctx, request):
             raise HrpError('Отправить можно только черновик заявки на рост', code='HRP_NOT_DRAFT', status=409)
+        vacancy = queries.position(cursor, request['vacancy_id']) if request.get('vacancy_id') else None
+        if vacancy and vacancy.get('staff_type') and vacancy['staff_type'] != request.get('staff_type'):
+            # Должности сменили тип после сохранения черновика — маршрут и SLA идут по должности.
+            request = dict(request, staff_type=vacancy['staff_type'])
         problems = rules.submit_problems(request)
         if problems:
             raise HrpError('Заполните отмеченные поля', code='HRP_INCOMPLETE', fields=problems)
-        vacancy = queries.position(cursor, request['vacancy_id'])
         if not vacancy or not vacancy.get('is_active'):
             raise HrpError('Должность больше не действует — выберите другую', code='HRP_BAD_POSITION',
                            fields={'vacancy_id': 'Должность снята'})
@@ -385,7 +422,9 @@ class HrProcessService:
         first = rules.next_step(request, None, approvers=approvers)
         actor_id, actor_name = self._actor(ctx)
         fields = {'status': rules.R_APPROVAL, 'approval_step': first, 'submitted_at': now, 'updated_at': now,
-                  'step_approvers': {}}
+                  'step_approvers': {}, 'staff_type': request.get('staff_type'),
+                  # Новый круг: отметка «Вернули» снята, срок мониторинга — свой.
+                  'returned_at': None, 'returned_by': None, 'returned_comment': None, 'monitoring_notified_at': None}
         if first == rules.STEP_MONITORING:
             hrd = queries.hrd_user_id(cursor)
             fields.update({
@@ -408,14 +447,14 @@ class HrProcessService:
         if step == rules.STEP_MONITORING:
             target = request.get('monitoring_hr_id')
             recipients = [target] if target else queries.hr_user_ids(cursor)
-            queries.push(cursor, recipients, 'hrp_monitoring', 'Мониторинг ЗП: %s' % title,
+            self._push(cursor, recipients, 'hrp_monitoring', 'Мониторинг ЗП: %s' % title,
                          'Приложите итоговый файл и рекомендованный диапазон', request['id'], now,
                          dedupe_key='hrp:%s:monitoring:%s' % (request['id'], (request.get('submitted_at') or now).isoformat()))
         elif step in (rules.STEP_DEPARTMENT, rules.STEP_INDIVIDUAL):
             approver = approvers.get(step)
             if approver:
                 label = 'Согласование: %s' if step == rules.STEP_DEPARTMENT else 'Индивидуальные условия: %s'
-                queries.push(cursor, [approver], 'hrp_approval', label % title,
+                self._push(cursor, [approver], 'hrp_approval', label % title,
                              'Заявка на найм ждёт вашего решения', request['id'], now,
                              dedupe_key='hrp:%s:%s:%s' % (request['id'], step, now.isoformat()))
 
@@ -460,7 +499,8 @@ class HrProcessService:
                 nxt = rules.next_step(request, rules.STEP_MONITORING, approvers=approvers)
                 fields = dict(monitoring)
                 fields.update({'monitoring_file_id': file_id, 'monitoring_done_at': now, 'approval_step': nxt,
-                               'monitoring_hr_id': request.get('monitoring_hr_id') or actor_id, 'updated_at': now})
+                               'monitoring_hr_id': request.get('monitoring_hr_id') or actor_id, 'updated_at': now,
+                               'participant_ids': _with_participant(request, actor_id)})
                 if nxt is None:
                     fields['approval_step'] = None
                 queries.update_request(cursor, request_id, fields)
@@ -472,7 +512,7 @@ class HrProcessService:
                 # «Руководитель и наблюдатели получают уведомление» (ФТ-41).
                 watchers = [merged.get('manager_id'), merged.get('created_by')] + list(merged.get('observer_ids') or [])
                 watchers = [user_id for user_id in watchers if user_id and int(user_id) != int(actor_id)]
-                queries.push(cursor, watchers, 'hrp_monitoring_done', 'Мониторинг ЗП готов: %s' % request_title(request),
+                self._push(cursor, watchers, 'hrp_monitoring_done', 'Мониторинг ЗП готов: %s' % request_title(request),
                              _range_text(monitoring['monitoring_min'], monitoring['monitoring_max']), request_id, now,
                              dedupe_key='hrp:%s:monitoring_done:%s' % (request_id, file_id))
                 if nxt is None:
@@ -516,6 +556,8 @@ class HrProcessService:
             step = request['approval_step']
             author_side = [request.get('created_by'), request.get('manager_id')]
             title = request_title(request)
+            # Решавший видит заявку и после: возврат снимает его с шага, отказ закрывает заявку.
+            participants = _with_participant(request, actor_id)
             if decision == rules.DECISION_APPROVE:
                 step_approvers = dict(request.get('step_approvers') or {})
                 step_approvers[step] = actor_id
@@ -524,7 +566,8 @@ class HrProcessService:
                 nxt = rules.next_step(request, step, approvers=approvers)
                 queries.add_event(cursor, request_id, 'step_approved', actor_id, actor_name, now, comment=comment,
                                   payload={'step': step})
-                fields = {'step_approvers': step_approvers, 'approval_step': nxt, 'updated_at': now}
+                fields = {'step_approvers': step_approvers, 'approval_step': nxt, 'updated_at': now,
+                          'participant_ids': participants}
                 queries.update_request(cursor, request_id, fields)
                 merged = dict(request, **fields)
                 if nxt:
@@ -534,19 +577,21 @@ class HrProcessService:
             elif decision == rules.DECISION_RETURN:
                 # Возврат на доработку: новый круг — все шаги заново (ТЗ раздел 4: «На согласовании → Черновик»).
                 fields = {'status': rules.R_DRAFT, 'approval_step': None, 'step_approvers': {}, 'updated_at': now,
-                          'monitoring_done_at': None}
+                          'monitoring_done_at': None, 'participant_ids': participants,
+                          'returned_at': now, 'returned_by': actor_id, 'returned_comment': comment}
                 queries.update_request(cursor, request_id, fields)
                 queries.add_event(cursor, request_id, 'request_returned', actor_id, actor_name, now, comment=comment,
                                   payload={'step': step})
-                queries.push(cursor, author_side, 'hrp_returned', 'Заявка возвращена: %s' % title, _short(comment, 180),
+                self._push(cursor, author_side, 'hrp_returned', 'Заявка возвращена: %s' % title, _short(comment, 180),
                              request_id, now, tone='warning', dedupe_key='hrp:%s:returned:%s' % (request_id, now.isoformat()))
             else:
                 fields = {'status': rules.R_CANCELLED, 'approval_step': None, 'cancelled_at': now, 'cancelled_by': actor_id,
-                          'cancel_reason': comment, 'cancelled_from': step, 'updated_at': now}
+                          'cancel_reason': comment, 'cancelled_from': step, 'updated_at': now,
+                          'participant_ids': participants}
                 queries.update_request(cursor, request_id, fields)
                 queries.add_event(cursor, request_id, 'request_rejected', actor_id, actor_name, now, comment=comment,
                                   payload={'step': step})
-                queries.push(cursor, author_side, 'hrp_rejected', 'Заявка отклонена: %s' % title, _short(comment, 180),
+                self._push(cursor, author_side, 'hrp_rejected', 'Заявка отклонена: %s' % title, _short(comment, 180),
                              request_id, now, tone='warning', dedupe_key='hrp:%s:rejected' % request_id)
             request = queries.get_request(cursor, request_id)
             return self._card(cursor, ctx, request, self._current_approver(cursor, request))
@@ -559,7 +604,8 @@ class HrProcessService:
         sla_days = rules.sla_days_for(request.get('staff_type'), settings['sla_days'])
         created_day = request['created_at'].date() if isinstance(request.get('created_at'), datetime) else now.date()
         plan_date = rules.plan_close_date(created_day, sla_days)
-        month = rules.plan_month(plan_date)
+        # Согласовали позже месяца SLA — задача текущего месяца: прошедший месяц уже не план, а история.
+        month = max(rules.plan_month(plan_date), rules.month_start(now.date()))
         fields = {'status': rules.R_APPROVED, 'approval_step': None, 'approved_at': now, 'sla_days': sla_days,
                   'plan_date': plan_date, 'plan_month': month, 'updated_at': now}
         queries.update_request(cursor, request['id'], fields)
@@ -585,7 +631,7 @@ class HrProcessService:
                               payload={'recruiter_id': recruiter_id})
             recipients.append(recruiter_id)
         recipients = [user_id for user_id in recipients if user_id and int(user_id) != int(actor_id)]
-        queries.push(cursor, recipients, 'hrp_approved', 'Заявка утверждена: %s' % title,
+        self._push(cursor, recipients, 'hrp_approved', 'Заявка утверждена: %s' % title,
                      'План найма — %s, до %s' % (_month_text(month), plan_date.strftime('%d.%m.%Y')), request['id'], now,
                      dedupe_key='hrp:%s:approved' % request['id'])
 
@@ -602,22 +648,41 @@ class HrProcessService:
             if not access.can_cancel(ctx, request):
                 raise HrpError('Отменить заявку в этом статусе вы не можете', code='HRP_CANNOT_CANCEL', status=409)
             stopped_at = request.get('approval_step') if request['status'] == rules.R_APPROVAL else request['status']
+            # Сколько FTE заявки уже закрыл факт найма живой задачи — считаем ДО отмены, пока заявка действующая.
+            need, kept = self._coverage_in_live_plan(cursor, request)
             fields = {'status': rules.R_CANCELLED, 'approval_step': None, 'cancelled_at': now, 'cancelled_by': actor_id,
                       'cancel_reason': reason, 'cancelled_from': stopped_at, 'updated_at': now}
             queries.update_request(cursor, request_id, fields)
-            removed = queries.cancel_plan_items(cursor, request_id, now)
+            removed = queries.cancel_plan_items(cursor, request_id, now, keep=kept)
+            if kept:
+                # Вышедшие люди остаются на своих штатных единицах; гаснут только незанятые.
+                queries.occupy_fte(cursor, request_id, int(request.get('fte_count') or 0) - need + kept, now)
             closed_fte = queries.set_fte_status_for_request(cursor, request_id, rules.FTE_CLOSED, now,
                                                             only_statuses=(rules.FTE_PLANNED, rules.FTE_OPEN))
             queries.add_event(cursor, request_id, 'request_cancelled', actor_id, actor_name, now, comment=reason,
-                              payload={'from': stopped_at, 'plan_items': removed, 'fte_closed': closed_fte})
+                              payload={'from': stopped_at, 'plan_items': removed, 'fte_closed': closed_fte,
+                                       'fte_kept': kept})
             recipients = [request.get('created_by'), request.get('manager_id')] + list(request.get('observer_ids') or [])
             recipients = [user_id for user_id in recipients if user_id and int(user_id) != int(actor_id)]
             if request['status'] != rules.R_DRAFT:
-                queries.push(cursor, recipients, 'hrp_cancelled', 'Заявка отменена: %s' % request_title(request),
+                self._push(cursor, recipients, 'hrp_cancelled', 'Заявка отменена: %s' % request_title(request),
                              _short(reason, 180), request_id, now, tone='warning',
                              dedupe_key='hrp:%s:cancelled' % request_id)
             request = queries.get_request(cursor, request_id)
             return self._card(cursor, ctx, request, None)
+
+    def _coverage_in_live_plan(self, cursor, request):
+        """(FTE заявки в живой задаче, сколько из них закрыл факт найма) — для отмены действующей заявки."""
+        plan_id = request.get('plan_id')
+        if not plan_id or request.get('status') not in (rules.R_APPROVED, rules.R_IN_WORK):
+            return 0.0, 0.0
+        row = queries.plan(cursor, plan_id, for_update=True)
+        if not row or row.get('carried_to') or (row.get('status') or rules.M_OPEN) == rules.M_CLOSED:
+            return 0.0, 0.0
+        fact = queries.plan_fact(cursor, row)
+        _requests, need, covered = self._allocation(cursor, plan_id, fact)
+        request_id = int(request['id'])
+        return need.get(request_id, 0.0), covered.get(request_id, 0.0)
 
     # ─── Справочники: должности, сроки, маршрут ──────────────────────────────
 
@@ -633,13 +698,21 @@ class HrProcessService:
         fields = rules.clean_position(data)
         now = self._now()
         with self._cursor() as cursor:
+            before = None
             if vacancy_id:
-                if not queries.position(cursor, vacancy_id):
+                before = queries.position(cursor, vacancy_id)
+                if not before:
                     raise HrpError('Должность не найдена', code='HRP_NOT_FOUND', status=404)
                 queries.update_position(cursor, vacancy_id, fields, now)
             else:
                 vacancy_id = queries.create_position(cursor, fields, ctx['user_id'], now)
-            return queries.position(cursor, vacancy_id)
+            after = queries.position(cursor, vacancy_id)
+            # ТЗ 8.2: журнал справочника — кто, когда, было → стало.
+            changes = _changes(before or {}, after, _POSITION_TRACKED)
+            if changes or before is None:
+                queries.add_audit(cursor, 'position', vacancy_id, 'created' if before is None else 'saved',
+                                  ctx['user_id'], ctx.get('name'), {'changes': changes}, now)
+            return after
 
     def settings(self, ctx):
         with self._cursor() as cursor:
@@ -668,6 +741,8 @@ class HrProcessService:
         data = data if isinstance(data, dict) else {}
         now = self._now()
         with self._cursor() as cursor:
+            settings_before = queries.load_settings(cursor)
+            routes_before = queries.routes(cursor)
             if 'sla_days' in data:
                 queries.save_setting(cursor, 'sla_days', rules.clean_sla_days(data.get('sla_days')), ctx['user_id'], now)
             if 'monitoring_days' in data:
@@ -690,7 +765,31 @@ class HrProcessService:
                     if approver_id and approver_id not in working:
                         raise HrpError('Согласующий не найден или уволен', code='HRP_BAD_APPROVER')
                     queries.save_route(cursor, department_id, approver_id, ctx['user_id'], now)
+            self._audit_settings(cursor, ctx, settings_before, routes_before, now)
         return self.settings(ctx)
+
+    def _audit_settings(self, cursor, ctx, settings_before, routes_before, now):
+        """Журнал справочника (ТЗ 8.2) и колокол новому согласующему: заявка, которая уже ждёт решения на шаге,
+        после смены маршрута ждёт другого человека — он должен об этом узнать."""
+        settings_after = queries.load_settings(cursor)
+        routes_after = queries.routes(cursor)
+        for key in queries.SETTING_KEYS:
+            if queries.plain(settings_before.get(key)) != queries.plain(settings_after.get(key)):
+                queries.add_audit(cursor, 'setting', None, key, ctx['user_id'], ctx.get('name'),
+                                  {'old': settings_before.get(key), 'new': settings_after.get(key)}, now)
+        for department_id in sorted(set(routes_before) | set(routes_after)):
+            if routes_before.get(department_id) != routes_after.get(department_id):
+                queries.add_audit(cursor, 'route', department_id, 'approver', ctx['user_id'], ctx.get('name'),
+                                  {'old': routes_before.get(department_id), 'new': routes_after.get(department_id)}, now)
+        for request in queries.pending_approvals(cursor):
+            step = request['approval_step']
+            old = queries.approver_for(settings_before, routes_before, request, step)
+            new = queries.approver_for(settings_after, routes_after, request, step)
+            if not new or old == new:
+                continue
+            queries.add_event(cursor, request['id'], 'approver_changed', ctx['user_id'], ctx.get('name'), now,
+                              payload={'step': step, 'from': old, 'to': new})
+            self._notify_step(cursor, request, {step: new}, now)
 
     # ─── Месячная задача (план найма) ────────────────────────────────────────
 
@@ -720,6 +819,7 @@ class HrProcessService:
         reason = rules.clean_text(reason, 1000, label='Причина')
         now = self._now()
         with self._cursor() as cursor:
+            queries.lock_plan_requests(cursor, plan_id)
             row = queries.plan(cursor, plan_id, for_update=True)
             if not row:
                 raise HrpError('План не найден', code='HRP_NOT_FOUND', status=404)
@@ -729,18 +829,32 @@ class HrProcessService:
             if target in (rules.M_PAUSED, rules.M_CANCELLED) and not reason:
                 raise HrpError('Укажите причину', code='HRP_REASON_REQUIRED', fields={'reason': 'Причина обязательна'})
             queries.set_plan_status(cursor, plan_id, target, reason, ctx['user_id'], now)
-            for request in queries.plan_requests(cursor, plan_id):
+            for request in queries.plan_requests(cursor, plan_id, active_only=True):
                 queries.add_event(cursor, request['id'], 'monthly_status', ctx['user_id'], ctx.get('name'), now,
                                   comment=reason, payload={'plan_id': plan_id, 'from': row['status'], 'to': target})
+            if target in rules.ACTIVE_MONTHLY_STATUSES:
+                # Возобновили задачу с рекрутером — её утверждённые заявки «В работе» (как при назначении).
+                self._promote(cursor, dict(row, status=target), ctx['user_id'], ctx.get('name'), now)
         return self.plan_card(ctx, plan_id)
 
-    def on_recruiter_set(self, cursor, plan_id, actor_id, actor_name, now):
-        """HR назначил рекрутера на месячную задачу (настройки воронки): её утверждённые заявки — «В работе»
-        (раздел 4: «Утверждена → В работе: привязана к месячной задаче, назначен рекрутер»)."""
+    def on_recruiter_set(self, cursor, plan_id, actor_id, actor_name, now, previous_recruiter_id=None):
+        """HR назначил рекрутера на месячную задачу (настройки воронки): смена — в журнал каждой действующей
+        заявки задачи, утверждённые — «В работе» (раздел 4: «Утверждена → В работе: привязана к месячной
+        задаче, назначен рекрутер»)."""
         row = queries.plan(cursor, plan_id)
         if not row or not row.get('recruiter_id'):
             return 0
-        if (row.get('status') or rules.M_OPEN) not in rules.ACTIVE_MONTHLY_STATUSES:
+        if int(previous_recruiter_id or 0) != int(row['recruiter_id']):
+            for request in queries.plan_requests(cursor, plan_id, active_only=True):
+                queries.add_event(cursor, request['id'], 'recruiter_set', actor_id, actor_name, now,
+                                  payload={'plan_id': plan_id, 'recruiter_id': row['recruiter_id'],
+                                           'recruiter_name': row.get('recruiter_name'),
+                                           'previous_id': previous_recruiter_id})
+        return self._promote(cursor, row, actor_id, actor_name, now)
+
+    def _promote(self, cursor, row, actor_id, actor_name, now):
+        plan_id = row['id']
+        if not row.get('recruiter_id') or (row.get('status') or rules.M_OPEN) not in rules.ACTIVE_MONTHLY_STATUSES:
             return 0
         moved = 0
         for request_id in queries.approved_requests_of_plan(cursor, plan_id):
@@ -749,9 +863,10 @@ class HrProcessService:
                               payload={'recruiter_id': row['recruiter_id'], 'plan_id': plan_id})
             moved += 1
         if row['recruiter_id'] != actor_id:
-            requests = queries.plan_requests(cursor, plan_id)
+            # Ссылка колокола — на действующую заявку задачи, не на отменённую или закрытую.
+            requests = queries.plan_requests(cursor, plan_id, active_only=True)
             if requests:
-                queries.push(cursor, [row['recruiter_id']], 'hrp_recruiter', 'Вам месячная задача: %s' % ' · '.join(
+                self._push(cursor, [row['recruiter_id']], 'hrp_recruiter', 'Вам месячная задача: %s' % ' · '.join(
                     part for part in (row.get('vacancy_name'), row.get('department_name')) if part),
                     'План %s FTE до %s' % (_fte_text(row['plan_fte']), row['planned_date'].strftime('%d.%m.%Y')
                                            if row.get('planned_date') else '—'),
@@ -759,36 +874,66 @@ class HrProcessService:
         return moved
 
     def plan_guard(self, cursor, plan_id, body):
-        """Правка плана руками (настройки воронки) не ломает план из заявок: ключ задачи не меняется,
-        план не меньше суммы заявок, а удалить можно только план без заявок."""
+        """Правка плана руками (настройки воронки) не ломает план из заявок: у такой задачи ключ, FTE и срок
+        считаются по заявкам (утверждение, отмена, перенос), руками там меняют только рекрутера и комментарий.
+        Удалить нельзя задачу, у которой хоть когда-то были заявки: пропала бы их история."""
+        if body is None:
+            if queries.plan_has_items(cursor, plan_id):
+                raise HrpError('В плане есть заявки на найм — удалить его нельзя. Отмените задачу статусом «Отменена»',
+                               code='HRP_PLAN_HAS_REQUESTS', status=409)
+            return
+        row = queries.plan(cursor, plan_id)
+        if not row:
+            return
         items = queries.plan_items(cursor, [plan_id]).get(int(plan_id), [])
         if not items:
+            # Ручная задача: сменили должность или отдел — на новый ключ не должна лечь вторая задача к заявкам.
+            if 'vacancy_id' in body or 'department_id' in body:
+                self.plan_add_guard(cursor, row['month'], body.get('vacancy_id', row.get('vacancy_id')),
+                                    body.get('department_id', row.get('department_id')), except_id=plan_id)
             return
-        if body is None:
-            raise HrpError('В плане есть заявки на найм — удалить его нельзя. Отмените задачу статусом «Отменена»',
-                           code='HRP_PLAN_HAS_REQUESTS', status=409)
         for key in ('vacancy_id', 'department_id'):
-            if key in body:
-                row = queries.plan(cursor, plan_id)
-                if row and str(row.get(key) or '') != str(body.get(key) or ''):
-                    raise HrpError('План собран из заявок: должность и отдел у него не меняются',
-                                   code='HRP_PLAN_KEY_LOCKED', status=409)
-        if 'plan_fte' in body:
-            total = sum(float(item['fte'] or 0) for item in items)
-            try:
-                value = float(body.get('plan_fte'))
-            except (TypeError, ValueError):
-                return
+            if key in body and str(row.get(key) or '') != str(body.get(key) or ''):
+                raise HrpError('План собран из заявок: должность и отдел у него не меняются',
+                               code='HRP_PLAN_KEY_LOCKED', status=409)
+        if 'plan_fte' in body and _number(body.get('plan_fte')) != _number(row.get('plan_fte')):
+            # ТЗ 3.4: план задачи — сумма FTE её заявок. Поднять руками нельзя; опустить до суммы заявок можно —
+            # так снимается ручная добавка старой задачи, к которой пришли заявки.
+            value = _number(body.get('plan_fte'))
+            if value is None or value > (_number(row.get('plan_fte')) or 0):
+                raise HrpError('План собран из заявок: FTE считаются по заявкам — меняйте заявки',
+                               code='HRP_PLAN_FTE_LOCKED', status=409)
+            total = queries.request_items_fte(cursor, plan_id)
             if value < total:
                 raise HrpError('План не может быть меньше суммы заявок (%s FTE)' % _fte_text(total),
                                code='HRP_PLAN_BELOW_REQUESTS', status=409)
+        if 'planned_date' in body and str(body.get('planned_date') or '')[:10] != (
+                row['planned_date'].isoformat() if row.get('planned_date') else ''):
+            raise HrpError('План собран из заявок: срок — самая ранняя дата его заявок',
+                           code='HRP_PLAN_DATE_LOCKED', status=409)
+
+    @staticmethod
+    def lock_plan(cursor, plan_id):
+        """Правка задачи в настройках воронки берёт замки в том же порядке, что решение по заявке: заявки, потом задача."""
+        queries.lock_plan_requests(cursor, plan_id)
+
+    def plan_add_guard(self, cursor, month, vacancy_id, department_id, except_id=None):
+        """Руками задачу на ключ задачи из заявок не заводят: факт найма у двух задач был бы общий (ТЗ 3.4: на
+        «должность + отдел + месяц» — одна месячная задача). Ручные задачи без заявок — как раньше."""
+        if not vacancy_id or not department_id:
+            return
+        existing = queries.live_request_plan(cursor, month, vacancy_id, department_id)
+        if existing and int(existing) != int(except_id or 0):
+            raise HrpError('На этот месяц по должности и отделу уже есть задача из заявок — измените её',
+                           code='HRP_PLAN_EXISTS', status=409)
 
     # ─── Фоновые задачи ──────────────────────────────────────────────────────
 
     def carry_over(self, now=None):
         """ФТ-7 (А-3): незакрытые FTE месячных задач прошлых месяцев переносятся в задачу следующего месяца
-        с пометкой «Перенос»; закрытые полностью — закрываются вместе с их заявками. Идемпотентно: задача,
-        у которой остаток уже перенесён, второй раз не берётся (carried_to)."""
+        с пометкой «Перенос» — каждая заявка своим остатком; закрытые фактом заявки закрываются. Идемпотентно:
+        задача, у которой остаток уже перенесён, второй раз не берётся (carried_to). Затем — сверка живых
+        задач с фактом (settle_plans)."""
         now = now or self._now()
         current = rules.month_start(now.date())
         carried = []
@@ -807,6 +952,7 @@ class HrProcessService:
                         carried.append(result)
                 except Exception:  # noqa: BLE001
                     log.exception('HR-процесс: перенос плана %s не удался', plan_id)
+                    self.settle_plans(now)
                     return carried
         moved = [item for item in carried if item.get('fte')]
         if moved:
@@ -814,54 +960,132 @@ class HrProcessService:
                 hrd = queries.hrd_user_id(cursor)
                 if hrd:
                     total = sum(item['fte'] for item in moved)
-                    queries.push(cursor, [hrd], 'hrp_carry', 'Перенос найма: %s задач, %s FTE' % (len(moved), _fte_text(total)),
+                    self._push(cursor, [hrd], 'hrp_carry', 'Перенос найма: %s задач, %s FTE' % (len(moved), _fte_text(total)),
                                  'Незакрытые FTE перенесены в следующий месяц', moved[0].get('request_id'), now,
                                  dedupe_key='hrp:carry:%s' % current.isoformat())
+        self.settle_plans(now)
         return carried
 
+    def settle_plans(self, now=None):
+        """Каждую ночь: заявка, чьи FTE закрыты фактом найма задачи (по очереди плановой даты), — «Закрыта», её
+        штатные единицы — «Занята»; задача, план которой закрыт фактом целиком, — «Закрыта», не ждёт конца месяца."""
+        now = now or self._now()
+        with self._cursor() as cursor:
+            plan_ids = queries.active_request_plans(cursor)
+        closed = 0
+        for plan_id in plan_ids:
+            try:
+                with self._cursor() as cursor:
+                    closed += self._settle_one(cursor, plan_id, now)
+            except Exception:  # noqa: BLE001
+                log.exception('HR-процесс: сверка плана %s с фактом не удалась', plan_id)
+        return closed
+
+    @staticmethod
+    def _allocation(cursor, plan_id, fact):
+        """Заявки задачи, их FTE в задаче и сколько из них закрыл факт. Закрытые (и отменённые после найма) заявки
+        свой найм уже получили — их строки забирают факт первыми; действующие делят остаток: раньше срок — раньше
+        закрывается. Иначе один вышедший человек закрыл бы и старую заявку, и новую с более ранним сроком."""
+        requests = queries.plan_requests(cursor, plan_id)
+        per_request, _loose = queries.request_plan_items(cursor, plan_id)
+        need = {int(request['id']): per_request.get(int(request['id']), 0.0) for request in requests}
+        active = (rules.R_APPROVED, rules.R_IN_WORK)
+        order = sorted(requests, key=lambda request: request['status'] in active)   # устойчиво: срок внутри групп
+        covered = rules.allocate_fact([(int(request['id']), need[int(request['id'])]) for request in order], fact)
+        return requests, need, covered
+
+    def _settle_one(self, cursor, plan_id, now):
+        queries.lock_plan_requests(cursor, plan_id)
+        row = queries.plan(cursor, plan_id, for_update=True)
+        if not row or row.get('carried_to') or (row.get('status') or rules.M_OPEN) not in rules.ACTIVE_MONTHLY_STATUSES:
+            return 0
+        fact = queries.plan_fact(cursor, row)
+        if fact <= 0:
+            return 0
+        requests, need, covered = self._allocation(cursor, plan_id, fact)
+        closed = 0
+        for request in requests:
+            if request['status'] not in (rules.R_APPROVED, rules.R_IN_WORK):
+                continue
+            request_id = int(request['id'])
+            left = need[request_id] - covered.get(request_id, 0.0)
+            queries.occupy_fte(cursor, request_id, int(request.get('fte_count') or 0) - left, now)
+            if need[request_id] > 0 and left <= 0:
+                self._close_request(cursor, request, plan_id, fact, now)
+                closed += 1
+        if fact >= float(row['plan_fte'] or 0):
+            queries.set_plan_status(cursor, plan_id, rules.M_CLOSED, 'План выполнен', None, now)
+        return closed
+
+    def _close_request(self, cursor, request, plan_id, fact, now):
+        """Заявка закрыта фактом найма: все её FTE заняты, заявителю и наблюдателям — колокол."""
+        queries.update_request(cursor, request['id'], {'status': rules.R_CLOSED, 'closed_at': now, 'updated_at': now})
+        queries.occupy_fte(cursor, request['id'], int(request.get('fte_count') or 0), now)
+        queries.add_event(cursor, request['id'], 'request_closed', None, 'Система', now,
+                          payload={'plan_id': plan_id, 'fact': fact})
+        recipients = [request.get('created_by'), request.get('manager_id')] + list(request.get('observer_ids') or [])
+        self._push(cursor, recipients, 'hrp_closed', 'Заявка закрыта: %s' % request_title(request),
+                   'Найм по заявке выполнен: %s FTE' % _fte_text(request.get('fte_count')), request['id'], now,
+                   dedupe_key='hrp:%s:closed' % request['id'])
+
     def _carry_one(self, cursor, plan_id, now):
+        queries.lock_plan_requests(cursor, plan_id)
         row = queries.plan(cursor, plan_id, for_update=True)
         if not row or row.get('carried_to') or (row.get('status') or rules.M_OPEN) not in rules.ACTIVE_MONTHLY_STATUSES:
             return None
         fact = queries.plan_fact(cursor, row)
         remainder = float(row['plan_fte'] or 0) - fact
-        requests = queries.plan_requests(cursor, plan_id)
+        requests, need, covered = self._allocation(cursor, plan_id, fact)
+        active = [request for request in requests if request['status'] in (rules.R_APPROVED, rules.R_IN_WORK)]
         if remainder <= 0:
             queries.set_plan_status(cursor, plan_id, rules.M_CLOSED, None, None, now)
-            for request in requests:
-                if request['status'] in (rules.R_APPROVED, rules.R_IN_WORK):
-                    queries.update_request(cursor, request['id'], {'status': rules.R_CLOSED, 'closed_at': now,
-                                                                   'updated_at': now})
-                    queries.add_event(cursor, request['id'], 'request_closed', None, 'Система', now,
-                                      payload={'plan_id': plan_id, 'fact': fact})
+            for request in active:
+                self._close_request(cursor, request, plan_id, fact, now)
             return {'plan_id': plan_id, 'fte': 0}
-        target_month = rules.next_month(row['month'])
+        # Задачу возобновили спустя месяцы — остаток едет в текущий месяц: прошедшие уже подведены, их факт посчитан.
+        target_month = max(rules.next_month(row['month']), rules.month_start(now.date()))
         new_plan, _created = queries.plan_for_key(cursor, target_month, row['vacancy_id'], row['department_id'], None, now)
         if row.get('recruiter_id') and not new_plan.get('recruiter_id'):
             cursor.execute("UPDATE hiring_plans SET recruiter_id = %s WHERE id = %s", (row['recruiter_id'], new_plan['id']))
-        queries.add_plan_item(cursor, new_plan['id'], None, rules.ITEM_CARRY, remainder, row.get('planned_date'), now,
-                              from_plan_id=plan_id)
+        # Каждая заявка переносится своим остатком и своим сроком: закрытая фактом — закрывается, а не едет
+        # в следующий месяц вместе с остальными.
+        carried_requests = 0.0
+        first_request = None
+        for request in active:
+            request_id = int(request['id'])
+            left = need[request_id] - covered.get(request_id, 0.0)
+            queries.occupy_fte(cursor, request_id, int(request.get('fte_count') or 0) - left, now)
+            if left <= 0:
+                self._close_request(cursor, request, plan_id, fact, now)
+                continue
+            queries.add_plan_item(cursor, new_plan['id'], request_id, rules.ITEM_CARRY, left, request.get('plan_date'),
+                                  now, from_plan_id=plan_id)
+            carried_requests += left
+            first_request = first_request or request_id
+            queries.update_request(cursor, request_id, {'plan_id': new_plan['id'], 'updated_at': now})
+            queries.add_event(cursor, request_id, 'monthly_carried', None, 'Система', now,
+                              payload={'from_plan_id': plan_id, 'to_plan_id': new_plan['id'], 'fte': left,
+                                       'month': target_month})
+        rest = remainder - carried_requests
+        if rest > 0:
+            # Остаток без заявки (перенос прошлых месяцев, задача руками) — одной строкой.
+            queries.add_plan_item(cursor, new_plan['id'], None, rules.ITEM_CARRY, rest, row.get('planned_date'), now,
+                                  from_plan_id=plan_id)
         queries.set_plan_carried(cursor, plan_id, new_plan['id'], None, now)
-        for request in requests:
-            if request['status'] in (rules.R_APPROVED, rules.R_IN_WORK):
-                queries.update_request(cursor, request['id'], {'plan_id': new_plan['id'], 'updated_at': now})
-                queries.add_event(cursor, request['id'], 'monthly_carried', None, 'Система', now,
-                                  payload={'from_plan_id': plan_id, 'to_plan_id': new_plan['id'], 'fte': remainder,
-                                           'month': target_month})
-        return {'plan_id': plan_id, 'to_plan_id': new_plan['id'], 'fte': remainder,
-                'request_id': requests[0]['id'] if requests else None}
+        return {'plan_id': plan_id, 'to_plan_id': new_plan['id'], 'fte': remainder, 'request_id': first_request}
 
     def sla_overdue(self, now=None):
         """А-4: просрочка SLA месячной задачи — колокол и Telegram рекрутеру и HRD (нарушение срока, ТЗ 6).
         Один раз на задачу (sla_notified_at)."""
         now = now or self._now()
         today = now.date()
-        sent = 0
+        outbox = []
         with self._cursor() as cursor:
             plan_ids = queries.plans_sla_overdue(cursor, today)
         for plan_id in plan_ids:
             try:
                 with self._cursor() as cursor:
+                    queries.lock_plan_requests(cursor, plan_id)
                     row = queries.plan(cursor, plan_id, for_update=True)
                     if not row or row.get('sla_notified_at'):
                         continue
@@ -869,24 +1093,57 @@ class HrProcessService:
                     fact = queries.plan_fact(cursor, row)
                     if float(row['plan_fte'] or 0) <= fact:
                         continue
-                    requests = queries.plan_requests(cursor, plan_id)
-                    recipients = [row.get('recruiter_id'), queries.hrd_user_id(cursor)]
-                    recipients = [user_id for user_id in recipients if user_id]
+                    requests = queries.plan_requests(cursor, plan_id, active_only=True)
+                    recipients = self._reachable(cursor, [row.get('recruiter_id'), queries.hrd_user_id(cursor)])
                     title = ' · '.join(part for part in (row.get('vacancy_name'), row.get('department_name')) if part)
                     body = 'План %s FTE, закрыто %s, срок был %s' % (
                         _fte_text(row['plan_fte']), fact, row['planned_date'].strftime('%d.%m.%Y'))
                     request_id = requests[0]['id'] if requests else None
-                    queries.push(cursor, recipients, 'hrp_sla', 'Просрочен SLA: %s' % title, body, request_id, now,
+                    self._push(cursor, recipients, 'hrp_sla', 'Просрочен SLA: %s' % title, body, request_id, now,
                                  tone='warning', dedupe_key='hrp:plan:%s:sla' % plan_id)
                     for request in requests:
                         queries.add_event(cursor, request['id'], 'sla_overdue', None, 'Система', now,
                                           payload={'plan_id': plan_id, 'fact': fact})
-                    link = self._link(request_id) if request_id else None
-                    sent += self._telegram(cursor, recipients, '<b>Просрочен срок найма</b>\n%s\n%s' % (
-                        _html(title), _html(body)), link)
+                    outbox.append((queries.telegram_chats(cursor, recipients),
+                                   '<b>Просрочен срок найма</b>\n%s\n%s' % (_html(title), _html(body)),
+                                   self._link(request_id) if request_id else None))
             except Exception:  # noqa: BLE001
                 log.exception('HR-процесс: просрочка SLA плана %s не обработана', plan_id)
-        return sent
+        outbox.extend(self._monitoring_overdue(today, now))
+        # Telegram — после коммита каждой задачи: сеть не держит соединение с базой и замок строки плана.
+        return sum(self._telegram(chats, text, link) for chats, text, link in outbox)
+
+    def _monitoring_overdue(self, today, now):
+        """ТЗ 6: просрочен срок мониторинга ЗП — колокол и Telegram ответственному HR (нет его — HR отдела) и HRD,
+        один раз на круг согласования (monitoring_notified_at; новая отправка снимает отметку)."""
+        outbox = []
+        with self._cursor() as cursor:
+            request_ids = queries.monitoring_overdue(cursor, today)
+        for request_id in request_ids:
+            try:
+                with self._cursor() as cursor:
+                    request = queries.get_request(cursor, request_id, for_update=True)
+                    if (not request or request['status'] != rules.R_APPROVAL
+                            or request.get('approval_step') != rules.STEP_MONITORING
+                            or request.get('monitoring_notified_at')):
+                        continue
+                    queries.update_request(cursor, request_id, {'monitoring_notified_at': now})
+                    recipients = ([request['monitoring_hr_id']] if request.get('monitoring_hr_id')
+                                  else queries.hr_user_ids(cursor)) + [queries.hrd_user_id(cursor)]
+                    recipients = self._reachable(cursor, recipients)
+                    title = request_title(request)
+                    body = 'Срок мониторинга был %s' % request['monitoring_due'].strftime('%d.%m.%Y')
+                    queries.push(cursor, recipients, 'hrp_monitoring_overdue', 'Просрочен мониторинг ЗП: %s' % title,
+                                 body, request_id, now, tone='warning',
+                                 dedupe_key='hrp:%s:monitoring_overdue:%s' % (request_id, request['monitoring_due'].isoformat()))
+                    queries.add_event(cursor, request_id, 'monitoring_overdue', None, 'Система', now,
+                                      payload={'due': request['monitoring_due']})
+                    outbox.append((queries.telegram_chats(cursor, recipients),
+                                   '<b>Просрочен мониторинг ЗП</b>\n%s\n%s' % (_html(title), _html(body)),
+                                   self._link(request_id)))
+            except Exception:  # noqa: BLE001
+                log.exception('HR-процесс: просрочка мониторинга заявки %s не обработана', request_id)
+        return outbox
 
 
 # ─── Помощники ───────────────────────────────────────────────────────────────
@@ -909,6 +1166,36 @@ def _diff(before, after):
         if queries.plain(old) != queries.plain(new):
             changes.append({'field': key, 'old': queries.plain(old), 'new': queries.plain(new)})
     return changes
+
+
+_POSITION_TRACKED = ('name', 'department_id', 'is_active') + queries.POSITION_COLUMNS
+
+
+def _changes(before, after, keys):
+    """«Было → стало» по списку полей (журнал справочника)."""
+    result = []
+    for key in keys:
+        old, new = queries.plain(before.get(key)), queries.plain(after.get(key))
+        if old in (None, '', {}, []) and new in (None, '', {}, []):
+            continue
+        if old != new:
+            result.append({'field': key, 'old': old, 'new': new})
+    return result
+
+
+def _with_participant(request, user_id):
+    """Участники заявки с этим человеком: кто решал и прикладывал мониторинг — видит её и после."""
+    ids = {int(value) for value in (request.get('participant_ids') or ()) if value}
+    if user_id:
+        ids.add(int(user_id))
+    return sorted(ids)
+
+
+def _number(value):
+    try:
+        return round(float(str(value).replace(',', '.')), 4)
+    except (TypeError, ValueError):
+        return None
 
 
 def _safe_file_name(name):

@@ -33,13 +33,15 @@ const todayIso = () => {
 };
 
 /* Карточка заявки — как карточка задачи в «Задачах»: должность крупно, отдел и FTE под ней, внизу — кто
-   руководитель и одно слово справа: «Ждёт вас», статус или срок закрытия по SLA. */
-const RequestTile = ({ item, onOpen }) => {
+   руководитель и одно слово справа: «Ждёт вас», статус или срок закрытия по SLA. Своё имя на своих же заявках —
+   шум: вместо него номер заявки. */
+const RequestTile = ({ item, onOpen, meId }) => {
     const [Icon, tone] = REASON_LOOK[item.reason] || REASON_LOOK.growth;
     const planned = ['approved', 'in_work'].includes(item.status) && item.plan_date;
     const overdue = planned && item.plan_date < todayIso();
+    const mine = Boolean(meId) && Number(item.manager_id) === Number(meId);
     let marker = <StatusWord tone={STATUS_TONE[item.status]}>{statusText(item)}</StatusWord>;
-    if (item.waiting) marker = <StatusWord tone="blue">Ждёт вас</StatusWord>;
+    if (item.waiting) marker = <StatusWord tone="blue">{item.returned ? 'Вернули вам' : 'Ждёт вас'}</StatusWord>;
     else if (planned) marker = <StatusWord tone={overdue ? 'rose' : 'blue'}>{overdue ? 'Просрочена' : `до ${dayText(item.plan_date).slice(0, 5)}`}</StatusWord>;
     return (
         <button type="button" onClick={() => onOpen(item.id)}
@@ -56,10 +58,14 @@ const RequestTile = ({ item, onOpen }) => {
                 </span>
             </span>
             <span className="mt-auto" style={CARD_FOOT}>
-                <span className="flex min-w-0 items-center gap-2">
-                    <Avatar name={item.manager_name} size={22} />
-                    <span className="min-w-0 truncate text-[13px] text-slate-600">{item.manager_name || '—'}</span>
-                </span>
+                {mine ? (
+                    <span className="min-w-0 truncate text-[12.5px] tabular-nums text-slate-400">№&nbsp;{item.id}</span>
+                ) : (
+                    <span className="flex min-w-0 items-center gap-2">
+                        <Avatar name={item.manager_name} size={22} />
+                        <span className="min-w-0 truncate text-[13px] text-slate-600">{item.manager_name || '—'}</span>
+                    </span>
+                )}
                 {marker}
             </span>
         </button>
@@ -112,6 +118,13 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
         }
     }, [api, query, departmentId, tile]);
     useEffect(() => { load(); }, [load, version]);
+    /* Новые заявки и решения других людей доезжают сами: раз в минуту, пока вкладка на экране. */
+    useEffect(() => {
+        const timer = setInterval(() => {
+            if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load();
+        }, 60000);
+        return () => clearInterval(timer);
+    }, [load]);
 
     /* С какой плитки вкладка открывается: есть заявки, которые ждут человека, — с них, иначе со всех.
        Решается один раз: плитка не прыгает, когда «Ждут вас» опустело. */
@@ -131,7 +144,9 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
             key, label: TILE_LABELS[key], icon: TILE_ICONS[key], tone: TILE_TONES[key], count: data ? Number(counts[key]) || 0 : undefined,
         })),
     ], [data, all, counts, showWaiting]);
-    const departmentOptions = useMemo(() => (meta?.departments || []).map((item) => ({ value: String(item.id), label: item.name })), [meta]);
+    // Отбор по отделу — тем, кто видит заявки всех отделов (HR, суперадмин): у главы одного отдела он был бы шумом.
+    const departmentOptions = useMemo(() => (caps.requests_all ? (meta?.departments || []) : [])
+        .map((item) => ({ value: String(item.id), label: item.name })), [meta, caps.requests_all]);
     const items = data?.items || [];
     const narrowed = Boolean(query || departmentId || tile);
 
@@ -143,11 +158,18 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
         if (!focusRequestId) return;
         openRequestSheet(Number(focusRequestId));
         onFocusConsumed?.();
-    }, [focusRequestId, openRequestSheet, onFocusConsumed]);
+        load();
+    }, [focusRequestId, openRequestSheet, onFocusConsumed]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const changed = useCallback(() => { onChanged?.(); }, [onChanged]);
     const startNew = () => { needPeople(); openFormSheet({ card: null }); };
-    const editCard = useCallback((card) => { needPeople(); swapForm({ card }); }, [needPeople, swapForm]);
+    /* «Изменить» / «Заполнить заявку»: карточка уходит, форма встаёт на её место — два окна разом не стоят. С пропусками
+       форма сразу подсвечивает поля и открывается на первой вкладке, где они есть. */
+    const editCard = useCallback((card, showProblems = false) => {
+        needPeople();
+        closeRequestSheet();
+        swapForm({ card, showProblems });
+    }, [needPeople, closeRequestSheet, swapForm]);
     const formSaved = useCallback((card) => {
         changed();
         closeForm();
@@ -178,7 +200,7 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
 
             {items.length > 0 && (
                 <div style={CARD_GRID}>
-                    {items.map((item) => <RequestTile key={item.id} item={item} onOpen={openRequestSheet} />)}
+                    {items.map((item) => <RequestTile key={item.id} item={item} onOpen={openRequestSheet} meId={meta?.me?.id} />)}
                 </div>
             )}
 
@@ -195,8 +217,8 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
                               onEdit={editCard} />
             )}
             {keptForm && meta && (
-                <RequestForm key={`form-${formToken}`} open={Boolean(form)} card={keptForm.card} api={api} toast={toast}
-                             meta={meta} caps={caps} people={people} onClose={closeForm} onSaved={formSaved} />
+                <RequestForm key={`form-${formToken}`} open={Boolean(form)} card={keptForm.card} showProblems={Boolean(keptForm.showProblems)}
+                             api={api} toast={toast} meta={meta} caps={caps} people={people} onClose={closeForm} onSaved={formSaved} />
             )}
         </div>
     );

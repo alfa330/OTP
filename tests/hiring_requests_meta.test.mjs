@@ -5,14 +5,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, fteText, formFromCard, monthName, money,
+    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, fteText, formFromCard, moneyInput, monthName, money,
     portraitFields, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems, trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
 import { hiringTabs } from '../src/components/hiring/hiringMeta.js';
 
 test('portrait fields follow staff type like hr_process/rules.py', () => {
     assert.deepEqual(portraitFields('linear').map((f) => f.key),
-        ['experience', 'skills_hard', 'languages', 'schedule_requirements', 'special', 'stop_factors']);
+        ['experience', 'skills_hard', 'skills_soft', 'languages', 'schedule_requirements', 'special', 'stop_factors']);
     const nonlinear = portraitFields('nonlinear');
     assert.deepEqual(nonlinear.filter((f) => f.required.includes('nonlinear')).map((f) => f.key),
         ['goal', 'experience', 'skills_hard', 'skills_soft', 'stop_factors']);
@@ -21,18 +21,30 @@ test('portrait fields follow staff type like hr_process/rules.py', () => {
     assert.deepEqual(portraitFields(null), portraitFields('linear'));
 });
 
-test('position fills the request but empty position values never wipe the form', () => {
-    const form = { ...EMPTY_FORM, salary: '250000', schedule: 'своё' };
-    const next = applyPosition(form, {
-        staff_type: 'linear', salary: 300000, schedule: '', probation: false, portrait: { experience: 'полгода' }, selection: {},
+test('changing the position replaces everything the previous one filled in', () => {
+    const first = applyPosition({ ...EMPTY_FORM, city: 'Алматы' }, {
+        staff_type: 'nonlinear', salary: 900000, motivation: 'Бонус', probation: true, probation_days: 90,
+        portrait: { goal: 'Платежи' }, selection: { test_task: true },
+    });
+    assert.equal(first.salary, '900000');
+    const next = applyPosition(first, {
+        staff_type: 'linear', salary: 300000, schedule: '', probation: false, portrait: { experience: 'полгода' },
     });
     assert.equal(next.staff_type, 'linear');
-    assert.equal(next.salary, 300000);
-    assert.equal(next.schedule, 'своё');
+    assert.equal(next.salary, '300000');
+    assert.equal(next.motivation, '');                    // у новой должности мотивации нет — поле пустеет
     assert.equal(next.probation, false);
+    assert.equal(next.probation_days, '');
     assert.deepEqual(next.portrait, { experience: 'полгода' });
     assert.deepEqual(next.selection, {});
-    assert.equal(applyPosition(form, null), form);
+    assert.equal(next.city, 'Алматы');                    // поля вне должности не трогаются
+    assert.equal(applyPosition(first, null), first);
+});
+
+test('money input keeps digits and thousand spaces only', () => {
+    assert.equal(moneyInput('300,000'), '300000');
+    assert.equal(moneyInput('280 000 тг'), '280 000 ');
+    assert.equal(moneyInput('1.5'), '15');
 });
 
 test('request body: numbers, nulls and conditional fields', () => {

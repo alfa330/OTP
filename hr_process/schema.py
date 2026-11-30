@@ -173,6 +173,31 @@ _STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_hrp_files_request ON hrp_files (request_id)",
 
+    # Возврат на доработку: кто вернул и с каким комментарием — заявителю видно в карточке и в «Ждут вас»;
+    # следующая отправка снимает отметку.
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS returned_at TIMESTAMP",
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS returned_by INTEGER",
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS returned_comment TEXT",
+    # Участники заявки: кто решал (утвердил, вернул, отклонил) и прикладывал мониторинг — видят её и после.
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS participant_ids INTEGER[] NOT NULL DEFAULT '{}'",
+    # Срок мониторинга ЗП прошёл — HR сообщили (один раз: ТЗ 6, нарушение срока подзадачи).
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS monitoring_notified_at TIMESTAMP",
+
+    # Журнал справочников (ТЗ 8.2): должности, сроки, согласующие и маршрут — кто, когда, было → стало.
+    """
+    CREATE TABLE IF NOT EXISTS hrp_audit (
+        id            SERIAL PRIMARY KEY,
+        entity        VARCHAR(24) NOT NULL,
+        entity_id     INTEGER,
+        kind          VARCHAR(32) NOT NULL,
+        actor_id      INTEGER,
+        actor_name    VARCHAR(200),
+        payload       JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at    TIMESTAMP NOT NULL DEFAULT %(now)s
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hrp_audit_entity ON hrp_audit (entity, entity_id, id)",
+
     # ТЗ 8.2: «Неизменяемый журнал». Функция пересоздаётся каждый старт (таблиц не блокирует),
     # триггеры заводятся один раз (_install_immutable_journal).
     """
@@ -185,8 +210,10 @@ _STATEMENTS = [
 ]
 
 _IMMUTABLE_TRIGGERS = (
-    ('hrp_request_events_no_change', 'BEFORE UPDATE OR DELETE', 'FOR EACH ROW'),
-    ('hrp_request_events_no_truncate', 'BEFORE TRUNCATE', 'FOR EACH STATEMENT'),
+    ('hrp_request_events', 'hrp_request_events_no_change', 'BEFORE UPDATE OR DELETE', 'FOR EACH ROW'),
+    ('hrp_request_events', 'hrp_request_events_no_truncate', 'BEFORE TRUNCATE', 'FOR EACH STATEMENT'),
+    ('hrp_audit', 'hrp_audit_no_change', 'BEFORE UPDATE OR DELETE', 'FOR EACH ROW'),
+    ('hrp_audit', 'hrp_audit_no_truncate', 'BEFORE TRUNCATE', 'FOR EACH STATEMENT'),
 )
 
 
@@ -195,12 +222,11 @@ def statements():
 
 
 def _install_immutable_journal(cursor):
-    for name, event, scope in _IMMUTABLE_TRIGGERS:
-        cursor.execute("SELECT 1 FROM pg_trigger WHERE tgname = %s AND tgrelid = 'hrp_request_events'::regclass",
-                       (name,))
+    for table, name, event, scope in _IMMUTABLE_TRIGGERS:
+        cursor.execute("SELECT 1 FROM pg_trigger WHERE tgname = %s AND tgrelid = %s::regclass", (name, table))
         if cursor.fetchone() is None:
-            cursor.execute('CREATE TRIGGER %s %s ON hrp_request_events %s EXECUTE FUNCTION hrp_events_immutable()'
-                           % (name, event, scope))
+            cursor.execute('CREATE TRIGGER %s %s ON %s %s EXECUTE FUNCTION hrp_events_immutable()'
+                           % (name, event, table, scope))
 
 
 def _working_user(cursor, user_id):

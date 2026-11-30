@@ -137,7 +137,9 @@ def world(db):
     clock = Clock(NOW)
     sent = []
     service = HiringService(cursor_factory=db._get_cursor, now=clock,
-                            send_telegram=lambda chat_id, text, markup: sent.append((chat_id, text, markup)) or _Ok(),
+                            # Подпись прода: _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=None).
+                            send_telegram=lambda chat_id, text, parse_mode='HTML', reply_markup=None:
+                            (sent.append((chat_id, text, reply_markup)) or _Ok()) if parse_mode == 'HTML' else None,
                             web_app_base_url='https://portal.test')
     with db._get_cursor() as cur:
         queries.upsert_person(cur, LEAD_GRANT, 'lead', SUPER, NOW)

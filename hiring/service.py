@@ -3150,7 +3150,9 @@ class HiringService:
         if not self._send_telegram:
             return False
         try:
-            response = self._send_telegram(chat_id, html_text, reply_markup)
+            # Отправка прода — _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=None): только
+            # ключами. Позиционно кнопка уходила в parse_mode — Telegram отвечал 400, а без кнопки теги шли сырыми.
+            response = self._send_telegram(chat_id, html_text, parse_mode='HTML', reply_markup=reply_markup)
             status = getattr(response, 'status_code', 200)
             if status != 200:
                 log.warning('hiring: Telegram %s ответил %s', chat_id, status)

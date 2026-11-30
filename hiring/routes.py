@@ -211,7 +211,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     ctx = service.context(requester_id)
                     if not ctx:
                         return jsonify({"error": "Пользователь не найден"}), 404
-                    if not access.can_open_section(ctx):
+                    # После пилота заявок раздел открыт и участнику заявок без ролей воронки (вкладка «Заявки»).
+                    if not access.can_open_section(ctx) and not (hr_service is not None and hr_service.opens_section(ctx)):
                         return _bad('Раздел «Воронка найма» вам не открыт', 'HIRING_SECTION_CLOSED', 403)
                     return handler(*args, ctx=ctx, **kwargs)
                 except HiringError as exc:
@@ -955,6 +956,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         if plan_fte is None or plan_fte <= 0:
             return _bad('План в FTE должен быть больше нуля', 'HIRING_BAD_PLAN')
         with db._get_cursor() as cursor:
+            # На ключ задачи из заявок вторую задачу руками не заводят (hr_process: plan_add_guard).
+            hr_error = _hr_plan_guard(cursor, None, None, add_key=(start.date(), _int(body.get('vacancy_id')),
+                                                                     _int(body.get('department_id'))))
+            if hr_error:
+                return hr_error
             queries.create_plan(cursor, start.date(), _int(body.get('vacancy_id')), _int(body.get('department_id')),
                                 _int(body.get('recruiter_id')), plan_fte, _date(body.get('planned_date')),
                                 str(body.get('comment') or '').strip()[:1000] or None, ctx['user_id'], rules.now_almaty())
@@ -988,25 +994,34 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             fields['comment'] = str(body.get('comment') or '').strip()[:1000] or None
         now = rules.now_almaty()
         with db._get_cursor() as cursor:
+            if hr_service is not None:
+                hr_service.lock_plan(cursor, plan_id)      # заявки задачи раньше задачи — как у решения по заявке
             hr_error = _hr_plan_guard(cursor, plan_id, body)
             if hr_error:
                 return hr_error
+            cursor.execute("SELECT recruiter_id FROM hiring_plans WHERE id = %s", (int(plan_id),))
+            previous = cursor.fetchone()
             queries.update_plan(cursor, plan_id, now, **fields)
             # Назначили рекрутера на месячную задачу из заявок — её утверждённые заявки «В работе» (ТЗ раздел 4).
             if hr_service is not None and fields.get('recruiter_id'):
-                hr_service.on_recruiter_set(cursor, plan_id, ctx['user_id'], ctx.get('name'), now)
+                hr_service.on_recruiter_set(cursor, plan_id, ctx['user_id'], ctx.get('name'), now,
+                                            previous_recruiter_id=previous[0] if previous else None)
             cursor.execute("SELECT month FROM hiring_plans WHERE id = %s", (int(plan_id),))
             row = cursor.fetchone()
             rows = _plans_with_process(cursor, queries.list_plans(cursor, row[0])) if row else []
         return jsonify({'items': _json(rows)})
 
-    def _hr_plan_guard(cursor, plan_id, body):
-        """План из заявок правится в пределах заявок (hr_process: plan_guard); отказ — готовый ответ ручки."""
+    def _hr_plan_guard(cursor, plan_id, body, add_key=None):
+        """План из заявок правится в пределах заявок (hr_process: plan_guard), на его ключ вторая задача руками
+        не заводится (add_key: месяц, должность, отдел); отказ — готовый ответ ручки."""
         if hr_service is None:
             return None
         from hr_process.rules import HrpError
         try:
-            hr_service.plan_guard(cursor, plan_id, body)
+            if add_key:
+                hr_service.plan_add_guard(cursor, *add_key)
+            else:
+                hr_service.plan_guard(cursor, plan_id, body)
         except HrpError as exc:
             return _bad(exc.message, exc.code, exc.status)
         return None

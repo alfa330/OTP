@@ -4,7 +4,7 @@ import CustomSelect from '../ui/CustomSelect';
 import { iosCard } from '../ui/ios';
 import {
     FUNNEL_LABELS, MOTIVATION_LABELS, MOTIVATION_TONES, STAGE_LABELS, SUBSTAGE_LABELS, SUBSTAGE_TONES, currentMonth,
-    errorOf, fullDate, openICorePhoneCall, percent, plural, shortTime,
+    errorOf, fullDate, openICorePhoneCall, percent, plural, shiftMonth, shortTime,
 } from './hiringMeta';
 import {
     Empty, FiltersRow, FiltersToggle, Group, GroupHeading, HOVER_REVEAL, ICON_BTN, Loading, MonthSwitch, Pill, SourcePill, Stat,
@@ -132,7 +132,9 @@ const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, onOpenRequest
     return (
         <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
-                <MonthSwitch value={month} onChange={setMonth} max={currentMonth()} />
+                {/* Следующий месяц тоже открыт: месячная задача из заявки ложится в месяц срока по SLA (ФТ-5), а
+                    искать людей рекрутер начинает сразу. */}
+                <MonthSwitch value={month} onChange={setMonth} max={shiftMonth(currentMonth(), 1)} />
                 {caps.lead && (
                     <CustomSelect variant="ios" value={recruiterId} onChange={setRecruiterId} options={recruiterOptions}
                                   className="w-56" ariaLabel="Рекрутер" searchable />

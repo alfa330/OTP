@@ -108,6 +108,24 @@ def hr_user_ids(cursor):
     return sorted({int(row[0]) for row in cursor.fetchall()})
 
 
+def pilot_user_ids(cursor, ids):
+    """Из этих людей — те, кому вкладка «Заявки» открыта в пилоте: суперадмины и HR (отдел HR, его глава,
+    выдача «Руководитель рекрутинга» воронки). То же правило, что access.is_hr."""
+    ids = _ids(ids)
+    if not ids:
+        return []
+    cursor.execute("""
+        SELECT u.id FROM users u
+          LEFT JOIN departments d ON d.id = u.department_id
+         WHERE u.id = ANY(%s) AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+           AND (lower(COALESCE(u.role, '')) = 'super_admin'
+                OR lower(COALESCE(d.code, '')) = 'hr'
+                OR u.id IN (SELECT head_user_id FROM departments WHERE lower(code) = 'hr' AND head_user_id IS NOT NULL)
+                OR u.id IN (SELECT user_id FROM hiring_people WHERE kind = 'lead' AND is_active))
+    """, (ids,))
+    return sorted({int(row[0]) for row in cursor.fetchall()})
+
+
 def hrd_user_id(cursor):
     """HRD — глава отдела HR (ТЗ: «HRD добавляется в наблюдатели автоматически»)."""
     cursor.execute("""
@@ -190,6 +208,54 @@ def approver_for(settings, route_map, request, step):
     return None
 
 
+def is_request_participant(cursor, user_id):
+    """Человеку есть что делать или смотреть в заявках: согласующий (маршрут, настройки), автор или руководитель
+    заявки, наблюдатель, решавший. Им открывается вкладка «Заявки» и после пилота — даже без ролей воронки. Закрытые
+    и отменённые заявки тоже считаются: колокол об отмене или закрытии ведёт в заявку, и она должна открыться
+    (то же правило, что access.can_view)."""
+    if is_any_approver(cursor, user_id):
+        return True
+    user_id = int(user_id)
+    cursor.execute("""
+        SELECT 1 FROM hrp_requests
+         WHERE %s = ANY(observer_ids) OR %s = ANY(participant_ids) OR created_by = %s OR manager_id = %s
+         LIMIT 1
+    """, (user_id, user_id, user_id, user_id))
+    return cursor.fetchone() is not None
+
+
+def add_audit(cursor, entity, entity_id, kind, actor_id, actor_name, payload, now):
+    """Запись журнала справочников (ТЗ 8.2): строка не правится и не удаляется (триггер базы)."""
+    cursor.execute("""
+        INSERT INTO hrp_audit (entity, entity_id, kind, actor_id, actor_name, payload, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s::jsonb, %s)
+    """, (entity, entity_id, kind, actor_id, (actor_name or '')[:200] or None, json.dumps(plain(payload or {})), now))
+
+
+def pending_approvals(cursor):
+    """Заявки на шаге согласующего — после смены маршрута новому согласующему нужен колокол."""
+    cursor.execute("""
+        SELECT q.id, q.department_id, q.approval_step, q.status, q.reason, q.staff_type, q.individual_conditions,
+               q.same_conditions, v.name AS vacancy_name, d.name AS department_name
+          FROM hrp_requests q
+          LEFT JOIN hiring_vacancies v ON v.id = q.vacancy_id
+          LEFT JOIN departments d ON d.id = q.department_id
+         WHERE q.status = 'approval' AND q.approval_step IN ('department', 'individual')
+    """)
+    return _all(cursor)
+
+
+def monitoring_overdue(cursor, today):
+    """Мониторинг ЗП, у которого прошёл срок, а HR ещё не напоминали."""
+    cursor.execute("""
+        SELECT q.id FROM hrp_requests q
+         WHERE q.status = 'approval' AND q.approval_step = 'monitoring' AND q.monitoring_due < %s
+           AND q.monitoring_notified_at IS NULL
+         ORDER BY q.id
+    """, (today,))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
 def is_any_approver(cursor, user_id):
     """Стоит ли человек согласующим где-нибудь: в маршруте или в настройках."""
     settings = load_settings(cursor)
@@ -205,12 +271,20 @@ POSITION_COLUMNS = ('staff_type', 'salary', 'salary_min', 'salary_max', 'motivat
                     'work_format', 'probation', 'probation_days', 'portrait', 'selection')
 
 
-def positions(cursor, active_only=False):
+def positions(cursor, active_only=False, department_ids=None):
+    """Должности. department_ids — только этих отделов и общие (без отдела): главе отдела оклады и мотивация
+    чужих отделов не нужны."""
+    where, params = [], []
+    if active_only:
+        where.append("v.is_active")
+    if department_ids is not None:
+        where.append("(v.department_id IS NULL OR v.department_id = ANY(%s))")
+        params.append(_ids(department_ids))
     cursor.execute("""
         SELECT v.id, v.name, v.department_id, d.name AS department_name, v.is_active, v.office_interview,
                """ + ', '.join('v.%s' % column for column in POSITION_COLUMNS) + """
           FROM hiring_vacancies v LEFT JOIN departments d ON d.id = v.department_id
-    """ + (" WHERE v.is_active" if active_only else "") + " ORDER BY v.position, v.id")
+    """ + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY v.position, v.id", params)
     return _all(cursor)
 
 
@@ -266,7 +340,8 @@ REQUEST_COLUMNS = (
     'monitoring_hr_id', 'monitoring_due', 'monitoring_min', 'monitoring_max', 'monitoring_comment',
     'monitoring_file_id', 'monitoring_done_at', 'step_approvers', 'sla_days', 'plan_date', 'plan_month', 'plan_id',
     'updated_at', 'submitted_at', 'approved_at', 'in_work_at', 'closed_at', 'cancelled_at', 'cancelled_by',
-    'cancel_reason', 'cancelled_from',
+    'cancel_reason', 'cancelled_from', 'returned_at', 'returned_by', 'returned_comment', 'participant_ids',
+    'monitoring_notified_at',
 )
 _JSON_COLUMNS = ('portrait', 'selection', 'step_approvers')
 
@@ -274,7 +349,7 @@ _REQUEST_SELECT = """
     SELECT q.*, d.name AS department_name, v.name AS vacancy_name, m.name AS manager_name,
            a.name AS created_by_name, c.name AS company_name,
            p.month AS plan_month_value, p.recruiter_id AS plan_recruiter_id, r.name AS plan_recruiter_name,
-           p.status AS plan_status
+           p.status AS plan_status, rb.name AS returned_by_name
       FROM hrp_requests q
       LEFT JOIN departments d ON d.id = q.department_id
       LEFT JOIN hiring_vacancies v ON v.id = q.vacancy_id
@@ -283,6 +358,7 @@ _REQUEST_SELECT = """
       LEFT JOIN hr_companies c ON c.id = q.company_id
       LEFT JOIN hiring_plans p ON p.id = q.plan_id
       LEFT JOIN users r ON r.id = p.recruiter_id
+      LEFT JOIN users rb ON rb.id = q.returned_by
 """
 
 
@@ -342,10 +418,10 @@ def _scope(ctx_scope):
     if ctx_scope.get('all'):
         return 'TRUE', []
     user_id = int(ctx_scope['user_id'])
-    parts = ["q.created_by = %s", "q.manager_id = %s", "%s = ANY(q.observer_ids)",
+    parts = ["q.created_by = %s", "q.manager_id = %s", "%s = ANY(q.observer_ids)", "%s = ANY(q.participant_ids)",
              "EXISTS (SELECT 1 FROM jsonb_each_text(q.step_approvers) e WHERE e.value = %s)",
              "q.current_approver_id = %s"]
-    params = [user_id, user_id, user_id, str(user_id), user_id]
+    params = [user_id, user_id, user_id, user_id, str(user_id), user_id]
     headed = _ids(ctx_scope.get('headed_ids'))
     if headed:
         parts.append("q.department_id = ANY(%s)")
@@ -388,7 +464,7 @@ def list_requests(cursor, settings, ctx_scope, *, status_group=None, department_
                q.vacancy_id, v.name AS vacancy_name, q.city, q.fte_count, q.manager_id, m.name AS manager_name,
                q.created_by, q.created_at, q.submitted_at, q.approved_at, q.plan_date, q.plan_id, q.observer_ids,
                q.individual_conditions, q.current_approver_id, q.step_approvers, q.desired_start, q.updated_at,
-               q.replaced_user_id, q.monitoring_hr_id, """ + ("c.name" if company_join else "NULL::text") + """ AS company_name,
+               q.replaced_user_id, q.monitoring_hr_id, q.returned_at, q.participant_ids, """ + ("c.name" if company_join else "NULL::text") + """ AS company_name,
                p.recruiter_id AS plan_recruiter_id, ru.name AS plan_recruiter_name
           FROM base q
           LEFT JOIN departments d ON d.id = q.department_id
@@ -470,12 +546,26 @@ def plan_for_key(cursor, month, vacancy_id, department_id, by, now):
     несколько планов (заведены руками до очереди 1), берётся первый — не отменённый."""
     cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
                    ('hiring_plan:%s:%s:%s' % (month.isoformat(), vacancy_id, department_id),))
+    # Живая задача месяца — та же; закрытую или отменённую задачу ИЗ ЗАЯВОК (не перенесённую) — открываем заново:
+    # на ключ «должность + отдел + месяц» задача одна (ТЗ 3.4). Перенесённая — история прошлого месяца, в неё не
+    # кладём; ручную задачу, которую HR отменил, не оживляем — заявке заводится своя.
     cursor.execute("""
-        SELECT id, recruiter_id, status, plan_fte, planned_date FROM hiring_plans
-         WHERE month = %s AND vacancy_id = %s AND department_id = %s AND COALESCE(status, 'open') <> 'cancelled'
-         ORDER BY id LIMIT 1 FOR UPDATE
+        SELECT id, recruiter_id, status, plan_fte, planned_date FROM hiring_plans p
+         WHERE month = %s AND vacancy_id = %s AND department_id = %s AND carried_to IS NULL
+           AND (COALESCE(status, 'open') IN ('open', 'selection', 'offer', 'paused')
+                OR EXISTS (SELECT 1 FROM hiring_plan_items i WHERE i.plan_id = p.id))
+         ORDER BY (COALESCE(status, 'open') IN ('open', 'selection', 'offer', 'paused')) DESC, id
+         LIMIT 1 FOR UPDATE
     """, (month, int(vacancy_id), int(department_id)))
     row = _one(cursor)
+    if row and (row.get('status') or 'open') in ('closed', 'cancelled'):
+        # Срок и отметка «о просрочке сообщили» были у прежних заявок: новая начинает задачу со своего срока.
+        cursor.execute("""
+            UPDATE hiring_plans SET status = 'open', status_reason = NULL, status_at = %s, updated_at = %s,
+                                    planned_date = NULL, sla_notified_at = NULL
+             WHERE id = %s
+        """, (now, now, int(row['id'])))
+        row.update(status='open', planned_date=None)
     if row:
         return row, False
     cursor.execute("""
@@ -490,9 +580,9 @@ def plan_for_key(cursor, month, vacancy_id, department_id, by, now):
 def add_plan_item(cursor, plan_id, request_id, kind, fte, due_date, now, from_plan_id=None):
     """Строка плана и план задачи: FTE прибавляются, срок закрытия — самая ранняя плановая дата (ТЗ 3.4)."""
     cursor.execute("""
-        INSERT INTO hiring_plan_items (plan_id, request_id, kind, fte, from_plan_id, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s) RETURNING id
-    """, (int(plan_id), request_id, kind, fte, from_plan_id, now))
+        INSERT INTO hiring_plan_items (plan_id, request_id, kind, fte, from_plan_id, due_date, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (int(plan_id), request_id, kind, fte, from_plan_id, due_date, now))
     item_id = int(cursor.fetchone()[0])
     cursor.execute("""
         UPDATE hiring_plans
@@ -506,18 +596,127 @@ def add_plan_item(cursor, plan_id, request_id, kind, fte, due_date, now, from_pl
     return item_id
 
 
-def cancel_plan_items(cursor, request_id, now):
-    """Отменённая заявка уходит из плана: её строки гаснут, план уменьшается на их FTE (не ниже нуля)."""
+def cancel_plan_items(cursor, request_id, now, keep=0):
+    """Отменённая заявка уходит из ЖИВОЙ месячной задачи: её строки гаснут, план уменьшается, срок задачи
+    пересчитывается по оставшимся строкам. Закрытые и перенесённые месяцы — история, их не трогаем.
+    keep — сколько FTE заявки в этой задаче уже закрыл факт найма: они остаются в плане (человек вышел), иначе его
+    найм достался бы другой заявке, а занятая штатная единица осталась бы и у этой."""
     cursor.execute("""
-        UPDATE hiring_plan_items SET cancelled_at = %s
-         WHERE request_id = %s AND cancelled_at IS NULL
-        RETURNING plan_id, fte
-    """, (now, int(request_id)))
+        SELECT i.id, i.plan_id, i.fte FROM hiring_plan_items i JOIN hiring_plans p ON p.id = i.plan_id
+         WHERE i.request_id = %s AND i.cancelled_at IS NULL
+           AND p.carried_to IS NULL AND COALESCE(p.status, 'open') <> 'closed'
+         ORDER BY i.id
+    """, (int(request_id),))
     rows = cursor.fetchall()
-    for plan_id, fte in rows:
-        cursor.execute("UPDATE hiring_plans SET plan_fte = GREATEST(plan_fte - %s, 0), updated_at = %s WHERE id = %s",
-                       (fte, now, int(plan_id)))
+    left = max(float(keep or 0), 0.0)
+    plans = []
+    for item_id, plan_id, fte in rows:
+        fte = float(fte or 0)
+        stay = min(fte, left)
+        left -= stay
+        if stay > 0:
+            cursor.execute("UPDATE hiring_plan_items SET fte = %s WHERE id = %s", (stay, int(item_id)))
+        else:
+            cursor.execute("UPDATE hiring_plan_items SET cancelled_at = %s WHERE id = %s", (now, int(item_id)))
+        if fte - stay > 0:
+            cursor.execute("UPDATE hiring_plans SET plan_fte = GREATEST(plan_fte - %s, 0), updated_at = %s WHERE id = %s",
+                           (fte - stay, now, int(plan_id)))
+        if plan_id not in plans:
+            plans.append(plan_id)
+    for plan_id in plans:
+        recompute_plan(cursor, plan_id, now)
     return len(rows)
+
+
+def recompute_plan(cursor, plan_id, now):
+    """Срок месячной задачи из заявок — самая ранняя дата строк ДЕЙСТВУЮЩИХ заявок (и строк без заявки): срок
+    выполненной или отменённой заявки задачу больше не держит. Срок сдвинулся позже — отметка «о просрочке
+    сообщили» снимается: о новом сроке скажем, когда пройдёт и он. Действующих строк нет и план пуст — задача
+    «Отменена» с причиной: искать людей больше не под что."""
+    cursor.execute("""
+        SELECT MIN(COALESCE(i.due_date, q.plan_date)), COUNT(*)
+          FROM hiring_plan_items i LEFT JOIN hrp_requests q ON q.id = i.request_id
+         WHERE i.plan_id = %s AND i.cancelled_at IS NULL
+           AND (i.request_id IS NULL OR q.status IN ('approved', 'in_work'))
+    """, (int(plan_id),))
+    due, alive = cursor.fetchone()
+    if alive:
+        cursor.execute("""
+            UPDATE hiring_plans
+               SET sla_notified_at = CASE WHEN %s::date > planned_date THEN NULL ELSE sla_notified_at END,
+                   planned_date = COALESCE(%s::date, planned_date), updated_at = %s
+             WHERE id = %s
+        """, (due, due, now, int(plan_id)))
+        return
+    cursor.execute("""
+        UPDATE hiring_plans SET status = 'cancelled', status_reason = 'Все заявки задачи отменены', status_at = %s,
+                                updated_at = %s
+         WHERE id = %s AND plan_fte <= 0 AND COALESCE(status, 'open') IN ('open', 'selection', 'offer', 'paused')
+    """, (now, now, int(plan_id)))
+
+
+def lock_plan_requests(cursor, plan_id):
+    """Замки на заявки задачи — РАНЬШЕ замка самой задачи. Решение и отмена заявки берут заявку, потом задачу;
+    ночные задачи и смена статуса задачи — в том же порядке, иначе взаимная блокировка (алерт PostgresDeadlocks)."""
+    cursor.execute("SELECT id FROM hrp_requests WHERE plan_id = %s ORDER BY id FOR UPDATE", (int(plan_id),))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
+def request_items_fte(cursor, plan_id):
+    """FTE живых строк задачи, привязанных к заявкам: ниже этого план задачи руками не опускают."""
+    cursor.execute("""
+        SELECT COALESCE(SUM(fte), 0) FROM hiring_plan_items
+         WHERE plan_id = %s AND cancelled_at IS NULL AND request_id IS NOT NULL
+    """, (int(plan_id),))
+    return float(cursor.fetchone()[0] or 0)
+
+
+def plan_has_items(cursor, plan_id):
+    """Были ли у задачи строки из заявок — хоть когда-то (и отменённые): такую задачу руками не удаляют."""
+    cursor.execute("SELECT 1 FROM hiring_plan_items WHERE plan_id = %s LIMIT 1", (int(plan_id),))
+    return cursor.fetchone() is not None
+
+
+def request_plan_items(cursor, plan_id):
+    """{request_id: FTE} живых строк задачи по заявкам и FTE строк без заявки."""
+    cursor.execute("""
+        SELECT request_id, SUM(fte) FROM hiring_plan_items
+         WHERE plan_id = %s AND cancelled_at IS NULL GROUP BY request_id
+    """, (int(plan_id),))
+    per_request, loose = {}, 0.0
+    for request_id, fte in cursor.fetchall():
+        if request_id:
+            per_request[int(request_id)] = float(fte or 0)
+        else:
+            loose += float(fte or 0)
+    return per_request, loose
+
+
+def live_request_plan(cursor, month, vacancy_id, department_id):
+    """Задача из заявок на ключ «должность + отдел + месяц» (не отменённая и не перенесённая) — её id или None."""
+    cursor.execute("""
+        SELECT p.id FROM hiring_plans p
+         WHERE p.month = %s AND p.vacancy_id = %s AND p.department_id = %s AND p.carried_to IS NULL
+           AND COALESCE(p.status, 'open') <> 'cancelled'
+           AND EXISTS (SELECT 1 FROM hiring_plan_items i WHERE i.plan_id = p.id AND i.cancelled_at IS NULL)
+         ORDER BY p.id LIMIT 1
+    """, (month, int(vacancy_id), int(department_id)))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
+def occupy_fte(cursor, request_id, target, now):
+    """Занятые штатные единицы заявки — до target: факт найма задачи, распределённый на заявку. Идемпотентно:
+    уже занятые второй раз не считаются."""
+    cursor.execute("SELECT COUNT(*) FROM hrp_fte WHERE request_id = %s AND status = 'occupied'", (int(request_id),))
+    more = int(target or 0) - int(cursor.fetchone()[0] or 0)
+    if more <= 0:
+        return 0
+    cursor.execute("""
+        UPDATE hrp_fte SET status = 'occupied', status_at = %s
+         WHERE id IN (SELECT id FROM hrp_fte WHERE request_id = %s AND status IN ('planned', 'open') ORDER BY id LIMIT %s)
+    """, (now, int(request_id), more))
+    return cursor.rowcount
 
 
 def set_fte_status_for_request(cursor, request_id, status, now, only_statuses=None):
@@ -558,15 +757,18 @@ def plan_items(cursor, plan_ids):
     return result
 
 
-def plan_requests(cursor, plan_id):
+def plan_requests(cursor, plan_id, active_only=False):
+    """Заявки месячной задачи. active_only — только действующие («Утверждена», «В работе»): фоновые задачи и смена
+    статуса задачи не пишут в журнал отменённых и закрытых заявок."""
     cursor.execute("""
         SELECT q.id, q.status, q.reason, q.fte_count, q.plan_date, q.department_id, d.name AS department_name,
-               v.name AS vacancy_name, m.name AS manager_name
+               v.name AS vacancy_name, m.name AS manager_name, q.created_by, q.manager_id, q.observer_ids
           FROM hrp_requests q
           LEFT JOIN departments d ON d.id = q.department_id
           LEFT JOIN hiring_vacancies v ON v.id = q.vacancy_id
           LEFT JOIN users m ON m.id = q.manager_id
-         WHERE q.plan_id = %s ORDER BY q.id
+         WHERE q.plan_id = %s""" + (" AND q.status IN ('approved', 'in_work')" if active_only else "") + """
+         ORDER BY q.plan_date NULLS LAST, q.id
     """, (int(plan_id),))
     return _all(cursor)
 
@@ -609,6 +811,17 @@ def plan_fact(cursor, plan_row):
           LEFT JOIN hiring_groups g ON g.id = c.group_id
          WHERE """ + ' AND '.join(where), params)
     return int(cursor.fetchone()[0] or 0)
+
+
+def active_request_plans(cursor):
+    """Живые месячные задачи из заявок — каждую ночь сверяются с фактом: выполненная закрывается сразу."""
+    cursor.execute("""
+        SELECT p.id FROM hiring_plans p
+         WHERE p.carried_to IS NULL AND COALESCE(p.status, 'open') IN ('open', 'selection', 'offer')
+           AND EXISTS (SELECT 1 FROM hiring_plan_items i WHERE i.plan_id = p.id AND i.cancelled_at IS NULL)
+         ORDER BY p.id
+    """)
+    return [int(row[0]) for row in cursor.fetchall()]
 
 
 def plans_to_carry(cursor, before_month):

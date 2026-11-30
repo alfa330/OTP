@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { ChevronRight, Loader2 } from 'lucide-react';
-import { IosModal, IosSegmented, IosToggle, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
+import { IosHint, IosModal, IosSegmented, IosToggle, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import { Loading } from '../hr_office/hrUi';
 import {
     ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, FormSelect, Group, GroupRow, GroupTitle, PersonSelect, SHEET_BODY, SheetTabs,
@@ -24,6 +24,11 @@ const DANGER_BTN = `${iosBtnGhost} !text-rose-600 hover:!bg-rose-50`;
 const TEXTAREA = `${FIELD} min-h-[72px] resize-y leading-snug`;
 const ROW2 = { display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))' };
 const YES_NO = [{ value: 'yes', label: 'Да' }, { value: 'no', label: 'Нет' }];
+
+/* Подпись поля с пояснением под «i»: текст нужен, только когда человек не понял поле. */
+const HintLabel = ({ text, hint }) => (
+    <span className="inline-flex items-center gap-1">{text}<IosHint text={hint} /></span>
+);
 
 const usePeople = (api) => {
     const [people, setPeople] = useState([]);
@@ -82,11 +87,11 @@ export const ApprovalSection = ({ api, toast }) => {
                 <GroupTitle>Согласующие</GroupTitle>
                 <Group>
                     <div className="space-y-3 px-4 py-3">
-                        <Field label="По умолчанию — рост любого отдела без своего согласующего">
+                        <Field label={<HintLabel text="По умолчанию" hint="Согласует рост любого отдела, у которого нет своего согласующего в списке ниже." />}>
                             <PersonSelect people={people} value={draft.default_approver_id}
                                           onChange={(value) => setDraft((prev) => ({ ...prev, default_approver_id: value }))} />
                         </Field>
-                        <Field label="Индивидуальные условия — согласует после отдела">
+                        <Field label={<HintLabel text="Индивидуальные условия" hint="Согласует заявки с индивидуальными условиями — после согласующего отдела. Пусто — тот же, что по умолчанию." />}>
                             <PersonSelect people={people} value={draft.individual_approver_id}
                                           onChange={(value) => setDraft((prev) => ({ ...prev, individual_approver_id: value }))}
                                           placeholder="Тот же, что по умолчанию" />
@@ -116,9 +121,12 @@ export const ApprovalSection = ({ api, toast }) => {
                                 <div className="truncate text-[14px] text-slate-900">{row.department_name}</div>
                                 {row.head_name && <div className="truncate text-[12px] text-slate-500">{row.head_name}</div>}
                             </div>
-                            <PersonSelect people={people} value={draft.routes[row.department_id] || null}
-                                          onChange={(value) => setRoute(row.department_id, value)}
-                                          placeholder={defaultName ? `По умолчанию — ${defaultName}` : 'По умолчанию'} />
+                            {/* Первый пункт — «По умолчанию»: так выбранного согласующего можно снять. */}
+                            <FormSelect value={draft.routes[row.department_id] ? String(draft.routes[row.department_id]) : ''}
+                                        onChange={(value) => setRoute(row.department_id, value ? Number(value) : null)} searchable
+                                        searchPlaceholder="Фамилия…"
+                                        options={[{ value: '', label: defaultName ? `По умолчанию — ${defaultName}` : 'По умолчанию' },
+                                            ...people.map((person) => ({ value: String(person.id), label: person.name, meta: person.department_name || '' }))]} />
                         </div>
                     ))}
                 </Group>
@@ -198,7 +206,8 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
                                             onChange={(value) => set('department_id', value ? Number(value) : null)}
                                             options={[{ value: '', label: 'Не указан' }, ...departments.map((d) => ({ value: String(d.id), label: d.name }))]} />
                             </Field>
-                            <Field label="Тип персонала — определяет SLA и состав портрета" required error={fields.staff_type || ''}>
+                            <Field label={<HintLabel text="Тип персонала" hint="Определяет SLA заявки и состав портрета кандидата; у нелинейного персонала заявка сначала проходит мониторинг ЗП у HR." />}
+                                   required error={fields.staff_type || ''}>
                                 <IosSegmented stretch value={form.staff_type || ''} onChange={(value) => set('staff_type', value)} ariaLabel="Тип персонала" options={STAFF_TYPES} />
                             </Field>
                             <Group>

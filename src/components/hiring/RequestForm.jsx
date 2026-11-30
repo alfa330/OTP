@@ -5,8 +5,9 @@ import {
     ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, FormDate, FormSelect, Group, GroupTitle, PersonSelect, SHEET_BODY, SheetTabs,
 } from '../fixed_assets/fixedAssetsUi';
 import {
-    EMPTY_FORM, FORM_TABS, INTERVIEW_STAGES_LABEL, REMOTE_CITY, SELECTION_FLAGS, STAFF_TYPES, WORK_FORMATS, applyPosition,
-    errorFields, errorText, formFromCard, portraitFields, positionsFor, requestBody, tabOfField, tabsWithProblems,
+    EMPTY_FORM, FORM_TABS, INTERVIEW_STAGES_LABEL, REMOTE_CITY, SELECTION_FLAGS, STAFF_TYPES, STAFF_TYPE_LABELS, WORK_FORMATS,
+    applyPosition, errorFields, errorText, formFromCard, moneyInput, portraitFields, positionsFor, requestBody, tabOfField,
+    tabsWithProblems,
 } from './requestsMeta';
 
 /*
@@ -24,8 +25,10 @@ const YES_NO = [{ value: 'yes', label: 'Да' }, { value: 'no', label: 'Нет' 
 const yesNo = (value) => (value === true ? 'yes' : value === false ? 'no' : '');
 const ROW2 = { display: 'grid', gap: 12, gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))' };
 
-export default function RequestForm({ open, card, api, toast, meta, caps, people, onClose, onSaved }) {
+export default function RequestForm({ open, card, showProblems = false, api, toast, meta, caps, people, onClose, onSaved }) {
     const editing = Boolean(card?.id);
+    const cardProblems = editing ? card.problems || {} : {};
+    const openWithProblems = Boolean(showProblems && Object.keys(cardProblems).length);
     const creatable = useMemo(() => (meta.departments || []).filter((d) => d.can_create || (editing && d.id === card.department_id)),
         [meta.departments, editing, card]);
     const [form, setForm] = useState(() => {
@@ -33,11 +36,23 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
         const only = creatable.length === 1 ? creatable[0].id : null;
         return { ...EMPTY_FORM, department_id: only };
     });
-    const [tab, setTab] = useState('vacancy');
-    const [problems, setProblems] = useState(() => (editing ? card.problems || {} : {}));
-    const [shownProblems, setShownProblems] = useState(false);
+    // «Заполнить заявку» в карточке: форма сразу подсвечивает пропуски и встаёт на первую вкладку с ними.
+    const [tab, setTab] = useState(() => (openWithProblems ? tabOfField(Object.keys(cardProblems)[0]) : 'vacancy'));
+    const [problems, setProblems] = useState(cardProblems);
+    const [shownProblems, setShownProblems] = useState(openWithProblems);
     const [busy, setBusy] = useState('');
     const [error, setError] = useState('');
+    // Закрыть форму с несохранёнными правками — только подтверждением: щелчок мимо окна стирал бы всю заявку.
+    const [initial] = useState(() => JSON.stringify(form));
+    const [confirmClose, setConfirmClose] = useState(false);
+    const dirty = JSON.stringify(form) !== initial;
+    const requestClose = () => {
+        if (dirty && !confirmClose) {
+            setConfirmClose(true);
+            return;
+        }
+        onClose();
+    };
 
     const set = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
     const setPortrait = (key, value) => setForm((prev) => ({ ...prev, portrait: { ...prev.portrait, [key]: value } }));
@@ -50,10 +65,13 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
         if (form.vacancy_id && !positions.some((p) => p.id === Number(form.vacancy_id))) set('vacancy_id', null);
     }, [positions]); // eslint-disable-line react-hooks/exhaustive-deps
 
+    /* Та же должность — ничего не меняется (ручные правки не стираются); другая — её поля заменяют прежние целиком. */
     const choosePosition = (value) => {
+        if (Number(value || 0) === Number(form.vacancy_id || 0)) return;
         const position = (meta.positions || []).find((p) => p.id === Number(value));
         setForm((prev) => applyPosition({ ...prev, vacancy_id: value ? Number(value) : null }, position));
     };
+    const chosenPosition = (meta.positions || []).find((p) => p.id === Number(form.vacancy_id)) || null;
 
     const invalid = (key) => shownProblems && Boolean(problems[key]);
     const fieldError = (key) => (shownProblems ? problems[key] || '' : '');
@@ -87,7 +105,12 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
     };
 
     const staffType = form.staff_type;
-    const footer = (
+    const footer = confirmClose ? (
+        <div className="flex flex-wrap items-center justify-end gap-2">
+            <button type="button" className={iosBtnSecondary} onClick={() => setConfirmClose(false)}>Продолжить</button>
+            <button type="button" className={`${iosBtnPrimary} !bg-rose-600 hover:!bg-rose-700`} onClick={onClose}>Закрыть без сохранения</button>
+        </div>
+    ) : (
         <div className="flex flex-wrap items-center justify-end gap-2">
             <button type="button" className={iosBtnSecondary} onClick={() => save(false)} disabled={Boolean(busy)}>
                 {busy === 'save' && <Loader2 size={15} className="animate-spin" />} {editing ? 'Сохранить' : 'Сохранить черновик'}
@@ -99,10 +122,11 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
     );
 
     return (
-        <IosModal open={open} onClose={onClose} maxWidth="max-w-2xl" footer={footer}
+        <IosModal open={open} onClose={requestClose} maxWidth="max-w-2xl" footer={footer}
                   title={editing ? `Заявка № ${card.id}` : 'Новая заявка на найм'}
                   subtitle={editing ? 'Черновик' : 'Рост штата'}>
             <div className="space-y-4">
+                {confirmClose && <ErrorNote text="Изменения не сохранены. Закрыть форму без сохранения?" />}
                 <SheetTabs value={tab} onChange={setTab} options={tabs} ariaLabel="Раздел формы заявки" />
                 <ErrorNote text={error} />
                 <div className={SHEET_BODY}>
@@ -118,10 +142,17 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
                                             placeholder={positions.length ? 'Выберите должность' : 'Должностей отдела нет — их заводит HR'} searchable
                                             options={positions.map((p) => ({ value: String(p.id), label: p.name, meta: p.staff_type === 'nonlinear' ? 'нелинейный' : '' }))} />
                             </Field>
-                            <Field label="Тип персонала" required error={fieldError('staff_type')}>
-                                <IosSegmented stretch value={staffType || ''} onChange={(value) => set('staff_type', value)} ariaLabel="Тип персонала"
-                                              options={STAFF_TYPES} />
-                            </Field>
+                            {/* Тип персонала задаёт должность (от него SLA и мониторинг ЗП) — руководитель его не меняет. */}
+                            {chosenPosition?.staff_type ? (
+                                <Field label="Тип персонала">
+                                    <div className="px-1 text-[14px] text-slate-900">{STAFF_TYPE_LABELS[chosenPosition.staff_type]}</div>
+                                </Field>
+                            ) : (
+                                <Field label="Тип персонала" required error={fieldError('staff_type')}>
+                                    <IosSegmented stretch value={staffType || ''} onChange={(value) => set('staff_type', value)} ariaLabel="Тип персонала"
+                                                  options={STAFF_TYPES} />
+                                </Field>
+                            )}
                             <div style={ROW2}>
                                 <Field label="Компания" required error={fieldError('company_id')}>
                                     <FormSelect value={form.company_id ? String(form.company_id) : ''} invalid={invalid('company_id')}
@@ -190,14 +221,14 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
                             </Group>
                             <div style={ROW2}>
                                 <Field label="Оклад / ставка, ₸" required={!form.individual_conditions} error={fieldError('salary')}>
-                                    <input className={`${FIELD} ${invalid('salary') ? FIELD_INVALID : ''}`} inputMode="decimal" value={form.salary || ''}
-                                           onChange={(event) => set('salary', event.target.value)} placeholder={form.individual_conditions ? 'Можно не указывать' : '300 000'} />
+                                    <input className={`${FIELD} ${invalid('salary') ? FIELD_INVALID : ''}`} inputMode="numeric" value={form.salary || ''}
+                                           onChange={(event) => set('salary', moneyInput(event.target.value))} placeholder={form.individual_conditions ? 'Можно не указывать' : '300 000'} />
                                 </Field>
                                 <Field label="Диапазон ЗП, ₸" error={fieldError('salary_max')}>
                                     <div className="grid gap-2" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
-                                        <input className={FIELD} inputMode="decimal" value={form.salary_min || ''} onChange={(event) => set('salary_min', event.target.value)} placeholder="от" />
-                                        <input className={`${FIELD} ${invalid('salary_max') ? FIELD_INVALID : ''}`} inputMode="decimal" value={form.salary_max || ''}
-                                               onChange={(event) => set('salary_max', event.target.value)} placeholder="до" />
+                                        <input className={FIELD} inputMode="numeric" value={form.salary_min || ''} onChange={(event) => set('salary_min', moneyInput(event.target.value))} placeholder="от" />
+                                        <input className={`${FIELD} ${invalid('salary_max') ? FIELD_INVALID : ''}`} inputMode="numeric" value={form.salary_max || ''}
+                                               onChange={(event) => set('salary_max', moneyInput(event.target.value))} placeholder="до" />
                                     </div>
                                 </Field>
                             </div>
@@ -264,8 +295,8 @@ export default function RequestForm({ open, card, api, toast, meta, caps, people
 
                     {tab === 'selection' && (
                         <div key="selection" className="space-y-3 motion-safe:animate-fade-in-soft">
-                            {staffType === 'nonlinear' && (
-                                <Field label={INTERVIEW_STAGES_LABEL} required error={fieldError('selection.interview_stages')}>
+                            {staffType && (
+                                <Field label={INTERVIEW_STAGES_LABEL} required={staffType === 'nonlinear'} error={fieldError('selection.interview_stages')}>
                                     <textarea className={`${TEXTAREA} ${invalid('selection.interview_stages') ? FIELD_INVALID : ''}`}
                                               value={form.selection?.interview_stages || ''} onChange={(event) => setSelection('interview_stages', event.target.value)}
                                               placeholder="2 этапа: техническое и с руководителем; ЛПР — руководитель отдела" />

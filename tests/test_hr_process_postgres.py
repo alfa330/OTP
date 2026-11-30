@@ -162,7 +162,7 @@ class Api:
         self.storage = _Storage()
         self.telegram = []
         self.hr = HrProcessService(db._get_cursor, storage=self.storage, now=clock,
-                                   send_telegram=lambda chat, text, markup: self.telegram.append((chat, text)) or _Ok(),
+                                   send_telegram=self._send_telegram,
                                    web_app_base_url='https://icore.example')
         app = Flask(__name__)
         app.register_blueprint(build_hiring_blueprint(
@@ -174,6 +174,13 @@ class Api:
             hr_service=self.hr,
         ))
         self.client = app.test_client()
+
+    def _send_telegram(self, chat_id, text, parse_mode='HTML', reply_markup=None):
+        """Подпись отправки прода (bot_schedule2._send_telegram_text_message): кнопка — только в reply_markup."""
+        assert parse_mode == 'HTML', parse_mode
+        assert reply_markup is None or 'inline_keyboard' in reply_markup, reply_markup
+        self.telegram.append((chat_id, text, reply_markup))
+        return _Ok()
 
     def as_(self, user):
         self.user = user
@@ -498,7 +505,13 @@ def test_plan_guard_and_statuses(api):
     assert api.as_(HR_MGR).delete('/plans/%s' % plan_id).status_code == 409
     assert api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'plan_fte': 1}).status_code == 409
     assert api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'department_id': IT}).status_code == 409
-    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'plan_fte': 4, 'recruiter_id': REC}))
+    # FTE и срок задачи из заявок считаются по заявкам: руками — ни больше, ни другой срок.
+    locked = api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'plan_fte': 4, 'recruiter_id': REC})
+    assert locked.status_code == 409 and locked.get_json()['code'] == 'HRP_PLAN_FTE_LOCKED'
+    assert api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'planned_date': '2026-12-31'}).status_code == 409
+    # Те же значения (форма прислала всё) и рекрутер с комментарием — можно.
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'plan_fte': 2, 'planned_date': '2026-12-17',
+                                                      'recruiter_id': REC, 'comment': 'Срочно'}))
     # Рекрутер ведёт подбор; паузу и отмену ставит HR с причиной; приостановленную можно возобновить.
     assert _ok(api.as_(REC).post('/plans/%s/status' % plan_id, {'status': 'selection'}))['status'] == 'selection'
     assert api.as_(REC).post('/plans/%s/status' % plan_id, {'status': 'paused', 'reason': 'x'}).status_code == 409
@@ -538,7 +551,8 @@ def test_sla_overdue_notifies_recruiter_and_hrd_once(api, db, clock):
     _ok(api.as_(HR_MGR).patch('/plans/%s' % card['plan']['id'], {'recruiter_id': REC}))
     clock.moment = datetime(2026, 12, 18, 9, 10)
     assert api.hr.sla_overdue() == 2                   # Telegram у рекрутера и HRD
-    assert {chat for chat, _text in api.telegram} == {777010, 777002}
+    assert {chat for chat, _text, _markup in api.telegram} == {777010, 777002}
+    assert all('hr_request=' in markup['inline_keyboard'][0][0]['url'] for _chat, _text, markup in api.telegram)
     bell = db.all("SELECT user_id FROM hiring_notifications WHERE kind = 'hrp_sla'")
     assert sorted(row[0] for row in bell) == [HR_HEAD, REC]
     assert api.hr.sla_overdue() == 0
@@ -558,3 +572,398 @@ def test_settings_route_changes_next_approver(api):
     # Уволенного согласующим поставить нельзя.
     response = api.as_(HR_MGR).put('/requests/settings', {'default_approver_id': STRANGER + 1000})
     assert response.status_code == 400
+
+
+# ─── Разбор очереди 1: возврат, участники, пилот, справочники ────────────────
+
+APPROVER = 60            # согласующий маршрута без ролей воронки и без своего отдела
+
+
+def _add_user(db, user_id, name, role='operator', department_id=SZOV, telegram_id=None):
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role, status, department_id, telegram_id) "
+                    "VALUES (%s, %s, %s, 'working', %s, %s)", (user_id, name, role, department_id, telegram_id))
+
+
+def _hire(db, vacancy_id, when, recruiter_id=None):
+    """Кандидат «Отработал 7 дней» — так факт месячной задачи считает рабочий стол воронки."""
+    with db._get_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM hiring_cards")
+        phone = '7701%07d' % (int(cur.fetchone()[0]) + 1)
+        cur.execute("""
+            INSERT INTO hiring_cards (kind, phone, received_at, stage, vacancy_id, recruiter_id, hired_at, is_closed,
+                                      created_at, updated_at)
+            VALUES ('response', %s, %s, 'hired', %s, %s, %s, TRUE, %s, %s)
+        """, (phone, when, vacancy_id, recruiter_id, when, when, when))
+
+
+NONLINEAR_BODY = {
+    'department_id': IT, 'company_id': 2, 'city': 'Удаленно', 'fte_count': 1, 'desired_start': '2027-01-10',
+    'salary': 700000,
+    'portrait': {'goal': 'Платёжный модуль', 'experience': '3+ года', 'skills_hard': 'Python',
+                 'skills_soft': 'Самостоятельность', 'stop_factors': 'Нет'},
+    'selection': {'interview_stages': '2 этапа'}, 'submit': True,
+}
+
+
+def test_returned_draft_waits_for_author_until_resubmit(api):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _linear_request(api, position_id)
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))
+    card = _ok(api.as_(FOUNDER).post('/requests/%s/decision' % card['id'],
+                                     {'decision': 'return', 'comment': 'Уточните график'}))
+    # Кто вернул и зачем — в карточке; заявителю — «Вернули вам» в «Ждут вас».
+    assert card['returned_comment'] == 'Уточните график' and card['returned_by_name'] == 'Учредитель Учредителева'
+    listing = _ok(api.as_(OP_HEAD).get('/requests', group='waiting'))
+    assert [(item['id'], item['returned']) for item in listing['items']] == [(card['id'], True)]
+    assert listing['counts']['waiting'] == 1
+    # Отправил заново — отметка снята, ждёт уже согласующего.
+    card = _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))
+    assert card['returned_comment'] is None and card['returned_at'] is None
+    assert _ok(api.as_(OP_HEAD).get('/requests', group='waiting'))['counts']['waiting'] == 0
+
+
+def test_participants_open_section_and_keep_seeing_request(api, db):
+    _add_user(db, APPROVER, 'Согласующий Простой')
+    position_id = _position(api, LINEAR_POSITION)
+    # Без ролей воронки и без заявок — раздела нет.
+    assert api.as_(APPROVER).get('').status_code == 403
+    _ok(api.as_(HR_MGR).put('/requests/settings', {'routes': [{'department_id': OP, 'approver_id': APPROVER}]}))
+    # Согласующий маршрута входит в раздел: вкладка «Заявки» есть, заводить заявки — нет.
+    screen = _ok(api.as_(APPROVER).get(''))
+    assert screen['capabilities']['requests'] is True and screen['capabilities']['requests_create'] is False
+    card = _linear_request(api, position_id, observer_ids=[STRANGER])
+    card = _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))
+    assert card['current_approver_id'] == APPROVER
+    card = _ok(api.as_(APPROVER).post('/requests/%s/decision' % card['id'],
+                                      {'decision': 'return', 'comment': 'Добавьте адрес офиса'}))
+    assert APPROVER in card['participant_ids']
+    # Маршрут сменили — вернувший по-прежнему видит заявку: он в ней участвовал.
+    _ok(api.as_(HR_MGR).put('/requests/settings', {'routes': [{'department_id': OP, 'approver_id': None}]}))
+    assert _ok(api.as_(APPROVER).get('/requests/%s' % card['id']))['id'] == card['id']
+    assert [item['id'] for item in _ok(api.as_(APPROVER).get('/requests'))['items']] == [card['id']]
+    # Наблюдатель без ролей тоже входит и видит заявку, где он наблюдатель, — но не чужие.
+    assert _ok(api.as_(STRANGER).get('/requests/%s' % card['id']))['id'] == card['id']
+    other = _linear_request(api, position_id)
+    assert api.as_(STRANGER).get('/requests/%s' % other['id']).status_code == 404
+
+
+def test_pilot_bell_reaches_only_super_and_hr(api, db, monkeypatch):
+    position_id = _position(api, LINEAR_POSITION)
+    monkeypatch.setattr(access, 'PILOT', True)
+    # Суперадмин заводит заявку за отдел продаж — руководителем встаёт глава отдела, вкладки у которого нет.
+    card = _ok(api.as_(SUPER).post('/requests', {
+        'department_id': OP, 'vacancy_id': position_id, 'company_id': 1, 'city': 'Алматы', 'fte_count': 1,
+        'desired_start': '2026-12-15', 'work_address': 'Алматы, ул. Абая 1', 'submit': True}), 201)
+    assert card['manager_id'] == OP_HEAD
+    _ok(api.as_(FOUNDER).post('/requests/%s/decision' % card['id'], {'decision': 'approve'}))
+    recipients = {row[0] for row in db.all("SELECT user_id FROM hiring_notifications WHERE request_id = %s", (card['id'],))}
+    assert OP_HEAD not in recipients and {SUPER, HR_HEAD} <= recipients
+
+
+def test_staff_type_and_positions_come_from_directory(api):
+    linear_id = _position(api, LINEAR_POSITION)
+    _position(api, NONLINEAR_POSITION)
+    _position(api, dict(LINEAR_POSITION, name='Курьер', department_id=None))
+    # Тип персонала — из должности, а не из формы: от него SLA и мониторинг ЗП.
+    card = _linear_request(api, linear_id, staff_type='nonlinear')
+    assert card['staff_type'] == 'linear'
+    # Справочник формы: руководителю — должности своего отдела и общие, HR — все.
+    names = {p['name'] for p in _ok(api.as_(OP_HEAD).get('/requests/meta'))['positions']}
+    assert names == {'Менеджер по продажам', 'Курьер'}
+    assert len(_ok(api.as_(HR_MGR).get('/requests/meta'))['positions']) == 3
+    # Должность сменила тип после черновика — отправка идёт по должности (нелинейному нужны этапы интервью).
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear_id, dict(LINEAR_POSITION, staff_type='nonlinear')))
+    response = api.as_(OP_HEAD).post('/requests/%s/submit' % card['id'])
+    assert response.status_code == 400 and 'selection.interview_stages' in response.get_json()['fields']
+
+
+def test_directory_changes_are_journaled_and_new_approver_is_told(api, db):
+    position_id = _position(api, LINEAR_POSITION)
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % position_id, dict(LINEAR_POSITION, salary=320000)))
+    audit = db.all("SELECT entity, entity_id, kind, actor_id, payload FROM hrp_audit WHERE entity = 'position' ORDER BY id")
+    assert [row[:4] for row in audit] == [('position', position_id, 'created', HR_MGR),
+                                          ('position', position_id, 'saved', HR_MGR)]
+    assert audit[1][4]['changes'] == [{'field': 'salary', 'old': 300000, 'new': 320000}]
+    # Заявка ждёт учредителя; HR ставит отделу продаж директора по развитию — тот узнаёт колоколом.
+    card = _linear_request(api, position_id)
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))
+    _ok(api.as_(HR_MGR).put('/requests/settings', {'routes': [{'department_id': OP, 'approver_id': DEV_DIR}]}))
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications WHERE user_id = %s AND request_id = %s "
+                  "AND kind = 'hrp_approval'", (DEV_DIR, card['id']))[0] == 1
+    card = _ok(api.as_(DEV_DIR).get('/requests/%s' % card['id']))
+    assert card['current_approver_id'] == DEV_DIR and card['events'][-1]['kind'] == 'approver_changed'
+    route = db.one("SELECT entity_id, payload FROM hrp_audit WHERE entity = 'route'")
+    assert route[0] == OP and route[1] == {'old': None, 'new': DEV_DIR}
+    # Журнал справочников не правится и не удаляется.
+    import psycopg2
+    with pytest.raises(psycopg2.Error):
+        with db._get_cursor() as cur:
+            cur.execute("UPDATE hrp_audit SET kind = 'x'")
+    with pytest.raises(psycopg2.Error):
+        with db._get_cursor() as cur:
+            cur.execute("DELETE FROM hrp_audit")
+
+
+def test_monitoring_file_belongs_to_its_request(api):
+    position_id = _position(api, NONLINEAR_POSITION)
+    first = _ok(api.as_(IT_HEAD).post('/requests', dict(NONLINEAR_BODY, vacancy_id=position_id)), 201)
+    second = _ok(api.as_(IT_HEAD).post('/requests', dict(NONLINEAR_BODY, vacancy_id=position_id)), 201)
+    first = _ok(api.as_(HR_MGR).upload('/requests/%s/monitoring' % first['id'],
+                                       {'monitoring_min': 650000, 'monitoring_max': 850000}))
+    file_id = first['monitoring_file']['id']
+    # Файл одной заявки по ссылке другой не отдаётся.
+    assert api.as_(IT_HEAD).get('/requests/%s/files/%s' % (second['id'], file_id)).status_code == 404
+    assert HR_MGR in first['participant_ids']
+
+
+def test_monitoring_overdue_is_told_once(api, db, clock):
+    position_id = _position(api, NONLINEAR_POSITION)
+    card = _ok(api.as_(IT_HEAD).post('/requests', dict(NONLINEAR_BODY, vacancy_id=position_id)), 201)
+    assert card['monitoring_due'] == '2026-12-06'
+    clock.moment = datetime(2026, 12, 6, 9, 10)
+    assert api.hr.sla_overdue() == 0                      # в последний день срока — ещё не просрочка
+    clock.moment = datetime(2026, 12, 7, 9, 10)
+    assert api.hr.sla_overdue() == 1                      # ответственный HR он же HRD — одно сообщение
+    assert [chat for chat, _text, _markup in api.telegram] == [777002]
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications WHERE kind = 'hrp_monitoring_overdue'")[0] == 1
+    assert _ok(api.as_(HR_MGR).get('/requests/%s' % card['id']))['events'][-1]['kind'] == 'monitoring_overdue'
+    assert api.hr.sla_overdue() == 0
+
+
+# ─── Разбор очереди 1: месячная задача ───────────────────────────────────────
+
+def test_late_approval_goes_to_current_month(api, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _linear_request(api, position_id)
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))
+    clock.moment = datetime(2027, 1, 5, 11, 0)
+    card = _ok(api.as_(FOUNDER).post('/requests/%s/decision' % card['id'], {'decision': 'approve'}))
+    # SLA считается от создания (срок уже прошёл), но задача — текущего месяца, не прошедшего.
+    assert card['plan_date'] == '2026-12-17' and card['plan_month'] == '2027-01-01'
+    assert card['plan']['month'] == '2027-01-01'
+
+
+def test_cancel_recomputes_live_plan_and_reopens_by_key(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    first = _approved(api, position_id, fte_count=1)
+    clock.moment = NOW + timedelta(days=2)
+    second = _approved(api, position_id, fte_count=2)
+    plan_id = first['plan']['id']
+    assert second['plan']['id'] == plan_id
+    assert db.one("SELECT plan_fte, planned_date FROM hiring_plans WHERE id = %s", (plan_id,)) == (3, date(2026, 12, 17))
+    # Отменили заявку с ранним сроком — срок задачи по оставшейся.
+    _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % first['id'], {'reason': 'Передумали'}))
+    assert db.one("SELECT plan_fte, planned_date FROM hiring_plans WHERE id = %s", (plan_id,)) == (2, date(2026, 12, 19))
+    # Отменили последнюю — задача «Отменена»: искать больше не под что.
+    _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % second['id'], {'reason': 'Передумали'}))
+    assert db.one("SELECT status, status_reason FROM hiring_plans WHERE id = %s", (plan_id,)) == (
+        'cancelled', 'Все заявки задачи отменены')
+    # Новая заявка того же ключа и месяца — в ту же задачу, задача снова открыта.
+    third = _approved(api, position_id, fte_count=1)
+    assert third['plan']['id'] == plan_id and third['plan']['status'] == 'open'
+    # Удалить задачу, у которой были заявки, нельзя.
+    assert api.as_(HR_MGR).delete('/plans/%s' % plan_id).status_code == 409
+
+
+def test_manual_plan_does_not_duplicate_request_plan(api):
+    position_id = _position(api, LINEAR_POSITION)
+    other_id = _position(api, dict(LINEAR_POSITION, name='Оператор'))
+    _approved(api, position_id)
+    duplicate = api.as_(HR_MGR).post('/plans', {'month': '2026-12', 'vacancy_id': position_id, 'department_id': OP,
+                                                'plan_fte': 1})
+    assert duplicate.status_code == 409 and duplicate.get_json()['code'] == 'HRP_PLAN_EXISTS'
+    items = _ok(api.as_(HR_MGR).post('/plans', {'month': '2026-12', 'vacancy_id': other_id, 'department_id': OP,
+                                                'plan_fte': 1}), 201)['items']
+    manual_id = [row['id'] for row in items if row['vacancy_id'] == other_id][0]
+    moved = api.as_(HR_MGR).patch('/plans/%s' % manual_id, {'vacancy_id': position_id})
+    assert moved.status_code == 409 and moved.get_json()['code'] == 'HRP_PLAN_EXISTS'
+
+
+def test_resume_puts_approved_requests_to_work(api, db):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _approved(api, position_id)
+    plan_id = card['plan']['id']
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'paused', 'reason': 'Ждём бюджет'}))
+    # Рекрутера назначили на приостановленную задачу — заявка ждёт, но смена рекрутера уже в журнале.
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    card = _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))
+    assert card['status'] == 'approved' and card['events'][-1]['kind'] == 'recruiter_set'
+    # Тот же рекрутер второй раз — без новой записи.
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    assert db.one("SELECT COUNT(*) FROM hrp_request_events WHERE request_id = %s AND kind = 'recruiter_set'",
+                  (card['id'],))[0] == 1
+    # Возобновили — заявка «В работе».
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'open'}))
+    assert _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))['status'] == 'in_work'
+
+
+def test_settle_closes_delivered_request_and_plan(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _approved(api, position_id, fte_count=1)
+    plan_id = card['plan']['id']
+    assert api.hr.settle_plans() == 0                     # факта нет — закрывать нечего
+    _hire(db, position_id, datetime(2026, 12, 10, 12, 0))
+    clock.moment = datetime(2026, 12, 11, 0, 25)
+    assert api.hr.settle_plans() == 1
+    card = _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))
+    assert card['status'] == 'closed' and [f['status'] for f in card['fte']] == ['occupied']
+    assert db.one("SELECT status, status_reason FROM hiring_plans WHERE id = %s", (plan_id,)) == ('closed', 'План выполнен')
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications WHERE user_id = %s AND kind = 'hrp_closed'", (OP_HEAD,))[0] == 1
+    assert api.hr.settle_plans() == 0
+
+
+def test_carry_moves_each_request_with_its_own_remainder(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    first = _approved(api, position_id, fte_count=1)              # срок 17.12
+    clock.moment = NOW + timedelta(days=2)
+    second = _approved(api, position_id, fte_count=2)             # срок 19.12
+    plan_id = first['plan']['id']
+    # За декабрь вышел один человек — он закрывает заявку с ранним сроком; сверки не было — сразу перенос.
+    _hire(db, position_id, datetime(2026, 12, 20, 12, 0))
+    clock.moment = datetime(2027, 1, 1, 0, 30)
+    carried = api.hr.carry_over()
+    assert [(row['plan_id'], row['fte']) for row in carried] == [(plan_id, 2)]
+    new_plan = db.one("SELECT carried_to FROM hiring_plans WHERE id = %s", (plan_id,))[0]
+    assert db.all("SELECT request_id, kind, fte, due_date, from_plan_id FROM hiring_plan_items WHERE plan_id = %s",
+                  (new_plan,)) == [(second['id'], 'carry', 2, date(2026, 12, 19), plan_id)]
+    first = _ok(api.as_(OP_HEAD).get('/requests/%s' % first['id']))
+    assert first['status'] == 'closed' and [f['status'] for f in first['fte']] == ['occupied']
+    second = _ok(api.as_(OP_HEAD).get('/requests/%s' % second['id']))
+    assert second['status'] == 'approved' and second['plan']['id'] == new_plan and second['plan']['plan_fte'] == 2
+    assert second['events'][-1]['payload']['fte'] == 2
+    # Отмена перенесённой заявки гасит строку живой задачи, декабрь остаётся историей.
+    _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % second['id'], {'reason': 'Закрыли направление'}))
+    assert float(db.one("SELECT plan_fte FROM hiring_plans WHERE id = %s", (plan_id,))[0]) == 3
+    assert db.one("SELECT plan_fte, status FROM hiring_plans WHERE id = %s", (new_plan,)) == (0, 'cancelled')
+
+
+# ─── Разбор 2: факт, отмена, перенос, доступ стороны заявителя ───────────────
+
+def test_closed_request_keeps_its_hire_when_earlier_request_comes_late(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    clock.moment = datetime(2026, 12, 1, 10, 0)
+    early = _linear_request(api, position_id, fte_count=1)          # создана 01.12 — срок 15.12
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % early['id']))
+    clock.moment = NOW
+    late = _approved(api, position_id, fte_count=1)                 # 03.12 — срок 17.12
+    plan_id = late['plan']['id']
+    _hire(db, position_id, datetime(2026, 12, 8, 12, 0))
+    clock.moment = datetime(2026, 12, 9, 0, 25)
+    assert api.hr.settle_plans() == 1
+    assert db.one("SELECT status FROM hiring_plans WHERE id = %s", (plan_id,))[0] == 'closed'
+    # Заявку с более ранним сроком утвердили позже: задача открыта снова, но вышедший уже занят прежней заявкой.
+    clock.moment = datetime(2026, 12, 12, 11, 0)
+    early = _ok(api.as_(FOUNDER).post('/requests/%s/decision' % early['id'], {'decision': 'approve'}))
+    assert early['plan']['id'] == plan_id and early['plan']['status'] == 'open'
+    clock.moment = datetime(2026, 12, 13, 0, 25)
+    assert api.hr.settle_plans() == 0
+    assert _ok(api.as_(OP_HEAD).get('/requests/%s' % early['id']))['status'] == 'approved'
+    # В январь едет только она — без строки «ничьего» остатка.
+    clock.moment = datetime(2027, 1, 1, 0, 30)
+    api.hr.carry_over()
+    new_plan = db.one("SELECT carried_to FROM hiring_plans WHERE id = %s", (plan_id,))[0]
+    assert db.all("SELECT request_id, fte FROM hiring_plan_items WHERE plan_id = %s", (new_plan,)) == [(early['id'], 1)]
+
+
+def test_reopened_plan_takes_the_new_deadline(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    first = _approved(api, position_id, fte_count=1)                # срок 17.12
+    plan_id = first['plan']['id']
+    _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % first['id'], {'reason': 'Передумали'}))
+    with db._get_cursor() as cur:                                   # о просрочке прежнего срока уже сообщали
+        cur.execute("UPDATE hiring_plans SET sla_notified_at = %s WHERE id = %s", (datetime(2026, 12, 18, 9, 10), plan_id))
+    clock.moment = datetime(2026, 12, 10, 10, 0)
+    second = _approved(api, position_id, fte_count=1)               # срок 24.12
+    assert second['plan']['id'] == plan_id
+    assert db.one("SELECT planned_date, sla_notified_at, status FROM hiring_plans WHERE id = %s", (plan_id,)) == (
+        date(2026, 12, 24), None, 'open')
+    clock.moment = datetime(2026, 12, 18, 9, 10)
+    assert api.hr.sla_overdue() == 0                                # по чужому сроку тревоги нет
+    clock.moment = datetime(2026, 12, 25, 9, 10)
+    assert api.hr.sla_overdue() == 1                                # по своему — есть (HRD)
+
+
+def test_cancel_keeps_the_hire_of_a_partly_filled_request(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    first = _approved(api, position_id, fte_count=2)                # срок 17.12
+    clock.moment = NOW + timedelta(days=2)
+    second = _approved(api, position_id, fte_count=1)               # срок 19.12
+    plan_id = first['plan']['id']
+    _hire(db, position_id, datetime(2026, 12, 5, 12, 0))
+    clock.moment = datetime(2026, 12, 8, 11, 0)
+    first = _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % first['id'], {'reason': 'Сократили план'}))
+    # Вышедший остаётся на штатной единице отменённой заявки и в плане задачи; гаснет только незанятое.
+    assert sorted(f['status'] for f in first['fte']) == ['closed', 'occupied']
+    assert db.one("SELECT fte, cancelled_at FROM hiring_plan_items WHERE request_id = %s", (first['id'],)) == (1, None)
+    assert db.one("SELECT plan_fte, planned_date FROM hiring_plans WHERE id = %s", (plan_id,)) == (2, date(2026, 12, 19))
+    # Его найм не достаётся второй заявке.
+    clock.moment = datetime(2026, 12, 9, 0, 25)
+    assert api.hr.settle_plans() == 0
+    assert _ok(api.as_(OP_HEAD).get('/requests/%s' % second['id']))['status'] == 'approved'
+
+
+def test_late_carry_lands_in_the_current_month(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    clock.moment = datetime(2026, 11, 3, 10, 0)
+    card = _approved(api, position_id, fte_count=1)
+    plan_id = card['plan']['id']
+    assert card['plan']['month'] == '2026-11-01'
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'paused', 'reason': 'Ждём бюджет'}))
+    clock.moment = datetime(2026, 12, 1, 0, 25)
+    assert api.hr.carry_over() == []                                # на паузе не переносится
+    clock.moment = datetime(2027, 1, 10, 12, 0)
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'open'}))
+    clock.moment = datetime(2027, 1, 11, 0, 25)
+    assert [row['fte'] for row in api.hr.carry_over()] == [1]
+    target = db.one("SELECT carried_to FROM hiring_plans WHERE id = %s", (plan_id,))[0]
+    # Остаток — в январь, а не в уже подведённый декабрь.
+    assert db.one("SELECT month FROM hiring_plans WHERE id = %s", (target,))[0] == date(2027, 1, 1)
+
+
+def test_author_side_and_observers_keep_access(api, db):
+    _add_user(db, APPROVER, 'Руководитель Назначенный')
+    position_id = _position(api, LINEAR_POSITION)
+    # Суперадмин заводит заявку и ставит руководителем не главу отдела (право HR и суперадмина).
+    card = _ok(api.as_(SUPER).post('/requests', {
+        'department_id': OP, 'vacancy_id': position_id, 'company_id': 1, 'city': 'Алматы', 'fte_count': 1,
+        'desired_start': '2026-12-15', 'work_address': 'Алматы, ул. Абая 1', 'manager_id': APPROVER, 'submit': True}), 201)
+    assert card['manager_id'] == APPROVER
+    _ok(api.as_(FOUNDER).post('/requests/%s/decision' % card['id'], {'decision': 'return', 'comment': 'Добавьте график'}))
+    # Вернули — ждёт и его: он входит в раздел, видит «Вернули вам» и открывает заявку.
+    assert api.as_(APPROVER).get('').status_code == 200
+    listing = _ok(api.as_(APPROVER).get('/requests', group='waiting'))
+    assert [(item['id'], item['returned']) for item in listing['items']] == [(card['id'], True)]
+    assert _ok(api.as_(APPROVER).get('/requests/%s' % card['id']))['actions'][:2] == ['edit', 'submit']
+    # Наблюдатель открывает заявку и после её отмены — колокол об отмене ведёт в неё.
+    observed = _linear_request(api, position_id, observer_ids=[STRANGER])
+    _ok(api.as_(HR_MGR).post('/requests/%s/cancel' % observed['id'], {'reason': 'Не нужна'}))
+    assert api.as_(STRANGER).get('').status_code == 200
+    assert _ok(api.as_(STRANGER).get('/requests/%s' % observed['id']))['status'] == 'cancelled'
+
+
+def test_cancelled_manual_plan_is_not_revived(api, db):
+    position_id = _position(api, LINEAR_POSITION)
+    items = _ok(api.as_(HR_MGR).post('/plans', {'month': '2026-12', 'vacancy_id': position_id, 'department_id': OP,
+                                                'plan_fte': 5}), 201)['items']
+    manual_id = [row['id'] for row in items if row['vacancy_id'] == position_id][0]
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % manual_id, {'status': 'cancelled', 'reason': 'Набор отменили'}))
+    card = _approved(api, position_id)
+    assert card['plan']['id'] != manual_id and card['plan']['plan_fte'] == 2
+    assert db.one("SELECT status, status_reason, plan_fte FROM hiring_plans WHERE id = %s", (manual_id,)) == (
+        'cancelled', 'Набор отменили', 5)
+
+
+def test_absorbed_manual_plan_can_drop_its_manual_part(api, db):
+    position_id = _position(api, LINEAR_POSITION)
+    items = _ok(api.as_(HR_MGR).post('/plans', {'month': '2026-12', 'vacancy_id': position_id, 'department_id': OP,
+                                                'plan_fte': 5}), 201)['items']
+    manual_id = [row['id'] for row in items if row['vacancy_id'] == position_id][0]
+    card = _approved(api, position_id)                              # заявка легла в ту же задачу: 5 + 2
+    assert card['plan']['id'] == manual_id and card['plan']['plan_fte'] == 7
+    raised = api.as_(HR_MGR).patch('/plans/%s' % manual_id, {'plan_fte': 8})
+    assert raised.status_code == 409 and raised.get_json()['code'] == 'HRP_PLAN_FTE_LOCKED'
+    below = api.as_(HR_MGR).patch('/plans/%s' % manual_id, {'plan_fte': 1})
+    assert below.status_code == 409 and below.get_json()['code'] == 'HRP_PLAN_BELOW_REQUESTS'
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % manual_id, {'plan_fte': 2}))
+    assert float(db.one("SELECT plan_fte FROM hiring_plans WHERE id = %s", (manual_id,))[0]) == 2

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Ban, Check, Download, FileUp, Loader2, Paperclip, Pencil, Repeat, Send, TrendingUp, Undo2 } from 'lucide-react';
 import { IosModal, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
+import useIsMobileShell from '../common/useIsMobileShell';
 import { Loading } from '../hr_office/hrUi';
 import { saveBlob } from '../fixed_assets/fixedAssetsMeta';
 import {
@@ -32,6 +33,7 @@ const yes = (value) => (value === true ? 'Да' : value === false ? 'Нет' : '
 const CONTRACT_SHORT = { of: 'ТД', gph: 'ГПХ', smz: 'СМЗ' };
 
 export default function RequestSheet({ open, requestId, api, toast, meta, onClose, onChanged, onEdit }) {
+    const narrow = useIsMobileShell();
     const [card, setCard] = useState(null);
     const [loadError, setLoadError] = useState('');
     const [tab, setTab] = useState('request');
@@ -74,8 +76,9 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const submit = () => act('submit', () => api.post(`/requests/${requestId}/submit`)).then((data) => {
         if (data) toast('Заявка отправлена на согласование', 'success');
     });
+    const DECISION_TOASTS = { approve: 'Решение принято', return: 'Заявка вернулась к заявителю', reject: 'Заявка отклонена' };
     const decide = (decision) => act(decision, () => api.post(`/requests/${requestId}/decision`, { decision, comment }))
-        .then((data) => { if (data) toast(decision === 'approve' ? 'Решение принято' : 'Заявка вернулась к заявителю', 'success'); });
+        .then((data) => { if (data) toast(DECISION_TOASTS[decision] || 'Готово', 'success'); });
     const cancel = () => act('cancel', () => api.post(`/requests/${requestId}/cancel`, { reason: comment }))
         .then((data) => { if (data) toast('Заявка отменена', 'success'); });
     const attachMonitoring = () => act('monitoring', () => {
@@ -140,7 +143,7 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
             buttons.push(<button key="monitoring" type="button" className={iosBtnPrimary} onClick={() => startMode('monitoring')}><Paperclip size={15} /> Приложить мониторинг</button>);
         } else if (actions.includes('submit')) {
             if (problemCount) {
-                buttons.push(<button key="fill" type="button" className={iosBtnPrimary} onClick={() => onEdit(card)}><Pencil size={15} /> Заполнить заявку</button>);
+                buttons.push(<button key="fill" type="button" className={iosBtnPrimary} onClick={() => onEdit(card, true)}><Pencil size={15} /> Заполнить заявку</button>);
             } else {
                 buttons.push(<button key="edit" type="button" className={iosBtnSecondary} onClick={() => onEdit(card)}><Pencil size={15} /> Изменить</button>);
                 buttons.push(<button key="submit" type="button" className={iosBtnPrimary} onClick={submit} disabled={Boolean(busy)}>{spinner('submit') || <Send size={15} />} На согласование</button>);
@@ -161,6 +164,11 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const selection = card.selection || {};
     const portraitRows = PORTRAIT_FIELDS.filter((field) => portrait[field.key]);
     const plan = card.plan;
+    const meId = meta?.me?.id;
+    const approverIsMe = Boolean(meId) && Number(card.current_approver_id) === Number(meId);
+    /* На телефоне у нелинейной заявки семь шагов: подписи не помещаются — подписан только текущий шаг. */
+    const steps = trackSteps(card.track || []).map((step) => (narrow && !['current', 'stopped'].includes(step.state)
+        ? { ...step, code: `${step.code}-x`, label: '' } : step));
 
     return (
         <IosModal open={open} onClose={onClose} onBack={mode ? back : null} maxWidth="max-w-2xl" footer={footer} sizeKey={mode || 'card'}
@@ -214,11 +222,18 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                             </div>
                             <div className="truncate text-[13px] text-slate-500">
                                 {[REASON_LABELS[card.reason], card.fte_count ? `${fteText(card.fte_count)} FTE` : null,
-                                    card.status === 'approval' && card.current_approver_name ? `у ${card.current_approver_name}` : null].filter(Boolean).join(' · ')}
+                                    card.status === 'approval' && card.current_approver_name && !approverIsMe
+                                        ? `у ${card.current_approver_name}` : null].filter(Boolean).join(' · ')}
                             </div>
                         </div>
                     </div>
-                    <Stepper steps={trackSteps(card.track || [])} />
+                    <Stepper steps={steps} />
+                    {card.status === 'draft' && card.returned_comment && (
+                        <div className="rounded-xl bg-amber-50 px-3.5 py-2.5 text-[13px] leading-snug text-amber-800">
+                            <span className="font-semibold">Вернули на доработку{card.returned_by_name ? ` · ${card.returned_by_name}` : ''}: </span>
+                            {card.returned_comment}
+                        </div>
+                    )}
                     {card.status === 'draft' && problemCount > 0 && (
                         <Footnote>Перед отправкой осталось заполнить полей: {problemCount}.</Footnote>
                     )}
