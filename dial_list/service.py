@@ -147,6 +147,7 @@ from . import pay
 from . import pins
 from . import sign_report
 from . import signing
+from . import driver_accounts
 from .activation_check import TRIPS_RECHECK_MINUTES, ActivationChecker
 from .sign_check import IN_FLIGHT_STATES, SignChecker
 from .trips_check import TripChecker
@@ -1159,13 +1160,11 @@ def driver_label(month_first_order_at, last_order_before_at, checked_at, now=Non
 
 
 def driver_profile_url(driver_id):
-    """Ссылка на водителя в админке TEZ APP: шаблон из окружения и id водителя; нет — ''."""
-    driver_id = str(driver_id or "").strip()
-    template = (os.getenv(DRIVER_URL_TEMPLATE_ENV) or "").strip()
-    if not driver_id or not template or "{driver_id}" not in template:
-        return ""
-    from urllib.parse import quote
-    return template.replace("{driver_id}", quote(driver_id, safe=""))
+    """Ссылка на аккаунт водителя (или клиента) в админке TEZ APP; нет — ''. driver_id у Тез — ID из TEZ APP:
+    «123» — водитель, «client:456» — у номера только аккаунт клиента (driver_accounts.py, задача #469, п. 4). Адрес —
+    админка TEZ APP (TEZ_ADMIN_URL, по умолчанию https://admin.tezapp.org), прежний шаблон из окружения
+    (TEZ_DRIVER_ADMIN_URL_TEMPLATE) по-прежнему главнее для водителя. ID Яндекса «Активации» ссылкой не станет."""
+    return driver_accounts.profile_url(driver_id, os.getenv(DRIVER_URL_TEMPLATE_ENV) or "")
 
 
 def registration_label(registered_at, account_checked_at):
@@ -2137,7 +2136,8 @@ class DialListService:
 
     def __init__(self, db, client_factory=None, sign_checker=None, calls_submit=None, trip_checker=None,
                  trips_fetch=None, trips_configured=None, wa_client_factory=None, telegram_send=None,
-                 wa_employee_refresh=None, wa_spawn=None, activation_checker=None):
+                 wa_employee_refresh=None, wa_spawn=None, activation_checker=None, tez_accounts_lookup=None,
+                 tez_accounts_configured=None, account_resolver=None):
         self.db = db
         # Отчёт о подписании в группы (19.10.2026): telegram_send(chat_id, png) -> (result, error);
         # не передан — бот портала (crm.transport). Рассылка — свой поток, одна за раз.
@@ -2156,6 +2156,10 @@ class DialListService:
         # APP (trips_fetch) и клиент ChatApp (wa_client_factory) приходят из bot_schedule2: пакет
         # tez разделу не зависимость. Не переданы — проверки поездок и WhatsApp нет (fail-open).
         self.trip_checker = trip_checker or TripChecker(db, fetch=trips_fetch, configured=trips_configured)
+        # Аккаунт водителя Тез в TEZ APP для перехода «Профиль» в админку (задача #469, п. 4) — свой поток
+        # (driver_accounts.py); поиск по номеру (tez_accounts_lookup) приходит из bot_schedule2, как trips_fetch.
+        self.account_resolver = account_resolver or driver_accounts.AccountResolver(
+            db, lookup=tez_accounts_lookup, configured=tez_accounts_configured)
         # «Активация водителей» (26.11.2026): поездки в CRM и провайдер ЭДО в кабинете Fleet — свой поток
         # (activation_check.py); правило успешки — то же SignChecker.
         self.activation_checker = activation_checker or ActivationChecker(db, successes=self.sign_checker)
@@ -10779,8 +10783,20 @@ class DialListService:
 
     # ------------------------------------------------------------ поездки (TEZ APP)
     def request_trip_check(self, reason=""):
-        """Прогон проверки поездок в своём потоке (планировщик, загрузка базы Тез)."""
+        """Прогон проверки поездок в своём потоке (планировщик, загрузка базы Тез). Тем же поводом — поиск
+        аккаунтов TEZ APP для «Профиля» (задача #469, п. 4): у него свой поток, друг друга они не ждут."""
+        try:
+            self.account_resolver.request(reason)
+        except Exception:
+            log.exception("dial_list: поиск аккаунтов TEZ APP не поставлен (%s)", reason)
         return self.trip_checker.request(reason)
+
+    def _prioritize_accounts(self, lead_ids, reason="выдача пачки"):
+        """Водителей без аккаунта TEZ APP — первыми в поиск (driver_accounts.py). Сбой не мешает выдаче и звонку."""
+        try:
+            self.account_resolver.prioritize(lead_ids, reason=reason)
+        except Exception:
+            log.exception("dial_list: срочный поиск аккаунтов TEZ APP не поставлен")
 
     def _precheck_trips(self, ctx):
         """Перед выдачей пачки Тез — свежая проверка поездок тех, кто в неё попадёт (с запасом):
@@ -10792,6 +10808,8 @@ class DialListService:
                 ctx["department_id"], settings["_period"], settings["retry_after_hours"], settings["max_attempts"],
                 ctx["user_id"], ctx["user_id"], size + max(5, size // 2)))
             ids = [str(r[0]) for r in cur.fetchall()]
+        # Аккаунты TEZ APP тех, кого сейчас выдадут, — первыми в очередь поиска (не ждём: «Профиль» нужен к итогу).
+        self._prioritize_accounts(ids)
         summary = self.trip_checker.check_now(ids, fresh_minutes=TRIP_PRECHECK_FRESH_MINUTES,
                                               timeout=TRIP_PRECHECK_TIMEOUT_SEC, budget_sec=TRIP_PRECHECK_BUDGET_SEC)
         if summary.get("checked") or summary.get("stopped"):
@@ -10811,6 +10829,7 @@ class DialListService:
             row = cur.fetchone()
         if not row:
             return None
+        self._prioritize_accounts([str(row[0])], reason="звонок")
         return self.trip_checker.check_now([str(row[0])], fresh_minutes=TRIP_CALL_FRESH_MINUTES,
                                            timeout=TRIP_CALL_TIMEOUT_SEC, budget_sec=TRIP_CALL_TIMEOUT_SEC)
 

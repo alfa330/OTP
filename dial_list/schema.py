@@ -701,6 +701,13 @@ DDL = [
         PRIMARY KEY (attempt_id, group_key)
     )
     """,
+    # Аккаунт водителя Тез в TEZ APP для перехода «Профиль» в админку (задача #469, п. 4, driver_accounts.py): ID пишется
+    # в driver_id («123» — водитель, «client:456» — клиент), здесь — когда TEZ APP спрашивали и почему не ответил.
+    #   tez_account_checked_at   NULL — не спрашивали; ответ «аккаунта нет» переспрашивается через неделю
+    #   tez_account_error        сбой последнего запроса ('' — ответил); со сбоем — переспрос через час
+    # Индекса по отметке нет — по той же причине, что у trip_checked_at (см. ниже про HOT-обновления).
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS tez_account_checked_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS tez_account_error TEXT NOT NULL DEFAULT ''",
     # Индексов по отметкам проверок (sign_checked_at, trip_checked_at) нет НАМЕРЕННО.
     # Отметку пишет каждая проверка подписи и поездок — у каждого неподписавшего раз в
     # час-три, ~100 тыс. обновлений в сутки. Пока отметка стояла в индексе, обновление было

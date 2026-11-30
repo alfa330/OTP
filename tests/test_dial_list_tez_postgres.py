@@ -386,6 +386,102 @@ def test_driver_card_shows_city_from_the_file_and_tez_app_account(env):
     assert (active["driver"]["city"], active["driver"]["registration_label"]) == ('Алматы', 'Зарегистрирован 01.02.2026')
 
 
+class _TezAccounts:
+    """accounts/lookup TEZ APP без сети: answers — номер → список аккаунтов или {'ok': False, 'error': …}."""
+
+    def __init__(self):
+        self.answers, self.asked = {}, []
+
+    def __call__(self, phone):
+        self.asked.append(phone)
+        answer = self.answers.get(phone, [])
+        if isinstance(answer, dict):
+            return answer
+        return {'ok': True, 'error': None, 'accounts': answer}
+
+
+def _resolver(env):
+    from dial_list import driver_accounts
+    lookup = _TezAccounts()
+    env.svc.account_resolver = driver_accounts.AccountResolver(env.db, lookup=lookup, configured=lambda: True,
+                                                            sleep=lambda _s: None)
+    return lookup
+
+
+def test_tez_app_account_opens_the_driver_or_client_in_the_admin(env, monkeypatch):
+    """#469, п. 4: «переход из карточки контакта в iCorePhone в соответствующий аккаунт водителя или клиента в
+    админ-панели. Сейчас переход не работает» — ID в файлах базы нет, шаблона ссылки на проде нет. Теперь ID
+    берётся у TEZ APP по номеру; ссылка — в строке пачки (окно итога телефона) и в идущем звонке."""
+    monkeypatch.delenv('TEZ_ADMIN_URL', raising=False)
+    monkeypatch.delenv(dial_service.DRIVER_URL_TEMPLATE_ENV, raising=False)
+    env.enroll()
+    ids = env.leads(4)
+    lookup = _resolver(env)
+    lookup.answers = {
+        '77010000001': [{'kind': 'client', 'tez_id': 9, 'matched_by': 'phone', 'deleted_at': None},
+                        {'kind': 'driver', 'tez_id': 123, 'matched_by': 'phone', 'deleted_at': None}],
+        '77010000002': [{'kind': 'client', 'tez_id': 456, 'matched_by': 'phone', 'deleted_at': None}],
+        '77010000003': [],
+        '77010000004': {'ok': False, 'error': 'TEZ APP не отвечает', 'accounts': []},
+    }
+    summary = env.svc.account_resolver.run(reason='тест')
+    assert (summary["checked"], summary["found"], summary["clients"], summary["missing"], summary["errors"]) == (
+        3, 2, 1, 1, 1)
+    # Чужой отдел (удалённый КЦ) TEZ APP не спрошен.
+    assert sorted(lookup.asked) == ['77010000001', '77010000002', '77010000003', '77010000004']
+    stored = dict(env.q("SELECT phone_norm, driver_id FROM dial_list_leads WHERE department_id = %s", (TEZ,)))
+    assert stored == {'77010000001': '123', '77010000002': 'client:456', '77010000003': '', '77010000004': ''}
+    assert env.one("SELECT tez_account_error FROM dial_list_leads WHERE phone_norm = '77010000004'")[0] == \
+        'TEZ APP не отвечает'
+    items = {i["lead_id"]: i for i in env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"]}
+    assert items[ids['77010000001']]["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/drivers/123'
+    assert items[ids['77010000002']]["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/clients/456'
+    assert items[ids['77010000003']]["driver"]["profile_url"] == ''
+    # Идущий звонок несёт ту же ссылку (окно итога открывается во время разговора).
+    asg = env.one("SELECT id FROM dial_list_assignments WHERE lead_id = %s", (ids['77010000001'],))[0]
+    env.svc.start_call(OPERATOR, asg, operator_status='outbound')
+    active = env.svc.get_state(OPERATOR, phone_version=GUARDED)["active_attempt"]
+    assert active["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/drivers/123'
+    # Журнал руководителя — та же ссылка.
+    journal = {r["id"]: r for r in env.svc.leads_journal(TEZ)["items"]}
+    assert journal[ids['77010000002']]["profile_url"] == 'https://admin.tezapp.org/admin/clients/456'
+    assert journal[ids['77010000003']]["profile_url"] == ''
+
+
+def test_tez_app_account_is_asked_again_only_when_due(env):
+    """Найденный ID не переспрашивается; «аккаунта нет» — через неделю; сбой — через час. Срочный поиск
+    перед выдачей спрашивает только своих и не обходит базу."""
+    from dial_list import driver_accounts
+    env.enroll()
+    ids = env.leads(3)
+    lookup = _resolver(env)
+    lookup.answers = {'77010000001': [{'kind': 'driver', 'tez_id': 5, 'matched_by': 'phone', 'deleted_at': None}],
+                      '77010000003': {'ok': False, 'error': 'TEZ APP не отвечает'}}
+    env.svc.account_resolver.run(reason='тест')
+    assert len(lookup.asked) == 3
+    env.svc.account_resolver.run(reason='тест')
+    assert len(lookup.asked) == 3
+    # Сбой старше часа и «нет аккаунта» старше недели — снова к TEZ APP; найденный — нет.
+    env.q("UPDATE dial_list_leads SET tez_account_checked_at = tez_account_checked_at - interval '61 minutes'")
+    env.svc.account_resolver.run(reason='тест')
+    assert lookup.asked[3:] == ['77010000003']
+    env.q("UPDATE dial_list_leads SET tez_account_checked_at = tez_account_checked_at - interval '7 days'")
+    env.svc.account_resolver.run(reason='тест')
+    assert sorted(lookup.asked[4:]) == ['77010000002', '77010000003']
+    # Срочный поиск: только названные, без обхода базы.
+    env.q("UPDATE dial_list_leads SET tez_account_checked_at = NULL WHERE driver_id = ''")
+    asked = len(lookup.asked)
+    env.svc.account_resolver._priority = [ids['77010000002']]
+    summary = env.svc.account_resolver.run(reason='выдача пачки', full=False)
+    assert (summary["checked"], lookup.asked[asked:]) == (1, ['77010000002'])
+    # Пять сбоев подряд — TEZ APP лежит, прогон останавливается.
+    env.leads(6, start=10)
+    lookup.answers = {f'7701000{i:04d}': {'ok': False, 'error': 'нет связи'} for i in range(1, 20)}
+    env.q("UPDATE dial_list_leads SET tez_account_checked_at = NULL WHERE driver_id = ''")
+    summary = env.svc.account_resolver.run(reason='тест')
+    assert (summary["errors"], summary["stopped"]) == (driver_accounts.MAX_ERRORS_IN_ROW, 'tez_app_unavailable')
+
+
 # ── автоцикл ─────────────────────────────────────────────────────────────────
 
 def test_auto_loop_calls_in_order_waits_for_retries_and_reports_empty(env, settle_now, monkeypatch):

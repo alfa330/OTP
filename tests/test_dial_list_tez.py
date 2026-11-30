@@ -371,10 +371,25 @@ class OperatorRoutesTests(unittest.TestCase):
                    encoding='utf-8').read()
         self.assertLess(src.index('def _dial_list_wa_employee_refresh():'),
                         src.index('_dial_list_bp = build_dial_list_blueprint('))
-        self.assertIn('wa_employee_refresh=_dial_list_wa_employee_refresh),', src)
+        self.assertIn('wa_employee_refresh=_dial_list_wa_employee_refresh,', src)
         body = src[src.index('def _dial_list_wa_employee_refresh():'):src.index('def _dial_list_tez_leads_mirror(')]
         self.assertIn('db.sync_chatapp_employees(client.list_employees(company_id))', body)
         self.assertIn('return _chatapp_automatch_authors()', body)
+
+    def test_tez_app_accounts_lookup_is_wired_and_defined_before_the_service_is_built(self):
+        """#469, п. 4: поиск аккаунтов TEZ APP для «Профиля» — клиент карточки клиента ТП, объявлен до сборки
+        раздела и передан сервису (без него ссылки в админку так и не появились бы)."""
+        src = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'bot_schedule2.py'),
+                   encoding='utf-8').read()
+        built = src.index('_dial_list_bp = build_dial_list_blueprint(')
+        self.assertLess(src.index('def _dial_list_tez_accounts_lookup(phone):'), built)
+        self.assertLess(src.index('def _dial_list_tez_accounts_configured():'), built)
+        self.assertIn('tez_accounts_lookup=_dial_list_tez_accounts_lookup,', src[built:])
+        self.assertIn('tez_accounts_configured=_dial_list_tez_accounts_configured)', src[built:])
+        body = src[src.index('def _dial_list_tez_accounts():'):src.index('def _dial_list_wa_client_factory():')]
+        self.assertIn('from client_cards.tez import TezAccounts', body)
+        self.assertIn('.by_phone(', body)
+        self.assertIn('== SOURCE_ACCOUNTS', body)
 
     def test_wa_responsible_runs_off_the_request_thread_by_default(self):
         """Назначение ответственного не задерживает ответ телефону: без подмены — свой поток-демон."""

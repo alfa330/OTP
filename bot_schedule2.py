@@ -56810,6 +56810,30 @@ def _dial_list_trips_fetch(phones, month, timeout=None):
     return client.fetch_first_orders(phones, month=month)
 
 
+_dial_list_tez_accounts_client = None
+
+
+def _dial_list_tez_accounts():
+    """Клиент поиска аккаунтов TEZ APP для автообзвона Тез (тот же, что у «Карточки клиента» ТП): по номеру
+    водителя — ID аккаунта для перехода «Профиль» в админку (задача #469, п. 4, dial_list/driver_accounts.py)."""
+    global _dial_list_tez_accounts_client
+    if _dial_list_tez_accounts_client is None:
+        from client_cards.tez import TezAccounts
+        _dial_list_tez_accounts_client = TezAccounts()
+    return _dial_list_tez_accounts_client
+
+
+def _dial_list_tez_accounts_configured():
+    """Поиск аккаунтов включён и токен задан: иначе ID не узнать (первые заказы ID не отдают)."""
+    from client_cards.tez import SOURCE_ACCOUNTS
+    return _dial_list_tez_accounts().source() == SOURCE_ACCOUNTS
+
+
+def _dial_list_tez_accounts_lookup(phone):
+    """Аккаунты TEZ APP на номере водителя: {'ok', 'error', 'accounts'} (client_cards.tez.TezAccounts.by_phone)."""
+    return _dial_list_tez_accounts().by_phone(str(phone or ''))
+
+
 def _dial_list_wa_client_factory():
     """Фабрика клиента ChatApp для шаблонов WhatsApp автообзвона Тез или None — доступы ChatApp
     не заданы (тогда WhatsApp в карточке выключен). Пара токенов — в БД, как у сбора чатов:
@@ -56924,7 +56948,9 @@ try:
         service=DialListService(db, trips_fetch=_dial_list_trips_fetch,
                                 trips_configured=_dial_list_trips_configured,
                                 wa_client_factory=_dial_list_wa_client_factory(),
-                                wa_employee_refresh=_dial_list_wa_employee_refresh),
+                                wa_employee_refresh=_dial_list_wa_employee_refresh,
+                                tez_accounts_lookup=_dial_list_tez_accounts_lookup,
+                                tez_accounts_configured=_dial_list_tez_accounts_configured),
         tez_leads_mirror=_dial_list_tez_leads_mirror,
         # Телефон автообзвона Тез закрыт до QR (владелец 06.11.2026): номера и база водителей — только
         # сессии телефона, которую подтвердил руководитель сканом в «QR доступ».
