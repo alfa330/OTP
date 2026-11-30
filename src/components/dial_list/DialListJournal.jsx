@@ -880,6 +880,110 @@ const NoteSection = ({ lead, canEdit, busy, draft, setDraft, onSave }) => {
     );
 };
 
+/* Дополнительные номера водителя Тез (задача #469, п. 5): водитель работает и с другого номера — его заказы с
+   любого из номеров засчитываются оператору, а водитель остаётся одной строкой. Номера — хвостом, как основной;
+   добавить и убрать может руководитель, оператор добавляет своему водителю в iCORE Phone. Номер в поле —
+   любым видом: сервер приводит его к +7 и сам проверяет, что он не основной и не другого водителя базы. */
+const PHONE_DIGITS_MIN = 10;
+const phoneDigits = (s) => String(s || '').replace(/\D/g, '');
+
+const ExtraPhonesSection = ({ phones, canEdit, busy, onAdd, onRemove }) => {
+    const [draft, setDraft] = useState(null); // null — поле закрыто
+    const [removing, setRemoving] = useState(null); // id номера, который подтверждают убрать
+    const list = Array.isArray(phones) ? phones : [];
+    if (!canEdit && !list.length) return null;
+    const full = list.length >= 5;
+    const ready = draft !== null && phoneDigits(draft).length >= PHONE_DIGITS_MIN && !busy;
+    const add = async () => {
+        if (!ready) return;
+        if (await onAdd(draft.trim())) setDraft(null);
+    };
+    return (
+        <section className="space-y-1.5">
+            <div className="flex items-center gap-1.5">
+                <span className={iosGroupLabel}>Другие номера</span>
+                <IosHint text="Водитель работает и с этих номеров: заказы с любого из них засчитываются оператору, водитель остаётся одной строкой. Оператор добавляет номер своему водителю в iCORE Phone." />
+            </div>
+            <div className={`${iosCard} overflow-hidden`}>
+                {list.length > 0 && (
+                    <div className="ml-4 divide-y divide-slate-100">
+                        {list.map((p) => (
+                            <div key={p.id} className="flex items-center gap-3 py-2.5 pr-3">
+                                <div className="min-w-0 flex-1">
+                                    <div className="text-[13.5px] tabular-nums text-slate-900">{p.phone}</div>
+                                    <div className="truncate text-[12px] text-slate-400">
+                                        {[p.added_by, fmtDate(p.added_at)].filter(Boolean).join(' · ')}
+                                    </div>
+                                </div>
+                                {canEdit && (removing === p.id ? (
+                                    <div className="flex shrink-0 items-center gap-1.5">
+                                        <button type="button" onClick={() => setRemoving(null)} className={iosBtnGhost}>Отмена</button>
+                                        <button
+                                            type="button"
+                                            disabled={busy}
+                                            onClick={async () => { if (await onRemove(p.id)) setRemoving(null); }}
+                                            className={BTN_DANGER_GHOST}
+                                        >
+                                            {busy && <Loader2 size={13} className="animate-spin" />}
+                                            Убрать
+                                        </button>
+                                    </div>
+                                ) : (
+                                    <button
+                                        type="button"
+                                        onClick={() => setRemoving(p.id)}
+                                        aria-label={`Убрать номер ${p.phone}`}
+                                        className="grid h-7 w-7 shrink-0 place-items-center rounded-full text-slate-400 transition hover:bg-slate-100 hover:text-slate-600"
+                                    >
+                                        <X size={15} />
+                                    </button>
+                                ))}
+                            </div>
+                        ))}
+                    </div>
+                )}
+                {canEdit && (draft !== null ? (
+                    <div className={`p-3 ${list.length ? 'border-t border-slate-100' : ''}`}>
+                        <input
+                            value={draft}
+                            onChange={(e) => setDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') add();
+                                if (e.key === 'Escape') setDraft(null);
+                            }}
+                            data-own-escape
+                            inputMode="tel"
+                            maxLength={24}
+                            autoFocus
+                            placeholder="+7 700 000 00 00"
+                            className={`${iosInput} tabular-nums`}
+                        />
+                        <div className="mt-2 flex items-center justify-end gap-2">
+                            <button type="button" onClick={() => setDraft(null)} className={iosBtnGhost}>Отмена</button>
+                            <button type="button" onClick={add} disabled={!ready} className={iosBtnPrimary}>
+                                {busy && <Loader2 size={13} className="animate-spin" />}
+                                Добавить
+                            </button>
+                        </div>
+                    </div>
+                ) : full ? (
+                    <div className={`px-4 py-2.5 text-[12.5px] text-slate-400 ${list.length ? 'border-t border-slate-100' : ''}`}>
+                        Больше пяти номеров не добавить
+                    </div>
+                ) : (
+                    <button
+                        type="button"
+                        onClick={() => setDraft('')}
+                        className={`flex w-full items-center gap-2 px-4 py-3 text-left text-[13.5px] font-medium text-blue-600 transition hover:bg-slate-50 ${list.length ? 'border-t border-slate-100' : ''}`}
+                    >
+                        <Plus size={15} /> Добавить номер
+                    </button>
+                ))}
+            </div>
+        </section>
+    );
+};
+
 /* Сколько документов в каком статусе: «подписан ×2 · ждёт подписи водителя». */
 const docsSummary = (docs = []) => {
     if (!docs.length) return '';
@@ -1133,7 +1237,7 @@ const CONFIRM_TEXT = {
 const LeadSheet = ({
     open, lead, loading, error, canEdit, busy, recordings,
     onClose, onRetry, onRequeue, onExclude, onSaveNote, onRecording, onSignCheck, checking, tez = false,
-    activation = false,
+    activation = false, onAddPhone, onRemovePhone,
 }) => {
     const [confirm, setConfirm] = useState(null); // 'requeue' | 'restore' | 'exclude' | null
     const [reason, setReason] = useState('');
@@ -1160,7 +1264,8 @@ const LeadSheet = ({
        подсказку закрытой, и aria-expanded="true" на ней было бы не застать. */
     const escRef = useRef(null);
     escRef.current = (e) => {
-        if (e.target?.closest?.('[aria-expanded="true"]')) return;
+        // data-own-escape — поле, которое закрывает Escape само (новый номер водителя).
+        if (e.target?.closest?.('[aria-expanded="true"], [data-own-escape]')) return;
         if (confirm) { setConfirm(null); setReason(''); return; }
         if (noteDraft !== null) { setNoteDraft(null); return; }
         requestClose();
@@ -1328,6 +1433,16 @@ const LeadSheet = ({
                                 {activation
                                     ? <ActivationSection lead={lead} canCheck={canCheck} checking={checking} onCheck={onSignCheck} />
                                     : <TripSection lead={lead} />}
+                                {!activation && historyReady && Array.isArray(lead.extra_phones) && (
+                                    <ExtraPhonesSection
+                                        key={leadId}
+                                        phones={lead.extra_phones}
+                                        canEdit={canEdit}
+                                        busy={busy}
+                                        onAdd={onAddPhone}
+                                        onRemove={onRemovePhone}
+                                    />
+                                )}
                                 {historyReady && Array.isArray(lead.wa_messages) && lead.wa_messages.length > 0 && (
                                     <WaSection messages={lead.wa_messages} />
                                 )}
@@ -1586,6 +1701,32 @@ const DialListJournal = ({
                 onChanged?.();
             }
             if (okMessage) toast(okMessage, 'success');
+            return true;
+        } catch (e) {
+            toast(e.message || 'Не получилось', 'error');
+            return false;
+        } finally {
+            setBusy(false);
+        }
+    };
+
+    /* Другие номера водителя (#469, п. 5): ответ — номера водителя целиком, их и кладём в открытую карточку. */
+    const phoneAct = async (method, path, body, okMessage) => {
+        const leadId = openId;
+        if (!leadId) return false;
+        setBusy(true);
+        try {
+            const resp = await fetch(`${apiBaseUrl}/api/dial_list/leads/${leadId}/${path}`, {
+                method, credentials: 'include',
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
+                ...(body ? { body: JSON.stringify(body) } : {}),
+            });
+            if (!resp.ok) throw new Error(await readError(resp));
+            const data = await resp.json();
+            if (openIdRef.current === leadId && Array.isArray(data.phones)) {
+                setCard((cur) => (cur && cur.id === leadId ? { ...cur, extra_phones: data.phones } : cur));
+            }
+            toast(okMessage, 'success');
             return true;
         } catch (e) {
             toast(e.message || 'Не получилось', 'error');
@@ -1921,6 +2062,8 @@ const DialListJournal = ({
                 checking={checking}
                 tez={tez}
                 activation={activation}
+                onAddPhone={(phone) => phoneAct('POST', 'phones', { phone }, 'Номер добавлен — поездки с него проверим')}
+                onRemovePhone={(phoneId) => phoneAct('DELETE', `phones/${phoneId}`, null, 'Номер убран')}
             />
         </section>
     );

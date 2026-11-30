@@ -1202,6 +1202,15 @@ def test_extra_driver_numbers_count_orders_and_keep_one_driver(env, settle_now, 
     assert asked == ['77010000001', '77010000002', '77010000003', '77050000002', '77050000003']
     online = env.q("SELECT id FROM dial_list_leads WHERE sign_status = 'online'")
     assert [str(r[0]) for r in online] == [mine]
+    # Карточка журнала — доп. номера хвостом; у водителя без них — пустой список.
+    assert [p["phone"] for p in env.svc.lead_card(mine)["extra_phones"]] == ['+7 ••• ••• 00 03', '+7 ••• ••• 00 02']
+    assert env.svc.lead_card(second)["extra_phones"] == []
+    # Не Тез КЦ («Активация водителей»: поездки — из CRM) — номера не добавляются ни оператором, ни руководителем.
+    env.q("UPDATE dial_list_department_settings SET profile = 'activation' WHERE department_id = %s", (TEZ,))
+    assert env.refused(env.svc.add_driver_phone, OPERATOR, second, '87050000008', operator=True)[:2] == (
+        dial_service.EXTRA_PHONES_TEZ_ONLY, 403)
+    assert env.refused(env.svc.add_driver_phone, 1, second, '87050000008')[:2] == (dial_service.EXTRA_PHONES_TEZ_ONLY, 409)
+    assert 'extra_phones' not in env.svc.lead_card(mine)
 
 
 class _Cur:

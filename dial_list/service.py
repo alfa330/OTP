@@ -537,6 +537,8 @@ COMMENT_MAX = 500
 LEAD_COMMENT_OUTCOME = "без звонка"
 # Дополнительные номера водителя (#469, п. 5) — не больше стольких у одного водителя (common/driver_phones.py).
 EXTRA_PHONES_MAX = driver_phones.MAX_EXTRA_PHONES
+# Дополнительные номера — у водителей Тез КЦ: их поездки по номерам сверяет TEZ APP (у «Активации» поездки — из CRM).
+EXTRA_PHONES_TEZ_ONLY = "Дополнительные номера — у водителей Тез КЦ"
 # Типы итога (запрос владельца 29.09.2026): «Отказ» → «Дорого», «Уже работает в
 # другом парке»… Выключенные тоже считаются в лимит — список один на итог.
 SUBTYPE_NAME_MAX = 64
@@ -5752,6 +5754,10 @@ class DialListService:
                 lead["wa_messages"] = [{"template_title": r[0] or "", "status": r[1], "operator_name": r[2],
                                         "created_at": _iso(r[3]), "sent_at": _iso(r[4]),
                                         "error": (r[5] or "")[:200]} for r in cur.fetchall()]
+            if is_tez(settings):
+                # Дополнительные номера водителя (#469, п. 5) — хвостом, как основной в журнале.
+                cur.execute(self._LEAD_EXTRA_PHONES_SQL, (lead_id,))
+                lead["extra_phones"] = self._extra_phone_rows(cur.fetchall(), masked=True)
             cur.execute("""
                 SELECT e.id, e.kind, e.note, e.created_at, e.actor_id, COALESCE(u.name, '')
                 FROM dial_list_lead_events e
@@ -10690,6 +10696,15 @@ class DialListService:
         WHERE e.department_id = %s AND e.phone_norm = %s
         ORDER BY e.added_at, e.id
     """
+    # Те же номера по id строки водителя — для карточки журнала (номер водителя в ней не читается вовсе).
+    _LEAD_EXTRA_PHONES_SQL = """
+        SELECT e.id, e.extra_phone, e.added_at, COALESCE(u.name, ''), e.added_by
+        FROM dial_list_leads l
+        JOIN dial_list_driver_phones e ON e.department_id = l.department_id AND e.phone_norm = l.phone_norm
+        LEFT JOIN users u ON u.id = e.added_by
+        WHERE l.id = %s
+        ORDER BY e.added_at, e.id
+    """
 
     def _lead_driver(self, cur, lead_id):
         """(отдел, основной номер, месяц базы) водителя строки или 404."""
@@ -10705,19 +10720,18 @@ class DialListService:
 
     def _operator_driver(self, cur, user_id, lead_id):
         """Оператор и свой водитель для ручек номеров телефона: водитель хоть раз был в списке этого оператора (как у
-        комментария без звонка). Номера целиком — только автообзвону Тез, который их и так видит в строках (прямой
-        звонок); «Активации водителей» и удалённому КЦ номер водителя не показывается — им хвостом. → (lead_id, отдел,
-        основной номер, masked)."""
+        комментария без звонка). Только автообзвон Тез КЦ (is_tez): поездки по номерам сверяет TEZ APP, а номера
+        оператор и так видит в строках (прямой звонок) — ему они целиком. «Активации водителей» (поездки — из CRM) и
+        удалённому КЦ (номер не показывается) — 403. → (lead_id, отдел, основной номер, masked=False)."""
         ctx = self.operator_context(user_id)
-        settings = ctx.get("settings") or {}
-        if not is_autodial(settings):
-            raise DialListError("Номера водителей добавляют в автообзвоне Тез", 403)
+        if not is_tez(ctx.get("settings") or {}):
+            raise DialListError(EXTRA_PHONES_TEZ_ONLY, 403)
         lead_id, department_id, main, _period = self._lead_driver(cur, lead_id)
         cur.execute("SELECT 1 FROM dial_list_assignments WHERE lead_id = %s AND operator_id = %s LIMIT 1",
                     (lead_id, ctx["user_id"]))
         if not cur.fetchone():
             raise DialListError("Это не ваш водитель: номер можно добавить тем, кто был у вас в списке", 403)
-        return lead_id, department_id, main, is_activation(settings)
+        return lead_id, department_id, main, False
 
     @staticmethod
     def _extra_phone_rows(rows, masked, viewer_id=None):
@@ -10759,6 +10773,8 @@ class DialListService:
             else:
                 lead_id, department_id, main, _period = self._lead_driver(cur, lead_id)
                 masked = True
+                if self._department_profile(cur, department_id) != PROFILE_TEZ:
+                    raise DialListError(EXTRA_PHONES_TEZ_ONLY, 409)
             if phone == main:
                 raise DialListError("Это основной номер водителя", 400)
             cur.execute("SELECT phone_norm FROM dial_list_driver_phones WHERE department_id = %s AND extra_phone = %s",
