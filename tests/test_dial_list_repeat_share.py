@@ -53,10 +53,17 @@ class RepeatQuotaTests(unittest.TestCase):
                         self.assertLessEqual(got * 100, (min(others, size - got) + got) * share)
 
     def test_share_defaults_by_profile(self):
-        # «Активация водителей» (26.11.2026) — движок Тез, свои сроки перезвона: доля не ограничена.
+        # «Активация водителей» — 5 % (владелец, 30.11.2026: «поделить перезвоны на 5 % и 95 % новых»); Тез — без
+        # ограничения, свои сроки перезвона.
         self.assertEqual(S.REPEAT_SHARE_DEFAULTS, {S.PROFILE_REMOTE_CC: 20, S.PROFILE_TEZ: 100,
-                                                   S.PROFILE_ACTIVATION: 100})
-        self.assertEqual(S.repeat_share_of(None, 'activation'), 100)
+                                                   S.PROFILE_ACTIVATION: 5})
+        self.assertEqual(S.repeat_share_of(None, 'activation'), 5)
+        self.assertEqual(S.repeat_share_of(None, ' Activation '), 5)
+        self.assertEqual(S.repeat_share_of(100, 'activation'), 100)
+        # Пачка «Активации» на 20 строк: один повтор, пока других хватает; других меньше 19 — ни одного.
+        self.assertEqual(S.repeat_quota(20, 19, 5), 1)
+        self.assertEqual(S.repeat_quota(20, 18, 5), 0)
+        self.assertIsNone(S.repeat_quota(20, 0, 5))
         self.assertEqual(S.repeat_share_of(None, 'remote_cc'), 20)
         self.assertEqual(S.repeat_share_of(None, 'tez'), 100)
         self.assertEqual(S.repeat_share_of(None, None), 20)

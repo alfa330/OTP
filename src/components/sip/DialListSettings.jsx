@@ -241,7 +241,7 @@ const RetryScheduleEditor = ({ values, onChange, maxAttempts, canEdit }) => {
    переключились бы в обзвон. Кому работать в режиме, руководитель включает лично —
    «Сотрудники» ниже; это и есть «операторы под распределение». Пояснения — под «i»,
    на экране числа и их вид словами. */
-const TezAutodialRows = ({ form, setForm, canEdit, numberInput, activation = false, hosted = false }) => {
+export const TezAutodialRows = ({ form, setForm, canEdit, numberInput, activation = false, hosted = false }) => {
     const schedule = scheduleFromInputs(form.retry_schedule);
     // «Активация» на линиях удалённого КЦ (режим линий, 26.11.2026): своих сотрудников у отдела нет — операторов
     // переводят в её режим во вкладке «Линии».
@@ -282,6 +282,17 @@ const TezAutodialRows = ({ form, setForm, canEdit, numberInput, activation = fal
                     >
                         {numberInput('portion_size', ...LIMITS.portion_size)}
                     </Row>
+                    {/* Доля повторов (владелец 30.11.2026: «поделить перезвоны на 5 % и 95 % новых») — у «Активации»;
+                        у Тез свои сроки перезвона, доля там не ограничена. */}
+                    {activation && (
+                        <Row
+                            label="Повторов в пачке, не больше, %"
+                            hint={repeatShareHint(form.repeat_share_pct, form.portion_size)}
+                            info="Повтор — водитель, с которым уже говорили и которого итог с «перезвонить» вернул в список: перезвон, сброс, отказ. Пока есть водители, с которыми ещё не говорили (новые и недозвоны), повторов в пачке не больше этой доли — при 5 % и пачке 20 один. Такие водители кончились — пачка из повторов. Свои перезвоны и дожим приходят к своему оператору в срок, как раньше. 100 — без ограничения."
+                        >
+                            {numberInput('repeat_share_pct', 0, REPEAT_SHARE_MAX)}
+                        </Row>
+                    )}
                 </div>
             </section>
 
@@ -385,6 +396,8 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
             const goalProblem = validateTripsGoal(form.trips_goal);
             if (goalProblem) { toast(goalProblem, 'error'); return; }
             tezPayload.trips_goal = Number(String(form.trips_goal).trim());
+            // Доля повторов в пачке (30.11.2026): поле только у «Активации»; пустое — прежнее значение отдела.
+            tezPayload.repeat_share_pct = repeatShareValue(form.repeat_share_pct, settings?.repeat_share_pct ?? REPEAT_SHARE_MAX);
         }
         setSaving(true);
         try {

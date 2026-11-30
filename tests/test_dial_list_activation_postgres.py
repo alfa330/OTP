@@ -1223,3 +1223,127 @@ def test_tez_seed_clears_activation_tabs(env):
         env.svc._seed_outcomes(cur, ACT, profile='tez')
     assert env.svc.department_settings(ACT)["outcome_groups"] == []
     assert {o["group"] for o in env.svc.outcomes(ACT)} == {''}
+
+
+# ── доля повторов в пачке (владелец 30.11.2026: «поделить перезвоны на 5 % и 95 % новых») ─────────────────────
+# Повтор — водитель, с которым уже говорили (answered_at): все итоги главной вкладки «Активации» — «перезвонить»,
+# они обнуляют попытки, и без доли такой водитель стоял в пуле раньше недозвонов. Новые и недозвоны — «другие».
+
+def _drivers(prefix, n):
+    """n выдуманных водителей: ID — 32 hex, номер — 7701<prefix><6 цифр>, 10 поездок, ИИН не нужен."""
+    return [(f'{prefix}{i:04d}'.rjust(32, 'f'), f'7701{prefix}{i:06d}') for i in range(1, n + 1)]
+
+
+def _upload_drivers(env, *groups):
+    env.upload([_row(d, phone, 10, 'Бумажный документооборот', iin='') for group in groups for d, phone in group])
+    env.crm.counts = {d: 10 for group in groups for d, _phone in group}
+
+
+def _as_talked_and_returned(env, group):
+    """Говорили, итог «перезвонить» вернул в список: попытки обнулены, разговор был."""
+    env.q("""
+        UPDATE dial_list_leads
+        SET status = 'in_progress', attempts_total = 0, answered_at = now() - interval '3 days',
+            last_attempt_at = now() - interval '3 days'
+        WHERE driver_id = ANY(%s)
+    """, ([d for d, _p in group],))
+
+
+def _as_no_answer(env, group):
+    """Недозвон: звонили, трубку не брали — с ними ещё не говорили."""
+    env.q("""
+        UPDATE dial_list_leads SET status = 'in_progress', attempts_total = 1,
+               last_attempt_at = now() - interval '2 days'
+        WHERE driver_id = ANY(%s)
+    """, ([d for d, _p in group],))
+
+
+def _issue_drivers(env):
+    items = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"]
+    return [env.one("SELECT driver_id FROM dial_list_leads WHERE id = %s", (i["lead_id"],))[0] for i in items]
+
+
+def _close_portion(env):
+    """Оператор отработал пачку: строки закрыты, водители обработаны и в пул не вернутся."""
+    env.q("""
+        UPDATE dial_list_leads l SET status = 'done'
+        FROM dial_list_assignments a WHERE a.lead_id = l.id AND a.state = 'issued'
+    """)
+    env.q("UPDATE dial_list_assignments SET state = 'done', result = 'answered', done_at = now() "
+          "WHERE state = 'issued'")
+    env.q("UPDATE dial_list_portions SET closed_at = now() WHERE closed_at IS NULL")
+
+
+def test_activation_portion_has_at_most_5_percent_repeats(env):
+    env.enroll(portion_size=20)
+    assert env.svc.department_settings(ACT)["repeat_share_pct"] == dial_service.ACTIVATION_REPEAT_SHARE == 5
+    # Сохранение формы без поля долю не трогает: в базе «не задавали», значение — по профилю.
+    env.svc.save_department_settings(ACT, {"max_attempts": 3}, changed_by=1)
+    assert env.one("SELECT repeat_share_pct FROM dial_list_department_settings WHERE department_id = %s",
+                   (ACT,)) == (None,)
+    fresh, no_answer, talked = _drivers('1', 10), _drivers('2', 10), _drivers('3', 10)
+    _upload_drivers(env, fresh, no_answer, talked)
+    _as_no_answer(env, no_answer)
+    _as_talked_and_returned(env, talked)
+    ids = {d: kind for kind, group in (('fresh', fresh), ('no', no_answer), ('talk', talked)) for d, _p in group}
+
+    got = _issue_drivers(env)
+    # 5 % от 20 — один повтор; 10 новых и 9 недозвонов. Без доли пул дал бы 10 новых и 10 повторов: попыток у
+    # повторов 0, у недозвонов — 1.
+    assert len(got) == 20
+    assert sorted(ids[d] for d in got).count('talk') == 1
+    assert {d for d, _p in fresh} <= set(got)
+    assert sum(1 for d in got if ids[d] == 'no') == 9
+    # Порядок пачки — порядок пула: новые, повтор (0 попыток), недозвоны.
+    assert [ids[d] for d in got] == ['fresh'] * 10 + ['talk'] + ['no'] * 9
+    # Поездки перед выдачей спрошены у тех же: 21 кандидат с запасом (пачка 20 + запас 10, доля та же).
+    asked = sorted({d for kind, *rest in env.crm.asked if kind == 'orders' for d in rest[0]})
+    assert len(asked) == 21 and sum(1 for d in asked if ids[d] == 'talk') == 1
+    assert set(got) <= set(asked)
+
+    # Остался один недозвон: пачка короче, повторов нет — 1 из 1 был бы 100 %.
+    _close_portion(env)
+    got = _issue_drivers(env)
+    assert [ids[d] for d in got] == ['no']
+
+    # Других нет — весь список обработан: пачка из повторов (осталось 9).
+    _close_portion(env)
+    got = _issue_drivers(env)
+    assert [ids[d] for d in got] == ['talk'] * 9
+
+
+def test_activation_share_100_restores_the_pool_order(env):
+    env.enroll(portion_size=20)
+    env.svc.save_department_settings(ACT, {"repeat_share_pct": 100}, changed_by=1)
+    assert env.svc.department_settings(ACT)["repeat_share_pct"] == 100
+    fresh, no_answer, talked = _drivers('4', 10), _drivers('5', 10), _drivers('6', 10)
+    _upload_drivers(env, fresh, no_answer, talked)
+    _as_no_answer(env, no_answer)
+    _as_talked_and_returned(env, talked)
+    talked_ids = {d for d, _p in talked}
+    got = _issue_drivers(env)
+    # Как до 30.11.2026: 10 новых и 10 повторов, недозвоны ждут.
+    assert len(got) == 20 and sum(1 for d in got if d in talked_ids) == 10
+
+
+def test_activation_real_talk_with_a_requeue_outcome_makes_a_repeat(env):
+    """Повтор получается настоящим путём: разговор и итог «перезвонить» главной вкладки — попытки обнулены, срок
+    повтора — первый интервал расписания; когда срок наступил, водитель в пачку не идёт, пока есть другие."""
+    env.enroll(portion_size=2)
+    _upload_drivers(env, [(D1, '77001110001'), (D2, '77001110002')])
+    env.crm.counts.update({D1: 10, D2: 10})
+    first = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"]
+    env.crm.cards = {D: {'park_id': PARK, 'total': 10, 'created_date': None} for D in (D1, D2)}
+    env.fleet.providers = {D: ('Бумажный документооборот', True) for D in (D1, D2)}
+    for item in first:
+        env.talk(item["assignment_id"])
+    assert env.q("SELECT attempts_total, answered_at IS NOT NULL, next_call_at > now() FROM dial_list_leads "
+                 "WHERE department_id = %s", (ACT,)) == [(0, True, True)] * 2
+    # Час прошёл — повторы снова в пуле. Ещё двое: новый и недозвон.
+    env.q("UPDATE dial_list_leads SET next_call_at = now() - interval '1 minute' WHERE department_id = %s", (ACT,))
+    _upload_drivers(env, [(D3, '77001110003'), (D4, '77001110004')])
+    env.crm.counts.update({D1: 10, D2: 10})
+    _as_no_answer(env, [(D4, '77001110004')])
+    # Пачка на 2: 5 % от 2 — ноль повторов, пока есть другие; без доли второй строкой встал бы повтор (у него 0
+    # попыток, у недозвона — 1).
+    assert sorted(_issue_drivers(env)) == sorted([D3, D4])

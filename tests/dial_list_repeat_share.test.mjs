@@ -5,8 +5,11 @@
 // Запуск: node --test tests/dial_list_repeat_share.test.mjs
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { REPEAT_SHARE_DEFAULT, REPEAT_SHARE_MAX, repeatShareHint, repeatShareValue } from '../src/components/dial_list/repeatShare.js';
 
@@ -41,4 +44,65 @@ test('панель удалённого КЦ: поле есть, уходит н
     assert.match(src, /repeat_share_pct: String\(settings\.repeat_share_pct \?\? REPEAT_SHARE_MAX\)/);
     // Пояснение — под «i», а под полем — только число словами.
     assert.match(src, /hint=\{repeatShareHint\(form\.repeat_share_pct, form\.portion_size\)\}/);
+});
+
+/* «Активация водителей» (владелец, 30.11.2026: «операторы получают пачки водителей на перезвоны по нескольку раз…
+   надо поделить перезвоны на 5 % и 95 % новых»): то же поле — в настройках автообзвона «Активации», у Тез его нет.
+   Настоящие строки настроек через react-dom/server (как dial_list_outcome_format): сборка esbuild, React и иконки —
+   внешние. */
+const requireCjs = createRequire(import.meta.url);
+const React = requireCjs('react');
+const { renderToStaticMarkup } = requireCjs('react-dom/server');
+
+async function loadSettingsModule() {
+    const { buildSync } = requireCjs('esbuild');
+    const dir = join(process.cwd(), 'node_modules', '.cache', 'otp-tests');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'DialListSettings.mjs');
+    buildSync({
+        entryPoints: [fileURLToPath(new URL('../src/components/sip/DialListSettings.jsx', import.meta.url))],
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        target: 'node18',
+        outfile: file,
+        loader: { '.js': 'jsx', '.jsx': 'jsx' },
+        jsx: 'transform',
+        external: ['react', 'react-dom', 'react-dom/*', 'lucide-react'],
+        logLevel: 'silent',
+    });
+    return import(pathToFileURL(file).href);
+}
+
+const { TezAutodialRows } = await loadSettingsModule();
+const FORM = {
+    auto_dial: true, call_interval_sec: '10', wrapup_sec: '60', portion_size: '20', max_attempts: '3',
+    retry_schedule: ['60', '180', '1440'], retry_after_hours: '0', callback_own_minutes: '120',
+    followup_after_min: '60', repeat_share_pct: '5',
+};
+const renderRows = (props) => renderToStaticMarkup(React.createElement(TezAutodialRows, {
+    form: FORM, setForm: () => {}, canEdit: true,
+    numberInput: (key, min, max) => React.createElement('input', { 'data-key': key, min, max, value: FORM[key], readOnly: true }),
+    ...props,
+}));
+
+test('«Активация»: поле доли повторов в настройках автообзвона, под ним — что это для пачки', () => {
+    const html = renderRows({ activation: true, hosted: true });
+    assert.match(html, />Повторов в пачке, не больше, %</);
+    assert.match(html, /data-key="repeat_share_pct" min="0" max="100" readonly="" value="5"/);
+    assert.match(html, />до 1 из 20 в пачке</);
+    // Тез — без поля: у Тез свои сроки перезвона, доля не ограничена.
+    const tez = renderRows({ activation: false });
+    assert.doesNotMatch(tez, /Повторов в пачке/);
+    assert.doesNotMatch(tez, /data-key="repeat_share_pct"/);
+});
+
+test('«Активация»: доля уходит на сервер тем же ключом и только у «Активации»', () => {
+    const src = readFileSync(new URL('../src/components/sip/DialListSettings.jsx', import.meta.url), 'utf8');
+    const block = src.match(/if \(tezPayload && isActivation\) \{([\s\S]*?)\n        \}/);
+    assert.ok(block, 'блок тела запроса «Активации»');
+    assert.match(block[1], /tezPayload\.repeat_share_pct = repeatShareValue\(form\.repeat_share_pct, settings\?\.repeat_share_pct \?\? REPEAT_SHARE_MAX\);/);
+    // Тело запроса Тез (tezSettingsPayload) доли не знает: сервер её не трогает.
+    const tez = readFileSync(new URL('../src/components/dial_list/tezAutodial.js', import.meta.url), 'utf8');
+    assert.doesNotMatch(tez.match(/export const tezSettingsPayload = [\s\S]*?\n\}\);/)[0], /repeat_share_pct/);
 });

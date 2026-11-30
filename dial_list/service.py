@@ -825,8 +825,16 @@ TEZ_DEFAULT_SETTINGS = {
 # было до 24.11.2026). У Тез свои сроки перезвона (owner_*), им доля не нужна. Почему так: 19.11 новые водители
 # базы ноября кончились, итоги с «перезвонить» обнуляют попытки и ставят водителя первым в пуле — с 20.11
 # пачки состояли из повторов целиком, 23.11 оператор 204 раза получил назад водителя, с которым сам говорил.
+# «Активация водителей» — 5 % (владелец, 30.11.2026: «операторы получают пачки водителей на перезвоны по нескольку
+# раз вместо того, чтобы обработать весь список. Надо поделить перезвоны на 5 % и 95 % новых»). Там все итоги
+# главной вкладки — «перезвонить» («Сброс звонка» и «Отказался выходить на линию» — без даты): попытки обнуляются, и
+# через час водитель снова первым в пуле, раньше недозвонов. 30.11 у четырёх операторов пачки были из 13–19 таких
+# водителей из 20, а в пуле — 205 повторов и 213 недозвонов. Свои сроки (перезвон и дожим к своему оператору,
+# автоцикл) доля не трогает: они приходят к сроку, как раньше.
 REPEAT_SHARE_OFF = 100
-REPEAT_SHARE_DEFAULTS = {PROFILE_REMOTE_CC: 20, PROFILE_TEZ: REPEAT_SHARE_OFF, PROFILE_ACTIVATION: REPEAT_SHARE_OFF}
+ACTIVATION_REPEAT_SHARE = 5
+REPEAT_SHARE_DEFAULTS = {PROFILE_REMOTE_CC: 20, PROFILE_TEZ: REPEAT_SHARE_OFF,
+                         PROFILE_ACTIVATION: ACTIVATION_REPEAT_SHARE}
 # Подключение отдела к «Активации водителей» (и смена профиля на activation): как у Тез — автоцикл, повторы
 # недозвона через 1 ч, 3 ч и сутки, — но компания Binotel прежняя (линии СЗоВ — в кабинете удалённого КЦ).
 ACTIVATION_DEFAULT_SETTINGS = {
@@ -7941,9 +7949,10 @@ class DialListService:
         return lead_ids, sum(1 for lead_id in lead_ids if lead_id in repeat_ids)
 
     def _precheck_candidates(self, cur, ctx, size, limit):
-        """Кандидаты проверки подписания перед «Ещё» при доле повторов меньше 100 %: та же сборка, что у выдачи
-        (compose_portion), на limit строк с запасом; head — id тех, кого выдача возьмёт в пачку на size строк.
-        Строки — (id, iin, period, sign_checked_at, sign_error), как у _POOL_CANDIDATES_SQL. Без блокировки."""
+        """Кандидаты проверки перед «Ещё» при доле повторов меньше 100 % — подписания (удалённый КЦ) и поездок
+        («Активация водителей», _precheck_activation): та же сборка, что у выдачи (compose_portion), на limit строк с
+        запасом; head — id тех, кого выдача возьмёт в пачку на size строк. Строки — (id, iin, period,
+        sign_checked_at, sign_error), как у _POOL_CANDIDATES_SQL. Без блокировки."""
         share = self._repeat_share(ctx)
         extra = self._PRECHECK_EXTRA_COLUMNS
         others = self._pool_part(cur, ctx, False, limit, extra=extra)
@@ -11341,11 +11350,18 @@ class DialListService:
         ~22 в минуту. Сбой CRM — выдаём как есть."""
         settings = ctx["settings"]
         size = int(settings["portion_size"])
+        limit = size + max(5, size // 2)
         with self.db._get_cursor() as cur:
-            cur.execute(self._POOL_SQL.format(lock=""), (
-                ctx["department_id"], settings["_period"], settings["retry_after_hours"], settings["max_attempts"],
-                ctx["user_id"], ctx["user_id"], size + max(5, size // 2)))
-            ids = [str(r[0]) for r in cur.fetchall()]
+            if self._repeat_share(ctx) >= REPEAT_SHARE_OFF:
+                cur.execute(self._POOL_SQL.format(lock=""), (
+                    ctx["department_id"], settings["_period"], settings["retry_after_hours"], settings["max_attempts"],
+                    ctx["user_id"], ctx["user_id"], limit))
+                ids = [str(r[0]) for r in cur.fetchall()]
+            else:
+                # Доля повторов (30.11.2026, ACTIVATION_REPEAT_SHARE): спрашиваем о тех, кого выдаст compose_portion, и
+                # запасе к ним, — а не о голове пула, где повторы с обнулёнными попытками стоят раньше недозвонов.
+                rows, _head = self._precheck_candidates(cur, ctx, size, limit)
+                ids = [str(r[0]) for r in rows]
         summary = self.activation_checker.check_now(ids, budget_sec=ACTIVATION_PRECHECK_BUDGET_SEC,
                                                     trips_fresh_minutes=TRIP_PRECHECK_FRESH_MINUTES)
         if summary.get("checked") or summary.get("stopped"):
