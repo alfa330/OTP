@@ -18,17 +18,17 @@ TEZ, RCC = 560, 1954
 
 
 def _client(svc, role='operator', heads=(), supervisor_code=None, mirror=None, user_id=7, global_admin=None,
-            qr_locked=None, qr_granted=None):
+            qr_locked=None, qr_granted=None, db=None, call_journal_client=None):
     import flask
     requester = (user_id, 'Сотрудник', 'x', role, None, None, None, f'user{user_id}')
     bp = dial_routes.build_dial_list_blueprint(
-        db=None, require_api_key=lambda fn: fn, build_cors_preflight_response=lambda: ('', 204),
+        db=db, require_api_key=lambda fn: fn, build_cors_preflight_response=lambda: ('', 204),
         resolve_requester=lambda: (user_id, requester, None), is_admin_role=lambda r: r == 'admin',
         headed_department_ids=lambda rid: list(heads),
         is_supervisor_role=lambda r: r == 'sv', department_code_of=lambda uid: supervisor_code,
         service=svc, tez_leads_mirror=mirror,
         is_global_admin=(lambda rid, r: global_admin) if global_admin is not None else None,
-        qr_locked=qr_locked, qr_granted=qr_granted)
+        qr_locked=qr_locked, qr_granted=qr_granted, call_journal_client=call_journal_client)
     app = flask.Flask(f'dial_list_tez_{id(svc)}')
     app.register_blueprint(bp)
     return app.test_client()
@@ -517,6 +517,67 @@ class OperatorRoutesTests(unittest.TestCase):
             ('phones', 'lead-1', 7),
             ('phone_add', 7, 'lead-1', '8 705 000 00 02', True),
             ('phone_remove', 7, 'lead-1', 5, True)])
+
+    def test_call_journal_routes(self):
+        """#469, п. 2: журнал звонков Тез — оператору Тез номера целиком (телефон, за замком QR), руководителю отдела
+        Тез — хвостом; отдел не Тез и оператор не Тез — нет; запись — тем клиентом Binotel, что передан."""
+        import contextlib
+        from dial_list import call_journal
+
+        class _Db:
+            @contextlib.contextmanager
+            def _get_cursor(self):
+                yield object()
+
+        seen = []
+
+        def fake_list(cur, masked, **kwargs):
+            seen.append((masked, kwargs))
+            return {"items": [], "total": 0, "limit": 50, "offset": 0}
+
+        def fake_recording(cur, gid):
+            if gid == 'missed':
+                raise call_journal.JournalError("Разговора не было — записи нет", 404)
+            return gid, 42
+
+        class _Binotel:
+            def get_call_record_url(self, gid):
+                return f'https://records.example/{gid}.mp3'
+
+        orig = call_journal.list_calls, call_journal.call_for_recording
+        call_journal.list_calls, call_journal.call_for_recording = fake_list, fake_recording
+        try:
+            locked = {"value": False}
+            svc = _Svc()
+            op = _client(svc, user_id=7, db=_Db(), qr_locked=lambda uid: locked["value"],
+                         call_journal_client=lambda: _Binotel())
+            resp = op.get('/api/operator/dial_list/calls?q=8701&direction=in&operators=1&limit=20')
+            self.assertEqual(resp.status_code, 200)
+            masked, kwargs = seen[-1]
+            self.assertIs(masked, False)
+            self.assertEqual((kwargs['q'], kwargs['direction'], kwargs['limit'], kwargs['with_operators']),
+                             ('8701', 'in', '20', True))
+            resp = op.get('/api/operator/dial_list/calls/g1/recording')
+            self.assertEqual((resp.status_code, resp.get_json()['url']), (200, 'https://records.example/g1.mp3'))
+            self.assertEqual(op.get('/api/operator/dial_list/calls/missed/recording').status_code, 404)
+            # Замок QR Тез — и на журнал.
+            locked["value"] = True
+            self.assertEqual(op.get('/api/operator/dial_list/calls').status_code, 403)
+            # Оператор удалённого КЦ — журнала нет.
+            other = _client(_Svc(), user_id=8, db=_Db(), call_journal_client=lambda: _Binotel())
+            self.assertEqual(other.get('/api/operator/dial_list/calls').status_code, 403)
+            # Руководитель: свой отдел Тез — хвостом; отдел удалённого КЦ — 404.
+            head = _client(_Svc(), role='admin', db=_Db(), call_journal_client=lambda: _Binotel())
+            self.assertEqual(head.get(f'/api/dial_list/departments/{TEZ}/calls?date_from=2026-11-01').status_code, 200)
+            self.assertIs(seen[-1][0], True)
+            self.assertEqual(seen[-1][1]['date_from'], '2026-11-01')
+            self.assertEqual(head.get(f'/api/dial_list/departments/{RCC}/calls').status_code, 404)
+            self.assertEqual(head.get(f'/api/dial_list/departments/{TEZ}/calls/g7/recording').get_json()['id'], 'g7')
+            # Клиента записей нет — 503, а не 500.
+            bare = _client(_Svc(), role='admin', db=_Db())
+            self.assertEqual(bare.get(f'/api/dial_list/departments/{TEZ}/calls/g7/recording').status_code, 503)
+        finally:
+            call_journal.list_calls, call_journal.call_for_recording = orig
 
     def test_service_refusal_reaches_the_phone_with_its_kind(self):
         svc = _Svc()

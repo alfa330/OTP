@@ -5707,6 +5707,8 @@ class SchemaMixin:
                 CREATE INDEX IF NOT EXISTS idx_tez_lead_calls_op_attempts
                     ON tez_lead_calls(phone_norm, started_at)
                     WHERE call_type = 1 AND operator_id IS NOT NULL;
+                -- Журнал звонков Тез КЦ (#469, п. 2): лента свежими сверху страницами.
+                CREATE INDEX IF NOT EXISTS idx_tez_lead_calls_started ON tez_lead_calls(started_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_tez_successes_operator_period
                     ON tez_lead_successes(operator_id, year, month);
                 CREATE INDEX IF NOT EXISTS idx_tez_successes_date ON tez_lead_successes(success_date);

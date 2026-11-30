@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ru" translate="no" class="notranslate">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Страница «Журнал звонков» для iCORE Phone (задача Тез КЦ #469, п. 2): все звонки компании Тез в Binotel,
+      поиск по номеру и оператору, записи разговоров. Телефон открывает её во вкладке «Журнал звонков» через
+      WebView2 — без меню и прочих разделов портала. Вход страница получает от телефона по мосту WebView2;
+      открытая в обычном браузере, она работает при живой сессии портала в этом же браузере. Данные Тез у
+      оператора закрыты QR-подтверждением — экран QR страница показывает сама. См. src/tez_calls_embed/.
+    -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+    <!-- См. index.html: перевод страницы браузером ломает React (removeChild). -->
+    <meta name="google" content="notranslate" />
+    <title>Журнал звонков</title>
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  </head>
+  <body class="bg-slate-50 font-sans antialiased text-slate-900">
+    <div id="root"></div>
+    <script type="module" src="/src/tez_calls_embed/main.jsx"></script>
+  </body>
+</html>

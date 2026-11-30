@@ -327,6 +327,7 @@ class SipSettingsStatusProfileTests(unittest.TestCase):
             '_dial_list_line_account': lambda user_id: line_account,
             '_dial_list_phone_settings': lambda user_id: {'enabled': bool(line_account)},
             '_dial_list_outgoing_routes': lambda user_id: None,
+            '_dial_list_call_journal_phone_settings': lambda user_id: None,
             '_client_cards_phone_settings': lambda user_id: {'enabled': False},
             '_icore_phone_outbound_return': lambda user_id, provider: None,
             '_icore_phone_idle_offline': lambda user_id, provider: None,

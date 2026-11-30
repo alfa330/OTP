@@ -23011,6 +23011,9 @@ def operator_sip_settings_endpoint():
                 # номер Тез для звонка ([{prefix, title}]; номер с префиксом телефон звонит через сервер).
                 # null — префиксов нет, набор как раньше; телефон до 3.22.61 ключ не читает.
                 "outgoing_routes": _dial_list_outgoing_routes(requester_id),
+                # Журнал звонков Тез КЦ (#469, п. 2): {"enabled": true} — вкладка «Журнал звонков» (ОП и ТП Тез).
+                # null — вкладки нет; телефон до 3.22.71 ключ не читает. Сбой расчёта — null.
+                "call_journal": _dial_list_call_journal_phone_settings(requester_id),
             }
         }
         # Набор посчитать не удалось (сбой базы) — ключ не шлём вовсе. null телефон
@@ -56993,6 +56996,9 @@ try:
         # Детализация звонков: линия в файле — текстом, без зелёного уголка Excel.
         excel_text_warning=_excel_suppress_number_as_text_warning,
         informer_service=_informer_service,
+        # Журнал звонков Тез КЦ (#469, п. 2): записи разговоров — тем же клиентом Binotel, что качает зеркало
+        # звонков tez_lead_calls (компания Тез).
+        call_journal_client=_tez_leads_binotel_client,
     )
     app.register_blueprint(_dial_list_bp)
     _dial_list_service = _dial_list_bp.service
@@ -57276,6 +57282,21 @@ def _dial_list_phone_settings(user_id):
     except Exception:
         logging.exception("dial_list: не удалось собрать настройки для телефона %s", user_id)
         return {"enabled": False}
+
+
+def _dial_list_call_journal_phone_settings(user_id):
+    """Блок call_journal для /api/operator/sip_settings (журнал звонков Тез КЦ, #469, п. 2): {"enabled": True} —
+    телефону вкладка «Журнал звонков» (страница tez_calls.html в WebView2) — сотруднику отдела Тез КЦ, ОП и ТП, на
+    Binotel; остальным и при сбое — None (вкладки нет)."""
+    if _dial_list_service is None:
+        return None
+    try:
+        if _dial_list_service.operator_profile(int(user_id)) == 'tez':
+            return {"enabled": True}
+        return None
+    except Exception:
+        logging.exception("dial_list: журнал звонков для телефона %s не решён", user_id)
+        return None
 
 
 def _dial_list_outgoing_routes(user_id):
@@ -61352,6 +61373,23 @@ if __name__ == '__main__':
         except Exception as e:
             logging.exception(f"Error running tez_op_successes_job: {e}")
 
+    async def tez_calls_today_job():
+        # Журнал звонков Тез КЦ (#469, п. 2): сегодняшние звонки компании Тез из Binotel — в зеркало
+        # tez_lead_calls раз в 5 минут (ночная сверка качает дни раз в сутки). Без ключей — no-op.
+        try:
+            from tez import lead_service as tez_lead_service
+            loop = asyncio.get_event_loop()
+
+            def _run():
+                return tez_lead_service.sync_calls_today(db, _tez_leads_binotel_client(), _tez_op_operator_resolver())
+
+            summary = await loop.run_in_executor(executor_pool, _run)
+            logging.debug(f"tez_calls_today: {summary}")
+        except RuntimeError as e:
+            logging.debug(f"tez_calls_today skipped: {e}")
+        except Exception as e:
+            logging.warning(f"tez_calls_today: звонки сегодня не докачаны: {type(e).__name__}: {str(e)[:200]}")
+
     async def dial_list_sign_check_job():
         # «Удаленный КЦ»: подписали ли водители базы документы (Sapar). Джоба лишь ставит круг
         # проверки в собственный поток раздела и ничего не ждёт. Идёт круг — он пройдёт ещё раз
@@ -61515,6 +61553,16 @@ if __name__ == '__main__':
         misfire_grace_time=3600,
         max_instances=1,
         coalesce=True
+    )
+
+    # Журнал звонков Тез КЦ (#469, п. 2): сегодняшние звонки — в зеркало каждые 5 минут.
+    scheduler.add_job(
+        tez_calls_today_job,
+        CronTrigger(minute='2-59/5', timezone=ZoneInfo('Asia/Almaty')),
+        id='tez_calls_today',
+        misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True,
     )
 
     # «Удаленный КЦ»: проверка подписания документов по базам (Sapar) — будим каждые 5 минут

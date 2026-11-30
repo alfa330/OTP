@@ -34,7 +34,9 @@ export default defineConfig({
         // «Адреса офисов» для iCORE Phone (WebView2), см. src/offices_embed/.
         offices: resolve(rootDir, 'offices.html'),
         // «Карточка клиента» для iCORE Phone (WebView2), см. src/client_card_embed/.
-        clientCard: resolve(rootDir, 'client_card.html')
+        clientCard: resolve(rootDir, 'client_card.html'),
+        // «Журнал звонков» Тез КЦ для iCORE Phone (WebView2, #469 п. 2), см. src/tez_calls_embed/.
+        tezCalls: resolve(rootDir, 'tez_calls.html')
       },
       output: {
         // Сюда — только то, что нужно при КАЖДОМ запуске: группа грузится

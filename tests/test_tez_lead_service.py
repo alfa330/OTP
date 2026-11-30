@@ -288,6 +288,38 @@ class FakeBinotel:
         } for i in range(self.per_day)]
 
 
+class CallsTodayTests(unittest.TestCase):
+    """Журнал звонков Тез КЦ (#469, п. 2): сегодняшние звонки докачиваются в зеркало часто, не раз в сутки."""
+
+    @staticmethod
+    def _resolve(name, call_date):
+        return 7 if name == 'Оператор ОП' else None
+
+    def test_today_only_and_yesterday_in_the_first_half_hour(self):
+        db, client = FakeMirrorDb(), FakeBinotel(per_day=2)
+        res = tez_lead_service.sync_calls_today(db, client, self._resolve,
+                                                now=datetime(2026, 11, 30, 12, 5, tzinfo=ALMATY_TZ))
+        self.assertEqual((client.days, res), ([date(2026, 11, 30)], {'days': 1, 'calls': 2}))
+        self.assertEqual([c['operator_id'] for c in db.saved], [7, 7])
+        # Журнал перекачанных дней — только ночной сверки: «день целиком» здесь не отмечается.
+        self.assertEqual(db.marked, [])
+        db, client = FakeMirrorDb(), FakeBinotel()
+        tez_lead_service.sync_calls_today(db, client, self._resolve,
+                                          now=datetime(2026, 12, 1, 0, 10, tzinfo=ALMATY_TZ))
+        self.assertEqual(client.days, [date(2026, 12, 1), date(2026, 11, 30)])
+        db, client = FakeMirrorDb(), FakeBinotel()
+        tez_lead_service.sync_calls_today(db, client, self._resolve,
+                                          now=datetime(2026, 12, 1, 0, 30, tzinfo=ALMATY_TZ))
+        self.assertEqual(client.days, [date(2026, 12, 1)])
+
+    def test_default_day_is_almaty(self):
+        """Под без пояса (UTC) в 20:00 UTC — это уже завтра по Алматы: качать надо его."""
+        db, client = FakeMirrorDb(), FakeBinotel()
+        tez_lead_service.sync_calls_today(db, client, self._resolve)
+        from zoneinfo import ZoneInfo
+        self.assertIn(datetime.now(ZoneInfo('Asia/Almaty')).date(), client.days)
+
+
 class CallMirrorTests(unittest.TestCase):
     """Зеркало звонков по дням: полнота окна, идемпотентность, бюджет времени."""
 

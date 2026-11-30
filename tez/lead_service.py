@@ -329,6 +329,29 @@ def sync_calls_for_period(db, year, month, binotel_client, resolve_operator,
     return {'days': done, 'days_left': len(pending) - done, 'calls': saved}
 
 
+def sync_calls_today(db, binotel_client, resolve_operator, now=None,
+                     min_billsec=DEFAULT_MIN_BILLSEC):
+    """Частый докач звонков сегодняшнего дня в зеркало (журнал звонков Тез КЦ, #469, п. 2).
+
+    Ночная сверка перекачивает дни окна раз в сутки — журнал звонков без этого отставал бы
+    от АТС на день. Здесь — один запрос за сегодня (500–1200 звонков) раз в несколько минут;
+    в первые полчаса суток — ещё и вчера: его поздние звонки доезжают после полуночи.
+    Журнал перекачанных дней не трогаем: «день целиком» отмечает только ночная сверка.
+    """
+    if now is None:
+        from zoneinfo import ZoneInfo
+        now = datetime.now(ZoneInfo('Asia/Almaty'))   # сутки — по Алматы, как у Binotel и ночной сверки
+    days = [now.date()]
+    if now.hour == 0 and now.minute < 30:
+        days.append(now.date() - timedelta(days=1))
+    saved = 0
+    for day in days:
+        raw_calls = binotel_client.list_calls_for_day(day)
+        prepared = _prepare_calls(raw_calls, resolve_operator, min_billsec=min_billsec)
+        saved += db.save_tez_lead_calls(prepared)
+    return {'days': len(days), 'calls': saved}
+
+
 def sync_calls_for_converted(db, year, month, binotel_client, resolve_operator,
                              min_billsec=DEFAULT_MIN_BILLSEC):
     """Шаг 2: полная история звонков по тем, кто уже выехал.

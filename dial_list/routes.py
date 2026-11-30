@@ -283,6 +283,7 @@ from io import BytesIO
 
 from flask import Blueprint, jsonify, request, send_file
 
+from . import call_journal
 from . import calls_export as calls_export_report
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
                       PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILES, SUBTYPE_NOT_SENT,
@@ -312,7 +313,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                               is_super_admin_role=None, is_supervisor_role=None,
                               department_code_of=None, service=None, tez_leads_mirror=None,
                               is_global_admin=None, excel_text_warning=None, informer_service=None,
-                              qr_locked=None, qr_granted=None):
+                              qr_locked=None, qr_granted=None, call_journal_client=None):
     """resolve_requester() -> (requester_id, requester_row, error|None);
     is_admin_role(role) -> bool; headed_department_ids(requester_id) -> iterable[int];
     is_global_admin(requester_id, role) -> bool — администратор всей компании, а не глава отдела
@@ -335,7 +336,9 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     и обращений): телефон автообзвона Тез тогда закрыт (_operator_data); не передан — замка нет;
     qr_granted(user_id) -> bool | None — сессия запроса (телефона) подтверждена сканом QR руководителя: True —
     телефону удалённого КЦ звонки прямые, False — нет, но роль QR показывает (телефону кнопка QR), None — роль без
-    QR (_qr_extra, владелец 24.11.2026); не передан — у удалённого КЦ все звонки через АТС, кнопки нет."""
+    QR (_qr_extra, владелец 24.11.2026); не передан — у удалённого КЦ все звонки через АТС, кнопки нет;
+    call_journal_client() -> клиент Binotel компании Тез (тот же, что у зеркала звонков tez_lead_calls) — записи
+    разговоров журнала звонков (#469, п. 2); не передан — записи нет (503)."""
     bp = Blueprint('dial_list', __name__)
     svc = service or DialListService(db)
     bp.service = svc  # для тестов и для /api/operator/sip_settings
@@ -1564,6 +1567,85 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         else:
             operators = svc.overview(department_ids, day)
         return jsonify({"status": "success", "date": day.isoformat(), "operators": operators}), 200
+
+    # ── журнал звонков Тез КЦ (#469, п. 2) ─────────────────────────────────
+    # Все звонки компании Тез в Binotel (ОП и ТП, автообзвон и ручные): поиск по номеру или ФИО оператора, фильтр по
+    # оператору, дате, направлению, статусу; запись разговора. Руководителю — номер хвостом; оператору Тез (телефон,
+    # замок QR) — целиком: в строках обзвона он его и так видит. Модуль — call_journal.py.
+    def _journal_args():
+        args = request.args
+        return {"q": args.get('q', ''), "operator": args.get('operator', ''),
+                "date_from": args.get('date_from') or None, "date_to": args.get('date_to') or None,
+                "direction": args.get('direction', ''), "status": args.get('status', ''),
+                "limit": args.get('limit', call_journal.PAGE_DEFAULT), "offset": args.get('offset', 0),
+                "with_operators": args.get('operators') in ('1', 'true')}
+
+    def _journal_tez_department(department_id):
+        if svc.department_profile(department_id) != PROFILE_TEZ:
+            raise DialListError("Журнал звонков — у отдела Тез КЦ", 404)
+
+    def _journal_page(masked):
+        try:
+            with db._get_cursor() as cur:
+                return call_journal.list_calls(cur, masked=masked, **_journal_args())
+        except call_journal.JournalError as exc:
+            raise DialListError(str(exc), exc.status)
+
+    def _journal_recording(general_call_id):
+        if call_journal_client is None:
+            raise DialListError("Записи разговоров не подключены", 503)
+        try:
+            with db._get_cursor() as cur:
+                gid, billsec = call_journal.call_for_recording(cur, general_call_id)
+        except call_journal.JournalError as exc:
+            raise DialListError(str(exc), exc.status)
+        try:
+            url = call_journal_client().get_call_record_url(gid)
+        except Exception as exc:  # noqa: BLE001 — сбой АТС не должен ронять ручку
+            log.warning("dial_list: запись звонка %s недоступна: %s", gid, exc)
+            raise DialListError("АТС не отдала запись. Попробуйте позже", 502)
+        if not url:
+            raise DialListError("Запись ещё не готова у АТС. Попробуйте через минуту", 404)
+        return {"id": gid, "url": url, "billsec": billsec}
+
+    def _journal_operator():
+        """Оператор журнала: сотрудник отдела Тез КЦ (ОП и ТП — обзвон ему включать не нужно), телефон — за замком
+        QR, как остальные данные Тез (_operator_data)."""
+        user_id, _ = _operator_data()
+        if svc.operator_profile(user_id) != PROFILE_TEZ:
+            raise DialListError("Журнал звонков — у сотрудников Тез КЦ", 403)
+        return user_id
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/calls', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def department_calls(department_id):
+        _manager(department_id)
+        _journal_tez_department(department_id)
+        return jsonify({"status": "success", **_journal_page(masked=True)}), 200
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/calls/<general_call_id>/recording',
+              methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def department_call_recording(department_id, general_call_id):
+        _manager(department_id)
+        _journal_tez_department(department_id)
+        return jsonify({"status": "success", **_journal_recording(general_call_id)}), 200
+
+    @bp.route('/api/operator/dial_list/calls', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_calls():
+        _journal_operator()
+        return jsonify({"status": "success", **_journal_page(masked=False)}), 200
+
+    @bp.route('/api/operator/dial_list/calls/<general_call_id>/recording', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_call_recording(general_call_id):
+        _journal_operator()
+        return jsonify({"status": "success", **_journal_recording(general_call_id)}), 200
 
     # ── Binotel ─────────────────────────────────────────────────────────────
     @bp.route('/api/dial_list/webhook/binotel', methods=['GET', 'POST'])

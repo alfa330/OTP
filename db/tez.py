@@ -1901,7 +1901,10 @@ class TezMixin:
         # Дубли generalCallID внутри одной пачки уронили бы ON CONFLICT
         # («cannot affect row a second time»), а Binotel отдаёт один и тот же
         # звонок в разных ответах — оставляем последнее вхождение.
-        deduped = {row[0]: row for row in rows}
+        # Порядок — по generalCallID: ночная сверка и частый докач сегодняшних
+        # звонков (журнал звонков, #469 п. 2) пишут одни и те же строки, и в
+        # одном порядке их блокировки друг друга не перекрестят (без дедлока).
+        deduped = {row[0]: row for row in sorted(rows, key=lambda r: r[0])}
         with self._get_cursor() as cursor:
             execute_values(
                 cursor,

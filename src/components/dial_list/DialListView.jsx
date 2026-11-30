@@ -17,6 +17,7 @@ import { sameSectionTitle } from './linePicker';
 import TezAutodialAnalytics from './TezAutodialAnalytics';
 import { TezOffersPanel, TezOperatorRow, TezWhatsAppPanel } from './TezAutodialPanels';
 import TezSuccessesPanel from './TezSuccessesPanel';
+import TezCallJournal from './TezCallJournal';
 import {
     ACTIVATION_SECTION_TITLE, PROFILE_ACTIVATION, PROFILE_REMOTE_CC, PROFILE_TEZ, TEZ_SECTION_TITLE, departmentsOfProfile,
     isAutodialProfile, normalizeProfile,
@@ -67,6 +68,8 @@ const TABS = [
     { value: 'lines', label: 'Линии', icon: <FaIcon className="fas fa-phone" /> },
     { value: 'leads', label: 'База водителей', icon: <FaIcon className="fas fa-address-book" /> },
     { value: 'journal', label: 'Журнал', icon: <FaIcon className="fas fa-clock-rotate-left" /> },
+    // Журнал звонков (#469, п. 2) — только у Тез КЦ: все звонки компании Тез в Binotel, ОП и ТП, с записями.
+    { value: 'calls', label: 'Звонки', icon: <FaIcon className="fas fa-headset" /> },
     // Автоинформатор (15.10.2026) — только у удалённого КЦ: робот звонит с его линии.
     { value: 'informer', label: 'Автоинформатор', icon: <FaIcon className="fas fa-phone-volume" /> },
     { value: 'settings', label: 'Настройки', icon: <FaIcon className="fas fa-sliders" /> },
@@ -498,6 +501,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 .filter((t) => !tez || t.value !== 'informer')
                                 // «Успешки» — только у Тез: успешки ОП Тез, у удалённого КЦ и активации их нет.
                                 .filter((t) => tezOnly || t.value !== 'successes')
+                                // «Звонки» — только у Тез: журнал звонков компании Тез в Binotel.
+                                .filter((t) => tezOnly || t.value !== 'calls')
                                 .map((t) => (t.value === 'leads' ? { ...t, count: dept.summary?.pool_available } : t))}
                             stretch
                             size="lg"
@@ -643,6 +648,16 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             showToast={showToast}
                             preset={journalPreset}
                             profile={sectionProfile}
+                        />
+                    )}
+
+                    {tab === 'calls' && tezOnly && (
+                        <TezCallJournal
+                            apiBaseUrl={apiBaseUrl}
+                            authHeaders={authHeaders}
+                            listPath={`/api/dial_list/departments/${selected.department_id}/calls`}
+                            recordingPath={(id) => `/api/dial_list/departments/${selected.department_id}/calls/${encodeURIComponent(id)}/recording`}
+                            showToast={showToast}
                         />
                     )}
 
