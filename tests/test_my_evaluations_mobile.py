@@ -122,6 +122,11 @@ class PhoneBranchTests(unittest.TestCase):
             self.assertGreaterEqual(block.count(name), 3, name)
         self.assertEqual(block.count('<MyLowRatings'), 1)
         self.assertEqual(block.count('<DisputeModal'), 1)
+        # И во всём App окно одно: копия в конце App стояла поверх этой с общим
+        # isLoading — «Отправить» не гасла на время отправки, запрос уходил дважды,
+        # и «Запрос на переоценку» приходил руководителям дублем (30.11.2026).
+        self.assertEqual(APP.count('<DisputeModal'), 1)
+        self.assertIn('isLoading={disputeLoading}', block)
 
     def test_audio_is_loaded_by_the_app_helper_once_per_evaluation(self):
         block = evaluation_block()

@@ -65105,18 +65105,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 )}
                                                       </div>
                                                     )}
-                        {showDisputeModal && (
-                            <Suspense fallback={null}>
-                                <DisputeModal
-                                    selectedEvaluation={selectedEvaluation}
-                                    disputeText={disputeText}
-                                    setDisputeText={setDisputeText}
-                                    handleSubmitDispute={handleSubmitDispute}
-                                    isLoading={isLoading}
-                                    setShowDisputeModal={setShowDisputeModal}
-                                />
-                            </Suspense>
-                        )}
+                        {/* Окно «Запрос на переоценку» живёт в разделе «Мои оценки» (disputeBlock) —
+                            одно на телефон и компьютер. Вторая копия здесь, поверх, держала кнопку
+                            на общем isLoading вместо disputeLoading: «Отправить» не гасла и не
+                            показывала «Отправка…», запрос уходил повторно, и руководители получали
+                            «Запрос на переоценку» дважды (30.11.2026). */}
                         {monthlyReportModal.show && (
                             <SimpleModal
                                 open={monthlyReportModal.show}

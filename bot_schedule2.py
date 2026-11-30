@@ -18422,6 +18422,14 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
         raise PermissionError("Only admins or this department head can decide reevaluation requests")
 
     decision_comment = str(comment or '').strip() or None
+    # Решение принимает одна запись: «Одобрить» у двух руководителей разом (кнопки
+    # приходят каждому) или двойное нажатие проходили проверку выше оба и дважды
+    # слали «одобрен/отклонён». Условие в UPDATE перепроверяется под блокировкой
+    # строки — опоздавший получает «Запрос уже был обработан».
+    pending_sql = """
+                  AND COALESCE(sv_request, FALSE)
+                  AND NOT COALESCE(sv_request_approved, FALSE)
+                  AND NOT COALESCE(sv_request_rejected, FALSE)"""
     with db._get_cursor() as cursor:
         if decision_norm == 'approved':
             cursor.execute("""
@@ -18434,8 +18442,8 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
                     sv_request_rejected_by = NULL,
                     sv_request_rejected_at = NULL,
                     sv_request_reject_comment = NULL
-                WHERE id = %s
-            """, (approver_user_id, datetime.utcnow(), decision_comment, call_id))
+                WHERE id = %s""" + pending_sql,
+                (approver_user_id, datetime.utcnow(), decision_comment, call_id))
         else:
             cursor.execute("""
                 UPDATE calls
@@ -18447,8 +18455,11 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
                     sv_request_rejected_by = %s,
                     sv_request_rejected_at = %s,
                     sv_request_reject_comment = %s
-                WHERE id = %s
-            """, (approver_user_id, datetime.utcnow(), decision_comment, call_id))
+                WHERE id = %s""" + pending_sql,
+                (approver_user_id, datetime.utcnow(), decision_comment, call_id))
+        decided = cursor.rowcount == 1
+    if not decided:
+        raise RuntimeError("Reevaluation request is already resolved")
 
     resolved_ctx = _get_call_reevaluation_context(call_id) or call_ctx
     approver_name = approver[2] if approver and len(approver) > 2 else 'Администратор'

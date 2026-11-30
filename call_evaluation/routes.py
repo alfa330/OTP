@@ -238,6 +238,12 @@ def build_call_evaluation_blueprint(
 
         request_comment = str(comment or '').strip()
         with db._get_cursor() as cursor:
+            # Заявку подаёт одна запись. Проверка выше читала строку ДО записи: два
+            # запроса одного звонка почти разом (повторное нажатие, пока первый ещё
+            # шёл) оба видели «заявки нет», оба писали и оба слали руководителям
+            # «Запрос на переоценку» — так 30.11.2026 пришли дубли. Условие в самом
+            # UPDATE Postgres перепроверяет под блокировкой строки: опоздавший запрос
+            # видит уже поданную заявку, ничего не пишет и уведомлений не шлёт.
             cursor.execute("""
             UPDATE calls
             SET sv_request = TRUE,
@@ -254,7 +260,13 @@ def build_call_evaluation_blueprint(
                 sv_request_rejected_at = NULL,
                 sv_request_reject_comment = NULL
             WHERE id = %s
+              AND (NOT COALESCE(sv_request, FALSE)
+                   OR (COALESCE(sv_request_rejected, FALSE)
+                       AND NOT COALESCE(sv_request_approved, FALSE)))
         """, (request_comment, requester_id, requester_role, datetime.utcnow(), call_id))
+            claimed = cursor.rowcount == 1
+        if not claimed:
+            raise RuntimeError("Reevaluation request is already pending")
 
         requester_name = requester[2] if requester and len(requester) > 2 else 'Сотрудник'
         _notify_telegram_about_new_reevaluation_request(call_ctx, requester_name, requester_role, request_comment)
