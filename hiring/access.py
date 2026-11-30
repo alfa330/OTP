@@ -79,7 +79,12 @@ def can_open_section(ctx):
     флагом hiring_access в профиле и по нему рисует пункт меню."""
     if not is_working(ctx):
         return False
-    return is_lead(ctx) or is_recruiter(ctx) or is_trainer(ctx) or is_dept_head(ctx)
+    if is_lead(ctx) or is_recruiter(ctx) or is_trainer(ctx) or is_dept_head(ctx):
+        return True
+    # HR-процесс (вкладка «Заявки»): заявку на найм заводит глава любого отдела — и без вакансии в воронке.
+    # Пока идёт пилот заявок (hr_process/access.PILOT), раздел им не открывается.
+    from hr_process import access as hr_access
+    return not hr_access.PILOT and bool(_headed_ids(ctx))
 
 
 def can_see_pool(ctx):

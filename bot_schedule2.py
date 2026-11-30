@@ -55612,6 +55612,23 @@ try:
         storage=_hiring_wa_media.Storage(get_gcs_client, _hiring_bucket_name),
         transcriber=_hiring_wa_media.transcribe if _hiring_wa_media.transcription_available() else None,
     )
+    # HR-процесс, очередь 1 (ТЗ «HR-процесс в iCore — от найма до увольнения»): вкладка «Заявки» воронки —
+    # заявки на найм, согласование, штатные единицы, месячная задача из заявок. Файлы мониторинга ЗП — в тот же
+    # бакет найма. Пилот (только суперадмины и HR) снимает переменная HR_PROCESS_PILOT=off.
+    _HIRING['hr_service'] = None
+    try:
+        from hr_process import access as _hr_process_access  # noqa: E402
+        from hr_process.service import HrProcessService as _HrProcessService  # noqa: E402
+        if (os.getenv('HR_PROCESS_PILOT') or '').strip().lower() in ('off', '0', 'false', 'no'):
+            _hr_process_access.PILOT = False
+        _HIRING['hr_service'] = _HrProcessService(
+            cursor_factory=db._get_cursor,
+            storage=_hiring_wa_media.Storage(get_gcs_client, _hiring_bucket_name),
+            send_telegram=_send_telegram_text_message,
+            web_app_base_url=TASK_WEB_APP_BASE_URL,
+        )
+    except Exception:
+        logging.exception("HR-процесс: сервис не собран — вкладки «Заявки» не будет")
     app.register_blueprint(build_hiring_blueprint(
         db=db,
         require_api_key=require_api_key,
@@ -55626,6 +55643,7 @@ try:
         stream_limit=_env_int('HIRING_WA_STREAM_LIMIT', 20, minimum=2, maximum=WAITRESS_THREADS),
         # «База hh» в реальном времени (тот же слушатель, свой поток /api/hiring/hh/base/stream).
         base_stream_limit=_env_int('HIRING_HH_STREAM_LIMIT', 20, minimum=2, maximum=WAITRESS_THREADS),
+        hr_service=_HIRING['hr_service'],
     ))
     app.register_blueprint(build_hiring_external_blueprint(
         db=db,
@@ -55698,6 +55716,12 @@ def _hiring_job(name):
             return service.wa_watchdog()
         if name == 'no_response':
             return service.archive_silent()
+        # HR-процесс: перенос незакрытых FTE месячных задач в следующий месяц (ФТ-7) и просрочка SLA (А-4).
+        if name in ('hrp_carry', 'hrp_sla'):
+            hr_service = _HIRING.get('hr_service')
+            if hr_service is None:
+                return None
+            return hr_service.carry_over() if name == 'hrp_carry' else hr_service.sla_overdue()
     except Exception:
         logging.exception("Воронка найма: задача %s упала", name)
     return None
@@ -62524,6 +62548,11 @@ if __name__ == '__main__':
         ('wa_watchdog', CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty'))),
         # «Не отвечает звонок/чат»: 72 часа с первой попытки связаться без ответа — из «В работе» в архив молчащих.
         ('no_response', CronTrigger(minute='3,13,23,33,43,53', timezone=ZoneInfo('Asia/Almaty'))),
+        # HR-процесс: незакрытые FTE прошлого месяца — в задачу следующего (ФТ-7); идемпотентно, поэтому каждую
+        # ночь, а не раз в месяц: пропущенный запуск догонится следующей ночью.
+        ('hrp_carry', CronTrigger(hour=0, minute=25, timezone=ZoneInfo('Asia/Almaty'))),
+        # Просрочка SLA месячных задач из заявок — колокол и Telegram рекрутеру и HRD, один раз на задачу (А-4).
+        ('hrp_sla', CronTrigger(hour=9, minute=10, timezone=ZoneInfo('Asia/Almaty'))),
     ):
         scheduler.add_job(
             hiring_job,

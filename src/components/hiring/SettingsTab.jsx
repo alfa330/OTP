@@ -12,6 +12,8 @@ import {
 } from './hiringUi';
 import { HhIntegration } from './HhIntegration';
 import { WhatsAppIntegration } from './WhatsAppPanel';
+import { ApprovalSection, PlanSheet, PositionSheet, positionSummary } from './RequestSettings';
+import { ITEM_KIND_LABELS, MONTHLY_STATUS_LABELS, MONTHLY_STATUS_TONE, fteText } from './requestsMeta';
 
 /*
  * Вкладка «Настройки» — руководитель рекрутинга (ТЗ 2: «настраивать справочники»):
@@ -404,6 +406,19 @@ const SourcesSection = ({ api, toast, boot, reloadBoot }) => {
 /* ─── Вакансии ──────────────────────────────────────────────────────────── */
 const VacanciesSection = ({ api, toast, boot, reloadBoot }) => {
     const [items, setItems] = useState(boot.dictionaries?.vacancies || []);
+    // Поля должности для заявок на найм (HR-процесс) — только тем, кто ведёт его справочники.
+    const positionsOn = Boolean(boot.capabilities?.requests_settings);
+    const [positions, setPositions] = useState({});
+    const [position, setPosition] = useState(null);
+    const [contractTypes, setContractTypes] = useState([]);
+    const loadPositions = useCallback(() => {
+        if (!positionsOn) return;
+        api.get('/requests/positions').then(({ data }) => setPositions(Object.fromEntries((data.items || []).map((row) => [row.id, row]))))
+            .catch(() => {});
+        api.get('/requests/meta').then(({ data }) => setContractTypes(data.contract_types || [])).catch(() => {});
+    }, [api, positionsOn]);
+    useEffect(() => { loadPositions(); }, [loadPositions]);
+    const openPosition = (row) => setPosition({ ...row, ...(positions[row.id] || {}) });
     const [adding, setAdding] = useState(false);
     const empty = { name: '', department_id: '', office_interview: true };
     const [form, setForm] = useState(empty);
@@ -437,10 +452,12 @@ const VacanciesSection = ({ api, toast, boot, reloadBoot }) => {
                     <ul className="divide-y divide-slate-100">
                         {items.map((row) => (
                             <Row key={row.id} muted={!row.is_active}>
-                                <div className="min-w-0 grow basis-0">
+                                {/* Вакансия — это и «Должность» HR-процесса: щелчок открывает её условия, портрет и отбор (ФТ-2). */}
+                                <button type="button" disabled={!positionsOn} onClick={() => openPosition(row)}
+                                        className="min-w-0 grow basis-0 text-left disabled:cursor-default">
                                     <div className="truncate text-[13.5px] text-slate-900">{row.name}</div>
-                                    <div className="truncate text-[12px] text-slate-500">{[row.department_name || 'отдел не указан', row.office_interview ? 'собеседование в офисе' : 'без собеседования'].join(' · ')}</div>
-                                </div>
+                                    <div className="truncate text-[12px] text-slate-500">{[row.department_name || 'отдел не указан', row.office_interview ? 'собеседование в офисе' : 'без собеседования', positionsOn ? positionSummary(positions[row.id] || {}) : ''].filter(Boolean).join(' · ')}</div>
+                                </button>
                                 <IosToggle checked={row.is_active} onChange={() => patch(row, { is_active: !row.is_active })} />
                             </Row>
                         ))}
@@ -460,6 +477,11 @@ const VacanciesSection = ({ api, toast, boot, reloadBoot }) => {
                                   options={[{ value: 'yes', label: 'Есть' }, { value: 'no', label: 'Нет' }]} />
                 </div>
             </FormModal>
+            {position && (
+                <PositionSheet key={position.id} open row={position} api={api} toast={toast} departments={departments} contractTypes={contractTypes}
+                               onClose={() => setPosition(null)}
+                               onSaved={() => { setPosition(null); loadPositions(); reloadBoot(); }} />
+            )}
         </div>
     );
 };
@@ -529,9 +551,17 @@ const ReasonsSection = ({ api, toast, boot, reloadBoot }) => {
 };
 
 /* ─── План найма ────────────────────────────────────────────────────────── */
-const PlansSection = ({ api, toast, boot }) => {
+/* Структура месячной задачи из заявок: «рост 2, перенос 1». */
+const planStructure = (row) => (row.from_requests ? Object.entries(row.structure || {}).filter(([, value]) => Number(value) > 0)
+    .map(([kind, value]) => `${ITEM_KIND_LABELS[kind] || kind} ${fteText(value)}`).join(', ') : '');
+const PLAN_STATUS_CLASS = { blue: 'text-blue-700', violet: 'text-violet-700', green: 'text-emerald-700', amber: 'text-amber-700', rose: 'text-rose-700' };
+
+const PlansSection = ({ api, toast, boot, onOpenRequest }) => {
     const [month, setMonth] = useState(currentMonth);
     const [items, setItems] = useState(null);
+    const [openPlan, setOpenPlan] = useState(null);
+    // Карточка месячной задачи — только когда сервер знает HR-процесс (фронт выкладывается раньше сервера).
+    const planCards = Boolean(boot.capabilities?.requests_settings);
     const [adding, setAdding] = useState(false);
     const [removing, setRemoving] = useState(null);
     const empty = { vacancy_id: '', department_id: '', recruiter_id: '', plan_fte: '', planned_date: '', comment: '' };
@@ -574,12 +604,19 @@ const PlansSection = ({ api, toast, boot }) => {
                     <ul className="divide-y divide-slate-100">
                         {items.map((row) => (
                             <Row key={row.id}>
-                                <div className="min-w-0 grow basis-0">
+                                {/* Месячная задача (HR-процесс): щелчок — рекрутер, статус, структура и заявки. */}
+                                <button type="button" onClick={() => setOpenPlan(row.id)} disabled={!planCards}
+                                        className="min-w-0 grow basis-0 text-left disabled:cursor-default">
                                     <div className="truncate text-[13.5px] text-slate-900">{row.vacancy_name || 'Любая вакансия'}{row.department_name ? ` · ${row.department_name}` : ''}</div>
-                                    <div className="truncate text-[12px] text-slate-500">{[row.recruiter_name || 'общий план', row.planned_date ? `до ${fullDate(row.planned_date)}` : null, row.comment].filter(Boolean).join(' · ')}</div>
-                                </div>
+                                    <div className="truncate text-[12px] text-slate-500">{[row.recruiter_name || 'общий план', row.planned_date ? `до ${fullDate(row.planned_date)}` : null, planStructure(row), row.comment].filter(Boolean).join(' · ')}</div>
+                                </button>
+                                {row.status && row.status !== 'open' && (
+                                    <span className={`shrink-0 text-[12.5px] font-semibold ${PLAN_STATUS_CLASS[MONTHLY_STATUS_TONE[row.status]] || 'text-slate-500'}`}>{MONTHLY_STATUS_LABELS[row.status] || row.status}</span>
+                                )}
                                 <span className="text-[14px] font-semibold tabular-nums text-slate-900">{Number(row.plan_fte)} FTE</span>
-                                <button type="button" className={TOOLBAR_BTN} onClick={() => setRemoving(row)} aria-label="Удалить" title="Удалить"><Trash2 size={14} /></button>
+                                {!row.from_requests && (
+                                    <button type="button" className={TOOLBAR_BTN} onClick={() => setRemoving(row)} aria-label="Удалить" title="Удалить"><Trash2 size={14} /></button>
+                                )}
                             </Row>
                         ))}
                     </ul>
@@ -611,6 +648,11 @@ const PlansSection = ({ api, toast, boot }) => {
             </FormModal>
             <ConfirmDialog open={Boolean(removing)} onClose={() => setRemoving(null)} title="Удалить задачу на найм" danger confirmLabel="Удалить" busy={removingBusy}
                            text={removing ? `${removing.vacancy_name || 'Любая вакансия'} · ${Number(removing.plan_fte)} FTE — задача исчезнет с рабочего стола.` : ''} onConfirm={remove} />
+            {openPlan && (
+                <PlanSheet key={openPlan} open planId={openPlan} api={api} toast={toast} recruiters={recruiters} canManage
+                           onClose={() => setOpenPlan(null)} onChanged={load}
+                           onOpenRequest={onOpenRequest ? (id) => { setOpenPlan(null); onOpenRequest(id); } : undefined} />
+            )}
         </div>
     );
 };
@@ -708,19 +750,23 @@ const IntegrationsSection = ({ api, toast, boot }) => {
     );
 };
 
-const SettingsTab = ({ api, toast, boot, reloadBoot }) => {
+const SettingsTab = ({ api, toast, boot, reloadBoot, onOpenRequest }) => {
     const [section, setSection] = useState('people');
     const shared = { api, toast, boot, reloadBoot };
+    // «Согласование» (HR-процесс): маршрут согласования роста, согласующие и SLA — тем, кто ведёт справочники HR.
+    const sections = boot.capabilities?.requests_settings
+        ? [...SECTIONS.slice(0, 5), { value: 'approval', label: 'Согласование' }, ...SECTIONS.slice(5)] : SECTIONS;
     return (
         <div className="space-y-3">
             <div className="-mx-1 max-w-full overflow-x-auto px-1 [scrollbar-width:none]">
-                <IosSegmented value={section} onChange={setSection} options={SECTIONS} ariaLabel="Раздел настроек" />
+                <IosSegmented value={section} onChange={setSection} options={sections} ariaLabel="Раздел настроек" />
             </div>
             {section === 'people' && <PeopleSection {...shared} />}
             {section === 'sources' && <SourcesSection {...shared} />}
             {section === 'vacancies' && <VacanciesSection {...shared} />}
             {section === 'reasons' && <ReasonsSection {...shared} />}
-            {section === 'plans' && <PlansSection {...shared} />}
+            {section === 'plans' && <PlansSection {...shared} onOpenRequest={onOpenRequest} />}
+            {section === 'approval' && boot.capabilities?.requests_settings && <ApprovalSection api={api} toast={toast} />}
             {section === 'integrations' && <IntegrationsSection {...shared} />}
         </div>
     );

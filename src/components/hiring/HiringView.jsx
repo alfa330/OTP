@@ -9,6 +9,7 @@ import ChatsTab from './ChatsTab';
 import DeskTab from './DeskTab';
 import GroupsTab from './GroupsTab';
 import ReportsTab from './ReportsTab';
+import RequestsTab from './RequestsTab';
 import SettingsTab from './SettingsTab';
 import UploadTab from './UploadTab';
 import { HH_RESUME_PARAM, errorOf, hhResumeFromSearch, hiringTabs } from './hiringMeta';
@@ -40,6 +41,7 @@ import { Loading } from './hiringUi';
 
 const TAB_STORAGE_KEY = 'hiring.tab';
 const CARD_QUERY_PARAM = 'card';
+const REQUEST_QUERY_PARAM = 'request';
 
 const HOW_IT_WORKS =
     'Контакты и отклики из всех источников попадают в общий пул. «Взять в работу» закрепляет карточку за одним '
@@ -50,6 +52,7 @@ const HOW_IT_WORKS =
 
 const TAB_META = {
     desk: { label: 'Рабочий стол', short: 'Стол', subtitle: 'План найма, задачи на сегодня, моя воронка и мотивация' },
+    requests: { label: 'Заявки', short: 'Заявки', subtitle: 'Заявки на найм: согласование и план найма' },
     board: { label: 'Воронка', short: 'Воронка', subtitle: 'Канбан-доска: общий пул и карточки по этапам', hint: HOW_IT_WORKS },
     chats: { label: 'Чаты', short: 'Чаты', subtitle: 'Переписка с кандидатами в WhatsApp найма' },
     base: { label: 'База hh', short: 'База', subtitle: 'Кандидаты из базы резюме hh.kz с баллом ИИ по портрету сотрудника' },
@@ -89,6 +92,16 @@ const readStoredTab = () => {
 const cardFromLocation = () => {
     try {
         const value = new URLSearchParams(window.location.search).get(CARD_QUERY_PARAM);
+        return value && /^\d+$/.test(value) ? Number(value) : null;
+    } catch (error) {
+        return null;
+    }
+};
+
+/* Заявка на найм по ссылке ?view=hiring&request=<id> (Telegram о просрочке SLA): вкладка «Заявки» с её карточкой. */
+const requestFromLocation = () => {
+    try {
+        const value = new URLSearchParams(window.location.search).get(REQUEST_QUERY_PARAM);
         return value && /^\d+$/.test(value) ? Number(value) : null;
     } catch (error) {
         return null;
@@ -145,9 +158,11 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
 
     const [boot, setBoot] = useState(null);
     const [error, setError] = useState('');
-    // Ссылка на резюме «Базы hh» открывает раздел сразу на этой вкладке.
-    const [tab, setTab] = useState(() => (resumeFromLocation() ? 'base' : readStoredTab()));
+    // Ссылка на резюме «Базы hh» открывает раздел сразу на этой вкладке, ссылка на заявку — на «Заявках».
+    const [tab, setTab] = useState(() => (resumeFromLocation() ? 'base' : requestFromLocation() ? 'requests' : readStoredTab()));
     const [openCardId, setOpenCardId] = useState(cardFromLocation);
+    // Заявка на найм, которую надо открыть: из адреса, из колокола или из месячной задачи.
+    const [requestFocus, setRequestFocus] = useState(requestFromLocation);
     const [openResumeId, setOpenResumeId] = useState(resumeFromLocation);
     // Перетаскивание на доске открывает карточку сразу с выбранным переходом.
     const [openMove, setOpenMove] = useState(null);
@@ -170,10 +185,22 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
         return () => { alive = false; };
     }, [api]);
 
-    // Переход из колокола: карточка по номеру.
+    // Переход из колокола: карточка кандидата по номеру или заявка на найм (вкладка «Заявки»).
     useEffect(() => {
         if (focusRequest?.cardId) setOpenCardId(Number(focusRequest.cardId));
+        if (focusRequest?.requestId) {
+            setRequestFocus(Number(focusRequest.requestId));
+            setTab('requests');
+        }
     }, [focusRequest]);
+    const requestFocusConsumed = useCallback(() => {
+        setRequestFocus(null);
+        writeParam(REQUEST_QUERY_PARAM, null);
+    }, []);
+    const openRequest = useCallback((id) => {
+        setRequestFocus(Number(id) || null);
+        setTab('requests');
+    }, []);
 
     useEffect(() => { writeParam(CARD_QUERY_PARAM, openCardId); }, [openCardId]);
     useEffect(() => { writeParam(HH_RESUME_PARAM, openResumeId); }, [openResumeId]);
@@ -275,18 +302,26 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
                 {tabs.length > 1 && (
                     <div className="hiring-tabs -mx-1 max-w-full overflow-x-auto px-1 [scrollbar-width:none]">
                         <IosSegmented value={active} onChange={chooseTab} ariaLabel="Вкладка раздела"
-                                      options={tabs.map((value) => ({ value, label: tabLabel(TAB_META[value], value === 'chats' ? waitingChats : 0) }))} />
+                                      options={tabs.map((value) => ({
+                                          value,
+                                          label: tabLabel(TAB_META[value], value === 'chats' ? waitingChats
+                                              : value === 'requests' ? Number(caps.requests_waiting) || 0 : 0),
+                                      }))} />
                     </div>
                 )}
             </header>
-            {active === 'desk' && <DeskTab {...shared} onOpenChat={onOpenChat} />}
+            {active === 'desk' && <DeskTab {...shared} onOpenChat={onOpenChat} onOpenRequest={caps.requests ? openRequest : undefined} />}
+            {active === 'requests' && (
+                <RequestsTab {...shared} focusRequestId={requestFocus} onFocusConsumed={requestFocusConsumed}
+                             onChanged={() => { onChanged(); reloadBoot(); }} />
+            )}
             {active === 'board' && <BoardTab {...shared} />}
             {active === 'chats' && <ChatsTab {...shared} onWaiting={setWaitingChats} focus={chatFocus} onFocusConsumed={focusConsumed} />}
             {active === 'base' && <BaseTab {...shared} openId={openResumeId} onOpenId={setOpenResumeId} />}
             {active === 'groups' && <GroupsTab {...shared} />}
             {active === 'reports' && <ReportsTab {...shared} />}
             {active === 'upload' && <UploadTab {...shared} />}
-            {active === 'settings' && <SettingsTab {...shared} />}
+            {active === 'settings' && <SettingsTab {...shared} onOpenRequest={caps.requests ? openRequest : undefined} />}
             <CardSheet
                 api={api}
                 toast={toast}

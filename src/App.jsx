@@ -3541,7 +3541,7 @@ const buildAppViewUrl = (nextView) => {
             url.searchParams.delete('disc_tab');
         }
         /* И метки «Воронки найма»: карточка (card=…, ссылка из колокола и Telegram) и резюме «Базы hh» (hh_resume=…). */
-        if (nextView !== 'hiring') ['card', 'hh_resume'].forEach((name) => url.searchParams.delete(name));
+        if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));
         /* И метки «Карточки клиента» (cc_request=…, cc_tab=… — ссылки из группы и алерта). */
         if (nextView !== 'client_cards') {
             url.searchParams.delete('cc_request');
@@ -3624,7 +3624,7 @@ const syncAppViewWithUrl = (nextView) => {
             url.searchParams.delete('disc_tab');
         }
         /* И метки «Воронки найма»: карточка (card=…, ссылка из колокола и Telegram) и резюме «Базы hh» (hh_resume=…). */
-        if (nextView !== 'hiring') ['card', 'hh_resume'].forEach((name) => url.searchParams.delete(name));
+        if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));
         /* И метки «Карточки клиента» (cc_request=…, cc_tab=… — ссылки из группы и алерта). */
         if (nextView !== 'client_cards') {
             url.searchParams.delete('cc_request');
@@ -56066,8 +56066,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         nonce: Number(prev?.nonce || 0) + 1,
                     }));
                 }
-                // «Воронка найма»: target — номер карточки (notifications/sources.py: hiring).
-                if (nextView === 'hiring' && Number(target)) {
+                // «Воронка найма»: target — номер карточки кандидата или «request:<id>» — заявка на найм вкладки
+                // «Заявки» (notifications/sources.py: hiring).
+                const hiringRequestTarget = nextView === 'hiring' && /^request:(\d+)$/.exec(String(target || ''));
+                if (hiringRequestTarget) {
+                    setHiringFocusRequest((prev) => ({
+                        requestId: Number(hiringRequestTarget[1]),
+                        nonce: Number(prev?.nonce || 0) + 1,
+                    }));
+                } else if (nextView === 'hiring' && Number(target)) {
                     setHiringFocusRequest((prev) => ({
                         cardId: Number(target),
                         nonce: Number(prev?.nonce || 0) + 1,

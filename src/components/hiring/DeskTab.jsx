@@ -9,6 +9,8 @@ import {
 import {
     Empty, FiltersRow, FiltersToggle, Group, GroupHeading, HOVER_REVEAL, ICON_BTN, Loading, MonthSwitch, Pill, SourcePill, Stat,
 } from './hiringUi';
+import { PlanSheet } from './RequestSettings';
+import { MONTHLY_STATUS_LABELS } from './requestsMeta';
 
 /*
  * Вкладка «Рабочий стол» (ТЗ 3): задачи на сегодня, план найма, моя воронка за месяц и моя
@@ -68,8 +70,13 @@ const TaskRow = ({ card, onOpen, onCall, onWhatsapp }) => {
     );
 };
 
-const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, version }) => {
+const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, onOpenRequest, version }) => {
     const [month, setMonth] = useState(currentMonth);
+    // Месячная задача из заявок на найм (HR-процесс): рекрутер ведёт подбор, руководитель — статус и рекрутера.
+    const [openPlan, setOpenPlan] = useState(null);
+    const [planVersion, setPlanVersion] = useState(0);
+    const myId = boot?.me?.id;
+    const canOpenPlan = (plan) => Boolean(plan.from_requests && (caps.manage || (plan.recruiter_id && plan.recruiter_id === myId)));
     const [recruiterId, setRecruiterId] = useState('');
     // Фильтры рабочего стола (ТЗ 3): вакансия, город, источник, этап — на задачи и воронку.
     const [filters, setFilters] = useState(EMPTY_FILTERS);
@@ -89,7 +96,7 @@ const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, version }) =>
             .catch((error) => toast(errorOf(error, 'Не удалось загрузить рабочий стол'), 'error'))
             .finally(() => { if (alive) setLoading(false); });
         return () => { alive = false; };
-    }, [api, month, recruiterId, filters, caps.lead, version, toast]);
+    }, [api, month, recruiterId, filters, caps.lead, version, planVersion, toast]);
 
     const dictionaries = boot.dictionaries || {};
     const recruiterOptions = useMemo(() => [{ value: '', label: 'Все рекрутеры' },
@@ -169,8 +176,12 @@ const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, version }) =>
                                             {data.plans.map((plan) => {
                                                 const total = Number(plan.plan_fte) || 0;
                                                 const done = total ? Math.min(100, (plan.fact / total) * 100) : 0;
+                                                const clickable = canOpenPlan(plan);
+                                                // Ход месячной задачи (HR-процесс) — словом, только если он не обычный «Открыта».
+                                                const stage = plan.status && plan.status !== 'open' ? MONTHLY_STATUS_LABELS[plan.status] : '';
                                                 return (
-                                                    <li key={plan.id} className="px-4 py-2.5">
+                                                    <li key={plan.id} className={`px-4 py-2.5 ${clickable ? 'cursor-pointer transition hover:bg-slate-50' : ''}`}
+                                                        onClick={clickable ? () => setOpenPlan(plan.id) : undefined}>
                                                         <div className="flex items-center gap-3">
                                                             <div className="min-w-0 grow basis-0">
                                                                 <div className="truncate text-[13.5px] font-medium text-slate-900">
@@ -179,6 +190,7 @@ const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, version }) =>
                                                                 <div className="truncate text-[12px] text-slate-500">
                                                                     {plan.recruiter_name ? plan.recruiter_name : 'Общий план'}
                                                                     {plan.planned_date ? ` · до ${fullDate(plan.planned_date)}` : ''}
+                                                                    {stage ? ` · ${stage}` : ''}
                                                                 </div>
                                                             </div>
                                                             <div className="text-right tabular-nums">
@@ -199,6 +211,12 @@ const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, version }) =>
                                         </ul>
                                     )}
                             </div>
+                            {openPlan && (
+                                <PlanSheet key={openPlan} open planId={openPlan} api={api} toast={toast}
+                                           recruiters={dictionaries.recruiters || []} canManage={Boolean(caps.manage)}
+                                           onClose={() => setOpenPlan(null)} onChanged={() => setPlanVersion((value) => value + 1)}
+                                           onOpenRequest={onOpenRequest ? (id) => { setOpenPlan(null); onOpenRequest(id); } : undefined} />
+                            )}
                         </Group>
 
                         {/* Моя воронка (ТЗ 3): взятые в работу за месяц и конверсия между этапами. */}

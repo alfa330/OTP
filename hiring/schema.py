@@ -695,6 +695,50 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_assignments_at ON hiring_assignments (assigned_at)",
     "CREATE INDEX IF NOT EXISTS idx_hiring_touches_at ON hiring_touches (at)",
     "CREATE INDEX IF NOT EXISTS idx_hiring_calls_started ON hiring_calls (started_at)",
+
+    # ── HR-процесс, очередь 1 (ТЗ «HR-процесс в iCore — от найма до увольнения», пакет hr_process/) ──
+    # Вакансия воронки — это и есть «Должность» справочника ТЗ (3.1): при выборе должности в заявке на найм
+    # подставляются тип персонала и SLA по нему, типовой оклад и диапазон, мотивация, тип договора, ИС, портрет и
+    # этапы отбора (ФТ-2). Портрет и отбор — JSON по полям hr_process/rules.py (PORTRAIT_FIELDS, SELECTION_*).
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS staff_type VARCHAR(16)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS salary NUMERIC(12,2)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS salary_min NUMERIC(12,2)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS salary_max NUMERIC(12,2)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS motivation TEXT",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS contract_type VARCHAR(16)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS schedule VARCHAR(200)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS work_format VARCHAR(16)",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS probation BOOLEAN",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS probation_days INTEGER",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS portrait JSONB NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE hiring_vacancies ADD COLUMN IF NOT EXISTS selection JSONB NOT NULL DEFAULT '{}'::jsonb",
+    # План найма месяца — «Месячная задача на найм» ТЗ 3.4: статус (NULL у планов, заведённых до очереди 1, —
+    # «Открыта»), причина паузы или отмены и куда перенесён остаток (ФТ-7). Строки плана из заявок — hiring_plan_items.
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS status VARCHAR(16)",
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS status_reason TEXT",
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS status_at TIMESTAMP",
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS status_by INTEGER",
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS carried_to INTEGER",
+    "ALTER TABLE hiring_plans ADD COLUMN IF NOT EXISTS sla_notified_at TIMESTAMP",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_plans_key ON hiring_plans (month, vacancy_id, department_id)",
+    # Структура плана (ТЗ 3.4): из какой заявки сколько FTE и почему — рост, замещение, перенос с прошлого месяца.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_plan_items (
+        id               SERIAL PRIMARY KEY,
+        plan_id          INTEGER NOT NULL,
+        request_id       INTEGER,
+        kind             VARCHAR(16) NOT NULL,
+        fte              NUMERIC(8,2) NOT NULL,
+        from_plan_id     INTEGER,
+        created_at       TIMESTAMP NOT NULL
+    )
+    """,
+    # Заявку отменили после утверждения — её строка гаснет (cancelled_at), план уменьшается; история остаётся.
+    "ALTER TABLE hiring_plan_items ADD COLUMN IF NOT EXISTS cancelled_at TIMESTAMP",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_plan_items_plan ON hiring_plan_items (plan_id)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_plan_items_request ON hiring_plan_items (request_id) WHERE request_id IS NOT NULL",
+    # Колокол по заявке на найм (согласование, мониторинг ЗП, просрочка SLA) — ссылка на заявку, а не на карточку.
+    "ALTER TABLE hiring_notifications ADD COLUMN IF NOT EXISTS request_id INTEGER",
 ]
 
 

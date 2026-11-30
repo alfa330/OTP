@@ -176,8 +176,10 @@ def public_card(card, ctx):
 
 
 def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response, resolve_requester, service,
-                           dial_list=None, listen_connect=None, stream_limit=20, base_stream_limit=20):
-    """dial_list — () -> сервис раздела «Удаленный КЦ» (dial_list.service.DialListService) или None.
+                           dial_list=None, listen_connect=None, stream_limit=20, base_stream_limit=20, hr_service=None):
+    """hr_service — сервис HR-процесса (hr_process/service.py) или None: вкладка «Заявки» (заявки на найм,
+    согласование, месячная задача из заявок) и её ручки /requests… живут в этом же Blueprint.
+    dial_list — () -> сервис раздела «Удаленный КЦ» (dial_list.service.DialListService) или None.
     Через него руководитель рекрутинга сажает рекрутера на линию Binotel прямо из настроек воронки,
     чтобы отклики прозванивались из iCore Phone (владелец 30.10.2026). Без него линии недоступны.
     listen_connect — () -> отдельное соединение с базой для слушателя тычков окна «Чаты» и вкладки «База hh»
@@ -244,9 +246,21 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
 
     # ─── Экран ───────────────────────────────────────────────────────────────
 
+    def _with_requests_caps(caps, ctx):
+        """Вкладка «Заявки» (HR-процесс): права и сколько заявок ждут человека. Сбой HR-процесса воронку не роняет."""
+        if hr_service is None:
+            return caps
+        try:
+            hr_caps = hr_service.capabilities(ctx)
+            caps.update(hr_caps)
+            caps['requests_waiting'] = hr_service.waiting_count(ctx) if hr_caps.get('requests') else 0
+        except Exception:  # noqa: BLE001
+            log.exception('hiring: права вкладки «Заявки» не посчитаны')
+        return caps
+
     @hiring_route('')
     def hiring_screen(ctx):
-        caps = access.capabilities(ctx)
+        caps = _with_requests_caps(access.capabilities(ctx), ctx)
         with db._get_cursor() as cursor:
             payload = {
                 'capabilities': caps,
@@ -307,7 +321,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                                    and (not plan['recruiter_id'] or fact['recruiter_id'] == plan['recruiter_id']))
                 plan['remaining'] = max(0.0, float(plan['plan_fte'] or 0) - plan['fact'])
                 plan['overdue'] = bool(plan['planned_date'] and plan['planned_date'] < today.date() and plan['remaining'] > 0)
-            plans = [plan for plan in plans if not plan.get('hidden')]
+            # Месячная задача из заявок (HR-процесс): статус и структура; отменённая на столе не стоит.
+            plans = [plan for plan in _plans_with_process(cursor, plans)
+                     if not plan.get('hidden') and plan.get('status') != 'cancelled']
+            for plan in plans:
+                if plan.get('status') in ('paused', 'closed'):
+                    plan['overdue'] = False
             tasks = queries.desk_tasks(cursor, recruiter_id or ctx['user_id'], today, today + timedelta(days=1), desk_filters)
             funnel_counts = queries.stage_counts_for_recruiter(cursor, recruiter_id, month_start, month_end, desk_filters)
             motivation = queries.motivation_list(cursor, month_start, month_end, recruiter_id=recruiter_id)
@@ -921,7 +940,7 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         except (TypeError, ValueError):
             return _bad('Месяц в виде ГГГГ-ММ', 'HIRING_BAD_MONTH')
         with db._get_cursor() as cursor:
-            rows = queries.list_plans(cursor, start.date())
+            rows = _plans_with_process(cursor, queries.list_plans(cursor, start.date()))
         return jsonify({'month': month, 'items': _json(rows)})
 
     @hiring_route('/plans', methods=('POST',))
@@ -939,7 +958,7 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             queries.create_plan(cursor, start.date(), _int(body.get('vacancy_id')), _int(body.get('department_id')),
                                 _int(body.get('recruiter_id')), plan_fte, _date(body.get('planned_date')),
                                 str(body.get('comment') or '').strip()[:1000] or None, ctx['user_id'], rules.now_almaty())
-            rows = queries.list_plans(cursor, start.date())
+            rows = _plans_with_process(cursor, queries.list_plans(cursor, start.date()))
         return jsonify({'items': _json(rows)}), 201
 
     @hiring_route('/plans/<int:plan_id>', methods=('PATCH', 'DELETE'))
@@ -947,6 +966,10 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         _manage_only(ctx)
         if request.method == 'DELETE':
             with db._get_cursor() as cursor:
+                # План, собранный из заявок на найм, не удаляется: у заявок пропала бы месячная задача.
+                hr_error = _hr_plan_guard(cursor, plan_id, None)
+                if hr_error:
+                    return hr_error
                 queries.delete_plan(cursor, plan_id)
             return jsonify({'status': 'ok'})
         body = _body()
@@ -963,12 +986,48 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             fields['planned_date'] = _date(body.get('planned_date'))
         if 'comment' in body:
             fields['comment'] = str(body.get('comment') or '').strip()[:1000] or None
+        now = rules.now_almaty()
         with db._get_cursor() as cursor:
-            queries.update_plan(cursor, plan_id, rules.now_almaty(), **fields)
+            hr_error = _hr_plan_guard(cursor, plan_id, body)
+            if hr_error:
+                return hr_error
+            queries.update_plan(cursor, plan_id, now, **fields)
+            # Назначили рекрутера на месячную задачу из заявок — её утверждённые заявки «В работе» (ТЗ раздел 4).
+            if hr_service is not None and fields.get('recruiter_id'):
+                hr_service.on_recruiter_set(cursor, plan_id, ctx['user_id'], ctx.get('name'), now)
             cursor.execute("SELECT month FROM hiring_plans WHERE id = %s", (int(plan_id),))
             row = cursor.fetchone()
-            rows = queries.list_plans(cursor, row[0]) if row else []
+            rows = _plans_with_process(cursor, queries.list_plans(cursor, row[0])) if row else []
         return jsonify({'items': _json(rows)})
+
+    def _hr_plan_guard(cursor, plan_id, body):
+        """План из заявок правится в пределах заявок (hr_process: plan_guard); отказ — готовый ответ ручки."""
+        if hr_service is None:
+            return None
+        from hr_process.rules import HrpError
+        try:
+            hr_service.plan_guard(cursor, plan_id, body)
+        except HrpError as exc:
+            return _bad(exc.message, exc.code, exc.status)
+        return None
+
+    def _plans_with_process(cursor, rows):
+        """Строки плана найма со статусом месячной задачи и структурой из заявок (ТЗ 3.4)."""
+        if hr_service is None or not rows:
+            return rows
+        # Своим SAVEPOINT'ом: сбой чтения не откатывает правку плана, сделанную в той же транзакции.
+        cursor.execute("SAVEPOINT hrp_plans_summary")
+        try:
+            from hr_process import queries as hr_queries
+            summary = hr_queries.plans_summary(cursor, [row['id'] for row in rows])
+            cursor.execute("RELEASE SAVEPOINT hrp_plans_summary")
+        except Exception:  # noqa: BLE001
+            cursor.execute("ROLLBACK TO SAVEPOINT hrp_plans_summary")
+            log.exception('hiring: статус месячных задач не прочитан')
+            return rows
+        for row in rows:
+            row.update(summary.get(int(row['id']), {}))
+        return rows
 
     def _olx_cabinet_catalog(cursor):
         """Кабинеты, которые знает робот OLX: реестр (код и название) плюс учётки из базы."""
@@ -1264,6 +1323,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         with db._get_cursor() as cursor:
             cleared = queries.mark_all_seen(cursor, ctx['user_id'], rules.now_almaty())
         return jsonify({'cleared': cleared})
+
+    # HR-процесс, очередь 1 (hr_process/routes.py): заявки на найм, согласование, должности, маршрут,
+    # статус месячной задачи — в этом же Blueprint, с тем же входом в раздел.
+    if hr_service is not None:
+        from hr_process.routes import register_routes as _register_hr_routes
+        _register_hr_routes(hiring_route, hr_service=hr_service)
 
     return bp
 

@@ -6018,6 +6018,7 @@ class SchemaMixin:
             self._init_twofa_schema_tx(cursor)
             self._init_rental_schema_tx(cursor)
             self._init_hiring_schema_tx(cursor)
+            self._init_hr_process_schema_tx(cursor)
             self._init_syntony_window_schema_tx(cursor)
             self._init_syntony_chats_schema_tx(cursor)
             self._init_client_cards_schema_tx(cursor)
@@ -8907,6 +8908,30 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT hiring_schema")
+
+    def _init_hr_process_schema_tx(self, cursor):
+        """Схема HR-процесса (заявки на найм, штатные единицы, маршрут согласования) — своим SAVEPOINT'ом
+        сразу после «Воронки найма»: процесс опирается на её вакансии и план найма.
+
+        DDL живёт в пакете hr_process/schema.py; импорт локальный, иначе цикл. Не развернулась — вкладки
+        «Заявки» не будет, воронка и остальное приложение работают штатно.
+        """
+        import logging
+
+        cursor.execute("SAVEPOINT hr_process_schema")
+        try:
+            from hr_process.schema import init_hr_process_schema
+            init_hr_process_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT hr_process_schema")
+            logging.exception(
+                "Схема HR-процесса не применилась — заявок на найм не будет, "
+                "остальное приложение работает штатно"
+            )
+        else:
+            cursor.execute("RELEASE SAVEPOINT hr_process_schema")
 
     def _init_syntony_window_schema_tx(self, cursor):
         """Схема окна Syntony (список доступа к окну, 11.11.2026) — своим SAVEPOINT'ом.

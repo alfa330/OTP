@@ -777,6 +777,7 @@ def hiring(cursor, viewer, limit):
     from hiring import queries as hiring_queries
 
     total, rows = hiring_queries.bell(cursor, viewer['user_id'], limit)
+    # Строки заявок на найм (HR-процесс, вкладка «Заявки») ведут на заявку: target «request:<id>».
     return total, [{
         'source': 'hiring',
         'id': row['id'],
@@ -784,7 +785,7 @@ def hiring(cursor, viewer, limit):
         'body': row['body'] or '',
         'at': _iso(row['created_at']),
         'view': 'hiring',
-        'target': row['card_id'],
+        'target': 'request:%s' % row['request_id'] if row.get('request_id') else row['card_id'],
         'tone': 'warning' if row['tone'] == 'warning' else 'default',
     } for row in rows]
 

@@ -789,7 +789,7 @@ def bell(cursor, user_id, limit):
     if not total:
         return 0, []
     cursor.execute("""
-        SELECT id, card_id, kind, title, body, tone, created_at FROM hiring_notifications
+        SELECT id, card_id, request_id, kind, title, body, tone, created_at FROM hiring_notifications
          WHERE user_id = %s AND read_at IS NULL ORDER BY id DESC LIMIT %s
     """, (int(user_id), int(limit)))
     return total, _all(cursor)

@@ -1,0 +1,103 @@
+// Вкладка «Заявки» воронки найма (HR-процесс, очередь 1): подписи, поля и помощники — requestsMeta.js.
+// Правила — на сервере (hr_process/rules.py); здесь — что экран показывает то же самое заранее и что тело запроса
+// не теряет данные формы.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, fteText, formFromCard, monthName, money,
+    portraitFields, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems, trackSteps,
+} from '../src/components/hiring/requestsMeta.js';
+import { hiringTabs } from '../src/components/hiring/hiringMeta.js';
+
+test('portrait fields follow staff type like hr_process/rules.py', () => {
+    assert.deepEqual(portraitFields('linear').map((f) => f.key),
+        ['experience', 'skills_hard', 'languages', 'schedule_requirements', 'special', 'stop_factors']);
+    const nonlinear = portraitFields('nonlinear');
+    assert.deepEqual(nonlinear.filter((f) => f.required.includes('nonlinear')).map((f) => f.key),
+        ['goal', 'experience', 'skills_hard', 'skills_soft', 'stop_factors']);
+    assert.equal(PORTRAIT_FIELDS.length, 13);
+    // Тип ещё не выбран — показываем линейный набор (самый частый, массовый найм).
+    assert.deepEqual(portraitFields(null), portraitFields('linear'));
+});
+
+test('position fills the request but empty position values never wipe the form', () => {
+    const form = { ...EMPTY_FORM, salary: '250000', schedule: 'своё' };
+    const next = applyPosition(form, {
+        staff_type: 'linear', salary: 300000, schedule: '', probation: false, portrait: { experience: 'полгода' }, selection: {},
+    });
+    assert.equal(next.staff_type, 'linear');
+    assert.equal(next.salary, 300000);
+    assert.equal(next.schedule, 'своё');
+    assert.equal(next.probation, false);
+    assert.deepEqual(next.portrait, { experience: 'полгода' });
+    assert.deepEqual(next.selection, {});
+    assert.equal(applyPosition(form, null), form);
+});
+
+test('request body: numbers, nulls and conditional fields', () => {
+    const body = requestBody({
+        ...EMPTY_FORM, department_id: '367', vacancy_id: '5', company_id: '1', fte_count: '3', salary: '300 000',
+        salary_min: '', probation: false, probation_days: '30', individual_conditions: true,
+        portrait: { experience: 'полгода', goal: '   ' }, selection: { training: true, training_days: '', test_task: false },
+    });
+    assert.equal(body.department_id, 367);
+    assert.equal(body.vacancy_id, 5);
+    assert.equal(body.fte_count, 3);
+    assert.equal(body.salary, 300000);
+    assert.equal(body.salary_min, null);
+    assert.equal(body.probation_days, null);          // ИС «Нет» — срок не отправляем
+    assert.deepEqual(body.portrait, { experience: 'полгода' });
+    assert.deepEqual(body.selection, { training: true, test_task: false });
+    assert.equal(requestBody({ ...EMPTY_FORM, individual_conditions: true, salary: '' }).salary, null);
+});
+
+test('card to form keeps numbers as text for inputs and copies nested objects', () => {
+    const card = { id: 7, salary: 300000, probation_days: 30, portrait: { experience: 'x' }, selection: { training: true }, observer_ids: [2] };
+    const form = formFromCard(card);
+    assert.equal(form.salary, '300000');
+    assert.equal(form.probation_days, '30');
+    form.portrait.experience = 'y';
+    assert.equal(card.portrait.experience, 'x');
+});
+
+test('problems map to form tabs', () => {
+    assert.equal(tabOfField('portrait.goal'), 'portrait');
+    assert.equal(tabOfField('portrait'), 'portrait');
+    assert.equal(tabOfField('selection.training_days'), 'selection');
+    assert.equal(tabOfField('work_address'), 'conditions');
+    assert.equal(tabOfField('city'), 'vacancy');
+    assert.deepEqual([...tabsWithProblems({ city: 'x', salary: 'y', 'selection.training_days': 'z' })].sort(),
+        ['conditions', 'selection', 'vacancy']);
+});
+
+test('positions of a department are its own and the shared ones', () => {
+    const positions = [{ id: 1, department_id: 367 }, { id: 2, department_id: 1933 }, { id: 3, department_id: null }];
+    assert.deepEqual(positionsFor(positions, 367).map((p) => p.id), [1, 3]);
+    assert.deepEqual(positionsFor(positions, null).map((p) => p.id), [1, 2, 3]);
+});
+
+test('status, track and formatting', () => {
+    assert.equal(statusText({ status: 'approval', approval_step: 'monitoring' }), 'Мониторинг ЗП');
+    assert.equal(statusText({ status: 'in_work' }), 'В работе');
+    // Полоса шагов «Основных средств» подписывает свои коды («closed» → «Закрыт»): у заявки — свои ключи.
+    assert.deepEqual(trackSteps([{ code: 'closed', label: 'Закрыта', state: 'todo' }]),
+        [{ code: 'hrp-closed', label: 'Закрыта', state: 'todo' }]);
+    assert.equal(money(300000), `${(300000).toLocaleString('ru-RU').replace(/,/g, ' ')} ₸`);
+    assert.equal(rangeText(null, ''), '');
+    assert.match(rangeText(600000, null), /^от /);
+    assert.equal(fteText(2), '2');
+    assert.equal(fteText('1.5'), '1,5');
+    assert.equal(monthName('2026-12-01'), 'декабрь 2026');
+    assert.equal(dayText('2026-12-17'), '17.12.2026');
+    assert.equal(changedFieldsText({ changes: [{ field: 'salary' }, { field: 'portrait' }] }), 'Оклад, Портрет');
+});
+
+test('requests tab sits before the board, and request-only people see just it', () => {
+    assert.deepEqual(hiringTabs({ lead: true, manage: true, requests: true }),
+        ['requests', 'board', 'chats', 'base', 'reports', 'settings']);
+    assert.deepEqual(hiringTabs({ recruiter: true, requests: true }), ['desk', 'requests', 'board', 'chats', 'base', 'reports']);
+    assert.deepEqual(hiringTabs({ requests: true }), ['requests']);
+    assert.deepEqual(hiringTabs({ requests: true, dept_head: true }), ['requests', 'board', 'reports']);
+    assert.deepEqual(hiringTabs(), ['board']);
+});
