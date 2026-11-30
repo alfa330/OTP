@@ -5286,6 +5286,8 @@ class DialListService:
     # Сколько колонок у строки журнала: сразу за ними идёт total (индекс не
     # зашит числом — иначе новая колонка молча сдвигала бы «всего» на rn).
     _JOURNAL_COLUMN_COUNT = len([c for c in _JOURNAL_COLUMNS.split(",") if c.strip()])
+    # Имена колонок строки журнала по порядку — выгрузка базы «Активации» (activation_base_export) читает строку по ним.
+    _JOURNAL_COLUMN_NAMES = tuple(c.strip() for c in _JOURNAL_COLUMNS.split(",") if c.strip())
     _JOURNAL_SQL = _JOURNAL_BASE_SQL + """
         SELECT""" + _JOURNAL_COLUMNS + """,
                COUNT(*) OVER () AS total
@@ -10150,6 +10152,18 @@ class DialListService:
         этих группах (отчёт главы по своей группе); None — весь отдел."""
         from . import calls_export
         department_id = int(department_id)
+        settings = self.department_settings(department_id)
+        if is_activation(settings) and groups is None:
+            # «Активация водителей» (владелец 30.11.2026: «нету выгрузки в excel»): та же кнопка и ручка, книга своя —
+            # итоги трёх вкладок, две успешки, ID водителя из файла, парк (activation_export.py).
+            from . import activation_export
+            with self.db._get_cursor() as cur:
+                department = calls_export.department_name(cur, department_id)
+                stream, written = activation_export.build_calls_workbook(
+                    activation_export.iter_calls(cur, department_id, day_from, day_to, settings["outcome_groups"]),
+                    groups=settings["outcome_groups"], department=department, day_from=day_from, day_to=day_to,
+                    generated_by=generated_by, text_warning_patch=text_warning_patch)
+            return (stream, written) if written else (None, 0)
         group_ids = group_names = None
         if groups is not None:
             group_ids = [int(g["id"]) for g in groups]
@@ -10162,6 +10176,38 @@ class DialListService:
                 department=department, day_from=day_from, day_to=day_to, generated_by=generated_by,
                 text_warning_patch=text_warning_patch, groups=group_names)
         return (stream, written) if written else (None, 0)
+
+    def activation_base_export(self, department_id, period=None, generated_by="", text_warning_patch=None):
+        """Водители базы месяца «Активации водителей» в xlsx (activation_export.py; владелец 30.11.2026: «нету выгрузки
+        в excel» — «обе») → (поток, водителей, месяц); водителей нет — (None, 0, месяц). Строки — запросом журнала
+        (_JOURNAL_SQL): этап, последний звонок, срок и успешки — теми же правилами, что журнал руководителя; база месяца —
+        как у журнала и «Аналитики» (month_base), без «Реестра тестовых номеров». Другой профиль — 409."""
+        from . import activation_export, calls_export
+        department_id = int(department_id)
+        settings = self.department_settings(department_id)
+        if not is_activation(settings):
+            raise DialListError(activation_export.NOT_ACTIVATION, 409)
+        period = period or settings["_period"]
+        groups = settings.get("outcome_groups") or []
+        scope = ("l.department_id = %(department_id)s AND l.period = %(period)s AND "
+                 + month_base.in_month_base_sql("l") + " AND " + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL)
+        sql = self._JOURNAL_SQL.format(scope=scope, filters="TRUE", order=JOURNAL_SORTS["name"])
+        params = {"max_attempts": settings["max_attempts"], "retry_hours": settings["retry_after_hours"],
+                  "department_id": department_id, "period": period,
+                  "limit": activation_export.BASE_EXPORT_MAX_ROWS, "offset": 0}
+        with self.db._get_cursor() as cur:
+            cur.execute(sql, params)
+            raws = [dict(zip(self._JOURNAL_COLUMN_NAMES, r)) for r in cur.fetchall()]
+            extras = activation_export.lead_extras(cur, [r["id"] for r in raws], groups)
+            department = calls_export.department_name(cur, department_id)
+        if len(raws) >= activation_export.BASE_EXPORT_MAX_ROWS:
+            log.warning("dial_list: выгрузка базы «Активации» отдела %s за %s упёрлась в предел %d строк",
+                        department_id, period, activation_export.BASE_EXPORT_MAX_ROWS)
+        stream, written = activation_export.build_base_workbook(
+            (activation_export.driver_from_raw(raw, extras.get(str(raw["id"])), groups) for raw in raws),
+            groups=groups, department=department, period=period, goal=settings["trips_goal"],
+            generated_by=generated_by, text_warning_patch=text_warning_patch)
+        return (stream, written, period) if written else (None, 0, period)
 
     # Звонки из телефона по людям и дням — для «Звонков» «Учёта часов» (HOURS_CALLS_DEPARTMENT_CODES).
     # День — по Алматы, звонок — по началу попытки; границы периода — моменты, как у

@@ -7,6 +7,7 @@ import useStableCallback from '../wiki/useStableCallback';
 import { buildPeriodOptions, monthLabel } from '../dial_list/dialListPeriods';
 import { citiesSummary } from '../dial_list/signReport';
 import { REPEAT_SHARE_MAX, repeatShareHint, repeatShareValue } from '../dial_list/repeatShare';
+import DialListBaseExport from '../dial_list/DialListBaseExport';
 import {
     batchProgress, batchRowState, focusErrorText, focusHint, focusStateText, focusWaitingText, goalLabel,
     summaryMatchesScope, toggledFocus, uploadFocusNote, withFocusDraft,
@@ -899,13 +900,24 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                         <IosBadge tone={isActive ? 'green' : 'slate'}>{isActive ? 'обзванивается' : 'не обзванивается'}</IosBadge>
                     )}
                 </div>
-                <CustomSelect
-                    value={shownPeriod}
-                    onChange={(v) => onPeriodChange?.(v)}
-                    options={periodOptions}
-                    className="w-full sm:w-72"
-                    ariaLabel="Месяц базы"
-                />
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 sm:w-auto">
+                    {/* Водители базы показанного месяца в Excel — «Активация водителей» (владелец 30.11.2026). */}
+                    {isActivation && (
+                        <DialListBaseExport
+                            apiBaseUrl={apiBaseUrl}
+                            authHeaders={authHeaders}
+                            departmentId={departmentId}
+                            period={shownPeriod}
+                        />
+                    )}
+                    <CustomSelect
+                        value={shownPeriod}
+                        onChange={(v) => onPeriodChange?.(v)}
+                        options={periodOptions}
+                        className="w-full sm:w-72"
+                        ariaLabel="Месяц базы"
+                    />
+                </div>
             </div>
             {summary && !isActive && (
                 <div className="rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-800">

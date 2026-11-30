@@ -36,7 +36,9 @@ const failureText = (status, data) => {
     return status ? 'Сервер не собрал файл — попробуйте ещё раз' : 'Нет связи с сервером — попробуйте ещё раз';
 };
 
-const DialListCallsExport = ({ apiBaseUrl, authHeaders, departmentId, showToast }) => {
+/* fileTitle — начало имени скачанного файла: у «Активации водителей» своё (ACTIVATION_CALLS_TITLE, 30.11.2026), у
+   удалённого КЦ — «Детализация звонков», как было. */
+const DialListCallsExport = ({ apiBaseUrl, authHeaders, departmentId, showToast, fileTitle }) => {
     const [open, setOpen] = useState(false);
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState(null); // { kind: 'empty' | 'error', text }
@@ -114,7 +116,7 @@ const DialListCallsExport = ({ apiBaseUrl, authHeaders, departmentId, showToast 
             const url = URL.createObjectURL(blob);
             const link = document.createElement('a');
             link.href = url;
-            link.download = exportFileName(from, to);
+            link.download = fileTitle ? exportFileName(from, to, fileTitle) : exportFileName(from, to);
             document.body.appendChild(link);
             link.click();
             link.remove();

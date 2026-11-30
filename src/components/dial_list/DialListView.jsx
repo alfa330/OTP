@@ -10,6 +10,7 @@ import DialListAnalytics from './DialListAnalytics';
 import DialListOutcomesPanel from './DialListOutcomesPanel';
 import DialListScriptPanel from './DialListScriptPanel';
 import DialListCallsExport from './DialListCallsExport';
+import { ACTIVATION_CALLS_TITLE } from './callsExport';
 import DialListInformerPanel from './DialListInformerPanel';
 import { focusSubtitleNote, focusWaitingText } from './batchFocus';
 import { monthLabel } from './dialListPeriods';
@@ -414,14 +415,17 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                         {departments && departments.length === 1 && !sameSectionTitle(selected?.department_name, sectionTitle) && (
                             <span className="rounded-xl bg-slate-100 px-3 py-2 text-[13px] font-medium text-slate-700">{selected?.department_name}</span>
                         )}
-                        {/* Детализация звонков отдела за период — с любой вкладки. Только «Удаленный КЦ»:
-                            её просили для него, а успешка у автообзвона Тез — другая (вышел на линию). */}
-                        {selected && !tez && (
+                        {/* Детализация звонков отдела за период — с любой вкладки. «Удаленный КЦ» (её просили для
+                            него) и «Активация водителей» (владелец 30.11.2026: «нету выгрузки в excel» — сервер собирает
+                            ей свою книгу: итоги трёх вкладок, две успешки). У Тез кнопки нет: успешка там — вышел на
+                            линию, книги под неё нет. */}
+                        {selected && (!tez || activation) && (
                             <DialListCallsExport
                                 apiBaseUrl={apiBaseUrl}
                                 authHeaders={authHeaders}
                                 departmentId={selected.department_id}
                                 showToast={showToast}
+                                fileTitle={activation ? ACTIVATION_CALLS_TITLE : undefined}
                             />
                         )}
                     </div>

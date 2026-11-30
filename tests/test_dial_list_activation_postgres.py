@@ -1363,3 +1363,99 @@ def test_activation_precheck_asks_the_portion_with_its_reserve(env):
     asked = sorted({d for kind, *rest in env.crm.asked if kind == 'orders' for d in rest[0]})
     assert len(asked) == 30
     assert sum(1 for d in asked if d in talked_ids) == 1
+
+
+# ── выгрузки в Excel (владелец 30.11.2026: «нету выгрузки в excel, тоже нужно добавить» — «обе») ─────────────────
+
+def _book_rows(stream, title):
+    from openpyxl import load_workbook
+    sheet = load_workbook(stream)[title]
+    rows = [[cell.value for cell in row] for row in sheet.iter_rows()]
+    return rows[0], [dict(zip(rows[0], row)) for row in rows[1:]]
+
+
+def _all_text(stream):
+    from openpyxl import load_workbook
+    stream.seek(0)
+    book = load_workbook(stream)
+    return ' '.join(str(cell.value) for sheet in book.worksheets for row in sheet.iter_rows() for cell in row
+                    if cell.value is not None)
+
+
+def test_activation_exports_calls_with_three_tabs_and_drivers_of_the_base(env):
+    env.enroll()
+    attempt, lead = _tabs_talk(env)                                   # D1, разговор 30 с, итога ещё нет
+    att = attempt["attempt_id"]
+    refusal = _outcome_id(env, 'Отказ', 'trips')
+    thinks = _outcome_id(env, 'Подумает', 'provider')
+    told = _outcome_id(env, 'Рассказали', 'promo')
+    (sub_id,) = env.one("INSERT INTO dial_list_outcome_subtypes (outcome_id, department_id, name) "
+                        "VALUES (%s, %s, 'Через неделю') RETURNING id", (thinks, ACT))
+    env.svc.set_attempt_outcome(OPERATOR, att, refusal, comment='Подумает до пятницы',
+                                group_outcomes=[{"outcome_id": thinks, "subtype_id": str(sub_id)},
+                                                {"outcome_id": told}])
+    # Водитель добрал поездки и перешёл на Sapar — успешки за этот разговор.
+    env.q("UPDATE dial_list_leads SET signed_at = now(), sign_status = 'trips', success_attempt_id = %s, "
+          "success_operator_id = %s, success_resolved_at = now(), sapar_at = now(), sapar_attempt_id = %s, "
+          "sapar_operator_id = %s, sapar_resolved_at = now() WHERE id = %s", (att, OPERATOR, att, OPERATOR, lead))
+    # Второй водитель: один недозвон, итога нет.
+    env.upload([_row(D2, '77001110002', 12, 'Payda', fio='Абаев Абай')])
+    lead2 = env.lead(D2)
+    _talk_row(env, lead2, OPERATOR, 0, _now(), disposition='NOANSWER')
+    # Позавчерашний разговор с первым — с другими итогами: в «Водителях» побеждает свежий, в детализацию за сегодня
+    # он не входит.
+    old = _talk_row(env, lead, OPERATOR, 25, _now() - timedelta(days=2))
+    env.q("UPDATE dial_list_attempts SET outcome_id = %s, operator_comment = 'Старый комментарий' WHERE id = %s",
+          (_outcome_id(env, 'Перезвонить', 'trips'), old))
+    env.q("INSERT INTO dial_list_attempt_outcomes (attempt_id, group_key, outcome_id) VALUES (%s, 'promo', %s), "
+          "(%s, 'provider', %s)", (old, _outcome_id(env, 'Не интересно', 'promo'),
+                                   old, _outcome_id(env, 'Уже на Sapar', 'provider')))
+    today = datetime.now(dial_service.PERIOD_TZ).date()
+
+    stream, written = env.svc.calls_export(ACT, today, today, generated_by='Руководитель СЗоВ')
+    assert written == 2
+    head, rows = _book_rows(stream, 'Звонки')
+    assert head == ['Дата и время', 'Оператор', 'Линия', 'Как звонили', 'Водитель', 'ID водителя', 'ИИН', 'Номер',
+                    'Парк', 'Результат', 'Разговор', 'Итог «Поездки»', 'Итог «Провайдер ЭДО»', 'Итог «Акции»', 'Срок',
+                    'Комментарий оператора', 'Успешка за поездки', 'Успешка за Sapar', 'Подробности']
+    talk = next(r for r in rows if r['ID водителя'] == D1)
+    assert (talk['Оператор'], talk['Как звонили'], talk['ИИН'], talk['Парк'], talk['Результат']) == (
+        'Ашимова Айгерим', 'вручную', IIN1, 'Jana (Алматы)', 'Дозвонились')
+    assert (talk['Итог «Поездки»'], talk['Итог «Провайдер ЭДО»'], talk['Итог «Акции»']) == (
+        'Отказ', 'Подумает · Через неделю', 'Рассказали')
+    assert (talk['Комментарий оператора'], talk['Успешка за поездки'], talk['Успешка за Sapar']) == (
+        'Подумает до пятницы', 'да', 'да')
+    assert talk['Разговор'] == timedelta(seconds=30) and talk['Номер'].endswith('00 01')
+    missed = next(r for r in rows if r['ID водителя'] == D2)
+    assert (missed['Результат'], missed['Итог «Поездки»'], missed['Успешка за поездки']) == ('Не поднял трубку', None,
+                                                                                            None)
+    stream.seek(0)
+    ops_head, ops = _book_rows(stream, 'Операторы')
+    assert len(ops) == 1                                              # один оператор — без строки «Итого»
+    assert [ops[0][h] for h in ops_head[:5]] == ['Ашимова Айгерим', 2, 0, 2, 1]
+    assert [ops[0][h] for h in ops_head[6:13]] == [0, 0, 1, 1, 1.0, 0, 0]
+    assert '77001110001' not in _all_text(stream) and '77001110002' not in _all_text(stream)
+
+    stream, written, period = env.svc.activation_base_export(ACT, generated_by='Руководитель СЗоВ')
+    assert written == 2 and period == env.svc.department_settings(ACT)["_period"]
+    head, rows = _book_rows(stream, 'Водители')
+    assert head[:8] == ['Водитель', 'ID водителя', 'ИИН', 'Номер', 'Парк', 'Город', 'Файл базы', 'Этап']
+    assert [r['Водитель'] for r in rows] == ['Абаев Абай', 'Тестов Тест']   # по ФИО
+    first, second = rows
+    assert (second['Звонков'], second[f'Разговоров от {dial_service.signing.SUCCESS_MIN_BILLSEC} с']) == (2, 2)
+    assert (first['Этап'], first['Звонков'], first[f'Разговоров от {dial_service.signing.SUCCESS_MIN_BILLSEC} с'],
+            first['Результат последнего звонка'], first['Провайдер ЭДО'], first['Итог «Поездки»']) == (
+        'В очереди', 1, 0, 'Не поднял трубку', 'Payda', None)
+    assert (second['Этап'], second['ID водителя'], second['ИИН'], second['Поездок'], second['Провайдер ЭДО']) == (
+        'Добрал поездки', D1, IIN1, 34, 'Бумажный')
+    assert (second['Итог «Поездки»'], second['Итог «Провайдер ЭДО»'], second['Итог «Акции»'],
+            second['Последний комментарий']) == ('Отказ', 'Подумает · Через неделю', 'Рассказали', 'Подумает до пятницы')
+    assert (second['Успешка за поездки'], second['Успешка за Sapar'], second['Кто звонил последним']) == (
+        'Ашимова Айгерим', 'Ашимова Айгерим', 'Ашимова Айгерим')
+    assert second['Добрал цель'] is not None and second['Перешёл на Sapar'] is not None
+    assert '77001110001' not in _all_text(stream) and '77001110002' not in _all_text(stream)
+
+    # Другой месяц — пусто; не «Активация» — отказ словами.
+    assert env.svc.activation_base_export(ACT, datetime(2026, 1, 1).date())[:2] == (None, 0)
+    assert env.refused(env.svc.activation_base_export, RCC)[:2] == (
+        'Выгрузка водителей базы есть только в разделе «Активация водителей»', 409)

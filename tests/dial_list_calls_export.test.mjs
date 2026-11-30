@@ -15,7 +15,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    EXPORT_MAX_DAYS, exportFileName, exportPresets, isoDay, maxDaysLabel, rangeDays,
+    ACTIVATION_CALLS_TITLE, EXPORT_MAX_DAYS, baseExportFileName, baseExportQuery, exportFileName, exportPresets, isoDay,
+    maxDaysLabel, rangeDays,
 } from '../src/components/dial_list/callsExport.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').split('\r\n').join('\n');
@@ -87,10 +88,11 @@ test('пресеты считают день в момент нажатия, а 
 test('кнопка — в шапке раздела и ходит в ручку своего отдела', () => {
     const view = read('../src/components/dial_list/DialListView.jsx');
     assert.match(view, /import DialListCallsExport from '\.\/DialListCallsExport';/);
-    // В шапке (до полосы вкладок), только при выбранном отделе, с его id — и только в «Удаленном КЦ»:
-    // тот же экран с профилем tez («Автообзвон Тез») кнопки не получает (там успешка — другая).
+    // В шапке (до полосы вкладок), только при выбранном отделе, с его id — в «Удаленном КЦ» и «Активации водителей»
+    // (30.11.2026, своя книга и своё имя файла); «Воронка ОП Tez» кнопки не получает (там успешка — другая).
     const header = view.slice(view.indexOf('{/* Шапка */}'), view.indexOf('<IosSegmented'));
-    assert.match(header, /\{selected && !tez && \(\s*<DialListCallsExport[\s\S]*?departmentId=\{selected\.department_id\}/);
+    assert.match(header, /\{selected && \(!tez \|\| activation\) && \(\s*<DialListCallsExport[\s\S]*?departmentId=\{selected\.department_id\}/);
+    assert.match(header, /fileTitle=\{activation \? ACTIVATION_CALLS_TITLE : undefined\}/);
     assert.equal((view.match(/<DialListCallsExport\b/g) || []).length, 1);
     const button = read('../src/components/dial_list/DialListCallsExport.jsx');
     assert.match(button, /\/api\/dial_list\/departments\/\$\{departmentId\}\/calls\/export\?/);
@@ -104,4 +106,66 @@ test('кнопка — в шапке раздела и ходит в ручку 
     const server = read('../dial_list/routes.py');
     assert.match(server, /"code": "DIAL_LIST_CALLS_EXPORT_EMPTY"/);
     assert.match(server, /'\/api\/dial_list\/departments\/<int:department_id>\/calls\/export'/);
+});
+
+/* «Активация водителей» (владелец, 30.11.2026: «нету выгрузки в excel, тоже нужно добавить» — «обе»): детализация звонков
+   своей книгой и водители базы месяца кнопкой во вкладке «База». Имена файлов — двойники activation_export.py. */
+test('«Активация»: имена файлов и запрос месяца — как у сервера', () => {
+    assert.equal(ACTIVATION_CALLS_TITLE, 'Активация — детализация звонков');
+    assert.equal(exportFileName('2026-11-01', '2026-11-30', ACTIVATION_CALLS_TITLE),
+        'Активация — детализация звонков 01.11.2026 — 30.11.2026.xlsx');
+    assert.equal(exportFileName('2026-11-01', '2026-11-30'), 'Детализация звонков 01.11.2026 — 30.11.2026.xlsx');
+    assert.equal(baseExportFileName('2026-11-01'), 'Активация — водители базы Ноябрь 2026.xlsx');
+    assert.equal(baseExportFileName('2026-01'), 'Активация — водители базы Январь 2026.xlsx');
+    assert.equal(baseExportFileName(''), 'Активация — водители базы.xlsx');
+    assert.equal(baseExportQuery('2026-11-01'), '?period=2026-11');
+    assert.equal(baseExportQuery('2026-11'), '?period=2026-11');
+    assert.equal(baseExportQuery(''), '');
+    assert.equal(baseExportQuery('all'), '');
+    const server = read('../dial_list/activation_export.py');
+    assert.match(server, /return f"Активация — детализация звонков \{calls_export\.period_label\(day_from, day_to\)\}\.xlsx"/);
+    assert.match(server, /return f"Активация — водители базы \{month_label\(period\)\}\.xlsx"/);
+});
+
+test('«Активация»: кнопка базы — во вкладке «База», только у «Активации», своя ручка и спокойное «пусто»', () => {
+    const panel = read('../src/components/sip/DialListSettings.jsx');
+    assert.match(panel, /import DialListBaseExport from '\.\.\/dial_list\/DialListBaseExport';/);
+    assert.match(panel, /\{isActivation && \(\s*<DialListBaseExport[\s\S]*?departmentId=\{departmentId\}\s*period=\{shownPeriod\}/);
+    assert.equal((panel.match(/<DialListBaseExport\b/g) || []).length, 1);
+    const button = read('../src/components/dial_list/DialListBaseExport.jsx');
+    assert.match(button, /\/api\/dial_list\/departments\/\$\{departmentId\}\/leads\/export\$\{baseExportQuery\(period\)\}/);
+    assert.match(button, /const EMPTY_CODE = 'DIAL_LIST_BASE_EXPORT_EMPTY';/);
+    assert.match(button, /link\.download = baseExportFileName\(period\);/);
+    assert.match(button, /'Выгрузить в Excel'/);
+    const server = read('../dial_list/routes.py');
+    assert.match(server, /"code": "DIAL_LIST_BASE_EXPORT_EMPTY"/);
+    assert.match(server, /'\/api\/dial_list\/departments\/<int:department_id>\/leads\/export'/);
+});
+
+test('«Активация»: кнопка базы рисуется настоящим компонентом', async () => {
+    const { createRequire } = await import('node:module');
+    const { mkdirSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { fileURLToPath, pathToFileURL } = await import('node:url');
+    const require = createRequire(import.meta.url);
+    const React = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const { buildSync } = require('esbuild');
+    const dir = join(process.cwd(), 'node_modules', '.cache', 'otp-tests');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'DialListBaseExport.mjs');
+    buildSync({
+        entryPoints: [fileURLToPath(new URL('../src/components/dial_list/DialListBaseExport.jsx', import.meta.url))],
+        bundle: true, format: 'esm', platform: 'node', target: 'node18', outfile: file,
+        loader: { '.js': 'jsx', '.jsx': 'jsx' }, jsx: 'transform',
+        external: ['react', 'react-dom', 'react-dom/*', 'lucide-react'], logLevel: 'silent',
+    });
+    const { default: DialListBaseExport } = await import(pathToFileURL(file).href);
+    const html = renderToStaticMarkup(React.createElement(DialListBaseExport, {
+        apiBaseUrl: '', authHeaders: () => ({}), departmentId: 2100, period: '2026-11-01',
+    }));
+    assert.match(html, />Выгрузить в Excel</);
+    assert.match(html, /lucide-file-spreadsheet/);                // FaIcon «fa-file-excel» рисует иконкой lucide
+    assert.match(html, /title="Водители базы этого месяца в Excel/);
+    assert.doesNotMatch(html, /role="status"/);
 });

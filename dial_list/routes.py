@@ -240,7 +240,13 @@ phone_event, outcome и mode — без замка: идущий разгово�
                                                              звонки, итоги операторов, контекст; номер — маской,
                                                              ИИН нет; звонков нет — 404 с кодом
                                                              DIAL_LIST_CALLS_EXPORT_EMPTY; главе «Регионов» —
-                                                             звонки тех, кто в день звонка был в её группах
+                                                             звонки тех, кто в день звонка был в её группах;
+                                                             у «Активации водителей» книга своя (итоги трёх
+                                                             вкладок, две успешки — activation_export.py)
+    GET     /api/dial_list/departments/<id>/leads/export     водители базы «Активации» за ?period=YYYY-MM
+                                                             (пусто — обзваниваемый месяц) — xlsx; другой
+                                                             профиль — 409; базы нет — 404 с кодом
+                                                             DIAL_LIST_BASE_EXPORT_EMPTY
     GET     /api/dial_list/overview?date=YYYY-MM-DD[&department_id=]
     GET     /api/dial_list/departments/<id>/informer         автоинформатор (15.10.2026): робот на шлюзе
                                                              (в сети, линии) и рассылки отдела
@@ -283,6 +289,7 @@ from io import BytesIO
 
 from flask import Blueprint, jsonify, request, send_file
 
+from . import activation_export as activation_export_report
 from . import call_journal
 from . import calls_export as calls_export_report
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
@@ -1589,6 +1596,27 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                  day_from, day_to, '' if groups is None else f" (группы {[g['id'] for g in groups]})", written)
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=calls_export_report.report_filename(day_from, day_to))
+
+    # Водители базы месяца «Активации водителей» в Excel (владелец, 30.11.2026: «нету выгрузки в excel» — «обе»).
+    @bp.route('/api/dial_list/departments/<int:department_id>/leads/export', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def leads_export(department_id):
+        """Водители базы ?period=YYYY-MM (пусто — обзваниваемый месяц) — xlsx (dial_list/activation_export.py): строка
+        на водителя — этап, поездки, провайдер, последний звонок и итог каждой вкладки, срок, успешки. Номер — маской,
+        ИИН и ID водителя — полностью. Только «Активация водителей» (иначе 409); базы нет — 404 с кодом."""
+        _manager(department_id)
+        _requester_id, requester = _operator()
+        period = parse_period(request.args.get('period'))
+        stream, written, period = svc.activation_base_export(
+            department_id, period, generated_by=(requester[2] if len(requester) > 2 else '') or '',
+            text_warning_patch=excel_text_warning)
+        if not written:
+            return jsonify({"error": activation_export_report.BASE_EMPTY,
+                            "code": "DIAL_LIST_BASE_EXPORT_EMPTY"}), 404
+        log.info("dial_list: водители базы «Активации» отдела %s за %s — %d строк", department_id, period, written)
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=activation_export_report.base_filename(period))
 
     @bp.route('/api/dial_list/overview', methods=['GET', 'OPTIONS'])
     @require_api_key

@@ -61,8 +61,28 @@ const ruDate = (iso) => {
     return `${d}.${m}.${y}`;
 };
 
-/** «Детализация звонков 01.10.2026 — 15.10.2026.xlsx» — как report_filename на сервере. */
-export const exportFileName = (from, to) => {
+/** «Детализация звонков 01.10.2026 — 15.10.2026.xlsx» — как report_filename на сервере. title — начало имени:
+    у «Активации водителей» — ACTIVATION_CALLS_TITLE (activation_export.calls_filename). */
+export const exportFileName = (from, to, title = 'Детализация звонков') => {
     const period = !to || from === to ? ruDate(from) : `${ruDate(from)} — ${ruDate(to)}`;
-    return `Детализация звонков ${period}.xlsx`;
+    return `${title} ${period}.xlsx`;
+};
+
+/* «Активация водителей» (владелец 30.11.2026: «нету выгрузки в excel» — «обе»): детализация звонков своей книгой и
+   водители базы месяца. Двойники имён — activation_export.calls_filename и base_filename. */
+export const ACTIVATION_CALLS_TITLE = 'Активация — детализация звонков';
+const MONTHS_RU = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь',
+    'Ноябрь', 'Декабрь'];
+
+/** Запрос выгрузки водителей базы: месяц — 'YYYY-MM' (сервер parse_period); пусто — обзваниваемый месяц. */
+export const baseExportQuery = (period) => {
+    const month = String(period || '').slice(0, 7);
+    return /^\d{4}-\d{2}$/.test(month) ? `?period=${month}` : '';
+};
+
+/** «Активация — водители базы Ноябрь 2026.xlsx» по месяцу базы ('2026-11' или '2026-11-01'). */
+export const baseExportFileName = (period) => {
+    const [y, m] = String(period || '').split('-').map(Number);
+    const month = y && m >= 1 && m <= 12 ? ` ${MONTHS_RU[m - 1]} ${y}` : '';
+    return `Активация — водители базы${month}.xlsx`;
 };
