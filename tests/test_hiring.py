@@ -1004,10 +1004,14 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(self.app.count('<span className="sidebar-text">Воронка найма</span>'), 1)
         self.assertIn("{view === 'hiring' && canAccessHiringSection && (", self.app)
         self.assertIn('|| canAccessHiringSection\n', self.app)
-        # Уход из раздела снимает его метки: карточку (card=…) и резюме «Базы hh» (hh_resume=…, владелец 26.11.2026).
+        # Уход из раздела снимает его метки: карточку (card=…), резюме «Базы hh» (hh_resume=…, владелец 26.11.2026) и
+        # заявку на найм вкладки «Заявки» (request=…, HR-процесс).
         self.assertEqual(self.app.count(
-            "if (nextView !== 'hiring') ['card', 'hh_resume'].forEach((name) => url.searchParams.delete(name));"), 2)
+            "if (nextView !== 'hiring') ['card', 'hh_resume', 'request'].forEach((name) => url.searchParams.delete(name));"), 2)
         self.assertIn("if (nextView === 'hiring' && Number(target)) {", self.app)
+        # Колокол заявки на найм ведёт на неё: target «request:<id>» (notifications/sources.py: hiring).
+        self.assertIn("/^request:(\\d+)$/.exec(String(target || ''))", self.app)
+        self.assertIn("requestId: Number(hiringRequestTarget[1]),", self.app)
         self.assertIn("if (view !== 'hiring') setHiringFocusRequest(null);", self.app)
         trainer_block = self.app[self.app.index('const TRAINER_ALLOWED_VIEWS'):self.app.index(']);', self.app.index('const TRAINER_ALLOWED_VIEWS'))]
         self.assertIn("'hiring',", trainer_block)
