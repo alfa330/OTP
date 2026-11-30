@@ -41,6 +41,21 @@ _BASE_SQL = """
         ORDER BY t.requested_at DESC
         LIMIT 1
     ) x ON TRUE
+    -- Прямой звонок автообзвона Тез (телефон набирает сам; с 26.11.2026 — все звонки Тез): generalCallID у попытки
+    -- нет, поэтому та же попытка находится по номеру водителя и времени — «Позвонить» нажали за секунды до начала
+    -- звонка у Binotel. Окно — по индексу времени попыток, номер — у строки водителя.
+    LEFT JOIN LATERAL (
+        SELECT o.name AS outcome_name, o.color AS outcome_color, t.operator_comment AS outcome_comment
+        FROM dial_list_attempts t
+        JOIN dial_list_assignments a ON a.id = t.assignment_id
+        JOIN dial_list_leads l ON l.id = a.lead_id
+        LEFT JOIN dial_list_outcomes o ON o.id = t.outcome_id
+        WHERE x.outcome_name IS NULL AND c.call_type = 1 AND t.direct AND t.outcome_id IS NOT NULL
+          AND t.requested_at BETWEEN c.started_at - interval '3 minutes' AND c.started_at + interval '1 minute'
+          AND l.phone_norm = c.phone_norm
+        ORDER BY abs(extract(epoch FROM (t.requested_at - c.started_at)))
+        LIMIT 1
+    ) y ON TRUE
 """
 _WHO_SQL = "COALESCE(NULLIF(u.name, ''), NULLIF(c.employee_name, ''), '')"
 
@@ -152,7 +167,9 @@ def list_calls(cur, *, masked, q="", operator="", date_from=None, date_to=None, 
     where, params = _filters(q, operator, date_from, date_to, direction, status)
     cur.execute(f"""
         SELECT c.general_call_id, c.phone_norm, c.started_at, c.call_type, c.billsec, c.waitsec, c.disposition,
-               c.internal_number, {_WHO_SQL}, x.outcome_name, x.outcome_color, x.outcome_comment
+               c.internal_number, {_WHO_SQL}, COALESCE(x.outcome_name, y.outcome_name),
+               CASE WHEN x.outcome_name IS NOT NULL THEN x.outcome_color ELSE y.outcome_color END,
+               CASE WHEN x.outcome_name IS NOT NULL THEN x.outcome_comment ELSE y.outcome_comment END
         {_BASE_SQL}
         WHERE {where}
         ORDER BY c.started_at DESC, c.general_call_id DESC

@@ -121,6 +121,24 @@ def test_journal_finds_by_number_and_name_and_filters(env, settle_now):
             _page(env, masked=False, **bad)
         assert err.value.status == 400
 
+    # Прямой звонок Тез (с 26.11.2026 — все): у попытки нет generalCallID — итог находится по номеру водителя и времени
+    # («Позвонить» — за секунды до начала звонка у Binotel). Входящий с того же номера в то же время итога не берёт.
+    requested = env.one("SELECT requested_at FROM dial_list_attempts WHERE id = %s", (call["attempt_id"],))[0]
+    env.q("UPDATE dial_list_attempts SET general_call_id = NULL, direct = TRUE WHERE id = %s", (call["attempt_id"],))
+    _calls(env, [
+        ('g-direct', '77010000001', requested + timedelta(seconds=6), 1, 30, 4, 'ANSWER', '601', 'Ашимова Айгерим',
+         OPERATOR),
+        ('g-direct-far', '77010000001', requested + timedelta(minutes=10), 1, 30, 4, 'ANSWER', '601', 'Ашимова Айгерим',
+         OPERATOR),
+        ('g-direct-in', '77010000001', requested + timedelta(seconds=20), 0, 30, 4, 'ANSWER', '701',
+         'Иванова Техподдержка', None),
+    ])
+    by_id = {i["id"]: i for i in _page(env, masked=False, limit=100)["items"]}
+    assert (by_id['g-direct']["outcome"]["name"], by_id['g-direct']["outcome"]["comment"]) == (
+        'Отказ', 'дорого, перезвонить в мае')
+    assert 'outcome' not in by_id['g-direct-far'] and 'outcome' not in by_id['g-direct-in']
+    assert 'outcome' not in by_id[gid]   # у прежней записи generalCallID попытки больше нет
+
     # Запись — только у разговора.
     with env.db._get_cursor() as cur:
         assert call_journal.call_for_recording(cur, 'g-tp-talk') == ('g-tp-talk', 30)
