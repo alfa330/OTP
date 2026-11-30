@@ -13,7 +13,7 @@ const loadDesk = async () => {
     const outfile = join(dir, `desk-${process.pid}.mjs`);
     buildSync({
         stdin: {
-            contents: "export { DESK_SCENARIO, pickDriver, launchFailure, newSeed, seedFor, TEST_SEED } from './VoiceDesk.jsx';",
+            contents: "export { DESK_SCENARIO, pickDriver, launchFailure, newSeed, seedFor, TEST_SEED, saveCrmWork } from './VoiceDesk.jsx';",
             resolveDir: fileURLToPath(new URL('../src/components/trainer/', import.meta.url)),
             loader: 'jsx',
         },
@@ -67,4 +67,27 @@ test('у каждого звонка свой аккаунт водителя: s
     assert.equal(desk.TEST_SEED, 1);
     assert.equal(desk.seedFor('test'), 1);
     assert.ok(desk.seedFor('random') >= 2);
+});
+
+test('«Работа в CRM» уходит в журнал сессии звонка: те же пункты, что в окне разбора', async () => {
+    const sent = [];
+    const api = async (path, init) => { sent.push({ path, init }); return { ok: true, done: 1, total: 2 }; };
+    const items = [
+        { title: 'Нашёл водителя в «Учетных записях водителей»', ok: true, detail: 'поиск «77775551234»' },
+        { title: 'Открыл карточку водителя', ok: false, detail: '' },
+        { title: 'Категория', ok: null, detail: 'Водитель › Обычный водитель › Выплаты' },
+    ];
+    await desk.saveCrmWork(api, 77, items);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].path, '/sessions/77/crm');
+    assert.equal(sent[0].init.method, 'POST');
+    assert.deepEqual(JSON.parse(sent[0].init.body).items, [
+        { title: 'Нашёл водителя в «Учетных записях водителей»', ok: true, detail: 'поиск «77775551234»' },
+        { title: 'Открыл карточку водителя', ok: false, detail: '' },
+        { title: 'Категория', ok: null, detail: 'Водитель › Обычный водитель › Выплаты' },
+    ]);
+    // Трубку так и не сняли — сессии нет, сохранять не к чему; пунктов нет — тоже.
+    assert.equal(desk.saveCrmWork(api, null, items), null);
+    assert.equal(desk.saveCrmWork(api, 77, []), null);
+    assert.equal(sent.length, 1);
 });

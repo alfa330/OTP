@@ -180,6 +180,11 @@ _MIGRATIONS: list[str] = [
     # 30.11.2026: случайный аккаунт водителя звонка — seed, из которого сервер
     # собирает ФИО, номер, ИИН и парк (voice_trainer/driver_account.py).
     "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS driver_seed BIGINT",
+    # «Работа в CRM» звонка учебного рабочего места — пункты разбора
+    # (src/components/wiki/trainers/crmWork.js) и счёт «сделано из оценённых».
+    # Считает браузер (вся учебная CRM живёт там), хранит сервер — чтобы её
+    # видел в «Журнале» тренер, а не только стажёр в окне разбора.
+    "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS crm_work JSONB",
 ]
 
 

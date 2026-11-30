@@ -8,8 +8,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    applySpeech, fmtCost, fmtDuration, fmtLangs, fmtMs, mergeMetrics, paceTone,
-    roleLabel, roleSide, statusLabel, summarize,
+    afterCallMs, applySpeech, crmTone, fmtCost, fmtCrm, fmtDuration, fmtLangs, fmtMs, mergeMetrics,
+    paceTone, roleLabel, roleSide, statusLabel, summarize,
 } from '../src/components/trainer/trainerFormat.js';
 
 test('пауза красится только когда требует внимания', () => {
@@ -154,4 +154,20 @@ test('склейка двух реплик подряд не теряет зам
     assert.equal(merged.hold_ms, 300);
     assert.deepEqual(merged.prev, { turn_id: 9 }, 'услышанное прошлой реплики потеряно');
     assert.equal(merged.stt_lang, 'kk');
+});
+
+test('«Работа в CRM» в журнале: счёт, тон и постобработка', () => {
+    assert.equal(fmtCrm({ done: 4, total: 6 }), '4 из 6');
+    assert.equal(fmtCrm(null), '—', 'не дошёл до «Завершить постобработку» — прочерк, а не «0 из 0»');
+    assert.equal(fmtCrm({ done: 0, total: 0 }), '—');
+    // Красим только то, что требует внимания: всё сделано — обычным цветом.
+    assert.equal(crmTone({ done: 6, total: 6 }), 'plain');
+    assert.equal(crmTone({ done: 3, total: 6 }), 'warn');
+    assert.equal(crmTone({ done: 2, total: 6 }), 'bad');
+    assert.equal(crmTone(null), 'muted');
+    assert.equal(afterCallMs('2026-11-30T10:00:00+05:00', '2026-11-30T10:02:30+05:00'), 150000);
+    assert.equal(afterCallMs('2026-11-30T10:00:00+05:00', null), null);
+    assert.equal(afterCallMs(null, '2026-11-30T10:02:30+05:00'), null);
+    assert.equal(afterCallMs('2026-11-30T10:05:00+05:00', '2026-11-30T10:02:30+05:00'), null,
+        'постобработка раньше конца разговора — не длительность');
 });

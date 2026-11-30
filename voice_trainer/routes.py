@@ -72,6 +72,63 @@ DEFAULT_TTS_CHAIN = ('vertex', 'live')
 DEFAULT_TTS_RATE = 24000
 _RATE_IN_MIME = re.compile(r'rate=(\d+)')
 
+# Vertex иногда заканчивает поток озвучки не «STOP», а «OTHER». До 30.11.2026
+# сервер этого не видел: поток закрывался без исключения — значит, «всё
+# прозвучало». Проба в тот день (по 6 одинаковых запросов): казахская диктовка
+# номера обрывалась на половине в 2-3 случаях из 6, обычная казахская фраза в
+# 2 из 6 выходила ДЛИННЕЕ нормы, а русская диктовка в 3 из 6 не дала ни куска
+# звука. В журнале прода — около 1 % реплик водителя короче своего текста.
+# Без звука реплика синтезируется заново: человек ещё ничего не услышал, и
+# повтор стоит только паузы. Со звуком — нет: по длительности не отличить
+# обрыв от «сказал всё и сверху лишнее», и повтор с начала фразы в половине
+# случаев прозвучал бы дважды. Такой случай пишется в журнал сессии.
+TTS_ATTEMPTS = 3
+
+
+def _incidents_text(incidents):
+    """Строка журнала сессии про озвучку, которая кончилась не «STOP»."""
+    parts = []
+    for item in incidents:
+        if item.get('audio_ms'):
+            seconds = f"{item['audio_ms'] / 1000:.1f}".replace('.', ',')
+            parts.append(f"попытка {item['attempt']}: {item['reason']} после {seconds} с звука "
+                         f"на {item['chars']} знаков — реплика могла оборваться на полуслове")
+        else:
+            parts.append(f"попытка {item['attempt']}: {item['reason']} без звука — синтез повторён")
+    return 'Vertex закончил озвучку не «STOP»: ' + '; '.join(parts)
+
+
+# «Работа в CRM» звонка учебного рабочего места (владелец, 30.11.2026: стажёр по
+# случайному аккаунту водителя «оставляет обращение, заполняет тикеты»). Пункты
+# считает браузер — вся учебная CRM живёт там (crmWork.js), — а сервер хранит
+# их в сессии, чтобы результат видел в «Журнале» тренер, а не только стажёр
+# в окне разбора, которое закрывается навсегда.
+CRM_WORK_ITEMS = 30
+
+
+def crm_work_record(payload):
+    """Тело запроса → значение trainer_sessions.crm_work, или None.
+
+    Пункт — {title, ok, detail}, как его показал разбор: ok True — сделано
+    верно, False — ошибка или не сделано, None — сведения без оценки. Счёт
+    «сделано из оценённых» пересчитывается здесь, а не берётся из запроса.
+    """
+    items = (payload or {}).get('items')
+    if not isinstance(items, list) or not items:
+        return None
+    out = []
+    for item in items[:CRM_WORK_ITEMS]:
+        if not isinstance(item, dict):
+            return None
+        title = str(item.get('title') or '').strip()[:160]
+        ok = item.get('ok')
+        if not title or not (ok is None or isinstance(ok, bool)):
+            return None
+        out.append({'title': title, 'ok': ok,
+                    'detail': str(item.get('detail') or '').strip()[:300]})
+    rated = [item for item in out if item['ok'] is not None]
+    return {'items': out, 'done': sum(1 for item in rated if item['ok']), 'total': len(rated)}
+
 
 def _vertex_url(project, region, model, method):
     """Адрес publisher-модели Vertex. region='global' живёт на голом хосте."""
@@ -453,7 +510,7 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
     # не файлом: реплика начинает звучать, пока она ещё синтезируется, и человек
     # ждёт первый звук, а не весь ответ.
 
-    def _tts_vertex(text, voice, head):
+    def _tts_vertex(text, voice, head, notes=None):
         """Vertex, streamGenerateContent. Основной путь озвучки.
 
         head — заголовок промпта: манера персонажа плюс команда «произнеси
@@ -471,6 +528,12 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         Казахский проверен обратным прогоном через Soniox: WER 0 %, все токены
         размечены как kk. Голоса те же самые (Charon, Achird, Algenib, Gacrux,
         Iapetus) — подбор персонажей по основному тону переносить не пришлось.
+
+        Конец потока читается по finishReason (см. TTS_ATTEMPTS): «OTHER» без
+        звука — новая попытка, после TTS_ATTEMPTS попыток — исключение, и
+        /speak берёт следующего провайдера; «OTHER» со звуком — реплика
+        отдана как есть. Каждый такой случай дописывается в notes, а /speak
+        кладёт их в журнал сессии.
         """
         model = env('TRAINER_VERTEX_TTS_MODEL', 'gemini-3.1-flash-tts-preview')
         token, project = _vertex_auth()
@@ -486,27 +549,42 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             },
         }
         headers = {'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'}
-        with _http().stream('POST', url, headers=headers, json=body) as response:
-            if response.status_code >= 400:
-                detail = response.read().decode('utf-8', 'ignore')
-                raise RuntimeError(f'HTTP {response.status_code} {detail[:160]}')
-            for line in response.iter_lines():
-                if not line.startswith('data:'):
-                    continue
-                try:
-                    message = json.loads(line[5:].strip())
-                except ValueError:
-                    continue
-                candidate = (message.get('candidates') or [{}])[0]
-                for part in ((candidate.get('content') or {}).get('parts') or []):
-                    inline = part.get('inlineData') or {}
-                    chunk = inline.get('data')
-                    if not chunk:
+        for attempt in range(1, TTS_ATTEMPTS + 1):
+            reason, sent, rate = None, 0, DEFAULT_TTS_RATE
+            with _http().stream('POST', url, headers=headers, json=body) as response:
+                if response.status_code >= 400:
+                    detail = response.read().decode('utf-8', 'ignore')
+                    raise RuntimeError(f'HTTP {response.status_code} {detail[:160]}')
+                for line in response.iter_lines():
+                    if not line.startswith('data:'):
                         continue
-                    found = _RATE_IN_MIME.search(inline.get('mimeType') or '')
-                    yield chunk, int(found.group(1)) if found else DEFAULT_TTS_RATE
+                    try:
+                        message = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    candidate = (message.get('candidates') or [{}])[0]
+                    reason = candidate.get('finishReason') or reason
+                    for part in ((candidate.get('content') or {}).get('parts') or []):
+                        inline = part.get('inlineData') or {}
+                        chunk = inline.get('data')
+                        if not chunk:
+                            continue
+                        found = _RATE_IN_MIME.search(inline.get('mimeType') or '')
+                        rate = int(found.group(1)) if found else DEFAULT_TTS_RATE
+                        sent += len(chunk) * 3 // 4
+                        yield chunk, rate
+            # Поток без finishReason — законченный, как и до 30.11.2026: обрыв
+            # соединения сюда не доходит, он прилетает исключением httpx.
+            if reason in (None, 'STOP'):
+                return
+            if notes is not None:
+                notes.append({'attempt': attempt, 'reason': reason,
+                              'audio_ms': _audio_ms(sent, rate), 'chars': len(text)})
+            if sent:
+                return
+        raise RuntimeError(f'Vertex не дал звука: finishReason {reason}, попыток {TTS_ATTEMPTS}')
 
-    def _tts_live(text, voice, head):
+    def _tts_live(text, voice, head, notes=None):
         """Gemini Live API по ключу AI Studio. Резерв.
 
         Остаётся в цепочке ради дня, когда кредиты пополнят. Отказ читается ИЗ
@@ -708,6 +786,15 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             first_ms, total_bytes = None, 0
             used, used_model, rate = None, None, DEFAULT_TTS_RATE
             fails = []
+            # Поток провайдера кончился не так, как надо (Vertex: finishReason не
+            # STOP), — даже если реплика в итоге прозвучала. Человеку об этом
+            # знать незачем, а журналу — нужно: иначе обрыв неотличим от целой.
+            incidents = []
+            # Отказ ПОСЛЕ первого куска — единственный случай «оборвалась на
+            # полуслове». Отказ до звука, после которого реплику целиком
+            # прочитал следующий провайдер, человек не заметил: до 30.11.2026 он
+            # тоже назывался обрывом и всплывал у стажёра ошибкой на экране.
+            cut = None
             finished = False
 
             # Всё тело — под try/finally, и замеры пишутся в finally. Иначе их
@@ -725,7 +812,7 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                     model = _tts_model(name)
                     got = 0
                     try:
-                        for chunk, chunk_rate in producer(text, voice, head):
+                        for chunk, chunk_rate in producer(text, voice, head, incidents):
                             if not got:
                                 rate = chunk_rate or rate
                                 yield sse({'t': 'start', 'provider': name,
@@ -744,6 +831,7 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                             # Звук уже пошёл. Реплика обрывается на полуслове, но
                             # прозвучавшее засчитывается: иначе замеры этой реплики
                             # оказались бы пустыми при том, что человек её слышал.
+                            cut = fails[-1]
                             break
                         continue
                     if got:
@@ -757,18 +845,39 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                 if not total_bytes:
                     problem = '; '.join(fails) or 'озвучка не дала звука'
                     level, code = 'error', 'tts_failed'
-                elif fails:
+                elif cut:
                     problem = 'реплика оборвалась на полуслове: ' + '; '.join(fails)
                     level, code = 'warn', 'tts_cut'
                 if problem:
                     yield sse({'t': 'error', 'message': problem[:400]})
-                    if session_id:
-                        try:
-                            with db._get_cursor() as cursor:
+                if (problem or fails or incidents) and session_id:
+                    try:
+                        with db._get_cursor() as cursor:
+                            if problem:
                                 _log_event(cursor, session_id, user['id'], level, code,
-                                           problem, {'chain': _tts_chain()})
-                        except Exception:
-                            logging.exception('trainer: не записалось событие отказа озвучки')
+                                           problem, {'chain': _tts_chain(),
+                                                     'incidents': incidents or None})
+                            elif fails:
+                                # Реплика прозвучала целиком, но не у первого в
+                                # цепочке: на экране ошибки нет, в журнале — есть.
+                                _log_event(cursor, session_id, user['id'], 'warn',
+                                           'tts_fallback',
+                                           f'озвучил {used}; до него: ' + '; '.join(fails),
+                                           {'chain': _tts_chain(),
+                                            'incidents': incidents or None})
+                            elif incidents:
+                                # Сведения, а не тревога: без звука и с удачным
+                                # повтором человек услышал только паузу, а «OTHER»
+                                # со звуком — не всегда обрыв (проверка 30.11.2026:
+                                # 12,0 с на диктовку, у целых — 11,7…15,7 с).
+                                partial = any(item.get('audio_ms') for item in incidents)
+                                _log_event(cursor, session_id, user['id'], 'info',
+                                           'tts_incomplete' if partial else 'tts_retry',
+                                           _incidents_text(incidents),
+                                           {'incidents': incidents, 'turn_id': turn_id,
+                                            'audio_ms': _audio_ms(total_bytes, rate)})
+                    except Exception:
+                        logging.exception('trainer: не записалось событие отказа озвучки')
 
                 finished = True
                 yield sse({'t': 'done',
@@ -1041,6 +1150,27 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                        payload.get('message'), payload.get('payload'))
         return jsonify({'ok': True})
 
+    @trainer_route('/sessions/<int:session_id>/crm', methods=('POST',))
+    def trainer_crm_work(user, session_id):
+        """«Работа в CRM» звонка — из окна разбора учебного рабочего места.
+
+        Пишет только хозяин сессии и в любом её статусе: CRM оформляют ПОСЛЕ
+        того, как трубку положили, а разбор разговора к этому времени сессию
+        уже закрыл. Повторная отправка заменяет прежнюю. at — когда стажёр
+        закончил постобработку: вместе с finished_at это её длительность.
+        """
+        record = crm_work_record(_body())
+        if record is None:
+            return jsonify({'error': 'нет пунктов «Работы в CRM»'}), 400
+        with db._get_cursor() as cursor:
+            if not _load_session(cursor, session_id, user['id']):
+                return jsonify({'error': 'сессия не найдена'}), 404
+            cursor.execute(
+                "UPDATE trainer_sessions SET crm_work = %s::jsonb || jsonb_build_object('at', NOW()) "
+                ' WHERE id = %s',
+                (json.dumps(record, ensure_ascii=False), session_id))
+        return jsonify({'ok': True, 'done': record['done'], 'total': record['total']})
+
     @trainer_route('/sessions/<int:session_id>/finish', methods=('POST',))
     def trainer_finish(user, session_id):
         """Закрывает разговор: сводные тайминги, стоимость и — в режиме
@@ -1118,7 +1248,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                        s.voice_to_voice_p50, s.voice_to_voice_max, s.cost_usd,
                        s.llm_provider, s.llm_model, u.name,
                        (SELECT COUNT(*) FROM trainer_events e
-                         WHERE e.session_id = s.id AND e.level = 'error')
+                         WHERE e.session_id = s.id AND e.level = 'error'),
+                       s.crm_work->'done', s.crm_work->'total'
                   FROM trainer_sessions s
                   LEFT JOIN users u ON u.id = s.user_id
                  WHERE (%s IS NULL OR s.mode = %s)
@@ -1133,6 +1264,9 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             'pace_p50': r[10], 'pace_max': r[11],
             'cost_usd': float(r[12]) if r[12] is not None else None,
             'provider': r[13], 'model': r[14], 'user': r[15], 'errors': r[16],
+            # «Работа в CRM»: None — стажёр не дошёл до «Завершить постобработку»
+            # (или звонок был не в учебном рабочем месте).
+            'crm': {'done': r[17], 'total': r[18]} if r[18] is not None else None,
         } for r in rows]})
 
     @trainer_route('/sessions/<int:session_id>')
@@ -1144,7 +1278,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                        started_at, finished_at, duration_ms, turns_count, barge_ins,
                        audio_in_ms, audio_out_ms, voice_to_voice_p50, voice_to_voice_max,
                        score, review, cost_usd, cost_breakdown, rates, client,
-                       llm_provider, llm_model, tts_model, error, audio_heard_ms
+                       llm_provider, llm_model, tts_model, error, audio_heard_ms,
+                       crm_work
                   FROM trainer_sessions WHERE id = %s
                 """, (session_id,))
             s = cursor.fetchone()
@@ -1183,6 +1318,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                 # Синтезировано ≠ услышано: audio_out_ms — это цена, а
                 # audio_heard_ms — качество. Их отношение и есть цена перебиваний.
                 'audio_heard_ms': s[26],
+                # «Работа в CRM» звонка: {items, done, total, at} или None.
+                'crm_work': s[27],
             },
             'turns': [{
                 'id': t[0], 'idx': t[1], 'role': t[2], 'text': t[3],

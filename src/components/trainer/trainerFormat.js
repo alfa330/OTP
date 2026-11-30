@@ -160,6 +160,29 @@ export const mergeMetrics = (first = {}, second = {}) => ({
     prev: second.prev ?? first.prev ?? null,
 });
 
+/** «Работа в CRM» звонка для журнала: «4 из 6»; не оформлял — прочерк. */
+export const fmtCrm = (crm) => (crm && crm.total ? `${crm.done} из ${crm.total}` : '—');
+
+/**
+ * Тон «Работы в CRM». Всё сделано — нейтрально (красим только то, что требует
+ * внимания), половина и больше — жёлтый, меньше половины — красный.
+ */
+export const crmTone = (crm) => {
+    if (!crm || !crm.total) return 'muted';
+    if (crm.done >= crm.total) return 'plain';
+    return crm.done * 2 >= crm.total ? 'warn' : 'bad';
+};
+
+/**
+ * Постобработка: от конца разговора (сессию закрывает сервер, когда трубку
+ * положили) до «Завершить постобработку». null — если чего-то нет.
+ */
+export const afterCallMs = (finishedAt, crmAt) => {
+    const end = Date.parse(finishedAt || '');
+    const done = Date.parse(crmAt || '');
+    return Number.isFinite(end) && Number.isFinite(done) && done >= end ? done - end : null;
+};
+
 /** Итог сессии одной строкой для журнала. */
 export const statusLabel = (status) => ({
     active: 'идёт',

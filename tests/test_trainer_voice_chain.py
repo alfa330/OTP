@@ -110,11 +110,14 @@ def events_of(response):
 class FakeStream:
     """Ответ httpx.stream: SSE с кусками аудио от Vertex."""
 
-    def __init__(self, status=200, chunks=(), rate=24000, boom_after=None):
+    def __init__(self, status=200, chunks=(), rate=24000, boom_after=None, finish=None):
         self.status_code = status
         self._chunks = chunks
         self._rate = rate
         self._boom_after = boom_after
+        # finishReason последнего сообщения потока: 'STOP' — синтез закончен,
+        # 'OTHER' — Vertex бросил реплику (30.11.2026). None — поля нет вовсе.
+        self._finish = finish
 
     def __enter__(self):
         return self
@@ -132,12 +135,35 @@ class FakeStream:
             yield 'data: ' + json.dumps({'candidates': [{'content': {'parts': [
                 {'inlineData': {'mimeType': f'audio/l16; rate={self._rate}; channels=1',
                                 'data': chunk}}]}}]})
+        if self._finish:
+            yield 'data: ' + json.dumps({'candidates': [{'finishReason': self._finish}]})
 
 
 def vertex_returning(*args, **kwargs):
     """Подмена httpx.Client.stream — раздел ходит к Vertex через постоянный клиент."""
     stream = FakeStream(*args, **kwargs)
     return lambda *a, **k: stream
+
+
+def vertex_in_turn(*streams):
+    """Vertex отвечает по очереди: первый запрос — первым потоком и т. д.
+    calls — сколько запросов ушло (повтор синтеза = ещё один запрос)."""
+    queue = list(streams)
+    calls = []
+
+    def stream(*_a, **_k):
+        calls.append(1)
+        return queue.pop(0) if len(queue) > 1 else queue[0]
+    return stream, calls
+
+
+def journal(db, code):
+    """События журнала сессии с этим кодом: [(level, message, payload)]."""
+    out = []
+    for sql, params in db.cursor.executed:
+        if 'INSERT INTO trainer_events' in sql and params and params[3] == code:
+            out.append((params[2], params[4], json.loads(params[5]) if params[5] else None))
+    return out
 
 
 class FakeCreds:
@@ -413,6 +439,92 @@ class VoiceChainTest(unittest.TestCase):
         # текстом, иначе модель зачитывает вслух сам стиль.
         self.assertLess(seen['prompt'].index(scenarios.SAY_EXACTLY.strip()[:20]),
                         seen['prompt'].index('Алло, слушаю вас.'))
+
+
+class VertexFinishReasonTest(unittest.TestCase):
+    """Vertex бросает реплику с finishReason «OTHER» (проверка голосом 30.11.2026).
+
+    До правки поток без исключения считался успехом: реплика, оборванная на
+    середине номера, и реплика без единого звука проходили как прозвучавшие.
+    """
+
+    def test_other_without_sound_is_synthesized_again(self):
+        """Человек ещё ничего не слышал — повтор стоит только паузы."""
+        stream, calls = vertex_in_turn(FakeStream(chunks=[], finish='OTHER'),
+                                       FakeStream(chunks=[AUDIO, AUDIO], finish='STOP'))
+        client, db = build()
+        with vertex_signed_in(), mock.patch('httpx.Client.stream', stream):
+            events = events_of(speak(client, {'session_id': 5}))
+        self.assertEqual(['start', 'audio', 'audio', 'done'], [e['t'] for e in events])
+        self.assertEqual(2, len(calls))
+        self.assertIsNone(events[-1]['error'])
+        self.assertEqual('vertex', events[-1]['provider'])
+        # На экране ничего, в журнале — пометка, что был повтор.
+        (level, message, payload), = journal(db, 'tts_retry')
+        self.assertEqual('info', level)
+        self.assertIn('OTHER без звука', message)
+        self.assertEqual(1, len(payload['incidents']))
+
+    def test_other_without_sound_every_time_goes_to_the_next_provider(self):
+        from voice_trainer.routes import TTS_ATTEMPTS
+
+        stream, calls = vertex_in_turn(FakeStream(chunks=[], finish='OTHER'))
+        client, db = build()
+        with vertex_signed_in(), mock.patch('httpx.Client.stream', stream), \
+                mock.patch('websocket.create_connection', live_frames(*LIVE_SPEAKS)):
+            events = events_of(speak(client, {'session_id': 5}))
+        self.assertEqual(TTS_ATTEMPTS, len(calls))
+        self.assertEqual('live', events[-1]['provider'])
+        # Реплику целиком прочитал второй: это не «оборвалась на полуслове», и
+        # ошибки у стажёра на экране быть не должно.
+        self.assertNotIn('error', [e['t'] for e in events])
+        self.assertIsNone(events[-1]['error'])
+        (level, message, payload), = journal(db, 'tts_fallback')
+        self.assertEqual('warn', level)
+        self.assertIn('Vertex не дал звука', message)
+        self.assertEqual(TTS_ATTEMPTS, len(payload['incidents']))
+        self.assertEqual([], journal(db, 'tts_cut'))
+
+    def test_other_after_sound_is_kept_once_and_logged(self):
+        """Со звуком повтора нет: по длительности не отличить обрыв от «сказал
+        всё и сверху лишнее», а повтор с начала фразы прозвучал бы дважды."""
+        stream, calls = vertex_in_turn(FakeStream(chunks=[AUDIO, AUDIO], finish='OTHER'))
+        client, db = build()
+        with vertex_signed_in(), mock.patch('httpx.Client.stream', stream):
+            events = events_of(speak(client, {'session_id': 5, 'turn_id': 9}))
+        self.assertEqual(['start', 'audio', 'audio', 'done'], [e['t'] for e in events])
+        self.assertEqual(1, len(calls))
+        self.assertIsNone(events[-1]['error'])
+        (level, message, payload), = journal(db, 'tts_incomplete')
+        # Сведения, а не тревога: «OTHER» со звуком бывает и у целой реплики.
+        self.assertEqual('info', level)
+        self.assertIn('могла оборваться', message)
+        self.assertEqual(9, payload['turn_id'])
+        self.assertGreater(payload['incidents'][0]['audio_ms'], 0)
+
+    def test_stop_leaves_no_trace(self):
+        stream, calls = vertex_in_turn(FakeStream(chunks=[AUDIO], finish='STOP'))
+        client, db = build()
+        with vertex_signed_in(), mock.patch('httpx.Client.stream', stream):
+            events = events_of(speak(client, {'session_id': 5}))
+        self.assertIsNone(events[-1]['error'])
+        self.assertEqual(1, len(calls))
+        self.assertFalse(any('INSERT INTO trainer_events' in sql for sql, _ in db.cursor.executed))
+
+    def test_cut_after_sound_is_still_an_error_on_screen(self):
+        """Обрыв СОЕДИНЕНИЯ посреди звука — по-прежнему «оборвалась» у стажёра."""
+        client, db = build()
+        with vertex_signed_in(), \
+                mock.patch('httpx.Client.stream', vertex_returning(chunks=[AUDIO, AUDIO], boom_after=1)):
+            events = events_of(speak(client, {'session_id': 5}))
+        self.assertIn('error', [e['t'] for e in events])
+        self.assertEqual(1, len(journal(db, 'tts_cut')))
+
+    def test_journal_line_reads_as_russian(self):
+        from voice_trainer.routes import _incidents_text
+
+        text = _incidents_text([{'attempt': 1, 'reason': 'OTHER', 'audio_ms': 6600, 'chars': 66}])
+        self.assertIn('после 6,6 с звука на 66 знаков', text)
 
 
 if __name__ == '__main__':

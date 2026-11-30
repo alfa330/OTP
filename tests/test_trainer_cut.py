@@ -298,7 +298,8 @@ class CutTest(unittest.TestCase):
         session = (1, 'driver', 'cancel_calm', 'Отмена заказа', 3, 'ru', 'finished',
                    None, None, 240000, 6, 2, 12000, 34000, 1900, 3200,
                    40, None, 0.0071, None, None, None,
-                   'vertex', 'gemini-3-flash-preview', 'vertex:tts', None, 5600)
+                   'vertex', 'gemini-3-flash-preview', 'vertex:tts', None, 5600,
+                   {'items': [], 'done': 4, 'total': 6})
         db.cursor.detail_turn = turn
         db.cursor.detail_session = session
 
@@ -315,6 +316,7 @@ class CutTest(unittest.TestCase):
         self.assertEqual(0.97, round(row['stt']['confidence'], 2))
         self.assertEqual(5600, got['session']['audio_heard_ms'])
         self.assertEqual(34000, got['session']['audio_out_ms'])
+        self.assertEqual(4, got['session']['crm_work']['done'])
 
     def test_opening_turn_id_is_returned_so_its_metrics_can_be_written(self):
         """Приветствие получает id: без него его замеры не пишутся никогда.

@@ -5,7 +5,7 @@ import lazyWithRetry from '../../utils/lazyWithRetry';
 import callScenario from '../wiki/trainers/scenarioOperatorCall.js';
 import '../wiki/trainers/trainer.css';
 import { createAiCall } from './aiCall';
-import { crmWorkReport, crmWorkScore } from '../wiki/trainers/crmWork.js';
+import { crmWorkPayload, crmWorkReport, crmWorkScore } from '../wiki/trainers/crmWork.js';
 import { PROFILE_OPTIONS, TEST_SEED, newSeed, seedFor } from './driverProfile';
 import { VoiceLink } from './voice';
 
@@ -61,6 +61,14 @@ export const pickDriver = (scenarios, previous = null, random = Math.random) => 
 export const launchFailure = (hasShift, choice, error) => {
     const text = `Не удалось открыть дело водителя: ${error?.message || error}`;
     return hasShift ? { problem: text } : { failed: { choice, text } };
+};
+
+/** «Работа в CRM» звонка — в журнал его сессии (POST /sessions/<id>/crm).
+    Окно разбора стажёр закроет, а тренеру результат нужен потом. Сессии нет
+    (трубку так и не сняли) или пунктов нет — сохранять не к чему: null. */
+export const saveCrmWork = (api, sessionId, items) => {
+    if (!sessionId || !items || !items.length) return null;
+    return api(`/sessions/${sessionId}/crm`, { method: 'POST', body: JSON.stringify(crmWorkPayload(items)) });
 };
 
 const scoreTone = (score) => (score >= 80 ? 'is-good' : score >= 50 ? 'is-mid' : 'is-low');
@@ -238,8 +246,8 @@ export default function VoiceDesk({
     // Смена не открылась вовсе (дело водителя не пришло): окно с «Повторить» —
     // иначе экран пуст, а повторное «Начать смену» в разделе ничего не меняет.
     const [failed, setFailed] = useState(null);     // { choice, text }
-    // Мир попытки после «Завершить постобработку»: по нему — «Работа в CRM».
-    const [crmWork, setCrmWork] = useState(null);   // { nonce, world }
+    // «Работа в CRM» после «Завершить постобработку» — по миру попытки.
+    const [crmWork, setCrmWork] = useState(null);   // { nonce, items }
     const [busy, setBusy] = useState(false);
     const shiftRef = useRef(null);
     shiftRef.current = shift;
@@ -326,7 +334,15 @@ export default function VoiceDesk({
                         desktopMenu={menu}
                         operator={operator}
                         extraCases={shift.extraCases}
-                        onFinished={(world) => setCrmWork({ nonce: shift.nonce, world })}
+                        onFinished={(world) => {
+                            const items = world ? crmWorkReport(world) : [];
+                            setCrmWork({ nonce: shift.nonce, items });
+                            const saving = saveCrmWork(api, shift.call.state.session, items);
+                            if (saving) {
+                                saving.catch((error) => setProblem(
+                                    `«Работа в CRM» не сохранилась в журнал: ${error.message}`));
+                            }
+                        }}
                         onClose={exit}
                     />
                 </Suspense>
@@ -352,7 +368,7 @@ export default function VoiceDesk({
                             profile={profile} onProfile={setProfile} onCancel={() => setPicking(false)} />
                     ) : review ? (
                         <ReviewDialog title={review.title} result={review.result}
-                            crm={crmWork && shift && crmWork.nonce === shift.nonce ? crmWorkReport(crmWork.world) : null}
+                            crm={crmWork && shift && crmWork.nonce === shift.nonce ? crmWork.items : null}
                             onNext={() => { setReview(null); setPicking(true); }} onExit={exit} />
                     ) : null}
                     {problem ? (

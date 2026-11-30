@@ -141,8 +141,21 @@ export const crmWorkReport = (world) => {
 
 /** Сколько пунктов с оценкой выполнено: «5 из 7». */
 export const crmWorkScore = (items) => {
-    const rated = items.filter((item) => item.ok !== null);
+    const rated = (items || []).filter((item) => item.ok !== null && item.ok !== undefined);
     return { done: rated.filter((item) => item.ok).length, total: rated.length };
 };
+
+/**
+ * Тело POST /api/trainer/sessions/<id>/crm — те же пункты, что видел стажёр:
+ * окно разбора закроется, а тренеру результат нужен потом, в «Журнале».
+ * Счёт сервер пересчитывает сам.
+ */
+export const crmWorkPayload = (items) => ({
+    items: (items || []).map((item) => ({
+        title: item.title,
+        ok: typeof item.ok === 'boolean' ? item.ok : null,
+        detail: item.detail || '',
+    })),
+});
 
 export { digits };

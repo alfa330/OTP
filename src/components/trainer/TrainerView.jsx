@@ -13,8 +13,8 @@ import { VoiceLink } from './voice';
 import InfoHint from '../common/InfoHint';
 import { PROFILE_OPTIONS, TEST_NAME, TEST_PHONE } from './driverProfile';
 import {
-    applySpeech, fmtCost, fmtDuration, fmtLangs, fmtMs, mergeMetrics, paceTone,
-    roleLabel, roleSide, statusLabel, summarize,
+    afterCallMs, applySpeech, crmTone, fmtCost, fmtCrm, fmtDuration, fmtLangs, fmtMs, mergeMetrics,
+    paceTone, roleLabel, roleSide, statusLabel, summarize,
 } from './trainerFormat';
 
 /* Смена в среде Windows (CRM + iCORE Phone + звонок ИИ-водителя) — отдельным
@@ -52,6 +52,9 @@ const PACE_CLASS = {
     bad: 'text-rose-600',
     muted: 'text-slate-400',
 };
+
+// «Работа в CRM»: всё сделано — обычным цветом текста, недоделанное — тоном.
+const CRM_CLASS = { ...PACE_CLASS, plain: 'text-slate-700' };
 
 // scoreTone из общих примитивов отдаёт ИМЯ ТОНА бейджа, а не класс текста:
 // баллом мы красим крупную цифру, поэтому переводим тон в цвет здесь, чтобы
@@ -668,16 +671,58 @@ const ReviewCard = ({ review, cost }) => (
     </IosSection>
 );
 
+/** «Работа в CRM» звонка учебного рабочего места — те же пункты, что видел
+    стажёр в окне разбора (crmWork.js), плюс сколько заняла постобработка. */
+const CRM_MARK = {
+    true: { sign: '✓', tone: 'text-emerald-600' },
+    false: { sign: '✕', tone: 'text-rose-600' },
+    null: { sign: '•', tone: 'text-slate-400' },
+};
+const CrmWorkCard = ({ crm, afterMs }) => (
+    <IosSection
+        title="Работа в CRM"
+        right={crm.total ? (
+            <span className={`text-[13px] font-semibold tabular-nums ${CRM_CLASS[crmTone(crm)]}`}>{fmtCrm(crm)}</span>
+        ) : null}
+    >
+        {afterMs != null && (
+            <div className="text-[12.5px] text-slate-500">Постобработка — {fmtDuration(afterMs)} после разговора</div>
+        )}
+        <ul className="space-y-2">
+            {(crm.items || []).map((item, index) => {
+                const mark = CRM_MARK[String(item.ok ?? null)] || CRM_MARK.null;
+                return (
+                    <li key={index} className="flex items-start gap-2.5 text-[13.5px]">
+                        <span className={`mt-px w-4 shrink-0 text-center font-semibold ${mark.tone}`} aria-hidden="true">
+                            {mark.sign}
+                        </span>
+                        <span className="min-w-0">
+                            <span className="text-slate-800">{item.title}</span>
+                            {item.detail && (
+                                <span className="block break-words text-[12.5px] text-slate-500">{item.detail}</span>
+                            )}
+                        </span>
+                    </li>
+                );
+            })}
+        </ul>
+    </IosSection>
+);
+
 /** Журнал прогонов и разбор одного разговора по звеньям. */
 const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
     if (detail) {
         const { session, turns, events } = detail;
+        const crm = session.crm_work || null;
+        // Кто проводил разговор — из строки журнала, по которой его открыли.
+        const who = (sessions.find((item) => item.id === session.id) || {}).user;
         return (
             <div className="space-y-4">
                 <button className={iosBtnGhost} onClick={onBack}>
                     <ChevronLeft className="h-4 w-4" /> К журналу
                 </button>
                 <IosSection title={session.title || 'Разговор'}>
+                    {who && <div className="text-[13px] text-slate-500">{who}</div>}
                     <div className="flex flex-wrap gap-x-8 gap-y-3">
                         <Stat label="Пауза, медиана" value={fmtMs(session.pace_p50)}
                               tone={PACE_CLASS[paceTone(session.pace_p50)]} />
@@ -687,6 +732,9 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                         <Stat label="Стоимость" value={fmtCost(session.cost_usd)} />
                         {session.score != null && (
                             <Stat label="Балл" value={`${session.score}/100`} tone={scoreClass(session.score)} />
+                        )}
+                        {crm && (
+                            <Stat label="Работа в CRM" value={fmtCrm(crm)} tone={CRM_CLASS[crmTone(crm)]} />
                         )}
                     </div>
                     <div className="text-[12px] text-slate-400">
@@ -776,6 +824,8 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                 )}
 
                 {session.review && <ReviewCard review={session.review} cost={session.cost_breakdown} />}
+
+                {crm && <CrmWorkCard crm={crm} afterMs={afterCallMs(session.finished_at, crm.at)} />}
             </div>
         );
     }
@@ -795,15 +845,17 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                 </p>
             ) : (
                 <div className="overflow-x-auto">
-                    <table className="w-full min-w-[720px] text-[13px]">
+                    <table className="w-full min-w-[860px] text-[13px]">
                         <thead>
                             <tr className="text-left text-[10.5px] uppercase tracking-wider text-slate-400">
                                 <th className="py-2 pr-3 font-semibold">Когда</th>
+                                <th className="py-2 pr-3 font-semibold">Кто</th>
                                 <th className="py-2 pr-3 font-semibold">Режим</th>
                                 <th className="py-2 pr-3 font-semibold">Сценарий</th>
                                 <th className="py-2 pr-3 font-semibold">Реплик</th>
                                 <th className="py-2 pr-3 font-semibold">Пауза</th>
                                 <th className="py-2 pr-3 font-semibold">Балл</th>
+                                <th className="py-2 pr-3 font-semibold">CRM</th>
                                 <th className="py-2 font-semibold">Цена</th>
                             </tr>
                         </thead>
@@ -818,6 +870,7 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                                         }) : '—'}
                                         <div className="text-[11px] text-slate-400">{statusLabel(item.status)}</div>
                                     </td>
+                                    <td className="py-2.5 pr-3 text-slate-700">{item.user || '—'}</td>
                                     <td className="py-2.5 pr-3">
                                         <IosBadge tone={item.mode === 'mentor' ? 'blue' : 'slate'}>
                                             {item.mode === 'mentor' ? 'наставник' : 'водитель'}
@@ -836,6 +889,9 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                                     <td className={`py-2.5 pr-3 tabular-nums font-semibold ${
                                         item.score != null ? scoreClass(item.score) : 'text-slate-300'}`}>
                                         {item.score != null ? item.score : '—'}
+                                    </td>
+                                    <td className={`py-2.5 pr-3 tabular-nums whitespace-nowrap ${CRM_CLASS[crmTone(item.crm)]}`}>
+                                        {fmtCrm(item.crm)}
                                     </td>
                                     <td className="py-2.5 tabular-nums text-slate-500">{fmtCost(item.cost_usd)}</td>
                                 </tr>

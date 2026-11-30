@@ -174,6 +174,18 @@ class PromptTest(unittest.TestCase):
         # Общие блоки — первыми: кэш промпта общий у всех звонков сценария.
         self.assertTrue(prompt.startswith(scenarios.system_prompt('payout_angry')))
 
+    def test_plate_is_said_without_latin_letters(self):
+        """Проверка голосом 30.11.2026: тестовый «218 TES 02» прозвучал как
+        «тэ е S» — буквы S не было в словаре произношения."""
+        latin = re.compile('[A-Za-z]')
+        for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+            said = accounts.say_plate(f'218 {letter * 3} 02')
+            self.assertIsNone(latin.search(said), f'{letter}: «{said}»')
+        acc = scenarios.driver_account('payout_angry', accounts.TEST_SEED)
+        said = accounts.say_plate(acc['plate'])
+        self.assertIn('тэ е эс', said)
+        self.assertIn(f'«{said}»', scenarios.system_prompt('payout_angry', acc))
+
     def test_kazakh_driver_dictates_in_kazakh(self):
         acc = scenarios.driver_account('vague_kk', 11)
         prompt = scenarios.system_prompt('vague_kk', acc)
