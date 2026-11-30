@@ -106,3 +106,18 @@ test('«Активация»: доля уходит на сервер тем ж�
     const tez = readFileSync(new URL('../src/components/dial_list/tezAutodial.js', import.meta.url), 'utf8');
     assert.doesNotMatch(tez.match(/export const tezSettingsPayload = [\s\S]*?\n\}\);/)[0], /repeat_share_pct/);
 });
+
+test('«Активация» без линий удалённого КЦ: поле доли есть, подсказка — от значений формы, пояснение под «i»', () => {
+    const form = { ...FORM, portion_size: '40', repeat_share_pct: '10' };
+    const html = renderToStaticMarkup(React.createElement(TezAutodialRows, {
+        form, setForm: () => {}, canEdit: true, activation: true, hosted: false,
+        numberInput: (key, min, max) => React.createElement('input', { 'data-key': key, min, max, value: form[key], readOnly: true }),
+    }));
+    assert.match(html, />Повторов в пачке, не больше, %</);
+    assert.match(html, /data-key="repeat_share_pct" min="0" max="100" readonly="" value="10"/);
+    assert.match(html, />до 4 из 40 в пачке</);
+    assert.match(html, /aria-label="Что значит «Повторов в пачке, не больше, %»"/);
+    // Текст «i» — по исходнику (в статичной разметке его нет): что такое повтор и что бывает, когда других мало.
+    const src = readFileSync(new URL('../src/components/sip/DialListSettings.jsx', import.meta.url), 'utf8');
+    assert.match(src, /info="Повтор — водитель, с которым уже говорили и которого вернули в общий список: сброс, отказ или перезвон, который не взял свой оператор\. Пока есть новые и недозвоны, повторов в пачке не больше этой доли; их мало — пачка короче; их нет — пачка из повторов\. 100 — без ограничения\."/);
+});

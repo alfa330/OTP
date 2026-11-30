@@ -1347,3 +1347,19 @@ def test_activation_real_talk_with_a_requeue_outcome_makes_a_repeat(env):
     # Пачка на 2: 5 % от 2 — ноль повторов, пока есть другие; без доли второй строкой встал бы повтор (у него 0
     # попыток, у недозвона — 1).
     assert sorted(_issue_drivers(env)) == sorted([D3, D4])
+
+
+def test_activation_precheck_asks_the_portion_with_its_reserve(env):
+    """Новых больше пачки с запасом: CRM спрашивают о 30 (20 + max(5, 20 // 2)), среди них один повтор — та же доля,
+    что у выдачи (разбор 30.11: запас проверки тестами не держался)."""
+    env.enroll(portion_size=20)
+    fresh, talked = _drivers('7', 40), _drivers('8', 10)
+    _upload_drivers(env, fresh, talked)
+    _as_talked_and_returned(env, talked)
+    talked_ids = {d for d, _p in talked}
+    env.crm.asked.clear()
+    got = _issue_drivers(env)
+    assert len(got) == 20 and sum(1 for d in got if d in talked_ids) == 1
+    asked = sorted({d for kind, *rest in env.crm.asked if kind == 'orders' for d in rest[0]})
+    assert len(asked) == 30
+    assert sum(1 for d in asked if d in talked_ids) == 1

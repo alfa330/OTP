@@ -159,3 +159,10 @@ test('плитка «Обработано» у «Активации» — «Об
         { data: { ...DASHBOARD, profile: 'tez' } })));
     assert.deepEqual(tezTiles.slice(0, 3), ['Объём', 'Обработано', 'Осталось']);
 });
+
+test('плитка «Обзвон закончен»: пояснение «i» — из слов профиля, целиком', () => {
+    const src = readFileSync(new URL('../src/components/dial_list/TezAutodialAnalytics.jsx', import.meta.url), 'utf8');
+    assert.match(src, /label=\{words\.processed\}\s+value=\{num\(t\.processed\)\}\s+hint=\{`[^`]*`\}\s+help=\{words\.processedHelp\}/);
+    assert.equal(activationWords(50).processedHelp,
+        'Водители, по которым обзвон закончен: добрали поездки, дозвонились без перезвона, кончились попытки или руководитель исключил.');
+});

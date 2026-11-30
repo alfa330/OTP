@@ -181,3 +181,15 @@ test('проводка: отметки — PUT ручки раздела, отв
         assert.match(read(where), /onSummary=\{dept\.applySummary\}/, where);
     }
 });
+
+test('подсказка у файлов базы «Активации» (30.11.2026): обзвон закончен, добрали поездки — без «обработано» и «вышли на линию»', () => {
+    const hint = focusHint(true, true);
+    assert.match(hint, /Процент — у скольких водителей файла обзвон закончен: добрали поездки/);
+    assert.doesNotMatch(hint, /обработано|вышли на линию/);
+    assert.match(hint, /перезвоны и «дожать» звонят в срок/);
+    // Тез и удалённый КЦ — как было.
+    assert.match(focusHint(true), /уже обработано: обзвон по ним закончен \(дозвонились, вышли на линию, попытки кончились или исключён\)\.$/);
+    assert.match(focusHint(false), /\(дозвонились, подписали, попытки кончились или исключён\)\.$/);
+    const settings = readFileSync(new URL('../src/components/sip/DialListSettings.jsx', import.meta.url), 'utf8');
+    assert.match(settings, /<IosHint text=\{focusHint\(isTez, isActivation\)\} label="Как выбрать файлы для обзвона" \/>/);
+});

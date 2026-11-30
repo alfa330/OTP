@@ -288,7 +288,7 @@ export const TezAutodialRows = ({ form, setForm, canEdit, numberInput, activatio
                         <Row
                             label="Повторов в пачке, не больше, %"
                             hint={repeatShareHint(form.repeat_share_pct, form.portion_size)}
-                            info="Повтор — водитель, с которым уже говорили и которого итог с «перезвонить» вернул в список: перезвон, сброс, отказ. Пока есть водители, с которыми ещё не говорили (новые и недозвоны), повторов в пачке не больше этой доли — при 5 % и пачке 20 один. Такие водители кончились — пачка из повторов. Свои перезвоны и дожим приходят к своему оператору в срок, как раньше. 100 — без ограничения."
+                            info="Повтор — водитель, с которым уже говорили и которого вернули в общий список: сброс, отказ или перезвон, который не взял свой оператор. Пока есть новые и недозвоны, повторов в пачке не больше этой доли; их мало — пачка короче; их нет — пачка из повторов. 100 — без ограничения."
                         >
                             {numberInput('repeat_share_pct', 0, REPEAT_SHARE_MAX)}
                         </Row>
@@ -1037,7 +1037,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                     <div className="flex items-center gap-1.5">
                         <span className={iosGroupLabel}>Загрузки за {monthLabel(shownPeriod) || 'месяц'}</span>
                         {focusShown && batches.length > 0 && (
-                            <IosHint text={focusHint(isTez)} label="Как выбрать файлы для обзвона" />
+                            <IosHint text={focusHint(isTez, isActivation)} label="Как выбрать файлы для обзвона" />
                         )}
                     </div>
                     {focusShown && batches.length > 0 && (
