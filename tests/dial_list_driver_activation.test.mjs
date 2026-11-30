@@ -2,7 +2,10 @@
 // итог загрузки, пределы цели. Сервер шлёт подписи готовыми; здесь — что сайт делает без них и с ними.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
     ACTIVATION_STAGES, activationStageLabel, activationUploadSummary, checkWarning, providerLabel, providerShort,
@@ -100,4 +103,59 @@ test('вкладки итогов (27.11.2026): итоги вкладок — в
     const analytics = read('../src/components/dial_list/TezAutodialAnalytics.jsx');
     assert.match(analytics, /data\.outcome_groups\.map\(\(g\) => <GroupOutcomesCard key=\{g\.key\} group=\{g\} \/>\)/);
     assert.match(analytics, /activation && Array\.isArray\(data\?\.outcome_groups\)/);
+});
+
+/* Плитка «Обработано» (владелец 30.11.2026: «в воронке отображалось не „обработано“, а более нормальное название»):
+   у «Активации» — «Обзвон закончен», у Тез — как было. Настоящий компонент через react-dom/server (как
+   dial_list_outcome_format): сборка esbuild, React, иконки и графики — внешние. */
+const requireCjs = createRequire(import.meta.url);
+const React = requireCjs('react');
+const { renderToStaticMarkup } = requireCjs('react-dom/server');
+
+async function loadAnalyticsModule() {
+    const { buildSync } = requireCjs('esbuild');
+    const dir = join(process.cwd(), 'node_modules', '.cache', 'otp-tests');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'TezAutodialAnalytics.mjs');
+    buildSync({
+        entryPoints: [fileURLToPath(new URL('../src/components/dial_list/TezAutodialAnalytics.jsx', import.meta.url))],
+        bundle: true,
+        format: 'esm',
+        platform: 'node',
+        target: 'node18',
+        outfile: file,
+        loader: { '.js': 'jsx', '.jsx': 'jsx' },
+        jsx: 'transform',
+        external: ['react', 'react-dom', 'react-dom/*', 'lucide-react', 'recharts'],
+        logLevel: 'silent',
+    });
+    return import(pathToFileURL(file).href);
+}
+
+const { TezAnalyticsBody, activationWords } = await loadAnalyticsModule();
+const DASHBOARD = {
+    period_label: 'Ноябрь 2026',
+    totals: { leads: 1587, processed: 388, remaining: 1199, answered: 773, talked: 736, agreements: 435,
+        went_online: 89, successes: 37, attempts: 2203, auto_attempts: 544 },
+    rates: { agreement: 59.1, conversion: 5 },
+};
+const tileLabels = (html) => [...html.matchAll(/uppercase tracking-wide text-slate-500[^"]*">([^<]+)</g)].map((m) => m[1]);
+
+test('плитка «Обработано» у «Активации» — «Обзвон закончен», у Тез — прежняя', () => {
+    const activationHtml = renderToStaticMarkup(React.createElement(TezAnalyticsBody,
+        { data: { ...DASHBOARD, profile: 'activation', trips_goal: 50 } }));
+    const activationTiles = tileLabels(activationHtml);
+    assert.deepEqual(activationTiles.slice(0, 3), ['Объём', 'Обзвон закончен', 'Осталось']);
+    assert.doesNotMatch(activationHtml, /Обработано/);
+    assert.match(activationHtml, /Как считается «Обзвон закончен»/);
+    // Подсказка «i» всплывает по нажатию — в статичной разметке её нет; текст — из слов профиля.
+    assert.equal(activationWords(50).processed, 'Обзвон закончен');
+    assert.match(activationWords(50).processedHelp, /^Водители, по которым обзвон закончен: добрали поездки/);
+    // Число и доля базы — те же, поменялось только название.
+    assert.match(activationHtml, />388<\/div>/);
+    assert.match(activationHtml, />24% базы</);
+
+    const tezTiles = tileLabels(renderToStaticMarkup(React.createElement(TezAnalyticsBody,
+        { data: { ...DASHBOARD, profile: 'tez' } })));
+    assert.deepEqual(tezTiles.slice(0, 3), ['Объём', 'Обработано', 'Осталось']);
 });
