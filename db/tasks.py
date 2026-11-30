@@ -439,6 +439,27 @@ class TasksMixin:
                 )
         return ordered
 
+    def _task_creator_has_boards_tx(self, cursor, requester_id, requester_role):
+        """Есть ли доска, куда человек вправе ставить задачи (can_create в get_task_projects).
+
+        Админ раздела ставит в любую живую доску, остальные — в живую доску, где
+        они в составе. Есть такая — задача без проекта не ставится (PROJECT_REQUIRED):
+        форма требует проект по тому же правилу, а сервер закрывает старые
+        вкладки, CLI и любой клиент мимо формы (владелец 30.11.2026).
+        """
+        if self._task_projects_admin(requester_role):
+            cursor.execute("SELECT 1 FROM task_projects WHERE NOT is_archived LIMIT 1")
+        else:
+            cursor.execute("""
+                SELECT 1
+                  FROM task_project_members pm
+                  JOIN task_projects p ON p.id = pm.project_id
+                 WHERE pm.user_id = %s
+                   AND NOT p.is_archived
+                 LIMIT 1
+            """, (int(requester_id),))
+        return cursor.fetchone() is not None
+
     def _require_task_project_tx(self, cursor, project_id, requester_id, requester_role):
         """Поставить задачу в проект можно, если проект жив и у человека есть доступ к доске."""
         cursor.execute("""
@@ -1357,8 +1378,8 @@ class TasksMixin:
         production_brief_norm = self._normalize_task_production_brief(
             tag_norm, production_brief, description_norm
         )
-        # Проект-доска (задача #401). Без проекта задача остаётся как раньше —
-        # так её ставят CLI и любой клиент, не знающий о проектах.
+        # Проект-доска (задача #401). Без проекта задачу ставит только тот, у кого
+        # нет ни одной доски, — то же правило, что у формы (владелец 30.11.2026).
         project_id_norm = self._normalize_task_project_id(project_id)
         watcher_ids_norm = self._normalize_task_watchers(watcher_ids) or []
         section_id_norm = self._normalize_task_section_id(section_id)
@@ -1370,6 +1391,8 @@ class TasksMixin:
             project_code = None
             if project_id_norm is not None:
                 self._require_task_project_tx(cursor, project_id_norm, created_by_id or 0, requester_role)
+            elif self._task_creator_has_boards_tx(cursor, created_by_id or 0, requester_role):
+                raise ValueError("PROJECT_REQUIRED")
             # Исполнители доски и потолок состава (владелец 24.11.2026) — до номера:
             # отказ не должен держать заблокированной строку проекта.
             self._require_task_project_assignees_tx(cursor, project_id_norm, assignee_ids_norm)

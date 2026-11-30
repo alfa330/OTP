@@ -87,6 +87,7 @@ NAMES = [
     "_normalize_task_watchers",
     "_require_task_watchers_tx",
     "_require_task_project_tx",
+    "_task_creator_has_boards_tx",
     "_task_observable_tx",
     "_normalize_task_section_id",
     "_normalize_task_section_filter",
@@ -659,6 +660,78 @@ class ProjectFrontendContractTests(unittest.TestCase):
         chat = _read(ROOT / "src" / "components" / "wazzup" / "chatLink.js")
         self.assertIn("const FOREIGN_QUERY_PARAMS = ['task_id', 'task', 'ticket_id', 'article'];", chat)
         self.assertEqual(self.app.count("url.searchParams.delete(TASK_KEY_QUERY_PARAM);"), 2)
+
+
+class ProjectRequiredTests(unittest.TestCase):
+    """Владелец 30.11.2026: у кого есть доска, тот без проекта задачу не ставит —
+    сервер проверяет то же, что форма (старые вкладки, CLI, быстрая форма закреплённой)."""
+
+    def setUp(self):
+        self.db = FakeDatabase()
+
+    def test_member_of_a_live_board_must_choose_a_project(self):
+        cursor = _RowCursor((1,))
+        self.assertTrue(self.db._task_creator_has_boards_tx(cursor, VIEWER, "operator"))
+        sql, params = cursor.queries[0]
+        self.assertIn("FROM task_project_members pm", sql)
+        self.assertIn("AND NOT p.is_archived", sql)
+        self.assertEqual(params, (VIEWER,))
+
+    def test_without_boards_a_task_without_project_is_allowed(self):
+        self.assertFalse(self.db._task_creator_has_boards_tx(_RowCursor(None), VIEWER, "operator"))
+
+    def test_section_admin_needs_a_project_while_any_live_board_exists(self):
+        cursor = _RowCursor((1,))
+        self.assertTrue(self.db._task_creator_has_boards_tx(cursor, VIEWER, "admin"))
+        self.assertEqual(cursor.queries[0][0], "SELECT 1 FROM task_projects WHERE NOT is_archived LIMIT 1")
+        self.assertFalse(self.db._task_creator_has_boards_tx(_RowCursor(None), VIEWER, "super_admin"))
+
+    def test_create_refuses_a_task_without_project_and_says_why(self):
+        source = _method_source("create_task")
+        self.assertRegex(
+            source,
+            r"elif self\._task_creator_has_boards_tx\(cursor, created_by_id or 0, requester_role\):\s*\n"
+            r"\s+raise ValueError\(\"PROJECT_REQUIRED\"\)",
+        )
+        self.assertEqual(task_projects.error_message("PROJECT_REQUIRED"), "Выберите проект — задача попадёт на его доску")
+        # Быстрая форма закреплённой задачи поля проекта не имеет — подсказывает, где он.
+        view = _read(TASKS_DIR / "TasksView.jsx")
+        self.assertIn("error?.response?.data?.code === 'PROJECT_REQUIRED'", view)
+
+
+class CliProjectTests(unittest.TestCase):
+    """CLI ставит задачу на доску флагом --project: ключ (HR) или номер."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        if str(ROOT / "scripts") not in sys.path:
+            sys.path.insert(0, str(ROOT / "scripts"))
+        import task_board
+        cls.cli = task_board
+
+    class _Client:
+        def _request(self, method, path, **kwargs):
+            assert (method, path) == ('GET', '/api/tasks/projects')
+            return {"projects": [
+                {"id": 3, "code": "HR", "can_create": True},
+                {"id": 9, "code": "OLD", "can_create": False},
+            ]}
+
+    def test_project_flag_resolves_key_or_id(self):
+        client = self._Client()
+        self.assertIsNone(self.cli._resolve_project_id(client, None))
+        self.assertEqual(self.cli._resolve_project_id(client, "hr"), 3)
+        self.assertEqual(self.cli._resolve_project_id(client, "3"), 3)
+        with self.assertRaises(SystemExit):
+            self.cli._resolve_project_id(client, "OLD")   # архив или нет доступа
+        with self.assertRaises(SystemExit):
+            self.cli._resolve_project_id(client, "FIN")   # такой доски нет
+
+    def test_create_and_log_take_the_flag(self):
+        source = _read(ROOT / "scripts" / "task_board.py")
+        self.assertEqual(source.count("add_argument('--project', help='доска задачи"), 2)
+        self.assertIn("fields['project_id'] = str(project_id)", source)
 
 
 class CliKeyTests(unittest.TestCase):

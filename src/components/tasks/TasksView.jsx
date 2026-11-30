@@ -8773,7 +8773,12 @@ export const PinnedTaskWidget = React.memo(({
       setQuickFormFiles([]);
       setQuickFormMode('');
     } catch (error) {
-      setQuickFormError(error?.response?.data?.error || error?.message || 'Не удалось сохранить задачу');
+      /* Закреплённая задача без проекта, а у человека есть доска: сервер без проекта
+         не ставит (30.11.2026), а поля проекта в быстрой форме нет — подсказываем, где он. */
+      const refusal = error?.response?.data?.code === 'PROJECT_REQUIRED'
+        ? 'Закреплённая задача — без проекта. Новую поставьте из раздела «Задачи»: там выберите проект.'
+        : '';
+      setQuickFormError(refusal || error?.response?.data?.error || error?.message || 'Не удалось сохранить задачу');
     } finally {
       setQuickFormLoading(false);
     }

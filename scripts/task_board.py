@@ -1374,6 +1374,26 @@ def cmd_note_del(client, args):
     print(f'Заметка #{args.note_id} удалена')
 
 
+def _resolve_project_id(client, value):
+    """Проект задачи из --project: ключ доски (HR) или её номер; None — флага нет.
+
+    С 30.11.2026 сервер не примет задачу без проекта от того, у кого есть доска
+    (PROJECT_REQUIRED, то же правило, что у формы раздела), — админу раздела
+    доступны все доски, поэтому из CLI проект указывают почти всегда.
+    """
+    raw = str(value or '').strip()
+    if not raw:
+        return None
+    projects = (client._request('GET', '/api/tasks/projects') or {}).get('projects') or []
+    for project in projects:
+        if str(project.get('code') or '').upper() == raw.upper() or str(project.get('id')) == raw:
+            if not project.get('can_create'):
+                raise SystemExit(f'В проект {raw} ставить задачи нельзя: он в архиве или нет доступа')
+            return int(project['id'])
+    codes = ', '.join(sorted(str(p.get('code')) for p in projects if p.get('can_create')))
+    raise SystemExit(f'Проект «{raw}» не найден. Доступные: {codes or "—"}')
+
+
 def _build_create_fields(client, args, assignee_ids):
     ids = [int(item) for item in (assignee_ids or []) if item]
     fields = {
@@ -1402,6 +1422,9 @@ def _build_create_fields(client, args, assignee_ids):
         fields['requested_by_id'] = str(args.from_id)
     elif getattr(args, 'from_name', None):
         fields['requested_by_name'] = args.from_name
+    project_id = _resolve_project_id(client, getattr(args, 'project', None))
+    if project_id:
+        fields['project_id'] = str(project_id)
     return fields
 
 
@@ -1757,6 +1780,7 @@ def build_parser():
 
     create = sub.add_parser('create', help='создать задачу (по умолчанию сразу на доску)')
     create.add_argument('subject')
+    create.add_argument('--project', help='доска задачи: ключ (HR, IT) или номер; у кого есть доска — обязательно')
     create.add_argument('--assignee', type=int, action='append',
                         help='id исполнителя (см. recipients); повторите флаг, чтобы поручить нескольким')
     create.add_argument('--self', dest='self_assign', action='store_true', help='поставить задачу себе')
@@ -1777,6 +1801,7 @@ def build_parser():
 
     log = sub.add_parser('log', help='записать уже сделанную работу: создать себе задачу и сразу закрыть отчётом')
     log.add_argument('subject')
+    log.add_argument('--project', help='доска задачи: ключ (HR, IT) или номер; у кого есть доска — обязательно')
     log.add_argument('--report', required=True, help='отчёт о проделанной работе')
     log.add_argument('--spent', help='затрачено времени: 3h, 90m, 1d2h')
     log.add_argument('--description', default='')

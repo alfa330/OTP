@@ -34,7 +34,12 @@ python -X utf8 scripts/task_board.py history 412      # история с ком
 python -X utf8 scripts/task_board.py clarifications 412  # УТОЧНЕНИЯ: дополнения ТЗ и запросы
 python -X utf8 scripts/task_board.py recipients       # id исполнителей
 python -X utf8 scripts/task_board.py create "Тема" --assignee 169 --assignee 12  # на двоих
+python -X utf8 scripts/task_board.py create "Тема" --project IT --self  # на доску IT
 ```
+
+**Проект обязателен** (с 30.11.2026), если у постановщика есть хоть одна доска — у админа раздела это
+все живые доски. Без `--project` сервер ответит «Выберите проект — задача попадёт на его доску»
+(`PROJECT_REQUIRED`). `--project` — ключ доски (`HR`, `IT`) или её номер; то же у `log`.
 
 Любая команда принимает `--json` — отдаёт сырой ответ API, удобно парсить.
 `--json` глобальный: он идёт **до** имени команды (`--json show 412`, не `show 412 --json`).
