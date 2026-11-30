@@ -435,6 +435,10 @@ const APP_VIEW_QUERY_PARAM = 'view';
 const TASK_ID_QUERY_PARAM = 'task_id';
 // Ключ задачи проекта в адресе: ?view=tasks&task=HR-125 (задача #401).
 const TASK_KEY_QUERY_PARAM = 'task';
+/* Вкладка, проект, раздел и чья доска «Задач» в адресе (TASKS_LINK_PARAMS в
+   components/tasks/taskBoardLink.js; раздел грузится лениво, поэтому список здесь
+   свой — совпадение сверяет tests/task_board_link.test.mjs). */
+const TASKS_LINK_QUERY_PARAMS = ['tasks_tab', 'tasks_project', 'tasks_section', 'tasks_board'];
 const TICKET_ID_QUERY_PARAM = 'ticket_id';
 const COMPLAINT_ID_QUERY_PARAM = 'complaint_id';
 const AUTH_TRANSPORT_STORAGE_KEY = 'otp_auth_transport';
@@ -3513,6 +3517,8 @@ const buildAppViewUrl = (nextView) => {
         if (nextView !== 'tasks') {
             url.searchParams.delete(TASK_ID_QUERY_PARAM);
             url.searchParams.delete(TASK_KEY_QUERY_PARAM);
+            // Ссылка на доску «Задач» (taskBoardLink.js) — тоже только в своём разделе.
+            TASKS_LINK_QUERY_PARAMS.forEach((name) => url.searchParams.delete(name));
         }
         if (nextView !== 'wiki') {
             url.searchParams.delete(WIKI_ARTICLE_QUERY_PARAM);
@@ -3586,6 +3592,8 @@ const syncAppViewWithUrl = (nextView) => {
         if (nextView !== 'tasks') {
             url.searchParams.delete(TASK_ID_QUERY_PARAM);
             url.searchParams.delete(TASK_KEY_QUERY_PARAM);
+            // Ссылка на доску «Задач» (taskBoardLink.js) — тоже только в своём разделе.
+            TASKS_LINK_QUERY_PARAMS.forEach((name) => url.searchParams.delete(name));
         }
         /* Метку статьи ставит и снимает сама витрина вики (articleLink.js), но
            уход в другой раздел она уже не видит — снимаем здесь, иначе адрес

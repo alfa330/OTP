@@ -1963,9 +1963,16 @@ const TaskBoardWorkspace = ({
   renderSearchList = null,
   // «Искать везде»: раздел снимает выбор проекта и раздела (доску снимает сама доска).
   onWidenSearch = null,
+  /* Чья доска открыта — с чего начать (ссылка, прошлый выбор до «Обзора») и куда
+     сообщить о смене: раздел пишет выбор в адрес (taskBoardLink.js). */
+  initialScope = 'my',
+  onScopeChange = null,
   notify,
 }) => {
-  const [scope, setScope] = useState('my');
+  const [scope, setScope] = useState(() => String(initialScope || 'my'));
+  useEffect(() => {
+    if (typeof onScopeChange === 'function') onScopeChange(scope);
+  }, [scope, onScopeChange]);
   const isMobileShell = useIsMobileShell();
   const [boardSort, setBoardSort] = useState('freshness');
   const [isExporting, setIsExporting] = useState(false);

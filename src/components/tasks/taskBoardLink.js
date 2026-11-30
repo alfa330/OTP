@@ -1,0 +1,117 @@
+/*
+ * Ссылка на доску раздела «Задачи» (владелец 30.11.2026: «сделать ссылку активной
+ * … при выборе проекта и при выборе доски»). Адрес повторяет выбор — вкладку,
+ * проект, раздел доски и чью доску смотрим, — и ссылка открывает у коллеги то же.
+ *
+ * «Моя доска» в адрес не пишется: она у каждого своя, и по ссылке коллега видит
+ * СВОЮ доску в том же проекте. Доска сотрудника — его номером: чужие доски
+ * выбирают только админы раздела, остальным такая ссылка откроет их собственную.
+ * Проект — ключом (HR), как задача в ?task=HR-125: по ссылке видно, какая доска.
+ *
+ * Метки свои, с приставкой tasks_: «tab» занят вкладкой вики, и App снимает его
+ * в каждом другом разделе. Уход из «Задач» снимает и эти метки — список
+ * продублирован в App.jsx (buildAppViewUrl, syncAppViewWithUrl), его сверяет
+ * tests/task_board_link.test.mjs.
+ */
+import {
+  TASK_PROJECT_ALL,
+  TASK_PROJECT_NONE,
+  TASK_SECTION_ALL,
+  findProject,
+  normalizeProjectValue,
+  normalizeSectionValue,
+} from './taskProjects.js';
+
+export const TASKS_TAB_PARAM = 'tasks_tab';
+export const TASKS_PROJECT_PARAM = 'tasks_project';
+export const TASKS_SECTION_PARAM = 'tasks_section';
+export const TASKS_BOARD_PARAM = 'tasks_board';
+export const TASKS_LINK_PARAMS = [TASKS_TAB_PARAM, TASKS_PROJECT_PARAM, TASKS_SECTION_PARAM, TASKS_BOARD_PARAM];
+
+export const BOARD_SCOPE_MY = 'my';
+const SHARED_SCOPES = new Set(['assigned', 'all']);
+const PERSON_PREFIX = 'person:';
+
+/** Метки ссылки из адреса — как есть: проверять их не по чему, списков ещё нет. */
+export const readTasksLink = (search) => {
+  let params;
+  try {
+    params = new URLSearchParams(search ?? '');
+  } catch (error) {
+    params = new URLSearchParams();
+  }
+  const read = (name) => String(params.get(name) || '').trim();
+  return {
+    tab: read(TASKS_TAB_PARAM),
+    project: read(TASKS_PROJECT_PARAM),
+    section: read(TASKS_SECTION_PARAM),
+    board: read(TASKS_BOARD_PARAM),
+  };
+};
+
+/**
+ * Доска из ссылки → выбор доски: 'my' | 'assigned' | 'all' | 'person:N'.
+ * Номер сотрудника — только тому, кто вправе выбирать чужие доски; ссылка
+ * на собственную доску (тот же номер) — это «Моя доска».
+ */
+export const boardScopeFromLink = (value, { canPickPerson = false, currentUserId = 0 } = {}) => {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (SHARED_SCOPES.has(raw)) return raw;
+  if (!/^\d{1,9}$/.test(raw)) return BOARD_SCOPE_MY;
+  const personId = Number(raw);
+  if (!canPickPerson || personId <= 0 || personId === Number(currentUserId || 0)) return BOARD_SCOPE_MY;
+  return `${PERSON_PREFIX}${personId}`;
+};
+
+/** Выбор доски → метка ссылки; '' — метку снять: «Моя доска» у каждого своя. */
+export const boardScopeToLink = (scope) => {
+  const value = String(scope || '');
+  if (SHARED_SCOPES.has(value)) return value;
+  if (!value.startsWith(PERSON_PREFIX)) return '';
+  const personId = Number(value.slice(PERSON_PREFIX.length));
+  return Number.isInteger(personId) && personId > 0 ? String(personId) : '';
+};
+
+/**
+ * Проект из ссылки → значение переключателя. '' — в ссылке проекта нет или
+ * такой доски человеку не видно: тогда раздел выбирает доску как обычно.
+ */
+export const projectFromLink = (value, projects) => {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  if (raw === TASK_PROJECT_ALL || raw === TASK_PROJECT_NONE) return raw;
+  const list = Array.isArray(projects) ? projects : [];
+  const code = raw.toUpperCase();
+  const match = list.find((project) => String(project?.code || '').toUpperCase() === code)
+    || list.find((project) => String(project?.id) === raw);
+  return match ? String(match.id) : '';
+};
+
+/** Значение переключателя → метка ссылки: ключ доски (HR), «all» или «none». */
+export const projectToLink = (projectValue, projects) => {
+  const value = normalizeProjectValue(projectValue);
+  if (value === TASK_PROJECT_ALL || value === TASK_PROJECT_NONE) return value;
+  return String(findProject(projects, value)?.code || '').trim() || value;
+};
+
+/** Раздел доски → метка ссылки; «Все разделы» — отсутствие метки. */
+export const sectionToLink = (sectionValue) => {
+  const value = normalizeSectionValue(sectionValue);
+  return value === TASK_SECTION_ALL ? '' : value;
+};
+
+/** Записать выбор в URL: пустое значение снимает метку. */
+export const applyTasksLink = (url, { tab = '', project = '', section = '', board = '' } = {}) => {
+  const values = {
+    [TASKS_TAB_PARAM]: tab,
+    [TASKS_PROJECT_PARAM]: project,
+    [TASKS_SECTION_PARAM]: section,
+    [TASKS_BOARD_PARAM]: board,
+  };
+  Object.entries(values).forEach(([name, value]) => {
+    const text = String(value || '').trim();
+    if (text) url.searchParams.set(name, text);
+    else url.searchParams.delete(name);
+  });
+  return url;
+};

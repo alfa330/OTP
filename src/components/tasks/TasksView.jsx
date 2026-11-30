@@ -100,6 +100,7 @@ import {
   keepAssigneesForProject,
   keepWatchersForProject,
   mergeSelectedProject,
+  normalizeSectionValue,
   normalizeTaskKey,
   projectLabel,
   projectQueryParams,
@@ -112,6 +113,15 @@ import {
   taskKeyOf,
   watcherCandidates,
 } from './taskProjects';
+import {
+  applyTasksLink,
+  boardScopeFromLink,
+  boardScopeToLink,
+  projectFromLink,
+  projectToLink,
+  readTasksLink,
+  sectionToLink,
+} from './taskBoardLink';
 import TaskProjectsSheet from './TaskProjectsSheet';
 import TaskWatchersSheet from './TaskWatchersSheet';
 import HelpdeskTicketForm from './HelpdeskTicketForm';
@@ -10016,9 +10026,18 @@ const TasksView = ({
   const [projectsMeta,        setProjectsMeta]        = useState({
     unassignedCount: 0, canManage: false, defaultProjectId: null, departmentProjectId: null, candidates: [],
   });
+  /* Ссылка на доску (taskBoardLink.js): вкладка, проект, раздел и чья доска —
+     читаем один раз, при открытии раздела. Дальше адрес только повторяет выбор. */
+  const [initialLink] = useState(() => readTasksLink(typeof window === 'undefined' ? '' : window.location.search));
   const [projectFilter,       setProjectFilter]       = useState(null);
   // Раздел открытой доски. При смене доски — снова «Все разделы».
-  const [sectionFilter,       setSectionFilter]       = useState(TASK_SECTION_ALL);
+  const [sectionFilter,       setSectionFilter]       = useState(() => normalizeSectionValue(initialLink.section));
+  /* Чья доска открыта: «Моя доска» / «На мне» / «Все» / сотрудник. Живёт здесь, а
+     не в самой доске, — её пишет ссылка, и выбор переживает вкладку «Обзор». */
+  const [boardScope,          setBoardScope]          = useState(() => boardScopeFromLink(initialLink.board, {
+    canPickPerson: isAdminLikeRole(currentUserRole),
+    currentUserId: Number(user?.id || 0),
+  }));
   const [projectsSheetOpen,   setProjectsSheetOpen]   = useState(false);
   const [isTasksLoading,      setIsTasksLoading]      = useState(false);
   // Стартуем в «гружусь»: до ответа сервера пустой список читался бы как «задач нет».
@@ -10098,6 +10117,7 @@ const TasksView = ({
   // Доска перезагружает страницу, когда данные раздела изменились.
   const [boardReloadToken, setBoardReloadToken] = useState(0);
   const [workspaceTab, setWorkspaceTab] = useState(() => {
+    if (WORKSPACE_TABS.some((tab) => tab.id === initialLink.tab)) return initialLink.tab;
     if (typeof window === 'undefined') return 'overview';
     const stored = window.localStorage.getItem(WORKSPACE_TAB_STORAGE_KEY);
     return WORKSPACE_TABS.some((tab) => tab.id === stored) ? stored : 'overview';
@@ -10232,12 +10252,14 @@ const TasksView = ({
     }
     setProjects((prev) => mergeSelectedProject(list, prev, projectFilterRef.current));
     setProjectsMeta(meta);
+    /* Проект из ссылки важнее сохранённого выбора: человек открыл ссылку на эту доску.
+       Доски, которой ему не видно, в списке нет — тогда выбираем как обычно. */
     setProjectFilter((prev) => (prev !== null
       ? prev
-      : resolveInitialProject(
+      : (projectFromLink(initialLink.project, list) || resolveInitialProject(
         list, meta.defaultProjectId, readStoredValue(projectStorageKey(user?.id)), meta.unassignedCount
-      )));
-  }, [apiBaseUrl, buildHeaders, user?.id]);
+      ))));
+  }, [apiBaseUrl, buildHeaders, user?.id, initialLink.project]);
 
   const fetchRecipients = useCallback(async () => {
     setIsRecipientsLoading(true);
@@ -10358,6 +10380,32 @@ const TasksView = ({
        задачу собирает buildTaskDeepLink. */
     syncTaskDeepLink(isMobileShell ? null : (drawerTask?.id ? drawerTask : null));
   }, [drawerTask?.id, drawerTask?.key, isMobileShell]);
+
+  /* Адрес повторяет выбор (владелец 30.11.2026): вкладка, проект, раздел и чья доска —
+     ссылку из строки браузера можно отправить, и она откроет то же самое. Пока проект
+     не определён, адрес не трогаем: метки пришедшей ссылки ещё не отработаны.
+     replaceState, а не новая запись: смена доски — не переход, «назад» её не листает. */
+  useEffect(() => {
+    if (typeof window === 'undefined' || projectFilter === null) return;
+    try {
+      const url = new URL(window.location.href);
+      const viewParam = url.searchParams.get(TASK_VIEW_QUERY_PARAM);
+      if (viewParam && viewParam !== 'tasks') return;
+      stripTechnicalQueryParams(url);
+      applyTasksLink(url, {
+        tab: workspaceTab,
+        project: projectToLink(projectFilter, projects),
+        section: sectionToLink(effectiveSectionFilter),
+        // На «Обзоре» выбора доски нет — и метки нет.
+        board: workspaceTab === 'overview' ? '' : boardScopeToLink(boardScope),
+      });
+      const next = `${url.pathname}${url.search}${url.hash}`;
+      const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+      if (next !== current) window.history.replaceState(window.history.state, '', next);
+    } catch (error) {
+      // В урезанных браузерных контекстах адресная строка недоступна — не беда.
+    }
+  }, [workspaceTab, projectFilter, projects, effectiveSectionFilter, boardScope]);
 
   const fetchPagedTasks = useCallback(async () => {
     const requestId = ++pagedRequestIdRef.current;
@@ -11873,6 +11921,8 @@ const TasksView = ({
           <TaskBoardWorkspace
             mode={workspaceTab}
             people={boardPeople}
+            initialScope={boardScope}
+            onScopeChange={setBoardScope}
             projectId={projectFilter}
             sectionId={effectiveSectionFilter}
             loadTasks={loadBoardTasks}
