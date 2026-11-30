@@ -1254,7 +1254,8 @@ export const AccountCard = ({ ui }) => {
                                                 + `Комиссия, минимальная сумма, суточный лимит и запреты вывода не учтены.\nДанные Яндекса на ${opened}`} />
                                         <Tile icon="fa-star" label="Рейтинг" value={need(account.rating)} muted={!refreshed} />
                                         <Tile icon="fa-stethoscope" label="Диагностика" value={need(account.diagnostics)} muted={!refreshed}
-                                            tone={refreshed && account.diagnostics !== 'Всё в порядке' ? 'text-danger' : ''} />
+                                            tone={refreshed && account.diagnostics !== 'Всё в порядке' ? 'text-danger' : ''}
+                                            extra={refreshed && account.diagnosticsDetails.length ? account.diagnosticsDetails.join('. ') : null} />
                                         <Tile icon="fa-flag" label="Приоритет" value={need(account.priority)} muted={!refreshed} />
                                         <Tile icon="fa-cube" label="Термокороб" value={need(account.thermobox)} muted={!refreshed} />
                                         <Tile icon="fa-camera" label="Фотоконтроль" muted={!refreshed}

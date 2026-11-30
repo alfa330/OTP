@@ -96,6 +96,10 @@ const GPS_TYPE = {
     'Выход на линию': 'login', 'Уход с линии': 'logout',
 };
 const STAGE_NAMES = new Set(['Создан', 'Выехал', 'На месте', 'В пути', 'Выполнено']);
+/* Отмена — тоже этап «Выполнения»: «Отменено клиентом +06:55» и есть ожидание,
+   по которому считают компенсацию. До 30.11.2026 фильтр её выбрасывал, и у
+   отменённого заказа блок обрывался на «На месте» (дело «Отмена заказа»). */
+const isStage = (name) => STAGE_NAMES.has(name) || /^Отмен/.test(String(name || ''));
 
 /* «4 мин», «2 ч», «3 дня» → секунды; «—» → null. */
 const parseSpan = (text) => {
@@ -140,7 +144,7 @@ const fromFleetContract = (source) => {
             km: o.distance_km ? parseMoney(o.distance_km) : null,
             price: o.price ? parseMoney(o.price) : null,
             payment: o.card?.payment || '',
-            stages: list(o.card?.stages).filter((stage) => STAGE_NAMES.has(stage.name))
+            stages: list(o.card?.stages).filter((stage) => isStage(stage.name))
                 .map((stage) => ({ name: stage.name, at: stage.at })),
         })),
         gps: list(source.gps_log).map((g) => ({
@@ -192,6 +196,36 @@ const stamp = (iso, days) => {
 };
 
 /**
+ * Дата внутри подписи — «Моментальная выплата от 18.08» — уезжает вместе с
+ * делом. Без этого строка ведомости от 25.11 называла выплату «от 18.08»:
+ * найдено 30.11.2026 при съёмке обучающего ролика тренеру. Год — год anchor
+ * (подписи дела пишутся в нём), сдвигаются только «от ДД.ММ».
+ */
+export const shiftLabel = (text, days, anchor) => {
+    if (typeof text !== 'string' || !days) return text;
+    const from = parseIso(anchor);
+    if (!from) return text;
+    const year = new Date(from.date).getUTCFullYear();
+    return text.replace(/(^|[^\d.])от (\d{2})\.(\d{2})(?![.\d])/g, (all, before, dd, mm) => {
+        const at = new Date(Date.UTC(year, Number(mm) - 1, Number(dd)) + days * DAY);
+        return `${before}от ${two(at.getUTCDate())}.${two(at.getUTCMonth() + 1)}`;
+    });
+};
+
+/**
+ * Полная дата «20.08.2026» в строке диагностики или предупреждения — со
+ * сдвигом дела: «Истёк срок действия техосмотра — 20.08.2026» при деле от
+ * 23.08 значит «три дня назад», и так же должно читаться сегодня.
+ */
+export const shiftDates = (text, days) => {
+    if (typeof text !== 'string' || !days) return text;
+    return text.replace(/(^|[^\d.])(\d{2})\.(\d{2})\.(\d{4})(?![.\d])/g, (all, before, dd, mm, yyyy) => {
+        const at = new Date(Date.UTC(Number(yyyy), Number(mm) - 1, Number(dd)) + days * DAY);
+        return `${before}${two(at.getUTCDate())}.${two(at.getUTCMonth() + 1)}.${at.getUTCFullYear()}`;
+    });
+};
+
+/**
  * Подготовить слепок для экранов: сдвинуть даты и добавить подписи CRM. ISO
  * остаётся рядом — по нему считают логика и фильтры периода.
  */
@@ -209,12 +243,19 @@ export const prepareCase = (raw, today) => {
         call: source.call || {},
         contractor: {
             ...contractor,
+            diagnostics_details: list(contractor.diagnostics_details).map((line) => shiftDates(line, days)),
+            warnings: list(contractor.warnings).map((line) => shiftDates(line, days)),
             hired_text: fmtDate(contractor.hired, days),
             fired_text: contractor.fired ? fmtDate(contractor.fired, days) : '',
             created_text: fmtCrm(contractor.created, days),
         },
         car: source.car || null,
-        transactions: list(source.transactions).map((t) => ({ ...t, ...stamp(t.at, days) })),
+        transactions: list(source.transactions).map((t) => ({
+            ...t,
+            event: shiftLabel(t.event, days, source.anchor),
+            comment: shiftLabel(t.comment, days, source.anchor),
+            ...stamp(t.at, days),
+        })),
         orders: list(source.orders).map((o) => {
             const start = stamp(o.at, days);
             return {

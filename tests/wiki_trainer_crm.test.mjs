@@ -29,7 +29,7 @@ import {
     topicInputs, topicLeaves, yaMissing, yaParkFor,
 } from '../src/components/wiki/trainers/crmYandex.js';
 import { CRM_PEOPLE, DEFAULT_CASE } from '../src/components/wiki/trainers/crmPeople.js';
-import { prepareCase } from '../src/components/wiki/trainers/caseData.js';
+import { prepareCase, shiftDates, shiftLabel } from '../src/components/wiki/trainers/caseData.js';
 import attestation, { examSummary } from '../src/components/wiki/trainers/scenarioAttestation.js';
 import {
     defaultPeriod, gpsRows, gpsSummary, incomeSummary, orderCard, orderRows, statementRows, statementSummary, workRuleLog,
@@ -618,6 +618,49 @@ test('история и тикет дела сдвигаются вместе с
     assert.equal(shifted.crm.history.open_tickets[0].when.slice(0, 10), '16.11.2026',
         'тикет за четыре дня до «сегодня» дела уехал не туда');
     assert.equal(prepareCase({ ...DEFAULT_CASE, crm: undefined }, TODAY).crm.history, null);
+});
+
+test('дата в подписи ведомости уезжает вместе с делом: «Моментальная выплата от 18.08» → от 25.11', () => {
+    const raw = JSON.parse(readFileSync(new URL('../voice_trainer/cases/payout_angry.json', import.meta.url), 'utf-8'));
+    const shifted = prepareCase(raw.public, { year: 2026, month: 11, day: 30 });
+    const payout = shifted.transactions.filter((t) => /Моментальная выплата|Возврат моментальной/.test(t.event));
+    assert.ok(payout.length >= 2, 'в деле нет строк выплаты — тест проверял бы пустоту');
+    for (const row of payout) {
+        assert.match(row.event, /от 25\.11$/, `${row.when}: «${row.event}»`);
+    }
+    assert.ok(payout.some((t) => t.when.startsWith('25.11.2026')), 'сама выплата — 25.11');
+    // Не дата — не трогать: суммы, проценты, «от 10 минут» и дата с годом остаются как были.
+    assert.equal(shiftLabel('Комиссия 4,5 % от 10.5 тыс.', 99, '2026-08-23'), 'Комиссия 4,5 % от 10.5 тыс.');
+    assert.equal(shiftLabel('Договор от 18.08.2026', 99, '2026-08-23'), 'Договор от 18.08.2026');
+    assert.equal(shiftLabel('Выплата от 30.12', 5, '2026-12-01'), 'Выплата от 04.01');
+    assert.equal(shiftLabel('Выплата от 18.08', 0, '2026-08-23'), 'Выплата от 18.08');
+});
+
+const realCase = (key) => prepareCase(
+    JSON.parse(readFileSync(new URL(`../voice_trainer/cases/${key}.json`, import.meta.url), 'utf-8')).public,
+    { year: 2026, month: 11, day: 30 });
+
+test('отменённый заказ: «Выполнение» доходит до «Отменено клиентом +06:55» — по нему считают ожидание', () => {
+    const hero = realCase('cancel_calm');
+    const card = orderCard(hero, '11844471');
+    const labels = card.order.stages.map((stage) => stage.label);
+    assert.deepEqual(labels, ['Создан', 'Выехал', 'На месте', 'Отменено клиентом'],
+        'этап отмены пропал — ожидание не посчитать, «Ожидаемое время подачи» этапом не считается');
+    const cancel = card.order.stages[3];
+    assert.equal(cancel.after, '06:55');
+    assert.match(cancel.at, /^30\.11\.2026 14:30:05/);
+});
+
+test('диагностика называет причину: «Требует внимания» и строка «Истёк срок действия техосмотра — …» со сдвигом дела', () => {
+    const hero = realCase('vague_kk');
+    assert.deepEqual(hero.contractor.diagnostics_details, [
+        'Истёк срок действия техосмотра — 27.11.2026', 'До обновления документа заказы не распределяются']);
+    const account = crmAccount(hero);
+    assert.equal(account.diagnostics, 'Требует внимания');
+    assert.equal(account.diagnosticsDetails.length, 2);
+    assert.deepEqual(crmAccount(realCase('payout_angry')).diagnosticsDetails, [], 'у здорового водителя строк нет');
+    assert.equal(shiftDates('Истёк срок — 20.08.2026', 99), 'Истёк срок — 27.11.2026');
+    assert.equal(shiftDates('версия 1.20.08.2026', 99), 'версия 1.20.08.2026', 'не дата — не трогать');
 });
 
 test('учётка водителя находится только по точному совпадению', () => {

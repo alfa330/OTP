@@ -525,6 +525,10 @@ export const crmAccount = (caseData, index = 0) => {
         limit: Number.isFinite(limit) ? crmMoney(limit) : '—',
         rating: person.rating || 'Нет данных',
         diagnostics: person.diagnostics || 'Нет данных',
+        /* Причина под итогом диагностики («Истёк срок действия техосмотра — …»):
+           без неё стажёр видел «Требует внимания» и не мог узнать, чего именно
+           (дело «Непонятная проблема», 30.11.2026). */
+        diagnosticsDetails: Array.isArray(person.diagnostics_details) ? person.diagnostics_details : [],
         priority: person.priority || 'Нет данных',
         thermobox: person.thermobox || 'Нет данных',
         edo: person.edo || '—',
