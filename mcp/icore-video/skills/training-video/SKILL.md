@@ -12,7 +12,8 @@ description: Обучающие видеоролики с озвучкой че�
 Повторная сборка из кэша бесплатна.
 
 Инструментов `icore-video` нет в списке — не установлен `uv`: Mac — `curl -LsSf https://astral.sh/uv/install.sh | sh`,
-Windows — `powershell -c "irm https://astral.sh/uv/install.ps1 | iex"`, затем перезапустить Claude.
+Windows — `powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"`, затем перезапустить
+Claude. Сам MCP ставится с портала: `uvx --from "icore-video-mcp @ https://api.icorehub.kz/api/video-tts/mcp/icore-video-mcp.tar.gz" icore-video-mcp`.
 
 ## Правила — по умолчанию, не спрашивая
 - **Вход — только `login`.** Пароль от портала в чат не спрашивать и не принимать: login открывает страницу

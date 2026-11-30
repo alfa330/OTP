@@ -10,6 +10,8 @@
     GET  /videos/<id>                  потрачено по ролику
     POST /synthesize                   одна реплика: резерв → Vertex → настоящая цена → PCM 16 бит моно
 
+    GET  /mcp/icore-video-mcp.tar.gz   сам MCP (без авторизации): uvx ставит его отсюда — git и клон репозитория не нужны
+
 /api/admin/video-tts — панель суперадмина («Сессии» → «Видеоролики»); сессии MCP сюда не пускает сам scope:
     GET    /access                     кому открыта озвучка и сколько потрачено
     GET    /candidates                 действующие учётки без доступа — для выдачи
@@ -21,13 +23,19 @@
 закрывает и уже выданные сессии MCP.
 """
 import base64
+import gzip
+import hashlib
+import io
 import json
 import logging
+import os
+import re
+import tarfile
 import threading
 import time
 from collections import deque
 
-from flask import Blueprint, g, jsonify, request
+from flask import Blueprint, Response, g, jsonify, request
 
 from . import budget, device, schema, voices
 from .vertex import Vertex, VertexError
@@ -84,6 +92,46 @@ class _Window:
         with self._lock:
             queue = self._hits.get(key) or ()
             return sum(1 for t in queue if now - t <= self.seconds) >= self.limit
+
+
+MCP_DIR = os.path.normpath(os.path.join(os.path.dirname(__file__), os.pardir, 'mcp', 'icore-video'))
+_MCP_SKIP = re.compile(r'(^|/)(__pycache__|\.DS_Store|\.venv|.*\.py[co])($|/)')
+_package_lock = threading.Lock()
+_package = {}
+
+
+def mcp_package(root=MCP_DIR):
+    """(tar.gz пакета MCP, версия, etag) из выложенного кода. Архив побайтно одинаков на всех подах (порядок файлов,
+    даты и владельцы фиксированы) — иначе uv перекачивал бы его при каждом попадании на другой под."""
+    with _package_lock:
+        if root in _package:
+            return _package[root]
+        with open(os.path.join(root, 'pyproject.toml'), encoding='utf-8') as fh:
+            version = re.search(r'^version\s*=\s*"([^"]+)"', fh.read(), re.M).group(1)
+        top = f'icore-video-mcp-{version}'
+        files = []
+        for folder, dirs, names in os.walk(root):
+            dirs[:] = sorted(d for d in dirs if not _MCP_SKIP.search(d + '/'))
+            for name in sorted(names):
+                rel = os.path.relpath(os.path.join(folder, name), root).replace(os.sep, '/')
+                if not _MCP_SKIP.search(rel):
+                    files.append(rel)
+        raw = io.BytesIO()
+        with tarfile.open(fileobj=raw, mode='w', format=tarfile.PAX_FORMAT) as tar:
+            for rel in sorted(files):
+                with open(os.path.join(root, rel), 'rb') as fh:
+                    data = fh.read()
+                info = tarfile.TarInfo(f'{top}/{rel}')
+                info.size, info.mtime, info.mode = len(data), 0, 0o644
+                info.uid = info.gid = 0
+                info.uname = info.gname = ''
+                tar.addfile(info, io.BytesIO(data))
+        packed = io.BytesIO()
+        with gzip.GzipFile(fileobj=packed, mode='wb', mtime=0) as gz:
+            gz.write(raw.getvalue())
+        body = packed.getvalue()
+        _package[root] = (body, version, hashlib.sha256(body).hexdigest()[:32])
+        return _package[root]
 
 
 def clean_text(raw):
@@ -172,6 +220,27 @@ def build_video_tts_blueprints(*, db, require_api_key, preflight, env, client_ip
     def today_state(cursor, user_id):
         spent, limit = spent_today(cursor, user_id), daily_limit()
         return {'spent_usd': spent, 'limit_usd': limit, 'remaining_usd': _money(max(0.0, limit - spent))}
+
+    # ── сам MCP ──────────────────────────────────────────────────────────────
+
+    @bp.route('/mcp/icore-video-mcp.tar.gz', methods=['GET'])
+    def mcp_download():
+        """Пакет MCP для `uvx --from "icore-video-mcp @ <адрес>"`. Без авторизации: код и так в публичном репозитории.
+        ETag и no-cache — uv переспрашивает при запуске и перекачивает только после новой выкладки."""
+        try:
+            body, version, etag = mcp_package()
+        except Exception:  # noqa: BLE001
+            log.exception('Озвучка роликов: пакет MCP не собран')
+            return fail('Пакет MCP недоступен', 503, 'NO_PACKAGE')
+        g.allow_public_cache = True
+        if request.if_none_match.contains(etag):
+            response = Response(status=304)
+        else:
+            response = Response(body, mimetype='application/gzip')
+            response.headers['Content-Disposition'] = f'attachment; filename=icore-video-mcp-{version}.tar.gz'
+        response.set_etag(etag)
+        response.headers['Cache-Control'] = 'public, no-cache'
+        return response
 
     # ── вход MCP ─────────────────────────────────────────────────────────────
 

@@ -251,3 +251,36 @@ def test_blueprint_is_wired_with_its_own_schema_transaction_and_fails_softly():
 def test_admin_panel_lives_outside_the_mcp_scope():
     # Ручки панели — под /api/admin: узкая сессия MCP туда не пройдёт даже у суперадмина.
     assert scope.scope_refusal(scope.SCOPE, '/api/admin/video-tts/access') == scope.REFUSAL
+
+
+# ── раздача самого MCP ───────────────────────────────────────────────────────
+
+def test_mcp_package_is_served_without_login_and_revalidated_by_etag():
+    import io
+    import tarfile
+
+    from video_tts import routes
+
+    app = Flask(__name__)
+    for bp in routes.build_video_tts_blueprints(
+            db=None, require_api_key=lambda fn: fn, preflight=lambda: ('', 204), env={}.get, client_ip=lambda: '-',
+            issue_session=None, revoke_session=None, is_super_admin_role=lambda role: False,
+            portal_base_url='https://portal.example', vertex=object()):
+        app.register_blueprint(bp)
+    client = app.test_client()
+    first = client.get('/api/video-tts/mcp/icore-video-mcp.tar.gz')
+    assert first.status_code == 200 and first.mimetype == 'application/gzip'
+    assert first.headers['Cache-Control'] == 'public, no-cache', 'uv переспрашивает и берёт новое после выкладки'
+    etag = first.headers['ETag']
+    again = client.get('/api/video-tts/mcp/icore-video-mcp.tar.gz', headers={'If-None-Match': etag})
+    assert again.status_code == 304 and not again.data
+    names = tarfile.open(fileobj=io.BytesIO(first.data)).getnames()
+    top = names[0].split('/')[0]
+    assert top.startswith('icore-video-mcp-')
+    for need in ('pyproject.toml', 'icore_video_mcp/server.py', 'skills/training-video/SKILL.md',
+                 '.claude-plugin/plugin.json'):
+        assert f'{top}/{need}' in names, need
+    assert not [n for n in names if '__pycache__' in n or n.endswith('.pyc')]
+    # Побайтно одинаков при каждой сборке: на всех подах один ETag.
+    routes._package.clear()
+    assert routes.mcp_package()[0] == first.data
