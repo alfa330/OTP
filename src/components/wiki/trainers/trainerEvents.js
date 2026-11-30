@@ -23,7 +23,7 @@ export const EVENT_CODES = [
     'ui.sort', 'ui.columns', 'ui.open_order', 'ui.action',
     // CRM
     'crm.save', 'crm.section', 'crm.driver_search', 'crm.driver_open', 'crm.driver_tab',
-    'crm.ya_send', 'crm.ya_reply',
+    'crm.ya_send', 'crm.ya_reply', 'crm.ticket_status', 'crm.ticket_comment',
 ];
 
 const KNOWN = new Set(EVENT_CODES);
@@ -122,4 +122,6 @@ export const EVENT_TITLES = {
     'crm.driver_tab': 'вкладка учётки CRM',
     'crm.ya_send': 'написал в поддержку Яндекса',
     'crm.ya_reply': 'ответил поддержке Яндекса',
+    'crm.ticket_status': 'сменил статус тикета',
+    'crm.ticket_comment': 'написал комментарий к тикету',
 };

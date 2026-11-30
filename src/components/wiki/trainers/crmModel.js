@@ -67,8 +67,8 @@ export const CRM_MENU = [
     {
         key: 'tickets', title: 'Тикетная система', icon: 'icon-list', items: [
             ['requests', 'Обращения', 'requests', 'list-requests', '', 'fa fa-inbox'],
-            ['list_tickets', 'Тикеты', null, 'list-tickets', '', 'fa fa-ticket'],
-            ['notifications', 'Уведомления', null, 'notifications', '', 'icon-bell'],
+            ['list_tickets', 'Тикеты', 'tickets', 'list-tickets', '', 'fa fa-ticket'],
+            ['notifications', 'Уведомления', 'notifications', 'notifications', '', 'icon-bell'],
         ],
     },
     {
@@ -85,8 +85,10 @@ export const CRM_MENU = [
 ];
 
 /* Счётчики у пунктов: у «Тикетов» — плашка badge-info «Мои в работе + очередь
-   отдела», у «Уведомлений» — красный кружок непрочитанных. Числа учебные. */
-export const CRM_BADGES = { list_tickets: ['count', 12], notifications: ['alert', 3] };
+   отдела», у «Уведомлений» — красный кружок непрочитанных. Числа живые —
+   их считает crmTicketsModel (ticketBadge, unreadCount) по миру попытки;
+   здесь — только вид плашки. */
+export const CRM_BADGES = { list_tickets: 'count', notifications: 'alert' };
 
 /* Учебные экраны и пункт меню, который при них подсвечен. */
 export const CRM_VIEWS = {
@@ -98,6 +100,9 @@ export const CRM_VIEWS = {
     ya_list: 'ya_list',
     ya_new: 'ya_list',
     ya_show: 'ya_list',
+    tickets: 'list_tickets',
+    ticket_show: 'list_tickets',
+    notifications: 'notifications',
 };
 
 /** Пункт меню, который подсвечен на экране; на заглушке — сам пункт. */
@@ -199,6 +204,9 @@ export const crmUrl = (world) => {
     case 'ya_list': return `${base}/yandex-appeals`;
     case 'ya_new': return `${base}/yandex-appeals/create`;
     case 'ya_show': return `${base}/yandex-appeals/${world.yaOpen || ''}`;
+    case 'tickets': return `${base}/list-tickets`;
+    case 'ticket_show': return `${base}/list-tickets/${world.ticketOpen || ''}`;
+    case 'notifications': return `${base}/notifications`;
     case 'stub': {
         const own = menuItem(world.crmStub)?.[3];
         if (own !== undefined) return `${base}/${own}`;
@@ -444,6 +452,16 @@ const EMPLOYMENT = {
     'Самозанятый': ['selfemployed', 'СМЗ', 'Самозанятый', 'Самозанятый водитель'],
     'Индивидуальный предприниматель': ['individual_entrepreneur', 'ИП', 'Индивидуальный предприниматель', 'Обычный водитель'],
 };
+/* Дела голосового тренажёра пишут тип словами кабинета Диспетчерской. Без
+   этих имён CRM показывала «Нет данных», а разбор не видел, что самозанятому
+   нужна ветка «Самозанятый водитель». */
+EMPLOYMENT['Парковый самозанятый (СМЗ)'] = EMPLOYMENT['Самозанятый'];
+EMPLOYMENT['Самозанятый (СМЗ)'] = EMPLOYMENT['Самозанятый'];
+
+/* Статус «сейчас» — как его пишет список учётных записей CRM: «Свободен»,
+   «Занят», «На заказе», «Офлайн». Кабинет Диспетчерской пишет «Свободный». */
+const ONLINE = { Свободный: 'Свободен', Свободна: 'Свободен', 'На линии': 'Свободен' };
+export const crmOnline = (value) => ONLINE[value] || value || 'Офлайн';
 
 /** Ветка категорий обращения для водителя: «Обычный водитель» или «Самозанятый водитель». */
 export const categoryBranch = (caseData) => (EMPLOYMENT[caseData?.contractor?.employment] || [])[3] || 'Обычный водитель';
@@ -461,15 +479,20 @@ export const crmAccount = (caseData, index = 0) => {
     const commission = person.park_commission ?? 4;
     const balance = Number(person.balance);
     const limit = Number(person.limit);
+    /* Случайный аккаунт звонка (сервер, driver_account.py) приносит свои
+       номера в CRM и время сверки с Диспетчерской; у водителей курса их нет. */
+    const synced = Number(person.synced_minutes_ago);
     return {
-        id: ACCOUNT_BASE + index * 37,
-        driverId: DRIVER_BASE + index * 23,
+        id: person.crm_id || ACCOUNT_BASE + index * 37,
+        driverId: person.driver_no || DRIVER_BASE + index * 23,
         accountId: person.id,
         name: [person.last, person.first].filter(Boolean).join(' '),
         fullName: [person.last, person.first, person.middle].filter(Boolean).join(' '),
         initials: [person.last, person.first].filter(Boolean).map((part) => part[0]).join('').toUpperCase(),
         phone: person.phone_pretty || person.phone || '—',
-        park: [park.name, park.city].filter(Boolean).join(' '),
+        /* Парк так, как его пишет Диспетчерская: в списке учётных записей CRM
+           это «Jana Taxi Алматы», а в форме обращения — «Jana такси». */
+        park: park.fleet_name || [park.name, park.city].filter(Boolean).join(' '),
         parkName: park.name || '',
         parkCity: park.city || '',
         /* CRM пишет телефон слитно, с плюсом: «+77015550142». */
@@ -492,7 +515,7 @@ export const crmAccount = (caseData, index = 0) => {
         workStatus: person.work_status || '—',
         workBadge: person.work_status === 'Работает' ? 'badge-success'
             : person.work_status === 'Уволен' ? 'badge-danger' : 'badge-warning',
-        online: person.online || 'Офлайн',
+        online: crmOnline(person.online),
         balanceValue: Number.isFinite(balance) ? balance : null,
         limitValue: Number.isFinite(limit) ? limit : null,
         balanceCrm: crmMoney(person.balance),
@@ -508,6 +531,9 @@ export const crmAccount = (caseData, index = 0) => {
         license: person.license || '—',
         iin: person.iin || '—',
         callsign: person.callsign || '—',
+        birth: person.birth || '—',
+        // «Обновлено» в списке: сколько минут назад карточка сверялась (null — сейчас).
+        syncedAgo: Number.isFinite(synced) && synced >= 0 ? synced : null,
         hasCar: Boolean(car),
         car: {
             title: car ? [car.brand, car.model].filter(Boolean).join(' ') : '—',

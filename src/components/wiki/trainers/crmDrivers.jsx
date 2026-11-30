@@ -7,7 +7,7 @@ import {
     statementRows, statementSummary, statusChanges, workRuleLog,
 } from './crmCard.js';
 import { emptyYaForm, yaParkFor } from './crmYandex.js';
-import { Multiselect, VModal, noNav } from './crmKit';
+import { Multiselect, VModal, noNav, normYo } from './crmKit';
 
 /* «Водители → Учетные записи водителей» и «Карточка водителя» — разметкой
  * рабочей CRM (driver-account-listing в режиме оператора и карточка
@@ -41,6 +41,140 @@ const FLEET_NOTE = {
     title: 'Учебная среда',
     text: 'Диспетчерская в тренажёре не открывается: всё, что нужно, — в карточке водителя CRM.',
     type: 'warn',
+};
+
+/** «Обновлено» строки учётной записи: когда карточку сверили с Диспетчерской
+    — «14.11.2026 16:19», как в рабочей CRM. Без времени сверки — «сейчас». */
+export const syncedLabel = (world, row) => {
+    if (row.syncedAgo == null || !Number.isFinite(world.nowMs)) return world.now.slice(0, 16);
+    const at = new Date(world.nowMs - row.syncedAgo * 60000);
+    return `${two(at.getDate())}.${two(at.getMonth() + 1)}.${at.getFullYear()} ${two(at.getHours())}:${two(at.getMinutes())}`;
+};
+
+/* «Регистрации водителя в парках» — окно рабочей CRM (park-registrations,
+   снято 30.11.2026), открывается ссылкой «Проверить водителя». У водителей
+   учебной CRM одна регистрация — в своём парке. */
+const ParkRegistrationsModal = ({ onClose }) => (
+    <VModal name="park-registrations" width={860} pivotY={0.15} onClose={onClose}>
+        <div className="p-4">
+            <h5 className="modal-title mb-3">Регистрации водителя в парках</h5>
+            <div className="alert alert-warning">
+                Других регистраций не найдено: водитель заведён только в этом парке.
+            </div>
+            <div className="d-flex justify-content-end mt-3">
+                <button type="button" className="btn btn-link text-muted" onClick={onClose}>Закрыть</button>
+            </div>
+        </div>
+    </VModal>
+);
+
+/* Госномер так, как его пишет CRM в привязке: слитно — «218TAP02». */
+const plateCompact = (plate) => String(plate || '').replace(/\s+/g, '');
+
+/** Машины парка водителя для поиска в «Привязке автомобиля»: из дела (список
+    кабинета) и его собственная. Строка дела — [госномер, модель, цвет, год, статус]. */
+export const parkCars = (item, account) => {
+    const own = account.hasCar ? [{
+        number: plateCompact(account.car.plate), model: account.car.title, year: account.car.year,
+        color: account.car.color, callsign: account.callsign, status: account.car.status, isCurrent: true,
+    }] : [];
+    const rest = (item.cars || []).filter((row) => Array.isArray(row) && row[0] && plateCompact(row[0]) !== own[0]?.number)
+        .map(([plate, model, color, year, status]) => ({
+            number: plateCompact(plate), model, year, color, callsign: '', status, isCurrent: false,
+        }));
+    return [...own, ...rest];
+};
+
+/* «Привязка автомобиля» — окно рабочей CRM (car-binding, снято 30.11.2026),
+   кнопка «Сменить или отвязать». Поиск по машинам парка — настоящий, а
+   «Отвязать» и «Привязать» в учебной среде ничего не меняют: в рабочей CRM
+   они переписывают автомобиль водителя в Диспетчерской. */
+const CarBindingModal = ({ ui, item, account, onClose }) => {
+    const [confirm, setConfirm] = useState(false);
+    const [query, setQuery] = useState('');
+    const [found, setFound] = useState(null);
+    const cars = parkCars(item, account);
+    const search = () => {
+        const needle = normYo(query).replace(/\s+/g, '');
+        setFound(needle ? cars.filter((car) => [car.number, car.model].some((value) => normYo(value).replace(/\s+/g, '').includes(needle))) : cars);
+        ui.touch('drv_car_search', null, { query });
+    };
+    const training = (id, text) => ui.act(id, { crmNote: { title: 'Учебная среда', text, type: 'warn' } });
+    return (
+        <VModal name="car-binding" width={860} pivotY={0.1} onClose={onClose}>
+            <div className="p-4">
+                <div className="d-flex align-items-start mb-3">
+                    <h5 className="modal-title mb-0">Привязка автомобиля</h5>
+                    <button type="button" className="close ml-auto" aria-label="Закрыть" onClick={onClose}>×</button>
+                </div>
+                <div className="d-flex align-items-center flex-wrap mb-3 car-binding__current">
+                    <span className="mr-2">Сейчас привязан:</span>
+                    <strong>{account.hasCar ? `${plateCompact(account.car.plate)} ${account.car.title}` : '—'}</strong>
+                    {!confirm ? (
+                        <button type="button" className="btn btn-sm btn-outline-danger ml-auto" onClick={() => setConfirm(true)}>
+                            Отвязать
+                        </button>
+                    ) : (
+                        <>
+                            <span className="ml-auto small text-danger mr-2">Отвязать автомобиль от водителя?</span>
+                            <button type="button" className="btn btn-sm btn-danger mr-1" onClick={() => {
+                                setConfirm(false);
+                                training('drv_car_unbind', 'В рабочей CRM автомобиль отвязался бы от водителя в Диспетчерской. В учебной среде ничего не меняется.');
+                            }}> Да, отвязать </button>
+                            <button type="button" className="btn btn-sm btn-link" onClick={() => setConfirm(false)}>Отмена</button>
+                        </>
+                    )}
+                </div>
+                <label className="small text-muted mb-1">Найти автомобиль в парке — по номеру, VIN или марке</label>
+                <div className="input-group input-group-sm mb-2">
+                    <input type="text" className="form-control" value={query} placeholder="Например, 539ANJ01"
+                        onChange={(event) => setQuery(event.target.value)}
+                        onKeyUp={(event) => { if (event.key === 'Enter') search(); }} />
+                    <div className="input-group-append">
+                        <button type="button" className="btn btn-primary" onClick={search}><i className="fa fa-search" /> Найти</button>
+                    </div>
+                </div>
+                <p className="small text-muted mb-2">Привязка новой машины заменит текущую.</p>
+                {found ? (
+                    <div className="table-responsive">
+                        <table className="table table-sm mb-0">
+                            <thead>
+                                <tr><th>Гос. номер</th><th>Марка / модель</th><th>Год</th><th>Цвет</th><th>Позывной</th><th>Статус</th><th /></tr>
+                            </thead>
+                            <tbody>
+                                {found.map((car) => (
+                                    <tr key={car.number}>
+                                        <td>{car.number || '—'}</td>
+                                        <td>{car.model || '—'}</td>
+                                        <td>{car.year || '—'}</td>
+                                        <td>{car.color || '—'}</td>
+                                        <td>{car.callsign || '—'}</td>
+                                        <td>{car.status || '—'}</td>
+                                        <td className="text-right">
+                                            {car.isCurrent ? <span className="badge badge-secondary">Привязан</span> : (
+                                                <button type="button" className="btn btn-sm btn-outline-primary"
+                                                    onClick={() => training('drv_car_bind_to', `В рабочей CRM к водителю привязался бы ${car.number}. В учебной среде ничего не меняется.`)}>
+                                                    Привязать
+                                                </button>
+                                            )}
+                                        </td>
+                                    </tr>
+                                ))}
+                                {!found.length ? (
+                                    <tr>
+                                        <td colSpan={7} className="text-center text-muted py-3">
+                                            В парке водителя такой машины нет.{' '}
+                                            <a href="#" onClick={(e) => { noNav(e); onClose(); stub(ui, 'drv_car_new', 'car_editor'); }}>Создать новый автомобиль</a>
+                                        </td>
+                                    </tr>
+                                ) : null}
+                            </tbody>
+                        </table>
+                    </div>
+                ) : null}
+            </div>
+        </VModal>
+    );
 };
 
 /** Итог поиска: что показать и что записать в «Недавние поиски». */
@@ -92,6 +226,8 @@ const LookupHistory = ({ ui, items, expanded, onPick }) => {
    «Истории» карточки (открытие пишется туда, как в рабочей CRM). */
 const openCard = (ui, id, row) => ui.go('account', {
     drvOpenId: row.accountId,
+    // Чьи карточки открывались за попытку — для разбора «Работа в CRM».
+    drvSeen: [...new Set([...(ui.world.drvSeen || []), row.accountId])],
     drvOpenNumber: row.id,
     drvTab: 'general',
     drvModal: null,
@@ -220,7 +356,7 @@ export const AccountSearch = ({ ui }) => {
                                                         </span>
                                                     </td>
                                                     <td>{row.employmentShort}</td>
-                                                    <td><small> {world.now.slice(0, 16)} </small></td>
+                                                    <td><small> {syncedLabel(world, row)} </small></td>
                                                     <td>
                                                         <div className="row no-gutters">
                                                             <div className="col-auto mr-1">
@@ -1139,7 +1275,7 @@ export const AccountCard = ({ ui }) => {
                                                 onClick={() => ui.touch('drv_car_more', { drvModal: 'car-details' })}>Подробнее</button>
                                             {' '}
                                             <button className={`btn btn-sm btn-link px-0 ml-2${ui.t('drv_car_bind')}`} type="button"
-                                                onClick={() => stub(ui, 'drv_car_bind', 'car_binding')}>
+                                                onClick={() => ui.act('drv_car_bind', { drvModal: 'car-binding' })}>
                                                 <i className="fa fa-link" /> Сменить или отвязать{' '}
                                             </button>
                                         </div>
@@ -1151,7 +1287,7 @@ export const AccountCard = ({ ui }) => {
                                             <Detail label="ИИН" value={account.iin} />
                                             <div className="detail-row detail-row--action">
                                                 <a className={`small${ui.t('drv_check')}`} href="#"
-                                                    onClick={(e) => { noNav(e); stub(ui, 'drv_check', 'check_driver'); }}>
+                                                    onClick={(e) => { noNav(e); ui.act('drv_check', { drvModal: 'park-registrations' }); }}>
                                                     <i className="fa fa-search" /> Проверить водителя{' '}
                                                 </a>
                                             </div>
@@ -1174,7 +1310,7 @@ export const AccountCard = ({ ui }) => {
                                     {' '}
                                     <h6 className="mt-3"><i className="fa fa-id-card-o" /> Личные данные</h6>
                                     <div className="row">
-                                        <div className="col-md-4"><Detail label="Дата рождения" /><Detail label="Доверенный контакт" /></div>
+                                        <div className="col-md-4"><Detail label="Дата рождения" value={account.birth === '—' ? '' : account.birth} /><Detail label="Доверенный контакт" /></div>
                                         <div className="col-md-4"><Detail label="Email в Диспетчерской" text /><Detail label="ID для платежа" /></div>
                                         <div className="col-md-4"><Detail label="Адрес" text /><Detail label="Отзыв о водителе" text /></div>
                                     </div>
@@ -1269,6 +1405,11 @@ export const AccountCard = ({ ui }) => {
             </div>
 
             {modal === 'order-card' && world.drvOrder ? <OrderCardModal ui={ui} item={item} number={world.drvOrder} /> : null}
+
+            {modal === 'park-registrations' ? <ParkRegistrationsModal onClose={() => close('drv_check_close')} /> : null}
+            {modal === 'car-binding' ? (
+                <CarBindingModal ui={ui} item={item} account={account} onClose={() => close('drv_car_bind_close')} />
+            ) : null}
 
             {modal === 'car-details' ? (
                 <VModal name="car-details" width={860} pivotY={0.1} onClose={() => close('drv_car_back')}>

@@ -13,7 +13,7 @@ const loadDesk = async () => {
     const outfile = join(dir, `desk-${process.pid}.mjs`);
     buildSync({
         stdin: {
-            contents: "export { DESK_SCENARIO, pickDriver, launchFailure } from './VoiceDesk.jsx';",
+            contents: "export { DESK_SCENARIO, pickDriver, launchFailure, newSeed, seedFor, TEST_SEED } from './VoiceDesk.jsx';",
             resolveDir: fileURLToPath(new URL('../src/components/trainer/', import.meta.url)),
             loader: 'jsx',
         },
@@ -56,4 +56,15 @@ test('дело водителя не пришло: без смены — окн�
     const during = desk.launchFailure(true, 'cancel_calm', new Error('сеть'));
     assert.deepEqual(Object.keys(during), ['problem'], 'идущая смена закрылась бы окном ошибки');
     assert.match(during.problem, /Не удалось открыть дело водителя: сеть/);
+});
+
+test('у каждого звонка свой аккаунт водителя: seed — целое 2…2³¹−1, 1 — тестовый профиль', () => {
+    assert.equal(desk.newSeed(() => 0), 2, 'случайный звонок получил seed тестового профиля');
+    assert.equal(desk.newSeed(() => 0.999999999999), 2147483646);
+    const seen = new Set(Array.from({ length: 200 }, () => desk.newSeed()));
+    assert.ok(seen.size > 190, 'seed повторяются');
+    for (const seed of seen) assert.ok(Number.isInteger(seed) && seed >= 2 && seed <= 2147483647);
+    assert.equal(desk.TEST_SEED, 1);
+    assert.equal(desk.seedFor('test'), 1);
+    assert.ok(desk.seedFor('random') >= 2);
 });

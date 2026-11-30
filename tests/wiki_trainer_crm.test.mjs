@@ -642,7 +642,8 @@ test('меню CRM — восемь групп в рабочем порядке,
     const items = new Set(CRM_MENU.flatMap((g) => g.items.map(([key]) => key)));
     for (const [view, item] of Object.entries(CRM_VIEWS)) assert.ok(items.has(item), `у экрана ${view} нет пункта`);
     const views = CRM_MENU.flatMap((g) => g.items).filter(([, , view]) => view).map(([, title]) => title);
-    assert.deepEqual(views, ['Учетные записи водителей', 'Обращения в Яндекс', 'Обращения']);
+    // 30.11.2026: «Тикеты» и «Уведомления» — тоже учебные экраны (тикет рождается обращением).
+    assert.deepEqual(views, ['Учетные записи водителей', 'Обращения в Яндекс', 'Обращения', 'Тикеты', 'Уведомления']);
 
     const found = filterMenu('яндекс');
     assert.deepEqual(found.map((g) => g.title), ['Поддержка']);
@@ -1226,55 +1227,75 @@ const voiceCase = (key) => {
     return { key: full.key, version: full.version, ...full.public };
 };
 
-test('среда Windows: три вкладки — «Обращения», «Обращения в Яндекс», Диспетчерская; у каждой своя страница', () => {
-    const run = startRun(call, { now: NOW, caseData: voiceCase('payout_angry') });
+test('среда Windows: три вкладки — «Учетные записи водителей», «Обращения в Яндекс», «Обращения»; у каждой своя страница', () => {
+    // Владелец, 30.11.2026: ровно эти три вкладки, Диспетчерской нет; смена начинается с учётных записей.
+    const run = startRun(call, { now: NOW, caseData: voiceCase('payout_angry'), environment: 'windows' });
     const start = run.world;
-    assert.ok(start.fleetCase, 'дело голосового тренажёра не открылось в Диспетчерской');
-    assert.deepEqual(CRM.windowsTabs(start).map((t) => t.id), ['crm', 'crm_ya', 'fleet']);
-    const titles = CRM.windowsTabs(start).map((t) => t.title);
-    assert.match(titles[1], /Яндекс/, `вторая вкладка не про обращения в Яндекс: ${titles[1]}`);
-    assert.equal(titles[2], 'Диспетчерская');
+    assert.equal(start.tab, 'crm_drv');
+    assert.equal(start.crmView, 'accounts', 'смена открылась не на «Учетных записях водителей»');
+    assert.deepEqual(CRM.windowsTabs(start).map((t) => t.id), ['crm_drv', 'crm_ya', 'crm']);
+    assert.deepEqual(CRM.windowsTabs(start).map((t) => t.title),
+        ['Учетные записи водителей - ITaxi', 'Обращения в Яндекс - ITaxi', 'Обращения - ITaxi']);
 
     // На первой вкладке открыта карточка водителя — уходим во вторую.
-    const onCard = { ...start, crmView: 'drv_card', drvOpenId: 50417, drvTab: 'statement' };
+    const onCard = { ...start, crmView: 'account', drvOpenId: 50417, drvTab: 'statement' };
     const toYa = CRM.switchTabPatch(onCard, 'crm_ya');
     assert.equal(toYa.tab, 'crm_ya');
     assert.equal(toYa.crmView, 'ya_list', 'вторая вкладка впервые — не список обращений в Яндекс');
     assert.equal(toYa.drvOpenId, null, 'карточка водителя протекла во вторую вкладку');
-    assert.equal(toYa.tabPages.crm.drvOpenId, 50417);
-    assert.equal(toYa.tabPages.crm.drvTab, 'statement');
+    assert.equal(toYa.tabPages.crm_drv.drvOpenId, 50417);
+    assert.equal(toYa.tabPages.crm_drv.drvTab, 'statement');
 
-    // Диспетчерская не трогает страницы CRM, а возврат на первую — к той же карточке.
+    // Третья — «Обращения» списком (как /admin/list-requests), не форма.
     const onYa = { ...onCard, ...toYa, yaOpen: 7 };
-    const toFleet = CRM.switchTabPatch(onYa, 'fleet');
-    assert.equal(toFleet.tab, 'fleet');
-    assert.equal(toFleet.tabPages.crm_ya.yaOpen, 7, 'открытое обращение в Яндекс не запомнилось');
-    assert.equal('crmView' in toFleet, false, 'уход в Диспетчерскую поменял страницу CRM');
-    const onFleet = { ...onYa, ...toFleet };
-    const back = CRM.switchTabPatch(onFleet, 'crm');
+    const toRequests = CRM.switchTabPatch(onYa, 'crm');
+    assert.equal(toRequests.crmView, 'requests');
+    assert.deepEqual(toRequests.crmGroups, ['tickets']);
+    assert.equal(toRequests.tabPages.crm_ya.yaOpen, 7, 'открытое обращение в Яндекс не запомнилось');
+    const onRequests = { ...onYa, ...toRequests };
+    const back = CRM.switchTabPatch(onRequests, 'crm_drv');
+    assert.equal(back.crmView, 'account');
     assert.equal(back.drvOpenId, 50417);
     assert.equal(back.drvTab, 'statement');
-    assert.equal(CRM.switchTabPatch({ ...onFleet, ...back }, 'crm'), null, 'щелчок по своей вкладке — не переход');
+    assert.equal(CRM.switchTabPatch({ ...onRequests, ...back }, 'crm_drv'), null, 'щелчок по своей вкладке — не переход');
+    assert.equal(CRM.switchTabPatch(start, 'fleet'), null, 'вкладки Диспетчерской больше нет');
 
     // Заголовок неактивной вкладки — по её запомненной странице.
-    const later = { ...onFleet, ...back };
+    const later = { ...onRequests, ...back };
     assert.equal(CRM.windowsTabs(later)[1].title, CRM.crmTitle({ ...later, ...later.tabPages.crm_ya }));
 
-    // Дело курса без Диспетчерской — вкладок две.
-    assert.deepEqual(CRM.windowsTabs(startRun(call, { now: NOW }).world).map((t) => t.id), ['crm', 'crm_ya']);
+    // Курс — как прежде: одна вкладка, «Создать обращение».
+    const course = startRun(call, { now: NOW }).world;
+    assert.equal(course.tab, 'crm');
+    assert.equal(course.crmView, 'request_new');
 });
 
-test('среда Windows: вкладка Диспетчерской — кабинет с исполнителями, CRM при этом не выгружается', () => {
-    const run = startRun(call, { now: NOW, caseData: voiceCase('payout_angry') });
-    const world = { ...run.world, tab: 'fleet' };
+test('среда Windows: на экране три вкладки CRM и нет Диспетчерской', () => {
+    const run = startRun(call, { now: NOW, caseData: voiceCase('payout_angry'), environment: 'windows' });
     const html = renderToStaticMarkup(React.createElement(CRM.DeskScreen, {
-        world, tap() {}, browse() {}, onUi() {}, misses: () => false, emit: null, target: null,
+        world: run.world, tap() {}, browse() {}, onUi() {}, misses: () => false, emit: null, target: null,
         onCall() {}, environment: 'windows', desktopMenu: [],
     }));
-    assert.match(html, /class="wt-fl/, 'кабинета Диспетчерской нет');
-    assert.match(html, /Учебная CRM/, 'фрейм CRM размонтирован — при возврате он мигал бы');
-    const hero = world.fleetCase.contractor;
-    assert.ok(hero.last && html.includes(hero.last), `в списке исполнителей нет героя: ${hero.last}`);
+    for (const title of ['Учетные записи водителей - ITaxi', 'Обращения в Яндекс - ITaxi', 'Обращения - ITaxi']) {
+        assert.ok(html.includes(title), `нет вкладки «${title}»`);
+    }
+    assert.doesNotMatch(html, /Диспетчерская<|class="wt-fl/, 'Диспетчерская осталась');
+    assert.match(html, /backend\.yataxi\.kz\/admin\/driver-accounts/, 'в адресной строке не учётные записи');
+});
+
+test('тестовый профиль владельца — в CRM смены всегда, кроме звонка от него самого', () => {
+    const hero = voiceCase('payout_angry');
+    const tester = {
+        ...voiceCase('cancel_calm'),
+        contractor: { ...voiceCase('cancel_calm').contractor, id: 'test0000000000000000000000000001', phone: '77775551234', phone_pretty: '+7 777 555 12 34' },
+    };
+    const world = startRun(call, { now: NOW, caseData: hero, environment: 'windows', extraCases: [tester] }).world;
+    const found = findCrmAccounts(world, '+7 777 555 12 34');
+    assert.equal(found.length, 1, 'тестовый профиль не ищется по номеру');
+    assert.equal(world.case.contractor.id, hero.contractor.id, 'тестовый профиль стал героем');
+    // Звонит он сам — в CRM он один раз.
+    const self = startRun(call, { now: NOW, caseData: tester, environment: 'windows', extraCases: [tester] }).world;
+    assert.equal(findCrmAccounts(self, '77775551234').length, 1);
 });
 
 test('Барс в смене говорит по ходу звонка', () => {
@@ -1284,6 +1305,7 @@ test('Барс в смене говорит по ходу звонка', () => {
     assert.match(tip({ state: 'talking', phone: '+7 700 555 02 18' }).text, /по номеру \+7 700 555 02 18/);
     assert.equal(tip({ state: 'held' }).title, 'Удержание');
     assert.match(tip({ state: 'wrapup' }).text, /Обращения в Яндекс/);
+    assert.doesNotMatch(tip({ state: 'talking', phone: '1' }).text, /Диспетчерск/, 'вкладки Диспетчерской больше нет');
     assert.equal(tip({ state: 'ended', reason: 'rejected' }).title, 'Вызов отклонён');
     assert.equal(tip({ state: 'ended' }).title, 'Звонок завершён');
     assert.equal(tip(undefined).title, 'Ты на линии');

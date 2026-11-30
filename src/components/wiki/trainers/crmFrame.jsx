@@ -160,8 +160,34 @@ const useBox = (ref) => {
     return box;
 };
 
+/* Масштаб страницы, как у Chrome: Ctrl − / Ctrl + / Ctrl 0. Уровни — те же. */
+export const ZOOM_LEVELS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5];
+
+/** Следующий уровень масштаба: '+' / '-' / '0' (сброс на 100 %). */
+export const nextZoom = (zoom, key) => {
+    if (key === '0') return 1;
+    const at = ZOOM_LEVELS.findIndex((level) => Math.abs(level - zoom) < 0.001);
+    const index = at === -1 ? ZOOM_LEVELS.indexOf(1) : at;
+    if (key === '+') return ZOOM_LEVELS[Math.min(ZOOM_LEVELS.length - 1, index + 1)];
+    if (key === '-') return ZOOM_LEVELS[Math.max(0, index - 1)];
+    return zoom;
+};
+
+/** Сочетание клавиш масштаба: '+', '-', '0' или null. */
+export const zoomKey = (event) => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey) return null;
+    if (event.key === '-' || event.key === '_' || event.code === 'Minus' || event.code === 'NumpadSubtract') return '-';
+    if (event.key === '=' || event.key === '+' || event.code === 'Equal' || event.code === 'NumpadAdd') return '+';
+    if (event.key === '0' || event.code === 'Digit0' || event.code === 'Numpad0') return '0';
+    return null;
+};
+
 export default function CrmFrame({
     children, hidden = false, title = 'Учебная CRM', onDocument = null, focusKey = '',
+    /* Масштаб страницы CRM (как зум Chrome): 0,8 — страница «мельче» и шире,
+       как у операторов на снимках рабочей CRM. onZoomKey — Ctrl −/+/0 внутри
+       CRM: фокус там, и до документа портала клавиши не доходят. */
+    zoom = 1, onZoomKey = null,
 }) {
     const wrapRef = useRef(null);
     const [doc, setDoc] = useState(null);
@@ -184,17 +210,26 @@ export default function CrmFrame({
         if (!doc) return undefined;
         const onKey = (event) => {
             if (event.key === 'Escape') document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+            const key = onZoomKey ? zoomKey(event) : null;
+            if (key) {
+                event.preventDefault();
+                onZoomKey(key);
+            }
         };
         doc.addEventListener('keydown', onKey);
         if (onDocument) onDocument(doc);
         return () => doc.removeEventListener('keydown', onKey);
-    }, [doc, onDocument]);
+    }, [doc, onDocument, onZoomKey]);
 
     if (typeof document === 'undefined') {
         return <div className="wt-crmframe wt-crmframe--inline">{children}</div>;
     }
 
-    const scale = box.width ? box.width / frameWidth(box.width) : 1;
+    /* Масштаб z: страница CRM раскладывается в ширину места / z и
+       уменьшается в z раз — ровно как зум Chrome. Узкое место по-прежнему
+       не опускает CRM ниже 1024 px (frameWidth). */
+    const level = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+    const scale = box.width ? box.width / frameWidth(box.width / level) : 1;
     const style = {
         width: box.width ? box.width / scale : '100%',
         height: box.height ? box.height / scale : '100%',

@@ -10,6 +10,8 @@ import {
 } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { VoiceLink } from './voice';
+import InfoHint from '../common/InfoHint';
+import { PROFILE_OPTIONS, TEST_NAME, TEST_PHONE } from './driverProfile';
 import {
     applySpeech, fmtCost, fmtDuration, fmtLangs, fmtMs, mergeMetrics, paceTone,
     roleLabel, roleSide, statusLabel, summarize,
@@ -155,6 +157,9 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
     const [loadingLog, setLoadingLog] = useState(false);
     /* Смена в среде Windows: с кем начать (ключ сценария или 'random'). */
     const [desk, setDesk] = useState(null);
+    /* Аккаунт водителя смены: 'random' — у каждого звонка свой (владелец,
+       30.11.2026), 'test' — тестовый профиль с постоянным номером. */
+    const [deskProfile, setDeskProfile] = useState('random');
 
     const linkRef = useRef(null);
     const sessionRef = useRef(null);
@@ -495,6 +500,21 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                                 </div>
                             )}
                             {!running && mode === 'driver' ? (
+                                /* Аккаунт водителя смены — сегментами с «i» (правило
+                                   владельца: из двух вариантов — не галочкой). */
+                                <div className="flex items-center gap-1.5">
+                                    <IosSegmented value={deskProfile} onChange={setDeskProfile} size="sm"
+                                        ariaLabel="Аккаунт водителя"
+                                        options={PROFILE_OPTIONS.map((item) => ({ value: item.value, label: item.label }))} />
+                                    <InfoHint title="Аккаунт водителя в смене"
+                                        text={'«Случайный» — у каждого звонка новый выдуманный водитель: ФИО, номер, ИИН, ВУ, '
+                                            + 'парк и номера в CRM; по ним стажёр ищет учётку и оформляет обращение. '
+                                            + `«Тестовый профиль» — всегда один и тот же выдуманный водитель (${TEST_NAME}, ${TEST_PHONE}): `
+                                            + 'по этому номеру его учётку можно проверить и на стенде, и на проде. '
+                                            + 'Он есть в «Учетных записях водителей» в любой смене.'} />
+                                </div>
+                            ) : null}
+                            {!running && mode === 'driver' ? (
                                 /* Владелец, 25.11.2026: смена — как на компьютере
                                    оператора: Windows на весь экран, CRM в браузере,
                                    звонок ИИ-водителя приходит в iCORE Phone. */
@@ -598,6 +618,8 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                         headers={headers}
                         scenarios={scenarios}
                         initialKey={desk}
+                        initialProfile={deskProfile}
+                        operator={user?.name || null}
                         onExit={() => { setDesk(null); if (tab === 'log') loadLog(); }}
                     />
                 </Suspense>

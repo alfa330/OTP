@@ -1239,7 +1239,10 @@ class NewsPassFrontendTests(unittest.TestCase):
         css = _read('src', 'components', 'wiki', 'trainers', 'trainer.css')
         self.assertIn('.wt-overlay--top { z-index: 130; }', css)
         player = _read('src', 'components', 'wiki', 'trainers', 'TrainerPlayer.jsx')
-        self.assertIn('onFinishedRef.current?.();', player)
+        # Завершение урока зовёт onFinished. С 30.11.2026 — с миром попытки
+        # (смена Windows разбирает по нему «Работу в CRM»); окну новости
+        # аргумент не нужен — markTrainer его не читает.
+        self.assertRegex(player, r'onFinishedRef\.current\?\.\((runRef\.current\?\.world \|\| null)?\);')
 
     def test_trainer_and_registry_are_not_in_the_main_chunk(self):
         """Окно смонтировано в корне портала — сценарии едут только к тем, кому

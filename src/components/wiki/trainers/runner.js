@@ -119,9 +119,15 @@ export const checklistFor = (scenario, world) => {
  * options.caseData — слепок дела для сред, которые читают данные снаружи
  * (рабочее место оператора). Не приехал — сценарий берёт свой запасной.
  */
-export const startRun = (scenario, { now, random, caseData } = {}) => {
+export const startRun = (scenario, { now, random, caseData, operator, environment, extraCases } = {}) => {
     const today = almatyToday(now);
-    const world = scenario.createWorld({ today, code: () => trainingCode(random), caseData });
+    /* operator — ФИО стажёра для учебной CRM (её шапка и «ФИО оператора»),
+       environment — среда рабочего места ('windows' — смена: три вкладки CRM),
+       extraCases — ещё водители в CRM (тестовый профиль). Сценарии без CRM
+       их не читают. */
+    const world = scenario.createWorld({
+        today, code: () => trainingCode(random), caseData, operator, environment, extraCases,
+    });
     return {
         scenario,
         index: 0,

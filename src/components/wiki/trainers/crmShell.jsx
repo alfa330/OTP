@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 
 import { CRM_BADGES, activeMenuItem, menuSearch } from './crmModel.js';
+import { ticketBadge, unreadCount } from './crmTicketsModel.js';
 import { Notifications, noNav, normYo } from './crmKit';
 
 /* Оболочка учебной CRM: шапка, меню, подвал — разметкой рабочей CRM
@@ -110,7 +111,9 @@ const Sidebar = ({ ui }) => {
                                 <ul className="nav-dropdown-items">
                                     {group.items.map((item) => {
                                         const [key, title, , , , icon] = item;
-                                        const badge = CRM_BADGES[key];
+                                        const kind = CRM_BADGES[key];
+                                        const badge = kind === 'count' ? [kind, ticketBadge(world)]
+                                            : kind === 'alert' ? [kind, unreadCount(world)] : null;
                                         const cursorHere = searching && found[cursor] === item;
                                         return (
                                             <li key={key} className="nav-item">
@@ -124,7 +127,7 @@ const Sidebar = ({ ui }) => {
                                                     {badge && badge[0] === 'count' ? (
                                                         <span className="badge badge-info" title="Мои в работе + очередь отдела">{badge[1]}</span>
                                                     ) : null}
-                                                    {badge && badge[0] === 'alert' ? (
+                                                    {badge && badge[0] === 'alert' && badge[1] > 0 ? (
                                                         <span className="notification-badge">{badge[1]}</span>
                                                     ) : null}
                                                 </a>
@@ -152,9 +155,16 @@ const Sidebar = ({ ui }) => {
     );
 };
 
+/* Учётка в шапке: стажёр входит в CRM под своим ФИО (из портала), как
+   оператор на смене; без ФИО — «Стажёр». Кружок — две первые буквы. */
+export const operatorInitials = (name) => String(name || '').trim().split(/\s+/).filter(Boolean)
+    .slice(0, 2).map((part) => part[0]).join('').toUpperCase() || 'СТ';
+
 const Header = ({ ui }) => {
     const [open, setOpen] = useState(false);
     const ref = useRef(null);
+    const operator = ui.world.operator || 'Стажёр';
+    const initials = operatorInitials(operator);
     useEffect(() => {
         if (!open) return undefined;
         const doc = ref.current && ref.current.ownerDocument;
@@ -180,9 +190,9 @@ const Header = ({ ui }) => {
                     <a className="dropdown-toggle nav-link" role="button" href="#"
                         onClick={(event) => { noNav(event); setOpen(!open); }}>
                         <span>
-                            <span className="avatar-initials">СТ</span>
+                            <span className="avatar-initials">{initials}</span>
                             {' '}
-                            <span className="hidden-md-down">Стажёр</span>
+                            <span className="hidden-md-down">{operator}</span>
                         </span>
                         <span className="caret" />
                     </a>

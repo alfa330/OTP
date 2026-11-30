@@ -4496,6 +4496,15 @@
 .wt-win__omni:hover { background: #ebebf0; }
 
 .wt-win__lock { display: flex; flex: 0 0 auto; color: #8e8e93; }
+/* Лупа масштаба справа от адреса и окошко «Масштаб» — как у Chrome. */
+.wt-win__zoom { position: relative; display: flex; flex: 0 0 auto; margin-left: -40px; margin-right: 8px; z-index: 2; }
+.wt-win__zoom-btn { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; color: #5f6368; background: none; border: 0; border-radius: 50%; cursor: pointer; }
+.wt-win__zoom-btn:hover { background: rgba(60, 64, 67, .12); }
+.wt-win__zoom-pop { position: absolute; top: calc(100% + 8px); right: -8px; display: flex; align-items: center; gap: 8px; padding: 12px 14px; white-space: nowrap; font-size: 13px; color: #202124; background: #fff; border-radius: 8px; box-shadow: 0 1px 3px rgba(60, 64, 67, .3), 0 4px 8px 3px rgba(60, 64, 67, .15); }
+.wt-win__zoom-pop b { font-weight: 500; margin-right: 6px; }
+.wt-win__zoom-pop button { min-width: 30px; height: 30px; padding: 0 10px; font: inherit; font-size: 16px; color: #1a73e8; background: #fff; border: 1px solid #dadce0; border-radius: 4px; cursor: pointer; }
+.wt-win__zoom-pop button.is-text { font-size: 13px; }
+.wt-win__zoom-pop button:hover { background: #f1f3f4; }
 
 .wt-win__url {
     overflow: hidden;
@@ -5346,6 +5355,15 @@
 }
 .wt-winradio:hover { background: rgba(0, 0, 0, .04); }
 .wt-winradio.is-on { background: #eaf2fb; border-color: #b9d4f1; }
+/* «Аккаунт водителя» в окне «Кто позвонит?» — сегменты Windows 11:
+   «Случайный / Тестовый профиль», под ними — что это значит. */
+.wt-windlg__seg { display: flex; flex-direction: column; gap: 6px; }
+.wt-windlg__seg-title { font-size: 13px; font-weight: 600; }
+.wt-windlg__seg-row { display: inline-flex; align-self: flex-start; padding: 2px; gap: 2px; background: #f3f3f3; border: 1px solid #e5e5e5; border-radius: 6px; }
+.wt-windlg__seg-row button { padding: 5px 14px; font: inherit; font-size: 13px; color: #1b1b1b; background: transparent; border: 0; border-radius: 4px; cursor: pointer; }
+.wt-windlg__seg-row button:hover { background: rgba(0, 0, 0, .05); }
+.wt-windlg__seg-row button.is-on { color: #fff; background: #0067c0; }
+.wt-windlg__seg small { font-size: 12.5px; line-height: 1.45; color: var(--win-text-2); }
 .wt-winradio i {
     flex: 0 0 auto;
     width: 18px;
@@ -5370,6 +5388,18 @@
 .wt-windlg__criterion small { display: block; margin-top: 2px; font-size: 12.5px; line-height: 1.45; color: var(--win-text-2); }
 .wt-windlg__criterion em { flex: 0 0 auto; font-style: normal; font-weight: 600; font-variant-numeric: tabular-nums; }
 .wt-windlg__critical { display: flex; flex-direction: column; gap: 3px; padding: 10px 12px; font-size: 13px; color: #9f1c13; background: #fde7e9; border-radius: 6px; }
+/* «Работа в CRM» в разборе звонка: факты о том, что сделано в учебной CRM —
+   галочка, крестик или точка (сведения без оценки). */
+.wt-windlg__crm { display: flex; flex-direction: column; padding-top: 4px; }
+.wt-windlg__crm > b { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 0 6px; font-size: 14px; font-weight: 600; }
+.wt-windlg__crm > b span { font-size: 13px; font-weight: 600; color: var(--win-text-2); font-variant-numeric: tabular-nums; }
+.wt-windlg__check { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-top: 1px solid #ececec; }
+.wt-windlg__check > i { flex: 0 0 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; font-style: normal; font-size: 12px; font-weight: 700; color: #fff; background: #8a8886; }
+.wt-windlg__check.is-ok > i { background: #107c10; }
+.wt-windlg__check.is-bad > i { background: #c42b1c; }
+.wt-windlg__check.is-info > i { background: #d1d1d1; color: #424242; }
+.wt-windlg__check b { display: block; font-size: 13.5px; font-weight: 600; }
+.wt-windlg__check small { display: block; margin-top: 2px; font-size: 12.5px; line-height: 1.45; color: var(--win-text-2); overflow-wrap: anywhere; }
 
 .wt-winlayer__toast {
     position: absolute;

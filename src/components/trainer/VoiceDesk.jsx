@@ -5,6 +5,8 @@ import lazyWithRetry from '../../utils/lazyWithRetry';
 import callScenario from '../wiki/trainers/scenarioOperatorCall.js';
 import '../wiki/trainers/trainer.css';
 import { createAiCall } from './aiCall';
+import { crmWorkReport, crmWorkScore } from '../wiki/trainers/crmWork.js';
+import { PROFILE_OPTIONS, TEST_SEED, newSeed, seedFor } from './driverProfile';
 import { VoiceLink } from './voice';
 
 const TrainerModal = lazyWithRetry(() => import('../wiki/trainers/TrainerPlayer'));
@@ -37,6 +39,16 @@ export const DESK_SCENARIO = {
 
 const LANG = { ru: 'говорит по-русски', kk: 'говорит по-казахски' };
 
+/* Аккаунт водителя звонка — число seed, из которого сервер собирает ФИО,
+   номер, ИИН и парк (voice_trainer/driver_account.py); своё на каждый звонок
+   или тестовый профиль владельца (driverProfile.js). */
+export { newSeed, seedFor, TEST_SEED };
+/* Дело, в котором тестовый профиль живёт в CRM, когда звонит не он: всегда
+   одно и то же, чтобы его карточка не менялась от смены к смене. Физлицо со
+   сменой номера и полной ведомостью — как учётка-образец владельца в рабочей
+   CRM (физлицо, Jana Taxi Алматы). */
+export const TEST_CASE_KEY = 'payout_angry';
+
 /** Случайный водитель — не тот же, что звонил только что (если есть выбор). */
 export const pickDriver = (scenarios, previous = null, random = Math.random) => {
     const keys = (scenarios || []).map((item) => item.key);
@@ -67,7 +79,7 @@ const WinDialog = ({ title, children, footer, wide = false }) => (
 );
 
 /** «Кто позвонит?» — выбор водителя для следующего звонка. */
-const DriverPicker = ({ scenarios, onPick, onCancel, busy }) => {
+const DriverPicker = ({ scenarios, onPick, onCancel, busy, profile, onProfile }) => {
     const [choice, setChoice] = useState('random');
     return (
         <WinDialog
@@ -85,6 +97,18 @@ const DriverPicker = ({ scenarios, onPick, onCancel, busy }) => {
                 Выберите водителя — у каждого свой характер и свои данные в CRM. Звонок придёт в iCORE Phone
                 через несколько секунд после начала смены.
             </p>
+            <div className="wt-windlg__seg" role="radiogroup" aria-label="Аккаунт водителя">
+                <span className="wt-windlg__seg-title">Аккаунт водителя</span>
+                <span className="wt-windlg__seg-row">
+                    {PROFILE_OPTIONS.map((item) => (
+                        <button key={item.value} type="button" role="radio" aria-checked={profile === item.value}
+                            className={profile === item.value ? 'is-on' : ''} onClick={() => onProfile(item.value)}>
+                            {item.label}
+                        </button>
+                    ))}
+                </span>
+                <small>{(PROFILE_OPTIONS.find((item) => item.value === profile) || PROFILE_OPTIONS[0]).note}</small>
+            </div>
             <div className="wt-windlg__options" role="radiogroup" aria-label="Водитель">
                 {[{ key: 'random', title: 'Случайный водитель', note: 'как на линии: не знаешь, кто позвонит' },
                     ...scenarios.map((item) => ({
@@ -107,8 +131,28 @@ const DriverPicker = ({ scenarios, onPick, onCancel, busy }) => {
     );
 };
 
-/** «Разбор звонка» — оценка ИИ по критериям сценария. */
-const ReviewDialog = ({ title, result, onNext, onExit }) => {
+/** «Работа в CRM» — что сделано в учебной CRM за звонок (crmWork.js). */
+const CrmWork = ({ items }) => {
+    if (!items || !items.length) return null;
+    const score = crmWorkScore(items);
+    return (
+        <div className="wt-windlg__crm">
+            <b>Работа в CRM {score.total ? <span>{score.done} из {score.total}</span> : null}</b>
+            {items.map((item, index) => (
+                <div key={index} className={`wt-windlg__check ${item.ok === true ? 'is-ok' : item.ok === false ? 'is-bad' : 'is-info'}`}>
+                    <i aria-hidden="true">{item.ok === true ? '✓' : item.ok === false ? '✕' : '•'}</i>
+                    <span>
+                        <b>{item.title}</b>
+                        {item.detail ? <small>{item.detail}</small> : null}
+                    </span>
+                </div>
+            ))}
+        </div>
+    );
+};
+
+/** «Разбор звонка» — оценка ИИ по критериям сценария и работа в CRM. */
+const ReviewDialog = ({ title, result, crm = null, onNext, onExit }) => {
     const review = result?.review;
     return (
         <WinDialog
@@ -151,6 +195,7 @@ const ReviewDialog = ({ title, result, onNext, onExit }) => {
                     Разбора нет{result?.review_error ? `: ${result.review_error}` : ''}.
                 </p>
             )}
+            <CrmWork items={crm} />
         </WinDialog>
     );
 };
@@ -172,34 +217,55 @@ const leaveFullscreen = () => {
  * apiBaseUrl, headers — для голоса (VoiceLink);
  * scenarios  — водители (GET /scenarios);
  * initialKey — с кем начать ('random' — случайный);
+ * initialProfile — аккаунт водителя: 'random' (свой у звонка) или 'test'
+ *              (тестовый профиль владельца);
+ * operator   — ФИО стажёра: под ним он «работает» в учебной CRM;
  * makeLink   — подмена VoiceLink (стенд и тесты);
  * onExit     — выход из тренажёра.
  */
 export default function VoiceDesk({
-    api, apiBaseUrl, headers, scenarios, initialKey = 'random', makeLink = null, onExit,
+    api, apiBaseUrl, headers, scenarios, initialKey = 'random', initialProfile = 'random', operator = null,
+    makeLink = null, onExit,
 }) {
     const [shift, setShift] = useState(null);       // { key, title, caseData, call, nonce }
+    const [profile, setProfile] = useState(initialProfile === 'test' ? 'test' : 'random');
+    /* Тестовый профиль — в CRM всегда (его ищут по номеру и когда звонит
+       другой водитель). Дело приходит раз за смену. */
+    const testCaseRef = useRef(null);
     const [picking, setPicking] = useState(false);
     const [review, setReview] = useState(null);     // { title, result }
     const [problem, setProblem] = useState('');
     // Смена не открылась вовсе (дело водителя не пришло): окно с «Повторить» —
     // иначе экран пуст, а повторное «Начать смену» в разделе ничего не меняет.
     const [failed, setFailed] = useState(null);     // { choice, text }
+    // Мир попытки после «Завершить постобработку»: по нему — «Работа в CRM».
+    const [crmWork, setCrmWork] = useState(null);   // { nonce, world }
     const [busy, setBusy] = useState(false);
     const shiftRef = useRef(null);
     shiftRef.current = shift;
 
-    const launch = useCallback(async (choice) => {
+    const launch = useCallback(async (choice, profileNow = profile) => {
         const key = choice === 'random' ? pickDriver(scenarios, shiftRef.current?.key) : choice;
         if (!key) { setProblem('Нет ни одного сценария водителя.'); return; }
         setBusy(true);
         try {
-            const caseData = await api(`/cases/${key}`);
+            const seed = seedFor(profileNow);
+            const caseData = await api(`/cases/${key}?seed=${seed}`);
+            /* Тестовый профиль в CRM — когда звонит не он. Не пришёл — смена
+               идёт и без него. */
+            let extraCases = [];
+            if (seed !== TEST_SEED) {
+                if (!testCaseRef.current) {
+                    testCaseRef.current = await api(`/cases/${TEST_CASE_KEY}?seed=${TEST_SEED}`).catch(() => null);
+                }
+                if (testCaseRef.current) extraCases = [testCaseRef.current];
+            }
             const title = (scenarios.find((item) => item.key === key) || {}).title || key;
             const call = createAiCall({
                 api,
                 makeLink: makeLink || ((onEvent) => new VoiceLink({ apiBaseUrl, headers, mode: 'driver', onEvent })),
                 scenarioKey: key,
+                seed,
                 client: {
                     ua: typeof navigator !== 'undefined' ? navigator.userAgent : '',
                     screen: typeof window !== 'undefined' ? `${window.screen?.width}x${window.screen?.height}` : '',
@@ -209,7 +275,7 @@ export default function VoiceDesk({
                 onReview: (result) => setReview({ title, result }),
             });
             shiftRef.current?.call.dispose();
-            setShift({ key, title, caseData, call, nonce: Date.now() });
+            setShift({ key, title, caseData, call, seed, extraCases, nonce: Date.now() });
             setReview(null);
             setPicking(false);
             setFailed(null);
@@ -220,7 +286,7 @@ export default function VoiceDesk({
         } finally {
             setBusy(false);
         }
-    }, [api, apiBaseUrl, headers, makeLink, scenarios]);
+    }, [api, apiBaseUrl, headers, makeLink, scenarios, profile]);
 
     // Первый звонок — сразу, с водителем, выбранным в разделе.
     useEffect(() => { launch(initialKey); }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -258,6 +324,9 @@ export default function VoiceDesk({
                         onCall={shift.call.onCall}
                         environment="windows"
                         desktopMenu={menu}
+                        operator={operator}
+                        extraCases={shift.extraCases}
+                        onFinished={(world) => setCrmWork({ nonce: shift.nonce, world })}
                         onClose={exit}
                     />
                 </Suspense>
@@ -279,10 +348,11 @@ export default function VoiceDesk({
                             <p className="wt-windlg__text">{failed.text}</p>
                         </WinDialog>
                     ) : picking ? (
-                        <DriverPicker scenarios={scenarios} busy={busy} onPick={launch}
-                            onCancel={() => setPicking(false)} />
+                        <DriverPicker scenarios={scenarios} busy={busy} onPick={(choice) => launch(choice, profile)}
+                            profile={profile} onProfile={setProfile} onCancel={() => setPicking(false)} />
                     ) : review ? (
                         <ReviewDialog title={review.title} result={review.result}
+                            crm={crmWork && shift && crmWork.nonce === shift.nonce ? crmWorkReport(crmWork.world) : null}
                             onNext={() => { setReview(null); setPicking(true); }} onExit={exit} />
                     ) : null}
                     {problem ? (

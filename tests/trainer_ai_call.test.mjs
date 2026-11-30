@@ -162,3 +162,13 @@ test('отказ звена виден: сессия не завелась — �
     assert.equal(link.started, 0);
     call.dispose();
 });
+
+test('аккаунт водителя звонка: seed уходит в /sessions — сервер соберёт того же водителя, что в CRM', async () => {
+    const server = fakeServer();
+    const { make } = fakeLink();
+    const call = createAiCall({ api: server.api, makeLink: make, scenarioKey: 'cancel_calm', seed: 424242 });
+    call.onCall('answer');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(server.calls[0], ['POST', '/sessions', { mode: 'driver', scenario: 'cancel_calm', client: {}, seed: 424242 }]);
+    call.dispose();
+});

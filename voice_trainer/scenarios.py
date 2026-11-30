@@ -542,15 +542,23 @@ def load_case(key: str) -> dict | None:
         return json.load(handle)
 
 
-def public_case(key: str) -> dict | None:
+def public_case(key: str, seed: int | None = None) -> dict | None:
     """То, что видит браузер: ключ, версия и public — и ничего больше.
 
     private (в чём причина, что стажёр обязан сделать) остаётся на сервере:
-    иначе ответ читался бы из devtools за пять секунд."""
+    иначе ответ читался бы из devtools за пять секунд.
+
+    seed — случайный аккаунт водителя этого звонка (driver_account.py): тот же
+    сюжет, но другой человек — ФИО, номер, ИИН, ВУ, парк, номера в CRM."""
     case = load_case(key)
     if case is None:
         return None
-    return {'key': key, 'version': case.get('version'), **(case.get('public') or {})}
+    public = {'key': key, 'version': case.get('version'), **(case.get('public') or {})}
+    account = driver_account(key, seed)
+    if account:
+        from voice_trainer import driver_account as accounts
+        public = accounts.personalize(public, account)
+    return public
 
 # Рамка для озвучки: модель разговорная, а не диктор. Без этой строки она
 # начинает ОТВЕЧАТЬ на поданный текст вместо того, чтобы его произнести.
@@ -670,30 +678,53 @@ MENTOR_VOICE_RULES = """
 только слышит. Не пересказывай помеченное, не сказав этого вслух."""
 
 
-def system_prompt(key: str) -> str:
+def driver_account(key: str, seed: int | None) -> dict | None:
+    """Случайный аккаунт водителя этого звонка (driver_account.py) или None.
+
+    None — разговор без учебной CRM («Только голос») или seed не пришёл:
+    тогда водитель тот же, что прежде, без своих данных в промпте."""
+    if seed is None or key not in SCENARIOS:
+        return None
+    from voice_trainer import driver_account as accounts
+    case = load_case(key) or {}
+    return accounts.make_account(key, seed, SCENARIOS[key].get('lang') or 'ru', case.get('public'))
+
+
+def system_prompt(key: str, account: dict | None = None) -> str:
     """Системный промпт: неизменяемые блоки первыми (кэшируются), персона — за ними.
 
     Порядок не косметический. COMMON и ANTI_PATTERNS одинаковы для всех сценариев
     и всех ходов, поэтому именно они попадают в prompt-кэш; персона и примеры
-    меняются со сценарием и стоят после.
+    меняются со сценарием и стоят после. Данные водителя (account) — свои у
+    каждого звонка, поэтому в самом конце: кэш префикса остаётся общим.
     """
     sc = SCENARIOS[key]
     shots = FEWSHOT_KK if sc.get('lang') == 'kk' else FEWSHOT_RU
-    return (
+    prompt = (
         f"{COMMON}\n\n{ANTI_PATTERNS}\n\n"
         f"--- ТВОЙ ПЕРСОНАЖ (сценарий «{sc['title']}», сложность {sc['difficulty']}/10) ---\n"
         f"{sc['persona']}\n\n"
         f"--- ПРИМЕРЫ ЖИВОЙ РЕЧИ ---\n{shots}"
     )
+    if account:
+        from voice_trainer import driver_account as accounts
+        car = ((load_case(key) or {}).get('public') or {}).get('car')
+        prompt += f"\n\n{accounts.prompt_block(account, sc.get('lang') or 'ru', car)}"
+    return prompt
 
 
-def review_prompt(key: str) -> str:
+def review_prompt(key: str, account: dict | None = None) -> str:
     """Промпт для второго ИИ — оценки стажёра после звонка."""
     sc = SCENARIOS[key]
     checks = "\n".join(f"- {c}" for c in sc["expected"])
+    who = ''
+    if account:
+        from voice_trainer import driver_account as accounts
+        who = f"{accounts.review_block(account)}\n\n"
     return (
         "Ты наставник контакт-центра. Оцени работу СТАЖЁРА-оператора в стенограмме ниже.\n"
         f"Сценарий: «{sc['title']}», сложность {sc['difficulty']}/10.\n\n"
+        f"{who}"
         f"Что стажёр был обязан сделать:\n{checks}\n\n"
         "Оцени строго по стенограмме, не додумывай. Если шаг не выполнен — так и пиши.\n"
         "Пометка о перебивании в реплике водителя означает, что стажёр этих слов НЕ СЛЫШАЛ:\n"

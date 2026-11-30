@@ -40,7 +40,7 @@ from functools import lru_cache, wraps
 import httpx
 from flask import Blueprint, jsonify, request
 
-from . import scenarios
+from . import driver_account, scenarios
 
 # ── тарифы, по которым считается стоимость прогона ───────────────────────────
 # Лежат здесь и копируются в саму сессию (rates jsonb): тарифы меняются, а
@@ -365,8 +365,16 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
 
         Звонок ИИ-водителя приходит в учебный iCORE Phone, а оператор ищет
         его в учебной CRM — по этим данным. Отдаём только public: ответ и
-        критерии остаются здесь (scenarios.public_case)."""
-        case = scenarios.public_case(key)
+        критерии остаются здесь (scenarios.public_case).
+
+        ?seed=N — случайный аккаунт водителя на этот звонок (владелец,
+        30.11.2026): тот же seed браузер присылает в POST /sessions, и
+        ИИ-водитель знает о себе ровно то, что стажёр видит в CRM."""
+        raw_seed = request.args.get('seed')
+        seed = driver_account.parse_seed(raw_seed) if raw_seed is not None else None
+        if raw_seed is not None and seed is None:
+            return jsonify({'error': 'неверный seed'}), 400
+        case = scenarios.public_case(key, seed)
         if case is None:
             return jsonify({'error': 'Дело не найдено'}), 404
         return jsonify(case)
@@ -808,6 +816,9 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         scenario = scenarios.SCENARIOS.get(key) if mode == 'driver' else None
         if mode == 'driver' and not scenario:
             return jsonify({'error': 'неизвестный сценарий'}), 400
+        # Аккаунт водителя этого звонка: браузер присылает только число, сам
+        # аккаунт сервер собирает из него сам (driver_account.make_account).
+        seed = driver_account.parse_seed(payload.get('seed')) if mode == 'driver' else None
 
         with db._get_cursor() as cursor:
             cursor.execute(
@@ -815,8 +826,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                 INSERT INTO trainer_sessions
                     (user_id, mode, scenario_key, scenario_title, difficulty, lang,
                      stt_model, llm_provider, llm_model, tts_model, tts_voice,
-                     rates, client)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                     rates, client, driver_seed)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id, started_at
                 """,
                 (user['id'], mode,
@@ -830,7 +841,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                  (scenario or {}).get('voice') if scenario
                  else scenarios.MENTOR_VOICE,
                  json.dumps(RATES_USD, ensure_ascii=False),
-                 json.dumps(payload.get('client') or {}, ensure_ascii=False)))
+                 json.dumps(payload.get('client') or {}, ensure_ascii=False),
+                 seed))
             row = cursor.fetchone()
             session_id = row[0]
             _log_event(cursor, session_id, user['id'], 'info', 'session_start',
@@ -1192,12 +1204,19 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
 
     def _load_session(cursor, session_id, user_id):
         cursor.execute(
-            'SELECT id, mode, scenario_key, status, user_id FROM trainer_sessions WHERE id = %s',
+            'SELECT id, mode, scenario_key, status, user_id, driver_seed '
+            'FROM trainer_sessions WHERE id = %s',
             (session_id,))
         row = cursor.fetchone()
         if not row or row[4] != user_id:
             return None
-        return {'id': row[0], 'mode': row[1], 'scenario_key': row[2], 'status': row[3]}
+        return {'id': row[0], 'mode': row[1], 'scenario_key': row[2], 'status': row[3],
+                'driver_seed': row[5] if len(row) > 5 else None}
+
+    def _account(session):
+        """Аккаунт водителя звонка (None — разговор без учебной CRM)."""
+        return scenarios.driver_account(session['scenario_key'] or scenarios.DEFAULT,
+                                        session.get('driver_seed'))
 
     def _load_history(cursor, session_id):
         """Разговор целиком. kind нужен наставнику: правило вики запрещает
@@ -1278,7 +1297,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         значило бы дарить каждой реплике по кругу до отказа. Порядок меняется
         переменной TRAINER_LLM_CHAIN, без правки кода.
         """
-        system = scenarios.system_prompt(session['scenario_key'] or scenarios.DEFAULT)
+        system = scenarios.system_prompt(session['scenario_key'] or scenarios.DEFAULT,
+                                         _account(session))
         turns = [{'role': 'assistant' if h['role'] == 'driver' else 'user',
                   'content': _heard(h)} for h in history]
         turns.append({'role': 'user', 'content': text})
@@ -1614,7 +1634,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         transcript = '\n'.join(
             f"{'Стажёр' if h['role'] == 'trainee' else 'Водитель'}: {_heard(h)}"
             for h in history)
-        prompt = scenarios.review_prompt(session['scenario_key'] or scenarios.DEFAULT)
+        prompt = scenarios.review_prompt(session['scenario_key'] or scenarios.DEFAULT,
+                                         _account(session))
         started = time.perf_counter()
         # 25.11.2026: при 4000 разбор на gemini-3-flash обрывался посреди JSON —
         # «мышление» модели тарифицируется как выход и съедало лимит, и вместо

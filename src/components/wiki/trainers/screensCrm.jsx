@@ -4,10 +4,8 @@ import BrowserChrome from './BrowserChrome';
 import CallPanel from './CallPanel';
 import IcorePhone, { IncomingCall, useDrag } from './IcorePhone';
 import WinDesktop from './WinDesktop';
-import FleetApp, { fleetUrl } from './screensFleet';
-import { applyEdit } from './fleetCase.js';
 import { DIRECTORY } from './callDirectory.js';
-import CrmFrame from './crmFrame';
+import CrmFrame, { nextZoom, zoomKey } from './crmFrame';
 import CrmShell from './crmShell';
 import { CRM_STUBS, CRM_VIEWS, crmUrl, emptyForm, groupOfItem, menuTitle } from './crmModel.js';
 import { emptyYaForm } from './crmYandex.js';
@@ -15,6 +13,7 @@ import { noNav } from './crmKit';
 import { RequestCreate, RequestList, RequestShow } from './crmRequests';
 import { AccountCard, AccountSearch } from './crmDrivers';
 import { YaCreate, YaList, YaShow } from './crmYandexAppeals';
+import { NotificationsPage, TicketList, TicketShow } from './crmTickets';
 
 /* Учебная CRM — та, в которой оператор работает на смене (снята 20.11.2026).
  *
@@ -44,6 +43,9 @@ const PAGE_TITLES = {
     ya_list: 'Обращения в Яндекс',
     ya_new: 'Новое обращение в Яндекс',
     ya_show: 'Обращение в Яндекс',
+    tickets: 'Тикеты',
+    ticket_show: 'Тикет',
+    notifications: 'Уведомления',
 };
 
 export const crmTitle = (world) => `${world.crmView === 'stub'
@@ -85,6 +87,9 @@ const PAGES = {
     ya_list: YaList,
     ya_new: YaCreate,
     ya_show: YaShow,
+    tickets: TicketList,
+    ticket_show: TicketShow,
+    notifications: NotificationsPage,
     stub: StubPage,
 };
 
@@ -172,44 +177,47 @@ const CrmApp = ({ ui }) => {
  * и кнопки «Удержание» и «Перевод» обязаны оставаться под рукой.
  */
 /* ── Вкладки браузера в среде Windows ───────────────────────────────────────
-   Владелец, 25.11.2026: «должны быть три вкладки — одна для обращений, другая
-   для обращений в Яндекс и ещё одна для Диспетчерской». Две первые — одна и та
-   же CRM, но у каждой вкладки своя страница: «Обращения» помнит форму и
-   список, «Обращения в Яндекс» — свой список и переписку. Поля «где мы» в мире
-   общие (CRM одна), поэтому при смене вкладки текущие уходят в tabPages, а у
-   новой — восстанавливаются (впервые — стартовая страница вкладки). */
+   Владелец, 30.11.2026: «три вкладки будут открыты — учётные записи водителей,
+   обращения в Яндекс и обращения из тикетной системы» (вместо «Обращения /
+   Обращения в Яндекс / Диспетчерская» от 25.11). Все три — одна CRM, но у
+   каждой вкладки своя страница: «Учетные записи» помнят поиск и карточку,
+   «Обращения в Яндекс» — список и переписку, «Обращения» — список и форму.
+   Поля «где мы» в мире общие (CRM одна), поэтому при смене вкладки текущие
+   уходят в tabPages, а у новой — восстанавливаются (впервые — стартовая
+   страница вкладки). */
 const PAGE_FIELDS = ['crmView', 'crmStub', 'crmShown', 'crmGroups', 'crmMenuQuery', 'drvQuery', 'drvSearched',
-    'drvOpenId', 'drvOpenNumber', 'drvTab', 'drvModal', 'drvOrder', 'drvOpenedAt', 'yaOpen', 'yaFilter'];
+    'drvOpenId', 'drvOpenNumber', 'drvTab', 'drvModal', 'drvOrder', 'drvOpenedAt', 'yaOpen', 'yaFilter',
+    'ticketOpen', 'ticketTab'];
 const PAGE_BLANK = {
     crmStub: null, crmShown: null, crmMenuQuery: '', drvQuery: '', drvSearched: null, drvOpenId: null,
     drvOpenNumber: null, drvTab: 'general', drvModal: null, drvOrder: null, drvOpenedAt: null, yaOpen: null, yaFilter: null,
+    ticketOpen: null, ticketTab: '',
 };
+/* Вкладки по порядку и их стартовые страницы. */
+export const WINDOWS_TABS = ['crm_drv', 'crm_ya', 'crm'];
 const TAB_START = {
-    crm: { ...PAGE_BLANK, crmView: 'request_new', crmGroups: ['tickets'] },
+    crm_drv: { ...PAGE_BLANK, crmView: 'accounts', crmGroups: ['drivers'] },
     crm_ya: { ...PAGE_BLANK, crmView: 'ya_list', crmGroups: ['support'] },
+    crm: { ...PAGE_BLANK, crmView: 'requests', crmGroups: ['tickets'] },
 };
+/** Где открывается смена Windows: первая вкладка, «Учетные записи водителей». */
+export const WINDOWS_START = { tab: 'crm_drv', ...TAB_START.crm_drv };
 const pageOf = (world) => Object.fromEntries(PAGE_FIELDS.map((key) => [key, world[key]]));
 
 /** Переход на вкладку next: что записать в мир (null — уже там). */
 export const switchTabPatch = (world, next) => {
     const current = world.tab || 'crm';
-    if (next === current) return null;
-    const pages = { ...(world.tabPages || {}) };
-    if (current !== 'fleet') pages[current] = pageOf(world);
-    const restore = next === 'fleet' ? {} : (pages[next] || TAB_START[next] || {});
-    return { tab: next, tabPages: pages, ...restore };
+    if (next === current || !TAB_START[next]) return null;
+    const pages = { ...(world.tabPages || {}), [current]: pageOf(world) };
+    return { tab: next, tabPages: pages, ...(pages[next] || TAB_START[next]) };
 };
 
 /** Вкладки окна браузера среды Windows: заголовок каждой — по её странице. */
 export const windowsTabs = (world) => {
-    const pageFor = (id) => (id === (world.tab || 'crm') ? world
+    const active = world.tab || 'crm';
+    const pageFor = (id) => (id === active ? world
         : { ...world, ...((world.tabPages || {})[id] || TAB_START[id]) });
-    const tabs = [
-        { id: 'crm', title: crmTitle(pageFor('crm')), icon: 'crm' },
-        { id: 'crm_ya', title: crmTitle(pageFor('crm_ya')), icon: 'crm' },
-    ];
-    if (world.fleetCase) tabs.push({ id: 'fleet', title: 'Диспетчерская', icon: 'fleet' });
-    return tabs;
+    return WINDOWS_TABS.map((id) => ({ id, title: crmTitle(pageFor(id)), icon: 'crm' }));
 };
 
 /* Уведомление при входе в смену — первое, что видно в среде Windows. */
@@ -279,12 +287,50 @@ const WinDesk = ({
     );
 };
 
+/* Масштаб CRM в среде Windows — как зум Chrome у оператора. По умолчанию
+   80 %: так выглядит рабочая CRM на снимках владельца 30.11.2026 (в адресной
+   строке Chrome там лупа), и строка учётной записи с кнопками помещается
+   целиком. Выбор человека помнится (удобство одного браузера). */
+const ZOOM_STORE = 'wt-crm-zoom';
+const DEFAULT_ZOOM = 0.8;
+const readZoom = () => {
+    try {
+        const value = Number(window.localStorage.getItem(ZOOM_STORE));
+        return value > 0.2 && value < 3 ? value : DEFAULT_ZOOM;
+    } catch {
+        return DEFAULT_ZOOM;
+    }
+};
+const useCrmZoom = (enabled) => {
+    const [zoom, setZoom] = useState(() => (enabled && typeof window !== 'undefined' ? readZoom() : 1));
+    const change = (key) => setZoom((value) => {
+        const next = nextZoom(value, key);
+        try { window.localStorage.setItem(ZOOM_STORE, String(next)); } catch { /* без памяти — до перезагрузки */ }
+        return next;
+    });
+    /* Ctrl −/+/0, когда фокус вне CRM (рабочий стол, iCORE Phone): масштаб
+       CRM, а не всей страницы портала. */
+    useEffect(() => {
+        if (!enabled) return undefined;
+        const onKey = (event) => {
+            const key = zoomKey(event);
+            if (!key) return;
+            event.preventDefault();
+            change(key);
+        };
+        document.addEventListener('keydown', onKey);
+        return () => document.removeEventListener('keydown', onKey);
+    }, [enabled]); // eslint-disable-line react-hooks/exhaustive-deps
+    return enabled ? [zoom, change] : [1, null];
+};
+
 export const DeskScreen = ({
     world, tap, target, browse, emit, onUi, misses, onCall, voice, aiSpeaking,
     micLevel, micError, onRing, devMode, environment = null, desktopMenu = null, onFinishAttempt = null,
     buddy = null,
 }) => {
     const windows = environment === 'windows';
+    const [zoom, onZoom] = useCrmZoom(windows);
     const tab = windows ? (world.tab || 'crm') : 'crm';
     const tabs = windows ? windowsTabs(world) : [{ id: 'crm', title: crmTitle(world), icon: 'crm' }];
     const switchTab = (id) => {
@@ -292,10 +338,6 @@ export const DeskScreen = ({
         if (!patch || !browse) return;
         if (emit) emit('ui.tab', { tab: id });
         browse(patch);
-    };
-    /* Правки в учебной Диспетчерской — только над копией дела в попытке. */
-    const fleetAct = (what, args) => {
-        if (browse && world.fleetCase) browse({ fleetCase: applyEdit(world.fleetCase, what, args) });
     };
     const ui = makeUi({ world, onUi, browse, emit, target, misses });
     /* Кнопки самого браузера («Назад», «Закрыть вкладку») — тем же путём, что
@@ -309,17 +351,17 @@ export const DeskScreen = ({
             tabs={tabs}
             active={tab}
             onSwitch={switchTab}
-            url={tab === 'fleet' ? fleetUrl(world) : crmUrl(world)}
+            url={crmUrl(world)}
             variant={windows ? 'windows' : 'mac'}
+            zoom={zoom}
+            onZoom={onZoom}
         >
-            {/* CRM не размонтируется при уходе на Диспетчерскую: фрейм со
-                стилями CRM грузился бы заново и мигал. */}
-            <CrmFrame title="Учебная CRM" hidden={tab === 'fleet'}
+            {/* Все вкладки — одна CRM в одном фрейме: при смене вкладки фрейм
+                не перезагружается (стили CRM грузились бы заново и мигали). */}
+            <CrmFrame title="Учебная CRM" zoom={zoom} onZoomKey={onZoom}
                 focusKey={target ? `${world.crmView}:${[].concat(target).join(',')}` : ''}>
                 <CrmApp ui={ui} />
             </CrmFrame>
-            {tab === 'fleet' && world.fleetCase
-                ? <FleetApp world={world} go={browse} emit={emit || (() => {})} act={fleetAct} /> : null}
         </BrowserChrome>
     );
     if (windows) {

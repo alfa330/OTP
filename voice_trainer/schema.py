@@ -177,6 +177,9 @@ _MIGRATIONS: list[str] = [
     # Синтезировано ≠ услышано. audio_out_ms остаётся ЦЕНОЙ (за синтез платим в
     # любом случае), а это — качеством: их отношение и есть цена перебиваний.
     "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS audio_heard_ms INTEGER NOT NULL DEFAULT 0",
+    # 30.11.2026: случайный аккаунт водителя звонка — seed, из которого сервер
+    # собирает ФИО, номер, ИИН и парк (voice_trainer/driver_account.py).
+    "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS driver_seed BIGINT",
 ]
 
 

@@ -37,14 +37,19 @@ const FLEET_START = {
     fleet404: false,
 };
 
-export const createDeskWorld = ({ today, caseData }) => {
+export const createDeskWorld = ({ today, caseData, operator = null, environment = null, extraCases = null }) => {
     const prepared = prepareCase(caseData || DEFAULT_CASE, today);
     const heroId = prepared.contractor?.id;
+    /* Ещё водители смены — тестовый профиль владельца (VoiceDesk): в CRM он
+       есть всегда, кроме звонка от него самого (тогда он — герой). */
+    const extras = (extraCases || []).filter(Boolean).map((item) => prepareCase(item, today))
+        .filter((item) => item.contractor?.id && item.contractor.id !== heroId);
     const people = CRM_PEOPLE
         .filter((person) => person.contractor.id !== heroId)
         .map((person) => prepareCase(person, today));
     const clock = new Date();
     const two = (value) => String(value).padStart(2, '0');
+    const windows = environment === 'windows';
 
     /* Дело в форме кабинета (дела голосового тренажёра) открывается и в
        Диспетчерской — третьей вкладке браузера среды Windows. */
@@ -54,7 +59,7 @@ export const createDeskWorld = ({ today, caseData }) => {
     return {
         case: prepared,
         // Все водители учебной CRM: герой первым — у него учётка 50417.
-        crmCases: [prepared, ...people],
+        crmCases: [prepared, ...extras, ...people],
         // Диспетчерская: дело в форме кабинета или null (вкладки нет).
         fleetCase,
 
@@ -65,25 +70,40 @@ export const createDeskWorld = ({ today, caseData }) => {
         nowMs: new Date(today.year, today.month - 1, today.day,
             clock.getHours(), clock.getMinutes()).getTime(),
 
-        /* Вкладка браузера: 'crm' — «Обращения»; в среде Windows ещё 'crm_ya' —
-           «Обращения в Яндекс» и 'fleet' — Диспетчерская. Страница CRM у каждой
-           вкладки своя (tabPages), см. screensCrm.switchTab. */
-        tab: 'crm',
+        /* Вкладка браузера: в курсе одна — 'crm'. В среде Windows три (владелец,
+           30.11.2026): 'crm_drv' — «Учетные записи водителей» (с неё смена
+           начинается), 'crm_ya' — «Обращения в Яндекс», 'crm' — «Обращения».
+           Страница CRM у каждой вкладки своя (tabPages), см. screensCrm. */
+        tab: windows ? 'crm_drv' : 'crm',
         tabPages: {},
 
         // Где мы внутри Диспетчерской — только когда она есть: у курса её нет.
         ...(fleetCase ? FLEET_START : {}),
 
-        /* Где мы внутри CRM. Браузер оператора на смене открыт на «Создать
-           обращение» — с него и начинаем. */
-        crmView: 'request_new',
+        /* Где мы внутри CRM. В курсе браузер открыт на «Создать обращение»,
+           в смене Windows — на «Учетных записях водителей»: звонок, и первым
+           делом — найти водителя по номеру. */
+        crmView: windows ? 'accounts' : 'request_new',
         crmStub: null,
-        crmGroups: ['tickets'],
+        crmGroups: windows ? ['drivers'] : ['tickets'],
         crmMenuQuery: '',
         // Уведомление CRM снизу справа («Готово · Обращение создано»).
         crmNote: null,
+        /* ФИО стажёра в CRM (шапка, «ФИО оператора» его обращений, автор
+           тикетов и комментариев). Нет — «Стажёр». */
+        operator: operator || null,
+
         // Сохранённые в этой попытке обращения — для списка «Обращения».
         crmRequests: [],
+
+        /* «Тикеты»: что стажёр сделал с тикетами (номер → статус, исполнитель,
+           комментарии), тронутые тикеты фона, открытый тикет, вкладка списка.
+           «Уведомления»: прочитанные. */
+        ticketState: {},
+        ticketCache: {},
+        ticketOpen: null,
+        ticketTab: '',
+        ntRead: [],
         // Обращение, открытое из списка «Обращения» (глазок в строке).
         crmShown: null,
 
@@ -112,6 +132,8 @@ export const createDeskWorld = ({ today, caseData }) => {
         // Применённый фильтр списка (null — без фильтра).
         yaFilter: null,
         yaAppeals: [],
+        // Обращения фона, открытые из списка (номер → обращение).
+        yaCache: {},
         yaOpen: null,
         yaThreads: {},
         yaRead: [],

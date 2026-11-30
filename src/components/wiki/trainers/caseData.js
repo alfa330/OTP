@@ -13,6 +13,8 @@
  * водителя отбирают строки так же, как CRM.
  */
 
+import { crmCounters } from './crmFeed.js';
+
 const two = (value) => String(value).padStart(2, '0');
 const DAY = 24 * 3600 * 1000;
 
@@ -152,12 +154,15 @@ const fromFleetContract = (source) => {
         })),
         crm: {
             prefill: crm.prefill || {},
+            /* Номера обращений и тикетов истории — в общей нумерации CRM на
+               день обращения (prepareCase, crmFeed.crmCounters): иначе
+               недельный тикет «41000» стоял бы рядом с сегодняшними «548…». */
             history: crm.history || (tickets.length ? {
                 requests: tickets.map((t, index) => ({
-                    id: 1780000 + index, at: t.at, type_id: null, category: t.category, operator: t.author, source: t.source,
+                    id: 1780000 + index, auto: index, at: t.at, type_id: null, category: t.category, operator: t.author, source: t.source,
                 })),
                 open_tickets: tickets.filter((t) => t.status !== 'Закрыт').map((t, index) => ({
-                    id: 41000 + index, at: t.at, status: t.status, type_id: null, category: t.category,
+                    id: 41000 + index, auto: index, at: t.at, status: t.status, type_id: null, category: t.category,
                 })),
             } : null),
         },
@@ -167,6 +172,16 @@ const fromFleetContract = (source) => {
 /* Форма кабинета узнаётся по строковым суммам ведомости или журналу GPS. */
 export const isFleetContract = (source) => Array.isArray(source.gps_log)
     || list(source.transactions).some((t) => typeof t.sum === 'string');
+
+/* Номер записи истории, которому дело не задало своего (auto): верхний
+   номер CRM в минуту этой записи. */
+const numbered = (item, counter) => {
+    if (item.auto === undefined || !item.at) return item;
+    const ms = new Date(item.at).getTime();
+    if (!Number.isFinite(ms)) return item;
+    const { auto, ...rest } = item;
+    return { ...rest, id: crmCounters(ms)[counter] - auto };
+};
 
 /* Точка во времени для строки: ISO со сдвигом, день для фильтра, подпись. */
 const stamp = (iso, days) => {
@@ -224,8 +239,8 @@ export const prepareCase = (raw, today) => {
         crm: {
             prefill: crm.prefill || {},
             history: crm.history ? {
-                requests: list(crm.history.requests).map((r) => ({ ...r, ...stamp(r.at, days) })),
-                open_tickets: list(crm.history.open_tickets).map((t) => ({ ...t, ...stamp(t.at, days) })),
+                requests: list(crm.history.requests).map((r) => numbered({ ...r, ...stamp(r.at, days) }, 'requestId')),
+                open_tickets: list(crm.history.open_tickets).map((t) => numbered({ ...t, ...stamp(t.at, days) }, 'ticketId')),
             } : null,
         },
     };

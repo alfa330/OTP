@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 
 import { Tap } from './screenKit';
 
@@ -158,8 +158,43 @@ const TabStrip = ({ tap, target, tabs, active, onSwitch, windows = false }) => (
     </div>
 );
 
+/* Лупа масштаба в адресной строке — как у Chrome, когда масштаб не 100 %.
+   Щелчок — окошко «Масштаб: 80 %» с −, + и «Сбросить». */
+const ZoomControl = ({ zoom, onZoom }) => {
+    const [open, setOpen] = useState(false);
+    const ref = useRef(null);
+    useEffect(() => {
+        if (!open) return undefined;
+        const away = (event) => { if (ref.current && !ref.current.contains(event.target)) setOpen(false); };
+        document.addEventListener('mousedown', away);
+        return () => document.removeEventListener('mousedown', away);
+    }, [open]);
+    if (!onZoom || Math.abs(zoom - 1) < 0.001) return null;
+    const minus = zoom < 1;
+    return (
+        <span className="wt-win__zoom" ref={ref}>
+            <button type="button" className="wt-win__zoom-btn" aria-label={`Масштаб: ${Math.round(zoom * 100)} %`}
+                title={`Масштаб: ${Math.round(zoom * 100)} %`} onClick={() => setOpen(!open)}>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="2"
+                    strokeLinecap="round" aria-hidden="true">
+                    <circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5M7.8 10.5h5.4" />
+                    {minus ? null : <path d="M10.5 7.8v5.4" />}
+                </svg>
+            </button>
+            {open ? (
+                <span className="wt-win__zoom-pop" role="dialog" aria-label="Масштаб">
+                    <b>Масштаб: {Math.round(zoom * 100)} %</b>
+                    <button type="button" onClick={() => onZoom('-')} aria-label="Уменьшить">−</button>
+                    <button type="button" onClick={() => onZoom('+')} aria-label="Увеличить">+</button>
+                    <button type="button" className="is-text" onClick={() => { onZoom('0'); setOpen(false); }}>Сбросить</button>
+                </span>
+            ) : null}
+        </span>
+    );
+};
+
 /** Панель навигации с адресной строкой. */
-const Toolbar = ({ tap, target, url, windows = false }) => (
+const Toolbar = ({ tap, target, url, windows = false, zoom = 1, onZoom = null }) => (
     <div className="wt-win__bar">
         <Tap id="browser_back" target={target} tap={tap} className="wt-win__nav"
             aria-label="Назад"><NavIcon name="back" /></Tap>
@@ -171,6 +206,7 @@ const Toolbar = ({ tap, target, url, windows = false }) => (
             <i className="wt-win__lock" aria-hidden="true"><Lock /></i>
             <span className="wt-win__url">{url}</span>
         </Tap>
+        <ZoomControl zoom={zoom} onZoom={onZoom} />
 
         {/* Профиль браузера — только картинка: промахнуться по нему мимо
             формы можно, но объяснять там нечего. Безымянный: учётка у каждого
@@ -196,13 +232,13 @@ const Toolbar = ({ tap, target, url, windows = false }) => (
  *  variant="windows" — окно Windows, развёрнутое на весь экран (среда
  *  «Звонок ИИ-водителя»); по умолчанию — окно macOS (курс). */
 export default function BrowserChrome({
-    tap, target, tabs, active, onSwitch, url, children, variant = 'mac',
+    tap, target, tabs, active, onSwitch, url, children, variant = 'mac', zoom = 1, onZoom = null,
 }) {
     const windows = variant === 'windows';
     return (
         <div className={`wt-win${windows ? ' wt-win--windows' : ''}`}>
             <TabStrip tap={tap} target={target} tabs={tabs} active={active} onSwitch={onSwitch} windows={windows} />
-            <Toolbar tap={tap} target={target} url={url} windows={windows} />
+            <Toolbar tap={tap} target={target} url={url} windows={windows} zoom={zoom} onZoom={onZoom} />
             <div className="wt-win__page">{children}</div>
         </div>
     );

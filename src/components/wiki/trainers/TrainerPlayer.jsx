@@ -141,8 +141,12 @@ export function TrainerPlayer({
     environment = null,
     /* Меню «Учебная смена» на панели задач: [{ label, onClick, danger }]. */
     desktopMenu = null,
+    /* ФИО стажёра — под ним он «вошёл» в учебную CRM. */
+    operator = null,
+    /* Ещё водители в учебной CRM, кроме героя (тестовый профиль владельца). */
+    extraCases = null,
 }) {
-    const [run, setRun] = useState(() => startRun(scenario, { caseData }));
+    const [run, setRun] = useState(() => startRun(scenario, { caseData, operator, environment, extraCases }));
     const onFinishedRef = useRef(onFinished);
     onFinishedRef.current = onFinished;
     const phoneRef = useRef(null);
@@ -263,7 +267,7 @@ export function TrainerPlayer({
        эффект отрабатывал на МОНТИРОВАНИИ и молча заменял переданное дело
        запасным — экраны показывали не того водителя, а тесты этого не видели,
        потому что зовут startRun напрямую. */
-    useEffect(() => { setRun(startRun(scenario, { caseData })); }, [scenario, caseData]);
+    useEffect(() => { setRun(startRun(scenario, { caseData, operator, environment, extraCases })); }, [scenario, caseData]); // eslint-disable-line react-hooks/exhaustive-deps
 
     /* Учёт попытки. Хук зовётся всегда (правило хуков), а молчит по флагу:
        без record проигрыватель работает ровно как раньше — так его открывает
@@ -596,7 +600,8 @@ export function TrainerPlayer({
             // Лента обязана уйти на завершении: дальше попытки уже нет.
             logRef.current.flush();
             runLog.close('finished');
-            onFinishedRef.current?.();
+            // Итог попытки — мир: смена Windows по нему разбирает работу в CRM.
+            onFinishedRef.current?.(runRef.current?.world || null);
         }
     }, [finished, runLog]);
 
@@ -1263,7 +1268,7 @@ export function TrainerPlayer({
 export default function TrainerModal({
     scenario, onClose, record = null,
     caseData = null, voice = null, onCallApi = null, onCall = null,
-    environment = null, desktopMenu = null,
+    environment = null, desktopMenu = null, operator = null, extraCases = null,
     /* layer="top" — поверх окна «Новость дня» (z-index 120): оттуда тренажёр
        открывают, пока окно остаётся на месте (задача #342). */
     onFinished = null, layer = null,
@@ -1324,6 +1329,8 @@ export default function TrainerModal({
                 onCall={onCall}
                 environment={environment}
                 desktopMenu={desktopMenu}
+                operator={operator}
+                extraCases={extraCases}
                 onFinished={onFinished}
             />
         </div>,

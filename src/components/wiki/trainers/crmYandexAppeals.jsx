@@ -5,6 +5,7 @@ import {
     YA_UNREAD, emptyYaForm, topicAt, topicChildren, topicInputs, topicLeaves, yaMissing, yaStatus,
 } from './crmYandex.js';
 import { agoText, noNav, normYo } from './crmKit';
+import { OPERATORS, crmCounters, crmDate, laravelPages, yaFeed } from './crmFeed.js';
 
 /* «Поддержка → Обращения в Яндекс»: список, новое обращение, обращение.
  *
@@ -39,8 +40,49 @@ const fakeHex = (seed) => {
     return (hash.toString(16).padStart(8, '0').repeat(3)).slice(0, 24);
 };
 
-/** Все обращения списка: свои (новые сверху) и учебные. */
-export const allAppeals = (world) => [...[...(world.yaAppeals || [])].reverse(), ...YA_SAMPLE_APPEALS];
+/** Все обращения списка: свои (новые сверху) и учебные. Открытые из фона —
+    тоже: страница обращения ищет его по номеру. */
+export const allAppeals = (world) => [...[...(world.yaAppeals || [])].reverse(), ...YA_SAMPLE_APPEALS,
+    ...Object.values(world.yaCache || {})];
+
+/* Строка фона (crmFeed.yaFeed) — в виде обращения списка. */
+export const feedAppeal = (row) => ({
+    id: row.id,
+    topic: [row.topicTitle, row.subtopicTitle],
+    text: row.text,
+    status: row.status,
+    author: row.author,
+    park: `${row.park} (${row.city})`,
+    values: {},
+    createdAt: crmDate(row.createdMs),
+    updatedAt: crmDate(row.updatedMs),
+    unread: row.unread,
+    background: true,
+});
+
+/* Пагинация Laravel под списком: ‹ 1 2 … 10 … 694 695 ›. */
+const LaravelPager = ({ page, last, onGo }) => (
+    <nav>
+        <ul className="pagination">
+            <li className={`page-item${page <= 1 ? ' disabled' : ''}`} aria-disabled={page <= 1 ? 'true' : undefined}>
+                {page <= 1 ? <span className="page-link" aria-hidden="true">&lsaquo;</span>
+                    : <a className="page-link" href="#" rel="prev" onClick={(e) => { noNav(e); onGo(page - 1); }}>&lsaquo;</a>}
+            </li>
+            {laravelPages(page, last).map((number, index) => (number === null ? (
+                <li key={`gap${index}`} className="page-item disabled" aria-disabled="true"><span className="page-link">...</span></li>
+            ) : (
+                <li key={number} className={`page-item${number === page ? ' active' : ''}`} aria-current={number === page ? 'page' : undefined}>
+                    {number === page ? <span className="page-link">{number}</span>
+                        : <a className="page-link" href="#" onClick={(e) => { noNav(e); onGo(number); }}>{number}</a>}
+                </li>
+            )))}
+            <li className={`page-item${page >= last ? ' disabled' : ''}`}>
+                {page >= last ? <span className="page-link" aria-hidden="true">&rsaquo;</span>
+                    : <a className="page-link" href="#" rel="next" onClick={(e) => { noNav(e); onGo(page + 1); }}>&rsaquo;</a>}
+            </li>
+        </ul>
+    </nav>
+);
 
 const appealText = (appeal) => appeal.text || appeal.values?.message || '';
 
@@ -65,7 +107,10 @@ const EMPTY_FILTER = {
 };
 
 /** Отбор списка — по правилам фильтра CRM. */
-export const filterAppeals = (world, filter) => allAppeals(world).filter((appeal) => {
+export const filterAppeals = (world, filter) => filterList(world, allAppeals(world), filter);
+
+/** Тот же отбор для любого списка обращений (фон текущей страницы). */
+export const filterList = (world, list, filter) => list.filter((appeal) => {
     if (filter.status && appeal.status !== filter.status) return false;
     if (filter.topic && appeal.topic[0] !== filter.topic) return false;
     if (filter.sub) {
@@ -95,15 +140,34 @@ export const YaList = ({ ui }) => {
     const set = (patch) => setDraft({ ...draft, ...patch });
 
     const topics = draft.topic ? [draft.topic] : YA_TOPIC_TITLES;
-    const authors = ['Оператор Учебный', 'Стажёр'];
+    const authors = [...new Set([world.operator || 'Стажёр', 'Оператор Учебный', ...OPERATORS])];
+    const [page, setPage] = useState(1);
+    const perPage = Number(applied.perPage || 25);
+    /* С фильтром — только то, что подходит (свои, учебные с перепиской и фон
+       текущей страницы); без фильтра — лента: свои и учебные сверху, под
+       ними фон, всего — как в CRM, больше семнадцати тысяч. */
+    const narrowed = Object.entries(applied).some(([key, value]) => !['type', 'perPage'].includes(key) && value);
 
-    const rows = useMemo(() => {
-        const found = filterAppeals(world, applied);
+    const { rows, total } = useMemo(() => {
         const key = sort.by === 'updated' ? (a) => stamp(appealUpdated(world, a)) : (a) => stamp(appealCreated(world, a));
-        return [...found].sort((a, b) => (sort.dir === 'desc' ? key(b) - key(a) : key(a) - key(b)) || b.id - a.id);
-    }, [world, applied, sort]);
+        const order = (list) => [...list].sort((a, b) => (sort.dir === 'desc' ? key(b) - key(a) : key(a) - key(b)) || b.id - a.id);
+        const own = filterAppeals(world, applied);
+        const known = new Set(own.map((appeal) => appeal.id));
+        const feed = (count, skip) => yaFeed(world.nowMs, page, count, skip).map(feedAppeal)
+            .filter((appeal) => !known.has(appeal.id));
+        if (narrowed) {
+            const all = [...own, ...filterList(world, feed(perPage, 0), applied)];
+            return { rows: order(all).slice(0, perPage), total: all.length };
+        }
+        /* Свои и учебные (их обновили минуты назад) встают в ленту по
+           «Обновлено», как в CRM, — все на первой странице. */
+        const head = page === 1 ? own : [];
+        const list = order([...head, ...feed(Math.max(0, perPage - head.length), page === 1 ? 0 : own.length)]);
+        return { rows: list.slice(0, perPage), total: crmCounters(world.nowMs).yaTotal + own.length };
+    }, [world, applied, sort, page, perPage, narrowed]);
+    const lastPage = Math.max(1, Math.ceil(total / perPage));
 
-    const apply = (id = 'ya_apply') => ui.touch(id, { yaFilter: draft }, { filter: draft });
+    const apply = (id = 'ya_apply') => { setPage(1); ui.touch(id, { yaFilter: draft }, { filter: draft }); };
     const sortBy = (by) => setSort(sort.by === by
         ? { by, dir: sort.dir === 'desc' ? 'asc' : 'desc' }
         : { by, dir: 'desc' });
@@ -249,6 +313,9 @@ export const YaList = ({ ui }) => {
                                                             ui.go('ya_show', {
                                                                 yaOpen: appeal.id,
                                                                 yaRead: [...new Set([...(world.yaRead || []), appeal.id])],
+                                                                /* Обращение фона запоминается: страница найдёт его по номеру. */
+                                                                ...(appeal.background
+                                                                    ? { yaCache: { ...(world.yaCache || {}), [appeal.id]: appeal } } : {}),
                                                             }, `ya_row_${appeal.id}`, { id: appeal.id });
                                                         }}>
                                                         {' '}{cut(appealText(appeal))}{' '}
@@ -270,7 +337,12 @@ export const YaList = ({ ui }) => {
                         {' '}
                         {!rows.length ? <p className="text-muted">Обращений не найдено.</p> : null}
                         <div className="row">
-                            <div className="col-sm"><span className="text-muted">Всего: {rows.length}</span></div>
+                            <div className="col-sm"><span className="text-muted">Всего: {total}</span></div>
+                            {lastPage > 1 ? (
+                                <div className="col-sm-auto">
+                                    <LaravelPager page={page} last={lastPage} onGo={(next) => setPage(Math.min(lastPage, Math.max(1, next)))} />
+                                </div>
+                            ) : null}
                         </div>
                     </div>
                 </div>

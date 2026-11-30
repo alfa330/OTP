@@ -6,7 +6,9 @@ import {
 import {
     canSave, crmFormFields, emptyForm, formLeaf, phoneHistory, sameCategoryTickets, withCategory,
 } from './crmModel.js';
-import { Multiselect, SearchSelect, agoIso, noNav, nowToIso } from './crmKit';
+import { Multiselect, SearchSelect, noNav, nowToIso } from './crmKit';
+import { OPERATORS, craftablePages, crmCounters, requestFeed, ticketFromRequestRow } from './crmFeed.js';
+import { rememberTicket } from './crmTicketsModel.js';
 
 /* «Тикетная система → Обращения»: форма «Создать обращение» и список.
  *
@@ -156,11 +158,17 @@ export const RequestCreate = ({ ui }) => {
     const save = () => {
         if (!canSave(form)) return;
         const count = (world.crmRequests || []).length;
+        /* Номера — следующие в общей нумерации CRM (фон «Обращений» и
+           «Тикетов» обрывается на «сейчас» смены, crmFeed.crmCounters), время —
+           минута сохранения. */
+        const top = crmCounters(world.nowMs);
+        const ownTickets = (world.crmRequests || []).filter((item) => item.ticketNo && !item.linked).length;
         const saved = {
             ...form,
-            id: 1829800 + count + 1,
-            at: world.now,
-            ticketNo: leaf.ticket && !form.linked && form.ticket !== false ? 41300 + count + 1 : (form.linked || null),
+            id: top.requestId + count + 1,
+            at: clockNow(),
+            operator: world.operator || 'Стажёр',
+            ticketNo: leaf.ticket && !form.linked && form.ticket !== false ? top.ticketId + ownTickets + 1 : (form.linked || null),
         };
         const requests = [...(world.crmRequests || []), saved];
         const patch = form.duplicate
@@ -485,17 +493,17 @@ export const RequestCreate = ({ ui }) => {
     );
 };
 
-/* Учебные строки списка: номера, операторы и телефоны выдуманы. */
-/* Обращения, к которым водители учебной CRM отношения не имеют: посторонние
-   и пассажирские звонки, чаты — чтобы список выглядел как список смены. */
-const SAMPLE_REQUESTS = [
-    ['Учебный оператор 1', 'Звонок', '77000000001', '', 'iTaxi', 'Алматы', 'Консультация', 'Консультация по Тарифам', 14, null],
-    ['Учебный оператор 2', 'Whatsapp', '77000000003', 'УЧ000003', 'Регионы', 'Алматы', 'Консультация', 'Консультация по Акциям таксопарка', 19, null],
-    ['Учебный оператор 2', 'Телеграм', '77000000005', 'УЧ000005', 'Аманат', 'Караганда', 'Консультация', 'Консультация по Фотоконтролю', 44, null],
-];
+/* «Сейчас» в виде, в каком CRM пишет время обращения: «30.11.2026 09:37:02». */
+export const clockNow = () => {
+    const at = new Date();
+    const two = (value) => String(value).padStart(2, '0');
+    return `${two(at.getDate())}.${two(at.getMonth() + 1)}.${at.getFullYear()} `
+        + `${two(at.getHours())}:${two(at.getMinutes())}:${two(at.getSeconds())}`;
+};
 
 /* Строка списка из истории водителя учебной CRM: кто из операторов и когда
-   заводил ему обращение. */
+   заводил ему обращение. В общем списке они далеко внизу (дни назад) — их
+   видно поиском по номеру, как в рабочей CRM. */
 const historyRows = (world) => (world.crmCases || []).flatMap((item) => (item.crm?.history?.requests || []).map((request) => {
     const path = request.category.split(' › ');
     return {
@@ -516,7 +524,84 @@ const historyRows = (world) => (world.crmCases || []).flatMap((item) => (item.cr
     };
 }));
 
-const EMPTY_FILTER = { source: '', ticket: '', search: '', park: null, city: null };
+const EMPTY_FILTER = { source: '', ticket: '', search: '', park: null, city: null, creator: null };
+
+/** Свои обращения попытки — строками списка, свежие сверху. */
+export const ownRequestRows = (world) => [...(world.crmRequests || [])].reverse().map((request) => {
+    const path = resolveChain(request.cats || []);
+    const leaf = path[path.length - 1] || null;
+    const parent = path.length > 1 ? path[path.length - 2] : null;
+    return {
+        id: request.id, at: nowToIso(request.at), operator: request.operator || world.operator || 'Стажёр',
+        source: request.source, phone: request.phone, license: request.license, park: request.park, city: request.city,
+        category: `${parent ? `${parent.title} - ` : ''}${leaf ? leaf.title : ''}`,
+        promotion: request.promotion, ticket: request.ticketNo, fields: crmFormFields(request), own: true,
+    };
+});
+
+const matches = (row, applied) => {
+    if (applied.source && row.source !== applied.source) return false;
+    if (applied.ticket === '1' && !row.ticket) return false;
+    if (applied.ticket === '0' && row.ticket) return false;
+    if (applied.park && row.park !== applied.park) return false;
+    if (applied.city && row.city !== applied.city) return false;
+    if (applied.creator && row.operator !== applied.creator) return false;
+    const needle = applied.search.replace(/\s+/g, '').toLowerCase();
+    if (needle && ![row.id, row.phone, row.license]
+        .some((value) => String(value || '').replace(/\s+/g, '').toLowerCase().includes(needle))) {
+        return false;
+    }
+    return true;
+};
+
+/**
+ * Что показать в списке «Обращений». Без поиска — лента смены: свои сверху,
+ * под ними фон (crmFeed), всего — как в CRM, почти два миллиона. С поиском по
+ * номеру, ID или В/У — только найденное: свои, история водителя из его дела
+ * (выдуманный фон по учебным номерам не совпадает). Фильтры без поиска режут
+ * ленту текущей страницы.
+ */
+export const requestListing = (world, applied, page = 1, perPage = 10) => {
+    const own = ownRequestRows(world);
+    const searching = Boolean(applied.search.trim());
+    if (searching) {
+        const found = [...own, ...historyRows(world)].filter((row) => matches(row, applied))
+            .sort((a, b) => (a.own === b.own ? (a.at < b.at ? 1 : -1) : (a.own ? -1 : 1)));
+        return { rows: found.slice((page - 1) * perPage, page * perPage), total: found.length };
+    }
+    const { requestTotal } = crmCounters(world.nowMs);
+    const total = requestTotal + own.length;
+    const head = page === 1 ? own : [];
+    const background = requestFeed(world.nowMs, page, perPage - head.length > 0 ? perPage - head.length : 0,
+        page === 1 ? 0 : own.length);
+    const rows = [...head, ...background].slice(0, perPage);
+    const filtered = rows.filter((row) => matches(row, applied));
+    const narrowed = Object.entries(applied).some(([key, value]) => key !== 'search' && value);
+    return { rows: filtered, total: narrowed ? filtered.length : total };
+};
+
+/** Пагинация списков Craftable (vue-pagination): « 1 2 3 4 5 6 7 ». */
+export const CraftablePager = ({ page, last, onGo }) => (
+    <nav>
+        <ul className="pagination sizeClass">
+            <li className={`page-item${page <= 1 ? ' disabled' : ''}`}>
+                {page <= 1
+                    ? <span className="page-link"><span aria-hidden="true">«</span></span>
+                    : <a className="page-link" href="#" onClick={(e) => { noNav(e); onGo(page - 1); }}><span aria-hidden="true">«</span></a>}
+            </li>
+            {craftablePages(page, last).map((number) => (
+                <li key={number} className={`page-item${number === page ? ' active' : ''}`}>
+                    <a className="page-link" href="#" onClick={(e) => { noNav(e); onGo(number); }}>{number}</a>
+                </li>
+            ))}
+            <li className={`page-item${page >= last ? ' disabled' : ''}`}>
+                {page >= last
+                    ? <span className="page-link"><span aria-hidden="true">»</span></span>
+                    : <a className="page-link" href="#" onClick={(e) => { noNav(e); onGo(page + 1); }}><span aria-hidden="true">»</span></a>}
+            </li>
+        </ul>
+    </nav>
+);
 
 /** Страница «Обращения» — список. */
 export const RequestList = ({ ui }) => {
@@ -524,41 +609,19 @@ export const RequestList = ({ ui }) => {
     const [filtersOpen, setFiltersOpen] = useState(true);
     const [draft, setDraft] = useState(EMPTY_FILTER);
     const [applied, setApplied] = useState(EMPTY_FILTER);
+    const [page, setPage] = useState(1);
+    const [perPage, setPerPage] = useState(10);
 
-    const own = [...(world.crmRequests || [])].reverse().map((request) => {
-        const path = resolveChain(request.cats || []);
-        const leaf = path[path.length - 1] || null;
-        const parent = path.length > 1 ? path[path.length - 2] : null;
-        return {
-            id: request.id, at: nowToIso(request.at), operator: 'Стажёр', source: request.source,
-            phone: request.phone, license: request.license, park: request.park, city: request.city,
-            category: `${parent ? `${parent.title} - ` : ''}${leaf ? leaf.title : ''}`,
-            promotion: request.promotion, ticket: request.ticketNo, fields: crmFormFields(request),
-        };
-    });
-    const samples = SAMPLE_REQUESTS.map(([operator, source, phone, license, park, city, parent, title, ago, ticket], index) => ({
-        id: 1829790 - index, at: agoIso(world.nowMs, ago), operator, source, phone, license, park, city,
-        category: `${parent} - ${title}`, promotion: '', ticket,
-        fields: [['Звонок/Чат', source], ['Номер телефона', phone], ['Номер В/У', license], ['Таксопарк', park],
-            ['Город', city], ['Категория', `${parent} - ${title}`]].filter(([, value]) => value),
-    }));
-    const all = [...own, ...[...historyRows(world), ...samples].sort((a, b) => (a.at < b.at ? 1 : -1))];
-    const rows = all.filter((row) => {
-        if (applied.source && row.source !== applied.source) return false;
-        if (applied.ticket === '1' && !row.ticket) return false;
-        if (applied.ticket === '0' && row.ticket) return false;
-        if (applied.park && row.park !== applied.park) return false;
-        if (applied.city && row.city !== applied.city) return false;
-        const needle = applied.search.replace(/\s+/g, '').toLowerCase();
-        if (needle && ![row.id, row.phone, row.license]
-            .some((value) => String(value || '').replace(/\s+/g, '').toLowerCase().includes(needle))) {
-            return false;
-        }
-        return true;
-    });
-    const parks = [...new Set(all.map((row) => row.park).filter(Boolean))];
-    const cities = [...new Set(all.map((row) => row.city).filter(Boolean))];
+    const { rows, total } = requestListing(world, applied, page, perPage);
+    const lastPage = Math.max(1, Math.ceil(total / perPage));
+    const from = total ? (page - 1) * perPage + 1 : 0;
+    const to = Math.min(total, from + rows.length - 1);
+    const pool = [...ownRequestRows(world), ...requestFeed(world.nowMs, 1, 30)];
+    const parks = [...new Set(pool.map((row) => row.park).filter(Boolean))].sort();
+    const cities = [...new Set(pool.map((row) => row.city).filter(Boolean))].sort();
+    const creators = [...new Set([world.operator || 'Стажёр', ...OPERATORS])];
     const changed = Object.values(applied).filter(Boolean).length;
+    const go = (next) => setPage(Math.min(lastPage, Math.max(1, next)));
 
     return (
         <div className="row">
@@ -582,6 +645,7 @@ export const RequestList = ({ ui }) => {
                             <form onSubmit={(event) => {
                                 event.preventDefault();
                                 setApplied(draft);
+                                setPage(1);
                                 ui.pick('lr_filter_apply', null, { filter: draft });
                             }}>
                                 <div className="d-flex align-items-center mb-2">
@@ -591,7 +655,7 @@ export const RequestList = ({ ui }) => {
                                     {changed ? <span className="badge badge-primary ml-2">{changed}</span> : null}
                                     {changed ? (
                                         <a className="text-muted small ml-3" href="#"
-                                            onClick={(e) => { noNav(e); setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); }}>Сбросить всё</a>
+                                            onClick={(e) => { noNav(e); setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); setPage(1); }}>Сбросить всё</a>
                                     ) : null}
                                 </div>
                                 <div style={filtersOpen ? undefined : { display: 'none' }}>
@@ -605,9 +669,9 @@ export const RequestList = ({ ui }) => {
                                         </div>
                                         <div className="col-md-4 form-group">
                                             <label className="small">ФИО оператора</label>
-                                            <Multiselect id="filter-creator" small value={null} placeholder="Все" onSelect={() => {}}
-                                                options={['Стажёр', 'Учебный оператор 1', 'Учебный оператор 2', 'Учебный оператор 3']
-                                                    .map((name) => ({ value: name, label: name }))} />
+                                            <Multiselect id="filter-creator" small value={draft.creator} placeholder="Все"
+                                                onSelect={(creator) => setDraft({ ...draft, creator })}
+                                                options={creators.map((name) => ({ value: name, label: name }))} />
                                         </div>
                                     </div>
                                     <div className="row">
@@ -662,7 +726,8 @@ export const RequestList = ({ ui }) => {
                                         </div>
                                         <div className="col-md-2 form-group">
                                             <label className="small">На стр.</label>
-                                            <select className="form-control form-control-sm" defaultValue="10">
+                                            <select className="form-control form-control-sm" value={String(perPage)}
+                                                onChange={(event) => { setPerPage(Number(event.target.value)); setPage(1); }}>
                                                 <option value="10">10</option>
                                                 <option value="25">25</option>
                                                 <option value="50">50</option>
@@ -672,7 +737,7 @@ export const RequestList = ({ ui }) => {
                                         <div className="col-md-3 form-group d-flex align-items-end">
                                             <button className="btn btn-sm btn-primary" type="submit"><i className="fa fa-filter" /> Применить</button>
                                             <button className="btn btn-sm btn-outline-secondary ml-2" type="button" disabled={!changed}
-                                                onClick={() => { setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); }}>Сбросить</button>
+                                                onClick={() => { setDraft(EMPTY_FILTER); setApplied(EMPTY_FILTER); setPage(1); }}>Сбросить</button>
                                         </div>
                                     </div>
                                 </div>
@@ -709,12 +774,23 @@ export const RequestList = ({ ui }) => {
                                                 <td>{row.city}</td>
                                                 <td>{row.category}</td>
                                                 <td>{row.promotion}</td>
-                                                <td>{row.ticket ? <a href="#" onClick={noNav}>{row.ticket}</a> : null}</td>
+                                                <td>
+                                                    {row.ticket ? (
+                                                        <a href="#" className={ui.t('lr_ticket_link').trim() || undefined} onClick={(e) => {
+                                                            noNav(e);
+                                                            /* Номер тикета — ссылка на тикет, как в CRM. Чужой —
+                                                               собираем из строки и запоминаем в попытке. */
+                                                            const linked = row.background ? ticketFromRequestRow(row, world.nowMs) : null;
+                                                            const extra = linked ? rememberTicket(world, linked) : {};
+                                                            ui.go('ticket_show', { ticketOpen: row.ticket, ...extra }, 'lr_ticket_link', { ticket: row.ticket });
+                                                        }}>{row.ticket}</a>
+                                                    ) : null}
+                                                </td>
                                                 <td>
                                                     <div className="row no-gutters">
                                                         <div className="col-auto">
                                                             <a className={`btn btn-sm btn-spinner btn-info${ui.t('lr_row_show')}`} href="#" role="button" title="Показать"
-                                                                onClick={(e) => { noNav(e); ui.go('request_show', { crmShown: row }, 'lr_row_show', { id: row.id, own: row.operator === 'Стажёр' }); }}>
+                                                                onClick={(e) => { noNav(e); ui.go('request_show', { crmShown: row }, 'lr_row_show', { id: row.id, own: Boolean(row.own) }); }}>
                                                                 <i className="fa fa-eye" />
                                                             </a>
                                                         </div>
@@ -731,20 +807,22 @@ export const RequestList = ({ ui }) => {
                                     </tbody>
                                 </table>
                             </div>
-                            <div className="row">
-                                <div className="col-sm">
-                                    <span className="pagination-caption"> 1 to {rows.length} of total {rows.length} items.</span>
+                            {total ? (
+                                <div className="row">
+                                    <div className="col-sm">
+                                        <span className="pagination-caption"> {from} to {to} of total {total} items.</span>
+                                    </div>
+                                    <div className="col-sm-auto">
+                                        <CraftablePager page={page} last={lastPage} onGo={go} />
+                                    </div>
                                 </div>
-                                <div className="col-sm-auto">
-                                    <nav>
-                                        <ul className="pagination sizeClass">
-                                            <li className="disabled page-item"><span className="page-link"><span aria-hidden="true">«</span></span></li>
-                                            <li className="active page-item"><a className="page-link" href="#" onClick={noNav}>1</a></li>
-                                            <li className="disabled page-item"><span className="page-link"><span aria-hidden="true">»</span></span></li>
-                                        </ul>
-                                    </nav>
+                            ) : (
+                                <div className="no-items-found">
+                                    <i className="icon-magnifier" />
+                                    <h3>Не найдено</h3>
+                                    <p>Попробуйте изменить ключевые слова или ввести новые</p>
                                 </div>
-                            </div>
+                            )}
                         </div>
                     </div>
                 </div>

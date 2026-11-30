@@ -35,12 +35,13 @@ const mergeMetrics = (a = {}, b = {}) => {
  * @param {function} cfg.api         (path, init) => Promise<json> — /api/trainer…
  * @param {function} cfg.makeLink    (onEvent) => VoiceLink-подобный объект
  * @param {string}   cfg.scenarioKey ключ сценария водителя (payout_angry…)
+ * @param {number}   [cfg.seed]      аккаунт водителя звонка (driver_account.py на сервере)
  * @param {object}   [cfg.client]    что сказать серверу о клиенте (ua, экран)
  * @param {function} [cfg.onProblem] (text) — отказ звена: должен быть виден
  * @param {function} [cfg.onReview]  ({review, cost, review_error}) — разбор
  */
 export const createAiCall = ({
-    api, makeLink, scenarioKey, client = {}, onProblem = () => {}, onReview = () => {},
+    api, makeLink, scenarioKey, seed = null, client = {}, onProblem = () => {}, onReview = () => {},
 }) => {
     const listeners = new Set();
     const st = {
@@ -124,7 +125,9 @@ export const createAiCall = ({
         try {
             const created = await api('/sessions', {
                 method: 'POST',
-                body: JSON.stringify({ mode: 'driver', scenario: scenarioKey, client }),
+                // seed — аккаунт водителя этого звонка: тот же, по которому
+                // открыто его дело в CRM (GET /cases/<ключ>?seed=…).
+                body: JSON.stringify({ mode: 'driver', scenario: scenarioKey, client, ...(seed ? { seed } : {}) }),
             });
             if (st.hungUp) {
                 // Трубку положили, пока сервер заводил сессию: закрываем её сразу.
