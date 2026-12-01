@@ -388,7 +388,8 @@ test('договор, реквизиты, карта, лимит и маршру
     assert.equal(contract.amount.sub, 'ежемесячно');
     assert.match(renderToStaticMarkup(contract.status), /Действующий/);
     assert.deepEqual(cells('contracts', { id: 2, number: '5', status: 'active' }).amount, { main: 'не указана', muted: true });
-    assert.equal(cells('contracts', { id: 2, number: '5', ends_on: '2026-12-31', status: 'active' }).term.main, 'до 31.12.2026');
+    // Дата далеко впереди: срок ближе месяца рисуется с пометкой (LevelText), и с 01.12.2026 тест с «31.12.2026» падал.
+    assert.equal(cells('contracts', { id: 2, number: '5', ends_on: '2099-12-31', status: 'active' }).term.main, 'до 31.12.2099');
 
     const entity = cells('legal_entities', { id: 1, name: 'ТОО «Наша компания»', kind: 'too', bin: '123456789012', vat_payer: true, iik: 'KZ00TEST0000000000', bank_name: 'АО «Тестовый банк»', requisites_text: 'реквизиты', is_active: true });
     assert.deepEqual(entity.account, { main: 'KZ00TEST0000000000', mono: true, sub: 'АО «Тестовый банк»' });
