@@ -8,21 +8,34 @@ phone_liveness/store.py): поиск по ФИО делает Python над ко
 
 
 def insert_chunk(cursor, *, user_id, machine, win_user, version, file_name, file_id, file_offset,
-                 raw_bytes, first_at, last_at, body_gz):
-    """True — кусок записан; False — такой уже есть (повтор того же куска с той же машины)."""
+                 raw_bytes, first_at, last_at, body_sealed):
+    """True — кусок записан; False — такой уже есть (повтор того же куска с той же машины).
+
+    body_sealed — уже зашифрованное тело (crypto.seal): открытого журнала в базе не бывает."""
     cursor.execute(
         """
         INSERT INTO icore_phone_diag_chunks
             (user_id, machine, win_user, phone_version, file_name, file_id, file_offset,
-             raw_bytes, first_line_at, last_line_at, body_gz)
+             raw_bytes, first_line_at, last_line_at, body_sealed)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (machine, file_id, file_offset) WHERE file_id <> '' DO NOTHING
         RETURNING id
         """,
         (int(user_id), machine, win_user, version, file_name, file_id, int(file_offset),
-         int(raw_bytes), first_at, last_at, body_gz),
+         int(raw_bytes), first_at, last_at, body_sealed),
     )
     return cursor.fetchone() is not None
+
+
+def log_access(cursor, *, admin_id, user_id, start, end, view, lines):
+    """Суперадмин скачал журнал сотрудника: кто, чей, за какое окно, целиком или без SIP."""
+    cursor.execute(
+        """
+        INSERT INTO icore_phone_diag_access (admin_id, user_id, window_start, window_end, view, lines)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (int(admin_id), int(user_id), start, end, str(view), int(lines)),
+    )
 
 
 def piece_length(cursor, machine, file_id, file_offset):
@@ -175,7 +188,7 @@ def chunks_between(cursor, user_id, start, end):
     куском, хвост прошлого файла (после ротации) встаёт раньше начала нового."""
     cursor.execute(
         """
-        SELECT machine, win_user, phone_version, file_id, file_offset, raw_bytes, first_line_at, body_gz
+        SELECT machine, win_user, phone_version, file_id, file_offset, raw_bytes, first_line_at, body_sealed
         FROM icore_phone_diag_chunks
         WHERE user_id = %s AND last_line_at >= %s AND first_line_at < %s
         ORDER BY machine, first_line_at, file_offset, id
@@ -185,6 +198,6 @@ def chunks_between(cursor, user_id, start, end):
     return [
         {'machine': row[0] or '', 'win_user': row[1] or '', 'version': row[2] or '', 'file_id': row[3] or '',
          'file_offset': int(row[4] or 0), 'raw_bytes': int(row[5] or 0), 'first_line_at': row[6],
-         'body_gz': row[7]}
+         'body_sealed': row[7]}
         for row in cursor.fetchall()
     ]

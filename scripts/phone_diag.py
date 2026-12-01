@@ -3,7 +3,8 @@
 
 Телефон 3.22.72+ сам присылает icore-diag.log раз в несколько минут; сервер хранит его неделю. Скрипт входит
 учёткой суперадмина (ADMIN_LOGIN/ADMIN_PASSWORD — через хранилище секретов) и скачивает журнал по номеру SIP,
-логину или id сотрудника. Файлы — в outputs/phone_diag/ (каталог в .gitignore: в журнале номера клиентов).
+логину или id сотрудника. Файлы — в outputs/phone_diag/ (каталог в .gitignore: в журнале номера клиентов),
+старше 7 дней скрипт удаляет сам — дольше, чем на сервере, журнал здесь не живёт.
 
     python scripts/otp_secrets.py run --only ADMIN_LOGIN,ADMIN_PASSWORD -- python scripts/phone_diag.py --list
     python scripts/otp_secrets.py run --only ADMIN_LOGIN,ADMIN_PASSWORD -- python scripts/phone_diag.py --sip 6766 --days
@@ -17,6 +18,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 import requests
@@ -24,6 +26,20 @@ import requests
 DEFAULT_API_BASE_URL = 'https://api.icorehub.kz'
 ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / 'outputs' / 'phone_diag'
+# Скачанные журналы (в них номера клиентов) на машине разработчика живут не дольше, чем на сервере.
+KEEP_DAYS = 7
+
+
+def drop_old_downloads(out_dir):
+    if not out_dir.is_dir():
+        return
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for path in out_dir.glob('icore-diag-*.log'):
+        try:
+            if path.stat().st_mtime < cutoff:
+                path.unlink()
+        except OSError:
+            pass
 
 
 def login(session, base):
@@ -122,6 +138,7 @@ def main():
     name = match.group(1) if match else f'icore-diag-{args.date}.log'
     out_dir = Path(args.out) if args.out else OUT_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
+    drop_old_downloads(out_dir)
     path = out_dir / name
     path.write_bytes(response.content)
     text = response.content.decode('utf-8-sig', 'replace')

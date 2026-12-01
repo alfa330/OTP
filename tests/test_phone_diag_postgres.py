@@ -16,10 +16,16 @@ from datetime import datetime
 import pytest
 from flask import Flask
 
-from phone_diag import logtext, routes, schema, store
+from phone_diag import crypto, logtext, routes, schema, store
 
 PORT = os.environ.get('PHONE_DIAG_TEST_PORT')
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (PHONE_DIAG_TEST_PORT)')
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch):
+    monkeypatch.setenv('JWT_SECRET', 'test-jwt-secret')
+    monkeypatch.delenv(crypto.ENV_KEY, raising=False)
 
 DDL = '''
     CREATE TABLE departments (id INTEGER PRIMARY KEY, name TEXT);
@@ -85,9 +91,33 @@ def db():
 def _insert(cur, user_id=412, machine='RM87', file_id='F1', offset=0, text=DAY1, version='3.22.72'):
     raw = text.encode('utf-8')
     first, last = logtext.line_span(raw)
+    sealed = crypto.seal(logtext.gzip_bytes(raw), crypto.aad(user_id, machine, file_id, offset))
     return store.insert_chunk(cur, user_id=user_id, machine=machine, win_user='a.testova', version=version,
                               file_name='icore-diag.log', file_id=file_id, file_offset=offset,
-                              raw_bytes=len(raw), first_at=first, last_at=last, body_gz=logtext.gzip_bytes(raw))
+                              raw_bytes=len(raw), first_at=first, last_at=last, body_sealed=sealed)
+
+
+def test_open_body_of_the_first_dev_deploy_is_dropped_by_the_migration(db):
+    # 01.12.2026 первая выкладка на dev создала таблицу с открытым body_gz; переход убирает и строки, и колонку.
+    with db._get_cursor() as cur:
+        cur.execute('DROP TABLE icore_phone_diag_chunks')
+        cur.execute('''
+            CREATE TABLE icore_phone_diag_chunks (
+                id BIGSERIAL PRIMARY KEY, user_id INTEGER NOT NULL, machine TEXT NOT NULL DEFAULT '',
+                win_user TEXT NOT NULL DEFAULT '', phone_version TEXT NOT NULL DEFAULT '',
+                file_name TEXT NOT NULL DEFAULT '', file_id TEXT NOT NULL DEFAULT '',
+                file_offset BIGINT NOT NULL DEFAULT 0, raw_bytes INTEGER NOT NULL, first_line_at TIMESTAMP,
+                last_line_at TIMESTAMP, body_gz BYTEA NOT NULL, received_at TIMESTAMPTZ NOT NULL DEFAULT NOW())''')
+        cur.execute("INSERT INTO icore_phone_diag_chunks (user_id, raw_bytes, body_gz) VALUES (412, 3, 'abc')")
+        assert not schema.is_complete(cur)
+        assert schema.apply(cur) is True
+        assert schema.is_complete(cur)
+        cur.execute('SELECT COUNT(*) FROM icore_phone_diag_chunks')
+        assert cur.fetchone()[0] == 0, 'открытые строки первой выкладки удалены'
+        cur.execute("SELECT attname FROM pg_attribute WHERE attrelid = 'icore_phone_diag_chunks'::regclass "
+                    "AND attnum > 0 AND NOT attisdropped AND attname LIKE 'body%'")
+        assert [r[0] for r in cur.fetchall()] == ['body_sealed']
+        assert _insert(cur) is True
 
 
 def test_schema_on_a_complete_database_runs_no_ddl(db):
@@ -214,3 +244,10 @@ def test_phone_upload_to_super_admin_download_end_to_end(db, monkeypatch):
     listing = client.get('/api/admin/phone-diag/phones?q=анна').get_json()
     assert [item['user_id'] for item in listing['items']] == [412]
     assert listing['retention_days'] == 7
+    with db._get_cursor() as cur:
+        # В базе — только шифротекст: ни строк журнала, ни номеров открытым текстом.
+        cur.execute("SELECT string_agg(encode(body_sealed, 'escape'), '') FROM icore_phone_diag_chunks")
+        stored_text = cur.fetchone()[0]
+        assert 'QueueTest' not in stored_text and '77000000001' not in stored_text
+        cur.execute('SELECT admin_id, user_id, view, lines FROM icore_phone_diag_access ORDER BY id')
+        assert [(r[0], r[1], r[2]) for r in cur.fetchall()] == [(412, 412, 'all'), (412, 412, 'phone')]

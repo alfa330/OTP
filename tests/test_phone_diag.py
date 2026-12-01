@@ -12,8 +12,20 @@ from datetime import datetime, timezone
 import pytest
 from flask import Flask
 
-from phone_diag import logtext, routes, schema
+from phone_diag import crypto, logtext, routes, schema
 from tests import source_cache
+
+
+@pytest.fixture(autouse=True)
+def _keys(monkeypatch):
+    """Ключ журнала — производный от JWT_SECRET, как на сервере без своего ключа."""
+    monkeypatch.setenv('JWT_SECRET', 'test-jwt-secret')
+    monkeypatch.delenv(crypto.ENV_KEY, raising=False)
+
+
+def _open(row, user_id=412):
+    return gzip.decompress(crypto.unseal(row['body_sealed'], crypto.aad(
+        user_id, row['machine'], row['file_id'], row['file_offset']))).decode('utf-8')
 
 SAMPLE = (
     "2026-11-29 14:06:38.852 [call] ЗАВЕРШЁН id=2 исходящий разговор=268с\r\n"
@@ -120,23 +132,77 @@ def test_of_several_accounts_on_one_number_the_uploading_one_wins(monkeypatch):
         routes.resolve_user(None, {})
 
 
-def _chunk(text, machine='RM87', file_id='F1', offset=0, raw_bytes=None, version='3.22.72'):
+def _chunk(text, machine='RM87', file_id='F1', offset=0, raw_bytes=None, version='3.22.72', user_id=412):
     raw = text.encode('utf-8')
     first, _last = logtext.line_span(raw)
     return {'machine': machine, 'win_user': 'a.testova', 'version': version, 'file_id': file_id,
             'file_offset': offset, 'raw_bytes': len(raw) if raw_bytes is None else raw_bytes,
-            'first_line_at': first, 'body_gz': gzip.compress(raw)}
+            'first_line_at': first,
+            'body_sealed': crypto.seal(gzip.compress(raw), crypto.aad(user_id, machine, file_id, offset))}
 
 
 def test_log_is_glued_by_machine_and_marks_what_never_reached_the_server():
     one = _chunk(SAMPLE, offset=0)
     two = _chunk("2026-11-29 15:00:00.000 [stat] применяем «Активный»\r\n", offset=one['raw_bytes'] + 500)
     other = _chunk("2026-11-29 16:00:00.000 [sys] телефон закрывается\r\n", machine='RM90', file_id='F9')
-    text, lines = routes.build_log_text([one, two, other], None, None)
+    text, lines = routes.build_log_text([one, two, other], None, None, user_id=412)
     assert text.startswith('==== машина RM87 · a.testova · iCORE Phone 3.22.72 ====\n')
     assert 'пропуск в выгрузке: 500 Б журнала не дошло до сервера' in text
     assert '==== машина RM90' in text and text.index('RM90') > text.index('применяем')
     assert lines == SAMPLE.count('\r\n') + 2
+
+
+# ── шифрование (владелец 01.12.2026: «чтобы все данные передавались и хранились безопасно») ─────────
+
+def test_sealed_piece_hides_the_journal_and_opens_only_for_its_own_row():
+    plain = gzip.compress(SAMPLE.encode('utf-8'))
+    bound = crypto.aad(412, 'RM87', 'F1', 0)
+    sealed = crypto.seal(plain, bound)
+    assert sealed[:2] == bytes([crypto.VERSION, crypto.KEY_DERIVED])
+    assert plain not in sealed and b'QueueTest' not in sealed
+    assert crypto.unseal(sealed, bound) == plain
+    assert crypto.seal(plain, bound) != sealed, 'nonce свой у каждого куска'
+    for other in (crypto.aad(413, 'RM87', 'F1', 0), crypto.aad(412, 'RM90', 'F1', 0),
+                  crypto.aad(412, 'RM87', 'F2', 0), crypto.aad(412, 'RM87', 'F1', 1)):
+        with pytest.raises(ValueError):
+            crypto.unseal(sealed, other)
+    broken = sealed[:-1] + bytes([sealed[-1] ^ 1])
+    with pytest.raises(ValueError):
+        crypto.unseal(broken, bound)
+    with pytest.raises(ValueError):
+        crypto.unseal(b'\x09' + sealed[1:], bound)
+
+
+def test_own_key_is_used_once_set_and_older_pieces_stay_readable(monkeypatch):
+    bound = crypto.aad(412, 'RM87', 'F1', 0)
+    before = crypto.seal(b'old', bound)
+    monkeypatch.setenv(crypto.ENV_KEY, base64.b64encode(b'k' * 32).decode('ascii'))
+    after = crypto.seal(b'new', bound)
+    assert after[1] == crypto.KEY_OWN and before[1] == crypto.KEY_DERIVED
+    assert crypto.unseal(before, bound) == b'old' and crypto.unseal(after, bound) == b'new'
+    monkeypatch.setenv(crypto.ENV_KEY, 'просто фраза, не base64')
+    assert crypto.unseal(crypto.seal(b'phrase', bound), bound) == b'phrase'
+    # Цена ключа из JWT_SECRET: без своего ключа смена секрета делает прежние куски нечитаемыми.
+    monkeypatch.delenv(crypto.ENV_KEY)
+    monkeypatch.setenv('JWT_SECRET', 'rotated')
+    with pytest.raises(ValueError):
+        crypto.unseal(before, bound)
+
+
+def test_without_any_key_nothing_is_sealed(monkeypatch):
+    monkeypatch.delenv('JWT_SECRET')
+    assert not crypto.key_ready()
+    with pytest.raises(crypto.KeyMissing):
+        crypto.seal(b'x', crypto.aad(1, 'M', 'F', 0))
+
+
+def test_unreadable_piece_is_marked_and_the_rest_is_still_given():
+    good = _chunk(SAMPLE, offset=0)
+    stranger = _chunk("2026-11-29 15:00:00.000 [stat] чужой кусок\r\n", offset=good['raw_bytes'], user_id=999)
+    text, lines = routes.build_log_text([good, stranger], None, None, user_id=412)
+    assert 'кусок журнала (' in text and 'не прочитан' in text
+    assert 'чужой кусок' not in text and 'QueueTest' in text
+    assert lines == SAMPLE.count('\r\n')
 
 
 # ── ручки ────────────────────────────────────────────────────────────────────
@@ -156,7 +222,7 @@ def api(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     who = {'id': 412, 'role': 'operator'}
     stored = []
-    state = {'received': 0, 'stored': stored, 'who': who, 'chunks': []}
+    state = {'received': 0, 'stored': stored, 'who': who, 'chunks': [], 'access': []}
 
     def insert_chunk(cursor, **row):
         key = (row['machine'], row['file_id'], row['file_offset'])
@@ -181,6 +247,7 @@ def api(monkeypatch):
     monkeypatch.setattr(routes.store, 'find_users', lambda cursor, **kw: [
         {'id': 412, 'name': 'Тестова Анна', 'login': 'testova', 'sip_number': '6766', 'status': 'working'}])
     monkeypatch.setattr(routes.store, 'chunks_between', lambda cursor, user_id, start, end: list(state['chunks']))
+    monkeypatch.setattr(routes.store, 'log_access', lambda cursor, **row: state['access'].append(row))
 
     app = Flask(__name__)
     for bp in routes.build_phone_diag_blueprints(
@@ -209,9 +276,17 @@ def test_upload_is_stored_under_the_token_user_with_its_span(api, monkeypatch):
     row = api['stored'][0]
     assert row['user_id'] == 412, 'чей журнал — решает токен, не тело запроса'
     assert row['raw_bytes'] == len(raw), 'сырой размер с BOM — по нему сервер видит пропуски между кусками'
-    assert gzip.decompress(row['body_gz']).decode('utf-8') == SAMPLE
+    assert _open(row) == SAMPLE
+    assert b'QueueTest' not in row['body_sealed'], 'в базу уходит только шифротекст'
     assert row['first_at'] == datetime(2026, 11, 29, 14, 6, 38, 852000)
     assert (row['machine'], row['win_user'], row['version']) == ('RM87', 'a.testova', '3.22.72')
+
+
+def test_without_a_key_the_piece_is_refused_not_stored_open(api, monkeypatch):
+    monkeypatch.delenv('JWT_SECRET')
+    response = _upload(api, SAMPLE.encode('utf-8'))
+    assert response.status_code == 503
+    assert api['stored'] == []
 
 
 NEXT_DAY = (
@@ -250,7 +325,7 @@ def test_longer_repeat_of_a_stored_piece_keeps_only_its_new_tail(api):
     assert (payload['stored'], payload['duplicate']) == (True, False)
     tail = api['stored'][-1]
     assert (tail['file_offset'], tail['raw_bytes']) == (len(head), len(longer) - len(head))
-    assert gzip.decompress(tail['body_gz']).decode('utf-8') == "2026-11-29 14:10:00.000 [call] новая строка\r\n"
+    assert _open(tail) == "2026-11-29 14:10:00.000 [call] новая строка\r\n"
 
 
 def test_piece_of_dump_continuations_takes_the_time_of_the_previous_piece(api):
@@ -317,6 +392,23 @@ def test_day_log_downloads_as_a_text_file(api):
     assert phone.headers['Content-Disposition'] == 'attachment; filename="icore-diag-6766-2026-11-29-1406-phone.log"'
     text = phone.get_data().decode('utf-8')
     assert 'QueueTest' not in text and 'ОТКАЗ входящему' in text
+    # Каждое скачивание — строкой в журнале доступа: кто (из токена), чей, окно и вид.
+    assert [(a['admin_id'], a['user_id'], a['view']) for a in api['access']] == [(412, 412, 'all'), (412, 412, 'phone')]
+    assert api['access'][1]['start'] == datetime(2026, 11, 29, 14, 6)
+    assert response.headers['Cache-Control'] == 'no-store'
+
+
+def test_journal_is_not_given_without_a_trace_of_who_took_it(api, monkeypatch):
+    api['who']['role'] = 'super_admin'
+    api['chunks'] = [_chunk(SAMPLE)]
+
+    def broken(cursor, **row):
+        raise RuntimeError('база недоступна')
+
+    monkeypatch.setattr(routes.store, 'log_access', broken)
+    response = api['client'].get('/api/admin/phone-diag/log?sip=6766&date=2026-11-29')
+    assert response.status_code == 500
+    assert 'QueueTest' not in response.get_data(as_text=True)
 
 
 def test_empty_window_is_404_and_bad_date_is_400(api):

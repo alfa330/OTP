@@ -30,7 +30,7 @@ from datetime import datetime
 
 from flask import Blueprint, Response, jsonify, request
 
-from . import logtext, schema, store
+from . import crypto, logtext, schema, store
 
 log = logging.getLogger(__name__)
 
@@ -152,10 +152,11 @@ def save_piece(cursor, *, user_id, meta, offset, piece):
         if first_at is None and meta['file_id']:
             # Одни продолжения дампа без своей метки: время — от предыдущего куска того же файла.
             first_at = last_at = store.previous_line_at(cursor, meta['machine'], meta['file_id'], offset)
+        sealed = crypto.seal(logtext.gzip_bytes(body), crypto.aad(user_id, meta['machine'], meta['file_id'], offset))
         stored = store.insert_chunk(
             cursor, user_id=user_id, machine=meta['machine'], win_user=meta['win_user'], version=meta['version'],
             file_name=meta['file'], file_id=meta['file_id'], file_offset=offset, raw_bytes=len(piece),
-            first_at=first_at, last_at=last_at, body_gz=logtext.gzip_bytes(body)) or stored
+            first_at=first_at, last_at=last_at, body_sealed=sealed) or stored
         return stored
     return stored
 
@@ -170,8 +171,10 @@ def matches_query(item, query):
     return text in item['name'].casefold() or text in item['login'].casefold()
 
 
-def build_log_text(chunks, start, end, drop_tags=frozenset()):
-    """Склеить куски окна в один журнал: по машинам, с пометками о пропусках. → (текст, число строк)."""
+def build_log_text(chunks, start, end, drop_tags=frozenset(), user_id=0):
+    """Склеить куски окна в один журнал: по машинам, с пометками о пропусках. → (текст, число строк).
+
+    Кусок, который не расшифровался (сменили ключ), не роняет выдачу — на его месте пометка."""
     groups = []
     for chunk in chunks:
         if not groups or groups[-1]['machine'] != chunk['machine']:
@@ -195,7 +198,15 @@ def build_log_text(chunks, start, end, drop_tags=frozenset()):
                     out.append('…… пропуск в выгрузке: %s журнала не дошло до сервера ……\n' % logtext.human_bytes(gap))
             elif previous is not None:
                 line_filter.reset()
-            text = logtext.gunzip_bytes(chunk['body_gz']).decode('utf-8', 'replace')
+            try:
+                plain = crypto.unseal(chunk['body_sealed'], crypto.aad(
+                    user_id, chunk['machine'], chunk['file_id'], chunk['file_offset']))
+            except ValueError as exc:
+                out.append('…… кусок журнала (%s) не прочитан: %s ……\n' % (logtext.human_bytes(chunk['raw_bytes']), exc))
+                line_filter.reset()
+                previous = chunk
+                continue
+            text = logtext.gunzip_bytes(plain).decode('utf-8', 'replace')
             if text and not text.endswith('\n'):
                 text += '\n'
             out.append(line_filter.feed(text))
@@ -220,6 +231,10 @@ def build_phone_diag_blueprints(*, db, require_api_key, preflight, resolve_reque
             return jsonify({"status": "success", "stored": False, "enabled": False,
                             "next_s": DISABLED_NEXT_S}), 200
         if not schema.ensure_schema(db):
+            return jsonify({"error": "Журнал телефона временно недоступен"}), 503
+        if not crypto.key_ready():
+            # Шифровать нечем — не принимаем вовсе, а не пишем открытым (телефон повторит позже).
+            log.error('Журнал телефона: нет ключа шифрования (%s, JWT_SECRET) — куски не принимаются', crypto.ENV_KEY)
             return jsonify({"error": "Журнал телефона временно недоступен"}), 503
         data = request.get_json(silent=True) or {}
         try:
@@ -345,9 +360,17 @@ def build_phone_diag_blueprints(*, db, require_api_key, preflight, resolve_reque
             return jsonify({"error": "За это время журнала нет"}), 404
         if sum(c['raw_bytes'] for c in chunks) > MAX_LOG_RAW_BYTES:
             return jsonify({"error": "Слишком большой период — сузьте время «с» и «по»"}), 413
-        text, lines = build_log_text(chunks, start, end, drop_tags)
+        text, lines = build_log_text(chunks, start, end, drop_tags, user_id=user['id'])
         if not lines:
             return jsonify({"error": "За это время журнала нет"}), 404
+        # Кто скачал чужой журнал — строкой в базе. Не записалось — журнал не отдаём: доступ без следа хуже отказа.
+        try:
+            with db._get_cursor() as cursor:
+                store.log_access(cursor, admin_id=requester_id, user_id=user['id'], start=start, end=end,
+                                 view='phone' if drop_tags else 'all', lines=lines)
+        except Exception:
+            log.exception('Журнал телефона: доступ суперадмина %s не записан — журнал не отдан', requester_id)
+            return jsonify({"error": "Не удалось записать доступ к журналу"}), 500
         log.info('Журнал телефона: суперадмин %s скачал журнал сотрудника %s (%s) за %s–%s%s, строк %d',
                  requester_id, user['id'], user['sip_number'] or user['login'], start, end,
                  ' без SIP' if drop_tags else '', lines)
