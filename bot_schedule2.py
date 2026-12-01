@@ -57378,6 +57378,23 @@ try:
 except Exception:
     logging.exception("Пульс телефона: роут закрытия зависаний НЕ подключён")
 
+# Журнал iCORE Phone на сервере (phone_diag/): телефон 3.22.72+ сам присылает icore-diag.log кусками, суперадмин
+# скачивает его в «Сессии» → «Телефоны» — у операторов журнал больше не просят (владелец 01.12.2026). Схема — своей
+# транзакцией, сбой не роняет приложение (ручки ответят 503).
+try:
+    from phone_diag import schema as _phone_diag_schema  # noqa: E402
+    from phone_diag.routes import build_phone_diag_blueprints  # noqa: E402
+
+    _phone_diag_schema.ensure_schema(db)
+    for _phone_diag_bp in build_phone_diag_blueprints(
+            db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+            resolve_requester=_resolve_requester,
+            is_super_admin=lambda requester_id, requester: _is_super_admin_role(requester[3])):
+        app.register_blueprint(_phone_diag_bp)
+    logging.info("Журнал телефона: Blueprint подключён на /api/operator/phone_diag и /api/admin/phone-diag")
+except Exception:
+    logging.exception("Журнал телефона: Blueprint НЕ подключён")
+
 
 def _phone_liveness_start():
     """Поток пульса телефона. Свой, не из общего пула бота: обход пишет события статусов и не
