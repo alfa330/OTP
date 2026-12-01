@@ -291,6 +291,69 @@ def test_past_day_is_its_own_end_of_day(world, day):
     assert row(tomorrow, 'arrived')['all'] == 1 and row(tomorrow, 'done')['all'] == 1
 
 
+def test_period_adds_days_and_counts_a_card_once(world, day):
+    """Период D−1…D (владелец 01.12.2026: «выбор периода в разбивке по рекрутерам и каналам»)."""
+    with world['db']._get_cursor() as cur:
+        data = day_report.build(cur, D - timedelta(days=1), day_to=D, today=D + timedelta(days=1), viewer_id=REC1)
+    assert data['period'] is True and data['days'] == 2 and data['day_to'] == D.isoformat()
+    assert data['title'] == '14 — 15 октября 2026' and not data['is_today']
+    assert row(data, 'arrived') == {'hh': 6, 'target': 2, 'whatsapp': 2, 'manual': 3, 'all': 13}
+    # A работали оба дня — в «Отработано» одна; I вчера пригласили (сегодня только напомнили) — он из вчерашнего дня.
+    assert row(data, 'done') == {'hh': 5, 'target': 2, 'whatsapp': 2, 'manual': 3, 'all': 12}
+    # «Из них» — на конец периода: I (вчера) и C — на собеседовании, A сегодня дозвонились — в работе.
+    assert row(data, 'office') == {'hh': 1, 'target': 1, 'whatsapp': 0, 'manual': 0, 'all': 2}
+    assert (row(data, 'training')['all'], row(data, 'no_answer')['all'], row(data, 'in_work')['all']) == (2, 2, 4)
+    parts = [item for item in data['rows'] if item['part']]
+    for code in ('hh', 'target', 'whatsapp', 'manual', 'all'):
+        assert sum(item['cells'][code] for item in parts) == row(data, 'done')[code]
+    assert row(data, 'interviews')['all'] == 2
+    # По рекрутерам — карточки за все дни, звонки — суммой (вчера у первого три отметки звонка, две — дозвон).
+    assert (person(data, REC1)['done'], person(data, REC2)['done']) == (7, 5)
+    assert (person(data, REC1)['calls'], person(data, REC1)['talked'], person(data, REC1)['talk_sec']) == (9, 7, 120)
+    assert data['totals']['calls'] == 15
+    assert [(note['day'], note['body']) for note in data['notes']] == [(D, 'Помогала бухгалтерии с собеседованием')]
+    done_hint = next(item for item in data['rows'] if item['key'] == 'done')['hint']
+    assert 'за эти дни' in done_hint and 'к концу периода' in done_hint and 'в этот день' not in done_hint
+    with world['db']._get_cursor() as cur:
+        assert day_report.card_ids_for(cur, D - timedelta(days=1), 'office:all', day_to=D) == sorted(
+            [day.cards['I'], day.cards['C']])
+        assert day_report.card_ids_for(cur, D - timedelta(days=1), 'rec:%d:done' % REC1, day_to=D) == sorted(
+            day.cards[name] for name in ('A', 'B', 'C', 'G', 'H', 'I', 'J'))
+    from openpyxl import load_workbook
+    sheet = load_workbook(io.BytesIO(day_report.export_day(data)))['Отчёт за период']
+    assert sheet['A1'].value == 'Воронка найма · отчёт за 14 — 15 октября 2026 · Все рекрутеры'
+    values = [[cell for cell in line if cell is not None] for line in sheet.iter_rows(values_only=True)]
+    assert ['Воронка за период'] in values and ['Отработано', 5, 2, 2, 3, 12] in values
+    assert ['15.10 · Первый Рекрутер', 'Помогала бухгалтерии с собеседованием'] in values
+
+
+def test_raw_export_has_a_row_per_card_of_the_days(world, day):
+    from openpyxl import load_workbook
+    from hiring import raw_export
+    with world['db']._get_cursor() as cur:
+        content, count = raw_export.export_cards(cur, D, D, generated_by='Руководитель')
+    book = load_workbook(io.BytesIO(content))
+    rows = list(book['Карточки'].iter_rows(values_only=True))
+    header = rows[0]
+    assert header[:4] == ('№ кандидата', 'Тип', 'Поступил', 'Канал') and len(header) == len(raw_export.COLUMNS)
+    # Поступившие в день D — десять (как «Поступило» отчёта за день), строкой на карточку, по времени поступления.
+    assert count == 10 and len(rows) == 11
+    lines = [dict(zip(header, values)) for values in rows[1:]]
+    assert [line['Поступил'] for line in lines] == sorted(line['Поступил'] for line in lines)
+    by_id = {line['ID карточки']: line for line in lines}
+    f = by_id[day.cards['F']]
+    assert (f['Канал'], f['Телефон'], f['Рекрутер'], f['Этап'], f['Закрыта']) == (
+        'Вручную', '+7 705 200 00 05', 'Второй Рекрутер', 'Отказ', 'Да')
+    assert f['Инициатор закрытия'] == 'Наш отказ' and f['Касаний'] == 1 and f['Звонков'] == 1
+    assert by_id[day.cards['C']]['Канал'] == 'Таргет' and by_id[day.cards['E1']]['Канал'] == 'WhatsApp'
+    assert by_id[day.cards['H']]['Этап'] == 'Приглашен на обучение'
+    # Вчерашние и завтрашние карточки в выгрузку дня не попадают.
+    assert day.cards['A'] not in by_id and day.cards['Q'] not in by_id
+    about = {line[0]: line[1] for line in book['О выгрузке'].iter_rows(values_only=True)}
+    assert about['Карточек'] == 10 and about['Кто выгрузил'] == 'Руководитель'
+    assert about['Период поступления'] == '%s — %s' % (D.strftime('%d.%m.%Y'), D.strftime('%d.%m.%Y'))
+
+
 def test_cards_behind_a_number_and_excel(world, day):
     cards = day.cards
     with world['db']._get_cursor() as cur:

@@ -31,10 +31,33 @@ export const talkClock = (seconds) => {
     return hours ? `${hours}:${String(minutes).padStart(2, '0')}:${secs}` : `${minutes}:${secs}`;
 };
 
-/** Запрос отчёта: день и рекрутер; без рекрутера — вся команда (рекрутеру сервер всё равно отдаёт только его отчёт). */
-export const dayReportQuery = (day, recruiterId) => {
-    const params = { day: day || undefined, recruiter_id: recruiterId ? String(recruiterId) : undefined };
+/** Запрос отчёта: день (или дни «с — по»: dayTo) и рекрутер; без рекрутера — вся команда (рекрутеру сервер всё равно
+ *  отдаёт только его отчёт). dayTo, равный дню, — это просто день. */
+export const dayReportQuery = (day, recruiterId, dayTo) => {
+    const params = {
+        day: day || undefined,
+        day_to: dayTo && dayTo !== day ? dayTo : undefined,
+        recruiter_id: recruiterId ? String(recruiterId) : undefined,
+    };
     return Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
+};
+
+/** Период по умолчанию — с первого числа текущего месяца по сегодня (1-го числа — один день). */
+export const defaultPeriod = (today) => {
+    const text = String(today || '');
+    return { from: text ? `${text.slice(0, 8)}01` : '', to: text };
+};
+
+/** Выгрузка всех карточек: те же дни, что у отчёта, без рекрутера (в ней все карточки за дни). */
+export const rawExportQuery = (day, dayTo) => {
+    const params = { day: day || undefined, day_to: dayTo && dayTo !== day ? dayTo : undefined };
+    return Object.fromEntries(Object.entries(params).filter(([, value]) => value !== undefined));
+};
+
+/** «01.12» — день записи «Другой работы» в отчёте за период. */
+export const noteDay = (iso) => {
+    const text = String(iso || '');
+    return /^\d{4}-\d{2}-\d{2}/.test(text) ? `${text.slice(8, 10)}.${text.slice(5, 7)}` : '';
 };
 
 /** Ключ цифры для списка карточек — тот же, что у сервера (day_report.build, ids). */
@@ -56,9 +79,11 @@ export const scopeLabel = (data) => {
     return data?.as_of ? `${who} · на ${data.as_of}` : who;
 };
 
-/** «Другая работа»: своя запись (в поле) и чужие (только чтение, непустые). */
-export const splitNotes = (notes) => {
+/** «Другая работа»: своя запись (в поле) и чужие (только чтение, непустые). За период своей правки нет — все записи
+ *  дней, и свои тоже, только читаются. */
+export const splitNotes = (notes, period = false) => {
     const list = Array.isArray(notes) ? notes : [];
+    if (period) return { mine: null, others: list.filter((note) => String(note.body || '').trim()) };
     return {
         mine: list.find((note) => note.mine) || null,
         others: list.filter((note) => !note.mine && String(note.body || '').trim()),

@@ -28,8 +28,10 @@ Blueprint собирается фабрикой и получает зависи
     GET    /batches, /batches/<id>           партии загрузки
     GET    /reports/dashboard[/export]       итоговый дашборд (ТЗ 8.1), выгрузка
     GET    /reports/cards?key=               список карточек за цифрой дашборда
+    GET    /reports/cards/export?day=&day_to= все карточки, поступившие за дни, — строкой на карточку (руководитель)
     GET    /reports/motivation[/export]      начисления месяца
-    GET    /reports/day[/export|/cards]      отчёт за день (HR-3): воронка дня по каналам, по рекрутерам, эффективность
+    GET    /reports/day[/export|/cards]      отчёт за день (HR-3) и за период (day_to): воронка по каналам, по рекрутерам,
+                                             эффективность
     PUT    /reports/day/note                 «Другая работа» за день — свой текст рекрутера
     …/people, /sources, /vacancies, /reasons, /plans, /integrations — настройки; у источника — цвет (каналы слиты
                                              с источниками 20.11.2026, своих ручек у каналов больше нет)
@@ -68,7 +70,7 @@ from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request
 
-from . import access, day_report, hh, hh_base, notices, queries, reports, rules, wa_chat, wa_live
+from . import access, day_report, hh, hh_base, notices, queries, raw_export, reports, rules, wa_chat, wa_live
 from .service import HiringError
 
 log = logging.getLogger(__name__)
@@ -627,45 +629,63 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     # ─── Отчёт за день (HR-3) ────────────────────────────────────────────────
 
     def _day_scope(ctx):
-        """День и чей отчёт. Рекрутеру — только свой; руководителю — команда или выбранный рекрутер. Тренеру и главе
-        отдела отчёта за день нет: в нём работа рекрутеров с откликами."""
+        """День (или дни «с — по»: day, day_to) и чей отчёт. Рекрутеру — только свой; руководителю — команда или
+        выбранный рекрутер. Тренеру и главе отдела отчёта за день нет: в нём работа рекрутеров с откликами."""
         caps = access.capabilities(ctx)
         if not caps['recruiter']:
             raise HiringError('HIRING_FORBIDDEN', 'Отчёт за день — у рекрутеров и руководителя рекрутинга', 403)
-        day = day_report.parse_day(request.args.get('day'), rules.now_almaty().date())
+        day, day_to = day_report.parse_period(request.args.get('day'), request.args.get('day_to'),
+                                              rules.now_almaty().date())
         recruiter = _int(request.args.get('recruiter_id')) if caps['reports'] else int(ctx['user_id'])
-        return day, recruiter
+        return day, day_to, recruiter
 
-    def _day_payload(cursor, ctx, day, recruiter):
-        data = day_report.build(cursor, day, recruiter_id=recruiter, viewer_id=ctx['user_id'])
-        # «Другую работу» рекрутер пишет сам — в своём отчёте и в отчёте команды; чужой текст только читают.
-        data['can_note'] = bool(not recruiter or int(recruiter) == int(ctx['user_id']))
+    def _day_payload(cursor, ctx, day, day_to, recruiter):
+        data = day_report.build(cursor, day, day_to=day_to, recruiter_id=recruiter, viewer_id=ctx['user_id'])
+        # «Другую работу» рекрутер пишет сам — в своём отчёте и в отчёте команды за день; чужой текст и отчёт за
+        # период — только читать.
+        data['can_note'] = bool(not data.get('period') and (not recruiter or int(recruiter) == int(ctx['user_id'])))
         return data
 
     @hiring_route('/reports/day')
     def hiring_report_day(ctx):
-        day, recruiter = _day_scope(ctx)
+        day, day_to, recruiter = _day_scope(ctx)
         with db._get_cursor() as cursor:
-            data = _day_payload(cursor, ctx, day, recruiter)
+            data = _day_payload(cursor, ctx, day, day_to, recruiter)
         return jsonify(_json(data))
 
     @hiring_route('/reports/day/export')
     def hiring_report_day_export(ctx):
-        day, recruiter = _day_scope(ctx)
+        day, day_to, recruiter = _day_scope(ctx)
         with db._get_cursor() as cursor:
-            data = _day_payload(cursor, ctx, day, recruiter)
+            data = _day_payload(cursor, ctx, day, day_to, recruiter)
         who = (' — ' + data['recruiter']['name']) if data.get('recruiter') and data['recruiter'].get('name') else ''
-        return _xlsx(day_report.export_day(_json(data)), 'Отчёт за день %s%s.xlsx' % (day.isoformat(), who))
+        name = ('Отчёт за период %s — %s%s.xlsx' % (day.isoformat(), day_to.isoformat(), who) if data.get('period')
+                else 'Отчёт за день %s%s.xlsx' % (day.isoformat(), who))
+        return _xlsx(day_report.export_day(_json(data)), name)
+
+    @hiring_route('/reports/cards/export')
+    def hiring_report_cards_export(ctx):
+        """Все карточки (отклики и контакты), поступившие за дни «с — по», — строкой на карточку, все поля (владелец
+        01.12.2026: «выгрузить голый отчёт по всем откликам и карточкам»). Только руководителю рекрутинга: в выгрузке
+        телефоны всех кандидатов."""
+        if not access.capabilities(ctx)['reports']:
+            return _bad('Выгрузка всех карточек — у руководителя рекрутинга', 'HIRING_FORBIDDEN', 403)
+        day, day_to = day_report.parse_period(request.args.get('day'), request.args.get('day_to'),
+                                              rules.now_almaty().date())
+        with db._get_cursor() as cursor:
+            content, _count = raw_export.export_cards(cursor, day, day_to, generated_by=ctx.get('name'))
+        period = day.isoformat() if day == day_to else '%s — %s' % (day.isoformat(), day_to.isoformat())
+        return _xlsx(content, 'Воронка найма — все карточки %s.xlsx' % period)
 
     @hiring_route('/reports/day/cards')
     def hiring_report_day_cards(ctx):
         caps = access.capabilities(ctx)
-        day, recruiter = _day_scope(ctx)
+        day, day_to, recruiter = _day_scope(ctx)
         key = str(request.args.get('key') or '').strip()
         if not key:
             return _bad('Не указано, какую цифру раскрыть', 'HIRING_NEED_KEY')
         with db._get_cursor() as cursor:
-            ids = day_report.card_ids_for(cursor, day, key, recruiter_id=recruiter)
+            ids = day_report.card_ids_for(cursor, day, key, recruiter_id=recruiter, day_to=day_to)
             total, rows = queries.list_cards(cursor, caps, ctx['user_id'], {'ids': ids or [0]}, limit=500)
         return jsonify({'total': total, 'items': [public_card(card, ctx) for card in rows]})
 

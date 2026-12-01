@@ -97,5 +97,35 @@ class DayTests(unittest.TestCase):
         self.assertEqual(rules.STAGE_LABELS['in_work'], 'В работе')
 
 
+class PeriodTests(unittest.TestCase):
+    """Отчёт за период (владелец 01.12.2026): разбор «с — по», заголовок, подписи."""
+
+    TODAY = date(2026, 12, 1)
+
+    def test_parse_period(self):
+        parse = day_report.parse_period
+        self.assertEqual(parse('2026-11-01', '2026-11-30', self.TODAY), (date(2026, 11, 1), date(2026, 11, 30)))
+        self.assertEqual(parse('2026-11-30', '2026-11-01', self.TODAY), (date(2026, 11, 1), date(2026, 11, 30)))
+        self.assertEqual(parse('2026-11-20', '', self.TODAY), (date(2026, 11, 20), date(2026, 11, 20)))
+        self.assertEqual(parse('2026-11-20', '2027-01-05', self.TODAY), (date(2026, 11, 20), self.TODAY))
+        self.assertEqual(parse('мусор', None, self.TODAY), (self.TODAY, self.TODAY))
+        first, last = parse('2020-01-01', '2026-12-01', self.TODAY)
+        self.assertEqual(((last - first).days + 1, last), (day_report.MAX_PERIOD_DAYS, self.TODAY))
+
+    def test_period_title(self):
+        title = day_report.period_title
+        self.assertEqual(title(date(2026, 11, 23), date(2026, 11, 23)), '23 ноября 2026, понедельник')
+        self.assertEqual(title(date(2026, 11, 1), date(2026, 11, 30)), '1 — 30 ноября 2026')
+        self.assertEqual(title(date(2026, 11, 25), date(2026, 12, 3)), '25 ноября — 3 декабря 2026')
+        self.assertEqual(title(date(2026, 12, 29), date(2027, 1, 4)), '29 декабря 2026 — 4 января 2027')
+
+    def test_period_text(self):
+        text = day_report.period_text
+        self.assertEqual(text('Новые отклики и контакты дня в общем пуле'), 'Новые отклики и контакты за эти дни в общем пуле')
+        self.assertEqual(text('работал в этот день. Строки — к концу дня'), 'работал за эти дни. Строки — к концу периода')
+        self.assertEqual(text('Сколько всего длились разговоры за день'), 'Сколько всего длились разговоры за эти дни')
+        self.assertIsNone(text(None))
+
+
 if __name__ == '__main__':
     unittest.main()

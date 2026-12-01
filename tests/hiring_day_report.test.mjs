@@ -4,8 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    NOTE_COUNTER_FROM, NOTE_MAX, REPORT_VIEW_KEY, cellKey, cellOpens, dayReportQuery, firstPartIndex, noteCounter, personKey,
-    pickReportView, reportViews, scopeLabel, splitNotes, talkClock, totalKey,
+    NOTE_COUNTER_FROM, NOTE_MAX, REPORT_VIEW_KEY, cellKey, cellOpens, dayReportQuery, defaultPeriod, firstPartIndex, noteCounter,
+    noteDay, personKey, pickReportView, rawExportQuery, reportViews, scopeLabel, splitNotes, talkClock, totalKey,
 } from '../src/components/hiring/dayReportMeta.js';
 
 test('report views by rights: «За день» first for recruiters and the lead, not for a department head', () => {
@@ -76,4 +76,26 @@ test('notes: own one goes to the editor, others are shown only when not empty', 
     assert.equal(noteCounter('а'.repeat(NOTE_COUNTER_FROM - 1)), '');
     assert.equal(noteCounter('а'.repeat(NOTE_COUNTER_FROM)), `${NOTE_COUNTER_FROM} / ${NOTE_MAX}`);
     assert.equal(NOTE_MAX, 2000);
+});
+
+test('period: query carries day_to only when it differs, default period is the month so far', () => {
+    assert.deepEqual(dayReportQuery('2026-11-01', '', '2026-11-30'), { day: '2026-11-01', day_to: '2026-11-30' });
+    assert.deepEqual(dayReportQuery('2026-11-30', 7, '2026-11-30'), { day: '2026-11-30', recruiter_id: '7' });
+    assert.deepEqual(dayReportQuery('2026-11-30', null, undefined), { day: '2026-11-30' });
+    assert.deepEqual(defaultPeriod('2026-12-15'), { from: '2026-12-01', to: '2026-12-15' });
+    assert.deepEqual(defaultPeriod('2026-12-01'), { from: '2026-12-01', to: '2026-12-01' });
+    assert.deepEqual(rawExportQuery('2026-11-01', '2026-11-30'), { day: '2026-11-01', day_to: '2026-11-30' });
+    assert.deepEqual(rawExportQuery('2026-11-30', '2026-11-30'), { day: '2026-11-30' });
+});
+
+test('period notes: all read-only with the date, own ones too', () => {
+    const notes = [
+        { user_id: 1, body: 'моё', mine: true, day: '2026-11-30' }, { user_id: 1, body: 'вчера', mine: true, day: '2026-11-29' },
+        { user_id: 2, body: '  ', mine: false, day: '2026-11-29' },
+    ];
+    const { mine, others } = splitNotes(notes, true);
+    assert.equal(mine, null);
+    assert.deepEqual(others.map((note) => note.body), ['моё', 'вчера']);
+    assert.equal(noteDay('2026-11-29'), '29.11');
+    assert.equal(noteDay(''), '');
 });

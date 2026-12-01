@@ -78,3 +78,57 @@ def test_day_report_scope_notes_export_and_cards(client):
     other = client.get('/api/hiring/reports/day/cards', query_string={'key': 'done:all', 'recruiter_id': REC2},
                        headers=as_user(REC1)).get_json()
     assert other['total'] == 1
+
+
+def test_period_report_and_all_cards_export(client):
+    """Период в отчёте за день и голая выгрузка всех карточек (владелец 01.12.2026)."""
+    from urllib.parse import unquote
+    from openpyxl import load_workbook
+    boot = client.get('/api/hiring', headers=as_user(REC1)).get_json()
+    manual = next(s for s in boot['dictionaries']['sources'] if s['code'] == 'manual')
+    created = client.post('/api/hiring/cards', json={'phone': '8 705 321 00 02', 'full_name': 'Дина', 'source_id': manual['id'],
+                                                     'vacancy_id': client.world['vacancy_id']}, headers=as_user(REC1)).get_json()['card']
+    assert client.post('/api/hiring/cards/%s/take' % created['id'], headers=as_user(REC1)).status_code == 200
+    today = rules.now_almaty().date()
+    week_ago = (today - timedelta(days=6)).isoformat()
+    period = {'day': week_ago, 'day_to': today.isoformat()}
+
+    data = client.get('/api/hiring/reports/day', query_string=period, headers=as_user(HR_HEAD)).get_json()
+    assert data['period'] is True and data['days'] == 7 and data['day'] == week_ago and data['is_today']
+    assert data['can_note'] is False                    # за период «Другая работа» — только читать
+    assert next(r for r in data['rows'] if r['key'] == 'done')['cells'] == {'hh': 0, 'target': 0, 'whatsapp': 0, 'manual': 1, 'all': 1}
+    # «По» раньше «с» — местами; будущее — сегодня; дольше года — год до «по».
+    swapped = client.get('/api/hiring/reports/day', query_string={'day': today.isoformat(), 'day_to': week_ago},
+                         headers=as_user(HR_HEAD)).get_json()
+    assert (swapped['day'], swapped['day_to']) == (week_ago, today.isoformat())
+    future = (today + timedelta(days=5)).isoformat()
+    assert client.get('/api/hiring/reports/day', query_string={'day': week_ago, 'day_to': future},
+                      headers=as_user(HR_HEAD)).get_json()['day_to'] == today.isoformat()
+    long = client.get('/api/hiring/reports/day', query_string={'day': '2020-01-01', 'day_to': today.isoformat()},
+                      headers=as_user(HR_HEAD)).get_json()
+    assert long['days'] == day_report.MAX_PERIOD_DAYS
+    # Рекрутеру — тоже, но только его отчёт; список за цифрой периода — те же карточки.
+    own = client.get('/api/hiring/reports/day', query_string=dict(period, recruiter_id=REC2), headers=as_user(REC1)).get_json()
+    assert own['recruiter']['id'] == REC1 and own['period'] is True
+    cards = client.get('/api/hiring/reports/day/cards', query_string=dict(period, key='done:manual'), headers=as_user(REC1)).get_json()
+    assert [item['id'] for item in cards['items']] == [created['id']]
+    export = client.get('/api/hiring/reports/day/export', query_string=period, headers=as_user(HR_HEAD))
+    assert export.status_code == 200
+    assert unquote(export.headers['Content-Disposition']).endswith('Отчёт за период %s — %s.xlsx' % (week_ago, today.isoformat()))
+    assert 'Отчёт за период' in load_workbook(io.BytesIO(export.data)).sheetnames
+
+    # Все карточки: рекрутеру — нет (в выгрузке телефоны всех кандидатов), руководителю — строка на карточку.
+    assert client.get('/api/hiring/reports/cards/export', query_string=period, headers=as_user(REC1)).status_code == 403
+    assert client.get('/api/hiring/reports/cards/export', query_string=period, headers=as_user(TRAINER)).status_code == 403
+    raw = client.get('/api/hiring/reports/cards/export', query_string=period, headers=as_user(HR_HEAD))
+    assert raw.status_code == 200 and raw.data[:2] == b'PK'
+    assert 'все карточки' in unquote(raw.headers['Content-Disposition'])
+    book = load_workbook(io.BytesIO(raw.data))
+    rows = list(book['Карточки'].iter_rows(values_only=True))
+    line = dict(zip(rows[0], rows[1]))
+    assert len(rows) == 2 and line['ID карточки'] == created['id']
+    assert (line['ФИО'], line['Телефон'], line['Канал'], line['Тип']) == ('Дина', '+7 705 321 00 02', 'Вручную', 'Отклик')
+    assert line['Этап'] == 'В работе' and line['Взят в работу'] is not None
+    earlier = {'day': (today - timedelta(days=30)).isoformat(), 'day_to': (today - timedelta(days=20)).isoformat()}
+    old = client.get('/api/hiring/reports/cards/export', query_string=earlier, headers=as_user(HR_HEAD))
+    assert len(list(load_workbook(io.BytesIO(old.data))['Карточки'].iter_rows(values_only=True))) == 1

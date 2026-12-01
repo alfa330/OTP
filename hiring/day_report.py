@@ -27,6 +27,10 @@
   карточке; разговор — ответ и хотя бы секунда; среднее и сумма — по разговорам из телефонии (у отметки длительности
   нет). WhatsApp — скольким кандидатам рекрутер написал в этот день.
 
+Период (владелец 01.12.2026: «возможность выбора периода, где будет информация в разбивке по рекрутерам и каналам») —
+тот же отчёт за дни «с — по»: поступившие, отработанные, звонки и WhatsApp — за все дни; карточка, с которой работали в
+несколько дней, в «Отработано» одна; строки «из них» — на конец периода; «Другая работа» — по дням, только читать.
+
 Канал — разрез владельца: HeadHunter и «Таргет» — по источнику карточки; «Вручную» — внесённые рекрутером руками с любым
 другим источником (Kaspi, OLX, «Вручную», «Приведи друга»); WhatsApp — написали на номер найма сами, не по рекламе; базы
 контактов и прочие площадки — своими колонками, только в те дни, когда они есть.
@@ -103,6 +107,11 @@ EFFICIENCY_COLUMNS = (
 )
 
 NOTE_MAX = 2000
+# Период отчёта — не длиннее года: события идут по индексам времени, но год — уже потолок разумного отчёта.
+MAX_PERIOD_DAYS = 366
+# Подписи строк отчёта говорят о дне; за период — те же слова о днях периода.
+PERIOD_WORDS = (('контакты дня', 'контакты за эти дни'), ('в этот день', 'за эти дни'), ('к концу дня', 'к концу периода'),
+                ('на этот день', 'на эти дни'), ('за день', 'за эти дни'))
 WEEKDAYS = ('понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье')
 MONTHS_GEN = ('января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября',
               'декабря')
@@ -164,6 +173,40 @@ def parse_day(value, today):
 def day_title(day):
     """«23 ноября 2026, понедельник»."""
     return '%d %s %d, %s' % (day.day, MONTHS_GEN[day.month - 1], day.year, WEEKDAYS[day.weekday()])
+
+
+def parse_period(day_value, to_value, today):
+    """День «с» и день «по» (включительно): пусто «по» — один день; «по» раньше «с» — поменять местами; будущее —
+    сегодня; дольше MAX_PERIOD_DAYS — «с» подтягивается к «по»."""
+    day_from = parse_day(day_value, today)
+    day_to = parse_day(to_value, today) if str(to_value or '').strip() else day_from
+    if day_to < day_from:
+        day_from, day_to = day_to, day_from
+    if (day_to - day_from).days >= MAX_PERIOD_DAYS:
+        day_from = day_to - timedelta(days=MAX_PERIOD_DAYS - 1)
+    return day_from, day_to
+
+
+def period_title(day_from, day_to):
+    """«23 ноября 2026, понедельник» за день; «1 — 30 ноября 2026», «25 ноября — 3 декабря 2026»,
+    «29 декабря 2026 — 4 января 2027» за период."""
+    if day_from == day_to:
+        return day_title(day_from)
+    tail = '%d %s %d' % (day_to.day, MONTHS_GEN[day_to.month - 1], day_to.year)
+    if day_from.year != day_to.year:
+        return '%d %s %d — %s' % (day_from.day, MONTHS_GEN[day_from.month - 1], day_from.year, tail)
+    if day_from.month != day_to.month:
+        return '%d %s — %s' % (day_from.day, MONTHS_GEN[day_from.month - 1], tail)
+    return '%d — %s' % (day_from.day, tail)
+
+
+def period_text(text):
+    """Подпись дня → подпись периода (PERIOD_WORDS)."""
+    if not text:
+        return text
+    for day_words, period_words in PERIOD_WORDS:
+        text = text.replace(day_words, period_words)
+    return text
 
 
 def talk_clock(seconds):
@@ -306,13 +349,14 @@ def _pbx_calls(cursor, start, end, recruiter_id):
     return [(int(user_id), result, int(billsec or 0)) for user_id, result, billsec in _rows(cursor)]
 
 
-def list_notes(cursor, day, recruiter_id=None):
+def list_notes(cursor, day, recruiter_id=None, day_to=None):
+    """«Другая работа» за день (или за дни периода — по дням, свежие выше)."""
     cursor.execute("""
-        SELECT n.user_id, u.name, n.body, n.updated_at FROM hiring_day_notes n LEFT JOIN users u ON u.id = n.user_id
-         WHERE n.day = %s AND (%s::int IS NULL OR n.user_id = %s) ORDER BY u.name, n.user_id
-    """, (day, recruiter_id, recruiter_id))
-    return [{'user_id': int(user_id), 'name': name or '', 'body': body, 'updated_at': updated_at}
-            for user_id, name, body, updated_at in _rows(cursor)]
+        SELECT n.user_id, u.name, n.body, n.updated_at, n.day FROM hiring_day_notes n LEFT JOIN users u ON u.id = n.user_id
+         WHERE n.day >= %s AND n.day <= %s AND (%s::int IS NULL OR n.user_id = %s) ORDER BY n.day DESC, u.name, n.user_id
+    """, (day, day_to or day, recruiter_id, recruiter_id))
+    return [{'user_id': int(user_id), 'name': name or '', 'body': body, 'updated_at': updated_at, 'day': note_day}
+            for user_id, name, body, updated_at, note_day in _rows(cursor)]
 
 
 def save_note(cursor, user_id, day, body, now):
@@ -393,10 +437,13 @@ def _efficiency_row(row):
             'whatsapp': int(row.get('whatsapp') or 0)}
 
 
-def build(cursor, day, *, recruiter_id=None, viewer_id=None, today=None, with_ids=False):
-    """Отчёт за день. recruiter_id — один рекрутер (его карточки и работа) или None — вся команда."""
+def build(cursor, day, *, day_to=None, recruiter_id=None, viewer_id=None, today=None, with_ids=False):
+    """Отчёт за день (или за дни с day по day_to включительно). recruiter_id — один рекрутер (его карточки и работа)
+    или None — вся команда."""
+    day_to = day_to if day_to and day_to > day else day
+    period = day_to != day
     start = datetime.combine(day, time.min)
-    end = start + timedelta(days=1)
+    end = datetime.combine(day_to, time.min) + timedelta(days=1)
     recruiter_id = int(recruiter_id) if recruiter_id else None
 
     takes = _takes(cursor, start, end, recruiter_id)
@@ -438,7 +485,7 @@ def build(cursor, day, *, recruiter_id=None, viewer_id=None, today=None, with_id
             ids['rec:%d:%s' % (user_id, buckets[card_id])].add(card_id)
 
     stats = _efficiency(touches, _pbx_calls(cursor, start, end, recruiter_id))
-    notes = list_notes(cursor, day, recruiter_id)
+    notes = list_notes(cursor, day, recruiter_id, day_to=day_to)
     people = set(per_user) | {user_id for user_id, row in stats.items() if any(row.values())} \
         | {note['user_id'] for note in notes}
     if recruiter_id:
@@ -457,7 +504,8 @@ def build(cursor, day, *, recruiter_id=None, viewer_id=None, today=None, with_id
     for key, label, part, hint in ROWS:
         cells = {code: len(ids.get('%s:%s' % (key, code), ())) for code in shown}
         cells[ALL] = len(ids.get('%s:%s' % (key, ALL), ()))
-        rows.append({'key': key, 'label': label, 'part': part, 'hint': hint, 'cells': cells})
+        rows.append({'key': key, 'label': label, 'part': part, 'hint': period_text(hint) if period else hint,
+                     'cells': cells})
 
     def person(user_id):
         results = {'done': len(ids.get('rec:%d:done' % user_id, ()))}
@@ -482,17 +530,21 @@ def build(cursor, day, *, recruiter_id=None, viewer_id=None, today=None, with_id
     viewer_id = int(viewer_id) if viewer_id else None
     result = {
         'day': day.isoformat(),
-        'title': day_title(day),
-        'is_today': day == today,
-        # Отчёт за сегодня живой — на скриншоте видно, на какой момент цифры.
-        'as_of': now.strftime('%H:%M') if day == today else None,
+        'day_to': day_to.isoformat(),
+        'period': period,
+        'days': (day_to - day).days + 1,
+        'title': period_title(day, day_to),
+        'is_today': day_to == today,
+        # Отчёт, который кончается сегодня, живой — на скриншоте видно, на какой момент цифры.
+        'as_of': now.strftime('%H:%M') if day_to == today else None,
         'recruiter': {'id': recruiter_id, 'name': names.get(recruiter_id) or ''} if recruiter_id else None,
         'channels': channel_list,
         'rows': rows,
         'people': team,
         'totals': totals,
         'result_columns': [{'key': key, 'label': label, 'hint': hint} for key, label, hint in RESULT_COLUMNS],
-        'efficiency_columns': [{'key': key, 'label': label, 'hint': hint} for key, label, hint in EFFICIENCY_COLUMNS],
+        'efficiency_columns': [{'key': key, 'label': label, 'hint': period_text(hint) if period else hint}
+                               for key, label, hint in EFFICIENCY_COLUMNS],
         'notes': [{**note, 'mine': note['user_id'] == viewer_id} for note in notes],
     }
     if with_ids:
@@ -500,9 +552,9 @@ def build(cursor, day, *, recruiter_id=None, viewer_id=None, today=None, with_id
     return result
 
 
-def card_ids_for(cursor, day, key, *, recruiter_id=None):
+def card_ids_for(cursor, day, key, *, recruiter_id=None, day_to=None):
     """Карточки за цифрой отчёта — тот же расчёт."""
-    data = build(cursor, day, recruiter_id=recruiter_id, with_ids=True)
+    data = build(cursor, day, day_to=day_to, recruiter_id=recruiter_id, with_ids=True)
     return list(data['ids'].get(str(key or ''), []))
 
 
@@ -518,7 +570,8 @@ def export_day(data):
     bold = Font(bold=True)
     book = Workbook()
     ws = book.active
-    ws.title = 'Отчёт за день'
+    period = bool(data.get('period'))
+    ws.title = 'Отчёт за период' if period else 'Отчёт за день'
     scope = (data.get('recruiter') or {}).get('name') or 'Все рекрутеры'
     ws.append(['Воронка найма · отчёт за %s · %s' % (data['title'], scope)])
     ws['A1'].font = Font(bold=True, size=13)
@@ -536,7 +589,7 @@ def export_day(data):
         ws.cell(row=ws.max_row, column=1).font = bold
 
     channels = data['channels']
-    section('Воронка за день')
+    section('Воронка за период' if period else 'Воронка за день')
     header(['Показатель'] + [channel['label'] for channel in channels] + ['Итого'])
     for row in data['rows']:
         label = ('   ' + row['label']) if row.get('part') else row['label']
@@ -568,9 +621,13 @@ def export_day(data):
 
     notes = [note for note in data.get('notes') or [] if str(note.get('body') or '').strip()]
     if notes:
-        section('Другая работа за день')
+        section('Другая работа' if period else 'Другая работа за день')
         for note in notes:
-            ws.append([note['name'], note['body']])
+            who = note['name']
+            if period and note.get('day'):
+                note_day = note['day']
+                who = '%s · %s' % (str(note_day)[8:10] + '.' + str(note_day)[5:7], who)
+            ws.append([who, note['body']])
             ws.cell(row=ws.max_row, column=2).alignment = Alignment(wrap_text=True, vertical='top')
 
     ws.column_dimensions['A'].width = 34

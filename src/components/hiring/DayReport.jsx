@@ -2,13 +2,13 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { ChevronLeft, ChevronRight, Download, Plus } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
-import { IosHint, iosBtnGhost, iosCard } from '../ui/ios';
+import { IosHint, IosSegmented, iosBtnGhost, iosCard } from '../ui/ios';
 import ReportCardsModal from './ReportCardsModal';
 import { addDays, errorOf, sourceTone, todayIso } from './hiringMeta';
-import { Loading, TOOLBAR_BTN } from './hiringUi';
+import { DATE_TRIGGER, Loading, TOOLBAR_BTN } from './hiringUi';
 import {
-    NOTE_MAX, cellKey, cellOpens, dayReportQuery, firstPartIndex, noteCounter, personKey, scopeLabel, splitNotes, talkClock,
-    totalKey, withMyNote,
+    NOTE_MAX, cellKey, cellOpens, dayReportQuery, defaultPeriod, firstPartIndex, noteCounter, noteDay, personKey,
+    rawExportQuery, scopeLabel, splitNotes, talkClock, totalKey, withMyNote,
 } from './dayReportMeta';
 
 /*
@@ -21,6 +21,10 @@ import {
  * рекрутерам; эффективность — звонки, разговоры, среднее время разговора, WhatsApp; «Другая работа» — текст за день.
  * Рекрутеру сервер отдаёт только его отчёт, руководителю — команду или выбранного рекрутера. Цифра раскрывается списком
  * карточек, как в дашборде. Цвет — только точка источника в шапке столбца (тот же, что на карточках).
+ *
+ * «Период» (владелец 01.12.2026): тот же отчёт за дни «с — по» — каналы, рекрутеры, эффективность за все дни; «из них» —
+ * на конец периода; «Другая работа» — записи дней, только читать. «Все карточки» (руководителю) — голая выгрузка
+ * откликов и контактов, поступивших за выбранные дни, строкой на карточку.
  */
 
 /* Файл приходит ответом API — ссылка на объект в этом же окне, как у выгрузок дашборда. */
@@ -266,15 +270,21 @@ const NoteEditor = ({ api, toast, day, initial, name, autoFocus = false, onSaved
 const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) => {
     const today = todayIso();
     const [day, setDay] = useState(today);
+    // «День» — лист за один день (скриншот руководству); «Период» — те же цифры за дни «с — по».
+    const [mode, setMode] = useState('day');
+    const [period, setPeriod] = useState(() => defaultPeriod(today));
     const [recruiterId, setRecruiterId] = useState('');
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(false);
     const [request, setRequest] = useState(null);
     // «Другая работа» пустая — на листе её нет (лист уходит скриншотом); кнопка на панели открывает поле.
     const [composing, setComposing] = useState(false);
-    useEffect(() => { setComposing(false); }, [day, recruiterId]);
+    useEffect(() => { setComposing(false); }, [day, recruiterId, mode]);
 
-    const params = useMemo(() => dayReportQuery(day, caps.reports ? recruiterId : null), [day, recruiterId, caps.reports]);
+    const byPeriod = mode === 'period';
+    const from = byPeriod ? (period.from || today) : day;
+    const to = byPeriod ? (period.to || today) : day;
+    const params = useMemo(() => dayReportQuery(from, caps.reports ? recruiterId : null, to), [from, to, recruiterId, caps.reports]);
     useEffect(() => {
         let alive = true;
         setLoading(true);
@@ -285,16 +295,19 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
         return () => { alive = false; };
     }, [api, params, toast, version]);
 
-    const download = async () => {
+    const fetchFile = async (path, query, fallback) => {
         try {
-            const response = await api.blob('/reports/day/export', params);
+            const response = await api.blob(path, query);
             const header = response.headers?.['content-disposition'] || '';
             const match = /filename\*=UTF-8''([^;]+)/.exec(header);
-            saveBlob(response.data, match ? decodeURIComponent(match[1]) : `Отчёт за день ${day}.xlsx`);
+            saveBlob(response.data, match ? decodeURIComponent(match[1]) : fallback);
         } catch (error) {
             toast(errorOf(error, 'Выгрузка не удалась'), 'error');
         }
     };
+    const download = () => fetchFile('/reports/day/export', params, `Отчёт за день ${from}.xlsx`);
+    // Голая выгрузка всех откликов и контактов, поступивших за выбранные дни (только руководителю рекрутинга).
+    const downloadRaw = () => fetchFile('/reports/cards/export', rawExportQuery(from, to), `Воронка найма — все карточки ${from}.xlsx`);
 
     const onCell = (key, label) => setRequest({ key, label });
     const me = boot.me;
@@ -305,7 +318,7 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
     const recruiters = (boot.dictionaries?.recruiters || []).map((item) => ({ value: String(item.id), label: item.name }));
     const team = Boolean(data && !data.recruiter);
     const people = data?.people || [];
-    const { mine, others } = splitNotes(data?.notes);
+    const { mine, others } = splitNotes(data?.notes, Boolean(data?.period));
     const ownText = String(mine?.body || '');
     const showOwn = Boolean(data?.can_note && (composing || ownText.trim()));
 
@@ -313,8 +326,25 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
         <div className="max-w-[1120px] space-y-3">
             <div className="flex flex-wrap items-center gap-2">
                 {switcher}
-                <DaySwitch value={day} max={today} onChange={setDay} />
-                {day !== today && <button type="button" className={iosBtnGhost} onClick={() => setDay(today)}>Сегодня</button>}
+                <IosSegmented size="xs" value={mode} onChange={setMode} ariaLabel="День или период"
+                              options={[{ value: 'day', label: 'День' }, { value: 'period', label: 'Период' }]} />
+                {byPeriod ? (
+                    <>
+                        <div className="w-36">
+                            <IosDatePicker value={period.from} max={today} placeholder="с" triggerClassName={DATE_TRIGGER} ariaLabel="Период с"
+                                           onChange={(next) => { if (next) setPeriod((prev) => ({ ...prev, from: next })); }} />
+                        </div>
+                        <div className="w-36">
+                            <IosDatePicker value={period.to} max={today} placeholder="по" triggerClassName={DATE_TRIGGER} ariaLabel="Период по"
+                                           onChange={(next) => { if (next) setPeriod((prev) => ({ ...prev, to: next })); }} />
+                        </div>
+                    </>
+                ) : (
+                    <>
+                        <DaySwitch value={day} max={today} onChange={setDay} />
+                        {day !== today && <button type="button" className={iosBtnGhost} onClick={() => setDay(today)}>Сегодня</button>}
+                    </>
+                )}
                 {caps.reports && (
                     <CustomSelect variant="ios" value={recruiterId} onChange={setRecruiterId} className="w-56" ariaLabel="Рекрутер" searchable
                                   options={[{ value: '', label: 'Все рекрутеры' }, ...recruiters]} />
@@ -326,6 +356,12 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
                         </button>
                     )}
                     <button type="button" className={TOOLBAR_BTN} onClick={download}><Download size={14} /> Excel</button>
+                    {caps.reports && (
+                        <button type="button" className={TOOLBAR_BTN} onClick={downloadRaw}
+                                title="Все отклики и контакты, поступившие за выбранные дни, — строкой на карточку, со всеми полями">
+                            <Download size={14} /> Все карточки
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -364,19 +400,23 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
                     </Section>
 
                     {(showOwn || others.length > 0) ? (
-                        <Section title="Другая работа за день">
+                        <Section title={data.period ? 'Другая работа' : 'Другая работа за день'}>
                             <div className="space-y-2 px-4 pb-4 sm:px-5">
                                 {showOwn && (
                                     <NoteEditor key={data.day} api={api} toast={toast} day={data.day} initial={ownText}
                                                 name={team ? me?.name : ''} autoFocus={composing && !ownText.trim()}
                                                 onSaved={noteSaved} onEmptyBlur={stopComposing} />
                                 )}
-                                {others.map((note) => (
-                                    <div key={note.user_id} className="rounded-xl bg-slate-50 px-3.5 py-2.5">
-                                        {team && <div className="text-[12px] font-medium text-slate-500">{note.name}</div>}
-                                        <div className="mt-0.5 whitespace-pre-wrap break-words text-[13.5px] leading-snug text-slate-800">{note.body}</div>
-                                    </div>
-                                ))}
+                                {others.map((note) => {
+                                    // За период у человека запись на каждый день — подпись с датой.
+                                    const caption = [data.period ? noteDay(note.day) : '', team ? note.name : ''].filter(Boolean).join(' · ');
+                                    return (
+                                        <div key={`${note.user_id}-${note.day || ''}`} className="rounded-xl bg-slate-50 px-3.5 py-2.5">
+                                            {caption && <div className="text-[12px] font-medium text-slate-500">{caption}</div>}
+                                            <div className="mt-0.5 whitespace-pre-wrap break-words text-[13.5px] leading-snug text-slate-800">{note.body}</div>
+                                        </div>
+                                    );
+                                })}
                             </div>
                         </Section>
                     ) : <div className="h-2" />}
