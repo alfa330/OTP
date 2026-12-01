@@ -1204,6 +1204,159 @@ class HhBaseTests(unittest.TestCase):
         self.assertEqual(results['1']['score'], 91)
         self.assertEqual((meta['tokens_in'], meta['tokens_out']), (120, 30))
         self.assertIn('Кандидат id=2', calls[0]['contents'][0]['parts'][0]['text'])
+        self.assertNotIn('Уточнения рекрутеров', calls[0]['contents'][0]['parts'][0]['text'])
+        # Уточнения рекрутеров (IC-5) — в запросе балла следом за портретом, признаки «не подходит» и «подходит» отдельно.
+        lessons = [{'kind': 'unfit', 'text': 'Только продажи на рынке — не подходит', 'support': 4},
+                   {'kind': 'fit', 'text': 'Опыт продаж по телефону — подходит', 'support': 3}]
+        post, calls = post_with('{"results": [{"id": "1", "score": 55, "verdict": "Рынок"}]}')
+        hh_ai.score_candidates('Оператор', 'Портрет', [('1', 'резюме 1')], post=post, lessons=lessons)
+        prompt = calls[0]['contents'][0]['parts'][0]['text']
+        self.assertLess(prompt.index('Портрет'), prompt.index('Уточнения рекрутеров'))
+        self.assertLess(prompt.index('Уточнения рекрутеров'), prompt.index('Кандидат id=1'))
+        self.assertIn('Не подходят:\n- Только продажи на рынке — не подходит\nПодходят:\n- Опыт продаж по телефону', prompt)
+        # Дообучение: в запросе — отметки без возраста и пола, уточнения сейчас и убранные руководителем; ответ ИИ
+        # чистится — правило о личном и убранное не проходят.
+        answer = ('{"lessons": [{"kind": "unfit", "text": "Нет опыта работы с клиентами — не подходит", "support": 5},'
+                  ' {"kind": "unfit", "text": "Кандидаты старше 45 лет не подходят", "support": 9},'
+                  ' {"kind": "fit", "text": "Опыт продаж по телефону — подходит", "support": 2},'
+                  ' {"kind": "maybe", "text": "Непонятный вид правила", "support": 1}], "note": "Добавлено правило про клиентов"}')
+        post, calls = post_with(answer)
+        example = {'rating': 'unfit', 'rating_reasons': ['other_field'], 'rating_comment': 'работал только на складе',
+                   'rating_score': 88, 'rating_basis': 'snippet',
+                   'snippet': {'title': 'Кладовщик', 'age': 47, 'gender': 'мужчина', 'area': 'Алматы',
+                               'experience_months': 30, 'experience': [{'company': 'ТОО Склад', 'position': 'Кладовщик'}]}}
+        learned, note, meta = hh_ai.learn_lessons('Оператор', 'Портрет', [example], current=lessons[:1],
+                                                  blocked=[{'kind': 'fit', 'text': 'Опыт продаж по телефону — подходит'}],
+                                                  post=post)
+        self.assertEqual(learned, [{'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 5}])
+        self.assertEqual((note, meta['tokens_in']), ('Добавлено правило про клиентов', 120))
+        prompt = calls[0]['contents'][0]['parts'][0]['text']
+        self.assertIn('Отметка 1 · балл ИИ 88 (по краткой карточке) → не подходит: Опыт не по профилю; рекрутер: '
+                      '«работал только на складе»', prompt)
+        self.assertIn('- [не подходит] Только продажи на рынке — не подходит', prompt)
+        self.assertIn('- Опыт продаж по телефону — подходит', prompt)
+        self.assertNotIn('47', prompt)
+        self.assertNotIn('мужчина', prompt)
+        with self.assertRaises(hh_ai.HhAiError):
+            hh_ai.learn_lessons('Оператор', 'Портрет', [], post=post)
+
+    def test_feedback_reasons_lessons_and_learning_pace(self):
+        """Оценка рекрутера (задача IC-5): «Не подходит» — только с причиной, «Другое» — своими словами; уточнения бота —
+        без правил о личном, повторов и убранного руководителем; учится по ошибкам бота в первую очередь и не чаще
+        LEARN_GAP."""
+        from datetime import timedelta
+        from hiring import hh_base
+        self.assertEqual(hh_base.clean_feedback({}), {'rating': None, 'reasons': [], 'comment': None})
+        self.assertEqual(hh_base.clean_feedback({'rating': 'fit', 'reasons': ['salary'], 'comment': ' Хороший опыт '}),
+                         {'rating': 'fit', 'reasons': [], 'comment': 'Хороший опыт'})
+        for bad in ({'rating': 'unfit'}, {'rating': 'unfit', 'comment': 'нет'}, {'rating': 'unfit', 'reasons': ['bogus']},
+                    {'rating': 'unfit', 'reasons': ['other']}, {'rating': 'unfit', 'reasons': ['other'], 'comment': 'ну'},
+                    {'rating': 'maybe'}):
+            with self.assertRaises(hh_base.FeedbackError, msg=str(bad)):
+                hh_base.clean_feedback(bad)
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['location', 'salary', 'salary', 'bogus', {}]}),
+                         {'rating': 'unfit', 'reasons': ['salary', 'location'], 'comment': None})   # порядок справочника
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'comment': 'Только ночные смены'})['reasons'], [])
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['other'], 'comment': 'Нет ноутбука'}),
+                         {'rating': 'unfit', 'reasons': ['other'], 'comment': 'Нет ноутбука'})
+        # Причины — только профессиональные: в справочнике нет ни возраста, ни пола.
+        labels = ' '.join(label for _code, label in hh_base.FEEDBACK_REASONS).lower()
+        self.assertNotRegex(labels, 'возраст|пол\\b|женщ|мужч')
+
+        raw = [{'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 4},
+               {'kind': 'unfit', 'text': 'нет опыта работы с клиентами, не подходит!', 'support': 1},     # повтор
+               {'kind': 'unfit', 'text': 'Женщины после декрета не подходят', 'support': 3},
+               {'kind': 'unfit', 'text': 'Возраст старше 40 — не подходит', 'support': 3},
+               {'kind': 'unfit', 'text': 'Без фото в резюме не брать', 'support': 2},
+               {'kind': 'fit', 'text': 'Старший оператор колл-центра — подходит', 'support': 2},           # «старший» — должность
+               {'kind': 'fit', 'text': 'Опыт продаж по телефону — подходит', 'support': True},
+               {'kind': 'fit', 'text': 'коротко'},
+               {'kind': 'other', 'text': 'Вид правила неизвестен'},
+               {'kind': 'unfit', 'text': 'Ожидания по зарплате выше 400 000 ₸ — не подходит'}]
+        cleaned = hh_base.clean_lessons(raw, blocked=[{'text': 'Ожидания по зарплате выше 400 000 ₸ — не подходит'}])
+        self.assertEqual(cleaned, [
+            {'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 4},
+            {'kind': 'fit', 'text': 'Старший оператор колл-центра — подходит', 'support': 2},
+            {'kind': 'fit', 'text': 'Опыт продаж по телефону — подходит', 'support': 0}])
+        many = [{'kind': 'unfit', 'text': 'Правило номер %d про опыт' % n, 'support': 2} for n in range(15)]
+        self.assertEqual(len(hh_base.clean_lessons(many)), hh_base.LESSONS_MAX)
+        kept, removed = hh_base.without_lesson(cleaned, ' нет опыта работы с клиентами — не подходит ')
+        self.assertEqual((len(kept), removed['support']), (2, 4))
+        self.assertEqual(hh_base.without_lesson(cleaned, 'такого нет'), (cleaned, None))
+        self.assertEqual(hh_base.lessons_block([]), '')
+
+        # Примеры: сначала ошибки бота (высокий балл — «не подходит», с причиной первыми; низкий — «подходит»), потом
+        # верные отборы и отказы с причиной; доля каждой группы, недобор — остатком.
+        def rated(n, rating, score, **extra):
+            return dict({'id': n, 'rating': rating, 'rating_score': score, 'rating_reasons': [], 'rating_comment': None},
+                        **extra)
+        rows = ([rated(n, 'unfit', 90) for n in range(1, 21)] + [rated(21, 'unfit', 75, rating_reasons=['salary'])]
+                + [rated(n, 'fit', 30 + n) for n in range(30, 33)] + [rated(n, 'fit', 85) for n in range(40, 60)]
+                + [rated(n, 'unfit', 20, rating_comment='склад') for n in range(60, 75)] + [rated(80, 'unfit', 20)])
+        picked = hh_base.pick_examples(rows)
+        ids = [row['id'] for row in picked]
+        self.assertEqual(len(picked), hh_base.LEARN_EXAMPLES)
+        self.assertEqual(ids[0], 21)                                    # ошибка бота с причиной — первой
+        self.assertEqual(ids[14:17], [30, 31, 32])                      # недооценённые — по возрастанию балла
+        self.assertEqual(ids[17:27], list(range(40, 50)))               # верные отборы — свежие
+        self.assertNotIn(80, ids)                                       # отказ ниже порога без причины — не пример
+        self.assertEqual(len(set(ids)), len(ids))
+        small = hh_base.pick_examples([rated(1, 'fit', 85), rated(2, 'unfit', 90), rated(3, 'maybe', 50)])
+        self.assertEqual([row['id'] for row in small], [2, 1])
+
+        now = datetime(2026, 12, 1, 12, 0)
+        self.assertFalse(hh_base.learn_due(hh_base.LEARN_MIN - 1, 99, None, None, now))
+        self.assertTrue(hh_base.learn_due(hh_base.LEARN_MIN, 0, None, None, now))                       # первый раз
+        self.assertFalse(hh_base.learn_due(500, 100, now - timedelta(minutes=30), None, now))           # недавно учился
+        self.assertFalse(hh_base.learn_due(500, hh_base.LEARN_EVERY - 1, now - timedelta(hours=5), None, now))
+        self.assertTrue(hh_base.learn_due(500, hh_base.LEARN_EVERY, now - hh_base.LEARN_GAP, None, now))
+        self.assertFalse(hh_base.learn_due(500, 100, None, now - timedelta(minutes=10), now))           # ИИ не ответил
+        self.assertTrue(hh_base.learn_due(500, 100, None, now - hh_base.LEARN_GAP, now))
+        self.assertEqual((hh_base.relevance(171, 348), hh_base.relevance(0, 0), hh_base.relevance(19, 20)),
+                         (49.1, None, 95.0))
+
+    def test_learning_text_and_stats_series(self):
+        """Резюме для дообучения — только профессиональное (без возраста, пола, «о себе»); ряд статистики — без пропусков
+        по дням, а за длинный период — по неделям с понедельника."""
+        from datetime import date
+        from hiring import hh, hh_base
+        snippet = {'title': 'Оператор', 'age': 33, 'gender': 'женщина', 'area': 'Алматы', 'experience_months': 26,
+                   'salary': {'amount': 300000, 'sign': '₸'}, 'skills': ['Excel'] * 3,
+                   'experience': [{'company': 'ТОО %d' % n, 'position': 'Оператор'} for n in range(6)]}
+        full = hh.clean_resume({'title': 'Оператор КЦ', 'about': 'Мама двоих детей, 33 года', 'age': 33,
+                                'experience': [{'company': 'ТОО', 'position': 'Оператор', 'description': 'Звонки ' * 80}]})
+        text = hh_base.candidate_text(snippet, full, personal=False, jobs_max=4, description_max=160)
+        self.assertNotIn('33', text)
+        self.assertNotIn('женщина', text)
+        self.assertNotIn('Мама', text)
+        self.assertIn('О кандидате: Алматы, ожидает 300 000 ₸', text)
+        job = next(line for line in text.split('\n') if line.startswith('- Оператор, ТОО ('))
+        self.assertEqual(len(job.split('): ', 1)[1]), 160)          # описание — до 160 знаков
+        self.assertIn('33 лет', hh_base.candidate_text(snippet))                          # балл — как раньше
+        brief = hh_base.candidate_text(snippet, None, personal=False, jobs_max=4)
+        self.assertEqual(brief.count('- Оператор, ТОО'), 4)
+        self.assertIn('Отметка 3 · балл ИИ не ставился → подходит (взят в работу)',
+                      hh_base.example_text(3, {'rating': 'fit', 'rating_source': 'take', 'snippet': snippet}))
+        self.assertIn('→ не подходит (причина не указана)',
+                      hh_base.example_text(1, {'rating': 'unfit', 'rating_score': 80, 'rating_reasons': [], 'snippet': snippet}))
+
+        day = lambda d, **counts: dict({'day': d, 'found': 0, 'selected': 0, 'rated': 0, 'fit': 0, 'low_rated': 0,
+                                        'low_fit': 0}, **counts)
+        series, step = hh_base.stats_series([day(date(2026, 11, 26), found=40, selected=10, rated=8, fit=6),
+                                             day(date(2026, 11, 28), found=5, rated=2, fit=2, low_rated=3, low_fit=1)],
+                                            date(2026, 11, 25), date(2026, 11, 28))
+        self.assertEqual(step, 'day')
+        # С первого дня, когда что-то нашлось (25.11 пуст — не показывается), пропуски внутри — нулями.
+        self.assertEqual([(b['day'], b['rated'], b['fit'], b['relevance']) for b in series], [
+            (date(2026, 11, 26), 8, 6, 75.0), (date(2026, 11, 27), 0, 0, None), (date(2026, 11, 28), 2, 2, 100.0)])
+        # Всё время — с первого дня данных; больше 45 дней — неделями с понедельника.
+        series, step = hh_base.stats_series([day(date(2026, 10, 1), rated=4, fit=1), day(date(2026, 10, 3), rated=4, fit=3),
+                                             day(date(2026, 11, 30), rated=1, fit=1)], None, date(2026, 12, 1))
+        self.assertEqual(step, 'week')
+        self.assertEqual((series[0]['day'], series[0]['days'], series[0]['rated'], series[0]['relevance']),
+                         (date(2026, 9, 28), 7, 8, 50.0))
+        self.assertEqual((series[-1]['day'], series[-1]['rated']), (date(2026, 11, 30), 1))
+        self.assertEqual(hh_base.stats_series([], None, date(2026, 12, 1))[0][0]['day'], date(2026, 12, 1))
 
 
 if __name__ == '__main__':

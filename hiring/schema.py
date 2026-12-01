@@ -674,6 +674,51 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_hh_tasks_due ON hiring_hh_tasks (priority, id) WHERE done_at IS NULL",
     "CREATE INDEX IF NOT EXISTS idx_hiring_hh_tasks_created ON hiring_hh_tasks (created_at)",
 
+    # Оценка рекрутера (задача IC-5, 01.12.2026, hiring/hh_base.py): «Подходит» / «Не подходит» с причиной — по строке
+    # «вакансия, резюме». rating: fit | unfit; reasons — коды hh_base.FEEDBACK_REASONS; rating_score/basis — балл бота
+    # в момент оценки (по нему считается релевантность отбора, балл в строке потом может смениться); source —
+    # hh_base.RATING_SOURCES. Решения до IC-5 («взяли», «Не подходит» без причин) — legacy, их проставляет сторож.
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating VARCHAR(8)",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_reasons JSONB",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_comment TEXT",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_by INTEGER",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_by_name VARCHAR(200)",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_at TIMESTAMP",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_score SMALLINT",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_basis VARCHAR(8)",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rating_source VARCHAR(8)",
+    # Уточнения поменялись — верх «Новых» оценивается заново (hh_base.RESCORE_TOP): строка ждёт нового балла, а старый
+    # пока виден — карточка не прыгает в конец списка.
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS rescore BOOLEAN NOT NULL DEFAULT FALSE",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_hh_resumes_rating ON hiring_hh_resumes (hh_vacancy_id, rating_at) "
+    "WHERE rating IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_hh_resumes_found ON hiring_hh_resumes (hh_vacancy_id, found_at)",
+    # Дообучение вакансии: уточнения к портрету от ИИ по оценкам рекрутеров (lessons — [{kind, text, support}]), их номер
+    # (lessons_version — растёт при каждом обновлении и правке руководителя), когда и по скольким отметкам (lessons_meta),
+    # убранные руководителем (lessons_blocked — ИИ их больше не предлагает), learning_at — вакансию учит один процесс.
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS lessons JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS lessons_version INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS lessons_at TIMESTAMP",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS lessons_meta JSONB",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS lessons_blocked JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS learning_at TIMESTAMP",
+    # История уточнений: каждая версия целиком — кто и почему поменял (auto — ИИ сам, manual — «Обновить сейчас», edit —
+    # руководитель убрал уточнение), чтобы было видно, после чего менялась релевантность.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_hh_lessons_log (
+        id               SERIAL PRIMARY KEY,
+        hh_vacancy_id    BIGINT NOT NULL,
+        version          INTEGER NOT NULL,
+        kind             VARCHAR(8) NOT NULL,
+        lessons          JSONB NOT NULL,
+        meta             JSONB,
+        created_by       INTEGER,
+        created_by_name  VARCHAR(200),
+        created_at       TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_hh_lessons_log_vacancy ON hiring_hh_lessons_log (hh_vacancy_id, created_at)",
+
     # Отчёт за день (HR-3, hiring/day_report.py): «Другая работа» — текст рекрутера за день о том, что не касается
     # кандидатов (владелец 23.11.2026: поле под таблицей, цифры таблицы руками не правятся). Одна запись на человека и
     # день; пустой текст — записи нет.
@@ -771,13 +816,15 @@ LIVE_TRIGGERS = (
 # потому что пару рекрутеров могут брать в работу то что другой уже взял»): кандидата взяли, вернули, отметили «Не
 # подходит», пришли балл ИИ, резюме или контакты; поиск вакансии включили, он начался или кончился — тычок NOTIFY
 # hiring_hh_base с номером вакансии hh (hiring/wa_live.py). Только номер вакансии: ни имён, ни хешей резюме. Отметки
-# «взят на оценку» (scoring_at) и «снова в выдаче» (seen_at) тычка не шлют; сотня резюме одного поиска — одна транзакция,
+# «взят на оценку» (scoring_at), «снова в выдаче» (seen_at) и «вакансию учат» (learning_at, IC-5) тычка не шлют; новые
+# уточнения и оценка рекрутера — шлют (статистика и список перечитываются); сотня резюме одного поиска — одна транзакция,
 # и одинаковые тычки PostgreSQL сливает в один. Условие — в функции (она пересоздаётся при каждом старте), триггеры
 # заводятся один раз.
 BASE_LIVE_NOTIFY = """
     CREATE OR REPLACE FUNCTION hiring_hh_base_live() RETURNS TRIGGER LANGUAGE plpgsql AS $$
     BEGIN
-        IF TG_OP = 'UPDATE' AND (to_jsonb(OLD) - 'scoring_at' - 'seen_at') = (to_jsonb(NEW) - 'scoring_at' - 'seen_at') THEN
+        IF TG_OP = 'UPDATE' AND (to_jsonb(OLD) - 'scoring_at' - 'seen_at' - 'learning_at')
+                                = (to_jsonb(NEW) - 'scoring_at' - 'seen_at' - 'learning_at') THEN
             RETURN NULL;
         END IF;
         -- Вложенным IF: у других таблиц поля kind нет, и обращение к нему упало бы.

@@ -83,7 +83,7 @@ def _spawn_thread(target, *args):
 
 class HiringService:
     def __init__(self, cursor_factory, *, send_telegram=None, web_app_base_url=None, now=None,
-                 dial_list=None, storage=None, transcriber=None, spawn=None, hh_scorer=None):
+                 dial_list=None, storage=None, transcriber=None, spawn=None, hh_scorer=None, hh_learner=None):
         """dial_list — () -> сервис «Удаленного КЦ» или None: клиент Binotel отдела для истории звонков
         линии рекрутера и ссылки на запись разговора. storage — бакет файлов WhatsApp найма
         (wa_media.Storage), transcriber — (байты, тип) -> расшифровка голосового, spawn — запуск фоновой
@@ -106,8 +106,12 @@ class HiringService:
         self._hh_cond = threading.Condition()
         self._hh_score_lock = threading.Lock()
         self._hh_scheduled_at = None
-        # (вакансия, портрет, [(id, текст резюме)]) -> ({id: балл}, сведения о вызове); по умолчанию — Gemini (hh_ai).
+        # (вакансия, портрет, [(id, текст резюме)], lessons=[уточнения]) -> ({id: балл}, сведения о вызове); по умолчанию —
+        # Gemini (hh_ai). Дообучение по оценкам рекрутеров (задача IC-5): (вакансия, портрет, примеры, уточнения сейчас,
+        # убранные руководителем) -> (уточнения, «что изменилось», сведения о вызове); одна вакансия учится за раз.
         self._hh_scorer = hh_scorer
+        self._hh_learner = hh_learner
+        self._hh_learn_lock = threading.Lock()
 
     def _dial_list_service(self):
         try:
@@ -587,8 +591,15 @@ class HiringService:
     HH_TASKS_RECHECK = 5.0
     HH_DONE_MAX = 50
     HH_SCORE_PER_RUN = 48
-    HH_SCORE_PER_DAY = 600
+    # Предел баллов в сутки — со запасом под оценку заново после новых уточнений (IC-5); её отдельный предел —
+    # HH_RESCORE_PER_DAY, чтобы новые резюме вечером не остались без балла. Балл одного резюме — меньше 0,1 цента.
+    HH_SCORE_PER_DAY = 900
+    HH_RESCORE_PER_DAY = 300
     HH_SCORE_CLAIM = timedelta(minutes=5)
+    # Статистика вакансии: за 7 дней, 30 дней или всё время (0).
+    HH_STATS_PERIODS = (7, 30, 0)
+    # «Обновить сейчас» руководителем — когда отметок хотя бы столько: из двух-трёх правило не вывести.
+    HH_LEARN_MANUAL_MIN = 5
 
     @staticmethod
     def _hh_reader(ctx):
@@ -659,13 +670,20 @@ class HiringService:
                 'can_run_now': enabled and hh_base.run_now_allowed(search, now) and not running.get(key),
                 'counts': counts.get(key) or {'new': 0, 'taking': 0, 'taken': 0, 'rejected': 0, 'strong': 0},
                 'updated_by_name': search.get('updated_by_name'), 'updated_at': search.get('updated_at'),
+                'lessons_count': len(search.get('lessons') or []),
             })
         seen_at = hh.parse_moment(bridge.get('seen_at'))
         return {'vacancies': vacancies, 'can_manage': manage, 'can_take': access.can_take(ctx),
                 'bridge': {'seen_at': seen_at, 'session': bridge.get('session'), 'version': bridge.get('version'),
                            'ready': hh_base.bridge_ready(bridge.get('version')),
                            'silent': bool(seen_at and now - seen_at > rules.hh_silent_after(bridge.get('expect_sec')))},
-                'access_labels': hh_base.ACCESS_LABELS}
+                'access_labels': hh_base.ACCESS_LABELS,
+                # Оценка рекрутера (задача IC-5): есть в ответе — интерфейс показывает «Подходит / Не подходит» с причиной и
+                # статистику; без неё (сервер ещё прежний) — прежняя кнопка «Не подходит».
+                'feedback': {'reasons': [{'code': code, 'label': label} for code, label in hh_base.FEEDBACK_REASONS],
+                             'other': hh_base.OTHER_REASON, 'comment_min': hh_base.COMMENT_MIN,
+                             'comment_max': hh_base.COMMENT_MAX, 'selected_min': hh_base.SELECTED_MIN,
+                             'target': hh_base.RELEVANCE_TARGET}}
 
     def hh_search_save(self, ctx, hh_vacancy_id, payload):
         """Поиск вакансии в базе hh — руководитель (владелец 25.11.2026: «для которой включен такой поиск»): тумблер,
@@ -1017,6 +1035,12 @@ class HiringService:
             'status_at': row.get('status_at'), 'card_id': row.get('card_id'), 'take_outcome': row.get('take_outcome'),
             'contacts_note': row.get('contacts_note'), 'has_full': row.get('resume') is not None,
             'resume_at': row.get('resume_at'), 'found_at': row.get('found_at'),
+            # Оценка рекрутера (задача IC-5): fit | unfit | None, причины кодами (подписи — в feedback обзора), свои слова,
+            # кто и когда; source take — «Подходит» поставило «Взять в работу».
+            'rating': row.get('rating'), 'rating_reasons': row.get('rating_reasons') or [],
+            'rating_comment': row.get('rating_comment'), 'rating_by': row.get('rating_by'),
+            'rating_by_name': row.get('rating_by_name'), 'rating_at': row.get('rating_at'),
+            'rating_source': row.get('rating_source'),
             # Телефон карточки наружу не уходит (в «Новых» видны и чужие карточки) — только признак: номер собран мостом
             # hh/1.4.1–1.5.0 из урезанного показа hh, рекрутер заменяет его номером с hh.
             'known': {key: value for key, value in known.items() if key != 'phone'} if known else None,
@@ -1113,6 +1137,11 @@ class HiringService:
             if others:
                 raise HiringError('HIRING_ALREADY_TAKEN', 'Кандидата уже берёт %s' % (others[0].get('status_by_name') or 'другой рекрутер'), 409)
             queries.hh_resume_status(cursor, row['id'], 'taking', now, by=ctx['user_id'], by_name=ctx['name'])
+            # Берут в работу — по резюме кандидат подходит (задача IC-5): это и есть оценка «Подходит», второй раз её
+            # ставить не нужно. Отмеченный раньше «Подходит» остаётся своим — с комментарием рекрутера.
+            if row.get('rating') != 'fit':
+                queries.hh_resume_rate(cursor, row['id'], 'fit', now, by=ctx['user_id'], by_name=ctx['name'],
+                                          source='take', score=row.get('score'), basis=row.get('score_basis'))
             # Контакты уже открыты в кабинете моста — мост прочитает их сразу. Остальные, и «без списания» тоже, рекрутер
             # открывает на hh сам: пока не открыты, hh показывает урезанный номер «+7 776 622-» (проба 26.11) — сразу
             # смотреть незачем; первая проверка через hh_base.CONTACTS_FIRST_CHECK или раньше, когда рекрутер вернётся во
@@ -1192,7 +1221,9 @@ class HiringService:
         return self._hh_base_item(row, known, full=True)
 
     def hh_base_status(self, ctx, row_id, status):
-        """«Не подходит» (rejected), вернуть в список (new) или отменить «Взять в работу» (тоже new)."""
+        """«Не подходит» (rejected), вернуть в список (new) или отменить «Взять в работу» (тоже new). С IC-5 «Не подходит»
+        с причиной ставит hh_base_rate; сюда приходит вкладка, открытая до неё, — оценка без причины (quick). Вернули в
+        список — оценка снимается, отменили «Взять» — снимается «Подходит», которое поставило само взятие."""
         self._hh_reader(ctx)
         if status not in ('new', 'rejected'):
             raise HiringError('HIRING_BAD_STATUS', 'Такого действия нет')
@@ -1205,19 +1236,250 @@ class HiringService:
                 raise HiringError('HIRING_ALREADY_TAKEN', 'Кандидат уже в воронке — карточку ведут там', 409)
             if row['status'] == 'taking' and row.get('status_by') != ctx['user_id'] and not access.can_manage(ctx):
                 raise _forbidden('Кандидата берёт %s' % (row.get('status_by_name') or 'другой рекрутер'))
-            queries.hh_resume_status(cursor, row['id'], status, now, by=ctx['user_id'], by_name=ctx['name'])
-            if row['status'] == 'taking':
-                task = queries.hh_task_open(cursor, 'resume', resume_hash=row['resume_hash'])
-                if task and task['reason'] == 'contacts':
-                    queries.hh_task_finish(cursor, task['id'], now, 'cancelled')
+            self._hh_set_status(cursor, row, status, ctx, now)
+            if status == 'rejected' and row.get('rating') != 'unfit':
+                queries.hh_resume_rate(cursor, row['id'], 'unfit', now, by=ctx['user_id'], by_name=ctx['name'],
+                                          source='quick', score=row.get('score'), basis=row.get('score_basis'))
+            elif status == 'new' and (row['status'] == 'rejected' or row.get('rating_source') == 'take'):
+                queries.hh_resume_rate(cursor, row['id'], None, now)
             row = queries.hh_resume_get(cursor, row['id'])
             known = self._hh_known(cursor, [row]).get(row['resume_hash'])
         return self._hh_base_item(row, known, full=True)
 
+    @staticmethod
+    def _hh_set_status(cursor, row, status, ctx, now):
+        """Новый статус строки; уходит из «берут» — ожидание контактов на hh снимается."""
+        queries.hh_resume_status(cursor, row['id'], status, now, by=ctx['user_id'], by_name=ctx['name'])
+        if row['status'] == 'taking':
+            task = queries.hh_task_open(cursor, 'resume', resume_hash=row['resume_hash'])
+            if task and task['reason'] == 'contacts':
+                queries.hh_task_finish(cursor, task['id'], now, 'cancelled')
+
+    # ─── Оценка рекрутера и дообучение балла (задача IC-5, 01.12.2026) ───────
+
+    def hh_base_rate(self, ctx, row_id, payload):
+        """«Подходит» / «Не подходит» с причиной (задача IC-5: «Добавить возможность оценки каждого отобранного резюме…
+        Не подходит — с обязательным полем для указания причины отклонения»; владелец 01.12.2026: «лайк и дизлайк с
+        описанием»). «Не подходит» уводит кандидата в «Не подошли» (у «берут» — снимает ожидание контактов); «Подходит»
+        оставляет его на месте, у отклонённого — возвращает в список; пустая оценка снимает отметку, отклонённый
+        возвращается в список. У взятого в работу оценка — «Подходит», дописать к ней можно только комментарий. Оценки
+        копятся по вакансии — по ним бот уточняет критерии отбора (hh_base_learn)."""
+        self._hh_reader(ctx)
+        try:
+            feedback = hh_base.clean_feedback(payload)
+        except hh_base.FeedbackError as exc:
+            raise HiringError('HIRING_HH_BAD_FEEDBACK', str(exc))
+        rating = feedback['rating']
+        now = self._now()
+        with self._cursor() as cursor:
+            row = queries.hh_resume_get(cursor, row_id, lock=True)
+            if not row:
+                raise HiringError('HIRING_NOT_FOUND', 'Резюме не найдено', 404)
+            if row['status'] == 'taking' and row.get('status_by') != ctx['user_id'] and not access.can_manage(ctx):
+                raise _forbidden('Кандидата берёт %s' % (row.get('status_by_name') or 'другой рекрутер'))
+            # Взятого ведут в воронке — у него только «Подходит» (дописать комментарий). У «берут» можно «Не подходит» (как
+            # прежде: ожидание контактов снимается), а снять «Подходит» — только вместе с «Отменить».
+            if (row['status'] == 'taken' and rating != 'fit') or (row['status'] == 'taking' and rating is None):
+                raise HiringError('HIRING_ALREADY_TAKEN', 'Кандидата уже взяли в работу — его ведут в воронке', 409)
+            if rating == 'unfit':
+                if row['status'] in ('new', 'taking'):
+                    self._hh_set_status(cursor, row, 'rejected', ctx, now)
+                source = 'reject'
+            elif rating == 'fit':
+                if row['status'] == 'rejected':
+                    self._hh_set_status(cursor, row, 'new', ctx, now)
+                # Комментарий к «Подходит», которое поставило взятие в работу, — та же оценка, а не новый «лайк».
+                source = 'take' if row['status'] in ('taking', 'taken') and row.get('rating_source') == 'take' else 'like'
+            else:
+                source = None
+                if row['status'] == 'rejected':
+                    self._hh_set_status(cursor, row, 'new', ctx, now)
+            queries.hh_resume_rate(cursor, row['id'], rating, now, reasons=feedback['reasons'],
+                                      comment=feedback['comment'], by=ctx['user_id'], by_name=ctx['name'], source=source,
+                                      score=row.get('score'), basis=row.get('score_basis'))
+            row = queries.hh_resume_get(cursor, row['id'])
+            known = self._hh_known(cursor, [row]).get(row['resume_hash'])
+        return self._hh_base_item(row, known, full=True)
+
+    def hh_base_stats(self, ctx, hh_vacancy_id, days=30):
+        """Статистика вакансии (задача IC-5: «кол-во отобранных, оценённых, подходящих и неподходящих резюме, %
+        релевантности, динамика показателя и основные причины отклонения») — по резюме, найденным за период: найдено,
+        отобрано ботом (балл от hh_base.SELECTED_MIN), оценено рекрутерами, подошли и не подошли, релевантность отбора —
+        подошли ÷ оценено среди отобранных (цель hh_base.RELEVANCE_TARGET), её ход по дням поиска; ниже порога —
+        оценено и «Подходит» (их бот недооценил); причины «Не подходит»; уточнения, которым бот научился, и их история."""
+        self._hh_reader(ctx)
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        days = _int(days)
+        if days not in self.HH_STATS_PERIODS:
+            days = 30
+        now = self._now()
+        since = (now - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0) if days else None
+        with self._cursor() as cursor:
+            search = queries.hh_search_get(cursor, key) or {}
+            raw = queries.hh_feedback_stats(cursor, key, since, hh_base.SELECTED_MIN)
+            history = queries.hh_lessons_log(cursor, key, since)
+            rated_total, _fit_total = queries.hh_feedback_total(cursor, key)
+        series, step = hh_base.stats_series(raw['days'], since.date() if since else None, now.date())
+        totals = {name: sum(int(row[name] or 0) for row in raw['days'])
+                  for name in ('found', 'selected', 'rated', 'fit', 'low_rated', 'low_fit')}
+        meta = search.get('lessons_meta') or {}
+        learning_at = search.get('learning_at')
+        reasons = [{'code': row['reason'], 'label': hh_base.FEEDBACK_REASON_LABELS.get(row['reason'], row['reason']),
+                    'count': int(row['count']), 'selected': int(row['selected'])} for row in raw['reasons']]
+        return {
+            'days': days, 'step': step, 'threshold': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET,
+            'found': totals['found'], 'selected': totals['selected'], 'rated': totals['rated'], 'fit': totals['fit'],
+            'unfit': totals['rated'] - totals['fit'], 'relevance': hh_base.relevance(totals['fit'], totals['rated']),
+            'low_rated': totals['low_rated'], 'low_fit': totals['low_fit'],
+            'series': [{'day': bucket['day'], 'days': bucket['days'], 'selected': bucket['selected'],
+                        'rated': bucket['rated'], 'fit': bucket['fit'], 'unfit': bucket['rated'] - bucket['fit'],
+                        'relevance': bucket['relevance']} for bucket in series],
+            'reasons': reasons, 'worded': raw['worded'], 'unexplained': raw['unexplained'],
+            'lessons': search.get('lessons') or [], 'lessons_version': search.get('lessons_version') or 0,
+            'lessons_at': search.get('lessons_at'), 'lessons_note': meta.get('note'), 'lessons_rated': meta.get('rated'),
+            'learn_error': meta.get('error'),
+            'learning': bool(learning_at and now - learning_at < hh_base.LEARN_STALE),
+            'history': [{'version': row['version'], 'kind': row['kind'], 'count': row['count'], 'at': row['created_at'],
+                         'by': row.get('created_by_name'), 'note': (row.get('meta') or {}).get('note'),
+                         'removed': (row.get('meta') or {}).get('removed')} for row in history],
+            'rated_total': rated_total, 'learn_min': hh_base.LEARN_MIN, 'learn_manual_min': self.HH_LEARN_MANUAL_MIN,
+            'can_manage': access.can_manage(ctx),
+        }
+
+    def hh_base_learn_now(self, ctx, hh_vacancy_id, days=30):
+        """«Обновить сейчас» (руководитель рекрутинга): уточнить критерии по оценкам, не дожидаясь сторожа. → статистика."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Критерии отбора обновляет руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        with self._cursor() as cursor:
+            search = queries.hh_search_get(cursor, key)
+            rated_total, _fit = queries.hh_feedback_total(cursor, key)
+        if not search or not search.get('portrait'):
+            raise HiringError('HIRING_HH_SEARCH_OFF', 'Сначала опишите портрет сотрудника — бот уточняет его', 409)
+        if rated_total < self.HH_LEARN_MANUAL_MIN:
+            raise HiringError('HIRING_HH_FEW_RATINGS', 'Отметок пока %d — нужно хотя бы %d, чтобы было из чего выводить правила'
+                              % (rated_total, self.HH_LEARN_MANUAL_MIN), 409)
+        result = self.hh_base_learn(key, kind='manual', ctx=ctx)
+        if result.get('busy'):
+            raise HiringError('HIRING_HH_LEARNING', 'Бот уже обновляет критерии — через минуту всё будет', 409)
+        if not result.get('ok'):
+            raise HiringError('HIRING_HH_AI', result.get('error') or 'ИИ сейчас недоступен, попробуйте ещё раз', 502)
+        return self.hh_base_stats(ctx, key, days)
+
+    def hh_lessons_remove(self, ctx, hh_vacancy_id, payload):
+        """Руководитель убирает уточнение («так не надо»): оно уходит из запроса балла и в список убранных — ИИ его больше
+        не предложит; верх «Новых» оценивается заново. {"text": "…", "days": 30} → статистика."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Критерии отбора правит руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        payload = payload if isinstance(payload, dict) else {}
+        text = str(payload.get('text') or '').strip()
+        if not text:
+            raise HiringError('HIRING_HH_BAD_LESSON', 'Не указано, какое уточнение убрать')
+        now = self._now()
+        with self._cursor() as cursor:
+            search = queries.hh_search_get(cursor, key, lock=True)
+            if not search:
+                raise HiringError('HIRING_NOT_FOUND', 'Такой вакансии hh нет', 404)
+            kept, removed = hh_base.without_lesson(search.get('lessons') or [], text)
+            if removed is None:
+                raise HiringError('HIRING_NOT_FOUND', 'Этого уточнения уже нет — обновите страницу', 404)
+            blocked = list(search.get('lessons_blocked') or []) + [
+                {'kind': removed['kind'], 'text': removed['text'], 'by': ctx['name'], 'at': now.isoformat(timespec='minutes')}]
+            meta = dict(search.get('lessons_meta') or {}, edited_by=ctx['name'], edited_at=now.isoformat(timespec='minutes'))
+            version = queries.hh_search_lessons_save(cursor, key, kept, search.get('lessons_at') or now, meta=meta,
+                                                     blocked=blocked[-50:], release=False)
+            queries.hh_lessons_log_add(cursor, key, version, 'edit', kept, {'removed': removed['text']}, now,
+                                       by=ctx['user_id'], by_name=ctx['name'])
+            marked = queries.hh_resumes_mark_rescore(cursor, key, hh_base.RESCORE_MIN, hh_base.RESCORE_TOP)
+        if marked:
+            self._spawn(self.hh_base_score_pending)
+        return self.hh_base_stats(ctx, key, payload.get('days'))
+
+    def hh_base_learn(self, hh_vacancy_id, *, kind='auto', ctx=None, learn_fn=None):
+        """Дообучение вакансии (задача IC-5: «на основании обратной связи автоматически корректировать критерии отбора»):
+        ИИ сравнивает оценки рекрутеров со своими баллами и пишет уточнения к портрету — только профессиональные; новые
+        уточнения идут в запрос балла, верх «Новых» оценивается заново. Вакансию учит один процесс; ИИ не ответил —
+        ошибка в lessons_meta, сторож попробует не раньше hh_base.LEARN_GAP. Запросы к базе — короткими транзакциями,
+        ИИ — вне их. → {ok, version, lessons, note, rescore} или {ok: False, error[, busy]}."""
+        learner = learn_fn or self._hh_learner or hh_ai.learn_lessons
+        key = int(hh_vacancy_id)
+        now = self._now()
+        with self._cursor() as cursor:
+            search = queries.hh_search_learning_claim(cursor, key, now, now - hh_base.LEARN_STALE)
+        if search is None:
+            return {'ok': False, 'busy': True, 'error': 'Бот уже обновляет критерии этой вакансии'}
+        try:
+            with self._cursor() as cursor:
+                rows = queries.hh_feedback_examples(cursor, key, hh_base.LEARN_RECENT)
+                rated_total, fit_total = queries.hh_feedback_total(cursor, key)
+            examples = hh_base.pick_examples(rows)
+            lessons, note, meta = learner(search.get('vacancy_name'), search.get('portrait'), examples,
+                                          search.get('lessons') or [], search.get('lessons_blocked') or [])
+        except hh_ai.HhAiError as exc:
+            with self._cursor() as cursor:
+                queries.hh_search_learning_failed(cursor, key, self._now(), str(exc))
+            log.warning('Воронка найма: уточнения отбора вакансии hh %s не обновлены — %s', key, exc)
+            return {'ok': False, 'error': str(exc)}
+        except Exception:  # noqa: BLE001 — вакансию не держать занятой из-за сбоя кода
+            log.exception('Воронка найма: дообучение вакансии hh %s упало', key)
+            with self._cursor() as cursor:
+                queries.hh_search_learning_failed(cursor, key, self._now(), 'внутренняя ошибка')
+            return {'ok': False, 'error': 'Не получилось обновить критерии — ошибка записана в журнал'}
+        info = {'kind': kind, 'note': note, 'rated': rated_total, 'fit': fit_total, 'unfit': rated_total - fit_total,
+                'examples': len(examples), 'model': (meta or {}).get('model'), 'ms': (meta or {}).get('ms'),
+                'tokens_in': (meta or {}).get('tokens_in'), 'tokens_out': (meta or {}).get('tokens_out')}
+        saved_at = self._now()
+        with self._cursor() as cursor:
+            fresh = queries.hh_search_get(cursor, key, lock=True) or {}
+            # Руководитель мог убрать уточнение, пока ИИ думал: убранное не возвращается.
+            lessons = hh_base.clean_lessons(lessons, fresh.get('lessons_blocked') or [])
+            before = [(item.get('kind'), item.get('text')) for item in fresh.get('lessons') or []]
+            changed = [(item['kind'], item['text']) for item in lessons] != before
+            # Уточнения — по оценкам на момент чтения (now — взяли вакансию): оценки, пришедшие, пока ИИ думал, — новые.
+            version = queries.hh_search_lessons_save(cursor, key, lessons, now, meta=info, bump=changed)
+            marked = 0
+            if changed:
+                queries.hh_lessons_log_add(cursor, key, version, kind, lessons, info, saved_at,
+                                           by=(ctx or {}).get('user_id'), by_name=(ctx or {}).get('name'))
+                marked = queries.hh_resumes_mark_rescore(cursor, key, hh_base.RESCORE_MIN, hh_base.RESCORE_TOP)
+        log.info('Воронка найма: уточнения отбора вакансии hh %s — %d (по %d оценкам, %s)%s', key, len(lessons), rated_total,
+                 kind, ', заново оценим %d' % marked if marked else ', без изменений' if not changed else '')
+        if marked:
+            self._spawn(self.hh_base_score_pending)
+        return {'ok': True, 'version': version, 'lessons': lessons, 'note': note, 'rescore': marked, 'changed': changed}
+
+    def hh_base_learn_due(self):
+        """Сторож дообучения (раз в 5 минут, своим потоком): решения до IC-5 и из старых вкладок — оценками; вакансии с
+        включённым поиском, где набрались новые оценки, — учить (hh_base.learn_due). → сколько вакансий обучено."""
+        if not self._hh_learn_lock.acquire(blocking=False):
+            return 0
+        try:
+            now = self._now()
+            with self._cursor() as cursor:
+                filled = queries.hh_feedback_backfill(cursor)
+                counts = queries.hh_feedback_counts(cursor)
+            if filled:
+                log.info('Воронка найма: решения по базе hh без оценки — оценками: %d', filled)
+            learned = 0
+            for row in counts:
+                meta = row.get('lessons_meta') or {}
+                try:
+                    failed_at = _parse_moment(meta.get('failed_at')) if meta.get('error') else None
+                except HiringError:
+                    failed_at = None
+                if hh_base.learn_due(int(row['rated_total']), int(row['rated_new']), row.get('lessons_at'), failed_at, now):
+                    learned += 1 if self.hh_base_learn(row['hh_vacancy_id']).get('ok') else 0
+            return learned
+        finally:
+            self._hh_learn_lock.release()
+
     def hh_base_sweep(self):
         """Сторож моста (раз в 5 минут): резюме без балла — балл ИИ своим потоком (ИИ отвечает до минуты, задачи
-        планировщика ждать его не должны)."""
+        планировщика ждать его не должны); вакансии, где набрались оценки рекрутеров, — дообучение (IC-5), тоже своим
+        потоком."""
         self._spawn(self.hh_base_score_pending)
+        self._spawn(self.hh_base_learn_due)
 
     def hh_base_score_pending(self, limit=None, score_fn=None):
         """Балл ИИ найденным резюме по портрету вакансии (владелец 25.11.2026: «чтобы ИИ могла по портрету сотрудника
@@ -1237,8 +1499,11 @@ class HiringService:
                     if int(cursor.fetchone()[0]) >= self.HH_SCORE_PER_DAY:
                         log.warning('Воронка найма: балл ИИ базы hh — дневной предел %d исчерпан', self.HH_SCORE_PER_DAY)
                         break
+                    # Оценка заново после новых уточнений — своим пределом: новые резюме без балла не остаются.
+                    rescore = queries.hh_rescored_since(cursor, midnight) < self.HH_RESCORE_PER_DAY
                     # Взять на оценку — с отметкой: другие копии портала (в облаке их несколько) эти строки пропустят.
-                    rows = queries.hh_resumes_claim_for_score(cursor, hh_ai.BATCH * 3, now, now - self.HH_SCORE_CLAIM)
+                    rows = queries.hh_resumes_claim_for_score(cursor, hh_ai.BATCH * 3, now, now - self.HH_SCORE_CLAIM,
+                                                              rescore=rescore)
                 if not rows:
                     break
                 # Пачки — по одной вакансии (портрет в запросе один на пачку), не больше hh_ai.BATCH.
@@ -1252,7 +1517,9 @@ class HiringService:
                 for number, batch in enumerate(batches):
                     candidates = [(str(row['id']), hh_base.candidate_text(row['snippet'], row['resume'])) for row in batch]
                     try:
-                        results, meta = scorer(batch[0]['vacancy_name'], batch[0]['portrait'], candidates)
+                        # Уточнения рекрутеров к портрету (IC-5) — следом за ним, одни на пачку: она из одной вакансии.
+                        results, meta = scorer(batch[0]['vacancy_name'], batch[0]['portrait'], candidates,
+                                               lessons=batch[0].get('lessons') or [])
                     except hh_ai.HhAiError as exc:
                         with self._cursor() as cursor:
                             queries.hh_resume_score_failed(cursor, [row['id'] for row in batch], str(exc))
@@ -1268,8 +1535,10 @@ class HiringService:
                             if not result:
                                 missed.append(row['id'])
                                 continue
+                            # lv — номер уточнений, с которыми поставлен балл; again — оценка заново после их смены.
                             data = dict(result, model=meta.get('model'), ms=meta.get('ms'), batch=len(batch),
-                                        tokens_in=meta.get('tokens_in'), tokens_out=meta.get('tokens_out'))
+                                        tokens_in=meta.get('tokens_in'), tokens_out=meta.get('tokens_out'),
+                                        lv=int(row.get('lessons_version') or 0), again=bool(row.get('again')))
                             queries.hh_resume_scored(cursor, row['id'], result['score'],
                                                      'full' if row['resume'] else 'snippet', data, now)
                         if missed:

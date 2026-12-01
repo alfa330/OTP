@@ -5,12 +5,14 @@ import {
 } from '../ui/ios';
 import { copyText } from '../call_qa/evalLink';
 import { runSseStream } from '../common/sseClient';
+import { RateDialog, RatingButtons } from './BaseRating';
+import BaseStats from './BaseStats';
 import { HhResume } from './HhResume';
 import { Empty, Loading, Notice } from './hiringUi';
 import {
     errorOf, hhAddKeywords, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
-    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhMoney, hhResumeLink, hhSearchBody, hhUpdatedLabel, initials, longTime,
-    plural,
+    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhSearchBody,
+    hhUpdatedLabel, initials, longTime, plural,
 } from './hiringMeta';
 
 const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контактами';
@@ -28,6 +30,12 @@ const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контак�
  *
  * У каждого резюме своя ссылка (владелец 26.11.2026): открытое окно — в адресе ?view=hiring&hh_resume=<номер>
  * (метку ведёт HiringView), кнопка «Ссылка» в шапке окна копирует её для коллеги.
+ *
+ * Оценка рекрутера (задача IC-5, 01.12.2026; владелец: «лайк и дизлайк с описанием… бот все ещё иногда может давать
+ * высокий балл не подходящим кандидатам»): на карточке и в окне — «Подходит» и «Не подходит» с обязательной причиной
+ * (BaseRating.jsx); «Взять в работу» — тоже «Подходит». По оценкам бот сам уточняет критерии отбора, а сегмент
+ * «Статистика» (BaseStats.jsx) показывает релевантность отбора, её ход, причины и то, чему бот научился. Сервер без
+ * оценок (feedback нет в обзоре) — прежняя кнопка «Не подходит» без причины.
  *
  * В реальном времени (владелец 26.11.2026: «то что берут в работу и т.д другие операции были в реальном времени потому
  * что пару рекрутеров могут брать в работу то что другой уже взял»): живой канал /hh/base/stream (hiring/wa_live.py)
@@ -292,16 +300,18 @@ const FactRow = ({ label, children }) => (
    фото слева, имя ссылкой (у закрытых hh его прячет — «Имя скрыто»), должность, «26 лет • Обновлено вчера», зарплата,
    зелёные метки; строки «Опыт», «Последнее место работы», «Где живёт», вывод ИИ; внизу — действия, как «Открыть
    контакты» на hh: «Взять в работу» и «Не подходит». Щелчок по карточке — окно резюме. */
-const ResumeCard = ({ api, item, meId, caps, busy, onOpen, onTake, onReject }) => {
+const ResumeCard = ({ api, item, meId, caps, busy, feedback, onOpen, onTake, onReject, onLike }) => {
     const name = hhBaseName(item);
     const tags = hhBaseTags(item);
     const lastJob = hhBaseLastJob(item);
     const inFunnel = Boolean(item.known && !item.known.is_closed);
     // Точка состояния — только когда есть что сказать (берут, взят, уже в воронке, не подошёл): у нового «ищет работу» и
     // «контакты без списания» уже стоят метками выше.
+    // У отклонённого с оценкой (IC-5) «Не подошёл» уже сказано строкой «Почему не подходит» — точка не дублирует.
+    const rated = Boolean(feedback && item.status === 'rejected' && item.rating);
     const state = item.card_phone_suspect
         ? { tone: 'red', text: 'Номер в карточке неверный — откройте и вставьте номер с hh' }
-        : (item.status !== 'new' || inFunnel ? hhBaseState(item, meId) : null);
+        : ((item.status !== 'new' || inFunnel) && !rated ? hhBaseState(item, meId) : null);
     const canTake = item.status === 'new' && caps.take && !inFunnel;
     const experience = item.experience_text === 'без опыта' ? 'Без опыта' : item.experience_text;
     const canReject = hhBaseCanReject(item, meId, caps.manage);
@@ -355,6 +365,13 @@ const ResumeCard = ({ api, item, meId, caps, busy, onOpen, onTake, onReject }) =
                 )}
                 {item.area && <FactRow label="Где живёт">{item.area}</FactRow>}
                 {item.verdict && <FactRow label="Балл ИИ">{item.verdict}</FactRow>}
+                {feedback && item.status === 'rejected' && item.rating === 'unfit' && (
+                    <FactRow label="Почему не подходит">
+                        <div>{hhRatingReasons(item, feedback) || (item.rating_comment ? '' : 'Причина не указана')}</div>
+                        {item.rating_comment && <div className="text-slate-600">«{item.rating_comment}»</div>}
+                        {item.rating_by_name && <div className="text-[12px] text-slate-400">{item.rating_by_name}</div>}
+                    </FactRow>
+                )}
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
                 {canTake && (
@@ -363,7 +380,10 @@ const ResumeCard = ({ api, item, meId, caps, busy, onOpen, onTake, onReject }) =
                         Взять в работу
                     </button>
                 )}
-                {canReject && (
+                {feedback ? (
+                    <RatingButtons item={item} meId={meId} busy={busy} canLike={item.status === 'new'} canReject={canReject}
+                                   onLike={onLike} onReject={onReject} />
+                ) : canReject && (
                     <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onReject(item); }}
                             className="rounded-xl bg-slate-100 px-4 py-2.5 text-[14px] font-medium text-slate-800 transition hover:bg-slate-200 disabled:opacity-60">
                         Не подходит
@@ -390,7 +410,8 @@ const Points = ({ items, tone }) => (items?.length ? (
     </ul>
 ) : null);
 
-const ResumeSheet = ({ api, toast, id, meId, caps, onClose, onChanged, onOpenCard, onLoaded, refreshKey = 0 }) => {
+const ResumeSheet = ({ api, toast, id, meId, caps, feedback, onRate, onLike, onClose, onChanged, onOpenCard, onLoaded,
+    refreshKey = 0 }) => {
     const [item, setItem] = useState(null);
     const [loadError, setLoadError] = useState('');
     const [busy, setBusy] = useState(false);
@@ -526,8 +547,15 @@ const ResumeSheet = ({ api, toast, id, meId, caps, onClose, onChanged, onOpenCar
                 Открыть карточку{cardNo ? ` №${cardNo}` : ''}
             </button>);
         }
-        // «Не подходит» — и у того, кого сам берёшь (владелец 26.11.2026): ожидание контактов тогда снимается.
-        if (hhBaseCanReject(item, meId, caps.manage)) {
+        // «Не подходит» — и у того, кого сам берёшь (владелец 26.11.2026): ожидание контактов тогда снимается. С оценками
+        // (IC-5) — «Подходит» и «Не подходит» с причиной, как на карточке.
+        if (feedback) {
+            buttons.push(
+                <RatingButtons key="rate" item={item} meId={meId} busy={busy} canLike={item.status === 'new'}
+                               canReject={hhBaseCanReject(item, meId, caps.manage)} onLike={onLike}
+                               onReject={(target) => onRate(target, 'unfit')} />,
+            );
+        } else if (hhBaseCanReject(item, meId, caps.manage)) {
             buttons.push(<button key="reject" type="button" className={iosBtnSecondary} disabled={busy} onClick={() => setStatus('rejected')}>Не подходит</button>);
         }
         if (item.status === 'rejected' || (item.status === 'taking' && (mineTaking || caps.manage))) {
@@ -567,6 +595,25 @@ const ResumeSheet = ({ api, toast, id, meId, caps, onClose, onChanged, onOpenCar
                             )}
                         </div>
                     </div>
+                    {/* Оценка рекрутера (IC-5): кто и что отметил; «Не подходит» — изменить причину, «Подходит» — дописать
+                        комментарий (бот учтёт и его). */}
+                    {feedback && item.rating && (
+                        <div className="grid items-start gap-3 rounded-2xl px-4 py-3 ring-1 ring-slate-200/70"
+                             style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                            <div className="min-w-0 space-y-1 text-[13px] leading-snug">
+                                <div className={`font-medium ${item.rating === 'fit' ? 'text-emerald-700' : 'text-slate-900'}`}>
+                                    {hhRatingLine(item, feedback)}
+                                </div>
+                                {item.rating_comment && <div className="text-slate-600">«{item.rating_comment}»</div>}
+                                {item.rating_at && <div className="text-[11.5px] text-slate-400">{longTime(item.rating_at)}</div>}
+                            </div>
+                            {(item.rating === 'fit' || item.status === 'rejected') && (
+                                <button type="button" className={iosBtnGhost} onClick={() => onRate(item, item.rating)}>
+                                    {item.rating === 'unfit' || item.rating_comment ? 'Изменить' : 'Комментарий'}
+                                </button>
+                            )}
+                        </div>
+                    )}
                     {/* Номер с hh (владелец 26.11.2026: «в хед хантере указан один номер а в карточки передается другой»):
                         открытый рекрутером под своей учёткой hh номер мост не видит — рекрутер вставляет его сам. */}
                     {(mineTaking || (item.status === 'taking' && caps.manage)) && (
@@ -601,7 +648,7 @@ const ResumeSheet = ({ api, toast, id, meId, caps, onClose, onChanged, onOpenCar
                     {/* Ждём контакты — всё сказано выше: ни точки состояния, ни строки «обновляем», ни «контакты закрыты». */}
                     {!mineTaking && (
                         <>
-                            <StateDot state={hhBaseState(item, meId)} />
+                            {!(feedback && item.status === 'rejected' && item.rating) && <StateDot state={hhBaseState(item, meId)} />}
                             <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[12px] text-slate-500">
                                 <span className="inline-flex items-center gap-1.5">
                                     {item.refreshing
@@ -765,9 +812,10 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     const current = shown.find((item) => item.hh_vacancy_id === vacancyId) || shown[0] || null;
     const currentId = current?.hh_vacancy_id || null;
 
-    // quiet — перечитывание по тычку или опросу: сбой не показывается всплывашкой каждые 10 секунд.
+    // quiet — перечитывание по тычку или опросу: сбой не показывается всплывашкой каждые 10 секунд. В «Статистике» списка
+    // нет — и запрашивать его незачем.
     const loadList = useCallback((quiet) => {
-        if (!currentId) return Promise.resolve();
+        if (!currentId || view === 'stats') return Promise.resolve();
         const seq = ++listSeq.current;
         return api.get(`/hh/base/${currentId}/resumes`, { view, order, page })
             .then(({ data }) => { if (seq === listSeq.current) setList(data); })
@@ -847,7 +895,34 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
             .catch((error) => toast(errorOf(error, 'Не получилось взять в работу'), 'error'))
             .finally(() => { setCardBusy(null); changed(); });
     };
+    // Оценка рекрутера (IC-5): «Не подходит» — окном с причиной, «Подходит» — одним нажатием (повторное снимает),
+    // комментарий к «Подходит» — окном из резюме. Сервер без оценок — прежний «Не подходит» без причины.
+    const feedback = overview?.feedback || null;
+    const [rateTarget, setRateTarget] = useState(null);
+    const askRate = useCallback((item, mode) => setRateTarget({ item, mode }), []);
+    const afterRate = useCallback(() => { changed(); setSheetKey((n) => n + 1); }, [changed]);
+    const submitRate = (body) => api.post(`/hh/base/resume/${rateTarget.item.id}/rate`, body)
+        .then(() => {
+            toast(body.rating === 'unfit' ? 'Отмечен «Не подходит» — бот учтёт причину' : 'Комментарий сохранён — бот его учтёт',
+                  'success');
+            afterRate();
+        })
+        .catch((error) => {
+            toast(errorOf(error, 'Оценка не сохранилась'), 'error');
+            throw error;
+        });
+    const likeItem = (item) => {
+        if (cardBusy) return;
+        setCardBusy(item.id);
+        api.post(`/hh/base/resume/${item.id}/rate`, { rating: item.rating === 'fit' ? null : 'fit' })
+            .catch((error) => toast(errorOf(error, 'Оценка не сохранилась'), 'error'))
+            .finally(() => { setCardBusy(null); afterRate(); });
+    };
     const rejectFromCard = (item) => {
+        if (feedback) {
+            askRate(item, 'unfit');
+            return;
+        }
         if (cardBusy) return;
         setCardBusy(item.id);
         api.post(`/hh/base/resume/${item.id}/status`, { status: 'rejected' })
@@ -877,6 +952,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
         const count = option.value === 'new' ? (counts.new || 0) + (counts.taking || 0) : (counts[option.value] || 0);
         return { value: option.value, label: count ? `${option.label} ${count}` : option.label };
     });
+    if (feedback) viewOptions.push({ value: 'stats', label: 'Статистика' });
+    const stats = view === 'stats' && Boolean(feedback);
     const items = list?.items || [];
     return (
         <div className="space-y-4">
@@ -906,9 +983,12 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                 <>
                     <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex flex-wrap items-center gap-2">
-                            <IosSegmented value={view} onChange={(value) => { setView(value); setPage(1); }} options={viewOptions} ariaLabel="Кандидаты" />
-                            <IosSegmented value={order} onChange={(value) => { setOrder(value); setPage(1); }}
-                                          options={view === 'taken' ? TAKEN_ORDERS : ORDERS} size="sm" ariaLabel="Порядок" />
+                            <IosSegmented value={stats ? 'stats' : view} onChange={(value) => { setView(value); setPage(1); }}
+                                          options={viewOptions} ariaLabel="Кандидаты" />
+                            {!stats && (
+                                <IosSegmented value={order} onChange={(value) => { setOrder(value); setPage(1); }}
+                                              options={view === 'taken' ? TAKEN_ORDERS : ORDERS} size="sm" ariaLabel="Порядок" />
+                            )}
                         </div>
                         <div className="flex flex-wrap items-center justify-end gap-2">
                             <span className="text-[12.5px] text-slate-500">{hhBaseSearchLine(current)}</span>
@@ -925,20 +1005,22 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                             )}
                         </div>
                     </div>
-                    {list === null ? <Loading text="Загружаем кандидатов…" /> : items.length === 0 ? (
-                        <Empty>{view === 'new'
-                            ? (current.running ? 'Ищем на hh — первые резюме появятся через минуту-две' : 'Новых кандидатов нет')
-                            : view === 'taken' ? 'Из базы ещё никого не взяли' : 'Пусто'}</Empty>
-                    ) : (
-                        // Одной колонкой, как выдача hh.
-                        <div className="max-w-5xl space-y-3">
-                            {items.map((item) => (
-                                <ResumeCard key={item.id} api={api} item={item} meId={meId} caps={caps} busy={cardBusy === item.id}
-                                            onOpen={onOpenId} onTake={takeFromCard} onReject={rejectFromCard} />
-                            ))}
-                        </div>
-                    )}
-                    {list && list.pages > 1 && (
+                    {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey} />
+                        : list === null ? <Loading text="Загружаем кандидатов…" /> : items.length === 0 ? (
+                            <Empty>{view === 'new'
+                                ? (current.running ? 'Ищем на hh — первые резюме появятся через минуту-две' : 'Новых кандидатов нет')
+                                : view === 'taken' ? 'Из базы ещё никого не взяли' : 'Пусто'}</Empty>
+                        ) : (
+                            // Одной колонкой, как выдача hh.
+                            <div className="max-w-5xl space-y-3">
+                                {items.map((item) => (
+                                    <ResumeCard key={item.id} api={api} item={item} meId={meId} caps={caps} busy={cardBusy === item.id}
+                                                feedback={feedback} onOpen={onOpenId} onTake={takeFromCard} onReject={rejectFromCard}
+                                                onLike={likeItem} />
+                                ))}
+                            </div>
+                        )}
+                    {!stats && list && list.pages > 1 && (
                         <IosPager page={list.page} pageCount={list.pages} total={list.total}
                                   from={(list.page - 1) * PAGE_SIZE + 1} to={Math.min(list.total, list.page * PAGE_SIZE)}
                                   onPage={setPage} unit="резюме" />
@@ -946,8 +1028,11 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                 </>
             )}
 
-            <ResumeSheet api={api} toast={toast} id={openId} meId={meId} caps={caps} onClose={() => onOpenId(null)}
-                         onChanged={changed} onOpenCard={onOpenCard} onLoaded={resumeLoaded} refreshKey={sheetKey} />
+            <ResumeSheet api={api} toast={toast} id={openId} meId={meId} caps={caps} feedback={feedback} onRate={askRate}
+                         onLike={likeItem} onClose={() => onOpenId(null)} onChanged={changed} onOpenCard={onOpenCard}
+                         onLoaded={resumeLoaded} refreshKey={sheetKey} />
+            <RateDialog open={Boolean(rateTarget)} mode={rateTarget?.mode} item={rateTarget?.item} feedback={feedback}
+                        onClose={() => setRateTarget(null)} onSubmit={submitRate} />
             <SearchSettings api={api} toast={toast} target={settings} vacancies={vacancies} onClose={() => setSettings(null)}
                             onSaved={(data, savedId) => { setOverview(data); setSettings(null); choose(savedId); loadList(); }} />
         </div>

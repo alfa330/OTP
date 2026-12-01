@@ -437,6 +437,80 @@ export const hhSearchBody = ({ enabled, portrait, keywords }) => ({
     keywords: hhAddKeywords([], (keywords || []).join('\n')),
 });
 
+/* ── Оценка рекрутера и дообучение балла (задача IC-5, 01.12.2026) ──
+   «Подходит» / «Не подходит» с обязательной причиной (из списка или своими словами, «Другое» — только словами); по
+   оценкам бот уточняет критерии отбора. Справочник причин и пороги приходят с сервера (feedback в обзоре «Базы hh»):
+   его нет — сервер ещё прежний, и вкладка показывает прежнюю кнопку «Не подходит». */
+
+/** Чего не хватает отметке «Не подходит»: '' — можно сохранять. */
+export const hhRatingIssue = ({ reasons = [], comment = '' } = {}, feedback = {}) => {
+    const words = String(comment || '').trim();
+    const enough = words.length >= (feedback.comment_min || 5);
+    if ((reasons || []).includes(feedback.other || 'other') && !enough) return 'Напишите причину своими словами';
+    if (!(reasons || []).length && !enough) return 'Выберите причину или напишите её своими словами';
+    return '';
+};
+
+/** Тело оценки для сервера: {rating, reasons, comment}; у «Подходит» причин не бывает. */
+export const hhRatingBody = (rating, reasons = [], comment = '') => ({
+    rating: rating || null,
+    reasons: rating === 'unfit' ? [...new Set(reasons || [])] : [],
+    comment: String(comment || '').trim() || null,
+});
+
+/** Причины оценки словами в порядке справочника («Другое» — последним): «Опыт не по профилю, Ожидания по зарплате
+ *  выше»; неизвестный код — пропускается. */
+export const hhRatingReasons = (item, feedback) => {
+    const picked = new Set(item?.rating_reasons || []);
+    return (feedback?.reasons || []).filter((reason) => picked.has(reason.code)).map((reason) => reason.label).join(', ');
+};
+
+/** Подпись оценки: «Не подходит: Опыт не по профилю — Айсулу» / «Подходит — взят в работу». */
+export const hhRatingLine = (item, feedback) => {
+    if (!item?.rating) return '';
+    if (item.rating === 'fit') {
+        return ['Подходит', item.rating_source === 'take' ? 'взят в работу' : item.rating_by_name].filter(Boolean).join(' — ');
+    }
+    const reasons = hhRatingReasons(item, feedback);
+    const head = reasons ? `Не подходит: ${reasons}` : (item.rating_source === 'legacy' || item.rating_source === 'quick'
+        ? 'Не подходит, причина не указана' : 'Не подходит');
+    return [head, item.rating_by_name].filter(Boolean).join(' — ');
+};
+
+/** Процент релевантности: «49%», «94,5%»; нет оценок — «—». */
+export const hhPercent = (value) => {
+    if (value == null || !Number.isFinite(Number(value))) return '—';
+    const rounded = Math.round(Number(value) * 10) / 10;
+    return `${String(rounded).replace('.', ',')}%`;
+};
+
+/** Цвет релевантности: цель достигнута — зелёный, ниже — янтарный (ждёт внимания), оценок нет — без цвета. */
+export const hhRelevanceTone = (value, target = 95) => {
+    if (value == null) return undefined;
+    return Number(value) >= Number(target) ? 'green' : 'amber';
+};
+
+const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'мая', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+
+/** Ряд статистики для графика: подпись дня («26 ноя») или недели («с 24 ноя»), релевантность и сколько оценено. */
+export const hhStatsChartRows = (series, step = 'day') => (series || []).map((bucket) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(bucket.day || ''));
+    const label = match ? `${Number(match[3])} ${MONTHS_SHORT[Number(match[2]) - 1]}` : String(bucket.day || '');
+    return {
+        day: bucket.day, label: step === 'week' ? `с ${label}` : label, relevance: bucket.relevance ?? null,
+        rated: bucket.rated || 0, fit: bucket.fit || 0, unfit: bucket.unfit ?? Math.max(0, (bucket.rated || 0) - (bucket.fit || 0)),
+        selected: bucket.selected || 0,
+    };
+});
+
+/** Что ждёт дообучение: «Бот начнёт уточнять отбор, когда наберётся 15 отметок (сейчас 4)» или ''. */
+export const hhLearnWait = (stats) => {
+    if (!stats || (stats.lessons || []).length || (stats.rated_total || 0) >= (stats.learn_min || 15)) return '';
+    const need = stats.learn_min || 15;
+    return `Бот начнёт уточнять отбор, когда наберётся ${need} ${plural(need, 'отметка', 'отметки', 'отметок')} `
+        + `(сейчас ${stats.rated_total || 0})`;
+};
+
 /* Своя ссылка у каждого резюме «Базы hh» (владелец 26.11.2026: «чтобы у каждого резюме был свой айди в ссылке»):
    ?view=hiring&hh_resume=<номер> открывает вкладку «База hh» сразу с этим резюме. Метку ставит и снимает раздел
    (HiringView), уход в другой раздел снимает её App.jsx. Права проверяет сервер, как у любого резюме. */

@@ -3536,18 +3536,22 @@ def base_found(n, **extra):
 
 
 class _Scorer:
-    """ИИ-двойник: 90 по краткой карточке, 75 по полному резюме; запоминает, что ему показали."""
+    """ИИ-двойник: 90 по краткой карточке, 75 по полному резюме; запоминает, что ему показали (и уточнения рекрутеров —
+    в lessons_seen). scores — балл резюме по его id строки, если тесту нужен свой."""
 
     def __init__(self):
         self.calls = []
+        self.lessons_seen = []
         self.fail = False
+        self.scores = {}
 
-    def __call__(self, vacancy, portrait, candidates):
+    def __call__(self, vacancy, portrait, candidates, lessons=None):
         self.calls.append((vacancy, portrait, candidates))
+        self.lessons_seen.append(list(lessons or []))
         if self.fail:
             from hiring import hh_ai
             raise hh_ai.HhAiError('ИИ сейчас недоступен')
-        return ({key: {'score': 90 if 'краткая карточка' in text else 75, 'verdict': 'Подходит по опыту',
+        return ({key: {'score': self.scores.get(key, 90 if 'краткая карточка' in text else 75), 'verdict': 'Подходит по опыту',
                        'pros': ['опыт с клиентами'], 'cons': []} for key, text in candidates},
                 {'model': 'gemini-test', 'ms': 5, 'tokens_in': 100, 'tokens_out': 20})
 
@@ -4119,3 +4123,292 @@ def test_hh_base_scoring_claims_rows_across_processes(base):
     with world['db']._get_cursor() as cur:
         cur.execute("SELECT COUNT(*) FROM hiring_hh_resumes WHERE score IS NOT NULL AND scoring_at IS NULL")
         assert cur.fetchone()[0] == 18
+
+
+# ─── Оценка рекрутера и дообучение балла (задача IC-5, 01.12.2026) ───────────────
+
+def rate(world, user, row_id, rating, reasons=(), comment=None):
+    return world['service'].hh_base_rate(ctx_of(world, user), row_id,
+                                         {'rating': rating, 'reasons': list(reasons), 'comment': comment})
+
+
+def base_row(world, row_id):
+    with world['db']._get_cursor() as cur:
+        return queries.hh_resume_get(cur, row_id)
+
+
+def base_ids(world, count):
+    """id строк резюме 1…count по номеру резюме (base_found(n))."""
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT resume_hash, id FROM hiring_hh_resumes WHERE hh_vacancy_id = %s", (int(HH_OPERATOR),))
+        by_hash = dict(cur.fetchall())
+    return [by_hash[base_hash(n)] for n in range(1, count + 1)]
+
+
+def test_hh_base_rating_like_dislike_with_reason(base):
+    """Задача IC-5: «Подходит» и «Не подходит» — с обязательной причиной (из списка или своими словами, «Другое» — только
+    словами); «Не подходит» уводит в «Не подошли», пустая оценка возвращает в список; дописанная причина не сдвигает
+    момент и балл оценки; «Взять в работу» — само «Подходит», отмена взятия его снимает, а свой «Подходит», поставленный
+    раньше, остаётся; у взятого — только «Подходит» с комментарием; вкладка до IC-5 ставит «Не подходит» без причины;
+    чужого «берут» не оценить; фраза ИИ «почему такой балл» (verdict) — на месте."""
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 7)])
+    one, two, three, four, five, six = base_ids(base, 6)
+    service = base['service']
+    overview = service.hh_base_overview(ctx_of(base, REC1))
+    assert [item['code'] for item in overview['feedback']['reasons']][-1] == 'other'
+    assert (overview['feedback']['selected_min'], overview['feedback']['target']) == (70, 95)
+    for payload in ({'rating': 'unfit'}, {'rating': 'unfit', 'reasons': ['other']}, {'rating': 'nope'},
+                    {'rating': 'unfit', 'comment': 'нет'}):
+        with pytest.raises(HiringError) as caught:
+            service.hh_base_rate(ctx_of(base, REC1), one, payload)
+        assert caught.value.code == 'HIRING_HH_BAD_FEEDBACK' and caught.value.status == 400
+    with pytest.raises(HiringError) as caught:
+        rate(base, STRANGER, one, 'fit')
+    assert caught.value.status == 403
+    base['clock'].now = BASE_NOW + timedelta(minutes=5)
+    item = rate(base, REC1, one, 'unfit', ['other_field', 'bogus'], 'Только склад, с клиентами не работал')
+    assert (item['status'], item['rating'], item['rating_reasons'], item['rating_comment'], item['rating_source'],
+            item['rating_by_name'], item['verdict']) == (
+        'rejected', 'unfit', ['other_field'], 'Только склад, с клиентами не работал', 'reject', 'Первый Рекрутер',
+        'Подходит по опыту')
+    # Дописали причину позже — оценка та же: момент и балл оценки прежние, кто правил — последний.
+    base['clock'].now = BASE_NOW + timedelta(hours=2)
+    rate(base, REC2, one, 'unfit', ['other_field', 'salary'])
+    row = base_row(base, one)
+    assert (row['rating_at'], row['rating_score'], row['rating_basis'], row['rating_reasons'], row['rating_by_name'],
+            row['rating_comment']) == (BASE_NOW + timedelta(minutes=5), 90, 'snippet', ['other_field', 'salary'],
+                                       'Второй Рекрутер', None)
+    rejected = service.hh_base_list(ctx_of(base, REC1), HH_OPERATOR, view='rejected')['items']
+    assert [(r['hash'], r['rating_reasons']) for r in rejected] == [(base_hash(1), ['other_field', 'salary'])]
+    # «Подходит» — кандидат остаётся в «Новых»; пустой оценкой — снимается.
+    item = rate(base, REC1, two, 'fit', comment='Хорошая речь')
+    assert (item['status'], item['rating'], item['rating_source'], item['rating_comment']) == (
+        'new', 'fit', 'like', 'Хорошая речь')
+    assert rate(base, REC1, two, None)['rating'] is None
+    # Пустая оценка у отклонённого — назад в список, без оценки.
+    item = rate(base, REC1, one, None)
+    assert (item['status'], item['rating'], item['rating_reasons'], item['rating_at']) == ('new', None, [], None)
+    # «Подходит» отклонённому — тоже назад в список.
+    rate(base, REC1, six, 'unfit', ['salary'])
+    item = rate(base, REC1, six, 'fit')
+    assert (item['status'], item['rating'], item['rating_reasons']) == ('new', 'fit', [])
+    # «Взять в работу» — «Подходит» само.
+    item = service.hh_base_take(ctx_of(base, REC1), three)
+    assert (item['rating'], item['rating_source']) == ('fit', 'take')
+    with pytest.raises(HiringError) as caught:
+        rate(base, REC2, three, 'unfit', ['salary'])                   # чужого «берут» — нельзя
+    assert caught.value.status == 403
+    with pytest.raises(HiringError) as caught:
+        rate(base, REC1, three, None)                                   # снять — только «Отменить»
+    assert caught.value.status == 409
+    item = rate(base, REC1, three, 'fit', comment='Звонила — понравилась')
+    assert (item['rating_source'], item['rating_comment']) == ('take', 'Звонила — понравилась')
+    item = service.hh_base_status(ctx_of(base, REC1), three, 'new')     # «Отменить» — «Подходит» от взятия уходит
+    assert (item['status'], item['rating']) == ('new', None)
+    rate(base, REC1, four, 'fit', comment='Беру')
+    item = service.hh_base_take(ctx_of(base, REC1), four)
+    assert (item['rating'], item['rating_source'], item['rating_comment']) == ('fit', 'like', 'Беру')
+    assert service.hh_base_status(ctx_of(base, REC1), four, 'new')['rating'] == 'fit'   # свой «Подходит» — остаётся
+    # «Не подходит» у своего «берут» — ожидание контактов снимается.
+    service.hh_base_take(ctx_of(base, REC1), four)
+    item = rate(base, REC1, four, 'unfit', ['schedule'])
+    assert (item['status'], item['rating'], item['rating_source']) == ('rejected', 'unfit', 'reject')
+    with base['db']._get_cursor() as cur:
+        assert queries.hh_task_open(cur, 'resume', resume_hash=base_hash(4)) is None
+    # Вкладка до IC-5: «Не подходит» без причины.
+    item = service.hh_base_status(ctx_of(base, REC2), five, 'rejected')
+    assert (item['status'], item['rating'], item['rating_source'], item['rating_reasons']) == (
+        'rejected', 'unfit', 'quick', [])
+    # Взятому (карточка в воронке) — только «Подходит».
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'taken', status_by = %s WHERE id = %s", (REC1, three))
+    with pytest.raises(HiringError) as caught:
+        rate(base, REC1, three, 'unfit', ['salary'])
+    assert caught.value.status == 409
+    assert rate(base, REC1, three, 'fit', comment='В воронке')['rating'] == 'fit'
+
+
+class _Learner:
+    """ИИ-двойник дообучения: отдаёт заданные уточнения как есть (чистит их сервер) и запоминает, что ему показали."""
+
+    def __init__(self, lessons):
+        self.lessons = lessons
+        self.calls = []
+        self.fail = False
+
+    def __call__(self, vacancy, portrait, examples, current, blocked):
+        self.calls.append({'vacancy': vacancy, 'portrait': portrait, 'examples': examples, 'current': current,
+                           'blocked': blocked})
+        if self.fail:
+            from hiring import hh_ai
+            raise hh_ai.HhAiError('ИИ сейчас недоступен')
+        return (list(self.lessons), 'Добавлено правило про склад',
+                {'model': 'gemini-test', 'ms': 7, 'tokens_in': 900, 'tokens_out': 80})
+
+
+STORE = 'Опыт только на складе, без работы с клиентами — не подходит'
+PHONE_SALES = 'Опыт продаж по телефону — подходит'
+
+
+def test_hh_base_learning_from_ratings_rescores_top(base):
+    """Задача IC-5: «На основании обратной связи автоматически корректировать критерии отбора… учитывая только
+    профессиональные требования». Сторож: решения до IC-5 — оценками (взяли — «Подходит», «Не подходит» без причины —
+    legacy); набралось LEARN_MIN — ИИ учится на них (в примерах ни возраста, ни пола), правило о личном не проходит;
+    уточнения идут в запрос балла, верх «Новых» оценивается заново (старый балл виден до нового). Дальше — не чаще
+    LEARN_GAP и только с новыми оценками; руководитель убирает уточнение — ИИ его больше не вернёт; ИИ не ответил —
+    ошибка видна, повтор не раньше LEARN_GAP; рекрутеру «Обновить сейчас» и правка уточнений недоступны."""
+    learner = _Learner([{'kind': 'unfit', 'text': STORE, 'support': 6},
+                        {'kind': 'unfit', 'text': 'Кандидаты старше 45 лет не подходят', 'support': 9},
+                        {'kind': 'fit', 'text': PHONE_SALES, 'support': 3}])
+    service = base['service']
+    service._hh_learner = learner
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 41)])
+    ids = base_ids(base, 40)
+    with base['db']._get_cursor() as cur:
+        # Решения до IC-5: 12 «Не подходит» без причины, 5 взяты в работу; у новых — баллы от 88 вниз по 2.
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'rejected', status_by = %s, status_by_name = 'Первый Рекрутер', "
+                    "status_at = %s WHERE id = ANY(%s)", (REC1, BASE_NOW + timedelta(minutes=30), ids[:12]))
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'taken', status_by = %s, status_at = %s WHERE id = ANY(%s)",
+                    (REC2, BASE_NOW + timedelta(minutes=40), ids[12:17]))
+        for offset, row_id in enumerate(ids[17:]):
+            cur.execute("UPDATE hiring_hh_resumes SET score = %s WHERE id = %s", (88 - 2 * offset, row_id))
+    calls_before = len(base['scorer'].calls)
+    base['clock'].now = BASE_NOW + timedelta(hours=1)
+    service.hh_base_sweep()
+    with base['db']._get_cursor() as cur:
+        cur.execute("SELECT rating, rating_source, COUNT(*), MIN(rating_score) FROM hiring_hh_resumes "
+                    "WHERE rating IS NOT NULL GROUP BY 1, 2 ORDER BY 1")
+        assert cur.fetchall() == [('fit', 'take', 5, 90), ('unfit', 'legacy', 12, 90)]
+    assert len(learner.calls) == 1
+    call = learner.calls[0]
+    assert (call['vacancy'], call['portrait'], call['current'], call['blocked']) == ('Оператор call-центра', PORTRAIT, [], [])
+    assert len(call['examples']) == 17
+    texts = [hh_base.example_text(number, row) for number, row in enumerate(call['examples'], start=1)]
+    assert all('О кандидате: Алматы' in text and 'лет' not in text and 'женщина' not in text for text in texts)
+    assert sum('(причина не указана)' in text for text in texts) == 12
+    with base['db']._get_cursor() as cur:
+        search = queries.hh_search_get(cur, HH_OPERATOR)
+        cur.execute("SELECT version, kind, jsonb_array_length(lessons) FROM hiring_hh_lessons_log")
+        assert cur.fetchall() == [(1, 'auto', 2)]
+    assert [item['text'] for item in search['lessons']] == [STORE, PHONE_SALES]       # о возрасте — не прошло
+    assert (search['lessons_version'], search['lessons_at'], search['learning_at']) == (1, base['clock'].now, None)
+    assert (search['lessons_meta']['rated'], search['lessons_meta']['fit'], search['lessons_meta']['note']) == (
+        17, 5, 'Добавлено правило про склад')
+    # Верх «Новых» (балл от 50, не оценённые) — заново, с уточнениями; ниже 50 — не трогаем.
+    rescored = base['scorer'].calls[calls_before:]
+    assert sum(len(candidates) for _v, _p, candidates in rescored) == 20          # 88, 86 … 50 — двадцать строк из 23
+    assert base['scorer'].lessons_seen[-1] == search['lessons']
+    with base['db']._get_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FILTER (WHERE score_data->>'again' = 'true' AND score_data->>'lv' = '1'), "
+                    "COUNT(*) FILTER (WHERE rescore), COUNT(*) FILTER (WHERE score < 50) "
+                    "FROM hiring_hh_resumes WHERE status = 'new'")
+        assert cur.fetchone() == (20, 0, 3)
+    # Сразу ещё раз — новых оценок нет: не учится.
+    service.hh_base_sweep()
+    assert len(learner.calls) == 1
+    # Руководитель убирает уточнение: рекрутеру нельзя; убранное ИИ больше не вернёт.
+    with pytest.raises(HiringError) as caught:
+        service.hh_lessons_remove(ctx_of(base, REC1), HH_OPERATOR, {'text': STORE})
+    assert caught.value.status == 403
+    stats = service.hh_lessons_remove(ctx_of(base, LEAD_GRANT), HH_OPERATOR, {'text': STORE})
+    assert ([item['text'] for item in stats['lessons']], stats['lessons_version']) == ([PHONE_SALES], 2)
+    assert stats['history'][0]['kind'] == 'edit' and stats['history'][0]['removed'] == STORE
+    with pytest.raises(HiringError) as caught:
+        service.hh_lessons_remove(ctx_of(base, LEAD_GRANT), HH_OPERATOR, {'text': STORE})
+    assert caught.value.status == 404
+    # Новые оценки: учится не раньше LEARN_GAP; ИИ снова предлагает убранное — не проходит, список прежний — версия та же.
+    base['clock'].now += timedelta(minutes=5)
+    for row_id in ids[17:37]:
+        rate(base, REC1, row_id, 'unfit', ['other_field'])
+    base['clock'].now += timedelta(minutes=30)
+    service.hh_base_sweep()
+    assert len(learner.calls) == 1
+    base['clock'].now += hh_base.LEARN_GAP
+    service.hh_base_sweep()
+    assert len(learner.calls) == 2 and learner.calls[1]['blocked'][0]['text'] == STORE
+    assert [item['text'] for item in learner.calls[1]['current']] == [PHONE_SALES]
+    with base['db']._get_cursor() as cur:
+        search = queries.hh_search_get(cur, HH_OPERATOR)
+        cur.execute("SELECT COUNT(*) FROM hiring_hh_lessons_log")
+        assert cur.fetchone()[0] == 2
+    assert ([item['text'] for item in search['lessons']], search['lessons_version'], search['lessons_at']) == (
+        [PHONE_SALES], 2, base['clock'].now)
+    # ИИ не ответил: ошибка видна в статистике, сторож не повторяет раньше LEARN_GAP; «Обновить сейчас» — руководителю.
+    learner.fail = True
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET rating_at = %s WHERE rating IS NOT NULL",
+                    (base['clock'].now + timedelta(minutes=1),))
+    base['clock'].now += hh_base.LEARN_GAP + timedelta(minutes=5)
+    service.hh_base_sweep()
+    assert len(learner.calls) == 3
+    stats = service.hh_base_stats(ctx_of(base, REC1), HH_OPERATOR)
+    assert stats['learn_error'] == 'ИИ сейчас недоступен' and stats['learning'] is False
+    base['clock'].now += timedelta(minutes=10)
+    service.hh_base_sweep()
+    assert len(learner.calls) == 3
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_learn_now(ctx_of(base, REC1), HH_OPERATOR)
+    assert caught.value.status == 403
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_learn_now(ctx_of(base, LEAD_GRANT), HH_OPERATOR)
+    assert caught.value.code == 'HIRING_HH_AI' and caught.value.status == 502 and len(learner.calls) == 4
+    learner.fail = False
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_searches SET learning_at = %s", (base['clock'].now,))     # учит другая копия
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_learn_now(ctx_of(base, LEAD_GRANT), HH_OPERATOR)
+    assert caught.value.code == 'HIRING_HH_LEARNING' and len(learner.calls) == 4
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_searches SET learning_at = NULL")
+    stats = service.hh_base_learn_now(ctx_of(base, LEAD_GRANT), HH_OPERATOR, 7)
+    assert (stats['learn_error'], stats['days'], len(learner.calls)) == (None, 7, 5)
+
+
+def test_hh_base_stats_relevance_reasons(base):
+    """Статистика вакансии (задача IC-5) по резюме, найденным за период: найдено, отобрано ботом (балл от 70), оценено,
+    подошли / не подошли, релевантность = подошли ÷ оценено среди отобранных, ход по дням поиска; ниже 70 — оценено и
+    «Подходит» (бот недооценил); причины «Не подходит», отказы только словами и без причины; рекрутер видит, чужой — нет."""
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 13)])
+    ids = base_ids(base, 12)
+    scores = [90, 90, 90, 90, 40, 40, 80, 80, 80, 80, 30, 30]
+    with base['db']._get_cursor() as cur:
+        for row_id, score in zip(ids, scores):
+            cur.execute("UPDATE hiring_hh_resumes SET score = %s WHERE id = %s", (score, row_id))
+        cur.execute("UPDATE hiring_hh_resumes SET found_at = %s WHERE id = ANY(%s)", (datetime(2026, 11, 26, 10, 0), ids[6:]))
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'rejected', status_by = %s, status_at = %s WHERE id = %s",
+                    (REC1, BASE_NOW, ids[5]))
+        queries.hh_feedback_backfill(cur)                                              # до IC-5 — без причины
+    service = base['service']
+    rate(base, REC1, ids[0], 'fit')
+    service.hh_base_take(ctx_of(base, REC2), ids[1])
+    rate(base, REC1, ids[2], 'unfit', ['salary'])
+    rate(base, REC1, ids[3], 'unfit', ['salary', 'location'])
+    rate(base, REC1, ids[4], 'fit', comment='Балл низкий, а кандидат хороший')
+    rate(base, REC2, ids[6], 'fit')
+    rate(base, REC2, ids[7], 'unfit', comment='Ищет только ночные смены')
+    rate(base, REC2, ids[10], 'unfit', ['other'], 'Нет своего ноутбука')
+    base['clock'].now = datetime(2026, 11, 26, 12, 0)
+    stats = service.hh_base_stats(ctx_of(base, REC1), HH_OPERATOR, 7)
+    assert (stats['found'], stats['selected'], stats['rated'], stats['fit'], stats['unfit'], stats['relevance']) == (
+        12, 8, 6, 3, 3, 50.0)
+    assert (stats['low_rated'], stats['low_fit'], stats['threshold'], stats['target']) == (3, 1, 70, 95)
+    assert [(item['code'], item['count'], item['selected']) for item in stats['reasons']] == [
+        ('salary', 2, 2), ('location', 1, 1), ('other', 1, 0)]
+    assert stats['reasons'][0]['label'] == 'Ожидания по зарплате выше'
+    assert (stats['worded'], stats['unexplained'], stats['can_manage'], stats['rated_total']) == (1, 1, False, 9)
+    assert stats['step'] == 'day' and [bucket['day'] for bucket in stats['series']] == [date(2026, 11, 25), date(2026, 11, 26)]
+    by_day = {bucket['day']: bucket for bucket in stats['series']}
+    assert (by_day[date(2026, 11, 25)]['rated'], by_day[date(2026, 11, 25)]['fit'],
+            by_day[date(2026, 11, 25)]['relevance']) == (4, 2, 50.0)
+    assert (by_day[date(2026, 11, 26)]['selected'], by_day[date(2026, 11, 26)]['rated'],
+            by_day[date(2026, 11, 26)]['relevance']) == (4, 2, 50.0)
+    everything = service.hh_base_stats(ctx_of(base, LEAD_GRANT), HH_OPERATOR, 0)
+    assert [bucket['day'] for bucket in everything['series']] == [date(2026, 11, 25), date(2026, 11, 26)]
+    assert everything['can_manage'] is True and everything['lessons'] == [] and everything['learn_min'] == hh_base.LEARN_MIN
+    assert service.hh_base_stats(ctx_of(base, REC1), HH_OPERATOR, 99)['days'] == 30       # неизвестный период — 30 дней
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_stats(ctx_of(base, STRANGER), HH_OPERATOR)
+    assert caught.value.status == 403

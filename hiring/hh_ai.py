@@ -2,11 +2,13 @@
 """ИИ поиска по базе hh.kz (владелец 25.11.2026: «с помощью ключевых слов с ИИ… чтобы ИИ могла по портрету сотрудника
 определять и давать скорбалл кандидату»).
 
-Две задачи:
+Три задачи:
   * suggest_keywords — по портрету сотрудника и названию вакансии предложить фразы, которыми кандидаты называют
     должность в резюме (по ним мост ищет на hh); руководитель их правит;
   * score_candidates — балл 0–100 каждому кандидату по портрету, с одной фразой «почему» и плюсами/минусами. Кандидаты
-    идут пачкой: портрет в запросе один на всю пачку, так дешевле.
+    идут пачкой: портрет в запросе один на всю пачку, так дешевле;
+  * learn_lessons — дообучение (задача IC-5, 01.12.2026): по оценкам рекрутеров «Подходит / Не подходит» — уточнения к
+    портрету, которые идут в запрос балла следом за ним.
 
 Ходит в Gemini той же дорогой, что остальной проект (ai_feedback.service: Vertex с сервисным аккаунтом, запасной путь —
 ключ AI Studio, цепочка моделей с переходом на следующую при перегрузке). В запрос уходят только портрет и резюме без
@@ -53,7 +55,7 @@ SCORE_PROMPT = """Ты — опытный рекрутер. Оцени, наск
 ---
 {portrait}
 ---
-
+{lessons}
 Кандидаты (резюме с hh.kz, без имён и контактов):
 {candidates}
 
@@ -67,8 +69,58 @@ SCORE_PROMPT = """Ты — опытный рекрутер. Оцени, наск
 
 Верни ТОЛЬКО JSON: {{"results": [{{"id": "<id кандидата>", "score": 0, "verdict": "…", "pros": ["…"], "cons": ["…"]}}]}}"""
 
+# Дообучение по оценкам рекрутеров (задача IC-5): ИИ сравнивает свои баллы с их решениями и пишет уточнения к портрету.
+# В примерах нет ни имён, ни возраста, ни пола (hh_base.example_text), а правило о личном не пройдёт и после ИИ
+# (hh_base.clean_lessons) — «учитывая только профессиональные требования».
+LEARN_PROMPT = """Ты — старший рекрутер и настраиваешь ИИ-отбор резюме под вакансию. ИИ ставит кандидатам балл 0–100 по
+портрету сотрудника, рекрутеры отмечают, подходит ли кандидат на самом деле. По их отметкам сформулируй уточнения к
+портрету — так, чтобы высокий балл получали те, кого рекрутеры берут, и не получали те, кого они отклоняют.
+
+Вакансия: {vacancy}
+Портрет сотрудника:
+---
+{portrait}
+---
+
+Уточнения сейчас (обнови список: подтверждённые оставь, опровергнутые убери, добавь новые):
+{current}
+
+Руководитель убрал эти уточнения — не предлагай их снова ни дословно, ни пересказом:
+{blocked}
+
+Отметки рекрутеров (балл ИИ → решение рекрутера; резюме без имён, возраста и пола):
+{examples}
+
+Правила:
+- уточнение — одно короткое правило (до 200 знаков) о профессиональном: опыт и его профиль, навыки, языки, образование,
+  график и формат работы, город или район, ожидания по зарплате, стаж на прошлых местах, полнота резюме, ищет ли работу;
+- никогда не пиши правил про возраст, пол, национальность, внешность, семейное положение, детей, религию, здоровье — даже
+  если рекрутеры так написали: такие отметки пропускай;
+- главное — ошибки ИИ: высокий балл, а «не подходит», и низкий балл, а «подходит». Найди, чем такие резюме отличаются от
+  верно оценённых, и запиши это правилом;
+- правило — только если оно повторяется хотя бы в двух отметках; support — сколько отметок его подтверждают;
+- «причина не указана» — решение без объяснения: правило из таких выводи, только если различие в резюме явное и
+  повторяется;
+- kind: "unfit" — признак неподходящего кандидата, "fit" — признак подходящего;
+- не больше 10 правил; не повторяй портрет — только то, чего в нём нет или что в нём сказано неточно;
+- пиши по-русски, коротко и конкретно, как правило для рекрутера: «Опыт только в продажах на рынке, без работы с
+  клиентами по телефону — не подходит».
+
+Верни ТОЛЬКО JSON: {{"lessons": [{{"kind": "unfit", "text": "…", "support": 3}}], "note": "одна фраза: что изменилось"}}"""
+
 SCHEMA_KEYWORDS = {'type': 'OBJECT', 'properties': {'keywords': {'type': 'ARRAY', 'items': {'type': 'STRING'}}},
                    'required': ['keywords']}
+SCHEMA_LEARN = {
+    'type': 'OBJECT',
+    'properties': {
+        'lessons': {'type': 'ARRAY', 'items': {
+            'type': 'OBJECT',
+            'properties': {'kind': {'type': 'STRING'}, 'text': {'type': 'STRING'}, 'support': {'type': 'INTEGER'}},
+            'required': ['kind', 'text', 'support']}},
+        'note': {'type': 'STRING'},
+    },
+    'required': ['lessons', 'note'],
+}
 SCHEMA_SCORE = {
     'type': 'OBJECT',
     'properties': {'results': {'type': 'ARRAY', 'items': {
@@ -171,12 +223,14 @@ def suggest_keywords(vacancy, portrait, post=None):
     return keywords
 
 
-def score_candidates(vacancy, portrait, candidates, post=None):
-    """Балл пачке кандидатов: candidates — [(id, текст резюме)]. → ({id: {score, verdict, pros, cons}}, сведения о
-    вызове). Кандидата, по которому ИИ не ответил или ответил мусором, в ответе нет — его оценят в следующий раз."""
+def score_candidates(vacancy, portrait, candidates, post=None, lessons=None):
+    """Балл пачке кандидатов: candidates — [(id, текст резюме)], lessons — уточнения рекрутеров к портрету (дообучение,
+    задача IC-5). → ({id: {score, verdict, pros, cons}}, сведения о вызове). Кандидата, по которому ИИ не ответил или
+    ответил мусором, в ответе нет — его оценят в следующий раз."""
     blocks = ['Кандидат id=%s\n%s' % (key, text) for key, text in candidates]
+    extra = hh_base.lessons_block(lessons)
     prompt = SCORE_PROMPT.format(vacancy=vacancy or 'не указана', portrait=str(portrait or '')[:hh_base.PORTRAIT_MAX],
-                                 candidates='\n\n'.join(blocks))
+                                 lessons=('\n%s\n' % extra) if extra else '', candidates='\n\n'.join(blocks))
     parsed, meta = ask(prompt, SCHEMA_SCORE, post=post)
     wanted = {str(key) for key, _text in candidates}
     out = {}
@@ -187,3 +241,23 @@ def score_candidates(vacancy, portrait, candidates, post=None):
         if score is not None:
             out[str(item['id'])] = score
     return out, meta
+
+
+def learn_lessons(vacancy, portrait, examples, current=None, blocked=None, post=None):
+    """Дообучение (задача IC-5): examples — отметки рекрутеров (hh_base.pick_examples), current — уточнения сейчас,
+    blocked — убранные руководителем. → (уточнения после hh_base.clean_lessons, одна фраза «что изменилось», сведения о
+    вызове). Отметок нет — учиться не на чем."""
+    if not examples:
+        raise HhAiError('Отметок рекрутеров пока нет — учиться не на чем', 400)
+    current_text = '\n'.join('- [%s] %s' % ('не подходит' if item['kind'] == 'unfit' else 'подходит', item['text'])
+                             for item in current or []) or '(пока нет)'
+    blocked_text = '\n'.join('- %s' % (item.get('text') if isinstance(item, dict) else item)
+                             for item in blocked or []) or '(нет)'
+    prompt = LEARN_PROMPT.format(vacancy=vacancy or 'не указана', portrait=str(portrait or '')[:hh_base.PORTRAIT_MAX],
+                                 current=current_text, blocked=blocked_text,
+                                 examples='\n\n'.join(hh_base.example_text(number, row)
+                                                      for number, row in enumerate(examples, start=1)))
+    parsed, meta = ask(prompt, SCHEMA_LEARN, post=post, temperature=0.2)
+    lessons = hh_base.clean_lessons(parsed.get('lessons'), blocked)
+    note = hh_base._text(parsed.get('note'), 300) if isinstance(parsed.get('note'), str) else None
+    return lessons, note, meta

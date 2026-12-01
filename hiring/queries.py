@@ -1104,18 +1104,20 @@ def _jsons(row, *names):
 
 
 _SEARCH_COLUMNS = ("hh_vacancy_id, vacancy_name, enabled, portrait, keywords, area_id, last_run_at, last_total, last_found, "
-                   "last_new, last_error, runs, requested_at, updated_by, updated_by_name, created_at, updated_at")
+                   "last_new, last_error, runs, requested_at, updated_by, updated_by_name, created_at, updated_at, "
+                   "lessons, lessons_version, lessons_at, lessons_meta, lessons_blocked, learning_at")
+_SEARCH_JSON = ('keywords', 'lessons', 'lessons_meta', 'lessons_blocked')
 
 
 def hh_search_list(cursor):
     cursor.execute("SELECT %s FROM hiring_hh_searches ORDER BY hh_vacancy_id" % _SEARCH_COLUMNS)
-    return [_jsons(row, 'keywords') for row in _all(cursor)]
+    return [_jsons(row, *_SEARCH_JSON) for row in _all(cursor)]
 
 
 def hh_search_get(cursor, hh_vacancy_id, lock=False):
     cursor.execute("SELECT %s FROM hiring_hh_searches WHERE hh_vacancy_id = %%s%s"
                    % (_SEARCH_COLUMNS, ' FOR UPDATE' if lock else ''), (int(hh_vacancy_id),))
-    return _jsons(_one(cursor), 'keywords')
+    return _jsons(_one(cursor), *_SEARCH_JSON)
 
 
 def hh_search_save(cursor, hh_vacancy_id, *, vacancy_name, enabled, portrait, keywords, area_id, reset_runs, by, by_name,
@@ -1242,11 +1244,13 @@ _RESUME_COLUMNS = ("r.id, r.hh_vacancy_id, r.resume_hash, r.resume_id, r.snippet
                    "r.last_activity_at, r.access, r.topic, r.score, r.score_basis, r.score_data, r.scored_at, "
                    "r.score_tries, r.score_error, r.status, r.status_by, r.status_by_name, r.status_at, r.card_id, "
                    "r.take_outcome, r.contacts_note, r.found_at, r.seen_at, r.full_name, "
+                   "r.rating, r.rating_reasons, r.rating_comment, r.rating_by, r.rating_by_name, r.rating_at, "
+                   "r.rating_score, r.rating_basis, r.rating_source, r.rescore, "
                    "EXISTS (SELECT 1 FROM hiring_hh_photos p WHERE p.resume_hash = r.resume_hash) AS has_photo")
 
 
 def _resume_row(row):
-    return _jsons(row, 'snippet', 'resume', 'topic', 'score_data')
+    return _jsons(row, 'snippet', 'resume', 'topic', 'score_data', 'rating_reasons')
 
 
 def hh_resume_save_found(cursor, hh_vacancy_id, found, now):
@@ -1333,45 +1337,245 @@ def hh_resume_note(cursor, row_id, note):
     cursor.execute("UPDATE hiring_hh_resumes SET contacts_note = %s WHERE id = %s", (note, int(row_id)))
 
 
-def hh_resumes_claim_for_score(cursor, limit, now, stale):
-    """Взять резюме на оценку: ещё без балла или с баллом по краткой карточке, а полное резюме уже пришло; у поиска есть
-    портрет; после трёх неудачных попыток — не трогать (пока резюме не обновится). Взятые помечаются scoring_at: другие
-    копии портала их пропускают, пока отметка свежее stale. → строки с портретом и названием вакансии."""
+def hh_resumes_claim_for_score(cursor, limit, now, stale, rescore=True):
+    """Взять резюме на оценку: ещё без балла, или с баллом по краткой карточке, а полное резюме уже пришло, или (rescore)
+    уточнения вакансии поменялись и строка ждёт нового балла (hh_base.RESCORE_TOP); у поиска есть портрет; после трёх
+    неудачных попыток — не трогать (пока резюме не обновится). Первыми — без балла: новым резюме балл нужнее, чем
+    уточнённый старым. Взятые помечаются scoring_at: другие копии портала их пропускают, пока отметка свежее stale.
+    → строки с портретом, уточнениями и названием вакансии; again — у строки уже был балл (оценка заново)."""
     cursor.execute("""
         WITH picked AS (
             SELECT r.id
               FROM hiring_hh_resumes r
               JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
              WHERE r.score_tries < 3 AND s.portrait IS NOT NULL AND s.portrait <> ''
-               AND (r.score IS NULL OR (r.resume IS NOT NULL AND r.score_basis = 'snippet'))
+               AND (r.score IS NULL OR (r.resume IS NOT NULL AND r.score_basis = 'snippet') OR (%s AND r.rescore))
                AND r.status IN ('new', 'taking')
                AND (r.scoring_at IS NULL OR r.scoring_at < %s)
-             ORDER BY r.hh_vacancy_id, (r.resume IS NOT NULL) DESC, r.id
+             ORDER BY (r.score IS NULL) DESC, r.hh_vacancy_id, (r.resume IS NOT NULL) DESC, r.score DESC NULLS FIRST, r.id
              LIMIT %s
                FOR UPDATE OF r SKIP LOCKED
         )
         UPDATE hiring_hh_resumes r SET scoring_at = %s FROM picked WHERE r.id = picked.id
         RETURNING r.id
-    """, (stale, int(limit), now))
+    """, (bool(rescore), stale, int(limit), now))
     ids = [row[0] for row in cursor.fetchall()]
     if not ids:
         return []
     cursor.execute("""
-        SELECT r.id, r.hh_vacancy_id, r.snippet, r.resume, s.portrait, s.vacancy_name
+        SELECT r.id, r.hh_vacancy_id, r.snippet, r.resume, s.portrait, s.vacancy_name, s.lessons, s.lessons_version,
+               (r.score IS NOT NULL AND r.rescore AND NOT (r.resume IS NOT NULL AND r.score_basis = 'snippet')) AS again
           FROM hiring_hh_resumes r
           JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
          WHERE r.id = ANY(%s)
          ORDER BY r.hh_vacancy_id, (r.resume IS NOT NULL) DESC, r.id
     """, (ids,))
-    return [_jsons(row, 'snippet', 'resume') for row in _all(cursor)]
+    return [_jsons(row, 'snippet', 'resume', 'lessons') for row in _all(cursor)]
 
 
 def hh_resume_scored(cursor, row_id, score, basis, data, now):
     cursor.execute("""
         UPDATE hiring_hh_resumes
-           SET score = %s, score_basis = %s, score_data = %s::jsonb, scored_at = %s, score_error = NULL, scoring_at = NULL
+           SET score = %s, score_basis = %s, score_data = %s::jsonb, scored_at = %s, score_error = NULL, scoring_at = NULL,
+               rescore = FALSE
          WHERE id = %s
     """, (int(score), basis, json.dumps(data, ensure_ascii=False), now, int(row_id)))
+
+
+def hh_rescored_since(cursor, since):
+    """Сколько резюме оценено заново из-за новых уточнений с этого момента (дневной предел HH_RESCORE_PER_DAY)."""
+    cursor.execute("SELECT COUNT(*) FROM hiring_hh_resumes WHERE scored_at >= %s AND score_data->>'again' = 'true'",
+                   (since,))
+    return int(cursor.fetchone()[0])
+
+
+def hh_resumes_mark_rescore(cursor, hh_vacancy_id, min_score, limit):
+    """Уточнения вакансии поменялись: верх «Новых» (не оценённые рекрутером, балл от min_score, по баллу) ждёт нового
+    балла. Старый балл виден, пока не придёт новый. → сколько строк отмечено."""
+    cursor.execute("""
+        UPDATE hiring_hh_resumes SET rescore = TRUE, score_tries = 0
+         WHERE id IN (SELECT id FROM hiring_hh_resumes
+                       WHERE hh_vacancy_id = %s AND status = 'new' AND rating IS NULL AND score >= %s AND NOT rescore
+                       ORDER BY score DESC, id DESC LIMIT %s)
+    """, (int(hh_vacancy_id), int(min_score), int(limit)))
+    return cursor.rowcount
+
+
+# ─── Оценка рекрутера и дообучение (задача IC-5, 01.12.2026) ──────────────────
+
+def hh_resume_rate(cursor, row_id, rating, now, *, reasons=None, comment=None, by=None, by_name=None, source=None,
+                      score=None, basis=None):
+    """Оценка рекрутера строке «вакансия, резюме»; rating None — снять. Та же оценка ещё раз (дописали комментарий,
+    поменяли причины) — момент и балл оценки прежние: она не переезжает в другой день статистики."""
+    if rating is None:
+        cursor.execute("""
+            UPDATE hiring_hh_resumes
+               SET rating = NULL, rating_reasons = NULL, rating_comment = NULL, rating_by = NULL, rating_by_name = NULL,
+                   rating_at = NULL, rating_score = NULL, rating_basis = NULL, rating_source = NULL
+             WHERE id = %s
+        """, (int(row_id),))
+        return
+    cursor.execute("""
+        UPDATE hiring_hh_resumes
+           SET rating_at = CASE WHEN rating = %s THEN COALESCE(rating_at, %s) ELSE %s END,
+               rating_score = CASE WHEN rating = %s THEN rating_score ELSE %s END,
+               rating_basis = CASE WHEN rating = %s THEN rating_basis ELSE %s END,
+               rating = %s, rating_reasons = %s::jsonb, rating_comment = %s, rating_by = %s, rating_by_name = %s,
+               rating_source = %s, rescore = FALSE
+         WHERE id = %s
+    """, (rating, now, now, rating, score, rating, basis, rating, json.dumps(list(reasons or []), ensure_ascii=False),
+          comment, by, by_name, source, int(row_id)))
+
+
+def hh_feedback_backfill(cursor):
+    """Решения до IC-5 — оценками: «взяли в работу» — «Подходит» (take), «Не подходит» без причины — legacy. Балл —
+    нынешний: у взятых и отклонённых он с тех пор не менялся (заново оцениваются только «Новые»). → сколько строк."""
+    cursor.execute("""
+        UPDATE hiring_hh_resumes
+           SET rating = CASE WHEN status = 'rejected' THEN 'unfit' ELSE 'fit' END,
+               rating_source = CASE WHEN status = 'rejected' THEN 'legacy' ELSE 'take' END,
+               rating_reasons = '[]'::jsonb, rating_by = status_by, rating_by_name = status_by_name,
+               rating_at = COALESCE(status_at, found_at), rating_score = score, rating_basis = score_basis
+         WHERE rating IS NULL AND status IN ('rejected', 'taking', 'taken')
+    """)
+    return cursor.rowcount
+
+
+def hh_feedback_counts(cursor):
+    """По вакансиям с портретом: сколько всего оценок и сколько после прошлых уточнений — для сторожа дообучения."""
+    cursor.execute("""
+        SELECT s.hh_vacancy_id, s.lessons_at, s.lessons_meta, s.learning_at,
+               COUNT(r.id) AS rated_total,
+               COUNT(r.id) FILTER (WHERE s.lessons_at IS NULL OR r.rating_at > s.lessons_at) AS rated_new
+          FROM hiring_hh_searches s
+          LEFT JOIN hiring_hh_resumes r ON r.hh_vacancy_id = s.hh_vacancy_id AND r.rating IS NOT NULL
+         WHERE s.enabled AND s.portrait IS NOT NULL AND s.portrait <> ''
+         GROUP BY s.hh_vacancy_id, s.lessons_at, s.lessons_meta, s.learning_at
+         ORDER BY s.hh_vacancy_id
+    """)
+    return [_jsons(row, 'lessons_meta') for row in _all(cursor)]
+
+
+def hh_feedback_examples(cursor, hh_vacancy_id, limit):
+    """Последние оценки вакансии (свежие сверху) с резюме — из них hh_base.pick_examples выбирает примеры для ИИ."""
+    cursor.execute("""
+        SELECT r.id, r.snippet, r.resume, r.rating, r.rating_reasons, r.rating_comment, r.rating_score, r.rating_basis,
+               r.rating_source, r.rating_at
+          FROM hiring_hh_resumes r
+         WHERE r.hh_vacancy_id = %s AND r.rating IS NOT NULL
+         ORDER BY r.rating_at DESC NULLS LAST, r.id DESC
+         LIMIT %s
+    """, (int(hh_vacancy_id), int(limit)))
+    return [_jsons(row, 'snippet', 'resume', 'rating_reasons') for row in _all(cursor)]
+
+
+def hh_search_learning_claim(cursor, hh_vacancy_id, now, stale):
+    """Взять вакансию на дообучение: один процесс за раз (в облаке копий портала несколько). → строка поиска или None."""
+    cursor.execute("""
+        UPDATE hiring_hh_searches SET learning_at = %s
+         WHERE hh_vacancy_id = %s AND (learning_at IS NULL OR learning_at < %s)
+        RETURNING hh_vacancy_id
+    """, (now, int(hh_vacancy_id), stale))
+    if cursor.fetchone() is None:
+        return None
+    return hh_search_get(cursor, hh_vacancy_id)
+
+
+def hh_search_learning_failed(cursor, hh_vacancy_id, now, error):
+    """ИИ не ответил: вакансия свободна, ошибка и её время — в lessons_meta (сторож попробует не раньше LEARN_GAP)."""
+    cursor.execute("""
+        UPDATE hiring_hh_searches
+           SET learning_at = NULL,
+               lessons_meta = COALESCE(lessons_meta, '{}'::jsonb) || jsonb_build_object('error', %s::text, 'failed_at', %s::text)
+         WHERE hh_vacancy_id = %s
+    """, (str(error)[:300], now.isoformat(timespec='seconds'), int(hh_vacancy_id)))
+
+
+def hh_search_lessons_save(cursor, hh_vacancy_id, lessons, at, *, meta=None, blocked=None, bump=True, release=True):
+    """Уточнения вакансии: at — когда они выведены (с него считаются новые оценки), bump — список поменялся, номер версии
+    растёт; blocked — заменить список убранных руководителем; release — вакансию больше не учат. → версия."""
+    cursor.execute("""
+        UPDATE hiring_hh_searches
+           SET lessons = %s::jsonb, lessons_version = lessons_version + CASE WHEN %s THEN 1 ELSE 0 END, lessons_at = %s,
+               lessons_meta = %s::jsonb, lessons_blocked = COALESCE(%s::jsonb, lessons_blocked),
+               learning_at = CASE WHEN %s THEN NULL ELSE learning_at END
+         WHERE hh_vacancy_id = %s
+        RETURNING lessons_version
+    """, (json.dumps(lessons, ensure_ascii=False), bool(bump), at, json.dumps(meta or {}, ensure_ascii=False),
+          json.dumps(blocked, ensure_ascii=False) if blocked is not None else None, bool(release), int(hh_vacancy_id)))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
+def hh_feedback_total(cursor, hh_vacancy_id):
+    """Сколько у вакансии оценок всего и сколько из них «Подходит». → (всего, подходит)."""
+    cursor.execute("""
+        SELECT COUNT(*), COUNT(*) FILTER (WHERE rating = 'fit')
+          FROM hiring_hh_resumes WHERE hh_vacancy_id = %s AND rating IS NOT NULL
+    """, (int(hh_vacancy_id),))
+    total, fit = cursor.fetchone()
+    return int(total or 0), int(fit or 0)
+
+
+def hh_lessons_log_add(cursor, hh_vacancy_id, version, kind, lessons, meta, now, *, by=None, by_name=None):
+    cursor.execute("""
+        INSERT INTO hiring_hh_lessons_log (hh_vacancy_id, version, kind, lessons, meta, created_by, created_by_name, created_at)
+        VALUES (%s, %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s)
+    """, (int(hh_vacancy_id), int(version), kind, json.dumps(lessons, ensure_ascii=False),
+          json.dumps(meta or {}, ensure_ascii=False), by, by_name, now))
+
+
+def hh_lessons_log(cursor, hh_vacancy_id, since=None, limit=30):
+    """Версии уточнений вакансии за период — свежие сверху."""
+    cursor.execute("""
+        SELECT version, kind, jsonb_array_length(lessons) AS count, meta, created_by_name, created_at
+          FROM hiring_hh_lessons_log
+         WHERE hh_vacancy_id = %s AND (%s::timestamp IS NULL OR created_at >= %s)
+         ORDER BY created_at DESC, id DESC
+         LIMIT %s
+    """, (int(hh_vacancy_id), since, since, int(limit)))
+    return [_jsons(row, 'meta') for row in _all(cursor)]
+
+
+def hh_feedback_stats(cursor, hh_vacancy_id, since, threshold):
+    """Статистика вакансии по резюме, найденным с since (None — за всё время): по дням поиска — найдено, отобрано ботом
+    (балл от threshold: у оценённых — балл в момент оценки), оценено и подошло среди отобранных и ниже порога; причины
+    «Не подходит»; сколько отказов без причины (до IC-5) и только своими словами."""
+    params = {'v': int(hh_vacancy_id), 'since': since, 't': int(threshold)}
+    cursor.execute("""
+        SELECT r.found_at::date AS day,
+               COUNT(*) AS found,
+               COUNT(*) FILTER (WHERE COALESCE(r.rating_score, r.score) >= %(t)s) AS selected,
+               COUNT(*) FILTER (WHERE r.rating IS NOT NULL AND r.rating_score >= %(t)s) AS rated,
+               COUNT(*) FILTER (WHERE r.rating = 'fit' AND r.rating_score >= %(t)s) AS fit,
+               COUNT(*) FILTER (WHERE r.rating IS NOT NULL AND COALESCE(r.rating_score, 0) < %(t)s) AS low_rated,
+               COUNT(*) FILTER (WHERE r.rating = 'fit' AND COALESCE(r.rating_score, 0) < %(t)s) AS low_fit
+          FROM hiring_hh_resumes r
+         WHERE r.hh_vacancy_id = %(v)s AND (%(since)s::timestamp IS NULL OR r.found_at >= %(since)s)
+         GROUP BY 1 ORDER BY 1
+    """, params)
+    days = _all(cursor)
+    cursor.execute("""
+        SELECT reason, COUNT(*) AS count,
+               COUNT(*) FILTER (WHERE r.rating_score >= %(t)s) AS selected
+          FROM hiring_hh_resumes r
+         CROSS JOIN LATERAL jsonb_array_elements_text(COALESCE(r.rating_reasons, '[]'::jsonb)) AS reason
+         WHERE r.hh_vacancy_id = %(v)s AND r.rating = 'unfit'
+           AND (%(since)s::timestamp IS NULL OR r.found_at >= %(since)s)
+         GROUP BY 1 ORDER BY 2 DESC, 1
+    """, params)
+    reasons = _all(cursor)
+    cursor.execute("""
+        SELECT COUNT(*) FILTER (WHERE jsonb_array_length(COALESCE(r.rating_reasons, '[]'::jsonb)) = 0
+                                  AND r.rating_comment IS NULL) AS unexplained,
+               COUNT(*) FILTER (WHERE jsonb_array_length(COALESCE(r.rating_reasons, '[]'::jsonb)) = 0
+                                  AND r.rating_comment IS NOT NULL) AS worded
+          FROM hiring_hh_resumes r
+         WHERE r.hh_vacancy_id = %(v)s AND r.rating = 'unfit'
+           AND (%(since)s::timestamp IS NULL OR r.found_at >= %(since)s)
+    """, params)
+    unexplained, worded = cursor.fetchone()
+    return {'days': days, 'reasons': reasons, 'unexplained': int(unexplained or 0), 'worded': int(worded or 0)}
 
 
 def hh_resume_score_failed(cursor, row_ids, error):

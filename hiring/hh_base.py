@@ -359,9 +359,11 @@ def _plural(number, one, few, many):
     return many
 
 
-def candidate_text(snippet, resume=None):
+def candidate_text(snippet, resume=None, *, personal=True, jobs_max=8, description_max=400, skills_max=25):
     """Резюме кандидата словами — для ИИ: краткая карточка из поиска, полное резюме, если мост его уже открыл. Имён и
-    контактов здесь нет и быть не может."""
+    контактов здесь нет и быть не может. personal=False — только профессиональное, для дообучения по оценкам рекрутеров
+    (задача IC-5: «учитывая только профессиональные требования»): без возраста, пола и «о себе», где бывает и то, и
+    другое, — правилу не по делу не из чего взяться."""
     snippet = snippet or {}
     resume = resume or {}
     lines = []
@@ -369,10 +371,10 @@ def candidate_text(snippet, resume=None):
     if title:
         lines.append('Желаемая должность: %s' % title)
     facts = []
-    age = resume.get('age') or snippet.get('age')
+    age = (resume.get('age') or snippet.get('age')) if personal else None
     if age:
         facts.append('%s лет' % age)
-    gender = resume.get('gender') or snippet.get('gender')
+    gender = (resume.get('gender') or snippet.get('gender')) if personal else None
     if gender:
         facts.append(gender)
     area = resume.get('area') or snippet.get('area')
@@ -394,12 +396,12 @@ def candidate_text(snippet, resume=None):
     jobs = resume.get('experience') or snippet.get('experience') or []
     if jobs:
         lines.append('Опыт работы:')
-        for job in jobs[:8]:
+        for job in jobs[:jobs_max]:
             period = '%s — %s' % (job.get('start') or '?', job.get('end') or 'сейчас')
             line = '- %s, %s (%s)' % (job.get('position') or 'должность не указана', job.get('company') or 'компания не указана',
                                       period)
             if job.get('description'):
-                line += ': ' + ' '.join(str(job['description']).split())[:400]
+                line += ': ' + ' '.join(str(job['description']).split())[:description_max]
             lines.append(line)
     for key, label in (('employment', 'Занятость'), ('schedule', 'График'), ('formats', 'Формат работы')):
         if resume.get(key):
@@ -411,8 +413,8 @@ def candidate_text(snippet, resume=None):
                                             for item in resume['languages']))
     skills = resume.get('key_skills') or snippet.get('skills') or []
     if skills:
-        lines.append('Навыки: %s' % ', '.join(skills[:25]))
-    if resume.get('about'):
+        lines.append('Навыки: %s' % ', '.join(skills[:skills_max]))
+    if personal and resume.get('about'):
         lines.append('О себе: %s' % ' '.join(str(resume['about']).split())[:700])
     if snippet.get('job_status'):
         lines.append('Статус на hh: %s' % JOB_STATUS_LABELS[snippet['job_status']])
@@ -483,3 +485,252 @@ def contacts_next_check(taken_at, now):
         if moment > now:
             return moment
     return None
+
+
+# ─── Оценка рекрутера и дообучение балла (задача IC-5, 01.12.2026) ─────────────
+#
+# Постановка: «Добавить возможность оценки каждого отобранного резюме: Подходит; Не подходит — с обязательным полем для
+# указания причины отклонения. Сохранять оценки и комментарии рекрутеров по каждой вакансии. На основании обратной связи
+# автоматически корректировать критерии отбора… учитывая только профессиональные требования. Вести статистику по каждой
+# вакансии… Цель: довести долю подходящих резюме среди оценённых рекрутером до 95% и выше без существенного сокращения
+# кол-ва релевантных кандидатов». Владелец 01.12.2026: «бот все ещё иногда может давать высокий балл не подходящим».
+#
+#   рекрутер: «Подходит» / «Не подходит» + причина  ──►  оценка в строке резюме (вакансия, резюме)
+#   «Взять в работу» — тоже «Подходит»: по резюме кандидат годится, раз его берут
+#   сторож раз в 5 минут: набралось отметок ──► ИИ сравнивает решения рекрутеров со своими баллами и пишет уточнения к
+#   портрету (только профессиональные) ──► балл новых резюме — с уточнениями, верх списка «Новые» оценивается заново
+#
+# Отбор бота — резюме с баллом от SELECTED_MIN (зелёный балл, «от 70» на плитке; с него мост сам дочитывает полное
+# резюме): по ним считается релевантность — доля подошедших среди оценённых. Резюме ниже порога, которые рекрутер
+# отметил «Подходит», — то, что бот недооценил (цель — не сократить число подходящих).
+
+SELECTED_MIN = AUTO_FULL_MIN_SCORE
+RELEVANCE_TARGET = 95
+RATINGS = ('fit', 'unfit')
+# Откуда оценка: like — «Подходит», reject — «Не подходит» с причиной, take — «Взять в работу», quick — «Не подходит» без
+# причины из вкладки, открытой до IC-5, legacy — решения до IC-5 (взяли в работу / «Не подходит» без причин).
+RATING_SOURCES = ('like', 'reject', 'take', 'quick', 'legacy')
+# Причины «Не подходит» — только профессиональные (возраст, пол и прочее личное причиной отказа не бывает).
+FEEDBACK_REASONS = (
+    ('no_experience', 'Нет нужного опыта'),
+    ('other_field', 'Опыт не по профилю'),
+    ('skills', 'Не хватает навыков'),
+    ('salary', 'Ожидания по зарплате выше'),
+    ('schedule', 'Не тот график или формат'),
+    ('location', 'Не тот город или район'),
+    ('job_hopping', 'Частая смена работы'),
+    ('overqualified', 'Квалификация выше вакансии'),
+    ('thin_resume', 'Пустое или неполное резюме'),
+    ('not_looking', 'Не ищет работу'),
+    ('other', 'Другое'),
+)
+FEEDBACK_REASON_LABELS = dict(FEEDBACK_REASONS)
+OTHER_REASON = 'other'
+COMMENT_MAX = 500
+COMMENT_MIN = 5
+
+# Дообучение: первое — когда отметок набралось LEARN_MIN, следующее — когда с прошлого пришло LEARN_EVERY новых и прошло
+# LEARN_GAP (за день рекрутеры отмечают по полторы сотни — уточнения обновляются несколько раз в день, а не на каждый
+# щелчок). После обновления заново оценивается верх «Новых»: до RESCORE_TOP неоценённых рекрутером с баллом от
+# RESCORE_MIN — там ошибки бота стоят дороже всего; новые резюме и так получают балл уже с уточнениями.
+LEARN_MIN = 15
+LEARN_EVERY = 20
+LEARN_GAP = timedelta(hours=2)
+LEARN_STALE = timedelta(minutes=15)
+LEARN_EXAMPLES = 40
+LEARN_RECENT = 400
+RESCORE_MIN = 50
+RESCORE_TOP = 60
+LESSONS_MAX = 10
+LESSON_MAX = 220
+LESSON_KINDS = ('unfit', 'fit')
+# Правило о личном (задача IC-5: «только профессиональные требования») не проходит, даже если ИИ его предложил.
+_PERSONAL = re.compile(
+    r'возраст|моложе|старше|пенсионер|женщин|мужчин|девушк|\bпарн[иеяю]|\bпол(?:а|у|ом)?\b|гендер|национальност|этническ'
+    r'|расов|религи|вероисповед|семейн\w*\s+положени|замужем|женат|беремен|декрет|внешн\w*\s+вид|внешност|привлекательн'
+    r'|инвалидн|состояни\w*\s+здоровь|\bфото\b', re.IGNORECASE)
+
+
+class FeedbackError(ValueError):
+    """Оценка с ошибкой — текст для человека."""
+
+
+def clean_feedback(raw):
+    """Оценка рекрутера {rating, reasons, comment} → {rating, reasons, comment}. «Не подходит» — с причиной: хотя бы
+    одна из списка или своими словами; «Другое» — только со своими словами. Пустой rating — снять оценку."""
+    raw = raw if isinstance(raw, dict) else {}
+    rating = raw.get('rating')
+    if rating in (None, ''):
+        return {'rating': None, 'reasons': [], 'comment': None}
+    if rating not in RATINGS:
+        raise FeedbackError('Оценка бывает «Подходит» или «Не подходит»')
+    comment = hh._long_text(raw.get('comment'), COMMENT_MAX)
+    if rating == 'fit':
+        return {'rating': 'fit', 'reasons': [], 'comment': comment}
+    picked = {code for code in (raw.get('reasons') if isinstance(raw.get('reasons'), list) else []) if isinstance(code, str)}
+    # Порядок — как в справочнике (не как нажимали): «Другое» всегда последним, подписи читаются одинаково везде.
+    reasons = [code for code, _label in FEEDBACK_REASONS if code in picked]
+    worded = bool(comment) and len(comment) >= COMMENT_MIN
+    if OTHER_REASON in reasons and not worded:
+        raise FeedbackError('«Другое» — напишите причину своими словами')
+    if not reasons and not worded:
+        raise FeedbackError('Укажите, почему кандидат не подходит: бот учтёт это в следующих оценках')
+    return {'rating': 'unfit', 'reasons': reasons, 'comment': comment}
+
+
+def rating_words(row):
+    """Оценка рекрутера словами — для ИИ: «не подходит: Опыт не по профилю; «работал только на складе»»."""
+    if row.get('rating') == 'fit':
+        text = 'подходит' + (' (взят в работу)' if row.get('rating_source') == 'take' else '')
+    else:
+        labels = [FEEDBACK_REASON_LABELS[code] for code in row.get('rating_reasons') or [] if code in FEEDBACK_REASON_LABELS]
+        text = 'не подходит' + (': ' + ', '.join(labels) if labels else '')
+        if not labels and not row.get('rating_comment'):
+            text += ' (причина не указана)'
+    if row.get('rating_comment'):
+        text += '; рекрутер: «%s»' % ' '.join(str(row['rating_comment']).split())[:300]
+    return text
+
+
+def _explained(row):
+    return bool(row.get('rating_reasons') or row.get('rating_comment'))
+
+
+def _rating_score(row):
+    score = row.get('rating_score')
+    return score if isinstance(score, int) else -1
+
+
+def pick_examples(rows, limit=LEARN_EXAMPLES):
+    """Отметки для дообучения, rows — свежие сверху. Сначала ошибки бота: высокий балл, а «не подходит» (с причиной —
+    первыми), и низкий, а «подходит»; потом верные отборы для сравнения и отказы с причиной ниже порога. Каждой группе —
+    своя доля; недобранное добирается остатком в том же порядке."""
+    rows = [row for row in rows or [] if row.get('rating') in RATINGS]
+    false_pos = sorted((row for row in rows if row['rating'] == 'unfit' and _rating_score(row) >= SELECTED_MIN),
+                       key=lambda row: (not _explained(row), -_rating_score(row)))
+    false_neg = sorted((row for row in rows if row['rating'] == 'fit' and 0 <= _rating_score(row) < SELECTED_MIN),
+                       key=_rating_score)
+    true_pos = [row for row in rows if row['rating'] == 'fit' and _rating_score(row) >= SELECTED_MIN]
+    true_neg = [row for row in rows if row['rating'] == 'unfit' and _rating_score(row) < SELECTED_MIN and _explained(row)]
+    groups = [(false_pos, 14), (false_neg, 6), (true_pos, 10), (true_neg, 10)]
+    picked, used = [], set()
+    for group, share in groups:
+        for row in group[:share]:
+            picked.append(row)
+            used.add(id(row))
+    for group, _share in groups:
+        for row in group:
+            if len(picked) >= limit:
+                break
+            if id(row) not in used:
+                picked.append(row)
+                used.add(id(row))
+    return picked[:limit]
+
+
+def example_text(number, row):
+    """Одна отметка для ИИ дообучения: балл бота, решение рекрутера и резюме без личного."""
+    score = row.get('rating_score')
+    basis = 'по полному резюме' if row.get('rating_basis') == 'full' else 'по краткой карточке'
+    head = 'Отметка %d · балл ИИ %s → %s' % (number, ('%s (%s)' % (score, basis)) if score is not None else 'не ставился',
+                                             rating_words(row))
+    body = candidate_text(row.get('snippet'), row.get('resume'), personal=False, jobs_max=4, description_max=160,
+                          skills_max=12)
+    return head + '\n' + body
+
+
+def _lesson_key(text):
+    return ' '.join(re.sub(r'[^\w\s]', ' ', str(text or '').lower()).split())
+
+
+def clean_lessons(raw, blocked=()):
+    """Уточнения от ИИ → [{kind, text, support}]: признак неподходящего (unfit) или подходящего (fit) кандидата. Правило о
+    личном, повтор и уточнение, которое руководитель уже убирал (blocked), не проходят; не больше LESSONS_MAX."""
+    blocked_keys = {_lesson_key(item.get('text') if isinstance(item, dict) else item) for item in blocked or ()}
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict) or item.get('kind') not in LESSON_KINDS:
+            continue
+        text = _text(item.get('text'), LESSON_MAX)
+        if not text or len(text) < 8 or _PERSONAL.search(text):
+            continue
+        key = _lesson_key(text)
+        if not key or key in seen or key in blocked_keys:
+            continue
+        seen.add(key)
+        support = item.get('support')
+        support = support if isinstance(support, int) and not isinstance(support, bool) and 0 <= support <= 10000 else 0
+        out.append({'kind': item['kind'], 'text': text, 'support': support})
+    return out[:LESSONS_MAX]
+
+
+def without_lesson(lessons, text):
+    """Уточнения без названного (руководитель его убрал) → (оставшиеся, убранное или None)."""
+    key = _lesson_key(text)
+    kept, removed = [], None
+    for item in lessons or []:
+        if removed is None and _lesson_key(item.get('text')) == key:
+            removed = item
+        else:
+            kept.append(item)
+    return kept, removed
+
+
+def lessons_block(lessons):
+    """Уточнения в запрос балла: отдельным блоком после портрета; нет уточнений — пустая строка."""
+    unfit = [item['text'] for item in lessons or [] if isinstance(item, dict) and item.get('kind') == 'unfit']
+    fit = [item['text'] for item in lessons or [] if isinstance(item, dict) and item.get('kind') == 'fit']
+    if not unfit and not fit:
+        return ''
+    lines = ['Уточнения рекрутеров к портрету — выучены по их отметкам «подходит / не подходит» кандидатов этой вакансии. '
+             'Они точнее общих соображений: кандидат с признаком из «Не подходят» получает не больше 60, даже если в '
+             'остальном похож на портрет.']
+    if unfit:
+        lines.append('Не подходят:')
+        lines.extend('- %s' % text for text in unfit)
+    if fit:
+        lines.append('Подходят:')
+        lines.extend('- %s' % text for text in fit)
+    return '\n'.join(lines)
+
+
+def learn_due(rated_total, rated_new, lessons_at, failed_at, now):
+    """Пора ли уточнять критерии вакансии: отметок набралось (первый раз — LEARN_MIN), с прошлого раза пришло
+    LEARN_EVERY новых и прошло LEARN_GAP; после неудачи ИИ — тоже не раньше LEARN_GAP."""
+    if rated_total < LEARN_MIN:
+        return False
+    if failed_at is not None and now - failed_at < LEARN_GAP:
+        return False
+    if lessons_at is None:
+        return True
+    return now - lessons_at >= LEARN_GAP and rated_new >= LEARN_EVERY
+
+
+def relevance(fit, rated):
+    """Релевантность отбора: подошли ÷ оценено, в процентах с одним знаком; оценок нет — None."""
+    return round(100.0 * fit / rated, 1) if rated else None
+
+
+def stats_series(days, since, today):
+    """Строки по дням поиска → ряд без пропусков (пустой день — нули) с первого дня, когда что-то нашлось (пустые дни
+    начала периода графику ничего не говорят): по дням, если ряд до 45 дней, иначе по неделям (с понедельника). day —
+    первый день корзины."""
+    by_day = {row['day']: row for row in days or []}
+    keys = ('found', 'selected', 'rated', 'fit', 'low_rated', 'low_fit')
+    start = max(since, min(by_day)) if since and by_day else (since or (min(by_day) if by_day else today))
+    if start > today:
+        start = today
+    weekly = (today - start).days > 45
+    if weekly:
+        start = start - timedelta(days=start.weekday())
+    out = []
+    moment = start
+    while moment <= today:
+        span = 7 if weekly else 1
+        bucket = {'day': moment, 'days': span}
+        for key in keys:
+            bucket[key] = sum((by_day.get(moment + timedelta(days=shift)) or {}).get(key) or 0 for shift in range(span))
+        bucket['relevance'] = relevance(bucket['fit'], bucket['rated'])
+        out.append(bucket)
+        moment += timedelta(days=span)
+    return out, ('week' if weekly else 'day')

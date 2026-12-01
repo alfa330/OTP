@@ -40,9 +40,12 @@ Blueprint собирается фабрикой и получает зависи
     GET    /hh/base/<вакансия hh>/resumes    найденные резюме вакансии по баллу ИИ (view=new|taken|rejected)
     GET    /hh/base/resume/<id>[?refresh=1]  резюме целиком; refresh — мост перечитывает его на hh (рекрутер открыл)
     POST   /hh/base/resume/<id>/take|check   «Взять в работу» (контакты — щелчком на hh) / проверить контакты сейчас
-    POST   /hh/base/resume/<id>/status       «Не подходит» / вернуть в список
+    POST   /hh/base/resume/<id>/status       «Не подходит» без причины (вкладка до IC-5) / вернуть в список
+    POST   /hh/base/resume/<id>/rate         оценка рекрутера «Подходит» / «Не подходит» с причиной (IC-5)
+    GET    /hh/base/<вакансия hh>/stats      статистика отбора: релевантность, её ход, причины, уточнения бота (IC-5)
     PUT    /hh/search/<вакансия hh>          поиск по базе: тумблер, портрет сотрудника, ключевые слова (руководитель)
     POST   /hh/search/<вакансия hh>/keywords|run   «Подобрать с ИИ» / «Искать сейчас»
+    POST   /hh/search/<вакансия hh>/learn|lessons/remove   уточнить критерии сейчас / убрать уточнение (руководитель)
     GET    /groups[?pick=1], POST /groups,   группы на обучение с вместимостью: тренер ведёт свои, руководитель —
     PATCH  /groups/<id>                      любые; pick — выбор при приглашении (действующие, свободные места)
     GET    /whatsapp, POST /whatsapp/command номер WhatsApp найма: состояние, QR, «Подключить / Возобновить / Отвязать»
@@ -1213,6 +1216,17 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     def hiring_hh_base_status(row_id, ctx):
         return jsonify(_json(service.hh_base_status(ctx, row_id, str(_body().get('status') or ''))))
 
+    # Оценка рекрутера (задача IC-5): {"rating": "fit"|"unfit"|null, "reasons": ["other_field", …], "comment": "…"} —
+    # «Не подходит» обязательно с причиной; по оценкам бот уточняет критерии отбора вакансии.
+    @hiring_route('/hh/base/resume/<int:row_id>/rate', methods=('POST',))
+    def hiring_hh_base_rate(row_id, ctx):
+        return jsonify(_json(service.hh_base_rate(ctx, row_id, _body())))
+
+    @hiring_route('/hh/base/<vacancy_key>/stats')
+    def hiring_hh_base_stats(vacancy_key, ctx):
+        """Статистика вакансии: отобрано, оценено, релевантность и её ход, причины, уточнения бота; ?days=7|30|0."""
+        return jsonify(_json(service.hh_base_stats(ctx, vacancy_key, request.args.get('days') or 30)))
+
     @hiring_route('/hh/search/<vacancy_key>', methods=('PUT',))
     def hiring_hh_search_save(vacancy_key, ctx):
         """Поиск по базе для вакансии hh: {"enabled": bool, "portrait": "…", "keywords": ["…"]}."""
@@ -1226,6 +1240,17 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/hh/search/<vacancy_key>/run', methods=('POST',))
     def hiring_hh_search_run(vacancy_key, ctx):
         return jsonify(_json(service.hh_search_run_now(ctx, vacancy_key)))
+
+    @hiring_route('/hh/search/<vacancy_key>/learn', methods=('POST',))
+    def hiring_hh_search_learn(vacancy_key, ctx):
+        """«Обновить сейчас» (руководитель): уточнить критерии по оценкам рекрутеров, не дожидаясь сторожа; {"days": 30}
+        → статистика вакансии."""
+        return jsonify(_json(service.hh_base_learn_now(ctx, vacancy_key, _body().get('days') or 30)))
+
+    @hiring_route('/hh/search/<vacancy_key>/lessons/remove', methods=('POST',))
+    def hiring_hh_search_lesson_remove(vacancy_key, ctx):
+        """Руководитель убирает уточнение бота: {"text": "…", "days": 30} → статистика вакансии."""
+        return jsonify(_json(service.hh_lessons_remove(ctx, vacancy_key, _body())))
 
     @hiring_route('/integrations/<code>/run', methods=('POST',))
     def hiring_integration_run(code, ctx):

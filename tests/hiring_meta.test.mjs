@@ -16,7 +16,64 @@ import {
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
+    hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
 } from '../src/components/hiring/hiringMeta.js';
+
+// Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
+const FEEDBACK = {
+    reasons: [{ code: 'other_field', label: 'Опыт не по профилю' }, { code: 'salary', label: 'Ожидания по зарплате выше' },
+        { code: 'other', label: 'Другое' }],
+    other: 'other', comment_min: 5, comment_max: 500, selected_min: 70, target: 95,
+};
+
+test('hh base rating (IC-5): «Не подходит» only with a reason, «Другое» only in words; the body for the server', () => {
+    assert.equal(hhRatingIssue({}, FEEDBACK), 'Выберите причину или напишите её своими словами');
+    assert.equal(hhRatingIssue({ comment: 'нет' }, FEEDBACK), 'Выберите причину или напишите её своими словами');
+    assert.equal(hhRatingIssue({ reasons: ['salary'] }, FEEDBACK), '');
+    assert.equal(hhRatingIssue({ comment: 'Ищет только ночные смены' }, FEEDBACK), '');
+    assert.equal(hhRatingIssue({ reasons: ['other'], comment: ' ну ' }, FEEDBACK), 'Напишите причину своими словами');
+    assert.equal(hhRatingIssue({ reasons: ['other'], comment: 'Нет ноутбука' }, FEEDBACK), '');
+    assert.deepEqual(hhRatingBody('unfit', ['salary', 'salary', 'other_field'], '  склад  '),
+        { rating: 'unfit', reasons: ['salary', 'other_field'], comment: 'склад' });
+    assert.deepEqual(hhRatingBody('fit', ['salary'], ''), { rating: 'fit', reasons: [], comment: null });
+    assert.deepEqual(hhRatingBody(null), { rating: null, reasons: [], comment: null });
+});
+
+test('hh base rating (IC-5): reasons and the rating line in words', () => {
+    const rejected = { rating: 'unfit', rating_reasons: ['other_field', 'bogus', 'salary'], rating_by_name: 'Айсулу' };
+    assert.equal(hhRatingReasons(rejected, FEEDBACK), 'Опыт не по профилю, Ожидания по зарплате выше');
+    // Порядок — справочника, а не нажатий: «Другое» последним.
+    assert.equal(hhRatingReasons({ rating_reasons: ['other', 'other_field'] }, FEEDBACK), 'Опыт не по профилю, Другое');
+    assert.equal(hhRatingLine(rejected, FEEDBACK), 'Не подходит: Опыт не по профилю, Ожидания по зарплате выше — Айсулу');
+    assert.equal(hhRatingLine({ rating: 'unfit', rating_reasons: [], rating_source: 'legacy' }, FEEDBACK),
+        'Не подходит, причина не указана');
+    assert.equal(hhRatingLine({ rating: 'unfit', rating_reasons: [], rating_source: 'reject', rating_comment: 'склад' }, FEEDBACK),
+        'Не подходит');
+    assert.equal(hhRatingLine({ rating: 'fit', rating_source: 'take', rating_by_name: 'Айсулу' }, FEEDBACK), 'Подходит — взят в работу');
+    assert.equal(hhRatingLine({ rating: 'fit', rating_source: 'like', rating_by_name: 'Дәмелі' }, FEEDBACK), 'Подходит — Дәмелі');
+    assert.equal(hhRatingLine({ rating: null }, FEEDBACK), '');
+    assert.equal(hhRatingReasons({ rating_reasons: ['salary'] }, null), '');
+});
+
+test('hh base stats (IC-5): percent, colour by the 95% target, chart rows by day and week, waiting for ratings', () => {
+    assert.equal(hhPercent(49.1), '49,1%');
+    assert.equal(hhPercent(95), '95%');
+    assert.equal(hhPercent(null), '—');
+    assert.equal(hhRelevanceTone(95, 95), 'green');
+    assert.equal(hhRelevanceTone(94.9, 95), 'amber');
+    assert.equal(hhRelevanceTone(null, 95), undefined);
+    const rows = hhStatsChartRows([
+        { day: '2026-11-26', relevance: 75, rated: 8, fit: 6, unfit: 2, selected: 10 },
+        { day: '2026-12-01', relevance: null, rated: 0, fit: 0, selected: 3 },
+    ]);
+    assert.deepEqual(rows.map((row) => [row.label, row.relevance, row.rated, row.unfit]), [['26 ноя', 75, 8, 2], ['1 дек', null, 0, 0]]);
+    assert.equal(hhStatsChartRows([{ day: '2026-09-28', relevance: 50, rated: 8, fit: 4 }], 'week')[0].label, 'с 28 сен');
+    assert.deepEqual(hhStatsChartRows(null), []);
+    assert.equal(hhLearnWait({ lessons: [], rated_total: 4, learn_min: 15 }),
+        'Бот начнёт уточнять отбор, когда наберётся 15 отметок (сейчас 4)');
+    assert.equal(hhLearnWait({ lessons: [], rated_total: 15, learn_min: 15 }), '');
+    assert.equal(hhLearnWait({ lessons: [{ kind: 'fit', text: 'x' }], rated_total: 1, learn_min: 15 }), '');
+});
 
 test('hh base card like HeadHunter: «Обновлено …», tags and the last job', () => {
     assert.equal(hhUpdatedLabel('2026-11-26T09:00:00', '2026-11-26'), 'Обновлено сегодня');
