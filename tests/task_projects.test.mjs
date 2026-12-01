@@ -137,17 +137,22 @@ test('наблюдатель (01.12.2026) — любой из людей раз�
   assert.deepEqual(watcherCandidates(HR).map((person) => person.id), []);
 });
 
-test('доска, которую ведёшь как руководитель, но где тебя нет, — не в переключателе', () => {
+test('доска, которую ведёшь как руководитель, но где тебя нет, — в переключателе, но не в форме', () => {
+  // Владелец 01.12.2026: «руководитель отдела должна видеть все задачи по своему проекту».
   const LEAD_ONLY = { id: 12, code: 'SALES', name: 'ОП', access: 'lead', can_create: false, is_archived: false };
   assert.equal(isLeadOnlyProject(LEAD_ONLY), true);
   assert.equal(isLeadOnlyProject(HR), false);
-  assert.deepEqual(buildProjectOptions([HR, LEAD_ONLY]).map((option) => option.value), ['all', '1']);
-  // Только такие доски — переключатель не нужен.
-  assert.equal(hasProjectBoards([LEAD_ONLY]), false);
-  assert.equal(resolveInitialProject([LEAD_ONLY], 12, '12'), TASK_PROJECT_ALL);
+  assert.deepEqual(buildProjectOptions([HR, LEAD_ONLY]).map((option) => option.value), ['all', '1', '12']);
+  // Только такие доски — переключатель всё равно нужен: на доске видны все задачи.
+  assert.equal(hasProjectBoards([LEAD_ONLY]), true);
+  // Доска своего отдела с сервера открывается на входе и у руководителя вне состава.
+  assert.equal(resolveInitialProject([LEAD_ONLY], 12, ''), '12');
+  assert.equal(resolveInitialProject([LEAD_ONLY], null, '12'), '12');
+  // Ставить задачи на неё он не может — это решает состав.
   assert.deepEqual(creatableProjects([LEAD_ONLY]), []);
-  // Открыта по ссылке — остаётся выбранной, чтобы кнопка не опустела.
-  assert.deepEqual(buildProjectOptions([LEAD_ONLY], 0, '12').map((option) => option.value), ['all', '12']);
+  // Пустая архивная доска руководителя — пункт в никуда, как у всех.
+  const LEAD_ARCHIVED = { ...LEAD_ONLY, id: 13, is_archived: true, task_count: 0 };
+  assert.deepEqual(buildProjectOptions([LEAD_ARCHIVED]).map((option) => option.value), ['all']);
 });
 
 test('окно «Доски»: что человек ведёт, ждущие заявки очередью, судьба своих заявок', () => {

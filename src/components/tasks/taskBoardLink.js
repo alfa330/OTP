@@ -3,9 +3,14 @@
  * … при выборе проекта и при выборе доски»). Адрес повторяет выбор — вкладку,
  * проект, раздел доски и чью доску смотрим, — и ссылка открывает у коллеги то же.
  *
- * «Моя доска» в адрес не пишется: она у каждого своя, и по ссылке коллега видит
- * СВОЮ доску в том же проекте. Доска сотрудника — его номером: чужие доски
- * выбирают только админы раздела, остальным такая ссылка откроет их собственную.
+ * Без выбора в ссылке доска открывается по роли (владелец 01.12.2026: «у суперадминов
+ * только сделать автовыбранным Все доски, у остальных сотрудников автовыбранный это
+ * Моя доска») на любой доске проекта, дальше её меняют фильтром. Выбор в адрес
+ * пишется всегда, и «Моя доска» (my), и «Все» (all): умолчание у людей разное, и без
+ * метки ссылка открыла бы у коллеги не то, что выбрано. «Моя доска» у каждого своя:
+ * по ссылке коллега видит СВОЮ доску в том же проекте. Доска сотрудника — его
+ * номером: чужие доски выбирают только админы раздела, остальным такая ссылка
+ * откроет их собственную.
  * Проект — ключом (HR), как задача в ?task=HR-125: по ссылке видно, какая доска.
  *
  * Метки свои, с приставкой tasks_: «tab» занят вкладкой вики, и App снимает его
@@ -38,7 +43,11 @@ const EMPTY_LINK = Object.freeze({ tab: '', project: '', section: '', board: '' 
 export const linksToTask = (searchParams) => TASK_LINK_PARAMS.some((name) => Boolean(searchParams?.get?.(name)));
 
 export const BOARD_SCOPE_MY = 'my';
-const SHARED_SCOPES = new Set(['assigned', 'all']);
+export const BOARD_SCOPE_ALL = 'all';
+/** С чего открывается доска, когда в ссылке выбора нет: у суперадмина — «Все доски»,
+    у остальных — «Моя доска» (владелец 01.12.2026). */
+export const defaultBoardScope = (isSuperAdmin = false) => (isSuperAdmin ? BOARD_SCOPE_ALL : BOARD_SCOPE_MY);
+const SHARED_SCOPES = new Set([BOARD_SCOPE_MY, 'assigned', BOARD_SCOPE_ALL]);
 const PERSON_PREFIX = 'person:';
 
 /**
@@ -65,19 +74,21 @@ export const readTasksLink = (search) => {
 
 /**
  * Доска из ссылки → выбор доски: 'my' | 'assigned' | 'all' | 'person:N'.
- * Номер сотрудника — только тому, кто вправе выбирать чужие доски; ссылка
- * на собственную доску (тот же номер) — это «Моя доска».
+ * Без метки (и с непонятной) — умолчание по роли (defaultBoardScope). Номер
+ * сотрудника — только тому, кто вправе выбирать чужие доски; ссылка на собственную
+ * доску (тот же номер) — это «Моя доска», и её же откроет чужой номер тому, кто
+ * чужие доски не выбирает.
  */
-export const boardScopeFromLink = (value, { canPickPerson = false, currentUserId = 0 } = {}) => {
+export const boardScopeFromLink = (value, { canPickPerson = false, currentUserId = 0, isSuperAdmin = false } = {}) => {
   const raw = String(value ?? '').trim().toLowerCase();
   if (SHARED_SCOPES.has(raw)) return raw;
-  if (!/^\d{1,9}$/.test(raw)) return BOARD_SCOPE_MY;
+  if (!/^\d{1,9}$/.test(raw)) return defaultBoardScope(isSuperAdmin);
   const personId = Number(raw);
   if (!canPickPerson || personId <= 0 || personId === Number(currentUserId || 0)) return BOARD_SCOPE_MY;
   return `${PERSON_PREFIX}${personId}`;
 };
 
-/** Выбор доски → метка ссылки; '' — метку снять: «Моя доска» у каждого своя. */
+/** Выбор доски → метка ссылки. Пишется всегда: умолчание у людей разное. '' — выбора нет. */
 export const boardScopeToLink = (scope) => {
   const value = String(scope || '');
   if (SHARED_SCOPES.has(value)) return value;

@@ -85,9 +85,11 @@ BASE_DDL = f'''
         ({ADMIN}, 'З Админ', 'admin', {SZOV}, NULL, 'working'),
         ({IT_UNTRIMMED_OPERATOR}, 'И Специалист', 'operator', {IT_UNTRIMMED}, NULL, 'working');
     INSERT INTO task_projects (id, code, name, department_id) VALUES ({ITH}, 'ITH', 'IT Helpdesk', {IT});
-    INSERT INTO task_project_members (project_id, user_id, access_level) VALUES
-        ({ITH}, {IT_HEAD}, 'member'), ({ITH}, {IT_OPERATOR}, 'member');
-    -- 201: задача доски ITH стажёру — специалист видит её участником доски;
+    -- Оба — исполнители доски ITH: все её задачи с 01.12.2026 видят только исполнители
+    -- (участнику — свои), а на проде после переноса 26.11 исполнители все.
+    INSERT INTO task_project_members (project_id, user_id, access_level, is_executor) VALUES
+        ({ITH}, {IT_HEAD}, 'member', TRUE), ({ITH}, {IT_OPERATOR}, 'member', TRUE);
+    -- 201: задача доски ITH стажёру — специалист видит её исполнителем доски;
     -- 202: админ поручил специалисту; 203: задача СВ линии себе — не его;
     -- 204: специалист сам поставил главе; 205: старая задача оператору линии
     -- (так поручали до списка получателей) — путь «СВ своего оператора».
@@ -115,7 +117,7 @@ MODULE_NAMES = {
     'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_DEPARTMENT_CODES', 'TASK_EMPLOYEE_ROLES',
     'TASK_EMPLOYEE_USER_GRANTS',
     'TASK_PERSONAL_SCOPE_ROLES', 'TASK_RECIPIENT_ROLES', '_TASK_RECIPIENT_ROLES_SQL',
-    '_TASK_EMPLOYEE_SQL', 'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL',
+    '_TASK_EMPLOYEE_SQL', 'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
     'TASK_OPEN_ASSIGNEE_DEPARTMENT_CODES', '_TASK_OPEN_ASSIGNEE_SQL', '_TASK_SECTION_PEOPLE_SQL',
 }
 
@@ -240,7 +242,7 @@ def test_any_department_assigns_to_it_staff(cur):
 
 
 def test_it_operator_sees_own_tasks_and_his_board(cur):
-    # 201 — участник доски ITH, 202 — исполнитель, 204 — постановщик; 203 — чужая.
+    # 201 — исполнитель доски ITH, 202 — исполнитель задачи, 204 — постановщик; 203 — чужая.
     assert _visible(cur, IT_OPERATOR, 'operator') == [201, 202, 204]
     # Стажёр не в составе доски: видит только поручённую ему.
     assert _visible(cur, IT_TRAINEE, 'trainee') == [201]

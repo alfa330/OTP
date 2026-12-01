@@ -1439,9 +1439,10 @@ class TasksSectionForBackOfficeTests(unittest.TestCase):
                           "hr_manager", "marketing_manager"),
                          tuple(namespace["TASK_RECIPIENT_ROLES"]))
 
-        # Три места, где список ролей раньше был переписан заново.
-        self.assertIn("elif role in TASK_PERSONAL_SCOPE_ROLES:", source)
-        self.assertIn("if role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", source)
+        # Три места, где список ролей раньше был переписан заново. Охват списка с
+        # 01.12.2026 общий и для админа раздела: всё видит только суперадмин.
+        self.assertIn("        elif role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", source)
+        self.assertIn("            if role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", source)
         # Рядовой IT в получателях — по роли И отделу, внутри той же границы
         # отдела, что и роли из списка.
         self.assertIn("((u.role IN ({_TASK_RECIPIENT_ROLES_SQL})\n"

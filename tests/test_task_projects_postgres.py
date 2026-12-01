@@ -32,22 +32,25 @@ ROOT = Path(__file__).resolve().parents[1]
 # Склейка database.py и миксинов db/*.py (tests/source_cache): класс Database разнесён 02.11.2026.
 DATABASE_SOURCE = source_cache.database_flat_path().read_text(encoding='utf-8-sig')
 
-# Люди: два СВ одного отдела, участник доски HR, «доска» HR, посторонний тренер, админ.
+# Люди: два СВ одного отдела, исполнитель доски HR, «доска» HR, посторонний тренер, админ;
+# с 01.12.2026 ещё участник доски HR (не исполнитель), суперадмин и глава отдела доски HR.
 SV_AUTHOR, SV_COLLEAGUE, HR_MEMBER, HR_BOARD, OUTSIDER, ADMIN = 1, 2, 3, 4, 5, 6
+HR_PARTICIPANT, SUPER, HR_HEAD = 7, 8, 9
 HR, ACC = 10, 20
 
 BASE_DDL = '''
-    -- departments и supervisor_id читает правило «задачи руководителя» в пути участника
-    -- доски (маркетинг, tests/test_task_manager_private_postgres.py); здесь отделов в
-    -- таблице нет — правило молчит, и доска видна участнику целиком, как была.
-    CREATE TABLE departments (id integer PRIMARY KEY, code text NOT NULL, head_user_id integer);
+    -- departments и supervisor_id читает правило «задачи руководителя» в пути исполнителя
+    -- доски (маркетинг, tests/test_task_manager_private_postgres.py); здесь маркетинга
+    -- нет — правило молчит. Отдел HR (200) нужен руководителю доски HR — его главе.
+    CREATE TABLE departments (id integer PRIMARY KEY, code text NOT NULL, head_user_id integer,
+                              is_active boolean NOT NULL DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, role text NOT NULL, department_id integer,
-                        supervisor_id integer);
+                        supervisor_id integer, status text);
     CREATE TABLE tasks (id integer PRIMARY KEY, created_by integer, assigned_to integer NOT NULL,
                         requested_by_id integer, project_id integer, project_number integer,
                         section_id integer);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        access_level text NOT NULL, added_by integer,
                                        is_executor boolean NOT NULL DEFAULT FALSE,
@@ -61,10 +64,14 @@ BASE_DDL = '''
                                    PRIMARY KEY (code, number));
     INSERT INTO users (id, role, department_id) VALUES
         (1, 'sv', 100), (2, 'sv', 100), (3, 'hr_manager', 200), (4, 'hr_manager', 200),
-        (5, 'trainer', 300), (6, 'admin', 300);
-    INSERT INTO task_projects (id, code) VALUES (10, 'HR'), (20, 'ACC');
-    INSERT INTO task_project_members (project_id, user_id, access_level) VALUES
-        (10, 3, 'member'), (10, 4, 'board'), (20, 4, 'board');
+        (5, 'trainer', 300), (6, 'admin', 300), (7, 'hr_manager', 200), (8, 'super_admin', NULL),
+        (9, 'sv', 200);
+    INSERT INTO departments (id, code, head_user_id) VALUES (200, 'hr', 9);
+    INSERT INTO task_projects (id, code, department_id) VALUES (10, 'HR', 200), (20, 'ACC', NULL);
+    -- 3 — исполнитель HR (видит всю доску), 7 — участник HR (только свои), 4 — «только свои».
+    INSERT INTO task_project_members (project_id, user_id, access_level, is_executor) VALUES
+        (10, 3, 'member', TRUE), (10, 7, 'member', FALSE), (10, 4, 'board', FALSE),
+        (20, 4, 'board', FALSE);
     -- 101: задача проекта HR от СВ — конфиденциальная, коллега-СВ её не видит;
     -- 102: старая задача того же СВ без проекта — коллега видит (#298);
     -- 103: задача HR, где «доска» — наблюдатель; 104: задача ACC, где наблюдатель —
@@ -94,7 +101,7 @@ def _build_database():
     namespace = {'Optional': Optional, 'List': List, 'task_projects': task_projects}
     wanted = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
               'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_ROLES', 'TASK_PERSONAL_SCOPE_ROLES',
-              'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL'}
+              'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL'}
     for node in module.body:
         names = ([node.name] if isinstance(node, ast.FunctionDef)
                  else [t.id for t in getattr(node, 'targets', []) if isinstance(t, ast.Name)])
@@ -162,12 +169,30 @@ def _visible(cur, viewer, role, **filters):
 
 
 def test_member_sees_the_whole_board_and_board_level_only_own_and_watched(cur):
-    # Участник видит всю доску HR, в том числе чужие задачи (105 поставлена «доске»).
+    # Исполнитель видит всю доску HR, в том числе чужие задачи (105 поставлена «доске»).
     assert _visible(cur, HR_MEMBER, 'hr_manager') == [101, 103, 105]
     assert _visible(cur, HR_BOARD, 'hr_manager') == [103, 105]
     # 01.12.2026: наблюдатель видит задачу и без доступа к доске — 104 на доске ACC.
     assert _visible(cur, OUTSIDER, 'trainer') == [104]
-    assert _visible(cur, ADMIN, 'admin') == [101, 102, 103, 104, 105]
+
+
+def test_only_executors_lead_and_super_admin_see_what_is_not_theirs(cur):
+    """Владелец 01.12.2026: «если человек не является исполнителем доски, он не должен
+    видеть задачи, которые его не касаются, в общей доске и в общих проектах, кроме
+    суперадминов»; «руководитель отдела должна видеть все задачи по своему проекту»."""
+    # Участник доски HR с уровнем member — чужих задач доски не видит вовсе.
+    assert _visible(cur, HR_PARTICIPANT, 'hr_manager') == []
+    # Глава отдела HR — руководитель доски HR, в её составе его нет: вся доска.
+    assert _visible(cur, HR_HEAD, 'sv') == [101, 103, 105]
+    # Админ раздела — только то, что его касается (101 — чужая задача доски HR).
+    assert _visible(cur, ADMIN, 'admin') == [102, 103, 104, 105]
+    # Всё — только у суперадмина.
+    assert _visible(cur, SUPER, 'super_admin') == [101, 102, 103, 104, 105]
+    # Стал исполнителем — видит всю доску; отдел у доски сняли — глава её больше не ведёт.
+    cur.execute('UPDATE task_project_members SET is_executor = TRUE WHERE user_id = %s', (HR_PARTICIPANT,))
+    assert _visible(cur, HR_PARTICIPANT, 'hr_manager') == [101, 103, 105]
+    cur.execute('UPDATE task_projects SET department_id = NULL WHERE id = %s', (HR,))
+    assert _visible(cur, HR_HEAD, 'sv') == []
 
 
 def test_colleague_sv_path_stays_outside_projects(cur):
@@ -177,15 +202,17 @@ def test_colleague_sv_path_stays_outside_projects(cur):
 
 
 def test_project_filter_narrows_the_base_scope(cur):
-    assert _visible(cur, ADMIN, 'admin', project_id=str(HR)) == [101, 103, 105]
-    assert _visible(cur, ADMIN, 'admin', project_id='none') == [102]
+    assert _visible(cur, SUPER, 'super_admin', project_id=str(HR)) == [101, 103, 105]
+    assert _visible(cur, SUPER, 'super_admin', project_id='none') == [102]
     assert _visible(cur, HR_MEMBER, 'hr_manager', project_id=str(ACC)) == []
+    # «Общий проект» не расширяет охват: админ на доске HR видит только свои задачи.
+    assert _visible(cur, ADMIN, 'admin', project_id=str(HR)) == [103, 105]
 
 
 def test_section_filter_narrows_the_board(cur):
     """Разделы доски: фильтр по разделу и «Без раздела» — тем же базовым охватом."""
-    assert _visible(cur, ADMIN, 'admin', project_id=str(HR), section_id='1') == [101, 105]
-    assert _visible(cur, ADMIN, 'admin', project_id=str(HR), section_id='none') == [103]
+    assert _visible(cur, SUPER, 'super_admin', project_id=str(HR), section_id='1') == [101, 105]
+    assert _visible(cur, SUPER, 'super_admin', project_id=str(HR), section_id='none') == [103]
     # Раздел не расширяет видимость: «доска» видит в разделе только своё.
     assert _visible(cur, HR_BOARD, 'hr_manager', section_id='1') == [105]
 
@@ -200,6 +227,9 @@ def test_read_path_matches_the_list(cur):
         (OUTSIDER, 'trainer', 101, False),   # и только свою задачу
         (SV_COLLEAGUE, 'sv', 102, True),     # коллега-СВ, задача без проекта
         (SV_COLLEAGUE, 'sv', 101, False),    # коллега-СВ, задача проекта
+        (HR_PARTICIPANT, 'hr_manager', 101, False),  # участник доски (01.12.2026)
+        (HR_HEAD, 'sv', 101, True),          # руководитель доски вне её состава
+        (ADMIN, 'admin', 101, False),        # админ раздела не на доске
     ]
     for viewer, role, task_id, expected in cases:
         cur.execute('SELECT created_by FROM tasks WHERE id = %s', (task_id,))

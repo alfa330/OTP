@@ -10058,11 +10058,14 @@ const TasksView = ({
   const [projectFilter,       setProjectFilter]       = useState(null);
   // Раздел открытой доски. При смене доски — снова «Все разделы».
   const [sectionFilter,       setSectionFilter]       = useState(() => normalizeSectionValue(initialLink.section));
-  /* Чья доска открыта: «Моя доска» / «На мне» / «Все» / сотрудник. Живёт здесь, а
-     не в самой доске, — её пишет ссылка, и выбор переживает вкладку «Обзор». */
+  /* Чья доска открыта: «Моя доска» / «На мне» / «Все доски» / сотрудник. Живёт здесь,
+     а не в самой доске, — её пишет ссылка, и выбор переживает вкладку «Обзор». Без
+     выбора в ссылке — по роли: у суперадмина «Все доски», у остальных «Моя доска»
+     (владелец 01.12.2026). */
   const [boardScope,          setBoardScope]          = useState(() => boardScopeFromLink(initialLink.board, {
     canPickPerson: isAdminLikeRole(currentUserRole),
     currentUserId: Number(user?.id || 0),
+    isSuperAdmin: normalizeRole(currentUserRole) === 'super_admin',
   }));
   /* Окно «Доски»: null — закрыто; 'manage' — шестерёнка (состав досок, заявки,
      у админа — настройки); 'join' — «Попросить доступ к доске…» из переключателя. */

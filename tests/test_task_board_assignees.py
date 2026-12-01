@@ -479,7 +479,8 @@ class WiringTests(unittest.TestCase):
         self.assertIn('"is_executor": bool(row[9]),', DATABASE_SOURCE)
         self.assertIn("CASE WHEN pm.is_executor THEN 0 ELSE 1 END", DATABASE_SOURCE)
         # Под «i» у состава — по строке на каждую роль сегмента.
-        for line in ("'Исполнитель — ему ставят задачи доски.", "'Участник — видит задачи доски"):
+        for line in ("'Исполнитель — ему ставят задачи доски, и он видит все её задачи.",
+                     "'Участник — видит на доске только свои задачи"):
             self.assertIn(line, PROJECTS_SHEET)
         self.assertIn("{ value: ROLE_EXECUTOR, label: 'Исполнитель' }", PROJECTS_SHEET)
         self.assertIn("{ value: ROLE_PARTICIPANT, label: 'Участник' }", PROJECTS_SHEET)

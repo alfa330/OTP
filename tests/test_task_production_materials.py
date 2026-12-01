@@ -465,7 +465,9 @@ class _FakeDb:
     def _task_assignee_scope_tx(self, cursor, task_id):
         return [(p['id'], 'marketing_manager', None) for p in self.store['tasks'][task_id]['assignees']]
 
-    def _task_visible_for_requester(self, role, user_id, created_by, scope, requested_by):
+    def _task_actor_tx(self, cursor, role, user_id, task_id, created_by, scope, requested_by=None):
+        # Право работать с задачей (участие или, у админа, видимость через доску) —
+        # как у маршрута статусов; само правило проверяет tests/test_task_projects.py.
         return True
 
     def _task_can_review(self, role, user_id, created_by, scope, requested_by):
@@ -829,7 +831,7 @@ class RouteTests(unittest.TestCase):
         self.store['tasks'][35].update(status='completed', completed_count=1)
         self.user.update(id=self.HEAD, role='admin')
         self.fake_db.reviewer = True
-        self.fake_db._task_visible_for_requester = lambda *args: False
+        self.fake_db._task_actor_tx = lambda *args: False
         self.assertFalse(self.http.get('/api/production/tasks/35').get_json()['permissions']['can_review'])
 
     def test_card_version_on_review_is_submitted_one(self):

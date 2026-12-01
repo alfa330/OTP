@@ -1196,15 +1196,19 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         " AND task_sv_creator.department_id = task_sv_viewer.department_id)"
     )
 
-    # Проекты-доски (задача #401). Человек доски с уровнем member видит все её
-    # задачи (и исполнитель, и участник — роль на видимость не влияет), а
-    # наблюдатель — задачу, за которой наблюдает. С 01.12.2026 наблюдатель — любой,
+    # Проекты-доски (задача #401). Все задачи доски видит её ИСПОЛНИТЕЛЬ с уровнем
+    # member; участник доски (не исполнитель) — только свои: где он постановщик,
+    # поручитель, исполнитель или наблюдатель (владелец 01.12.2026: «если человек не
+    # является исполнителем доски, он не должен видеть задачи, которые его не
+    # касаются… кроме суперадминов»). Ещё все задачи доски видит её руководитель —
+    # глава отдела доски (_TASK_PROJECT_LEAD_SQL, db/core.py). Наблюдатель — задачу,
+    # за которой наблюдает. С 01.12.2026 наблюдатель — любой,
     # у кого открыт раздел «Задачи» (владелец: «вернуть добавление наблюдателей»):
     # задачу ему открывает само наблюдение, состав доски для этого не нужен, и
     # задача без проекта тоже. Сколько у него прав, решает гард раздела.
     # По одному плейсхолдеру — id смотрящего. Оба — только на чтение, как и
-    # коллега-СВ: действия решает _task_visible_for_requester.
-    # Участник из отдела TASK_MANAGER_PRIVATE_DEPARTMENT_CODES (маркетинг, решение
+    # коллега-СВ: действия решает _task_actor_tx.
+    # Исполнитель из отдела TASK_MANAGER_PRIVATE_DEPARTMENT_CODES (маркетинг, решение
     # владельца 19.11.2026) этим путём не видит задачи своего руководителя
     # (_TASK_MANAGER_PRIVATE_SQL, db/core.py); где он сам участник или наблюдатель,
     # задачу открывают соседние пути охвата.
@@ -1212,6 +1216,7 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         "EXISTS (SELECT 1 FROM task_project_members task_pm_me"
         " WHERE task_pm_me.project_id = t.project_id"
         " AND task_pm_me.user_id = %s AND task_pm_me.access_level = 'member'"
+        " AND task_pm_me.is_executor"
         " AND NOT " + _TASK_MANAGER_PRIVATE_SQL + ")"
     )
     _TASK_WATCHER_SQL = (

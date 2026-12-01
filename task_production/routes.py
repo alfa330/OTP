@@ -204,8 +204,8 @@ def build_production_blueprint(*, db, require_api_key, build_cors_preflight_resp
     def _can_review(cursor, task_row, ctx):
         """Те же два условия, что проверит маршрут статусов задачи при приёмке."""
         scope = db._task_assignee_scope_tx(cursor, task_row['id'])
-        if not db._task_visible_for_requester(ctx['role'], ctx['user_id'], task_row['created_by'],
-                                              scope, task_row['requested_by_id']):
+        if not db._task_actor_tx(cursor, ctx['role'], ctx['user_id'], task_row['id'], task_row['created_by'],
+                                 scope, task_row['requested_by_id']):
             return False
         return db._task_can_review(ctx['role'], ctx['user_id'], task_row['created_by'],
                                    scope, task_row['requested_by_id'])

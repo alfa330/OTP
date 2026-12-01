@@ -115,11 +115,15 @@ class TaskDbLayerTests(unittest.TestCase):
         self.assertIn('"t.priority_score ASC NULLS LAST, t.backlog_rank ASC NULLS LAST, "', self.src)
         self.assertIn('"t.created_at DESC, t.id DESC"', self.src)
 
-    def test_global_admin_task_visibility_is_not_limited_to_own_tasks(self):
+    def test_only_super_admin_task_visibility_is_not_limited_to_own_tasks(self):
         # Охват общий у списка раздела и у Excel-выгрузки — правило живёт в одном месте.
+        # Без условий охвата с 01.12.2026 — только суперадмин (владелец: «кроме суперадминов»);
+        # админ раздела идёт тем же охватом, что остальные.
         start = self.src.index("    def _task_scope_filters(")
         block = self.src[start:self.src.index("    def get_tasks_for_requester(", start)]
-        self.assertIn("if role_has_min(role, 'admin'):\n            pass", block)
+        self.assertIn("if role_has_min(role, 'super_admin'):\n", block)
+        self.assertIn("elif role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", block)
+        self.assertNotIn("if role_has_min(role, 'admin'):\n            pass", block)
         self.assertIn("if only_my_flag:", block)
         self.assertIn("self._task_scope_filters(", self.src)
 

@@ -133,7 +133,7 @@ MODULE_NAMES = {
     'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_DEPARTMENT_CODES', 'TASK_EMPLOYEE_ROLES',
     'TASK_EMPLOYEE_USER_GRANTS', 'TASK_PERSONAL_SCOPE_ROLES', 'TASK_RECIPIENT_ROLES',
     '_TASK_RECIPIENT_ROLES_SQL', '_TASK_EMPLOYEE_SQL', '_TASK_SECTION_PEOPLE_SQL',
-    'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL',
+    'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
 }
 
 STUBS = '''
@@ -346,16 +346,27 @@ def test_lead_approves_and_the_person_becomes_a_participant(db, cur):
         db.decide_task_project_join(request['id'], HR_HEAD, 'sv', 'maybe')
     result = db.decide_task_project_join(request['id'], HR_HEAD, 'sv', 'approve')
     assert result == {'id': request['id'], 'status': 'approved', 'project_id': HR, 'user_id': SV}
-    # Участник (не исполнитель), видит все задачи доски; кто пустил — записано.
+    # Участник (не исполнитель); кто пустил — записано.
     assert (SV, 'member', False, HR_HEAD) in _members(cur, HR)
     assert _request(cur, request['id']) == ('approved', HR_HEAD, False)
     # Второе решение по той же заявке не проходит.
     with pytest.raises(ValueError, match='JOIN_REQUEST_DECIDED'):
         db.decide_task_project_join(request['id'], HR_HEAD, 'sv', 'decline')
-    # Теперь он видит задачу доски, которой раньше не видел.
-    conditions, params, _board, _rest = db._task_scope_filters(SV, 'sv')
-    cur.execute(f"SELECT t.id FROM tasks t WHERE {' AND '.join(conditions)} ORDER BY t.id", tuple(params))
-    assert [row[0] for row in cur.fetchall()] == [501, 502]
+
+    def visible(viewer, role):
+        conditions, params, _board, _rest = db._task_scope_filters(viewer, role)
+        cur.execute(f"SELECT t.id FROM tasks t WHERE {' AND '.join(conditions)} ORDER BY t.id", tuple(params))
+        return [row[0] for row in cur.fetchall()]
+
+    # С 01.12.2026 участник видит на доске только свои задачи: чужая 501 ему не видна
+    # (владелец: «если человек не является исполнителем доски, он не должен видеть
+    # задачи, которые его не касаются»). Сделали исполнителем — видит всю доску.
+    assert visible(SV, 'sv') == [502]
+    cur.execute('UPDATE task_project_members SET is_executor = TRUE WHERE project_id = %s AND user_id = %s',
+                (HR, SV))
+    assert visible(SV, 'sv') == [501, 502]
+    # Руководитель доски HR — глава HR — видит её задачи, хотя в составе его нет.
+    assert visible(HR_HEAD, 'sv') == [501]
 
 
 def test_decline_leaves_the_roster_and_admins_decide_boards_without_a_lead(db, cur):

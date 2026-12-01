@@ -138,6 +138,7 @@ def _build_database():
         "_task_answer_authority",
         "_serialize_task_message",
         "_task_visible_for_requester",
+        "_task_actor_tx",
         "_task_assignee_tuples",
         "_task_assignee_scope_tx",
         "TASK_MESSAGE_KINDS",
@@ -167,10 +168,15 @@ def _build_database():
 FakeDatabase = _build_database()
 
 
-def _make_db(cursor):
+def _make_db(cursor, observable=False):
     class Bound(FakeDatabase):
         def _task_now(self):
             return "2026-08-20 10:00:00"
+
+        def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by):
+            # Видна ли чужая задача через доску (исполнитель, руководитель) или наблюдение —
+            # решает SQL (tests/test_task_board_visibility_postgres.py); здесь — его ответ.
+            return observable
 
         def _task_dt_to_iso(self, value):
             return value
@@ -192,9 +198,9 @@ def _task_row(status="in_progress", requested_by=None, info_request_id=None,
 class AskForInformationTests(unittest.TestCase):
     """Кнопка «Не хватает информации» — только у исполнителя и только один раз."""
 
-    def _ask(self, task_row, requester_id=ASSIGNEE, role="operator", body="нет доступа"):
+    def _ask(self, task_row, requester_id=ASSIGNEE, role="operator", body="нет доступа", observable=False):
         cursor = _FakeCursor(task_row)
-        _make_db(cursor).create_task_message(
+        _make_db(cursor, observable=observable).create_task_message(
             task_id=412, requester_id=requester_id, requester_role=role,
             kind="request", body=body,
         )
@@ -217,9 +223,11 @@ class AskForInformationTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "ONLY_ASSIGNEE_ASKS")
 
     def test_admin_cannot_ask_for_the_assignee(self):
-        # Право админа — вести задачу, а не говорить за исполнителя.
-        with self.assertRaises(PermissionError):
-            self._ask(_task_row(), requester_id=STRANGER, role="admin")
+        # Право админа — вести задачу, а не говорить за исполнителя. Задачу он видит
+        # (доской или наблюдением — с 01.12.2026 админ видит не всё), и отказ — по сути.
+        with self.assertRaises(PermissionError) as ctx:
+            self._ask(_task_row(), requester_id=STRANGER, role="admin", observable=True)
+        self.assertEqual(str(ctx.exception), "ONLY_ASSIGNEE_ASKS")
 
     def test_second_request_is_refused_until_the_first_is_closed(self):
         with self.assertRaises(ValueError) as ctx:
@@ -273,9 +281,9 @@ class AskForInformationTests(unittest.TestCase):
 class SupplementAndAnswerTests(unittest.TestCase):
     """Постановщик дополняет задачу всегда, отвечает — пока запрос открыт."""
 
-    def _write(self, task_row, kind, requester_id, role="operator"):
+    def _write(self, task_row, kind, requester_id, role="operator", observable=False):
         cursor = _FakeCursor(task_row)
-        _make_db(cursor).create_task_message(
+        _make_db(cursor, observable=observable).create_task_message(
             task_id=412, requester_id=requester_id, requester_role=role,
             kind=kind, body="вот вводные",
         )
@@ -290,8 +298,17 @@ class SupplementAndAnswerTests(unittest.TestCase):
     def test_requester_and_admin_may_supplement_too(self):
         cursor = self._write(_task_row(requested_by=BOSS), "note", BOSS)
         self.assertEqual(len(cursor.ran("INSERT INTO task_messages")), 1)
-        cursor = self._write(_task_row(), "note", STRANGER, role="admin")
+        # Админ раздела дополняет задачу, которую видит (доска, где он исполнитель
+        # или руководитель, наблюдение), — с 01.12.2026 он видит не все задачи.
+        cursor = self._write(_task_row(), "note", STRANGER, role="admin", observable=True)
         self.assertEqual(len(cursor.ran("INSERT INTO task_messages")), 1)
+        with self.assertRaises(PermissionError) as ctx:
+            self._write(_task_row(), "note", STRANGER, role="admin")
+        self.assertEqual(str(ctx.exception), "TASK_FORBIDDEN")
+        # Остальным видимость через доску прав не даёт: чужую задачу они только читают.
+        with self.assertRaises(PermissionError) as ctx:
+            self._write(_task_row(), "note", STRANGER, role="sv", observable=True)
+        self.assertEqual(str(ctx.exception), "TASK_FORBIDDEN")
 
     def test_assignee_writes_reports_not_supplements(self):
         with self.assertRaises(PermissionError) as ctx:
@@ -345,9 +362,9 @@ class SupplementAndAnswerTests(unittest.TestCase):
 class WithdrawRequestTests(unittest.TestCase):
     """Снять запрос может только тот, кто его отправил."""
 
-    def _withdraw(self, message_row, requester_id, role="operator", task_row=None):
+    def _withdraw(self, message_row, requester_id, role="operator", task_row=None, observable=False):
         cursor = _FakeCursor(task_row or _task_row(info_request_id=555), message_row)
-        result = _make_db(cursor).withdraw_task_info_request(555, requester_id, role)
+        result = _make_db(cursor, observable=observable).withdraw_task_info_request(555, requester_id, role)
         return cursor, result
 
     def test_author_withdraws_and_the_marker_clears(self):
@@ -365,8 +382,10 @@ class WithdrawRequestTests(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "ONLY_REQUEST_AUTHOR")
 
     def test_admin_cannot_withdraw_someone_elses_request(self):
-        with self.assertRaises(PermissionError):
-            self._withdraw((555, 412, ASSIGNEE, "request", None), STRANGER, role="admin")
+        # Задачу админ видит, а чужой вопрос не снимает.
+        with self.assertRaises(PermissionError) as ctx:
+            self._withdraw((555, 412, ASSIGNEE, "request", None), STRANGER, role="admin", observable=True)
+        self.assertEqual(str(ctx.exception), "ONLY_REQUEST_AUTHOR")
 
     def test_only_requests_can_be_withdrawn(self):
         with self.assertRaises(ValueError) as ctx:

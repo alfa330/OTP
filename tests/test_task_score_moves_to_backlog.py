@@ -35,7 +35,9 @@ def _get_cursor(self):
 def _task_assignee_scope_tx(self, cursor, task_id):
     return [(ASSIGNEE, 'operator', None)]
 
-def _task_visible_for_requester(self, role, requester_id, created_by, assignee_scope, requested_by):
+def _task_actor_tx(self, cursor, role, requester_id, task_id, created_by, assignee_scope, requested_by=None):
+    # Кто вправе работать с задачей — не предмет этого файла: правило держат
+    # tests/test_task_projects.py и tests/test_task_board_visibility_postgres.py.
     return True
 
 def _normalize_task_estimate_minutes(self, value):

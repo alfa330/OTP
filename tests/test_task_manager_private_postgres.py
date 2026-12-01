@@ -51,13 +51,15 @@ BASE_DDL = f'''
     CREATE TABLE departments (id integer PRIMARY KEY, code text NOT NULL, name text NOT NULL,
                               head_user_id integer, is_active boolean NOT NULL DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, role text NOT NULL, department_id integer,
-                        supervisor_id integer);
+                        supervisor_id integer, status text);
     CREATE TABLE tasks (id integer PRIMARY KEY, created_by integer, assigned_to integer NOT NULL,
                         requested_by_id integer, project_id integer, project_number integer,
                         section_id integer);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL,
                                  position integer NOT NULL DEFAULT 0);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL);
+    -- Доски без отдела: руководителя доски (главу её отдела) здесь не проверяем —
+    -- это tests/test_task_projects_postgres.py.
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        access_level text NOT NULL, added_by integer,
                                        is_executor boolean NOT NULL DEFAULT FALSE,
@@ -80,14 +82,15 @@ BASE_DDL = f'''
         ({HR_EMP}, 'hr_manager', {HR}, {HR_HEAD}),
         ({ADMIN}, 'admin', NULL, NULL);
     INSERT INTO task_projects (id, code) VALUES ({MKT_BOARD}, 'MKT'), ({HR_BOARD}, 'HR');
-    -- Как на проде: глава и все сотрудники маркетинга — «Участники» доски MKT.
-    -- Сотрудник A ещё и участник доски HR: глава HR ему не руководитель.
-    INSERT INTO task_project_members (project_id, user_id, access_level) VALUES
-        ({MKT_BOARD}, {HEAD}, 'member'), ({MKT_BOARD}, {EMP_A}, 'member'),
-        ({MKT_BOARD}, {EMP_B}, 'member'), ({MKT_BOARD}, {EMP_C}, 'member'),
-        ({MKT_BOARD}, {EMP_D}, 'member'),
-        ({HR_BOARD}, {HR_HEAD}, 'member'), ({HR_BOARD}, {HR_EMP}, 'member'),
-        ({HR_BOARD}, {EMP_A}, 'member');
+    -- Как на проде после переноса 26.11: глава и все сотрудники маркетинга — исполнители
+    -- доски MKT (видят доску; с 01.12.2026 участнику, не исполнителю, видны только свои).
+    -- Сотрудник A ещё и исполнитель доски HR: глава HR ему не руководитель.
+    INSERT INTO task_project_members (project_id, user_id, access_level, is_executor) VALUES
+        ({MKT_BOARD}, {HEAD}, 'member', TRUE), ({MKT_BOARD}, {EMP_A}, 'member', TRUE),
+        ({MKT_BOARD}, {EMP_B}, 'member', TRUE), ({MKT_BOARD}, {EMP_C}, 'member', TRUE),
+        ({MKT_BOARD}, {EMP_D}, 'member', TRUE),
+        ({HR_BOARD}, {HR_HEAD}, 'member', TRUE), ({HR_BOARD}, {HR_EMP}, 'member', TRUE),
+        ({HR_BOARD}, {EMP_A}, 'member', TRUE);
     -- Доска MKT:
     -- 301 — глава себе (его личная задача); 302 — глава сотруднику A;
     -- 303 — глава человеку не из маркетинга; 304 — сотрудник B главе;
@@ -129,7 +132,7 @@ NAMES = [
 MODULE_NAMES = {
     'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
     'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_ROLES', 'TASK_PERSONAL_SCOPE_ROLES',
-    'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL',
+    'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
 }
 
 
@@ -243,7 +246,9 @@ def test_head_follows_the_same_rule_towards_his_own_card_manager(cur):
 def test_other_departments_keep_the_whole_board(cur):
     """Правило — только для маркетинга: кадровик видит задачу главы HR на доске HR."""
     assert _visible(cur, HR_EMP, 'hr_manager') == [401]
-    assert _visible(cur, ADMIN, 'admin') == MKT_TASKS + [401]
+    # Всё видит только суперадмин (01.12.2026); админ раздела не на досках — ничего чужого.
+    assert _visible(cur, BOSS, 'super_admin') == MKT_TASKS + [401]
+    assert _visible(cur, ADMIN, 'admin') == []
 
 
 def test_board_filter_counts_the_same(cur):

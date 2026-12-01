@@ -254,8 +254,11 @@ class VisibilityTests(unittest.TestCase):
         # Чужие операторы СВ не открывают.
         self.assertFalse(self._visible('sv', 77, crew))
 
-    def test_admin_sees_everything(self):
-        self.assertTrue(self._visible('admin', STRANGER, [(ASSIGNEE, 'operator', None)]))
+    def test_only_super_admin_sees_everything(self):
+        # Владелец 01.12.2026: «…кроме суперадминов». Админ раздела видит чужую задачу
+        # только доской или наблюдением — это _task_actor_tx, не участие.
+        self.assertTrue(self._visible('super_admin', STRANGER, [(ASSIGNEE, 'operator', None)]))
+        self.assertFalse(self._visible('admin', STRANGER, [(ASSIGNEE, 'operator', None)]))
 
     def test_plain_id_list_is_accepted(self):
         """Часть вызывающих знает только id — заглушки-кортежи плодить незачем."""

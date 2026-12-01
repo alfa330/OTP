@@ -211,7 +211,8 @@ class TaskColleagueObserverTests(unittest.TestCase):
 
     def test_list_scope_adds_department_colleagues_only_for_sv(self):
         scope = _between(self.database, "    def _task_scope_filters(", "    def get_tasks_for_requester(")
-        self.assertIn("elif role in TASK_PERSONAL_SCOPE_ROLES:", scope)
+        # С 01.12.2026 тем же охватом идёт и админ раздела: всё видит только суперадмин.
+        self.assertIn("elif role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", scope)
         self.assertIn("if role == 'sv':", scope)
         # Рядом — доски проектов (#401): участник и наблюдатель тоже только смотрят,
         # а путь коллеги задачи проектов не открывает — там видимость решает доска.
@@ -229,8 +230,12 @@ class TaskColleagueObserverTests(unittest.TestCase):
         # Чтение открыто в четырёх местах: журнал отчётов, лента уточнений, файлы
         # и плитки фотографий карточки (те же файлы, только адресами для <img>).
         # Все четыре идут через общее правило «только смотрит» (#401), а оно —
-        # первым делом через коллегу-СВ.
-        self.assertEqual(self.database.count("self._task_observable_tx("), 4)
+        # первым делом через коллегу-СВ. Пятый вызов — _task_actor_tx: админу раздела
+        # (не СВ) видимое открывает и действия, коллеге-СВ — нет (01.12.2026).
+        self.assertEqual(self.database.count("self._task_observable_tx("), 5)
+        actor = _between(self.database, "    def _task_actor_tx(", "\n    def ")
+        self.assertIn("self._task_observable_tx(", actor)
+        self.assertIn("if not role_has_min(normalize_role_value(requester_role), 'admin'):", actor)
         self.assertIn(
             "self._task_observable_tx(",
             _between(self.database, "    def list_task_photo_attachments_for_requester(", "\n# Initialize database"),

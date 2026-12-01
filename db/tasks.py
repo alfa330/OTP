@@ -8,6 +8,7 @@ import task_search
 from db.core import (  # noqa: F401
     _TASK_EMPLOYEE_SQL,
     _TASK_OPEN_ASSIGNEE_SQL,
+    _TASK_PROJECT_LEAD_SQL,
     _TASK_RECIPIENT_ROLES_SQL,
     _TASK_SECTION_PEOPLE_SQL,
     _UNSET,
@@ -130,15 +131,20 @@ class TasksMixin:
 
     def _task_visible_for_requester(self, requester_role, requester_id, created_by, assignees,
                                     requested_by=None):
-        """Видит ли человек задачу.
+        """Видит ли человек задачу как её участник — и потому может с ней работать.
 
         `assignees` — весь состав исполнителей (см. _task_assignee_tuples):
         задачу видит КАЖДЫЙ из них, а не только первый.
+
+        Все задачи раздела — только у суперадмина (владелец 01.12.2026: «кроме
+        суперадминов»). Админ раздела до 01.12 проходил здесь любую задачу; теперь
+        чужие задачи ему открывают доски (исполнитель, руководитель) и наблюдение —
+        это проверяет _task_actor_tx, которую и зовут действия.
         """
         role = normalize_role_value(requester_role)
         requester_id = int(requester_id)
         people = self._task_assignee_tuples(assignees)
-        if role_has_min(role, 'admin'):
+        if role_has_min(role, 'super_admin'):
             return True
         if created_by is not None and int(created_by) == requester_id:
             return True
@@ -160,11 +166,11 @@ class TasksMixin:
         """Задачу человек только смотрит: она пришла к нему не как к участнику.
 
         Так бывает у СВ, когда задачу поставил коллега-СВ (задача #298), и у
-        любого, кто видит задачу как участник её проекта или наблюдатель
-        (задача #401). По этому флагу фронт прячет действия — приёмку,
+        любого, кто видит задачу как исполнитель или руководитель её доски или
+        наблюдатель (задача #401). По этому флагу фронт прячет действия — приёмку,
         чек-лист, перенос на доске. Участник задачи (постановщик, поручитель,
-        любой исполнитель) наблюдателем не бывает, админ раздела — тоже: он
-        видит всё и действует по своей роли.
+        любой исполнитель) наблюдателем не бывает, админ раздела — тоже: в том,
+        что ему видно, он действует по своей роли (_task_actor_tx).
         """
         if role_has_min(normalize_role_value(requester_role), 'admin'):
             return False
@@ -176,14 +182,16 @@ class TasksMixin:
     def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by):
         """Задачу можно ЧИТАТЬ, хотя участником её человек не является.
 
-        Три пути, все только на чтение: СВ-коллега постановщика (задача #298) —
-        только у задач вне проектов, человек доски задачи с уровнем member
-        (любой роли) и наблюдатель (задача #401; с 01.12.2026 — и не из состава доски). Тот же набор, что в охвате списка
+        Четыре пути, все только на чтение: СВ-коллега постановщика (задача #298) —
+        только у задач вне проектов; исполнитель доски задачи с уровнем member
+        (любой роли; участнику доски чужие её задачи не видны — владелец 01.12.2026);
+        руководитель доски — глава её отдела (01.12.2026); наблюдатель (задача #401;
+        с 01.12.2026 — и не из состава доски). Тот же набор, что в охвате списка
         (_task_scope_filters), — иначе карточка открывалась бы, а её отчёты и
-        файлы отвечали бы 403. Один запрос на все три пути.
+        файлы отвечали бы 403. Один запрос на все пути.
         """
-        clauses = [self._TASK_PROJECT_MEMBER_SQL, self._TASK_WATCHER_SQL]
-        params = [int(task_id), int(requester_id), int(requester_id)]
+        clauses = [self._TASK_PROJECT_MEMBER_SQL, _TASK_PROJECT_LEAD_SQL, self._TASK_WATCHER_SQL]
+        params = [int(task_id), int(requester_id), int(requester_id), int(requester_id)]
         if normalize_role_value(requester_role) == 'sv' and created_by is not None:
             clauses.insert(0, f"(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL})")
             params.insert(1, int(requester_id))
@@ -194,6 +202,24 @@ class TasksMixin:
         )
         row = cursor.fetchone()
         return bool(row and row[0])
+
+    def _task_actor_tx(self, cursor, requester_role, requester_id, task_id, created_by, assignees,
+                       requested_by=None):
+        """Может ли человек РАБОТАТЬ с задачей, а не только читать её.
+
+        Участник задачи и суперадмин — по _task_visible_for_requester. Админ раздела
+        с 01.12.2026 видит не все задачи, а свои, задачи досок, где он исполнитель или
+        руководитель, и те, где он наблюдатель (владелец: «кроме суперадминов»). В
+        том, что ему видно, он действует по своей роли, как прежде во всём разделе:
+        иначе глава СЗоВ с поимённым полным доступом (TASKS_FULL_ACCESS_USER_IDS,
+        01.10.2026), руководитель доски СЗоВ, больше не могла бы принять или вернуть
+        задачу своей доски. Остальным чужая задача доски — только на просмотр.
+        """
+        if self._task_visible_for_requester(requester_role, requester_id, created_by, assignees, requested_by):
+            return True
+        if not role_has_min(normalize_role_value(requester_role), 'admin'):
+            return False
+        return self._task_observable_tx(cursor, requester_role, requester_id, task_id, created_by)
 
     def _task_review_authority(self, created_by, assigned_to, requested_by):
         # assigned_to в расчёте не участвует и оставлен только ради единой формы
@@ -290,7 +316,19 @@ class TasksMixin:
         role = normalize_role_value(requester_role)
         conditions = ["COALESCE(u.status, 'working') <> 'fired'"]
         params = []
-        if not role_has_min(role, 'admin'):
+        if role_has_min(role, 'super_admin'):
+            pass
+        elif role_has_min(role, 'admin'):
+            # Админ раздела с 01.12.2026 видит не все задачи, а охват _task_scope_filters
+            # (свои и доски, где он исполнитель или руководитель). В выборе доски
+            # сотрудника — только те, чьи задачи ему видны: иначе он выбирал бы людей,
+            # на чьей доске для него пусто.
+            scope_conditions, scope_params, _person_board_id, _person_id_rest = (
+                self._task_scope_filters(requester_id, role)
+            )
+            conditions.extend(scope_conditions)
+            params.extend(scope_params)
+        else:
             # Рядового бэк-офиса здесь намеренно НЕТ, хотя раздел ему выдан:
             # список досок читает только админский селектор охвата, остальным
             # доска предлагает «Мои / На мне / Все» без выбора человека. Отдать
@@ -662,9 +700,10 @@ class TasksMixin:
         архив: ему их настраивать.
 
         Руководитель доски (глава её отдела, 01.12.2026) получает и доски, где сам
-        не в составе: он ведёт их состав. Уровень у такой доски — 'lead': задачи на
-        ней ему видны по-прежнему по составу, ставить их он не может, в переключатель
-        она не идёт — только в окно «Доски».
+        не в составе: он ведёт их состав и видит все их задачи (владелец 01.12.2026:
+        «руководитель отдела должна видеть все задачи по своему проекту»). Уровень у
+        такой доски — 'lead': ставить её задачи он не может (это решает состав), а в
+        переключателе она есть — смотреть задачи.
 
         К каждой доске — руководитель, состав (окну «Доски»), разделы со счётчиком
         видимых задач и ждущие заявки на участие — тому, кто вправе их решать.
@@ -852,7 +891,7 @@ class TasksMixin:
                 "is_archived": bool(row[5]),
                 # admin — настраивает и ставит задачи в любой проект; member и
                 # board — уровень в составе; lead — руководитель доски не в её
-                # составе: ведёт состав, но задачи туда не ставит.
+                # составе: ведёт состав и видит все задачи, но задачи туда не ставит.
                 "access": access,
                 "can_create": access in ('admin', task_projects.ACCESS_MEMBER, task_projects.ACCESS_BOARD)
                               and not row[5],
@@ -2256,7 +2295,7 @@ class TasksMixin:
             raise ValueError("TASK_NOT_FOUND")
         created_by, requested_by = row[1], row[2]
         assignee_scope = self._task_assignee_scope_tx(cursor, int(task_id))
-        if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope, requested_by):
+        if not self._task_actor_tx(cursor, role, requester_id, task_id, created_by, assignee_scope, requested_by):
             if not (allow_observer and self._task_observable_tx(cursor, role, requester_id, task_id, created_by)):
                 raise PermissionError("TASK_FORBIDDEN")
         return created_by, [person_id for person_id, _role, _supervisor in assignee_scope]
@@ -2480,7 +2519,7 @@ class TasksMixin:
         # (правило «открытый запрос один» защищает именно задачу), а связь под
         # FOR UPDATE тянуть незачем.
         assignee_scope = self._task_assignee_scope_tx(cursor, int(row[0]))
-        if not self._task_visible_for_requester(role, requester_id, row[1], assignee_scope, row[3]):
+        if not self._task_actor_tx(cursor, role, requester_id, row[0], row[1], assignee_scope, row[3]):
             # Ленту уточнений СВ-коллега читает (allow_observer), но не пишет в неё.
             if not (allow_observer and self._task_observable_tx(cursor, role, requester_id, row[0], row[1])):
                 raise PermissionError("TASK_FORBIDDEN")
@@ -2761,7 +2800,8 @@ class TasksMixin:
             assignee_scope = self._task_assignee_scope_tx(cursor, task_id)
             assignee_ids = [person_id for person_id, _role, _supervisor in assignee_scope]
 
-            if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope, requested_by):
+            if not self._task_actor_tx(cursor, role, requester_id, task_id, created_by, assignee_scope,
+                                       requested_by):
                 raise PermissionError("TASK_FORBIDDEN")
 
             is_creator = created_by is not None and int(created_by) == requester_id
@@ -3531,20 +3571,31 @@ class TasksMixin:
 
         conditions = []
         params = []
-        if role_has_min(role, 'admin'):
+        if role_has_min(role, 'super_admin'):
+            # Все задачи раздела видит только суперадмин (владелец 01.12.2026: «если
+            # человек не является исполнителем доски, он не должен видеть задачи, которые
+            # его не касаются, в общей доске и в общих проектах, кроме суперадминов»).
             pass
-        elif role in TASK_PERSONAL_SCOPE_ROLES:
+        elif role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:
+            # Админ раздела с 01.12.2026 — тем же охватом, что остальные: свои задачи и
+            # доски, где он исполнитель или руководитель. Настраивать доски и ставить
+            # задачи любому отделу ему это не мешает, а в видимом он действует по своей
+            # роли (_task_actor_tx).
             # Поручитель видит задачи, которые поручил, — иначе он не сможет принять итог.
             participant_sql = f"(t.created_by = %s OR t.requested_by_id = %s OR {self._TASK_ASSIGNEE_EXISTS_SQL})"
             participant_params = [requester_id, requester_id, requester_id, requester_id]
-            # Доска проекта (задача #401): участник видит все её задачи,
-            # наблюдатель — свою (с 01.12.2026 и не из состава доски). Тоже только на просмотр.
-            project_sql = f"{self._TASK_PROJECT_MEMBER_SQL} OR {self._TASK_WATCHER_SQL}"
-            project_params = [requester_id, requester_id]
+            # Доска проекта (задача #401): все её задачи видят исполнители и руководитель
+            # доски — глава её отдела; участник доски — только свои (01.12.2026);
+            # наблюдатель — свою задачу (с 01.12.2026 и не из состава доски).
+            # Тоже только на просмотр.
+            project_sql = (
+                f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"
+            )
+            project_params = [requester_id, requester_id, requester_id]
             if role == 'sv':
                 # СВ видит и задачи, поставленные коллегами-СВ своего отдела, — на
                 # просмотр (задача #298). Действия над чужой задачей по-прежнему
-                # решает _task_visible_for_requester, а не этот охват.
+                # решает _task_actor_tx, а не этот охват.
                 # Задачи проекта путь коллеги не открывает: там видимость решает
                 # состав доски (задача #401) — иначе конфиденциальная задача HR,
                 # поставленная СВ, была бы видна всем СВ его отдела.
@@ -4421,7 +4472,8 @@ class TasksMixin:
             assignee_scope = self._task_assignee_scope_tx(cursor, task_id)
             assignee_ids = [person_id for person_id, _role, _supervisor in assignee_scope]
 
-            if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope, requested_by):
+            if not self._task_actor_tx(cursor, role, requester_id, task_id, created_by, assignee_scope,
+                                       requested_by):
                 raise PermissionError("TASK_FORBIDDEN")
 
             # Статус у задачи ОДИН, а исполнителей может быть несколько: взять в
@@ -4815,7 +4867,7 @@ class TasksMixin:
             # задачу видит. Это ровно то, о чём просили: «выполнять задачу по
             # этапам может каждый из них». Кто отметил, видно в completed_by.
             assignee_scope = self._task_assignee_scope_tx(cursor, task_id)
-            if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope, row[9]):
+            if not self._task_actor_tx(cursor, role, requester_id, task_id, created_by, assignee_scope, row[9]):
                 raise PermissionError("TASK_FORBIDDEN")
 
             was_done = bool(row[7])
@@ -4916,8 +4968,9 @@ class TasksMixin:
             assignee_scope = self._task_assignee_scope_tx(cursor, int(row[9]))
 
             if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope, row[12]):
-                # Файлы задачи, которую человек только смотрит (коллега-СВ, участник
-                # проекта, наблюдатель), открываются так же, как её карточка, — на чтение.
+                # Файлы задачи, которую человек только смотрит (коллега-СВ, исполнитель
+                # или руководитель доски, наблюдатель), открываются так же, как её
+                # карточка, — на чтение.
                 if not self._task_observable_tx(cursor, role, requester_id, row[9], created_by):
                     raise PermissionError("TASK_FORBIDDEN")
 

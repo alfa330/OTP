@@ -89,6 +89,9 @@ NAMES = [
     "_require_task_project_tx",
     "_task_creator_has_boards_tx",
     "_task_observable_tx",
+    "_task_assignee_tuples",
+    "_task_visible_for_requester",
+    "_task_actor_tx",
     "_normalize_task_section_id",
     "_normalize_task_section_filter",
     "_require_task_section_tx",
@@ -103,7 +106,7 @@ def _build_database():
     namespace = {"task_projects": task_projects, "Optional": Optional, "List": List}
     for source in _module_members(
         ["normalize_role_value", "role_has_min", "ROLE_ALIASES", "ROLE_HIERARCHY", "_UNSET",
-         "TASK_MANAGER_PRIVATE_DEPARTMENT_CODES", "_TASK_MANAGER_PRIVATE_SQL"]
+         "TASK_MANAGER_PRIVATE_DEPARTMENT_CODES", "_TASK_MANAGER_PRIVATE_SQL", "_TASK_PROJECT_LEAD_SQL"]
     ).values():
         exec(source, namespace)
     body = _database_members(NAMES)
@@ -385,13 +388,48 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         self.assertTrue(self.db._task_observable_tx(cursor, "sv", VIEWER, 77, OWNER))
         sql, params = cursor.queries[0]
         self.assertIn("(t.project_id IS NULL AND EXISTS (SELECT 1 FROM users task_sv_creator", sql)
-        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER))
+        # Коллега-СВ, исполнитель доски, руководитель доски, наблюдатель — по id смотрящего.
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER))
         cursor = _RowCursor((False,))
         self.assertFalse(self.db._task_observable_tx(cursor, "hr_manager", VIEWER, 77, OWNER))
         sql, params = cursor.queries[0]
-        # Не СВ — пути коллеги нет вовсе, остаются участник проекта и наблюдатель.
+        # Не СВ — пути коллеги нет вовсе, остаются исполнитель и руководитель доски и наблюдатель.
         self.assertNotIn("task_sv_creator", sql)
-        self.assertEqual(params, (77, VIEWER, VIEWER))
+        self.assertIn("task_pm_me.is_executor", sql)
+        self.assertIn("SELECT task_lead_d.head_user_id FROM departments task_lead_d", sql)
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER))
+
+    def test_only_super_admin_sees_every_task_as_a_participant(self):
+        """Владелец 01.12.2026: «…кроме суперадминов». Админ раздела больше не проходит
+        любую задачу: чужая открывается ему только доской или наблюдением."""
+        people = [(ASSIGNEE, "operator", None)]
+        self.assertTrue(self.db._task_visible_for_requester("super_admin", VIEWER, OWNER, people))
+        self.assertFalse(self.db._task_visible_for_requester("admin", VIEWER, OWNER, people))
+        # Своё админ видит, как и любой участник задачи.
+        self.assertTrue(self.db._task_visible_for_requester("admin", OWNER, OWNER, people))
+        self.assertTrue(self.db._task_visible_for_requester("admin", ASSIGNEE, OWNER, people))
+        self.assertTrue(self.db._task_visible_for_requester("admin", BOSS, OWNER, people, requested_by=BOSS))
+
+    def test_admin_acts_in_what_he_sees_others_only_look(self):
+        people = [(ASSIGNEE, "operator", None)]
+        # Суперадмину и участнику задачи база не нужна вовсе.
+        cursor = _RowCursor((False,))
+        self.assertTrue(self.db._task_actor_tx(cursor, "super_admin", VIEWER, 77, OWNER, people))
+        self.assertTrue(self.db._task_actor_tx(cursor, "sv", OWNER, 77, OWNER, people))
+        self.assertEqual(cursor.queries, [])
+        # Админ раздела: доска, где он исполнитель или руководитель, или наблюдение —
+        # и он действует по своей роли (у главы СЗоВ из поимённого списка — как с 01.10.2026).
+        cursor = _RowCursor((True,))
+        self.assertTrue(self.db._task_actor_tx(cursor, "admin", VIEWER, 77, OWNER, people))
+        self.assertEqual(cursor.queries[0][1], (77, VIEWER, VIEWER, VIEWER))
+        cursor = _RowCursor((False,))
+        self.assertFalse(self.db._task_actor_tx(cursor, "admin", VIEWER, 77, OWNER, people))
+        # Остальным чужая задача доски — только на просмотр: в базу даже не спрашиваем.
+        for role in ("sv", "trainer", "hr_manager", "operator"):
+            with self.subTest(role=role):
+                cursor = _RowCursor((True,))
+                self.assertFalse(self.db._task_actor_tx(cursor, role, VIEWER, 77, OWNER, people))
+                self.assertEqual(cursor.queries, [])
 
 
 class ProjectSqlContractTests(unittest.TestCase):
@@ -417,9 +455,16 @@ class ProjectSqlContractTests(unittest.TestCase):
     def test_personal_scope_sees_project_tasks_through_membership(self):
         start = DATABASE_SOURCE.index("    def _task_scope_filters(")
         block = DATABASE_SOURCE[start:DATABASE_SOURCE.index("    def get_tasks_for_requester(", start)]
-        self.assertIn('project_sql = f"{self._TASK_PROJECT_MEMBER_SQL} OR {self._TASK_WATCHER_SQL}"', block)
+        self.assertIn(
+            'f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"', block
+        )
+        self.assertIn("project_params = [requester_id, requester_id, requester_id]", block)
         self.assertIn("(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL}) OR {project_sql}", block)
         self.assertIn('conditions.append(f"({participant_sql} OR {project_sql})")', block)
+        # Без условий охвата — только суперадмин; админ идёт тем же охватом, что остальные.
+        self.assertIn("if role_has_min(role, 'super_admin'):\n", block)
+        self.assertIn("elif role_has_min(role, 'admin') or role in TASK_PERSONAL_SCOPE_ROLES:", block)
+        self.assertNotIn("if role_has_min(role, 'admin'):\n", block)
 
     def test_marketing_member_does_not_see_tasks_of_own_manager(self):
         """Решение владельца 19.11.2026: участник доски из маркетинга не видит задачи
@@ -449,6 +494,14 @@ class ProjectSqlContractTests(unittest.TestCase):
     def test_member_sees_all_board_level_sees_only_watched(self):
         member_sql = _database_members(["_TASK_PROJECT_MEMBER_SQL"])["_TASK_PROJECT_MEMBER_SQL"]
         self.assertIn("task_pm_me.access_level = 'member'", member_sql)
+        # Все задачи доски — только исполнителю; участнику — свои (владелец 01.12.2026).
+        self.assertIn("task_pm_me.is_executor", member_sql)
+        # Руководитель доски — глава её отдела — тем же выражением, что окно «Доски» и колокол.
+        lead_sql = DB_NAMESPACE["_TASK_PROJECT_LEAD_SQL"]
+        self.assertIn(task_projects.PROJECT_LEAD_SQL + " = %s", lead_sql)
+        self.assertEqual(1, lead_sql.count("%s"))
+        self.assertIn("WHERE p.id = t.project_id", lead_sql)
+        self.assertNotIn("task_boss", lead_sql)
         watcher_sql = _database_members(["_TASK_WATCHER_SQL"])["_TASK_WATCHER_SQL"]
         # С 01.12.2026 наблюдателю задачу открывает само наблюдение: состав доски
         # не нужен (владелец: наблюдатель — любой, у кого открыт раздел).
@@ -466,16 +519,29 @@ class ProjectSqlContractTests(unittest.TestCase):
             with self.subTest(method=method):
                 self.assertIn(marker, _method_source(method))
         observable = _method_source("_task_observable_tx")
-        # Коллега-СВ — только у задач вне проектов; дальше участник и наблюдатель.
+        # Коллега-СВ — только у задач вне проектов; дальше исполнитель и руководитель
+        # доски и наблюдатель.
         self.assertIn('f"(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL})"', observable)
         self.assertIn("self._TASK_PROJECT_MEMBER_SQL", observable)
+        self.assertIn("_TASK_PROJECT_LEAD_SQL", observable)
         self.assertIn("self._TASK_WATCHER_SQL", observable)
 
     def test_actions_are_not_widened_by_projects(self):
-        """Видимость через проект — только чтение: правило действий не трогали."""
+        """Видимость через проект — только чтение: правило участия не трогали, а
+        шире его действия открываются только админу раздела (_task_actor_tx)."""
         visible = _method_source("_task_visible_for_requester")
         self.assertNotIn("project", visible)
         self.assertNotIn("watcher", visible)
+        actor = _method_source("_task_actor_tx")
+        self.assertIn("if not role_has_min(normalize_role_value(requester_role), 'admin'):", actor)
+        # Действия зовут правило «действует», а не голое участие: иначе админ раздела
+        # не принял бы задачу доски, которую видит (а видеть её стал только так).
+        for method in ("_task_report_access_tx", "_task_message_access_tx", "update_task_board_state",
+                       "update_task_status", "update_task_checklist_item"):
+            with self.subTest(method=method):
+                source = _method_source(method)
+                self.assertIn("self._task_actor_tx(cursor, role, requester_id", source)
+                self.assertNotIn("self._task_visible_for_requester(", source)
 
     def test_move_keeps_the_old_key_working(self):
         source = _method_source("edit_task")

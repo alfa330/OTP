@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Поимённый доступ ко всем задачам для админа — главы отдела.
+"""Поимённо — права админа в «Задачах» для админа — главы отдела.
 
-Админ, возглавляющий отдел, идёт в «Задачи» под 'sv' своего отдела и видит
-только задачи, где он участник, плюс задачи СВ отдела.
-TASKS_FULL_ACCESS_USER_IDS снимает эту границу поимённо.
+Админ, возглавляющий отдел, идёт в «Задачи» под 'sv' своего отдела.
+TASKS_FULL_ACCESS_USER_IDS снимает эту границу поимённо: человек идёт под своей
+ролью admin. Что ему видно, с 01.12.2026 решают доски (все задачи раздела — только
+у суперадмина; у главы — все задачи доски его отдела): это слой данных, его
+проверяют tests/test_task_projects.py и tests/test_task_board_visibility_postgres.py.
 
 Гоняем НАСТОЯЩИЙ _task_route_guard с подставленной базой, а не ищем строки в
 исходнике: ветка, поставленная не туда — до проверки доступа или так, что
@@ -128,7 +130,7 @@ class TaskFullAccessGuardTests(unittest.TestCase):
         heads = {41001: SZOV, 41002: OTHER, 41005: SZOV}
         self.enter = _make_guard(users, heads, full_access_ids={41001, 41004, 41006})
 
-    def test_listed_department_head_sees_every_task(self):
+    def test_listed_department_head_goes_as_admin(self):
         result, g = self.enter(41001)
         self.assertEqual(41001, result[0])
         self.assertIsNone(result[2])
@@ -166,7 +168,7 @@ class TaskFullAccessGuardTests(unittest.TestCase):
         self.assertEqual("super_admin", g.effective_task_role)
         self.assertIsNone(g.task_scope_department_id)
 
-    def test_list_in_code_opens_all_tasks_for_account_1(self):
+    def test_list_in_code_keeps_admin_rights_for_account_1(self):
         # Учётка 1 — админ, глава отдела, та, под которой человек входит
         # (у уволенного дубля с тем же ФИО сессий нет). Список из кода, не подмена.
         enter = _make_guard({1: ("admin", SZOV)}, {1: SZOV})

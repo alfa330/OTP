@@ -7,6 +7,7 @@ import {
   applyTasksLink,
   boardScopeFromLink,
   boardScopeToLink,
+  defaultBoardScope,
   linksToTask,
   projectFromLink,
   projectToLink,
@@ -28,13 +29,43 @@ test('метки ссылки читаются из адреса как есть
   assert.deepEqual(readTasksLink(''), { tab: '', project: '', section: '', board: '' });
 });
 
-test('«Моя доска» в ссылку не пишется — у каждого своя', () => {
-  assert.equal(boardScopeToLink('my'), '');
-  assert.equal(boardScopeFromLink(''), 'my');
-  assert.equal(boardScopeToLink('assigned'), 'assigned');
+test('без выбора в ссылке: суперадмину — «Все доски», остальным — «Моя доска»', () => {
+  // Владелец 01.12.2026: «у суперадминов только сделать автовыбранным Все доски, у
+  // остальных сотрудников автовыбранный это Моя доска».
+  assert.equal(defaultBoardScope(true), 'all');
+  assert.equal(defaultBoardScope(false), 'my');
+  assert.equal(defaultBoardScope(), 'my');
+  for (const empty of ['', undefined, null, 'что-то']) {
+    assert.equal(boardScopeFromLink(empty, { isSuperAdmin: true }), 'all');
+    assert.equal(boardScopeFromLink(empty, { isSuperAdmin: false }), 'my');
+    assert.equal(boardScopeFromLink(empty), 'my');
+  }
+  // Выбор в ссылке — сильнее умолчания по роли.
+  assert.equal(boardScopeFromLink('my', { isSuperAdmin: true }), 'my');
+  assert.equal(boardScopeFromLink('MY', { isSuperAdmin: true }), 'my');
+  assert.equal(boardScopeFromLink('all', { isSuperAdmin: false }), 'all');
+  assert.equal(boardScopeFromLink('assigned', { isSuperAdmin: true }), 'assigned');
+});
+
+test('раздел выбирает доску по роли: суперадмин — по своей роли, не по «админу раздела»', () => {
+  const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
+  const call = view.slice(view.indexOf('boardScopeFromLink(initialLink.board, {'));
+  const args = call.slice(0, call.indexOf('}));'));
+  assert.match(args, /isSuperAdmin: normalizeRole\(currentUserRole\) === 'super_admin',/);
+  assert.match(args, /canPickPerson: isAdminLikeRole\(currentUserRole\),/);
+});
+
+test('выбор доски пишется в ссылку всегда: умолчание у людей разное', () => {
+  assert.equal(boardScopeToLink('my'), 'my');
   assert.equal(boardScopeToLink('all'), 'all');
-  assert.equal(boardScopeFromLink('assigned'), 'assigned');
-  assert.equal(boardScopeFromLink('all'), 'all');
+  assert.equal(boardScopeToLink('assigned'), 'assigned');
+  assert.equal(boardScopeToLink(''), '');
+  // Ссылка открывает у коллеги тот же выбор, какая бы роль у него ни была.
+  for (const scope of ['all', 'my', 'assigned']) {
+    for (const isSuperAdmin of [true, false]) {
+      assert.equal(boardScopeFromLink(boardScopeToLink(scope), { isSuperAdmin }), scope);
+    }
+  }
 });
 
 test('доска сотрудника — номером и только тому, кто выбирает чужие доски', () => {
@@ -44,7 +75,9 @@ test('доска сотрудника — номером и только том�
   assert.equal(boardScopeFromLink('55', { canPickPerson: false, currentUserId: 1 }), 'my');
   // Ссылка на свою же доску — «Моя доска»: себя в списке сотрудников нет.
   assert.equal(boardScopeFromLink('55', { canPickPerson: true, currentUserId: 55 }), 'my');
+  // Не номер и не известное слово — как без метки: умолчание по роли.
   assert.equal(boardScopeFromLink('person:55', { canPickPerson: true }), 'my');
+  assert.equal(boardScopeFromLink('person:55', { canPickPerson: true, isSuperAdmin: true }), 'all');
   assert.equal(boardScopeFromLink('0', { canPickPerson: true }), 'my');
   assert.equal(boardScopeToLink('person:abc'), '');
 });
