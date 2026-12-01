@@ -288,6 +288,8 @@ const SessionsMobileView = lazyWithRetry(() => import('./components/sessions/Ses
 const PartnerKeysPanel = lazyWithRetry(() => import('./components/partner_keys/PartnerKeysPanel'));
 /* Вкладка «Видеоролики» раздела «Сессии»: кому суперадмин открыл озвучку роликов MCP (video_tts/). */
 const VideoTtsAccessPanel = lazyWithRetry(() => import('./components/videoTts/VideoTtsAccessPanel'));
+/* Вкладка «Телефоны» раздела «Сессии»: журнал iCORE Phone, который телефон присылает сам (phone_diag/). */
+const PhoneDiagPanel = lazyWithRetry(() => import('./components/sessions/PhoneDiagPanel'));
 const RegContestCeremony = lazyWithRetry(() => import('./components/contests/RegContestCeremony'));
 const EmployeesMobileView = lazyWithRetry(() => import('./components/employees/EmployeesMobileView'));
 const EmployeeCardPage = lazyWithRetry(() => import('./components/employees/EmployeeCardPage'));
@@ -43988,13 +43990,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
         const [panelTab, setPanelTab] = React.useState('sessions');
         const showKeys = Boolean(canManageKeys) && panelTab === 'keys';
         const showVideo = Boolean(canManageKeys) && panelTab === 'video';
+        // «Телефоны» — журнал iCORE Phone, который телефон присылает сам: в нём номера клиентов,
+        // поэтому вкладка, как и ручки /api/admin/phone-diag, только супер-админу.
+        const showPhones = Boolean(canManageKeys) && panelTab === 'phones';
         const tabsBar = canManageKeys ? (
             <IosSegmented
                 ariaLabel="Раздел"
                 value={panelTab}
                 onChange={setPanelTab}
                 options={[{ value: 'sessions', label: 'Сессии' }, { value: 'keys', label: 'Ключи' },
-                    { value: 'video', label: 'Видеоролики' }]}
+                    { value: 'video', label: 'Видеоролики' }, { value: 'phones', label: 'Телефоны' }]}
             />
         ) : null;
 
@@ -44451,6 +44456,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     {tabsBar}
                     <Suspense fallback={null}>
                         <VideoTtsAccessPanel base={API_BASE_URL} headers={apiHeaders || {}} formatDate={formatDate} />
+                    </Suspense>
+                </div>
+            );
+        }
+
+        if (showPhones) {
+            return (
+                <div className={isMobileShell ? 'space-y-4 px-4 pb-6 pt-3' : 'space-y-4'}>
+                    {tabsBar}
+                    <Suspense fallback={null}>
+                        <PhoneDiagPanel base={API_BASE_URL} headers={apiHeaders || {}} formatDate={formatDate} />
                     </Suspense>
                 </div>
             );
