@@ -212,8 +212,10 @@ class SupervisorsMixin:
                 SELECT d.operator_id, d.day, d.work_time, d.break_time, d.talk_time, d.calls, d.efficiency,
                     d.fine_amount, d.fine_reason, d.fine_comment,
                     COALESCE(d.no_phone_minutes, 0), COALESCE(d.no_phone_seconds, 0),
-                    COALESCE(d.extra_metrics, '{{}}'::jsonb)
+                    COALESCE(d.extra_metrics, '{{}}'::jsonb),
+                    COALESCE(d.work_time_manual, FALSE), d.work_time_auto, mu.name, d.work_time_manual_at
                 FROM daily_hours d
+                LEFT JOIN users mu ON mu.id = d.work_time_manual_by
                 WHERE d.operator_id = ANY(%s)
                 AND d.day >= %s AND d.day <= %s
                 {group_filter}
@@ -236,7 +238,7 @@ class SupervisorsMixin:
             no_phone_totals_by_operator = {}
             for (op_id, day, work_time, break_time, talk_time, calls, eff,
                 fine_amount, fine_reason, fine_comment, no_phone_minutes, no_phone_seconds,
-                extra_metrics_raw) in daily_rows:
+                extra_metrics_raw, manual, manual_auto, manual_by, manual_at) in daily_rows:
                 day_num = str(int(day.day))
                 no_phone_minutes = int(no_phone_minutes or 0)
                 no_phone_seconds = int(no_phone_seconds or 0)
@@ -267,6 +269,7 @@ class SupervisorsMixin:
                     "fines": [],
                     "bonuses": []
                 }
+                d.update(self._daily_manual_work_time_fields(manual, manual_auto, manual_by, manual_at))
                 daily_map.setdefault(op_id, {})[day_num] = d
 
             # fetch fines for all operators in range

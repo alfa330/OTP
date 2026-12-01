@@ -70,8 +70,9 @@ def _operator_row(op_id, name):
 
 
 def _daily_row(op_id, day, calls):
+    # Хвост — ручные часы (work_time_manual, work_time_auto, кто, когда), 01.12.2026.
     return (op_id, date(2026, 11, day), 0.0, 0.0, 0.0, calls, 0.0,
-            0, None, None, 0, 0, {})
+            0, None, None, 0, 0, {}, False, None, None, None)
 
 
 class _HoursCursor:
@@ -126,6 +127,10 @@ class _HoursDatabase:
 
     def _coerce_daily_extra_metrics(self, raw):
         return dict(raw or {})
+
+    @staticmethod
+    def _daily_manual_work_time_fields(manual, auto, by_name, at):
+        return {}
 
     def _normalize_calculation_model_code(self, code, direction_name=None):
         return code or "operator"

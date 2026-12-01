@@ -28,7 +28,7 @@ class WorkHoursMixin:
                                     fine_amount=0.0, fine_reason=None, fine_comment=None,
                                     fines: List[Dict[str, Any]] = None,
                                     bonuses: List[Dict[str, Any]] = None,
-                                    group_id=None):
+                                    group_id=None, work_time_manual=None, actor_id=None):
         """
         Вставляет/обновляет запись daily_hours (operator_id + day).
         efficiency и fine_amount ожидаются в часах/суммах соответственно.
@@ -38,20 +38,33 @@ class WorkHoursMixin:
         делает её совместимой, group_id просто меняется по дням. Если group_id не
         передан, существующее значение сохраняется (COALESCE), а при отсутствии —
         проставляется активная группа оператора на эту дату.
+
+        work_time_manual — пометка «часы введены вручную» (01.12.2026): True — СВ ввёл
+        число сам, автопересчёт его больше не трогает (кто и когда — actor_id и время);
+        False — пометка снимается (очистка ячейки, удаление); None — как было.
         """
         if isinstance(day, str):
             day = datetime.strptime(day, "%Y-%m-%d").date()
+        manual = None if work_time_manual is None else bool(work_time_manual)
+        manual_by = int(actor_id) if (manual and actor_id is not None) else None
         with self._get_cursor() as cursor:
             # Если group_id не задан явно — резолвим активную группу оператора на дату.
             if group_id is None:
                 group_id = self._get_operator_group_id_tx(cursor, operator_id, day)
-            # Insert or update daily_hours and return its id for managing daily_fines
+            # Insert or update daily_hours and return its id for managing daily_fines.
+            # Ставя пометку на день автоподсчёта, запоминаем его число (work_time_auto),
+            # если пересчёт ещё не записал его сам (строки до 01.12.2026).
             cursor.execute("""
                 INSERT INTO daily_hours (
                     operator_id, day, work_time, break_time, talk_time, calls, efficiency,
-                    fine_amount, fine_reason, fine_comment, group_id
+                    fine_amount, fine_reason, fine_comment, group_id,
+                    work_time_manual, work_time_manual_by, work_time_manual_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%(operator_id)s, %(day)s, %(work_time)s, %(break_time)s, %(talk_time)s,
+                        %(calls)s, %(efficiency)s, %(fine_amount)s, %(fine_reason)s,
+                        %(fine_comment)s, %(group_id)s,
+                        COALESCE(%(manual)s::boolean, FALSE), %(manual_by)s,
+                        CASE WHEN %(manual)s::boolean THEN (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty') END)
                 ON CONFLICT (operator_id, day)
                 DO UPDATE SET
                     work_time = EXCLUDED.work_time,
@@ -63,11 +76,36 @@ class WorkHoursMixin:
                     fine_reason = EXCLUDED.fine_reason,
                     fine_comment = EXCLUDED.fine_comment,
                     group_id = COALESCE(EXCLUDED.group_id, daily_hours.group_id),
+                    work_time_auto = CASE
+                        WHEN %(manual)s::boolean AND NOT daily_hours.work_time_manual
+                             AND daily_hours.work_time_auto IS NULL AND daily_hours.auto_aggregated
+                        THEN daily_hours.work_time
+                        ELSE daily_hours.work_time_auto END,
+                    work_time_manual = COALESCE(%(manual)s::boolean, daily_hours.work_time_manual),
+                    -- Кто и когда: только при новом числе или новой пометке. Сохранение
+                    -- ручного дня ради штрафа или бонуса автора ручного числа не меняет.
+                    work_time_manual_by = CASE
+                        WHEN %(manual)s::boolean AND (NOT daily_hours.work_time_manual
+                             OR daily_hours.work_time IS DISTINCT FROM EXCLUDED.work_time)
+                        THEN %(manual_by)s
+                        WHEN NOT %(manual)s::boolean THEN NULL
+                        ELSE daily_hours.work_time_manual_by END,
+                    work_time_manual_at = CASE
+                        WHEN %(manual)s::boolean AND (NOT daily_hours.work_time_manual
+                             OR daily_hours.work_time IS DISTINCT FROM EXCLUDED.work_time)
+                        THEN (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                        WHEN NOT %(manual)s::boolean THEN NULL
+                        ELSE daily_hours.work_time_manual_at END,
                     created_at = CURRENT_TIMESTAMP
                 RETURNING id
-            """, (operator_id, day, work_time, break_time, talk_time, calls, efficiency,
-                float(fine_amount) if fine_amount is not None else 0.0,
-                fine_reason, fine_comment, group_id))
+            """, {
+                'operator_id': operator_id, 'day': day, 'work_time': work_time,
+                'break_time': break_time, 'talk_time': talk_time, 'calls': calls,
+                'efficiency': efficiency,
+                'fine_amount': float(fine_amount) if fine_amount is not None else 0.0,
+                'fine_reason': fine_reason, 'fine_comment': fine_comment, 'group_id': group_id,
+                'manual': manual, 'manual_by': manual_by,
+            })
             res = cursor.fetchone()
             daily_id = res[0] if res else None
 
@@ -173,6 +211,54 @@ class WorkHoursMixin:
                         """,
                         insert_bonus_vals
                     )
+
+    def reset_manual_work_time(self, operator_id, day):
+        """«Вернуть авто» в окне ячейки «Учёта часов»: снять пометку «введено вручную»
+        и пересчитать день по статусам и смене, как будто правки не было.
+
+        День без автоподсчёта (смены нет, по статусам его не считали) пересчёт не
+        берёт — тогда остаётся последнее число автоподсчёта (work_time_auto), а если
+        его не было — ручное число, просто без пометки."""
+        operator_id = int(operator_id)
+        day_obj = self._normalize_schedule_date(day)
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                UPDATE daily_hours
+                   SET work_time = COALESCE(work_time_auto, work_time),
+                       work_time_manual = FALSE,
+                       work_time_manual_by = NULL,
+                       work_time_manual_at = NULL
+                 WHERE operator_id = %s AND day = %s AND work_time_manual
+             RETURNING id
+            """, (operator_id, day_obj))
+            if not cursor.fetchone():
+                return {'reset': False}
+            self._recalculate_auto_daily_hours_tx(
+                cursor=cursor,
+                operator_ids=[operator_id],
+                start_date=day_obj,
+                end_date=day_obj
+            )
+            self._aggregate_month_from_daily_tx(cursor, operator_id, day_obj.strftime('%Y-%m'))
+            cursor.execute(
+                "SELECT work_time FROM daily_hours WHERE operator_id = %s AND day = %s",
+                (operator_id, day_obj)
+            )
+            row = cursor.fetchone()
+        return {'reset': True, 'work_time': float(row[0]) if row and row[0] is not None else 0.0}
+
+    @staticmethod
+    def _daily_manual_work_time_fields(manual, auto, by_name, at):
+        """Поля дня «Учёта часов» о ручных часах — только у дней с пометкой, чтобы ответ
+        месяца не рос на 1500 пустых ключей ради редкой пометки."""
+        if not manual:
+            return {}
+        return {
+            "work_time_manual": True,
+            "work_time_auto": round(float(auto), 4) if auto is not None else None,
+            "work_time_manual_by": by_name or None,
+            "work_time_manual_at": at.isoformat(timespec='minutes') if at is not None else None,
+        }
 
     def get_daily_hours_for_operator_month(self, operator_id: int, month: str):
         """
@@ -658,8 +744,10 @@ class WorkHoursMixin:
                 SELECT d.operator_id, d.day, d.work_time, d.break_time, d.talk_time, d.calls, d.efficiency,
                     d.fine_amount, d.fine_reason, d.fine_comment,
                     COALESCE(d.no_phone_minutes, 0), COALESCE(d.no_phone_seconds, 0),
-                    COALESCE(d.extra_metrics, '{}'::jsonb)
+                    COALESCE(d.extra_metrics, '{}'::jsonb),
+                    COALESCE(d.work_time_manual, FALSE), d.work_time_auto, mu.name, d.work_time_manual_at
                 FROM daily_hours d
+                LEFT JOIN users mu ON mu.id = d.work_time_manual_by
                 WHERE d.operator_id = ANY(%s)
                 AND d.day >= %s AND d.day <= %s
                 ORDER BY d.operator_id, d.day
@@ -670,7 +758,7 @@ class WorkHoursMixin:
             no_phone_totals_by_operator = {}
             for (op_id, day, work_time, break_time, talk_time, calls, eff,
                 fine_amount, fine_reason, fine_comment, no_phone_minutes, no_phone_seconds,
-                extra_metrics_raw) in daily_rows:
+                extra_metrics_raw, manual, manual_auto, manual_by, manual_at) in daily_rows:
                 day_num = str(int(day.day))
                 no_phone_minutes = int(no_phone_minutes or 0)
                 no_phone_seconds = int(no_phone_seconds or 0)
@@ -701,6 +789,7 @@ class WorkHoursMixin:
                     "fines": [],
                     "bonuses": []
                 }
+                d.update(self._daily_manual_work_time_fields(manual, manual_auto, manual_by, manual_at))
                 daily_map.setdefault(op_id, {})[day_num] = d
 
             cursor.execute("""

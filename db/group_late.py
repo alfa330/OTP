@@ -728,6 +728,7 @@ class GroupLateMixin:
                 day_value,
                 day_group_id,
                 float(work_time_hours),
+                float(work_time_hours),
                 float(break_time_hours),
                 float(talk_time_hours),
                 int(0),
@@ -758,11 +759,13 @@ class GroupLateMixin:
 
         if upsert_rows:
             # Auto aggregation owns timing/status fields only; imported call counts must survive recalculations.
+            # Часы, введённые вручную (work_time_manual), пересчёт тоже не трогает: пишет только
+            # work_time_auto — что насчитал бы сам (окно ячейки показывает его рядом с ручным).
             execute_values(
                 cursor,
                 """
                 INSERT INTO daily_hours (
-                    operator_id, day, group_id, work_time, break_time, talk_time, calls, efficiency,
+                    operator_id, day, group_id, work_time, work_time_auto, break_time, talk_time, calls, efficiency,
                     training_time,
                     late_minutes, late_seconds,
                     early_leave_minutes, early_leave_seconds,
@@ -778,7 +781,9 @@ class GroupLateMixin:
                 ON CONFLICT (operator_id, day)
                 DO UPDATE SET
                     group_id = COALESCE(EXCLUDED.group_id, daily_hours.group_id),
-                    work_time = EXCLUDED.work_time,
+                    work_time = CASE WHEN daily_hours.work_time_manual
+                                     THEN daily_hours.work_time ELSE EXCLUDED.work_time END,
+                    work_time_auto = EXCLUDED.work_time_auto,
                     break_time = EXCLUDED.break_time,
                     talk_time = EXCLUDED.talk_time,
                     efficiency = EXCLUDED.efficiency,
@@ -809,7 +814,7 @@ class GroupLateMixin:
                 """,
                 upsert_rows,
                 template="""(
-                    %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s,
                     %s,
                     %s, %s,
                     %s, %s,

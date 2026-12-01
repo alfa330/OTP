@@ -16395,6 +16395,20 @@ def save_department_plan():
 
 
 
+def _hours_row_flag(value):
+    """Флаг строки «Учёта часов» из JSON: True/False, а не распознанное — None («не передан»)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    text = str(value or '').strip().lower()
+    if text in ('true', '1', 'yes'):
+        return True
+    if text in ('false', '0', 'no'):
+        return False
+    return None
+
+
 @app.route('/api/hours/upload_group_day', methods=['POST'])
 @require_api_key
 def upload_group_day():
@@ -16631,6 +16645,27 @@ def upload_group_day():
                     skipped.append({"row": idx, "reason": "operator not found", "name": name})
                     continue
 
+                # «Вернуть авто» в окне ячейки (01.12.2026): снять пометку «введено вручную» и
+                # пересчитать день по статусам и смене. Остальные поля строки не трогаются.
+                if _hours_row_flag(row.get('work_time_reset_auto')) is True:
+                    reset_result = db.reset_manual_work_time(resolved_operator_id, row_day_obj)
+                    processed.append({
+                        "row": idx,
+                        "operator_id": resolved_operator_id,
+                        "name": name,
+                        "date": row_date_str,
+                        "group_id": selected_group_id,
+                        "work_time_reset": bool(reset_result.get('reset')),
+                        "work_time": reset_result.get('work_time'),
+                    })
+                    processed_operator_ids.add(resolved_operator_id)
+                    processed_months_by_operator.setdefault(resolved_operator_id, set()).add(row_month)
+                    continue
+
+                # Пометка «часы введены вручную» — только вместе с самим числом: строка без
+                # work_time (загрузка звонков файлом, правка штрафа без часов) пометку не меняет.
+                work_time_manual = _hours_row_flag(row.get('work_time_manual')) if 'work_time' in row else None
+
                 # Подтягиваем текущие значения дня, если какое-то поле не передано в payload.
                 existing_daily = None
                 needs_existing = any(v is None for v in (work_time, break_time, talk_time, calls, efficiency, fine_amount))
@@ -16692,7 +16727,9 @@ def upload_group_day():
                                                     fine_comment=fine_comment,
                                                     fines=fines_arr,
                                                     bonuses=bonuses_arr,
-                                                    group_id=selected_group_id)
+                                                    group_id=selected_group_id,
+                                                    work_time_manual=work_time_manual,
+                                                    actor_id=requester_id)
 
                     # Ручной ввод чат-метрик (если переданы): только время ответа и переводы.
                     # Количество чатов и средняя оценка приходят только из отчётов/синка Chat2Desk,

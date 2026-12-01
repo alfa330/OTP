@@ -18,6 +18,8 @@
  * правке правил.
  */
 
+import { isManualWorkTime } from './manualWorkTime.js';
+
 export const HOURS_PHONE_WEEKDAYS = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
 
 /* Сколько месяцев назад листается шапка. Настольный вид берёт <input
@@ -171,8 +173,10 @@ export const HOURS_PHONE_MARKERS = {
     technical: { label: 'Тех. сбой', className: 'bg-violet-500' },
     offline: { label: 'Офлайн', className: 'bg-emerald-500' },
     fines: { label: 'Штраф', className: 'bg-red-400' },
+    /* Часы дня введены вручную: автопересчёт их не меняет (manualWorkTime.js). */
+    manual: { label: 'Вручную', className: 'bg-slate-600' },
 };
-const MARKER_ORDER = ['training', 'technical', 'offline', 'fines'];
+const MARKER_ORDER = ['training', 'technical', 'offline', 'fines', 'manual'];
 
 /* Потолок заливки для денег — тот же, что в настольной ячейке (maxBonuses/maxFines). */
 const MONEY_SCALE = 10000;
@@ -599,6 +603,7 @@ export const buildHoursPhoneMonth = ({
             if (technical.length) markers.push('technical');
             if (offline.length) markers.push('offline');
             if (fines.length) markers.push('fines');
+            if (isManualWorkTime(entry)) markers.push('manual');
         }
 
         const base = {

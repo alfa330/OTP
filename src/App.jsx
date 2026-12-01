@@ -151,6 +151,7 @@ import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmploye
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
 import SupervisorDayMarksModal from './components/hours/SupervisorDayMarksModal';
 import HoursReportDialog from './components/hours/HoursReportDialog';
+import { MANUAL_WORK_TIME_HINT, isManualWorkTime, manualWorkTimeMarkerTitle, manualWorkTimeNote } from './components/hours/manualWorkTime';
 import { buildHoursReportOptions } from './components/hours/hoursReportOptions';
 import FrontOfficeTimesheetFilters from './components/hours/FrontOfficeTimesheetFilters';
 import FrontOfficeTimesheetView from './components/hours/FrontOfficeTimesheetView';
@@ -6538,6 +6539,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             day,
             dateStr: dayToDateStr(day),
             work_time: Number(dayData.work_time || 0),
+            // Часы, введённые вручную: автопересчёт по статусам их не трогает (01.12.2026).
+            // work_time_manual — пометка в окне (ставит правка поля, снимает «Очистить»),
+            // work_time_saved_manual — как сейчас на сервере (для «Вернуть авто»).
+            work_time_manual: dayData.work_time_manual === true,
+            work_time_saved_manual: dayData.work_time_manual === true,
+            work_time_touched: false,
+            work_time_auto: dayData.work_time_auto ?? null,
+            work_time_manual_by: dayData.work_time_manual_by || '',
+            work_time_manual_at: dayData.work_time_manual_at || '',
             break_time: Number(dayData.break_time || 0),
             talk_time: Number(dayData.talk_time || 0),
             calls: Number(dayData.calls || 0),
@@ -6603,6 +6613,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             if (['work_time', 'break_time', 'talk_time', 'efficiency', 'fine_amount'].includes(field)) next[field] = value === '' ? '' : Number(value);
             else if (field === 'calls') next[field] = value === '' ? '' : parseInt(value, 10) || 0;
             else next[field] = value;
+            if (field === 'work_time') {
+                // Число часов ввёл человек — оно ручное: автопересчёт его не перезапишет.
+                next.work_time_manual = true;
+                next.work_time_touched = true;
+            }
             return next;
             });
         }
@@ -6753,6 +6768,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     if (!prev) return prev;
                     const next = { ...prev };
                     next.work_time = '';
+                    // Очистка — не ручное число: пометка снимается, день снова считает автоподсчёт.
+                    next.work_time_manual = false;
+                    next.work_time_touched = true;
                     next.break_time = '';
                     next.talk_time = '';
                     next.calls = '';
@@ -6768,6 +6786,54 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     });
                 }
 
+        // «Вернуть авто»: снять ручные часы дня — сервер пересчитает день по статусам и смене.
+        async function resetCellWorkTimeAuto() {
+            if (!cellModel || !user) return;
+            setIsSavingCell(true);
+            try {
+            const resp = await axios.post(`${API_BASE_URL}/api/hours/upload_group_day`, {
+                date: cellModel.dateStr,
+                sv_id: selectedSvId || null,
+                group_id: selectedGroupId || null,
+                operators: [{
+                    operator_id: cellModel.operator_id,
+                    name: cellModel.name,
+                    date: cellModel.dateStr,
+                    month: cellModel.month,
+                    work_time_reset_auto: true
+                }]
+            }, {
+                headers: { 'X-User-Id': user.id, 'Content-Type': 'application/json' },
+                timeout: 60000
+            });
+            const done = resp.data && resp.data.status === 'success'
+                ? (resp.data.processed || []).find(item => String(item?.operator_id) === String(cellModel.operator_id))
+                : null;
+            if (!done) {
+                const reason = resp.data?.skipped?.[0]?.reason || resp.data?.errors?.[0]?.error;
+                fallbackToast(resp.data?.error || reason || 'Не удалось вернуть автоподсчёт', 'error');
+                return;
+            }
+            setCellModel(prev => prev ? {
+                ...prev,
+                work_time: Number(done.work_time ?? prev.work_time_auto ?? 0) || 0,
+                work_time_manual: false,
+                work_time_saved_manual: false,
+                work_time_touched: false,
+                work_time_manual_by: '',
+                work_time_manual_at: ''
+            } : prev);
+            fallbackToast('Часы дня снова считаются по статусам', 'success');
+            await fetchDailyHoursAndTrainings();
+            if (onUploaded) onUploaded(resp.data);
+            } catch (err) {
+            console.error('resetCellWorkTimeAuto error', err);
+            fallbackToast(err.response?.data?.error || err.message || 'Не удалось вернуть автоподсчёт', 'error');
+            } finally {
+            setIsSavingCell(false);
+            }
+        }
+
         async function saveCell() {
             if (!cellModel || !user) return;
             setIsSavingCell(true);
@@ -6779,7 +6845,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 operators: [{
                 operator_id: cellModel.operator_id,
                 name: cellModel.name,
-                work_time: Number(cellModel.work_time) || 0,
+                // Часы уходят на сервер, только если их ввели (или очистили) руками либо они уже
+                // ручные: иначе сохранение штрафа записало бы поверх свежего автоподсчёта число,
+                // показанное при открытии окна. Без work_time сервер оставляет часы дня как есть.
+                ...((cellModel.work_time_touched || cellModel.work_time_manual) ? {
+                    work_time: Number(cellModel.work_time) || 0,
+                    work_time_manual: cellModel.work_time_manual === true,
+                } : {}),
                 break_time: Number(cellModel.break_time) || 0,
                 talk_time: Number(cellModel.talk_time) || 0,
                 calls: parseInt(cellModel.calls, 10) || 0,
@@ -6879,6 +6951,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 operator_id: op.operator_id,
                 name: op.name,
                 work_time: 0,
+                // Удаление снимает и пометку «вручную»: дальше день снова считает автоподсчёт.
+                work_time_manual: false,
                 break_time: 0,
                 talk_time: 0,
                 calls: 0,
@@ -8133,6 +8207,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 technicalIssues.length > 0 ? { key: 'technical', className: 'bg-violet-500 ring-violet-700', title: `Тех причины: ${technicalIssues.length}` } : null,
                 offlineActivities.length > 0 ? { key: 'offline', className: 'bg-emerald-500 ring-emerald-700', title: `Офлайн активность: ${offlineActivities.length}` } : null,
                 fines.length > 0 ? { key: 'fines', className: 'bg-red-400 ring-red-500', title: `Штрафы: ${fines.length}` } : null,
+                isManualWorkTime(d) ? { key: 'manual', className: 'bg-slate-600 ring-slate-700', title: manualWorkTimeMarkerTitle(d) } : null,
             ].filter(Boolean);
 
             const renderWorkTimeMarkerRow = () => workTimeMarkerDots.length > 0 ? (
@@ -9014,6 +9089,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             },
                             onClose: closeCellModal,
                             onSave: saveCell,
+                            resetWorkTimeAuto: resetCellWorkTimeAuto,
                             updateField: updateCellField,
                             updateChatMetric: updateChatMetricField,
                             addFine,
@@ -11377,18 +11453,38 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     <div className="p-6">
                     {/* поля и тренинги — без изменений от вашего варианта */}
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                        <label className="flex flex-col text-xs text-gray-700">
-                        <span className="flex items-center gap-2 mb-1">
-                            <FaIcon className="fas fa-clock" aria-hidden="true" /> Work time (ч)
+                        {/* Не <label>: внутри «i» и «Вернуть авто» — кнопки, а клик по подписи
+                            уводил бы фокус в поле. Связь с полем — через aria-labelledby. */}
+                        <div className="flex flex-col text-xs text-gray-700">
+                        <span id="cell-work-time-label" className="flex items-center gap-2 mb-1">
+                            <FaIcon className="fas fa-clock" aria-hidden="true" />
+                            <span className="whitespace-nowrap">
+                            Work time (ч)
+                            <InfoHint side="left" className="ml-1.5 align-middle" text={MANUAL_WORK_TIME_HINT} />
+                            </span>
                         </span>
                         <input
                             className="w-full p-2 rounded-md border focus:ring-2 focus:ring-primary-200"
                             type="number"
                             step="0.01"
+                            aria-labelledby="cell-work-time-label"
                             value={cellModel.work_time}
                             onChange={e => updateCellField('work_time', e.target.value)}
                         />
-                        </label>
+                        {cellModel.work_time_saved_manual && (
+                            <div className="mt-1.5 flex items-start justify-between gap-3 text-[11px] leading-snug text-slate-500">
+                            <span className="min-w-0">{manualWorkTimeNote(cellModel)}</span>
+                            <button
+                                type="button"
+                                onClick={resetCellWorkTimeAuto}
+                                disabled={isSavingCell}
+                                className="shrink-0 font-medium text-blue-600 hover:text-blue-700 disabled:cursor-wait disabled:opacity-50"
+                            >
+                                Вернуть авто
+                            </button>
+                            </div>
+                        )}
+                        </div>
 
                         <label className="flex flex-col text-xs text-gray-700">
                         <span className="flex items-center gap-2 mb-1">

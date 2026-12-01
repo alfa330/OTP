@@ -10,6 +10,7 @@ import {
   AuctionPhoneMonthHeader,
   useLastPresent,
 } from '../resources/ShiftAuctionMobile';
+import { manualWorkTimeNote } from './manualWorkTime.js';
 import '../resources/shift-auction-mobile.css';
 import './hours-accounting-mobile.css';
 import {
@@ -256,14 +257,31 @@ const HoursPhoneDayScreen = ({ day, activities, isChatModel, isTezOpContext, suc
     <div className="flex flex-col gap-5">
       <AuctionPhoneGroup label="Показатели дня">
         {fields.map((field) => (
-          <HoursPhoneNumberRow
-            key={field.key}
-            label={field.label}
-            unit={field.unit}
-            step={field.step}
-            value={model[field.key] ?? ''}
-            onChange={(value) => day.updateField(field.key, value)}
-          />
+          <React.Fragment key={field.key}>
+            <HoursPhoneNumberRow
+              label={field.label}
+              unit={field.unit}
+              step={field.step}
+              value={model[field.key] ?? ''}
+              onChange={(value) => day.updateField(field.key, value)}
+            />
+            {/* Часы дня введены вручную — автопересчёт их не меняет; вернуть подсчёт по статусам. */}
+            {field.key === 'work_time' && model.work_time_saved_manual ? (
+              <div className="sa-m-row flex items-center gap-3 px-4 py-2" style={NO_WRAP}>
+                <span className="min-w-0 flex-1 text-[13px] leading-snug text-slate-500" style={{ whiteSpace: 'normal' }}>
+                  {manualWorkTimeNote(model)}
+                </span>
+                <button
+                  type="button"
+                  onClick={day.resetWorkTimeAuto}
+                  disabled={day.isSaving}
+                  className="shrink-0 text-[15px] font-medium text-blue-600 disabled:opacity-50"
+                >
+                  Вернуть авто
+                </button>
+              </div>
+            ) : null}
+          </React.Fragment>
         ))}
         {isChatModel ? HOURS_PHONE_CHAT_FIELDS.map((field) => (
           <HoursPhoneNumberRow

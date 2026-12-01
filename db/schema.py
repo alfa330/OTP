@@ -1197,6 +1197,28 @@ class SchemaMixin:
                 ALTER TABLE daily_hours
                 ADD COLUMN IF NOT EXISTS extra_metrics JSONB NOT NULL DEFAULT '{}'::jsonb;
             """)
+            # Часы, введённые вручную (01.12.2026): «Work time» в окне ячейки «Учёта
+            # часов». Автопересчёт дня по статусам и смене такое число не трогает —
+            # раньше любая правка смены, «Подтвердить» в «Контроле» или перенос статусов
+            # молча возвращали автоподсчёт (так 26–27.11 пропали часы чатников СЗоВ за
+            # 18–20.11). work_time_auto — что насчитал автоподсчёт: окно показывает его
+            # рядом, а «Вернуть авто» снимает пометку и пересчитывает день.
+            cursor.execute("""
+                ALTER TABLE daily_hours
+                ADD COLUMN IF NOT EXISTS work_time_manual BOOLEAN NOT NULL DEFAULT FALSE;
+            """)
+            cursor.execute("""
+                ALTER TABLE daily_hours
+                ADD COLUMN IF NOT EXISTS work_time_auto FLOAT;
+            """)
+            cursor.execute("""
+                ALTER TABLE daily_hours
+                ADD COLUMN IF NOT EXISTS work_time_manual_by INTEGER;
+            """)
+            cursor.execute("""
+                ALTER TABLE daily_hours
+                ADD COLUMN IF NOT EXISTS work_time_manual_at TIMESTAMP;
+            """)
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_daily_hours_group_day
                 ON daily_hours(group_id, operator_id, day);
