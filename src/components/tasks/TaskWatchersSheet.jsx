@@ -1,19 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Check } from 'lucide-react';
-import { IosModal, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
+import { IosModal, iosBtnPrimary, iosBtnSecondary, iosCard, iosInput } from '../ui/ios';
 
 /*
  * Наблюдатели задачи — прямо из карточки (задача #401).
  *
- * По постановке человек, который видит на доске только свои задачи (уровень
- * board — в окне «Проекты» это отметка «Видит только свои»), видит конкретную
- * чужую задачу, только если его добавили наблюдателем. Звать наблюдателей через
- * полную форму правки неудобно, поэтому постановщик делает это здесь: список
- * таких людей доски, выбор — касанием строки.
+ * С 01.12.2026 (владелец: «вернуть добавление наблюдателей») наблюдатель —
+ * любой, у кого открыт раздел «Задачи»: он видит эту задачу, даже если его нет в
+ * составе доски, и только смотрит. До того звать можно было лишь людей доски с
+ * отметкой «видит только свои», а после переноса 26.11 таких не осталось — и
+ * кнопка пропала. Людей теперь десятки, поэтому сверху поиск по ФИО и отделу.
  *
  * Выбранное — мягкой голубой заливкой с галочкой, наведение — лёгким фоном,
  * как в остальном разделе (выбор не чернеет). Сохраняется одним запросом.
  */
+
+/* Поиск без учёта регистра и «ё»: «Ерлан» находится и по «ёрлан». */
+const searchKey = (value) => String(value || '').toLocaleLowerCase('ru').replace(/ё/g, 'е');
 
 const initials = (name) => String(name || '?')
   .split(/\s+/)
@@ -34,6 +37,7 @@ const TaskWatchersSheet = ({
 }) => {
   const [picked, setPicked] = useState(() => new Set());
   const [saving, setSaving] = useState(false);
+  const [query, setQuery] = useState('');
 
   /* Открыли — начинаем с того, что сейчас у задачи. Только по открытию: карточка
      под окном перерисовывается (минутный таймер, обновление списка), и зависеть
@@ -41,8 +45,23 @@ const TaskWatchersSheet = ({
   const selectedRef = useRef(selectedIds);
   selectedRef.current = selectedIds;
   useEffect(() => {
-    if (open) setPicked(new Set((selectedRef.current || []).map(String)));
+    if (!open) return;
+    setPicked(new Set((selectedRef.current || []).map(String)));
+    setQuery('');
   }, [open]);
+
+  /* Уже выбранные — сверху: их снимают чаще, чем ищут. Порядок внутри групп —
+     как прислал сервер (по ФИО). */
+  const shown = useMemo(() => {
+    const needle = searchKey(query.trim());
+    const initial = new Set((selectedRef.current || []).map(String));
+    const list = (candidates || []).filter((person) => !needle
+      || searchKey(person.name).includes(needle) || searchKey(person.department).includes(needle));
+    return [
+      ...list.filter((person) => initial.has(String(person.id))),
+      ...list.filter((person) => !initial.has(String(person.id))),
+    ];
+  }, [candidates, query, open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const unchanged = useMemo(() => {
     const current = new Set((selectedIds || []).map(String));
@@ -85,13 +104,22 @@ const TaskWatchersSheet = ({
       open={open}
       onClose={onClose}
       title="Наблюдатели"
-      subtitle={[taskKey, projectName && `видят задачу на доске «${projectName}»`].filter(Boolean).join(' · ')}
+      subtitle={[taskKey, 'видят задачу, но не работают с ней'].filter(Boolean).join(' · ')}
       maxWidth="max-w-md"
       footer={footer}
     >
-      {candidates.length ? (
+      {candidates.length > 8 && (
+        <input
+          className={`${iosInput} mb-3`}
+          value={query}
+          placeholder="Найти по ФИО или отделу…"
+          aria-label="Найти наблюдателя"
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      )}
+      {shown.length ? (
         <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden`} role="listbox" aria-multiselectable="true">
-          {candidates.map((person) => {
+          {shown.map((person) => {
             const active = picked.has(String(person.id));
             return (
               <li key={person.id}>
@@ -126,7 +154,7 @@ const TaskWatchersSheet = ({
         </ul>
       ) : (
         <p className="px-1 py-6 text-center text-[13px] text-slate-500">
-          Позвать некого: наблюдателем зовут того, кто видит на доске только свои задачи, а остальные люди доски и так видят все её задачи. Такую отметку ставят в окне «Проекты».
+          {query.trim() ? 'Никого не нашли — проверьте ФИО или отдел.' : 'Позвать некого: в разделе «Задачи» больше никого нет.'}
         </p>
       )}
     </IosModal>

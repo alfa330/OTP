@@ -8,7 +8,8 @@
  * Кто что видит, решает сервер (task_projects.py): человек в составе доски видит
  * все её задачи, а с отметкой «только свои» — свои и те, где он наблюдатель.
  * Кому ставят задачи доски, решает роль в составе: исполнитель или участник
- * (26.11.2026). Здесь —
+ * (26.11.2026). Состав доски ведёт и её руководитель — глава отдела доски, а
+ * остальные просят доступ заявкой (01.12.2026). Здесь —
  * только правила экрана: что уходит в запрос, какая доска выбрана на входе,
  * какой проект подставить в форму. Вынесено модулем, чтобы гонять тестами
  * (tests/task_projects.test.mjs): ошибка в них выглядит как «раздел открылся
@@ -50,11 +51,15 @@ export const projectLabel = (project) => {
   return code || name || `Проект №${project?.id ?? ''}`;
 };
 
+/* Доска, которую человек ведёт как руководитель, но в чьём составе его нет
+   (уровень 'lead', 01.12.2026): её задачи ему не видны, ставить их он не может —
+   она живёт только в окне «Доски», а не в переключателе. */
+export const isLeadOnlyProject = (project) => project?.access === 'lead';
+
 /* Архивная доска остаётся в переключателе, пока на ней есть задачи: их надо
    где-то смотреть. Пустую архивную не показываем — это пункт в никуда. */
-const isListedProject = (project, selected) => !project?.is_archived
-  || Number(project?.task_count || 0) > 0
-  || String(project?.id) === selected;
+const isListedProject = (project, selected) => String(project?.id) === selected
+  || (!isLeadOnlyProject(project) && (!project?.is_archived || Number(project?.task_count || 0) > 0));
 
 /**
  * Варианты переключателя: «Все проекты» сверху, «Без проекта» внизу и только
@@ -99,7 +104,7 @@ export const mergeSelectedProject = (projects, previous, selectedValue) => {
 
 /** Переключатель нужен, только когда есть хотя бы один проект — иначе это пустая кнопка. */
 export const hasProjectBoards = (projects) => (Array.isArray(projects) ? projects : [])
-  .some((project) => !project?.is_archived);
+  .some((project) => !project?.is_archived && !isLeadOnlyProject(project));
 
 /**
  * Какая доска на входе: сохранённый выбор → доска своего отдела с сервера → все.
@@ -150,21 +155,17 @@ export const findProject = (projects, projectId) => {
 };
 
 /**
- * Кого можно позвать наблюдателем: тех, кто видит на доске только свои задачи
- * (уровень board — и исполнителя, и участника). Кто видит все задачи доски, тот
- * увидит и эту — звать его наблюдателем незачем, а исполнители задачи и
- * постановщик видят её по своей роли.
+ * Кого можно позвать наблюдателем (владелец 01.12.2026: «вернуть добавление
+ * наблюдателей»): любого, у кого открыт раздел «Задачи», — сервер присылает их
+ * списком candidates. Наблюдатель видит задачу, даже если его нет в составе
+ * доски, и только смотрит. Исполнители задачи и постановщик видят её по своей
+ * роли — их в списке нет. До 01.12 звали лишь людей доски с отметкой «видит
+ * только свои», а после переноса 26.11 таких не осталось — кнопка пропала.
  */
-export const watcherCandidates = (project, excludeIds = []) => {
+export const watcherCandidates = (people, excludeIds = []) => {
   const excluded = new Set((excludeIds || []).map((id) => String(id)));
-  return (Array.isArray(project?.members) ? project.members : [])
-    .filter((person) => person?.access_level === 'board' && !excluded.has(String(person.id)));
-};
-
-/** Наблюдатели, которые остаются при смене проекта: у кого есть доступ к новой доске. */
-export const keepWatchersForProject = (watcherIds, project) => {
-  const allowed = new Set((Array.isArray(project?.members) ? project.members : []).map((person) => String(person.id)));
-  return (Array.isArray(watcherIds) ? watcherIds : []).filter((id) => allowed.has(String(id)));
+  return (Array.isArray(people) ? people : [])
+    .filter((person) => Number(person?.id) > 0 && !excluded.has(String(person.id)));
 };
 
 /* ─── Исполнители и участники доски (владелец 26.11.2026) ───
@@ -404,3 +405,56 @@ export const projectCodeIssue = ({ code, projectId = null, refusal = null, stric
   if (strict && !PROJECT_CODE_RE.test(value)) return 'От 2 до 10 латинских букв и цифр, первой — буква';
   return '';
 };
+
+/* ─── Доступ к доскам (владелец 01.12.2026) ───
+   «Руководителям каждого отдела выдавать доступы своим сотрудникам, либо
+   сотрудникам других отделов» и «сотруднику отправлять запрос… стать участником
+   доски, запрос попадает руководителю данной доски». Руководитель доски — глава
+   её отдела; у доски без руководителя заявки решают администраторы. Сервер
+   присылает у каждой доски can_manage_members и ждущие заявки pending_requests
+   (тому, кто вправе их решать), а доски, куда можно попросить доступ, — списком
+   joinable с последней заявкой человека. */
+
+/** Доски, чей состав человек ведёт: админ — все, глава отдела — доски своего отдела. */
+export const manageableProjects = (projects) => (Array.isArray(projects) ? projects : [])
+  .filter((project) => project?.can_manage_members)
+  .slice()
+  .sort(byCode);
+
+/** Ждущие заявки по доскам, которые человек ведёт, — очередью: давние первыми. */
+export const pendingJoinRequests = (projects) => manageableProjects(projects)
+  .flatMap((project) => (Array.isArray(project?.pending_requests) ? project.pending_requests : [])
+    .map((request) => ({ ...request, project: { id: project.id, code: project.code, name: project.name } })))
+  .sort((left, right) => String(left?.created_at || '').localeCompare(String(right?.created_at || ''))
+    || Number(left?.id || 0) - Number(right?.id || 0));
+
+/** Заявка на доску из списка joinable: 'none' — не просил (или отозвал), 'pending', 'declined'. */
+export const joinRequestState = (board) => {
+  const status = board?.request?.status;
+  return status === 'pending' || status === 'declined' ? status : 'none';
+};
+
+/** Кто решит заявку на доску: её руководитель или, если его нет, администраторы. */
+export const boardLeadLabel = (board) => (board?.lead?.name
+  ? `Руководитель: ${board.lead.name}`
+  : 'Без руководителя — заявку решат администраторы');
+
+/**
+ * Подпись под доской в «Попросить доступ» — только когда она что-то говорит:
+ * судьба своей заявки или руководитель доски. У доски без руководителя и без
+ * заявки строки нет вовсе: «решат администраторы» сказано один раз, в «i» над
+ * списком, а не повтором под каждой доской.
+ */
+export const joinRowNote = (board) => {
+  const state = joinRequestState(board);
+  const lead = board?.lead?.name || '';
+  if (state === 'pending') return lead ? `Заявка отправлена · решит ${lead}` : 'Заявка отправлена · решат администраторы';
+  if (state === 'declined') return 'Заявку отклонили';
+  return lead ? `Руководитель: ${lead}` : '';
+};
+
+/** Доски для «Попросить доступ»: по ключу, как в переключателе. */
+export const joinableBoards = (joinable) => (Array.isArray(joinable) ? joinable : [])
+  .filter((board) => Number(board?.id) > 0)
+  .slice()
+  .sort(byCode);

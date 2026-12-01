@@ -88,13 +88,25 @@ test('перенос на другую доску и смена наблюдат
   assert.equal('watcher_ids' in reordered, false);
 });
 
-test('новая задача несёт выбранную доску и наблюдателей, без доски — ничего', () => {
+test('новая задача несёт выбранную доску и наблюдателей; наблюдатели — и без доски', () => {
   const created = payloadOf(emptyForm({ subject: 'н', assigneeIds: ['98'], projectId: '1', watcherIds: ['99'] }));
   assert.equal(created.project_id, 1);
   assert.deepEqual(created.watcher_ids, [99]);
+  // С 01.12.2026 наблюдатель от доски не зависит: задача без проекта их тоже несёт.
   const plain = payloadOf(emptyForm({ subject: 'н', assigneeIds: ['98'], watcherIds: ['99'] }));
   assert.equal('project_id' in plain, false);
-  assert.equal('watcher_ids' in plain, false);
+  assert.deepEqual(plain.watcher_ids, [99]);
+  // Никого не позвали — поля нет вовсе.
+  const none = payloadOf(emptyForm({ subject: 'н', assigneeIds: ['98'] }));
+  assert.equal('watcher_ids' in none, false);
+});
+
+test('правка задачи без проекта: наблюдатели уходят, только когда их меняли', () => {
+  const watched = payloadOf({ ...toForm({ ...SNAPSHOT, watchers: [{ id: 5 }] }, 22), watcherIds: ['5', '6'] });
+  assert.equal('project_id' in watched, false);
+  assert.deepEqual(watched.watcher_ids, [5, 6]);
+  const same = payloadOf({ ...toForm({ ...SNAPSHOT, watchers: [{ id: 5 }] }, 22), subject: 'Тема' });
+  assert.equal('watcher_ids' in same, false);
 });
 
 test('раздел уходит, только когда его меняли; «Без раздела» в правке — null', () => {

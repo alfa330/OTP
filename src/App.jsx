@@ -56094,6 +56094,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         requestId: Number(prev?.requestId || 0) + 1,
                     }));
                 }
+                /* Заявки на доски (01.12.2026): цель строки — не номер задачи, а
+                   'boards:requests', 'boards:join' (окно «Доски») или 'project:<id>'
+                   (открытая доска).
+                   Разбирает сам раздел — taskBellFocus в tasks/taskFocus.js: он
+                   грузится лениво, и его модулей здесь нет. */
+                if (nextView === 'tasks' && typeof target === 'string' && target && !Number(target)) {
+                    setTaskFocusRequest((prev) => ({
+                        boardTarget: target,
+                        requestId: Number(prev?.requestId || 0) + 1,
+                    }));
+                }
                 // «Продакшн»: target — номер задачи, карточку открывает сам раздел.
                 if (nextView === 'production' && Number(target)) {
                     setProductionFocusRequest((prev) => ({

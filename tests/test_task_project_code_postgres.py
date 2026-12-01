@@ -31,6 +31,10 @@ ADMIN = 1
 HR, ACC = 10, 20
 
 BASE_DDL = '''
+    -- Руководитель доски (01.12.2026, task_projects.PROJECT_LEAD_SQL) — глава её
+    -- отдела: правка доски его читает. Здесь отделов без глав — правит только админ.
+    CREATE TABLE departments (id INTEGER PRIMARY KEY, head_user_id INTEGER, is_active BOOLEAN NOT NULL DEFAULT TRUE);
+    CREATE TABLE users (id INTEGER PRIMARY KEY, status TEXT);
     CREATE TABLE task_projects (
         id SERIAL PRIMARY KEY,
         code VARCHAR(10) NOT NULL UNIQUE CHECK (code ~ '^[A-Z][A-Z0-9]{1,9}$'),

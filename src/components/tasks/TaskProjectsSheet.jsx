@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import { ChevronDown, ChevronRight, ChevronUp, Plus, X } from 'lucide-react';
 import {
@@ -16,17 +16,33 @@ import InfoHint, { InfoHintLines } from '../common/InfoHint';
 import {
   PROJECT_CODE_RE,
   boardMembersIssue,
+  joinRequestState,
+  joinRowNote,
+  joinableBoards,
+  manageableProjects,
   orderBoardMembers,
+  pendingJoinRequests,
   pluralRu,
   projectCodeIssue,
+  projectLabel,
   projectListFacts,
   withBoardRoles,
 } from './taskProjects';
 
 /*
- * Окно «Проекты» раздела «Задачи» (задача #401): доски отделов, их ключи и кто
- * их видит. Открывает его тот, кто в разделе и так видит всё (админ, не
- * возглавляющий отдел, и супер-админ), — сервер проверяет это сам.
+ * Окно «Доски» раздела «Задачи» (задача #401; до 01.12.2026 — «Проекты»): доски
+ * отделов, их ключи и кто их видит. Три круга людей, права проверяет сервер:
+ *   админ раздела (не возглавляющий отдел) и супер-админ — всё: новые доски,
+ *     название, ключ, отдел, состав, разделы, архив;
+ *   руководитель доски — глава её отдела (владелец 01.12.2026: «руководителям
+ *     каждого отдела выдавать доступы своим сотрудникам, либо сотрудникам других
+ *     отделов») — только СОСТАВ своих досок: люди любых отделов, роль, видимость;
+ *   все в разделе — «Попросить доступ» к доске, где их нет («сотруднику
+ *     отправлять запрос… стать участником доски, запрос попадает руководителю
+ *     данной доски и уже подтверждается»).
+ * Два вида: 'manage' (шестерёнка в шапке) — ждущие заявки сверху, под ними
+ * доски, которые человек ведёт; 'join' («Попросить доступ к доске…» внизу
+ * переключателя досок) — доски, куда можно попросить доступ, и судьба заявок.
  *
  * Список → проект. Состав доски — одна лента людей, у каждого роль сегментом
  * (владелец 26.11.2026: «у каждой доски свои исполнители, их можно выбирать, а
@@ -43,7 +59,8 @@ import {
  * в строке — роль, а редкая отметка видимости — в меню и в подписи под именем.
  * Разделы доски («регулируемый набор разделов» из постановки) — свой список у
  * каждой доски: переименовать на месте, переставить стрелками, убрать.
- * Сохраняется целиком одним запросом: состав и разделы уходят полными списками.
+ * Сохраняется целиком одним запросом: состав и разделы уходят полными списками
+ * (руководитель доски шлёт только состав).
  * Ключ доски можно сменить (владелец 06.11.2026): номера задач остаются, прежние
  * ключи продолжают открывать задачи — сервер держит их в task_key_aliases.
  */
@@ -71,7 +88,30 @@ const MEMBERS_HINT_LINES = [
   'Участник — видит задачи доски и может их ставить, но исполнителем его не выбрать.',
   'Только свои задачи — отметка в меню «···» у человека: на доске он видит лишь задачи, где он постановщик, исполнитель или наблюдатель. Без неё видны все задачи доски, а сотруднику маркетинга — кроме задач своего руководителя, где он сам не участвует.',
   'Брать, сдавать и принимать задачу по-прежнему могут только её исполнители и поручитель.',
+  'Состав ведут администраторы и руководитель доски — глава её отдела. Добавить можно любого, у кого открыт раздел «Задачи», из любого отдела.',
 ];
+
+/* Сколько прошло с подачи заявки — коротко, как в колоколе: «сегодня»,
+   «вчера», «3 дня назад». Время сервера — наивное по Алматы, а для «сколько
+   дней» хватает календарной даты, пояс её не сдвигает. */
+const ageLabel = (iso) => {
+  const day = String(iso || '').slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return '';
+  const [year, month, date] = day.split('-').map(Number);
+  const then = new Date(year, month - 1, date);
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const days = Math.round((today - then) / 86400000);
+  if (days <= 0) return 'сегодня';
+  if (days === 1) return 'вчера';
+  return `${days} ${pluralRu(days, 'день', 'дня', 'дней')} назад`;
+};
+
+const smallBtn = 'px-3 py-1.5 text-[12.5px]';
+/* Действие в строке списка — как «Загрузить» в App Store: светлая таблетка с
+   синим текстом. Девять залитых синих кнопок подряд были бы шумом. */
+const pillBtn = 'inline-flex shrink-0 items-center justify-center rounded-full bg-slate-100 px-3.5 py-1.5 text-[12.5px] font-semibold text-blue-600 transition hover:bg-slate-200 active:scale-[0.98] disabled:opacity-50';
+const quietBtn = 'inline-flex shrink-0 items-center justify-center rounded-full px-3 py-1.5 text-[12.5px] font-medium text-slate-500 transition hover:bg-slate-100 active:scale-[0.98] disabled:opacity-50';
 
 const errorText = (error, fallback) => error?.response?.data?.error || fallback;
 
@@ -140,13 +180,21 @@ const Field = ({ label, hint, issue, children }) => (
   </div>
 );
 
-const ProjectList = ({ projects, onOpen, onCreate }) => (
-  <div className="space-y-3">
-    <div className="flex items-center justify-end">
-      <button type="button" className={`${iosBtnSecondary} shrink-0 px-3 py-2`} onClick={onCreate}>
-        <Plus size={15} strokeWidth={2.2} /> Новый проект
-      </button>
-    </div>
+/* Доски, которые человек ведёт. «Новый проект» — только админу (onCreate);
+   руководителю доски — подпись группы «Ваши доски»: настроек доски у него нет,
+   только состав. */
+const ProjectList = ({ projects, onOpen, onCreate = null, label = '' }) => (
+  <section className="space-y-1.5">
+    {(label || onCreate) && (
+      <div className="flex items-center justify-between gap-3">
+        {label ? <span className={iosGroupLabel}>{label}</span> : <span />}
+        {onCreate && (
+          <button type="button" className={`${iosBtnSecondary} shrink-0 px-3 py-2`} onClick={onCreate}>
+            <Plus size={15} strokeWidth={2.2} /> Новый проект
+          </button>
+        )}
+      </div>
+    )}
     <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
       {projects.map((project) => {
         // Люди есть, а исполнителей нет — главное о доске: задачи ей не поставить.
@@ -175,7 +223,120 @@ const ProjectList = ({ projects, onOpen, onCreate }) => (
         );
       })}
     </ul>
-  </div>
+  </section>
+);
+
+/* Ждущие заявки на участие — сверху окна, очередью: давние первыми. Решение —
+   двумя кнопками прямо в строке: «Принять» ставит человека в состав участником
+   (видит все задачи доски), исполнителем его делают потом в составе. */
+const JoinRequestsBlock = ({ requests, busyKey, onDecide, roleLabels }) => (
+  <section className="space-y-1.5" data-boards-block="requests">
+    <div className="flex items-center gap-1.5">
+      <span className={iosGroupLabel}>Заявки на доступ</span>
+      <InfoHint
+        side="left"
+        text="Сотрудник просит доступ к доске. «Принять» — он встанет в состав участником и увидит все задачи доски; исполнителем его можно сделать в составе доски. «Отклонить» — он увидит отказ и сможет попросить снова."
+      />
+    </div>
+    <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
+      {requests.map((request) => {
+        const busy = busyKey === `request-${request.id}`;
+        const facts = [
+          roleLabels?.[request.user?.role] || request.user?.department,
+          `доска ${projectLabel(request.project)}`,
+          ageLabel(request.created_at),
+        ].filter(Boolean);
+        return (
+          <li key={request.id} className="tb-join-request flex items-center gap-3 px-3.5 py-2.5">
+            <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-500">
+              {initials(request.user?.name)}
+            </span>
+            <span className="min-w-0 grow basis-0">
+              <span className="block truncate text-[13.5px] font-medium text-slate-800">{request.user?.name || 'Сотрудник'}</span>
+              <span className="block truncate text-[12px] text-slate-500">{facts.join(' · ')}</span>
+            </span>
+            <span className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                className={`${iosBtnSecondary} ${smallBtn}`}
+                disabled={Boolean(busyKey)}
+                onClick={() => onDecide(request, 'decline')}
+                aria-label={`Отклонить заявку: ${request.user?.name || ''}`}
+              >
+                Отклонить
+              </button>
+              <button
+                type="button"
+                className={`${iosBtnPrimary} ${smallBtn}`}
+                disabled={Boolean(busyKey)}
+                onClick={() => onDecide(request, 'approve')}
+                aria-label={`Принять заявку: ${request.user?.name || ''}`}
+              >
+                {busy ? '…' : 'Принять'}
+              </button>
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  </section>
+);
+
+/* «Попросить доступ»: доски, где человека нет, — с тем, кто решит заявку, и её
+   судьбой. Отправленную можно отозвать, отклонённую — попросить снова. */
+const JoinableList = ({ boards, busyKey, onJoin, onCancel }) => (
+  <section className="space-y-1.5" data-boards-block="join">
+    <div className="flex items-center gap-1.5">
+      <span className={iosGroupLabel}>Попросить доступ</span>
+      <InfoHint
+        side="left"
+        text="Заявка уходит руководителю доски — главе её отдела, у доски без руководителя её решают администраторы. Примут — доска появится у вас в списке досок, и вы увидите все её задачи."
+      />
+    </div>
+    {boards.length ? (
+      <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
+        {boards.map((board) => {
+          const state = joinRequestState(board);
+          const busy = busyKey === `join-${board.id}`;
+          const note = joinRowNote(board);
+          return (
+            <li key={board.id} className="tb-joinable flex items-center gap-3 px-3.5 py-2.5">
+              <span className="w-14 shrink-0 text-[12.5px] font-semibold tabular-nums text-slate-500">{board.code}</span>
+              <span className="min-w-0 grow basis-0">
+                <span className="block truncate text-[13.5px] font-semibold text-slate-800">{board.name}</span>
+                {note && <span className="block truncate text-[12px] text-slate-500">{note}</span>}
+              </span>
+              {state === 'pending' ? (
+                <button
+                  type="button"
+                  className={quietBtn}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => onCancel(board)}
+                  aria-label={`Отозвать заявку: ${board.code}`}
+                >
+                  {busy ? '…' : 'Отозвать'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={pillBtn}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => onJoin(board)}
+                  aria-label={`Попросить доступ: ${board.code}`}
+                >
+                  {busy ? '…' : (state === 'declined' ? 'Попросить снова' : 'Попросить')}
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    ) : (
+      <p className={`${iosCard} px-4 py-6 text-center text-[12.5px] text-slate-500`}>
+        Просить не о чем: вы уже в составе всех досок.
+      </p>
+    )}
+  </section>
 );
 
 /* Строка человека в составе: роль — сегментом прямо в строке (её и выбирают),
@@ -299,7 +460,11 @@ const candidateLabel = (person, roleLabels) => {
   return tag ? `${person.name} (${tag})` : person.name;
 };
 
-const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, departments, saving }) => {
+/* membersOnly — руководитель доски (глава её отдела, 01.12.2026): ему доступен
+   только состав, а название, ключ, отдел, разделы и архив меняет админ — их
+   блоков у него в окне нет вовсе, а не «серыми полями». */
+const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, departments, saving,
+  membersOnly = false }) => {
   const [newSection, setNewSection] = useState('');
   const memberIds = useMemo(() => new Set(draft.members.map((person) => Number(person.id))), [draft.members]);
   const peopleById = useMemo(() => {
@@ -374,6 +539,7 @@ const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, 
 
   return (
     <div className="space-y-5">
+      {!membersOnly && (
       <section className="space-y-1.5">
         <div className={iosGroupLabel}>Проект</div>
         <div className={`${iosCard} space-y-3 p-4`}>
@@ -427,6 +593,7 @@ const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, 
           </Field>
         </div>
       </section>
+      )}
 
       <section className="space-y-1.5" data-project-issue={issues.members ? 'members' : undefined}>
         <div className="flex items-center gap-1.5">
@@ -483,6 +650,7 @@ const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, 
         {issues.members && <span className="block px-1 text-[12px] text-rose-600">{issues.members}</span>}
       </section>
 
+      {!membersOnly && (
       <section className="space-y-1.5">
         <div className="flex items-center gap-1.5">
           <span className={iosGroupLabel}>Разделы доски</span>
@@ -535,8 +703,9 @@ const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, 
         </div>
         {issues.sections && <span className="block px-1 text-[12px] text-rose-600">{issues.sections}</span>}
       </section>
+      )}
 
-      {!isCreate && (
+      {!isCreate && !membersOnly && (
         <section className={`${iosCard} flex items-center justify-between gap-3 px-4 py-3`}>
           <span className="flex items-center gap-1.5 text-[13.5px] font-medium text-slate-800">
             Доска
@@ -559,20 +728,32 @@ const ProjectEditor = ({ draft, setDraft, isCreate, issues, people, roleLabels, 
 
 const TaskProjectsSheet = ({
   open,
+  // 'manage' — шестерёнка: заявки и доски, которые человек ведёт; 'join' —
+  // «Попросить доступ к доске…» из переключателя досок.
+  mode = 'manage',
   onClose,
+  // Админ раздела: все доски и все их настройки. Остальным сервер даёт только
+  // состав досок, где они руководители (can_manage_members у доски).
+  canManageAll = false,
   projects = [],
+  joinable = [],
   people = [],
   roleLabels = {},
   apiBaseUrl,
   buildHeaders,
   notify,
   onSaved,
+  onRefresh,
 }) => {
   const [view, setView] = useState('list');
   const [draft, setDraft] = useState(() => draftOf(null));
   const [issuesShown, setIssuesShown] = useState(false);
   const [saving, setSaving] = useState(false);
   const [departments, setDepartments] = useState([]);
+  // Какая кнопка заявки сейчас в пути ('request-<id>' / 'join-<id>'): второе
+  // нажатие, пока ждём сервер, не уходит.
+  const [busyKey, setBusyKey] = useState('');
+  const membersOnly = !canManageAll;
 
   useEffect(() => {
     if (open) return;
@@ -580,9 +761,18 @@ const TaskProjectsSheet = ({
     setIssuesShown(false);
   }, [open]);
 
-  // Справочник отделов — только для поля «Отдел», один раз на открытие окна.
+  /* Открыли окно — свежие доски и заявки: заявка могла прийти уже после входа в
+     раздел (колокол о ней знает, а список раздела — нет). Один запрос на открытие. */
+  const refreshRef = useRef(onRefresh);
+  refreshRef.current = onRefresh;
   useEffect(() => {
-    if (!open) return undefined;
+    if (open) refreshRef.current?.();
+  }, [open, mode]);
+
+  // Справочник отделов — только для поля «Отдел», один раз на открытие окна.
+  // Поле есть только у админа: руководителю доски отдел не меняют.
+  useEffect(() => {
+    if (!open || !canManageAll) return undefined;
     let cancelled = false;
     axios.get(`${apiBaseUrl}/api/admin/departments`, { headers: buildHeaders() })
       .then((res) => {
@@ -590,34 +780,38 @@ const TaskProjectsSheet = ({
       })
       .catch(() => { if (!cancelled) setDepartments([]); });
     return () => { cancelled = true; };
-  }, [open, apiBaseUrl, buildHeaders]);
+  }, [open, canManageAll, apiBaseUrl, buildHeaders]);
 
+  /* Доски, которые человек ведёт. Админу — все: старый сервер (сайт выезжает
+     раньше) can_manage_members у досок не присылает, и без этого список был бы пуст. */
   const sortedProjects = useMemo(
-    () => (Array.isArray(projects) ? projects : [])
+    () => (canManageAll ? (Array.isArray(projects) ? projects : []) : manageableProjects(projects))
       .slice()
       .sort((left, right) => Number(left.is_archived) - Number(right.is_archived)
         || String(left.code || '').localeCompare(String(right.code || ''), 'en')),
-    [projects]
+    [projects, canManageAll]
   );
+  const requests = useMemo(() => pendingJoinRequests(projects), [projects]);
+  const boardsToJoin = useMemo(() => joinableBoards(joinable), [joinable]);
 
   const isCreate = view === 'create';
   // Отказ сервера по ключу (занят, звался так раньше) — у поля, пока ключ тот же.
   const [codeRefusal, setCodeRefusal] = useState(null);
   const issues = useMemo(() => {
     const found = {};
-    const codeProblem = projectCodeIssue(
+    const codeProblem = membersOnly ? '' : projectCodeIssue(
       { code: draft.code, projectId: draft.id, refusal: codeRefusal, strict: issuesShown },
       projects
     );
     if (codeProblem) found.code = codeProblem;
     if (!issuesShown) return found;
-    if (!String(draft.name || '').trim()) found.name = 'Укажите название';
+    if (!membersOnly && !String(draft.name || '').trim()) found.name = 'Укажите название';
     const memberProblem = boardMembersIssue(draft.members, draft.isArchived);
     if (memberProblem) found.members = memberProblem;
-    const sectionProblem = sectionsIssue(draft.sections);
+    const sectionProblem = membersOnly ? '' : sectionsIssue(draft.sections);
     if (sectionProblem) found.sections = sectionProblem;
     return found;
-  }, [issuesShown, draft, projects, codeRefusal]);
+  }, [issuesShown, draft, projects, codeRefusal, membersOnly]);
 
   const openProject = useCallback((project) => {
     setDraft(draftOf(project));
@@ -633,18 +827,75 @@ const TaskProjectsSheet = ({
   }, []);
   const back = useCallback(() => setView('list'), []);
 
+  /* Решение по заявке. Сервер сам проверит, что решает руководитель доски или
+     админ; «уже решили» (соседняя вкладка, другой руководитель) — перечитываем. */
+  const decide = async (request, decision) => {
+    if (busyKey) return;
+    setBusyKey(`request-${request.id}`);
+    try {
+      await axios.post(
+        `${apiBaseUrl}/api/tasks/project_join_requests/${request.id}/decision`,
+        { decision },
+        { headers: buildHeaders() }
+      );
+      const who = request.user?.name || 'Сотрудник';
+      notify?.(decision === 'approve'
+        ? `${who} — в составе доски ${request.project?.code || ''}`.trim()
+        : `Заявка отклонена: ${who}`);
+      await onSaved?.({});
+    } catch (error) {
+      notify?.(errorText(error, 'Не удалось решить заявку'), 'error');
+      if (error?.response?.status === 409 || error?.response?.status === 404) await onRefresh?.();
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const requestJoin = async (board) => {
+    if (busyKey) return;
+    setBusyKey(`join-${board.id}`);
+    try {
+      await axios.post(`${apiBaseUrl}/api/tasks/projects/${board.id}/join_request`, {}, { headers: buildHeaders() });
+      notify?.(board.lead?.name
+        ? `Заявка отправлена: решит ${board.lead.name}`
+        : 'Заявка отправлена: решат администраторы');
+      await onRefresh?.();
+    } catch (error) {
+      notify?.(errorText(error, 'Не удалось отправить заявку'), 'error');
+      if (error?.response?.status === 409) await onRefresh?.();
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const cancelJoin = async (board) => {
+    if (busyKey) return;
+    setBusyKey(`join-${board.id}`);
+    try {
+      await axios.delete(`${apiBaseUrl}/api/tasks/projects/${board.id}/join_request`, { headers: buildHeaders() });
+      notify?.('Заявка отозвана');
+      await onRefresh?.();
+    } catch (error) {
+      notify?.(errorText(error, 'Не удалось отозвать заявку'), 'error');
+      await onRefresh?.();
+    } finally {
+      setBusyKey('');
+    }
+  };
+
   const save = async () => {
     setIssuesShown(true);
     const name = String(draft.name || '').trim();
-    const codeProblem = projectCodeIssue(
+    const codeProblem = membersOnly ? '' : projectCodeIssue(
       { code: draft.code, projectId: draft.id, refusal: codeRefusal, strict: true },
       projects
     );
     const membersProblem = boardMembersIssue(draft.members, draft.isArchived);
-    if (!name || codeProblem || membersProblem || sectionsIssue(draft.sections)) {
+    const nameMissing = !membersOnly && !name;
+    if (nameMissing || codeProblem || membersProblem || (!membersOnly && sectionsIssue(draft.sections))) {
       // Название и ключ — наверху окна, их видно и так; до состава внизу длинного
       // окна прокручиваем, иначе «Сохранить» молча ничего не делал бы.
-      if (name && !codeProblem && membersProblem) {
+      if (!nameMissing && !codeProblem && membersProblem) {
         requestAnimationFrame(() => {
           document.querySelector('[data-project-issue="members"]')
             ?.scrollIntoView({ block: 'center', behavior: 'smooth' });
@@ -652,15 +903,16 @@ const TaskProjectsSheet = ({
       }
       return;
     }
-    const codeChanged = !isCreate && draft.code !== draft.originalCode;
+    const codeChanged = !isCreate && !membersOnly && draft.code !== draft.originalCode;
+    const members = draft.members.map((person) => ({
+      user_id: person.id,
+      access_level: person.access_level,
+      is_executor: Boolean(person.is_executor),
+    }));
     const payload = {
       name,
       department_id: draft.departmentId ? Number(draft.departmentId) : null,
-      members: draft.members.map((person) => ({
-        user_id: person.id,
-        access_level: person.access_level,
-        is_executor: Boolean(person.is_executor),
-      })),
+      members,
       sections: draft.sections.map((section) => (
         section.id ? { id: section.id, name: section.name.trim() } : { name: section.name.trim() }
       )),
@@ -670,6 +922,10 @@ const TaskProjectsSheet = ({
       if (isCreate) {
         await axios.post(`${apiBaseUrl}/api/tasks/projects`, { ...payload, code: draft.code }, { headers: buildHeaders() });
         notify?.(`Проект ${draft.code} создан`);
+      } else if (membersOnly) {
+        // Руководитель доски шлёт только состав: остальное сервер ему не даст.
+        await axios.patch(`${apiBaseUrl}/api/tasks/projects/${draft.id}`, { members }, { headers: buildHeaders() });
+        notify?.(`Состав доски ${draft.code} сохранён`);
       } else {
         await axios.patch(
           `${apiBaseUrl}/api/tasks/projects/${draft.id}`,
@@ -704,20 +960,53 @@ const TaskProjectsSheet = ({
     </div>
   );
 
+  const isJoin = mode === 'join';
+  const listTitle = isJoin ? 'Доступ к доскам' : (canManageAll ? 'Проекты' : 'Доски');
+  const listSubtitle = isJoin
+    ? 'Заявку решает руководитель доски — глава её отдела'
+    : (canManageAll ? 'Доски отделов, кто их видит и заявки на доступ' : 'Состав ваших досок и заявки на доступ');
+  const editTitle = isCreate ? 'Новый проект' : `${draft.originalCode} · ${draft.name || 'Проект'}`;
+  const editSubtitle = isCreate
+    ? 'Доска, ключ, состав и разделы'
+    : (membersOnly ? 'Состав доски: кто видит её задачи и кому их ставят' : 'Название, ключ, отдел, состав и разделы доски');
+
+  let listBody;
+  if (isJoin) {
+    listBody = <JoinableList boards={boardsToJoin} busyKey={busyKey} onJoin={requestJoin} onCancel={cancelJoin} />;
+  } else {
+    listBody = (
+      <div className="space-y-5">
+        {requests.length > 0 && (
+          <JoinRequestsBlock requests={requests} busyKey={busyKey} onDecide={decide} roleLabels={roleLabels} />
+        )}
+        {sortedProjects.length > 0 || canManageAll ? (
+          <ProjectList
+            projects={sortedProjects}
+            onOpen={openProject}
+            onCreate={canManageAll ? startCreate : null}
+            label={canManageAll ? (requests.length ? 'Доски' : '') : 'Ваши доски'}
+          />
+        ) : (
+          <p className={`${iosCard} px-4 py-6 text-center text-[12.5px] text-slate-500`}>
+            Досок, которые вы ведёте, нет: состав доски ведёт глава её отдела.
+          </p>
+        )}
+      </div>
+    );
+  }
+
   return (
     <IosModal
       open={open}
       onClose={onClose}
       onBack={view === 'list' ? null : back}
-      title={view === 'list' ? 'Проекты' : (isCreate ? 'Новый проект' : `${draft.originalCode} · ${draft.name || 'Проект'}`)}
-      subtitle={view === 'list' ? 'Доски отделов и кто их видит' : (isCreate ? 'Доска, ключ, состав и разделы' : 'Название, ключ, отдел, состав и разделы доски')}
+      title={view === 'list' ? listTitle : editTitle}
+      subtitle={view === 'list' ? listSubtitle : editSubtitle}
       maxWidth="max-w-2xl"
       footer={footer}
-      sizeKey={view}
+      sizeKey={`${mode}:${view}`}
     >
-      {view === 'list' ? (
-        <ProjectList projects={sortedProjects} onOpen={openProject} onCreate={startCreate} />
-      ) : (
+      {view === 'list' ? listBody : (
         <ProjectEditor
           draft={draft}
           setDraft={setDraft}
@@ -727,6 +1016,7 @@ const TaskProjectsSheet = ({
           roleLabels={roleLabels}
           departments={departments}
           saving={saving}
+          membersOnly={membersOnly}
         />
       )}
     </IosModal>

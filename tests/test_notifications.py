@@ -1131,6 +1131,9 @@ class RealtimeTriggersPinnedTest(unittest.TestCase):
     BELL_TRIGGER_TABLES = ('events', 'four_you_images', 'lms_notifications',
                            'surveys', 'survey_assignments', 'wiki_ack_assignments',
                            'tasks', 'task_assignees', 'task_action_reads',
+                           # Заявки на участие в доске «Задач» (01.12.2026):
+                           # руководителю доски — заявка, заявителю — решение.
+                           'task_project_join_requests',
                            'event_reads', 'four_you_reads', 'birthday_reads',
                            'crm_tickets', 'operator_checkpoints',
                            # «Карточка клиента» (#335): ответ на запрос в другой отдел —

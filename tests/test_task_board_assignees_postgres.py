@@ -33,7 +33,14 @@ HR, FIN, EMPTY, WATCH = 10, 20, 30, 40
 ADMIN, ANNA, BORIS, VERA, GLEB, FIRED, DINA = 1, 2, 3, 4, 5, 6, 7
 
 BASE_DDL = '''
-    CREATE TABLE users (id integer PRIMARY KEY, status text);
+    -- Роль по умолчанию — СВ: с 01.12.2026 на доску ставят только тех, кому открыт
+    -- раздел «Задачи» (_TASK_SECTION_PEOPLE_SQL), а здесь проверяется не это.
+    CREATE TABLE departments (id integer PRIMARY KEY, code text, head_user_id integer,
+                              is_active boolean NOT NULL DEFAULT TRUE);
+    CREATE TABLE users (id integer PRIMARY KEY, status text, role text NOT NULL DEFAULT 'sv', department_id integer);
+    CREATE TABLE task_project_join_requests (id serial PRIMARY KEY, project_id integer NOT NULL,
+                                             user_id integer NOT NULL, status text NOT NULL DEFAULT 'pending',
+                                             decided_at timestamp, decided_by integer);
     CREATE TABLE tasks (id integer PRIMARY KEY, project_id integer);
     CREATE TABLE task_projects (id integer PRIMARY KEY, is_archived boolean NOT NULL DEFAULT FALSE);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL, position integer NOT NULL,
@@ -59,7 +66,7 @@ BASE_DDL = '''
 
 NAMES = ['TASK_MAX_ASSIGNEES', '_task_project_assignable_ids_tx', '_require_task_project_assignees_tx',
          '_replace_task_project_members_tx', '_task_projects_admin', '_require_task_project_tx',
-         '_task_assignee_ids_tx', 'get_task_extra_assignable_ids']
+         '_task_assignee_ids_tx', 'get_task_extra_assignable_ids', '_task_section_people_ids_tx']
 
 
 def _build_database():
@@ -79,7 +86,10 @@ def _build_database():
     missing = set(NAMES) - set(body)
     assert not missing, f'в Database нет: {sorted(missing)}'
     namespace = {'task_projects': task_projects, 'Optional': Optional}
-    wanted = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY'}
+    wanted = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY',
+              'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_DEPARTMENT_CODES', 'TASK_EMPLOYEE_ROLES',
+              'TASK_EMPLOYEE_USER_GRANTS', 'TASK_RECIPIENT_ROLES', '_TASK_RECIPIENT_ROLES_SQL',
+              '_TASK_EMPLOYEE_SQL', '_TASK_SECTION_PEOPLE_SQL'}
     for node in module.body:
         names = ([node.name] if isinstance(node, ast.FunctionDef)
                  else [t.id for t in getattr(node, 'targets', []) if isinstance(t, ast.Name)])

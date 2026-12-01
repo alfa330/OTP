@@ -9,6 +9,7 @@ from db.core import (  # noqa: F401
     _TASK_EMPLOYEE_SQL,
     _TASK_OPEN_ASSIGNEE_SQL,
     _TASK_RECIPIENT_ROLES_SQL,
+    _TASK_SECTION_PEOPLE_SQL,
     _UNSET,
     calendar,
     datetime,
@@ -177,7 +178,7 @@ class TasksMixin:
 
         Три пути, все только на чтение: СВ-коллега постановщика (задача #298) —
         только у задач вне проектов, человек доски задачи с уровнем member
-        (любой роли) и наблюдатель с доступом к доске (задача #401). Тот же набор, что в охвате списка
+        (любой роли) и наблюдатель (задача #401; с 01.12.2026 — и не из состава доски). Тот же набор, что в охвате списка
         (_task_scope_filters), — иначе карточка открывалась бы, а её отчёты и
         файлы отвечали бы 403. Один запрос на все три пути.
         """
@@ -392,7 +393,9 @@ class TasksMixin:
         Это админ, не возглавляющий отдел, и супер-админ. Глава-админ идёт в
         раздел под 'sv' (_effective_scoped_manager_role) и проектами не
         управляет: вписав себя участником чужой доски, он обошёл бы границу
-        своего отдела.
+        своего отдела. С 01.12.2026 глава ведёт СОСТАВ досок своего отдела — как
+        руководитель доски (task_projects.PROJECT_LEAD_SQL), но не чужих и не
+        их настройки: границу держит отдел доски, а его меняет только админ.
         """
         return role_has_min(normalize_role_value(requester_role), 'admin')
 
@@ -496,25 +499,34 @@ class TasksMixin:
             raise ValueError("PROJECT_NOT_FOUND")
         return int(row[0]), row[1]
 
-    def _task_project_board_user_ids_tx(self, cursor, project_id, user_ids):
-        """Кто из перечисленных есть в составе доски проекта (любым уровнем)."""
-        if not user_ids:
+    def _task_section_people_ids_tx(self, cursor, user_ids):
+        """Кому из перечисленных открыт раздел «Задачи» (_TASK_SECTION_PEOPLE_SQL), без уволенных."""
+        ids = [int(item) for item in (user_ids or [])]
+        if not ids:
             return set()
-        cursor.execute("""
-            SELECT user_id FROM task_project_members
-             WHERE project_id = %s AND user_id = ANY(%s)
-        """, (int(project_id), [int(item) for item in user_ids]))
+        cursor.execute(f"""
+            SELECT u.id
+              FROM users u
+              LEFT JOIN departments d ON d.id = u.department_id
+             WHERE u.id = ANY(%s)
+               AND {_TASK_SECTION_PEOPLE_SQL}
+        """, (ids,))
         return {int(row[0]) for row in cursor.fetchall()}
 
-    def _require_task_watchers_tx(self, cursor, project_id, watcher_ids):
-        """Наблюдатель видит задачу только через доску, поэтому без доступа к ней его не добавить."""
+    def _require_task_watchers_tx(self, cursor, watcher_ids):
+        """Наблюдатель — любой, у кого открыт раздел «Задачи» (владелец 01.12.2026).
+
+        До 01.12 наблюдатель видел задачу только через доску, и звать можно было
+        лишь людей её состава. Теперь задачу ему открывает само наблюдение
+        (_TASK_WATCHER_SQL), поэтому сверяем не доску, а раздел: позвать того, кого
+        в раздел не пускают, значило бы показать в карточке человека, который её
+        никогда не увидит. Сверяют только добавленных — см. edit_task.
+        """
         if not watcher_ids:
             return
-        if project_id is None:
-            raise ValueError("WATCHERS_NEED_PROJECT")
-        allowed = self._task_project_board_user_ids_tx(cursor, project_id, watcher_ids)
+        allowed = self._task_section_people_ids_tx(cursor, watcher_ids)
         if any(int(person_id) not in allowed for person_id in watcher_ids):
-            raise ValueError("WATCHER_NO_PROJECT_ACCESS")
+            raise ValueError("WATCHER_NO_TASKS_ACCESS")
 
     def _task_project_assignable_ids_tx(self, cursor, project_id):
         """Исполнители доски — кому ставят её задачи (владелец 26.11.2026).
@@ -641,7 +653,7 @@ class TasksMixin:
             return cursor.fetchone() is not None
 
     def get_task_projects(self, requester_id, requester_role):
-        """Проекты для переключателя раздела, формы задачи и окна настройки.
+        """Проекты для переключателя раздела, формы задачи и окна «Доски».
 
         Как в постановке #401: человек видит в списке только доски, к которым у
         него есть доступ. Задача, поставленная ему на чужой доске, остаётся у
@@ -649,8 +661,16 @@ class TasksMixin:
         переключателе не появляется. Админ раздела получает все проекты, включая
         архив: ему их настраивать.
 
-        К каждой доске — состав (из него форма берёт наблюдателей, окно
-        настройки — весь список) и разделы со счётчиком видимых задач.
+        Руководитель доски (глава её отдела, 01.12.2026) получает и доски, где сам
+        не в составе: он ведёт их состав. Уровень у такой доски — 'lead': задачи на
+        ней ему видны по-прежнему по составу, ставить их он не может, в переключатель
+        она не идёт — только в окно «Доски».
+
+        К каждой доске — руководитель, состав (окну «Доски»), разделы со счётчиком
+        видимых задач и ждущие заявки на участие — тому, кто вправе их решать.
+        Остальные доски (не архивные) — списком joinable: на них человек может
+        попросить доступ, с его последней живой заявкой. candidates — все, кому
+        открыт раздел: из них ставят на доску и зовут наблюдателей.
         """
         requester_id = int(requester_id)
         role = normalize_role_value(requester_role)
@@ -674,24 +694,35 @@ class TasksMixin:
                 counts[project_key] += int(count or 0)
                 section_counts[(project_key, section_key)] = int(count or 0)
 
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT p.id, p.code, p.name, p.department_id, d.name, p.is_archived,
-                       me.access_level
+                       me.access_level, task_lead.id, task_lead.name
                   FROM task_projects p
                   LEFT JOIN departments d ON d.id = p.department_id
                   LEFT JOIN task_project_members me
                          ON me.project_id = p.id AND me.user_id = %s
+                  LEFT JOIN users task_lead ON task_lead.id = {task_projects.PROJECT_LEAD_SQL}
                  ORDER BY p.name ASC, p.id ASC
             """, (requester_id,))
             project_rows = []
+            joinable_rows = []
             for row in cursor.fetchall():
-                access = 'admin' if is_admin else row[6]
-                if access is None:
+                is_lead = row[7] is not None and int(row[7]) == requester_id
+                if is_admin:
+                    access = 'admin'
+                elif row[6] is not None:
+                    access = row[6]
+                elif is_lead:
+                    access = 'lead'
+                else:
+                    # Чужая доска: на живую можно попросить доступ (заявка руководителю).
+                    if not row[5]:
+                        joinable_rows.append(row)
                     continue
-                project_rows.append((row, access))
+                project_rows.append((row, access, is_lead))
 
             sections_by_project = defaultdict(list)
-            project_ids = [row[0] for row, _access in project_rows]
+            project_ids = [row[0] for row, _access, _is_lead in project_rows]
             if project_ids:
                 cursor.execute("""
                     SELECT s.project_id, s.id, s.name
@@ -707,7 +738,7 @@ class TasksMixin:
                     })
 
             members_by_project = defaultdict(list)
-            member_project_ids = [row[0] for row, access in project_rows if access]
+            member_project_ids = [row[0] for row, access, _is_lead in project_rows if access]
             if member_project_ids:
                 # Исполнители — первыми: в окне «Проекты» состав так и читается,
                 # «кто делает задачи доски» сверху, участники ниже.
@@ -741,30 +772,77 @@ class TasksMixin:
                         "is_executor": bool(row[9]),
                     })
 
-            # Кого админ может поставить на доску: всех, кто ходит в «Задачи», — и
-            # тех, кому задачи не поручают (тренер), и глав отделов любой роли.
-            # Список получателей задач для этого узок, и отдела в нём нет.
-            candidates = []
-            if is_admin:
-                cursor.execute(f"""
-                    SELECT u.id, u.name, u.role, d.name, u.department_id
-                      FROM users u
+            # Ждущие заявки на участие — тем, кто их решает: админу раздела по всем
+            # доскам, руководителю — по своим (decide_task_project_join).
+            managed_ids = [row[0] for row, _access, is_lead in project_rows if is_admin or is_lead]
+            pending_by_project = defaultdict(list)
+            if managed_ids:
+                cursor.execute("""
+                    SELECT r.id, r.project_id, u.id, u.name, u.role, d.name, r.created_at
+                      FROM task_project_join_requests r
+                      JOIN users u ON u.id = r.user_id
                       LEFT JOIN departments d ON d.id = u.department_id
-                     WHERE COALESCE(u.status, 'working') <> 'fired'
-                       AND (u.role IN ({_TASK_RECIPIENT_ROLES_SQL}, 'trainer')
-                            OR {_TASK_EMPLOYEE_SQL}
-                            OR EXISTS (SELECT 1 FROM departments hd
-                                        WHERE hd.head_user_id = u.id AND hd.is_active))
-                     ORDER BY u.name, u.id
-                """)
-                candidates = [
-                    {"id": row[0], "name": row[1], "role": row[2], "department": row[3],
-                     "department_id": row[4]}
-                    for row in cursor.fetchall()
-                ]
+                     WHERE r.status = 'pending'
+                       AND r.project_id = ANY(%s)
+                       AND COALESCE(u.status, 'working') <> 'fired'
+                     ORDER BY r.created_at, r.id
+                """, (managed_ids,))
+                for row in cursor.fetchall():
+                    pending_by_project[row[1]].append({
+                        "id": row[0],
+                        "user": {"id": row[2], "name": row[3], "role": row[4], "department": row[5]},
+                        "created_at": self._task_dt_to_iso(row[6]),
+                    })
+
+            # Доски, куда можно попросить доступ, с последней заявкой человека на
+            # каждую: «ждёт решения» и «отклонили» видны в окне «Доски»; отменённая
+            # и принятая (а потом человека сняли) — как будто заявки не было.
+            joinable = []
+            if joinable_rows:
+                cursor.execute("""
+                    SELECT DISTINCT ON (r.project_id)
+                           r.project_id, r.id, r.status, COALESCE(r.decided_at, r.created_at)
+                      FROM task_project_join_requests r
+                     WHERE r.user_id = %s AND r.project_id = ANY(%s)
+                     ORDER BY r.project_id, r.id DESC
+                """, (requester_id, [row[0] for row in joinable_rows]))
+                latest = {row[0]: row for row in cursor.fetchall()}
+                for row in joinable_rows:
+                    request_row = latest.get(row[0])
+                    live = request_row and request_row[2] in (task_projects.JOIN_PENDING,
+                                                              task_projects.JOIN_DECLINED)
+                    joinable.append({
+                        "id": row[0],
+                        "code": row[1],
+                        "name": row[2],
+                        "department_name": row[4],
+                        "lead": {"id": row[7], "name": row[8]} if row[7] is not None else None,
+                        "request": {
+                            "id": request_row[1],
+                            "status": request_row[2],
+                            "at": self._task_dt_to_iso(request_row[3]),
+                        } if live else None,
+                    })
+
+            # Все, кому открыт раздел «Задачи»: из них ставят на доску (админ и
+            # руководитель доски) и зовут наблюдателей (любой постановщик). Тренер,
+            # которому задачи не поручают, и главы отделов любой роли — тоже здесь.
+            cursor.execute(f"""
+                SELECT u.id, u.name, u.role, d.name, u.department_id
+                  FROM users u
+                  LEFT JOIN departments d ON d.id = u.department_id
+                 WHERE {_TASK_SECTION_PEOPLE_SQL}
+                 ORDER BY u.name, u.id
+            """)
+            candidates = [
+                {"id": row[0], "name": row[1], "role": row[2], "department": row[3],
+                 "department_id": row[4]}
+                for row in cursor.fetchall()
+            ]
 
         projects = []
-        for row, access in project_rows:
+        for row, access, is_lead in project_rows:
+            can_manage_members = is_admin or is_lead
             project = {
                 "id": row[0],
                 "code": row[1],
@@ -773,22 +851,32 @@ class TasksMixin:
                 "department_name": row[4],
                 "is_archived": bool(row[5]),
                 # admin — настраивает и ставит задачи в любой проект; member и
-                # board — уровень в составе; None — видит здесь только свои задачи.
+                # board — уровень в составе; lead — руководитель доски не в её
+                # составе: ведёт состав, но задачи туда не ставит.
                 "access": access,
-                "can_create": bool(access) and not row[5],
+                "can_create": access in ('admin', task_projects.ACCESS_MEMBER, task_projects.ACCESS_BOARD)
+                              and not row[5],
                 "task_count": counts.get(row[0], 0),
                 "members": members_by_project.get(row[0], []),
                 "sections": sections_by_project.get(row[0], []),
                 # Задачи доски без раздела — чтобы фильтр «Без раздела» появлялся,
                 # только когда в нём что-то есть.
                 "unsectioned_count": section_counts.get((row[0], None), 0),
+                # Руководитель доски — глава её отдела (01.12.2026); None — заявки
+                # на доску решают суперадмины.
+                "lead": {"id": row[7], "name": row[8]} if row[7] is not None else None,
+                "can_manage_members": can_manage_members,
+                "pending_requests": pending_by_project.get(row[0], []) if can_manage_members else [],
             }
             projects.append(project)
         return {
             "projects": projects,
             "unassigned_count": counts.get(None, 0),
             "can_manage": is_admin,
+            # Есть ли что вести в окне «Доски»: админ — всё, глава — свои доски.
+            "can_manage_members": is_admin or any(is_lead for _row, _access, is_lead in project_rows),
             "candidates": candidates,
+            "joinable": joinable,
         }
 
     def _replace_task_project_members_tx(self, cursor, project_id, members, added_by):
@@ -805,19 +893,22 @@ class TasksMixin:
             cursor.execute("SELECT id FROM users WHERE id = ANY(%s)", (user_ids,))
             if len({int(row[0]) for row in cursor.fetchall()}) != len(user_ids):
                 raise ValueError("INVALID_PROJECT_MEMBERS")
+            # Новым в составе раздел «Задачи» должен быть уже открыт: доска его не
+            # открывает (владелец 01.12.2026), и человек без раздела числился бы на
+            # доске, ничего на ней не видя. Тех, кто уже на доске, не перепроверяем —
+            # иначе один человек, у которого закрыли раздел, запирал бы правку состава.
+            cursor.execute("SELECT user_id FROM task_project_members WHERE project_id = %s",
+                           (int(project_id),))
+            current_ids = {int(row[0]) for row in cursor.fetchall()}
+            added_ids = [person_id for person_id in user_ids if person_id not in current_ids]
+            if added_ids and len(self._task_section_people_ids_tx(cursor, added_ids)) != len(added_ids):
+                raise ValueError("MEMBER_NO_TASKS_ACCESS")
         cursor.execute(
             "DELETE FROM task_project_members WHERE project_id = %s AND NOT (user_id = ANY(%s))",
             (int(project_id), user_ids),
         )
-        # Сняли человека с доски — снимаем и его наблюдение за задачами этой
-        # доски: видеть их он больше не может, а строка осталась бы мусором,
-        # который всплывает в форме правки.
-        cursor.execute("""
-            DELETE FROM task_watchers tw
-             USING tasks t
-             WHERE tw.task_id = t.id AND t.project_id = %s
-               AND NOT (tw.user_id = ANY(%s))
-        """, (int(project_id), user_ids))
+        # Наблюдение за задачами доски со снятием с доски больше не снимаем
+        # (01.12.2026): наблюдателю задачу открывает само наблюдение, а не состав.
         if user_ids:
             cursor.execute("""
                 INSERT INTO task_project_members (project_id, user_id, access_level, added_by)
@@ -838,6 +929,16 @@ class TasksMixin:
                        AND pm.is_executor IS DISTINCT FROM src.is_executor
                 """, ([person_id for person_id, _role in roles], [role for _person_id, role in roles],
                       int(project_id)))
+            # Человека поставили в состав руками, а его заявка на эту доску ещё ждёт —
+            # закрываем её принятой: иначе она висела бы у руководителя в колоколе,
+            # хотя человек уже на доске, а заявитель не узнал бы, что его пустили.
+            cursor.execute("""
+                UPDATE task_project_join_requests
+                   SET status = 'approved',
+                       decided_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                       decided_by = %s
+                 WHERE project_id = %s AND status = 'pending' AND user_id = ANY(%s)
+            """, (added_by, int(project_id), user_ids))
         return ordered
 
     def create_task_project(self, requester_id, requester_role, code, name,
@@ -876,15 +977,36 @@ class TasksMixin:
     def update_task_project(self, project_id, requester_id, requester_role, name=_UNSET,
                             department_id=_UNSET, is_archived=_UNSET, members=_UNSET,
                             sections=_UNSET, code=_UNSET):
-        """Название, ключ, отдел, архив, состав и разделы доски."""
-        if not self._task_projects_admin(requester_role):
-            raise PermissionError("PROJECT_MANAGE_FORBIDDEN")
+        """Название, ключ, отдел, архив, состав и разделы доски.
+
+        Всё — админу раздела. Руководитель доски (глава её отдела, владелец
+        01.12.2026: «руководителям каждого отдела выдавать доступы своим
+        сотрудникам, либо сотрудникам других отделов») меняет только СОСТАВ:
+        людей любых отделов, их роль и видимость. Отдел доски — граница его права,
+        поэтому и отдел, и остальные настройки за админом.
+        """
+        is_admin = self._task_projects_admin(requester_role)
+        settings_changed = any(value is not _UNSET for value in (name, department_id, is_archived,
+                                                                  sections, code))
         project_id = int(project_id)
         with self._get_cursor() as cursor:
-            cursor.execute("SELECT id, code FROM task_projects WHERE id = %s FOR UPDATE", (project_id,))
+            cursor.execute(f"""
+                SELECT p.id, p.code, {task_projects.PROJECT_LEAD_SQL}
+                  FROM task_projects p
+                 WHERE p.id = %s
+                 FOR UPDATE OF p
+            """, (project_id,))
             row = cursor.fetchone()
             if not row:
                 raise ValueError("PROJECT_NOT_FOUND")
+            if not is_admin:
+                if row[2] is None or int(row[2]) != int(requester_id):
+                    # Состав чужой доски — «его меняет руководитель доски»; настройки —
+                    # прежний отказ «только администраторы».
+                    raise PermissionError("PROJECT_MANAGE_FORBIDDEN" if settings_changed
+                                          else "PROJECT_MEMBERS_FORBIDDEN")
+                if settings_changed:
+                    raise PermissionError("PROJECT_SETTINGS_ADMIN_ONLY")
             current_code = row[1]
             sets = []
             values = []
@@ -915,6 +1037,130 @@ class TasksMixin:
                     tuple(values + [project_id]),
                 )
         return {"id": project_id, "updated": True, "code": code_new, "previous_code": current_code}
+
+    # ── Заявки на участие в доске (владелец 01.12.2026) ─────────────────────────
+    # «Сотруднику отправлять запрос… стать участником доски, запрос попадает
+    # руководителю данной доски и уже подтверждается». Правила — task_projects.py.
+
+    def request_task_project_join(self, project_id, requester_id, requester_role):
+        """Попросить доступ к доске: живая заявка одна, повторное нажатие её не множит.
+
+        Админу раздела заявка не нужна — он видит все доски. Руководитель доски,
+        которого нет в её составе, ставит себя сам: заявка ушла бы ему же.
+        """
+        if self._task_projects_admin(requester_role):
+            raise ValueError("JOIN_NOT_NEEDED")
+        requester_id = int(requester_id)
+        project_id = int(project_id)
+        with self._get_cursor() as cursor:
+            cursor.execute(f"""
+                SELECT p.is_archived, {task_projects.PROJECT_LEAD_SQL},
+                       EXISTS (SELECT 1 FROM task_project_members pm
+                                WHERE pm.project_id = p.id AND pm.user_id = %s)
+                  FROM task_projects p
+                 WHERE p.id = %s
+            """, (requester_id, project_id))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError("PROJECT_NOT_FOUND")
+            if row[0]:
+                raise ValueError("PROJECT_ARCHIVED")
+            if row[2]:
+                raise ValueError("JOIN_ALREADY_MEMBER")
+            if row[1] is not None and int(row[1]) == requester_id:
+                raise ValueError("JOIN_LEAD_SELF")
+            # Две вкладки в одну секунду: уникальный индекс по живой заявке держит
+            # одну, вторая получает её же.
+            cursor.execute("""
+                INSERT INTO task_project_join_requests (project_id, user_id)
+                VALUES (%s, %s)
+                ON CONFLICT (project_id, user_id) WHERE status = 'pending' DO NOTHING
+                RETURNING id, created_at
+            """, (project_id, requester_id))
+            created = cursor.fetchone()
+            if not created:
+                cursor.execute("""
+                    SELECT id, created_at FROM task_project_join_requests
+                     WHERE project_id = %s AND user_id = %s AND status = 'pending'
+                """, (project_id, requester_id))
+                created = cursor.fetchone()
+                if not created:
+                    raise ValueError("JOIN_REQUEST_NOT_FOUND")
+                return {"id": int(created[0]), "status": task_projects.JOIN_PENDING,
+                        "created": False, "at": self._task_dt_to_iso(created[1])}
+        return {"id": int(created[0]), "status": task_projects.JOIN_PENDING,
+                "created": True, "at": self._task_dt_to_iso(created[1])}
+
+    def cancel_task_project_join(self, project_id, requester_id):
+        """Заявитель передумал: живая заявка закрывается, у руководителя гаснет."""
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                UPDATE task_project_join_requests
+                   SET status = 'cancelled',
+                       decided_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                       decided_by = %s,
+                       requester_seen_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                 WHERE project_id = %s AND user_id = %s AND status = 'pending'
+             RETURNING id
+            """, (int(requester_id), int(project_id), int(requester_id)))
+            row = cursor.fetchone()
+        if not row:
+            raise ValueError("JOIN_REQUEST_NOT_FOUND")
+        return {"id": int(row[0]), "status": task_projects.JOIN_CANCELLED}
+
+    def decide_task_project_join(self, request_id, requester_id, requester_role, decision):
+        """Принять или отклонить заявку.
+
+        Решает руководитель доски (глава её отдела), а админ раздела — любую:
+        у доски без руководителя заявки ждут суперадминов. Принятый встаёт в
+        состав участником с видимостью «все задачи доски» — так звучала просьба
+        («стать участником доски»); исполнителем его делают в составе. Строка
+        заявки берётся FOR UPDATE: два решения в одну секунду не пройдут оба.
+        """
+        status = task_projects.normalize_join_decision(decision)
+        requester_id = int(requester_id)
+        is_admin = self._task_projects_admin(requester_role)
+        with self._get_cursor() as cursor:
+            cursor.execute(f"""
+                SELECT r.project_id, r.user_id, r.status, p.is_archived, {task_projects.PROJECT_LEAD_SQL}
+                  FROM task_project_join_requests r
+                  JOIN task_projects p ON p.id = r.project_id
+                 WHERE r.id = %s
+                 FOR UPDATE OF r
+            """, (int(request_id),))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError("JOIN_REQUEST_NOT_FOUND")
+            project_id, user_id, current_status, is_archived, lead_id = row
+            if not is_admin and (lead_id is None or int(lead_id) != requester_id):
+                raise PermissionError("JOIN_REQUEST_FORBIDDEN")
+            if current_status != task_projects.JOIN_PENDING:
+                raise ValueError("JOIN_REQUEST_DECIDED")
+            if status == task_projects.JOIN_APPROVED:
+                if is_archived:
+                    raise ValueError("PROJECT_ARCHIVED")
+                # Пока заявка ждала, раздел у человека могли закрыть (уволили,
+                # перевели): на доску его не ставим — отклонить такую можно.
+                if not self._task_section_people_ids_tx(cursor, [user_id]):
+                    raise ValueError("MEMBER_NO_TASKS_ACCESS")
+                cursor.execute("""
+                    INSERT INTO task_project_members (project_id, user_id, access_level, added_by, is_executor)
+                    VALUES (%s, %s, 'member', %s, FALSE)
+                    ON CONFLICT (project_id, user_id) DO NOTHING
+                """, (int(project_id), int(user_id), requester_id))
+                cursor.execute(
+                    "UPDATE task_projects SET updated_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty') WHERE id = %s",
+                    (int(project_id),),
+                )
+            cursor.execute("""
+                UPDATE task_project_join_requests
+                   SET status = %s,
+                       decided_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                       decided_by = %s
+                 WHERE id = %s
+            """, (status, requester_id, int(request_id)))
+        return {"id": int(request_id), "status": status, "project_id": int(project_id),
+                "user_id": int(user_id)}
 
     def _rename_task_project_code_tx(self, cursor, project_id, old_code, new_code):
         """Смена ключа доски (владелец 06.11.2026): HR-125 станет HRD-125.
@@ -1394,11 +1640,12 @@ class TasksMixin:
             elif self._task_creator_has_boards_tx(cursor, created_by_id or 0, requester_role):
                 raise ValueError("PROJECT_REQUIRED")
             # Исполнители доски и потолок состава (владелец 24.11.2026) — до номера:
-            # отказ не должен держать заблокированной строку проекта.
+            # отказ не должен держать заблокированной строку проекта. Наблюдатели —
+            # туда же: с 01.12 их сверяют с разделом, а не с доской, и без проекта тоже.
             self._require_task_project_assignees_tx(cursor, project_id_norm, assignee_ids_norm)
+            self._require_task_watchers_tx(cursor, watcher_ids_norm)
             if project_id_norm is not None:
                 project_number, project_code = self._take_task_project_number_tx(cursor, project_id_norm)
-            self._require_task_watchers_tx(cursor, project_id_norm, watcher_ids_norm)
             self._require_task_section_tx(cursor, section_id_norm, project_id_norm)
             # Новые элементы бэклога встают в конец очереди приоритезации.
             backlog_rank = None
@@ -1639,30 +1886,18 @@ class TasksMixin:
             project_changed = project_id_new != current_project_id
             if project_changed and project_id_new is not None:
                 self._require_task_project_tx(cursor, project_id_new, requester_id, role)
+            # Наблюдатели (01.12.2026) от доски не зависят: перенос на другую доску
+            # их не снимает. Ключа нет — список прежний; сверяем с разделом только
+            # добавленных: тех, кто уже был, правкой не проверяем — иначе один
+            # наблюдатель, у которого закрыли раздел, запирал бы задачу от любой правки.
             current_watcher_ids = self._task_watcher_ids_tx(cursor, task_id)
             if has_watchers:
                 watcher_ids_new = self._normalize_task_watchers(watcher_ids) or []
-            elif project_changed:
-                # Проект сменили, а список не прислали: остаются те, кто видит
-                # новую доску. Остальные задачу и так перестали бы видеть.
-                allowed = (
-                    self._task_project_board_user_ids_tx(cursor, project_id_new, current_watcher_ids)
-                    if project_id_new is not None else set()
+                self._require_task_watchers_tx(
+                    cursor, [pid for pid in watcher_ids_new if pid not in set(current_watcher_ids)],
                 )
-                watcher_ids_new = [pid for pid in current_watcher_ids if pid in allowed]
             else:
                 watcher_ids_new = list(current_watcher_ids)
-            if project_changed:
-                # Новая доска — у всех наблюдателей должен быть доступ к ней.
-                self._require_task_watchers_tx(cursor, project_id_new, watcher_ids_new)
-            elif has_watchers:
-                # Сверяем с доской только добавленных: тех, кто уже был, правкой
-                # темы не проверяем — иначе один снятый с доски наблюдатель
-                # запирал бы задачу от любой правки.
-                self._require_task_watchers_tx(
-                    cursor, project_id_new,
-                    [pid for pid in watcher_ids_new if pid not in set(current_watcher_ids)],
-                )
             watchers_changed = set(watcher_ids_new) != set(current_watcher_ids)
 
             # Раздел — свой у каждой доски: перенесли задачу, а раздел не выбрали —
@@ -3303,7 +3538,7 @@ class TasksMixin:
             participant_sql = f"(t.created_by = %s OR t.requested_by_id = %s OR {self._TASK_ASSIGNEE_EXISTS_SQL})"
             participant_params = [requester_id, requester_id, requester_id, requester_id]
             # Доска проекта (задача #401): участник видит все её задачи,
-            # наблюдатель с доступом к доске — свою. Тоже только на просмотр.
+            # наблюдатель — свою (с 01.12.2026 и не из состава доски). Тоже только на просмотр.
             project_sql = f"{self._TASK_PROJECT_MEMBER_SQL} OR {self._TASK_WATCHER_SQL}"
             project_params = [requester_id, requester_id]
             if role == 'sv':
@@ -3701,14 +3936,11 @@ class TasksMixin:
                 task_ids = [row[0] for row in task_rows]
 
                 # Наблюдатели (задача #401) — тем же пакетным запросом на страницу.
-                # Только те, у кого ещё есть доступ к доске: остальные задачу уже не
-                # видят, и значиться в карточке наблюдателем им незачем.
+                # С 01.12.2026 наблюдение от состава доски не зависит: задачу видят
+                # все, кто в списке, — все они и значатся в карточке.
                 cursor.execute("""
                     SELECT tw.task_id, u.id, u.name, u.role, u.avatar_bucket, u.avatar_blob_path
                     FROM task_watchers tw
-                    JOIN tasks tw_task ON tw_task.id = tw.task_id
-                    JOIN task_project_members tw_board
-                      ON tw_board.project_id = tw_task.project_id AND tw_board.user_id = tw.user_id
                     JOIN users u ON u.id = tw.user_id
                     WHERE tw.task_id = ANY(%s)
                     ORDER BY tw.task_id ASC, tw.added_at ASC, tw.user_id ASC

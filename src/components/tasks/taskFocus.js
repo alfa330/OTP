@@ -82,3 +82,20 @@ export const shouldOpenFetchedTask = ({
   if (normalizeId(fetchedRequestId) !== normalizedRequestId) return false;
   return normalizeId(handledRequestId) !== normalizedRequestId;
 };
+
+/**
+ * Переход из колокола в «Задачи» по строке заявки на доску (01.12.2026).
+ * Цель строки — не номер задачи, а (notifications/sources.py):
+ *   'boards:requests' — окно «Доски» на ждущих заявках (руководителю доски);
+ *   'boards:join'     — окно «Доски» на «Попросить доступ» (заявку отклонили);
+ *   'project:<id>'    — сама доска: доступ к ней открыт.
+ * Возвращает часть focusTaskRequest ({ boards: 'manage' | 'join' } | { projectId })
+ * или null — цель не про доски (номер задачи разбирает planTaskFocus).
+ */
+export const taskBellFocus = (target) => {
+  const raw = String(target ?? '').trim();
+  if (raw === 'boards:requests') return { boards: 'manage' };
+  if (raw === 'boards:join') return { boards: 'join' };
+  const match = /^project:(\d{1,9})$/.exec(raw);
+  return match && Number(match[1]) > 0 ? { projectId: Number(match[1]) } : null;
+};

@@ -73,7 +73,7 @@ import './tasks-mobile.css';
 import { boardQueryParams, scopeQueryParams } from './boardQuery';
 import { columnOfTask } from './boardColumns';
 import { highlightSegments, isSearchResultList, withSearchSeparators } from './taskSearch';
-import { planTaskFocus, shouldOpenFetchedTask } from './taskFocus';
+import { planTaskFocus, shouldOpenFetchedTask, taskBellFocus } from './taskFocus';
 import {
   TASK_MAX_ASSIGNEES,
   isTaskAssignee,
@@ -99,10 +99,10 @@ import {
   hasProjectBoards,
   isAllBoardAssigneesSelection,
   keepAssigneesForProject,
-  keepWatchersForProject,
   mergeSelectedProject,
   normalizeSectionValue,
   normalizeTaskKey,
+  pendingJoinRequests,
   projectLabel,
   projectQueryParams,
   projectStorageKey,
@@ -1407,6 +1407,19 @@ styleTag.textContent = `
     background: #ffe4e6;
     border-color: #fecdd3;
     color: #be123c;
+  }
+  /* Шестерёнка «Доски» с числом ждущих заявок на участие (01.12.2026): число —
+     в углу кнопки, синим (ждёт действия, но не горит). */
+  .tv-boards-btn { position: relative; }
+  .tv-boards-btn-count {
+    position: absolute; top: -6px; right: -6px;
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 16px; height: 16px; padding: 0 4px;
+    border-radius: 99px; border: 2px solid var(--surface, #fff);
+    background: var(--blue); color: #fff;
+    font-size: 10px; font-weight: 700; line-height: 1;
+    font-variant-numeric: tabular-nums;
+    box-sizing: content-box;
   }
   .tv-icon-btn.is-pinned {
     color: var(--indigo);
@@ -5084,11 +5097,12 @@ const buildTaskJsonPayload = (values) => ({
   production_brief: values.tag === PRODUCTION_TAG ? briefToPayload(values.productionBrief) : null,
   /* Проект и наблюдатели уходят, только когда их правда меняли. Быстрая правка
      закреплённой задачи собирает форму из слепка без проекта: отправь она
-     project_id всегда — правка одной темы вынимала бы задачу с доски. */
+     project_id всегда — правка одной темы вынимала бы задачу с доски.
+     Наблюдатели с 01.12.2026 от доски не зависят — уходят и у задачи без проекта. */
   ...(String(values.projectId || '') !== String(values.initialProjectId || '') && Number(values.projectId) > 0
     ? { project_id: Number(values.projectId) }
     : {}),
-  ...(Number(values.projectId) > 0 && !sameIdSet(values.watcherIds, values.initialWatcherIds)
+  ...(!sameIdSet(values.watcherIds, values.initialWatcherIds)
     ? { watcher_ids: (values.watcherIds || []).map(Number).filter((id) => id > 0) }
     : {}),
   // Раздел — по тому же правилу; «Без раздела» в правке — законный выбор (null).
@@ -6400,6 +6414,9 @@ const TaskComposerForm = ({
   issueFor = NO_COMPOSER_ISSUE,
   // Проекты-доски (задача #401): куда человек вправе ставить задачи.
   projects = [],
+  /* Кого можно позвать наблюдателем (01.12.2026): все, кому открыт раздел
+     «Задачи», — candidates из GET /api/tasks/projects. */
+  watcherPeople: watcherSource = [],
   /* Заявка в IT (владелец 27.11.2026). Передаёт только окно «Новая задача»:
      выбрали доску IT Helpdesk — форма становится заявкой (HelpdeskTicketForm).
      { apiBaseUrl, buildHeaders, notify, onTicketChange, onOpenSettings,
@@ -6417,24 +6434,25 @@ const TaskComposerForm = ({
     return list.map((project) => ({ value: String(project.id), label: projectLabel(project) }));
   }, [projects, values.projectId]);
   const selectedProject = findProject(projects, values.projectId);
-  // Наблюдателей зовут из тех, кто видит на доске только свои задачи: исполнители
-  // задачи и сам постановщик видят её по своей роли, остальные люди доски — все её задачи.
+  /* Наблюдатель (владелец 01.12.2026) — любой, у кого открыт раздел «Задачи»:
+     видит задачу, даже если его нет в составе доски. Исполнители задачи и сам
+     постановщик видят её по своей роли — их в списке нет. */
   const watcherPeople = useMemo(() => {
-    const candidates = watcherCandidates(selectedProject, [...assigneeIds, String(currentUserId || '')]);
+    const candidates = watcherCandidates(watcherSource, [...assigneeIds, String(currentUserId || '')]);
     const chosen = new Set(watcherIds.map(String));
     // Уже выбранные остаются в списке, даже если их только что сделали исполнителями.
-    (Array.isArray(selectedProject?.members) ? selectedProject.members : []).forEach((person) => {
+    (Array.isArray(watcherSource) ? watcherSource : []).forEach((person) => {
       if (chosen.has(String(person.id)) && !candidates.some((item) => String(item.id) === String(person.id))) {
         candidates.push(person);
       }
     });
     return candidates;
-  }, [selectedProject, assigneeIds, watcherIds, currentUserId]);
+  }, [watcherSource, assigneeIds, watcherIds, currentUserId]);
   const watcherOptions = useMemo(
     () => watcherPeople.map((person) => ({ value: String(person.id), label: person.name })),
     [watcherPeople]
   );
-  const supportsWatchers = Boolean(selectedProject) && (watcherOptions.length > 0 || watcherIds.length > 0);
+  const supportsWatchers = watcherOptions.length > 0 || watcherIds.length > 0;
   const projectIssue = issueFor('project');
   const projectSelectId = useId();
   const sectionSelectId = useId();
@@ -6479,15 +6497,14 @@ const TaskComposerForm = ({
        нужно знать, кто в IT чем занят. Выбрать конкретного можно и здесь. Уходя
        с доски заявок, «Все» с собой не уносим (assigneeBaseForBoardChange). */
     const boardBase = helpdesk ? assigneeBaseForBoardChange(values, selectedProject, nextProject) : values;
-    // Сменили доску — остаются наблюдатели, у кого есть доступ к новой, а раздел
-    // сбрасывается: разделы у каждой доски свои. Исполнители — те, кто исполнитель
-    // и новой доски; «Все» — все исполнители уже новой доски. Выбор человека форма
-    // больше не подменяет своей подсказкой.
+    // Сменили доску — раздел сбрасывается: разделы у каждой доски свои.
+    // Наблюдатели остаются: с 01.12.2026 они от доски не зависят. Исполнители —
+    // те, кто исполнитель и новой доски; «Все» — все исполнители уже новой доски.
+    // Выбор человека форма больше не подменяет своей подсказкой.
     onChange({
       projectId,
       projectAuto: false,
       sectionId: sameProject ? values.sectionId : '',
-      watcherIds: keepWatchersForProject(watcherIds, nextProject),
       ...(sameProject ? {} : assigneesAfterProjectChange(boardBase, nextProject, {
         currentUserId,
         allowedIds: isProduction ? productionPersonIds([...recipients, ...boardAssignees(nextProject)]) : null,
@@ -7111,7 +7128,7 @@ const TaskComposerForm = ({
                 Наблюдатели
                 <InfoHint
                   side="left"
-                  text="Видят задачу на доске, но не работают с ней. Позвать можно тех, кто видит на доске только свои задачи: остальные люди доски и так видят все её задачи."
+                  text="Видят задачу, даже если их нет в составе доски, но не работают с ней. Позвать можно любого, у кого открыт раздел «Задачи»."
                 />
               </span>
               <div className="tv-composer-row-body">
@@ -7722,7 +7739,7 @@ const TaskDrawer = React.memo(({
   onEditTask, onDeleteTask, onTogglePinTask, onCopyTaskLink, onMoveToBacklog, onToggleChecklistItem, onSaveChecklistNote,
   isPinned, currentUserId, currentUserRole, onSubmitReport, onPatchReport, onRemoveReport,
   onSubmitTaskMessage, onWithdrawInfoRequest, isMobileShell = false, loadTaskPhotos, onOpenProduction = null,
-  projects = [], onSaveWatchers = null, onSetPriorityScore = null,
+  onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [],
 }) => {
   const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray' };
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
@@ -7814,20 +7831,20 @@ const TaskDrawer = React.memo(({
      экрана — это «Назад» и «⋯», а тема открывает содержимое крупным заголовком. */
   const taskKey = taskKeyOf(task);
   const watchers = Array.isArray(task?.watchers) ? task.watchers : [];
-  /* Наблюдателей постановщик зовёт прямо отсюда: человек не из проекта видит
-     задачу, только если у него есть доступ к доске И он наблюдатель (#401). */
+  /* Наблюдателей постановщик зовёт прямо отсюда (владелец 01.12.2026: «вернуть
+     добавление наблюдателей»): любого, у кого открыт раздел «Задачи», — он увидит
+     задачу, даже если его нет в составе доски, и только смотрит. */
   const [watchersOpen, setWatchersOpen] = useState(false);
-  const taskProject = findProject(projects, task?.project?.id);
   const watcherPool = useMemo(() => {
-    const list = watcherCandidates(taskProject, [...assigneePeople.map((person) => person.id), creatorId]);
-    // Уже выбранные — в списке всегда, даже если их уровень с тех пор сменился.
+    const list = watcherCandidates(watcherPeople, [...assigneePeople.map((person) => person.id), creatorId]);
+    // Уже выбранные — в списке всегда, даже если раздел у них с тех пор закрыли.
     watchers.forEach((person) => {
       if (!list.some((item) => String(item.id) === String(person.id))) list.push(person);
     });
     return list;
-  }, [taskProject, assigneePeople, creatorId, watchers]);
+  }, [watcherPeople, assigneePeople, creatorId, watchers]);
   const canManageWatchers = typeof onSaveWatchers === 'function'
-    && Boolean(task?.project?.id) && creatorId === currentUserId && !task?.viewer_is_observer
+    && creatorId === currentUserId && !task?.viewer_is_observer
     && watcherPool.length > 0;
   const titleBlock = (
     <div className="tv-drawer-header-text">
@@ -10028,8 +10045,12 @@ const TasksView = ({
      null означает «ещё не знаем»: до ответа сервера ни один список не грузим,
      иначе первый экран показал бы все проекты и тут же перерисовался на свой. */
   const [projects,            setProjects]            = useState([]);
+  /* canManageMembers — ведёт состав хоть одной доски (админ раздела или глава
+     отдела доски); joinable — доски, куда можно попросить доступ (01.12.2026);
+     candidates — все, кому открыт раздел: состав досок и наблюдатели. */
   const [projectsMeta,        setProjectsMeta]        = useState({
-    unassignedCount: 0, canManage: false, defaultProjectId: null, departmentProjectId: null, candidates: [],
+    unassignedCount: 0, canManage: false, canManageMembers: false, defaultProjectId: null,
+    departmentProjectId: null, candidates: [], joinable: [],
   });
   /* Ссылка на доску (taskBoardLink.js): вкладка, проект, раздел и чья доска —
      читаем один раз, при открытии раздела. Дальше адрес только повторяет выбор. */
@@ -10043,7 +10064,9 @@ const TasksView = ({
     canPickPerson: isAdminLikeRole(currentUserRole),
     currentUserId: Number(user?.id || 0),
   }));
-  const [projectsSheetOpen,   setProjectsSheetOpen]   = useState(false);
+  /* Окно «Доски»: null — закрыто; 'manage' — шестерёнка (состав досок, заявки,
+     у админа — настройки); 'join' — «Попросить доступ к доске…» из переключателя. */
+  const [projectsSheetMode,   setProjectsSheetMode]   = useState(null);
   const [isTasksLoading,      setIsTasksLoading]      = useState(false);
   // Стартуем в «гружусь»: до ответа сервера пустой список читался бы как «задач нет».
   const [isPagedTasksLoading, setIsPagedTasksLoading] = useState(true);
@@ -10143,8 +10166,18 @@ const TasksView = ({
     () => buildProjectOptions(projects, projectsMeta.unassignedCount, projectFilter ?? TASK_PROJECT_ALL),
     [projects, projectsMeta.unassignedCount, projectFilter]
   );
-  // Переключатель — только когда есть хоть одна доска: иначе это кнопка с одним «Все проекты».
-  const showProjectSwitcher = hasProjectBoards(projects) || (projectFilter ?? TASK_PROJECT_ALL) !== TASK_PROJECT_ALL;
+  /* Переключатель — только когда есть хоть одна доска: иначе это кнопка с одним
+     «Все проекты». Исключение (01.12.2026): есть доски, куда можно попросить
+     доступ, — тогда внизу списка «Попросить доступ к доске…», и переключатель
+     нужен уже ради него. */
+  const canRequestBoards = (projectsMeta.joinable || []).length > 0;
+  const showProjectSwitcher = hasProjectBoards(projects) || canRequestBoards
+    || (projectFilter ?? TASK_PROJECT_ALL) !== TASK_PROJECT_ALL;
+  const projectFooterAction = useMemo(() => (canRequestBoards
+    ? { label: 'Попросить доступ к доске…', onSelect: () => setProjectsSheetMode('join') }
+    : null), [canRequestBoards]);
+  // Заявки, ждущие решения человека, — числом на шестерёнке «Доски».
+  const pendingBoardRequests = useMemo(() => pendingJoinRequests(projects).length, [projects]);
   /* Фильтр разделов — у открытой доски, где разделы заведены. Раздел, которого
      уже нет (удалили), сам возвращается на «Все разделы». */
   const currentProject = useMemo(() => findProject(projects, projectFilter), [projects, projectFilter]);
@@ -10240,7 +10273,8 @@ const TasksView = ({
   const fetchProjects = useCallback(async () => {
     let list = [];
     let meta = {
-      unassignedCount: 0, canManage: false, defaultProjectId: null, departmentProjectId: null, candidates: [],
+      unassignedCount: 0, canManage: false, canManageMembers: false, defaultProjectId: null,
+      departmentProjectId: null, candidates: [], joinable: [],
     };
     try {
       const res = await axios.get(`${apiBaseUrl}/api/tasks/projects`, { headers: buildHeaders() });
@@ -10248,9 +10282,12 @@ const TasksView = ({
       meta = {
         unassignedCount: Number(res?.data?.unassigned_count || 0),
         canManage: Boolean(res?.data?.can_manage),
+        // Старый сервер (Pages выезжает раньше) поля не знает: ведёт состав — админ.
+        canManageMembers: Boolean(res?.data?.can_manage_members ?? res?.data?.can_manage),
         defaultProjectId: res?.data?.default_project_id ?? null,
         departmentProjectId: res?.data?.department_project_id ?? null,
         candidates: Array.isArray(res?.data?.candidates) ? res.data.candidates : [],
+        joinable: Array.isArray(res?.data?.joinable) ? res.data.joinable : [],
       };
     } catch (e) {
       list = [];
@@ -10809,6 +10846,35 @@ const TasksView = ({
       .catch(() => { /* ссылка на удалённую или недоступную задачу — молча игнорируем */ });
   }, [focusTaskRequest, tasks, pagedTasks, personTasks, apiBaseUrl, buildHeaders]);
 
+  /* Решение по своей заявке на доску увидено — гасим его в колоколе
+     (notifications/sources.py: task_board_access). Ответ не ждём: не вышло —
+     строка погаснет кнопкой колокола или при следующем открытии окна. */
+  const markBoardDecisionsSeen = useCallback(() => {
+    axios.post(`${apiBaseUrl}/api/notifications/seen`, { sources: ['task_board_access'] }, { headers: buildHeaders() })
+      .catch(() => { /* колокол не подключён или сеть — не беда */ });
+  }, [apiBaseUrl, buildHeaders]);
+  useEffect(() => {
+    if (projectsSheetMode === 'join') markBoardDecisionsSeen();
+  }, [projectsSheetMode, markBoardDecisionsSeen]);
+
+  /* Переход из колокола по заявке на доску (01.12.2026, taskBellFocus):
+     'boards:requests' — окно «Доски» на заявках, 'boards:join' — на «Попросить
+     доступ», 'project:<id>' — доступ открыт: перечитываем доски (новой в списке
+     ещё нет) и открываем её. */
+  const handledBoardFocusRef = useRef(0);
+  useEffect(() => {
+    const requestId = Number(focusTaskRequest?.requestId || 0);
+    const focus = taskBellFocus(focusTaskRequest?.boardTarget);
+    if (!focus || !requestId || handledBoardFocusRef.current === requestId) return;
+    handledBoardFocusRef.current = requestId;
+    if (focus.boards) {
+      setProjectsSheetMode(focus.boards);
+      return;
+    }
+    markBoardDecisionsSeen();
+    fetchProjects().then(() => changeProjectFilter(String(focus.projectId)));
+  }, [focusTaskRequest, fetchProjects, changeProjectFilter, markBoardDecisionsSeen]);
+
   /* Цифры «Обзора» — серверная сводка по всем видимым задачам: считать их
      на клиенте нельзя, полного списка у раздела больше нет. */
   const stats = useMemo(() => ({
@@ -10897,7 +10963,7 @@ const TasksView = ({
         projectId: composerDefaultProject,
         projectAuto: true,
         sectionId: composerDefaultSection,
-        watcherIds: keepWatchersForProject(prev.watcherIds, nextProject),
+        // Наблюдатели остаются: с 01.12.2026 они от доски не зависят.
         // Исполнители — как при выборе доски руками: только люди этой доски
         // (24.11.2026). Та же доска — состав не трогаем. Заявку в IT (доска
         // IT Helpdesk) — сразу всем исполнителям доски, как и при выборе руками.
@@ -11778,6 +11844,7 @@ const TasksView = ({
               disabled={!isProjectResolved}
               searchable
               searchPlaceholder="Найти проект…"
+              footerAction={projectFooterAction}
             />
           )}
           {/* Разделы открытой доски — только у досок, где они заведены. */}
@@ -11793,17 +11860,24 @@ const TasksView = ({
               searchPlaceholder="Найти раздел…"
             />
           )}
-          {/* Состав досок настраивает тот, кто в разделе и так видит всё. На
-              телефоне не показываем: это работа за компьютером, а шапке там тесно. */}
-          {projectsMeta.canManage && !isMobileShell && (
+          {/* Доски настраивает тот, кто в разделе и так видит всё, а их состав и
+              заявки на участие — ещё и руководитель доски, глава её отдела
+              (01.12.2026). Ждущие заявки — числом на шестерёнке. На телефоне не
+              показываем: это работа за компьютером, а шапке там тесно. */}
+          {(projectsMeta.canManage || projectsMeta.canManageMembers) && !isMobileShell && (
             <button
               type="button"
-              className="tv-icon-btn"
-              title="Настроить проекты"
-              aria-label="Настроить проекты"
-              onClick={() => setProjectsSheetOpen(true)}
+              className="tv-icon-btn tv-boards-btn"
+              title={pendingBoardRequests
+                ? `Заявки на доступ к доскам: ${pendingBoardRequests}`
+                : (projectsMeta.canManage ? 'Настроить проекты' : 'Состав досок')}
+              aria-label={projectsMeta.canManage ? 'Настроить проекты' : 'Состав досок'}
+              onClick={() => setProjectsSheetMode('manage')}
             >
               <Settings size={15} strokeWidth={2} />
+              {pendingBoardRequests > 0 && (
+                <span className="tv-boards-btn-count" aria-hidden="true">{pendingBoardRequests}</span>
+              )}
             </button>
           )}
         </div>
@@ -11869,18 +11943,24 @@ const TasksView = ({
         </div>
       </div>
 
-      {projectsMeta.canManage && (
+      {(projectsSheetMode || projectsMeta.canManage || projectsMeta.canManageMembers || canRequestBoards) && (
         <TaskProjectsSheet
-          open={projectsSheetOpen}
-          onClose={() => setProjectsSheetOpen(false)}
+          open={Boolean(projectsSheetMode)}
+          mode={projectsSheetMode || 'manage'}
+          onClose={() => setProjectsSheetMode(null)}
+          canManageAll={projectsMeta.canManage}
           projects={projects}
+          joinable={projectsMeta.joinable}
           people={projectsMeta.candidates.length ? projectsMeta.candidates : recipients}
           roleLabels={ROLE_LABELS}
           apiBaseUrl={apiBaseUrl}
           buildHeaders={buildHeaders}
           notify={notify}
+          // Открыли окно — свежие заявки и доски: заявка могла прийти после входа в раздел.
+          onRefresh={fetchProjects}
           // Сменили ключ доски — у загруженных карточек ключи старые (HR-125 → HRD-125):
-          // перечитываем и задачи, а не только список досок.
+          // перечитываем и задачи, а не только список досок. Приняли заявку или
+          // поменяли состав — у человека меняется, что он видит.
           onSaved={async ({ codeChanged } = {}) => {
             await fetchProjects();
             if (codeChanged) await refreshTasksData();
@@ -12222,7 +12302,7 @@ const TasksView = ({
           loadAttachmentFile={loadAttachmentFile}
           loadTaskPhotos={loadTaskPhotos}
           onOpenProduction={onOpenProduction}
-          projects={projects}
+          watcherPeople={projectsMeta.candidates}
           onSaveWatchers={saveTaskWatchers}
           onSetPriorityScore={setTaskPriorityScore}
           onEditTask={openEditModal}
@@ -12283,6 +12363,7 @@ const TasksView = ({
                   currentUserId={currentUserId}
                   issueFor={createIssueFor}
                   projects={projects}
+                  watcherPeople={projectsMeta.candidates}
                   helpdesk={helpdeskComposer}
                 />
               </div>
@@ -12334,6 +12415,7 @@ const TasksView = ({
                   currentUserId={currentUserId}
                   issueFor={editIssueFor}
                   projects={projects}
+                  watcherPeople={projectsMeta.candidates}
                 />
               </div>
               <div className="tv-modal-footer">

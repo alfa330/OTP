@@ -62,6 +62,13 @@ BASE_DDL = f'''
                                         name text NOT NULL, position integer NOT NULL DEFAULT 0);
     CREATE TABLE task_watchers (task_id integer NOT NULL, user_id integer NOT NULL,
                                 PRIMARY KEY (task_id, user_id));
+    -- Заявки на участие (01.12.2026): get_task_projects отдаёт ждущие руководителю
+    -- и «попросить доступ» остальным.
+    CREATE TABLE task_project_join_requests (id serial PRIMARY KEY, project_id integer NOT NULL,
+                                             user_id integer NOT NULL, status text NOT NULL DEFAULT 'pending',
+                                             created_at timestamp NOT NULL DEFAULT now(),
+                                             decided_at timestamp, decided_by integer,
+                                             requester_seen_at timestamp);
     INSERT INTO departments (id, code, name, head_user_id) VALUES
         ({IT}, 'it', 'IT', {IT_HEAD}), ({SZOV}, 'szov', 'СЗоВ', NULL), ({HR}, 'hr', 'HR', NULL),
         ({IT_UNTRIMMED}, ' IT ', 'IT (старая запись)', NULL);
@@ -101,6 +108,7 @@ NAMES = [
     '_normalize_task_project_filter', '_normalize_task_section_filter', '_task_scope_filters',
     '_task_projects_admin', 'get_task_recipients', 'get_task_projects',
     '_task_assignee_tuples', '_task_assignee_scope_tx', '_task_visible_for_requester',
+    '_task_dt_to_iso',
 ]
 MODULE_NAMES = {
     'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
@@ -108,7 +116,7 @@ MODULE_NAMES = {
     'TASK_EMPLOYEE_USER_GRANTS',
     'TASK_PERSONAL_SCOPE_ROLES', 'TASK_RECIPIENT_ROLES', '_TASK_RECIPIENT_ROLES_SQL',
     '_TASK_EMPLOYEE_SQL', 'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL',
-    'TASK_OPEN_ASSIGNEE_DEPARTMENT_CODES', '_TASK_OPEN_ASSIGNEE_SQL',
+    'TASK_OPEN_ASSIGNEE_DEPARTMENT_CODES', '_TASK_OPEN_ASSIGNEE_SQL', '_TASK_SECTION_PEOPLE_SQL',
 }
 
 
@@ -242,12 +250,13 @@ def test_board_switcher_and_admin_candidates(cur):
     mine = DB.get_task_projects(IT_OPERATOR, 'operator')
     assert [(p['code'], p['access'], p['task_count']) for p in mine['projects']] == [('ITH', 'member', 1)]
     assert mine['can_manage'] is False
-    assert mine['candidates'] == []
+    assert mine['can_manage_members'] is False
     # Админ ставит рядовых IT на доску; оператора линии и уволенного в списке нет.
     admin = DB.get_task_projects(ADMIN, 'admin')
-    assert sorted(person['id'] for person in admin['candidates']) == [
-        IT_HEAD, IT_OPERATOR, IT_TRAINEE, LINE_SV, HR_MANAGER, ADMIN, IT_UNTRIMMED_OPERATOR,
-    ]
+    section_people = [IT_HEAD, IT_OPERATOR, IT_TRAINEE, LINE_SV, HR_MANAGER, ADMIN, IT_UNTRIMMED_OPERATOR]
+    assert sorted(person['id'] for person in admin['candidates']) == section_people
+    # С 01.12.2026 тот же список — у каждого: из него зовут наблюдателей.
+    assert sorted(person['id'] for person in mine['candidates']) == section_people
 
 
 def test_supervisor_path_does_not_reach_it_staff(cur):

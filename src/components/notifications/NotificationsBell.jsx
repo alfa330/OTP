@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import axios from 'axios';
-import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, X } from 'lucide-react';
+import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, Users, X } from 'lucide-react';
 import { APPLE_FONT, IosToggle } from '../ui/ios';
 import { createCoalescedReload } from './coalescedReload.js';
 import { bellResumeHeaders, parseBellFrame } from './bellStream.js';
@@ -38,6 +38,11 @@ const SOURCE_META = {
     twofa: { label: 'Коды 2FA', icon: KeyRound, tint: 'text-indigo-600 bg-indigo-50' },
     wiki_ack: { label: 'Ознакомление', icon: BookLock, tint: 'text-amber-600 bg-amber-50' },
     tasks: { label: 'Задачи', icon: ListChecks, tint: 'text-blue-600 bg-blue-50' },
+    // Доски «Задач» (01.12.2026): заявка сотрудника на участие ждёт руководителя доски,
+    // решение по ней — самого сотрудника.
+    // Метка короткая: в строке колокола она стоит рядом с текстом и длинная переносилась.
+    task_board_requests: { label: 'Доски', icon: UserPlus, tint: 'text-blue-600 bg-blue-50' },
+    task_board_access: { label: 'Доски', icon: Users, tint: 'text-blue-600 bg-blue-50' },
     payments: { label: 'Оплата счетов', icon: Receipt, tint: 'text-emerald-700 bg-emerald-50' },
     // «Почта» (#417, ТЗ п. 8): новая входящая, «сверьте», итог сверки, «передайте курьеру», сроки, эскалация.
     mail: { label: 'Почта', icon: Mail, tint: 'text-sky-700 bg-sky-50' },
@@ -67,7 +72,9 @@ const SOURCE_META = {
 // снимаются действием — см. notifications/sources.py::mark_seen.
 // «Дни рождения» гасятся на календарный день: назавтра список другой, и
 // вчерашняя отметка его не прячет.
-const CLEARABLE = ['events', 'honor_board', 'four_you', 'lms', 'birthdays'];
+// «Доступ к доскам» — решения по своим заявкам на доски «Задач», к сведению; сами
+// заявки у руководителя доски («Заявки на доски») снимаются решением.
+const CLEARABLE = ['events', 'honor_board', 'four_you', 'lms', 'birthdays', 'task_board_access'];
 
 /* Отпечаток состава сводки по источникам: {source: 'id:at,id:at'}.
    Раздел сравнивает свой отпечаток с предыдущим и перечитывает данные только

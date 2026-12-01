@@ -60,6 +60,12 @@ import { APPLE_FONT } from './ios';
  *   иначе отмеченное пряталось бы за свёрнутым родителем.
  *   expandLabel       — что лежит внутри, для подписи стрелки («кампании»).
  *
+ *   footerAction      — { label, onSelect } — действие под списком, отделённое
+ *                       чертой, как «Другой…» в конце всплывающего меню macOS:
+ *                       не значение, а переход («Попросить доступ к доске…» в
+ *                       «Задачах»). Щелчок закрывает список и зовёт onSelect;
+ *                       выбор при этом не меняется.
+ *
  *   У опции ещё два необязательных поля:
  *   meta              — приглушённый текст справа, как сочетание клавиш в меню
  *                       macOS (число разборов, счётчик): цифры в колонке, а не
@@ -100,6 +106,7 @@ export default function CustomSelect({
   roomy = false,
   expandLabel = 'вложенные',
   invalid = false,
+  footerAction = null,
 }) {
   const [open, setOpen] = useState(false);
   const [expanded, setExpanded] = useState(() => new Set());
@@ -563,6 +570,22 @@ export default function CustomSelect({
               })
             )}
           </div>
+          {footerAction?.label && (
+            <div className={`shrink-0 border-t p-1 ${isIos ? 'border-slate-100' : 'border-gray-100'}`}>
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  footerAction.onSelect?.();
+                }}
+                className={isIos
+                  ? `flex w-full items-center rounded-xl px-2.5 py-2 text-left text-[12.5px] font-medium text-blue-600 transition-colors hover:bg-blue-50${roomyAdd('option')}`
+                  : 'flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-sm font-medium text-blue-600 transition-colors hover:bg-blue-50'}
+              >
+                {footerAction.label}
+              </button>
+            </div>
+          )}
         </div>,
         ownerDocument().body
       )}

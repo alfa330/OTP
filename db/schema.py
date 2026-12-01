@@ -3651,9 +3651,11 @@ class SchemaMixin:
                 ON tasks(project_id, project_number)
                 WHERE project_id IS NOT NULL;
             """)
-            # Наблюдатели задачи. Видят её, только пока у них есть доступ к доске
-            # проекта: это условие стоит в самой выборке, а не только при
-            # добавлении, — сняли с доски, и задача пропала сама.
+            # Наблюдатели задачи (задача #401). С 01.12.2026 наблюдатель — любой, у
+            # кого открыт раздел «Задачи», а не только человек доски: он видит эту
+            # одну задачу и только смотрит (владелец: «вернуть добавление
+            # наблюдателей»; до того звать можно было лишь людей доски с отметкой
+            # «видит только свои», и после 26.11 таких не осталось).
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS task_watchers (
                     task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
@@ -3710,6 +3712,41 @@ class SchemaMixin:
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_tasks_section
                 ON tasks(section_id) WHERE section_id IS NOT NULL;
+            """)
+            # Заявки на участие в доске (владелец 01.12.2026: «сотруднику отправлять
+            # запрос… стать участником доски, запрос попадает руководителю данной
+            # доски и уже подтверждается»). Решает руководитель доски — глава её
+            # отдела, без него — суперадмины (task_projects.py). Строки не удаляются:
+            # решение остаётся историей «кто кого пустил». requester_seen_at — заявитель
+            # увидел решение в колоколе (до того строка висит у него «к сведению»).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS task_project_join_requests (
+                    id SERIAL PRIMARY KEY,
+                    project_id INTEGER NOT NULL REFERENCES task_projects(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    status VARCHAR(16) NOT NULL DEFAULT 'pending'
+                        CHECK (status IN ('pending', 'approved', 'declined', 'cancelled')),
+                    created_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                    decided_at TIMESTAMP,
+                    decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    requester_seen_at TIMESTAMP
+                );
+            """)
+            # Одна живая заявка человека на доску: повторное «Попросить доступ» её
+            # не множит. Решённые лежат рядом — после отказа можно попросить снова.
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_task_project_join_pending
+                ON task_project_join_requests(project_id, user_id)
+                WHERE status = 'pending';
+            """)
+            # Очередь руководителя (ждущие по доске) и «мои заявки» заявителя.
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_project_join_requests_project
+                ON task_project_join_requests(project_id, status);
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_project_join_requests_user
+                ON task_project_join_requests(user_id, status);
             """)
             # Стартовые проекты — только на пустой таблице: дальше список ведут
             # в разделе, и переименованный или убранный в архив проект при
@@ -6450,6 +6487,25 @@ class SchemaMixin:
                     ELSE
                         targets := ARRAY[NEW.user_id];
                     END IF;
+                ELSIF TG_TABLE_NAME = 'task_project_join_requests' THEN
+                    -- Заявка на участие в доске «Задач» (01.12.2026): заявителю —
+                    -- решение, руководителю доски — новая заявка и её погашение.
+                    -- Руководитель — глава активного отдела доски, не уволенный
+                    -- (то же, что task_projects.PROJECT_LEAD_SQL); без него заявку
+                    -- решают суперадмины — будим их.
+                    targets := ARRAY(
+                        SELECT d.head_user_id FROM task_projects p
+                          JOIN departments d ON d.id = p.department_id
+                          JOIN users hu ON hu.id = d.head_user_id
+                         WHERE p.id = NEW.project_id AND d.is_active
+                           AND COALESCE(hu.status, 'working') <> 'fired');
+                    IF array_length(targets, 1) IS NULL THEN
+                        targets := ARRAY(
+                            SELECT u.id FROM users u
+                             WHERE u.role = 'super_admin'
+                               AND COALESCE(u.status, 'working') <> 'fired');
+                    END IF;
+                    targets := targets || ARRAY[NEW.user_id];
                 ELSIF TG_TABLE_NAME = 'task_assignees' THEN
                     -- Состав поменялся: будим и добавленного, и снятого. Здесь
                     -- обязательно COALESCE(NEW, OLD) — при DELETE есть только OLD,
@@ -6636,6 +6692,19 @@ class SchemaMixin:
             # триггер, иначе добавленный соисполнитель не увидит задачу в колоколе
             # до следующего обновления по фокусу.
             ('trg_bell_task_assignees', 'task_assignees', 'AFTER INSERT OR DELETE', ''),
+            # Заявки на участие в доске «Задач» (01.12.2026): подача будит
+            # руководителя доски, решение и отзыв — его и заявителя, а отметка
+            # «решение увидел» — гасит строку во всех вкладках заявителя.
+            ('trg_bell_task_join_requests_insert', 'task_project_join_requests', 'AFTER INSERT', ''),
+            (
+                'trg_bell_task_join_requests',
+                'task_project_join_requests',
+                'AFTER UPDATE OF status, requester_seen_at',
+                """WHEN (
+                    OLD.status IS DISTINCT FROM NEW.status
+                    OR OLD.requester_seen_at IS DISTINCT FROM NEW.requester_seen_at
+                )""",
+            ),
             # Контрольные точки. Двумя триггерами, а не одним на INSERT OR
             # UPDATE: WHEN у такого триггера НЕ может ссылаться на OLD
             # («INSERT trigger's WHEN condition cannot reference OLD values»),

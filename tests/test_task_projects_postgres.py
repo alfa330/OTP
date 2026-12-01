@@ -53,6 +53,10 @@ BASE_DDL = '''
                                        is_executor boolean NOT NULL DEFAULT FALSE,
                                        PRIMARY KEY (project_id, user_id));
     CREATE TABLE task_watchers (task_id integer NOT NULL, user_id integer NOT NULL, PRIMARY KEY (task_id, user_id));
+    -- Заявки на участие (01.12.2026): правка состава закрывает ждущие заявки тех, кого поставили.
+    CREATE TABLE task_project_join_requests (id serial PRIMARY KEY, project_id integer NOT NULL,
+                                             user_id integer NOT NULL, status text NOT NULL DEFAULT 'pending',
+                                             decided_at timestamp, decided_by integer);
     CREATE TABLE task_key_aliases (code text NOT NULL, number integer NOT NULL, task_id integer NOT NULL,
                                    PRIMARY KEY (code, number));
     INSERT INTO users (id, role, department_id) VALUES
@@ -63,8 +67,9 @@ BASE_DDL = '''
         (10, 3, 'member'), (10, 4, 'board'), (20, 4, 'board');
     -- 101: задача проекта HR от СВ — конфиденциальная, коллега-СВ её не видит;
     -- 102: старая задача того же СВ без проекта — коллега видит (#298);
-    -- 103: задача HR, где «доска» — наблюдатель; 104: задача ACC, где он наблюдатель,
-    --      но на доске ACC его нет (сняли); 105: задача HR, поставленная ему самому.
+    -- 103: задача HR, где «доска» — наблюдатель; 104: задача ACC, где наблюдатель —
+    --      посторонний тренер, которого на доске ACC нет (с 01.12.2026 он её видит:
+    --      наблюдение открывает задачу само); 105: задача HR, поставленная «доске».
     INSERT INTO tasks (id, created_by, assigned_to, requested_by_id, project_id, project_number) VALUES
         (101, 1, 3, NULL, 10, 1), (102, 1, 6, NULL, NULL, NULL), (103, 6, 3, NULL, 10, 2),
         (104, 6, 6, NULL, 20, 7), (105, 6, 4, NULL, 10, 3);
@@ -159,9 +164,9 @@ def _visible(cur, viewer, role, **filters):
 def test_member_sees_the_whole_board_and_board_level_only_own_and_watched(cur):
     # Участник видит всю доску HR, в том числе чужие задачи (105 поставлена «доске»).
     assert _visible(cur, HR_MEMBER, 'hr_manager') == [101, 103, 105]
-    # 104 — наблюдатель, но доступа к доске ACC у него нет: задача не видна.
     assert _visible(cur, HR_BOARD, 'hr_manager') == [103, 105]
-    assert _visible(cur, OUTSIDER, 'trainer') == []
+    # 01.12.2026: наблюдатель видит задачу и без доступа к доске — 104 на доске ACC.
+    assert _visible(cur, OUTSIDER, 'trainer') == [104]
     assert _visible(cur, ADMIN, 'admin') == [101, 102, 103, 104, 105]
 
 
@@ -191,7 +196,8 @@ def test_read_path_matches_the_list(cur):
         (HR_MEMBER, 'hr_manager', 101, True),
         (HR_BOARD, 'hr_manager', 103, True),
         (HR_BOARD, 'hr_manager', 101, False),
-        (OUTSIDER, 'trainer', 104, False),   # наблюдатель без доступа к доске
+        (OUTSIDER, 'trainer', 104, True),    # наблюдатель не из доски (01.12.2026)
+        (OUTSIDER, 'trainer', 101, False),   # и только свою задачу
         (SV_COLLEAGUE, 'sv', 102, True),     # коллега-СВ, задача без проекта
         (SV_COLLEAGUE, 'sv', 101, False),    # коллега-СВ, задача проекта
     ]
@@ -201,20 +207,25 @@ def test_read_path_matches_the_list(cur):
         assert DB._task_observable_tx(cur, role, viewer, task_id, created_by) is expected, (viewer, task_id)
 
 
-def test_board_removal_closes_the_watched_task(cur):
-    cur.execute('DELETE FROM task_project_members WHERE project_id = %s AND user_id = %s', (HR, HR_BOARD))
-    assert _visible(cur, HR_BOARD, 'hr_manager') == [105]   # своя задача остаётся
-    assert DB._task_observable_tx(cur, 'hr_manager', HR_BOARD, 103, 6) is False
+def test_board_removal_keeps_the_watched_task(cur):
+    """01.12.2026: наблюдение от доски не зависит — сняли с доски, а наблюдаемая
+    задача видна (только её; остальные задачи доски — уже нет)."""
+    cur.execute('INSERT INTO tasks (id, created_by, assigned_to, project_id, project_number) VALUES (106, 6, 3, 10, 4)')
+    cur.execute('DELETE FROM task_project_members WHERE project_id = %s AND user_id = %s', (HR, HR_MEMBER))
+    cur.execute('INSERT INTO task_watchers (task_id, user_id) VALUES (106, %s)', (HR_MEMBER,))
+    # 101 и 103 — его как исполнителя; 106 — наблюдает; 105 — чужая, доска больше не открывает.
+    assert _visible(cur, HR_MEMBER, 'hr_manager') == [101, 103, 106]
+    assert DB._task_observable_tx(cur, 'hr_manager', HR_MEMBER, 106, 6) is True
+    assert DB._task_observable_tx(cur, 'hr_manager', HR_MEMBER, 105, 6) is False
 
 
-def test_board_removal_drops_watches_of_this_board_only(cur):
-    """Сняли человека с доски — его наблюдение за задачами ЭТОЙ доски снимается;
-    за задачами других досок — нет (там решает их собственный состав)."""
+def test_board_removal_keeps_watches(cur):
+    """01.12.2026: правка состава наблюдателей не трогает — их позвал постановщик,
+    и задачу им открывает само наблюдение, а не доска."""
     cur.execute('INSERT INTO task_watchers (task_id, user_id) VALUES (101, 5)')
     DB._replace_task_project_members_tx(cur, HR, [{'user_id': HR_MEMBER, 'access_level': 'member'}], ADMIN)
     cur.execute('SELECT task_id, user_id FROM task_watchers ORDER BY task_id, user_id')
-    # 103 (HR, «доска» 4) и 101 (HR, посторонний 5) — сняты; 104 (ACC, 5) — на месте.
-    assert cur.fetchall() == [(104, 5)]
+    assert cur.fetchall() == [(101, 5), (103, 4), (104, 5)]
     cur.execute('SELECT user_id, access_level FROM task_project_members WHERE project_id = %s', (HR,))
     assert cur.fetchall() == [(HR_MEMBER, 'member')]
 

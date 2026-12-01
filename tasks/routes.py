@@ -269,12 +269,25 @@ def _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths):
         except Exception:
             pass
 
+# Коды слоя данных про доски → статус ответа. Чего нет — 400.
+TASK_PROJECT_ERROR_STATUSES = {
+    'PROJECT_FORBIDDEN': 403,
+    'PROJECT_MANAGE_FORBIDDEN': 403,
+    'PROJECT_SETTINGS_ADMIN_ONLY': 403,
+    'PROJECT_MEMBERS_FORBIDDEN': 403,
+    'JOIN_REQUEST_FORBIDDEN': 403,
+    'PROJECT_NOT_FOUND': 404,
+    'JOIN_REQUEST_NOT_FOUND': 404,
+    # Состояние успело смениться (решили в соседней вкладке, человека уже
+    # поставили): клиенту — перечитать, а не повторять.
+    'JOIN_REQUEST_DECIDED': 409,
+    'JOIN_ALREADY_MEMBER': 409,
+}
+
+
 def _task_project_error_response(code):
     message = task_projects.error_message(code) or code
-    status = 403 if code in ('PROJECT_FORBIDDEN', 'PROJECT_MANAGE_FORBIDDEN') else (
-        404 if code == 'PROJECT_NOT_FOUND' else 400
-    )
-    return jsonify({"error": message, "code": code}), status
+    return jsonify({"error": message, "code": code}), TASK_PROJECT_ERROR_STATUSES.get(code, 400)
 
 TASK_EXPORT_COLUMNS = {
     'id':          ('№', 7),
@@ -1265,8 +1278,13 @@ def build_tasks_blueprint(
                 "projects": projects,
                 "unassigned_count": int(payload.get('unassigned_count') or 0),
                 "can_manage": bool(payload.get('can_manage')),
-                # Кого можно поставить на доску — только тому, кто проекты настраивает.
+                # Ведёт ли человек состав хоть одной доски: админ — всех, глава
+                # отдела — досок своего отдела (01.12.2026).
+                "can_manage_members": bool(payload.get('can_manage_members')),
+                # Все, кому открыт раздел: из них ставят на доску и зовут наблюдателей.
                 "candidates": payload.get('candidates') or [],
+                # Доски, на которые можно попросить доступ, с последней заявкой.
+                "joinable": payload.get('joinable') or [],
                 "department_project_id": department_project_id,
                 "default_project_id": (
                     None if getattr(g, 'task_scope_is_personal', False) else department_project_id
@@ -1276,6 +1294,57 @@ def build_tasks_blueprint(
             logging.error(f"Error in handle_task_projects: {e}", exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
 
+    @bp.route('/tasks/projects/<int:project_id>/join_request', methods=['POST', 'DELETE', 'OPTIONS'])
+    @require_api_key
+    def handle_task_project_join_request(project_id):
+        """Заявка на участие в доске (владелец 01.12.2026).
+
+        POST — попросить доступ: заявка уходит руководителю доски (глава её
+        отдела, без него — суперадмины), повторное нажатие отдаёт ту же заявку.
+        DELETE — отозвать свою ждущую заявку.
+        """
+        try:
+            requester_id, requester, guard_response, guard_status = _task_route_guard()
+            if guard_response is not None:
+                return guard_response, guard_status
+            requester_role = getattr(g, 'effective_task_role', requester[3])
+            try:
+                if request.method == 'DELETE':
+                    result = db.cancel_task_project_join(project_id, requester_id)
+                    return jsonify({"status": "success", "request": result}), 200
+                result = db.request_task_project_join(project_id, requester_id, requester_role)
+            except (ValueError, PermissionError) as join_error:
+                return _task_project_error_response(str(join_error))
+            return jsonify({"status": "success", "request": result}), 201 if result.get('created') else 200
+        except Exception as e:
+            logging.error(f"Error in handle_task_project_join_request: {e}", exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
+    @bp.route('/tasks/project_join_requests/<int:request_id>/decision', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    def decide_task_project_join_request(request_id):
+        """Решение по заявке: {"decision": "approve" | "decline"}.
+
+        Принимает руководитель доски или админ раздела; принятый встаёт в состав
+        участником (видит все задачи доски).
+        """
+        try:
+            requester_id, requester, guard_response, guard_status = _task_route_guard()
+            if guard_response is not None:
+                return guard_response, guard_status
+            requester_role = getattr(g, 'effective_task_role', requester[3])
+            data = request.get_json(silent=True) or {}
+            try:
+                result = db.decide_task_project_join(
+                    request_id, requester_id, requester_role, data.get('decision'),
+                )
+            except (ValueError, PermissionError) as join_error:
+                return _task_project_error_response(str(join_error))
+            return jsonify({"status": "success", "request": result}), 200
+        except Exception as e:
+            logging.error(f"Error in decide_task_project_join_request: {e}", exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
     @bp.route('/tasks/projects/<int:project_id>', methods=['PATCH', 'OPTIONS'])
     @require_api_key
     def handle_task_project(project_id):
@@ -1283,6 +1352,8 @@ def build_tasks_blueprint(
 
         Смена ключа: номера задач остаются, прежние ключи продолжают открывать
         задачи (task_key_aliases) — см. Database._rename_task_project_code_tx.
+        Руководитель доски (глава её отдела, 01.12.2026) присылает только состав —
+        остальное слой данных ему не даст (PROJECT_SETTINGS_ADMIN_ONLY).
         """
         try:
             requester_id, requester, guard_response, guard_status = _task_route_guard()

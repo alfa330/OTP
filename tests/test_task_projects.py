@@ -202,13 +202,15 @@ class ProjectModuleTests(unittest.TestCase):
         raised = set(re.findall(r'raise (?:ValueError|PermissionError)\("([A-Z_]+)"\)', DATABASE_SOURCE))
         project_codes = {
             code for code in raised
-            if code.startswith(("PROJECT_", "WATCHER", "INVALID_PROJECT", "TOO_MANY_PROJECT", "TOO_MANY_WATCHERS"))
-            or code in {"INVALID_WATCHERS", "WATCHERS_NEED_PROJECT", "INVALID_DEPARTMENT",
+            if code.startswith(("PROJECT_", "WATCHER", "INVALID_PROJECT", "TOO_MANY_PROJECT", "TOO_MANY_WATCHERS",
+                                "JOIN_", "MEMBER_"))
+            or code in {"INVALID_WATCHERS", "INVALID_DEPARTMENT",
                         "INVALID_SECTION", "SECTION_NOT_IN_PROJECT"}
         }
         raised_in_module = {"INVALID_PROJECT_CODE", "PROJECT_NAME_REQUIRED", "INVALID_PROJECT_MEMBERS",
                             "TOO_MANY_PROJECT_MEMBERS", "INVALID_PROJECT_SECTIONS", "TOO_MANY_PROJECT_SECTIONS",
-                            "PROJECT_SECTION_NAME_REQUIRED", "PROJECT_SECTION_DUPLICATE"}
+                            "PROJECT_SECTION_NAME_REQUIRED", "PROJECT_SECTION_DUPLICATE",
+                            "INVALID_JOIN_DECISION"}
         self.assertTrue(project_codes, "не нашли ни одного кода проектов в database.py")
         for code in project_codes | raised_in_module:
             with self.subTest(code=code):
@@ -292,18 +294,22 @@ class ProjectRulesTests(unittest.TestCase):
         self.assertIsNone(self.db._normalize_task_watchers(UNSET))
         self.assertEqual(self.db._normalize_task_watchers("5,5,6"), [5, 6])
 
-    def test_watcher_without_board_access_is_refused(self):
+    def test_watcher_without_tasks_section_is_refused(self):
+        """01.12.2026: наблюдатель — любой, у кого открыт раздел «Задачи», доска не нужна."""
+        asked = []
+
         class _Db(FakeDatabase):
-            def _task_project_board_user_ids_tx(self, cursor, project_id, user_ids):
+            def _task_section_people_ids_tx(self, cursor, user_ids):
+                asked.append(list(user_ids))
                 return {5}
 
         db = _Db()
-        db._require_task_watchers_tx(None, 1, [])
-        db._require_task_watchers_tx(None, 1, [5])
-        with self.assertRaisesRegex(ValueError, "WATCHER_NO_PROJECT_ACCESS"):
-            db._require_task_watchers_tx(None, 1, [5, 6])
-        with self.assertRaisesRegex(ValueError, "WATCHERS_NEED_PROJECT"):
-            db._require_task_watchers_tx(None, None, [5])
+        db._require_task_watchers_tx(None, [])
+        self.assertEqual(asked, [], "пустой список базу не спрашивает")
+        db._require_task_watchers_tx(None, [5])
+        with self.assertRaisesRegex(ValueError, "WATCHER_NO_TASKS_ACCESS"):
+            db._require_task_watchers_tx(None, [5, 6])
+        self.assertEqual(asked, [[5], [5, 6]])
 
 
 class _RowCursor:
@@ -444,9 +450,10 @@ class ProjectSqlContractTests(unittest.TestCase):
         member_sql = _database_members(["_TASK_PROJECT_MEMBER_SQL"])["_TASK_PROJECT_MEMBER_SQL"]
         self.assertIn("task_pm_me.access_level = 'member'", member_sql)
         watcher_sql = _database_members(["_TASK_WATCHER_SQL"])["_TASK_WATCHER_SQL"]
-        # Наблюдатель видит задачу, только пока он в составе доски её проекта.
-        self.assertIn("JOIN task_project_members task_pm_w", watcher_sql)
-        self.assertIn("task_pm_w.project_id = t.project_id", watcher_sql)
+        # С 01.12.2026 наблюдателю задачу открывает само наблюдение: состав доски
+        # не нужен (владелец: наблюдатель — любой, у кого открыт раздел).
+        self.assertIn("task_w_me.task_id = t.id AND task_w_me.user_id = %s", watcher_sql)
+        self.assertNotIn("task_project_members", watcher_sql)
 
     def test_every_read_path_shares_the_observer_rule(self):
         """Карточка открылась — её отчёты, уточнения, файлы и фото тоже открываются."""
@@ -487,7 +494,9 @@ class ProjectSqlContractTests(unittest.TestCase):
         check = source.index("self._require_task_project_tx(cursor, project_id_norm, created_by_id or 0, requester_role)")
         take = source.index("self._take_task_project_number_tx(cursor, project_id_norm)")
         self.assertLess(check, take)
-        self.assertIn("self._require_task_watchers_tx(cursor, project_id_norm, watcher_ids_norm)", source)
+        # Наблюдатели сверяются до номера: отказ не держит строку проекта.
+        watchers = source.index("self._require_task_watchers_tx(cursor, watcher_ids_norm)")
+        self.assertLess(watchers, take)
 
     def test_edit_cannot_pull_a_task_off_its_board(self):
         """Пустой проект в правке — «не менять»: форма без проекта не сжигает номер."""
@@ -501,17 +510,26 @@ class ProjectSqlContractTests(unittest.TestCase):
     def test_old_watcher_does_not_lock_the_task(self):
         source = _method_source("edit_task")
         self.assertIn("[pid for pid in watcher_ids_new if pid not in set(current_watcher_ids)]", source)
-        # Сняли с доски — наблюдения снимаются, карточка их не показывает.
+        # 01.12.2026: наблюдение от доски не зависит — снятие с доски и перенос
+        # задачи его не трогают, карточка показывает всех наблюдателей.
         members = _method_source("_replace_task_project_members_tx")
-        self.assertIn("DELETE FROM task_watchers tw", members)
-        self.assertIn("AND NOT (tw.user_id = ANY(%s))", members)
+        self.assertNotIn("DELETE FROM task_watchers", members)
         listing = _method_source("get_tasks_for_requester")
-        self.assertIn("JOIN task_project_members tw_board", listing)
+        self.assertNotIn("JOIN task_project_members tw_board", listing)
+        self.assertNotIn("_task_project_board_user_ids_tx", source)
 
     def test_switcher_lists_only_boards_with_access(self):
         """ТЗ: «в списке доступны только проекты, к которым у сотрудника есть доступ»."""
         source = _method_source("get_task_projects")
-        self.assertRegex(source, r"access = 'admin' if is_admin else row\[6\]\s+if access is None:\s+continue")
+        # Админ — все доски; остальные — доски своего состава и (01.12.2026)
+        # доски, которые ведут как руководитель; прочие уходят в «попросить доступ».
+        self.assertRegex(
+            source,
+            r"if is_admin:\s+access = 'admin'\s+elif row\[6\] is not None:\s+access = row\[6\]\s+"
+            r"elif is_lead:\s+access = 'lead'\s+else:",
+        )
+        # Руководитель не в составе задачи туда не ставит.
+        self.assertIn("access in ('admin', task_projects.ACCESS_MEMBER, task_projects.ACCESS_BOARD)", source)
 
     def test_moving_a_task_drops_its_section_and_foreign_ids_are_refused(self):
         edit = _method_source("edit_task")
@@ -542,6 +560,30 @@ class ProjectRouteContractTests(unittest.TestCase):
                 self.assertIn("_task_route_guard()", block)
                 # Роль — та, под которой человек в разделе: глава-админ здесь 'sv'.
                 self.assertIn("getattr(g, 'effective_task_role', requester[3])", block)
+
+    def test_join_request_routes_go_through_the_task_guard(self):
+        """Заявки на доски (01.12.2026): тот же гард раздела и та же роль, что у досок."""
+        for route in ("@app.route('/api/tasks/projects/<int:project_id>/join_request', methods=['POST', 'DELETE', 'OPTIONS'])",
+                      "@app.route('/api/tasks/project_join_requests/<int:request_id>/decision', methods=['POST', 'OPTIONS'])"):
+            self.assertIn(route, BOT_SOURCE)
+        for handler in ("def handle_task_project_join_request(project_id):",
+                        "def decide_task_project_join_request(request_id):"):
+            start = BOT_SOURCE.index(handler)
+            block = BOT_SOURCE[start:start + 2400]
+            with self.subTest(handler=handler):
+                self.assertIn("_task_route_guard()", block)
+                self.assertIn("getattr(g, 'effective_task_role', requester[3])", block)
+                self.assertIn("return _task_project_error_response(str(join_error))", block)
+
+    def test_join_errors_have_honest_statuses(self):
+        start = BOT_SOURCE.index("TASK_PROJECT_ERROR_STATUSES = {")
+        block = BOT_SOURCE[start:BOT_SOURCE.index("}", start)]
+        for code, status in (("PROJECT_SETTINGS_ADMIN_ONLY", 403), ("PROJECT_MEMBERS_FORBIDDEN", 403),
+                             ("JOIN_REQUEST_FORBIDDEN", 403),
+                             ("JOIN_REQUEST_NOT_FOUND", 404), ("JOIN_REQUEST_DECIDED", 409),
+                             ("JOIN_ALREADY_MEMBER", 409), ("PROJECT_MANAGE_FORBIDDEN", 403)):
+            with self.subTest(code=code):
+                self.assertIn(f"'{code}': {status},", block)
 
     def test_task_routes_pass_project_and_watchers(self):
         start = BOT_SOURCE.index("def handle_tasks():")

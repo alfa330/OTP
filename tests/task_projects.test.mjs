@@ -7,8 +7,14 @@ import {
   buildProjectOptions,
   creatableProjects,
   hasProjectBoards,
-  keepWatchersForProject,
+  boardLeadLabel,
+  isLeadOnlyProject,
+  joinRequestState,
+  joinRowNote,
+  joinableBoards,
+  manageableProjects,
   mergeSelectedProject,
+  pendingJoinRequests,
   normalizeProjectValue,
   TASK_SECTION_ALL,
   TASK_SECTION_NONE,
@@ -26,7 +32,7 @@ import {
   watcherCandidates,
 } from '../src/components/tasks/taskProjects.js';
 import { boardQueryParams, scopeQueryParams } from '../src/components/tasks/boardQuery.js';
-import { findFocusTask, planTaskFocus } from '../src/components/tasks/taskFocus.js';
+import { findFocusTask, planTaskFocus, taskBellFocus } from '../src/components/tasks/taskFocus.js';
 
 const HR = {
   id: 1, code: 'HR', name: 'HR отдел', can_create: true, is_archived: false, task_count: 3,
@@ -114,16 +120,76 @@ test('в форму — только доски, куда можно стави�
   assert.equal(resolveComposerProject([], { boardValue: '1' }), '');
 });
 
-test('наблюдателей зовут из доступа «доска», без исполнителей и себя', () => {
-  assert.deepEqual(watcherCandidates(HR).map((person) => person.id), [99, 7]);
-  assert.deepEqual(watcherCandidates(HR, ['7']).map((person) => person.id), [99]);
+// Все, кому открыт раздел «Задачи» (candidates с сервера), — из них зовут наблюдателей.
+const SECTION_PEOPLE = [
+  { id: 98, name: 'Кадрова Камила', department: 'HR' },
+  { id: 99, name: 'Кадров Кайрат', department: 'HR' },
+  { id: 7, name: 'Бухов Борис', department: 'Бухгалтерия' },
+  { id: 55, name: 'Сервисов Самат', department: 'СЗоВ' },
+];
+
+test('наблюдатель (01.12.2026) — любой из людей раздела, кроме исполнителей и себя', () => {
+  // Человек не из доски HR (55, СЗоВ) — тоже кандидат: наблюдение открывает задачу само.
+  assert.deepEqual(watcherCandidates(SECTION_PEOPLE).map((person) => person.id), [98, 99, 7, 55]);
+  assert.deepEqual(watcherCandidates(SECTION_PEOPLE, ['98', 7]).map((person) => person.id), [99, 55]);
   assert.deepEqual(watcherCandidates(null), []);
+  // Состав доски больше не источник: уровень «доска» ничего не решает.
+  assert.deepEqual(watcherCandidates(HR).map((person) => person.id), []);
 });
 
-test('смена доски оставляет наблюдателей, у кого есть доступ к новой', () => {
-  assert.deepEqual(keepWatchersForProject(['99', '7', '55'], HR), ['99', '7']);
-  assert.deepEqual(keepWatchersForProject(['99'], ACC), []);
-  assert.deepEqual(keepWatchersForProject(['99'], null), []);
+test('доска, которую ведёшь как руководитель, но где тебя нет, — не в переключателе', () => {
+  const LEAD_ONLY = { id: 12, code: 'SALES', name: 'ОП', access: 'lead', can_create: false, is_archived: false };
+  assert.equal(isLeadOnlyProject(LEAD_ONLY), true);
+  assert.equal(isLeadOnlyProject(HR), false);
+  assert.deepEqual(buildProjectOptions([HR, LEAD_ONLY]).map((option) => option.value), ['all', '1']);
+  // Только такие доски — переключатель не нужен.
+  assert.equal(hasProjectBoards([LEAD_ONLY]), false);
+  assert.equal(resolveInitialProject([LEAD_ONLY], 12, '12'), TASK_PROJECT_ALL);
+  assert.deepEqual(creatableProjects([LEAD_ONLY]), []);
+  // Открыта по ссылке — остаётся выбранной, чтобы кнопка не опустела.
+  assert.deepEqual(buildProjectOptions([LEAD_ONLY], 0, '12').map((option) => option.value), ['all', '12']);
+});
+
+test('окно «Доски»: что человек ведёт, ждущие заявки очередью, судьба своих заявок', () => {
+  const led = { id: 4, code: 'SALES', name: 'ОП', can_manage_members: true, pending_requests: [
+    { id: 31, created_at: '2026-12-01T10:00:00', user: { id: 5, name: 'Пятый' } },
+  ] };
+  const admin = { id: 1, code: 'HR', name: 'HR отдел', can_manage_members: true, pending_requests: [
+    { id: 30, created_at: '2026-11-30T09:00:00', user: { id: 6, name: 'Шестой' } },
+    { id: 32, created_at: '2026-12-01T10:00:00', user: { id: 7, name: 'Седьмой' } },
+  ] };
+  const member = { id: 2, code: 'ACC', name: 'Бухгалтерия', can_manage_members: false,
+    pending_requests: [{ id: 99, created_at: '2026-11-01T00:00:00', user: { id: 8 } }] };
+  assert.deepEqual(manageableProjects([led, member, admin]).map((project) => project.code), ['HR', 'SALES']);
+  // Давние первыми; при равном времени — по номеру; чужие доски не попадают.
+  assert.deepEqual(pendingJoinRequests([led, member, admin]).map((request) => request.id), [30, 31, 32]);
+  assert.deepEqual(pendingJoinRequests([led])[0].project, { id: 4, code: 'SALES', name: 'ОП' });
+
+  assert.equal(joinRequestState({ request: { status: 'pending' } }), 'pending');
+  assert.equal(joinRequestState({ request: { status: 'declined' } }), 'declined');
+  assert.equal(joinRequestState({ request: { status: 'cancelled' } }), 'none');
+  assert.equal(joinRequestState({ request: null }), 'none');
+  assert.equal(boardLeadLabel({ lead: { id: 3, name: 'Главов Глеб' } }), 'Руководитель: Главов Глеб');
+  assert.match(boardLeadLabel({ lead: null }), /администратор/);
+  // Подпись строки «Попросить доступ» — только когда она что-то говорит.
+  const LEAD = { id: 3, name: 'Главов Глеб' };
+  assert.equal(joinRowNote({ lead: LEAD, request: null }), 'Руководитель: Главов Глеб');
+  assert.equal(joinRowNote({ lead: null, request: null }), '');
+  assert.equal(joinRowNote({ lead: LEAD, request: { status: 'pending' } }), 'Заявка отправлена · решит Главов Глеб');
+  assert.equal(joinRowNote({ lead: null, request: { status: 'pending' } }), 'Заявка отправлена · решат администраторы');
+  assert.equal(joinRowNote({ lead: LEAD, request: { status: 'declined' } }), 'Заявку отклонили');
+  assert.deepEqual(joinableBoards([{ id: 2, code: 'SZOV' }, { id: 0, code: 'X' }, { id: 1, code: 'HR' }])
+    .map((board) => board.code), ['HR', 'SZOV']);
+});
+
+test('колокол ведёт в «Доски»: заявки, «попросить доступ» или открытая доска', () => {
+  assert.deepEqual(taskBellFocus('boards:requests'), { boards: 'manage' });
+  assert.deepEqual(taskBellFocus('boards:join'), { boards: 'join' });
+  assert.deepEqual(taskBellFocus('project:12'), { projectId: 12 });
+  // Номер задачи и мусор — не про доски.
+  for (const target of [116, '116', 'project:0', 'project:x', 'boards', '', null, undefined]) {
+    assert.equal(taskBellFocus(target), null, String(target));
+  }
 });
 
 test('ключ задачи: регистр и решётка не важны, мусор — пусто', () => {

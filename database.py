@@ -1197,9 +1197,10 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
 
     # Проекты-доски (задача #401). Человек доски с уровнем member видит все её
     # задачи (и исполнитель, и участник — роль на видимость не влияет), а
-    # наблюдатель — свою, но только пока у него есть доступ к доске проекта:
-    # условие на состав доски стоит в самой выборке, поэтому сняли человека с
-    # доски — и задача пропала у него сама, без чистки списков наблюдателей.
+    # наблюдатель — задачу, за которой наблюдает. С 01.12.2026 наблюдатель — любой,
+    # у кого открыт раздел «Задачи» (владелец: «вернуть добавление наблюдателей»):
+    # задачу ему открывает само наблюдение, состав доски для этого не нужен, и
+    # задача без проекта тоже. Сколько у него прав, решает гард раздела.
     # По одному плейсхолдеру — id смотрящего. Оба — только на чтение, как и
     # коллега-СВ: действия решает _task_visible_for_requester.
     # Участник из отдела TASK_MANAGER_PRIVATE_DEPARTMENT_CODES (маркетинг, решение
@@ -1214,8 +1215,6 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
     )
     _TASK_WATCHER_SQL = (
         "EXISTS (SELECT 1 FROM task_watchers task_w_me"
-        " JOIN task_project_members task_pm_w"
-        " ON task_pm_w.project_id = t.project_id AND task_pm_w.user_id = task_w_me.user_id"
         " WHERE task_w_me.task_id = t.id AND task_w_me.user_id = %s)"
     )
     # Задача по ключу HR-125: текущему (код проекта + номер в нём) или прежнему,

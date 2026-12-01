@@ -487,13 +487,16 @@ class WiringTests(unittest.TestCase):
     def test_projects_sheet_saves_the_role_and_new_people_are_participants(self):
         # Роль уходит в запрос сохранения у каждого человека (не только в черновике окна).
         self.assertIn(
-            "      members: draft.members.map((person) => ({\n"
-            "        user_id: person.id,\n"
-            "        access_level: person.access_level,\n"
-            "        is_executor: Boolean(person.is_executor),\n"
-            "      })),",
+            "    const members = draft.members.map((person) => ({\n"
+            "      user_id: person.id,\n"
+            "      access_level: person.access_level,\n"
+            "      is_executor: Boolean(person.is_executor),\n"
+            "    }));",
             PROJECTS_SHEET,
         )
+        # Руководитель доски (глава её отдела, 01.12.2026) шлёт только состав.
+        self.assertIn("await axios.patch(`${apiBaseUrl}/api/tasks/projects/${draft.id}`, { members }, "
+                      "{ headers: buildHeaders() });", PROJECTS_SHEET)
         new_member = PROJECTS_SHEET[PROJECTS_SHEET.index("const newMember = (person) => ({"):]
         new_member = new_member[:new_member.index("});")]
         self.assertIn("is_executor: false,", new_member)
@@ -501,7 +504,8 @@ class WiringTests(unittest.TestCase):
                       PROJECTS_SHEET)
         # Доска с людьми, но без исполнителей, не сохраняется — и окно само доводит до ошибки внизу.
         self.assertIn("const membersProblem = boardMembersIssue(draft.members, draft.isArchived);", PROJECTS_SHEET)
-        self.assertIn("if (!name || codeProblem || membersProblem || sectionsIssue(draft.sections)) {", PROJECTS_SHEET)
+        self.assertIn("if (nameMissing || codeProblem || membersProblem || (!membersOnly && sectionsIssue(draft.sections))) {",
+                      PROJECTS_SHEET)
         self.assertIn("document.querySelector('[data-project-issue=\"members\"]')", PROJECTS_SHEET)
         self.assertIn("?.scrollIntoView({ block: 'center', behavior: 'smooth' });", PROJECTS_SHEET)
         self.assertIn("data-project-issue={issues.members ? 'members' : undefined}", PROJECTS_SHEET)

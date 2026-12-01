@@ -20,6 +20,7 @@
 import logging
 from datetime import datetime, time as day_time, timedelta
 
+import task_projects
 from leave_requests import access as leave_access
 
 # Порядок здесь = порядок групп в колоколе. Сначала то, что требует действия с
@@ -43,9 +44,14 @@ from leave_requests import access as leave_access
 #
 # «Почта» (#417) — сразу за «Оплатой счетов»: тоже «сделайте к сроку» (сверить входящее,
 # передать курьеру, просрочка доставки).
-SOURCES = ('twofa', 'wiki_ack', 'tasks', 'payments', 'mail', 'hiring', 'wiki_questions', 'checkpoints',
-           'shift_requests', 'leave_requests', 'crm', 'client_cards', 'complaints', 'training_plans', 'discipline',
-           'lms', 'surveys', 'events', 'honor_board', 'four_you', 'birthdays')
+#
+# Доски «Задач» (01.12.2026) — сразу за задачами, двумя источниками: заявка
+# сотрудника ждёт руководителя доски и гаснет только решением, а решение ждёт
+# самого сотрудника и гасится кнопкой, как новость.
+SOURCES = ('twofa', 'wiki_ack', 'tasks', 'task_board_requests', 'task_board_access', 'payments', 'mail',
+           'hiring', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests', 'crm',
+           'client_cards', 'complaints', 'training_plans', 'discipline', 'lms', 'surveys', 'events',
+           'honor_board', 'four_you', 'birthdays')
 
 # В какие разделы ведут строки источника — все значения поля 'view' его
 # элементов. None — строка никуда не ведёт: день рождения и свой назначенный
@@ -58,6 +64,8 @@ SOURCE_VIEWS = {
     'twofa': ('twofa',),
     'wiki_ack': ('wiki',),
     'tasks': ('tasks',),
+    'task_board_requests': ('tasks',),
+    'task_board_access': ('tasks',),
     'payments': ('payments',),
     'mail': ('mail',),
     'hiring': ('hiring',),
@@ -494,6 +502,95 @@ def tasks(cursor, viewer, limit):
         'target': row[0],
         'tone': 'warning' if row[4] == 'overdue' else 'default',
     } for row in rows]
+
+
+# ── Доски «Задач»: заявки на участие ────────────────────────────────────────
+def _board_label(code, name):
+    return f"{code} · {name}" if code and name else (code or name or 'Доска')
+
+
+def task_board_requests(cursor, viewer, limit):
+    """Заявки на участие в доске, ждущие решения зрителя (владелец 01.12.2026).
+
+    Решает руководитель доски — глава её отдела (task_projects.PROJECT_LEAD_SQL,
+    то же выражение, что у слоя данных); у доски без руководителя — суперадмины.
+    Строка гаснет только решением (принять / отклонить), кнопкой колокола — нет.
+    Архивная доска заявок не ждёт. Переход — окно «Доски» раздела на заявках
+    ('boards:requests').
+    """
+    cursor.execute(
+        f"""
+        SELECT r.id, p.code, p.name, u.name, r.created_at, COUNT(*) OVER () AS total
+          FROM task_project_join_requests r
+          JOIN task_projects p ON p.id = r.project_id
+          JOIN users u ON u.id = r.user_id
+         WHERE r.status = 'pending'
+           AND NOT p.is_archived
+           AND COALESCE(u.status, 'working') <> 'fired'
+           AND COALESCE({task_projects.PROJECT_LEAD_SQL},
+                        CASE WHEN %(is_super)s THEN %(user_id)s END) = %(user_id)s
+         ORDER BY r.created_at DESC, r.id DESC
+         LIMIT %(limit)s
+        """,
+        {'user_id': viewer['user_id'], 'is_super': viewer.get('role') == 'super_admin', 'limit': limit},
+    )
+    rows = cursor.fetchall()
+    total = int(rows[0][5]) if rows else 0
+    return total, [{
+        'source': 'task_board_requests',
+        'id': row[0],
+        'title': row[3] or 'Сотрудник',
+        # Коротко: метка источника в колоколе — «Доски», название доски — в окне.
+        'body': f"Просит доступ к доске {row[1] or _board_label(row[1], row[2])}",
+        'at': _iso(row[4]),
+        'view': 'tasks',
+        'target': 'boards:requests',
+        'tone': 'default',
+    } for row in rows]
+
+
+def task_board_access(cursor, viewer, limit):
+    """Решение по своей заявке на доску, пока зритель его не увидел (01.12.2026).
+
+    «К сведению», как новость: гасится кнопкой колокола (mark_seen) и открытием
+    окна «Доски», и не старше месяца. Открытый доступ ведёт на саму доску
+    ('project:<id>'), отказ — в окно «Доски» на «Попросить доступ», где можно
+    попросить снова ('boards:join').
+    """
+    cursor.execute(
+        """
+        SELECT r.id, p.id, p.code, p.name, r.status, r.decided_at, COUNT(*) OVER () AS total
+          FROM task_project_join_requests r
+          JOIN task_projects p ON p.id = r.project_id
+         WHERE r.user_id = %(user_id)s
+           AND r.status IN ('approved', 'declined')
+           AND r.requester_seen_at IS NULL
+           AND r.decided_at >= %(since)s
+         ORDER BY r.decided_at DESC, r.id DESC
+         LIMIT %(limit)s
+        """,
+        {
+            'user_id': viewer['user_id'],
+            'since': _almaty_now() - timedelta(days=task_projects.JOIN_DECISION_NOTICE_DAYS),
+            'limit': limit,
+        },
+    )
+    rows = cursor.fetchall()
+    total = int(rows[0][6]) if rows else 0
+    items = []
+    for request_id, project_id, code, name, status, decided_at, _total in rows:
+        approved = status == task_projects.JOIN_APPROVED
+        items.append({
+            'source': 'task_board_access',
+            'id': request_id,
+            'title': _board_label(code, name),
+            'body': 'Доступ открыт' if approved else 'Заявку отклонили',
+            'at': _iso(decided_at),
+            'view': 'tasks',
+            'target': f"project:{project_id}" if approved else 'boards:join',
+            'tone': 'default',
+        })
+    return total, items
 
 
 
@@ -1350,6 +1447,8 @@ _HANDLERS = {
     'twofa': twofa,
     'wiki_ack': wiki_ack,
     'tasks': tasks,
+    'task_board_requests': task_board_requests,
+    'task_board_access': task_board_access,
     'payments': payments,
     'mail': mail,
     'hiring': hiring,
@@ -1557,6 +1656,20 @@ def mark_seen(cursor, user_id, source):
     прошёл), а не фактом того, что пользователь их увидел. Иначе счётчик
     обязательных документов обнулялся бы просмотром колокола — то есть врал.
     """
+    if source == 'task_board_access':
+        # Решения по своим заявкам на доски — «к сведению». Ждущие заявки у
+        # руководителя доски (task_board_requests) снимаются решением, а не взглядом.
+        cursor.execute(
+            """
+            UPDATE task_project_join_requests
+               SET requester_seen_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+             WHERE user_id = %s
+               AND status IN ('approved', 'declined')
+               AND requester_seen_at IS NULL
+            """,
+            (user_id,),
+        )
+        return True
     if source == 'events':
         cursor.execute(
             """

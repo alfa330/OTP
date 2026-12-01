@@ -1239,11 +1239,13 @@ class RemoteCcBellTests(unittest.TestCase):
         hidden = set(self._viewer(700, 'operator', {700: 'remote_cc'})['hidden_sources'])
 
         # «Доска почёта» — вкладка «Ивентов», которых в его наборе нет: молчит вместе с ними.
-        self.assertEqual(hidden, {'tasks', 'checkpoints', 'lms', 'surveys', 'events', 'honor_board', 'four_you'})
+        # Заявки на доски и решения по ним (01.12.2026) живут в «Задачах» — молчат вместе с ними.
+        self.assertEqual(hidden, {'tasks', 'task_board_requests', 'task_board_access', 'checkpoints', 'lms',
+                                  'surveys', 'events', 'honor_board', 'four_you'})
         # Вики и заявки на смену — его разделы: о них колокол не молчит.
         for name in ('wiki_ack', 'wiki_questions', 'shift_requests'):
             self.assertNotIn(name, hidden)
-        self.assertEqual(hidden, {'tasks'} | set(
+        self.assertEqual(hidden, {'tasks', 'task_board_requests', 'task_board_access'} | set(
             sources.sources_outside_views(('profile', 'work_schedules', 'wiki'))))
 
     def test_trainee_has_no_wiki_in_the_bell_either(self):
@@ -1254,7 +1256,8 @@ class RemoteCcBellTests(unittest.TestCase):
         self.assertNotIn('shift_requests', hidden)
 
     def test_head_supervisor_and_other_departments_are_untouched(self):
-        self.assertEqual(self._viewer(700, 'operator', {700: 'szov'})['hidden_sources'], ('tasks',))
+        self.assertEqual(self._viewer(700, 'operator', {700: 'szov'})['hidden_sources'],
+                         ('tasks', 'task_board_requests', 'task_board_access'))
         self.assertEqual(self._viewer(700, 'sv', {700: 'remote_cc'}, can_see_tasks=True)['hidden_sources'], ())
         self.assertEqual(self._viewer(700, 'operator', {700: 'remote_cc'}, heads={700},
                                       can_see_tasks=True)['hidden_sources'], ())

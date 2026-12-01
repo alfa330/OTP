@@ -255,9 +255,15 @@ class ItDepartmentMirrorTests(unittest.TestCase):
             namespace["_TASK_EMPLOYEE_SQL"],
         )
         # Фрагмент стоит в обоих списках людей: кому поручить задачу и кого
-        # админ ставит на доску (ITH и прочие доски отдела)...
+        # ставят на доску (ITH и прочие доски отдела) — с 01.12.2026 второй
+        # список общий: «кому открыт раздел» (_TASK_SECTION_PEOPLE_SQL в db/core.py),
+        # из него же зовут наблюдателей...
         tasks_source = DB_TASKS_PATH.read_text(encoding="utf-8")
-        self.assertEqual(2, tasks_source.count("OR {_TASK_EMPLOYEE_SQL}"))
+        self.assertEqual(1, tasks_source.count("OR {_TASK_EMPLOYEE_SQL}"))
+        core_source = (ROOT / "db" / "core.py").read_text(encoding="utf-8")
+        start = core_source.index("_TASK_SECTION_PEOPLE_SQL = (")
+        self.assertIn('f" OR {_TASK_EMPLOYEE_SQL}"', core_source[start:start + 600])
+        self.assertIn("WHERE {_TASK_SECTION_PEOPLE_SQL}", tasks_source)
         # ...и в составе исполнителей для проверок доступа: путь «СВ видит
         # задачу своего оператора» рядового IT не касается (поведение — в
         # test_it_department_tasks_postgres.py).

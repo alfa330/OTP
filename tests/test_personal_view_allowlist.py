@@ -47,6 +47,9 @@ VIEWS_JS = ROOT / 'src' / 'utils' / 'departmentViews.js'
 BOT_PY = source_cache.monolith_flat_path()
 SOURCES_PY = ROOT / 'notifications' / 'sources.py'
 
+# Источники колокола раздела «Задачи»: сами задачи и (01.12.2026) заявки на доски
+# с решениями по ним — кому раздел закрыт, тому все три молчат.
+TASK_SOURCES = ('tasks', 'task_board_requests', 'task_board_access')
 # Только id: ФИО в публичный репозиторий не кладём.
 ANALYST_ID = 540
 
@@ -243,8 +246,8 @@ class BellTests(unittest.TestCase):
         hidden = sources.sources_outside_views(('baiga',))
         # «Доска почёта» живёт вкладкой «Ивентов»: нет ленты в меню — нет и доски.
         self.assertEqual(set(hidden), {
-            'wiki_ack', 'tasks', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests',
-            'lms', 'surveys', 'events', 'honor_board', 'four_you'})
+            'wiki_ack', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests',
+            'lms', 'surveys', 'events', 'honor_board', 'four_you'} | set(TASK_SOURCES))
         # «Обращения» и «Жалобы» — разделы со своим кругом доступа: набор их в
         # меню не прячет, значит, и колокол о них не молчит.
         self.assertNotIn('crm', hidden)
@@ -370,7 +373,7 @@ class BellTests(unittest.TestCase):
     def test_bell_of_the_named_person_is_silent_about_hidden_sections(self):
         viewer = self._viewer(ANALYST_ID, 'operator')
         self.assertEqual(set(viewer['hidden_sources']),
-                         {'tasks'} | set(sources.sources_outside_views(('baiga', 'wiki'))))
+                         set(TASK_SOURCES) | set(sources.sources_outside_views(('baiga', 'wiki'))))
         # «Вики» в наборе (25.11.2026): её источники колокол больше не прячет.
         self.assertNotIn('wiki_ack', viewer['hidden_sources'])
         self.assertNotIn('wiki_questions', viewer['hidden_sources'])
@@ -438,7 +441,7 @@ class BellTests(unittest.TestCase):
         """«Почта» (#417): кого нет в «Участниках» (и пока идёт пилот — всем, кроме суперадминов),
         тому колокол о разделе молчит — строка звала бы туда, куда человека не пустят."""
         self.assertEqual(self._viewer(ANALYST_ID + 1, 'operator', mail_open=False)['hidden_sources'],
-                         ('tasks', 'mail'))
+                         TASK_SOURCES + ('mail',))
         self.assertEqual(self._viewer(229, 'admin', can_see_tasks=True, mail_open=False)['hidden_sources'],
                          ('mail',))
         self.assertEqual(self._viewer(229, 'admin', can_see_tasks=True)['hidden_sources'], ())
@@ -448,7 +451,7 @@ class BellTests(unittest.TestCase):
         молчит — уведомление звало бы туда, куда человека не пустят. Личный набор
         тут ни при чём: правило своё и действует на всех."""
         self.assertEqual(self._viewer(ANALYST_ID + 1, 'operator', payments_open=False)['hidden_sources'],
-                         ('tasks', 'payments'))
+                         TASK_SOURCES + ('payments',))
         self.assertEqual(self._viewer(229, 'admin', can_see_tasks=True, payments_open=False)['hidden_sources'],
                          ('payments',))
         named = self._viewer(ANALYST_ID, 'operator', payments_open=False)['hidden_sources']
@@ -464,7 +467,7 @@ class BellTests(unittest.TestCase):
 
     def test_bell_of_everyone_else_is_untouched(self):
         # Сосед по отделу — оператор без личного набора: скрыты только «Задачи».
-        self.assertEqual(self._viewer(ANALYST_ID + 1, 'operator')['hidden_sources'], ('tasks',))
+        self.assertEqual(self._viewer(ANALYST_ID + 1, 'operator')['hidden_sources'], TASK_SOURCES)
         self.assertEqual(self._viewer(229, 'admin', can_see_tasks=True, heads={229})['hidden_sources'], ())
         # Тот же id в роли не рядового или во главе отдела — без набора: у
         # него меню своей роли, и колокол зовёт в её разделы.

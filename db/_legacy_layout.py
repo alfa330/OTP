@@ -1082,7 +1082,7 @@ LEGACY_ORDER = (
     '_require_task_project_tx',
     '_take_task_project_number_tx',
     '_normalize_task_watchers',
-    '_task_project_board_user_ids_tx',
+    '_task_section_people_ids_tx',
     '_require_task_watchers_tx',
     '_sync_task_watchers_tx',
     'get_task_projects',

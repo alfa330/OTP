@@ -232,8 +232,11 @@ test('строка доски в списке: исполнители и уча�
     ['Без отдела', '1 исполнитель', '5 задач']);
 });
 
-test('наблюдатели — те, кто видит только свои задачи, и у исполнителя, и у участника', () => {
-  assert.deepEqual(watcherCandidates(HR).map((person) => person.id), [3, 9]);
-  assert.deepEqual(watcherCandidates(HR, ['3']).map((person) => person.id), [9]);
-  assert.deepEqual(watcherCandidates(FIN), []);
+test('наблюдатели (01.12.2026) — любой из людей раздела, а не только «видит только свои» доски', () => {
+  // Состав доски больше не источник: зовут из списка тех, кому открыт раздел.
+  assert.deepEqual(watcherCandidates(HR.members).map((person) => person.id),
+    HR.members.map((person) => person.id));
+  assert.deepEqual(watcherCandidates(HR.members, ['3', ME]).map((person) => person.id),
+    HR.members.map((person) => person.id).filter((id) => id !== 3 && id !== ME));
+  assert.deepEqual(watcherCandidates(FIN), [], 'не список — никого');
 });
