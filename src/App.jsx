@@ -52947,7 +52947,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
                 setExpandedEvaluation(evaluation);
                 const canLoadAudio = !!operatorData?.sensitive_access?.granted;
-                if (!canLoadAudio) {
+                // У оценки переписки и теста знаний записи нет, и плеер для них не рисуется:
+                // раньше каждый такой клик всё равно ходил за записью и получал 404 (01.12.2026 —
+                // 153 из 168 «пропавших записей» за 5 дней были оценками чатов от ИИ).
+                const hasRecording = !evaluation?.c2d_snapshot_id && !evaluation?.knowledge_test;
+                if (!canLoadAudio || !hasRecording) {
                     setAudioUrl(null);
                     setLoadingAudioId(null);
                     return;

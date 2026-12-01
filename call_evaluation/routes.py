@@ -5,6 +5,7 @@
 как у остальных пакетов репозитория."""
 from flask import Blueprint, jsonify, request
 from database import db
+from call_evaluation import notify as call_eval_notify
 from datetime import datetime
 from datetime import timedelta
 from google.cloud import storage as gcs_storage
@@ -206,9 +207,9 @@ def build_call_evaluation_blueprint(
     def _create_reevaluation_request(call_id, requester, requester_id, comment):
         call_ctx = _get_call_reevaluation_context(call_id)
         if not call_ctx:
-            raise ValueError("Call not found")
+            raise ValueError("Оценка не найдена")
         if call_ctx.get('is_draft'):
-            raise ValueError("Reevaluation request is available only for completed evaluations")
+            raise ValueError("Переоценку можно запросить только по отправленной оценке, не по черновику")
 
         requester_role = _normalize_reevaluation_request_role(requester[3] if requester else None)
         requester_base_role = _normalize_user_role(requester[3] if requester else None)
@@ -218,23 +219,23 @@ def build_call_evaluation_blueprint(
         )
         if is_department_head:
             if not _ensure_call_access_for_requester(call_ctx.get('operator_id'), requester, requester_id):
-                raise PermissionError("Only admins or this department head can request reevaluation")
+                raise PermissionError("Запросить переоценку может администратор или глава отдела этого оператора")
             requester_role = 'admin'
         elif requester_role == 'operator':
             if int(call_ctx.get('operator_id') or 0) != int(requester_id):
-                raise PermissionError("Operators can request reevaluation only for their own calls")
+                raise PermissionError("Оператор может запросить переоценку только своей оценки")
             if not call_ctx.get('supervisor_id'):
-                raise ValueError("Supervisor not found for this operator")
+                raise ValueError("У оператора не указан супервайзер — переоценку выполнить некому")
         elif requester_role == 'sv':
             if int(call_ctx.get('supervisor_id') or 0) != int(requester_id):
-                raise PermissionError("Only the operator's supervisor can request reevaluation")
+                raise PermissionError("Запросить переоценку может только супервайзер этого оператора")
         elif requester_role != 'admin':
-            raise PermissionError("Only operators, supervisors and admins can request reevaluation")
+            raise PermissionError("Запросить переоценку могут оператор, его супервайзер или администратор")
 
         if call_ctx.get('sv_request') and not call_ctx.get('sv_request_approved') and not call_ctx.get('sv_request_rejected'):
-            raise RuntimeError("Reevaluation request is already pending")
+            raise RuntimeError("Запрос на переоценку уже отправлен — дождитесь решения")
         if call_ctx.get('sv_request') and call_ctx.get('sv_request_approved'):
-            raise RuntimeError("Reevaluation request is already approved")
+            raise RuntimeError("Переоценка уже одобрена — её выполнит супервайзер")
 
         request_comment = str(comment or '').strip()
         with db._get_cursor() as cursor:
@@ -266,10 +267,14 @@ def build_call_evaluation_blueprint(
         """, (request_comment, requester_id, requester_role, datetime.utcnow(), call_id))
             claimed = cursor.rowcount == 1
         if not claimed:
-            raise RuntimeError("Reevaluation request is already pending")
+            raise RuntimeError("Запрос на переоценку уже отправлен — дождитесь решения")
 
         requester_name = requester[2] if requester and len(requester) > 2 else 'Сотрудник'
-        _notify_telegram_about_new_reevaluation_request(call_ctx, requester_name, requester_role, request_comment)
+        # Заявка уже записана — сообщения руководителю и СВ уходят в фоне. Раньше они
+        # слались здесь же, по 20 с ожидания на получателя: при перебоях Telegram 30.11
+        # «Оспорить» висело до 2 минут и обрывалось 503 (call_evaluation/notify.py).
+        call_eval_notify.submit(_notify_telegram_about_new_reevaluation_request,
+                                call_ctx, requester_name, requester_role, request_comment)
         return {
             "call": call_ctx,
             "requester_role": requester_role,
@@ -882,6 +887,7 @@ def build_call_evaluation_blueprint(
                     logging.error(f"Error retrieving audio_path from previous version: {e}")
                     return jsonify({"error": "Failed to retrieve audio from previous version"}), 500
 
+            save_report = {}
             evaluation_id = db.add_call_evaluation(
                 evaluator_id=evaluator[0],
                 operator_id=operator[0],
@@ -902,8 +908,15 @@ def build_call_evaluation_blueprint(
                 resolved_first_contact=resolved_first_contact,
                 imported_call_id=imported_call_id,
                 c2d_snapshot_id=c2d_snapshot_id,
-                chat_quotes=chat_quotes
+                chat_quotes=chat_quotes,
+                report=save_report
             )
+            if save_report.get('created') is False:
+                # Точно такая же оценка уже лежит последней версией (второе «Отправить»,
+                # повтор после обрыва связи): это успех, но без второго уведомления и без
+                # второй загрузки файла. Раньше здесь был 500 «Internal server error».
+                return jsonify({"status": "success", "evaluation_id": evaluation_id,
+                                "already_saved": True}), 200
 
             if has_new_audio or (not is_draft and audio_path):
                 threading.Thread(target=background_upload_and_notify, args=(
@@ -919,8 +932,16 @@ def build_call_evaluation_blueprint(
                 )).start()
 
             return jsonify({"status": "success", "evaluation_id": evaluation_id}), 200
-        except Exception as e:
-            logging.error(f"Error processing call evaluation: {e}")
-            return jsonify({"error": f"Internal server error"}), 500
+        except ValueError as exc:
+            # CallEvaluationConflict (db/core.py) несёт свой код 409 и текст для человека;
+            # прочие ValueError здесь — разбор полей формы (балл, критерии, JSON).
+            status_code = getattr(exc, 'http_status', 400)
+            if status_code == 409:
+                return jsonify({"error": str(exc)}), 409
+            logging.warning("Call evaluation form rejected: %s", exc)
+            return jsonify({"error": "Некорректные данные оценки — обновите страницу и заполните форму заново"}), 400
+        except Exception:
+            logging.exception("Error processing call evaluation")
+            return jsonify({"error": "Не удалось сохранить оценку — попробуйте ещё раз"}), 500
 
     return bp

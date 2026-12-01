@@ -730,10 +730,12 @@ class SchemaMixin:
                     sv_request_rejected_at TIMESTAMP,
                     sv_request_reject_comment TEXT,
                     sv_request_approve_comment TEXT,
-                    call_end_party VARCHAR(16),
-                    UNIQUE(evaluator_id, operator_id, month, phone_number, appeal_date, score, comment, is_draft)
+                    call_end_party VARCHAR(16)
                 );
             """)
+            # Ключ журнала (уникальность оценки) — не здесь, а ниже: calls_unique_eval_original и
+            # calls_unique_eval_with_appeal_date. Безымянный UNIQUE в этом CREATE давал на свежей
+            # базе второе, автоматически названное ограничение с прежним ключом без версий.
 
             # Идемпотентная миграция для существующих БД (таблица создаётся через
             # CREATE TABLE IF NOT EXISTS, поэтому новые колонки нужно добавлять отдельно).
@@ -806,6 +808,55 @@ class SchemaMixin:
                         UNIQUE (evaluator_id, operator_id, month, phone_number, appeal_date, score, comment, is_draft);
                     END IF;
                 END $$;
+            """)
+            # Переоценка «без изменений» — новая версия той же строки журнала, а ключ выше
+            # считал её повтором: СВ, оставивший при переоценке прежний балл и прежний общий
+            # комментарий (окно «Переоценка» заполнено ими заранее), получал «Internal server
+            # error» — 01.12.2026 девятнадцать раз подряд у двух СВ, и одобренный запрос на
+            # переоценку закрыть было нечем. Версии теперь различает previous_version_id:
+            #  * исходная оценка (previous_version_id IS NULL) — частичный уникальный индекс с
+            #    прежним набором колонок: повторное «Отправить» по-прежнему не даёт дубля;
+            #  * переоценка уникальна в пределах своей предыдущей версии: одна и та же
+            #    переоценка дважды не ляжет, а совпасть с прошлой версией может.
+            # Имя ограничения прежнее: образ до этой правки при откате находит его по имени и
+            # не пытается вернуть старое (оно бы уже не создалось — переоценки «без изменений»
+            # его нарушают, — и старт пода падал бы). Пересборка — один раз, по отпечатку.
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS calls_unique_eval_original
+                ON calls (evaluator_id, operator_id, month, phone_number, appeal_date, score, comment, is_draft)
+                WHERE previous_version_id IS NULL;
+            """)
+            # Базы, развёрнутые с нуля до этой правки (dev, стенды), несут ещё безымянное
+            # ограничение с тем же ключом без версий — из UNIQUE в CREATE TABLE calls. На проде
+            # его нет (сверено 01.12.2026). Сначала каталог: на чистой схеме блок ничего не берёт.
+            cursor.execute("""
+                DO $$
+                DECLARE
+                    dup_con text;
+                BEGIN
+                    FOR dup_con IN
+                        SELECT con.conname
+                          FROM pg_constraint con
+                         WHERE con.conrelid = 'calls'::regclass
+                           AND con.contype = 'u'
+                           AND con.conname <> 'calls_unique_eval_with_appeal_date'
+                           AND (
+                               SELECT array_agg(a.attname ORDER BY a.attname)
+                               FROM unnest(con.conkey) AS k
+                               JOIN pg_attribute a
+                                 ON a.attrelid = con.conrelid AND a.attnum = k
+                           ) = ARRAY['appeal_date','comment','evaluator_id','is_draft','month',
+                                     'operator_id','phone_number','score']::name[]
+                    LOOP
+                        EXECUTE format('ALTER TABLE calls DROP CONSTRAINT %I', dup_con);
+                    END LOOP;
+                END $$;
+            """)
+            schema_guard.replace_constraints(cursor, 'calls', ('calls_unique_eval_with_appeal_date',), """
+                ALTER TABLE calls DROP CONSTRAINT IF EXISTS calls_unique_eval_with_appeal_date;
+                ALTER TABLE calls ADD CONSTRAINT calls_unique_eval_with_appeal_date
+                    UNIQUE (evaluator_id, operator_id, month, phone_number, appeal_date, score, comment,
+                            is_draft, previous_version_id);
             """)
 
             cursor.execute("""

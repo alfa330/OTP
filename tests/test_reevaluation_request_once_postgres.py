@@ -202,11 +202,21 @@ def _load_routes():
     return routes
 
 
-def _client_factory(schema, reader, telegram):
+class SyncNotify:
+    """Вместо фонового пула (call_evaluation/notify.py) — отправка сразу: тестам гонки важно,
+    сколько сообщений ушло, а не в каком потоке."""
+
+    @staticmethod
+    def submit(fn, *args, **kwargs):
+        fn(*args, **kwargs)
+
+
+def _client_factory(schema, reader, telegram, notify=None):
     """Flask-приложение с настоящим Blueprint раздела; запрос подаёт оператор звонка."""
     from flask import Flask
     routes = _load_routes()
     routes.db = LiveDb(schema)
+    routes.call_eval_notify = notify or SyncNotify()
     params = inspect.signature(routes.build_call_evaluation_blueprint).parameters
     deps = {name: mock.MagicMock(name=name) for name in params}
     deps.update(
@@ -300,7 +310,7 @@ def test_rejected_request_can_be_filed_again_once(schema):
 
 # ── Решение по заявке («Одобрить» / «Отклонить») ─────────────────────────────
 
-def _resolve_function(schema, reader, telegram):
+def _resolve_function(schema, reader, telegram, notify=None):
     """Настоящий _resolve_reevaluation_request из bot_schedule2.py со своими зависимостями."""
     path = ROOT / 'bot_schedule2.py'
     node = source_cache.function_node(path, '_resolve_reevaluation_request')
@@ -320,6 +330,7 @@ def _resolve_function(schema, reader, telegram):
         '_send_telegram_text_message': telegram,
         '_escape_telegram_html': _escape,
         '_get_telegram_error_text': lambda response: 'error',
+        '_call_eval_notify': notify or SyncNotify(),
     }
     exec(compile(source, str(path), 'exec'), namespace)
     return namespace['_resolve_reevaluation_request']
@@ -359,3 +370,58 @@ def test_decision_on_resolved_request_changes_nothing(schema):
     assert row[3] is True and row[4] == HEAD and row[5] is False
     assert len(telegram.to(OPERATOR_TG, 'одобрен')) == 1
     assert telegram.to(OPERATOR_TG, 'отклонён') == []
+
+
+# ── Медленный Telegram не держит запрос ──────────────────────────────────────
+
+class SlowTelegram(Telegram):
+    """Как 30.11.2026: Telegram с прода отвечал по 20 с на сообщение (таймаут чтения)."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+
+    def __call__(self, chat_id, text, parse_mode='HTML', reply_markup=None):
+        import time
+        time.sleep(self.delay)
+        return super().__call__(chat_id, text, parse_mode=parse_mode, reply_markup=reply_markup)
+
+
+def test_request_answers_before_slow_telegram_finishes(schema):
+    """«Оспорить» висело до 2 минут и обрывалось 503: сообщения слались в самом запросе.
+    Теперь заявка записана и ответ ушёл сразу, сообщения — фоновым пулом, по одному разу."""
+    import time
+    from call_evaluation import notify
+    telegram = SlowTelegram(delay=0.7)
+    client_factory = _client_factory(schema, ContextReader(schema), telegram, notify=notify)
+
+    started = time.perf_counter()
+    status = _dispute(client_factory)
+    elapsed = time.perf_counter() - started
+
+    assert status == 200
+    assert elapsed < 0.6, elapsed            # три сообщения подряд — это 2,1 с
+    assert _row(schema)[:2] == (True, OPERATOR)
+    notify.drain(timeout=10)
+    assert len(telegram.to(HEAD_TG, 'Запрос на переоценку')) == 1
+    assert len(telegram.to(ADMIN_TG, 'Запрос на переоценку')) == 1
+    assert len(telegram.to(SUPERVISOR_TG, 'Новая заявка оператора на переоценку')) == 1
+
+
+def test_decision_returns_before_slow_telegram_finishes(schema):
+    """Решение («Одобрить» в журнале и кнопкой в Telegram — общий пул бота) не ждёт отправку."""
+    import time
+    from call_evaluation import notify
+    _pending(schema)
+    telegram = SlowTelegram(delay=0.7)
+    resolve = _resolve_function(schema, ContextReader(schema), telegram, notify=notify)
+
+    started = time.perf_counter()
+    result = resolve(CALL, HEAD, 'approved')
+    elapsed = time.perf_counter() - started
+
+    assert result['decision'] == 'approved'
+    assert elapsed < 0.6, elapsed
+    notify.drain(timeout=10)
+    assert len(telegram.to(OPERATOR_TG, 'одобрен')) == 1
+    assert len(telegram.to(SUPERVISOR_TG, 'Одобрен запрос на переоценку')) == 1

@@ -85,20 +85,44 @@ def _is_schema_lock_conflict(error):
     return getattr(error, 'pgcode', None) in ('55P03', '40P01')
 
 
+_GCS_CREDENTIALS = {}
+_GCS_CREDENTIALS_LOCK = threading.Lock()
+_GCS_THREAD_CLIENT = threading.local()
+
+
 def get_gcs_client():
-    """Клиент Google Cloud Storage — тот же, что get_gcs_client() в bot_schedule2.py: ключ
-    сервисного аккаунта из GOOGLE_APPLICATION_CREDENTIALS_CONTENT, иначе окружение.
+    """Клиент Google Cloud Storage (им же пользуется get_gcs_client() в bot_schedule2.py):
+    ключ сервисного аккаунта из GOOGLE_APPLICATION_CREDENTIALS_CONTENT, иначе окружение.
+
+    Клиент — свой у каждого потока (сессия requests внутри него на потоки не делится),
+    а ключ и выданный по нему токен доступа — один на процесс. Раньше клиент собирался
+    заново на каждый вызов: каждый раз свежий токен у Google и новое TLS-соединение —
+    ~2,5 с на любую ссылку на запись звонка в журнале оценок (замер 01.12.2026: новый
+    клиент 3,1 с на запрос, тот же клиент повторно — 0,4 с).
 
     Раньше имени в этом модуле не было: add_call_evaluation при замене аудио падала с
     NameError внутри своего try/except, и старый файл в бакете не удалялся (ruff F821,
     02.11.2026)."""
     from google.cloud import storage as gcs_storage
-    credentials_content = os.getenv('GOOGLE_APPLICATION_CREDENTIALS_CONTENT')
+    credentials_content = os.getenv('GOOGLE_APPLICATION_CREDENTIALS_CONTENT') or ''
+    cached = getattr(_GCS_THREAD_CLIENT, 'client', None)
+    if cached is not None and getattr(_GCS_THREAD_CLIENT, 'key', None) == credentials_content:
+        return cached
     if credentials_content:
-        from google.oauth2 import service_account
-        credentials = service_account.Credentials.from_service_account_info(json.loads(credentials_content))
-        return gcs_storage.Client(credentials=credentials)
-    return gcs_storage.Client()
+        with _GCS_CREDENTIALS_LOCK:
+            credentials = _GCS_CREDENTIALS.get(credentials_content)
+            if credentials is None:
+                from google.oauth2 import service_account
+                credentials = service_account.Credentials.from_service_account_info(
+                    json.loads(credentials_content))
+                _GCS_CREDENTIALS.clear()
+                _GCS_CREDENTIALS[credentials_content] = credentials
+        client = gcs_storage.Client(credentials=credentials)
+    else:
+        client = gcs_storage.Client()
+    _GCS_THREAD_CLIENT.client = client
+    _GCS_THREAD_CLIENT.key = credentials_content
+    return client
 
 
 # Global connection pool. Keep a warm floor so the first browser burst does not
@@ -1882,6 +1906,13 @@ class LowRatingAttributionConflict(ValueError):
     """Кому засчитана низкая оценка, поменял другой проверяющий уже после того,
     как сохраняющий открыл карточку (задача #286). Решение об атрибуции одно на
     разбор, поэтому сохранение по устаревшим отметкам молча стёрло бы чужое."""
+
+
+class CallEvaluationConflict(ValueError):
+    """Такая же оценка (тот же проверяющий, балл, комментарий, версия) уже лежит в
+    журнале, но она уже не последняя версия звонка — сохранить её «ещё раз» значило бы
+    молча ничего не сделать. Текст — для человека, ручка отдаёт его с кодом 409."""
+    http_status = 409
 
 
 class CoreMixin:

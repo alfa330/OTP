@@ -246,6 +246,7 @@ from db.core import (  # noqa: F401 — реэкспорт модульных и
     MEMBERSHIP_MONTH_OVERLAP_SQL,
     MEMBERSHIP_DAY_DISTANCE_SQL,
     LowRatingAttributionConflict,
+    CallEvaluationConflict,
 )
 from db.core import CoreMixin
 from db.schema import SchemaMixin

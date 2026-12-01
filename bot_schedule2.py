@@ -872,15 +872,11 @@ def _build_postgres_connection_params():
 
 
 def get_gcs_client():
-    # Если используется JSON из переменной окружения
-    credentials_content = os.getenv('GOOGLE_APPLICATION_CREDENTIALS_CONTENT')
-    if credentials_content:
-        import json
-        from google.oauth2 import service_account
-        credentials_info = json.loads(credentials_content)
-        credentials = service_account.Credentials.from_service_account_info(credentials_info)
-        return gcs_storage.Client(credentials=credentials)
-    return gcs_storage.Client()
+    """Клиент Google Cloud Storage — общий с db/core.py: свой у потока, ключ и токен доступа
+    один на процесс. Сборка клиента на каждый вызов стоила ~2,5 с на любую ссылку на
+    запись звонка (свежий токен у Google и новое TLS-соединение, 01.12.2026)."""
+    from db.core import get_gcs_client as _shared_gcs_client
+    return _shared_gcs_client()
 
 
 class AuthError(Exception):
@@ -3491,6 +3487,32 @@ def _signed_audio_response_type(blob_name):
     if lowered.endswith('.ogg') or lowered.endswith('.oga'):
         return 'audio/ogg'
     return 'audio/mpeg'
+
+
+# Срок подписанной ссылки на запись звонка. Журнал держит ссылку у себя и сам берёт
+# новую, когда срок на исходе или плеер не смог её открыть (src/call_evaluation/main.jsx).
+AUDIO_SIGNED_URL_TTL = timedelta(minutes=15)
+
+
+def _signed_audio_url(audio_path):
+    """Подписанная ссылка на запись звонка в облаке ('бакет/объект'); None — путь не такой.
+
+    Без похода в облако «есть ли файл»: подпись считается на месте (~1 мс), а blob.exists()
+    стоил отдельного запроса к Google на каждое открытие звонка в журнале — вместе со сборкой
+    клиента ~2,5 с (01.12.2026). Из 2207 записей оценок за 45 дней в облаке не нашлось ни
+    одной пропавшей; пропавший файл браузер получит как 404 облака, и плеер журнала скажет
+    об этом сам."""
+    path_parts = str(audio_path or '').split('/', 1)
+    if len(path_parts) != 2 or not path_parts[0] or not path_parts[1]:
+        return None
+    bucket_name, blob_path = path_parts
+    blob = get_gcs_client().bucket(bucket_name).blob(blob_path)
+    return blob.generate_signed_url(
+        version="v4",
+        expiration=AUDIO_SIGNED_URL_TTL,
+        method="GET",
+        response_type=_signed_audio_response_type(blob.name)
+    )
 
 
 
@@ -8315,6 +8337,7 @@ def _ai_qa_write_journal(target, *, requester, requester_id, direction_id, score
                          resolved_first_contact):
     """Строка журнала из «Моей оценки» — тем же путём, что форма журнала
     (db.add_call_evaluation + уведомление в Telegram). Возвращает id строки."""
+    save_report = {}
     evaluation_id = db.add_call_evaluation(
         evaluator_id=int(requester_id), operator_id=int(target['operator_id']),
         phone_number=target['phone_number'], score=float(score), comment=comment or '',
@@ -8326,7 +8349,11 @@ def _ai_qa_write_journal(target, *, requester, requester_id, direction_id, score
         appeal_date=target.get('appeal_date'), question_resolved=bool(question_resolved),
         resolved_first_contact=resolved_first_contact,
         imported_call_id=target.get('imported_call_id'),
-        c2d_snapshot_id=target.get('c2d_snapshot_id'), chat_quotes=None)
+        c2d_snapshot_id=target.get('c2d_snapshot_id'), chat_quotes=None,
+        report=save_report)
+    if save_report.get('created') is False:
+        # Та же оценка уже лежит последней версией — второго уведомления не шлём.
+        return int(evaluation_id)
     try:
         operator = db.get_user(id=int(target['operator_id']))
         threading.Thread(
@@ -18430,6 +18457,11 @@ def _get_call_reevaluation_context(call_id):
 
 
 
+# Сообщения о решении по заявке уходят в фоне: раньше они слались в самом запросе
+# (и в общем пуле бота — кнопки «Одобрить»/«Отклонить» в Telegram), по 20 с ожидания
+# на получателя, и при перебоях Telegram держали и то и другое (call_evaluation/notify.py).
+from call_evaluation import notify as _call_eval_notify  # noqa: E402
+
 
 def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=None):
     decision_norm = str(decision or '').strip().lower()
@@ -18444,9 +18476,9 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
     if not call_ctx:
         raise ValueError("Call not found")
     if not call_ctx.get('sv_request'):
-        raise ValueError("Reevaluation request not found")
+        raise ValueError("Запрос на переоценку не найден — обновите журнал")
     if call_ctx.get('sv_request_approved') or call_ctx.get('sv_request_rejected'):
-        raise RuntimeError("Reevaluation request is already resolved")
+        raise RuntimeError("Запрос на переоценку уже обработан")
 
     approver = db.get_user(id=approver_user_id) if approver_user_id else None
     if not approver:
@@ -18496,11 +18528,23 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
                 (approver_user_id, datetime.utcnow(), decision_comment, call_id))
         decided = cursor.rowcount == 1
     if not decided:
-        raise RuntimeError("Reevaluation request is already resolved")
+        raise RuntimeError("Запрос на переоценку уже обработан")
 
     resolved_ctx = _get_call_reevaluation_context(call_id) or call_ctx
     approver_name = approver[2] if approver and len(approver) > 2 else 'Администратор'
     requester_role = _normalize_reevaluation_request_role(resolved_ctx.get('sv_request_by_role'))
+    # (chat_id, текст, кому) — отправляются одним фоновым заданием после решения.
+    outbox = []
+
+    def _send_decision_messages(messages):
+        for chat_id, text, recipient in messages:
+            try:
+                response = _send_telegram_text_message(chat_id=chat_id, text=text, parse_mode='HTML')
+                if response.status_code != 200:
+                    logging.error("Failed to send reevaluation decision to %s: %s",
+                                  recipient, _get_telegram_error_text(response))
+            except Exception as exc:
+                logging.error("Failed to send reevaluation decision to %s: %s", recipient, exc)
 
     requester_tg_id = resolved_ctx.get('requester_tg_id')
     if requester_tg_id and API_TOKEN:
@@ -18542,12 +18586,7 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
                 )
                 if decision_comment:
                     requester_message += f"\n💬 <b>Причина:</b> {_escape_telegram_html(decision_comment, 700)}"
-        try:
-            response = _send_telegram_text_message(chat_id=requester_tg_id, text=requester_message, parse_mode='HTML')
-            if response.status_code != 200:
-                logging.error("Failed to notify requester about reevaluation decision: %s", _get_telegram_error_text(response))
-        except Exception as exc:
-            logging.error("Failed to send reevaluation decision to requester: %s", exc)
+        outbox.append((requester_tg_id, requester_message, 'requester'))
 
     if requester_role == 'operator' and decision_norm == 'rejected' and resolved_ctx.get('supervisor_tg_id') and API_TOKEN:
         supervisor_message = (
@@ -18564,12 +18603,7 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
             supervisor_message += "\n\nМожете выполнить переоценку звонка."
         elif decision_comment:
             supervisor_message += f"\n<b>Причина:</b> {_escape_telegram_html(decision_comment, 700)}"
-        try:
-            response = _send_telegram_text_message(chat_id=resolved_ctx['supervisor_tg_id'], text=supervisor_message, parse_mode='HTML')
-            if response.status_code != 200:
-                logging.error("Failed to notify supervisor about reevaluation decision: %s", _get_telegram_error_text(response))
-        except Exception as exc:
-            logging.error("Failed to send reevaluation decision to supervisor: %s", exc)
+        outbox.append((resolved_ctx['supervisor_tg_id'], supervisor_message, 'supervisor'))
 
     if requester_role == 'operator' and decision_norm == 'approved' and resolved_ctx.get('supervisor_tg_id') and API_TOKEN:
         operator_name = resolved_ctx.get('operator_name') or '—'
@@ -18609,19 +18643,10 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
         supervisor_message += (
             "\n\n👉 <b>Что дальше:</b> откройте журнал оценок, найдите этот звонок и выполните переоценку."
         )
-        try:
-            response = _send_telegram_text_message(
-                chat_id=resolved_ctx['supervisor_tg_id'],
-                text=supervisor_message,
-                parse_mode='HTML'
-            )
-            if response.status_code != 200:
-                logging.error(
-                    "Failed to send supervisor approval reminder about reevaluation: %s",
-                    _get_telegram_error_text(response)
-                )
-        except Exception as exc:
-            logging.error("Failed to send supervisor approval reminder: %s", exc)
+        outbox.append((resolved_ctx['supervisor_tg_id'], supervisor_message, 'supervisor reminder'))
+
+    if outbox:
+        _call_eval_notify.submit(_send_decision_messages, outbox)
 
     return {
         "decision": decision_norm,
@@ -22419,32 +22444,16 @@ def get_audio_file(evaluation_id):
         if not _ensure_call_access_for_requester(call["operator_id"], requester, requester_id):
             return jsonify({"error": "Unauthorized to access this audio"}), 403
 
-        gcs_client = get_gcs_client()
-
-        # Разбиваем путь: 'bucket_name/folder/file.mp3'
-        path_parts = call['audio_path'].split('/', 1)
-        if len(path_parts) != 2:
+        # Путь в базе — 'bucket_name/folder/file.mp3'
+        signed_url = _signed_audio_url(call['audio_path'])
+        if not signed_url:
             return jsonify({"error": "Invalid GCS path format"}), 400
 
-        bucket_name, blob_path = path_parts
-        bucket = gcs_client.bucket(bucket_name)
-        blob = bucket.blob(blob_path)
-
-        if not blob.exists():
-            return jsonify({"error": "Audio file not found in GCS"}), 404
-
-        # Генерируем временный Signed URL
-        signed_url = blob.generate_signed_url(
-            version="v4",
-            expiration=timedelta(minutes=15),
-            method="GET",
-            response_type=_signed_audio_response_type(blob.name)
-        )
-
-        return jsonify({"status": "success", "url": signed_url})
-    except Exception as e:
-        logging.error(f"Error generating signed audio URL: {e}")
-        return jsonify({"error": f"Internal server error"}), 500
+        return jsonify({"status": "success", "url": signed_url,
+                        "expires_in": int(AUDIO_SIGNED_URL_TTL.total_seconds())})
+    except Exception:
+        logging.exception("Error generating signed audio URL (evaluation %s)", evaluation_id)
+        return jsonify({"error": "Не удалось получить ссылку на запись — попробуйте ещё раз"}), 500
 
 def _ensure_imported_call_audio(imported_id, rec=None):
     """Докачать запись звонка из АТС по требованию. Возвращает audio_path или None.
@@ -22591,25 +22600,14 @@ def get_imported_call_audio_file(imported_id):
             return jsonify({"error": "Запись ещё готовится или недоступна",
                             "code": "AUDIO_NOT_READY"}), 404
 
-        path_parts = str(audio_path).split('/', 1)
-        if len(path_parts) != 2:
+        signed_url = _signed_audio_url(audio_path)
+        if not signed_url:
             return jsonify({"error": "Invalid GCS path format"}), 400
-
-        bucket_name, blob_path = path_parts
-        blob = get_gcs_client().bucket(bucket_name).blob(blob_path)
-        if not blob.exists():
-            return jsonify({"error": "Audio file not found in GCS"}), 404
-
-        signed_url = blob.generate_signed_url(
-            version="v4",
-            expiration=timedelta(minutes=15),
-            method="GET",
-            response_type=_signed_audio_response_type(blob.name)
-        )
-        return jsonify({"status": "success", "url": signed_url})
-    except Exception as e:
-        logging.error(f"Error generating imported-call signed audio URL: {e}")
-        return jsonify({"error": "Internal server error"}), 500
+        return jsonify({"status": "success", "url": signed_url,
+                        "expires_in": int(AUDIO_SIGNED_URL_TTL.total_seconds())})
+    except Exception:
+        logging.exception("Error generating imported-call signed audio URL (imported %s)", imported_id)
+        return jsonify({"error": "Не удалось получить ссылку на запись — попробуйте ещё раз"}), 500
 
 @app.route('/api/admin/shuffle', methods=['POST'])
 @require_api_key

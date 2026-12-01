@@ -7,6 +7,8 @@ import FaIcon from '../components/common/FaIcon';
 import { absolutizeSnapshotMedia } from '../components/c2d_eval/syntonyMedia';
 import { CALL_KIND_ANY, CALL_KIND_OPTIONS, callKindFlags } from './randomCallKind';
 import { criticalDeficiencyPenalty, journalTotalScore } from './journalScore';
+import { cachedAudioUrl, isLocalAudioUrl, rememberAudioUrl } from './audioLinks';
+import EvaluationAudio from './EvaluationAudio';
 import {
     EMPLOYMENT_STATUS_META, buildEmploymentStatusBuckets, buildEmploymentStatusTabs,
     describeDismissalChip, describeTransferChip, isFiredStatus, normalizeEmploymentStatus,
@@ -22,6 +24,8 @@ const EMBED_STATE_KEY = 'call_evaluation_embed_state';
 const AUTH_TRANSPORT_STORAGE_KEY = 'otp_auth_transport';
 const ACCESS_TOKEN_STORAGE_KEY = 'otp_access_token';
 const REFRESH_TOKEN_STORAGE_KEY = 'otp_refresh_token';
+// Ссылки на записи оценок: id оценки → { url, at, reuseMs }, правила — ./audioLinks.js
+// (подписанная ссылка облака живёт 15 минут, журнал держат открытым часами).
 const audioUrlCache = {};
 const authRuntimeState = {
     transport: null,
@@ -641,13 +645,17 @@ const authFetch = async (url, opts = {}, retry = true) => {
     return authFetch(url, opts, false);
 };
 
-const getAudioUrl = async (evalId, userId) => {
-    if (audioUrlCache[evalId]) return audioUrlCache[evalId];
+// fresh — мимо памяти: плеер не смог открыть ссылку (срок вышел), нужна новая.
+const getAudioUrl = async (evalId, userId, { fresh = false } = {}) => {
+    if (!fresh) {
+        const cached = cachedAudioUrl(audioUrlCache, evalId);
+        if (cached) return cached;
+    }
     try {
         const r = await authFetch(`${API_BASE_URL}/api/audio/${evalId}`, { headers: { 'X-User-Id': userId } });
         if (!r.ok) return null;
         const d = await r.json();
-        if (d?.url) { audioUrlCache[evalId] = d.url; return d.url; }
+        if (d?.url) return rememberAudioUrl(audioUrlCache, evalId, d.url, { expiresIn: d.expires_in });
         return null;
     } catch { return null; }
 };
@@ -2323,8 +2331,10 @@ const BatchFeedbackModal = ({
         let cancelled = false;
         setAudioUrls({});
         (calls || []).forEach(c => {
-            if (!c?.directions?.[0]?.hasFileUpload) return;
-            if (c.audioUrl) {
+            if (!c?.directions?.[0]?.hasFileUpload || c?._rawEvaluation?.c2d_snapshot_id) return;
+            // Ссылка в строке журнала могла протухнуть (живёт 15 минут) — свежую даёт
+            // getAudioUrl из своей памяти; держим только локальный файл из формы.
+            if (isLocalAudioUrl(c.audioUrl)) {
                 setAudioUrls(prev => ({ ...prev, [c.id]: c.audioUrl }));
                 return;
             }
@@ -2450,7 +2460,7 @@ const BatchFeedbackModal = ({
                                 </div>
                                 {audioUrls[c.id] && (
                                     <div style={{marginBottom:8}}>
-                                        <audio controls style={{width:'100%'}}><source src={audioUrls[c.id]} type={audioMimeFor(audioUrls[c.id])} /></audio>
+                                        <EvaluationAudio src={audioUrls[c.id]} style={{width:'100%'}} refresh={() => getAudioUrl(c.id, userId, { fresh: true })} />
                                     </div>
                                 )}
                                 <textarea
@@ -3940,6 +3950,8 @@ const EvaluationModal = ({
 
     useEffect(() => {
         if (!existingEvaluation?.id || !currentDir?.hasFileUpload || !userId || existingEvaluation?.is_imported) return;
+        // У переписки (оценка чата) записи нет — не спрашиваем и не пишем «не удалось».
+        if (existingEvaluation?._rawEvaluation?.c2d_snapshot_id) return;
         getAudioUrl(existingEvaluation.id, userId).then(url => { if (url) setAudioUrl(url); else setAudioError('Не удалось загрузить аудио'); });
     }, [existingEvaluation, userId, currentDir?.hasFileUpload]);
 
@@ -3968,6 +3980,15 @@ const EvaluationModal = ({
         load();
         return () => { alive = false; if (timer) clearTimeout(timer); };
     }, [existingEvaluation, userId]);
+
+    // Свежая ссылка для плеера окна: подписанная ссылка живёт 15 минут, а окно переоценки
+    // держат открытым, пока пишут комментарии. Своё состояние плеер ведёт сам (EvaluationAudio).
+    const refreshModalAudio = useCallback(async () => {
+        if (!existingEvaluation?.id || callFile || !userId) return null;
+        return existingEvaluation.is_imported
+            ? getImportedAudioUrl(existingEvaluation.id, userId)
+            : getAudioUrl(existingEvaluation.id, userId, { fresh: true });
+    }, [existingEvaluation, callFile, userId]);
 
     const handleFile = (e) => {
         const file = e.target.files[0];
@@ -4020,13 +4041,17 @@ const EvaluationModal = ({
     const hasCriticalError = criteria.some((c,i) => c.isCritical && scores[i]==='Error');
     const totalScore = journalTotalScore(criteria, scores);
 
+    // Переоценке запись не нужна от окна: сервер берёт её у прошлой версии. Раньше кнопка
+    // гасла, если ссылку на запись не удалось получить (сеть, у старой оценки нет файла), —
+    // и закрыть одобренный запрос на переоценку было нечем.
     const isSubmitDisabled = !activeOperator || !currentDir || !criteria.length ||
         (isCalibrationAddCallMode && !calibrationRoomId) ||
-        (currentDir?.hasFileUpload && !callFile && !audioUrl) ||
+        (currentDir?.hasFileUpload && !callFile && !audioUrl && !existingEvaluation?.isReevaluation) ||
         scores.some((s,i) => (s==='Error'||s==='Incorrect') && !comments[i]?.trim()) ||
         (!hasAttachedImportedAudio && durationMismatch);
 
     const handleSubmit = async (draft = false) => {
+        if (isSubmitting) return;
         setIsSubmitting(true);
         const importedCallId = existingEvaluation?.importedCallId
             ?? (existingEvaluation?.is_imported ? existingEvaluation.id : null);
@@ -4081,8 +4106,10 @@ const EvaluationModal = ({
                 return;
             }
             const r = await authFetch(`${API_BASE_URL}/api/call_evaluation`, { method:'POST', headers:{'X-User-Id':userId}, body: fd });
-            const res = await r.json();
-            if (res.status === 'success') {
+            // Шлюз при сбое отвечает не JSON (502/503) — не «Unexpected token», а понятный текст.
+            const res = await r.json().catch(() => ({}));
+            if (r.ok && res.status === 'success') {
+                if (res.already_saved) emitCallEvaluationToast('Эта оценка уже сохранена в журнале', 'info');
                 onSubmit({
                     id: res.evaluation_id,
                     evaluator: userName,
@@ -4108,7 +4135,12 @@ const EvaluationModal = ({
                     importedCallId
                 });
                 onClose();
-            } else emitCallEvaluationToast('Ошибка: ' + res.error, 'error');
+            } else {
+                const fallback = r.status >= 500
+                    ? 'сервер не ответил, оценка не сохранена — попробуйте ещё раз'
+                    : 'оценка не сохранена';
+                emitCallEvaluationToast('Ошибка: ' + (res.error || fallback), 'error');
+            }
         } catch(e) { emitCallEvaluationToast('Ошибка отправки: ' + e.message, 'error'); }
         finally { setIsSubmitting(false); }
     };
@@ -4232,7 +4264,7 @@ const EvaluationModal = ({
                             {audioUrl && (
                                 <div className="audio-wrap">
                                     <div className="audio-label">Прослушать запись</div>
-                                    <audio controls style={{width:'100%'}}><source src={audioUrl} type={audioMimeFor(audioUrl)} /></audio>
+                                    <EvaluationAudio src={audioUrl} style={{width:'100%'}} refresh={refreshModalAudio} />
                                 </div>
                             )}
                             {!audioUrl && audioLan?.url && (
@@ -5926,9 +5958,13 @@ const App = ({ user, initialSelection }) => {
         if (call.isDraft) { setEvalModalMode('journal'); setEditingEval(call); setShowEvalModal(true); return; }
         if (expandedId !== callId) {
             setLoadingCallId(callId);
-            if (!call.audioUrl && call.directions?.[0]?.hasFileUpload) {
+            // Ссылка в строке могла протухнуть (живёт 15 минут, а журнал открыт часами):
+            // каждый раз спрашиваем getAudioUrl — свежую он отдаёт из памяти, протухшую
+            // берёт заново. Локальный файл из формы (blob:) не трогаем.
+            if (!isLocalAudioUrl(call.audioUrl) && call.directions?.[0]?.hasFileUpload
+                    && !call._rawEvaluation?.c2d_snapshot_id) {
                 const url = await getAudioUrl(call.id, userId);
-                if (url) {
+                if (url && url !== call.audioUrl) {
                     setCalls(prev => {
                         const nextCalls = prev.map(c => c.id===callId ? {...c, audioUrl:url} : c);
                         if (selectedOperator?.id) {
@@ -7251,7 +7287,7 @@ const App = ({ user, initialSelection }) => {
                                                         {call.audioUrl && call.directions?.[0]?.hasFileUpload && (
                                                             <div className="audio-wrap" style={{marginBottom:14,maxWidth:480}}>
                                                                 <div className="audio-label">Аудиозапись</div>
-                                                                <audio controls style={{width:'100%'}}><source src={call.audioUrl} type={audioMimeFor(call.audioUrl)} /></audio>
+                                                                <EvaluationAudio src={call.audioUrl} style={{width:'100%'}} refresh={() => getAudioUrl(call.id, userId, { fresh: true })} />
                                                             </div>
                                                         )}
                                                         {call._rawEvaluation?.c2d_snapshot_id && (

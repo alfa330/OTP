@@ -2,11 +2,14 @@
 
 Методы класса Database, вынесено из database.py скриптом scripts/split_database_mixins.py, 02.11.2026,
 без изменений тел. Модульные помощники и константы — в db/core.py."""
+from psycopg2 import errors as pg_errors
+
 from db.core import (  # noqa: F401
     _normalize_call_end_party,
     _normalize_phone,
     _parse_datetime_raw,
     Any,
+    CallEvaluationConflict,
     date,
     datetime,
     Dict,
@@ -505,6 +508,48 @@ class CallsMixin:
         row = cursor.fetchone()
         return bool(row and row[0])
 
+    def _repeated_call_evaluation_id(self, cursor, *, evaluator_id, operator_id, month,
+                                     phone_number, appeal_date, score, comment, is_draft,
+                                     previous_version_id):
+        """id строки журнала, в которую упёрлась вставка той же оценки (уникальный ключ
+        calls_unique_eval_* в db/schema.py), если она — последняя версия звонка.
+
+        Последняя — повтор того же сохранения: человеку достаточно её id. Не последняя (звонок
+        уже переоценили после неё) — CallEvaluationConflict с понятным текстом: вернуть её id
+        значило бы сказать «сохранено», не сделав последней версией ничего."""
+        try:
+            previous_key = int(previous_version_id) if previous_version_id not in (None, '') else None
+        except (TypeError, ValueError):
+            previous_key = None
+        cursor.execute("""
+            SELECT c.id,
+                   NOT EXISTS (
+                       SELECT 1 FROM calls n
+                        WHERE n.operator_id = c.operator_id
+                          AND n.month = c.month
+                          AND n.phone_number = c.phone_number
+                          AND n.appeal_date IS NOT DISTINCT FROM c.appeal_date
+                          AND n.created_at > c.created_at
+                   ) AS is_latest
+              FROM calls c
+             WHERE c.evaluator_id = %s AND c.operator_id = %s AND c.month = %s
+               AND c.phone_number = %s
+               AND c.appeal_date IS NOT DISTINCT FROM %s::timestamp
+               AND c.score = %s
+               AND c.comment IS NOT DISTINCT FROM %s
+               AND c.is_draft = %s
+               AND c.previous_version_id IS NOT DISTINCT FROM %s::integer
+             ORDER BY c.id DESC
+             LIMIT 1
+        """, (evaluator_id, operator_id, month, phone_number, appeal_date, score, comment,
+              bool(is_draft), previous_key))
+        row = cursor.fetchone()
+        if row and row[1]:
+            return int(row[0])
+        raise CallEvaluationConflict(
+            "Такая оценка этого звонка уже есть в журнале, а после неё звонок переоценивали. "
+            "Обновите журнал и откройте последнюю версию оценки.")
+
     def add_call_evaluation(self,
                             evaluator_id,
                             operator_id,
@@ -526,13 +571,21 @@ class CallsMixin:
                             external_id=None,
                             imported_call_id=None,
                             c2d_snapshot_id=None,
-                            chat_quotes=None):
+                            chat_quotes=None,
+                            report=None):
         """
         Создаёт/обновляет запись в calls и, если возможно, помечает связанную запись в imported_calls как evaluated.
 
         c2d_snapshot_id/chat_quotes — оценка чата Chat2Desk (чат-менеджеры):
         ссылка на снапшот переписки и цитаты из неё.
+
+        report — необязательный dict: сюда пишется report['created'] = False, если точно
+        такая же оценка уже лежала последней версией и вернулся её id (повторное
+        «Отправить», повтор после обрыва связи). Вызывающему это знак не слать второе
+        уведомление. Та же оценка, но уже не последняя версия — CallEvaluationConflict.
         """
+        if isinstance(report, dict):
+            report['created'] = True
         month = month or datetime.now().strftime('%Y-%m')
         question_resolved = bool(question_resolved)
         resolved_first_contact = bool(resolved_first_contact) if question_resolved else None
@@ -790,26 +843,41 @@ class CallsMixin:
                     phone_number, month = ai_row[1], ai_row[2]
                     appeal_date = ai_row[3]
 
-            # Создаем новую запись (для новой оценки, переоценки или если нет черновика)
-            cursor.execute("""
-                INSERT INTO calls (
+            # Создаем новую запись (для новой оценки, переоценки или если нет черновика).
+            # Под точкой сохранения: повтор той же оценки (второе «Отправить», повтор после
+            # обрыва связи) упирается в уникальный ключ журнала, и транзакция должна это
+            # пережить, чтобы вернуть уже лежащую строку, а не «Internal server error».
+            cursor.execute("SAVEPOINT add_call_evaluation_insert")
+            try:
+                cursor.execute("""
+                    INSERT INTO calls (
+                        evaluator_id, operator_id, month, phone_number, score, comment,
+                        comment_visible_to_operator, question_resolved, resolved_first_contact,
+                        audio_path, is_draft, is_correction, previous_version_id,
+                        scores, criterion_comments, direction_id, appeal_date,
+                        c2d_snapshot_id, chat_quotes, call_end_party, imported_call_id
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                """, (
                     evaluator_id, operator_id, month, phone_number, score, comment,
-                    comment_visible_to_operator, question_resolved, resolved_first_contact,
+                    bool(comment_visible_to_operator), question_resolved, resolved_first_contact,
                     audio_path, is_draft, is_correction, previous_version_id,
-                    scores, criterion_comments, direction_id, appeal_date,
-                    c2d_snapshot_id, chat_quotes, call_end_party, imported_call_id
-                )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                RETURNING id
-            """, (
-                evaluator_id, operator_id, month, phone_number, score, comment,
-                bool(comment_visible_to_operator), question_resolved, resolved_first_contact,
-                audio_path, is_draft, is_correction, previous_version_id,
-                scores_json, criterion_comments_json, direction_id, appeal_date,
-                int(c2d_snapshot_id) if c2d_snapshot_id is not None else None,
-                chat_quotes_json, call_end_party, linked_imported_call_id
-            ))
+                    scores_json, criterion_comments_json, direction_id, appeal_date,
+                    int(c2d_snapshot_id) if c2d_snapshot_id is not None else None,
+                    chat_quotes_json, call_end_party, linked_imported_call_id
+                ))
+            except pg_errors.UniqueViolation:
+                cursor.execute("ROLLBACK TO SAVEPOINT add_call_evaluation_insert")
+                existing_id = self._repeated_call_evaluation_id(
+                    cursor, evaluator_id=evaluator_id, operator_id=operator_id, month=month,
+                    phone_number=phone_number, appeal_date=appeal_date, score=score,
+                    comment=comment, is_draft=is_draft, previous_version_id=previous_version_id)
+                if isinstance(report, dict):
+                    report['created'] = False
+                return existing_id
             call_id = cursor.fetchone()[0]
+            cursor.execute("RELEASE SAVEPOINT add_call_evaluation_insert")
 
             # Удаляем старый аудиофайл, если он был заменен — только ничей (см. выше).
             if old_audio_path and audio_path and old_audio_path != audio_path \
