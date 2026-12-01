@@ -56989,6 +56989,7 @@ try:
         avatar_url=_build_avatar_signed_url,
         headed_department_codes=_headed_department_codes,
         photo_storage={'bucket_name': _honor_board_photo_bucket, 'client': get_gcs_client},
+        department_code_of=_department_code_of_user,
     ))
     logging.info("«Доска почёта»: Blueprint подключён на /api/events/honor_board")
 except Exception:
@@ -58380,6 +58381,20 @@ def _personal_views_for(requester_id, role):
     return tuple(views) + tuple(DEPARTMENT_PERSONAL_EXTRA_VIEWS.get(code, {}).get(user_id, ()))
 
 
+def _honor_board_hidden_for(requester_id, role):
+    """Доска почёта человеку не показывается — то же правило, что у её ручек
+    (honor_board/routes.py: hidden_for), по своему отделу и возглавляемым."""
+    try:
+        from honor_board.routes import MANAGER_ROLES as honor_managers, hidden_for as honor_hidden_for
+        if role in honor_managers:
+            return False
+        return honor_hidden_for(role, _department_code_of_user(requester_id),
+                                _headed_department_codes(requester_id))
+    except Exception:  # noqa: BLE001 — колокол не роняем из-за одной строки
+        logging.exception('колокол: не удалось проверить доску почёта для %s', requester_id)
+        return False
+
+
 def _notifications_viewer_context(requester_id, requester):
     """Единый портрет зрителя для всех источников уведомлений.
 
@@ -58429,6 +58444,10 @@ def _notifications_viewer_context(requester_id, requester):
     # не открыт, тому колокол о нём молчит.
     if not _mail_section_open_for(requester_id, role):
         hidden_sources += ('mail',)
+    # «Доска почёта» отделу Тез КЦ не показывается (honor_board/routes.py:
+    # hidden_for) — и колокол не зовёт на неё.
+    if _honor_board_hidden_for(requester_id, role):
+        hidden_sources += ('honor_board',)
     # Личный набор разделов: источники, которые зовут только в скрытые разделы,
     # молчат — иначе бейдж висел бы над уведомлением, которое некуда открыть.
     personal_views = _personal_views_for(requester_id, role)

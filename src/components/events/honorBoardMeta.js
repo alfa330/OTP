@@ -105,6 +105,24 @@ export const managesHonorBoard = (user) => {
     return codes.some((code) => HONOR_HEAD_MANAGED_CODES.includes(code));
 };
 
+/* Отделу Тез КЦ доска не показывается — ни вкладки в «Ивентах», ни зова колокола
+   (владелец 01.12.2026: «закрой доступ к доске почёта в ивентах» Тез КЦ). Отдел —
+   свой или возглавляемый: у главы Тез КЦ две учётки. Тренер и супер-админ доску
+   ведут и видят всегда. То же правило на сервере — honor_board/routes.py: hidden_for. */
+export const HONOR_HIDDEN_DEPARTMENT_CODES = ['tez'];
+
+export const honorBoardHiddenFor = (user) => {
+    const role = String(user?.role || '').trim().toLowerCase().replace(/[\s-]/g, '_');
+    if (HONOR_MANAGER_ROLES.includes(role === 'superadmin' ? 'super_admin' : role)) return false;
+    const codes = [
+        user?.department_code, user?.departmentCode,
+        ...(Array.isArray(user?.headed_department_codes) ? user.headed_department_codes : []),
+        ...(Array.isArray(user?.headedDepartmentCodes) ? user.headedDepartmentCodes : []),
+        user?.headed_department_code, user?.headedDepartmentCode,
+    ].map((code) => String(code || '').trim().toLowerCase());
+    return codes.some((code) => HONOR_HIDDEN_DEPARTMENT_CODES.includes(code));
+};
+
 /* Какое направление показать после захода или зова колокола.
    wanted — направления, о которых звал колокол (вышли и не просмотрены):
    выбранное (своё) — если оно среди них, иначе первое из них с доской.

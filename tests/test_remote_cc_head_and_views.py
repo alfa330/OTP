@@ -1231,8 +1231,12 @@ class RemoteCcBellTests(unittest.TestCase):
             '_checkpoint_scope_for_requester': lambda requester_id, requester: {},
             '_can_manage_checkpoints': lambda requester_id, requester: False,
             '_shift_change_scope_for_requester': lambda requester_id, requester: {},
+            # «Доска почёта» прячется от Тез КЦ по отделу: настоящий помощник, отдел — из набора.
+            '_department_code_of_user': lambda requester_id: departments.get(requester_id) or '',
+            '_headed_department_codes': lambda requester_id: [],
+            'logging': logging,
         })
-        exec(_real('_notifications_viewer_context'), namespace)
+        exec(_real('_honor_board_hidden_for', '_notifications_viewer_context'), namespace)
         return namespace['_notifications_viewer_context'](requester_id, (requester_id, None, None, role))
 
     def test_operator_hears_only_about_his_three_sections(self):

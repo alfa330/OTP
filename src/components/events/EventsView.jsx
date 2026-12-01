@@ -5,6 +5,7 @@ import useIsMobileShell from '../common/useIsMobileShell';
 import useScreenBackGesture from '../common/useScreenBackGesture';
 import { IosSegmented } from '../ui/ios';
 import HonorBoard from './HonorBoard';
+import { honorBoardHiddenFor } from './honorBoardMeta';
 
 /* ──────────────────────────────────────────────────────────────────────
  * Раздел «Ивенты»: общедоступная лента постов с фото/видео, лайками и
@@ -545,7 +546,9 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
     const [likeBusy, setLikeBusy] = useState(() => new Set());
     // Зов колокола (focusRequest) открывает раздел сразу на доске почёта: без
     // кадра ленты и без того, чтобы рамка раздела расширялась на глазах.
-    const bellFocus = focusRequest?.tab === 'honor' && Number(focusRequest?.nonce) > 0 ? focusRequest : null;
+    // Тез КЦ доску почёта не видит (honorBoardHiddenFor): ни вкладки, ни зова колокола.
+    const honorHidden = honorBoardHiddenFor(user);
+    const bellFocus = !honorHidden && focusRequest?.tab === 'honor' && Number(focusRequest?.nonce) > 0 ? focusRequest : null;
     const [tab, setTab] = useState(() => (bellFocus ? 'honor' : 'feed'));
     // Доска монтируется при первом заходе и дальше живёт, как и лента: возврат
     // на вкладку не перезагружает ни то, ни другое.
@@ -810,20 +813,22 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
                 </div>
             </div>
 
-            <div>
-                <IosSegmented
-                    value={tab}
-                    options={EVENTS_TABS}
-                    onChange={switchTab}
-                    size="lg"
-                    stretch
-                    slide
-                    className="sm:inline-flex sm:w-auto"
-                    ariaLabel="Вкладки раздела «Ивенты»"
-                />
-            </div>
+            {!honorHidden && (
+                <div>
+                    <IosSegmented
+                        value={tab}
+                        options={EVENTS_TABS}
+                        onChange={switchTab}
+                        size="lg"
+                        stretch
+                        slide
+                        className="sm:inline-flex sm:w-auto"
+                        ariaLabel="Вкладки раздела «Ивенты»"
+                    />
+                </div>
+            )}
 
-            {honorMounted && (
+            {honorMounted && !honorHidden && (
                 <div hidden={tab !== 'honor'}>
                     <HonorBoard user={user} apiRoot={apiRoot} authHeaders={authHeaders} notify={notify} focus={honorFocus} />
                 </div>

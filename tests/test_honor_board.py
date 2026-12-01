@@ -85,7 +85,8 @@ class CatalogMirrorTests(unittest.TestCase):
             "mainTitle: m.MAIN_TITLE, mainReason: m.MAIN_REASON, mainIcon: m.MAIN_ICON, defaultIcon: m.DEFAULT_ICON,"
             "icons: m.HONOR_ICONS,"
             "limits: [m.NAME_MAX, m.TITLE_MAX, m.DESCRIPTION_MAX, m.MAX_NOMINATIONS],"
-            "managers: m.HONOR_MANAGER_ROLES, heads: m.HONOR_HEAD_MANAGED_CODES})))"
+            "managers: m.HONOR_MANAGER_ROLES, heads: m.HONOR_HEAD_MANAGED_CODES,"
+            "hidden: m.HONOR_HIDDEN_DEPARTMENT_CODES})))"
         )
         result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script],
                                 capture_output=True, text=True, encoding='utf-8', check=True)
@@ -93,6 +94,8 @@ class CatalogMirrorTests(unittest.TestCase):
         # Догадка фронта для первого кадра — то же правило «кто ведёт», что у сервера.
         self.assertEqual(sorted(front['managers']), sorted(honor_routes.MANAGER_ROLES))
         self.assertEqual(front['heads'], sorted(set(honor_routes.HEAD_MANAGED_DEPARTMENTS.values())))
+        # Кому доска не показывается — тот же список отделов, что у сервера.
+        self.assertEqual(sorted(front['hidden']), sorted(honor_routes.HIDDEN_DEPARTMENT_CODES))
         self.assertEqual(
             (front['main'], front['custom'], front['mainTitle'], front['mainReason'], front['mainIcon'],
              front['defaultIcon']),
@@ -689,6 +692,7 @@ class HonorBoardRoutesTests(unittest.TestCase):
             headed_department_codes=lambda user_id: HEADED.get(user_id, []),
             photo_storage={'bucket_name': lambda: 'stand-bucket', 'client': self.storage.client},
             today=lambda: TODAY,
+            department_code_of=lambda user_id: DEPARTMENT_CODES.get((PEOPLE.get(user_id) or {}).get('department_id'), ''),
         ))
         self.client = app.test_client()
 
@@ -732,6 +736,31 @@ class HonorBoardRoutesTests(unittest.TestCase):
                     self.assertEqual(self.upload(4, PhotoPrepareTests.image_bytes()).status_code, 403)
         self.assertEqual(self.store.boards, {})
         self.assertEqual(self.storage.blobs, {})
+
+    def test_tez_kc_does_not_see_board(self):
+        # Владелец 01.12.2026: «закрой доступ к доске почёта в ивентах» Тез КЦ —
+        # ни оператору и СВ отдела, ни главе (отдел по главе, роль admin). Тренер
+        # доску ведёт и видит, остальные отделы — как прежде.
+        people = {
+            40: {'name': 'Тезова Айгерим', 'role': 'operator', 'department_id': 40},
+            41: {'name': 'Тезов Нурлан', 'role': 'sv', 'department_id': 40},
+            42: {'name': 'Главова Тез', 'role': 'admin'},
+            43: {'name': 'Тренерова Тез', 'role': 'trainer', 'department_id': 40},
+        }
+        with mock.patch.dict(PEOPLE, people), mock.patch.dict(HEADED, {42: ['TEZ']}), \
+                mock.patch.dict(DEPARTMENT_CODES, {40: 'tez'}):
+            for user_id in (40, 41, 42):
+                self.as_user(user_id)
+                for response in (self.client.get('/api/events/honor_board'),
+                                 self.client.post('/api/events/honor_board/seen'),
+                                 self.client.get('/api/events/honor_board/edit?period=2026-10&department=op')):
+                    with self.subTest(user=user_id, path=response.request.path):
+                        self.assertEqual(response.status_code, 403)
+                        self.assertEqual(response.get_json()['code'], 'HONOR_HIDDEN')
+            for user_id in (43, 2, 3, 4, 10):
+                self.as_user(user_id)
+                with self.subTest(user=user_id):
+                    self.assertEqual(self.client.get('/api/events/honor_board').status_code, 200)
 
     def test_new_board_and_default_period(self):
         response = self.client.get('/api/events/honor_board')
@@ -1140,6 +1169,33 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(honor_routes.managed_departments('trainer', []), ('op', 'szov', 'front_office'))
         bot = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8-sig')
         self.assertIn('headed_department_codes=_headed_department_codes,', bot)
+
+    def test_tez_kc_hidden_rule(self):
+        # Тез КЦ доску не видит — свой отдел или возглавляемый; кто ведёт доску, видит всегда.
+        self.assertEqual(honor_routes.HIDDEN_DEPARTMENT_CODES, frozenset({'tez'}))
+        self.assertTrue(honor_routes.hidden_for('operator', 'tez'))
+        self.assertTrue(honor_routes.hidden_for('sv', ' TEZ '))
+        self.assertTrue(honor_routes.hidden_for('admin', 'op', ['tez']))
+        self.assertFalse(honor_routes.hidden_for('trainer', 'tez'))
+        self.assertFalse(honor_routes.hidden_for('super_admin', 'tez', ['tez']))
+        self.assertFalse(honor_routes.hidden_for('operator', 'op', ['szov']))
+        self.assertFalse(honor_routes.hidden_for('operator', None, None))
+        bot = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8-sig')
+        self.assertIn('department_code_of=_department_code_of_user,', bot)
+        # Колокол не зовёт на доску тех, кому она не показывается.
+        context = bot[bot.index('def _notifications_viewer_context('):]
+        context = context[:context.index("'hidden_sources': hidden_sources,")]
+        self.assertIn("if _honor_board_hidden_for(requester_id, role):\n        hidden_sources += ('honor_board',)",
+                      context)
+        helper = bot[bot.index('def _honor_board_hidden_for('):bot.index('def _notifications_viewer_context(')]
+        self.assertIn('_department_code_of_user(requester_id)', helper)
+        self.assertIn('_headed_department_codes(requester_id)', helper)
+        # Фронт: ни вкладок, ни доски, ни зова колокола.
+        events = (ROOT / 'src' / 'components' / 'events' / 'EventsView.jsx').read_text(encoding='utf-8')
+        self.assertIn('const honorHidden = honorBoardHiddenFor(user);', events)
+        self.assertIn("const bellFocus = !honorHidden && focusRequest?.tab === 'honor'", events)
+        self.assertIn('{!honorHidden && (\n                <div>\n                    <IosSegmented', events)
+        self.assertIn('{honorMounted && !honorHidden && (', events)
 
     def test_events_view_has_honor_tab_and_bell_focus(self):
         events = (ROOT / 'src' / 'components' / 'events' / 'EventsView.jsx').read_text(encoding='utf-8')

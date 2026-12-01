@@ -24,6 +24,12 @@
     смогут указать 2–4 профильные номинации для Фронт-офиса» (ТЗ, п. 2).
 Других руководителей ТЗ не называет — их здесь нет.
 
+КОМУ ДОСКА НЕ ПОКАЗЫВАЕТСЯ — отделу Тез КЦ (HIDDEN_DEPARTMENT_CODES): ни
+вкладки, ни ответа API, ни строки в колоколе (владелец 01.12.2026: «закрой
+доступ к доске почёта в ивентах» Тез КЦ). Отдел — свой или возглавляемый: у
+главы Тез КЦ две учётки. Кто ведёт доску (тренер, супер-админ), видит её всегда.
+То же правило на фронте — honorBoardHiddenFor (src/components/events/honorBoardMeta.js).
+
 ЧЕРНОВИК И ПУБЛИКАЦИЯ — honor_board/schema.py. Окно тренера сохраняет черновик
 само, по ходу ввода; сотрудники видят только опубликованное.
 
@@ -52,6 +58,8 @@ from .schema import schema_is_ready
 MANAGER_ROLES = frozenset({'trainer', 'super_admin'})
 # Направление доски → код отдела, глава которого ведёт это направление сам.
 HEAD_MANAGED_DEPARTMENTS = {'front_office': 'front_office'}
+# Отделы, которым доска не показывается (см. «КОМУ ДОСКА НЕ ПОКАЗЫВАЕТСЯ»).
+HIDDEN_DEPARTMENT_CODES = frozenset({'tez'})
 
 ALMATY = ZoneInfo('Asia/Almaty')
 PHOTO_FOLDER = 'HonorBoard'
@@ -66,6 +74,15 @@ def managed_departments(role, headed_codes=()):
         return catalog.DEPARTMENT_KEYS
     codes = {str(code or '').strip().lower() for code in headed_codes or ()}
     return tuple(key for key in catalog.DEPARTMENT_KEYS if HEAD_MANAGED_DEPARTMENTS.get(key) in codes)
+
+
+def hidden_for(role, own_code='', headed_codes=()):
+    """Доска почёта человеку не показывается: его отдел (свой или
+    возглавляемый) — в HIDDEN_DEPARTMENT_CODES, и доску он не ведёт."""
+    if role in MANAGER_ROLES:
+        return False
+    codes = {str(code or '').strip().lower() for code in (own_code, *(headed_codes or ()))}
+    return bool(codes & HIDDEN_DEPARTMENT_CODES)
 
 
 def _iso(value):
@@ -151,13 +168,15 @@ def board_state(department_key, draft, published, published_at):
 
 def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_response,
                                 resolve_requester, normalize_role, avatar_url=None,
-                                headed_department_codes=None, photo_storage=None, today=None):
+                                headed_department_codes=None, photo_storage=None, today=None,
+                                department_code_of=None):
     """avatar_url(bucket, blob) -> подписанная ссылка на фото или None: без
     него доска рисует инициалы. headed_department_codes(user_id) -> коды
     отделов, которые человек возглавляет: без него направление по главе отдела
     не выдаётся. photo_storage — {'bucket_name': () -> str, 'client': () ->
     клиент GCS}: без него фото для доски не загружаются (503). today() -> date
-    по Алматы (подменяют тесты)."""
+    по Алматы (подменяют тесты). department_code_of(user_id) -> код отдела
+    сотрудника: без него доска скрывается от отдела только по главе."""
 
     bp = Blueprint('honor_board', __name__, url_prefix='/api/events/honor_board')
     schema_ready_once = []
@@ -172,17 +191,27 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
         return False
 
     def _access(requester_id, requester):
+        """Направления, которые человек ведёт, или None — доска ему не показывается."""
         role = normalize_role(requester[3] if requester else None)
-        if role in MANAGER_ROLES or not headed_department_codes:
+        if role in MANAGER_ROLES:
             return managed_departments(role)
-        # Главу отдела узнаём до того, как ручка возьмёт своё соединение:
-        # помощник монолита ходит в базу сам, и два соединения на один запрос
+        # Главу отдела и отдел узнаём до того, как ручка возьмёт своё соединение:
+        # помощники монолита ходят в базу сами, и два соединения на один запрос
         # из общего пула брать незачем.
-        try:
-            headed = headed_department_codes(int(requester_id)) or ()
-        except Exception:  # noqa: BLE001 — без этого человек просто не ведёт доску
-            logging.exception('honor_board: не удалось узнать отделы главы %s', requester_id)
-            headed = ()
+        headed = ()
+        if headed_department_codes:
+            try:
+                headed = tuple(headed_department_codes(int(requester_id)) or ())
+            except Exception:  # noqa: BLE001 — без этого человек просто не ведёт доску
+                logging.exception('honor_board: не удалось узнать отделы главы %s', requester_id)
+        own_code = ''
+        if department_code_of:
+            try:
+                own_code = department_code_of(int(requester_id)) or ''
+            except Exception:  # noqa: BLE001
+                logging.exception('honor_board: не удалось узнать отдел %s', requester_id)
+        if hidden_for(role, own_code, headed):
+            return None
         return managed_departments(role, headed)
 
     def _not_ready(manage, access):
@@ -211,6 +240,8 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
                         message, status = error
                         return jsonify({"error": message}), status
                     access = _access(requester_id, requester)
+                    if access is None:
+                        return _hidden()
                     if manage and not access:
                         return _forbidden()
                     with db._get_cursor() as cursor:
@@ -226,6 +257,12 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
             return wrapper
 
         return decorator
+
+    def _hidden():
+        return jsonify({
+            "error": "Доска почёта вашему отделу недоступна",
+            "code": "HONOR_HIDDEN",
+        }), 403
 
     def _forbidden():
         return jsonify({

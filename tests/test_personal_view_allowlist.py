@@ -348,7 +348,7 @@ class BellTests(unittest.TestCase):
                 self.assertRegex(app, r"view === ['\"]%s['\"]" % view, (name, view))
 
     def _viewer(self, requester_id, role, *, can_see_tasks=False, heads=(), allowlist=None, payments_open=True,
-                mail_open=True):
+                mail_open=True, department_code='analytik', headed_codes=()):
         """Настоящий _notifications_viewer_context с подставленными соседями.
 
         payments_open — открыт ли человеку раздел «Оплата счетов»: у него свой
@@ -366,7 +366,13 @@ class BellTests(unittest.TestCase):
             '_checkpoint_scope_for_requester': lambda requester_id, requester: {},
             '_can_manage_checkpoints': lambda requester_id, requester: False,
             '_shift_change_scope_for_requester': lambda requester_id, requester: {},
+            # «Доска почёта» отделу Тез КЦ не показывается: настоящий помощник,
+            # отдел и главенство — подставные.
+            '_department_code_of_user': lambda requester_id: department_code,
+            '_headed_department_codes': lambda requester_id: list(headed_codes),
+            'logging': logging,
         })
+        exec(_function_source('_honor_board_hidden_for'), namespace)
         exec(_function_source('_notifications_viewer_context'), namespace)
         return namespace['_notifications_viewer_context'](requester_id, (requester_id, None, None, role))
 
@@ -475,6 +481,18 @@ class BellTests(unittest.TestCase):
             self.assertEqual(self._viewer(ANALYST_ID, role, can_see_tasks=True)['hidden_sources'], (), role)
         self.assertEqual(self._viewer(ANALYST_ID, 'operator', can_see_tasks=True,
                                       heads={ANALYST_ID})['hidden_sources'], ())
+
+    def test_bell_is_silent_about_honor_board_for_tez_kc(self):
+        # Владелец 01.12.2026: доска почёта отделу Тез КЦ не показывается —
+        # колокол о ней молчит у сотрудника отдела и у главы (две учётки).
+        self.assertIn('honor_board', self._viewer(
+            ANALYST_ID + 1, 'operator', can_see_tasks=True, department_code='tez')['hidden_sources'])
+        self.assertIn('honor_board', self._viewer(
+            229, 'admin', can_see_tasks=True, department_code='', headed_codes=('tez',))['hidden_sources'])
+        # Тренер и супер-админ доску ведут — им колокол о ней звонит.
+        for role in ('trainer', 'super_admin'):
+            self.assertEqual(self._viewer(ANALYST_ID + 1, role, can_see_tasks=True,
+                                          department_code='tez')['hidden_sources'], (), role)
 
 
 class FrontendWiringTests(unittest.TestCase):

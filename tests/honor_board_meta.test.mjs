@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import {
     CUSTOM_NOMINATION, HONOR_DEPARTMENTS, HONOR_TONES, MAIN_NOMINATION, MAIN_TONE, MAX_NOMINATIONS, blankEntry,
     boardPlace, defaultDepartmentKey, entryHasContent, entryPhoto, filterPeople, formatMoment, honorDisplayName,
-    initialsOf, isPeriodKey, managesHonorBoard, nominationMeta, nominationSlotsLeft, periodLabel, periodPhrase,
+    honorBoardHiddenFor, initialsOf, isPeriodKey, managesHonorBoard, nominationMeta, nominationSlotsLeft, periodLabel, periodPhrase,
     boardLayout, pickDepartment, publishIssues, serializeEntries, sortPeople, splitBoard, tileLayout, toneOf,
 } from '../src/components/events/honorBoardMeta.js';
 
@@ -318,4 +318,16 @@ test('одна-две свои номинации — одним рядом с �
     const alone = boardLayout(1240, 0, { viewport: 900 });
     assert.equal(alone.inline, false);
     assert.ok(Math.abs(alone.boardWidth - (alone.tileWidth * 3 + 40)) < 0.001);
+});
+
+test('Тез КЦ доску почёта не видит — свой отдел или возглавляемый; тренер и супер-админ видят', () => {
+    assert.equal(honorBoardHiddenFor({ role: 'operator', department_code: 'tez' }), true);
+    assert.equal(honorBoardHiddenFor({ role: 'sv', departmentCode: ' TEZ ' }), true);
+    assert.equal(honorBoardHiddenFor({ role: 'admin', department_code: 'op', headed_department_codes: ['tez'] }), true);
+    assert.equal(honorBoardHiddenFor({ role: 'admin', headed_department_code: 'tez' }), true);
+    assert.equal(honorBoardHiddenFor({ role: 'trainer', department_code: 'tez' }), false);
+    assert.equal(honorBoardHiddenFor({ role: 'superadmin', department_code: 'tez' }), false);
+    assert.equal(honorBoardHiddenFor({ role: 'operator', department_code: 'szov' }), false);
+    assert.equal(honorBoardHiddenFor({ role: 'admin', headed_department_codes: ['front_office'] }), false);
+    assert.equal(honorBoardHiddenFor(null), false);
 });
