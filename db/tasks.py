@@ -537,6 +537,76 @@ class TasksMixin:
             raise ValueError("PROJECT_NOT_FOUND")
         return int(row[0]), row[1]
 
+    def _move_tasks_to_board_tx(self, cursor, board_code, people_ids, last_task_id, keep_codes=()):
+        """Задачи людей — на доску board_code, с новыми номерами по дате создания.
+
+        Разовый перенос (task_projects.DEV_BOARD_MOVE_*, владелец 01.12.2026): задачи
+        с номером не больше last_task_id, где в составе исполнителей есть кто-то из
+        people_ids, — любого статуса, без доски и с чужих досок, кроме досок keep_codes
+        и самой board_code. Номера выдаются подряд от next_number доски одним
+        UPDATE … RETURNING, как в _take_task_project_number_tx: строка доски под замком,
+        и задача, поставленная на неё в ту же секунду, номер не разделит. Дальше — как
+        перенос в edit_task: прежний ключ задачи с другой доски уходит в task_key_aliases
+        (старые ссылки открывают её), раздел той доски снимается. updated_at не трогаем:
+        свежее время правки сожгло бы исполнителям отметки «просмотрено» в «Ждут вас»;
+        Telegram отсюда не уходит. Исполнителей с доской не сверяем — как при любой
+        правке, сверяются только новые в составе, а состав здесь прежний.
+
+        Доски нет (стенд, CI) — ничего не делает. Возвращает [(task_id, прежний ключ
+        или None, новый ключ)] по порядку номеров.
+        """
+        cursor.execute("SELECT id, code FROM task_projects WHERE code = %s", (str(board_code),))
+        board = cursor.fetchone()
+        if not board:
+            return []
+        board_id, board_code = int(board[0]), board[1]
+        cursor.execute("""
+            SELECT t.id, t.project_id, t.project_number, p.code
+              FROM tasks t
+              LEFT JOIN task_projects p ON p.id = t.project_id
+             WHERE t.id <= %s
+               AND EXISTS (SELECT 1 FROM task_assignees ta
+                            WHERE ta.task_id = t.id AND ta.user_id = ANY(%s::int[]))
+               AND t.project_id IS DISTINCT FROM %s
+               AND (p.code IS NULL OR NOT (p.code = ANY(%s::text[])))
+             ORDER BY t.created_at, t.id
+               FOR UPDATE OF t
+        """, (int(last_task_id), [int(person_id) for person_id in people_ids], board_id,
+              [str(code) for code in keep_codes]))
+        rows = cursor.fetchall()
+        if not rows:
+            return []
+        cursor.execute("""
+            UPDATE task_projects
+               SET next_number = next_number + %s
+             WHERE id = %s
+         RETURNING next_number - %s
+        """, (len(rows), board_id, len(rows)))
+        first_number = int(cursor.fetchone()[0])
+        task_ids = [int(row[0]) for row in rows]
+        numbers = list(range(first_number, first_number + len(rows)))
+        cursor.execute("""
+            UPDATE tasks t
+               SET project_id = %s,
+                   project_number = moved.number,
+                   section_id = NULL
+              FROM unnest(%s::int[], %s::int[]) AS moved(task_id, number)
+             WHERE t.id = moved.task_id
+        """, (board_id, task_ids, numbers))
+        aliases = [(row[3], int(row[2]), int(row[0]), int(row[1]))
+                   for row in rows if row[3] and row[2] is not None]
+        if aliases:
+            cursor.execute("""
+                INSERT INTO task_key_aliases (code, number, task_id, project_id)
+                SELECT * FROM unnest(%s::varchar[], %s::int[], %s::int[], %s::int[])
+                ON CONFLICT (code, number) DO NOTHING
+            """, tuple([alias[index] for alias in aliases] for index in range(4)))
+        return [
+            (task_id, task_projects.format_task_key(row[3], row[2]),
+             task_projects.format_task_key(board_code, number))
+            for task_id, number, row in zip(task_ids, numbers, rows)
+        ]
+
     def _task_section_people_ids_tx(self, cursor, user_ids):
         """Кому из перечисленных открыт раздел «Задачи» (_TASK_SECTION_PEOPLE_SQL), без уволенных."""
         ids = [int(item) for item in (user_ids or [])]

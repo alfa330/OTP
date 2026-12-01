@@ -3837,6 +3837,36 @@ class SchemaMixin:
                  ORDER BY seed.ord
                 ON CONFLICT (code) DO NOTHING;
             """, tuple(seed_params))
+            # Разовый перенос задач двух разработчиков на доску IC (владелец 01.12.2026,
+            # task_projects.DEV_BOARD_MOVE_*). Под своим SAVEPOINT вместе со строкой
+            # app_one_time_jobs: сбой переноса не роняет старт, а строка откатывается с
+            # ним — следующий старт попробует снова. Конфликт блокировок (задачу правят
+            # в эту секунду) — как у DDL: вся миграция повторяется (_init_db_with_retry).
+            try:
+                cursor.execute("SAVEPOINT sp_tasks_dev_board_move")
+                cursor.execute("""
+                    INSERT INTO app_one_time_jobs (job_key) VALUES (%s)
+                    ON CONFLICT (job_key) DO NOTHING RETURNING job_key
+                """, (task_projects.DEV_BOARD_MOVE_JOB_KEY,))
+                if cursor.fetchone():
+                    moved = self._move_tasks_to_board_tx(
+                        cursor,
+                        task_projects.DEV_BOARD_CODE,
+                        task_projects.DEV_BOARD_MOVE_PEOPLE_IDS,
+                        task_projects.DEV_BOARD_MOVE_LAST_TASK_ID,
+                        task_projects.DEV_BOARD_MOVE_KEEP_CODES,
+                    )
+                    if moved:
+                        logging.info(
+                            "Задачи разработчиков перенесены на доску %s: %s шт., %s…%s",
+                            task_projects.DEV_BOARD_CODE, len(moved), moved[0][2], moved[-1][2],
+                        )
+                cursor.execute("RELEASE SAVEPOINT sp_tasks_dev_board_move")
+            except Exception as exc:
+                if _is_schema_lock_conflict(exc):
+                    raise
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_tasks_dev_board_move")
+                logging.error("tasks dev board move skipped: %s", exc, exc_info=True)
 
             # Отметка «уведомление просмотрено»: гасит счётчик «ждут вас», но не задачу.
             # Ключ — пользователь+задача; kind и seen_at нужны, чтобы отметка сгорала,
