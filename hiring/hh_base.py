@@ -549,6 +549,10 @@ _PERSONAL = re.compile(
     r'возраст|моложе|старше|пенсионер|женщин|мужчин|девушк|\bпарн[иеяю]|\bпол(?:а|у|ом)?\b|гендер|национальност|этническ'
     r'|расов|религи|вероисповед|семейн\w*\s+положени|замужем|женат|беремен|декрет|внешн\w*\s+вид|внешност|привлекательн'
     r'|инвалидн|состояни\w*\s+здоровь|\bфото\b', re.IGNORECASE)
+# Верхний предел стажа у признака «не подходит» («стаж больше 4 лет — не подходит») — скрытый возраст: тоже не проходит.
+# Нижний предел («опыт от года») и «подходит» с годами — о деле, их не трогаем.
+_EXPERIENCE_CAP = re.compile(r'(?:стаж|опыт)\w*\D{0,40}?(?:более|больше|свыше)\s+\d+\s*(?:лет|года|год)\b'
+                             r'|(?:стаж|опыт)\w*\D{0,40}?\d+\s*(?:лет|года|год)\s+и\s+(?:более|больше|выше)', re.IGNORECASE)
 
 
 class FeedbackError(ValueError):
@@ -602,9 +606,10 @@ def _rating_score(row):
 
 
 def pick_examples(rows, limit=LEARN_EXAMPLES):
-    """Отметки для дообучения, rows — свежие сверху. Сначала ошибки бота: высокий балл, а «не подходит» (с причиной —
-    первыми), и низкий, а «подходит»; потом верные отборы для сравнения и отказы с причиной ниже порога. Каждой группе —
-    своя доля; недобранное добирается остатком в том же порядке."""
+    """Отметки для дообучения, rows — свежие сверху. Ошибки бота: высокий балл, а «не подходит» (с причиной — первыми),
+    и низкий, а «подходит»; для сравнения — верные отборы и отказы с причиной ниже порога. Каждой группе — своя доля;
+    недобор одной группы добирается из остальных по кругу — по одной: иначе при отказах без причин (до IC-5) ИИ видел бы
+    почти одни «не подходит» и сравнивать было бы не с чем. Порядок в ответе — ошибки, затем сравнение."""
     rows = [row for row in rows or [] if row.get('rating') in RATINGS]
     false_pos = sorted((row for row in rows if row['rating'] == 'unfit' and _rating_score(row) >= SELECTED_MIN),
                        key=lambda row: (not _explained(row), -_rating_score(row)))
@@ -612,20 +617,17 @@ def pick_examples(rows, limit=LEARN_EXAMPLES):
                        key=_rating_score)
     true_pos = [row for row in rows if row['rating'] == 'fit' and _rating_score(row) >= SELECTED_MIN]
     true_neg = [row for row in rows if row['rating'] == 'unfit' and _rating_score(row) < SELECTED_MIN and _explained(row)]
-    groups = [(false_pos, 14), (false_neg, 6), (true_pos, 10), (true_neg, 10)]
-    picked, used = [], set()
-    for group, share in groups:
-        for row in group[:share]:
-            picked.append(row)
-            used.add(id(row))
-    for group, _share in groups:
-        for row in group:
-            if len(picked) >= limit:
-                break
-            if id(row) not in used:
-                picked.append(row)
-                used.add(id(row))
-    return picked[:limit]
+    groups = [false_pos, false_neg, true_pos, true_neg]
+    taken = [min(len(group), share) for group, share in zip(groups, (14, 6, 10, 10))]
+    while sum(taken) < limit:
+        grew = False
+        for index in (0, 2, 1, 3):          # по кругу: ошибка, верный отбор, недооценённый, отказ с причиной
+            if sum(taken) < limit and taken[index] < len(groups[index]):
+                taken[index] += 1
+                grew = True
+        if not grew:
+            break
+    return [row for group, count in zip(groups, taken) for row in group[:count]]
 
 
 def example_text(number, row):
@@ -653,6 +655,8 @@ def clean_lessons(raw, blocked=()):
             continue
         text = _text(item.get('text'), LESSON_MAX)
         if not text or len(text) < 8 or _PERSONAL.search(text):
+            continue
+        if item['kind'] == 'unfit' and _EXPERIENCE_CAP.search(text):
             continue
         key = _lesson_key(text)
         if not key or key in seen or key in blocked_keys:

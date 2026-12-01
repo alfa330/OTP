@@ -1278,6 +1278,14 @@ class HhBaseTests(unittest.TestCase):
             {'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 4},
             {'kind': 'fit', 'text': 'Старший оператор колл-центра — подходит', 'support': 2},
             {'kind': 'fit', 'text': 'Опыт продаж по телефону — подходит', 'support': 0}])
+        # Верхний предел стажа у «не подходит» — скрытый возраст; нижний предел и «подходит» с годами — о деле.
+        capped = hh_base.clean_lessons([
+            {'kind': 'unfit', 'text': 'Общий стаж работы более 4 лет — не подходит', 'support': 7},
+            {'kind': 'unfit', 'text': 'Опыт работы 5 лет и больше в продажах — не подходит', 'support': 3},
+            {'kind': 'unfit', 'text': 'Нет опыта работы с клиентами от 1 года — не подходит', 'support': 3},
+            {'kind': 'fit', 'text': 'Опыт продаж по телефону более 2 лет — подходит', 'support': 3}])
+        self.assertEqual([item['text'] for item in capped], ['Нет опыта работы с клиентами от 1 года — не подходит',
+                                                            'Опыт продаж по телефону более 2 лет — подходит'])
         many = [{'kind': 'unfit', 'text': 'Правило номер %d про опыт' % n, 'support': 2} for n in range(15)]
         self.assertEqual(len(hh_base.clean_lessons(many)), hh_base.LESSONS_MAX)
         kept, removed = hh_base.without_lesson(cleaned, ' нет опыта работы с клиентами — не подходит ')
@@ -1297,10 +1305,16 @@ class HhBaseTests(unittest.TestCase):
         ids = [row['id'] for row in picked]
         self.assertEqual(len(picked), hh_base.LEARN_EXAMPLES)
         self.assertEqual(ids[0], 21)                                    # ошибка бота с причиной — первой
-        self.assertEqual(ids[14:17], [30, 31, 32])                      # недооценённые — по возрастанию балла
-        self.assertEqual(ids[17:27], list(range(40, 50)))               # верные отборы — свежие
+        # Недобор недооценённых (их 3 из 6) — по кругу: ошибкам, верным отборам и отказам с причиной по одной.
+        self.assertEqual(ids[15:18], [30, 31, 32])                      # недооценённые — по возрастанию балла
+        self.assertEqual(ids[18:29], list(range(40, 51)))               # верные отборы — свежие
+        self.assertEqual(len(ids[29:]), 11)                             # отказы с причиной ниже порога
         self.assertNotIn(80, ids)                                       # отказ ниже порога без причины — не пример
         self.assertEqual(len(set(ids)), len(ids))
+        # До IC-5 причин нет: ошибок много — верных отборов почти столько же (доли 14 и 10, добор по одной), а не 10.
+        legacy = [rated(n, 'unfit', 90) for n in range(100, 160)] + [rated(n, 'fit', 85) for n in range(200, 260)]
+        groups = [row['rating'] for row in hh_base.pick_examples(legacy)]
+        self.assertEqual((groups.count('unfit'), groups.count('fit')), (22, 18))
         small = hh_base.pick_examples([rated(1, 'fit', 85), rated(2, 'unfit', 90), rated(3, 'maybe', 50)])
         self.assertEqual([row['id'] for row in small], [2, 1])
 
