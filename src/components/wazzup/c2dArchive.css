@@ -1,0 +1,574 @@
+/* «Чаты ОП» → «Архив Chat2Desk».
+ *
+ * Устройство — как в Chat2Desk (владелец 01.12.2026: «сделай все в стиле чат2деска как было до
+ * этого, с иконкой таксопарка»): диалоги слева, голубое поле переписки с полосами «Обращение
+ * начато / завершено», «Карточка клиента» справа. Оформление — iCORE (там же, позже: «теперь
+ * немного переведи его в стиль айкора и сделай более плавные переходы»): системный шрифт SF,
+ * скругления и поля как у iosInput, мягкие пузыри с «хвостиком», капсулы вместо полос во всю
+ * ширину, голубое поле посветлее; переходы — кривой анимаций портала (0.16, 1, 0.3, 1).
+ *
+ * Свои классы c2d-*, а не цветовые утилиты Tailwind: темы чата раздела («Ночь», «Роза»,
+ * «Вишня») генерируются из утилит всех файлов wazzup/ и перекрасили бы архив вразнобой. Тёмный
+ * режим портала и тема «Ночь» — ниже, своими значениями тех же переменных. */
+
+.c2d-archive {
+    --c2d-ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --c2d-accent: #2563eb;
+    --c2d-accent-soft: #eff6ff;
+    --c2d-accent-ring: rgba(59, 130, 246, 0.55);
+    --c2d-text: #0f172a;
+    --c2d-text-2: #334155;
+    --c2d-muted: #64748b;
+    --c2d-faint: #94a3b8;
+    --c2d-line: #e2e8f0;
+    --c2d-panel: #ffffff;
+    --c2d-field: #f1f5f9;
+    --c2d-field-hover: #e2e8f0;
+    --c2d-chat: linear-gradient(180deg, #eef5fd 0%, #e4eefa 100%);
+    --c2d-in: #ffffff;
+    --c2d-in-ring: rgba(226, 232, 240, 0.9);
+    --c2d-out: #dbeafe;
+    --c2d-note: #faf7ef;
+    --c2d-note-line: #e9e3d5;
+    --c2d-pill: rgba(255, 255, 255, 0.78);
+    --c2d-pill-text: #475569;
+    --c2d-band-line: rgba(100, 140, 190, 0.28);
+    --c2d-row-hover: #f8fafc;
+    --c2d-row-on: #eaf2ff;
+    --c2d-row-on-text: #1d4ed8;
+    --c2d-avatar: #e2e8f0;
+    --c2d-avatar-icon: #64748b;
+    --c2d-operator: #dbeafe;
+    --c2d-operator-icon: #2563eb;
+    --c2d-mark: #fde68a;
+    --c2d-current: rgba(245, 158, 11, 0.55);
+    --c2d-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
+    border-top: 1px solid var(--c2d-line);
+    background: var(--c2d-panel);
+    color: var(--c2d-text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.45;
+}
+.c2d-archive button { font: inherit; color: inherit; }
+/* Рамка фокуса — одна. У полей ввода её рисует само поле (скруглённое кольцо через
+   :focus-within), у портальных пикеров и сегментов — их собственная; общее правило
+   «:focus-visible для всего архива» давало второй, прямоугольный контур вокруг <input>
+   (владелец 01.12.2026: «так же исправь данное выделение»). */
+.c2d-archive input:focus, .c2d-archive input:focus-visible { outline: none; }
+.c2d-row:focus-visible, .c2d-tool:focus-visible, .c2d-reset:focus-visible, .c2d-req:focus-visible,
+.c2d-photo:focus-visible, .c2d-file:focus-visible, .c2d-place:focus-visible, .c2d-link:focus-visible,
+.c2d-field-clear:focus-visible, .c2d-text a:focus-visible, .c2d-card-grid dd a:focus-visible {
+    outline: 2px solid var(--c2d-accent-ring);
+    outline-offset: 2px;
+}
+.c2d-scroll { overflow-y: auto; scrollbar-width: thin; scrollbar-color: rgba(100, 116, 139, 0.35) transparent; }
+.c2d-scroll::-webkit-scrollbar { width: 6px; }
+.c2d-scroll::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.35); border-radius: 3px; }
+
+/* ── фильтры: на виду ────────────────────────────────────────────────────── */
+.c2d-filterbar {
+    display: flex;
+    flex: 0 0 auto;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 12px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--c2d-line);
+    background: var(--c2d-panel);
+}
+.c2d-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 8px 0 12px;
+    border-radius: 12px;
+    background: var(--c2d-field);
+    color: var(--c2d-faint);
+    transition: background-color 0.18s ease, box-shadow 0.18s ease;
+}
+.c2d-field:focus-within { background: var(--c2d-panel); box-shadow: 0 0 0 2px var(--c2d-accent-ring); }
+.c2d-field input { flex: 1 1 auto; min-width: 0; border: 0; outline: none; background: none; color: var(--c2d-text); font: inherit; }
+.c2d-field input::placeholder { color: var(--c2d-faint); }
+.c2d-field input::-webkit-search-cancel-button { display: none; }
+.c2d-field-search { flex: 1 1 300px; max-width: 440px; }
+.c2d-field-clear {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(100, 116, 139, 0.14);
+    color: var(--c2d-muted) !important;
+    cursor: pointer;
+    transition: background-color 0.15s ease;
+}
+.c2d-field-clear:hover { background: rgba(100, 116, 139, 0.24); }
+.c2d-reset {
+    margin-left: auto;
+    padding: 7px 12px;
+    border: 0;
+    border-radius: 12px;
+    background: none;
+    color: var(--c2d-accent) !important;
+    cursor: pointer;
+    font-weight: 600;
+    transition: background-color 0.15s ease, transform 0.15s ease;
+}
+.c2d-reset:hover { background: var(--c2d-accent-soft); }
+.c2d-reset:active { transform: scale(0.98); }
+/* Быстрые периоды: на узком экране прокручиваются вбок, а не вылезают за край. */
+.c2d-periods { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
+.c2d-periods::-webkit-scrollbar { display: none; }
+.c2d-seg-count { margin-left: 5px; color: var(--c2d-faint); font-size: 11.5px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.c2d-count { flex: 0 0 auto; color: var(--c2d-faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+.c2d-park-select { width: 270px; }
+/* Подпись парка в CustomSelect: иконка и название. Список рисуется в портале — вне
+   .c2d-archive, поэтому у переменных здесь есть значения по умолчанию. */
+.c2d-opt { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.c2d-opt-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c2d-park-all {
+    display: grid;
+    flex: 0 0 18px;
+    place-items: center;
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    background: var(--c2d-avatar, #e2e8f0);
+    color: var(--c2d-muted, #64748b);
+    font-size: 7px;
+    font-weight: 700;
+}
+.c2d-panes { position: relative; display: flex; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+
+/* ── список диалогов ─────────────────────────────────────────────────────── */
+.c2d-list {
+    display: flex;
+    flex: 0 0 340px;
+    flex-direction: column;
+    width: 340px;
+    min-height: 0;
+    border-right: 1px solid var(--c2d-line);
+    background: var(--c2d-panel);
+}
+.c2d-found { padding: 10px 16px 6px; color: var(--c2d-muted); font-size: 12px; }
+.c2d-rows { flex: 1 1 auto; min-height: 0; padding: 0 8px 8px; }
+.c2d-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    margin-top: 2px;
+    padding: 10px;
+    border: 0;
+    border-radius: 14px;
+    background: none;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.15s ease, transform 0.15s ease;
+    animation: c2d-fade 0.22s var(--c2d-ease) backwards;
+}
+.c2d-row:hover { background: var(--c2d-row-hover); }
+.c2d-row:active { transform: scale(0.99); }
+.c2d-row.is-active { background: var(--c2d-row-on); }
+.c2d-row.is-active .c2d-row-name { color: var(--c2d-row-on-text); }
+.c2d-row-main { display: flex; flex: 1 1 auto; flex-direction: column; gap: 2px; min-width: 0; }
+.c2d-row-top, .c2d-row-bottom { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.c2d-row-name { flex: 1 1 auto; min-width: 0; overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; transition: color 0.15s ease; }
+.c2d-row-icons { display: flex; flex: 0 0 auto; align-items: center; gap: 4px; }
+.c2d-row-text { overflow: hidden; color: var(--c2d-text-2); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+/* Найденное сообщение — две строки, чтобы было видно, что нашлось. */
+.c2d-row-text.is-hit { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; }
+.c2d-row-bottom { justify-content: space-between; color: var(--c2d-muted); font-size: 12px; }
+.c2d-row-park { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c2d-row-time { flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+.c2d-mark { padding: 0 1px; border-radius: 3px; background: var(--c2d-mark); color: inherit; }
+.c2d-list-note { display: flex; align-items: center; justify-content: center; gap: 8px; padding: 18px 12px; color: var(--c2d-muted); text-align: center; }
+.c2d-link { border: 0; background: none; color: var(--c2d-accent) !important; cursor: pointer; font-weight: 600; padding: 0; }
+.c2d-sentinel { height: 40px; }
+
+/* ── аватары и значки ────────────────────────────────────────────────────── */
+.c2d-avatar {
+    display: grid;
+    flex: 0 0 40px;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    background: var(--c2d-avatar);
+    color: var(--c2d-avatar-icon);
+}
+.c2d-avatar.is-small { flex-basis: 30px; width: 30px; height: 30px; }
+.c2d-avatar.is-operator { background: var(--c2d-operator); color: var(--c2d-operator-icon); }
+.c2d-messenger { display: grid; flex: 0 0 auto; place-items: center; border-radius: 50%; color: #fff; }
+.c2d-messenger.is-whatsapp { background: #25d366; }
+.c2d-messenger.is-telegram { background: #2aabee; }
+.c2d-messenger.is-other { background: #94a3b8; }
+.c2d-park {
+    position: relative;
+    display: grid;
+    flex: 0 0 auto;
+    place-items: center;
+    overflow: hidden;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: inset 0 0 0 1px rgba(15, 23, 42, 0.08);
+    color: #fff;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1;
+}
+.c2d-park img { width: 100%; height: 100%; object-fit: cover; }
+
+/* ── переписка ───────────────────────────────────────────────────────────── */
+.c2d-chat { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; background: var(--c2d-chat); }
+.c2d-head {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex: 0 0 58px;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    padding: 0 12px 0 16px;
+    border-bottom: 1px solid var(--c2d-line);
+    background: color-mix(in srgb, var(--c2d-panel) 86%, transparent);
+    backdrop-filter: saturate(180%) blur(14px);
+    -webkit-backdrop-filter: saturate(180%) blur(14px);
+}
+.c2d-head-title { display: flex; flex-direction: column; min-width: 0; }
+.c2d-head-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 15px; font-weight: 600; }
+.c2d-head-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.c2d-head-sub { display: flex; align-items: center; gap: 6px; overflow: hidden; color: var(--c2d-muted); font-size: 12px; white-space: nowrap; }
+.c2d-head-tools { display: flex; flex: 0 0 auto; align-items: center; gap: 2px; margin-left: auto; }
+.c2d-tool {
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border: 0;
+    border-radius: 12px;
+    background: none;
+    color: var(--c2d-muted) !important;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.15s ease;
+}
+.c2d-tool:hover { background: var(--c2d-field); color: var(--c2d-text) !important; }
+.c2d-tool:active { transform: scale(0.95); }
+.c2d-tool.is-on { background: var(--c2d-row-on); color: var(--c2d-row-on-text) !important; }
+.c2d-tool:disabled { opacity: 0.35; cursor: default; transform: none; }
+.c2d-tool.is-small { width: 28px; height: 28px; border-radius: 9px; }
+.c2d-back { display: none; color: var(--c2d-accent) !important; }
+.c2d-find { display: flex; align-items: center; gap: 2px; margin-right: 4px; animation: c2d-pop 0.2s var(--c2d-ease) backwards; }
+.c2d-find input {
+    width: 190px;
+    height: 32px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 10px;
+    background: var(--c2d-field);
+    color: var(--c2d-text);
+    font: inherit;
+    outline: none;
+    transition: background-color 0.18s ease, box-shadow 0.18s ease;
+}
+.c2d-find input:focus { background: var(--c2d-panel); box-shadow: 0 0 0 2px var(--c2d-accent-ring); }
+.c2d-find-count { min-width: 56px; color: var(--c2d-muted); font-size: 12px; text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.c2d-feed { position: relative; flex: 1 1 auto; min-height: 0; }
+/* Новый диалог проявляется, а не появляется рывком. */
+.c2d-feed-inner { padding: 12px 0 20px; animation: c2d-rise 0.26s var(--c2d-ease) backwards; }
+.c2d-day { display: flex; justify-content: center; padding: 10px 0 4px; }
+.c2d-day span {
+    padding: 3px 11px;
+    border-radius: 999px;
+    background: var(--c2d-pill);
+    color: var(--c2d-pill-text);
+    font-size: 11.5px;
+    font-weight: 600;
+    box-shadow: var(--c2d-shadow);
+    backdrop-filter: blur(8px);
+}
+/* «Обращение начато / завершено» — капсула между тонкими линиями. */
+.c2d-band {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 10px 0;
+    padding: 0 22px;
+    color: var(--c2d-pill-text);
+    font-size: 11.5px;
+}
+.c2d-band::before, .c2d-band::after { flex: 1 1 auto; height: 1px; background: var(--c2d-band-line); content: ""; }
+.c2d-band-pill { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 3px 12px; border-radius: 999px; background: var(--c2d-pill); box-shadow: var(--c2d-shadow); font-weight: 500; white-space: nowrap; }
+.c2d-band-tags { color: var(--c2d-accent); font-size: 11px; font-weight: 500; }
+.c2d-msg { display: flex; align-items: flex-end; gap: 8px; padding: 3px 20px; }
+.c2d-msg.is-out { justify-content: flex-end; }
+.c2d-bubble {
+    max-width: min(64%, 660px);
+    padding: 8px 12px 5px;
+    border-radius: 18px 18px 18px 6px;
+    background: var(--c2d-in);
+    box-shadow: 0 0 0 1px var(--c2d-in-ring), var(--c2d-shadow);
+    color: var(--c2d-text);
+    overflow-wrap: anywhere;
+    transition: box-shadow 0.3s ease;
+}
+.c2d-msg.is-out .c2d-bubble { border-radius: 18px 18px 6px 18px; background: var(--c2d-out); box-shadow: var(--c2d-shadow); }
+.c2d-msg.is-note .c2d-bubble { border-radius: 16px; background: var(--c2d-note); box-shadow: 0 0 0 1px var(--c2d-note-line); }
+.c2d-msg.is-current .c2d-bubble, .c2d-system.is-current .c2d-system-bubble {
+    box-shadow: 0 0 0 2px var(--c2d-current), 0 6px 18px rgba(245, 158, 11, 0.18);
+    animation: c2d-glow 1.1s ease-out 1;
+}
+.c2d-text { white-space: pre-wrap; }
+.c2d-text a, .c2d-card-grid dd a { color: var(--c2d-accent); text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--c2d-accent) 40%, transparent); text-underline-offset: 2px; }
+.c2d-empty-text { color: var(--c2d-muted); font-style: italic; }
+.c2d-meta {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+    color: var(--c2d-muted);
+    font-size: 11px;
+    white-space: nowrap;
+}
+.c2d-meta-who { overflow: hidden; font-weight: 500; text-overflow: ellipsis; }
+.c2d-check { color: var(--c2d-accent); }
+.c2d-system { display: flex; justify-content: center; padding: 6px 24px; }
+.c2d-system-bubble {
+    max-width: 72%;
+    padding: 6px 14px 4px;
+    border-radius: 14px;
+    background: var(--c2d-pill);
+    box-shadow: var(--c2d-shadow);
+    color: var(--c2d-pill-text);
+    font-size: 12.5px;
+    text-align: center;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    transition: box-shadow 0.3s ease;
+}
+.c2d-system-bubble .c2d-meta { justify-content: center; }
+.c2d-files { display: flex; flex-direction: column; gap: 6px; }
+.c2d-files + .c2d-text, .c2d-files + .c2d-place, .c2d-place + .c2d-text { margin-top: 6px; }
+.c2d-photo {
+    position: relative;
+    display: block;
+    width: 240px;
+    max-width: 100%;
+    aspect-ratio: 4 / 3;
+    overflow: hidden;
+    border: 0;
+    border-radius: 12px;
+    background: rgba(148, 163, 184, 0.16);
+    cursor: zoom-in;
+    padding: 0;
+    transition: transform 0.2s var(--c2d-ease);
+}
+.c2d-photo:hover { transform: scale(1.01); }
+/* Вписываем целиком: у водителей это чаще скриншоты и фото документов — обрезка прятала бы суть. */
+.c2d-photo img { width: 100%; height: 100%; object-fit: contain; transition: opacity 0.25s ease; }
+.c2d-photo-note { position: absolute; inset: 0; display: grid; place-items: center; color: var(--c2d-muted); font-size: 12px; }
+.c2d-video { display: block; width: 280px; max-width: 100%; border-radius: 12px; background: #0f172a; }
+.c2d-audio { display: block; width: 280px; max-width: 100%; height: 36px; }
+.c2d-file, .c2d-place {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    padding: 6px 10px 6px 6px;
+    border-radius: 12px;
+    background: rgba(148, 163, 184, 0.14);
+    color: inherit !important;
+    text-decoration: none;
+    transition: background-color 0.15s ease;
+}
+.c2d-file:hover, .c2d-place:hover { background: rgba(148, 163, 184, 0.24); }
+.c2d-file-badge {
+    display: grid;
+    flex: 0 0 34px;
+    place-items: center;
+    height: 38px;
+    border-radius: 9px;
+    background: var(--c2d-accent);
+    color: #fff;
+    font-size: 9.5px;
+    font-weight: 700;
+}
+.c2d-place .c2d-file-badge { background: #ef4444; }
+.c2d-file-name { display: block; overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.c2d-file-sub { display: block; color: var(--c2d-muted); font-size: 11.5px; }
+.c2d-chat-empty { display: grid; flex: 1 1 auto; place-items: center; padding: 24px; }
+.c2d-chat-empty-card {
+    max-width: 380px;
+    padding: 18px 22px;
+    border-radius: 18px;
+    background: var(--c2d-pill);
+    box-shadow: 0 0 0 1px var(--c2d-in-ring), 0 8px 24px rgba(15, 23, 42, 0.06);
+    text-align: center;
+    animation: c2d-rise 0.3s var(--c2d-ease) backwards;
+}
+.c2d-chat-empty-card b { display: block; margin-bottom: 6px; font-size: 15px; font-weight: 600; }
+.c2d-chat-empty-card span { color: var(--c2d-muted); }
+
+/* ── карточка клиента ────────────────────────────────────────────────────── */
+.c2d-card {
+    display: flex;
+    flex: 0 0 300px;
+    flex-direction: column;
+    width: 300px;
+    min-height: 0;
+    border-left: 1px solid var(--c2d-line);
+    background: var(--c2d-panel);
+    color: var(--c2d-text);
+    /* Карточка выезжает и уезжает, а не исчезает рывком. */
+    transition: margin-right 0.3s var(--c2d-ease), opacity 0.22s ease, transform 0.3s var(--c2d-ease);
+}
+.c2d-card-head {
+    display: flex;
+    flex: 0 0 58px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 8px 0 16px;
+    border-bottom: 1px solid var(--c2d-line);
+    font-size: 15px;
+    font-weight: 600;
+}
+.c2d-card-body { flex: 1 1 auto; min-height: 0; padding: 14px 12px 18px; }
+.c2d-card-client { display: flex; align-items: center; gap: 10px; margin: 0 4px 12px; }
+.c2d-card-client b { display: block; font-size: 15px; font-weight: 600; }
+.c2d-card-client small { color: var(--c2d-muted); font-size: 12px; }
+/* Сведения — сгруппированными плашками, как настройки iOS. */
+.c2d-card-grid {
+    display: grid;
+    grid-template-columns: 92px minmax(0, 1fr);
+    gap: 9px 10px;
+    margin: 0;
+    padding: 12px;
+    border-radius: 14px;
+    background: var(--c2d-field);
+}
+.c2d-card-grid dt { color: var(--c2d-muted); }
+.c2d-card-grid dd { margin: 0; overflow-wrap: anywhere; }
+.c2d-card-strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+.c2d-card-section { margin-top: 14px; }
+.c2d-card-section h4 {
+    margin: 0 4px 6px;
+    color: var(--c2d-muted);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+}
+.c2d-card-group { padding: 4px; border-radius: 14px; background: var(--c2d-field); }
+.c2d-card-empty { padding: 6px 8px; color: var(--c2d-muted); }
+.c2d-tags { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; }
+.c2d-tag { padding: 2px 9px; border-radius: 999px; background: var(--c2d-accent-soft); color: var(--c2d-row-on-text); font-size: 12px; }
+.c2d-card-park { display: flex; align-items: center; gap: 10px; padding: 6px; }
+.c2d-req {
+    display: flex;
+    width: 100%;
+    flex-direction: column;
+    gap: 1px;
+    padding: 8px;
+    border: 0;
+    border-radius: 10px;
+    background: none;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.15s ease;
+}
+.c2d-req:hover { background: var(--c2d-panel); }
+.c2d-req-top { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.c2d-req-sub { color: var(--c2d-muted); font-size: 12px; }
+
+/* ── движение ────────────────────────────────────────────────────────────── */
+@keyframes c2d-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes c2d-rise { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes c2d-pop { from { opacity: 0; transform: translateY(-4px) scale(0.98); } to { opacity: 1; transform: none; } }
+@keyframes c2d-push { from { opacity: 0.4; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+@keyframes c2d-glow { 0% { box-shadow: 0 0 0 6px rgba(245, 158, 11, 0.35); } 100% { box-shadow: 0 0 0 2px var(--c2d-current); } }
+@media (prefers-reduced-motion: reduce) {
+    .c2d-archive *, .c2d-archive *::before, .c2d-archive *::after { animation: none !important; transition: none !important; }
+}
+
+/* Широкое окно: карточка в ряд, по кнопке уезжает вправо. */
+@media (min-width: 1280px) {
+    .c2d-archive.is-card-closed .c2d-card { margin-right: -300px; opacity: 0; transform: translateX(16px); pointer-events: none; }
+}
+/* Узкое окно — карточка выезжает поверх переписки по кнопке в шапке. */
+@media (max-width: 1279px) {
+    .c2d-card {
+        position: absolute;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 5;
+        visibility: hidden;
+        box-shadow: -12px 0 32px rgba(15, 23, 42, 0.14);
+        opacity: 0;
+        transform: translateX(24px);
+        transition: transform 0.3s var(--c2d-ease), opacity 0.22s ease, visibility 0s linear 0.3s;
+    }
+    .c2d-archive.is-card-open .c2d-card { visibility: visible; opacity: 1; transform: none; transition-delay: 0s; }
+}
+/* Телефон — одна колонка: список или диалог, диалог въезжает справа, как экран iOS. */
+@media (max-width: 767px) {
+    .c2d-list { flex-basis: 100%; width: 100%; border-right: 0; animation: c2d-fade 0.2s ease backwards; }
+    .c2d-archive.has-dialog .c2d-list, .c2d-archive.has-dialog .c2d-filterbar { display: none; }
+    .c2d-archive:not(.has-dialog) .c2d-chat { display: none; }
+    .c2d-archive.has-dialog .c2d-chat { animation: c2d-push 0.28s var(--c2d-ease) backwards; }
+    .c2d-filterbar { padding: 10px 12px; }
+    .c2d-field-search, .c2d-park-select { flex: 1 1 100%; width: 100%; max-width: none; }
+    .c2d-reset { margin-left: 0; }
+    .c2d-back { display: grid; }
+    .c2d-find input { width: 110px; }
+    .c2d-msg { padding: 3px 10px; }
+    .c2d-bubble { max-width: 84%; }
+    .c2d-system-bubble { max-width: 90%; }
+    .c2d-card { width: 100%; }
+}
+
+/* ── тёмный режим портала и тема чата «Ночь» ─────────────────────────────── */
+html[data-otp-theme='dark'] .c2d-archive,
+html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='night'] .c2d-archive {
+    --c2d-accent: #60a5fa;
+    --c2d-accent-soft: rgba(96, 165, 250, 0.14);
+    --c2d-accent-ring: rgba(96, 165, 250, 0.55);
+    --c2d-text: #e5e7eb;
+    --c2d-text-2: #cbd5e1;
+    --c2d-muted: #94a3b8;
+    --c2d-faint: #64748b;
+    --c2d-line: #2a2f37;
+    --c2d-panel: #1b1e23;
+    --c2d-field: #262a31;
+    --c2d-field-hover: #2e333b;
+    --c2d-chat: linear-gradient(180deg, #151920 0%, #12161c 100%);
+    --c2d-in: #262a31;
+    --c2d-in-ring: rgba(255, 255, 255, 0.06);
+    --c2d-out: #1e3a5f;
+    --c2d-note: #2b2923;
+    --c2d-note-line: #494334;
+    --c2d-pill: rgba(38, 42, 49, 0.9);
+    --c2d-pill-text: #cbd5e1;
+    --c2d-band-line: rgba(148, 163, 184, 0.2);
+    --c2d-row-hover: #22262c;
+    --c2d-row-on: rgba(96, 165, 250, 0.16);
+    --c2d-row-on-text: #93c5fd;
+    --c2d-avatar: #2e333b;
+    --c2d-avatar-icon: #94a3b8;
+    --c2d-operator: rgba(96, 165, 250, 0.18);
+    --c2d-operator-icon: #93c5fd;
+    --c2d-mark: rgba(250, 204, 21, 0.38);
+    --c2d-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    color-scheme: dark;
+}

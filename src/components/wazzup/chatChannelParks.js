@@ -3,6 +3,8 @@
 const GENERIC_PARK_WORDS = new Set(['taxi', 'такси', 'таксопарк', 'таксопарки']);
 const BRAND_ALIASES = new Map([
     ['tenge', 'тенге'], ['chestniy', 'честный'], ['eki dongelek', '2dongelek'],
+    // Канал Chat2Desk «Такси24(Нуртакси)» — парк Taxi24 в «Вики» (архив Chat2Desk, 01.12.2026).
+    ['такси24', 'taxi24'],
 ]);
 const words = (value) => String(value || '').normalize('NFKC').toLowerCase()
     .replace(/ё/g, 'е').match(/[\p{L}\p{N}]+/gu) || [];

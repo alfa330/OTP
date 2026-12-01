@@ -9084,6 +9084,21 @@ try:
     logging.info("Озвучка роликов: Blueprint подключён на /api/video-tts и /api/admin/video-tts")
 except Exception:
     logging.exception("Озвучка роликов: Blueprint НЕ подключён")
+
+# «Чаты ОП» → «Архив Chat2Desk» (SZOV-16): переписка СЗоВ с водителями 01.09–30.11.2026 из
+# Chat2Desk — только чтение, супер-админам и Омаровой Ару (c2d_archive/access.py); файлы — в
+# закрытом бакете GCS, подписанными ссылками. Загружает супер-админ скриптом
+# scripts/c2d_archive_push.py. Схема — своей транзакцией при первом обращении (c2d_archive/schema.py).
+try:
+    from c2d_archive.routes import build_c2d_archive_blueprint  # noqa: E402
+
+    app.register_blueprint(build_c2d_archive_blueprint(
+        db=db, require_api_key=require_api_key,
+        is_super_admin=lambda user_id: _is_super_admin_role((db.get_user(id=user_id) or (None,) * 4)[3]),
+        get_gcs_client=get_gcs_client))
+    logging.info("Архив Chat2Desk: Blueprint подключён на /api/c2d_archive")
+except Exception:
+    logging.exception("Архив Chat2Desk: Blueprint НЕ подключён")
 # Карточка водителя в чатах Верификаторов: свой поток пишет её поля в сделку
 # amoCRM этого чата (wazzup/driver_cards_sync.py), не занимая общий пул бота.
 from wazzup import driver_cards_sync as wazzup_driver_cards_sync  # noqa: E402

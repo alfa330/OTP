@@ -5,7 +5,7 @@ import {
     Search, RefreshCw, Loader2, AlertCircle, MessageSquare, ExternalLink,
     ChevronDown, ChevronUp, FileText, MapPin, Ban, Users, Bot, Wand2, Link2,
     Contact2, PhoneMissed, BarChart3, Download, Timer, ArrowUpDown, Clock3, Reply, MessageSquareText, FilePen,
-    IdCard, LogOut, Palette,
+    IdCard, LogOut, Palette, Archive,
 } from 'lucide-react';
 import {
     APPLE_FONT, iosCard, iosInput, iosGroupLabel, iosBtnGhost,
@@ -57,6 +57,7 @@ import useDriverCard from './useDriverCard';
 import ChatAccessGate from './ChatAccessGate';
 import NewChatButton from './NewChatButton';
 import { draftChat } from './newChat';
+import { canReadC2dArchive } from './c2dArchive';
 import { replyToEmbedParent, setEmbedStatus, takeEmbedCommands, takeEmbedIdentity } from './embedBridge';
 import ShiftStartScreen from './ShiftStartScreen';
 import ShiftStatusMenu from './ShiftStatusMenu';
@@ -971,6 +972,9 @@ function OperatorsTab({ apiBaseUrl, headers, showToast, account }) {
     );
 }
 
+/* Архив Chat2Desk (SZOV-16) — свой вид, грузится, только когда его открыли. */
+const C2dArchiveView = lazyWithRetry(() => import('./C2dArchiveView'));
+
 // Окно «Кастомизация» открывают редко — его код грузится по первому наведению.
 const loadCustomizeSheet = () => import('./ChatCustomizeSheet');
 const ChatCustomizeSheet = lazyWithRetry(loadCustomizeSheet);
@@ -1013,6 +1017,15 @@ function ChatsWorkspace(props) {
             headers: () => (tokenHeaders.current ? tokenHeaders.current() : {}) });
     }, [mayProcess, apiBaseUrl, user?.id, user?.name]);
     const [mainTab, setMainTab] = useState('chats');
+    /* «Архив Chat2Desk» — третий источник раздела рядом с аккаунтами Wazzup: переписка
+       СЗоВ до переезда в Syntony, только чтение. Чаты Wazzup при этом не размонтируются —
+       выбранный чат и поиск ждут возврата. Открыт супер-админам и Омаровой Ару
+       (c2dArchive.js, canReadC2dArchive); верификатору, «Потоку» и окну CRM его нет. */
+    const archiveAllowed = !operator && !embed && canReadC2dArchive(user);
+    const [archive, setArchive] = useState(false);
+    const showArchive = archiveAllowed && archive;
+    // Открытый однажды архив остаётся смонтированным: поиск и открытый чат ждут возврата.
+    const [archiveMounted, setArchiveMounted] = useState(false);
 
     /* Аккаунт Wazzup, в который смотрит раздел. Стартовый — из ссылки на чат
        (account=potok), иначе основной. Загрузчики читают аккаунт через ref, а
@@ -1966,7 +1979,7 @@ function ChatsWorkspace(props) {
     /* Связь с живыми обновлениями показываем, только когда с ней что-то не так:
        «подключено» — обычное состояние, и строка о нём стояла бы в шапке весь
        день ни о чём. Первые секунды подключения — тоже не новость. */
-    const connectionNote = pilot.enabled && mainTab === 'chats' ? ({
+    const connectionNote = pilot.enabled && mainTab === 'chats' && !showArchive ? ({
         reconnecting: 'Восстанавливаем связь…',
         unavailable: 'Живые обновления недоступны — нажмите «Обновить»',
     })[pilot.connection] : '';
@@ -1982,7 +1995,8 @@ function ChatsWorkspace(props) {
                     <h2 className="text-lg font-semibold tracking-tight text-slate-900">Чаты ОП</h2>
                     {!operator && (
                         <p className="text-xs text-slate-500">
-                            Переписка Wazzup; история хранится 45 дней, более ранняя — в самом Wazzup
+                            {showArchive ? 'Архив переписки Chat2Desk — только просмотр'
+                                : 'Переписка Wazzup; история хранится 45 дней, более ранняя — в самом Wazzup'}
                         </p>
                     )}
                     {connectionNote && (
@@ -1997,22 +2011,37 @@ function ChatsWorkspace(props) {
                         меняет источник всего раздела. Счётчик — чатов в окне хранения. */}
                     {!operator && <>
                     <div className="flex rounded-xl bg-slate-100 p-1" data-testid="wazzup-account-switch">
-                        {accountList.map((a) => (
-                            <button key={a.key} onClick={() => switchAccount(a.key)}
+                        {accountList.map((a) => {
+                            const active = !showArchive && account === a.key;
+                            return (
+                            <button key={a.key} onClick={() => { setArchive(false); switchAccount(a.key); }}
                                     title={a.lastMessageAt ? `Последнее сообщение: ${fmtListDate(a.lastMessageAt)}` : undefined}
                                     className={`flex items-center gap-1.5 rounded-[9px] px-3.5 py-1.5 text-[12.5px] font-semibold transition-all ${
-                                        account === a.key ? 'bg-white text-slate-900 shadow-[0_1px_3px_rgba(15,23,42,0.12)]'
-                                                          : 'text-slate-500 hover:text-slate-700'}`}>
+                                        active ? 'bg-white text-slate-900 shadow-[0_1px_3px_rgba(15,23,42,0.12)]'
+                                               : 'text-slate-500 hover:text-slate-700'}`}>
                                 {a.label}
                                 {typeof a.chatsCount === 'number' && (
                                     <span className={`rounded-full px-1.5 text-[10.5px] tabular-nums ${
-                                        account === a.key ? 'bg-blue-50 text-blue-600' : 'bg-slate-200/70 text-slate-500'}`}>
+                                        active ? 'bg-blue-50 text-blue-600' : 'bg-slate-200/70 text-slate-500'}`}>
                                         {a.chatsCount}
                                     </span>
                                 )}
                             </button>
-                        ))}
+                            );
+                        })}
+                        {archiveAllowed && (
+                            <button type="button" onClick={() => { setArchive(true); setArchiveMounted(true); }}
+                                    aria-pressed={showArchive} aria-label="Архив Chat2Desk"
+                                    data-testid="c2d-archive-switch" title="Переписка Chat2Desk до переезда в Syntony"
+                                    className={`flex items-center gap-1.5 whitespace-nowrap rounded-[9px] px-3.5 py-1.5 text-[12.5px] font-semibold transition-all ${
+                                        showArchive ? 'bg-white text-slate-900 shadow-[0_1px_3px_rgba(15,23,42,0.12)]'
+                                                    : 'text-slate-500 hover:text-slate-700'}`}>
+                                {/* На телефоне — коротко, чтобы сегмент не ломался на две строки. */}
+                                <Archive size={13} /> Архив<span className="hidden sm:inline"> Chat2Desk</span>
+                            </button>
+                        )}
                     </div>
+                    {!showArchive && <>
                     <div className="flex rounded-xl bg-slate-100 p-1">
                         {segBtn('chats', MessageSquare, 'Чаты')}
                         {account === 'op' && segBtn('cards', IdCard, 'Карточки')}
@@ -2023,6 +2052,7 @@ function ChatsWorkspace(props) {
                         <ExternalLink size={13} /> Открыть в Wazzup
                     </a>
                     </>}
+                    </>}
                     {/* Верификатору — только переписка и «только карточки»; «Потоку» — одна переписка. */}
                     {operator && !potok && (
                         <div className="flex rounded-xl bg-slate-100 p-1">
@@ -2031,7 +2061,7 @@ function ChatsWorkspace(props) {
                         </div>
                     )}
                     {toolbar}
-                    {mainTab === 'chats' && customizable && (
+                    {mainTab === 'chats' && !showArchive && customizable && (
                         <button type="button" onClick={openCustomize} className={iosBtnGhost}
                             onPointerEnter={() => loadCustomizeSheet().catch(() => {})}
                             onFocus={() => loadCustomizeSheet().catch(() => {})}
@@ -2039,7 +2069,7 @@ function ChatsWorkspace(props) {
                             <Palette size={13} /> Кастомизация
                         </button>
                     )}
-                    {mainTab === 'chats' && (
+                    {mainTab === 'chats' && !showArchive && (
                         <button onClick={refreshAll} className={iosBtnGhost}>
                             <RefreshCw size={13} /> Обновить
                         </button>
@@ -2053,7 +2083,16 @@ function ChatsWorkspace(props) {
                 </div>
             </div>
 
-            {mainTab === 'authors' && (
+            {archiveAllowed && archiveMounted && (
+                <div className="flex min-h-0 flex-1 flex-col" style={{ display: showArchive ? undefined : 'none' }}>
+                    <Suspense fallback={<div className="flex flex-1 items-center justify-center border-t border-slate-200/70">
+                        <Loader2 size={18} className="animate-spin text-slate-400" /></div>}>
+                        <C2dArchiveView apiBaseUrl={apiBaseUrl} headers={headers} />
+                    </Suspense>
+                </div>
+            )}
+
+            {mainTab === 'authors' && !showArchive && (
                 <div className="wazzup-scrollbar min-h-0 flex-1 overflow-y-auto p-4 sm:p-6">
                     <OperatorsTab apiBaseUrl={apiBaseUrl} headers={headers} showToast={showToast}
                                   account={account} />
@@ -2064,8 +2103,8 @@ function ChatsWorkspace(props) {
                 переживают переход в чат и обратно; список свежий при каждом открытии. */}
             {account === 'op' && !potok && (
                 <div className="wazzup-scrollbar min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"
-                     style={{ display: mainTab === 'cards' ? undefined : 'none' }}>
-                    <DriverCardsTab apiBaseUrl={apiBaseUrl} headers={headers} active={mainTab === 'cards'}
+                     style={{ display: mainTab === 'cards' && !showArchive ? undefined : 'none' }}>
+                    <DriverCardsTab apiBaseUrl={apiBaseUrl} headers={headers} active={mainTab === 'cards' && !showArchive}
                         onOpenChat={openCardChat} />
                 </div>
             )}
@@ -2073,7 +2112,7 @@ function ChatsWorkspace(props) {
             {/* Колонки занимают весь остаток после шапки, в том числе когда
                 кнопки переносятся на вторую строку или окно меняет высоту. */}
             <div className="wz-columns relative flex min-h-0 flex-1 overflow-hidden border-t border-slate-200/70 bg-white"
-                 style={{ display: mainTab === 'chats' ? undefined : 'none' }}>
+                 style={{ display: mainTab === 'chats' && !showArchive ? undefined : 'none' }}>
                 {/* Список чатов */}
                 <div className="wz-contact-list flex w-80 shrink-0 flex-col border-r border-slate-200">
                     <div className="border-b border-slate-100 p-2.5">
