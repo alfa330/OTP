@@ -6162,6 +6162,7 @@ class SchemaMixin:
             self._init_driver_chats_schema_tx(cursor)
             self._init_sign_links_schema_tx(cursor)
             self._init_partner_keys_schema_tx(cursor)
+            self._init_call_evaluation_trash_schema_tx(cursor)
             self._init_sidebar_layout_schema_tx(cursor)
             self._init_calls_api_schema_tx(cursor)
             self._init_line_watch_schema_tx(cursor)
@@ -7412,6 +7413,26 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT partner_keys_schema")
+
+    def _init_call_evaluation_trash_schema_tx(self, cursor):
+        """«Недавно удалённые» журнала оценок (call_evaluation/trash.py): удалённая руководителем
+        оценка лежит копией 15 дней и в показателях не участвует.
+
+        Внешний ключ — только на users, место в порядке безразлично. Под своим савпоинтом:
+        при отказе удаление и восстановление оценок отвечают ошибкой, остальное стартует."""
+        import logging
+
+        cursor.execute("SAVEPOINT call_evaluation_trash_schema")
+        try:
+            from call_evaluation.trash import init_schema
+            init_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT call_evaluation_trash_schema")
+            logging.exception("Схема «Недавно удалённых» журнала оценок не применилась")
+        else:
+            cursor.execute("RELEASE SAVEPOINT call_evaluation_trash_schema")
 
     def _init_sidebar_layout_schema_tx(self, cursor):
         """Личная раскладка сайдбара — свой порядок разделов и папки

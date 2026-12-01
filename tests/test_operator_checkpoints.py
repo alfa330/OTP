@@ -550,9 +550,11 @@ class JournalCheckpointsSectionTests(unittest.TestCase):
                     self.assertNotIn(noise, source)
 
     def test_month_filter_is_hidden_in_the_section(self):
-        """Контроль — очередь дел, а не отчёт за месяц."""
+        """Контроль — очередь дел, а не отчёт за месяц. (С 01.12.2026 то же условие прячет месяц и у
+        «Недавно удалённых» — там месяц ни на что не влияет.)"""
         source = _read(MAIN_JSX_PATH)
-        self.assertIn("{activeSection !== 'checkpoints' && (", source)
+        self.assertRegex(source, r"\{activeSection !== 'checkpoints'( && activeSection !== '[a-z]+')* && \(\s*"
+                                 r"<div className=\"filter-group\">\s*<label className=\"label\">Месяц</label>")
 
     def test_section_is_closed_to_those_without_the_right(self):
         """Кнопки не должно быть у того, кому сервер ответит 403."""

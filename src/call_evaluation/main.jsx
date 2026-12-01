@@ -16,6 +16,8 @@ import {
 } from './employmentTabs';
 import { AUTH_REFRESH_OUTCOME, createSharedAuthRefresh, isRecoverableAuthBody, watchAuthTokensFromOtherTabs } from '../utils/authRefresh';
 import EvalPeriodPicker from './EvalPeriodPicker';
+import EvaluationTrash from './EvaluationTrash';
+import { TRASH_CONFIRM_TEXT } from './trashMeta';
 import {
     analyticsDataView, analyticsMonthPeriod, analyticsPeriodMonth, analyticsPeriodQuery, currentMonthPeriod,
 } from './analyticsPeriod';
@@ -4680,6 +4682,10 @@ const App = ({ user, initialSelection }) => {
     const canManageCalibrationRooms = isAdminRole || isSupervisorRole;
     const canUseAnalytics = isEvaluationViewer || isSupervisorRole;
     const canManageEvaluationNotifications = isAdminRole || isDepartmentHead;
+    /* Удалить оценку и вернуть её из «Недавно удалённых» — руководитель отдела (своих операторов)
+       и админ (владелец 01.12.2026). Наблюдатель «Маркетинга» сюда не входит: isAdminRole.
+       Зеркало — _trash_requester в call_evaluation/routes.py. */
+    const canDeleteEvaluations = isAdminRole;
     /* Раздел «Контроль» — тот же круг, что ставит обратную связь: админ,
        супервайзер, глава отдела. Повторяет серверный _can_manage_checkpoints;
        разъехаться им нельзя, иначе вкладка нарисуется и отдаст 403. */
@@ -4720,6 +4726,7 @@ const App = ({ user, initialSelection }) => {
     const [isRequestsLoading, setIsRequestsLoading] = useState(false);
     const [checkpoints, setCheckpoints] = useState([]);
     const [checkpointCounts, setCheckpointCounts] = useState(null);
+    const [trashCount, setTrashCount] = useState(0);
     const [checkpointScope, setCheckpointScope] = useState('open');
     const [isCheckpointsLoading, setIsCheckpointsLoading] = useState(false);
     const [checkpointsError, setCheckpointsError] = useState('');
@@ -5453,6 +5460,49 @@ const App = ({ user, initialSelection }) => {
 
     useEffect(() => { fetchEvaluations(); }, [fetchEvaluations]);
 
+    /* «Недавно удалённые» (call_evaluation/trash.py): удаление переносит оценку со всеми версиями из
+       журнала на 15 дней — в качестве и показателях её сразу нет, «Вернуть» кладёт её как была. */
+    const trashFetchJson = useCallback(async (path, opts = {}) => {
+        try {
+            const r = await authFetch(`${API_BASE_URL}${path}`, {
+                ...opts,
+                headers: { 'X-User-Id': userId, ...(opts.headers || {}) },
+            });
+            const body = await r.json().catch(() => ({}));
+            return { ok: r.ok, status: r.status, body };
+        } catch (e) {
+            return { ok: false, status: 0, body: { error: e?.message || 'нет связи с сервером' } };
+        }
+    }, [userId]);
+
+    const refreshTrashCount = useCallback(async () => {
+        if (!canDeleteEvaluations || !userId) return;
+        const res = await trashFetchJson('/api/call_evaluation/trash');
+        if (res.ok) setTrashCount(Array.isArray(res.body?.items) ? res.body.items.length : 0);
+    }, [canDeleteEvaluations, userId, trashFetchJson]);
+
+    useEffect(() => { refreshTrashCount(); }, [refreshTrashCount]);
+
+    const trashEvaluation = useCallback(async (call) => {
+        if (!call?.id || !window.confirm(TRASH_CONFIRM_TEXT)) return;
+        const res = await trashFetchJson(`/api/call_evaluation/${call.id}/trash`, { method: 'POST' });
+        if (!res.ok) {
+            emitCallEvaluationToast('Ошибка: ' + (res.body?.error || 'не удалось удалить оценку'), 'error');
+            return;
+        }
+        emitCallEvaluationToast('Оценка удалена — 15 дней её можно вернуть в «Недавно удалённых»', 'success');
+        setExpandedId(null);
+        callsCacheRef.current.clear();
+        await fetchEvaluations({ force: true });
+        refreshTrashCount();
+    }, [trashFetchJson, fetchEvaluations, refreshTrashCount]);
+
+    const handleTrashChanged = useCallback(() => {
+        callsCacheRef.current.clear();
+        fetchEvaluations({ force: true });
+        refreshTrashCount();
+    }, [fetchEvaluations, refreshTrashCount]);
+
     /* Список грузится СРАЗУ, а не по открытию раздела: число на кнопке
        «Контроль» — это и есть напоминание «не потерять срок», и пустым до
        первого захода оно было бы бесполезно. Запрос один и по индексу. */
@@ -6183,6 +6233,8 @@ const App = ({ user, initialSelection }) => {
 
     const sectionTitle = activeSection === 'requests'
         ? 'Журнал запросов'
+        : activeSection === 'trash'
+            ? 'Недавно удалённые'
         : activeSection === 'checkpoints'
             ? 'Контроль'
             : activeSection === 'calibration'
@@ -6880,6 +6932,16 @@ const App = ({ user, initialSelection }) => {
                                 )}
                             </button>
                             )}
+                            {canDeleteEvaluations && (
+                            <button
+                                className={`btn btn-sm ${activeSection === 'trash' ? 'btn-primary' : 'btn-secondary'}`}
+                                onClick={() => setActiveSection('trash')}
+                                title="Удалённые оценки: 15 дней их можно вернуть, в качестве они не учитываются"
+                            >
+                                Недавно удалённые
+                                {trashCount > 0 && <span className="ce-cpl-count">{trashCount}</span>}
+                            </button>
+                            )}
                         </div>
                     )}
                     {canUseCalibration && (
@@ -6903,7 +6965,7 @@ const App = ({ user, initialSelection }) => {
                         <span className="panel-title">{sectionTitle}</span>
                     </div>
                     <div className="filters">
-                        {(isEvaluationViewer || isSupervisorRole) && activeSection !== 'requests' && activeSection !== 'checkpoints' && (
+                        {(isEvaluationViewer || isSupervisorRole) && activeSection !== 'requests' && activeSection !== 'checkpoints' && activeSection !== 'trash' && (
                             <div className="filter-group">
                                 <label className="label">Супервайзер</label>
                                 <select className="select" value={selectedSupervisor||''} style={selectedSupervisorIsFired ? { color:'var(--text-3)' } : undefined} onChange={e => { setSelectedSupervisor(parseInt(e.target.value)||null); setSelectedOperator(null); setCalls([]); setExpandedId(null); }}>
@@ -6928,7 +6990,7 @@ const App = ({ user, initialSelection }) => {
                         {/* Месяц у контроля смысла не имеет: точка на октябрь
                             обязана быть видна в августе. Не спрашиваем о том,
                             что ни на что не влияет. */}
-                        {activeSection !== 'checkpoints' && (
+                        {activeSection !== 'checkpoints' && activeSection !== 'trash' && (
                         <div className="filter-group">
                             <label className="label">Месяц</label>
                             <select className="select" value={selectedMonth} onChange={e => setSelectedMonth(e.target.value)}>
@@ -7162,6 +7224,16 @@ const App = ({ user, initialSelection }) => {
                                                                             </button>
                                                                         )}
                                                                     </>
+                                                                )}
+                                                                {canDeleteEvaluations && !call.isDraft && (
+                                                                    <button
+                                                                        className="btn btn-danger btn-sm"
+                                                                        title="Удалить оценку: 15 дней лежит в «Недавно удалённых», в качестве не учитывается"
+                                                                        aria-label="Удалить оценку"
+                                                                        onClick={() => trashEvaluation(call)}
+                                                                    >
+                                                                        <FaIcon className="fas fa-trash" />
+                                                                    </button>
                                                                 )}
                                                             </>
                                                         )}
@@ -7637,6 +7709,12 @@ const App = ({ user, initialSelection }) => {
                             <div style={{ display: 'flex', gap: 8 }} />
                         </div>
                     </>
+                ) : activeSection === 'trash' && canDeleteEvaluations ? (
+                    <EvaluationTrash
+                        fetchJson={trashFetchJson}
+                        onChanged={handleTrashChanged}
+                        notify={emitCallEvaluationToast}
+                    />
                 ) : activeSection === 'checkpoints' ? (
                     /* Сводных плиток здесь намеренно нет: общее число уже стоит
                        на кнопке раздела, а «просрочено» и «сегодня» — в

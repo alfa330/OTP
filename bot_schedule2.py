@@ -8587,6 +8587,20 @@ def ai_qa_quality_sync_job(triggered_by='scheduler'):
     return result
 
 
+def call_evaluation_trash_purge_job():
+    """«Недавно удалённые» журнала оценок: через 15 дней оценка удаляется насовсем
+    (call_evaluation/trash.py). Идемпотентно: нечего стирать — ничего не пишет."""
+    from call_evaluation import trash as call_trash
+    try:
+        with db._get_cursor() as cursor:
+            purged = call_trash.purge_expired(cursor)
+    except Exception:
+        logging.exception("Журнал оценок: очистка «Недавно удалённых» не прошла")
+        return
+    if purged:
+        logging.info("Журнал оценок: из «Недавно удалённых» удалено насовсем %s", purged)
+
+
 def _ai_qa_quality_can_manage(requester_id, department):
     """Менять настройку отдела: глобальный админ — любого, глава — своего."""
     user = db.get_user(id=requester_id) if requester_id else None
@@ -62225,6 +62239,18 @@ if __name__ == '__main__':
         max_instances=1,
         coalesce=True,
         next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(seconds=90),
+    )
+    # «Недавно удалённые» журнала оценок: копия удалённой оценки живёт 15 дней, потом
+    # стирается насовсем. Раз в час и через две минуты после старта — срок отсчитан в
+    # базе (purge_after), пропуск прохода только сдвигает удаление на час.
+    scheduler.add_job(
+        call_evaluation_trash_purge_job,
+        CronTrigger(minute=25, timezone=ZoneInfo('Asia/Almaty')),
+        id='call_evaluation_trash_purge',
+        misfire_grace_time=3600,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(seconds=120),
     )
     # Слепки дней для периода «Сводки»: при старте (через минуту, чтобы не
     # толкаться с миграциями) и раз в сутки перед ночной выборкой. Сама задача

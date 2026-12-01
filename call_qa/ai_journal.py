@@ -53,6 +53,8 @@ from zoneinfo import ZoneInfo
 
 from psycopg2.extras import Json
 
+from call_evaluation import trash as call_trash
+
 from . import config
 from . import human_review as human_review_mod
 from . import subjects as subjects_mod
@@ -923,6 +925,14 @@ def sync(*, subject=None, snapshot_resolver=None, dry_run=False) -> dict:
                         "kept": 0, "removed_by": {}, "skipped": {}}
             wanted, keep, skipped = _plan(cur, settings, subject=subject,
                                           snapshot_resolver=snapshot_resolver)
+            # Оценку, которую руководитель удалил из журнала («Недавно удалённые» на 15 дней,
+            # потом насовсем), синхронизация не возвращает: иначе удалённая оценка ИИ всплывала
+            # бы обратно в качестве через 15 минут (call_evaluation/trash.py).
+            removed = call_trash.removed_marks(cur)
+            if removed:
+                for key in [k for k, row in wanted.items() if call_trash.is_removed(removed, row, k)]:
+                    wanted.pop(key)
+                    skipped["head_removed"] = skipped.get("head_removed", 0) + 1
             departments = _department_of_directions(cur) if existing else {}
         conn.commit()
         counts = _apply(conn, wanted, keep, existing, settings, departments, dry_run=dry_run)

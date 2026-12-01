@@ -6,6 +6,7 @@
 from flask import Blueprint, jsonify, request
 from database import db
 from call_evaluation import notify as call_eval_notify
+from call_evaluation import trash as call_trash
 from datetime import datetime
 from datetime import timedelta
 from google.cloud import storage as gcs_storage
@@ -705,6 +706,99 @@ def build_call_evaluation_blueprint(
         except Exception as exc:
             logging.error("Error fetching reevaluation requests: %s", exc, exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
+
+    # ── «Недавно удалённые» (call_evaluation/trash.py) ─────────────────────────
+    # Удалить и вернуть оценку может руководитель отдела (своих операторов) или администратор.
+
+    def _trash_requester():
+        requester_id, requester, auth_error = _get_authenticated_requester()
+        if auth_error:
+            return None, None, auth_error
+        role = _normalize_user_role(requester[3]) if requester else ''
+        if not (_is_admin_role(role) or _headed_department_id(requester_id) is not None):
+            return None, None, ("Удалять и возвращать оценки может руководитель отдела или администратор", 403)
+        return requester_id, requester, None
+
+    @bp.route('/call_evaluation/<int:call_id>/trash', methods=['POST'])
+    @require_api_key
+    def trash_call_evaluation(call_id):
+        """Удалить оценку: в «Недавно удалённые» на 15 дней, из показателей и качества — сразу."""
+        try:
+            requester_id, requester, auth_error = _trash_requester()
+            if auth_error:
+                message, status_code = auth_error
+                return jsonify({"error": message}), status_code
+            with db._get_cursor() as cursor:
+                cursor.execute("SELECT operator_id FROM calls WHERE id = %s", (call_id,))
+                row = cursor.fetchone()
+            if not row:
+                return jsonify({"error": "Оценка не найдена — обновите журнал"}), 404
+            if not _ensure_call_access_for_requester(row[0], requester, requester_id):
+                return jsonify({"error": "Это оценка сотрудника другого отдела"}), 403
+            with db._get_cursor() as cursor:
+                result = call_trash.move_to_trash(cursor, call_id, deleted_by=requester_id)
+            if not result:
+                return jsonify({"error": "Оценка не найдена — обновите журнал"}), 404
+            logging.info("Журнал оценок: оценка %s удалена (строки %s) пользователем %s",
+                         call_id, result['call_ids'], requester_id)
+            return jsonify({
+                "status": "success",
+                "trash_id": result['trash_id'],
+                "removed_ids": result['call_ids'],
+                "purge_after": result['purge_after'].isoformat() + 'Z',
+                "days": call_trash.TRASH_DAYS,
+            }), 200
+        except Exception:
+            logging.exception("Error moving call evaluation %s to trash", call_id)
+            return jsonify({"error": "Не удалось удалить оценку — попробуйте ещё раз"}), 500
+
+    @bp.route('/call_evaluation/trash', methods=['GET'])
+    @require_api_key
+    def list_call_evaluation_trash():
+        """«Недавно удалённые»: оценки отдела (у админа — все), которые ещё можно вернуть."""
+        try:
+            requester_id, requester, auth_error = _trash_requester()
+            if auth_error:
+                message, status_code = auth_error
+                return jsonify({"error": message}), status_code
+            with db._get_cursor() as cursor:
+                items = call_trash.list_trash(cursor)
+            visible = [item for item in items
+                       if item.get('operator_id') is not None
+                       and _ensure_call_access_for_requester(item['operator_id'], requester, requester_id)]
+            return jsonify({"status": "success", "items": visible, "days": call_trash.TRASH_DAYS}), 200
+        except Exception:
+            logging.exception("Error listing call evaluation trash")
+            return jsonify({"error": "Не удалось загрузить удалённые оценки"}), 500
+
+    @bp.route('/call_evaluation/trash/<int:trash_id>/restore', methods=['POST'])
+    @require_api_key
+    def restore_call_evaluation(trash_id):
+        """Вернуть удалённую оценку в журнал как была — с версиями, ОС и «Контролем»."""
+        try:
+            requester_id, requester, auth_error = _trash_requester()
+            if auth_error:
+                message, status_code = auth_error
+                return jsonify({"error": message}), status_code
+            with db._get_cursor() as cursor:
+                cursor.execute("SELECT operator_id FROM call_evaluation_trash WHERE id = %s", (trash_id,))
+                row = cursor.fetchone()
+            if not row:
+                return jsonify({"error": "Удалённая оценка не найдена — обновите список"}), 404
+            if row[0] is not None and not _ensure_call_access_for_requester(row[0], requester, requester_id):
+                return jsonify({"error": "Это оценка сотрудника другого отдела"}), 403
+            try:
+                with db._get_cursor() as cursor:
+                    result = call_trash.restore(cursor, trash_id)
+            except call_trash.TrashError as exc:
+                return jsonify({"error": str(exc)}), exc.http_status
+            logging.info("Журнал оценок: оценка возвращена из удалённых (%s, строки %s) пользователем %s",
+                         trash_id, result['call_ids'], requester_id)
+            return jsonify({"status": "success", "restored_ids": result['call_ids'],
+                            "operator_id": result['operator_id']}), 200
+        except Exception:
+            logging.exception("Error restoring call evaluation trash %s", trash_id)
+            return jsonify({"error": "Не удалось вернуть оценку — попробуйте ещё раз"}), 500
 
     @bp.route('/call_evaluation', methods=['POST'])
     @require_api_key
