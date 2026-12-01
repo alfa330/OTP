@@ -512,6 +512,13 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 if in_flight and selection.spare:
                     # Основная умерла посреди обхода, а запасная есть: контрольная
                     # точка на месте — подхват начнёт с выбора учётки и продолжит ею.
+                    # Строка в журнал обязательна: 01.12.2026 этот путь молча крутил
+                    # №68 и №69 по кругу, и видно было только «подхватили» раз в 1,5 мин.
+                    logging.warning("Провайдер ЭДО: задание %s — основная учётка %s (%s) "
+                                    "перестала пускать посреди обхода (%s) — на подхват, "
+                                    "выбор возьмёт другую", job_id,
+                                    accounts.title(selection.name),
+                                    selection.account or '?', str(error)[:160])
                     _pause(job_id, error)
                 else:
                     _fail(job_id, error, 'session_expired', requests_count)

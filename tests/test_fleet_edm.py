@@ -72,6 +72,12 @@ class FakeClient:
         return [{'id': park, 'name': 'Парк ' + park[:2], 'city': 'Алматы'}
                 for park in self._parks]
 
+    def profile(self, park_id=None):
+        # Второй шаг выбора учётки (accounts.choose): пускает ли кабинет дальше списка.
+        with self._lock:
+            self.requests_count += 1
+        return {'user': {'login': 'fake@'}}
+
     def edm_providers(self, park_id):
         with self._lock:
             self.requests_count += 1
@@ -2323,16 +2329,24 @@ class _ParksOnly:
     """Учётка для выбора: на список диспетчерских отвечает как задали и
     помнит, спрашивали ли её вообще."""
 
-    def __init__(self, parks=(PARK_A,), error=None):
+    def __init__(self, parks=(PARK_A,), error=None, profile_error=None):
         self._parks = list(parks)
         self.error = error
+        self.profile_error = profile_error
         self.parks_calls = 0
+        self.profile_parks = []
 
     def parks(self, park_id=None):
         self.parks_calls += 1
         if self.error is not None:
             raise self.error
         return [{'id': park, 'name': 'Парк ' + park[:2]} for park in self._parks]
+
+    def profile(self, park_id=None):
+        self.profile_parks.append(park_id)
+        if self.profile_error is not None:
+            raise self.profile_error
+        return {'user': {'login': 'fake@'}}
 
 
 def _cookie_row(name, account):
@@ -2409,6 +2423,41 @@ class AccountChoiceTest(unittest.TestCase):
         with self.assertRaises(FleetError):
             _choose(_ParksOnly(error=FleetError('HTTP 502')), mailings)
         self.assertEqual(mailings.parks_calls, 0)
+
+    def test_phone_blocked_account_is_not_chosen_main(self):
+        """01.12.2026: ooz@ не подтвердила телефон — список диспетчерских ей
+        отвечает, профиль — нет. Основной её брать нельзя: первый же запрос обхода
+        упадёт, подхват снова выберет её, и выгрузка встанет по кругу при живых
+        дополнительных учётках. Берётся следующая, отказ — в failures."""
+        blocked = FleetSessionExpired(
+            'Кабинет не пускает учётку: у неё не подтверждён телефон.')
+        own = _ParksOnly(error=FleetSessionExpired(EXPIRED_401))
+        mailings = _ParksOnly((PARK_A, PARK_B), profile_error=blocked)
+        extra = _ParksOnly((PARK_B,))
+        clients = {'own': own, 'mailings': mailings, 'extra1': extra}
+        selection = accounts.choose(
+            [(accounts.OWN, _cookie_row('own', 'edm@')),
+             (accounts.MAILINGS, _cookie_row('mailings', 'ooz@')),
+             ('extra:bot_1@', _cookie_row('extra1', 'bot_1@'))],
+            lambda row: clients[row['cookies'][0]['value']])
+        self.assertIs(selection.main, extra)
+        self.assertEqual(selection.name, 'extra:bot_1@')
+        self.assertEqual([name for name, _error in selection.failures],
+                         [accounts.OWN, accounts.MAILINGS])
+        self.assertTrue(selection.expired(accounts.MAILINGS))
+        # Профиль спрашивают в первой диспетчерской из списка этой же учётки.
+        self.assertEqual(mailings.profile_parks, [PARK_A])
+        self.assertEqual(extra.profile_parks, [PARK_B])
+
+    def test_profile_refusal_without_block_keeps_the_account(self):
+        """Нет прав на профиль в этой диспетчерской или моргнула сеть — вход не
+        мёртв: список ответил, учётку не меняем."""
+        for error in (FleetAccessDenied('403 access_denied'), FleetError('HTTP 502')):
+            with self.subTest(error=str(error)):
+                own = _ParksOnly(profile_error=error)
+                selection = _choose(own, _ParksOnly())
+                self.assertIs(selection.main, own)
+                self.assertEqual(selection.failures, [])
 
     def test_resolve_takes_the_already_asked_parks(self):
         drivers = {_driver_id(1): {'park': PARK_A, 'provider': '2KZSP'}}
@@ -2759,6 +2808,31 @@ class RunJobAccountTest(unittest.TestCase):
         self._overview_and_run()
         self.assertEqual([call.get('error_code') for call in self.calls['finish']],
                          ['session_expired'])
+        self.assertEqual(self.calls['release'], [])
+
+    def test_phone_blocked_mailings_gives_way_to_a_live_extra(self):
+        """01.12.2026, №68 и №69: своя мертва, ooz@ не подтвердила телефон, пять
+        дополнительных живы. Раньше выбор брал ooz@ (список ей отвечает), обход
+        падал, подхват снова брал её — полчаса по кругу. Теперь файл собирает
+        живая дополнительная с первой попытки, на подхват ничего не уходит."""
+        blocked = FleetSessionExpired('Кабинет не пускает учётку: у неё не подтверждён телефон.')
+
+        class PhoneBlocked(FakeClient):
+            def contractors_all(self, *args, **kwargs):
+                raise blocked
+
+            def profile(self, park_id=None):
+                raise blocked
+
+        self._extra('extra1', 'bot_1@')
+        mailings = PhoneBlocked(self.drivers)
+        self.clients = {'own': _Expired(self.drivers), 'mailings': mailings,
+                        'extra1': FakeClient(self.drivers)}
+        self._overview_and_run()
+        self.assertEqual(len(self.calls['finish']), 1)
+        finished = self.calls['finish'][0]
+        self.assertNotIn('error_code', finished)
+        self.assertEqual(finished['rows_resolved'], 4)
         self.assertEqual(self.calls['release'], [])
 
     def test_helper_dying_mid_run_is_marked_and_the_run_goes_on(self):

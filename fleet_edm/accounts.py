@@ -23,7 +23,7 @@ fleet_edm_extra_sessions): их заводят ради скорости кар�
 на учётку, ~22 карточки в минуту каждая.
 """
 
-from .client import FleetAccessDenied, FleetSessionExpired
+from .client import FleetAccessDenied, FleetError, FleetSessionExpired
 
 OWN = 'own'
 MAILINGS = 'mailings'
@@ -92,6 +92,15 @@ def choose(candidates, make_client):
     отказы «помедленнее» — НЕ повод менять учётку: это кабинет моргнул, а не
     вход умер, и такая ошибка уходит наружу как есть — выгрузка встанет на
     подхват и попробует позже той же учёткой.
+
+    Список отвечает и учётке, которую кабинет больше никуда не пускает (не
+    подтверждён телефон — client.ACCOUNT_BLOCK_CODES), поэтому следом — профиль
+    в первой диспетчерской, тот же второй шаг, что у routes._session_alive.
+    01.12.2026 без него заблокированная ooz@ проходила выбор основной, первый
+    же запрос обхода падал, выгрузка уходила на подхват — и выбор снова брал
+    её: №68 и №69 полчаса крутились на 114 строках при пяти живых учётках.
+    Отказ профиля без кода блокировки (нет прав в этой диспетчерской, сбой
+    сети) учётку не бракует: список ей ответил.
     """
     selection = Selection()
     usable = [(name, row) for name, row in candidates if row and row.get('cookies')]
@@ -106,6 +115,13 @@ def choose(candidates, make_client):
             selection.failures.append((name, FleetSessionExpired(
                 'Кабинет не вернул учётке ни одной диспетчерской.')))
             continue
+        try:
+            client.profile(str(parks[0].get('id') or ''))
+        except FleetSessionExpired as error:
+            selection.failures.append((name, error))
+            continue
+        except FleetError:
+            pass
         selection.main = client
         selection.name = name
         selection.account = str(row.get('account') or '')
