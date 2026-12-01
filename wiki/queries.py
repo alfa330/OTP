@@ -26,7 +26,10 @@ WITH me AS (
            NULLIF(btrim(COALESCE(u.job_title, '')), '') AS job_title,
            -- Тумблер «раздел Вики выдан отделу». У сотрудника без отдела
            -- (админы, служебные учётки) отдела нет — им раздел не закрываем.
-           COALESCE(d.wiki_enabled, TRUE) AS wiki_enabled
+           COALESCE(d.wiki_enabled, TRUE) AS wiki_enabled,
+           -- Код отдела — для QR-гейта: отделам без QR в вики
+           -- (access.WIKI_QR_FREE_DEPARTMENT_CODES) подтверждение не нужно.
+           NULLIF(lower(btrim(COALESCE(d.code, ''))), '') AS department_code
       FROM users u
       LEFT JOIN departments d ON d.id = u.department_id
      WHERE u.id = %(user_id)s
@@ -84,7 +87,8 @@ SELECT
     COALESCE((SELECT json_agg(row_to_json(my_wiki_roles)) FROM my_wiki_roles), '[]') AS wiki_roles,
     COALESCE((SELECT access_mode FROM wiki_user_access_settings
                WHERE user_id = %(user_id)s), 'auto')                 AS access_mode,
-    EXISTS (SELECT 1 FROM my_guest_access)                           AS has_guest_access
+    EXISTS (SELECT 1 FROM my_guest_access)                           AS has_guest_access,
+    (SELECT department_code FROM me)                                 AS department_code
 """
 
 
@@ -100,11 +104,15 @@ def load_access_context(cursor, user_id):
         return None
 
     (otp_role, department_id, direction_id, job_title, wiki_enabled,
-     headed, groups, wiki_roles, access_mode, has_guest_access) = row
+     headed, groups, wiki_roles, access_mode, has_guest_access) = row[:10]
+    # Код отдела — последней колонкой: заглушки курсора в тестах отдают
+    # строку из десяти полей, и без кода отдела гейт остаётся прежним.
+    department_code = row[10] if len(row) > 10 else None
     return {
         'user_id': int(user_id),
         'otp_role': otp_role,
         'department_id': department_id,
+        'department_code': department_code or None,
         'direction_id': direction_id,
         'job_title': job_title,
         'wiki_enabled': wiki_enabled is not False,

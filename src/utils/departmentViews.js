@@ -377,6 +377,8 @@ const PERSONAL_VIEW_ALLOWLIST = {
    (sensitiveSectionQrRequiredFor в App.jsx), и сервер (QR_GATED_ROLES в
    wiki/access.py). Стажёру QR не выдают вовсе, поэтому вики в его наборе
    нет: иначе раздел открывался бы ему без подтверждения.
+   Исключение — отделы из WIKI_QR_FREE_DEPARTMENTS ниже: там вики открыта без
+   QR, и стажёру её дают наравне с оператором.
 
    'profile' обязан остаться ПЕРВЫМ: firstAllowedView берёт allow[0], и это
    раздел, в который человек попадает после входа.
@@ -409,14 +411,32 @@ const DEPARTMENT_ONLY_VIEWS = {
         operator: ['profile', 'work_schedules'],
         trainee: ['profile', 'work_schedules'],
     },
+    // «Вики» отделу разработки — решение владельца 01.12.2026, без QR
+    // (WIKI_QR_FREE_DEPARTMENTS), поэтому и стажёру.
     development: {
-        operator: ['profile', 'work_schedules'],
-        trainee: ['profile', 'work_schedules'],
+        operator: ['profile', 'work_schedules', 'wiki'],
+        trainee: ['profile', 'work_schedules', 'wiki'],
     },
     aho: {
         operator: ['profile', 'work_schedules'],
         trainee: ['profile', 'work_schedules'],
     },
+};
+
+/* Отделы, рядовым которых «Вики» открывается БЕЗ подтверждения QR. Решение
+   владельца 01.12.2026 про «Отдел разработки»: «пуш и прод без qr».
+
+   Снимает замок только в вики: «Обращения», «Посылки», «Чаты водителей» и
+   остальные разделы с QR по-прежнему решает должность. Ключ — departments.code,
+   как у набора выше: переведут человека в другой отдел — подтверждение вернётся
+   само. Зеркало — WIKI_QR_FREE_DEPARTMENT_CODES в wiki/access.py: разойдись они,
+   экран покажет вики, а сервер ответит SENSITIVE_ACCESS_REQUIRED (или наоборот —
+   замок там, где всё открыто). Тест сверяет оба места. */
+const WIKI_QR_FREE_DEPARTMENTS = new Set(['development']);
+
+export const departmentSkipsWikiQr = (user) => {
+    const code = normalizeDepartmentCodeValue(departmentCodeOf(user));
+    return Boolean(code) && WIKI_QR_FREE_DEPARTMENTS.has(code);
 };
 
 /* Разделы, которые открывает не карта, а собственный флаг в App.jsx: «Вики» —

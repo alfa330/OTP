@@ -148,7 +148,7 @@ import MonthPicker from './components/trainings/MonthPicker';
 import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, isDepartmentHead, headedDepartmentId, headedDepartmentsOf } from './utils/roles';
 import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed } from './utils/departmentViews';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
-import { departmentHasSupervisorHours, headsSupervisorHoursDepartment } from './utils/departmentViews';
+import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
 import SupervisorDayMarksModal from './components/hours/SupervisorDayMarksModal';
 import HoursReportDialog from './components/hours/HoursReportDialog';
 import { buildHoursReportOptions } from './components/hours/hoursReportOptions';
@@ -3282,6 +3282,13 @@ const SENSITIVE_QR_GATED_ROLES = new Set(['operator', 'accounting_manager', 'mar
 const sensitiveSectionQrRequiredFor = (userLike) => (
     SENSITIVE_QR_GATED_ROLES.has(normalizeRole(userLike?.role))
     && !isDepartmentHead(userLike)
+);
+
+/* Замок «Вики» — общий, кроме отделов, которым владелец снял QR именно в вики
+   (departmentSkipsWikiQr, 01.12.2026 — «Отдел разработки»). Двойник —
+   requires_sensitive_qr(..., department_code=...) в wiki/access.py. */
+const wikiQrRequiredFor = (userLike) => (
+    sensitiveSectionQrRequiredFor(userLike) && !departmentSkipsWikiQr(userLike)
 );
 
 /* «Чаты водителей» спрашивают QR ШИРЕ остальных чувствительных разделов: ещё и
@@ -45944,6 +45951,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // QR-подтверждением сессии, что и данные в «Моих оценках».
             const sensitiveSectionsLocked = sensitiveSectionQrRequiredFor(user) && !sensitiveAccess.granted;
             const sensitiveSectionsChecking = sensitiveSectionsLocked && !sensitiveAccess.checked;
+            // У «Вики» круг уже на отделы без QR в вики — свой замок, тот же ключ.
+            const wikiLocked = wikiQrRequiredFor(user) && !sensitiveAccess.granted;
+            const wikiChecking = wikiLocked && !sensitiveAccess.checked;
             // У «Чатов водителей» круг шире на стажёра — свой замок, тот же ключ.
             const driverChatsLocked = driverChatsQrRequiredFor(user) && !sensitiveAccess.granted;
             const driverChatsChecking = driverChatsLocked && !sensitiveAccess.checked;
@@ -59742,11 +59752,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 />
                             </Suspense>
                         )}
-                        {view === "wiki" && (sensitiveSectionsLocked ? (
+                        {view === "wiki" && (wikiLocked ? (
                             <SensitiveSectionGate
                                 sectionTitle="Вики"
                                 description="База знаний компании: регламенты, тарифы, инструкции, контакты офисов и парков. Раздел открывается после подтверждения доступа старшим."
-                                checking={sensitiveSectionsChecking}
+                                checking={wikiChecking}
                                 onRequestQr={requestSensitiveQrAccess}
                             />
                         ) : (
@@ -66392,15 +66402,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         view={view}
                         // Под QR-замком вместо вкладок вики — заглушка, и
                         // «Помощника» на экране нет, что бы ни просил адрес.
-                        wikiTab={sensitiveSectionsLocked ? '' : wikiTabShown}
+                        wikiTab={wikiLocked ? '' : wikiTabShown}
                         wikiSpaceId={wikiSpaceShown}
                         mobileNav={mobileNavGeometry}
                         apiBaseUrl={API_BASE_URL}
                         withAccessTokenHeader={withAccessTokenHeader}
                         showToast={showToast}
                         wikiEnabled={wikiSectionEnabled}
-                        locked={sensitiveSectionsLocked}
-                        lockChecking={sensitiveSectionsChecking}
+                        locked={wikiLocked}
+                        lockChecking={wikiChecking}
                         // Шарик открывают и из раздела, где статус QR не спрашивали.
                         onCheckAccess={fetchSensitiveAccessStatus}
                         onRequestQr={requestSensitiveQrAccess}

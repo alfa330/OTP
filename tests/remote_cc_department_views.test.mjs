@@ -25,6 +25,7 @@ import {
     departmentCodeHidesEmployeeSipInput,
     departmentCodeHidesOperatorFields,
     departmentRestrictsViews,
+    departmentSkipsWikiQr,
     employeeRoleForDepartmentCode,
     firstAllowedView,
     personalViewsAllow,
@@ -184,8 +185,31 @@ test('«Вики», «Библиотека» и «Ивенты» читают н
     const gated = new Function(`${declarationOf('SENSITIVE_QR_GATED_ROLES')} return SENSITIVE_QR_GATED_ROLES;`)();
     assert.equal(gated.has('operator'), true);
     assert.equal(gated.has('trainee'), false);
-    assert.ok(appSource.includes('{view === "wiki" && (sensitiveSectionsLocked ? ('));
+    // У вики свой замок (wikiLocked): общий минус отделы без QR в вики.
+    assert.ok(appSource.includes('{view === "wiki" && (wikiLocked ? ('));
     assert.ok(appSource.includes('const sensitiveSectionsLocked = sensitiveSectionQrRequiredFor(user) && !sensitiveAccess.granted;'));
+    assert.ok(appSource.includes('const wikiLocked = wikiQrRequiredFor(user) && !sensitiveAccess.granted;'));
+});
+
+test('«Вики» без QR — только отделу разработки; удалённый КЦ и остальные — с QR', () => {
+    const wikiQrRequiredFor = new Function('normalizeRole', 'isDepartmentHead', 'departmentSkipsWikiQr',
+        `${['SENSITIVE_QR_GATED_ROLES', 'sensitiveSectionQrRequiredFor', 'wikiQrRequiredFor'].map(declarationOf).join('\n')}
+         return wikiQrRequiredFor;`)(normalizeRole, isDepartmentHead, departmentSkipsWikiQr);
+    assert.equal(wikiQrRequiredFor(employee({ department_code: 'development' })), false);
+    assert.equal(wikiQrRequiredFor(employee({ department_code: ' Development ' })), false);
+    assert.equal(wikiQrRequiredFor(employee()), true);
+    for (const code of ['szov', 'op', 'tez_project', '', null, 'constructor']) {
+        assert.equal(wikiQrRequiredFor(employee({ department_code: code })), true, String(code));
+    }
+    assert.equal(wikiQrRequiredFor(employee({ role: 'accounting_manager', department_code: 'accounting' })), true);
+    // Стажёра общий замок не спрашивает и так; глава — без замка, как раньше.
+    assert.equal(wikiQrRequiredFor(employee({ role: 'trainee' })), false);
+    assert.equal(wikiQrRequiredFor(employee({ headed_department_id: REMOTE })), false);
+    // Остальные разделы с QR отдел разработки не касается: общий замок прежний.
+    const sensitiveSectionQrRequiredFor = new Function('normalizeRole', 'isDepartmentHead',
+        `${['SENSITIVE_QR_GATED_ROLES', 'sensitiveSectionQrRequiredFor'].map(declarationOf).join('\n')}
+         return sensitiveSectionQrRequiredFor;`)(normalizeRole, isDepartmentHead);
+    assert.equal(sensitiveSectionQrRequiredFor(employee({ department_code: 'development' })), true);
 });
 
 /* ДВА СТРАЖА РАЗДЕЛА — ИХ НАСТОЯЩИЙ КОД (тот же приём, что в

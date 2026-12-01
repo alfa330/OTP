@@ -58278,9 +58278,11 @@ DEPARTMENT_ONLY_VIEWS = {
         'operator': ('profile', 'work_schedules'),
         'trainee': ('profile', 'work_schedules'),
     },
+    # «Вики» отделу разработки (01.12.2026) — без QR: wiki/access.py,
+    # WIKI_QR_FREE_DEPARTMENT_CODES.
     'development': {
-        'operator': ('profile', 'work_schedules'),
-        'trainee': ('profile', 'work_schedules'),
+        'operator': ('profile', 'work_schedules', 'wiki'),
+        'trainee': ('profile', 'work_schedules', 'wiki'),
     },
     'aho': {
         'operator': ('profile', 'work_schedules'),

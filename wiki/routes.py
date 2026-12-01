@@ -166,6 +166,7 @@ def build_wiki_blueprint(*, db, require_api_key, build_cors_preflight_response,
                         if wiki_access.requires_sensitive_qr(
                                 context['otp_role'],
                                 is_department_head=bool(context['headed_department_ids']),
+                                department_code=context.get('department_code'),
                         ) and not sensitive_access_granted(context['user_id'], cursor=cursor):
                             return jsonify({
                                 "error": "Раздел «Вики» откроется после "

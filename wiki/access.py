@@ -72,6 +72,18 @@ ROLE_LEVELS = {
 # кнопку «Сгенерировать QR» — и правильно: запирать ему больше нечего.
 QR_GATED_ROLES = frozenset({'operator', 'accounting_manager', 'marketing_manager'})
 
+# Отделы, рядовым которых ВИКИ открывается без подтверждения QR. Решение
+# владельца 01.12.2026 про «Отдел разработки»: «пуш и прод без qr».
+#
+# Снимает гейт только в вики (requires_sensitive_qr ниже): «Обращения»,
+# «Посылки», «Чаты водителей» и прочие разделы со своим requires_sensitive_qr
+# по-прежнему решает должность, а QR_GATED_ROLES выше не тронут — кому выдавать
+# QR, решает он. Ключ — departments.code, как у набора разделов отдела
+# (DEPARTMENT_ONLY_VIEWS): переведут человека в другой отдел — подтверждение
+# вернётся само. Зеркало — WIKI_QR_FREE_DEPARTMENTS в
+# src/utils/departmentViews.js; тест сверяет оба места.
+WIKI_QR_FREE_DEPARTMENT_CODES = frozenset({'development'})
+
 
 def role_level_of(role):
     """Уровень должности по шкале ROLE_LEVELS. Незнакомая роль — 0.
@@ -104,7 +116,7 @@ def normalize_role(role):
 # QR-подтверждение сессии
 # ─────────────────────────────────────────────────────────────────────────────
 
-def requires_sensitive_qr(otp_role, *, is_department_head=False):
+def requires_sensitive_qr(otp_role, *, is_department_head=False, department_code=None):
     """Нужно ли оператору подтвердить сессию QR-кодом, чтобы раздел открылся.
 
     Вики — это база знаний компании целиком: регламенты, тарифы, инструкции,
@@ -122,8 +134,13 @@ def requires_sensitive_qr(otp_role, *, is_department_head=False):
     Роли вики (wiki_roles) на это не влияют: они раздают способности внутри
     раздела, а речь о входе в раздел с рабочего места. Главу отдела и
     администратора гейт не касается — подтверждать доступ им не у кого.
+
+    department_code — код отдела человека: отделам из
+    WIKI_QR_FREE_DEPARTMENT_CODES вики открыта без подтверждения.
     """
     if is_department_head:
+        return False
+    if str(department_code or '').strip().lower() in WIKI_QR_FREE_DEPARTMENT_CODES:
         return False
     # Бэк-офис здесь наравне с операторами. Их роль отделена от
     # 'operator' ради разделов и полей карточки, а не ради этого гейта:

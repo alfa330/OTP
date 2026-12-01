@@ -340,14 +340,17 @@ def register(bp, wiki_route, db, log_ip):
             """
             SELECT u.role, u.name, u.status, u.department_id,
                    EXISTS (SELECT 1 FROM departments d
-                            WHERE d.head_user_id = u.id AND d.is_active)
+                            WHERE d.head_user_id = u.id AND d.is_active),
+                   (SELECT d.code FROM departments d WHERE d.id = u.department_id)
               FROM users u WHERE u.id = %s
             """,
             (target_id,))
         row = cursor.fetchone()
         if not row:
             return jsonify({"error": "Сотрудник не найден"}), 404
-        target_role, target_name, target_status, target_department, target_heads = row
+        target_role, target_name, target_status, target_department, target_heads = row[:5]
+        # Код отдела — только для подсказки needs_qr ниже (отделы без QR в вики).
+        target_department_code = row[5] if len(row) > 5 else None
         if target_status != 'working':
             return jsonify({"error": "Сотрудник не числится работающим"}), 400
         if target_id == ctx['user_id']:
@@ -426,7 +429,8 @@ def register(bp, wiki_route, db, log_ip):
         return jsonify({"status": "ok", "id": grant_id, "created": created,
                         "expires_at": until, "permanent": permanent,
                         "needs_qr": wiki_access.requires_sensitive_qr(
-                            target_role, is_department_head=bool(target_heads))})
+                            target_role, is_department_head=bool(target_heads),
+                            department_code=target_department_code)})
 
     # ── Продление и отзыв ────────────────────────────────────────────────
     def _may_touch(cursor, ctx, grant):

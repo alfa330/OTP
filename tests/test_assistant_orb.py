@@ -177,7 +177,7 @@ class MountTests(unittest.TestCase):
         orb = orb[:orb.index('/>\n')]
         # Под QR-замком вместо вкладок заглушка: «Помощника» на экране нет,
         # что бы ни просил адрес, — шарик с замком обязан остаться.
-        self.assertIn("wikiTab={sensitiveSectionsLocked ? '' : wikiTabShown}", orb)
+        self.assertIn("wikiTab={wikiLocked ? '' : wikiTabShown}", orb)
         self.assertIn('wikiSpaceId={wikiSpaceShown}', orb)
         seed = self.app[self.app.index('const [wikiTabShown, setWikiTabShown] = useState('):]
         seed = seed[:seed.index('});')]
@@ -272,7 +272,8 @@ class MountTests(unittest.TestCase):
         panel = PANEL.read_text(encoding='utf-8')
         self.assertIn('SENSITIVE_ACCESS_REQUIRED', panel)
         self.assertIn('onRequestQr', panel)
-        self.assertIn('locked={sensitiveSectionsLocked}', self.app)
+        # Замок вики — свой (wikiLocked): общий минус отделы без QR в вики.
+        self.assertIn('locked={wikiLocked}', self.app)
 
     def test_открытая_панель_сама_спрашивает_статус_qr(self):
         """Верификатор открыл шарик в «Чатах ОП» и видел «Проверяем доступ…»
@@ -284,7 +285,7 @@ class MountTests(unittest.TestCase):
         которого ждёт панель, не запрашивал никто. Спрашивает сама панель — на
         открытие и один раз на ожидание.
         """
-        self.assertIn('lockChecking={sensitiveSectionsChecking}', self.app)
+        self.assertIn('lockChecking={wikiChecking}', self.app)
         self.assertIn('onCheckAccess={fetchSensitiveAccessStatus}', self.app)
         begin = self.orb.index('const accessAskedRef = useRef(false);')
         effect = self.orb[begin:self.orb.index(']);', begin) + 3]

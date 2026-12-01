@@ -16,9 +16,12 @@ import {
     departmentCodeUsesEmployeeJobTitle,
     departmentHidesColleagueSchedules,
     departmentRestrictsViews,
+    departmentSkipsWikiQr,
     departmentUsesSimpleEmployeeAccounting,
     employeeRoleForDepartmentCode,
     firstAllowedView,
+    personalViewsAllow,
+    personalViewsOf,
 } from '../src/utils/departmentViews.js';
 
 /* Отделы-проекты и АХО — решение владельца 09.11.2026: «Тез и всё, что касается
@@ -101,6 +104,28 @@ test('aho: без групп и направлений, глава ведёт л
     assert.equal(departmentCodeHidesOperatorFields(AHO), true);
     assert.deepEqual(DEPARTMENT_VIEW_ALLOWLIST[AHO], { head: ['manage_operators', 'work_schedules', 'tasks'] });
     assert.equal(departmentAllowsView(head(AHO), 'groups'), false);
+});
+
+/* «Вики» отделу разработки — решение владельца 01.12.2026, без QR. Карта отдела
+   вики не открывает никому (свой флаг), поэтому смотрим набор «только это». */
+test('development: «Вики» в наборе оператора и стажёра и без QR; другим проектам — нет', () => {
+    for (const role of ['operator', 'trainee']) {
+        const user = employee('development', role);
+        assert.equal(personalViewsAllow(user, 'wiki'), true, role);
+        assert.equal(personalViewsOf(user)[0], 'profile', role);
+        assert.equal(departmentSkipsWikiQr(user), true, role);
+    }
+    // Поимённая добавка («Задачи») дописывается после вики, «Профиль» — первым.
+    assert.deepEqual(personalViewsOf({ id: 667, role: 'operator', department_code: 'development' }),
+        ['profile', 'work_schedules', 'wiki', 'tasks']);
+    for (const code of ['tez_project', 'eazy_coffee', 'eazy_go', AHO]) {
+        assert.equal(personalViewsAllow(employee(code), 'wiki'), false, code);
+        assert.equal(departmentSkipsWikiQr(employee(code)), false, code);
+    }
+    for (const code of ['remote_cc', 'szov', 'op', '', null, 'constructor']) {
+        assert.equal(departmentSkipsWikiQr(employee(code)), false, String(code));
+    }
+    assert.equal(departmentSkipsWikiQr(employee(' Development ')), true);
 });
 
 test('регистр и пробелы в коде отдела не важны', () => {

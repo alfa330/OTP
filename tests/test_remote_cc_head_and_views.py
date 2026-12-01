@@ -1111,7 +1111,9 @@ class RemoteCcViewsMirrorTests(unittest.TestCase):
         # вики: её запирает QR, а стажёру QR не выдают. Аренде авто (#391) —
         # профиль: её раздел открывает свой флаг rental_access. Отделам-проектам
         # и АХО (09.11.2026) — профиль и свои смены: график им и заводили.
+        # Отделу разработки (01.12.2026) ещё и вики — без QR, поэтому и стажёру.
         own_shifts = {'operator': ('profile', 'work_schedules'), 'trainee': ('profile', 'work_schedules')}
+        with_wiki = ('profile', 'work_schedules', 'wiki')
         self.assertEqual(front, {'remote_cc': {
             'operator': ('profile', 'work_schedules', 'wiki'),
             'trainee': ('profile', 'work_schedules'),
@@ -1119,7 +1121,7 @@ class RemoteCcViewsMirrorTests(unittest.TestCase):
             'operator': ('profile',),
             'trainee': ('profile',),
         }, 'tez_project': own_shifts, 'eazy_coffee': own_shifts, 'eazy_go': own_shifts,
-            'development': own_shifts, 'aho': own_shifts})
+            'development': {'operator': with_wiki, 'trainee': with_wiki}, 'aho': own_shifts})
 
     def test_profile_is_the_default_section(self):
         # firstAllowedView берёт allow[0]: сюда человек попадает после входа.
@@ -1129,17 +1131,23 @@ class RemoteCcViewsMirrorTests(unittest.TestCase):
 
     def test_wiki_stays_only_where_the_qr_lock_holds(self):
         """Вики в наборе — только у должности, которую спрашивает замок QR: и
-        портал, и сервер. Иначе раздел открывался бы без подтверждения."""
+        портал, и сервер. Иначе раздел открывался бы без подтверждения.
+        Исключение — отделы, которым владелец снял QR именно в вики
+        (WIKI_QR_FREE_DEPARTMENT_CODES: «Отдел разработки», 01.12.2026)."""
         from wiki import access as wiki_access
         app = source_cache.read(APP_PATH)
         front_gated = re.search(r"const SENSITIVE_QR_GATED_ROLES = new Set\(\[([^\]]*)\]\);", app)
         gated_in_portal = set(re.findall(r"'([a-z_]+)'", front_gated.group(1)))
-        for by_role in _front_department_only_views().values():
+        for code, by_role in _front_department_only_views().items():
             for role, views in by_role.items():
                 if 'wiki' not in views:
                     continue
+                if code in wiki_access.WIKI_QR_FREE_DEPARTMENT_CODES:
+                    self.assertFalse(wiki_access.requires_sensitive_qr(role, department_code=code),
+                                     (code, role))
+                    continue
                 self.assertIn(role, gated_in_portal, role)
-                self.assertTrue(wiki_access.requires_sensitive_qr(role), role)
+                self.assertTrue(wiki_access.requires_sensitive_qr(role, department_code=code), (code, role))
         self.assertFalse(wiki_access.requires_sensitive_qr('trainee'))
         self.assertNotIn('wiki', _front_department_only_views()['remote_cc']['trainee'])
 

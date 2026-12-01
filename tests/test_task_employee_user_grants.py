@@ -258,8 +258,9 @@ class GrantBellViewsTests(unittest.TestCase):
 
     def test_tasks_join_the_department_set(self):
         views = self._views({GRANTED: DEVELOPMENT, 668: DEVELOPMENT, 670: SZOV})
-        self.assertEqual(("profile", "work_schedules", "tasks"), views(GRANTED, "operator"))
-        self.assertEqual(("profile", "work_schedules"), views(668, "operator"))
+        # «Вики» — в наборе отдела с 01.12.2026; «Задачи» дописываются поимённо после неё.
+        self.assertEqual(("profile", "work_schedules", "wiki", "tasks"), views(GRANTED, "operator"))
+        self.assertEqual(("profile", "work_schedules", "wiki"), views(668, "operator"))
         self.assertIsNone(views(670, "operator"))
         from notifications.sources import sources_outside_views
         self.assertNotIn("tasks", sources_outside_views(views(GRANTED, "operator")))
