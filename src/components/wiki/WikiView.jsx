@@ -1631,7 +1631,13 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                                     onOpenArticle={(slug) => {
                                         setTab('library');
                                         setSearchTarget({
-                                            slug, from: returnDoor('catalog', 'catalog') });
+                                            slug, from: returnDoor('catalog', 'catalog'),
+                                            /* Раздел, выбранный в дереве каталога, —
+                                               путь в шапке статьи пойдёт через него
+                                               (articlePlace.js). «Без раздела» и
+                                               «все статьи» раздела не дают. */
+                                            via: Number.isFinite(catalogSection) ? catalogSection : null,
+                                        });
                                     }}
                                     /* Правка — туда же, где редактор: на
                                        витрину. Второго редактора в каталоге

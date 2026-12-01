@@ -40,6 +40,7 @@ import { uploadStore } from '../production/productionUpload';
 import WikiTrainerNode from './trainers/TrainerNode';
 import { TRAINER_CARDS, defaultButtonLabel, findTrainer } from './trainers/registry';
 import SectionTreeSelect from './SectionTreeSelect';
+import { defaultSectionFor, replaceDefaultSection, sectionPathLabel } from './sectionPicker';
 import { aiClosedSection } from './structureTree';
 import ArticlePicker from './ArticlePicker';
 import { buildRelativeArticleLink, linkAttrsForSaving } from './articleLink';
@@ -214,12 +215,29 @@ export default function WikiEditor({
             || features?.catalog_trainers !== false
             || article?.article_type === TRAINER_TYPE,
     ), [features, article]);
-    const [sectionIds, setSectionIds] = useState(article?.section_ids || []);
+    /* Новая статья сразу стоит в «Общий отдел › Общий сотрудник» — если
+       человек вправе туда писать (просьба владельца 01.12.2026, см.
+       sectionPicker.js: defaultSectionFor). Тот же раздел, куда сервер кладёт
+       статью без раздела, но теперь он виден плашкой в поле ДО сохранения.
+       Уже с первого кадра: поле, в которое плашка въезжает следом, дёргало бы
+       форму. Правка существующей статьи ничего не подставляет — у неё свои
+       разделы. */
+    const defaultSection = useMemo(
+        () => (isNew ? defaultSectionFor(sections) : null), [isNew, sections]);
+    const [sectionIds, setSectionIds] = useState(
+        () => article?.section_ids || (defaultSection ? [defaultSection] : []));
     /* Трогали ли разделы в этой форме. Правка шлёт набор разделов ТОЛЬКО тогда:
        PATCH заменяет его целиком, а список в форме успевает устареть, пока
        статью правят, — коллега тем временем добавляет её в свою ветку из
        каталога, и сохранение текста молча отвязало бы статью оттуда. */
     const [sectionsTouched, setSectionsTouched] = useState(false);
+    /* Дерево разделов приехало позже, чем открылся редактор (первый заход в
+       раздел сразу с «Новой статьи»), — подставляем общий раздел тогда. Только
+       в нетронутое пустое поле: плашку, снятую человеком, назад не ставим. */
+    useEffect(() => {
+        if (!defaultSection || sectionsTouched) return;
+        setSectionIds((prev) => (prev.length ? prev : [defaultSection]));
+    }, [defaultSection, sectionsTouched]);
     const [saving, setSaving] = useState(false);
     const [dirty, setDirty] = useState(false);
     const [importing, setImporting] = useState(false);
@@ -263,15 +281,17 @@ export default function WikiEditor({
        «Опубликовать»/«Сохранить»: в статью не пишется и правкой не считается. */
     const [alsoNews, setAlsoNews] = useState(false);
 
-    /* Название общего раздела — для подсказки под выбором раздела. Слаг тот же,
-       что знает сервер (wiki/edit.py: _FALLBACK_SECTION_SLUG); совпадение
-       намеренное, и расходиться им нельзя. */
+    /* Название общего раздела — для подсказки под пустым выбором раздела.
+       Поиск тот же, что у сервера (wiki/edit.py: default_section_id), и
+       расходиться им нельзя — см. sectionPicker.js: defaultSectionId.
+       Подсказка — только если человек вправе туда писать: иначе сервер ответит
+       на пустой выбор отказом, и обещание «статья попадёт в…» было бы
+       неправдой. Подпись — путём от верхнего раздела: «Общий сотрудник» без
+       родителя не говорит, о какой ветке речь. */
     const fallbackSection = useMemo(() => {
-        const section = (sections || []).find((s) => s.slug === 'obschiy-sotrudnik');
-        if (!section) return null;
-        const space = (spaces || []).find((sp) => sp.id === section.space_id);
-        return space ? `${space.name} › ${section.name}` : section.name;
-    }, [sections, spaces]);
+        const id = defaultSectionFor(sections);
+        return id ? sectionPathLabel(sections, id) : null;
+    }, [sections]);
 
     /* В выпадашке — только разделы, куда этот человек ВПРАВЕ положить статью.
        Сервер проверяет ровно это (can_create в правиле раздела, routes_edit),
@@ -1047,7 +1067,11 @@ export default function WikiEditor({
                                 value={sectionIds}
                                 locked={lockedSections}
                                 onChange={(ids) => {
-                                    setSectionIds(ids);
+                                    /* Пока в поле стоит один подставленный общий
+                                       раздел, выбор другой ветки его заменяет, а
+                                       не добавляется рядом (replaceDefaultSection). */
+                                    setSectionIds(sectionsTouched ? ids
+                                        : replaceDefaultSection(sectionIds, ids, defaultSection));
                                     setSectionsTouched(true);
                                     setDirty(true);
                                 }}
@@ -1057,7 +1081,9 @@ export default function WikiEditor({
                                 пропадала из оглавления и поиска у всех, включая
                                 автора; теперь сервер кладёт её в общий отдел, и
                                 человек должен узнать об этом ДО сохранения, а
-                                не обнаружить статью в чужой ветке потом. */}
+                                не обнаружить статью в чужой ветке потом.
+                                С 01.12.2026 общий раздел стоит в поле сам, и
+                                подпись видна, только когда его плашку сняли. */}
                             {!sectionIds.length && fallbackSection && (
                                 <p className="mt-1 px-1 text-[11.5px] leading-relaxed text-slate-400">
                                     Не выбран — статья попадёт в «{fallbackSection}».

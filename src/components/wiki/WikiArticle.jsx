@@ -3,8 +3,9 @@ import lazyWithRetry from '../../utils/lazyWithRetry';
 import axios from 'axios';
 import DOMPurify from 'dompurify';
 import {
-    Archive, ArrowLeft, ArrowUpRight, Clock, CornerDownLeft, Download, Eye, FolderTree, History,
-    KeyRound, List, Loader2, Maximize2, Megaphone, Minimize2, Pencil, Star, User,
+    Archive, ArrowLeft, ArrowUpRight, ChevronRight, Clock, CornerDownLeft, Download, Eye,
+    FolderTree, History, KeyRound, List, Loader2, Maximize2, Megaphone, Minimize2, Pencil, Star,
+    User,
 } from 'lucide-react';
 import { iosCard, iosGroupLabel, iosBtnSecondary, IosBadge } from '../ui/ios';
 // fmtDeadline под своим именем: в файле уже есть свой fmtDate — «5 сентября
@@ -19,6 +20,7 @@ import { STATUS_LABELS, STATUS_TONES, typeBadge } from './articleTypes';
 import { findTrainer } from './trainers/registry';
 import { getScrollContainer, scrollToElement } from './scrollContainer';
 import { backLabel } from './articleTrail';
+import { articlePlace, placeCrumbs } from './articlePlace';
 import { absolutizeFileUrls } from './fileUrls';
 import { buildArticleLink, readArticleSlugFromHref } from './articleLink';
 import { docxFileName, downloadErrorText, portalAddress, saveBlob } from './articleDownload';
@@ -298,7 +300,14 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
                                          которой в ней оборвали чтение, — обе
                                          приходят из витрины (articleTrail.js).
                                          Пусто — в статью пришли из списка. */
-                                      backTo = null, restoreScroll = 0 }) {
+                                      backTo = null, restoreScroll = 0,
+                                      /* Путь над заголовком (articlePlace.js):
+                                         дерево витрины, его пространства и
+                                         раздел, через который статью открыли.
+                                         onOpenPlace — нажатие на звено пути;
+                                         null — звенья только подписи. */
+                                      placeSections = null, placeSpaces = null,
+                                      via = null, onOpenPlace = null }) {
     const isClassifier = slug === CLASSIFIER_SLUG;
     const [article, setArticle] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -521,6 +530,13 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
         const forward = new Set((article?.related || []).map((row) => row.id));
         return (article?.backlinks || []).filter((row) => !forward.has(row.id));
     }, [article?.related, article?.backlinks]);
+
+    /* Путь статьи над заголовком — «как мы сюда попали» (просьба владельца
+       01.12.2026). Только по разделам, которые человек видит в оглавлении
+       витрины: см. шапку articlePlace.js. */
+    const crumbs = useMemo(
+        () => placeCrumbs(articlePlace(article?.section_ids, placeSections, placeSpaces, via)),
+        [article?.section_ids, placeSections, placeSpaces, via]);
 
     /* Кнопка тренажёра приходит из базы обычным div'ом: тега button там быть не
        может — санитайзер его не пропускает (и правильно: в тексте статьи кнопке
@@ -1067,6 +1083,47 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
                 onDragStart={protectText ? (event) => event.preventDefault() : undefined}
             >
                 <header className="border-b border-slate-100 px-5 py-4 sm:px-7 sm:py-6 wiki-m-article-head">
+                    {/* Путь — первой строкой шапки, тише всего остального: это
+                        ответ на «где я», а не часть статьи. Название самой
+                        статьи в путь не входит — оно строкой ниже, крупно.
+                        Звено — кнопка: раздел открывается в оглавлении на
+                        главной, там же, где человек его и нашёл бы сам.
+                        Кегль — как у строки автора и даты (12 px); на
+                        телефоне общий слой делает его 13 px, и обычный путь
+                        «пространство › отдел › раздел» встаёт в одну строку
+                        (с 12,5 px слой поднимал его до 15 px, и путь ломался
+                        на две строки). */}
+                    {crumbs.length > 0 && (
+                        <nav
+                            aria-label="Где лежит статья"
+                            className="-ml-1 mb-2 flex min-w-0 flex-wrap items-center text-[12px] leading-snug text-slate-400"
+                        >
+                            {crumbs.map((crumb, index) => (
+                                <React.Fragment key={crumb.key}>
+                                    {index > 0 && (
+                                        <ChevronRight size={12} aria-hidden="true"
+                                                      className="shrink-0 text-slate-300" />
+                                    )}
+                                    {onOpenPlace ? (
+                                        <button
+                                            type="button"
+                                            onClick={() => onOpenPlace(crumb)}
+                                            title={crumb.sectionId
+                                                ? `Открыть раздел «${crumb.label}» в оглавлении`
+                                                : 'К оглавлению вики'}
+                                            className="min-w-0 max-w-[16rem] truncate rounded-md px-1 py-0.5 transition hover:bg-slate-100 hover:text-slate-700"
+                                        >
+                                            {crumb.label}
+                                        </button>
+                                    ) : (
+                                        <span className="min-w-0 max-w-[16rem] truncate px-1 py-0.5">
+                                            {crumb.label}
+                                        </span>
+                                    )}
+                                </React.Fragment>
+                            ))}
+                        </nav>
+                    )}
                     <div className="mb-2 flex flex-wrap items-center gap-1.5">
                         <IosBadge tone={STATUS_TONES[article.status] || 'slate'}>
                             {STATUS_LABELS[article.status] || article.status}

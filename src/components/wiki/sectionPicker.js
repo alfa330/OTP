@@ -119,3 +119,67 @@ export function sectionPathLabel(sections, sectionId, prefix = '') {
     const label = prefix ? `${prefix} · ${name}` : name;
     return path[path.length - 1].status === 'archived' ? `${label} — в архиве` : label;
 }
+
+/* ── Раздел новой статьи по умолчанию ─────────────────────────────────────────
+ *
+ * «Общий отдел › Общий сотрудник» — туда сервер кладёт статью, которой не
+ * выбрали раздел (wiki/edit.py: default_section_id). С 01.12.2026 этот раздел
+ * стоит в поле «Разделы» новой статьи сразу (просьба владельца: «при создании
+ * статьи по умолчанию сразу выводилось общий отдел - общий сотрудник»), а не
+ * подписью под пустым полем.
+ *
+ * Поиск — тот же, что у сервера, и расходиться им нельзя: сначала слаг раздела
+ * (он задаётся переносом и правкам названия не подвержен), потом имя родителя
+ * «Общий отдел» — запасной путь для базы, собранной руками; внутри — по месту в
+ * дереве. Список разделов витрина уже сузила до открытого пространства, поэтому
+ * границу пространства, которую сервер держит параметром, здесь держит сам
+ * список.
+ */
+export const DEFAULT_SECTION_SLUG = 'obschiy-sotrudnik';
+export const DEFAULT_BRANCH_NAME = 'Общий отдел';
+
+/** Общий раздел из списка или null — его нет или он в архиве. */
+export function defaultSectionId(sections) {
+    const list = sections || [];
+    const byId = new Map(list.map((s) => [s.id, s]));
+    const rank = (s) => {
+        if (s.slug === DEFAULT_SECTION_SLUG) return 0;
+        return byId.get(s.parent_section_id)?.name === DEFAULT_BRANCH_NAME ? 1 : null;
+    };
+    const found = list
+        .filter((s) => s.status !== 'archived' && rank(s) !== null)
+        .sort((a, b) => rank(a) - rank(b)
+            || (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
+    return found.length ? found[0].id : null;
+}
+
+/** Раздел, который поле новой статьи предлагает само, или null.
+ *
+ *  Только если человек ВПРАВЕ туда писать (can_create): сервер спросит это
+ *  право и на общем разделе, и подставленный раздел, на котором сохранение
+ *  кончится отказом, — это ловушка, а не подсказка. Права ещё не пришли — не
+ *  отсеиваем, как и выпадашка редактора (creatableSections). */
+export function defaultSectionFor(sections) {
+    const id = defaultSectionId(sections);
+    if (!id) return null;
+    const list = sections || [];
+    if (!list.some((s) => s.permissions)) return id;
+    return list.find((s) => s.id === id)?.permissions?.can_create ? id : null;
+}
+
+/** Новый выбор в поле «Разделы», пока там стоит одно лишь значение по умолчанию.
+ *
+ *  Общий раздел подставлен САМ, и выбор другой ветки его ЗАМЕНЯЕТ, а не
+ *  добавляется к нему: иначе каждая статья отдела, где автор не заметил
+ *  плашку, ложилась бы ещё и в «Общий сотрудник» — ровно те дубли, которые
+ *  04.11.2026 снимали руками (в разделе отдела — только своё, общее — в
+ *  общем). Нужны оба — общий отмечают снова, и дальше поле работает как обычно.
+ *  prev — значение до нажатия, next — после. */
+export function replaceDefaultSection(prev, next, defaultId) {
+    const before = (prev || []).map(String);
+    const after = next || [];
+    const untouched = defaultId !== null && defaultId !== undefined
+        && before.length === 1 && before[0] === String(defaultId);
+    if (!untouched || after.length < 2) return after;
+    return after.filter((id) => String(id) !== String(defaultId));
+}

@@ -86,16 +86,26 @@ const TypeStrip = ({ label, depth }) => (
     </div>
 );
 
+/* Строка, которую нашли по нажатию на звено пути в шапке статьи, на миг
+   подсвечивается мягким голубым — тем же, что выбор в остальном разделе, —
+   чтобы глаз нашёл её в дереве. Дольше держать незачем: это указатель, а не
+   выбранное состояние, и через пару секунд строка снова обычная. */
+const REVEAL_MS = 1800;
+const revealedRow = 'bg-blue-50 ring-1 ring-blue-200/80';
+
 /* Верхний уровень оглавления — отдел (или «Без раздела»). Карточка, а не мелкая
    надпись: в исходной вике это самая заметная строка списка, по ней человек и
    находит свою ветку. */
-const GroupCard = ({ title, closed, onToggle, children }) => (
+const GroupCard = ({ title, closed, onToggle, children, revealKey = null, revealed = false }) => (
     <div className="mb-1.5">
         <button
             type="button"
             aria-expanded={!closed}
             onClick={onToggle}
-            className="flex w-full items-center gap-2 rounded-xl bg-white px-2.5 py-2 text-left shadow-sm ring-1 ring-slate-200/70 transition hover:ring-slate-300"
+            data-reveal={revealKey || undefined}
+            className={`flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left shadow-sm ring-1 transition hover:ring-slate-300 ${
+                revealed ? 'bg-blue-50 ring-blue-200/80' : 'bg-white ring-slate-200/70'
+            }`}
         >
             <Layers size={14} className="shrink-0 text-indigo-500" />
             <span className="min-w-0 flex-1 truncate text-[12.5px] font-bold tracking-[-0.01em] text-slate-900">
@@ -116,7 +126,22 @@ const toggled = (set, key) => {
     return next;
 };
 
-export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, loading }) {
+export default function WikiIndexPanel({
+    tree, articles: perimeter, onOpen, loading,
+    /* Раскрытые разделы и свёрнутые отделы — по желанию СНАРУЖИ. Панель
+       размонтируется, пока открыта статья (витрина показывает статью вместо
+       себя), и своё состояние теряла: человек открывал статью из глубокой
+       ветки, жал «К списку» — и находил дерево свёрнутым. Витрина держит его у
+       себя (WikiLibrary), а сюда отдаёт вместе с сеттерами useState —
+       функциональные обновления панель зовёт и у них. Не переданы — панель
+       хранит всё сама, как раньше. */
+    openSections: openSectionsProp = null, onOpenSectionsChange = null,
+    closedSpaces: closedSpacesProp = null, onClosedSpacesChange = null,
+    /* Просьба показать строку: { sectionId | spaceId, nonce } — нажали звено
+       пути в шапке статьи. Ветка к этому моменту уже раскрыта витриной;
+       панель докручивает до строки и на миг её подсвечивает. */
+    reveal = null,
+}) {
     /* Оглавление показывает ТОЛЬКО опубликованное.
      *
      * Черновик и архив живут на вкладке «Статьи»: там под них заведены корзины
@@ -137,8 +162,14 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
         [perimeter],
     );
     const [filter, setFilter] = useState('');
-    const [openSections, setOpenSections] = useState(() => new Set());
-    const [closedSpaces, setClosedSpaces] = useState(() => new Set());
+    const [ownOpenSections, setOwnOpenSections] = useState(() => new Set());
+    const [ownClosedSpaces, setOwnClosedSpaces] = useState(() => new Set());
+    const openSections = openSectionsProp || ownOpenSections;
+    const setOpenSections = onOpenSectionsChange || setOwnOpenSections;
+    const closedSpaces = closedSpacesProp || ownClosedSpaces;
+    const setClosedSpaces = onClosedSpacesChange || setOwnClosedSpaces;
+    // Ключ строки, подсвеченной по просьбе reveal: `s-<раздел>` или `sp-<отдел>`.
+    const [revealed, setRevealed] = useState(null);
 
     const needle = filter.trim().toLowerCase();
     const match = (text) => !needle || String(text || '').toLowerCase().includes(needle);
@@ -168,6 +199,29 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
 
     const boxRef = useRef(null);
     useFitToViewport(boxRef);
+
+    /* Звено пути в шапке статьи: докрутить до строки и подсветить её.
+       Прокрутка — кадром позже: панель монтируется тем же коммитом, которым
+       закрылась статья, и витрина этим же коммитом возвращает страницу наверх
+       (WikiLibrary: scrollPortalTo) — её эффект идёт ПОСЛЕ эффектов панели и
+       иначе отменил бы нашу прокрутку. На компьютере панель липкая и уже в
+       экране, поэтому `nearest` двигает только её собственный список; на
+       телефоне оглавление стоит под подборками, и строку ставим в середину
+       экрана — у нижнего края её закрыл бы бар. */
+    const revealKey = reveal
+        ? (reveal.sectionId ? `s-${reveal.sectionId}` : `sp-${reveal.spaceId}`) : null;
+    useEffect(() => {
+        if (!revealKey) return undefined;
+        setRevealed(revealKey);
+        const frame = requestAnimationFrame(() => {
+            const row = boxRef.current?.querySelector(`[data-reveal="${revealKey}"]`);
+            if (!row) return;
+            const desktop = window.matchMedia(DESKTOP).matches;
+            row.scrollIntoView({ block: desktop ? 'nearest' : 'center', behavior: 'smooth' });
+        });
+        const timer = setTimeout(() => setRevealed(null), REVEAL_MS);
+        return () => { cancelAnimationFrame(frame); clearTimeout(timer); };
+    }, [revealKey, reveal?.nonce]);
 
     const articlesOf = (id) => (bySection.get(id) || []).filter(
         (a) => match(a.title) || match(a.summary));
@@ -202,11 +256,14 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
         ? visibleSections.has(section.id)
         : openSections.has(section.id));
 
-    const renderArticle = (article, depth) => (
+    /* sectionId — раздел, в чьей ветке нажали статью: витрина запомнит его, и
+       путь в шапке статьи пойдёт через него, даже если статья лежит ещё и в
+       других разделах («как мы сюда попали»). У группы «Без раздела» его нет. */
+    const renderArticle = (article, depth, sectionId = null) => (
         <button
             key={`${article.id}-${depth}`}
             type="button"
-            onClick={() => onOpen(article.slug)}
+            onClick={() => onOpen(article.slug, sectionId)}
             style={{ paddingLeft: `${18 + depth * 12}px` }}
             className={`${rowBase} text-slate-600 hover:bg-white hover:shadow-sm hover:ring-1 hover:ring-slate-200/70`}
         >
@@ -218,12 +275,12 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
     /* Список статей одной ветки: либо плоско, либо с полосками по типам.
        Одна точка на оглавление и на группу «Без раздела» — правило «полоска
        появляется от второго типа» должно быть одним и тем же в обоих местах. */
-    const renderArticles = (items, depth, keyPrefix) => {
+    const renderArticles = (items, depth, keyPrefix, sectionId = null) => {
         const groups = groupByType(items);
-        if (!groups) return items.map((article) => renderArticle(article, depth));
+        if (!groups) return items.map((article) => renderArticle(article, depth, sectionId));
         return groups.flatMap((group) => [
             <TypeStrip key={`${keyPrefix}-${group.key}`} label={group.label} depth={depth} />,
-            ...group.items.map((article) => renderArticle(article, depth)),
+            ...group.items.map((article) => renderArticle(article, depth, sectionId)),
         ]);
     };
 
@@ -264,8 +321,13 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
                     type="button"
                     aria-expanded={open}
                     onClick={() => setOpenSections((prev) => toggled(prev, section.id))}
+                    data-reveal={`s-${section.id}`}
                     style={{ paddingLeft: `${6 + depth * 12}px` }}
-                    className={`${rowBase} font-semibold text-slate-800 hover:bg-white hover:shadow-sm hover:ring-1 hover:ring-slate-200/70`}
+                    className={`${rowBase} font-semibold text-slate-800 ${
+                        revealed === `s-${section.id}`
+                            ? revealedRow
+                            : 'hover:bg-white hover:shadow-sm hover:ring-1 hover:ring-slate-200/70'
+                    }`}
                 >
                     <ChevronRight
                         size={12}
@@ -284,7 +346,7 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
                 </button>,
             );
 
-            if (open) body.push(...renderArticles(own, depth + 1, `t-${section.id}`));
+            if (open) body.push(...renderArticles(own, depth + 1, `t-${section.id}`, section.id));
             else hideDeeperThan = depth;
         });
 
@@ -296,6 +358,8 @@ export default function WikiIndexPanel({ tree, articles: perimeter, onOpen, load
                 title={space.name}
                 closed={spaceClosed}
                 onToggle={() => setClosedSpaces((prev) => toggled(prev, space.id))}
+                revealKey={`sp-${space.id}`}
+                revealed={revealed === `sp-${space.id}`}
             >
                 {body}
             </GroupCard>

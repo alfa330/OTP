@@ -20,7 +20,7 @@ import { openTrail, popTrail, pushTrail, trailBack, trailTop } from './articleTr
 import { portalScrollTop, scrollPortalTo } from './scrollContainer';
 import { fetchArticleIndex } from './articleIndex';
 import { absoluteFileUrl } from './fileUrls';
-import { selectableSections } from './sectionPicker';
+import { sectionAncestors, selectableSections } from './sectionPicker';
 import { typeBadge } from './articleTypes';
 import {
     isRefusal, keepUnchanged, memoryKey, recall, remember,
@@ -372,6 +372,9 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
         setTrail(openTrail(searchTarget.slug, {
             highlight: searchTarget.highlight || null,
             prefill: searchTarget.prefill || null,
+            // Раздел каталога, из которого открыли статью, — путь в её шапке
+            // пойдёт через него (articlePlace.js).
+            via: searchTarget.via ?? null,
         }));
         consumeSearchTarget();
     }, [searchTarget, consumeSearchTarget]);
@@ -451,11 +454,14 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
 
     /* Обычное открытие из списка — без подсветки: она осмысленна только когда
        известно, по какому слову статью нашли. Цепочка при этом начинается
-       заново: список — не шаг по сети статей, и возврат из него ведёт в список. */
-    const openArticle = useCallback((slug) => {
+       заново: список — не шаг по сети статей, и возврат из него ведёт в список.
+       via — раздел оглавления, в чьей ветке нажали статью: путь в шапке статьи
+       покажет именно его («как мы сюда попали»), даже если статья лежит ещё и в
+       других разделах. С полок главной раздела нет. */
+    const openArticle = useCallback((slug, via = null) => {
         setOpenParkSlug(null);
         setDoor(null);            // открыли из витрины — в витрину и возвращаемся
-        setTrail(openTrail(slug));
+        setTrail(openTrail(slug, via ? { via } : null));
     }, []);
 
     /* Открытие ИЗ ВЫДАЧИ — с подсветкой, как из поисковой модалки. Раньше это
@@ -510,6 +516,29 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
         setDoor(null);
         returnTo(exit);
     }, [door, returnTo]);
+
+    /* Раскрытые разделы и свёрнутые отделы оглавления живут ЗДЕСЬ, а не в
+       панели: пока открыта статья, панели нет на экране, и своё состояние она
+       теряла — после «К списку» дерево вставало свёрнутым, и место, откуда
+       пришли, приходилось искать заново. Отсюда же их раскрывает звено пути в
+       шапке статьи. Другое пространство — другое дерево: сбрасываем. */
+    const [indexOpen, setIndexOpen] = useState(() => new Set());
+    const [indexClosed, setIndexClosed] = useState(() => new Set());
+    // Просьба панели показать строку (звено пути): { sectionId | spaceId, nonce }.
+    const [indexReveal, setIndexReveal] = useState(null);
+    const indexSpace = useRef(spaceId);
+    useEffect(() => {
+        if (indexSpace.current === spaceId) return;
+        indexSpace.current = spaceId;
+        setIndexOpen(new Set());
+        setIndexClosed(new Set());
+        setIndexReveal(null);
+    }, [spaceId]);
+    /* Просьба одноразовая: открыли статью — гасим, иначе следующий возврат
+       по «К списку» снова прокручивал бы оглавление к тому разделу. */
+    useEffect(() => {
+        if (openSlug) setIndexReveal(null);
+    }, [openSlug]);
 
     /* Список после статьи показываем СВЕРХУ. Открытие статьи прокрутку сбивает
        само (высота страницы схлопывается под карточку загрузки, и браузер
@@ -736,6 +765,40 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
             .filter(({ rows }) => rows.length > 0);
     }, [spaces, treeSections]);
 
+    /* Звено пути в шапке статьи: статью закрываем и показываем раздел в
+       оглавлении — его ветку и его статьи, как будто человек дошёл до него
+       сам. Звено «пространство» — к оглавлению этого пространства.
+       Путь строится по тому же дереву (treeSections), поэтому ветка раздела в
+       оглавлении есть всегда. Дверь не возвращаем: человек попросил раздел,
+       а не вкладку, с которой пришёл. */
+    const revealSection = useCallback((crumb) => {
+        if (!crumb) return;
+        const chain = crumb.sectionId ? sectionAncestors(treeSections, crumb.sectionId) : [];
+        if (chain.length) {
+            setIndexOpen((prev) => {
+                const next = new Set(prev);
+                chain.forEach((section) => next.add(section.id));
+                return next;
+            });
+        }
+        if (crumb.spaceId) {
+            setIndexClosed((prev) => {
+                if (!prev.has(crumb.spaceId)) return prev;
+                const next = new Set(prev);
+                next.delete(crumb.spaceId);
+                return next;
+            });
+        }
+        setIndexReveal({
+            sectionId: chain.length ? crumb.sectionId : null,
+            spaceId: crumb.spaceId || null,
+            nonce: Date.now(),
+        });
+        setOpenParkSlug(null);
+        setDoor(null);
+        setTrail([]);
+    }, [treeSections]);
+
 
     if (editing) {
         return (
@@ -848,6 +911,12 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                 backTo={backEntry || door}
                 restoreScroll={openEntry?.scrollTop || 0}
                 onBack={closeArticle}
+                /* Путь над заголовком — по тому же дереву, что оглавление
+                   справа, и через раздел, из которого статью открыли (via). */
+                placeSections={treeSections}
+                placeSpaces={spaces}
+                via={openEntry?.via ?? null}
+                onOpenPlace={revealSection}
                 /* Ссылка на другую статью внутри текста открывает её здесь же
                    (см. articleLink.js), без перезагрузки портала, и ШАГОМ
                    ВПЕРЁД по цепочке — статья, из которой ушли, остаётся на
@@ -1099,6 +1168,12 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                     tree={tree}
                     articles={index}
                     onOpen={openArticle}
+                    /* Раскрытое в дереве переживает открытие статьи (см. indexOpen). */
+                    openSections={indexOpen}
+                    onOpenSectionsChange={setIndexOpen}
+                    closedSpaces={indexClosed}
+                    onClosedSpacesChange={setIndexClosed}
+                    reveal={indexReveal}
                     /* Оглавление — это дерево И список статей. Пришёл один
                        список — панель показала бы все статьи одной группой «Без
                        раздела», а с деревом тут же разложила бы их по разделам. */
