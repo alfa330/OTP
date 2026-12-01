@@ -1,4 +1,7 @@
-﻿import './staleBundleRecovery';
+﻿/* «Посмотреть как» — самым первым: вкладке просмотра хранилище подменяется до того, как портал
+   прочтёт токены (src/viewAs/viewAsTab.js). */
+import { viewAsDone } from './viewAsBoot';
+import './staleBundleRecovery';
 import { embedLaunchDone, reloadPending } from './embedLaunchBoot';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
@@ -77,7 +80,9 @@ try {
   const root = ReactDOM.createRoot(document.getElementById('root'));
   /* Окно «Чатов ОП» в CRM сначала меняет ссылку входа на сессию (embedLaunchBoot.js);
      вне окна обещание уже выполнено. После обмена окно перезагружается — не рисуем. */
-  embedLaunchDone.then((launch) => {
+  Promise.all([viewAsDone, embedLaunchDone]).then(([viewAs, launch]) => {
+    // Ссылка просмотра не сработала или вкладка уходит в обычный портал — портал не рисуем.
+    if (viewAs?.halt) return;
     if (reloadPending(launch)) return;
     root.render(
       <BrowserRouter basename={routerBase}>

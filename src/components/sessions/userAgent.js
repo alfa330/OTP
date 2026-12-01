@@ -47,6 +47,8 @@ export function parseUserAgent(ua) {
     let browser = '—';
     // Сессия MCP «Видеоролики iCORE» (video_tts/): только озвучка роликов из Claude.
     if (/icore-video-mcp/.test(u)) browser = 'MCP «Видеоролики»';
+    // Сеанс «Посмотреть как» (view_as/): суперадмин смотрит портал глазами сотрудника, только просмотр.
+    else if (/icore-view-as/.test(u)) browser = 'Просмотр суперадмином';
     else if (/edg\/|edge\//.test(u)) browser = 'Edge';
     else if (/opr\/|opera/.test(u)) browser = 'Opera';
     else if (/yabrowser/.test(u)) browser = 'Яндекс';

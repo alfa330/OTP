@@ -197,7 +197,7 @@ test('обмен идёт раньше портала: модуль загруз
     const main = read('src/main.jsx');
     assert.ok(main.indexOf("import { embedLaunchDone, reloadPending } from './embedLaunchBoot';")
         < main.indexOf("import App, { ErrorBoundary } from './App';"));
-    assert.match(main, /embedLaunchDone\.then\(\(launch\) => \{\n\s*if \(reloadPending\(launch\)\) return;\n\s*root\.render\(/);
+    assert.match(main, /Promise\.all\(\[viewAsDone, embedLaunchDone\]\)\.then\(\(\[viewAs, launch\]\) => \{\n(?:\s*\/\/[^\n]*\n)?\s*if \(viewAs\?\.halt\) return;\n\s*if \(reloadPending\(launch\)\) return;\n\s*root\.render\(/);
     assert.match(read('src/embedLaunchBoot.js'), /export const embedLaunchDone = runEmbedLaunch\(\)\.catch\(\(\) => null\);/);
     const app = read('src/App.jsx');
     assert.match(app, /\.\.\.\(CHATS_EMBED \? \{ embed: true, crm: currentEmbedIdentity\(\) \|\| undefined \} : \{\}\)/,

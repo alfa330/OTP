@@ -8,6 +8,8 @@ import types
 from datetime import datetime, timedelta, timezone
 
 import pytest
+
+from view_as import scope as view_as_scope
 from flask import Flask, g, jsonify
 
 from tests.test_wazzup_chat_access import BOT_SOURCE, _load
@@ -162,7 +164,7 @@ def section(start, end):
 
 def test_monolith_refuses_the_mcp_session_outside_the_voicing_in_both_places():
     ns = _load(('enforce_embed_session_scope',), {
-        'wazzup_embed_auth': embed_auth, 'video_tts_scope': scope, 'g': g, 'jsonify': jsonify,
+        'wazzup_embed_auth': embed_auth, 'video_tts_scope': scope, 'view_as_scope': view_as_scope, 'g': g, 'jsonify': jsonify,
         'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn)})
     app = Flask(__name__)
     cases = (('/api/admin/users', scope.SCOPE, 403), ('/api/video-tts/config', scope.SCOPE, None),
@@ -200,7 +202,7 @@ def _issuer(users):
     fake_db = _Db(users)
     namespace = {
         'db': fake_db, 'uuid': __import__('uuid'), 'datetime': datetime, 'timedelta': timedelta,
-        'video_tts_scope': scope, 'JWT_REFRESH_TOKEN_DAYS': 30, '_client_ip': lambda: '10.1.2.3',
+        'video_tts_scope': scope, 'view_as_scope': view_as_scope, 'JWT_REFRESH_TOKEN_DAYS': 30, '_client_ip': lambda: '10.1.2.3',
         '_hash_token': lambda token: 'hash:' + token,
         '_build_access_token': lambda user, sid, scope=None: json.dumps({'sub': user[0], 'sid': sid, 'scp': scope}),
         '_build_refresh_token': lambda uid, sid, scope=None: json.dumps({'sub': uid, 'sid': sid, 'scp': scope,

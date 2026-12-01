@@ -200,6 +200,7 @@ import { parseUserAgent, addressWord, personWord, plural as pluralRu, sessionWor
 import lazyWithRetry from './utils/lazyWithRetry';
 import { AUCTION_DEPARTMENTS, auctionDirectionForDepartment, storeAuctionDirection } from './components/resources/shiftAuctionDirectionMemory';
 import { recoverFromStaleBundle } from './staleBundleRecovery';
+import { buildViewAsUrl } from './viewAs/viewAsTab';
 
 const PINNED_TASK_STORAGE_KEY_PREFIX = 'otp_pinned_task';
 const PROXY_STATUS_LABELS = {
@@ -44069,6 +44070,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
         handleBulkRevokeAdminSessionUsers,
         formatDate,
         canManageKeys = false,
+        canViewAs = false,
         apiHeaders = null,
         }) => {
         const view = sessionsView || ADMIN_SESSIONS_DEFAULT_VIEW;
@@ -44442,6 +44444,34 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
         // Открыли доступ — перечитываем карточку: «выдал» и «когда» приезжают
         // только из ответа сервера, без этого сессия так и выглядела бы закрытой.
+        /* «Посмотреть как» (view_as/): портал сотрудника в новой вкладке, только просмотр, на час. Вкладку
+           открываем сразу по нажатию — окно, открытое после ответа сервера, браузер заблокировал бы, — и
+           ведём её по одноразовой ссылке, когда код пришёл. */
+        const openViewAs = React.useCallback(async (person) => {
+            const targetId = Number(person?.user_id || 0);
+            if (!targetId) return;
+            const tab = window.open('', '_blank');
+            try {
+                const response = await fetch(`${API_BASE_URL}/api/admin/view_as`, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: withAccessTokenHeader({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ user_id: targetId })
+                });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok || !data?.code) throw new Error(data?.error || `HTTP ${response.status}`);
+                if (!tab) {
+                    emitAppToast('Браузер не дал открыть вкладку — разрешите всплывающие окна для портала', 'error');
+                    return;
+                }
+                tab.opener = null;
+                tab.location.replace(buildViewAsUrl(window.location.href, data.code));
+            } catch (error) {
+                if (tab) tab.close();
+                emitAppToast(`Не удалось открыть просмотр: ${error.message}`, 'error');
+            }
+        }, []);
+
         const grantAccessFromDetail = React.useCallback(async (session) => {
             const label = detail?.user?.user_name || detailPerson?.user_name || '';
             await handleGrantAdminSessionAccess(session, label);
@@ -44538,6 +44568,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         revokingSessionId={revokingSessionId}
                         onGrantAccess={grantAccessFromDetail}
                         grantingSessionId={grantingSessionId}
+                        onViewAs={canViewAs ? openViewAs : null}
                     />
                 </Suspense>
         );
@@ -60206,6 +60237,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     handleBulkRevokeAdminSessionUsers={handleBulkRevokeAdminSessionUsers}
                                     formatDate={formatDate}
                                     canManageKeys={isSuperAdmin}
+                                    canViewAs={isSuperAdmin}
                                     apiHeaders={{ 'X-User-Id': user?.id }}
                                 />
                                 )}

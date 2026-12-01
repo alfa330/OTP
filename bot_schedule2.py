@@ -24,7 +24,7 @@ from aiogram.contrib.fsm_storage.memory import MemoryStorage
 from aiogram.dispatcher.filters.state import State, StatesGroup
 from aiogram.types import ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove, InlineKeyboardButton, InlineKeyboardMarkup
 from aiogram.dispatcher import FSMContext
-from flask import Flask, request, jsonify, send_file, g, redirect, Response, stream_with_context
+from flask import Flask, request, jsonify, send_file, g, redirect, Response, stream_with_context, has_request_context
 from flask_cors import CORS
 from functools import wraps, lru_cache
 from openpyxl import load_workbook, Workbook
@@ -1442,6 +1442,9 @@ def _validate_authenticated_identity_header():
     video_refusal = video_tts_scope.scope_refusal(getattr(g, 'auth_scope', None), request.path)
     if video_refusal:
         return jsonify({"error": video_refusal, "code": "VIDEO_TTS_SCOPE"}), 403
+    view_as_refusal = view_as_scope.refusal(getattr(g, 'auth_scope', None), request.method, request.path)
+    if view_as_refusal:
+        return jsonify({"error": view_as_refusal[1], "code": view_as_refusal[0]}), 403
 
     original_header = _get_original_request_user_id_header()
     if not original_header:
@@ -1478,8 +1481,9 @@ def _decode_token(token, expected_type, verify_exp=True):
     return payload
 
 
-def _build_access_token(user, session_id, scope=None):
-    """scope — сессия окна «Чатов ОП» в CRM (wazzup/embed_auth.py: только чаты)."""
+def _build_access_token(user, session_id, scope=None, minutes=None):
+    """scope — сессия окна «Чатов ОП» в CRM (wazzup/embed_auth.py: только чаты). minutes — свой срок токена:
+    у сеанса «Посмотреть как» (view_as/scope.py) он равен сроку сеанса, продления нет."""
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user[0]),
@@ -1488,21 +1492,21 @@ def _build_access_token(user, session_id, scope=None):
         "sid": str(session_id),
         "type": "access",
         "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(minutes=JWT_ACCESS_TOKEN_MINUTES)).timestamp())
+        "exp": int((now + timedelta(minutes=minutes or JWT_ACCESS_TOKEN_MINUTES)).timestamp())
     }
     if scope:
         payload["scp"] = scope
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
-def _build_refresh_token(user_id, session_id, scope=None):
+def _build_refresh_token(user_id, session_id, scope=None, minutes=None):
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(user_id),
         "sid": str(session_id),
         "type": "refresh",
         "iat": int(now.timestamp()),
-        "exp": int((now + timedelta(days=JWT_REFRESH_TOKEN_DAYS)).timestamp())
+        "exp": int((now + (timedelta(minutes=minutes) if minutes else timedelta(days=JWT_REFRESH_TOKEN_DAYS))).timestamp())
     }
     if scope:
         payload["scp"] = scope
@@ -1664,9 +1668,19 @@ def _get_refresh_token_values():
     return tokens
 
 
+def _token_scope(token):
+    """scp токена с проверенной подписью, срок не важен; None — токен битый или чужой."""
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
+    except jwt.InvalidTokenError:
+        return None
+    return payload.get("scp") or None
+
+
 def _authenticate_access_cookie(optional=True, touch_session=True):
     auth_started_at = time.perf_counter()
-    access_tokens = _get_access_token_values()
+    # Есть токен «Посмотреть как» — подтверждает только он, а не кука суперадмина рядом (view_as/scope.py).
+    access_tokens = view_as_scope.only_view_as_tokens(_get_access_token_values(), _token_scope)
     if not access_tokens:
         if optional:
             return None
@@ -1691,7 +1705,8 @@ def _authenticate_access_cookie(optional=True, touch_session=True):
 
             ip_address = _client_ip()
             user_agent = request.headers.get('User-Agent')
-            if touch_session and _reserve_user_session_touch(session_id, session, ip_address=ip_address, user_agent=user_agent):
+            # Сеанс просмотра человека «в сети» не делает: суперадмин смотрит, а не сотрудник работает.
+            if touch_session and payload.get("scp") != view_as_scope.SCOPE and _reserve_user_session_touch(session_id, session, ip_address=ip_address, user_agent=user_agent):
                 _schedule_user_session_touch(
                     session_id=session_id,
                     user_id=user_id,
@@ -1714,7 +1729,7 @@ def _authenticate_access_cookie(optional=True, touch_session=True):
 
 def _authenticate_refresh_cookie(optional=True, rotate_tokens=True, rotate_refresh_token=True):
     auth_started_at = time.perf_counter()
-    refresh_tokens = _get_refresh_token_values()
+    refresh_tokens = view_as_scope.only_view_as_tokens(_get_refresh_token_values(), _token_scope)
     if not refresh_tokens:
         if optional:
             return None
@@ -1724,6 +1739,9 @@ def _authenticate_refresh_cookie(optional=True, rotate_tokens=True, rotate_refre
     for refresh_token in reversed(refresh_tokens):
         try:
             payload = _decode_token(refresh_token, expected_type="refresh", verify_exp=True)
+            # Сеанс «Посмотреть как» не продлевается: час — и вкладка просмотра закрывается.
+            if payload.get("scp") == view_as_scope.SCOPE:
+                raise AuthError("VIEW_AS_NO_REFRESH", "View-as session cannot be refreshed")
             user_id = int(payload["sub"])
             session_id = str(payload["sid"])
 
@@ -1801,7 +1819,12 @@ def _authenticate_refresh_cookie(optional=True, rotate_tokens=True, rotate_refre
 
 
 def _current_session_id_from_access_token():
-    access_token = _get_cookie_value(JWT_ACCESS_COOKIE_NAME) or _get_bearer_access_token()
+    bearer_token = _get_bearer_access_token()
+    # Вкладка «Посмотреть как»: её сессия — в заголовке, а кука рядом — вход суперадмина (view_as/scope.py).
+    if bearer_token and _token_scope(bearer_token) == view_as_scope.SCOPE:
+        access_token = bearer_token
+    else:
+        access_token = _get_cookie_value(JWT_ACCESS_COOKIE_NAME) or bearer_token
     if not access_token:
         return None
     try:
@@ -4656,6 +4679,10 @@ def enforce_embed_session_scope():
     refusal = video_tts_scope.scope_refusal(getattr(g, 'auth_scope', None), request.path)
     if refusal and request.method != 'OPTIONS':
         return jsonify({"error": refusal, "code": "VIDEO_TTS_SCOPE"}), 403
+    # Сеанс «Посмотреть как» — только чтение, личное закрыто (view_as/scope.py).
+    view_as_refusal = view_as_scope.refusal(getattr(g, 'auth_scope', None), request.method, request.path)
+    if view_as_refusal:
+        return jsonify({"error": view_as_refusal[1], "code": view_as_refusal[0]}), 403
     return None
 
 
@@ -8953,6 +8980,18 @@ from wazzup import voice as wazzup_voice  # noqa: E402
 from wazzup.pilot import build_pilot_blueprint  # noqa: E402
 from wazzup import embed_auth as wazzup_embed_auth  # noqa: E402
 from video_tts import scope as video_tts_scope  # noqa: E402
+from view_as import scope as view_as_scope  # noqa: E402
+from db.core import set_read_only_check as _set_db_read_only_check  # noqa: E402
+
+
+def _view_as_read_only_request():
+    """Запрос сеанса «Посмотреть как» идёт в базу транзакцией только для чтения (view_as/, db/core.py)."""
+    if not has_request_context():
+        return False
+    return view_as_scope.database_read_only(getattr(g, 'auth_scope', None), request.path)
+
+
+_set_db_read_only_check(_view_as_read_only_request)
 
 # Обработка чатов (отправка, живые обновления, заметки, вложения). Гард — тот
 # же, что у ленты: пройти его мало, право писать решает _wazzup_chat_access.
@@ -9040,6 +9079,53 @@ app.register_blueprint(wazzup_embed_auth.build_embed_blueprint(
     db=db, preflight=_build_cors_preflight_response, portal_base_url=TASK_WEB_APP_BASE_URL,
     load_user=lambda user_id: db.get_user(id=user_id),
     issue_session=_issue_embed_session_response, client_ip=_client_ip,
+))
+
+
+def _issue_view_as_session(admin, target):
+    """Сеанс «Посмотреть как» (view_as/): обычная сессия сотрудника — видна в «Сессиях» с подписью «Просмотр
+    суперадмином», гаснет при «Выйти везде» и увольнении, — но со scope view_as: только чтение, личное закрыто,
+    час без продления. Без кук: вкладка просмотра живёт на токенах и вход суперадмина в соседних вкладках не
+    трогает."""
+    session_id = str(uuid.uuid4())
+    scope = view_as_scope.SCOPE
+    minutes = view_as_scope.SESSION_MINUTES
+    access_token = _build_access_token(target, session_id, scope=scope, minutes=minutes)
+    refresh_token = _build_refresh_token(target[0], session_id, scope=scope, minutes=minutes)
+    db.create_user_session(
+        session_id=session_id,
+        user_id=target[0],
+        refresh_token_hash=_hash_token(refresh_token),
+        expires_at=datetime.utcnow() + timedelta(minutes=minutes),
+        user_agent=view_as_scope.session_label(admin[2], request.headers.get('User-Agent')),
+        ip_address=_client_ip()
+    )
+    # Профиль — уже для выданной сессии, как у окна CRM.
+    _set_request_auth_context(target[0], user=target)
+    g.auth_scope = scope
+    g.auth_session_id = session_id
+    payload = _build_auth_response_payload(
+        _get_user_payload(target), transport='bearer',
+        access_token=access_token, refresh_token=refresh_token)
+    payload['view_as'] = {
+        'admin_id': int(admin[0]),
+        'admin_name': admin[2],
+        'user_id': int(target[0]),
+        'user_name': target[2],
+        'expires_at': (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat(),
+    }
+    response = jsonify(payload)
+    response.headers[JWT_AUTH_TRANSPORT_HEADER_NAME] = 'bearer'
+    return session_id, response
+
+
+# «Посмотреть как»: суперадмин открывает портал глазами сотрудника, только просмотр (view_as/).
+from view_as.routes import build_view_as_blueprint  # noqa: E402
+
+app.register_blueprint(build_view_as_blueprint(
+    db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+    load_user=lambda user_id: db.get_user(id=user_id), is_super_admin_role=_is_super_admin_role,
+    issue_session=_issue_view_as_session, client_ip=_client_ip,
 ))
 
 
@@ -13612,7 +13698,9 @@ def logout():
             db.revoke_user_session(session_id=session_id)
 
         response = jsonify({"status": "success"})
-        _clear_auth_cookies(response)
+        # Вкладка «Посмотреть как» закрывает только свой сеанс: куки рядом — вход суперадмина.
+        if _token_scope(_get_bearer_access_token() or '') != view_as_scope.SCOPE:
+            _clear_auth_cookies(response)
         return response, 200
     except Exception as e:
         logging.error(f"logout error: {e}", exc_info=True)

@@ -222,7 +222,8 @@ const SessionUserModal = ({
     onRevokeAll,
     revokingSessionId,
     onGrantAccess,
-    grantingSessionId
+    grantingSessionId,
+    onViewAs = null
 }) => {
     const user = detail?.user || person || null;
     const sessions = detail?.sessions || [];
@@ -280,6 +281,9 @@ const SessionUserModal = ({
     }, [busy, onRevokeAll, user, sessionsCount]);
 
     const isNarrow = useIsMobileShell();
+    /* «Посмотреть как» (view_as/): портал глазами сотрудника, только просмотр. Кнопку даёт только раздел
+       суперадмина; суперадмина смотреть незачем — он и так видит всё, сервер откажет. */
+    const canViewAs = typeof onViewAs === 'function' && Boolean(user?.user_id) && user?.user_role !== 'super_admin';
 
     return (
         <IosModal
@@ -294,8 +298,20 @@ const SessionUserModal = ({
             /* На телефоне «Закрыть» нет: экран уходит шевроном в шапке и жестом
                «назад», и вторая кнопка ухода рядом с главной — шум. Прерывать
                нечего — подвала нет вовсе, иначе внизу висела бы пустая полоса. */
-            footer={isNarrow && sessionsCount === 0 ? null : (
+            footer={isNarrow && sessionsCount === 0 && !canViewAs ? null : (
                 <>
+                    {canViewAs && (
+                        <button
+                            type="button"
+                            onClick={() => onViewAs(user)}
+                            title="Открыть портал этого сотрудника в новой вкладке — только просмотр, на час"
+                            className={isNarrow
+                                ? 'w-full rounded-xl bg-blue-600 px-4 py-3 text-[16px] font-semibold text-white active:scale-[0.99]'
+                                : 'mr-auto rounded-xl bg-blue-50 px-4 py-2 text-[13px] font-medium text-blue-700 ring-1 ring-blue-100 transition hover:bg-blue-100 active:scale-[0.98]'}
+                        >
+                            Посмотреть как
+                        </button>
+                    )}
                     {!isNarrow && (
                         <button
                             type="button"

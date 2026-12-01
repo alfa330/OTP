@@ -1929,6 +1929,29 @@ class CallEvaluationConflict(ValueError):
     http_status = 409
 
 
+# Режим «Посмотреть как» (view_as/): запросы сеанса просмотра идут в базу транзакцией только для чтения —
+# журналы просмотров и отметки прочтения от имени сотрудника не появятся, даже если GET-ручка что-то пишет.
+# Решает приложение: модуль базы о Flask не знает, bot_schedule2.py ставит сюда проверку запроса.
+_READ_ONLY_CHECK = None
+
+
+def set_read_only_check(check):
+    """check() → True, если текущий запрос должен идти в базу только чтением."""
+    global _READ_ONLY_CHECK
+    _READ_ONLY_CHECK = check
+
+
+def _read_only_requested():
+    check = _READ_ONLY_CHECK
+    if check is None:
+        return False
+    try:
+        return bool(check())
+    except Exception:  # noqa: BLE001 — сбой проверки не должен ронять запросы всего портала
+        logging.exception("read-only check failed")
+        return False
+
+
 class CoreMixin:
     """Соединения и пул. Эти методы читают и перепривязывают глобалы POOL и
     POOL_SEMAPHORE этого модуля, поэтому живут рядом с ними, а не в разделе."""
@@ -1954,6 +1977,12 @@ class CoreMixin:
         conn = None
         try:
             conn = pool.getconn()
+            if _read_only_requested():
+                # Сеанс «Посмотреть как» (view_as/scope.py): транзакция только для чтения. SET TRANSACTION
+                # действует до конца этой транзакции, и в пул соединение вернётся обычным: незакрытую
+                # транзакцию пул откатывает, а следующая начнётся уже без этой настройки.
+                with conn.cursor() as read_only_cursor:
+                    read_only_cursor.execute("SET TRANSACTION READ ONLY")
             yield conn
         except Exception:
             raise

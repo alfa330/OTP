@@ -212,7 +212,7 @@ class EmployeeCardTests(unittest.TestCase):
         footer = MODAL[MODAL.index('footer={'):]
         footer = footer[:footer.index('Закрыть')]
         self.assertIn('{!isNarrow && (', footer)
-        self.assertIn('footer={isNarrow && sessionsCount === 0 ? null :', MODAL)
+        self.assertIn('footer={isNarrow && sessionsCount === 0 && !canViewAs ? null :', MODAL)
 
     def test_desktop_markup_is_left_as_it_was(self):
         """Настольные классы — слово в слово прежние: телефонные ветки только
