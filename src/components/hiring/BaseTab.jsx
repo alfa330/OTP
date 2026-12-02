@@ -41,11 +41,15 @@ const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контак�
  * оценок (feedback нет в обзоре) — прежняя кнопка «Не подходит» без причины.
  *
  * Фильтры поиска как на hh и «Отсеяно» (владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их поиске…
- * он все ещё выдает возраст выше чем указывали менеджеры… отсекал заведомо не подходящие карточки что бы рекрутерам не
- * приходилось постоянно вручную чистить»): над выдачей — плашки фильтров вакансии, как над выдачей hh; руководитель
- * снимает плашку крестиком, «Сбросить» снимает все, «Фильтры» — окно со всеми фильтрами. Не прошедшие фильтры и те, чей
- * балл ниже порога, выведенного ботом из оценок рекрутеров, — в сегменте «Отсеяно» с причиной; «Вернуть в список» —
- * кандидат снова в «Новых», бот его больше не отсеивает. Сервер без фильтров (screening нет в обзоре) — вкладка как раньше.
+ * отсекал заведомо не подходящие карточки что бы рекрутерам не приходилось постоянно вручную чистить»; уточнение:
+ * «Фильтровать могут рекрутеры и мне нужно что бы фильтровались не карточки у нас а фильтр применялся к hh и они могли
+ * воспользоваться их поиском прямо у нас»; «для вакансии можно было выставить конкретные фильтры из head hunter а ии
+ * давала скоринг уже по карточкам которые вышли с этого фильтра»): над «Новыми» — плашки фильтров, как над выдачей hh;
+ * у вакансии с фильтрами «Новые» — карточки, которые hh вернул на поиск с ними, с баллом ИИ. Фильтры ставят рекрутеры и
+ * руководитель: крестик снимает плашку, «Сбросить» — все, «Фильтры» — окно со всеми; сменились — поиск на hh идёт
+ * заново. Кандидаты, чей балл ниже порога, выведенного ботом из оценок рекрутеров, — в «Отсеяно» с причиной; «Вернуть в
+ * список» — кандидат снова в «Новых», бот его больше не отсеивает. Сервер без фильтров (screening нет в обзоре) —
+ * вкладка как раньше.
  *
  * В реальном времени (владелец 26.11.2026: «то что берут в работу и т.д другие операции были в реальном времени потому
  * что пару рекрутеров могут брать в работу то что другой уже взял»): живой канал /hh/base/stream (hiring/wa_live.py)
@@ -835,13 +839,13 @@ const SearchSettings = ({ api, toast, target, vacancies, onClose, onSaved }) => 
 
 const CHIP = 'inline-flex max-w-full items-center gap-1 rounded-full bg-slate-100 py-1.5 text-[13px] text-slate-800';
 
-/* Плашки фильтров над выдачей, как над выдачей hh: регион вакансии, «Активно ищет работу», «Тип занятости 2», «До 500 000
-   ₸», «От 16 до 26 лет 1». Руководитель снимает плашку крестиком (поиск начнётся заново), «Сбросить» снимает все,
-   «Фильтры» открывает окно; рекрутер видит, кого ищет бот, без кнопок. Плашки — переносом строк, без flex-ряда в
-   столбик на телефоне (flex-wrap оболочка не трогает). */
-const FilterBar = ({ vacancy, screening, manage, busy, onRemove, onReset, onOpen }) => {
+/* Плашки фильтров над «Новыми», как над выдачей hh: регион вакансии, «Активно ищет работу», «Тип занятости 2», «До
+   500 000 ₸», «От 16 до 26 лет 1». Рекрутер и руководитель снимают плашку крестиком (поиск на hh пойдёт заново),
+   «Сбросить» снимает все, «Фильтры» открывает окно. Плашки — переносом строк, без flex-ряда в столбик на телефоне
+   (flex-wrap оболочка не трогает). */
+const FilterBar = ({ vacancy, screening, canEdit, busy, onRemove, onReset, onOpen }) => {
     const chips = hhFilterChips(vacancy.filters, screening);
-    const editable = manage && vacancy.has_search;
+    const editable = canEdit && vacancy.has_search;
     if (!chips.length && !editable) return null;
     return (
         <div className="flex flex-wrap items-center gap-1.5" aria-label="Фильтры поиска">
@@ -905,10 +909,10 @@ const RangeField = ({ title, unit, from, to, only, onlyLabel, onFrom, onTo, onOn
 );
 
 const SCREEN_HINT = 'Бот смотрит, кого рекрутеры отметили «Подходит» и «Не подходит», и находит балл, ниже которого '
-    + 'среди прошедших фильтры почти никто не подошёл. Таких он сразу убирает в «Отсеяно» — рекрутер может вернуть любого. '
-    + 'Возраст и пол бот сам не учитывает: только фильтрами выше.';
+    + 'среди прошедших фильтры почти никто не подошёл. Таких он сразу убирает из «Новых» в «Отсеяно» — рекрутер может '
+    + 'вернуть любого. Возраст и пол бот сам не учитывает: их задают только фильтры поиска на hh.';
 
-const FiltersSheet = ({ api, toast, vacancy, screening, onClose, onSaved }) => {
+const FiltersSheet = ({ api, toast, vacancy, screening, manage, onClose, onSaved }) => {
     const [draft, setDraft] = useState(() => hhFilterDraft(null));
     const [auto, setAuto] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -988,12 +992,15 @@ const FiltersSheet = ({ api, toast, vacancy, screening, onClose, onSaved }) => {
                             <OptionChips options={group.options} selected={draft[group.key] || []} onToggle={toggle(group.key)} />
                         </div>
                     ))}
-                    <div className="grid items-center gap-3 border-t border-slate-100 pt-4" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
-                        <div className="flex items-center gap-1.5 text-[14px] font-medium text-slate-900">
-                            Бот сам отсеивает заведомо неподходящих <IosHint text={SCREEN_HINT} />
+                    {/* Отсев ботом включает и выключает руководитель; рекрутеру переключатель не показывается. */}
+                    {manage && (
+                        <div className="grid items-center gap-3 border-t border-slate-100 pt-4" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                            <div className="flex items-center gap-1.5 text-[14px] font-medium text-slate-900">
+                                Бот сам отсеивает заведомо неподходящих <IosHint text={SCREEN_HINT} />
+                            </div>
+                            <IosToggle checked={auto} onChange={setAuto} ariaLabel="Бот сам отсеивает заведомо неподходящих" />
                         </div>
-                        <IosToggle checked={auto} onChange={setAuto} ariaLabel="Бот сам отсеивает заведомо неподходящих" />
-                    </div>
+                    )}
                     {waits ? (
                         <div className="text-[12px] text-slate-500">
                             Тип занятости, формат работы и образование заработают в поиске после обновления моста hh.
@@ -1193,6 +1200,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     });
     if (feedback) viewOptions.push({ value: 'stats', label: 'Статистика' });
     const stats = view === 'stats' && Boolean(feedback);
+    // Фильтры поиска — над «Новыми»: у вакансии с фильтрами там карточки, которые вернул поиск с ними.
+    const filtered = Object.keys(current?.filters || {}).length > 0;
     const items = list?.items || [];
     return (
         <div className="space-y-4">
@@ -1244,8 +1253,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                             )}
                         </div>
                     </div>
-                    {!stats && screening && (
-                        <FilterBar vacancy={current} screening={screening} manage={caps.manage} busy={filterBusy}
+                    {view === 'new' && screening && (
+                        <FilterBar vacancy={current} screening={screening} canEdit={caps.manage || caps.take} busy={filterBusy}
                                    onRemove={(key) => saveFilters(current, hhWithoutFilter(current.filters, key),
                                                                   'Фильтр снят — поиск на hh начнётся заново')}
                                    onReset={() => saveFilters(current, {}, 'Фильтры сброшены — поиск на hh начнётся заново')}
@@ -1254,7 +1263,10 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                     {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey} />
                         : list === null ? <Loading text="Загружаем кандидатов…" /> : items.length === 0 ? (
                             <Empty>{view === 'new'
-                                ? (current.running ? 'Ищем на hh — первые резюме появятся через минуту-две' : 'Новых кандидатов нет')
+                                ? (current.running
+                                    ? (filtered ? 'Ищем на hh с этими фильтрами — карточки появятся через минуту-две'
+                                        : 'Ищем на hh — первые резюме появятся через минуту-две')
+                                    : (filtered ? 'С этими фильтрами новых карточек нет' : 'Новых кандидатов нет'))
                                 : view === 'taken' ? 'Из базы ещё никого не взяли'
                                     : view === 'screened' ? 'Никого не отсеяли' : 'Пусто'}</Empty>
                         ) : (
@@ -1282,7 +1294,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                         onClose={() => setRateTarget(null)} onSubmit={submitRate} />
             <SearchSettings api={api} toast={toast} target={settings} vacancies={vacancies} onClose={() => setSettings(null)}
                             onSaved={(data, savedId) => { setOverview(data); setSettings(null); choose(savedId); loadList(); }} />
-            <FiltersSheet api={api} toast={toast} vacancy={filtersFor} screening={screening} onClose={() => setFiltersFor(null)}
+            <FiltersSheet api={api} toast={toast} vacancy={filtersFor} screening={screening} manage={caps.manage}
+                          onClose={() => setFiltersFor(null)}
                           onSaved={(data) => { setOverview(data); setFiltersFor(null); loadList(true); }} />
         </div>
     );

@@ -672,6 +672,6 @@ test('hh base screened: the reason line and what the bot screens by itself', () 
     assert.match(hhFloorLine({ auto: true, floor: null, min_below: 35, calibration: { probe: { step: 30, below: 12, fit: 1 } } }),
         /^Бот пока не отсеивает по баллу: ниже 30 оценено 12, подошли 1\. Порог появится, когда ниже него наберётся хотя бы 35/);
     assert.match(hhFloorLine({ auto: true, floor: null, calibration: null }), /хотя бы 35 оценок с низким баллом/);
-    assert.equal(hhFloorLine({ auto: false, floor: 30 }), 'Отсев по баллу выключен руководителем — отсеивают только фильтры.');
+    assert.equal(hhFloorLine({ auto: false, floor: 30 }), 'Отсев по баллу выключен руководителем — бот никого не убирает из «Новых».');
     assert.equal(hhFloorLine(null), '');
 });

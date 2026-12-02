@@ -646,7 +646,7 @@ export const hhScreenLine = (item) => {
 /** Порог отсева в «Статистике»: что бот отсеивает сам и на каких оценках — или почему пока нет. */
 export const hhFloorLine = (screening) => {
     if (!screening) return '';
-    if (!screening.auto) return 'Отсев по баллу выключен руководителем — отсеивают только фильтры.';
+    if (!screening.auto) return 'Отсев по баллу выключен руководителем — бот никого не убирает из «Новых».';
     const calibration = screening.calibration || {};
     if (screening.floor) {
         const below = calibration.below || 0;

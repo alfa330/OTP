@@ -1127,8 +1127,13 @@ def _jsons(row, *names):
 _SEARCH_COLUMNS = ("hh_vacancy_id, vacancy_name, enabled, portrait, keywords, area_id, last_run_at, last_total, last_found, "
                    "last_new, last_error, runs, requested_at, updated_by, updated_by_name, created_at, updated_at, "
                    "lessons, lessons_version, lessons_at, lessons_meta, lessons_blocked, learning_at, "
-                   "filters, auto_screen, screen_floor, screen_meta, reset_at")
+                   "filters, auto_screen, screen_floor, screen_meta, reset_at, filter_epoch")
 _SEARCH_JSON = ('keywords', 'lessons', 'lessons_meta', 'lessons_blocked', 'filters', 'screen_meta')
+
+# Резюме «из нынешнего поиска» (владелец 02.12.2026: «ии давала скоринг уже по карточкам которые вышли с этого
+# фильтра»): у вакансии без фильтров — любое, с фильтрами — возвращённое поиском с нынешними фильтрами (hit_epoch =
+# filter_epoch). Нужны псевдонимы r (резюме) и s (поиск вакансии).
+_IN_SEARCH = "(s.filters = '{}'::jsonb OR r.hit_epoch = s.filter_epoch)"
 
 
 def hh_search_list(cursor):
@@ -1156,24 +1161,35 @@ def hh_search_save(cursor, hh_vacancy_id, *, vacancy_name, enabled, portrait, ke
                area_id = COALESCE(EXCLUDED.area_id, hiring_hh_searches.area_id),
                last_run_at = CASE WHEN %s THEN NULL ELSE hiring_hh_searches.last_run_at END,
                reset_at = CASE WHEN %s THEN EXCLUDED.updated_at ELSE hiring_hh_searches.reset_at END,
+               filter_epoch = hiring_hh_searches.filter_epoch + CASE WHEN %s THEN 1 ELSE 0 END,
                updated_by = EXCLUDED.updated_by, updated_by_name = EXCLUDED.updated_by_name,
                updated_at = EXCLUDED.updated_at
     """, (int(hh_vacancy_id), vacancy_name, bool(enabled), portrait, json.dumps(keywords or [], ensure_ascii=False),
-          area_id, by, by_name, now, now, now, bool(reset_runs), bool(reset_runs)))
+          area_id, by, by_name, now, now, now, bool(reset_runs), bool(reset_runs), bool(reset_runs)))
 
 
 def hh_search_filters_save(cursor, hh_vacancy_id, filters, auto_screen, *, reset, by, by_name, now):
     """Фильтры поиска вакансии (владелец 02.12.2026) и «бот отсеивает сам». reset — фильтры сменились: следующий поиск
-    снова «первый», ушедший мосту раньше «первым» не считается (reset_at)."""
+    снова «первый», ушедший мосту раньше «первым» не считается (reset_at), номер фильтров растёт — «Новые» ждут
+    карточек, которые вернёт поиск с новыми."""
     cursor.execute("""
         UPDATE hiring_hh_searches
            SET filters = %s::jsonb, auto_screen = %s,
                last_run_at = CASE WHEN %s THEN NULL ELSE last_run_at END,
                reset_at = CASE WHEN %s THEN %s ELSE reset_at END,
+               filter_epoch = filter_epoch + CASE WHEN %s THEN 1 ELSE 0 END,
                updated_by = %s, updated_by_name = %s, updated_at = %s
          WHERE hh_vacancy_id = %s
-    """, (json.dumps(filters or {}, ensure_ascii=False), bool(auto_screen), bool(reset), bool(reset), now, by, by_name,
-          now, int(hh_vacancy_id)))
+    """, (json.dumps(filters or {}, ensure_ascii=False), bool(auto_screen), bool(reset), bool(reset), now, bool(reset),
+          by, by_name, now, int(hh_vacancy_id)))
+
+
+def hh_resumes_mark_hits(cursor, row_ids, epoch):
+    """Эти резюме вернул поиск с фильтрами номер epoch — они «из этого фильтра» (в «Новых» и под балл ИИ)."""
+    ids = [int(row_id) for row_id in row_ids or []]
+    if ids:
+        cursor.execute("UPDATE hiring_hh_resumes SET hit_epoch = %s WHERE id = ANY(%s) AND hit_epoch IS DISTINCT FROM %s",
+                       (int(epoch), ids, int(epoch)))
 
 
 def hh_search_floor_save(cursor, hh_vacancy_id, floor, meta):
@@ -1395,18 +1411,15 @@ def hh_resume_keep(cursor, row_id):
 
 
 def hh_screen_rows(cursor, hh_vacancy_id):
-    """«Новые» вакансии, которые бот может отсеять (не оценены рекрутером и не возвращены им в список): из краткой
-    карточки — только то, что проверяют фильтры, и балл."""
+    """«Новые» вакансии, которые бот может отсеять по порогу балла (не оценены рекрутером и не возвращены им в
+    список)."""
     cursor.execute("""
-        SELECT r.id, r.status, r.rating, r.screen_keep, r.score, r.screened, r.screen_note,
-               jsonb_build_object('age', r.snippet->'age', 'gender', r.snippet->'gender', 'salary', r.snippet->'salary',
-                                  'experience_months', r.snippet->'experience_months',
-                                  'job_status', r.snippet->'job_status') AS snippet
+        SELECT r.id, r.status, r.rating, r.screen_keep, r.score, r.screened, r.screen_note
           FROM hiring_hh_resumes r
          WHERE r.hh_vacancy_id = %s AND r.status = 'new' AND r.rating IS NULL AND NOT r.screen_keep
          ORDER BY r.id
     """, (int(hh_vacancy_id),))
-    return [_jsons(row, 'snippet') for row in _all(cursor)]
+    return _all(cursor)
 
 
 def hh_screen_apply(cursor, changes, now):
@@ -1430,8 +1443,9 @@ def hh_screen_apply(cursor, changes, now):
 def hh_screen_lock(cursor, hh_vacancy_id):
     """Отсев вакансии делает один процесс за раз (в облаке копий портала несколько): замок до конца транзакции. → взят
     ли (занят — этот проход пропускается, отсев сделает тот, кто его держит)."""
-    cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('hiring_hh_screen:' || %s::text, 0))",
-                   (int(hh_vacancy_id),))
+    # Ключ — со схемой: замок общий на всю базу, а схем у раздела бывает несколько (тесты рядом друг с другом).
+    cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('hiring_hh_screen:' || current_schema() || ':' "
+                   "|| %s::text, 0))", (int(hh_vacancy_id),))
     return bool(cursor.fetchone()[0])
 
 
@@ -1482,8 +1496,8 @@ def hh_resumes_claim_for_score(cursor, limit, now, stale, rescore=True):
              WHERE r.score_tries < 3 AND s.portrait IS NOT NULL AND s.portrait <> ''
                AND (r.score IS NULL OR (r.resume IS NOT NULL AND r.score_basis = 'snippet') OR (%s AND r.rescore))
                AND r.status IN ('new', 'taking')
-               -- Не прошедшему фильтры руководителя балл не нужен (владелец 02.12.2026): ИИ на него не тратится.
-               AND r.screened IS DISTINCT FROM 'filter'
+               -- У вакансии с фильтрами балл — только карточкам, которые вернул поиск с ними (владелец 02.12.2026).
+               AND (r.status = 'taking' OR """ + _IN_SEARCH + """)
                AND (r.scoring_at IS NULL OR r.scoring_at < %s)
              ORDER BY (r.score IS NULL) DESC, r.hh_vacancy_id, (r.resume IS NOT NULL) DESC, r.score DESC NULLS FIRST, r.id
              LIMIT %s
@@ -1527,10 +1541,11 @@ def hh_resumes_mark_rescore(cursor, hh_vacancy_id, min_score, limit):
     ждёт нового балла. Старый балл виден, пока не придёт новый. → сколько строк отмечено."""
     cursor.execute("""
         UPDATE hiring_hh_resumes SET rescore = TRUE, score_tries = 0
-         WHERE id IN (SELECT id FROM hiring_hh_resumes
-                       WHERE hh_vacancy_id = %s AND status = 'new' AND rating IS NULL AND score >= %s AND NOT rescore
-                         AND screened IS NULL
-                       ORDER BY score DESC, id DESC LIMIT %s)
+         WHERE id IN (SELECT r.id FROM hiring_hh_resumes r
+                        JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
+                       WHERE r.hh_vacancy_id = %s AND r.status = 'new' AND r.rating IS NULL AND r.score >= %s
+                         AND NOT r.rescore AND r.screened IS NULL AND """ + _IN_SEARCH + """
+                       ORDER BY r.score DESC, r.id DESC LIMIT %s)
     """, (int(hh_vacancy_id), int(min_score), int(limit)))
     return cursor.rowcount
 
@@ -1731,7 +1746,9 @@ def hh_resumes_strong_without_full(cursor, min_score, limit):
         SELECT resume_hash, hh_vacancy_id FROM (
             SELECT DISTINCT ON (r.resume_hash) r.resume_hash, r.hh_vacancy_id, r.score
               FROM hiring_hh_resumes r
+              LEFT JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
              WHERE r.status = 'new' AND r.resume IS NULL AND r.score >= %s AND r.screened IS NULL
+               AND (s.hh_vacancy_id IS NULL OR """ + _IN_SEARCH + """)
              ORDER BY r.resume_hash, r.score DESC
         ) best
          WHERE NOT EXISTS (SELECT 1 FROM hiring_hh_tasks t WHERE t.kind = 'resume' AND t.resume_hash = best.resume_hash
@@ -1749,8 +1766,10 @@ def hh_resumes_unnamed_open(cursor, limit, retry_since):
     cursor.execute("""
         SELECT DISTINCT ON (r.resume_hash) r.resume_hash, r.hh_vacancy_id
           FROM hiring_hh_resumes r
+          LEFT JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
          WHERE r.status IN ('new', 'taking') AND r.full_name IS NULL AND r.access IN ('free', 'opened')
            AND r.screened IS NULL
+           AND (r.status = 'taking' OR s.hh_vacancy_id IS NULL OR """ + _IN_SEARCH + """)
            AND NOT EXISTS (SELECT 1 FROM hiring_hh_tasks t WHERE t.kind = 'resume' AND t.resume_hash = r.resume_hash
                               AND (t.done_at IS NULL OR (t.reason = 'name' AND t.created_at >= %s)))
          ORDER BY r.resume_hash, r.id
@@ -1773,13 +1792,17 @@ _LIST_ORDER = {
 _VIEWER_ROWS = "(%s::int IS NULL OR r.status NOT IN ('taking', 'taken') OR r.status_by = %s)"
 
 
-def hh_resume_list(cursor, hh_vacancy_id, statuses, order, limit, offset, viewer_id=None, screened=None):
+def hh_resume_list(cursor, hh_vacancy_id, statuses, order, limit, offset, viewer_id=None, screened=None, epoch=None):
     """Список вкладки «База hh»: резюме вакансии в статусах, по баллу (или по свежести на hh). screened: False — без
-    отсеянных («Новые»), True — только отсеянные («Отсеяно»), None — все. → (всего, строки)."""
+    отсеянных («Новые»), True — только отсеянные («Отсеяно»), None — все. epoch — у вакансии фильтры: из «новых»
+    только те, что вернул поиск с ними (hit_epoch). → (всего, строки)."""
     params = [int(hh_vacancy_id), list(statuses), viewer_id, viewer_id]
     where = "r.hh_vacancy_id = %s AND r.status = ANY(%s) AND " + _VIEWER_ROWS
     if screened is not None:
         where += " AND r.screened IS %sNULL" % ('NOT ' if screened else '')
+    if epoch is not None:
+        where += " AND (r.status <> 'new' OR r.hit_epoch = %s)"
+        params.append(int(epoch))
     cursor.execute("SELECT COUNT(*) FROM hiring_hh_resumes r WHERE " + where, params)
     total = int(cursor.fetchone()[0])
     cursor.execute("SELECT %s FROM hiring_hh_resumes r WHERE %s ORDER BY %s LIMIT %%s OFFSET %%s"
@@ -1791,12 +1814,16 @@ def hh_resume_list(cursor, hh_vacancy_id, statuses, order, limit, offset, viewer
 def hh_resume_counts(cursor, viewer_id=None):
     """{id вакансии hh: {статус: сколько, strong: новых с баллом от 70, screened: отсеянных из «Новых»}} — для
     переключателя вакансий; «Новые» — без отсеянных; у рекрутера (viewer_id) «берут» и «взятые» — только свои."""
+    # «Новые» у вакансии с фильтрами — только из поиска с ними (как в списке, hh_resume_list с epoch).
+    scope = "(r.status <> 'new' OR s.hh_vacancy_id IS NULL OR " + _IN_SEARCH + ")"
     cursor.execute("""
-        SELECT hh_vacancy_id, status,
-               COUNT(*) FILTER (WHERE status <> 'new' OR screened IS NULL),
-               COUNT(*) FILTER (WHERE score >= 70 AND screened IS NULL),
-               COUNT(*) FILTER (WHERE status = 'new' AND screened IS NOT NULL)
-          FROM hiring_hh_resumes r WHERE """ + _VIEWER_ROWS + """ GROUP BY hh_vacancy_id, status
+        SELECT r.hh_vacancy_id, r.status,
+               COUNT(*) FILTER (WHERE (r.status <> 'new' OR r.screened IS NULL) AND """ + scope + """),
+               COUNT(*) FILTER (WHERE r.score >= 70 AND r.screened IS NULL AND """ + scope + """),
+               COUNT(*) FILTER (WHERE r.status = 'new' AND r.screened IS NOT NULL AND """ + scope + """)
+          FROM hiring_hh_resumes r
+          LEFT JOIN hiring_hh_searches s ON s.hh_vacancy_id = r.hh_vacancy_id
+         WHERE """ + _VIEWER_ROWS + """ GROUP BY r.hh_vacancy_id, r.status
     """, (viewer_id, viewer_id))
     out = {}
     for vacancy_id, status, count, strong, screened in cursor.fetchall():

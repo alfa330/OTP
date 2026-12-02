@@ -1499,19 +1499,20 @@ class HhBaseFilterTests(unittest.TestCase):
                          ['от 21 года', 'до 31 года', 'от 18 до 21 года', 'до 26 лет'])
         self.assertEqual(hh_base.salary_words({'from': 200000, 'to': 500000}), 'от 200 000 до 500 000 ₸')
 
-    def test_screen_state_keeps_human_decisions(self):
+    def test_screen_state_is_the_bot_floor_only_and_keeps_human_decisions(self):
+        """Карточки прячет только порог бота: фильтры поиска уходят в поиск на hh (владелец 02.12.2026: «нужно что бы
+        фильтровались не карточки у нас а фильтр применялся к hh»). Кого берут, кого оценили и кого вернули — не трогает."""
         from hiring import hh_base
-        filters = {'age': {'from': 16, 'to': 26, 'only_with': False}}
-        row = {'status': 'new', 'rating': None, 'screen_keep': False, 'score': 12, 'snippet': {'age': 22}}
-        self.assertEqual(hh_base.screen_state(row, filters, 30), ('floor', 'балл 12 — ниже порога 30'))
-        self.assertEqual(hh_base.screen_state(row, filters, None), (None, None))
-        self.assertEqual(hh_base.screen_state(dict(row, score=None), filters, 30), (None, None))   # балла ещё нет
-        self.assertEqual(hh_base.screen_state(dict(row, score=30), filters, 30), (None, None))
-        old = dict(row, snippet={'age': 40}, score=90)
-        self.assertEqual(hh_base.screen_state(old, filters, 30), ('filter', '40 лет, нужно от 16 до 26 лет'))
+        row = {'status': 'new', 'rating': None, 'screen_keep': False, 'score': 12, 'snippet': {'age': 40}}
+        self.assertEqual(hh_base.screen_state(row, 30), ('floor', 'балл 12 — ниже порога 30'))
+        self.assertEqual(hh_base.screen_state(row, None), (None, None))
+        self.assertEqual(hh_base.screen_state(dict(row, score=None), 30), (None, None))   # балла ещё нет
+        self.assertEqual(hh_base.screen_state(dict(row, score=30), 30), (None, None))
+        self.assertEqual(hh_base.screen_state(dict(row, score=90), 30), (None, None))      # 40 лет — не повод прятать
         for human in ({'status': 'taking'}, {'status': 'rejected'}, {'rating': 'fit'}, {'rating': 'unfit'},
                       {'screen_keep': True}):
-            self.assertEqual(hh_base.screen_state(dict(old, **human), filters, 30), (None, None), human)
+            self.assertEqual(hh_base.screen_state(dict(row, **human), 30), (None, None), human)
+
 
     def test_floor_is_learned_only_when_low_scores_never_fit(self):
         """Порог отсева — из оценок рекрутеров: ниже него оценено не меньше 30 и подошедших почти нет (граница 95 % не

@@ -732,6 +732,12 @@ _STATEMENTS = [
     "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS screen_floor SMALLINT",
     "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS screen_meta JSONB",
     "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS reset_at TIMESTAMP",
+    # Карточки «из этого фильтра» (владелец 02.12.2026: «для вакансии можно было выставить конкретные фильтры из head
+    # hunter а ии давала скоринг уже по карточкам которые вышли с этого фильтра»): filter_epoch вакансии растёт при каждой
+    # смене фильтров, слов или региона; hit_epoch резюме — номер фильтров поиска, который его вернул. У вакансии с
+    # фильтрами «Новые» и балл ИИ — только резюме с hit_epoch = filter_epoch; без фильтров — все, как раньше.
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS filter_epoch INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS hit_epoch INTEGER",
     # Отсев строки «Новых»: screened — filter (не прошла фильтры) | floor (балл ниже порога бота), screen_note —
     # причина словами; screen_keep — рекрутер вернул кандидата в список (или сам что-то с ним сделал): бот его больше
     # не отсеивает.
