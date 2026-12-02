@@ -78,8 +78,9 @@ def load_phone_events(cursor, operator_ids, day, lookback_hours=0):
     Индекс (operator_id, event_at) есть; за сутки ОП это единицы тысяч строк.
 
     `lookback_hours` раздвигает окно назад: снимку нужен вечер прошлых суток, чтобы вход
-    ночной смены лёг на её начало, а не на полночь (`snapshot.entry_moment`). Сопоставлению
-    ответов лишние вечерние события не мешают — касания у него только из этих суток."""
+    ночной смены лёг на её начало, а не на полночь (`snapshot.entry_moment`), а ОСС — история с
+    начала прошлых суток (`occupancy.LOOKBACK_HOURS`). Сопоставлению ответов лишние вечерние
+    события не мешают — касания у него только из этих суток."""
     ids = sorted({int(v) for v in (operator_ids or []) if v is not None})
     if not ids:
         return []
@@ -647,8 +648,10 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             queue_owners = snapshot_mod.queue_owner_groups(
                 _queue_answers(cursor, day, time.time()) if catalog else [],
                 snapshot_mod.group_ext_map(people, memberships, catalog))
+            # С начала прошлых суток: столько нужно ОСС (как «Отчёту по входу»), время входа
+            # отрезает себе прежние 16 часов само (snapshot.entry_window).
             phone_events = _phone_events(cursor, people, day,
-                                         lookback_hours=snapshot_mod.ENTRY_LOOKBACK_HOURS)
+                                         lookback_hours=snapshot_mod.PHONE_EVENTS_LOOKBACK_HOURS)
             touches = _measured_touches(cursor, day, people, announce_seconds, phone_events)
         operator_ids = [p['id'] for p in people if p.get('id') is not None]
         try:

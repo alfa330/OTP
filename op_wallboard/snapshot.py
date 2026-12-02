@@ -78,6 +78,7 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 from cdr import queue_facts as queue_facts_mod, touches as touches_mod
+from op_wallboard import occupancy as occupancy_mod
 
 DEFAULT_SL_SECONDS = 20
 DEFAULT_AR_MIN_PERCENT = 3
@@ -700,8 +701,9 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
     `queued_at` (отдаётся в снимке для прозрачности: видно, от чего отсчитано ожидание).
 
     `memberships` — {operator_id: группа} (`group_catalog`), `queue_owners` — {очередь: id группы}
-    (`queue_owner_groups`), `phone_events` — события телефонов с вечера прошлых суток: из них
-    разрезы по группам и время входа (ТЗ #339). Без них снимок прежний.
+    (`queue_owner_groups`), `phone_events` — события телефонов с начала прошлых суток
+    (`PHONE_EVENTS_LOOKBACK_HOURS`): из них время входа (ТЗ #339, своим окном 16 ч) и ОСС каждого
+    сотрудника (`occupancy`). Без них снимок прежний, а ОСС пустой.
 
     `lead_speed` — готовый блок «Принятие лида в работу» (`lead_speed.take_speed` + группы
     «Основы» и возраст снимка сделок); None — сделки не прочитались, на экране прочерк.
@@ -712,7 +714,8 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
     rows = build_people(people, live_statuses, status_entry, parts['by_ext'], resolve_name)
     catalog = group_catalog(memberships)
     attach_groups(rows, memberships, catalog)
-    attach_entry_times(rows, phone_events, day, status_entry)
+    attach_entry_times(rows, entry_window(phone_events, day), day, status_entry)
+    occupancy_mod.attach(rows, events_by_operator(phone_events), touches, day, now)
     apply_live(rows, live_overlay(live_calls) if live_online else {})
     groups = group_breakdown(touches, rows, people, memberships, catalog, queue_owners, sl_seconds)
     queue_groups = {str(queue): group_id for queue, group_id in (queue_owners or {}).items()}
@@ -928,6 +931,18 @@ def group_breakdown(touches, rows, people, memberships, catalog, queue_owners,
 # те же 16 часов, что у живого статуса.
 ENTRY_LOOKBACK_HOURS = 16
 SESSION_GAP_HOURS = 4
+# Снимок «Линии» читает события телефонов с запасом на оба потребителя: время входа смотрит на
+# 16 часов назад, ОСС — с начала прошлых суток, как «Отчёт по входу» (op_wallboard/occupancy.py).
+# Каждый отрезает себе своё окно сам — время входа не меняется оттого, что история длиннее.
+PHONE_EVENTS_LOOKBACK_HOURS = max(ENTRY_LOOKBACK_HOURS, occupancy_mod.LOOKBACK_HOURS)
+
+
+def entry_window(phone_events, day, lookback_hours=ENTRY_LOOKBACK_HOURS):
+    """События не раньше окна времени входа — того, которым снимок читал их до ОСС (с минутой
+    запаса на рассинхрон часов, как в `routes.load_phone_events`)."""
+    floor = datetime.combine(day, datetime.min.time()) - timedelta(hours=lookback_hours, minutes=1)
+    return [event for event in phone_events or []
+            if (_parse(event.get('event_at')) or floor) >= floor]
 
 
 def events_by_operator(phone_events):

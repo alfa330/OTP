@@ -835,6 +835,45 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((row['group_id'], row['group_label']), (36, 'Основа'))
         self.assertEqual(row['entry_at'], '%sT00:00:01' % today.isoformat())
 
+    def test_snapshot_rows_carry_occupancy(self):
+        """ОСС считается в снимке из тех же событий телефона, что время входа, — одним запросом,
+        но с начала прошлых суток, как «Отчёт по входу» (op_wallboard/occupancy.py)."""
+        self.requester['role'] = 'admin'
+        today = datetime.now(timezone(timedelta(hours=5))).date()
+        moment = lambda seconds: datetime.combine(today, time(0, 0, seconds))  # noqa: E731
+        self.phone_events = [event(1, moment(1), 'готов'), event(1, moment(11), 'занят'),
+                             event(1, moment(21), 'готов'), event(1, moment(31), 'выключен')]
+        asked = []
+
+        def phone_events(cursor, ids, day, lookback_hours=0):
+            asked.append(lookback_hours)
+            return list(self.phone_events)
+
+        with mock.patch.object(op_routes, 'load_phone_events', phone_events):
+            row = self.client.get('/api/op_wallboard/snapshot').get_json()['operators'][0]
+        self.assertEqual((row['online_seconds'], row['busy_seconds']), (30, 10))
+        self.assertAlmostEqual(row['occ'], 1 / 3)
+        self.assertEqual(asked, [24])
+        self.phone_events = []
+        row = self.client.get('/api/op_wallboard/snapshot').get_json()['operators'][0]
+        self.assertEqual((row['online_seconds'], row['busy_seconds'], row['occ']), (0, 0, None))
+
+    def test_entry_time_keeps_its_sixteen_hours_when_the_snapshot_reads_a_day_back(self):
+        """События для ОСС читаются за сутки назад, а время входа — прежним окном в 16 часов:
+        блок без пауз от 4 ч с 03:00 вчера входом показывал 09:00 «вчера» и показывает дальше."""
+        day = date(2026, 9, 17)
+        phone_events = [event(1, at(t), k) for t, k in (
+            ('2026-09-16 03:00:00', 'готов'), ('2026-09-16 06:00:00', 'занят'),
+            ('2026-09-16 09:00:00', 'готов'), ('2026-09-16 12:00:00', 'занят'),
+            ('2026-09-16 15:00:00', 'готов'), ('2026-09-16 18:00:00', 'занят'),
+            ('2026-09-16 21:00:00', 'готов'), ('2026-09-17 00:30:00', 'занят'))]
+        snap = S.assemble(day=day, touches=[], people=[{'id': 1, 'name': 'Иванов', 'sip_number': '6650'}],
+                          live_statuses={}, status_entry=status_entry, resolve_name=None, bridge_state=None,
+                          now=datetime(2026, 9, 17, 1, 0), phone_events=phone_events)
+        row = snap['operators'][0]
+        self.assertEqual(row['entry_at'], '2026-09-16T09:00:00')
+        self.assertEqual((row['online_seconds'], row['busy_seconds']), (3600, 1800))
+
     def _lead_day(self):
         now = datetime.now(timezone(timedelta(hours=5))).replace(tzinfo=None, microsecond=0)
         self.memberships = {1: {'group_id': 36, 'group_name': 'Ешан Алмас группа Основа',
@@ -1076,6 +1115,19 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('<th className={head}>Время входа</th>', self.view)
         self.assertIn('{showGroup ? <th className={head}>Группа</th> : null}', self.view)
         self.assertIn('const showGroupColumn = !group && groupOptions.length > 1;', self.view)
+
+    def test_table_has_occupancy_after_talk_with_its_hint(self):
+        """«ОСС» — последний столбец после «Разговора»; что это — под «i» (общий InfoHint), цифра —
+        из снимка через opOccupancy, без своего расчёта на экране."""
+        header = self.view.index('>Разговор</th>')
+        self.assertLess(header, self.view.index('ОСС\n'))
+        self.assertIn('<InfoHint text={OP_OCC_HINT} side="right" />', self.view)
+        self.assertIn("import InfoHint from '../common/InfoHint';", self.view)
+        self.assertNotIn('IosHint', self.view)
+        cell = self.view.index('{formatSeconds(row.talk_seconds)}</td>')
+        self.assertLess(cell, self.view.index('title={occ.title}>{occ.text}</td>'))
+        self.assertIn('const occ = opOccupancy(row);', self.view)
+        self.assertIn('export const opOccupancy = (row) =>', self.shared)
 
     def test_name_opens_the_journal_which_follows_status_changes_without_polling(self):
         journal = (MONITORING / 'OpStatusJournal.jsx').read_text(encoding='utf-8-sig')

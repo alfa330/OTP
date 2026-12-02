@@ -2,6 +2,7 @@ import React, { Suspense, lazy, useCallback, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import FaIcon from '../common/FaIcon';
 import FullscreenSheet from '../common/FullscreenSheet';
+import InfoHint from '../common/InfoHint';
 import { APPLE_FONT, IosSegmented, iosCard, iosBtnGhost } from '../ui/ios';
 import { isoDate } from '../ui/DateRangePicker';
 import { formatInt, wallboardStaleNotice } from './szovWallboardShared';
@@ -13,6 +14,7 @@ import { OP_GROUP_ALL, opEntryTime, opGroupOptions, opGroupView, opHourRange, op
 import { opStatusElapsed } from './opWallboardLive';
 import {
     OP_METRIC_MAP,
+    OP_OCC_HINT,
     OP_WALLBOARD_VIEWS,
     formatCount,
     formatSeconds,
@@ -23,6 +25,7 @@ import {
     opMetricHint,
     opChatClockLabel,
     opChatFreshnessNotice,
+    opOccupancy,
     opStatusChip,
     readOpMetric,
     useOpChatWallboardSnapshot,
@@ -147,8 +150,11 @@ const isIdleRow = (row) => (
  * строке. Строка с журналом нажимается целиком, как строка списка в macOS: подсветка при наведении,
  * шеврон справа, ФИО — кнопка для клавиатуры. Журнал есть только у тех, от чьего телефона были
  * статусы: у «Нет событий» он всегда пуст. Нули — светло-серые, чтобы глаз цеплялся за ненулевое.
+ *
+ * «ОСС» — занятость за сегодня (op_wallboard/occupancy.py): что это, сказано под «i» у заголовка, а
+ * из каких минут число — при наведении на клетку. Без цвета: нормы занятости владелец не задавал.
  */
-const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null }) => {
+export const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null }) => {
     const [showIdle, setShowIdle] = useState(false);
     const rows = snapshot?.operators || [];
     if (!rows.length) {
@@ -201,12 +207,19 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
                             <th className={`${head} text-right`}>Потеряно</th>
                             <th className={`${head} text-right`}>Исходящих</th>
                             <th className={`${head} text-right`}>Разговор</th>
+                            <th className={`${head} text-right`}>
+                                <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                                    ОСС
+                                    <InfoHint text={OP_OCC_HINT} side="right" />
+                                </span>
+                            </th>
                             <th className="w-8 pb-2" aria-hidden="true" />
                         </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                         {shown.map((row) => {
                             const chip = opStatusChip(row);
+                            const occ = opOccupancy(row);
                             const elapsed = opStatusElapsed(row, snapshot);
                             const entry = opEntryTime(row.entry_at, snapshot?.day);
                             const canOpen = row.id != null && row.status_key !== 'unknown' && Boolean(onOpenJournal);
@@ -251,6 +264,7 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
                                         {row.outgoing ? <span className="text-slate-400"> → {formatInt(row.outgoing_answered)}</span> : null}
                                     </td>
                                     <td className={`${cell} ${row.talk_seconds ? 'text-slate-700' : 'text-slate-300'}`}>{formatSeconds(row.talk_seconds)}</td>
+                                    <td className={`${cell} ${occ.zero ? 'text-slate-300' : 'text-slate-700'}`} title={occ.title}>{occ.text}</td>
                                     <td className="py-2.5 pr-3 text-right text-[11px] text-slate-300">
                                         {canOpen ? <FaIcon className="fas fa-chevron-right" aria-hidden="true" /> : null}
                                     </td>

@@ -146,6 +146,31 @@ export const formatSeconds = (value) => (isBlank(value) ? '—' : formatDuration
 export const formatRatio = (value) => (isBlank(value) ? '—' : formatPercent(value));
 
 /*
+ * ОСС (занятость) в списке «Сотрудники» — op_wallboard/occupancy.py, то же определение, что у «ОСС»
+ * «Отчёта по входу». Целыми процентами: со стены читается число, а не десятые; из чего оно
+ * сложилось — в подсказке клетки. Сегодня на линии не был — прочерк: ноль значил бы «был и ничего
+ * не делал». Ноль и прочерк светло-серые, как нули счётчиков рядом.
+ */
+export const OP_OCC_HINT = 'Занятость: какую долю времени на линии сотрудник говорил или набирал номер. '
+    + 'На линии — «Активный», «Исход» и «Автодозвон» вместе со звонками; перерывы, тренинг и офлайн '
+    + 'не в счёт. За сегодня с 00:00, по статусам iCORE Phone.';
+
+export const opOccupancy = (row) => {
+    const online = Number(row?.online_seconds) || 0;
+    if (isBlank(row?.occ) || !Number.isFinite(Number(row.occ)) || online <= 0) {
+        return { text: '—', title: undefined, zero: true };
+    }
+    const busy = Number(row?.busy_seconds) || 0;
+    const text = formatPercent(row.occ, 0);
+    return {
+        text,
+        title: `Разговор и набор ${formatDuration(busy)} из ${formatDuration(online)} на линии`,
+        // Серым — то, что читается нулём: и честные 0 секунд, и полминуты разговора за весь день.
+        zero: text === '0%',
+    };
+};
+
+/*
  * Коридор AR приходит в снимке (ar_min_percent / ar_max_percent). arTone СЗоВ зашит на 3–5 %;
  * здесь то же правило, но с порогами из данных — чтобы серверная настройка была законом.
  */
