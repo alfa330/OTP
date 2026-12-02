@@ -2184,10 +2184,14 @@ class ParksListRouteTests(_RouteHarness):
 
     def test_stale_list_without_allowed_parks_is_not_awaited_either(self):
         # Строки есть, но рассылка ни в одной не разрешена — список всё равно
-        # есть что показать, и опрос идёт в фоне.
+        # есть что показать, и опрос идёт в фоне, а не в запросе.
+        from unittest import mock
         for row in self.cached:
             row['is_enabled'] = False
-        body = self.overview()
+        with mock.patch.object(self.routes, 'EMPTY_WAIT_SECONDS', 5):
+            started = time.time()
+            body = self.overview()
+            self.assertLess(time.time() - started, 2)
         self.assertEqual(body['parks'], [])
         self.assertEqual(body['parks_total'], 3)
         self.assertEqual(_FakeCabinet.events, [])
