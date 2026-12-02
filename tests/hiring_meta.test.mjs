@@ -18,6 +18,7 @@ import {
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
     hhRatingNeedsWords, hhRatingChoices,
+    hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -600,4 +601,77 @@ test('hh base resume link: own number in the address, a clean link for a colleag
         'https://icorehub.kz/?view=hiring&hh_resume=59');
     assert.equal(hhResumeLink('https://icorehub.kz/app/?view=wiki', 7), 'https://icorehub.kz/app/?view=hiring&hh_resume=7');
     assert.equal(hhResumeLink('не адрес', 7), '');
+});
+
+// Фильтры так, как их отдаёт сервер (screening обзора «Базы hh», владелец 02.12.2026).
+const SCREENING = {
+    groups: [
+        { key: 'job_search_status', title: 'Статус поиска', options: [{ value: 'active_search', label: 'Активно ищет работу' },
+            { value: 'looking_for_offers', label: 'Рассматривает предложения' }] },
+        { key: 'employment_form', title: 'Тип занятости', options: [{ value: 'FULL', label: 'Постоянная работа' },
+            { value: 'PART_TIME', label: 'Подработка' }] },
+        { key: 'work_format', title: 'Формат работы', options: [{ value: 'ON_SITE', label: 'На месте работодателя' }] },
+        { key: 'experience', title: 'Общий опыт', options: [{ value: 'noExperience', label: 'Нет опыта' },
+            { value: 'between1And3', label: 'От 1 года до 3 лет' }, { value: 'between3And6', label: 'От 3 до 6 лет' }] },
+        { key: 'education_level', title: 'Образование', options: [{ value: 'higher', label: 'Высшее' }] },
+    ],
+    genders: [{ value: 'male', label: 'Мужской' }, { value: 'female', label: 'Женский' }],
+    multi: true,
+};
+// Снимок поиска владельца на hh: «Алматы · Активно ищет работу · Тип занятости 2 · На месте работодателя · Общий опыт 3 ·
+// До 500 000 ₸ · От 16 до 26 лет 1 · Указан пол».
+const OWNER = {
+    job_search_status: ['active_search'], employment_form: ['FULL', 'PART_TIME'], work_format: ['ON_SITE'],
+    experience: ['noExperience', 'between1And3', 'between3And6'], salary: { from: null, to: 500000, only_with: false },
+    age: { from: 16, to: 26, only_with: true }, gender: { value: null, only_with: true },
+};
+
+test('hh base filters: chips like above the hh search results, in the hh order', () => {
+    assert.deepEqual(hhFilterChips(OWNER, SCREENING).map((chip) => [chip.text, chip.count]), [
+        ['Активно ищет работу', 0], ['Тип занятости', 2], ['На месте работодателя', 0], ['Общий опыт', 3],
+        ['До 500 000 ₸', 0], ['От 16 до 26 лет', 1], ['Указан пол', 0],
+    ]);
+    assert.deepEqual(hhFilterChips({ gender: { value: 'female', only_with: false }, age: { only_with: true },
+        salary: { from: 200000, to: 450000 }, education_level: ['higher'] }, SCREENING).map((chip) => chip.text),
+    ['200 000 – 450 000 ₸', 'Указан возраст', 'Женский', 'Высшее']);
+    assert.deepEqual(hhFilterChips({}, SCREENING), []);
+    assert.deepEqual(hhFilterChips(null, SCREENING), []);
+    assert.deepEqual(hhFilterChips({ experience: ['moreThan6'] }, null), [{ key: 'experience', text: 'experience', count: 0 }]);
+    assert.equal(hhAgeRange({ from: 21 }), 'От 21 года');
+    assert.equal(hhAgeRange({ to: 31 }), 'До 31 года');
+    assert.equal(hhAgeRange({ from: 18, to: 26 }), 'От 18 до 26 лет');
+    assert.equal(hhAgeRange({}), '');
+    assert.equal(hhSalaryRange({ from: 200000 }), 'От 200 000 ₸');
+    assert.deepEqual(Object.keys(hhWithoutFilter(OWNER, 'age')).includes('age'), false);
+    assert.equal(OWNER.age.from, 16);                                      // исходные фильтры не тронуты
+});
+
+test('hh base filters: the window draft and the body for the server round-trip', () => {
+    const draft = hhFilterDraft(OWNER);
+    assert.deepEqual([draft.ageFrom, draft.ageTo, draft.ageOnly, draft.salaryFrom, draft.salaryTo, draft.gender, draft.genderOnly],
+        ['16', '26', true, '', '500000', '', true]);
+    assert.deepEqual(hhFiltersBody(draft, true), { filters: OWNER, auto_screen: true });
+    const empty = hhFilterDraft(null);
+    assert.deepEqual(hhFiltersBody(empty, false), { filters: {}, auto_screen: false });
+    // Число с пробелами — числом; не число уходит как есть (сервер ответит, что не так).
+    assert.deepEqual(hhFiltersBody({ ...empty, salaryTo: '500 000', ageFrom: 'двадцать' }).filters, {
+        age: { from: 'двадцать', to: null, only_with: false }, salary: { from: null, to: 500000, only_with: false },
+    });
+    assert.deepEqual(hhFiltersBody({ ...empty, gender: 'male' }).filters, { gender: { value: 'male', only_with: false } });
+});
+
+test('hh base screened: the reason line and what the bot screens by itself', () => {
+    assert.equal(hhScreenLine({ screened: 'filter', screen_note: '34 года, нужно от 16 до 26 лет' }),
+        'Не по фильтрам: 34 года, нужно от 16 до 26 лет');
+    assert.equal(hhScreenLine({ screened: 'floor', screen_note: 'балл 12 — ниже порога 30' }), 'Бот отсеял: балл 12 — ниже порога 30');
+    assert.equal(hhScreenLine({ screened: null }), '');
+    assert.equal(hhFloorLine({ auto: true, floor: 30, calibration: { below: 37, fit: 0 } }),
+        'Бот отсеивает сам кандидатов с баллом ниже 30: из 37 оценённых рекрутерами с таким баллом не подошёл никто.');
+    assert.equal(hhFloorLine({ auto: true, floor: 45, calibration: { below: 121, fit: 1 } }),
+        'Бот отсеивает сам кандидатов с баллом ниже 45: из 121 оценённого рекрутерами с таким баллом подошли 1.');
+    assert.match(hhFloorLine({ auto: true, floor: null, min_below: 35, calibration: { probe: { step: 30, below: 12, fit: 1 } } }),
+        /^Бот пока не отсеивает по баллу: ниже 30 оценено 12, подошли 1\. Порог появится, когда ниже него наберётся хотя бы 35/);
+    assert.match(hhFloorLine({ auto: true, floor: null, calibration: null }), /хотя бы 35 оценок с низким баллом/);
+    assert.equal(hhFloorLine({ auto: false, floor: 30 }), 'Отсев по баллу выключен руководителем — отсеивают только фильтры.');
+    assert.equal(hhFloorLine(null), '');
 });

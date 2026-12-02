@@ -4,7 +4,7 @@ import { Loader2, Minus, Plus, RefreshCw, Table2, X } from 'lucide-react';
 import { APPLE_FONT, IosHint, IosSegmented, iosBtnSecondary } from '../ui/ios';
 import { ConfirmDialog, Empty, Loading, Stat } from './hiringUi';
 import {
-    errorOf, hhLearnWait, hhPercent, hhRelevanceTone, hhStatsChartRows, longTime, plural,
+    errorOf, hhFloorLine, hhLearnWait, hhPercent, hhRelevanceTone, hhStatsChartRows, longTime, plural,
 } from './hiringMeta';
 
 /*
@@ -150,6 +150,27 @@ const Reasons = ({ stats }) => {
         </div>
     );
 };
+
+/* Отсев «Новых» (владелец 02.12.2026: «сам выводил закономерность и отсекал заведомо не подходящие карточки что бы
+   рекрутерам не приходилось постоянно вручную чистить»): сколько кандидатов сейчас в «Отсеяно» по фильтрам и по порогу
+   бота, сколько вернули рекрутеры (и сколько из них подошли — так видно, ошибается ли бот), и сам порог словами. */
+const Screening = ({ screening }) => (
+    <div>
+        <div className="flex items-center gap-1.5 text-[13px] font-semibold text-slate-900">
+            Отсев «Новых»
+            <IosHint text={'Кто не прошёл фильтры поиска, и кого бот уверенно счёл неподходящим, — в «Отсеяно». Рекрутер '
+                + 'может вернуть любого в список, и бот его больше не отсеет. Отказы, которые объясняют фильтры, бот в обучение '
+                + 'не берёт.'} />
+        </div>
+        <div className="mt-3 grid gap-2 sm:grid-cols-3">
+            <Stat label="Не по фильтрам" value={screening.filter || 0} />
+            <Stat label="Бот отсеял по баллу" value={screening.floor_count ?? 0} />
+            <Stat label="Вернули в список" value={screening.kept || 0}
+                  sub={screening.kept ? `подошли ${screening.kept_fit || 0}` : undefined} />
+        </div>
+        <div className="mt-3 text-[12.5px] leading-snug text-slate-600">{hhFloorLine(screening)}</div>
+    </div>
+);
 
 const Lessons = ({ stats, manage, onRemove }) => {
     const lessons = stats.lessons || [];
@@ -312,6 +333,7 @@ const BaseStats = ({ api, toast, vacancy, refreshKey = 0 }) => {
                         <section className={CARD}><RelevanceChart rows={rows} target={stats.target} /></section>
                         <section className={CARD}><Reasons stats={stats} /></section>
                     </div>
+                    {stats.screening && <section className={CARD}><Screening screening={stats.screening} /></section>}
                     <section className={CARD}><Lessons stats={stats} manage={manage} onRemove={setRemoving} /></section>
                 </>
             )}

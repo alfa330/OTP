@@ -28,6 +28,7 @@ hh подписывает запрос настоящим щелчком мыш�
 
 import base64
 import binascii
+import math
 import re
 from datetime import timedelta
 
@@ -175,9 +176,11 @@ def search_text(keywords):
     return ' OR '.join(parts)
 
 
-def search_task(profile, now, *, manual=False):
+def search_task(profile, now, *, manual=False, multi=False):
     """Задание мосту «поиск»: параметры страницы поиска hh и сколько страниц листать. Первый поиск вакансии (или после
-    смены ключевых слов) — за 30 дней по релевантности, дальше — свежие резюме по дате обновления до уже виденных."""
+    смены ключевых слов, региона, фильтров) — за 30 дней по релевантности, дальше — свежие резюме по дате обновления до
+    уже виденных. Фильтры руководителя (владелец 02.12.2026: «поиск по фильтрам как в их поиске») — те же параметры, что
+    у страницы поиска hh; multi — мост понимает несколько значений одного параметра (filter_params)."""
     first = profile.get('last_run_at') is None
     params = {
         'text': search_text(profile.get('keywords')),
@@ -189,6 +192,7 @@ def search_task(profile, now, *, manual=False):
         'pos': 'position', 'logic': 'normal', 'exp_period': 'all_time',
         'relocation': 'living_or_relocation', 'currency_code': 'KZT', 'ored_clusters': 'true',
     }
+    params.update(filter_params(profile.get('filters'), multi=multi))
     stop_before = None
     if not first and profile.get('last_run_at'):
         stop_before = (profile['last_run_at'] - ORDER_SLACK).replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
@@ -471,10 +475,20 @@ def card_entries(rows):
     return out
 
 
+def _bridge_at_least(version, wanted):
+    match = re.match(r'^hh/(\d+)\.(\d+)', str(version or ''))
+    return bool(match) and (int(match.group(1)), int(match.group(2))) >= wanted
+
+
 def bridge_ready(version):
     """Мост умеет задания поиска по базе — с hh/1.4.0 (до него задания некому забирать)."""
-    match = re.match(r'^hh/(\d+)\.(\d+)', str(version or ''))
-    return bool(match) and (int(match.group(1)), int(match.group(2))) >= (1, 4)
+    return _bridge_at_least(version, (1, 4))
+
+
+def bridge_multi(version):
+    """Мост передаёт hh несколько значений одного параметра поиска (Тип занятости 2, Общий опыт 3…) — с hh/1.7.0. Мост
+    до него приводил каждое значение к строке: список ушёл бы на hh как «['FULL', 'PART_TIME']» и сломал поиск."""
+    return _bridge_at_least(version, (1, 7))
 
 
 def contacts_next_check(taken_at, now):
@@ -765,3 +779,317 @@ def stats_series(days, since, today):
         out.append(bucket)
         moment += timedelta(days=span)
     return out, ('week' if weekly else 'day')
+
+
+# ─── Фильтры поиска как на hh и отсев «Новых» (владелец 02.12.2026) ─────────────
+#
+# «В воронке найма в базе hh надо добавить возможность поиска по фильтрам как в их поиске поскольку бот сейчас не очень
+# справляется с обязанностью поиска… Он все ещё выдает возраст выше чем указывали менеджеры… нужно сделать так что бы он
+# смотрел на подходящих и не подходящих и сам выводил закономерность и отсекал заведомо не подходящие карточки что бы
+# рекрутерам не приходилось постоянно вручную чистить» (снимок его поиска на hh: «Алматы · Активно ищет работу · Тип
+# занятости 2 · На месте работодателя · Общий опыт 3 · До 500 000 ₸ · От 16 до 26 лет · Указан пол»).
+#
+#   руководитель: фильтры вакансии — те же, что в поиске резюме hh (коды и подписи — со страницы поиска hh,
+#   searchClusters) ──► мост ищет на hh уже с ними
+#   портал: найденное раньше (и что hh пропустил) проверяет теми же фильтрами по краткой карточке ──► не прошёл — из
+#   «Новых» в «Отсеяно» с причиной; рекрутер может вернуть кандидата в список
+#   бот: по оценкам рекрутеров — порог балла, ниже которого среди прошедших фильтры почти никто не подошёл ──► ниже
+#   порога — тоже в «Отсеяно»
+#
+# Возраст и пол — только явным фильтром руководителя, как на hh: дообучение бота их по-прежнему не видит (задача IC-5:
+# «учитывая только профессиональные требования»). Зато отказ, который объясняет фильтр (возраст вне диапазона), бот
+# больше не принимает за профессиональную закономерность: примеры дообучения и расчёт порога — только из резюме,
+# прошедших фильтры. На проде 02.12.2026: из оценённых старше 30 лет не подошёл ни один из 381, а внутри возраста
+# 16–26 из 19 оценённых с баллом ниже 50 подошли 5 — общий порог по всем оценкам выкинул бы хороших.
+
+FILTER_GROUPS = (
+    ('job_search_status', 'Статус поиска', (
+        ('active_search', 'Активно ищет работу'), ('looking_for_offers', 'Рассматривает предложения'),
+        ('has_job_offer', 'Предложили работу, решает'), ('accepted_job_offer', 'Вышел на новое место'),
+        ('not_looking_for_job', 'Не ищет работу'), ('unknown', 'Без статуса поиска'))),
+    ('employment_form', 'Тип занятости', (
+        ('FULL', 'Постоянная работа'), ('PART_TIME', 'Подработка'), ('INTERNSHIP', 'Стажировка'),
+        ('VOLUNTEER', 'Волонтёрство'))),
+    ('work_format', 'Формат работы', (
+        ('ON_SITE', 'На месте работодателя'), ('REMOTE', 'Удалённо'), ('HYBRID', 'Гибрид'),
+        ('FIELD_WORK', 'Разъездная'), ('FLY_IN_FLY_OUT', 'Вахта'))),
+    ('experience', 'Общий опыт', (
+        ('noExperience', 'Нет опыта'), ('between1And3', 'От 1 года до 3 лет'), ('between3And6', 'От 3 до 6 лет'),
+        ('moreThan6', 'Более 6 лет'))),
+    ('education_level', 'Образование', (
+        ('secondary', 'Среднее'), ('special_secondary', 'Среднее специальное'),
+        ('unfinished_higher', 'Незаконченное высшее'), ('higher', 'Высшее'), ('bachelor', 'Бакалавр'), ('master', 'Магистр'), ('candidate', 'Кандидат наук'),
+        ('doctor', 'Доктор наук'))),
+)
+FILTER_LABELS = {key: dict(options) for key, _title, options in FILTER_GROUPS}
+GENDERS = (('male', 'Мужской'), ('female', 'Женский'))
+# Пол в краткой карточке — словом (hh.RESUME_LABELS['gender']).
+GENDER_WORDS = {'male': 'мужчина', 'female': 'женщина'}
+AGE_LIMITS = (14, 99)
+SALARY_LIMIT = 100000000
+# Мост до hh/1.7 передаёт hh только эти параметры фильтров и только одним значением (bridge_multi); остальное за него
+# отсеивает портал по краткой карточке, а тип занятости, формат работы и образование ждут нового моста.
+SINGLE_PARAMS = ('job_search_status',)
+
+
+class FilterError(ValueError):
+    """Фильтр с ошибкой — текст для человека."""
+
+
+def _whole(value, low, high, what):
+    if value is None or value == '':
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, str):
+        value = value.replace(' ', '').replace(' ', '')
+        value = int(value) if value.isdigit() else None
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise FilterError('%s — целым числом' % what)
+    if not low <= value <= high:
+        raise FilterError('%s — от %s до %s' % (what, _money(low), _money(high)))
+    return value
+
+
+def _clean_range(raw, low, high, what):
+    raw = raw if isinstance(raw, dict) else {}
+    start, end = _whole(raw.get('from'), low, high, what), _whole(raw.get('to'), low, high, what)
+    if start is not None and end is not None and start > end:
+        raise FilterError('%s: «от» больше, чем «до»' % what)
+    only = raw.get('only_with') is True
+    if start is None and end is None and not only:
+        return None
+    return {'from': start, 'to': end, 'only_with': only}
+
+
+def clean_filters(raw):
+    """Фильтры вакансии от руководителя → чистый словарь ({} — без фильтров): группы — списки кодов hh в порядке hh
+    (неизвестные выпадают), age и salary — {from, to, only_with} («не показывать резюме без указания…»), gender —
+    {value: male|female|None, only_with}. Зарплата — в тенге."""
+    raw = raw if isinstance(raw, dict) else {}
+    out = {}
+    for key, _title, options in FILTER_GROUPS:
+        picked = raw.get(key) if isinstance(raw.get(key), list) else []
+        values = [code for code, _label in options if code in picked]
+        if values:
+            out[key] = values
+    age = _clean_range(raw.get('age'), AGE_LIMITS[0], AGE_LIMITS[1], 'Возраст')
+    if age:
+        out['age'] = age
+    salary = _clean_range(raw.get('salary'), 1, SALARY_LIMIT, 'Зарплата')
+    if salary:
+        out['salary'] = salary
+    gender = raw.get('gender') if isinstance(raw.get('gender'), dict) else {}
+    value = gender.get('value') if gender.get('value') in GENDER_WORDS else None
+    if value or gender.get('only_with') is True:
+        out['gender'] = {'value': value, 'only_with': gender.get('only_with') is True}
+    return out
+
+
+def filter_params(filters, *, multi=True):
+    """Фильтры → параметры страницы поиска hh (/search/resume): группы — списком кодов, возраст и зарплата —
+    age_from/age_to, salary_from/salary_to, пол — gender, «только с указанным…» — label=only_with_*. multi=False — мост
+    до hh/1.7: ему только одиночные значения тех параметров, что он знает (SINGLE_PARAMS, возраст, зарплата, пол)."""
+    filters = filters or {}
+    params, labels = {}, []
+    for key, _title, _options in FILTER_GROUPS:
+        values = list(filters.get(key) or [])
+        if not values:
+            continue
+        if multi:
+            params[key] = values
+        elif key in SINGLE_PARAMS and len(values) == 1:
+            params[key] = values[0]
+    for key, label in (('age', 'only_with_age'), ('salary', 'only_with_salary')):
+        rule = filters.get(key) or {}
+        if rule.get('from') is not None:
+            params['%s_from' % key] = str(rule['from'])
+        if rule.get('to') is not None:
+            params['%s_to' % key] = str(rule['to'])
+        if rule.get('only_with'):
+            labels.append(label)
+    gender = filters.get('gender') or {}
+    if gender.get('value'):
+        params['gender'] = gender['value']
+    if gender.get('only_with'):
+        labels.append('only_with_gender')
+    if labels and multi:
+        params['label'] = labels
+    return params
+
+
+def _money(amount):
+    return '{:,}'.format(int(amount)).replace(',', ' ')
+
+
+def _years_after(number):
+    """«лет» или «года» после «от»/«до»: от 21 года, до 26 лет."""
+    return 'года' if number % 10 == 1 and number % 100 != 11 else 'лет'
+
+
+def age_words(rule):
+    """«от 16 до 26 лет», «от 18 лет», «до 26 лет»."""
+    start, end = (rule or {}).get('from'), (rule or {}).get('to')
+    if start is not None and end is not None:
+        return 'от %d до %d %s' % (start, end, _years_after(end))
+    if start is not None:
+        return 'от %d %s' % (start, _years_after(start))
+    if end is not None:
+        return 'до %d %s' % (end, _years_after(end))
+    return ''
+
+
+def salary_words(rule):
+    """«до 500 000 ₸», «от 200 000 ₸», «от 200 000 до 500 000 ₸»."""
+    start, end = (rule or {}).get('from'), (rule or {}).get('to')
+    if start is not None and end is not None:
+        return 'от %s до %s ₸' % (_money(start), _money(end))
+    if start is not None:
+        return 'от %s ₸' % _money(start)
+    if end is not None:
+        return 'до %s ₸' % _money(end)
+    return ''
+
+
+def experience_codes(months):
+    """Месяцы общего стажа → коды «Общего опыта» hh, к которым резюме может относиться. Как hh округляет стаж, портал не
+    знает: меньше года — и «Нет опыта», и «От 1 года до 3 лет», ровно 3 и 6 лет — обе соседние группы. Отсеять лишнего
+    хуже, чем пропустить: пропущенное отберёт hh, когда ищет с фильтром."""
+    if months <= 0:
+        return {'noExperience'}
+    codes = set()
+    if months < 12:
+        codes |= {'noExperience', 'between1And3'}
+    if 12 <= months <= 36:
+        codes.add('between1And3')
+    if 36 <= months <= 72:
+        codes.add('between3And6')
+    if months >= 72:
+        codes.add('moreThan6')
+    return codes
+
+
+def _labels_text(key, codes):
+    labels = FILTER_LABELS[key]
+    return ', '.join(labels[code][0].lower() + labels[code][1:] for code in codes if code in labels)
+
+
+def screen_reason(snippet, filters):
+    """Почему найденное резюме не проходит фильтры руководителя — коротко для рекрутера («34 года, нужно от 16 до 26
+    лет») или None. Проверяется то, что есть в краткой карточке: возраст, пол, ожидаемая зарплата (в тенге), общий стаж,
+    статус поиска работы. Чего в карточке нет, то не отсеивает — разве что руководитель отметил «только с указанным…».
+    Тип занятости, формат работы и образование в краткой карточке не видны: их отбирает hh, когда ищет с фильтрами."""
+    snippet = snippet if isinstance(snippet, dict) else {}
+    filters = filters or {}
+    rule, age = filters.get('age'), snippet.get('age')
+    if rule:
+        if not isinstance(age, int) or isinstance(age, bool):
+            if rule.get('only_with'):
+                return 'возраст не указан'
+        elif ((rule.get('from') is not None and age < rule['from'])
+              or (rule.get('to') is not None and age > rule['to'])):
+            return '%d %s, нужно %s' % (age, _plural(age, 'год', 'года', 'лет'), age_words(rule))
+    rule = filters.get('gender')
+    gender = snippet.get('gender') if snippet.get('gender') in GENDER_WORDS.values() else None
+    if rule:
+        if gender is None:
+            if rule.get('only_with'):
+                return 'пол не указан'
+        elif rule.get('value') and gender != GENDER_WORDS[rule['value']]:
+            return '%s, нужен пол «%s»' % (gender, dict(GENDERS)[rule['value']].lower())
+    rule = filters.get('salary')
+    salary = snippet.get('salary') if isinstance(snippet.get('salary'), dict) else {}
+    amount = salary.get('amount')
+    amount = amount if isinstance(amount, int) and not isinstance(amount, bool) else None
+    if rule:
+        if not amount:
+            if rule.get('only_with'):
+                return 'зарплата не указана'
+        elif (salary.get('currency') or 'KZT') == 'KZT' and (
+                (rule.get('from') is not None and amount < rule['from'])
+                or (rule.get('to') is not None and amount > rule['to'])):
+            return 'ожидает %s ₸, нужно %s' % (_money(amount), salary_words(rule))
+    wanted, months = filters.get('experience'), snippet.get('experience_months')
+    if (wanted and isinstance(months, int) and not isinstance(months, bool)
+            and not experience_codes(months) & set(wanted)):
+        return '%s, нужно: %s' % ('без опыта' if months <= 0 else 'опыт %s' % experience_text(months),
+                                  _labels_text('experience', wanted))
+    wanted = filters.get('job_search_status')
+    if wanted:
+        status = snippet.get('job_status') if snippet.get('job_status') in JOB_STATUS_LABELS else 'unknown'
+        if status not in wanted:
+            return '«%s», нужно: %s' % (FILTER_LABELS['job_search_status'][status],
+                                        _labels_text('job_search_status', wanted))
+    return None
+
+
+# Порог отсева по баллу (владелец 02.12.2026: «смотрел на подходящих и не подходящих и сам выводил закономерность и
+# отсекал заведомо не подходящие»): бот смотрит оценки рекрутеров среди резюме, прошедших фильтры, и ищет балл, ниже
+# которого кандидаты почти никогда не подходили. Порог — наибольший из FLOOR_STEPS, ниже которого оценено не меньше
+# FLOOR_MIN_BELOW резюме, верхняя граница доли подошедших среди них (95 %, интервал Уилсона) не выше FLOOR_MAX_FIT и
+# отсечено было бы не больше FLOOR_MAX_LOST всех подошедших («без существенного сокращения кол-ва релевантных
+# кандидатов», IC-5). Не выше 50: «сомнительных» 50–69 смотрит человек. Данных мало или низкий балл ещё не надёжен —
+# порога нет, бот сам не отсеивает. Меньше 35 оценок ниже порога не хватит и без единого подошедшего: граница при 34 —
+# 10,2 %. Прод 02.12.2026, возраст 16–26 или не указан: ниже 30 оценено 37, подошли 0 (граница 9,4 %) — порог 30; ниже
+# 35 — 49 и 1 (граница 10,7 %) — уже нет.
+FLOOR_STEPS = (20, 25, 30, 35, 40, 45, 50)
+FLOOR_MIN_BELOW = 35
+FLOOR_MAX_FIT = 0.10
+FLOOR_MAX_LOST = 0.03
+FLOOR_PROBE = 30
+SCREEN_KINDS = ('filter', 'floor')
+
+
+def fit_share_upper(fit, total, z=1.96):
+    """Верхняя граница доли подошедших (95 %, интервал Уилсона): «из 37 оценённых не подошёл никто» — ещё не «не
+    подойдёт никто»; граница честно говорит «не больше 9 %». Оценок нет — 1."""
+    if total <= 0:
+        return 1.0
+    share = float(fit) / total
+    z2 = z * z
+    centre = share + z2 / (2.0 * total)
+    margin = z * math.sqrt(share * (1 - share) / total + z2 / (4.0 * total * total))
+    return (centre + margin) / (1 + z2 / total)
+
+
+def screen_floor(rows):
+    """Порог отсева из оценок рекрутеров: rows — оценённые резюме вакансии, прошедшие фильтры ({rating,
+    rating_score}). → {floor (None — порога нет), below, fit — сколько оценено ниже порога и сколько из них подошли, rated, fit_total,
+    probe: {step, below, fit} — то же ниже FLOOR_PROBE, чтобы было видно, чего не хватает}."""
+    pairs = [(row['rating_score'], row['rating'] == 'fit') for row in rows or []
+             if row.get('rating') in RATINGS and isinstance(row.get('rating_score'), int)
+             and not isinstance(row.get('rating_score'), bool)]
+    fit_total = sum(1 for _score, fit in pairs if fit)
+    out = {'floor': None, 'below': 0, 'fit': 0, 'rated': len(pairs), 'fit_total': fit_total}
+    for step in FLOOR_STEPS:
+        below = [fit for score, fit in pairs if score < step]
+        hits = sum(1 for fit in below if fit)
+        if (len(below) >= FLOOR_MIN_BELOW and fit_share_upper(hits, len(below)) <= FLOOR_MAX_FIT
+                and hits <= FLOOR_MAX_LOST * fit_total):
+            out.update(floor=step, below=len(below), fit=hits)
+    probe = [fit for score, fit in pairs if score < FLOOR_PROBE]
+    out['probe'] = {'step': FLOOR_PROBE, 'below': len(probe), 'fit': sum(1 for fit in probe if fit)}
+    return out
+
+
+def screen_state(row, filters, floor):
+    """Отсев строки «Новых» → (вид, причина): ('filter', «34 года, нужно от 16 до 26 лет») — не проходит фильтры
+    руководителя; ('floor', «балл 12 — ниже порога 30») — балл ниже порога, который бот вывел из оценок; (None, None) —
+    остаётся в «Новых». Кого уже берут, кого оценил рекрутер и кого он вернул в список (screen_keep), бот не трогает:
+    решение человека важнее."""
+    if row.get('status') != 'new' or row.get('rating') or row.get('screen_keep'):
+        return None, None
+    reason = screen_reason(row.get('snippet'), filters)
+    if reason:
+        return 'filter', reason
+    score = row.get('score')
+    if floor and isinstance(score, int) and not isinstance(score, bool) and score < floor:
+        return 'floor', 'балл %d — ниже порога %d' % (score, floor)
+    return None, None
+
+
+def floor_meta(calibration):
+    """Сведения о пороге для хранения: без мелочей, которые меняются каждый проход, — иначе каждое сохранение будило бы
+    живой канал вкладки."""
+    keys = ('floor', 'below', 'fit', 'rated', 'fit_total', 'probe')
+    return {key: (calibration or {}).get(key) for key in keys}

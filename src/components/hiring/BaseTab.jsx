@@ -1,7 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ExternalLink, Link2, Loader2, Plus, RefreshCw, Search, Settings2, Sparkles, UserRound, X } from 'lucide-react';
 import {
-    IosHint, IosModal, IosPager, IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput,
+    Check, ExternalLink, Link2, Loader2, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sparkles, UserRound, X,
+} from 'lucide-react';
+import {
+    IosHint, IosModal, IosPager, IosSegmented, IosToggle, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel,
+    iosInput,
 } from '../ui/ios';
 import { copyText } from '../call_qa/evalLink';
 import { runSseStream } from '../common/sseClient';
@@ -11,8 +14,8 @@ import { HhResume } from './HhResume';
 import { Empty, Loading, Notice } from './hiringUi';
 import {
     errorOf, hhAddKeywords, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
-    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhSearchBody,
-    hhUpdatedLabel, initials, longTime, plural,
+    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhFilterChips, hhFilterDraft, hhFiltersBody, hhMoney, hhRatingLine,
+    hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhWithoutFilter, initials, longTime, plural,
 } from './hiringMeta';
 
 const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контактами';
@@ -37,6 +40,13 @@ const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контак�
  * «Статистика» (BaseStats.jsx) показывает релевантность отбора, её ход, причины и то, чему бот научился. Сервер без
  * оценок (feedback нет в обзоре) — прежняя кнопка «Не подходит» без причины.
  *
+ * Фильтры поиска как на hh и «Отсеяно» (владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их поиске…
+ * он все ещё выдает возраст выше чем указывали менеджеры… отсекал заведомо не подходящие карточки что бы рекрутерам не
+ * приходилось постоянно вручную чистить»): над выдачей — плашки фильтров вакансии, как над выдачей hh; руководитель
+ * снимает плашку крестиком, «Сбросить» снимает все, «Фильтры» — окно со всеми фильтрами. Не прошедшие фильтры и те, чей
+ * балл ниже порога, выведенного ботом из оценок рекрутеров, — в сегменте «Отсеяно» с причиной; «Вернуть в список» —
+ * кандидат снова в «Новых», бот его больше не отсеивает. Сервер без фильтров (screening нет в обзоре) — вкладка как раньше.
+ *
  * В реальном времени (владелец 26.11.2026: «то что берут в работу и т.д другие операции были в реальном времени потому
  * что пару рекрутеров могут брать в работу то что другой уже взял»): живой канал /hh/base/stream (hiring/wa_live.py)
  * тычет «изменились кандидаты вакансии …» — плитки, список и открытое резюме перечитываются сразу, и у второго
@@ -55,6 +65,8 @@ const VIEWS = [
     { value: 'taken', label: 'Взятые' },
     { value: 'rejected', label: 'Не подошли' },
 ];
+// «Отсеяно» — только когда сервер умеет фильтры и отсев (screening в обзоре).
+const SCREENED_VIEW = { value: 'screened', label: 'Отсеяно' };
 const ORDERS = [
     { value: 'score', label: 'По баллу' },
     { value: 'fresh', label: 'Свежие' },
@@ -300,11 +312,13 @@ const FactRow = ({ label, children }) => (
    фото слева, имя ссылкой (у закрытых hh его прячет — «Имя скрыто»), должность, «26 лет • Обновлено вчера», зарплата,
    зелёные метки; строки «Опыт», «Последнее место работы», «Где живёт», вывод ИИ; внизу — действия, как «Открыть
    контакты» на hh: «Взять в работу» и «Не подходит». Щелчок по карточке — окно резюме. */
-const ResumeCard = ({ api, item, meId, caps, busy, feedback, onOpen, onTake, onReject, onLike }) => {
+const ResumeCard = ({ api, item, meId, caps, busy, feedback, onOpen, onTake, onReject, onLike, onKeep }) => {
     const name = hhBaseName(item);
     const tags = hhBaseTags(item);
     const lastJob = hhBaseLastJob(item);
     const inFunnel = Boolean(item.known && !item.known.is_closed);
+    // Отсеянный (владелец 02.12.2026) — одна кнопка «Вернуть в список»: взять или оценить его можно из окна резюме.
+    const screened = Boolean(item.screened);
     // Точка состояния — только когда есть что сказать (берут, взят, уже в воронке, не подошёл): у нового «ищет работу» и
     // «контакты без списания» уже стоят метками выше.
     // У отклонённого с оценкой (IC-5) «Не подошёл» уже сказано строкой «Почему не подходит» — точка не дублирует.
@@ -364,6 +378,7 @@ const ResumeCard = ({ api, item, meId, caps, busy, feedback, onOpen, onTake, onR
                     </FactRow>
                 )}
                 {item.area && <FactRow label="Где живёт">{item.area}</FactRow>}
+                {screened && <FactRow label="Отсеян">{hhScreenLine(item)}</FactRow>}
                 {item.verdict && <FactRow label="Балл ИИ">{item.verdict}</FactRow>}
                 {feedback && item.status === 'rejected' && item.rating === 'unfit' && (
                     <FactRow label="Почему не подходит">
@@ -374,20 +389,30 @@ const ResumeCard = ({ api, item, meId, caps, busy, feedback, onOpen, onTake, onR
                 )}
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
-                {canTake && (
-                    <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onTake(item); }}
-                            className="rounded-xl bg-blue-600 px-4 py-2.5 text-[14px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-60">
-                        Взять в работу
-                    </button>
-                )}
-                {feedback ? (
-                    <RatingButtons item={item} meId={meId} busy={busy} canLike={item.status === 'new'} canReject={canReject}
-                                   onLike={onLike} onReject={onReject} />
-                ) : canReject && (
-                    <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onReject(item); }}
+                {screened ? (
+                    <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onKeep(item); }}
+                            title="Бот ошибся — кандидат вернётся в «Новые», и бот его больше не отсеет"
                             className="rounded-xl bg-slate-100 px-4 py-2.5 text-[14px] font-medium text-slate-800 transition hover:bg-slate-200 disabled:opacity-60">
-                        Не подходит
+                        Вернуть в список
                     </button>
+                ) : (
+                    <>
+                        {canTake && (
+                            <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onTake(item); }}
+                                    className="rounded-xl bg-blue-600 px-4 py-2.5 text-[14px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-60">
+                                Взять в работу
+                            </button>
+                        )}
+                        {feedback ? (
+                            <RatingButtons item={item} meId={meId} busy={busy} canLike={item.status === 'new'} canReject={canReject}
+                                           onLike={onLike} onReject={onReject} />
+                        ) : canReject && (
+                            <button type="button" disabled={busy} onClick={(event) => { event.stopPropagation(); onReject(item); }}
+                                    className="rounded-xl bg-slate-100 px-4 py-2.5 text-[14px] font-medium text-slate-800 transition hover:bg-slate-200 disabled:opacity-60">
+                                Не подходит
+                            </button>
+                        )}
+                    </>
                 )}
                 <span className="ml-auto"><StateDot state={state} /></span>
             </div>
@@ -525,12 +550,24 @@ const ResumeSheet = ({ api, toast, id, meId, caps, feedback, onRate, onLike, onC
             .catch((error) => toast(errorOf(error, 'Не получилось'), 'error'))
             .finally(() => setBusy(false));
     };
+    // «Вернуть в список» из «Отсеяно» (владелец 02.12.2026): бот ошибся — кандидат в «Новых», бот его больше не отсеет.
+    const keep = () => {
+        if (!item || busy) return;
+        setBusy(true);
+        api.post(`/hh/base/resume/${item.id}/keep`)
+            .then(({ data }) => { setItem(data); onChanged(); toast('Кандидат вернулся в «Новые»', 'success'); })
+            .catch((error) => toast(errorOf(error, 'Не получилось вернуть'), 'error'))
+            .finally(() => setBusy(false));
+    };
 
     const cardId = item?.card_id || (item?.known && !item.known.is_closed ? item.known.card_id : null);
     const cardNo = item?.known?.candidate_no || item?.card_id;
     let footer = null;
     if (item) {
         const buttons = [];
+        if (item.screened && item.status === 'new') {
+            buttons.push(<button key="keep" type="button" className={iosBtnSecondary} disabled={busy} onClick={keep}>Вернуть в список</button>);
+        }
         if (item.status === 'new' && caps.take && !(item.known && !item.known.is_closed)) {
             buttons.push(<button key="take" type="button" className={iosBtnPrimary} disabled={busy} onClick={take}>Взять в работу</button>);
         }
@@ -595,6 +632,13 @@ const ResumeSheet = ({ api, toast, id, meId, caps, feedback, onRate, onLike, onC
                             )}
                         </div>
                     </div>
+                    {item.screened && (
+                        // Спокойным блоком без значка: у Notice тон slate — «ждём» с крутящимся значком.
+                        <div className="rounded-2xl px-4 py-3 text-[13px] leading-snug ring-1 ring-slate-200/70">
+                            <div className="font-semibold text-slate-900">Кандидат в «Отсеяно»</div>
+                            <div className="text-slate-600">{hhScreenLine(item)}. «Вернуть в список» — и кандидат останется в «Новых».</div>
+                        </div>
+                    )}
                     {/* Оценка рекрутера (IC-5): кто и что отметил; «Не подходит» — изменить причину, «Подходит» — дописать
                         комментарий (бот учтёт и его). */}
                     {feedback && item.rating && (
@@ -787,6 +831,180 @@ const SearchSettings = ({ api, toast, target, vacancies, onClose, onSaved }) => 
     );
 };
 
+/* ── Фильтры поиска как на hh (владелец 02.12.2026) ──────────────────────── */
+
+const CHIP = 'inline-flex max-w-full items-center gap-1 rounded-full bg-slate-100 py-1.5 text-[13px] text-slate-800';
+
+/* Плашки фильтров над выдачей, как над выдачей hh: регион вакансии, «Активно ищет работу», «Тип занятости 2», «До 500 000
+   ₸», «От 16 до 26 лет 1». Руководитель снимает плашку крестиком (поиск начнётся заново), «Сбросить» снимает все,
+   «Фильтры» открывает окно; рекрутер видит, кого ищет бот, без кнопок. Плашки — переносом строк, без flex-ряда в
+   столбик на телефоне (flex-wrap оболочка не трогает). */
+const FilterBar = ({ vacancy, screening, manage, busy, onRemove, onReset, onOpen }) => {
+    const chips = hhFilterChips(vacancy.filters, screening);
+    const editable = manage && vacancy.has_search;
+    if (!chips.length && !editable) return null;
+    return (
+        <div className="flex flex-wrap items-center gap-1.5" aria-label="Фильтры поиска">
+            {vacancy.area && <span className={`${CHIP} px-3 text-slate-600`}>{vacancy.area}</span>}
+            {chips.map((chip) => (
+                <span key={chip.key} className={`${CHIP} ${editable ? 'pl-3 pr-1' : 'px-3'}`}>
+                    <span className="truncate">{chip.text}</span>
+                    {chip.count > 0 && <span className="tabular-nums text-slate-400">{chip.count}</span>}
+                    {editable && (
+                        <button type="button" disabled={busy} onClick={() => onRemove(chip.key)} aria-label={`Снять фильтр «${chip.text}»`}
+                                className="grid h-5 w-5 place-items-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-700 disabled:opacity-50">
+                            <X size={13} />
+                        </button>
+                    )}
+                </span>
+            ))}
+            {editable && chips.length > 0 && (
+                <button type="button" className={iosBtnGhost} disabled={busy} onClick={onReset}>Сбросить</button>
+            )}
+            {editable && (
+                <button type="button" className={`${iosBtnSecondary} relative`} disabled={busy} onClick={onOpen}>
+                    Фильтры <SlidersHorizontal size={15} />
+                    {chips.length > 0 && <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-blue-500" aria-hidden="true" />}
+                </button>
+            )}
+        </div>
+    );
+};
+
+const OptionChips = ({ options, selected, onToggle }) => (
+    <div className="flex flex-wrap gap-1.5">
+        {options.map((option) => {
+            const on = selected.includes(option.value);
+            return (
+                <button key={option.value} type="button" aria-pressed={on} onClick={() => onToggle(option.value)}
+                        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[13px] ring-1 transition ${on
+                            ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-700 ring-slate-200 hover:bg-slate-50'}`}>
+                    {on && <Check size={13} aria-hidden="true" />}
+                    {option.label}
+                </button>
+            );
+        })}
+    </div>
+);
+
+/* «От» и «до» — сеткой (оболочка телефона ставит flex-ряды столбиком), «только с указанным…» — переключателем. */
+const RangeField = ({ title, unit, from, to, only, onlyLabel, onFrom, onTo, onOnly }) => (
+    <div className="space-y-1.5">
+        <div className={iosGroupLabel}>{title}</div>
+        <div className="grid items-center gap-2" style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' }}>
+            <input className={iosInput} inputMode="numeric" placeholder={`от${unit ? `, ${unit}` : ''}`} value={from}
+                   aria-label={`${title}: от`} onChange={(event) => onFrom(event.target.value)} />
+            <input className={iosInput} inputMode="numeric" placeholder={`до${unit ? `, ${unit}` : ''}`} value={to}
+                   aria-label={`${title}: до`} onChange={(event) => onTo(event.target.value)} />
+        </div>
+        <label className="grid cursor-pointer items-center gap-3 py-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+            <span className="text-[13px] text-slate-700">{onlyLabel}</span>
+            <IosToggle checked={only} onChange={onOnly} ariaLabel={onlyLabel} />
+        </label>
+    </div>
+);
+
+const SCREEN_HINT = 'Бот смотрит, кого рекрутеры отметили «Подходит» и «Не подходит», и находит балл, ниже которого '
+    + 'среди прошедших фильтры почти никто не подошёл. Таких он сразу убирает в «Отсеяно» — рекрутер может вернуть любого. '
+    + 'Возраст и пол бот сам не учитывает: только фильтрами выше.';
+
+const FiltersSheet = ({ api, toast, vacancy, screening, onClose, onSaved }) => {
+    const [draft, setDraft] = useState(() => hhFilterDraft(null));
+    const [auto, setAuto] = useState(true);
+    const [saving, setSaving] = useState(false);
+    const openId = vacancy?.hh_vacancy_id || null;
+    // Черновик — один раз при открытии окна: живой канал перечитывает вакансию каждые несколько секунд, и сброс черновика
+    // на каждый тычок стирал бы то, что руководитель уже отметил.
+    const vacancyRef = useRef(vacancy);
+    vacancyRef.current = vacancy;
+    useEffect(() => {
+        if (!openId) return;
+        setDraft(hhFilterDraft(vacancyRef.current?.filters));
+        setAuto(vacancyRef.current?.auto_screen !== false);
+    }, [openId]);
+
+    const set = (key, value) => setDraft((current) => ({ ...current, [key]: value }));
+    const toggle = (key) => (value) => setDraft((current) => ({
+        ...current,
+        [key]: current[key].includes(value) ? current[key].filter((item) => item !== value) : [...current[key], value],
+    }));
+    const save = () => {
+        if (!vacancy || saving) return;
+        const body = hhFiltersBody(draft, auto);
+        const changed = JSON.stringify(body.filters) !== JSON.stringify(hhFiltersBody(hhFilterDraft(vacancy.filters)).filters);
+        setSaving(true);
+        api.put(`/hh/search/${vacancy.hh_vacancy_id}/filters`, body)
+            .then(({ data }) => {
+                toast(changed ? 'Фильтры сохранены — поиск на hh начнётся заново' : 'Сохранено', 'success');
+                onSaved(data);
+            })
+            .catch((error) => toast(errorOf(error, 'Фильтры не сохранились'), 'error'))
+            .finally(() => setSaving(false));
+    };
+
+    const groups = screening?.groups || [];
+    const genders = [{ value: '', label: 'Не важно' }, ...(screening?.genders || [])];
+    // Мост до hh/1.7 передаёт hh только одиночные значения: тип занятости, формат работы, образование и «только с
+    // указанным…» hh пока не применит (возраст, пол, зарплату, опыт и статус поиска портал отсеет и сам).
+    const waits = !screening?.multi && (draft.employment_form.length || draft.work_format.length || draft.education_level.length);
+    return (
+        <IosModal open={Boolean(vacancy)} onClose={onClose} maxWidth="max-w-xl" sizeKey="filters"
+                  title="Фильтры поиска" subtitle={vacancy ? [vacancy.name, vacancy.area].filter(Boolean).join(' · ') : ''}
+                  footer={vacancy ? (
+                      <div className="grid w-full items-center gap-2" style={{ gridTemplateColumns: 'auto minmax(0, 1fr) auto auto' }}>
+                          <button type="button" className={iosBtnGhost} onClick={() => setDraft(hhFilterDraft(null))}>Сбросить</button>
+                          <span />
+                          <button type="button" className={iosBtnSecondary} onClick={onClose}>Отмена</button>
+                          <button type="button" className={iosBtnPrimary} disabled={saving} onClick={save}>Сохранить</button>
+                      </div>
+                  ) : null}>
+            {vacancy && (
+                <div className="space-y-5">
+                    {groups.filter((group) => group.key !== 'education_level').map((group) => (
+                        <div key={group.key} className="space-y-1.5">
+                            <div className={iosGroupLabel}>{group.title}</div>
+                            <OptionChips options={group.options} selected={draft[group.key] || []} onToggle={toggle(group.key)} />
+                        </div>
+                    ))}
+                    <RangeField title="Зарплата" unit="₸" from={draft.salaryFrom} to={draft.salaryTo} only={draft.salaryOnly}
+                                onlyLabel="Только с указанной зарплатой" onFrom={(value) => set('salaryFrom', value)}
+                                onTo={(value) => set('salaryTo', value)} onOnly={(value) => set('salaryOnly', value)} />
+                    <RangeField title="Возраст" unit="лет" from={draft.ageFrom} to={draft.ageTo} only={draft.ageOnly}
+                                onlyLabel="Только с указанным возрастом" onFrom={(value) => set('ageFrom', value)}
+                                onTo={(value) => set('ageTo', value)} onOnly={(value) => set('ageOnly', value)} />
+                    <div className="space-y-1.5">
+                        <div className={iosGroupLabel}>Пол</div>
+                        <IosSegmented value={draft.gender} onChange={(value) => set('gender', value)} size="sm" ariaLabel="Пол"
+                                      options={genders} />
+                        <label className="grid cursor-pointer items-center gap-3 py-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                            <span className="text-[13px] text-slate-700">Только с указанным полом</span>
+                            <IosToggle checked={draft.genderOnly} onChange={(value) => set('genderOnly', value)}
+                                       ariaLabel="Только с указанным полом" />
+                        </label>
+                    </div>
+                    {groups.filter((group) => group.key === 'education_level').map((group) => (
+                        <div key={group.key} className="space-y-1.5">
+                            <div className={iosGroupLabel}>{group.title}</div>
+                            <OptionChips options={group.options} selected={draft[group.key] || []} onToggle={toggle(group.key)} />
+                        </div>
+                    ))}
+                    <div className="grid items-center gap-3 border-t border-slate-100 pt-4" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                        <div className="flex items-center gap-1.5 text-[14px] font-medium text-slate-900">
+                            Бот сам отсеивает заведомо неподходящих <IosHint text={SCREEN_HINT} />
+                        </div>
+                        <IosToggle checked={auto} onChange={setAuto} ariaLabel="Бот сам отсеивает заведомо неподходящих" />
+                    </div>
+                    {waits ? (
+                        <div className="text-[12px] text-slate-500">
+                            Тип занятости, формат работы и образование заработают в поиске после обновления моста hh.
+                        </div>
+                    ) : null}
+                </div>
+            )}
+        </IosModal>
+    );
+};
+
 /* ── Вкладка ─────────────────────────────────────────────────────────────── */
 
 const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openId = null, onOpenId }) => {
@@ -930,6 +1148,27 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
             .catch((error) => toast(errorOf(error, 'Не получилось'), 'error'))
             .finally(() => { setCardBusy(null); changed(); });
     };
+    // Фильтры поиска как на hh (владелец 02.12.2026): снять плашку и «Сбросить» — сразу (поиск на hh начнётся заново),
+    // остальное — в окне «Фильтры». «Вернуть в список» с карточки в «Отсеяно» — кандидат снова в «Новых».
+    const screening = overview?.screening || null;
+    const [filtersFor, setFiltersFor] = useState(null);
+    const [filterBusy, setFilterBusy] = useState(false);
+    const saveFilters = (target, filters, message) => {
+        if (filterBusy) return;
+        setFilterBusy(true);
+        api.put(`/hh/search/${target.hh_vacancy_id}/filters`, { filters, auto_screen: target.auto_screen !== false })
+            .then(({ data }) => { setOverview(data); loadList(true); toast(message, 'success'); })
+            .catch((error) => toast(errorOf(error, 'Фильтры не сохранились'), 'error'))
+            .finally(() => setFilterBusy(false));
+    };
+    const keepFromCard = (item) => {
+        if (cardBusy) return;
+        setCardBusy(item.id);
+        api.post(`/hh/base/resume/${item.id}/keep`)
+            .then(() => toast('Кандидат вернулся в «Новые»', 'success'))
+            .catch((error) => toast(errorOf(error, 'Не получилось вернуть'), 'error'))
+            .finally(() => { setCardBusy(null); changed(); });
+    };
     // Резюме открыто по ссылке и оно другой вакансии — список под окном переключается на неё (когда плитки загрузятся:
     // окно по ссылке может открыться раньше них).
     const [linkedVacancy, setLinkedVacancy] = useState(null);
@@ -948,7 +1187,7 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     if (!overview) return <Loading text="Открываем базу hh…" />;
 
     const counts = current?.counts || {};
-    const viewOptions = VIEWS.map((option) => {
+    const viewOptions = (screening ? [...VIEWS, SCREENED_VIEW] : VIEWS).map((option) => {
         const count = option.value === 'new' ? (counts.new || 0) + (counts.taking || 0) : (counts[option.value] || 0);
         return { value: option.value, label: count ? `${option.label} ${count}` : option.label };
     });
@@ -1005,18 +1244,26 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                             )}
                         </div>
                     </div>
+                    {!stats && screening && (
+                        <FilterBar vacancy={current} screening={screening} manage={caps.manage} busy={filterBusy}
+                                   onRemove={(key) => saveFilters(current, hhWithoutFilter(current.filters, key),
+                                                                  'Фильтр снят — поиск на hh начнётся заново')}
+                                   onReset={() => saveFilters(current, {}, 'Фильтры сброшены — поиск на hh начнётся заново')}
+                                   onOpen={() => setFiltersFor(current)} />
+                    )}
                     {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey} />
                         : list === null ? <Loading text="Загружаем кандидатов…" /> : items.length === 0 ? (
                             <Empty>{view === 'new'
                                 ? (current.running ? 'Ищем на hh — первые резюме появятся через минуту-две' : 'Новых кандидатов нет')
-                                : view === 'taken' ? 'Из базы ещё никого не взяли' : 'Пусто'}</Empty>
+                                : view === 'taken' ? 'Из базы ещё никого не взяли'
+                                    : view === 'screened' ? 'Никого не отсеяли' : 'Пусто'}</Empty>
                         ) : (
                             // Одной колонкой, как выдача hh.
                             <div className="max-w-5xl space-y-3">
                                 {items.map((item) => (
                                     <ResumeCard key={item.id} api={api} item={item} meId={meId} caps={caps} busy={cardBusy === item.id}
                                                 feedback={feedback} onOpen={onOpenId} onTake={takeFromCard} onReject={rejectFromCard}
-                                                onLike={likeItem} />
+                                                onLike={likeItem} onKeep={keepFromCard} />
                                 ))}
                             </div>
                         )}
@@ -1035,6 +1282,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                         onClose={() => setRateTarget(null)} onSubmit={submitRate} />
             <SearchSettings api={api} toast={toast} target={settings} vacancies={vacancies} onClose={() => setSettings(null)}
                             onSaved={(data, savedId) => { setOverview(data); setSettings(null); choose(savedId); loadList(); }} />
+            <FiltersSheet api={api} toast={toast} vacancy={filtersFor} screening={screening} onClose={() => setFiltersFor(null)}
+                          onSaved={(data) => { setOverview(data); setFiltersFor(null); loadList(true); }} />
         </div>
     );
 };

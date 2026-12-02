@@ -54,6 +54,15 @@ POST /api/hiring/hh/agent/tasks в паузах между тактами — о
     контакты на hh: кнопку «Открыть контакты» мост не нажимает никогда — hh подписывает её запрос настоящим щелчком
     мыши, и подделка подписи была бы обходом защиты (решение владельца 25.11.2026 — щелчок рекрутера на hh).
 
+Фильтры поиска (hh/1.7.0)
+-------------------------
+Владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их поиске». Портал шлёт фильтры вакансии теми же
+параметрами, что страница поиска hh (статус поиска, тип занятости, формат работы, общий опыт, образование, возраст,
+зарплата, пол, «только с указанным…» — label); у одного фильтра бывает несколько значений («Тип занятости 2»), и мост
+передаёт их hh так же, как сама страница поиска, — параметр повторяется: employment_form=FULL&employment_form=PART_TIME.
+Мост до 1.7.0 приводил каждое значение к строке и сломал бы такой поиск, поэтому портал шлёт списки только мосту от
+1.7.0 (по версии в докладе), прежнему — одиночные значения.
+
 Что мост НЕ делает
 ------------------
 Ничего не меняет в hh: только GET тех же адресов, что открывает страница рекрутера; кроме отметки «Просмотрен» у нового
@@ -114,7 +123,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.6.0'
+VERSION = 'hh/1.7.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -141,9 +150,16 @@ PHOTO_TYPES = ('image/jpeg', 'image/png', 'image/webp')
 PHOTO_PATH = re.compile(r'^/photo/[A-Za-z0-9_\-/]+\.(?:jpe?g|png|webp)(?:\?[A-Za-z0-9_=&\-.%]*)?$')
 PHOTOS_PER_TASK = 100
 PHOTOS_LIMIT = 20000
-# Параметры страницы поиска, которые мост принимает от портала, — только поля формы поиска hh.
+# Параметры страницы поиска, которые мост принимает от портала, — только поля формы поиска hh (фильтры — как на странице
+# поиска hh, searchClusters).
 SEARCH_PARAMS = ('text', 'area', 'search_period', 'order_by', 'pos', 'logic', 'exp_period', 'relocation', 'currency_code',
-                 'ored_clusters', 'job_search_status', 'age_from', 'age_to', 'gender', 'salary_from', 'salary_to')
+                 'ored_clusters', 'job_search_status', 'age_from', 'age_to', 'gender', 'salary_from', 'salary_to',
+                 'employment_form', 'work_format', 'experience', 'education_level', 'label')
+# Фильтры, у которых бывает несколько значений (hh/1.7.0): портал шлёт список, hh получает параметр несколько раз.
+# Значение — код hh (буквы, цифры, «_»), не больше MULTI_VALUES штук: чужое в адрес поиска не попадёт.
+MULTI_PARAMS = ('job_search_status', 'employment_form', 'work_format', 'experience', 'education_level', 'label')
+MULTI_VALUES = 12
+MULTI_VALUE = re.compile(r'^[A-Za-z0-9_]{1,40}$')
 PORTAL_TIMEOUT = (10, 30)
 SITE_TIMEOUT = (10, 40)
 DEFAULT_HOST = 'https://almaty.hh.kz'
@@ -837,8 +853,15 @@ class Site:
         return resume_from_state(initial_state(page), resume_hash)
 
     def search(self, params, page):
-        """Страница поиска по базе резюме (как её открывает рекрутер) → (резюме выдачи, всего найдено)."""
-        query = [(key, params[key]) for key in SEARCH_PARAMS if params.get(key) not in (None, '')]
+        """Страница поиска по базе резюме (как её открывает рекрутер) → (резюме выдачи, всего найдено). Фильтр с
+        несколькими значениями — повтором параметра, как у самой страницы поиска hh."""
+        query = []
+        for key in SEARCH_PARAMS:
+            value = params.get(key)
+            if isinstance(value, list):
+                query.extend((key, item) for item in value)
+            elif value not in (None, ''):
+                query.append((key, value))
         if page:
             query.append(('page', page))
         referer = self.host + '/search/resume' if page else self.host + '/employer/vacancies'
@@ -1268,7 +1291,16 @@ class HhBridge:
 
     def _run_search(self, task):
         raw = task.get('params') if isinstance(task.get('params'), dict) else {}
-        params = {key: str(raw[key])[:500] for key in SEARCH_PARAMS if raw.get(key) not in (None, '')}
+        params = {}
+        for key in SEARCH_PARAMS:
+            value = raw.get(key)
+            if isinstance(value, list):
+                # Несколько значений фильтра (hh/1.7.0) — только коды hh; список у прочих параметров — не поиск hh.
+                values = [item for item in value if isinstance(item, str) and MULTI_VALUE.match(item)][:MULTI_VALUES]
+                if key in MULTI_PARAMS and values:
+                    params[key] = values
+            elif value not in (None, ''):
+                params[key] = str(value)[:500]
         if not params.get('text'):
             raise SiteTrouble(SITE_ERROR, 'поиск без ключевых слов')
         try:

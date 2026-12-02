@@ -37,13 +37,15 @@ Blueprint собирается фабрикой и получает зависи
                                              с источниками 20.11.2026, своих ручек у каналов больше нет)
     PUT    /integrations/hh/settings         вакансии hh.kz: какие отслеживать и с какой вакансией iCORE
     GET    /hh/base                          вкладка «База hh»: вакансии кабинета с поиском по базе резюме, мост
-    GET    /hh/base/<вакансия hh>/resumes    найденные резюме вакансии по баллу ИИ (view=new|taken|rejected)
+    GET    /hh/base/<вакансия hh>/resumes    найденные резюме вакансии по баллу ИИ (view=new|screened|taken|rejected)
     GET    /hh/base/resume/<id>[?refresh=1]  резюме целиком; refresh — мост перечитывает его на hh (рекрутер открыл)
     POST   /hh/base/resume/<id>/take|check   «Взять в работу» (контакты — щелчком на hh) / проверить контакты сейчас
     POST   /hh/base/resume/<id>/status       «Не подходит» без причины (вкладка до IC-5) / вернуть в список
+    POST   /hh/base/resume/<id>/keep         «Вернуть в список» из «Отсеяно» — бот кандидата больше не отсеивает
     POST   /hh/base/resume/<id>/rate         оценка рекрутера «Подходит» / «Не подходит» с причиной (IC-5)
     GET    /hh/base/<вакансия hh>/stats      статистика отбора: релевантность, её ход, причины, уточнения бота (IC-5)
     PUT    /hh/search/<вакансия hh>          поиск по базе: тумблер, портрет сотрудника, ключевые слова (руководитель)
+    PUT    /hh/search/<вакансия hh>/filters  фильтры поиска как на hh и «бот отсеивает сам» (руководитель)
     POST   /hh/search/<вакансия hh>/keywords|run   «Подобрать с ИИ» / «Искать сейчас»
     POST   /hh/search/<вакансия hh>/learn|lessons/remove   уточнить критерии сейчас / убрать уточнение (руководитель)
     GET    /groups[?pick=1], POST /groups,   группы на обучение с вместимостью: тренер ведёт свои, руководитель —
@@ -1230,6 +1232,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     def hiring_hh_base_status(row_id, ctx):
         return jsonify(_json(service.hh_base_status(ctx, row_id, str(_body().get('status') or ''))))
 
+    # «Вернуть в список» из «Отсеяно» (владелец 02.12.2026): кандидат снова в «Новых», бот его больше не отсеивает.
+    @hiring_route('/hh/base/resume/<int:row_id>/keep', methods=('POST',))
+    def hiring_hh_base_keep(row_id, ctx):
+        return jsonify(_json(service.hh_base_keep(ctx, row_id)))
+
     # Оценка рекрутера (задача IC-5): {"rating": "fit"|"unfit"|null, "reasons": ["other_field", …], "comment": "…"} —
     # «Не подходит» обязательно с причиной; по оценкам бот уточняет критерии отбора вакансии.
     @hiring_route('/hh/base/resume/<int:row_id>/rate', methods=('POST',))
@@ -1245,6 +1252,13 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     def hiring_hh_search_save(vacancy_key, ctx):
         """Поиск по базе для вакансии hh: {"enabled": bool, "portrait": "…", "keywords": ["…"]}."""
         return jsonify(_json(service.hh_search_save(ctx, vacancy_key, _body())))
+
+    @hiring_route('/hh/search/<vacancy_key>/filters', methods=('PUT',))
+    def hiring_hh_search_filters(vacancy_key, ctx):
+        """Фильтры поиска как на hh (владелец 02.12.2026): {"filters": {"job_search_status": [...], "employment_form":
+        [...], "work_format": [...], "experience": [...], "education_level": [...], "age": {"from", "to", "only_with"},
+        "salary": {…}, "gender": {"value", "only_with"}}, "auto_screen": bool} → обзор вкладки."""
+        return jsonify(_json(service.hh_search_filters(ctx, vacancy_key, _body())))
 
     @hiring_route('/hh/search/<vacancy_key>/keywords', methods=('POST',))
     def hiring_hh_search_keywords(vacancy_key, ctx):

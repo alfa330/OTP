@@ -525,6 +525,145 @@ export const hhLearnWait = (stats) => {
         + `(сейчас ${stats.rated_total || 0})`;
 };
 
+/* ── Фильтры поиска как на hh и «Отсеяно» (владелец 02.12.2026) ──
+   «В воронке найма в базе hh надо добавить возможность поиска по фильтрам как в их поиске… он все ещё выдает возраст выше
+   чем указывали менеджеры… отсекал заведомо не подходящие карточки». Фильтры — коды hh (группы и подписи присылает
+   сервер в screening обзора), плашки — как над выдачей hh: «Активно ищет работу», «Тип занятости 2», «До 500 000 ₸»,
+   «От 16 до 26 лет 1», «Указан пол». */
+
+const HH_FILTER_ORDER = ['job_search_status', 'employment_form', 'work_format', 'experience', 'salary', 'age', 'gender',
+    'education_level'];
+const HH_FILTER_GROUPS = ['job_search_status', 'employment_form', 'work_format', 'experience', 'education_level'];
+
+const hhYearsAfter = (n) => (n % 10 === 1 && n % 100 !== 11 ? 'года' : 'лет');
+const hhThousands = (n) => String(Math.round(Number(n))).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+
+/** Возраст фильтра словами, как на hh: «От 16 до 26 лет», «От 21 года», «До 26 лет»; пусто — ''. */
+export const hhAgeRange = (rule) => {
+    const from = rule?.from ?? null;
+    const to = rule?.to ?? null;
+    if (from != null && to != null) return `От ${from} до ${to} ${hhYearsAfter(Number(to))}`;
+    if (from != null) return `От ${from} ${hhYearsAfter(Number(from))}`;
+    if (to != null) return `До ${to} ${hhYearsAfter(Number(to))}`;
+    return '';
+};
+
+/** Зарплата фильтра словами: «До 500 000 ₸», «От 200 000 ₸», «200 000 – 500 000 ₸»; пусто — ''. */
+export const hhSalaryRange = (rule) => {
+    const from = rule?.from ?? null;
+    const to = rule?.to ?? null;
+    if (from != null && to != null) return `${hhThousands(from)} – ${hhThousands(to)} ₸`;
+    if (from != null) return `От ${hhThousands(from)} ₸`;
+    if (to != null) return `До ${hhThousands(to)} ₸`;
+    return '';
+};
+
+/** Фильтры вакансии плашками в порядке hh: [{key, text, count}] — одно значение группы — его подпись, несколько —
+ *  название группы и сколько отмечено («Тип занятости» · 2); у возраста, зарплаты и пола count 1 — отмечено «только с
+ *  указанным…» (как «От 16 до 26 лет 1» на hh). */
+export const hhFilterChips = (filters, screening) => {
+    if (!filters) return [];
+    const chips = [];
+    const groups = screening?.groups || [];
+    HH_FILTER_ORDER.forEach((key) => {
+        const rule = filters[key];
+        if (!rule) return;
+        if (key === 'age' || key === 'salary') {
+            const range = key === 'age' ? hhAgeRange(rule) : hhSalaryRange(rule);
+            if (range) chips.push({ key, text: range, count: rule.only_with ? 1 : 0 });
+            else if (rule.only_with) chips.push({ key, text: key === 'age' ? 'Указан возраст' : 'Указана зарплата', count: 0 });
+            return;
+        }
+        if (key === 'gender') {
+            const label = (screening?.genders || []).find((item) => item.value === rule.value)?.label;
+            if (label) chips.push({ key, text: label, count: rule.only_with ? 1 : 0 });
+            else if (rule.only_with) chips.push({ key, text: 'Указан пол', count: 0 });
+            return;
+        }
+        if (!Array.isArray(rule) || !rule.length) return;
+        const group = groups.find((item) => item.key === key);
+        if (rule.length === 1) {
+            const option = (group?.options || []).find((item) => item.value === rule[0]);
+            chips.push({ key, text: option?.label || group?.title || key, count: 0 });
+        } else {
+            chips.push({ key, text: group?.title || key, count: rule.length });
+        }
+    });
+    return chips;
+};
+
+/** Фильтры без одной плашки (её сняли крестиком). */
+export const hhWithoutFilter = (filters, key) => {
+    const next = { ...(filters || {}) };
+    delete next[key];
+    return next;
+};
+
+/** Черновик окна «Фильтры» из сохранённых фильтров: группы — списки кодов, числа — строками полей ввода. */
+export const hhFilterDraft = (filters) => {
+    const draft = {};
+    HH_FILTER_GROUPS.forEach((key) => { draft[key] = [...(filters?.[key] || [])]; });
+    ['age', 'salary'].forEach((key) => {
+        draft[`${key}From`] = filters?.[key]?.from != null ? String(filters[key].from) : '';
+        draft[`${key}To`] = filters?.[key]?.to != null ? String(filters[key].to) : '';
+        draft[`${key}Only`] = Boolean(filters?.[key]?.only_with);
+    });
+    draft.gender = filters?.gender?.value || '';
+    draft.genderOnly = Boolean(filters?.gender?.only_with);
+    return draft;
+};
+
+/** Тело сохранения фильтров: {filters, auto_screen}. Число из поля — без пробелов («500 000» → 500000); не число уходит
+ *  как есть — сервер скажет, что не так. Пустые части не уходят. */
+export const hhFiltersBody = (draft, autoScreen = true) => {
+    const number = (value) => {
+        const text = String(value ?? '').replace(/[\s ]+/g, '');
+        if (!text) return null;
+        return /^\d+$/.test(text) ? Number(text) : text;
+    };
+    const filters = {};
+    HH_FILTER_GROUPS.forEach((key) => {
+        if (draft?.[key]?.length) filters[key] = [...draft[key]];
+    });
+    ['age', 'salary'].forEach((key) => {
+        const from = number(draft?.[`${key}From`]);
+        const to = number(draft?.[`${key}To`]);
+        const only = Boolean(draft?.[`${key}Only`]);
+        if (from != null || to != null || only) filters[key] = { from, to, only_with: only };
+    });
+    if (draft?.gender || draft?.genderOnly) filters.gender = { value: draft.gender || null, only_with: Boolean(draft.genderOnly) };
+    return { filters, auto_screen: Boolean(autoScreen) };
+};
+
+/** Почему кандидат в «Отсеяно» одной строкой: «Не по фильтрам: 34 года, нужно от 16 до 26 лет» / «Бот отсеял: балл
+ *  12 — ниже порога 30»; не отсеян — ''. */
+export const hhScreenLine = (item) => {
+    if (!item?.screened) return '';
+    const note = item.screen_note || '';
+    return item.screened === 'filter' ? `Не по фильтрам: ${note}` : `Бот отсеял: ${note}`;
+};
+
+/** Порог отсева в «Статистике»: что бот отсеивает сам и на каких оценках — или почему пока нет. */
+export const hhFloorLine = (screening) => {
+    if (!screening) return '';
+    if (!screening.auto) return 'Отсев по баллу выключен руководителем — отсеивают только фильтры.';
+    const calibration = screening.calibration || {};
+    if (screening.floor) {
+        const below = calibration.below || 0;
+        const fit = calibration.fit || 0;
+        return `Бот отсеивает сам кандидатов с баллом ниже ${screening.floor}: из ${below} `
+            + `${plural(below, 'оценённого', 'оценённых', 'оценённых')} рекрутерами с таким баллом `
+            + `${fit ? `подошли ${fit}` : 'не подошёл никто'}.`;
+    }
+    const probe = calibration.probe;
+    const need = screening.min_below || 35;
+    if (probe && probe.below) {
+        return `Бот пока не отсеивает по баллу: ниже ${probe.step} оценено ${probe.below}, подошли ${probe.fit}. `
+            + `Порог появится, когда ниже него наберётся хотя бы ${need} оценок и подходящих среди них почти не будет.`;
+    }
+    return `Бот пока не отсеивает по баллу: порог появится, когда наберётся хотя бы ${need} оценок с низким баллом.`;
+};
+
 /* Своя ссылка у каждого резюме «Базы hh» (владелец 26.11.2026: «чтобы у каждого резюме был свой айди в ссылке»):
    ?view=hiring&hh_resume=<номер> открывает вкладку «База hh» сразу с этим резюме. Метку ставит и снимает раздел
    (HiringView), уход в другой раздел снимает её App.jsx. Права проверяет сервер, как у любого резюме. */

@@ -4464,3 +4464,256 @@ def test_hh_base_reasons_from_settings(base):
     words = [hh_base.example_text(1, row, labels) for row in learner.calls[-1]['examples'] if row['rating'] == 'unfit']
     assert any('не подходит: Хочет больше 300 000 ₸, Нет продаж по телефону; рекрутер: «Только склад и курьер»' in text
                for text in words)
+
+
+# ─── Фильтры поиска как на hh и отсев «Новых» (владелец 02.12.2026) ─────────────
+
+# Снимок поиска владельца на hh 02.12.2026: «Алматы · Активно ищет работу · Тип занятости 2 · На месте работодателя ·
+# Общий опыт 3 · До 500 000 ₸ · От 16 до 26 лет · Указан пол».
+OWNER_FILTERS = {'job_search_status': ['active_search'], 'employment_form': ['FULL', 'PART_TIME'],
+                 'work_format': ['ON_SITE'], 'experience': ['noExperience', 'between1And3', 'between3And6'],
+                 'salary': {'to': 500000}, 'age': {'from': 16, 'to': 26, 'only_with': True}, 'gender': {'only_with': True}}
+BASE_VACANCIES = [{'id': HH_OPERATOR, 'name': 'Оператор call-центра', 'area': 'Алматы', 'area_id': 160},
+                  {'id': HH_SUPERVISOR, 'name': 'Супервайзер КЦ', 'area': 'Талдыкорган', 'area_id': 188}]
+
+
+def screened_rows(world):
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT resume_hash, screened, screen_note FROM hiring_hh_resumes WHERE screened IS NOT NULL "
+                    "ORDER BY resume_hash")
+        return {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+
+
+def test_hh_base_filters_like_hh_screen_new_and_keep(base):
+    """Владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их поиске… он все ещё выдает возраст выше чем
+    указывали менеджеры… отсекал заведомо не подходящие карточки что бы рекрутерам не приходилось постоянно вручную
+    чистить». Фильтры ставит руководитель; найденные раньше проверяются сразу — не прошедшие уходят из «Новых» в
+    «Отсеяно» с причиной; поиск снова «первый» и уже с фильтрами: прежнему мосту — одиночными значениями, мосту hh/1.7 —
+    как страница поиска hh; поиск, ушедший мосту до смены фильтров, «первым» не считается, а найденное им проверяется
+    новыми; не прошедшим фильтры балл ИИ не ставится; «Вернуть в список» — кандидат в «Новых», и бот его больше не
+    отсеивает; фильтры сняли — отсеянные вернулись."""
+    service = base['service']
+    lead, rec = ctx_of(base, LEAD_GRANT), ctx_of(base, REC1)
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 11)])                  # 21–30 лет
+    for bad_ctx, body, status in ((rec, {'filters': {'age': {'to': 26}}}, 403),
+                                  (lead, {'filters': {'age': {'from': 30, 'to': 20}}}, 400),
+                                  (lead, {'filters': {}}, 409)):
+        with pytest.raises(HiringError) as caught:
+            service.hh_search_filters(bad_ctx, HH_SUPERVISOR if status == 409 else HH_OPERATOR, body)
+        assert caught.value.status == status
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': OWNER_FILTERS})
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert vacancy['filters'] == hh_base.clean_filters(OWNER_FILTERS) and vacancy['auto_screen'] is True
+    assert (vacancy['counts']['new'], vacancy['counts']['screened']) == (6, 4)
+    assert overview['screening']['multi'] is False                                # мост в отчёте — hh/1.0.0
+    assert [group['key'] for group in overview['screening']['groups']] == [key for key, _t, _o in hh_base.FILTER_GROUPS]
+    other = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_SUPERVISOR)
+    assert (other['has_search'], other['filters']) == (False, {})
+    screened = service.hh_base_list(rec, HH_OPERATOR, view='screened')
+    assert screened['total'] == 4
+    assert sorted(item['screen_note'] for item in screened['items']) == [
+        '%d лет, нужно от 16 до 26 лет' % age for age in (27, 28, 29, 30)]
+    assert {item['screened'] for item in screened['items']} == {'filter'}
+    assert service.hh_base_list(rec, HH_OPERATOR)['total'] == 6
+    assert all(item['screened'] is None for item in service.hh_base_list(rec, HH_OPERATOR)['items'])
+    # Поиск снова «первый» и с фильтрами; прежний мост получает только одиночные значения (список сломал бы поиск).
+    with base['db']._get_cursor() as cur:
+        assert queries.hh_search_get(cur, HH_OPERATOR)['last_run_at'] is None
+    tasks = [task for task in base_tasks(base)['tasks'] if task['kind'] == 'search']
+    params = tasks[0]['params']
+    assert (params['search_period'], params['order_by'], params['job_search_status'], params['age_from'],
+            params['age_to'], params['salary_to']) == ('30', 'relevance', 'active_search', '16', '26', '500000')
+    assert not {'employment_form', 'work_format', 'experience', 'label', 'gender'} & set(params)
+    # Мост обновился (hh/1.7.0), а фильтры сменились, пока прежний поиск у моста: он доработает со старыми, итог его
+    # «первым» не считается, а найденное проверяется новыми фильтрами. Следующий поиск — как страница поиска hh.
+    hh_push(base, version='hh/1.7.0', vacancies=BASE_VACANCIES)
+    base['clock'].now += timedelta(minutes=1)
+    newer = dict(OWNER_FILTERS, age={'from': 16, 'to': 25, 'only_with': True})
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': newer})
+    assert overview['screening']['multi'] is True
+    calls_before = len(base['scorer'].calls)
+    answer = base_tasks(base, [{'id': tasks[0]['id'], 'ok': True, 'kind': 'search', 'total': 900, 'pages': 1,
+                                'items': [base_found(n) for n in range(11, 15)] + [base_found(15, age=None)]}])
+    scored = {key for _v, _p, candidates in base['scorer'].calls[calls_before:] for key, _text in candidates}
+    assert scored == set()                                  # 31–34 года и «возраст не указан» — без балла ИИ
+    notes = screened_rows(base)
+    assert base_hash(5) not in notes                                              # 25 лет — проходит
+    assert notes[base_hash(6)] == ('filter', '26 лет, нужно от 16 до 25 лет')
+    assert notes[base_hash(15)] == ('filter', 'возраст не указан')
+    assert {notes[base_hash(n)][0] for n in range(11, 15)} == {'filter'}
+    # Итог устаревшего поиска «первым» не стал — тем же заходом мост получил новый первый поиск, уже как страница hh.
+    second = [task for task in answer['tasks'] if task['kind'] == 'search']
+    with base['db']._get_cursor() as cur:
+        search = queries.hh_search_get(cur, HH_OPERATOR)
+    assert (search['last_run_at'], search['runs'], len(second)) == (None, 1, 1)
+    params = second[0]['params']
+    assert (params['search_period'], params['employment_form'], params['experience'], params['label'], params['age_to']) == (
+        '30', ['FULL', 'PART_TIME'], ['noExperience', 'between1And3', 'between3And6'],
+        ['only_with_age', 'only_with_gender'], '25')
+    # «Вернуть в список»: кандидат в «Новых», и бот его больше не отсеивает; не «Новый» — вернуть нечего.
+    row_id = next(item['id'] for item in service.hh_base_list(rec, HH_OPERATOR, view='screened')['items']
+                  if item['hash'] == base_hash(10))
+    item = service.hh_base_keep(rec, row_id)
+    assert (item['status'], item['screened'], item['screen_note']) == ('new', None, None)
+    service.hh_base_screen()
+    assert base_hash(10) not in screened_rows(base)
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_keep(ctx_of(base, STRANGER), row_id)
+    assert caught.value.status == 403
+    taken_id = service.hh_base_list(rec, HH_OPERATOR)['items'][0]['id']
+    service.hh_base_status(rec, taken_id, 'rejected')
+    with pytest.raises(HiringError) as caught:
+        service.hh_base_keep(rec, taken_id)
+    assert caught.value.code == 'HIRING_BAD_STATUS'
+    # Отсеянного можно оценить: «Подходит» — он снова в «Новых», с оценкой; отсев не возвращается.
+    liked = next(item['id'] for item in service.hh_base_list(rec, HH_OPERATOR, view='screened')['items']
+                 if item['hash'] == base_hash(9))
+    assert rate(base, REC1, liked, 'fit')['screened'] is None
+    service.hh_base_screen()
+    assert base_hash(9) not in screened_rows(base)
+    # Фильтры сняли — отсеянные вернулись в «Новые» (ушли в балл ИИ — их балла ещё не было).
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': {}})
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert vacancy['counts']['screened'] == 0 and screened_rows(base) == {}
+    with base['db']._get_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM hiring_hh_resumes WHERE status = 'new' AND score IS NULL")
+        assert cur.fetchone()[0] == 0
+
+
+def test_hh_base_floor_learned_from_ratings(base):
+    """Бот сам выводит закономерность из оценок (владелец 02.12.2026): балл, ниже которого среди прошедших фильтры почти
+    никто не подошёл, — порог отсева; «Новые» ниже порога — в «Отсеяно» с причиной. Оценок мало — порога нет; руководитель
+    выключил «бот отсеивает сам» — отсеянные по порогу вернулись (фильтры при этом действуют); статистика показывает
+    отсев, порог и на чём он выведен."""
+    service = base['service']
+    lead, rec = ctx_of(base, LEAD_GRANT), ctx_of(base, REC1)
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 51)])
+    ids = base_ids(base, 50)
+
+    def rated(row_ids, rating, score):
+        status = 'rejected' if rating == 'unfit' else 'taken'
+        with base['db']._get_cursor() as cur:
+            cur.execute("UPDATE hiring_hh_resumes SET status = %s, rating = %s, rating_score = %s, rating_at = %s, "
+                        "rating_source = 'legacy' WHERE id = ANY(%s)", (status, rating, score, BASE_NOW, row_ids))
+
+    rated(ids[:34], 'unfit', 12)
+    rated(ids[34:39], 'fit', 85)
+    with base['db']._get_cursor() as cur:
+        for offset, row_id in enumerate(ids[39:]):             # «Новые»: 11 строк, баллы 20, 25 … 70
+            cur.execute("UPDATE hiring_hh_resumes SET score = %s WHERE id = %s", (20 + 5 * offset, row_id))
+    service.hh_base_screen()
+    stats = service.hh_base_stats(rec, HH_OPERATOR, 0)
+    assert stats['screening']['floor'] is None and screened_rows(base) == {}      # 34 оценки ниже — граница 10,2 %
+    assert stats['screening']['calibration']['probe'] == {'step': 30, 'below': 34, 'fit': 0}
+    rated(ids[39:40], 'unfit', 12)                                                # тридцать пятая (это была «Новая» с 20)
+    service.hh_base_screen()
+    screening = service.hh_base_stats(rec, HH_OPERATOR, 0)['screening']
+    assert (screening['floor'], screening['calibration']['below'], screening['calibration']['fit'], screening['auto'],
+            screening['filter'], screening['floor_count'], screening['kept'], screening['min_below']) == (
+        50, 35, 0, True, 0, 5, 0, 35)
+    assert screened_rows(base) == {base_hash(41 + n): ('floor', 'балл %d — ниже порога 50' % (25 + 5 * n))
+                                   for n in range(5)}
+    assert screening['floor'] == 50 and service.hh_base_stats(rec, HH_OPERATOR, 0)['screening']['floor'] == 50
+    overview = service.hh_base_overview(rec)
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert (vacancy['counts']['new'], vacancy['counts']['screened'], vacancy['screen_floor']) == (5, 5, 50)
+    floor_list = service.hh_base_list(rec, HH_OPERATOR, view='screened')
+    assert [item['score'] for item in floor_list['items']] == [45, 40, 35, 30, 25]   # по баллу, как «Новые»
+    # Руководитель выключил «бот отсеивает сам» — по порогу никого не отсеивает; включил — порог снова действует.
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': {}, 'auto_screen': False})
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert (vacancy['auto_screen'], vacancy['screen_floor'], vacancy['counts']['screened']) == (False, None, 0)
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': {}, 'auto_screen': True})
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert (vacancy['screen_floor'], vacancy['counts']['screened']) == (50, 5)
+    # Новый балл ниже порога — отсев сразу после балла, не дожидаясь сторожа.
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET score = NULL, score_tries = 0 WHERE id = %s", (ids[-1],))
+    base['scorer'].scores[str(ids[-1])] = 10
+    service.hh_base_score_pending()
+    assert screened_rows(base)[base_hash(50)] == ('floor', 'балл 10 — ниже порога 50')
+    # Порог — только по прошедшим фильтры: отказы кандидатов вне фильтра (возраст) его не дают — из 35 отказов с
+    # баллом 12 в пределах «до 30 лет» только 10, и порога нет.
+    overview = service.hh_search_filters(lead, HH_OPERATOR, {'filters': {'age': {'to': 30}}})
+    vacancy = next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == HH_OPERATOR)
+    assert vacancy['screen_floor'] is None
+    stats = service.hh_base_stats(rec, HH_OPERATOR, 0)
+    assert (stats['screening']['calibration']['rated'], stats['screening']['calibration']['below']) == (10, 0)
+
+
+def test_hh_base_learning_skips_ratings_explained_by_filters(base):
+    """Отказ, который объясняет фильтр руководителя (возраст вне диапазона), — не профессиональная закономерность: в
+    примеры дообучения идут только резюме, прошедшие фильтры; смена фильтров — бот учится заново."""
+    learner = _Learner([{'kind': 'unfit', 'text': STORE, 'support': 3}])
+    service = base['service']
+    service._hh_learner = learner
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 21)])                  # 21–40 лет
+    ids = base_ids(base, 20)
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'rejected', rating = 'unfit', rating_source = 'legacy', "
+                    "rating_score = 80, rating_at = %s WHERE id = ANY(%s)", (BASE_NOW, ids[10:] + ids[5:8]))
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'taken', rating = 'fit', rating_source = 'take', "
+                    "rating_score = 80, rating_at = %s WHERE id = ANY(%s)", (BASE_NOW, ids[:5]))
+    assert service.hh_base_learn(HH_OPERATOR, kind='manual')['ok'] is True
+    assert len(learner.calls[-1]['examples']) == 18
+    service.hh_search_filters(ctx_of(base, LEAD_GRANT), HH_OPERATOR, {'filters': {'age': {'from': 18, 'to': 30}}})
+    assert len(learner.calls) == 2                                          # фильтры сменились — учится заново
+    ages = sorted(row['snippet']['age'] for row in learner.calls[-1]['examples'])
+    assert ages == list(range(21, 29))                                      # 31–40 лет — не в примерах
+    service.hh_search_filters(ctx_of(base, LEAD_GRANT), HH_OPERATOR, {'filters': {'age': {'from': 18, 'to': 30}}})
+    assert len(learner.calls) == 2                                          # те же фильтры — не учится
+
+
+def test_hh_base_screened_candidate_taken_from_screened_and_filters_changed_before_dispatch(base):
+    """Взять кандидата прямо из «Отсеяно» (окно резюме): он в «Новых» как «берут» у взявшего, а не пропадает из всех
+    списков; отказ из «Отсеяно» — в «Не подошли». Фильтры сменились, пока поиск ещё не ушёл мосту, — он снимается, и
+    мост получает поиск уже с новыми фильтрами."""
+    service = base['service']
+    lead, rec = ctx_of(base, LEAD_GRANT), ctx_of(base, REC1)
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 9)])                   # 21–28 лет
+    service.hh_search_filters(lead, HH_OPERATOR, {'filters': {'age': {'from': 16, 'to': 25}}})
+    # Ещё не отданный мосту поиск со старыми фильтрами снимается — мост получит поиск с новыми.
+    service.hh_search_filters(lead, HH_OPERATOR, {'filters': {'age': {'from': 16, 'to': 24}}})
+    with base['db']._get_cursor() as cur:
+        cur.execute("SELECT outcome, error FROM hiring_hh_tasks WHERE kind = 'search' AND done_at IS NOT NULL "
+                    "ORDER BY id DESC LIMIT 1")
+        assert cur.fetchone() == ('cancelled', 'фильтры поиска сменились')
+    search = [task for task in base_tasks(base)['tasks'] if task['kind'] == 'search']
+    assert len(search) == 1 and search[0]['params']['age_to'] == '24'
+    screened = {item['hash']: item['id'] for item in service.hh_base_list(rec, HH_OPERATOR, view='screened')['items']}
+    assert set(screened) == {base_hash(n) for n in range(5, 9)}
+    taken = service.hh_base_take(rec, screened[base_hash(5)])
+    assert (taken['status'], taken['screened']) == ('taking', None)
+    assert base_hash(5) in {item['hash'] for item in service.hh_base_list(rec, HH_OPERATOR)['items']}
+    assert base_hash(5) not in {item['hash'] for item in service.hh_base_list(rec, HH_OPERATOR, view='screened')['items']}
+    service.hh_base_screen()
+    assert base_hash(5) in {item['hash'] for item in service.hh_base_list(rec, HH_OPERATOR)['items']}
+    rejected = rate(base, REC1, screened[base_hash(6)], 'unfit', ['other_field'])
+    assert (rejected['status'], rejected['screened']) == ('rejected', None)
+    assert base_hash(6) in {item['hash'] for item in service.hh_base_list(rec, HH_OPERATOR, view='rejected')['items']}
+
+
+def test_hh_base_screen_apply_never_touches_rows_taken_meanwhile(base):
+    """Отсев пишется только строкам, которые всё ещё «Новые», не оценены и не возвращены рекрутером: пока бот считал,
+    кандидата могли взять, оценить или вернуть — его строку отсев не трогает (в облаке несколько копий портала); то же
+    самое второй раз не пишется (лишний тычок живого канала)."""
+    service = base['service']
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 5)])
+    one, two, three, four = base_ids(base, 4)
+    with base['db']._get_cursor() as cur:
+        assert {row['id'] for row in queries.hh_screen_rows(cur, HH_OPERATOR)} == {one, two, three, four}
+    service.hh_base_take(ctx_of(base, REC1), one)
+    rate(base, REC1, two, 'fit')
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET screen_keep = TRUE WHERE id = %s", (three,))
+        changed = queries.hh_screen_apply(cur, [(row_id, 'filter', 'проверка') for row_id in (one, two, three, four)],
+                                          BASE_NOW)
+        assert changed == 1
+        cur.execute("SELECT id FROM hiring_hh_resumes WHERE screened IS NOT NULL")
+        assert [row[0] for row in cur.fetchall()] == [four]
+        assert queries.hh_screen_apply(cur, [(four, 'filter', 'проверка')], BASE_NOW) == 0

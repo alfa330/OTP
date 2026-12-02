@@ -1392,5 +1392,154 @@ class HhBaseTests(unittest.TestCase):
         self.assertEqual(hh_base.stats_series([], None, date(2026, 12, 1))[0][0]['day'], date(2026, 12, 1))
 
 
+# Фильтры владельца со снимка его поиска на hh 02.12.2026: «Алматы · Активно ищет работу · Тип занятости 2 · На месте
+# работодателя · Общий опыт 3 · До 500 000 ₸ · От 16 до 26 лет · Указан пол».
+OWNER_FILTERS = {
+    'job_search_status': ['active_search'], 'employment_form': ['PART_TIME', 'FULL', 'НЕ_КОД'], 'work_format': ['ON_SITE'],
+    'experience': ['between3And6', 'noExperience', 'between1And3'], 'salary': {'to': '500 000'},
+    'age': {'from': 16, 'to': 26, 'only_with': True}, 'gender': {'value': None, 'only_with': True}, 'label': 'чужое',
+}
+
+
+class HhBaseFilterTests(unittest.TestCase):
+    """Фильтры поиска как на hh и отсев «Новых» (владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их
+    поиске… он все ещё выдает возраст выше чем указывали менеджеры… сам выводил закономерность и отсекал заведомо не
+    подходящие карточки»)."""
+
+    def test_filters_are_hh_codes_and_become_search_params(self):
+        from hiring import hh_base
+        filters = hh_base.clean_filters(OWNER_FILTERS)
+        self.assertEqual(filters, {
+            'job_search_status': ['active_search'], 'employment_form': ['FULL', 'PART_TIME'], 'work_format': ['ON_SITE'],
+            'experience': ['noExperience', 'between1And3', 'between3And6'],
+            'age': {'from': 16, 'to': 26, 'only_with': True}, 'salary': {'from': None, 'to': 500000, 'only_with': False},
+            'gender': {'value': None, 'only_with': True}})
+        self.assertEqual(hh_base.clean_filters({}), {})
+        self.assertEqual(hh_base.clean_filters({'age': {'from': '', 'to': None}, 'gender': {'value': 'другой'},
+                                                'experience': 'noExperience'}), {})
+        for bad, text in (({'age': {'from': 30, 'to': 20}}, '«от» больше'), ({'age': {'from': 27, 'to': 26}}, '«от» больше'),
+                          ({'age': {'from': 10}}, 'от 14 до 99'), ({'salary': {'to': 'много'}}, 'целым числом'),
+                          ({'age': {'to': True}}, 'целым числом'), ({'salary': {'to': -5}}, 'от 1 до 100 000 000')):
+            with self.assertRaises(hh_base.FilterError) as caught:
+                hh_base.clean_filters(bad)
+            self.assertIn(text, str(caught.exception))
+        self.assertEqual(hh_base.clean_filters({'age': {'from': 20, 'to': 20}})['age'], {'from': 20, 'to': 20, 'only_with': False})
+        # Новый мост (hh/1.7) — как страница поиска hh: списки кодов, диапазоны, label=only_with_*.
+        self.assertEqual(hh_base.filter_params(filters), {
+            'job_search_status': ['active_search'], 'employment_form': ['FULL', 'PART_TIME'], 'work_format': ['ON_SITE'],
+            'experience': ['noExperience', 'between1And3', 'between3And6'], 'age_from': '16', 'age_to': '26',
+            'salary_to': '500000', 'label': ['only_with_age', 'only_with_gender']})
+        # Прежний мост привёл бы список к строке «['FULL', …]» — ему только одиночные значения, без label.
+        self.assertEqual(hh_base.filter_params(filters, multi=False), {
+            'job_search_status': 'active_search', 'age_from': '16', 'age_to': '26', 'salary_to': '500000'})
+        two = dict(filters, job_search_status=['active_search', 'looking_for_offers'], gender={'value': 'female', 'only_with': False})
+        self.assertNotIn('job_search_status', hh_base.filter_params(two, multi=False))
+        self.assertEqual(hh_base.filter_params(two, multi=False)['gender'], 'female')
+        profile = {'enabled': True, 'keywords': ['оператор'], 'last_run_at': None, 'area_id': 160, 'filters': filters}
+        task = hh_base.search_task(profile, datetime(2026, 12, 2, 12, 0), multi=True)
+        self.assertEqual((task['params']['text'], task['params']['area'], task['params']['experience'],
+                          task['params']['label']), ('оператор', '160', ['noExperience', 'between1And3', 'between3And6'],
+                                                     ['only_with_age', 'only_with_gender']))
+        self.assertNotIn('label', hh_base.search_task(profile, datetime(2026, 12, 2, 12, 0))['params'])   # по умолчанию — прежний
+        self.assertEqual(hh_base.search_task(dict(profile, filters={}), datetime(2026, 12, 2, 12, 0), multi=True)['params'],
+                         hh_base.search_task(dict(profile, filters=None), datetime(2026, 12, 2, 12, 0))['params'])
+        for version, multi in (('hh/1.6.0/3.12.14', False), ('hh/1.7.0/3.12.14', True), ('hh/2.0.0', True), (None, False),
+                               ('olx/9.9', False)):
+            self.assertIs(hh_base.bridge_multi(version), multi, version)
+
+    def test_screen_reason_by_short_card(self):
+        from hiring import hh_base
+        filters = hh_base.clean_filters(OWNER_FILTERS)
+
+        def card(**fields):
+            return dict({'age': 21, 'gender': 'женщина', 'salary': {'amount': 250000, 'currency': 'KZT'},
+                         'experience_months': 14, 'job_status': 'active_search'}, **fields)
+
+        self.assertIsNone(hh_base.screen_reason(card(), filters))
+        for edge in (16, 26):                                        # границы диапазона — проходят, как на hh
+            self.assertIsNone(hh_base.screen_reason(card(age=edge), filters), edge)
+        self.assertEqual(hh_base.screen_reason(card(age=27), filters), '27 лет, нужно от 16 до 26 лет')
+        self.assertEqual(hh_base.screen_reason(card(age=34), filters), '34 года, нужно от 16 до 26 лет')
+        self.assertEqual(hh_base.screen_reason(card(age=15), filters), '15 лет, нужно от 16 до 26 лет')
+        self.assertEqual(hh_base.screen_reason(card(age=None), filters), 'возраст не указан')
+        self.assertIsNone(hh_base.screen_reason(card(age=None), dict(filters, age={'from': 16, 'to': 26, 'only_with': False})))
+        self.assertEqual(hh_base.screen_reason(card(gender=None), filters), 'пол не указан')
+        self.assertEqual(hh_base.screen_reason(card(), dict(filters, gender={'value': 'male', 'only_with': False})),
+                         'женщина, нужен пол «мужской»')
+        self.assertEqual(hh_base.screen_reason(card(salary={'amount': 600000, 'currency': 'KZT'}), filters),
+                         'ожидает 600 000 ₸, нужно до 500 000 ₸')
+        self.assertIsNone(hh_base.screen_reason(card(salary={'amount': 5000, 'currency': 'USD'}), filters))  # не тенге
+        self.assertIsNone(hh_base.screen_reason(card(salary={'amount': 700000, 'currency': 'RUR'}), filters))  # рубли — тоже
+        self.assertIsNone(hh_base.screen_reason(card(salary={'amount': 500000, 'currency': 'KZT'}), filters))  # ровно предел
+        self.assertIsNone(hh_base.screen_reason(card(salary=None), filters))
+        self.assertEqual(hh_base.screen_reason(card(salary=None), dict(filters, salary={'to': 500000, 'only_with': True})),
+                         'зарплата не указана')
+        # Общий опыт: на границах групп — проходит (как hh округляет стаж, портал не знает); пропуска нет — не отсев.
+        for months in (0, 7, 12, 36, 40, 72, None):
+            self.assertIsNone(hh_base.screen_reason(card(experience_months=months), filters), months)
+        self.assertEqual(hh_base.screen_reason(card(experience_months=90), filters),
+                         'опыт 7 лет 6 мес., нужно: нет опыта, от 1 года до 3 лет, от 3 до 6 лет')
+        self.assertEqual(hh_base.screen_reason(card(experience_months=0), {'experience': ['moreThan6']}),
+                         'без опыта, нужно: более 6 лет')
+        # Меньше года — и «Нет опыта», и «От 1 года до 3 лет»; ровно 3 и 6 лет — обе соседние группы.
+        for months, wanted in ((7, 'noExperience'), (7, 'between1And3'), (36, 'between1And3'), (36, 'between3And6'),
+                               (72, 'between3And6'), (72, 'moreThan6')):
+            self.assertIsNone(hh_base.screen_reason(card(experience_months=months), {'experience': [wanted]}), (months, wanted))
+        for months, wanted in ((0, 'between1And3'), (12, 'noExperience'), (35, 'between3And6'), (73, 'between3And6'),
+                               (71, 'moreThan6')):
+            self.assertIsNotNone(hh_base.screen_reason(card(experience_months=months), {'experience': [wanted]}),
+                                 (months, wanted))
+        self.assertEqual(hh_base.screen_reason(card(job_status=None), filters),
+                         '«Без статуса поиска», нужно: активно ищет работу')
+        self.assertEqual(hh_base.screen_reason(card(job_status='looking_for_offers'), filters),
+                         '«Рассматривает предложения», нужно: активно ищет работу')
+        self.assertIsNone(hh_base.screen_reason(card(job_status=None), {'job_search_status': ['unknown']}))
+        self.assertIsNone(hh_base.screen_reason(card(age=60), {}))                       # без фильтров — никого
+        self.assertEqual([hh_base.age_words(rule) for rule in ({'from': 21}, {'to': 31}, {'from': 18, 'to': 21}, {'to': 26})],
+                         ['от 21 года', 'до 31 года', 'от 18 до 21 года', 'до 26 лет'])
+        self.assertEqual(hh_base.salary_words({'from': 200000, 'to': 500000}), 'от 200 000 до 500 000 ₸')
+
+    def test_screen_state_keeps_human_decisions(self):
+        from hiring import hh_base
+        filters = {'age': {'from': 16, 'to': 26, 'only_with': False}}
+        row = {'status': 'new', 'rating': None, 'screen_keep': False, 'score': 12, 'snippet': {'age': 22}}
+        self.assertEqual(hh_base.screen_state(row, filters, 30), ('floor', 'балл 12 — ниже порога 30'))
+        self.assertEqual(hh_base.screen_state(row, filters, None), (None, None))
+        self.assertEqual(hh_base.screen_state(dict(row, score=None), filters, 30), (None, None))   # балла ещё нет
+        self.assertEqual(hh_base.screen_state(dict(row, score=30), filters, 30), (None, None))
+        old = dict(row, snippet={'age': 40}, score=90)
+        self.assertEqual(hh_base.screen_state(old, filters, 30), ('filter', '40 лет, нужно от 16 до 26 лет'))
+        for human in ({'status': 'taking'}, {'status': 'rejected'}, {'rating': 'fit'}, {'rating': 'unfit'},
+                      {'screen_keep': True}):
+            self.assertEqual(hh_base.screen_state(dict(old, **human), filters, 30), (None, None), human)
+
+    def test_floor_is_learned_only_when_low_scores_never_fit(self):
+        """Порог отсева — из оценок рекрутеров: ниже него оценено не меньше 30 и подошедших почти нет (граница 95 % не
+        выше 10 %), и он не отсекает больше 3 % всех подошедших; иначе порога нет."""
+        from hiring import hh_base
+
+        def rows(count, score, rating):
+            return [{'rating': rating, 'rating_score': score} for _n in range(count)]
+
+        self.assertAlmostEqual(hh_base.fit_share_upper(0, 37), 0.0941, places=4)
+        self.assertAlmostEqual(hh_base.fit_share_upper(1, 49), 0.1069, places=4)
+        self.assertEqual(hh_base.fit_share_upper(0, 0), 1.0)
+        good = rows(100, 85, 'fit')
+        few = hh_base.screen_floor(rows(29, 10, 'unfit') + good)
+        self.assertEqual((few['floor'], few['probe']), (None, {'step': 30, 'below': 29, 'fit': 0}))
+        base = rows(37, 10, 'unfit') + rows(12, 32, 'unfit') + rows(1, 33, 'fit') + good
+        calibration = hh_base.screen_floor(base)
+        # Ниже 30 — 37 оценок и ни одного подошедшего; ниже 35 уже 50 и один подошёл — граница 10,5 %: порог 30.
+        self.assertEqual((calibration['floor'], calibration['below'], calibration['fit'], calibration['rated'],
+                          calibration['fit_total']), (30, 37, 0, 150, 101))
+        # Оценок ниже стало больше — граница сузилась: порог поднимается, но не выше 50.
+        self.assertEqual(hh_base.screen_floor(base + rows(60, 40, 'unfit') + rows(40, 45, 'unfit'))['floor'], 50)
+        # Доля подошедших внизу мала, но это треть всех подошедших — порог отсёк бы хороших: порога нет.
+        self.assertIsNone(hh_base.screen_floor(rows(300, 10, 'unfit') + rows(5, 10, 'fit') + rows(10, 80, 'fit'))['floor'])
+        self.assertIsNone(hh_base.screen_floor([{'rating': 'unfit', 'rating_score': None}, {'rating': None}])['floor'])
+        meta = hh_base.floor_meta(dict(calibration, at='2026-12-02T12:00', лишнее=1))
+        self.assertEqual(set(meta), {'floor', 'below', 'fit', 'rated', 'fit_total', 'probe'})
+
+
 if __name__ == '__main__':
     unittest.main()

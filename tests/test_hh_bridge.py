@@ -175,10 +175,13 @@ class FakeHttp:
         self.routes = routes
         self.cookies = requests.cookies.RequestsCookieJar()
         self.calls = []
+        # Параметры как есть — список пар, если мост повторяет параметр (фильтр с несколькими значениями, hh/1.7.0).
+        self.raw = []
 
     def get(self, url, params=None, headers=None, timeout=None, allow_redirects=True):
         path = url.split('hh.kz', 1)[1]
         self.calls.append((path, dict(params or {})))
+        self.raw.append((path, list(params) if isinstance(params, list) else params))
         handler = self.routes.get(path)
         if handler is None:                     # маршрут-префикс: '/resume/*' — страница любого резюме
             handler = next((value for key, value in self.routes.items()
@@ -843,6 +846,35 @@ class HhBaseBridgeTests(unittest.TestCase):
         self.assertEqual(resumes, ['/resume/' + taken, '/resume/' + viewed])
         self.assertEqual(self.portal.task_payloads[0]['done'], [])       # первым заходом — просто ждать заданий
         self.assertEqual(self.portal.task_payloads[0]['wait'], 0)
+
+    def test_search_filters_go_to_hh_like_the_search_page(self):
+        """Фильтры поиска (hh/1.7.0, владелец 02.12.2026: «поиск по фильтрам как в их поиске»): несколько значений одного
+        фильтра уходят на hh повтором параметра — как у самой страницы поиска hh («Тип занятости 2»); не код hh и список у
+        параметра, который не бывает списком, на hh не уходят. Портал шлёт списки только мосту от 1.7.0."""
+        import requests
+        from hiring import hh_base
+        self.assertEqual(hh_bridge.VERSION, 'hh/1.7.0')
+        self.assertTrue(hh_base.bridge_multi(hh_bridge.VERSION))
+        self.assertFalse(hh_base.bridge_multi('hh/1.6.0/3.12.14'))
+        bridge = self.bridge()
+        self.portal.tasks = [{'id': '1', 'kind': 'search', 'vacancy_id': OPERATOR, 'pages': 1, 'params': {
+            'text': 'оператор', 'area': '160', 'order_by': ['relevance'], 'job_search_status': ['active_search'],
+            'employment_form': ['FULL', 'PART_TIME'], 'work_format': ['ON_SITE'],
+            'experience': ['noExperience', 'between1And3', 'between3And6'], 'salary_to': '500000', 'age_from': '16',
+            'age_to': '26', 'label': ['only_with_age', 'only_with_gender', '../account', 5, None, True]}}]
+        self.assertEqual(bridge.tasks_round(0), 1)
+        raw = [params for path, params in self.http.raw if path == '/search/resume']
+        self.assertEqual(raw, [[
+            ('text', 'оператор'), ('area', '160'), ('job_search_status', 'active_search'), ('age_from', '16'),
+            ('age_to', '26'), ('salary_to', '500000'), ('employment_form', 'FULL'), ('employment_form', 'PART_TIME'),
+            ('work_format', 'ON_SITE'), ('experience', 'noExperience'), ('experience', 'between1And3'),
+            ('experience', 'between3And6'), ('label', 'only_with_age'), ('label', 'only_with_gender')]])
+        url = requests.Request('GET', 'https://almaty.hh.kz/search/resume', params=raw[0]).prepare().url
+        self.assertIn('employment_form=FULL&employment_form=PART_TIME', url)
+        self.assertIn('label=only_with_age&label=only_with_gender', url)
+        self.assertNotIn('%5B', url)                                  # ни одного «[» — список не ушёл строкой
+        done = next(item for payload in self.portal.task_payloads for item in payload['done'] if item['id'] == '1')
+        self.assertIs(done['ok'], True)
 
     def test_search_brings_photos_once_and_only_to_a_portal_that_takes_them(self):
         """Фото кандидата (владелец 26.11.2026: «чтобы подтянулась и аватарка»): превью из выдачи мост скачивает сразу за

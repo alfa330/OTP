@@ -723,6 +723,22 @@ _STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hiring_hh_lessons_log_vacancy ON hiring_hh_lessons_log (hh_vacancy_id, created_at)",
+    # Фильтры поиска как на hh и отсев «Новых» (владелец 02.12.2026, hiring/hh_base.py): filters — фильтры руководителя
+    # (коды hh, hh_base.clean_filters), auto_screen — бот сам отсеивает по порогу балла, screen_floor — порог, который
+    # он вывел из оценок рекрутеров (NULL — порога нет), screen_meta — на скольких оценках; reset_at — когда поиск сбросили
+    # (сменились слова, регион, фильтры): поиск, ушедший мосту раньше, «первым» уже не считается.
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS filters JSONB NOT NULL DEFAULT '{}'::jsonb",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS auto_screen BOOLEAN NOT NULL DEFAULT TRUE",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS screen_floor SMALLINT",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS screen_meta JSONB",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS reset_at TIMESTAMP",
+    # Отсев строки «Новых»: screened — filter (не прошла фильтры) | floor (балл ниже порога бота), screen_note —
+    # причина словами; screen_keep — рекрутер вернул кандидата в список (или сам что-то с ним сделал): бот его больше
+    # не отсеивает.
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screened VARCHAR(8)",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screen_note VARCHAR(200)",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screened_at TIMESTAMP",
+    "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screen_keep BOOLEAN NOT NULL DEFAULT FALSE",
 
     # Отчёт за день (HR-3, hiring/day_report.py): «Другая работа» — текст рекрутера за день о том, что не касается
     # кандидатов (владелец 23.11.2026: поле под таблицей, цифры таблицы руками не правятся). Одна запись на человека и

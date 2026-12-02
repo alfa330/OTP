@@ -669,9 +669,14 @@ class HiringService:
                 'last_new': search.get('last_new'), 'last_error': search.get('last_error'),
                 'running': bool(running.get(key)), 'next_run_at': due,
                 'can_run_now': enabled and hh_base.run_now_allowed(search, now) and not running.get(key),
-                'counts': counts.get(key) or {'new': 0, 'taking': 0, 'taken': 0, 'rejected': 0, 'strong': 0},
+                'counts': counts.get(key) or {'new': 0, 'taking': 0, 'taken': 0, 'rejected': 0, 'strong': 0,
+                                              'screened': 0},
                 'updated_by_name': search.get('updated_by_name'), 'updated_at': search.get('updated_at'),
                 'lessons_count': len(search.get('lessons') or []),
+                # Фильтры поиска как на hh (владелец 02.12.2026) — видны всем, кому открыта вкладка: по ним видно, кого
+                # ищет бот; правит руководитель. has_search — у вакансии есть настройка поиска (фильтры ставятся к ней).
+                'has_search': bool(search), 'filters': search.get('filters') or {},
+                'auto_screen': search.get('auto_screen') is not False, 'screen_floor': search.get('screen_floor'),
             })
         seen_at = hh.parse_moment(bridge.get('seen_at'))
         return {'vacancies': vacancies, 'can_manage': manage, 'can_take': access.can_take(ctx),
@@ -687,7 +692,19 @@ class HiringService:
                              # «Другое» — для вкладок, открытых до 02.12 (они знали только его как «своими словами»).
                              'other': hh_base.OTHER_REASON,
                              'comment_min': hh_base.COMMENT_MIN, 'comment_max': hh_base.COMMENT_MAX,
-                             'selected_min': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET}}
+                             'selected_min': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET},
+                # Фильтры как на hh и «Отсеяно» (владелец 02.12.2026): есть в ответе — интерфейс показывает фильтры
+                # вакансии, окно «Фильтры» и сегмент «Отсеяно»; нет (сервер прежний) — вкладка как раньше. multi — мост
+                # передаёт hh несколько значений одного фильтра (hh/1.7); прежний — только одиночные (single), остальное
+                # отсеивает портал.
+                'screening': {
+                    'groups': [{'key': key, 'title': title,
+                                'options': [{'value': code, 'label': label} for code, label in options]}
+                               for key, title, options in hh_base.FILTER_GROUPS],
+                    'genders': [{'value': code, 'label': label} for code, label in hh_base.GENDERS],
+                    'age_limits': list(hh_base.AGE_LIMITS), 'salary_limit': hh_base.SALARY_LIMIT,
+                    'multi': hh_base.bridge_multi(bridge.get('version')), 'single': list(hh_base.SINGLE_PARAMS),
+                }}
 
     def hh_search_save(self, ctx, hh_vacancy_id, payload):
         """Поиск вакансии в базе hh — руководитель (владелец 25.11.2026: «для которой включен такой поиск»): тумблер,
@@ -754,17 +771,64 @@ class HiringService:
                 raise HiringError('HIRING_HH_SEARCH_RUNNING', 'Поиск уже идёт — результаты появятся через минуту-две', 409)
             if not hh_base.run_now_allowed(search, now):
                 raise HiringError('HIRING_HH_SEARCH_SOON', 'Искали только что — следующий поиск можно через 10 минут', 409)
-            catalog, _bridge = self._hh_catalog(cursor)
-            self._hh_search_task(cursor, search, catalog, now, manual=True, by=ctx['user_id'])
+            catalog, bridge = self._hh_catalog(cursor)
+            self._hh_search_task(cursor, search, catalog, now, manual=True, by=ctx['user_id'], bridge=bridge)
             queries.hh_search_requested(cursor, key, now)
         self._hh_kick()
         return self.hh_base_overview(ctx)
 
+    def hh_search_filters(self, ctx, hh_vacancy_id, payload):
+        """Фильтры поиска вакансии, как на hh (владелец 02.12.2026: «добавить возможность поиска по фильтрам как в их
+        поиске»), и «бот отсеивает сам» — руководитель рекрутинга. Фильтры сменились: поиск снова «первый» (за 30 дней
+        по релевантности — уже с ними), ещё не отданный мосту поиск со старыми снимается, найденные раньше проверяются
+        фильтрами сразу (не прошедшие — в «Отсеяно»), а бот заново выводит порог отсева и уточнения — на тех, кто
+        фильтры проходит. {"filters": {...}, "auto_screen": true} → обзор вкладки."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Фильтры поиска настраивает руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        payload = payload if isinstance(payload, dict) else {}
+        try:
+            filters = hh_base.clean_filters(payload.get('filters'))
+        except hh_base.FilterError as exc:
+            raise HiringError('HIRING_HH_BAD_FILTERS', str(exc))
+        now = self._now()
+        with self._cursor() as cursor:
+            search = queries.hh_search_get(cursor, key, lock=True)
+            if not search:
+                raise HiringError('HIRING_HH_SEARCH_OFF', 'Сначала настройте поиск по базе для этой вакансии', 409)
+            auto = payload.get('auto_screen')
+            auto = auto if isinstance(auto, bool) else search.get('auto_screen') is not False
+            changed = filters != (search.get('filters') or {})
+            queries.hh_search_filters_save(cursor, key, filters, auto, reset=changed, by=ctx['user_id'],
+                                           by_name=ctx['name'], now=now)
+            if changed:
+                task = queries.hh_task_open(cursor, 'search', hh_vacancy_id=key)
+                if task and task['dispatched_at'] is None:
+                    queries.hh_task_finish(cursor, task['id'], now, 'cancelled', 'фильтры поиска сменились')
+                if search.get('enabled'):
+                    self._hh_schedule(cursor, now)
+        if changed:
+            self._hh_kick()
+        with self._cursor() as cursor:
+            self._hh_screen_vacancy(cursor, key, now)
+        if changed:
+            # Вернувшимся из «Отсеяно» (фильтр сняли или расширили) нужен балл: не прошедшим фильтры его не ставили.
+            self._spawn(self.hh_base_score_pending)
+        rated_total = 0
+        if changed and search.get('enabled') and search.get('portrait'):
+            with self._cursor() as cursor:
+                rated_total, _fit = queries.hh_feedback_total(cursor, key)
+        if rated_total >= hh_base.LEARN_MIN:
+            # Примеры дообучения — только прошедшие фильтры: отказы, которые объясняет фильтр, больше не учат бота.
+            self._spawn(self.hh_base_learn, key)
+        return self.hh_base_overview(ctx)
+
     @staticmethod
-    def _hh_search_task(cursor, search, catalog, now, *, manual=False, by=None):
+    def _hh_search_task(cursor, search, catalog, now, *, manual=False, by=None, bridge=None):
         key = str(search['hh_vacancy_id'])
         profile = dict(search, area_id=search.get('area_id') or (catalog.get(key) or {}).get('area_id'))
-        task = hh_base.search_task(profile, now, manual=manual)
+        task = hh_base.search_task(profile, now, manual=manual,
+                                   multi=hh_base.bridge_multi((bridge or {}).get('version')))
         return queries.hh_task_add(cursor, 'search', task['reason'], now, priority=hh_base.PRIORITY[task['reason']],
                                    hh_vacancy_id=key, params=task, by=by)
 
@@ -772,15 +836,15 @@ class HiringService:
         """Плановые задания: автопоиск вакансий, которым пора, и полные резюме сильных кандидатов (не больше
         hh_base.AUTO_FULL_PER_DAY за сутки, только в рабочее время). Возвращает, сколько заданий добавлено."""
         added = 0
-        catalog = None
+        catalog = bridge = None
         for search in queries.hh_search_list(cursor):
             if not hh_base.search_due(search, now):
                 continue
             if queries.hh_task_open(cursor, 'search', hh_vacancy_id=search['hh_vacancy_id']):
                 continue
             if catalog is None:
-                catalog, _bridge = self._hh_catalog(cursor)
-            self._hh_search_task(cursor, search, catalog, now)
+                catalog, bridge = self._hh_catalog(cursor)
+            self._hh_search_task(cursor, search, catalog, now, bridge=bridge)
             added += 1
         start, end = hh_base.SEARCH_HOURS
         if start <= now.hour < end:
@@ -912,8 +976,17 @@ class HiringService:
                 queries.hh_photo_save(cursor, item['hash'], photo[0], photo[1], now)
         total = result.get('total')
         total = total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else None
-        queries.hh_search_finished(cursor, task['hh_vacancy_id'], now, total=total, found=found, new=new, error=None)
+        search = queries.hh_search_get(cursor, task['hh_vacancy_id'])
+        # Поиск ушёл мосту до смены слов или фильтров (reset_at): найденное принято, но «первым» он не был — следующий
+        # пойдёт снова как первый, уже с новыми.
+        stale = bool(search and search.get('reset_at') and task.get('created_at')
+                     and task['created_at'] < search['reset_at'])
+        queries.hh_search_finished(cursor, task['hh_vacancy_id'], now, total=total, found=found, new=new, error=None,
+                                   stale=stale)
         queries.hh_task_finish(cursor, task['id'], now, 'ok')
+        if search:
+            # Не прошедшие фильтры руководителя — сразу в «Отсеяно» (владелец 02.12.2026), до балла ИИ: им он не нужен.
+            self._hh_screen_vacancy(cursor, task['hh_vacancy_id'], now, search=search, calibrate=False)
         if new:
             log.info('Воронка найма: поиск по базе hh (вакансия %s) — найдено %d, новых %d', task['hh_vacancy_id'], found, new)
         return 'found'
@@ -1045,6 +1118,9 @@ class HiringService:
             'rating_comment': row.get('rating_comment'), 'rating_by': row.get('rating_by'),
             'rating_by_name': row.get('rating_by_name'), 'rating_at': row.get('rating_at'),
             'rating_source': row.get('rating_source'),
+            # Отсев (владелец 02.12.2026): filter — не прошёл фильтры руководителя, floor — балл ниже порога, который
+            # бот вывел из оценок рекрутеров; screen_note — почему, словами. Такой кандидат — в «Отсеяно», не в «Новых».
+            'screened': row.get('screened'), 'screen_note': row.get('screen_note'),
             # Телефон карточки наружу не уходит (в «Новых» видны и чужие карточки) — только признак: номер собран мостом
             # hh/1.4.1–1.5.0 из урезанного показа hh, рекрутер заменяет его номером с hh.
             'known': {key: value for key, value in known.items() if key != 'phone'} if known else None,
@@ -1056,11 +1132,15 @@ class HiringService:
         return item
 
     def hh_base_list(self, ctx, hh_vacancy_id, view='new', order='score', page=1):
-        """Список «База hh» вакансии: new — ждут рекрутера (и те, кого берут прямо сейчас), taken — взятые,
-        rejected — «Не подходит»."""
+        """Список «База hh» вакансии: new — ждут рекрутера (и те, кого берут прямо сейчас), кроме отсеянных; screened —
+        «Отсеяно» (не прошли фильтры или балл ниже порога бота); taken — взятые, rejected — «Не подходит»."""
         self._hh_reader(ctx)
         key = self._hh_vacancy_key(hh_vacancy_id)
-        statuses = {'new': ('new', 'taking'), 'taken': ('taken',), 'rejected': ('rejected',)}.get(view, ('new', 'taking'))
+        if view not in ('new', 'screened', 'taken', 'rejected'):
+            view = 'new'
+        statuses = {'new': ('new', 'taking'), 'screened': ('new',), 'taken': ('taken',),
+                    'rejected': ('rejected',)}[view]
+        screened = {'new': False, 'screened': True}.get(view)
         # У взятых вторая сортировка — «Новые» (владелец 26.11.2026: «фильтр назывался не свежие а новые где фильтровать
         # надо по времени взятия в работу»): кто взят последним — сверху.
         if view == 'taken' and order in ('fresh', 'taken'):
@@ -1069,7 +1149,7 @@ class HiringService:
         size = 30
         with self._cursor() as cursor:
             total, rows = queries.hh_resume_list(cursor, key, statuses, order, size, (page - 1) * size,
-                                                 viewer_id=self._hh_viewer(ctx))
+                                                 viewer_id=self._hh_viewer(ctx), screened=screened)
             known = self._hh_known(cursor, rows)
         return {'total': total, 'page': page, 'pages': max(1, -(-total // size)),
                 'items': [self._hh_base_item(row, known.get(row['resume_hash'])) for row in rows]}
@@ -1252,12 +1332,29 @@ class HiringService:
 
     @staticmethod
     def _hh_set_status(cursor, row, status, ctx, now):
-        """Новый статус строки; уходит из «берут» — ожидание контактов на hh снимается."""
-        queries.hh_resume_status(cursor, row['id'], status, now, by=ctx['user_id'], by_name=ctx['name'])
+        """Новый статус строки; уходит из «берут» — ожидание контактов на hh снимается. Вернул в список человек — бот
+        этого кандидата больше не отсеивает (решение человека важнее фильтров и порога)."""
+        queries.hh_resume_status(cursor, row['id'], status, now, by=ctx['user_id'], by_name=ctx['name'],
+                                 keep=status == 'new')
         if row['status'] == 'taking':
             task = queries.hh_task_open(cursor, 'resume', resume_hash=row['resume_hash'])
             if task and task['reason'] == 'contacts':
                 queries.hh_task_finish(cursor, task['id'], now, 'cancelled')
+
+    def hh_base_keep(self, ctx, row_id):
+        """«Вернуть в список» из «Отсеяно» (владелец 02.12.2026: бот «отсекал заведомо не подходящие карточки»; если он
+        ошибся — кандидата возвращает рекрутер): кандидат снова в «Новых», бот его больше не отсеивает."""
+        self._hh_reader(ctx)
+        with self._cursor() as cursor:
+            row = queries.hh_resume_get(cursor, row_id, lock=True)
+            if not row:
+                raise HiringError('HIRING_NOT_FOUND', 'Резюме не найдено', 404)
+            if row['status'] != 'new':
+                raise HiringError('HIRING_BAD_STATUS', 'Кандидат уже не в списке «Новые»', 409)
+            queries.hh_resume_keep(cursor, row['id'])
+            row = queries.hh_resume_get(cursor, row['id'])
+            known = self._hh_known(cursor, [row]).get(row['resume_hash'])
+        return self._hh_base_item(row, known, full=True)
 
     # ─── Оценка рекрутера и дообучение балла (задача IC-5, 01.12.2026) ───────
 
@@ -1326,6 +1423,7 @@ class HiringService:
             history = queries.hh_lessons_log(cursor, key, since)
             rated_total, _fit_total = queries.hh_feedback_total(cursor, key)
             labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
+            screen_counts = queries.hh_screen_counts(cursor, key)
         series, step = hh_base.stats_series(raw['days'], since.date() if since else None, now.date())
         totals = {name: sum(int(row[name] or 0) for row in raw['days'])
                   for name in ('found', 'selected', 'rated', 'fit', 'low_rated', 'low_fit')}
@@ -1351,6 +1449,12 @@ class HiringService:
                          'removed': (row.get('meta') or {}).get('removed')} for row in history],
             'rated_total': rated_total, 'learn_min': hh_base.LEARN_MIN, 'learn_manual_min': self.HH_LEARN_MANUAL_MIN,
             'can_manage': access.can_manage(ctx),
+            # Отсев «Новых» сейчас (владелец 02.12.2026): сколько не прошли фильтры, сколько бот отсеял по порогу,
+            # сколько кандидатов рекрутеры вернули в список (и сколько из них потом подошли); порог и на чём он выведен
+            # (calibration — без него порога нет: оценок мало или низкий балл ещё не надёжен).
+            'screening': dict(screen_counts, floor=search.get('screen_floor'),
+                              auto=search.get('auto_screen') is not False, calibration=search.get('screen_meta') or None, has_filters=bool(search.get('filters')),
+                              min_below=hh_base.FLOOR_MIN_BELOW, max_fit=int(hh_base.FLOOR_MAX_FIT * 100)),
         }
 
     def hh_base_learn_now(self, ctx, hh_vacancy_id, days=30):
@@ -1422,6 +1526,11 @@ class HiringService:
                 rated_total, fit_total = queries.hh_feedback_total(cursor, key)
                 # Причины — названиями из «Настройки → Причины»: переименованную ИИ читает по-новому.
                 labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
+            # Только прошедшие фильтры руководителя (владелец 02.12.2026): отказ, который объясняет фильтр (возраст вне
+            # диапазона), — не профессиональная закономерность, и бот не должен выводить из него правило.
+            filters = search.get('filters') or {}
+            if filters:
+                rows = [row for row in rows if not hh_base.screen_reason(row.get('snippet'), filters)]
             examples = hh_base.pick_examples(rows)
             lessons, note, meta = learner(search.get('vacancy_name'), search.get('portrait'), examples,
                                           search.get('lessons') or [], search.get('lessons_blocked') or [],
@@ -1487,9 +1596,59 @@ class HiringService:
     def hh_base_sweep(self):
         """Сторож моста (раз в 5 минут): резюме без балла — балл ИИ своим потоком (ИИ отвечает до минуты, задачи
         планировщика ждать его не должны); вакансии, где набрались оценки рекрутеров, — дообучение (IC-5), тоже своим
-        потоком."""
+        потоком; отсев «Новых» — порог из свежих оценок и фильтры (владелец 02.12.2026)."""
         self._spawn(self.hh_base_score_pending)
         self._spawn(self.hh_base_learn_due)
+        self._spawn(self.hh_base_screen)
+
+    def hh_base_screen(self, hh_vacancy_id=None):
+        """Отсев «Новых» (владелец 02.12.2026: «сам выводил закономерность и отсекал заведомо не подходящие карточки что
+        бы рекрутерам не приходилось постоянно вручную чистить»): у каждой вакансии (или у названной) — порог балла
+        заново из оценок рекрутеров и каждая строка «Новых» по фильтрам и порогу. → сколько строк поменялось."""
+        now = self._now()
+        with self._cursor() as cursor:
+            keys = ([int(hh_vacancy_id)] if hh_vacancy_id is not None
+                    else [row['hh_vacancy_id'] for row in queries.hh_search_list(cursor)])
+        changed = 0
+        for key in keys:
+            try:
+                with self._cursor() as cursor:
+                    changed += self._hh_screen_vacancy(cursor, key, now)
+            except Exception:  # noqa: BLE001 — одна вакансия не держит отсев остальных
+                log.exception('Воронка найма: отсев «Новых» вакансии hh %s упал', key)
+        return changed
+
+    def _hh_screen_vacancy(self, cursor, hh_vacancy_id, now, *, search=None, calibrate=True):
+        """Отсев «Новых» одной вакансии в транзакции cursor (hh_base.screen_state). calibrate — заново вывести порог из
+        оценок рекрутеров среди прошедших фильтры (сторож, смена фильтров); иначе — уже выведенный (приход резюме, новые
+        баллы). Бот отсеивает сам, только пока руководитель не выключил это (auto_screen). Вакансию отсеивает один
+        процесс за раз: занято — проход пропускается. Меняются только строки, чей отсев изменился. → сколько строк
+        поменялось."""
+        if not queries.hh_screen_lock(cursor, hh_vacancy_id):
+            return 0
+        search = search or queries.hh_search_get(cursor, hh_vacancy_id)
+        if not search:
+            return 0
+        filters = search.get('filters') or {}
+        auto = search.get('auto_screen') is not False
+        floor = search.get('screen_floor') if auto else None
+        if calibrate:
+            rated = [row for row in queries.hh_rated_for_floor(cursor, hh_vacancy_id)
+                     if not hh_base.screen_reason(row.get('snippet'), filters)]
+            calibration = hh_base.screen_floor(rated)
+            floor = calibration['floor'] if auto else None
+            meta = hh_base.floor_meta(calibration)
+            if floor != search.get('screen_floor') or meta != (search.get('screen_meta') or {}):
+                queries.hh_search_floor_save(cursor, hh_vacancy_id, floor, meta)
+                if floor != search.get('screen_floor'):
+                    log.info('Воронка найма: порог отсева вакансии hh %s — %s (ниже оценено %s, подошли %s)',
+                             hh_vacancy_id, floor, calibration['below'], calibration['fit'])
+        changes = []
+        for row in queries.hh_screen_rows(cursor, hh_vacancy_id):
+            kind, note = hh_base.screen_state(row, filters, floor)
+            if kind != row.get('screened') or note != row.get('screen_note'):
+                changes.append((row['id'], kind, note))
+        return queries.hh_screen_apply(cursor, changes, now)
 
     def hh_base_score_pending(self, limit=None, score_fn=None):
         """Балл ИИ найденным резюме по портрету вакансии (владелец 25.11.2026: «чтобы ИИ могла по портрету сотрудника
@@ -1498,6 +1657,7 @@ class HiringService:
         if not self._hh_score_lock.acquire(blocking=False):
             return None
         scorer = score_fn or self._hh_scorer or hh_ai.score_candidates
+        vacancies = set()
         try:
             limit = limit or self.HH_SCORE_PER_RUN
             scored = 0
@@ -1551,12 +1711,20 @@ class HiringService:
                                         lv=int(row.get('lessons_version') or 0), again=bool(row.get('again')))
                             queries.hh_resume_scored(cursor, row['id'], result['score'],
                                                      'full' if row['resume'] else 'snippet', data, now)
+                            vacancies.add(row['hh_vacancy_id'])
                         if missed:
                             queries.hh_resume_score_failed(cursor, missed, 'ИИ не ответил по кандидату')
                     scored += len(batch)
             return scored
         finally:
             self._hh_score_lock.release()
+            # Новые баллы — отсев по порогу бота сразу, не дожидаясь сторожа (порог — уже выведенный).
+            for key in sorted(vacancies):
+                try:
+                    with self._cursor() as cursor:
+                        self._hh_screen_vacancy(cursor, key, self._now(), calibrate=False)
+                except Exception:  # noqa: BLE001
+                    log.exception('Воронка найма: отсев «Новых» вакансии hh %s после балла упал', key)
 
     # ─── Работа с карточкой ──────────────────────────────────────────────────
 
