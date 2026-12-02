@@ -294,9 +294,10 @@ class BellTests(unittest.TestCase):
         # «Карточка клиента» (#335) — свой круг: руководитель отдела, которому раздел выдан, и
         # операторы, которым телефон открывает карточку.
         # «Почта» (#417) — свой круг: «Участники» раздела (пока пилот — суперадмины).
+        # «Тайный Санта» — свой круг: сотрудники отделов в игре, их главы и супер-админ.
         self.assertEqual(set(sources.OWN_CIRCLE_VIEWS),
                          {'crm_tickets', 'complaints', 'payments', 'discipline', 'twofa', 'hiring',
-                          'client_cards', 'mail'})
+                          'client_cards', 'mail', 'secret_santa'})
         # И наоборот: названный в наборе раздел со своим кругом ничего не меняет.
         self.assertEqual(sources.sources_outside_views(('baiga', 'crm_tickets')),
                          sources.sources_outside_views(('baiga',)))
@@ -411,9 +412,9 @@ class BellTests(unittest.TestCase):
         finally:
             sources._HANDLERS = original
         # Источники со своим кругом (crm, complaints, payments, discipline, twofa, hiring,
-        # client_cards, mail) набор не прячет: их гасит собственный периметр раздела — здесь он открыт.
+        # client_cards, mail, secret_santa) набор не прячет: их гасит собственный периметр раздела — здесь он открыт.
         self.assertEqual(set(called), {'birthdays', 'training_plans', 'crm', 'complaints', 'payments', 'discipline',
-                                       'twofa', 'hiring', 'client_cards', 'mail', 'wiki_ack', 'wiki_questions'})
+                                       'twofa', 'hiring', 'client_cards', 'mail', 'wiki_ack', 'wiki_questions', 'secret_santa'})
         for name in viewer['hidden_sources']:
             self.assertEqual(counts[name], 0, name)
         self.assertEqual(counts['total'], 3 * len(set(called)))

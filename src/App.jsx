@@ -351,6 +351,7 @@ const RentalView = lazyWithRetry(() => import('./components/rental/RentalView'))
 const HiringView = lazyWithRetry(() => import('./components/hiring/HiringView'));
 const ClientCardsView = lazyWithRetry(() => import('./components/client_cards/ClientCardsView'));
 const DressCodeView = lazyWithRetry(() => import('./components/dress_code/DressCodeView'));
+const SecretSantaView = lazyWithRetry(() => import('./components/secret_santa/SecretSantaView'));
 const HrOfficeView = lazyWithRetry(() => import('./components/hr_office/HrOfficeView'));
 const MailView = lazyWithRetry(() => import('./components/mail/MailView'));
 const FixedAssetsView = lazyWithRetry(() => import('./components/fixed_assets/FixedAssetsView'));
@@ -1006,6 +1007,9 @@ const TRAINER_ALLOWED_VIEWS = Object.freeze([
     // «Аренда авто» (#409): тренеру раздел открыт поимённо, только для просмотра — показывать
     // кандидатам. Флаг считает сервер (canAccessRentalSectionForUser), без него раздел закрыт.
     'rental',
+    // «Тайный Санта»: отдел, выбранный в игру, играет целиком — и тренер тоже. Флаг считает
+    // сервер (canAccessSecretSantaForUser), без него раздел закрыт.
+    'secret_santa',
 ]);
 // Выдан ли отделу раздел «Вики». Поле приходит в профиле; его отсутствие
 // (старый кэш профиля, служебная учётка без отдела) означает «выдан» — раздел
@@ -1062,6 +1066,7 @@ const APP_VIEW_ANALYTICS_NAMES = Object.freeze({
     syntony_leads: 'Syntony leads',
     rental: 'Car rental',
     hiring: 'Hiring funnel',
+    secret_santa: 'Secret Santa',
     client_cards: 'Client card',
     hr_office: 'HR office',
     mail: 'Mail',
@@ -2806,6 +2811,15 @@ const canAccessClientCardsForUser = (userLike) => userLike?.client_cards_access 
    флагом в профиле. Строго true: профиль без поля (старый кэш) — не доступ. Проверяют фото
    во вкладке «Дресс-код» раздела «Отметки». */
 const canAccessDressCodeForUser = (userLike) => userLike?.dress_code_access === true;
+
+/* «Тайный Санта» — новогодняя игра внутри отделов: письмо, пожелание, рандомайзер. Раздел открыт
+   работающим сотрудникам отделов, выбранных в игру этого сезона (настройка раздела, решение
+   владельца 24.11.2026: «можно будет выбирать разделы которые участвуют»), и глобальному админу,
+   который игру ведёт. Выбранный отдел играет целиком — наборы разделов «только это» пункт не
+   прячут. Круг считает сервер (bot_schedule2.py: _secret_santa_section_open_for — то же правило,
+   что у ручек secret_santa/access.py) и отдаёт флагом в профиле. Строго true: профиль без поля
+   (старый кэш) — не доступ. */
+const canAccessSecretSantaForUser = (userLike) => userLike?.secret_santa_access === true;
 
 /* ТЗ HR «iCore 4» (10.11.2026) — три раздела, как в ТЗ: «Прием» (п. 1) и «Табель учета рабочего
    времени» (п. 6) — отделу кадров и суперадминам; «АВР» (п. 11) — ещё главам отделов и
@@ -45453,6 +45467,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessHiringSection = canAccessHiringSectionForUser(user);
             const canAccessClientCardsSection = canAccessClientCardsForUser(user);
             const canAccessDressCodeSection = canAccessDressCodeForUser(user);
+            // «Тайный Санта»: свой круг — отделы, выбранные в игру, и ведущий игру.
+            const canAccessSecretSantaSection = canAccessSecretSantaForUser(user);
             // «Кадры»: вкладки «Прием» и «Табель…» — отделу кадров, «АВР» — ещё главам и СВ.
             const canAccessHrOfficeSection = canAccessHrOfficeForUser(user);
             // «Почта» — свой круг: «Участники» раздела и суперадмины.
@@ -49360,6 +49376,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     (requestedViewFromUrl !== 'client_cards' || canAccessClientCardsSection) &&
                     // «Дресс-код»: ссылка из Telegram сотруднику ведёт на ?view=dress_code.
                     (requestedViewFromUrl !== 'dress_code' || canAccessDressCodeSection) &&
+                    // «Тайный Санта»: ссылка ?view=secret_santa от коллеги или из закладки.
+                    (requestedViewFromUrl !== 'secret_santa' || canAccessSecretSantaSection) &&
                     (requestedViewFromUrl !== 'hr_office' || canAccessHrOfficeSection) &&
                     (requestedViewFromUrl !== 'mail' || canAccessMailSection) &&
                     // «Основные средства»: ссылка на запрос — ?view=fixed_assets&fa_request=<id>.
@@ -49387,7 +49405,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
                 else if (isSupervisorRole(user?.role)) redirectToView('operators');
                 else redirectToView('hours');
-            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
+            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
 
             useEffect(() => {
                 if (!user?.id || requestedViewFromLocation !== 'tasks') return;
@@ -49585,6 +49603,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else if (isPlainTrainer) redirectToView('surveys');
                     else redirectToView('hours');
                 }
+                // «Тайный Санта» — свой круг (отделы в игре и ведущий): ссылка у того, кому раздел не открыт
+                // (отдел не играет или его выключили из игры), оставила бы пустой экран.
+                if (view === 'secret_santa' && !canAccessSecretSantaSection) {
+                    if (isAdminLikeRole) redirectToView('sv_list');
+                    else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
+                    else if (isSupervisorRole(user?.role)) redirectToView('operators');
+                    else if (isPlainTrainer) redirectToView('surveys');
+                    else redirectToView('hours');
+                }
                 // «Карточка клиента» — свой круг (руководитель выданного отдела и сотрудники, которым
                 // телефон открывает карточку): ссылка у того, кому раздел не открыт, оставила бы пустой экран.
                 if (view === 'client_cards' && !canAccessClientCardsSection) {
@@ -49622,7 +49649,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else if (isPlainTrainer) redirectToView('surveys');
                     else redirectToView('hours');
                 }
-            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessFourYouSection]);
+            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessFourYouSection]);
 
             useEffect(() => {
                 // Only mirror `view` into the URL after authentication has
@@ -55708,6 +55735,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // «Дресс-код» — свой круг: у фронт-офиса набор разделов, без этой строки проверка
                 // ниже выбросила бы сотрудника из раздела.
                 if (view === 'dress_code' && canAccessDressCodeSection) return;
+                // «Тайный Санта» — свой круг: выбранный в игру отдел играет целиком, включая рядовых
+                // отделов с набором «только это»; без этой строки проверка ниже выбросила бы их.
+                if (view === 'secret_santa' && canAccessSecretSantaSection) return;
                 // «Кадры» — свой круг: у отдела кадров и у отделов глав/СВ есть allowlist, без этой
                 // строки проверка ниже выбросила бы их.
                 if (view === 'hr_office' && canAccessHrOfficeSection) return;
@@ -55778,7 +55808,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // Перенаправляем на первый разрешённый раздел роли (для sv это manage_operators, для оператора — salary).
                 const fallback = firstAllowedView(user, []) || 'salary';
                 if (fallback && fallback !== view) redirectToView(fallback);
-            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
+            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
 
             /* Временный просмотр всех графиков сняли (WORK_SCHEDULE_VIEW_ONLY_USER_IDS), а
                адрес раздела остался в ссылке или истории — уводим в «Графики работы» роли
@@ -56592,6 +56622,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     || canAccessHiringSection
                     || canAccessClientCardsSection
                     || canAccessDressCodeSection
+                    || canAccessSecretSantaSection
                     || canAccessHrOfficeSection
                     || canAccessMailSection
                     || canAccessFixedAssetsSection
@@ -57382,6 +57413,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'dress_code' ? 'bg-blue-700' : ''}`}
                                         >
                                             <FaIcon className="fas fa-camera"></FaIcon> <span className="sidebar-text">Дресс-код</span>
+                                        </button>
+                                    </li>
+                                    )}
+                                    {/* «Тайный Санта» — тоже один раз на все роли: круг — отделы, выбранные в игру
+                                        этого сезона, и ведущий игру (флаг secret_santa_access в профиле). */}
+                                    {canAccessSecretSantaSection && (
+                                    <li>
+                                        <button
+                                            type="button"
+                                            onClick={(e) => handleSidebarViewNavigation(e, 'secret_santa')}
+                                            className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'secret_santa' ? 'bg-blue-700' : ''}`}
+                                        >
+                                            <FaIcon className="fas fa-gift"></FaIcon> <span className="sidebar-text">Тайный Санта</span>
                                         </button>
                                     </li>
                                     )}
@@ -59582,6 +59626,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                        сложились бы с ними в 60 px. */
                                     : (view === 'payments' || view === 'production')
                                         ? 'p-0 bg-gray-50 min-h-screen overflow-y-auto'
+                                    /* «Тайный Санта» — новогодний раздел от края до края: ночное
+                                       небо, гирлянда и 3D-холст на всю площадь, а не рамкой с полями. */
+                                    : view === 'secret_santa'
+                                        ? 'p-0 min-h-screen overflow-y-auto overflow-x-hidden'
                                     : view === 'ai_qa'
                                         ? 'px-3 pb-6 pt-20 md:p-8 bg-gray-50 min-h-screen overflow-y-auto'
                                         : `p-8 bg-gray-50 min-h-screen overflow-y-auto${view === 'sv_hours' ? ' hours-scroll' : ''}`
@@ -61627,6 +61675,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         {view === 'dress_code' && canAccessDressCodeSection && (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
                                 <DressCodeView
+                                    apiBaseUrl={API_BASE_URL}
+                                    withAccessTokenHeader={withAccessTokenHeader}
+                                    showToast={showToast}
+                                />
+                            </Suspense>
+                        )}
+                        {/* «Тайный Санта»: письмо, пожелание и барабан писем; ведущему — отделы игры шестерёнкой. */}
+                        {view === 'secret_santa' && canAccessSecretSantaSection && (
+                            <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
+                                <SecretSantaView
                                     apiBaseUrl={API_BASE_URL}
                                     withAccessTokenHeader={withAccessTokenHeader}
                                     showToast={showToast}

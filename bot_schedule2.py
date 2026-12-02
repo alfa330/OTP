@@ -1265,6 +1265,9 @@ def _get_user_payload(user):
     # раздела. Пункт меню экран рисует по флагу (canAccessDressCodeForUser), границу держит
     # ручка /api/dress_code/photo тем же правилом.
     dress_code_access = _dress_code_section_open_for(user_id) if user_id is not None else False
+    # «Тайный Санта»: отдел выбран в игру этого сезона или человек ведёт игру. Пункт меню
+    # экран рисует по флагу (canAccessSecretSantaForUser), границу держат ручки раздела.
+    secret_santa_access = _secret_santa_section_open_for(user_id) if user_id is not None else False
 
     return {
         "role": role,
@@ -1290,6 +1293,7 @@ def _get_user_payload(user):
         "mail_access": mail_access,
         "fixed_assets_access": fixed_assets_access,
         "dress_code_access": dress_code_access,
+        "secret_santa_access": secret_santa_access,
         "wazzup_chat_operator": wazzup_chat_operator,
         "wazzup_chat_potok": wazzup_chat_potok,
         "wazzup_chat_crm": wazzup_chat_crm,
@@ -56328,6 +56332,47 @@ def _dress_code_section_open_for(user_id):
         return False
 
 
+# ── «Тайный Санта» (новогодняя игра внутри отделов, 24.11.2026) ─────────────────
+# Условия и пожелание до срока → в день жеребьёвки рандомайзер вытягивает коллегу
+# своего отдела. Отделы включает супер-админ, сроки ставит глава отдела; выбранный
+# отдел играет целиком (secret_santa/access.py). Фото подопечного — тем же
+# подписанным адресом, что аватар в профиле.
+try:
+    from secret_santa.routes import build_secret_santa_blueprint  # noqa: E402
+
+    app.register_blueprint(build_secret_santa_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        avatar_url_for=_build_avatar_signed_url,
+    ))
+    logging.info("Раздел «Тайный Санта»: Blueprint подключён на /api/secret_santa")
+except Exception:
+    logging.exception("Раздел «Тайный Санта»: Blueprint НЕ подключён")
+
+
+def _secret_santa_section_open_for(user_id):
+    """Открыт ли «Тайный Санта»: отдел играет в этом сезоне или человек ведёт игру —
+    то же правило, что у ручек раздела (secret_santa/access.py)."""
+    try:
+        from secret_santa.routes import section_open_for as _secret_santa_open
+        return _secret_santa_open(db, user_id)
+    except Exception:
+        logging.exception("Не удалось определить «Тайного Санту» пользователя %s", user_id)
+        return False
+
+
+def secret_santa_draw_announce_job():
+    """«Тайный Санта»: в день жеребьёвки (с 10:00 по Алматы) бот пишет вступившим в игру,
+    что пора вытянуть подопечного (владелец 02.12.2026). Одно сообщение на отдел."""
+    try:
+        from secret_santa.notify import announce_draws
+        announce_draws(db, _send_telegram_text_message)
+    except Exception:
+        logging.exception("Тайный Санта: рассылка о начале жеребьёвки не удалась")
+
+
 def dress_code_pending_job():
     """Фото «Ожидает анализа»: ИИ смотрит их повторно (ТЗ п. 9), спорные — руководителю."""
     try:
@@ -62750,6 +62795,16 @@ if __name__ == '__main__':
         logging.info("⏰ Отметки: ночной досбор кэша и состава в 03:20")
     else:
         logging.warning("⏰ Контроль опозданий выключен: не заданы WORKPACE_LOGIN / WORKPACE_PASSWORD")
+
+    # «Тайный Санта»: в день жеребьёвки — сообщение вступившим в игру (не раньше 10:00).
+    scheduler.add_job(
+        secret_santa_draw_announce_job,
+        CronTrigger(minute='*/10'),
+        id='secret_santa_draw_announce',
+        misfire_grace_time=300,
+        max_instances=1,
+        coalesce=True
+    )
 
     # «Дресс-код» (#418): фото, на которые ИИ не ответил, — повтор раз в 5 минут; история
     # старше месяца — ночью. От Workpace не зависит: фото снимают в iCore.

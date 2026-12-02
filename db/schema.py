@@ -6272,6 +6272,7 @@ class SchemaMixin:
             self._init_client_cards_schema_tx(cursor)
             self._init_wazzup_workspace_schema_tx(cursor)
             self._init_dress_code_schema_tx(cursor)
+            self._init_secret_santa_schema_tx(cursor)
             self._backfill_shift_auction_history_tables_tx(cursor)
             self._backfill_user_profiles_tx(cursor)
             self._backfill_work_hours_rate_from_history_tx(cursor)
@@ -9303,6 +9304,30 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT dress_code_schema")
+
+    def _init_secret_santa_schema_tx(self, cursor):
+        """Схема «Тайного Санты» — своим SAVEPOINT'ом, как у «Дресс-кода».
+
+        DDL живёт в пакете secret_santa/schema.py; импорт локальный, иначе цикл. Не
+        развернулась — раздел отвечает «ещё разворачивается», флаг профиля закрыт,
+        остальное приложение работает штатно.
+        """
+        import logging
+
+        cursor.execute("SAVEPOINT secret_santa_schema")
+        try:
+            from secret_santa.schema import init_secret_santa_schema
+            init_secret_santa_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT secret_santa_schema")
+            logging.exception(
+                "Схема раздела «Тайный Санта» не применилась — раздел будет недоступен, "
+                "остальное приложение работает штатно"
+            )
+        else:
+            cursor.execute("RELEASE SAVEPOINT secret_santa_schema")
 
     def _init_client_cards_schema_tx(self, cursor):
         """Схема раздела «Карточка клиента» (#335) — своим SAVEPOINT'ом, как у «Аренды авто».

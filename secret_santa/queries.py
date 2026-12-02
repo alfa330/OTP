@@ -1,0 +1,573 @@
+"""SQL-слой «Тайного Санты».
+
+Функции принимают ГОТОВЫЙ курсор (из Database._get_cursor) и не управляют ни
+пулом, ни транзакцией — их держит вызывающий (service.py). Жеребьёвка читает
+отдел, чистит устаревшие пары и пишет новую одним курсором под замком отдела:
+иначе два человека, нажавшие «Вытянуть имя» в одну секунду, могли бы
+вытянуть одного и того же коллегу.
+"""
+
+import json
+from datetime import date, datetime, timedelta
+
+from . import rules
+
+# Пространство ключей pg_advisory_xact_lock(int, int): 'SANT' в ASCII. Второй
+# ключ — отдел; сезон в ключ не входит — играет всегда текущий.
+DRAW_LOCK_NAMESPACE = 0x53414E54
+
+_ALMATY_OFFSET = timedelta(hours=5)
+
+
+def now_almaty():
+    """Время Алматы без пояса — как его пишет база (created_at, accepted_at).
+
+    Сдвигом, а не ZoneInfo: у Казахстана с 01.03.2024 одна зона без перевода
+    часов, а tzdata на контейнере может и не быть (как в parcels/queries.py).
+    """
+    return datetime.utcnow() + _ALMATY_OFFSET
+
+
+def today_almaty():
+    return now_almaty().date()
+
+
+def _iso(value):
+    return value.isoformat() if isinstance(value, (datetime, date)) else value
+
+
+# Вступил в игру: принял условия и написал пожелание в этом сезоне. Обе строки
+# пишет одна транзакция (service.join), но условие проверяет обе — так и
+# пожелание, записанное до соглашений (стенды), участия не даёт.
+_JOINED = """
+EXISTS (SELECT 1 FROM secret_santa_agreements a
+         WHERE a.season = %(season)s AND a.user_id = {user})
+AND EXISTS (SELECT 1 FROM secret_santa_wishes w
+             WHERE w.season = %(season)s AND w.user_id = {user})
+"""
+
+
+def _joined(user_sql):
+    return '(' + _JOINED.format(user=user_sql) + ')'
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Контекст человека
+# ─────────────────────────────────────────────────────────────────────────────
+
+_CONTEXT_SQL = """
+SELECT u.name, u.role, u.status, u.department_id, d.name, d.is_active,
+       EXISTS (SELECT 1 FROM secret_santa_departments s
+                WHERE s.season = %(season)s AND s.department_id = u.department_id),
+       COALESCE((SELECT array_agg(h.id ORDER BY h.id) FROM departments h
+                  WHERE h.head_user_id = u.id AND h.is_active), '{}'),
+       COALESCE((SELECT array_agg(h.id ORDER BY h.id) FROM departments h
+                  JOIN secret_santa_departments s ON s.department_id = h.id AND s.season = %(season)s
+                  WHERE h.head_user_id = u.id AND h.is_active), '{}')
+  FROM users u
+  LEFT JOIN departments d ON d.id = u.department_id
+ WHERE u.id = %(user_id)s
+"""
+
+
+def load_context(cursor, user_id, season):
+    """Профиль, участие отдела и возглавляемые отделы одним запросом; None — учётки нет."""
+    cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season)})
+    row = cursor.fetchone()
+    if not row:
+        return None
+    name, role, status, department_id, department_name, department_active, enabled, headed, headed_enabled = row
+    # Отдел выключен в «Отделах» — он не играет, даже если остался в настройках
+    # игры: людей в нём уже не ведут.
+    enabled = bool(enabled) and department_id is not None and department_active is not False
+    return {
+        'user_id': int(user_id),
+        'name': name,
+        'role': role,
+        'status': status,
+        'department_id': department_id,
+        'department_name': department_name,
+        'department_enabled': enabled,
+        'headed_department_ids': [int(x) for x in (headed or [])],
+        # Отделы, которые человек возглавляет и которые в игре: в них он
+        # выставляет сроки и видит учёт сотрудников.
+        'headed_enabled_ids': [int(x) for x in (headed_enabled or [])],
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сроки отдела
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _schedule_row(row):
+    if not row:
+        return None
+    return {
+        'wish_deadline': row[0],
+        'draw_from': row[1],
+        'gift_day': row[2],
+        'set_at': row[3],
+        'set_by_name': row[4],
+    }
+
+
+def get_schedule(cursor, season, department_id):
+    """Даты отдела в сезоне (date) или None — глава их ещё не выставил."""
+    if department_id is None:
+        return None
+    cursor.execute(
+        """
+        SELECT s.wish_deadline, s.draw_from, s.gift_day, s.set_at, u.name
+          FROM secret_santa_schedules s
+          LEFT JOIN users u ON u.id = s.set_by
+         WHERE s.season = %s AND s.department_id = %s
+        """,
+        (int(season), int(department_id)))
+    return _schedule_row(cursor.fetchone())
+
+
+def save_schedule(cursor, season, department_id, days, actor_id):
+    """Записать даты главы. Сдвинули день жеребьёвки — сообщение «жеребьёвка
+    открыта» уйдёт заново в новый день (draw_notified_at сбрасывается)."""
+    cursor.execute(
+        """
+        INSERT INTO secret_santa_schedules
+               (season, department_id, wish_deadline, draw_from, gift_day, set_by)
+        VALUES (%(season)s, %(department_id)s, %(wish_deadline)s, %(draw_from)s, %(gift_day)s, %(actor)s)
+        ON CONFLICT (season, department_id) DO UPDATE
+           SET wish_deadline = EXCLUDED.wish_deadline,
+               draw_from = EXCLUDED.draw_from,
+               gift_day = EXCLUDED.gift_day,
+               set_by = EXCLUDED.set_by,
+               set_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+               draw_notified_at = CASE
+                   WHEN secret_santa_schedules.draw_from IS DISTINCT FROM EXCLUDED.draw_from THEN NULL
+                   ELSE secret_santa_schedules.draw_notified_at END
+        """,
+        {'season': int(season), 'department_id': int(department_id), 'actor': actor_id,
+         'wish_deadline': days['wish_deadline'], 'draw_from': days['draw_from'], 'gift_day': days['gift_day']})
+
+
+def department_has_pairs(cursor, season, department_id):
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM secret_santa_pairs WHERE season = %s AND department_id = %s)",
+        (int(season), int(department_id)))
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Отдел: кто в игре и кто кому дарит
+# ─────────────────────────────────────────────────────────────────────────────
+
+_MEMBERS_SQL = """
+SELECT u.id, u.name, u.avatar_bucket, u.avatar_blob_path, """ + _joined('u.id') + """ AS joined
+  FROM users u
+ WHERE u.department_id = %(department_id)s
+   AND u.status = ANY(%(statuses)s)
+ ORDER BY u.id
+"""
+
+
+def load_members(cursor, season, department_id):
+    """Работающие сотрудники отдела: {id: {...}}.
+
+    `joined` — вступил ли в игру (принял условия и написал пожелание): только
+    такие имена выпадают и только такие тянут. Остальные — в отделе, но в игре
+    этого сезона не участвуют.
+    """
+    cursor.execute(_MEMBERS_SQL, {
+        'season': int(season),
+        'department_id': int(department_id),
+        'statuses': list(rules.PLAYING_STATUSES),
+    })
+    members = {}
+    for user_id, name, bucket, blob, joined in cursor.fetchall():
+        members[int(user_id)] = {
+            'id': int(user_id),
+            'name': name,
+            'key': rules.person_key(name),
+            'avatar_bucket': bucket,
+            'avatar_blob_path': blob,
+            'joined': bool(joined),
+        }
+    return members
+
+
+def load_pairs(cursor, season, department_id):
+    """Пары отдела в сезоне: [(дарит, получает)]."""
+    cursor.execute(
+        "SELECT giver_id, receiver_id FROM secret_santa_pairs "
+        "WHERE season = %s AND department_id = %s ORDER BY drawn_at, giver_id",
+        (int(season), int(department_id)))
+    return [(int(giver), int(receiver)) for giver, receiver in cursor.fetchall()]
+
+
+def lock_department(cursor, department_id):
+    """Жеребьёвки одного отдела идут по одной; замок отпускает конец транзакции."""
+    cursor.execute("SELECT pg_advisory_xact_lock(%s, %s)", (DRAW_LOCK_NAMESPACE, int(department_id)))
+
+
+def delete_pairs_of_givers(cursor, season, department_id, giver_ids):
+    """Стереть пары дарящих — только в этом отделе.
+
+    Отдел обязателен: чистка идёт под замком ОДНОГО отдела, а человек, которого
+    перевели, в ту же секунду может тянуть в новом отделе под другим замком.
+    Без отдела в условии чистка старого отдела стёрла бы его свежую пару в новом
+    (воспроизведено на Postgres разбором 24.11.2026)."""
+    ids = sorted({int(x) for x in giver_ids})
+    if not ids:
+        return 0
+    cursor.execute(
+        "DELETE FROM secret_santa_pairs WHERE season = %s AND department_id = %s AND giver_id = ANY(%s)",
+        (int(season), int(department_id), ids))
+    return cursor.rowcount
+
+
+def delete_foreign_pair(cursor, season, giver_id, department_id):
+    """Пара человека, вытянутая в ПРЕЖНЕМ отделе (его перевели): в новом отделе
+    он тянет заново, а его прежний подопечный освобождается для коллег."""
+    cursor.execute(
+        "DELETE FROM secret_santa_pairs WHERE season = %s AND giver_id = %s AND department_id <> %s",
+        (int(season), int(giver_id), int(department_id)))
+    return cursor.rowcount
+
+
+def insert_pair(cursor, season, department_id, giver_id, receiver_id):
+    cursor.execute(
+        "INSERT INTO secret_santa_pairs (season, department_id, giver_id, receiver_id) "
+        "VALUES (%s, %s, %s, %s) RETURNING drawn_at",
+        (int(season), int(department_id), int(giver_id), int(receiver_id)))
+    row = cursor.fetchone()
+    return _iso(row[0]) if row else None
+
+
+def own_pair(cursor, season, giver_id):
+    """Пара человека в сезоне: (отдел, подопечный, когда вытянут) или None."""
+    cursor.execute(
+        "SELECT department_id, receiver_id, drawn_at FROM secret_santa_pairs "
+        "WHERE season = %s AND giver_id = %s",
+        (int(season), int(giver_id)))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return {'department_id': int(row[0]), 'receiver_id': int(row[1]), 'drawn_at': _iso(row[2])}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Соглашение и пожелание
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_agreement(cursor, season, user_id):
+    cursor.execute(
+        "SELECT accepted_at, signature, department_id FROM secret_santa_agreements "
+        "WHERE season = %s AND user_id = %s",
+        (int(season), int(user_id)))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    try:
+        strokes = json.loads(row[1])
+    except (TypeError, ValueError):
+        strokes = []
+    return {'accepted_at': _iso(row[0]), 'signature': strokes, 'department_id': row[2]}
+
+
+def insert_agreement(cursor, season, user_id, department_id, signature_json):
+    """Принять условия. Повторно — ничего не меняет: подпись ставится один раз."""
+    cursor.execute(
+        """
+        INSERT INTO secret_santa_agreements (season, user_id, department_id, signature)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (season, user_id) DO NOTHING
+        """,
+        (int(season), int(user_id), department_id, signature_json))
+    return cursor.rowcount == 1
+
+
+def get_wish(cursor, season, user_id):
+    cursor.execute(
+        "SELECT wish, created_at FROM secret_santa_wishes WHERE season = %s AND user_id = %s",
+        (int(season), int(user_id)))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return {'text': row[0], 'created_at': _iso(row[1])}
+
+
+def insert_wish(cursor, season, user_id, text):
+    """Записать пожелание — один раз. True — записано, False — оно уже было
+    (и осталось прежним: 02.12.2026 «пожелание потом не меняется»)."""
+    cursor.execute(
+        """
+        INSERT INTO secret_santa_wishes (season, user_id, wish)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (season, user_id) DO NOTHING
+        """,
+        (int(season), int(user_id), text))
+    return cursor.rowcount == 1
+
+
+def load_receiver(cursor, season, receiver_id):
+    """Подопечный для карточки дарящего: имя, фото, пожелание, на месте ли он."""
+    cursor.execute(
+        """
+        SELECT u.name, u.status, u.department_id, u.avatar_bucket, u.avatar_blob_path,
+               w.wish, w.created_at
+          FROM users u
+          LEFT JOIN secret_santa_wishes w ON w.user_id = u.id AND w.season = %s
+         WHERE u.id = %s
+        """,
+        (int(season), int(receiver_id)))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    name, status, department_id, bucket, blob, wish, wish_at = row
+    return {
+        'id': int(receiver_id),
+        'name': name,
+        'status': status,
+        'department_id': department_id,
+        'avatar_bucket': bucket,
+        'avatar_blob_path': blob,
+        'wish': wish,
+        'wish_created_at': _iso(wish_at),
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Настройки игры
+# ─────────────────────────────────────────────────────────────────────────────
+
+_OVERVIEW_SQL = """
+WITH members AS (
+    SELECT u.id, u.department_id, """ + _joined('u.id') + """ AS joined
+      FROM users u
+     WHERE u.department_id IS NOT NULL
+       AND u.status = ANY(%(statuses)s)
+)
+SELECT d.id, d.name, h.name AS head_name,
+       EXISTS (SELECT 1 FROM secret_santa_departments s
+                WHERE s.season = %(season)s AND s.department_id = d.id) AS enabled,
+       (SELECT count(*) FROM members m WHERE m.department_id = d.id) AS people,
+       (SELECT count(*) FROM members m WHERE m.department_id = d.id AND m.joined) AS joined,
+       (SELECT count(*) FROM secret_santa_pairs p JOIN members m ON m.id = p.giver_id
+         WHERE p.season = %(season)s AND p.department_id = d.id AND m.department_id = d.id) AS drawn,
+       sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name
+  FROM departments d
+  LEFT JOIN users h ON h.id = d.head_user_id
+  LEFT JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = d.id
+  LEFT JOIN users sb ON sb.id = sc.set_by
+ WHERE d.is_active
+   AND (%(only)s::int[] IS NULL OR d.id = ANY(%(only)s::int[]))
+ ORDER BY d.name, d.id
+"""
+
+
+def settings_overview(cursor, season, only_ids=None):
+    """Отделы со счётчиками и сроками: сколько людей, вступили, вытянули.
+
+    only_ids — только эти отделы (главе — его отделы в игре). Пар здесь нет и
+    не будет: даже ведущий игру не видит, кто кому дарит.
+    """
+    cursor.execute(_OVERVIEW_SQL, {
+        'season': int(season),
+        'statuses': list(rules.PLAYING_STATUSES),
+        'only': [int(x) for x in only_ids] if only_ids is not None else None,
+    })
+    out = []
+    for row in cursor.fetchall():
+        schedule = None
+        if row[7] is not None:
+            schedule = {'wish_deadline': row[7], 'draw_from': row[8], 'gift_day': row[9],
+                        'set_at': row[10], 'set_by_name': row[11]}
+        out.append({
+            'id': int(row[0]),
+            'name': row[1],
+            'head_name': row[2],
+            'enabled': bool(row[3]),
+            'people': int(row[4] or 0),
+            'joined': int(row[5] or 0),
+            'drawn': int(row[6] or 0),
+            'schedule': schedule,
+        })
+    return out
+
+
+_PEOPLE_SQL = """
+SELECT u.id, u.name, u.status,
+       a.accepted_at,
+       w.created_at AS wish_at,
+       p.drawn_at,
+       p.receiver_id IS NOT NULL AND EXISTS (
+           SELECT 1 FROM users r
+            WHERE r.id = p.receiver_id AND r.department_id = u.department_id
+              AND r.status = ANY(%(statuses)s)) AS receiver_in_game,
+       EXISTS (SELECT 1 FROM secret_santa_pairs q
+                 JOIN users g ON g.id = q.giver_id
+                WHERE q.season = %(season)s AND q.department_id = u.department_id AND q.receiver_id = u.id
+                  AND g.department_id = u.department_id AND g.status = ANY(%(statuses)s)) AS has_santa
+  FROM users u
+  LEFT JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
+  LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
+  LEFT JOIN secret_santa_pairs p ON p.season = %(season)s AND p.giver_id = u.id
+                                AND p.department_id = u.department_id
+ WHERE u.department_id = %(department_id)s
+   AND u.status = ANY(%(statuses)s)
+ ORDER BY u.name, u.id
+"""
+
+
+def department_people(cursor, season, department_id):
+    """Сотрудники отдела для ведущего и главы: как у каждого идёт игра.
+
+    Только отметки — вступил ли (принял условия и написал пожелание), вытянул
+    ли имя (и не ушёл ли его подопечный), есть ли у него самого Санта. Ни
+    текстов пожеланий, ни подписей, ни пар: кто кому дарит, не видит никто.
+    Санта засчитывается, только если дарящий ещё в игре — пару ушедшего
+    следующая жеребьёвка всё равно сотрёт.
+    """
+    cursor.execute(_PEOPLE_SQL, {
+        'season': int(season),
+        'department_id': int(department_id),
+        'statuses': list(rules.PLAYING_STATUSES),
+    })
+    people = []
+    for row in cursor.fetchall():
+        user_id, name, status, accepted_at, wish_at, drawn_at, receiver_in_game, has_santa = row
+        pair = 'none'
+        if drawn_at is not None:
+            pair = 'active' if receiver_in_game else 'gone'
+        people.append({
+            'id': int(user_id),
+            'name': name or '',
+            'status': status,
+            'joined': accepted_at is not None and wish_at is not None,
+            'joined_at': _iso(max(accepted_at, wish_at)) if accepted_at and wish_at else None,
+            'pair': pair,
+            'drawn_at': _iso(drawn_at),
+            'has_santa': bool(has_santa),
+        })
+    return people
+
+
+def department_info(cursor, department_id):
+    cursor.execute("SELECT name, is_active FROM departments WHERE id = %s", (int(department_id),))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return {'id': int(department_id), 'name': row[0] or '', 'active': bool(row[1])}
+
+
+def department_enabled(cursor, season, department_id):
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM secret_santa_departments WHERE season = %s AND department_id = %s)",
+        (int(season), int(department_id)))
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def set_department_enabled(cursor, season, department_id, enabled, actor_id):
+    """Включить отдел в игру или выключить. Пары, пожелания, соглашения и сроки
+    при выключении не стираются: включили обратно — всё на месте."""
+    if enabled:
+        cursor.execute(
+            "INSERT INTO secret_santa_departments (season, department_id, enabled_by) "
+            "VALUES (%s, %s, %s) ON CONFLICT (season, department_id) DO NOTHING",
+            (int(season), int(department_id), actor_id))
+    else:
+        cursor.execute(
+            "DELETE FROM secret_santa_departments WHERE season = %s AND department_id = %s",
+            (int(season), int(department_id)))
+    return cursor.rowcount
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Уведомления: колокол и Telegram в день жеребьёвки
+# ─────────────────────────────────────────────────────────────────────────────
+
+_REMINDER_SQL = """
+SELECT sc.draw_from, sc.gift_day, d.name,
+       EXISTS (SELECT 1 FROM secret_santa_pairs p
+                WHERE p.season = %(season)s AND p.giver_id = u.id AND p.department_id = u.department_id) AS drawn
+  FROM users u
+  JOIN departments d ON d.id = u.department_id AND d.is_active
+  JOIN secret_santa_departments s ON s.season = %(season)s AND s.department_id = u.department_id
+  JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = u.department_id
+ WHERE u.id = %(user_id)s
+   AND u.status = ANY(%(statuses)s)
+   AND """ + _joined('u.id') + """
+"""
+
+
+def draw_reminder_state(cursor, season, user_id):
+    """Для колокола: (день жеребьёвки, день подарков, отдел, уже вытянул) у
+    вступившего в игру — или None (не играет, не вступил, дат нет)."""
+    cursor.execute(_REMINDER_SQL, {
+        'season': int(season), 'user_id': int(user_id), 'statuses': list(rules.PLAYING_STATUSES)})
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return {'draw_from': row[0], 'gift_day': row[1], 'department_name': row[2] or '', 'drawn': bool(row[3])}
+
+
+def claim_draw_announcements(cursor, season, today):
+    """Отделы, которым сегодня пора сообщить «жеребьёвка открыта», — помечаются
+    отправленными тем же запросом (два процесса одно сообщение не отправят)."""
+    cursor.execute(
+        """
+        UPDATE secret_santa_schedules sc
+           SET draw_notified_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+          FROM secret_santa_departments s, departments d
+         WHERE sc.season = %(season)s
+           AND s.season = sc.season AND s.department_id = sc.department_id
+           AND d.id = sc.department_id AND d.is_active
+           AND sc.draw_from <= %(today)s
+           AND sc.draw_notified_at IS NULL
+        RETURNING sc.department_id, d.name, sc.gift_day
+        """,
+        {'season': int(season), 'today': today})
+    return [{'department_id': int(r[0]), 'department_name': r[1] or '', 'gift_day': r[2]}
+            for r in cursor.fetchall()]
+
+
+def draw_announcement_recipients(cursor, season, department_ids):
+    """Кому писать в Telegram: вступившие, ещё не тянувшие, с привязанным ботом."""
+    ids = sorted({int(x) for x in department_ids})
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        SELECT u.id, u.department_id, u.telegram_id
+          FROM users u
+         WHERE u.department_id = ANY(%(ids)s)
+           AND u.status = ANY(%(statuses)s)
+           AND u.telegram_id IS NOT NULL
+           AND """ + _joined('u.id') + """
+           AND NOT EXISTS (SELECT 1 FROM secret_santa_pairs p
+                            WHERE p.season = %(season)s AND p.giver_id = u.id)
+         ORDER BY u.id
+        """,
+        {'ids': ids, 'season': int(season), 'statuses': list(rules.PLAYING_STATUSES)})
+    return [{'user_id': int(r[0]), 'department_id': int(r[1]), 'telegram_id': r[2]} for r in cursor.fetchall()]
+
+
+def next_draw_day_sql():
+    """Часть общего запроса колокола «когда сводка изменится сама»
+    (notifications/sources.py::next_change_at): полночь дня жеребьёвки у
+    вступившего, кто ещё не тянул. Параметры — %(user_id)s, %(now)s и
+    %(santa_season)s; одной строкой в общем MIN, без своих запросов."""
+    return """
+        SELECT MIN(sc.draw_from::timestamp)
+          FROM users u
+          JOIN secret_santa_departments s ON s.season = %(santa_season)s AND s.department_id = u.department_id
+          JOIN secret_santa_schedules sc ON sc.season = %(santa_season)s AND sc.department_id = u.department_id
+         WHERE u.id = %(user_id)s
+           AND sc.draw_from::timestamp > %(now)s
+           AND EXISTS (SELECT 1 FROM secret_santa_agreements a
+                        WHERE a.season = %(santa_season)s AND a.user_id = u.id)
+           AND EXISTS (SELECT 1 FROM secret_santa_wishes w
+                        WHERE w.season = %(santa_season)s AND w.user_id = u.id)
+           AND NOT EXISTS (SELECT 1 FROM secret_santa_pairs p
+                            WHERE p.season = %(santa_season)s AND p.giver_id = u.id)"""
+

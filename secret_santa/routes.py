@@ -1,0 +1,172 @@
+"""HTTP-эндпоинты «Тайного Санты» (Flask Blueprint /api/secret_santa).
+
+Blueprint собирается фабрикой и получает зависимости аргументами —
+bot_schedule2 сам подключает этот модуль, обратный импорт был бы циклом.
+
+Соглашения портала: методы включают OPTIONS и первым делом отдаётся preflight,
+авторизация — общий require_api_key, ошибка — {"error": "...", "code": "..."}.
+
+ВАЖНО ПРО КОДЫ ОТВЕТОВ. `db._get_cursor()` коммитит всё, что записано до
+`return … , 4xx` (откат — только по исключению). Поэтому ошибки сервиса —
+исключения (service.SantaError), и ловятся они СНАРУЖИ блока курсора.
+
+Ручки:
+    GET  ''                                       экран участника: стадия, сроки, пожелание, пара
+    POST /join                                    принять условия (подпись) и отправить пожелание
+    POST /draw                                    вытянуть имя (replace — подопечный ушёл)
+    GET  /settings                                отделы со сроками и счётчиками (супер-админ, глава)
+    GET  /settings/departments/<id>/people        сотрудники отдела и их отметки (без пар)
+    PUT  /settings/departments/<id>               включить отдел в игру или выключить (супер-админ)
+    PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
+
+Пожелание не правится: отдельной ручки для этого нет (02.12.2026: «само
+пожелание потом не меняется»).
+"""
+
+import logging
+from functools import wraps
+
+from flask import Blueprint, jsonify, request
+
+from . import access, queries, rules, schema, service
+
+log = logging.getLogger(__name__)
+
+
+def _bad(message, code, status=400):
+    return jsonify({"error": message, "code": code}), status
+
+
+def section_open_for(db, user_id, today=None):
+    """Флаг профиля secret_santa_access: то же правило, что у ручек раздела."""
+    if user_id is None:
+        return False
+    try:
+        season = rules.season_for(today or queries.today_almaty())
+        with db._get_cursor() as cursor:
+            if not schema.schema_is_ready(cursor):
+                return False
+            ctx = queries.load_context(cursor, user_id, season)
+        return access.can_open_section(ctx)
+    except Exception:  # noqa: BLE001 — вход в портал из-за игры не падает
+        log.exception('Тайный Санта: не удалось определить доступ пользователя %s', user_id)
+        return False
+
+
+def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_response,
+                                 resolve_requester, avatar_url_for=None, clock=None, rng_factory=None):
+    """Собирает Blueprint раздела.
+
+    clock — функция «сейчас по Алматы» (тесты подставляют свою), rng_factory —
+    источник случайности жеребьёвки (тесты — с зерном).
+    """
+    bp = Blueprint('secret_santa', __name__, url_prefix='/api/secret_santa')
+    now_fn = clock or queries.now_almaty
+    new_rng = rng_factory or service.system_rng
+
+    def santa_route(rule, methods=('GET',), need=None):
+        """need: None — участник раздела, 'settings' — шестерёнка (супер-админ или
+        глава отдела в игре), 'manage' — включать отделы (супер-админ)."""
+        all_methods = tuple(methods) + ('OPTIONS',)
+
+        def decorator(handler):
+            @bp.route(rule, methods=list(all_methods), endpoint=handler.__name__)
+            @require_api_key
+            @wraps(handler)
+            def wrapper(*args, **kwargs):
+                if request.method == 'OPTIONS':
+                    return build_cors_preflight_response()
+                try:
+                    requester_id, _requester, error = resolve_requester()
+                    if error:
+                        message, status = error
+                        return jsonify({"error": message}), status
+                    moment = now_fn()
+                    season = rules.season_for(moment.date())
+                    with db._get_cursor() as cursor:
+                        if not schema.schema_is_ready(cursor):
+                            return _bad('Раздел ещё разворачивается — попробуйте после перезапуска сервера',
+                                        'SANTA_SCHEMA_NOT_READY', 409)
+                        ctx = queries.load_context(cursor, requester_id, season)
+                    if not ctx:
+                        return jsonify({"error": "Пользователь не найден"}), 404
+                    if not access.can_open_section(ctx):
+                        return _bad('Раздел «Тайный Санта» вам не открыт', 'SANTA_SECTION_CLOSED', 403)
+                    if need == 'manage' and not access.can_manage(ctx):
+                        return _bad('Отделы игры включает супер-админ', 'SANTA_MANAGE_FORBIDDEN', 403)
+                    if need == 'settings' and not access.capabilities(ctx)['can_settings']:
+                        return _bad('Настройки игры — у руководителя отдела и супер-админа',
+                                    'SANTA_SETTINGS_FORBIDDEN', 403)
+                    return handler(*args, ctx=ctx, season=season, today=moment.date(), now=moment, **kwargs)
+                except service.SantaError as exc:
+                    return _bad(exc.message, exc.code, exc.status)
+                except Exception as exc:  # noqa: BLE001
+                    log.exception('secret_santa: ошибка в %s', rule)
+                    return jsonify({
+                        "error": "Внутренняя ошибка раздела «Тайный Санта»",
+                        "detail": str(exc)[:200],
+                    }), 500
+
+            return wrapper
+
+        return decorator
+
+    def _payload():
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else {}
+
+    def _screen(cursor, ctx, season, today, now):
+        return service.screen(cursor, ctx, season=season, today=today, now=now, avatar_url_for=avatar_url_for)
+
+    @santa_route('')
+    def secret_santa_screen(ctx, season, today, now):
+        with db._get_cursor() as cursor:
+            return jsonify(_screen(cursor, ctx, season, today, now))
+
+    @santa_route('/join', methods=('POST',))
+    def secret_santa_join(ctx, season, today, now):
+        data = _payload()
+        try:
+            signature = rules.validate_signature(data.get('signature'))
+        except rules.AgreementError as exc:
+            return _bad(exc.message, exc.code, 400)
+        with db._get_cursor() as cursor:
+            service.join(cursor, ctx, season=season, today=today, wish=data.get('wish'), signature_json=signature)
+            return jsonify(_screen(cursor, ctx, season, today, now))
+
+    @santa_route('/draw', methods=('POST',))
+    def secret_santa_draw(ctx, season, today, now):
+        replace = _payload().get('replace') is True
+        with db._get_cursor() as cursor:
+            result = service.draw(cursor, ctx, season=season, today=today, replace=replace, rng=new_rng())
+            payload = _screen(cursor, ctx, season, today, now)
+        payload['drawn_now'] = bool(result.get('drawn'))
+        return jsonify(payload)
+
+    @santa_route('/settings', need='settings')
+    def secret_santa_settings(ctx, season, today, now):
+        with db._get_cursor() as cursor:
+            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+
+    @santa_route('/settings/departments/<int:department_id>/people', need='settings')
+    def secret_santa_department_people(ctx, season, today, now, department_id):
+        with db._get_cursor() as cursor:
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id))
+
+    @santa_route('/settings/departments/<int:department_id>', methods=('PUT',), need='manage')
+    def secret_santa_set_department(ctx, season, today, now, department_id):
+        enabled = _payload().get('enabled')
+        if not isinstance(enabled, bool):
+            return _bad('Укажите, участвует ли отдел', 'SANTA_ENABLED_REQUIRED', 400)
+        with db._get_cursor() as cursor:
+            service.set_department(cursor, ctx, season=season, department_id=department_id, enabled=enabled)
+            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+
+    @santa_route('/settings/departments/<int:department_id>/schedule', methods=('PUT',), need='settings')
+    def secret_santa_set_schedule(ctx, season, today, now, department_id):
+        with db._get_cursor() as cursor:
+            service.set_schedule(cursor, ctx, season=season, today=today, department_id=department_id,
+                                 raw=_payload())
+            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+
+    return bp

@@ -1,0 +1,418 @@
+# -*- coding: utf-8 -*-
+"""«Тайный Санта» на настоящем SQL: SANTA_TEST_PORT — порт локального Postgres.
+
+Здесь исполняется то, что tests/test_secret_santa.py подменяет: выборки
+queries.py, ограничения таблиц, замок отдела и триггеры колокола. Главное —
+гонка: двое жмут «Вытянуть имя» в одну секунду, и у одного коллеги не должно
+оказаться двух Сант, а у жеребьёвки — ошибки уникальности.
+
+Ни боевых учёток, ни импорта приложения: только 127.0.0.1, своя схема со
+случайным именем, в конце она удаляется. Запуск (пароль — через PGPASSWORD):
+
+    SANTA_TEST_PORT=55433 PGPASSWORD=verify python -m pytest tests/test_secret_santa_postgres.py
+
+Люди выдуманы.
+"""
+import contextlib
+import json
+import os
+import random
+import select
+import threading
+import uuid
+from datetime import date
+
+import pytest
+
+from secret_santa import notify, queries, rules, schema, service
+
+PORT = os.environ.get('SANTA_TEST_PORT')
+pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SANTA_TEST_PORT)')
+
+SEASON = 2026
+TODAY = date(2026, 12, 2)
+DRAW_DAY = date(2026, 12, 15)
+DAYS = {'wish_deadline': date(2026, 12, 10), 'draw_from': DRAW_DAY, 'gift_day': date(2026, 12, 25)}
+SIGNATURE = '[[[100,150],[300,160],[500,140]]]'
+
+BASE_DDL = '''
+    CREATE TABLE departments (id integer PRIMARY KEY, code text, name text NOT NULL,
+                              head_user_id integer, is_active boolean NOT NULL DEFAULT TRUE);
+    CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, role text NOT NULL,
+                        status text NOT NULL DEFAULT 'working', department_id integer REFERENCES departments(id),
+                        avatar_bucket text, avatar_blob_path text, telegram_id bigint);
+    INSERT INTO departments (id, code, name, head_user_id) VALUES
+        (5, 'szov', 'СЗоВ', 4), (6, 'op', 'Отдел продаж', NULL), (7, 'old', 'Закрытый', NULL);
+    UPDATE departments SET is_active = FALSE WHERE id = 7;
+    INSERT INTO users (id, name, role, status, department_id, telegram_id) VALUES
+        (1, 'Арманова Айгерим', 'operator', 'working', 5, 9001),
+        (2, 'Бекова Дана', 'operator', 'working', 5, 9002),
+        (3, 'Ветров Илья', 'trainee', 'working', 5, NULL),
+        (4, 'Глава Отдела', 'sv', 'working', 5, 9004),
+        (5, 'Не Вступивший', 'operator', 'working', 5, 9005),
+        (6, 'Уволенный Сотрудник', 'operator', 'fired', 5, 9006),
+        (7, 'Отпуск Безсодержания', 'operator', 'bs', 5, NULL),
+        (8, 'Продажник Один', 'operator', 'working', 6, NULL),
+        (9, 'Супер Админ', 'super_admin', 'working', NULL, NULL),
+        (10, 'Закрытый Отдел', 'operator', 'working', 7, NULL);
+'''
+
+
+class _Db:
+    """Тот же контракт, что Database._get_cursor: коммит по выходу, откат по исключению."""
+
+    def __init__(self, name):
+        self.name = name
+
+    def connect(self):
+        import psycopg2
+        conn = psycopg2.connect(host='127.0.0.1', port=int(PORT), user='postgres', dbname='postgres',
+                                connect_timeout=3)
+        with conn.cursor() as cur:
+            cur.execute('SET search_path TO ' + self.name)
+            cur.execute("SET statement_timeout TO '10s'")
+        conn.commit()
+        return conn
+
+    @contextlib.contextmanager
+    def _get_cursor(self):
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            yield cur
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+            conn.close()
+
+
+@pytest.fixture
+def db():
+    name = 't_secret_santa_' + uuid.uuid4().hex
+    base = _Db(name)
+    admin = base.connect()
+    try:
+        with admin.cursor() as cur:
+            cur.execute('CREATE SCHEMA ' + name)
+            cur.execute('SET search_path TO ' + name)
+            cur.execute(BASE_DDL)
+            schema.init_secret_santa_schema(cur)
+            schema.init_secret_santa_schema(cur)              # повторный старт — без ошибок
+            cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 5), (%s, 7)',
+                        (SEASON, SEASON))
+        admin.commit()
+    except Exception:
+        admin.rollback()
+        admin.close()
+        raise
+    try:
+        yield base
+    finally:
+        with admin.cursor() as cur:
+            cur.execute('DROP SCHEMA ' + name + ' CASCADE')
+        admin.commit()
+        admin.close()
+
+
+def _ctx(db, user_id):
+    with db._get_cursor() as cur:
+        return queries.load_context(cur, user_id, SEASON)
+
+
+def _schedule(db, department_id=5, actor=4, **days):
+    with db._get_cursor() as cur:
+        queries.save_schedule(cur, SEASON, department_id, {**DAYS, **days}, actor)
+
+
+def _join(db, *uids):
+    for uid in uids:
+        with db._get_cursor() as cur:
+            service.join(cur, _ctx(db, uid), season=SEASON, today=TODAY, wish='Пожелание %d' % uid,
+                         signature_json=SIGNATURE)
+
+
+def _draw(db, uid, seed=0, replace=False):
+    with db._get_cursor() as cur:
+        return service.draw(cur, _ctx(db, uid), season=SEASON, today=DRAW_DAY, replace=replace,
+                            rng=random.Random(seed))
+
+
+def test_schema_ready_and_context(db):
+    with db._get_cursor() as cur:
+        assert schema.schema_is_ready(cur)
+    me = _ctx(db, 1)
+    assert me['department_enabled'] is True and me['status'] == 'working'
+    head = _ctx(db, 4)
+    assert head['headed_department_ids'] == [5] and head['headed_enabled_ids'] == [5]
+    assert _ctx(db, 8)['department_enabled'] is False
+    assert _ctx(db, 9)['department_id'] is None and _ctx(db, 9)['department_enabled'] is False
+    # Отдел выключен в «Отделах» — не играет, даже если остался в настройках игры.
+    assert _ctx(db, 10)['department_enabled'] is False
+    assert _ctx(db, 404) is None
+
+
+def test_join_is_one_transaction_and_wish_is_final(db):
+    _schedule(db)
+    _join(db, 1)
+    with db._get_cursor() as cur:
+        assert queries.get_agreement(cur, SEASON, 1)['signature'] == json.loads(SIGNATURE)
+        assert queries.get_wish(cur, SEASON, 1)['text'] == 'Пожелание 1'
+        assert queries.insert_wish(cur, SEASON, 1, 'Другое') is False             # не перезаписывает
+        assert queries.insert_agreement(cur, SEASON, 1, 5, '[[[0,0],[200,0]]]') is False
+        assert queries.get_wish(cur, SEASON, 1)['text'] == 'Пожелание 1'
+    # Ошибка посреди вступления (пустое пожелание) не оставляет полусоглашения.
+    with pytest.raises(service.SantaError):
+        with db._get_cursor() as cur:
+            service.join(cur, _ctx(db, 2), season=SEASON, today=TODAY, wish='   ', signature_json=SIGNATURE)
+    with db._get_cursor() as cur:
+        assert queries.get_agreement(cur, SEASON, 2) is None
+
+
+def test_members_are_joined_or_not(db):
+    _schedule(db)
+    _join(db, 1, 2)
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO secret_santa_wishes (season, user_id, wish) VALUES (%s, 3, 'без подписи')",
+                    (SEASON,))
+        members = queries.load_members(cur, SEASON, 5)
+    assert sorted(members) == [1, 2, 3, 4, 5]                 # уволенного и «Б/С» нет
+    assert [uid for uid in sorted(members) if members[uid]['joined']] == [1, 2]
+    assert members[1]['key'] == rules.person_key('Арманова Айгерим')
+
+
+def test_whole_department_draws_a_cycle(db):
+    _schedule(db)
+    order = [3, 1, 4, 2]
+    _join(db, *order)
+    for seed, uid in enumerate(order):
+        assert _draw(db, uid, seed)['drawn']
+    with db._get_cursor() as cur:
+        pairs = queries.load_pairs(cur, SEASON, 5)
+        overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
+        screen = service.screen(cur, _ctx(db, 1), season=SEASON, today=DRAW_DAY,
+                                now=queries.now_almaty())
+    assert sorted(g for g, _r in pairs) == [1, 2, 3, 4]
+    assert sorted(r for _g, r in pairs) == [1, 2, 3, 4]      # 5 не вступил — его имя не выпало
+    assert all(g != r for g, r in pairs)
+    row = overview[5]
+    assert (row['enabled'], row['people'], row['joined'], row['drawn']) == (True, 5, 4, 4)
+    assert row['schedule']['draw_from'] == DRAW_DAY and row['head_name'] == 'Глава Отдела'
+    assert overview[6]['enabled'] is False and overview[6]['schedule'] is None and 7 not in overview
+    receiver = screen['pair']['receiver']
+    assert screen['pair']['state'] == 'active' and receiver['wish'] == 'Пожелание %d' % receiver['id']
+    with db._get_cursor() as cur:
+        only = queries.settings_overview(cur, SEASON, [5])
+    assert [r['id'] for r in only] == [5]
+
+
+def test_constraints_hold_without_the_code(db):
+    import psycopg2
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+    for args in ((SEASON, 5, 3, 2), (SEASON, 5, 1, 3), (SEASON, 5, 3, 3)):   # второй Санта / второй подарок / сам себе
+        with pytest.raises(psycopg2.IntegrityError):
+            with db._get_cursor() as cur:
+                queries.insert_pair(cur, *args)
+    with pytest.raises(psycopg2.IntegrityError):
+        with db._get_cursor() as cur:
+            queries.insert_wish(cur, SEASON, 1, 'я' * (rules.WISH_MAX_LENGTH + 1))
+    with pytest.raises(psycopg2.IntegrityError):
+        with db._get_cursor() as cur:
+            queries.insert_agreement(cur, SEASON, 1, 5, 'x' * 60001)
+    with pytest.raises(psycopg2.IntegrityError):                              # порядок дат держит CHECK
+        _schedule(db, draw_from=DAYS['wish_deadline'])
+
+
+def test_schedule_and_announcement_marks(db):
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        assert queries.get_schedule(cur, SEASON, 5)['set_by_name'] == 'Глава Отдела'
+        assert queries.claim_draw_announcements(cur, SEASON, date(2026, 12, 14)) == []
+        claimed = queries.claim_draw_announcements(cur, SEASON, DRAW_DAY)
+        assert [c['department_id'] for c in claimed] == [5]
+        recipients = queries.draw_announcement_recipients(cur, SEASON, [5])
+    assert [(r['user_id'], r['telegram_id']) for r in recipients] == [(1, 9001), (2, 9002)]   # у 3 нет бота
+    with db._get_cursor() as cur:
+        assert queries.claim_draw_announcements(cur, SEASON, DRAW_DAY) == []              # одно на отдел
+    _schedule(db, gift_day=date(2026, 12, 27))                                            # день подарков — не сброс
+    with db._get_cursor() as cur:
+        assert queries.claim_draw_announcements(cur, SEASON, DRAW_DAY) == []
+    _schedule(db, draw_from=date(2026, 12, 16))                                           # перенос жеребьёвки — сброс
+    with db._get_cursor() as cur:
+        assert [c['department_id'] for c in queries.claim_draw_announcements(cur, SEASON, date(2026, 12, 16))] == [5]
+
+
+def test_announce_draws_sends_once(db):
+    _schedule(db)
+    _join(db, 1, 2)
+    sent = []
+    from datetime import datetime
+    assert notify.announce_draws(db, lambda chat, text: sent.append(chat), now=datetime(2026, 12, 15, 10, 30)) == (1, 2)
+    assert sorted(sent) == [9001, 9002]
+    assert notify.announce_draws(db, lambda chat, text: sent.append(chat), now=datetime(2026, 12, 15, 11, 0)) == (0, 0)
+
+
+def test_reminder_state_and_bell_moment(db):
+    from datetime import datetime
+    _schedule(db)
+    _join(db, 1, 2)
+
+    def next_moment(cur, user_id, now):
+        cur.execute('SELECT MIN(moment) FROM (%s) AS m(moment)' % queries.next_draw_day_sql(),
+                    {'user_id': user_id, 'now': now, 'santa_season': SEASON})
+        return cur.fetchone()[0]
+
+    with db._get_cursor() as cur:
+        state = queries.draw_reminder_state(cur, SEASON, 1)
+        assert (state['draw_from'], state['drawn'], state['department_name']) == (DRAW_DAY, False, 'СЗоВ')
+        assert queries.draw_reminder_state(cur, SEASON, 3) is None                # не вступил
+        assert service.bell_reminder(cur, 1, today=DRAW_DAY)['draw_from'] == DRAW_DAY
+        assert service.bell_reminder(cur, 1, today=date(2026, 12, 14)) is None
+        assert next_moment(cur, 1, datetime(2026, 12, 14, 23, 0)) == datetime(2026, 12, 15, 0, 0)
+        assert next_moment(cur, 1, datetime(2026, 12, 15, 0, 1)) is None
+        assert next_moment(cur, 3, datetime(2026, 12, 14, 23, 0)) is None         # не вступил
+    _draw(db, 1)
+    with db._get_cursor() as cur:
+        assert queries.draw_reminder_state(cur, SEASON, 1)['drawn'] is True
+        assert service.bell_reminder(cur, 1, today=DRAW_DAY) is None
+
+
+def test_bell_triggers_wake_the_right_people(db):
+    _schedule(db)
+    _join(db, 1, 2)
+    listener = db.connect()
+    listener.autocommit = True
+    try:
+        with listener.cursor() as cur:
+            cur.execute('LISTEN bell_events')
+
+        def payloads():
+            out = []
+            while select.select([listener], [], [], 2) != ([], [], []):
+                listener.poll()
+                while listener.notifies:
+                    out.append(json.loads(listener.notifies.pop(0).payload))
+                if out:
+                    break
+            return out
+
+        _draw(db, 1)
+        got = payloads()
+        assert got and got[0]['u'] == [1]                                        # колокол дарящего
+        _schedule(db, gift_day=date(2026, 12, 26))
+        got = payloads()
+        assert got and sorted(got[0]['u']) == [1, 2, 3, 4, 5, 6, 7]              # все сотрудники отдела
+    finally:
+        listener.close()
+
+
+def test_department_toggle(db):
+    with db._get_cursor() as cur:
+        queries.set_department_enabled(cur, SEASON, 6, True, 9)
+        queries.set_department_enabled(cur, SEASON, 6, True, 9)   # повтор — без ошибки
+        assert queries.department_enabled(cur, SEASON, 6)
+    assert _ctx(db, 8)['department_enabled'] is True
+    with db._get_cursor() as cur:
+        queries.set_department_enabled(cur, SEASON, 6, False, 9)
+        assert not queries.department_enabled(cur, SEASON, 6)
+    assert _ctx(db, 8)['department_enabled'] is False
+
+
+def test_simultaneous_draws_never_share_a_receiver(db):
+    """Двое тянут в одну секунду: замок отдела ставит их в очередь."""
+    _schedule(db)
+    _join(db, 1, 2, 3, 4)
+    for round_ in range(12):
+        with db._get_cursor() as cur:
+            cur.execute('DELETE FROM secret_santa_pairs')
+        barrier = threading.Barrier(4)
+        errors = []
+
+        def press(uid, seed):
+            try:
+                me = _ctx(db, uid)
+                barrier.wait(timeout=5)
+                with db._get_cursor() as cur:
+                    service.draw(cur, me, season=SEASON, today=DRAW_DAY, rng=random.Random(seed))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(repr(exc))
+
+        threads = [threading.Thread(target=press, args=(uid, round_ * 10 + uid)) for uid in (1, 2, 3, 4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=20)
+        assert not errors, errors
+        with db._get_cursor() as cur:
+            pairs = queries.load_pairs(cur, SEASON, 5)
+        assert sorted(r for _g, r in pairs) == [1, 2, 3, 4], (round_, pairs)
+
+
+def test_cleanup_in_old_department_keeps_fresh_pair_in_new(db):
+    """Гонка из разбора 24.11: чистка пар старого отдела не трогает свежую пару
+    переведённого человека в новом отделе (там свой замок)."""
+    _schedule(db)
+    _schedule(db, department_id=6)
+    with db._get_cursor() as cur:
+        cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 6)', (SEASON,))
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) "
+                    "VALUES (11, 'Продажник Два', 'operator', 'working', 6)")
+    _join(db, 1, 2, 11)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        cur.execute('UPDATE users SET department_id = 6 WHERE id = 1')
+    conn = db.connect()
+    try:
+        old = conn.cursor()
+        queries.lock_department(old, 5)
+        members = queries.load_members(old, SEASON, 5)
+        pairs = queries.load_pairs(old, SEASON, 5)
+        _draw(db, 1, seed=1)                                    # перевели — тянет в новом отделе
+        queries.delete_pairs_of_givers(old, SEASON, 5, [g for g, _r in pairs if g not in members])
+        conn.commit()
+    finally:
+        conn.close()
+    with db._get_cursor() as cur:
+        own = queries.own_pair(cur, SEASON, 1)
+    assert own is not None and own['department_id'] == 6
+
+
+def test_fired_giver_pair_is_cleaned_at_next_draw(db):
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 2, 1)
+        cur.execute("UPDATE users SET status = 'fired' WHERE id = 2")
+    _draw(db, 3)
+    with db._get_cursor() as cur:
+        assert queries.own_pair(cur, SEASON, 2) is None
+
+
+def test_department_people_marks_on_real_sql(db):
+    """Учёт сотрудников на настоящем SQL: кто в списке и какие у него отметки.
+    Пожелания, подписи и пары — только флагами."""
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        queries.insert_pair(cur, SEASON, 5, 2, 6)          # подопечный уволен — тянуть заново
+        queries.insert_pair(cur, SEASON, 5, 7, 3)          # дарящий в «Б/С» — Санта не засчитан
+    with db._get_cursor() as cur:
+        data = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5)
+        people = {p['id']: p for p in data['people']}
+        assert set(people) == {1, 2, 3, 4, 5}               # уволенный и «Б/С» не в списке
+        assert [p['name'] for p in data['people']] == sorted(p['name'] for p in data['people'])
+        assert people[1]['joined'] and people[1]['pair'] == 'active' and not people[1]['has_santa']
+        assert people[2]['pair'] == 'gone' and people[2]['has_santa']
+        assert people[3]['joined'] and people[3]['pair'] == 'none' and not people[3]['has_santa']
+        assert not people[4]['joined'] and people[4]['joined_at'] is None
+        assert data['counts'] == {'people': 5, 'joined': 3, 'drawn': 1, 'with_santa': 1}
+        assert 'Пожелание' not in repr(data) and 'signature' not in repr(data)
+        with pytest.raises(service.SantaError):
+            service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=7)   # отдел закрыт
+        with pytest.raises(service.SantaError):
+            service.department_people(cur, _ctx(db, 1), season=SEASON, department_id=5)   # рядовой

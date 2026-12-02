@@ -1,0 +1,1481 @@
+# -*- coding: utf-8 -*-
+"""«Тайный Санта»: правила, жеребьёвка, права, ручки и проводка раздела.
+
+Что сторожится:
+  * имя тянется только из своего отдела, не своё и не своей второй учётки;
+  * жеребьёвка по одному замыкается в цепочку при любом порядке прихода людей
+    (симуляция тысяч порядков, и с дублем учётки);
+  * ушедший из игры дарящий освобождает своего подопечного; ушедший
+    подопечный — повод вытянуть другое имя, а не молчаливая подмена;
+  * повторное «Вытянуть имя» не тянет второй раз;
+  * ошибка жеребьёвки откатывает всё, что успели записать (GC пар);
+  * пожелание: чистка совпадает с фронтом на общих примерах, предел один;
+  * ход игры 02.12.2026: сроки главы и стадия по ним; вступление — подпись
+    условий и пожелание одной транзакцией, пожелание потом не меняется; после
+    срока вступить нельзя; тянут и выпадают только вступившие и только с дня
+    жеребьёвки; в этот день — строка колокола и сообщение бота (одно на отдел);
+  * отделы включает только супер-админ, сроки ставит глава своего отдела,
+    пар не видит никто;
+  * раздел подключён: схема, Blueprint, флаг профиля, пункт меню, колокол,
+    фоновое задание и гарды.
+
+SQL исполняется в tests/test_secret_santa_postgres.py (нужен локальный Postgres).
+"""
+
+import copy
+import json
+import random
+import re
+import struct
+import sys
+import unittest
+from contextlib import contextmanager
+from datetime import date, datetime
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+try:
+    from flask import Flask
+except ImportError:  # pragma: no cover
+    Flask = None
+
+from secret_santa import access, queries, routes, rules, schema, service  # noqa: E402
+from tests import source_cache  # noqa: E402
+
+APP_JSX = ROOT / 'src' / 'App.jsx'
+MODEL_JS = ROOT / 'src' / 'components' / 'secret_santa' / 'santaModel.js'
+SCENE_JS = ROOT / 'src' / 'components' / 'secret_santa' / 'santaScene.js'
+BLENDER_PY = ROOT / 'scripts' / 'secret_santa' / 'santa_models.py'
+MODELS_DIR = ROOT / 'public' / 'models' / 'secret-santa'
+FIXTURE = ROOT / 'tests' / 'fixtures' / 'secret_santa_wishes.json'
+DATABASE_PY = source_cache.database_flat_path()
+BOT_PY = source_cache.monolith_flat_path()
+
+SEASON = 2026
+
+
+def _read(path):
+    return Path(path).read_text(encoding='utf-8-sig')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Правила
+# ─────────────────────────────────────────────────────────────────────────────
+
+class SeasonTests(unittest.TestCase):
+    def test_january_belongs_to_previous_season(self):
+        self.assertEqual(rules.season_for(date(2026, 11, 24)), 2026)
+        self.assertEqual(rules.season_for(date(2026, 12, 31)), 2026)
+        self.assertEqual(rules.season_for(date(2027, 1, 20)), 2026)
+        self.assertEqual(rules.season_for(date(2027, 2, 1)), 2027)
+
+    def test_new_year_follows_season(self):
+        self.assertEqual(rules.new_year_of(2026), 2027)
+
+
+class WishTests(unittest.TestCase):
+    def test_shared_examples_match_frontend(self):
+        data = json.loads(_read(FIXTURE))
+        for text, expected in data['clean']:
+            self.assertEqual(rules.clean_wish(text), expected, ascii(text))
+        for text, length in data['length']:
+            self.assertEqual(len(rules.clean_wish(text)), length)
+
+    def test_validate_rejects_empty_and_long(self):
+        with self.assertRaises(rules.WishError) as empty:
+            rules.validate_wish('  \n ')
+        self.assertEqual(empty.exception.code, 'SANTA_WISH_EMPTY')
+        with self.assertRaises(rules.WishError) as long_:
+            rules.validate_wish('я' * (rules.WISH_MAX_LENGTH + 1))
+        self.assertEqual(long_.exception.code, 'SANTA_WISH_TOO_LONG')
+        self.assertEqual(rules.validate_wish('  Книга '), 'Книга')
+        self.assertEqual(len(rules.validate_wish('я' * rules.WISH_MAX_LENGTH)), rules.WISH_MAX_LENGTH)
+
+    def test_limit_is_one_number_in_python_js_and_ddl(self):
+        js = re.search(r'export const WISH_MAX_LENGTH = (\d+);', _read(MODEL_JS))
+        self.assertEqual(int(js.group(1)), rules.WISH_MAX_LENGTH)
+        ddl = '\n'.join(schema._STATEMENTS)
+        self.assertIn('char_length(wish) BETWEEN 1 AND %d' % rules.WISH_MAX_LENGTH, ddl)
+
+    def test_playing_statuses(self):
+        for status in ('working', 'sick_leave', 'annual_leave', ' Working '):
+            self.assertTrue(rules.is_playing_status(status), status)
+        for status in ('fired', 'dismissal', 'bs', 'unpaid_leave', None, ''):
+            self.assertFalse(rules.is_playing_status(status), status)
+
+    def test_person_key_ignores_case_yo_and_spaces(self):
+        self.assertEqual(rules.person_key('  Ёлкина   Анна '), rules.person_key('елкина анна'))
+        self.assertNotEqual(rules.person_key('Анна Иванова'), rules.person_key('Анна Петрова'))
+
+
+def _members(n, dup=()):
+    members = {i: {'id': i, 'name': 'Сотрудник %d' % i, 'key': 'k%d' % i, 'joined': True}
+               for i in range(1, n + 1)}
+    for a, b in dup:
+        members[b]['key'] = members[a]['key']
+    return members
+
+
+def _draw_one(members, pairs, giver, rng):
+    candidates, left, received = service.draw_inputs(members, pairs)
+    return rules.choose_receiver(giver_id=giver, giver_key=members[giver]['key'], candidates=candidates,
+                                 givers_left=left, received=received, rng=rng)
+
+
+class ChooseReceiverTests(unittest.TestCase):
+    def _play(self, members, order, rng, pairs=None):
+        """Тянут по очереди order; pairs — уже вытянутые (продолжаем их)."""
+        pairs = list(pairs or [])
+        for giver in order:
+            receiver = _draw_one(members, pairs, giver, rng)
+            if receiver is None:
+                return None
+            self.assertNotEqual(receiver, giver)
+            self.assertNotEqual(members[receiver]['key'], members[giver]['key'])
+            self.assertNotIn(receiver, [r for _g, r in pairs])
+            pairs.append((giver, receiver))
+        return pairs
+
+    def test_chain_always_closes_for_any_arrival_order(self):
+        for n in range(2, 11):
+            for seed in range(400):
+                rng = random.Random(seed * 31 + n)
+                members = _members(n)
+                order = list(members)
+                rng.shuffle(order)
+                pairs = self._play(members, order, rng)
+                self.assertIsNotNone(pairs, 'тупик: n=%d seed=%d' % (n, seed))
+                self.assertEqual(sorted(r for _g, r in pairs), sorted(members))
+
+    def test_second_account_of_the_same_person_is_never_drawn(self):
+        for n in range(4, 10):
+            for seed in range(300):
+                rng = random.Random(seed + 1000 * n)
+                members = _members(n, dup=[(1, 2)])
+                order = list(members)
+                rng.shuffle(order)
+                pairs = self._play(members, order, rng)
+                self.assertIsNotNone(pairs, 'тупик с дублем: n=%d seed=%d' % (n, seed))
+
+    def test_two_duplicate_people(self):
+        for seed in range(300):
+            rng = random.Random(seed)
+            members = _members(7, dup=[(1, 2), (3, 4)])
+            order = list(members)
+            rng.shuffle(order)
+            self.assertIsNotNone(self._play(members, order, rng), seed)
+
+    def test_two_people_give_to_each_other(self):
+        members = _members(2)
+        pairs = self._play(members, [2, 1], random.Random(1))
+        self.assertEqual(sorted(pairs), [(1, 2), (2, 1)])
+
+    def test_redraw_after_departed_receiver_never_dead_ends(self):
+        """Подопечный ушёл; коллеги тянут, потом дарящий тянет другое имя — тупика нет."""
+        for seed in range(500):
+            rng = random.Random(seed)
+            members = _members(3)
+            pairs = [(1, 4)]                                    # 4 ушёл из отдела
+            for giver in (2, 3):
+                receiver = _draw_one(members, pairs, giver, rng)
+                self.assertIsNotNone(receiver, seed)
+                pairs.append((giver, receiver))
+            pairs = [p for p in pairs if p[0] != 1]             # как service.draw при replace
+            self.assertIsNotNone(_draw_one(members, pairs, 1, rng), 'тупик replace: seed=%d' % seed)
+
+    def test_redraw_any_order_with_departed_receivers(self):
+        for n in range(3, 9):
+            for seed in range(200):
+                rng = random.Random(seed * 7 + n)
+                members = _members(n)
+                order = list(members)
+                rng.shuffle(order)
+                first = order[0]
+                pairs = [(first, 999)]                          # подопечный 999 ушёл
+                for giver in order[1:] + [first]:
+                    if giver == first:
+                        pairs = [p for p in pairs if p[0] != first]
+                    receiver = _draw_one(members, pairs, giver, rng)
+                    self.assertIsNotNone(receiver, 'n=%d seed=%d giver=%d' % (n, seed, giver))
+                    pairs.append((giver, receiver))
+
+    def test_alone_draws_nobody(self):
+        self.assertIsNone(_draw_one(_members(1), [], 1, random.Random(0)))
+
+    def test_late_joiner_continues_the_chain_while_names_are_left(self):
+        for seed in range(300):
+            rng = random.Random(seed)
+            members = _members(6)
+            pairs = self._play(members, [1, 2, 3], rng)
+            members[7] = {'id': 7, 'name': 'Новенький', 'key': 'k7', 'joined': True}
+            pairs = self._play(members, [4, 7, 5, 6], rng, pairs)
+            self.assertIsNotNone(pairs, seed)
+            self.assertEqual(sorted(r for _g, r in pairs), sorted(members))
+
+    def test_late_joiner_after_everyone_drew_has_nobody(self):
+        rng = random.Random(3)
+        members = _members(4)
+        pairs = self._play(members, [1, 2, 3, 4], rng)
+        self.assertIsNotNone(pairs)
+        members[5] = {'id': 5, 'name': 'Поздний', 'key': 'k5', 'joined': True}
+        self.assertIsNone(_draw_one(members, pairs, 5, rng))
+
+    def test_departed_giver_frees_the_receiver(self):
+        members = _members(4)
+        pairs = [(1, 2)]
+        del members[1]                      # дарящий уволился
+        candidates, left, received = service.draw_inputs(members, pairs)
+        self.assertNotIn(2, received)
+        self.assertNotIn(1, candidates)
+
+    def test_not_joined_member_is_not_drawn(self):
+        members = _members(3)
+        members[3]['joined'] = False        # не принял условия до срока — не в игре
+        for seed in range(50):
+            self.assertEqual(_draw_one(members, [], 1, random.Random(seed)), 2)
+        candidates, left, _received = service.draw_inputs(members, [])
+        self.assertNotIn(3, candidates)
+        self.assertNotIn(3, left)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сроки и подпись (владелец 02.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+DEADLINE, DRAW_DAY, GIFT_DAY = date(2026, 12, 10), date(2026, 12, 15), date(2026, 12, 25)
+TODAY = date(2026, 12, 2)
+SCHEDULE = {'wish_deadline': DEADLINE, 'draw_from': DRAW_DAY, 'gift_day': GIFT_DAY}
+SIGNATURE = '[[[100,150],[300,160],[500,140]]]'
+
+
+def _iso(day):
+    return day.isoformat()
+
+
+class ScheduleTests(unittest.TestCase):
+    def test_phase_by_days_inclusive(self):
+        self.assertEqual(rules.phase_of(None, TODAY), rules.PHASE_UNSCHEDULED)
+        self.assertEqual(rules.phase_of(SCHEDULE, TODAY), rules.PHASE_REGISTRATION)
+        self.assertEqual(rules.phase_of(SCHEDULE, DEADLINE), rules.PHASE_REGISTRATION)     # срок — включительно
+        self.assertEqual(rules.phase_of(SCHEDULE, date(2026, 12, 11)), rules.PHASE_WAITING)
+        self.assertEqual(rules.phase_of(SCHEDULE, date(2026, 12, 14)), rules.PHASE_WAITING)
+        self.assertEqual(rules.phase_of(SCHEDULE, DRAW_DAY), rules.PHASE_DRAW)
+        self.assertEqual(rules.phase_of(SCHEDULE, date(2027, 1, 5)), rules.PHASE_DRAW)   # опоздавший всё равно тянет
+        self.assertTrue(rules.can_join(None, TODAY))
+        self.assertTrue(rules.can_join(SCHEDULE, DEADLINE))
+        self.assertFalse(rules.can_join(SCHEDULE, date(2026, 12, 11)))
+        self.assertEqual(rules.season_last_day(2026), date(2027, 1, 31))
+
+    def _check(self, raw, code, **kwargs):
+        with self.assertRaises(rules.ScheduleError) as error:
+            rules.validate_schedule(raw, today=TODAY, season=SEASON, **kwargs)
+        self.assertEqual(error.exception.code, code)
+        return error.exception.message
+
+    def test_validate_schedule(self):
+        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
+        self.assertEqual(rules.validate_schedule(raw, today=TODAY, season=SEASON), SCHEDULE)
+        for field in rules.SCHEDULE_FIELDS:
+            for bad in (None, '', '10.12.2026', '2026-13-01', 20261210, ['2026-12-10']):
+                self._check({**raw, field: bad}, 'SANTA_DATES_REQUIRED')
+        self._check(None, 'SANTA_DATES_REQUIRED')
+        self._check({**raw, 'draw_from': raw['wish_deadline']}, 'SANTA_DATES_ORDER')    # жеребьёвка — после приёма
+        self._check({**raw, 'gift_day': '2026-12-14'}, 'SANTA_DATES_ORDER')
+        self.assertIn('31.01.2027', self._check({**raw, 'gift_day': '2027-02-01'}, 'SANTA_DATES_SEASON'))
+        self._check({**raw, 'wish_deadline': '2026-12-01'}, 'SANTA_DATES_PAST')
+        # День подарков может совпасть с днём жеребьёвки.
+        same = {**raw, 'gift_day': raw['draw_from']}
+        self.assertEqual(rules.validate_schedule(same, today=TODAY, season=SEASON)['gift_day'], DRAW_DAY)
+
+    def test_unchanged_past_date_is_fine_changed_is_not(self):
+        current = {'wish_deadline': date(2026, 11, 30), 'draw_from': date(2026, 12, 1), 'gift_day': GIFT_DAY}
+        raw = {'wish_deadline': '2026-11-30', 'draw_from': '2026-12-01', 'gift_day': '2026-12-28'}
+        days = rules.validate_schedule(raw, today=TODAY, season=SEASON, current=current)
+        self.assertEqual(days['gift_day'], date(2026, 12, 28))
+        self._check({**raw, 'draw_from': '2026-11-30T00:00'}, 'SANTA_DATES_REQUIRED', current=current)
+        self._check({**raw, 'wish_deadline': '2026-11-29'}, 'SANTA_DATES_PAST', current=current)
+
+    def test_locked_after_first_pair(self):
+        current = dict(SCHEDULE)
+        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
+        moved = {**raw, 'draw_from': '2026-12-16'}
+        self._check(moved, 'SANTA_DATES_LOCKED', current=current, locked=True)
+        self._check({**raw, 'wish_deadline': '2026-12-09'}, 'SANTA_DATES_LOCKED', current=current, locked=True)
+        gift = {**raw, 'gift_day': '2026-12-27'}
+        self.assertEqual(rules.validate_schedule(gift, today=TODAY, season=SEASON, current=current,
+                                                 locked=True)['gift_day'], date(2026, 12, 27))
+
+
+class SignatureTests(unittest.TestCase):
+    def test_valid_signature_is_compact_json(self):
+        stroke = [[100.4, 150], [200, 160.6], [320, 140]]
+        out = rules.validate_signature([stroke, [[400, 100], [480, 120]]])
+        self.assertEqual(json.loads(out), [[[100, 150], [200, 161], [320, 140]], [[400, 100], [480, 120]]])
+        self.assertNotIn(' ', out)
+
+    def _check(self, value, code):
+        with self.assertRaises(rules.AgreementError) as error:
+            rules.validate_signature(value)
+        self.assertEqual(error.exception.code, code)
+
+    def test_rejects_empty_dots_and_garbage(self):
+        for value in (None, [], 'M0 0 L10 10', {'strokes': []}):
+            self._check(value, 'SANTA_SIGNATURE_REQUIRED')
+        self._check([[[10, 10]]], 'SANTA_SIGNATURE_REQUIRED')                    # точка
+        self._check([[[10, 10], [40, 10]]], 'SANTA_SIGNATURE_REQUIRED')          # короче 80
+        for bad in ([[]], [[[1, 2, 3]]], [[['1', 2], [100, 2]]], [[[True, 2], [100, 2]]],
+                    [[[1001, 2], [100, 2]]], [[[-1, 2], [100, 2]]], [[[1, 301], [100, 2]]],
+                    [[[float('nan'), 2], [100, 2]]], [[1, 2]]):
+            self._check(bad, 'SANTA_SIGNATURE_INVALID')
+
+    def test_limits(self):
+        many = [[[0, 0], [100, 0]] for _ in range(rules.SIGNATURE_MAX_STROKES + 1)]
+        self._check(many, 'SANTA_SIGNATURE_TOO_LONG')
+        long_stroke = [[[i % 1000, (i // 1000) % 300] for i in range(rules.SIGNATURE_MAX_POINTS + 1)]]
+        self._check(long_stroke, 'SANTA_SIGNATURE_TOO_LONG')
+
+    def test_limits_match_frontend_and_ddl(self):
+        model = _read(MODEL_JS)
+        for name in ('SIGNATURE_WIDTH', 'SIGNATURE_HEIGHT', 'SIGNATURE_MIN_LENGTH', 'SIGNATURE_MAX_STROKES',
+                     'SIGNATURE_MAX_POINTS'):
+            js = re.search(r'export const %s = (\d+);' % name, model)
+            self.assertEqual(int(js.group(1)), getattr(rules, name), name)
+        # Самая длинная допустимая подпись влезает в CHECK колонки.
+        worst = json.dumps([[[1000, 300]] * rules.SIGNATURE_MAX_POINTS], separators=(',', ':'))
+        ddl = '\n'.join(schema._STATEMENTS)
+        limit = int(re.search(r'char_length\(signature\) BETWEEN 2 AND (\d+)', ddl).group(1))
+        self.assertLess(len(worst), limit)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Права
+# ─────────────────────────────────────────────────────────────────────────────
+
+def ctx(user_id=10, role='operator', status='working', department_id=5, enabled=True, headed=(), headed_enabled=()):
+    return {
+        'user_id': user_id, 'name': 'Сотрудник %d' % user_id, 'role': role, 'status': status,
+        'department_id': department_id, 'department_name': 'Отдел %s' % department_id,
+        'department_enabled': enabled, 'headed_department_ids': list(headed),
+        'headed_enabled_ids': list(headed_enabled),
+    }
+
+
+class AccessTests(unittest.TestCase):
+    def test_department_in_game_plays_whole(self):
+        """«Могут участвовать все сотрудники отдела вне зависимости от должности»."""
+        for role in ('operator', 'trainee', 'sv', 'trainer', 'hr_manager', 'accounting_manager', 'admin',
+                     'super_admin'):
+            self.assertTrue(access.plays(ctx(role=role)), role)
+        self.assertTrue(access.plays(ctx(headed=(5,), headed_enabled=(5,))))      # глава тоже играет
+
+    def test_not_in_game(self):
+        self.assertFalse(access.plays(ctx(enabled=False)))
+        self.assertFalse(access.plays(ctx(department_id=None)))
+        self.assertFalse(access.plays(ctx(status='fired')))
+        self.assertFalse(access.plays(ctx(status='bs')))
+        self.assertFalse(access.can_open_section(ctx(enabled=False)))
+
+    def test_only_super_admin_enables_departments(self):
+        self.assertTrue(access.can_manage(ctx(role='super_admin', enabled=False)))
+        self.assertFalse(access.can_manage(ctx(role='admin', enabled=False)))
+        self.assertFalse(access.can_manage(ctx(role='sv')))
+        self.assertTrue(access.can_open_section(ctx(role='super_admin', enabled=False, department_id=None)))
+
+    def test_head_schedules_own_department_in_game(self):
+        head = ctx(role='sv', headed=(5, 6), headed_enabled=(5,))
+        self.assertTrue(access.can_schedule(head, 5))
+        self.assertFalse(access.can_schedule(head, 6))                        # отдел не в игре
+        self.assertFalse(access.can_schedule(head, 7))
+        self.assertFalse(access.can_schedule(ctx(), 5))                       # рядовой
+        self.assertTrue(access.can_schedule(ctx(role='super_admin'), 7))
+        self.assertFalse(access.can_schedule(ctx(role='super_admin'), None))
+        # Глава отдела в игре видит раздел, даже если его собственный отдел не играет.
+        outside = ctx(role='sv', department_id=8, enabled=False, headed=(5,), headed_enabled=(5,))
+        self.assertTrue(access.can_open_section(outside))
+        self.assertFalse(access.plays(outside))
+
+    def test_capabilities(self):
+        caps = access.capabilities(ctx(enabled=False))
+        self.assertEqual(caps, {'can_open': False, 'plays': False, 'can_manage': False, 'can_settings': False,
+                                'scheduled_department_ids': []})
+        caps = access.capabilities(ctx(role='super_admin'))
+        self.assertEqual((caps['plays'], caps['can_manage'], caps['can_settings']), (True, True, True))
+        caps = access.capabilities(ctx(role='sv', headed=(5,), headed_enabled=(5,)))
+        self.assertEqual((caps['plays'], caps['can_manage'], caps['can_settings'], caps['scheduled_department_ids']),
+                         (True, False, True, [5]))
+        self.assertFalse(access.capabilities(ctx())['can_settings'])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сервис на базе в памяти
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeStore:
+    """Таблицы игры в памяти — тот же контракт, что у queries.*."""
+
+    def __init__(self):
+        self.users = {}
+        self.pairs = []            # [season, department, giver, receiver]
+        self.wishes = {}           # (season, user) -> text
+        self.agreements = {}       # (season, user) -> подпись (JSON)
+        self.schedules = {}        # (season, department) -> даты и отметка рассылки
+        self.departments = {5: {'name': 'Отдел 5', 'active': True, 'head': None},
+                            6: {'name': 'Отдел 6', 'active': True, 'head': None}}
+        self.enabled = set()       # (season, department)
+        self.locks = []
+
+    def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
+        self.users[user_id] = {'name': name or 'Сотрудник %d' % user_id, 'status': status,
+                               'department_id': department_id, 'role': role, 'telegram_id': telegram_id}
+
+    def join(self, user_id, wish='Книга', season=SEASON):
+        self.wishes[(season, user_id)] = wish
+        self.agreements[(season, user_id)] = SIGNATURE
+
+    def schedule(self, department_id=5, season=SEASON, **days):
+        row = dict(SCHEDULE)
+        row.update(days)
+        row['notified'] = None
+        self.schedules[(season, department_id)] = row
+
+    def _joined(self, season, user_id):
+        return (season, user_id) in self.wishes and (season, user_id) in self.agreements
+
+    # contract
+    def get_schedule(self, cursor, season, department_id):
+        row = self.schedules.get((season, department_id))
+        if not row:
+            return None
+        return {'wish_deadline': row['wish_deadline'], 'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
+                'set_at': datetime(2026, 12, 1, 9, 0), 'set_by_name': 'Глава'}
+
+    def save_schedule(self, cursor, season, department_id, days, actor_id):
+        old = self.schedules.get((season, department_id))
+        notified = old['notified'] if old and old['draw_from'] == days['draw_from'] else None
+        self.schedules[(season, department_id)] = dict(days, notified=notified)
+
+    def department_has_pairs(self, cursor, season, department_id):
+        return any(s == season and d == department_id for s, d, _g, _r in self.pairs)
+
+    def get_agreement(self, cursor, season, user_id):
+        signature = self.agreements.get((season, user_id))
+        if not signature:
+            return None
+        return {'accepted_at': '2026-12-02T10:00:00', 'signature': json.loads(signature), 'department_id': None}
+
+    def insert_agreement(self, cursor, season, user_id, department_id, signature_json):
+        if (season, user_id) in self.agreements:
+            return False
+        self.agreements[(season, user_id)] = signature_json
+        return True
+
+    def get_wish(self, cursor, season, user_id):
+        text = self.wishes.get((season, user_id))
+        return {'text': text, 'created_at': '2026-12-02T10:00:00'} if text else None
+
+    def insert_wish(self, cursor, season, user_id, text):
+        if (season, user_id) in self.wishes:
+            return False
+        self.wishes[(season, user_id)] = text
+        return True
+
+    def own_pair(self, cursor, season, giver_id):
+        for s, d, g, r in self.pairs:
+            if s == season and g == giver_id:
+                return {'department_id': d, 'receiver_id': r, 'drawn_at': '2026-12-15T10:00:00'}
+        return None
+
+    def load_receiver(self, cursor, season, receiver_id):
+        user = self.users.get(receiver_id)
+        if not user:
+            return None
+        return {'id': receiver_id, 'name': user['name'], 'status': user['status'],
+                'department_id': user['department_id'], 'avatar_bucket': None, 'avatar_blob_path': None,
+                'wish': self.wishes.get((season, receiver_id)), 'wish_created_at': None}
+
+    def load_members(self, cursor, season, department_id):
+        return {uid: {'id': uid, 'name': u['name'], 'key': rules.person_key(u['name']),
+                      'avatar_bucket': None, 'avatar_blob_path': None, 'joined': self._joined(season, uid)}
+                for uid, u in sorted(self.users.items())
+                if u['department_id'] == department_id and rules.is_playing_status(u['status'])}
+
+    def load_pairs(self, cursor, season, department_id):
+        return [(g, r) for s, d, g, r in self.pairs if s == season and d == department_id]
+
+    def lock_department(self, cursor, department_id):
+        self.locks.append(department_id)
+
+    def delete_pairs_of_givers(self, cursor, season, department_id, giver_ids):
+        ids = set(giver_ids)
+        before = len(self.pairs)
+        self.pairs = [p for p in self.pairs if not (p[0] == season and p[1] == department_id and p[2] in ids)]
+        return before - len(self.pairs)
+
+    def delete_foreign_pair(self, cursor, season, giver_id, department_id):
+        before = len(self.pairs)
+        self.pairs = [p for p in self.pairs if not (p[0] == season and p[2] == giver_id and p[1] != department_id)]
+        return before - len(self.pairs)
+
+    def insert_pair(self, cursor, season, department_id, giver_id, receiver_id):
+        assert giver_id != receiver_id
+        assert not any(s == season and g == giver_id for s, _d, g, _r in self.pairs), 'PK (season, giver)'
+        assert not any(s == season and d == department_id and r == receiver_id for s, d, _g, r in self.pairs), \
+            'UNIQUE (season, department, receiver)'
+        self.pairs.append([season, department_id, giver_id, receiver_id])
+        return '2026-12-15T10:00:00'
+
+    def department_info(self, cursor, department_id):
+        dep = self.departments.get(department_id)
+        return {'id': department_id, 'name': dep['name'], 'active': dep['active']} if dep else None
+
+    def department_enabled(self, cursor, season, department_id):
+        return (season, department_id) in self.enabled
+
+    def set_department_enabled(self, cursor, season, department_id, enabled, actor_id):
+        if enabled:
+            self.enabled.add((season, department_id))
+        else:
+            self.enabled.discard((season, department_id))
+        return 1
+
+    def settings_overview(self, cursor, season, only_ids=None):
+        rows = []
+        for dep_id, dep in sorted(self.departments.items()):
+            if not dep['active'] or (only_ids is not None and dep_id not in only_ids):
+                continue
+            members = self.load_members(None, season, dep_id)
+            schedule = self.schedules.get((season, dep_id))
+            rows.append({'id': dep_id, 'name': dep['name'], 'head_name': None,
+                         'enabled': (season, dep_id) in self.enabled,
+                         'people': len(members),
+                         'joined': sum(1 for m in members.values() if m['joined']),
+                         'drawn': sum(1 for s, d, g, _r in self.pairs if s == season and d == dep_id and g in members),
+                         'schedule': ({k: schedule[k] for k in rules.SCHEDULE_FIELDS} if schedule else None)})
+        return rows
+
+    def department_people(self, cursor, season, department_id):
+        """Как _PEOPLE_SQL: работающие сотрудники отдела, отметки без пар."""
+        people = []
+        for uid, u in sorted(self.users.items(), key=lambda item: (item[1]['name'], item[0])):
+            if u['department_id'] != department_id or not rules.is_playing_status(u['status']):
+                continue
+            own = next((r for s, d, g, r in self.pairs if s == season and d == department_id and g == uid), None)
+            pair = 'none'
+            if own is not None:
+                receiver = self.users.get(own, {})
+                in_game = receiver.get('department_id') == department_id and rules.is_playing_status(receiver.get('status'))
+                pair = 'active' if in_game else 'gone'
+            has_santa = any(
+                s == season and d == department_id and r == uid
+                and self.users.get(g, {}).get('department_id') == department_id
+                and rules.is_playing_status(self.users.get(g, {}).get('status'))
+                for s, d, g, r in self.pairs)
+            people.append({'id': uid, 'name': u['name'], 'status': u['status'],
+                           'joined': self._joined(season, uid), 'joined_at': None,
+                           'pair': pair, 'drawn_at': None, 'has_santa': has_santa})
+        return people
+
+    def load_context(self, cursor, user_id, season):
+        user = self.users.get(user_id)
+        if not user:
+            return None
+        dept = user['department_id']
+        headed = [d for d, dep in sorted(self.departments.items()) if dep['head'] == user_id and dep['active']]
+        return {'user_id': user_id, 'name': user['name'], 'role': user.get('role', 'operator'),
+                'status': user['status'], 'department_id': dept,
+                'department_name': self.departments.get(dept, {}).get('name'),
+                'department_enabled': dept is not None and (season, dept) in self.enabled,
+                'headed_department_ids': headed,
+                'headed_enabled_ids': [d for d in headed if (season, d) in self.enabled]}
+
+    def draw_reminder_state(self, cursor, season, user_id):
+        user = self.users.get(user_id)
+        if not user or not rules.is_playing_status(user['status']) or not self._joined(season, user_id):
+            return None
+        dept = user['department_id']
+        row = self.schedules.get((season, dept))
+        if (season, dept) not in self.enabled or not row:
+            return None
+        drawn = any(s == season and g == user_id and d == dept for s, d, g, _r in self.pairs)
+        return {'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
+                'department_name': self.departments[dept]['name'], 'drawn': drawn}
+
+    def claim_draw_announcements(self, cursor, season, today):
+        out = []
+        for (s, dept), row in sorted(self.schedules.items()):
+            if s == season and (s, dept) in self.enabled and row['draw_from'] <= today and row['notified'] is None:
+                row['notified'] = today
+                out.append({'department_id': dept, 'department_name': self.departments[dept]['name'],
+                            'gift_day': row['gift_day']})
+        return out
+
+    def draw_announcement_recipients(self, cursor, season, department_ids):
+        return [{'user_id': uid, 'department_id': u['department_id'], 'telegram_id': u['telegram_id']}
+                for uid, u in sorted(self.users.items())
+                if u['department_id'] in department_ids and rules.is_playing_status(u['status'])
+                and u['telegram_id'] is not None and self._joined(season, uid)
+                and not any(s == season and g == uid for s, _d, g, _r in self.pairs)]
+
+    CONTRACT = ('get_schedule', 'save_schedule', 'department_has_pairs', 'get_agreement', 'insert_agreement',
+                'get_wish', 'insert_wish', 'own_pair', 'load_receiver', 'load_members', 'load_pairs',
+                'lock_department', 'delete_pairs_of_givers', 'delete_foreign_pair', 'insert_pair',
+                'department_info', 'department_enabled', 'set_department_enabled', 'settings_overview',
+                'department_people', 'load_context', 'draw_reminder_state', 'claim_draw_announcements',
+                'draw_announcement_recipients')
+
+    @contextmanager
+    def patched(self):
+        with mock.patch.multiple(queries, **{name: getattr(self, name) for name in self.CONTRACT}), \
+                mock.patch.object(schema, 'schema_is_ready', lambda cursor: True):
+            yield self
+
+    def snapshot(self):
+        return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled))
+
+    def restore(self, state):
+        self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled = state
+
+
+class StoreTestCase(unittest.TestCase):
+    """Отдел 5 в игре, четверо сотрудников, сроки: письма до 10.12, жеребьёвка с 15.12."""
+
+    def setUp(self):
+        self.store = FakeStore()
+        for uid in (1, 2, 3, 4):
+            self.store.add(uid)
+        self.store.enabled.add((SEASON, 5))
+        self.store.schedule()
+        self.patch = self.store.patched()
+        self.patch.__enter__()
+
+    def tearDown(self):
+        self.patch.__exit__(None, None, None)
+
+    def me(self, user_id):
+        return self.store.load_context(None, user_id, SEASON)
+
+    def screen(self, user_id, today=TODAY):
+        return service.screen(None, self.me(user_id), season=SEASON, today=today,
+                              now=datetime.combine(today, datetime.min.time()).replace(hour=12))
+
+    def join(self, user_id, wish='Книга', today=TODAY):
+        return service.join(None, self.me(user_id), season=SEASON, today=today, wish=wish, signature_json=SIGNATURE)
+
+    def draw(self, user_id, replace=False, seed=0, today=DRAW_DAY):
+        return service.draw(None, self.me(user_id), season=SEASON, today=today, replace=replace,
+                            rng=random.Random(seed))
+
+    def join_all(self, *uids):
+        for uid in uids:
+            self.store.join(uid)
+
+
+class JoinTests(StoreTestCase):
+    def test_join_writes_agreement_and_wish_together(self):
+        screen = self.screen(1)
+        self.assertEqual((screen['phase'], screen['can_join'], screen['joined']), ('registration', True, False))
+        self.assertEqual(screen['draw'], {'available': False, 'reason': 'not_joined'})
+        self.assertEqual(screen['schedule']['wish_deadline'], '2026-12-10')
+        self.assertTrue(screen['server_now'].endswith('+05:00'))
+        self.join(1, wish='  Тёплый плед \r\n')
+        screen = self.screen(1)
+        self.assertTrue(screen['joined'])
+        self.assertEqual(screen['wish']['text'], 'Тёплый плед')
+        self.assertEqual(screen['agreement']['signature'], json.loads(SIGNATURE))
+        self.assertEqual(screen['draw'], {'available': False, 'reason': 'not_yet'})
+
+    def test_wish_validation_happens_before_anything_is_written(self):
+        for bad, code in (('   ', 'SANTA_WISH_EMPTY'), ('я' * (rules.WISH_MAX_LENGTH + 1), 'SANTA_WISH_TOO_LONG'),
+                          (['x'], 'SANTA_WISH_EMPTY'), (None, 'SANTA_WISH_EMPTY')):
+            with self.assertRaises(service.SantaError) as error:
+                self.join(1, wish=bad)
+            self.assertEqual((error.exception.code, error.exception.status), (code, 400))
+        self.assertEqual(self.store.agreements, {})
+
+    def test_wish_is_final(self):
+        """«Само пожелание потом не меняется»: повторное вступление не трогает текст."""
+        self.join(1, wish='Книга')
+        self.join(1, wish='Машина')
+        self.assertEqual(self.store.wishes[(SEASON, 1)], 'Книга')
+        self.assertEqual(len(self.store.agreements), 1)
+
+    def test_wish_written_before_agreements_needs_only_the_signature(self):
+        self.store.wishes[(SEASON, 1)] = 'Старое'
+        self.assertFalse(self.screen(1)['joined'])
+        self.join(1, wish=None)
+        self.assertTrue(self.screen(1)['joined'])
+        self.assertEqual(self.store.wishes[(SEASON, 1)], 'Старое')
+
+    def test_registration_closes_after_deadline(self):
+        after = date(2026, 12, 11)
+        screen = self.screen(1, today=after)
+        self.assertEqual((screen['phase'], screen['can_join']), ('waiting', False))
+        with self.assertRaises(service.SantaError) as error:
+            self.join(1, today=after)
+        self.assertEqual(error.exception.code, 'SANTA_REGISTRATION_CLOSED')
+        self.assertIn('10.12.2026', error.exception.message)
+        self.join(1, today=DEADLINE)                                           # в сам срок — можно
+        self.assertTrue(self.screen(1, today=after)['joined'])
+
+    def test_no_dates_yet_letters_still_accepted(self):
+        self.store.schedules.clear()
+        screen = self.screen(1)
+        self.assertEqual((screen['phase'], screen['can_join'], screen['schedule']), ('unscheduled', True, None))
+        self.join(1)
+        self.assertEqual(self.screen(1)['draw'], {'available': False, 'reason': 'not_yet'})
+        with self.assertRaises(service.SantaError) as error:
+            self.draw(1)
+        self.assertEqual(error.exception.code, 'SANTA_DRAW_NOT_YET')
+
+    def test_not_playing_cannot_join(self):
+        self.store.enabled.clear()
+        screen = self.screen(1)
+        self.assertFalse(screen['capabilities']['plays'])
+        self.assertIsNone(screen['wish'])
+        with self.assertRaises(service.SantaError) as error:
+            self.join(1)
+        self.assertEqual(error.exception.code, 'SANTA_NOT_IN_GAME')
+
+
+class DrawTests(StoreTestCase):
+    def test_draw_waits_for_its_day(self):
+        self.join_all(1, 2, 3)
+        with self.assertRaises(service.SantaError) as error:
+            self.draw(1, today=date(2026, 12, 14))
+        self.assertEqual(error.exception.code, 'SANTA_DRAW_NOT_YET')
+        self.assertIn('15.12.2026', error.exception.message)
+        self.assertEqual(self.screen(1, today=date(2026, 12, 14))['draw']['reason'], 'not_yet')
+        self.assertEqual(self.screen(1, today=DRAW_DAY)['draw'], {'available': True, 'reason': None})
+        self.assertTrue(self.draw(1)['drawn'])
+
+    def test_only_joined_draw_and_are_drawn(self):
+        self.join_all(1, 2)
+        with self.assertRaises(service.SantaError) as error:
+            self.draw(3)
+        self.assertEqual(error.exception.code, 'SANTA_NOT_JOINED')
+        for seed in range(30):
+            self.store.pairs = []
+            self.draw(1, seed=seed)
+            self.assertEqual(self.store.own_pair(None, SEASON, 1)['receiver_id'], 2)
+
+    def test_draw_gives_colleague_and_shows_wish(self):
+        self.join_all(1, 2, 3, 4)
+        self.assertTrue(self.draw(1)['drawn'])
+        screen = self.screen(1, today=DRAW_DAY)
+        self.assertEqual(screen['pair']['state'], 'active')
+        receiver = screen['pair']['receiver']
+        self.assertIn(receiver['id'], (2, 3, 4))
+        self.assertEqual(receiver['wish'], 'Книга')
+
+    def test_screen_carries_no_colleague_names(self):
+        """Жеребьёвка — конверты без имён (владелец 24.11.2026): список имён
+        отдела в браузер не уходит. После жеребьёвки — только имя подопечного."""
+        self.join_all(1, 2, 3, 4)
+        names = {uid: self.store.users[uid]['name'] for uid in (2, 3, 4)}
+        text = json.dumps(self.screen(1, today=DRAW_DAY), ensure_ascii=False, default=str)
+        self.assertNotIn('reel', text)
+        for name in names.values():
+            self.assertNotIn(name, text)
+        self.draw(1)
+        screen = self.screen(1, today=DRAW_DAY)
+        receiver = screen['pair']['receiver']['id']
+        text = json.dumps(screen, ensure_ascii=False, default=str)
+        for uid, name in names.items():
+            (self.assertIn if uid == receiver else self.assertNotIn)(name, text)
+
+    def test_second_press_does_not_draw_again(self):
+        self.join_all(1, 2, 3, 4)
+        self.draw(1, seed=1)
+        first = self.store.own_pair(None, SEASON, 1)['receiver_id']
+        for seed in range(10):
+            self.assertFalse(self.draw(1, seed=seed)['drawn'])
+        self.assertEqual(self.store.own_pair(None, SEASON, 1)['receiver_id'], first)
+        self.assertEqual(len(self.store.pairs), 1)
+
+    def test_draw_locks_the_department(self):
+        self.join_all(1, 2)
+        self.draw(1)
+        self.assertEqual(self.store.locks, [5])
+
+    def test_only_own_department(self):
+        self.store.add(9, department_id=6)
+        self.store.enabled.add((SEASON, 6))
+        self.store.schedule(department_id=6)
+        self.join_all(1, 2, 9)
+        for seed in range(30):
+            self.store.pairs = []
+            self.draw(1, seed=seed)
+            self.assertNotEqual(self.store.own_pair(None, SEASON, 1)['receiver_id'], 9)
+
+    def test_alone_and_no_one_left(self):
+        self.store.add(20, department_id=6)
+        self.store.enabled.add((SEASON, 6))
+        self.store.schedule(department_id=6)
+        self.store.join(20)
+        self.assertEqual(self.screen(20, today=DRAW_DAY)['draw'], {'available': False, 'reason': 'alone'})
+        with self.assertRaises(service.SantaError) as error:
+            self.draw(20)
+        self.assertEqual(error.exception.code, 'SANTA_ALONE')
+
+        self.join_all(1, 2, 3, 4)
+        for uid in (1, 2, 3, 4):
+            self.draw(uid, seed=uid)
+        self.store.add(5)
+        self.store.join(5)                    # вступил мимо срока (например, на стенде)
+        self.assertEqual(self.screen(5, today=DRAW_DAY)['draw'], {'available': False, 'reason': 'no_one_left'})
+        with self.assertRaises(service.SantaError) as error:
+            self.draw(5)
+        self.assertEqual(error.exception.code, 'SANTA_NO_ONE_LEFT')
+
+    def test_departed_receiver_is_gone_until_redrawn(self):
+        self.join_all(1, 2, 3, 4)
+        self.draw(1, seed=2)
+        gone = self.store.own_pair(None, SEASON, 1)['receiver_id']
+        self.store.users[gone]['status'] = 'fired'
+        screen = self.screen(1, today=DRAW_DAY)
+        self.assertEqual(screen['pair']['state'], 'gone')
+        self.assertIsNone(screen['pair']['receiver']['wish'])
+        self.assertTrue(screen['draw']['available'])
+        self.assertFalse(self.draw(1)['drawn'])                        # без replace — не меняем
+        self.assertEqual(self.store.own_pair(None, SEASON, 1)['receiver_id'], gone)
+        self.assertTrue(self.draw(1, replace=True)['drawn'])
+        new = self.store.own_pair(None, SEASON, 1)['receiver_id']
+        self.assertNotEqual(new, gone)
+        self.assertEqual(self.screen(1, today=DRAW_DAY)['pair']['state'], 'active')
+
+    def test_departed_giver_frees_receiver_for_others(self):
+        self.join_all(1, 2, 3, 4)
+        self.draw(1, seed=5)
+        freed = self.store.own_pair(None, SEASON, 1)['receiver_id']
+        self.store.users[1]['status'] = 'fired'
+        others = [uid for uid in (2, 3, 4) if uid != freed]
+        # Следующая жеребьёвка отдела стирает пару ушедшего — его подопечный свободен.
+        self.draw(others[0], seed=7)
+        self.assertIsNone(self.store.own_pair(None, SEASON, 1))
+
+    def test_moved_giver_draws_anew_in_new_department(self):
+        self.store.add(30, department_id=6)
+        self.store.add(31, department_id=6)
+        self.store.enabled.add((SEASON, 6))
+        self.store.schedule(department_id=6)
+        self.join_all(1, 2, 30, 31)
+        self.draw(1)
+        self.store.users[1]['department_id'] = 6                      # перевели
+        self.assertIsNone(self.screen(1, today=DRAW_DAY)['pair'])
+        self.assertTrue(self.screen(1, today=DRAW_DAY)['draw']['available'])
+        self.draw(1)
+        pair = self.store.own_pair(None, SEASON, 1)
+        self.assertEqual(pair['department_id'], 6)
+        self.assertIn(pair['receiver_id'], (30, 31))
+        self.assertEqual(sum(1 for p in self.store.pairs if p[2] == 1), 1)
+
+    def test_whole_department_plays_to_the_end(self):
+        for uid in range(5, 12):
+            self.store.add(uid)
+        members = sorted(u for u, x in self.store.users.items() if x['department_id'] == 5)
+        self.join_all(*members)
+        for seed in range(40):
+            self.store.pairs = []
+            order = list(members)
+            random.Random(seed).shuffle(order)
+            for uid in order:
+                self.draw(uid, seed=seed * 100 + uid)
+            self.assertEqual(sorted(p[3] for p in self.store.pairs), members)
+
+
+class SettingsTests(StoreTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.add(40, role='sv')                                  # глава отдела 5, играет в нём
+        self.store.departments[5]['head'] = 40
+        self.store.add(41, department_id=6, role='sv')                 # глава отдела 6 (не в игре)
+        self.store.departments[6]['head'] = 41
+
+    def settings(self, user_id, today=TODAY):
+        return service.settings(None, self.me(user_id), season=SEASON, today=today)
+
+    def set_schedule(self, user_id, department_id=5, today=TODAY, **days):
+        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
+        raw.update(days)
+        return service.set_schedule(None, self.me(user_id), season=SEASON, today=today,
+                                    department_id=department_id, raw=raw)
+
+    def test_super_admin_sees_all_head_sees_own(self):
+        self.store.join(1)
+        data = self.settings(50)
+        self.assertTrue(data['can_manage'])
+        self.assertEqual([d['id'] for d in data['departments']], [5, 6])
+        row = data['departments'][0]
+        self.assertEqual((row['enabled'], row['people'], row['joined'], row['drawn']), (True, 5, 1, 0))
+        self.assertEqual(row['schedule']['draw_from'], '2026-12-15')
+        self.assertEqual(row['phase'], 'registration')
+        self.assertEqual(data['season_last_day'], '2027-01-31')
+        head = self.settings(40)
+        self.assertFalse(head['can_manage'])
+        self.assertEqual([d['id'] for d in head['departments']], [5])
+        self.assertTrue(head['departments'][0]['can_schedule'])
+        self.assertNotIn('receiver', json.dumps(data, default=str))
+        # Глава отдела не в игре настроек не получает — отделов у него нет.
+        self.assertEqual(self.settings(41)['departments'], [])
+
+    def test_head_sets_dates_for_own_department(self):
+        self.store.schedules.clear()
+        self.assertEqual(self.screen(40)['schedule_todo'], [{'id': 5, 'name': 'Отдел 5'}])
+        self.set_schedule(40)
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['draw_from'], DRAW_DAY)
+        self.assertEqual(self.screen(40)['schedule_todo'], [])
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(40, department_id=6)
+        self.assertEqual((error.exception.code, error.exception.status), ('SANTA_SCHEDULE_FORBIDDEN', 403))
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(1)
+        self.assertEqual(error.exception.status, 403)
+
+    def test_super_admin_sets_any_enabled_department(self):
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(50, department_id=6)
+        self.assertEqual(error.exception.code, 'SANTA_DEPARTMENT_DISABLED')
+        self.store.enabled.add((SEASON, 6))
+        self.set_schedule(50, department_id=6, gift_day='2026-12-30')
+        self.assertEqual(self.store.schedules[(SEASON, 6)]['gift_day'], date(2026, 12, 30))
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(50, department_id=777)
+        self.assertEqual(error.exception.status, 404)
+
+    def test_bad_dates_are_400_and_lock_after_pairs(self):
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(40, draw_from='2026-12-10')
+        self.assertEqual((error.exception.code, error.exception.status), ('SANTA_DATES_ORDER', 400))
+        self.join_all(1, 2)
+        self.draw(1)
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(40, today=DRAW_DAY, draw_from='2026-12-16')
+        self.assertEqual(error.exception.code, 'SANTA_DATES_LOCKED')
+        self.set_schedule(40, today=DRAW_DAY, gift_day='2026-12-27')
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['gift_day'], date(2026, 12, 27))
+
+    def test_pairs_before_dates_do_not_lock_them(self):
+        """Пары, вытянутые до того, как даты вообще появились (стенд, первые дни
+        раздела), не мешают главе поставить сроки."""
+        self.store.schedules.clear()
+        self.store.pairs = [[SEASON, 5, 1, 2]]
+        self.assertFalse(self.settings(40)['departments'][0]['dates_locked'])
+        self.set_schedule(40)
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['wish_deadline'], DEADLINE)
+        # До дня жеребьёвки такие пары сроки не запирают — их можно поправить.
+        self.assertFalse(self.settings(40)['departments'][0]['dates_locked'])
+        self.set_schedule(40, wish_deadline='2026-12-09')
+        # В день жеребьёвки — запирают (уже тянут).
+        self.assertTrue(self.settings(40, today=DRAW_DAY)['departments'][0]['dates_locked'])
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(40, today=DRAW_DAY, wish_deadline='2026-12-09', draw_from='2026-12-16')
+        self.assertEqual(error.exception.code, 'SANTA_DATES_LOCKED')
+
+    def test_department_people_marks_not_pairs(self):
+        """Учёт: у каждого — вступил, вытянул ли, есть ли Санта. Ни текстов, ни пар."""
+        self.store.add(7, status='annual_leave')
+        self.store.add(9, status='fired')
+        self.store.join(1, wish='Секретная книга')
+        self.store.join(2)
+        self.store.join(40)
+        self.draw(1, seed=3)
+        receiver = self.store.own_pair(None, SEASON, 1)['receiver_id']
+        data = service.department_people(None, self.me(40), season=SEASON, department_id=5)
+        people = {p['id']: p for p in data['people']}
+        self.assertEqual(set(people), {1, 2, 3, 4, 7, 40})             # уволенного нет
+        self.assertEqual(people[1]['pair'], 'active')
+        self.assertTrue(people[1]['joined'] and people[2]['joined'] and not people[3]['joined'])
+        self.assertTrue(people[receiver]['has_santa'])
+        self.assertEqual(people[7]['status'], 'annual_leave')
+        self.assertEqual(data['counts'], {'people': 6, 'joined': 3, 'drawn': 1, 'with_santa': 1})
+        text = json.dumps(data, ensure_ascii=False)
+        self.assertNotIn('Секретная книга', text)
+        self.assertNotIn('receiver', text)
+        self.assertNotIn('signature', text)
+        self.store.users[receiver]['status'] = 'fired'
+        again = {p['id']: p for p in service.department_people(None, self.me(50), season=SEASON,
+                                                                department_id=5)['people']}
+        self.assertEqual(again[1]['pair'], 'gone')
+        with self.assertRaises(service.SantaError) as error:
+            service.department_people(None, self.me(1), season=SEASON, department_id=5)
+        self.assertEqual(error.exception.status, 403)
+        with self.assertRaises(service.SantaError) as error:
+            service.department_people(None, self.me(50), season=SEASON, department_id=777)
+        self.assertEqual(error.exception.status, 404)
+
+
+class BellTests(StoreTestCase):
+    def _bell(self, user_id, when):
+        from notifications import sources
+        with mock.patch.object(sources, '_almaty_now', lambda: when):
+            return sources.secret_santa(None, {'user_id': user_id}, 5)
+
+    def test_bell_item_appears_on_draw_day_and_leaves_after_draw(self):
+        self.join_all(1, 2)
+        self.assertEqual(self._bell(1, datetime(2026, 12, 14, 23, 59)), (0, []))
+        count, items = self._bell(1, datetime(2026, 12, 15, 0, 1))
+        self.assertEqual(count, 1)
+        item = items[0]
+        self.assertEqual((item['source'], item['view'], item['tone'], item['target']),
+                         ('secret_santa', 'secret_santa', 'default', None))
+        self.assertEqual(item['title'], 'Пора выбрать подопечного')
+        self.assertIn('25.12.2026', item['body'])
+        self.assertEqual(item['at'], '2026-12-15T12:00:00')
+        self.assertEqual(self._bell(3, datetime(2026, 12, 15, 9, 0)), (0, []))      # не вступил
+        self.draw(1)
+        self.assertEqual(self._bell(1, datetime(2026, 12, 15, 9, 0)), (0, []))
+
+    def test_next_change_part_only_with_installed_schema(self):
+        """Будильник колокола — полночь дня жеребьёвки — частью общего запроса;
+        без развёрнутой схемы раздела части нет (иначе запрос упал бы весь)."""
+        from notifications import sources
+
+        class Cursor:
+            def __init__(self):
+                self.sql, self.params = [], None
+
+            def execute(self, sql, params=None):
+                self.sql.append(sql)
+                self.params = params
+
+            def fetchone(self):
+                return (None,)
+
+        viewer = {'user_id': 1, 'hidden_sources': ('birthdays',)}
+        for installed in (True, False):
+            cursor = Cursor()
+            with mock.patch.object(schema, '_INSTALLED', installed):
+                sources.next_change_at(cursor, viewer)
+            sql = ' '.join(cursor.sql)
+            self.assertEqual('secret_santa_schedules' in sql, installed)
+            if installed:
+                self.assertEqual(cursor.params['santa_season'], rules.season_for(sources._almaty_now().date()))
+        cursor = Cursor()
+        with mock.patch.object(schema, '_INSTALLED', True):
+            sources.next_change_at(cursor, {'user_id': 1, 'hidden_sources': ('birthdays', 'secret_santa')})
+        self.assertNotIn('secret_santa_schedules', ' '.join(cursor.sql))
+
+    def test_source_is_registered(self):
+        from notifications import sources
+        self.assertIn('secret_santa', sources.SOURCES)
+        self.assertEqual(sources.SOURCE_VIEWS['secret_santa'], ('secret_santa',))
+        self.assertIn('secret_santa', sources.OWN_CIRCLE_VIEWS)
+        self.assertFalse(sources.mark_seen(None, 1, 'secret_santa'))           # гасит жеребьёвка, не просмотр
+        bell = _read(ROOT / 'src' / 'components' / 'notifications' / 'NotificationsBell.jsx')
+        self.assertIn("secret_santa: { label: 'Тайный Санта', icon: Gift,", bell)
+
+
+class AnnounceTests(StoreTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store.users[1]['telegram_id'] = '1001'
+        self.store.users[2]['telegram_id'] = 1002
+        self.store.users[3]['telegram_id'] = 'не число'
+        self.join_all(1, 2, 3)
+        self.sent = []
+
+    def send(self, chat_id, text):
+        self.sent.append((chat_id, text))
+        return mock.Mock(ok=True)
+
+    def announce(self, when):
+        from secret_santa import notify
+        return notify.announce_draws(FakeDb(self.store), self.send, now=when)
+
+    def test_one_message_per_joined_person_once(self):
+        self.assertEqual(self.announce(datetime(2026, 12, 15, 9, 50)), (0, 0))       # до 10:00 — молчим
+        self.assertEqual(self.announce(datetime(2026, 12, 14, 12, 0)), (0, 0))       # ещё не день жеребьёвки
+        self.assertEqual(self.announce(datetime(2026, 12, 15, 10, 0)), (1, 2))
+        self.assertEqual(sorted(chat for chat, _text in self.sent), [1001, 1002])
+        self.assertIn('Тайный Санта', self.sent[0][1])
+        self.assertIn('Отдел 5', self.sent[0][1])
+        self.assertIn('25.12.2026', self.sent[0][1])
+        self.assertEqual(self.announce(datetime(2026, 12, 15, 10, 10)), (0, 0))      # второй раз — нет
+
+    def test_moving_draw_day_announces_again(self):
+        self.announce(datetime(2026, 12, 15, 10, 0))
+        self.store.save_schedule(None, SEASON, 5, dict(SCHEDULE, draw_from=date(2026, 12, 18)), 40)
+        self.assertEqual(self.announce(datetime(2026, 12, 18, 11, 0)), (1, 2))
+
+    def test_failed_send_does_not_stop_others(self):
+        def flaky(chat_id, text):
+            if chat_id == 1001:
+                raise RuntimeError('бот недоступен')
+            self.sent.append((chat_id, text))
+            return mock.Mock(ok=True)
+        from secret_santa import notify
+        self.assertEqual(notify.announce_draws(FakeDb(self.store), flaky, now=datetime(2026, 12, 15, 10, 0)), (1, 1))
+
+    def test_html_is_escaped(self):
+        from secret_santa import notify
+        self.assertIn('«A &lt;b&gt; B»', notify.announcement_text('A <b> B', None))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Ручки
+# ─────────────────────────────────────────────────────────────────────────────
+
+class FakeDb:
+    """Контракт Database._get_cursor: коммит по выходу, откат по исключению."""
+
+    def __init__(self, store):
+        self.store = store
+        self.commits = 0
+        self.rollbacks = 0
+
+    @contextmanager
+    def _get_cursor(self):
+        saved = self.store.snapshot()
+        try:
+            yield object()
+        except Exception:
+            self.rollbacks += 1
+            self.store.restore(saved)
+            raise
+        self.commits += 1
+
+
+SIGN_POINTS = [[[100, 150], [300, 160], [500, 140]]]
+
+
+@unittest.skipIf(Flask is None, 'нет Flask')
+class RouteTests(unittest.TestCase):
+    def setUp(self):
+        self.store = FakeStore()
+        for uid in (1, 2, 3):
+            self.store.add(uid)
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.add(60, department_id=6, role='sv')
+        self.store.add(40, role='sv')
+        self.store.departments[5]['head'] = 40
+        self.store.enabled.add((SEASON, 5))
+        self.store.schedule()
+        self.viewer = 1
+        self.now = datetime(2026, 12, 2, 12, 0)
+        self.db = FakeDb(self.store)
+        app = Flask(__name__)
+        app.register_blueprint(routes.build_secret_santa_blueprint(
+            db=self.db,
+            require_api_key=lambda f: f,
+            build_cors_preflight_response=lambda: ('', 204),
+            resolve_requester=lambda: (self.viewer, None, None),
+            clock=lambda: self.now,
+            rng_factory=lambda: random.Random(4),
+        ))
+        self.client = app.test_client()
+        self.patches = [self.store.patched()]
+        for p in self.patches:
+            p.__enter__()
+
+    def tearDown(self):
+        for p in reversed(self.patches):
+            p.__exit__(None, None, None)
+
+    def test_preflight(self):
+        self.assertEqual(self.client.open('/api/secret_santa/join', method='OPTIONS').status_code, 204)
+
+    def test_closed_for_department_not_in_game(self):
+        self.viewer = 60
+        response = self.client.get('/api/secret_santa')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()['code'], 'SANTA_SECTION_CLOSED')
+
+    def test_schema_not_ready(self):
+        with mock.patch.object(schema, 'schema_is_ready', lambda cursor: False):
+            response = self.client.get('/api/secret_santa')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()['code'], 'SANTA_SCHEMA_NOT_READY')
+
+    def test_full_flow(self):
+        screen = self.client.get('/api/secret_santa').get_json()
+        self.assertEqual((screen['season'], screen['new_year'], screen['phase']), (SEASON, 2027, 'registration'))
+        self.assertEqual(screen['today'], '2026-12-02')
+
+        no_sign = self.client.post('/api/secret_santa/join', json={'wish': 'Книга'})
+        self.assertEqual((no_sign.status_code, no_sign.get_json()['code']), (400, 'SANTA_SIGNATURE_REQUIRED'))
+        empty = self.client.post('/api/secret_santa/join', json={'wish': '  ', 'signature': SIGN_POINTS})
+        self.assertEqual((empty.status_code, empty.get_json()['code']), (400, 'SANTA_WISH_EMPTY'))
+        self.assertEqual(self.store.agreements, {})                     # ничего не записано
+
+        joined = self.client.post('/api/secret_santa/join',
+                                  json={'wish': ' Тёплый плед \r\n', 'signature': SIGN_POINTS}).get_json()
+        self.assertTrue(joined['joined'])
+        self.assertEqual(joined['wish']['text'], 'Тёплый плед')
+        # Правки пожелания нет вовсе.
+        self.assertIn(self.client.put('/api/secret_santa/wish', json={'wish': 'Другое'}).status_code, (404, 405))
+
+        early = self.client.post('/api/secret_santa/draw', json={})
+        self.assertEqual((early.status_code, early.get_json()['code']), (409, 'SANTA_DRAW_NOT_YET'))
+
+        self.store.join(2)
+        self.now = datetime(2026, 12, 15, 9, 0)
+        drawn = self.client.post('/api/secret_santa/draw', json={}).get_json()
+        self.assertTrue(drawn['drawn_now'])
+        self.assertEqual(drawn['pair']['state'], 'active')
+        self.assertEqual(drawn['pair']['receiver']['id'], 2)
+        again = self.client.post('/api/secret_santa/draw', json={}).get_json()
+        self.assertFalse(again['drawn_now'])
+
+    def test_join_after_deadline_is_refused(self):
+        self.now = datetime(2026, 12, 11, 9, 0)
+        response = self.client.post('/api/secret_santa/join', json={'wish': 'Книга', 'signature': SIGN_POINTS})
+        self.assertEqual((response.status_code, response.get_json()['code']), (409, 'SANTA_REGISTRATION_CLOSED'))
+        self.assertEqual(self.store.wishes, {})
+
+    def test_error_rolls_back_cleanup(self):
+        """«Никого не осталось» откатывает и уборку пар ушедших — в базе ничего не меняется."""
+        self.store.join(1)
+        self.store.join(2)
+        self.store.join(3)
+        self.now = datetime(2026, 12, 15, 9, 0)
+        # 2 и 3 дарят друг другу, уволенный 99 тянул 1. Тянет 1: пару 99 уборка
+        # снимает, но свободен только сам 1 — вытянуть некого, и уборка
+        # откатывается вместе со всем.
+        self.store.pairs = [[SEASON, 5, 2, 3], [SEASON, 5, 3, 2], [SEASON, 5, 99, 1]]
+        self.store.add(99, department_id=5, status='fired')
+        before = copy.deepcopy(self.store.pairs)
+        response = self.client.post('/api/secret_santa/draw', json={})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()['code'], 'SANTA_NO_ONE_LEFT')
+        self.assertEqual(self.store.pairs, before)
+        self.assertGreaterEqual(self.db.rollbacks, 1)
+
+    def test_settings_rights(self):
+        response = self.client.get('/api/secret_santa/settings')
+        self.assertEqual((response.status_code, response.get_json()['code']), (403, 'SANTA_SETTINGS_FORBIDDEN'))
+        # Глава: свой отдел, сроки — да, тумблер — нет.
+        self.viewer = 40
+        data = self.client.get('/api/secret_santa/settings').get_json()
+        self.assertEqual([d['id'] for d in data['departments']], [5])
+        toggle = self.client.put('/api/secret_santa/settings/departments/5', json={'enabled': False})
+        self.assertEqual((toggle.status_code, toggle.get_json()['code']), (403, 'SANTA_MANAGE_FORBIDDEN'))
+        saved = self.client.put('/api/secret_santa/settings/departments/5/schedule',
+                                json={'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28'})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.get_json()['departments'][0]['schedule']['draw_from'], '2026-12-20')
+        bad = self.client.put('/api/secret_santa/settings/departments/5/schedule', json={'wish_deadline': '2026-12-12'})
+        self.assertEqual((bad.status_code, bad.get_json()['code']), (400, 'SANTA_DATES_REQUIRED'))
+        people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
+        self.assertEqual(sorted(p['id'] for p in people['people']), [1, 2, 3, 40])
+        # Супер-админ: все отделы и тумблер.
+        self.viewer = 50
+        data = self.client.get('/api/secret_santa/settings').get_json()
+        self.assertEqual({d['id'] for d in data['departments']}, {5, 6})
+        bad = self.client.put('/api/secret_santa/settings/departments/6', json={'enabled': 'yes'})
+        self.assertEqual(bad.status_code, 400)
+        missing = self.client.put('/api/secret_santa/settings/departments/777', json={'enabled': True})
+        self.assertEqual(missing.status_code, 404)
+        on = self.client.put('/api/secret_santa/settings/departments/6', json={'enabled': True}).get_json()
+        self.assertTrue(next(d for d in on['departments'] if d['id'] == 6)['enabled'])
+        self.assertEqual(self.client.get('/api/secret_santa/settings/departments/777/people').status_code, 404)
+
+    def test_manager_without_department_sees_section_but_does_not_play(self):
+        self.viewer = 50
+        screen = self.client.get('/api/secret_santa').get_json()
+        caps = screen['capabilities']
+        self.assertEqual((caps['can_open'], caps['plays'], caps['can_manage'], caps['can_settings']),
+                         (True, False, True, True))
+        response = self.client.post('/api/secret_santa/join', json={'wish': 'Книга', 'signature': SIGN_POINTS})
+        self.assertEqual(response.get_json()['code'], 'SANTA_NOT_IN_GAME')
+
+    def test_unexpected_error_is_500_with_section_name(self):
+        with mock.patch.object(service, 'screen', side_effect=RuntimeError('boom')):
+            response = self.client.get('/api/secret_santa')
+        self.assertEqual(response.status_code, 500)
+        self.assertIn('Тайный Санта', response.get_json()['error'])
+
+
+class ProfileFlagTests(unittest.TestCase):
+    def test_flag_follows_access_rule(self):
+        store = FakeStore()
+        store.add(1)
+        store.add(40, department_id=6, role='sv')
+        store.departments[5]['head'] = 40
+        store.enabled.add((SEASON, 5))
+        db = FakeDb(store)
+        with store.patched():
+            self.assertTrue(routes.section_open_for(db, 1, today=date(2026, 11, 24)))
+            self.assertTrue(routes.section_open_for(db, 40, today=date(2026, 11, 24)))   # глава отдела в игре
+            self.assertFalse(routes.section_open_for(db, 1, today=date(2027, 2, 2)))     # новый сезон пуст
+            self.assertFalse(routes.section_open_for(db, None))
+            self.assertFalse(routes.section_open_for(db, 404, today=date(2026, 11, 24)))
+        with mock.patch.object(schema, 'schema_is_ready', side_effect=RuntimeError('db down')):
+            self.assertFalse(routes.section_open_for(db, 1, today=date(2026, 11, 24)))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Проводка
+# ─────────────────────────────────────────────────────────────────────────────
+
+class WiringTests(unittest.TestCase):
+    def test_blueprint_and_profile_flag_in_monolith(self):
+        bot = _read(BOT_PY)
+        self.assertIn('from secret_santa.routes import build_secret_santa_blueprint', bot)
+        self.assertIn('avatar_url_for=_build_avatar_signed_url', bot)
+        self.assertIn('"secret_santa_access": secret_santa_access,', bot)
+        self.assertIn('secret_santa_access = _secret_santa_section_open_for(user_id)', bot)
+
+    def test_schema_runs_at_startup(self):
+        database = _read(DATABASE_PY)
+        self.assertIn('self._init_secret_santa_schema_tx(cursor)', database)
+        self.assertIn('from secret_santa.schema import init_secret_santa_schema', database)
+
+    def test_schema_tables_before_indexes(self):
+        executed = []
+
+        class Cursor:
+            def execute(self, sql, params=None):
+                executed.append(sql)
+
+        schema.init_secret_santa_schema(Cursor())
+        tables = [i for i, sql in enumerate(executed) if 'CREATE TABLE' in sql]
+        indexes = [i for i, sql in enumerate(executed) if 'CREATE INDEX' in sql]
+        self.assertEqual(len(tables), 5)
+        self.assertLess(max(tables), min(indexes))
+        # Каждый старт повторяет DDL — всё идемпотентно.
+        self.assertTrue(all('IF NOT EXISTS' in sql or 'CREATE OR REPLACE' in sql for sql in executed))
+        # Колокол будят свои триггеры раздела (пара — дарящего, сроки — отдел).
+        ddl = '\n'.join(executed)
+        for trigger in ('trg_secret_santa_bell_pairs', 'trg_secret_santa_bell_schedules'):
+            self.assertIn(trigger, ddl)
+        self.assertIn("pg_notify('bell_events'", ddl)
+
+    def test_draw_announcement_job_is_scheduled(self):
+        bot = _read(BOT_PY)
+        self.assertIn('def secret_santa_draw_announce_job():', bot)
+        self.assertIn('announce_draws(db, _send_telegram_text_message)', bot)
+        job = bot[bot.index('        secret_santa_draw_announce_job,'):]
+        self.assertIn("id='secret_santa_draw_announce'", job[:400])
+        self.assertIn('max_instances=1', job[:400])
+
+    def test_agreement_screen_follows_the_owner_text(self):
+        """02.12.2026: оленёнок с письмом; правило 1 крупно; 5 секунд; подпись
+        пёрышком; Ctrl+Z; пожелание после отправки не меняется."""
+        agree = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaAgreement.jsx')
+        for text in ('Вы принимаете условие о том, что будете участвовать и при участии соблюдёте правила:',
+                     'Не обижайте подопечного и принесите подарок вовремя',
+                     'Проведите Новый год от души',
+                     'Принять условия',
+                     'изменить его потом нельзя'):
+            self.assertIn(text, agree)
+        self.assertIn('const READ_SECONDS = 5;', agree)
+        self.assertIn("event.code === 'KeyZ'", agree)                  # и в русской раскладке
+        self.assertIn('santa-agree-rule-main', agree)
+        self.assertIn("import fawnImage from './assets/fawn.webp';", agree)
+        assets = ROOT / 'src' / 'components' / 'secret_santa' / 'assets'
+        for name in ('fawn.webp', 'fawn-blink.webp'):
+            self.assertTrue((assets / name).exists(), name)
+        self.assertRegex(_read(BLENDER_PY), r"mesh_object\('FawnHead'")
+        game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
+        self.assertIn("api.post('/join', { wish: pendingWishRef.current, signature })", game)
+        self.assertNotIn("api.put('/wish'", game)
+        self.assertIn('изменить его потом будет нельзя', game)
+        self.assertIn('<SantaCountdown day={drawFrom}', game)
+        self.assertIn('<SantaCountdown day={giftDay}', game)
+        countdown = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaCountdown.jsx')
+        self.assertIn('clockOffset(serverNow)', countdown)               # по часам сервера
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        self.assertIn("import IosDatePicker from '../ui/DatePicker';", settings)
+        self.assertNotIn('type="date"', settings)
+
+    def test_menu_item_once_for_all_roles_and_guards(self):
+        app = _read(APP_JSX)
+        self.assertEqual(app.count("handleSidebarViewNavigation(e, 'secret_santa')"), 1)
+        self.assertEqual(app.count('<span className="sidebar-text">Тайный Санта</span>'), 1)
+        self.assertIn("const canAccessSecretSantaForUser = (userLike) => userLike?.secret_santa_access === true;", app)
+        self.assertIn("(requestedViewFromUrl !== 'secret_santa' || canAccessSecretSantaSection) &&", app)
+        self.assertIn("if (view === 'secret_santa' && !canAccessSecretSantaSection) {", app)
+        self.assertIn("if (view === 'secret_santa' && canAccessSecretSantaSection) return;", app)
+        self.assertIn("{view === 'secret_santa' && canAccessSecretSantaSection && (", app)
+        self.assertIn('|| canAccessSecretSantaSection\n', app)
+        # Пункт меню не в ролевой ветке: гейт — только флаг раздела.
+        gate = app.index("handleSidebarViewNavigation(e, 'secret_santa')")
+        self.assertIn('{canAccessSecretSantaSection && (', app[gate - 600:gate])
+        # Тренер отдела в игре тоже играет.
+        trainer_views = app[app.index('TRAINER_ALLOWED_VIEWS'):]
+        trainer_views = trainer_views[:trainer_views.index(']);')]
+        self.assertIn("'secret_santa'", trainer_views)
+
+    def test_section_is_edge_to_edge(self):
+        """Раздел — от края до края (владелец 24.11: «окно в самом разделе… анимации
+        урезаны»): у области раздела нет полей p-8, а 3D-холст лежит в корне раздела."""
+        app = _read(APP_JSX)
+        start = app.index('className={`main-content w-full ${')
+        branch = app[app.index(": view === 'secret_santa'", start):]
+        classes = re.search(r"\?\s*'([^']*)'", branch).group(1).split()
+        self.assertIn('p-0', classes)
+        self.assertNotIn('p-8', classes)
+        game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
+        self.assertIn('createPortal(', game)
+        self.assertIn('stageEl,\n    ) : null;', game)
+
+    def test_scene_and_blender_agree_on_node_names(self):
+        blender = _read(BLENDER_PY)
+        scene = _read(SCENE_JS)
+        for name in ('FlapPivot', 'Letter'):
+            self.assertIn("getObjectByName('%s')" % name, scene)
+        for name in ('Envelope', 'EnvelopeBack', 'EnvelopePocket', 'Letter', 'FlapPivot', 'EnvelopeFlap',
+                     'Seal', 'Holly', 'Stamp'):
+            self.assertRegex(blender, r"(empty|mesh_object)\('%s'" % name)
+        # Цвет и тон корпуса конверта сцена подбирает по имени материала.
+        self.assertIn("material?.name !== 'EnvelopeRed'", scene)
+        self.assertIn("material('EnvelopeRed'", blender)
+
+    def test_letter_colors_agree_between_site_and_blender(self):
+        """Конверты хоровода: цвета сайта (santaModel.js LETTER_COLORS) и картинок
+        без WebGL (santa_models.py → build_assets.py) — одни и те же, у каждого
+        цвета есть картинка, и запасной хоровод берёт картинки всех цветов."""
+        model = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'santaModel.js')
+        site = re.findall(r"\{ key: '(\w+)', hex: '(#[0-9a-f]{6})'", model)
+        blender = re.findall(r"\('(\w+)', '(#[0-9a-f]{6})'\)", _read(BLENDER_PY))
+        self.assertEqual(len(site), 6)
+        self.assertEqual(site, blender)
+        assets = ROOT / 'src' / 'components' / 'secret_santa' / 'assets'
+        build = _read(ROOT / 'scripts' / 'secret_santa' / 'build_assets.py')
+        wheel = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'RingFallback.jsx')
+        for key, _hex in site:
+            self.assertTrue((assets / ('envelope-%s.webp' % key)).exists(), key)
+            self.assertIn("'%s'" % key, build)
+            self.assertIn("./assets/envelope-%s.webp" % key, wheel)
+
+    def test_ring_draw_opens_the_chosen_envelope_without_names(self):
+        """Владелец 24.11.2026: «более удобный и красивый рандомайзер… и после
+        выбора чтобы данный конверт открывался». Хоровод тормозит, конверт
+        напротив выходит вперёд и открывается, карточка растёт из его письма;
+        имён в хоровод не попадает вовсе."""
+        game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
+        order = [game.index(call) for call in ('scene?.spinRing()', "api.post('/draw'", 'await stop();\n        setPhase(\'opening\')',
+                                                'await scene.pickFront()', 'await scene.openPicked()',
+                                                'scene.pickedLetterRect()', "setPhase('result')")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn('screen.reel', game)
+        self.assertNotIn('receiver.name', game.split('drawOnce')[1].split('const draw = ')[0])
+        scene = _read(SCENE_JS)
+        for api in ('showRing', 'spinRing', 'stopRing', 'pickFront', 'openPicked', 'handOffPicked'):
+            self.assertIn('        %s,\n' % api, scene)
+
+    def test_glb_files_carry_the_nodes(self):
+        def node_names(path):
+            data = path.read_bytes()
+            magic, _version, length = struct.unpack_from('<4sII', data, 0)
+            self.assertEqual(magic, b'glTF')
+            self.assertEqual(length, len(data))
+            chunk_length, chunk_type = struct.unpack_from('<I4s', data, 12)
+            self.assertEqual(chunk_type, b'JSON')
+            gltf = json.loads(data[20:20 + chunk_length])
+            return {node.get('name') for node in gltf.get('nodes', [])}
+
+        envelope = node_names(MODELS_DIR / 'santa-envelope.glb')
+        self.assertTrue({'Envelope', 'FlapPivot', 'Letter', 'Seal'} <= envelope, envelope)
+        self.assertEqual([path.name for path in MODELS_DIR.glob('*.glb')], ['santa-envelope.glb'])
+        for path in MODELS_DIR.glob('*.glb'):
+            self.assertLess(path.stat().st_size, 200_000, path.name)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -50,7 +50,7 @@ from leave_requests import access as leave_access
 # самого сотрудника и гасится кнопкой, как новость.
 SOURCES = ('twofa', 'wiki_ack', 'tasks', 'task_board_requests', 'task_board_access', 'payments', 'mail',
            'hiring', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests', 'crm',
-           'client_cards', 'complaints', 'training_plans', 'discipline', 'lms', 'surveys', 'events',
+           'client_cards', 'complaints', 'training_plans', 'discipline', 'secret_santa', 'lms', 'surveys', 'events',
            'honor_board', 'four_you', 'birthdays')
 
 # В какие разделы ведут строки источника — все значения поля 'view' его
@@ -78,6 +78,7 @@ SOURCE_VIEWS = {
     'complaints': ('complaints',),
     'training_plans': ('complaints', None),
     'discipline': ('discipline',),
+    'secret_santa': ('secret_santa',),
     'lms': ('lms',),
     'surveys': ('surveys',),
     'events': ('events',),
@@ -93,7 +94,7 @@ SOURCE_VIEWS = {
 # «Оплата счетов» открыта поимённо (payments/access.py) — её гасит не личный
 # набор, а _notifications_viewer_context: тому, кто в раздел не входит.
 OWN_CIRCLE_VIEWS = frozenset({'crm_tickets', 'complaints', 'payments', 'discipline', 'twofa', 'mail',
-                              'client_cards', 'hiring'})
+                              'client_cards', 'secret_santa', 'hiring'})
 
 
 def sources_outside_views(allowed_views):
@@ -218,6 +219,36 @@ def lms(cursor, viewer, limit):
         'target': None,
         'tone': 'default',
     } for row in rows]
+
+
+# ── Тайный Санта ─────────────────────────────────────────────────────────────
+def secret_santa(cursor, viewer, limit):
+    """«Пора выбрать подопечного» — в день жеребьёвки у вступившего в игру, пока
+    он не вытянул имя (владелец 02.12.2026: «когда приходит стадия выбора
+    подопечного должно отправиться уведомление»). Строка — состояние: гасит её
+    жеребьёвка, а не просмотр колокола (mark_seen её не знает)."""
+    from secret_santa import service as santa_service
+    state = santa_service.bell_reminder(cursor, viewer['user_id'], today=_almaty_now().date())
+    if not state:
+        return 0, []
+    body = 'Жеребьёвка в отделе открыта — зайдите в «Тайного Санту» и вытяните имя коллеги.'
+    if state['gift_day']:
+        body += ' День подарков — %s.' % state['gift_day'].strftime('%d.%m.%Y')
+    return 1, [{
+        'source': 'secret_santa',
+        'id': 'draw-%d' % state['season'],
+        # Метка источника в колоколе уже «Тайный Санта»: повтор в заголовке съедал
+        # ширину панели, и главное обрезалось («пора выбрать по…»).
+        'title': 'Пора выбрать подопечного',
+        'body': body,
+        # Полдень дня жеребьёвки, а не полночь: колокол подписывает время округлением
+        # суток (fmtWhen), и полночь уже к обеду читалась бы «вчера». С полуднем весь
+        # день жеребьёвки — «сегодня», со следующего — «вчера».
+        'at': _iso(datetime.combine(state['draw_from'], day_time(12, 0))),
+        'view': 'secret_santa',
+        'target': None,
+        'tone': 'default',
+    }]
 
 
 # ── Опросы ───────────────────────────────────────────────────────────────────
@@ -1461,6 +1492,7 @@ _HANDLERS = {
     'complaints': complaints,
     'training_plans': training_plans,
     'discipline': discipline,
+    'secret_santa': secret_santa,
     'lms': lms,
     'surveys': surveys,
     'events': events,
@@ -1613,6 +1645,16 @@ def next_change_at(cursor, viewer):
         # эти моменты нет — триггер не разбудит, нужен таймер.
         from complaints import queries as complaint_queries
         parts.append(complaint_queries.training_day_changes_sql('user_id', 'now'))
+
+    if 'secret_santa' not in hidden:
+        # «Тайный Санта»: строка «пора выбрать подопечного» появляется в полночь
+        # дня жеребьёвки — по календарю, без записи в базе (как контрольные
+        # точки). Только при развёрнутой схеме раздела: без её таблиц общий
+        # запрос упал бы и погасил будильник колокола целиком.
+        from secret_santa import queries as santa_queries, rules as santa_rules, schema as santa_schema
+        if santa_schema.installed():
+            params['santa_season'] = santa_rules.season_for(now.date())
+            parts.append(santa_queries.next_draw_day_sql())
 
     if 'wiki_ack' not in hidden:
         # Срок ознакомления: счётчик не меняет, но документ становится горящим

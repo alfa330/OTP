@@ -1,0 +1,1324 @@
+/* «Тайный Санта» — новогоднее оформление раздела. Владелец 24.11.2026: «сделай сам
+   раздел полностью в новогоднем стиле», затем эскиз — «сделай в таком стиле»:
+   ночное небо, гирлянда, снежные холмы с ёлочками, большая ёлка с огоньками,
+   табличка «Давай подарим настроение!» (Санту с эскиза владелец потом убрал);
+   карточки морозные, со снежными шапками и бледными снежинками, кнопки —
+   красные «таблетки» с иконками; в барабане крутятся письма, а не имена. Раздел —
+   от края до края; 3D-холст — на всю его площадь.
+
+   Раскладка фона и отступов — по ширине самого раздела (container query
+   «santa»), а не окна: у портала слева сайдбар, и «широкий экран» с ним уже.
+
+   Цвета — СВОИ классы, а не утилиты Tailwind: тёмный слой портала (theme-dark.css)
+   перекрашивает bg-white, text-slate-* и др. через !important, и белая карточка
+   на ночном небе получила бы светлый текст на светлом. Раздел ночной в обеих темах
+   портала. Всё, что движется (снег, огоньки, блёстки, письма), движется только
+   трансформацией и прозрачностью — браузер ведёт это без перерисовки. Точки
+   снега и звёзд сгенерированы скриптом (случайные, но воспроизводимые раскладки). */
+
+.santa-root {
+    container: santa / inline-size;
+    color: #e2e8f0;
+    background-color: #0a1631;
+    background-image:
+        radial-gradient(1100px 620px at 82% -12%, rgba(120, 160, 255, 0.28), rgba(120, 160, 255, 0) 62%),
+        radial-gradient(900px 500px at 8% 105%, rgba(94, 230, 168, 0.10), rgba(94, 230, 168, 0) 60%),
+        linear-gradient(180deg, #0a1631 0%, #0f2147 38%, #183262 72%, #21407a 100%);
+}
+
+/* Раздел — во всю видимую высоту области. На телефоне сверху полоса под колокол
+   (46 px оболочки; её цвет оболочка берёт из фона корня), снизу — панель
+   разделов (--mtb-lift-bottom оболочки, 0 — когда панель сбоку): без неё
+   короткий раздел всё равно прокручивался бы на высоту панели, а холмы и
+   Санта стояли бы под ней. */
+.santa-root { --santa-top: 0px; --santa-view-h: 100dvh; min-height: var(--santa-view-h); }
+body.mobile-shell .santa-root {
+    --santa-top: calc(46px + max(10px, env(safe-area-inset-top)));
+    --santa-view-h: calc(100dvh - var(--santa-top) - var(--mtb-lift-bottom, 0px));
+}
+
+/* Сцена на высоту экрана прилипает к нему (sticky): когда карточек много и
+   раздел прокручивается, холмы, ёлка и Санта остаются на месте, карточки едут
+   поверх. Отрицательный нижний отступ отдаёт её высоту обратно — содержимое
+   начинается сверху. Корень поэтому режет края через overflow: clip — hidden
+   сделал бы его самого прокручиваемым, и сцена не прилипала бы. */
+.santa-sky {
+    position: sticky;
+    top: var(--santa-top);
+    z-index: 0;
+    height: var(--santa-view-h);
+    margin-bottom: calc(-1 * var(--santa-view-h));
+    pointer-events: none;
+}
+
+/* Отступы содержимого: сверху — под гирлянду, снизу — над холмами, ёлкой и
+   Сантой. На широком разделе Санта и ёлка стоят по бокам от карточек — снизу
+   нужно меньше места. */
+.santa-content { padding-top: 66px; padding-bottom: 200px; }
+@container santa (min-width: 700px) {
+    .santa-content { padding-top: 92px; padding-bottom: 300px; }
+}
+@container santa (min-width: 1160px) {
+    .santa-content { padding-bottom: 236px; }
+}
+
+.santa-stars {
+    background-image:
+        radial-gradient(circle at 631px 110px, rgba(255, 255, 255, 0.74) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 533px 184px, rgba(255, 255, 255, 0.75) 1.1px, rgba(255, 255, 255, 0) 2.3px),
+        radial-gradient(circle at 37px 86px, rgba(255, 255, 255, 0.54) 1.3px, rgba(255, 255, 255, 0) 2.5px),
+        radial-gradient(circle at 135px 133px, rgba(255, 255, 255, 0.38) 1.2px, rgba(255, 255, 255, 0) 2.4px),
+        radial-gradient(circle at 48px 184px, rgba(255, 255, 255, 0.46) 0.8px, rgba(255, 255, 255, 0) 2.0px),
+        radial-gradient(circle at 129px 70px, rgba(255, 255, 255, 0.77) 0.8px, rgba(255, 255, 255, 0) 2.0px),
+        radial-gradient(circle at 325px 261px, rgba(255, 255, 255, 0.89) 1.1px, rgba(255, 255, 255, 0) 2.3px),
+        radial-gradient(circle at 56px 170px, rgba(255, 255, 255, 0.4) 0.8px, rgba(255, 255, 255, 0) 2.0px),
+        radial-gradient(circle at 566px 211px, rgba(255, 255, 255, 0.89) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 158px 26px, rgba(255, 255, 255, 0.8) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 236px 176px, rgba(255, 255, 255, 0.81) 1.0px, rgba(255, 255, 255, 0) 2.2px),
+        radial-gradient(circle at 147px 40px, rgba(255, 255, 255, 0.72) 0.6px, rgba(255, 255, 255, 0) 1.8px),
+        radial-gradient(circle at 52px 244px, rgba(255, 255, 255, 0.65) 1.2px, rgba(255, 255, 255, 0) 2.4px),
+        radial-gradient(circle at 263px 120px, rgba(255, 255, 255, 0.58) 0.6px, rgba(255, 255, 255, 0) 1.8px),
+        radial-gradient(circle at 190px 101px, rgba(255, 255, 255, 0.53) 1.3px, rgba(255, 255, 255, 0) 2.5px),
+        radial-gradient(circle at 374px 97px, rgba(255, 255, 255, 0.64) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 359px 88px, rgba(255, 255, 255, 0.68) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 98px 216px, rgba(255, 255, 255, 0.56) 0.6px, rgba(255, 255, 255, 0) 1.8px),
+        radial-gradient(circle at 303px 64px, rgba(255, 255, 255, 0.57) 1.2px, rgba(255, 255, 255, 0) 2.4px),
+        radial-gradient(circle at 471px 306px, rgba(255, 255, 255, 0.52) 0.8px, rgba(255, 255, 255, 0) 2.0px),
+        radial-gradient(circle at 195px 319px, rgba(255, 255, 255, 0.58) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 183px 111px, rgba(255, 255, 255, 0.42) 1.0px, rgba(255, 255, 255, 0) 2.2px);
+    background-size: 640px 320px;
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 45%, transparent 78%);
+    mask-image: linear-gradient(180deg, #000 0%, #000 45%, transparent 78%);
+    opacity: 0.9;
+}
+
+/* Снегопад: слой выше раздела на высоту плитки и едет вниз ровно на неё — шов не
+   виден. Покачивание туда и обратно в тех же кадрах, чтобы конец совпал с началом. */
+.santa-snow {
+    position: absolute;
+    left: -40px;
+    right: -40px;
+    will-change: transform;
+}
+
+.santa-snow-far {
+    top: -360px;
+    height: calc(100% + 360px);
+    background-image:
+        radial-gradient(circle at 231px 286px, rgba(255, 255, 255, 0.68) 1.5px, rgba(255, 255, 255, 0) 2.7px),
+        radial-gradient(circle at 231px 260px, rgba(255, 255, 255, 0.51) 1.5px, rgba(255, 255, 255, 0) 2.7px),
+        radial-gradient(circle at 262px 243px, rgba(255, 255, 255, 0.69) 1.3px, rgba(255, 255, 255, 0) 2.5px),
+        radial-gradient(circle at 48px 228px, rgba(255, 255, 255, 0.48) 1.0px, rgba(255, 255, 255, 0) 2.2px),
+        radial-gradient(circle at 355px 324px, rgba(255, 255, 255, 0.74) 0.8px, rgba(255, 255, 255, 0) 2.0px),
+        radial-gradient(circle at 231px 334px, rgba(255, 255, 255, 0.65) 1.4px, rgba(255, 255, 255, 0) 2.6px),
+        radial-gradient(circle at 319px 7px, rgba(255, 255, 255, 0.47) 1.5px, rgba(255, 255, 255, 0) 2.7px),
+        radial-gradient(circle at 18px 97px, rgba(255, 255, 255, 0.63) 1.5px, rgba(255, 255, 255, 0) 2.7px),
+        radial-gradient(circle at 237px 167px, rgba(255, 255, 255, 0.7) 1.2px, rgba(255, 255, 255, 0) 2.4px),
+        radial-gradient(circle at 265px 119px, rgba(255, 255, 255, 0.6) 1.3px, rgba(255, 255, 255, 0) 2.5px),
+        radial-gradient(circle at 339px 43px, rgba(255, 255, 255, 0.53) 1.2px, rgba(255, 255, 255, 0) 2.4px),
+        radial-gradient(circle at 282px 42px, rgba(255, 255, 255, 0.54) 1.4px, rgba(255, 255, 255, 0) 2.6px),
+        radial-gradient(circle at 117px 262px, rgba(255, 255, 255, 0.47) 1.0px, rgba(255, 255, 255, 0) 2.2px),
+        radial-gradient(circle at 55px 205px, rgba(255, 255, 255, 0.54) 0.9px, rgba(255, 255, 255, 0) 2.1px),
+        radial-gradient(circle at 34px 8px, rgba(255, 255, 255, 0.45) 1.5px, rgba(255, 255, 255, 0) 2.7px),
+        radial-gradient(circle at 107px 26px, rgba(255, 255, 255, 0.74) 1.2px, rgba(255, 255, 255, 0) 2.4px);
+    background-size: 360px 360px;
+    animation: santa-snow-far 26s linear infinite;
+    opacity: 0.7;
+}
+
+.santa-snow-mid {
+    top: -420px;
+    height: calc(100% + 420px);
+    background-image:
+        radial-gradient(circle at 399px 148px, rgba(255, 255, 255, 0.63) 2.5px, rgba(255, 255, 255, 0) 3.7px),
+        radial-gradient(circle at 303px 157px, rgba(255, 255, 255, 0.76) 2.0px, rgba(255, 255, 255, 0) 3.2px),
+        radial-gradient(circle at 66px 371px, rgba(255, 255, 255, 0.73) 1.8px, rgba(255, 255, 255, 0) 3.0px),
+        radial-gradient(circle at 113px 317px, rgba(255, 255, 255, 0.61) 2.1px, rgba(255, 255, 255, 0) 3.3px),
+        radial-gradient(circle at 43px 363px, rgba(255, 255, 255, 0.61) 2.1px, rgba(255, 255, 255, 0) 3.3px),
+        radial-gradient(circle at 321px 375px, rgba(255, 255, 255, 0.83) 2.0px, rgba(255, 255, 255, 0) 3.2px),
+        radial-gradient(circle at 105px 400px, rgba(255, 255, 255, 0.71) 1.6px, rgba(255, 255, 255, 0) 2.8px),
+        radial-gradient(circle at 88px 317px, rgba(255, 255, 255, 0.82) 1.8px, rgba(255, 255, 255, 0) 3.0px),
+        radial-gradient(circle at 289px 389px, rgba(255, 255, 255, 0.89) 2.5px, rgba(255, 255, 255, 0) 3.7px),
+        radial-gradient(circle at 144px 338px, rgba(255, 255, 255, 0.77) 2.6px, rgba(255, 255, 255, 0) 3.8px),
+        radial-gradient(circle at 416px 242px, rgba(255, 255, 255, 0.74) 1.8px, rgba(255, 255, 255, 0) 3.0px);
+    background-size: 420px 420px;
+    animation: santa-snow-mid 17s linear infinite;
+    opacity: 0.8;
+}
+
+.santa-snow-near {
+    top: -520px;
+    height: calc(100% + 520px);
+    background-image:
+        radial-gradient(circle at 93px 36px, rgba(255, 255, 255, 0.82) 3.5px, rgba(255, 255, 255, 0) 4.7px),
+        radial-gradient(circle at 110px 467px, rgba(255, 255, 255, 0.81) 3.4px, rgba(255, 255, 255, 0) 4.6px),
+        radial-gradient(circle at 387px 433px, rgba(255, 255, 255, 0.94) 3.2px, rgba(255, 255, 255, 0) 4.4px),
+        radial-gradient(circle at 50px 93px, rgba(255, 255, 255, 0.86) 3.2px, rgba(255, 255, 255, 0) 4.4px),
+        radial-gradient(circle at 369px 442px, rgba(255, 255, 255, 0.86) 3.8px, rgba(255, 255, 255, 0) 5.0px),
+        radial-gradient(circle at 34px 218px, rgba(255, 255, 255, 0.76) 3.3px, rgba(255, 255, 255, 0) 4.5px),
+        radial-gradient(circle at 7px 369px, rgba(255, 255, 255, 0.87) 2.7px, rgba(255, 255, 255, 0) 3.9px);
+    background-size: 520px 520px;
+    animation: santa-snow-near 12s linear infinite;
+    opacity: 0.85;
+}
+
+@keyframes santa-snow-far {
+    0% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(14px, 180px, 0); }
+    100% { transform: translate3d(0, 360px, 0); }
+}
+
+@keyframes santa-snow-mid {
+    0% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(-20px, 210px, 0); }
+    100% { transform: translate3d(0, 420px, 0); }
+}
+
+@keyframes santa-snow-near {
+    0% { transform: translate3d(0, 0, 0); }
+    50% { transform: translate3d(26px, 260px, 0); }
+    100% { transform: translate3d(0, 520px, 0); }
+}
+
+/* Гирлянда: провод — SVG, лампочки — свои элементы, мерцают прозрачностью. */
+.santa-garland-wire {
+    stroke: #0b1224;
+    stroke-width: 2.2;
+    fill: none;
+}
+
+.santa-bulb {
+    position: absolute;
+    width: 9px;
+    height: 13px;
+    margin-left: -4.5px;
+    border-radius: 45% 45% 50% 50% / 38% 38% 62% 62%;
+    background: var(--bulb);
+    box-shadow: 0 0 6px 1px var(--bulb), 0 0 18px 4px var(--bulb-glow);
+    transform-origin: 50% 0;
+    animation: santa-twinkle var(--twinkle, 3.2s) ease-in-out infinite;
+    animation-delay: var(--delay, 0s);
+}
+
+.santa-bulb::before {
+    content: '';
+    position: absolute;
+    top: -4px;
+    left: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: 1.5px;
+    background: #1f2937;
+}
+
+@keyframes santa-twinkle {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.45; }
+}
+
+/* Холмы: три гряды, дальняя — в синеве ночи. --near-h — высота ближней гряды:
+   от неё считается, где на снегу стоят ёлка, табличка, подарки и Санта. */
+.santa-backdrop { --near-h: 66px; --tree-h: 188px; }
+
+.santa-hills {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+}
+
+.santa-hills-far { height: 150px; }
+.santa-hills-mid { height: 108px; }
+.santa-hills-near {
+    height: var(--near-h);
+    filter: drop-shadow(0 -8px 16px rgba(6, 16, 40, 0.28));
+}
+
+.santa-fir {
+    position: absolute;
+    width: auto;
+    transform: translateX(-50%);
+}
+
+/* Дальние ёлочки темнее и синее — ночная дымка. */
+.santa-fir-far { filter: brightness(0.74) saturate(0.7) hue-rotate(-8deg); }
+.santa-fir-mid { filter: brightness(0.9) saturate(0.85); }
+.santa-only-wide { display: none; }
+
+/* Большая ёлка с огоньками — справа на снегу; блёстки мерцают поверх. */
+.santa-bigtree {
+    position: absolute;
+    right: -18px;
+    bottom: calc(var(--near-h) * 0.62 - 22px);
+    height: var(--tree-h);
+    aspect-ratio: 461 / 647;
+}
+
+.santa-bigtree::before {
+    content: '';
+    position: absolute;
+    left: 6%;
+    right: 6%;
+    bottom: -4%;
+    height: 12%;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, rgba(20, 40, 84, 0.32), rgba(20, 40, 84, 0));
+}
+
+.santa-bigtree img { position: relative; filter: drop-shadow(0 16px 20px rgba(4, 10, 30, 0.45)); }
+
+.santa-sign,
+.santa-presents {
+    position: absolute;
+    display: none;
+    height: auto;
+    filter: drop-shadow(0 10px 14px rgba(4, 10, 30, 0.42));
+}
+
+.santa-sign { left: 2.2%; bottom: calc(var(--near-h) * 0.58 - 18px); width: 196px; }
+.santa-presents-left { left: calc(2.2% + 172px); bottom: calc(var(--near-h) * 0.6 - 24px); width: 120px; }
+.santa-presents-right { right: calc(var(--tree-h) * 0.7125 - 40px); bottom: calc(var(--near-h) * 0.64 - 26px); width: 104px; }
+
+@container santa (min-width: 700px) {
+    .santa-backdrop { --near-h: 100px; --tree-h: 300px; }
+    .santa-hills-far { height: 230px; }
+    .santa-hills-mid { height: 160px; }
+    .santa-presents-right { display: block; }
+    /* Слева на снегу — табличка и подарки (Санту владелец убрал 24.11.2026). */
+    .santa-sign, .santa-presents-left { display: block; }
+    .santa-sign { width: 150px; }
+    .santa-presents-left { left: calc(2.2% + 132px); width: 96px; }
+}
+
+@container santa (min-width: 1160px) {
+    .santa-backdrop { --near-h: 106px; --tree-h: 452px; }
+    .santa-hills-far { height: 252px; }
+    .santa-hills-mid { height: 176px; }
+    .santa-only-wide { display: block; }
+    .santa-sign, .santa-presents { display: block; }
+    .santa-presents-right { width: 132px; right: calc(var(--tree-h) * 0.7125 - 52px); }
+    .santa-sign { width: 196px; }
+    .santa-presents-left { left: calc(2.2% + 172px); width: 120px; }
+}
+
+/* Заголовок раздела: белый на ночном небе, шапка Санты на букве «Т». */
+.santa-title {
+    color: #ffffff;
+    font-size: clamp(26px, 3.4vw, 34px);
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.35);
+}
+
+/* Базовые стили Tailwind и оболочка телефона (body.mobile-shell .main-content img)
+   дают картинке max-width: 100% — шапка сжалась бы до ширины буквы «Т». Селектор
+   весомее обоих. */
+.santa-root .santa-title img.santa-hat {
+    max-width: none;
+}
+
+.santa-hat {
+    position: absolute;
+    width: 1.3em;
+    left: -0.32em;
+    top: -0.82em;
+    transform: rotate(-18deg);
+    pointer-events: none;
+    filter: drop-shadow(0 4px 6px rgba(2, 6, 23, 0.35));
+}
+
+.santa-subtitle {
+    color: rgba(226, 232, 240, 0.82);
+    font-size: 14px;
+}
+
+/* Справа в шапке — логотип компании и шестерёнка ведущего. Высота — как у строки
+   заголовка, чтобы оба стояли по её середине. */
+.santa-head-side {
+    display: flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 18px;
+    min-height: 39px;
+}
+
+/* Логотип iGroup — инверсная монохромная (белая) версия: так фирменное руководство
+   велит ставить его на тёмный фон. Без тени и фильтров — руководство их запрещает.
+   Только на компьютере (владелец 25.11.2026: «на компьютерной версии добавить
+   название нашей компании»): на узком разделе шапке не до него. */
+.santa-root img.santa-brand {
+    display: none;
+    height: 28px;
+    width: auto;
+    max-width: none;
+    user-select: none;
+    pointer-events: none;
+}
+@container santa (min-width: 700px) {
+    .santa-root img.santa-brand { display: block; }
+}
+
+.santa-icon-btn {
+    display: grid;
+    place-items: center;
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.12);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+    transition: background-color 0.2s ease, color 0.2s ease, transform 0.15s ease;
+}
+
+.santa-icon-btn:hover { background: rgba(255, 255, 255, 0.2); }
+.santa-icon-btn:active { transform: scale(0.95); }
+.santa-icon-btn[aria-pressed="true"] { background: #ffffff; color: #c1121f; }
+
+.santa-on-dark { color: rgba(226, 232, 240, 0.92); }
+.santa-on-dark-muted { color: rgba(226, 232, 240, 0.7); }
+
+/* Карточки: морозные — белые с голубым инеем по краю, толстая снежная шапка с
+   подтёками (SVG по ширине карточки, SantaDecor.jsx) и бледные снежинки.
+   Сверху отступ под шапку. */
+.santa-card {
+    position: relative;
+    color: #0f172a;
+    background:
+        radial-gradient(130% 90% at 100% 0%, rgba(206, 226, 255, 0.55), rgba(206, 226, 255, 0) 58%),
+        radial-gradient(110% 80% at 0% 100%, rgba(214, 232, 255, 0.45), rgba(214, 232, 255, 0) 55%),
+        linear-gradient(180deg, #ffffff, #f2f7ff);
+    border-radius: 24px;
+    box-shadow:
+        0 30px 60px -26px rgba(2, 6, 23, 0.78),
+        inset 0 0 0 1px rgba(255, 255, 255, 0.85),
+        inset 0 -16px 32px -14px rgba(150, 184, 232, 0.4);
+}
+
+.santa-root .santa-card { padding-top: 40px; }
+
+.santa-card-body { position: relative; z-index: 1; }
+
+.santa-cap {
+    position: absolute;
+    z-index: 2;
+    pointer-events: none;
+    transition: opacity 0.32s ease;
+}
+
+.santa-cap svg {
+    display: block;
+    overflow: visible;
+    filter: drop-shadow(0 3px 3px rgba(30, 60, 110, 0.14));
+}
+
+.santa-cap-snow { fill: #ffffff; }
+.santa-cap-shade { fill: #c7d9f0; }
+
+.santa-flakes {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    pointer-events: none;
+    color: #6f9fd6;
+    opacity: 0.2;
+    transition: opacity 0.32s ease;
+}
+
+.santa-flakes svg { position: absolute; }
+
+/* Остролист на углу карточки письма. */
+.santa-holly {
+    position: absolute;
+    z-index: 3;
+    left: -12px;
+    top: -30px;
+    width: 86px;
+    transform: rotate(-16deg);
+    pointer-events: none;
+    filter: drop-shadow(0 6px 8px rgba(4, 10, 30, 0.3));
+    transition: opacity 0.32s ease;
+}
+
+@container santa (min-width: 700px) {
+    .santa-holly { left: -30px; top: -38px; width: 116px; }
+}
+
+.santa-h2 { color: #0f172a; font-weight: 700; }
+.santa-text { color: #334155; }
+.santa-muted { color: #64748b; }
+.santa-divider { border-top: 1px solid #e3ebf6; }
+
+/* Красный значок с подарком перед заголовком карточки. */
+.santa-chip {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 34px;
+    height: 34px;
+    border-radius: 11px;
+    color: #ffffff;
+    background: linear-gradient(180deg, #f2495a 0%, #c81d34 100%);
+    box-shadow: 0 8px 16px -8px rgba(200, 29, 52, 0.9), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.santa-chip-sm { width: 26px; height: 26px; border-radius: 9px; }
+
+.santa-input {
+    width: 100%;
+    border-radius: 16px;
+    border: 1px solid #dbe5f2;
+    background: rgba(255, 255, 255, 0.85);
+    padding: 12px 14px;
+    font-size: 15px;
+    color: #0f172a;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+}
+
+.santa-input::placeholder { color: #94a3b8; }
+
+.santa-input:focus {
+    outline: none;
+    border-color: #f3b4b9;
+    background: #ffffff;
+    box-shadow: 0 0 0 3px rgba(230, 57, 70, 0.16);
+}
+
+/* Тёмный слой портала красит поля ввода общим правилом с !important; карточки
+   раздела светлые в обеих темах — поле в них тоже светлое, и системные
+   элементы (выделение, автозаполнение) рисуются светлыми. */
+.santa-card { color-scheme: light; }
+html[data-otp-theme="dark"] .santa-root .santa-input {
+    background: rgba(255, 255, 255, 0.85) !important;
+    color: #0f172a !important;
+    border: 1px solid #dbe5f2 !important;
+}
+html[data-otp-theme="dark"] .santa-root .santa-input:focus {
+    background: #ffffff !important;
+    border-color: #f3b4b9 !important;
+}
+
+/* Кнопки — красные «таблетки» с иконкой, как на эскизе. */
+.santa-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 9px;
+    min-height: 46px;
+    border-radius: 999px;
+    padding: 0 26px;
+    font-size: 15px;
+    font-weight: 700;
+    letter-spacing: 0.005em;
+    color: #ffffff;
+    background: linear-gradient(180deg, #f04656 0%, #cc1f37 58%, #ab162c 100%);
+    box-shadow:
+        0 14px 26px -14px rgba(200, 29, 52, 0.95),
+        inset 0 1px 0 rgba(255, 255, 255, 0.38),
+        inset 0 -2px 0 rgba(90, 0, 16, 0.18);
+    transition: transform 0.18s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.18s ease, filter 0.18s ease, opacity 0.18s ease;
+}
+
+.santa-btn svg { flex-shrink: 0; }
+.santa-btn:hover { transform: translateY(-1px); filter: brightness(1.05); box-shadow: 0 18px 30px -14px rgba(200, 29, 52, 1), inset 0 1px 0 rgba(255, 255, 255, 0.38), inset 0 -2px 0 rgba(90, 0, 16, 0.18); }
+.santa-btn:active { transform: scale(0.98); }
+.santa-btn:disabled { opacity: 0.5; cursor: not-allowed; filter: none; transform: none; }
+.santa-btn:focus-visible { outline: 3px solid rgba(255, 209, 102, 0.85); outline-offset: 2px; }
+
+.santa-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 46px;
+    border-radius: 999px;
+    padding: 0 20px;
+    font-size: 14.5px;
+    font-weight: 600;
+    color: #334155;
+    background: #eef3fa;
+    transition: background-color 0.15s ease;
+}
+
+.santa-btn-secondary:hover { background: #e2eaf5; }
+
+.santa-btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 999px;
+    padding: 7px 12px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #c81d34;
+    transition: background-color 0.15s ease;
+}
+
+.santa-btn-ghost:hover { background: #fff0f2; }
+
+/* Получатель: олень (или фото) в розовом круге с блёстками и метка. */
+.santa-badge {
+    position: relative;
+    width: 132px;
+    height: 132px;
+    margin: 0 auto;
+}
+
+.santa-badge-circle {
+    position: absolute;
+    inset: 12px;
+    overflow: hidden;
+    border-radius: 999px;
+    background: radial-gradient(circle at 50% 32%, #fff0f5 0%, #ffd0de 62%, #ffb6cb 100%);
+    box-shadow: 0 0 0 4px #ffffff, 0 0 0 7px #ffd6e2, 0 16px 28px -14px rgba(190, 40, 90, 0.6);
+}
+
+.santa-root .santa-badge-circle img { max-width: none; }
+
+.santa-badge-deer {
+    position: absolute;
+    left: 50%;
+    bottom: -7%;
+    width: 84%;
+    height: auto;
+    transform: translateX(-50%);
+}
+
+.santa-badge-photo { width: 100%; height: 100%; object-fit: cover; }
+
+.santa-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border-radius: 999px;
+    padding: 5px 13px;
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #c81d34;
+    background: #fff0f2;
+    box-shadow: inset 0 0 0 1px #ffd3da;
+}
+
+/* Подарки у нижних углов карточки получателя. */
+.santa-card-presents {
+    position: absolute;
+    z-index: 3;
+    bottom: -10px;
+    width: 76px;
+    height: auto;
+    pointer-events: none;
+    filter: drop-shadow(0 8px 10px rgba(4, 10, 30, 0.35));
+}
+
+.santa-card-presents-left { left: -8px; }
+.santa-card-presents-right { right: -8px; }
+
+@container santa (min-width: 700px) {
+    .santa-card-presents { width: 112px; bottom: -14px; }
+    .santa-card-presents-left { left: -54px; }
+    .santa-card-presents-right { right: -54px; }
+}
+
+.santa-note {
+    background: #eef5ff;
+    color: #334155;
+    border-radius: 14px;
+}
+
+/* Блёстки: четырёхлучевые звёздочки, мерцают масштабом и прозрачностью. */
+.santa-sparkle {
+    position: absolute;
+    fill: currentColor;
+    color: #fff3c4;
+    filter: drop-shadow(0 0 4px rgba(255, 236, 170, 0.9));
+    animation: santa-sparkle 2.6s ease-in-out infinite;
+}
+
+@keyframes santa-sparkle {
+    0%, 100% { opacity: 0; transform: scale(0.3) rotate(0deg); }
+    45% { opacity: 1; transform: scale(1) rotate(40deg); }
+    70% { opacity: 0.85; transform: scale(0.85) rotate(60deg); }
+}
+
+/* Хоровод конвертов — место над карточкой «Кому вы подарите подарок?», на
+   ночном небе. Это кнопка «Вытянуть имя»: с WebGL конверты рисует холст над
+   ней, без WebGL — картинки на CSS-кольце внутри (RingFallback). */
+.santa-ring-stage {
+    position: relative;
+    display: block;
+    width: 100%;
+    height: 200px;
+    border-radius: 28px;
+    background: transparent;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+@container santa (min-width: 700px) {
+    .santa-ring-stage { height: 248px; }
+}
+
+/* Мягкий свет под хороводом — он не висит в пустоте. */
+.santa-ring-stage::before {
+    content: '';
+    position: absolute;
+    left: 14%;
+    right: 14%;
+    bottom: 2%;
+    height: 26%;
+    border-radius: 50%;
+    background: radial-gradient(closest-side, rgba(190, 214, 255, 0.24), rgba(190, 214, 255, 0));
+    pointer-events: none;
+}
+
+.santa-ring-stage:focus { outline: none; }
+.santa-ring-stage:focus-visible { box-shadow: 0 0 0 3px rgba(255, 209, 102, 0.85); }
+.santa-ring-stage:disabled { cursor: default; }
+
+/* Без WebGL: кольцо из картинок. Радиус — от ширины конверта: шесть по кругу. */
+.santa-ring-fallback {
+    --ring-w: 128px;
+    --ring-r: 118px;
+    position: absolute;
+    inset: 0;
+    perspective: 900px;
+    perspective-origin: 50% 30%;
+}
+
+@container santa (min-width: 700px) {
+    .santa-ring-fallback { --ring-w: 160px; --ring-r: 148px; }
+}
+
+.santa-ring-fallback-spin {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 0;
+    height: 0;
+    transform-style: preserve-3d;
+    will-change: transform;
+}
+
+.santa-root .santa-ring-fallback-item {
+    position: absolute;
+    left: calc(var(--ring-w) / -2);
+    top: calc(var(--ring-w) * -0.33);
+    width: var(--ring-w);
+    max-width: none;
+    height: auto;
+    backface-visibility: hidden;
+    filter: drop-shadow(0 10px 14px rgba(2, 6, 23, 0.45));
+    transition: scale 0.55s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.35s ease;
+}
+
+.santa-ring-fallback-item[data-state="chosen"] { scale: 1.45; }
+.santa-ring-fallback-item[data-state="away"] { opacity: 0; scale: 0.4; }
+
+/* Настройки ведущего: отдел раскрывается в учёт сотрудников. */
+.santa-dept-toggle {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 0%;
+    align-items: center;
+    gap: 10px;
+    border-radius: 12px;
+    margin: -4px -6px;
+    padding: 4px 6px;
+    transition: background-color 0.15s ease;
+}
+
+.santa-dept-toggle:hover { background: #f3f7fd; }
+.santa-dept-toggle:focus-visible { outline: 2px solid #f3b4b9; outline-offset: 1px; }
+
+.santa-dept-chevron {
+    flex-shrink: 0;
+    color: #94a3b8;
+    transform: rotate(-90deg);
+    transition: transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.santa-dept-chevron.is-open { transform: none; }
+
+.santa-people {
+    margin: 0 12px 14px;
+    padding: 12px;
+    border-radius: 16px;
+    background: #f5f8fd;
+    box-shadow: inset 0 0 0 1px #e3ebf6;
+    animation: santa-rise 0.32s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.santa-people-head,
+.santa-person {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) repeat(3, 66px);
+    align-items: center;
+    gap: 6px;
+}
+
+.santa-people-head {
+    margin-top: 12px;
+    padding: 0 8px 6px;
+    color: #94a3b8;
+    font-size: 11.5px;
+    font-weight: 600;
+}
+
+.santa-people-head span:not(:first-child),
+.santa-person > .santa-mark { justify-self: center; }
+
+.santa-people-list { max-height: 420px; overflow-y: auto; }
+
+.santa-person {
+    padding: 8px;
+    border-radius: 10px;
+}
+
+.santa-person + .santa-person { border-top: 1px solid #e8eef7; }
+
+.santa-person-name {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #0f172a;
+    font-size: 13.5px;
+    font-weight: 500;
+}
+
+.santa-person-note {
+    display: block;
+    color: #94a3b8;
+    font-size: 11.5px;
+}
+
+.santa-people-empty {
+    margin: 0 12px 14px;
+    padding: 10px 12px;
+    color: #64748b;
+    font-size: 13px;
+    list-style: none;
+}
+
+.santa-mark {
+    display: inline-grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+}
+
+.santa-mark-yes { color: #15803d; background: #e8f7ee; }
+.santa-mark-no { color: #b6c2d2; }
+.santa-mark-warn { color: #b45309; background: #fef3e2; }
+
+@container santa (max-width: 520px) {
+    .santa-people-head,
+    .santa-person { grid-template-columns: minmax(0, 1fr) repeat(3, 40px); }
+    .santa-people-head { font-size: 10.5px; }
+}
+
+/* Переключатель портала в светлой карточке раздела: тёмный слой портала
+   перекрасил бы его в тёмный (bg-slate-100/bg-white через !important). */
+html[data-otp-theme="dark"] .santa-root .santa-card [role="tablist"] { background: #e9eff7 !important; }
+html[data-otp-theme="dark"] .santa-root .santa-card [role="tab"][aria-selected="true"] {
+    background: #ffffff !important;
+    color: #0f172a !important;
+}
+html[data-otp-theme="dark"] .santa-root .santa-card [role="tab"] { color: #475569 !important; }
+
+/* То же у тумблеров отделов: выключенный — светло-серый, ручка белая. */
+html[data-otp-theme="dark"] .santa-root .santa-card [role="switch"][aria-checked="false"] { background: #cbd5e1 !important; }
+html[data-otp-theme="dark"] .santa-root .santa-card [role="switch"][aria-checked="true"] { background: #10b981 !important; }
+html[data-otp-theme="dark"] .santa-root .santa-card [role="switch"] > span { background: #ffffff !important; }
+
+/* Карточка появляется снизу — мягко. */
+@keyframes santa-rise {
+    from { opacity: 0; transform: translateY(14px); }
+    to { opacity: 1; transform: none; }
+}
+
+.santa-rise { animation: santa-rise 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+.santa-rise-late { animation: santa-rise 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) 0.15s both; }
+
+/* Письмо ↔ карточка (карточка пожелания и карточка подопечного). Пока карточка
+   изображает 3D-письмо (растёт из него или сворачивается в него), поверх неё —
+   бумага письма: кремовый лист, красная и зелёная полосы шапки и серые строки —
+   те же доли, что у модели (Letter в santa_models.py). Развернулась — бумага
+   тает, проявляются иней, шапка, остролист, подарки по углам и текст. */
+.santa-paper-body { transition: opacity 0.28s ease; }
+.santa-paper .santa-card-presents { transition: opacity 0.32s ease; }
+.santa-paper[data-morph="1"] .santa-paper-body,
+.santa-paper[data-morph="1"] .santa-cap,
+.santa-paper[data-morph="1"] .santa-flakes,
+.santa-paper[data-morph="1"] .santa-card-presents,
+.santa-paper[data-morph="1"] .santa-holly { opacity: 0; transition: none; }
+
+.santa-paper::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: 4;
+    border-radius: inherit;
+    pointer-events: none;
+    background:
+        linear-gradient(#cf2338, #cf2338) 50% 6.64% / 93.5% 4.24% no-repeat,
+        linear-gradient(#1f8b4c, #1f8b4c) 50% 12.43% / 93.5% 1.86% no-repeat,
+        linear-gradient(#c3c9d4, #c3c9d4) 18% 26.5% / 51.6% 2.37% no-repeat,
+        linear-gradient(#c3c9d4, #c3c9d4) 27.1% 37.8% / 67.9% 2.37% no-repeat,
+        linear-gradient(#c3c9d4, #c3c9d4) 21.6% 49.1% / 59.8% 2.37% no-repeat,
+        linear-gradient(#c3c9d4, #c3c9d4) 14.7% 60.3% / 40.8% 2.37% no-repeat,
+        #fbfaf6;
+    opacity: 0;
+    transition: opacity 0.34s ease;
+}
+
+.santa-paper[data-morph="1"]::after { opacity: 1; transition: none; }
+
+/* Без WebGL: картинка конверта прилетает с края экрана, лист улетает вверх. */
+@keyframes santa-fly-in {
+    0% { opacity: 0; transform: translate(46vw, -42vh) rotate(-28deg) scale(0.55); }
+    70% { opacity: 1; transform: translate(0, 0) rotate(3deg) scale(1.02); }
+    85% { transform: translate(0, 0) rotate(-1deg) scale(0.99); }
+    100% { opacity: 1; transform: none; }
+}
+
+.santa-fly-in { animation: santa-fly-in 1.3s cubic-bezier(0.2, 0.8, 0.2, 1) both; }
+
+@keyframes santa-send-away {
+    0% { opacity: 1; transform: none; }
+    100% { opacity: 0; transform: translate(-22vw, -48vh) rotate(-14deg) scale(0.35); }
+}
+
+.santa-send-away { animation: santa-send-away 0.7s cubic-bezier(0.55, 0, 0.75, 0.2) both; }
+
+@media (prefers-reduced-motion: reduce) {
+    .santa-snow, .santa-bulb { animation: none; }
+    .santa-sparkle { animation: none; opacity: 0.9; }
+    .santa-rise, .santa-rise-late, .santa-fly-in, .santa-send-away {
+        animation-duration: 0.01s;
+        animation-delay: 0s;
+    }
+}
+
+/* ─────────────────────────────────────────────────────────────────────────
+   Сроки, условия участия и обратный отсчёт (владелец 02.12.2026)
+   ───────────────────────────────────────────────────────────────────────── */
+
+/* «Пожелание отправляется один раз» — однозначно и прямо под полем. */
+.santa-final-note {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #475569;
+    background: #fff7ed;
+    box-shadow: inset 0 0 0 1px #fed7aa;
+}
+.santa-final-note svg { flex-shrink: 0; margin-top: 1px; color: #c2410c; }
+.santa-final-note b { color: #c2410c; font-weight: 700; }
+
+.santa-final-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #64748b;
+    background: #f1f5f9;
+}
+
+/* Обратный отсчёт: красные плитки с линией перегиба, цифра перелистывается. */
+.santa-countdown { margin-top: 18px; display: grid; justify-items: center; gap: 12px; }
+.santa-countdown-title {
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #c81d34;
+}
+.santa-countdown-row { display: flex; justify-content: center; gap: 10px; }
+.santa-tick { display: grid; justify-items: center; gap: 7px; }
+.santa-tick-face {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 76px;
+    height: 84px;
+    overflow: hidden;
+    border-radius: 16px;
+    background: linear-gradient(180deg, #ee4256 0%, #cf2139 50%, #b0182f 50.5%, #c41d35 100%);
+    box-shadow:
+        0 16px 26px -16px rgba(150, 18, 38, 0.95),
+        inset 0 1px 0 rgba(255, 255, 255, 0.38),
+        inset 0 -2px 0 rgba(80, 0, 14, 0.25);
+}
+.santa-tick-face::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 1px;
+    background: rgba(70, 0, 12, 0.38);
+}
+.santa-tick-digits {
+    font-size: 40px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 2px 6px rgba(80, 0, 14, 0.35);
+    animation: santa-flip 0.48s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes santa-flip {
+    from { transform: perspective(260px) rotateX(-80deg) translateY(-6px); opacity: 0; }
+    to { transform: none; opacity: 1; }
+}
+.santa-tick-label { font-size: 11.5px; font-weight: 600; color: #64748b; }
+.santa-countdown-caption { font-size: 12.5px; color: #64748b; }
+@container santa (max-width: 520px) {
+    .santa-countdown-row { gap: 7px; }
+    .santa-tick-face { width: 62px; height: 70px; border-radius: 14px; }
+    .santa-tick-digits { font-size: 32px; }
+}
+
+/* Сроки игры в настройках. */
+.santa-schedule {
+    margin: 0 16px 14px;
+    padding: 14px;
+    border-radius: 16px;
+    background: #f8fafc;
+    box-shadow: inset 0 0 0 1px #e2e8f0;
+}
+.santa-schedule-head { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: #0f172a; }
+.santa-schedule-grid { margin-top: 10px; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+@container santa (min-width: 700px) {
+    .santa-schedule-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.santa-field { display: grid; gap: 5px; align-content: start; }
+.santa-field-label { font-size: 12px; font-weight: 600; color: #475569; }
+.santa-field.is-missing .santa-field-label { color: #e11d48; }
+.santa-field-error { font-size: 12px; font-weight: 600; color: #e11d48; }
+/* Кнопка календаря портала (IosDatePicker) — во всю ширину колонки. Свой класс
+   кнопке не передаём: triggerClassName у пикера ЗАМЕНЯЕТ его классы целиком. */
+.santa-date > button[aria-haspopup="dialog"] { width: 100%; min-height: 38px; }
+.santa-date > button[aria-haspopup="dialog"] > span { flex: 1 1 auto; text-align: left; }
+.santa-field.is-missing .santa-date > button[aria-haspopup="dialog"] { box-shadow: 0 0 0 2px #fda4af; }
+/* Тёмная тема портала перекрашивает утилиты Tailwind — в светлой карточке
+   раздела кнопка календаря остаётся светлой. */
+html[data-otp-theme="dark"] .santa-root .santa-date > button[aria-haspopup="dialog"] {
+    background: #eef2f7 !important;
+    color: #334155 !important;
+}
+.santa-schedule-missing { color: #b45309; font-weight: 600; }
+.santa-btn-sm { min-height: 38px; padding: 0 18px; font-size: 13.5px; }
+
+/* ── Условия участия: оленёнок с письмом ─────────────────────────────────
+   Слой — в портале на body, поэтому всё здесь своими классами и без опоры на
+   .santa-root (тёмная тема портала перекрашивает утилиты Tailwind). */
+.santa-agree {
+    position: fixed;
+    inset: 0;
+    z-index: 1400;
+    display: grid;
+    place-items: end center;
+    outline: none;
+    font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Helvetica Neue', Arial, sans-serif;
+}
+@media (min-width: 640px) {
+    .santa-agree { place-items: center; }
+}
+.santa-agree-backdrop {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(900px 620px at 50% 28%, rgba(34, 58, 124, 0.55), rgba(4, 8, 22, 0.88));
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+    animation: santa-agree-fade 0.35s ease both;
+}
+/* --fawn-w — ширина оленёнка; край письма на картинке — на 1,012 её ширины от
+   верха (печатает build_assets.py по fawn.json): ровно там начинается письмо, и
+   копытца ложатся на его край. */
+.santa-agree-stage {
+    --fawn-w: 180px;
+    --fawn-edge: calc(var(--fawn-w) * 1.012);
+    position: relative;
+    width: min(560px, calc(100vw - 24px));
+    padding-top: var(--fawn-edge);
+    margin: 12px 0;
+    animation: santa-agree-rise 0.82s cubic-bezier(0.18, 0.9, 0.3, 1.1) both;
+}
+/* Оленёнок за письмом: голова над краем, копытца держат край письма. */
+.santa-agree-fawn {
+    position: absolute;
+    z-index: 2;
+    top: 0;
+    left: calc(50% - var(--fawn-w) / 2);
+    width: var(--fawn-w);
+    pointer-events: none;
+    transform-origin: 50% 100%;
+    animation:
+        santa-fawn-peek 0.9s 0.45s cubic-bezier(0.2, 0.9, 0.3, 1.25) both,
+        santa-fawn-bob 3.4s 1.5s ease-in-out infinite;
+}
+.santa-agree-fawn-img { display: block; width: 100%; height: auto; user-select: none; }
+.santa-agree-fawn-blink { position: absolute; inset: 0; opacity: 0; }
+.santa-agree-fawn-blink.is-on { opacity: 1; }
+
+.santa-agree-letter {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100dvh - var(--fawn-edge) - 24px);
+    overflow: hidden;
+    border-radius: 22px;
+    color: #1e293b;
+    background:
+        radial-gradient(120% 80% at 0% 0%, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0) 60%),
+        linear-gradient(180deg, #fffbf3 0%, #fff6e6 100%);
+    box-shadow:
+        0 40px 90px -30px rgba(0, 0, 0, 0.75),
+        inset 0 0 0 1px rgba(160, 120, 60, 0.2);
+    animation: santa-agree-unfold 0.75s 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.santa-agree-stripe {
+    flex: none;
+    height: 8px;
+    background: repeating-linear-gradient(135deg,
+        #cc2136 0 14px, #fffbf3 14px 22px, #16804f 22px 36px, #fffbf3 36px 44px);
+}
+.santa-agree-close {
+    position: absolute;
+    top: 16px;
+    right: 14px;
+    z-index: 3;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    color: #64748b;
+    background: rgba(15, 23, 42, 0.05);
+    transition: background-color 0.15s ease;
+}
+.santa-agree-close:hover { background: rgba(15, 23, 42, 0.1); }
+.santa-agree-body { overflow-y: auto; overscroll-behavior: contain; padding: 18px 24px 4px; }
+.santa-agree-kicker {
+    font-size: 11.5px;
+    font-weight: 800;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: #c81d34;
+}
+.santa-agree-title {
+    margin-top: 4px;
+    padding-right: 30px;
+    font-size: 22px;
+    font-weight: 800;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+    color: #0f172a;
+}
+.santa-agree-lead { margin-top: 8px; font-size: 14px; line-height: 1.5; color: #334155; }
+.santa-agree-rules { margin: 12px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.santa-agree-rule {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    font-size: 15px;
+    line-height: 1.45;
+    color: #1e293b;
+}
+.santa-agree-num {
+    flex: none;
+    display: grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 800;
+    color: #c81d34;
+    background: #fde8eb;
+}
+/* Правило 1 — «большим и заметным». */
+.santa-agree-rule-main {
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: linear-gradient(180deg, #fff1f2 0%, #ffe4e6 100%);
+    box-shadow: inset 0 0 0 1.5px rgba(200, 29, 52, 0.35), 0 10px 22px -16px rgba(200, 29, 52, 0.6);
+}
+.santa-agree-rule-main .santa-agree-num {
+    width: 34px;
+    height: 34px;
+    font-size: 16px;
+    color: #ffffff;
+    background: linear-gradient(180deg, #f04656 0%, #c81d34 100%);
+    box-shadow: 0 6px 14px -6px rgba(200, 29, 52, 0.9);
+}
+.santa-agree-rule-title {
+    display: block;
+    font-size: 19px;
+    font-weight: 800;
+    line-height: 1.28;
+    letter-spacing: -0.012em;
+    color: #b3172d;
+}
+.santa-agree-rule-sub { display: block; margin-top: 4px; font-size: 13px; font-weight: 600; color: #8f1d2e; }
+.santa-agree-note {
+    margin-top: 12px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #475569;
+    background: rgba(248, 250, 252, 0.9);
+    box-shadow: inset 0 0 0 1px #e2e8f0;
+}
+.santa-agree-note svg { flex-shrink: 0; margin-top: 2px; color: #b3172d; }
+.santa-agree-note b { color: #b3172d; }
+.santa-agree-sign { margin-top: 12px; padding-bottom: 6px; scroll-margin-bottom: 8px; }
+.santa-agree-sign-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px; }
+.santa-agree-sign-label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 700; color: #0f172a; }
+.santa-agree-sign-hint { font-size: 12px; color: #94a3b8; }
+.santa-agree-sign-field {
+    position: relative;
+    margin-top: 6px;
+    height: 118px;
+    border-radius: 14px;
+    background: #fffdf8;
+    box-shadow: inset 0 0 0 1px #eadfca, inset 0 2px 6px rgba(160, 120, 60, 0.08);
+}
+/* Перо: остриё — в левом нижнем углу картинки, туда и указывает курсор. */
+.santa-sign-canvas {
+    position: absolute;
+    inset: 0;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    border-radius: 14px;
+    touch-action: none;
+    cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32' viewBox='0 0 32 32'%3E%3Cpath d='M30 2C21 3 13 9 9.5 17.5L7 24l2.2 1 2.6-5.6c3.4-1 6.6-3.4 8.7-6.6-2.2.3-4 .1-5.3-.7 4-1.2 7.5-3.7 9.6-7.3-1.9.4-3.3.3-4.4-.2C23.8 3.8 27 2.6 30 2z' fill='%23fffdf8' stroke='%231d2b6b' stroke-width='1.5' stroke-linejoin='round'/%3E%3Cpath d='M8.2 24.6 2 30.4' stroke='%231d2b6b' stroke-width='2.2' stroke-linecap='round'/%3E%3C/svg%3E") 2 30, crosshair;
+}
+.santa-sign-canvas.is-readonly { cursor: default; }
+.santa-sign-canvas.is-invalid { box-shadow: inset 0 0 0 2px #e11d48; animation: santa-shake 0.36s ease; }
+.santa-agree-sign-line {
+    position: absolute;
+    left: 18px;
+    right: 18px;
+    bottom: 30px;
+    height: 1px;
+    pointer-events: none;
+    background: repeating-linear-gradient(90deg, #cdbb94 0 6px, transparent 6px 11px);
+}
+.santa-agree-sign-tools { margin-top: 6px; display: flex; justify-content: flex-end; gap: 6px; }
+.santa-agree-tool {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #475569;
+    background: rgba(15, 23, 42, 0.05);
+    transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+.santa-agree-tool:hover:not(:disabled) { background: rgba(15, 23, 42, 0.1); }
+.santa-agree-tool:disabled { opacity: 0.45; cursor: default; }
+.santa-agree-sign-error { margin-top: 6px; font-size: 12.5px; font-weight: 600; color: #e11d48; }
+.santa-agree-footer {
+    flex: none;
+    display: flex;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 12px 24px calc(14px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid rgba(160, 120, 60, 0.16);
+    background: rgba(255, 251, 243, 0.94);
+}
+/* Пока идут пять секунд — спокойная серая кнопка с кольцом-таймером, а не «сломанная» красная. */
+.santa-btn.santa-agree-accept.is-waiting:disabled {
+    opacity: 1;
+    color: #ffffff;
+    background: linear-gradient(180deg, #9aa6b8 0%, #7b8798 100%);
+    box-shadow: none;
+}
+.santa-agree-timer {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 800;
+    background: conic-gradient(#ffffff calc(var(--santa-timer-share, 0) * 1turn), rgba(255, 255, 255, 0.3) 0);
+    transition: background 0.3s linear;
+}
+.santa-agree-timer::before {
+    content: '';
+    position: absolute;
+    inset: 3px;
+    border-radius: 999px;
+    background: #8691a3;
+}
+.santa-agree-timer > span { position: relative; }
+
+@keyframes santa-agree-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes santa-agree-rise { from { transform: translateY(105vh); } to { transform: none; } }
+@keyframes santa-agree-unfold {
+    from { clip-path: inset(0 0 86% 0 round 22px); }
+    to { clip-path: inset(0 0 0 0 round 22px); }
+}
+@keyframes santa-fawn-peek {
+    0% { transform: translateY(80px) scale(0.9); opacity: 0; }
+    55% { opacity: 1; }
+    100% { transform: none; opacity: 1; }
+}
+@keyframes santa-fawn-bob {
+    0%, 100% { transform: rotate(-1.4deg); }
+    50% { transform: rotate(1.4deg) translateY(-2px); }
+}
+@keyframes santa-shake {
+    0%, 100% { transform: none; }
+    25% { transform: translateX(-4px); }
+    75% { transform: translateX(4px); }
+}
+
+/* Низкое окно (ноутбук с панелями браузера) — оленёнок меньше, письму больше места. */
+@media (max-height: 800px) {
+    .santa-agree-stage { --fawn-w: 140px; }
+}
+
+@media (max-width: 639px) {
+    .santa-agree-stage { --fawn-w: 150px; width: 100vw; margin: 0; }
+    .santa-agree-letter { max-height: calc(100dvh - var(--fawn-edge) - 8px); border-radius: 22px 22px 0 0; }
+    @keyframes santa-agree-unfold {
+        from { clip-path: inset(0 0 86% 0 round 22px 22px 0 0); }
+        to { clip-path: inset(0 0 0 0 round 22px 22px 0 0); }
+    }
+    .santa-agree-body { padding: 20px 18px 6px; }
+    .santa-agree-title { font-size: 21px; }
+    .santa-agree-rule-title { font-size: 18px; }
+    .santa-agree-sign-field { height: 112px; }
+    .santa-agree-footer { padding-left: 18px; padding-right: 18px; }
+    .santa-agree-footer > .santa-btn-secondary { flex: 0 0 auto; padding-left: 16px; padding-right: 16px; }
+    .santa-agree-footer > .santa-agree-accept { flex: 1 1 auto; padding-left: 14px; padding-right: 14px; white-space: nowrap; }
+}
+
+.santa-agree.is-reduced *,
+.santa-agree.is-reduced { animation: none !important; }
+@media (prefers-reduced-motion: reduce) {
+    .santa-agree *, .santa-agree, .santa-tick-digits { animation: none !important; }
+}

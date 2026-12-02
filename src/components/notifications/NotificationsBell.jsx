@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import axios from 'axios';
-import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, Users, X } from 'lucide-react';
+import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, Gift, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, Users, X } from 'lucide-react';
 import { APPLE_FONT, IosToggle } from '../ui/ios';
 import { createCoalescedReload } from './coalescedReload.js';
 import { bellResumeHeaders, parseBellFrame } from './bellStream.js';
@@ -59,6 +59,8 @@ const SOURCE_META = {
     complaints: { label: 'Жалобы', icon: MessageSquareWarning, tint: 'text-red-600 bg-red-50' },
     training_plans: { label: 'Тренинги', icon: CalendarCheck, tint: 'text-lime-700 bg-lime-50' },
     discipline: { label: 'Дисциплина', icon: ShieldAlert, tint: 'text-rose-700 bg-rose-50' },
+    // «Тайный Санта»: в день жеребьёвки — «пора выбрать подопечного», пока имя не вытянуто.
+    secret_santa: { label: 'Тайный Санта', icon: Gift, tint: 'text-red-600 bg-red-50' },
     lms: { label: 'Обучение', icon: GraduationCap, tint: 'text-indigo-600 bg-indigo-50' },
     surveys: { label: 'Опросы', icon: ClipboardList, tint: 'text-sky-600 bg-sky-50' },
     events: { label: 'Ивенты', icon: CalendarDays, tint: 'text-rose-600 bg-rose-50' },

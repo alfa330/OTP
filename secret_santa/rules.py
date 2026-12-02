@@ -1,0 +1,366 @@
+"""Правила «Тайного Санты». Чистая логика: ни базы, ни Flask, ни часов.
+
+Здесь пять вещей:
+  * сезон игры по дате;
+  * сроки отдела и стадия игры по ним (владелец 02.12.2026);
+  * пожелание — чистка и проверка текста (зеркало — santaModel.js, тест сверяет);
+  * подпись под условиями участия — штрихи пёрышком;
+  * выбор подопечного — кого вытянет рандомайзер.
+
+Ход игры (02.12.2026). Глава отдела выставляет три даты: до какого дня
+принимаются письма, с какого дня тянут подопечных и когда дарят подарки. До
+срока приёма каждый, кто хочет играть, принимает условия (подписывает
+соглашение) и пишет пожелание — один раз, потом оно не меняется. После срока
+состав игры закрыт: тянут и попадают в хоровод только вступившие.
+
+Тянут всё равно по одному — кто когда пришёл в день жеребьёвки. У такой
+жеребьёвки одна классическая ловушка: последний, кто тянет, может остаться с
+единственным свободным именем — своим. Обходится она одним правилом на каждом
+шаге (choose_receiver): выбор, после которого ждущим уже не разойтись по
+свободным именам, откладываем, пока есть другой. При постоянном составе этого
+хватает, чтобы цепочка всегда замкнулась при любом порядке прихода людей —
+это проверяет симуляция в tests/test_secret_santa.py. А постоянный состав
+теперь гарантирует срок приёма писем.
+"""
+
+import json
+import math
+import re
+import unicodedata
+from collections import Counter
+from datetime import date, datetime, timedelta
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сезон
+# ─────────────────────────────────────────────────────────────────────────────
+
+# С какого месяца начинается следующий сезон. Январь — ещё прошлый: подарки
+# дарят и в первые дни года, и человек должен видеть своего подопечного. С
+# 1 февраля игра начинается заново — пустая, без отделов, пар и пожеланий.
+SEASON_FIRST_MONTH = 2
+
+
+def season_for(day):
+    """Сезон — год того декабря, к которому относится игра."""
+    return day.year if day.month >= SEASON_FIRST_MONTH else day.year - 1
+
+
+def new_year_of(season):
+    """Какой Новый год встречают в этом сезоне: сезон 2026 — Новый год 2027."""
+    return int(season) + 1
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Кто в игре
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Статусы, с которыми человек играет. Уволенных нет по смыслу, «Б/С» — долгий
+# отпуск без содержания: человека нет на работе, подарок ему не передать, и
+# сам он никому его не принесёт. Больничный и ежегодный отпуск — короткие, на
+# праздник человек вернётся. Псевдонимы unpaid_leave (= bs) и dismissal
+# (= fired) не играют так же, как их основные значения.
+PLAYING_STATUSES = ('working', 'sick_leave', 'annual_leave')
+
+# В хоровод попадают только вступившие: принявшие условия и написавшие
+# пожелание до срока. Прежнее правило «имя выпадает, только если человек
+# заходил на портал последние 60 дней» (против мёртвых дублей учёток) этим
+# закрыто само: мёртвая учётка условия не подпишет.
+
+
+def is_playing_status(status):
+    return str(status or '').strip().lower() in PLAYING_STATUSES
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Сроки отдела и стадия игры
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Стадии игры отдела по датам главы (все даты — дни по Алматы, включительно):
+#   unscheduled  — дат ещё нет: письма принимаются, жеребьёвка закрыта;
+#   registration — по день wish_deadline: принимают условия и пишут пожелания;
+#   waiting      — после срока и до draw_from: состав закрыт, вступившие ждут;
+#   draw         — с draw_from: вступившие тянут подопечных (и после дня подарков —
+#                  кто опоздал, всё равно вытянет).
+PHASE_UNSCHEDULED = 'unscheduled'
+PHASE_REGISTRATION = 'registration'
+PHASE_WAITING = 'waiting'
+PHASE_DRAW = 'draw'
+SCHEDULE_FIELDS = ('wish_deadline', 'draw_from', 'gift_day')
+_SCHEDULE_LABELS = {
+    'wish_deadline': 'последний день приёма писем',
+    'draw_from': 'день жеребьёвки',
+    'gift_day': 'день подарков',
+}
+_ISO_DAY = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+
+
+def season_last_day(season):
+    """Последний день сезона — 31 января: с 1 февраля игра начинается заново."""
+    return date(int(season) + 1, SEASON_FIRST_MONTH, 1) - timedelta(days=1)
+
+
+def phase_of(schedule, today):
+    """Стадия игры отдела в день today. schedule — словарь дат или None."""
+    if not schedule:
+        return PHASE_UNSCHEDULED
+    if today <= schedule['wish_deadline']:
+        return PHASE_REGISTRATION
+    if today < schedule['draw_from']:
+        return PHASE_WAITING
+    return PHASE_DRAW
+
+
+def can_join(schedule, today):
+    """Принимаются ли ещё письма: дат нет или срок не прошёл."""
+    return phase_of(schedule, today) in (PHASE_UNSCHEDULED, PHASE_REGISTRATION)
+
+
+def format_day(day):
+    return day.strftime('%d.%m.%Y') if day else ''
+
+
+class ScheduleError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def parse_day(value):
+    """Дата из 'ГГГГ-ММ-ДД' (как шлёт календарь) или None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = value.strip() if isinstance(value, str) else ''
+    if not _ISO_DAY.match(text):
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def validate_schedule(raw, *, today, season, current=None, locked=False):
+    """Три даты главы — или ScheduleError с текстом для человека.
+
+    current — даты, которые уже стоят (None — ставятся впервые); locked —
+    в отделе уже вытянули хоть одно имя: тогда срок приёма и день жеребьёвки
+    не двигаются (состав и порядок уже сложились), меняется только день
+    подарков. Новая или изменённая дата не может быть в прошлом; неизменённая —
+    может (срок приёма прошёл — его не надо «переставлять», чтобы поменять
+    день подарков).
+    """
+    raw = raw if isinstance(raw, dict) else {}
+    days = {}
+    for field in SCHEDULE_FIELDS:
+        day = parse_day(raw.get(field))
+        if day is None:
+            raise ScheduleError('Укажите %s' % _SCHEDULE_LABELS[field], 'SANTA_DATES_REQUIRED')
+        days[field] = day
+    if not days['wish_deadline'] < days['draw_from']:
+        raise ScheduleError('Жеребьёвка начинается на следующий день после приёма писем или позже',
+                            'SANTA_DATES_ORDER')
+    if days['gift_day'] < days['draw_from']:
+        raise ScheduleError('День подарков — не раньше дня жеребьёвки', 'SANTA_DATES_ORDER')
+    last = season_last_day(season)
+    if days['gift_day'] > last:
+        raise ScheduleError('День подарков — не позже %s: потом начинается новый сезон игры' % format_day(last),
+                            'SANTA_DATES_SEASON')
+    changed = [f for f in SCHEDULE_FIELDS if not current or current.get(f) != days[f]]
+    if locked and any(f in ('wish_deadline', 'draw_from') for f in changed):
+        raise ScheduleError('Жеребьёвка в отделе уже идёт: срок приёма писем и день жеребьёвки не меняются — '
+                            'только день подарков', 'SANTA_DATES_LOCKED')
+    for field in changed:
+        if days[field] < today:
+            raise ScheduleError('%s не может быть в прошлом' % _SCHEDULE_LABELS[field].capitalize(),
+                                'SANTA_DATES_PAST')
+    return days
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Пожелание
+# ─────────────────────────────────────────────────────────────────────────────
+
+WISH_MAX_LENGTH = 600
+
+# Управляющее, кроме перевода строки, — в пробел: C0 (и табуляция), DEL, C1.
+_CONTROL = re.compile('[\u0000-\u0009\u000b-\u001f\u007f-\u009f]')
+# Невидимое — прочь: нулевые пробелы и соединители, метки направления текста
+# (ими переворачивают строку на экране), невидимые операторы, BOM. Пробелом
+# их не заменить: слово с нулевым пробелом внутри — по-прежнему одно слово.
+_INVISIBLE = re.compile('[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]')
+# Одиночные суррогаты приходят из JSON как есть и роняют запись в UTF-8.
+_SURROGATE = re.compile('[\ud800-\udfff]')
+_SPACES = re.compile('[ \u00a0\u2000-\u200a\u202f\u205f\u3000]+')
+_MANY_BREAKS = re.compile('\n{3,}')
+
+
+class WishError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def clean_wish(value):
+    """Текст пожелания, каким он ляжет в базу: без невидимого, без пробелов по
+    краям строк, не больше одной пустой строки подряд."""
+    text = unicodedata.normalize('NFC', str(value or ''))
+    text = text.replace('\r\n', '\n').replace('\r', '\n').replace('\u2028', '\n').replace('\u2029', '\n')
+    text = _SURROGATE.sub('', text)
+    text = _INVISIBLE.sub('', text)
+    text = _CONTROL.sub(' ', text)
+    lines = [_SPACES.sub(' ', line).strip() for line in text.split('\n')]
+    text = _MANY_BREAKS.sub('\n\n', '\n'.join(lines))
+    return text.strip()
+
+
+def validate_wish(value):
+    """Чистый текст пожелания или WishError с текстом для человека.
+
+    Не строка (число, список из чужого клиента) — то же, что пусто: превращать
+    её в текст «['…']» и записывать как пожелание нельзя."""
+    text = clean_wish(value) if isinstance(value, str) else ''
+    if not text:
+        raise WishError('Напишите, что хотели бы получить', 'SANTA_WISH_EMPTY')
+    if len(text) > WISH_MAX_LENGTH:
+        raise WishError('Пожелание длиннее %d знаков — сократите его' % WISH_MAX_LENGTH,
+                        'SANTA_WISH_TOO_LONG')
+    return text
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Подпись под условиями участия
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Подпись пёрышком — штрихи [[x, y], …] в поле SIGNATURE_WIDTH × SIGNATURE_HEIGHT
+# (клиент приводит к нему любое поле на экране). Хранится компактным JSON — им
+# же экран рисует её обратно. Пределы — против мусора: живая подпись — это
+# десяток штрихов и сотни точек.
+SIGNATURE_WIDTH = 1000
+SIGNATURE_HEIGHT = 300
+SIGNATURE_MAX_STROKES = 120
+SIGNATURE_MAX_POINTS = 4000
+# Короче — это щелчок или точка, а не роспись.
+SIGNATURE_MIN_LENGTH = 80
+
+
+class AgreementError(ValueError):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+
+
+def _coordinate(value, limit):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    number = int(round(value))
+    return number if 0 <= number <= limit else None
+
+
+def validate_signature(value):
+    """Подпись в виде компактного JSON или AgreementError."""
+    if not isinstance(value, list) or not value:
+        raise AgreementError('Подпишите условия пёрышком', 'SANTA_SIGNATURE_REQUIRED')
+    if len(value) > SIGNATURE_MAX_STROKES:
+        raise AgreementError('Подпись слишком сложная — сотрите и распишитесь проще', 'SANTA_SIGNATURE_TOO_LONG')
+    strokes, total, length = [], 0, 0.0
+    for stroke in value:
+        if not isinstance(stroke, list) or not stroke:
+            raise AgreementError('Подпись не разобрана — распишитесь ещё раз', 'SANTA_SIGNATURE_INVALID')
+        points = []
+        for point in stroke:
+            if not isinstance(point, list) or len(point) != 2:
+                raise AgreementError('Подпись не разобрана — распишитесь ещё раз', 'SANTA_SIGNATURE_INVALID')
+            x = _coordinate(point[0], SIGNATURE_WIDTH)
+            y = _coordinate(point[1], SIGNATURE_HEIGHT)
+            if x is None or y is None:
+                raise AgreementError('Подпись не разобрана — распишитесь ещё раз', 'SANTA_SIGNATURE_INVALID')
+            if points:
+                length += math.hypot(x - points[-1][0], y - points[-1][1])
+            points.append([x, y])
+        total += len(points)
+        if total > SIGNATURE_MAX_POINTS:
+            raise AgreementError('Подпись слишком сложная — сотрите и распишитесь проще', 'SANTA_SIGNATURE_TOO_LONG')
+        strokes.append(points)
+    if length < SIGNATURE_MIN_LENGTH:
+        raise AgreementError('Распишитесь пёрышком — пока это точка, а не подпись', 'SANTA_SIGNATURE_REQUIRED')
+    return json.dumps(strokes, separators=(',', ':'))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Выбор подопечного
+# ─────────────────────────────────────────────────────────────────────────────
+
+def person_key(name):
+    """Кто это по имени: регистр, «ё» и лишние пробелы не различают людей.
+
+    Нужен ровно для одного: учётка не должна вытянуть учётку с тем же ФИО —
+    это почти всегда тот же человек со второй учёткой, и он подарил бы подарок
+    сам себе. Тёзки в одном отделе из-за этого не вытянут друг друга — плата
+    ничтожная, остальных имён им хватает.
+    """
+    text = unicodedata.normalize('NFKC', str(name or '')).casefold().replace('ё', 'е')
+    return ' '.join(text.split())
+
+
+def allowed_receivers(*, giver_id, giver_key, candidates, received):
+    """Чьё имя может выпасть giver_id: свободные, не он сам и не его тёзка
+    (вторая учётка того же человека). Порядок — по id: выбор воспроизводим
+    при том же источнике случайности."""
+    return [uid for uid in sorted(candidates)
+            if uid not in received and uid != giver_id and candidates[uid] != giver_key]
+
+
+def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, rng):
+    """Кого вытянет giver_id, или None — вытянуть некого.
+
+    giver_key   — ключ ФИО тянущего (person_key);
+    candidates  — {user_id: ключ ФИО} всех, чьё имя может выпасть: вступившие
+                  в игру сотрудники отдела (приняли условия и написали пожелание);
+    givers_left — {user_id: ключ ФИО} тех, кто ещё не тянул и может прийти
+                  тянуть (тянущий здесь может быть, он отбрасывается);
+    received    — множество user_id, у кого Санта уже есть;
+    rng         — источник случайности с методом choice (в бою —
+                  secrets.SystemRandom, в тестах — random.Random с зерном).
+
+    Правило против тупика: выбор плох, если после него тем, кто ещё не тянул,
+    уже не разойтись по свободным именам — кто-то придёт и вытянуть сможет
+    только себя (или свою вторую учётку). Плохие выборы откладываются, пока
+    есть хорошие. Если хороших нет (в отдел пришли позже, чем всех разобрали),
+    выбираем из всех: тупик тогда не наш выбор, а состав отдела.
+
+    «Разойтись» — условие Холла для двудольного графа «ждущие → свободные»,
+    где ребро есть между разными ФИО. Раз соседство зависит только от ФИО,
+    условие сводится к счётчикам: ждущих N, свободных F, и для каждого ФИО k
+    ждущих с ним g(k) плюс свободных с ним r(k) не больше F (иначе группе
+    k не хватит чужих имён). Если расстановка есть до выбора, то есть и
+    выбор, после которого она останется, — поэтому при постоянном составе
+    цепочка замыкается при любом порядке прихода.
+    """
+    allowed = allowed_receivers(giver_id=giver_id, giver_key=giver_key,
+                                candidates=candidates, received=received)
+    if not allowed:
+        return None
+
+    waiting = Counter(key for uid, key in givers_left.items() if uid != giver_id)
+    free = Counter(candidates[uid] for uid in candidates if uid not in received)
+    left_total = sum(free.values()) - 1
+    too_many_waiting = sum(waiting.values()) > left_total
+    # Нагрузка группы ФИО: ждущие с ним плюс свободные с ним. Выбор снимает
+    # единицу только со своей группы — достаточно двух самых нагруженных.
+    load = sorted(((waiting[key] + free[key], key) for key in set(waiting) | set(free)), reverse=True)
+
+    def leaves_dead_end(choice):
+        if too_many_waiting:
+            return True
+        chosen = candidates[choice]
+        for value, key in load[:2]:
+            if value - (1 if key == chosen else 0) > left_total:
+                return True
+        return False
+
+    good = [uid for uid in allowed if not leaves_dead_end(uid)]
+    return rng.choice(good or allowed)
