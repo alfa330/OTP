@@ -128,6 +128,7 @@ import {
 import TaskProjectsSheet from './TaskProjectsSheet';
 import TaskWatchersSheet from './TaskWatchersSheet';
 import HelpdeskTicketForm from './HelpdeskTicketForm';
+import HelpdeskBoard, { HelpdeskCard } from './HelpdeskBoard';
 import HelpdeskSettingsPanel from './HelpdeskSettingsPanel';
 import {
   assigneeBaseForBoardChange,
@@ -6829,7 +6830,10 @@ const TaskComposerForm = ({
           buildHeaders={helpdesk.buildHeaders}
           notify={helpdesk.notify}
           boardRows={boardRows}
-          priorityOptions={PRIORITY_OPTIONS}
+          onRoute={executor => {
+            const ids=executor ? [String(executor)] : boardPeople.map(person=>String(person.id));
+            if(ids.length) onChange({assigneeIds:ids,assignAll:!executor});
+          }}
           files={filesFromList(files)}
           onAddFiles={supportsFiles ? (incoming) => onFilesChange(mergeSelectedFiles(files, incoming)) : undefined}
           onClearFiles={supportsFiles ? () => onFilesChange([]) : undefined}
@@ -10055,6 +10059,11 @@ const TasksView = ({
   /* Ссылка на доску (taskBoardLink.js): вкладка, проект, раздел и чья доска —
      читаем один раз, при открытии раздела. Дальше адрес только повторяет выбор. */
   const [initialLink] = useState(() => readTasksLink(typeof window === 'undefined' ? '' : window.location.search));
+  const [ticketReply, setTicketReply] = useState(() => {
+    const params = new URLSearchParams(typeof window === 'undefined' ? '' : window.location.search);
+    const action = params.get('ith_action'), key = normalizeTaskKey(params.get('task'));
+    return /^ITH-\d+$/.test(key) && ['closed','returned'].includes(action) ? {key, action} : null;
+  });
   const [projectFilter,       setProjectFilter]       = useState(null);
   // Раздел открытой доски. При смене доски — снова «Все разделы».
   const [sectionFilter,       setSectionFilter]       = useState(() => normalizeSectionValue(initialLink.section));
@@ -10184,6 +10193,14 @@ const TasksView = ({
   /* Фильтр разделов — у открытой доски, где разделы заведены. Раздел, которого
      уже нет (удалили), сам возвращается на «Все разделы». */
   const currentProject = useMemo(() => findProject(projects, projectFilter), [projects, projectFilter]);
+  const previousDeskProject = useRef(null);
+  useEffect(() => {
+    if (!currentProject) return;
+    if (isHelpdeskProject(currentProject) && previousDeskProject.current !== currentProject.id) {
+      if (previousDeskProject.current !== null || initialLink.tab !== 'overview') setWorkspaceTab('board');
+    }
+    previousDeskProject.current = currentProject.id;
+  }, [currentProject, initialLink.tab]);
   const effectiveSectionFilter = currentProject ? resolveSectionFilter(currentProject, sectionFilter) : TASK_SECTION_ALL;
   const sectionOptions = useMemo(
     () => buildSectionOptions(currentProject, effectiveSectionFilter),
@@ -10929,12 +10946,12 @@ const TasksView = ({
      Своих пунктов «чего не хватает» у неё два: описание и обязательные поля,
      подобранные ИИ; срок, тип и бриф у заявки не задаются. */
   const createIsHelpdesk = isHelpdeskProject(findProject(projects, form.projectId));
-  const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket) : [
+  const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket, filesFromList(selectedFiles)) : [
     ...(composerProjects.length && !form.projectId
       ? [{ key: 'project', text: 'Выберите проект — задача попадёт на его доску' }]
       : []),
     ...formIssues(form),
-  ]), [createIsHelpdesk, composerProjects, formIssues, form]);
+  ]), [createIsHelpdesk, composerProjects, formIssues, form, selectedFiles]);
   const editBaseIssues = useMemo(() => formIssues(editForm, editModal), [formIssues, editForm, editModal]);
   /* Срок в прошлом сверяется с часами на каждой отрисовке и ещё раз при
      сохранении, а не запоминается вместе с формой: форму со сроком «сегодня,
@@ -10995,7 +11012,7 @@ const TasksView = ({
     // ответа, а сам ответ лёг бы в следующую заявку (кнопка на это время выключена).
     if (helpdeskAiBusy) return;
     const ticket = form.ticket || emptyHelpdeskTicket();
-    if (ticketIssues(ticket).length) {
+    if (ticketIssues(ticket, filesFromList(selectedFiles)).length) {
       setCreateIssuesShown(true);
       createIssueNav.first();
       return;
@@ -11011,6 +11028,9 @@ const TasksView = ({
     try {
       const res = await axios.post(`${apiBaseUrl}/api/tasks`, body, { headers: buildHeaders() });
       const createdKey = res?.data?.key;
+      if (['Disaster','High'].includes(res?.data?.helpdesk_priority)) {
+        setDrawerTask({id:res.data.task_id,key:createdKey,urgent:true,deskAction:'contact'});
+      }
       notify(createdKey ? `Заявка ${createdKey} отправлена в IT` : 'Заявка отправлена в IT');
       if (res?.data?.warning) notify(res.data.warning, 'error');
       /* Доску заявок «последней» не запоминаем: заявка — случай, а следующая
@@ -11512,6 +11532,10 @@ const TasksView = ({
 
   /* Смена статуса с доски: действия с обязательным комментарием уходят в свои модалки. */
   const handleBoardStatusAction = useCallback((task, action) => {
+    if (/^ITH-\d+$/.test(taskKeyOf(task))) {
+      setDrawerTask(task);
+      return;
+    }
     if (action === 'completed') {
       openCompleteModal(task);
       return;
@@ -11987,7 +12011,7 @@ const TasksView = ({
 
       {/* Обзор / Бэклог / Доска / Таймлайн */}
       <div className="tv-workspace-tabs">
-        {WORKSPACE_TABS.map((tab) => (
+        {WORKSPACE_TABS.filter(tab=>!isHelpdeskProject(currentProject) || ['overview','board'].includes(tab.id)).map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -12014,7 +12038,11 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab !== 'overview' && isProjectResolved && (
+      {isProjectResolved && isHelpdeskProject(currentProject) && (
+        <HelpdeskBoard report={workspaceTab==='overview'} apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders}
+          notify={notify} reloadToken={boardReloadToken} openCard={setDrawerTask}/>
+      )}
+      {workspaceTab !== 'overview' && isProjectResolved && !isHelpdeskProject(currentProject) && (
         <div className="tv-section">
           <TaskBoardWorkspace
             mode={workspaceTab}
@@ -12048,7 +12076,7 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab === 'overview' && (
+      {workspaceTab === 'overview' && !isHelpdeskProject(currentProject) && (
       <>
       {/* Stats strip */}
       {/* Виджеты, как смарт-списки «Напоминаний»: цветной кружок со значком,
@@ -12291,7 +12319,13 @@ const TasksView = ({
       )}
 
       {/* Drawer */}
-      {drawerTask && (
+      {drawerTask && /^ITH-\d+$/.test(taskKeyOf(drawerTask)) && (
+        <HelpdeskCard key={drawerTask.id} taskId={drawerTask.id} urgent={drawerTask.urgent}
+          initialAction={drawerTask.deskAction} replyAction={ticketReply?.key===taskKeyOf(drawerTask)?ticketReply.action:null}
+          onReplyOpened={setTicketReply} apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders}
+          onClose={closeDrawer} onChange={refreshTasksData} downloadAttachment={downloadAttachment}/>
+      )}
+      {drawerTask && !/^ITH-\d+$/.test(taskKeyOf(drawerTask)) && (
         <TaskDrawer
           task={drawerTask}
           onClose={closeDrawer}

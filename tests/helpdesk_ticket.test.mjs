@@ -345,13 +345,14 @@ test('задача из заявки: тема и текст без размет
 });
 
 test('чего не хватает перед отправкой', () => {
-  assert.deepEqual(ticketIssues(ticket()).map((issue) => issue.key), ['ticket-description']);
+  assert.deepEqual(ticketIssues(ticket()).map((issue) => issue.key), ['desk-kind','desk-department','desk-impact','ticket-description']);
+  const required = {requestKind:'other', departmentId:1, impact:'Только я'};
   const fields = [{ key: 'workplace', label: 'Где', required: true }, { key: 'when', label: 'Когда' }];
   assert.deepEqual(
-    ticketIssues(ticket({ description: 'нет звука', fields, values: {} })).map((issue) => issue.key),
+    ticketIssues(ticket({ ...required, description: 'нет звука', fields, values: {} })).map((issue) => issue.key),
     ['ticket-field-workplace'],
   );
-  assert.deepEqual(ticketIssues(ticket({ description: 'нет звука', fields, values: { workplace: 'РМ 3' } })), []);
+  assert.deepEqual(ticketIssues(ticket({ ...required, description: 'нет звука', fields, values: { workplace: 'РМ 3' } })), []);
 });
 
 test('журнал заявок: срочность в шкале ИИ, только заполненные поля', () => {

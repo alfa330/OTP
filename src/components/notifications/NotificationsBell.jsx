@@ -38,6 +38,7 @@ const SOURCE_META = {
     twofa: { label: 'Коды 2FA', icon: KeyRound, tint: 'text-indigo-600 bg-indigo-50' },
     wiki_ack: { label: 'Ознакомление', icon: BookLock, tint: 'text-amber-600 bg-amber-50' },
     tasks: { label: 'Задачи', icon: ListChecks, tint: 'text-blue-600 bg-blue-50' },
+    ith: { label: 'IT Helpdesk', icon: Headset, tint: 'text-blue-600 bg-blue-50' },
     // Доски «Задач» (01.12.2026): заявка сотрудника на участие ждёт руководителя доски,
     // решение по ней — самого сотрудника.
     // Метка короткая: в строке колокола она стоит рядом с текстом и длинная переносилась.
@@ -1058,8 +1059,8 @@ export default function NotificationsBell({ apiBaseUrl, user, getHeaders, onNavi
                     const meta = SOURCE_META[item.source] || {};
                     const Icon = meta.icon || Bell;
                     return (
+                        <React.Fragment key={`${item.source}:${item.id}`}>
                         <button
-                            key={`${item.source}:${item.id}`}
                             type="button"
                             onClick={() => pick(item)}
                             className="notifications-item flex w-full items-start gap-3 border-b border-slate-50 px-4 py-3 text-left transition last:border-b-0 hover:bg-slate-50"
@@ -1113,6 +1114,14 @@ export default function NotificationsBell({ apiBaseUrl, user, getHeaders, onNavi
                                 </span>
                             )}
                         </button>
+                        {item.source === 'ith' && item.reply_key && (
+                            <div className="flex gap-3 px-4 pb-2 text-sm text-blue-700">
+                                {[['closed','Подтверждаю'],['returned','Не решено']].map(([action,label]) => (
+                                    <a key={action} href={`?view=tasks&task=${encodeURIComponent(item.reply_key)}&ith_action=${action}`}>{label}</a>
+                                ))}
+                            </div>
+                        )}
+                        </React.Fragment>
                     );
                 })}
 

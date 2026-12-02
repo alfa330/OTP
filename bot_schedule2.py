@@ -62282,6 +62282,10 @@ if __name__ == '__main__':
         coalesce=True
     )
 
+    from it_tickets.jobs import tick as run_helpdesk_jobs
+    scheduler.add_job(run_helpdesk_jobs, CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
+                      args=(db, TASK_WEB_APP_BASE_URL), id='ith_sla_duty', max_instances=1, coalesce=True)
+
     # Напоминания о дедлайнах заметок и задач: каждые 5 минут — достаточная точность
     # при интервале «максимум за сутки», и дешевле, чем гонять раз в минуту.
     scheduler.add_job(

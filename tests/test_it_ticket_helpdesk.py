@@ -352,7 +352,7 @@ class FrontWiringTests(unittest.TestCase):
     def test_issues_and_seed_are_wired(self):
         view = (ROOT / 'src' / 'components' / 'tasks' / 'TasksView.jsx').read_text(encoding='utf-8')
         # Пустые обязательные поля заявки краснеют и листаются стрелками подвала.
-        self.assertIn('const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket) : [', view)
+        self.assertIn('createIsHelpdesk ? ticketIssues(form.ticket, filesFromList(selectedFiles))', view)
         # Написанное до выбора доски становится описанием проблемы.
         self.assertIn('const seed = seedTicketDescription(values);', view)
         self.assertIn('if (seed) onTicketChange({ description: seed });', view)
@@ -363,7 +363,7 @@ class FrontWiringTests(unittest.TestCase):
     def test_late_ai_answer_does_not_reach_a_closed_form(self):
         form = (ROOT / 'src' / 'components' / 'tasks' / 'HelpdeskTicketForm.jsx').read_text(encoding='utf-8')
         run_ai = form[form.index('const runAi = useCallback(async (mode) => {'):form.index('/* ─── Капсулы')]
-        self.assertIn('useEffect(() => () => { aliveRef.current = false; }, []);', form)
+        self.assertIn('return () => { aliveRef.current = false; };', form)
         self.assertLess(run_ai.index('if (!aliveRef.current) return;'), run_ai.index('onChange(patch);'))
 
     def test_only_the_new_task_window_turns_into_a_ticket(self):

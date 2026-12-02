@@ -48,7 +48,7 @@ from leave_requests import access as leave_access
 # Доски «Задач» (01.12.2026) — сразу за задачами, двумя источниками: заявка
 # сотрудника ждёт руководителя доски и гаснет только решением, а решение ждёт
 # самого сотрудника и гасится кнопкой, как новость.
-SOURCES = ('twofa', 'wiki_ack', 'tasks', 'task_board_requests', 'task_board_access', 'payments', 'mail',
+SOURCES = ('twofa', 'wiki_ack', 'tasks', 'ith', 'task_board_requests', 'task_board_access', 'payments', 'mail',
            'hiring', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests', 'crm',
            'client_cards', 'complaints', 'training_plans', 'discipline', 'lms', 'surveys', 'events',
            'honor_board', 'four_you', 'birthdays')
@@ -64,6 +64,7 @@ SOURCE_VIEWS = {
     'twofa': ('twofa',),
     'wiki_ack': ('wiki',),
     'tasks': ('tasks',),
+    'ith': ('tasks',),
     'task_board_requests': ('tasks',),
     'task_board_access': ('tasks',),
     'payments': ('payments',),
@@ -397,6 +398,20 @@ _TASK_KIND_BODY = {
     'fresh': 'Поручена, работа не начата',
     'accepted': 'Работу приняли',
 }
+
+
+def ith(cursor, viewer, limit):
+    cursor.execute("""SELECT n.id,n.task_id,n.message,n.created_at,COUNT(*) OVER (),t.project_number,
+                             (n.event_key LIKE '%%/resolved/%%' AND c.state='resolved' AND n.user_id=t.created_by)
+                      FROM ith_notice n JOIN tasks t ON t.id=n.task_id JOIN ith_cases c ON c.task_id=t.id
+                      WHERE n.user_id=%s AND n.read_at IS NULL
+                      ORDER BY n.id DESC LIMIT %s""",(viewer['user_id'],limit))
+    notices=cursor.fetchall()
+    return (notices[0][4] if notices else 0), [
+        {'source': 'ith', 'id': n[0], 'target': n[1], 'view': 'tasks', 'title': 'IT Helpdesk',
+         'body': n[2], 'at': _iso(n[3]), 'tone': 'default', 'reply_key': f'ITH-{n[5]}' if n[6] else None}
+        for n in notices
+    ]
 
 
 def tasks(cursor, viewer, limit):
@@ -1447,6 +1462,7 @@ _HANDLERS = {
     'twofa': twofa,
     'wiki_ack': wiki_ack,
     'tasks': tasks,
+    'ith': ith,
     'task_board_requests': task_board_requests,
     'task_board_access': task_board_access,
     'payments': payments,

@@ -705,4 +705,6 @@ def build_it_tickets_blueprint(
             logging.error(f"Error updating IT-ticket instructions: {e}", exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
 
+    from .desk_routes import wire
+    wire(bp, db, require_api_key)
     return bp

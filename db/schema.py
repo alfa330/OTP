@@ -3868,6 +3868,9 @@ class SchemaMixin:
                 cursor.execute("ROLLBACK TO SAVEPOINT sp_tasks_dev_board_move")
                 logging.error("tasks dev board move skipped: %s", exc, exc_info=True)
 
+            from it_tickets.schema import install as install_helpdesk
+            install_helpdesk(cursor)
+
             # Отметка «уведомление просмотрено»: гасит счётчик «ждут вас», но не задачу.
             # Ключ — пользователь+задача; kind и seen_at нужны, чтобы отметка сгорала,
             # когда причина сменилась (не начата → просрочена) или задачу тронули снова.
@@ -6370,7 +6373,7 @@ class SchemaMixin:
                     -- Тот же водяной знак, но OLD.user_id тут не нужен: user_id
                     -- первичный ключ, при перезаписи отметки он не меняется.
                     targets := ARRAY[NEW.user_id];
-                ELSIF TG_TABLE_NAME = 'task_action_reads' THEN
+                ELSIF TG_TABLE_NAME IN ('task_action_reads','ith_notice') THEN
                     targets := ARRAY[NEW.user_id];
                 ELSIF TG_TABLE_NAME = 'crm_tickets' THEN
                     -- У обращения ровно один адресат уведомлений — его автор:
@@ -6834,6 +6837,7 @@ class SchemaMixin:
                 )""",
             ),
             ('trg_bell_task_reads', 'task_action_reads', 'AFTER INSERT OR UPDATE', ''),
+            ('trg_bell_ith_notice','ith_notice','AFTER INSERT OR UPDATE OF read_at',''),
             ('trg_bell_event_reads', 'event_reads', 'AFTER INSERT OR UPDATE', ''),
             ('trg_bell_four_you_reads', 'four_you_reads', 'AFTER INSERT OR UPDATE', ''),
             # «Доска почёта» (#318): колокол зовёт всех, когда доска месяца

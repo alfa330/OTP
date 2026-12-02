@@ -6,6 +6,8 @@ import InfoHint from '../common/InfoHint';
 import { parseTelegramText, stripTelegramTags } from '../technical/telegramText';
 import { WORKPLACE_CABINETS } from '../technical/workplaceCabinets';
 import HelpdeskWorkplacePicker from './HelpdeskWorkplacePicker';
+import HelpdeskRequestFields, { RequestSelect } from './HelpdeskRequestFields';
+import HelpdeskDeskSettings from './HelpdeskDeskSettings';
 import {
   HELPDESK_PROFILES,
   aiErrorText,
@@ -151,7 +153,7 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
   );
 });
 
-const SECTION_IDS = ['topic', 'priority', 'files'];
+const SECTION_IDS = ['topic', 'files'];
 
 const HelpdeskTicketForm = ({
   ticket,
@@ -160,8 +162,8 @@ const HelpdeskTicketForm = ({
   apiBaseUrl,
   buildHeaders,
   notify,
+  onRoute,
   boardRows = null,
-  priorityOptions = [],
   files = [],
   onAddFiles,
   onClearFiles,
@@ -174,6 +176,9 @@ const HelpdeskTicketForm = ({
 }) => {
   const [meta, setMeta] = useState({ loading: true, catalog: null, defaultProfile: '', editable: [] });
   const [aiMode, setAiMode] = useState(null);
+  const [desk, setDesk] = useState(null);
+  const [deskSettings, setDeskSettings] = useState(false);
+  const [deskVersion, setDeskVersion] = useState(0);
   const [openIds, setOpenIds] = useState(() => new Set());
   const [editingText, setEditingText] = useState(false);
   // Спросили недостающее (need_more_info) — пустые обязательные поля видны сразу, без попытки отправить.
@@ -187,13 +192,27 @@ const HelpdeskTicketForm = ({
      — тогда ответ никуда не кладём: в следующую заявку он принёс бы чужой
      заголовок, тему и текст. */
   const aliveRef = useRef(true);
-  useEffect(() => () => { aliveRef.current = false; }, []);
+  useEffect(() => { aliveRef.current = true; return () => { aliveRef.current = false; }; }, []);
   const busyRef = useRef(onBusyChange);
   busyRef.current = onBusyChange;
   useEffect(() => {
     busyRef.current?.(aiMode !== null);
   }, [aiMode]);
   useEffect(() => () => busyRef.current?.(false), []);
+
+  useEffect(() => {
+    let alive = true;
+    axios.get(`${apiBaseUrl}/api/it_tickets/desk/form`, {headers:buildHeaders()}).then(({data})=>{
+      if (!alive) return;
+      setDesk(data);
+      const current=ticketRef.current, kind=data.types.find(t=>t.id===current.requestKind);
+      const patch = {requestKind:kind?.id || '',requestName:kind?.name || '',requestFields:data.fields[kind?.template] || []};
+      if (!current.departmentId) patch.departmentId=String(data.actor.department_id || '');
+      if (!current.phone && !current.departmentId) patch.phone=data.actor.phone;
+      onChange(patch);
+    }).catch(()=>{ if(alive) toast('Не удалось загрузить справочник заявок','error'); });
+    return ()=>{alive=false;};
+  }, [apiBaseUrl, buildHeaders, deskVersion, onChange, toast]);
 
   /* Каталог тем, отдел по умолчанию и право настраивать — с сервера, при каждом
      открытии формы и после сохранения настроек. */
@@ -270,19 +289,13 @@ const HelpdeskTicketForm = ({
       summary: '',
       clear: () => onChange({ category: '', subcategory: '', note: '' }),
     },
-    priority: {
-      label: 'Срочность',
-      hasValue: (ticket.priority || 'normal') !== 'normal',
-      summary: priorityOptions.find((option) => option.value === ticket.priority)?.label || '',
-      clear: () => onChange({ priority: 'normal' }),
-    },
     files: {
       label: 'Файлы',
       hasValue: files.length > 0,
       summary: files.length ? String(files.length) : '',
       clear: () => onClearFiles?.(),
     },
-  }), [ticket.category, ticket.subcategory, ticket.priority, priorityOptions, files.length, onChange, onClearFiles]);
+  }), [ticket.category, files.length, onChange, onClearFiles]);
   const isOpen = (id) => openIds.has(id) || sectionMeta[id].hasValue;
   const toggleSection = (id) => {
     const open = isOpen(id);
@@ -322,7 +335,7 @@ const HelpdeskTicketForm = ({
   const extraLines = ticketExtraLines(ticket);
   const addendum = ticketDescriptionAddendum(ticket);
   const changeProfile = (profile) => {
-    if (profile !== ticket.profile) onChange(ticketProfileChange(profile));
+    if (profile !== ticket.profile) onChange({...ticketProfileChange(profile),details:{...ticket.details,workplace:''}});
   };
   const plainText = useMemo(() => stripTelegramTags(ticket.text || ''), [ticket.text]);
   const describeIssue = issueFor('ticket-description');
@@ -332,6 +345,24 @@ const HelpdeskTicketForm = ({
 
   return (
     <>
+      <div className="tv-composer-row" data-issue-anchor="desk-kind">
+        <span className="tv-composer-row-label">Категория *</span>
+        <div className="tv-composer-row-body">
+          <RequestSelect label="Категория заявки" value={ticket.requestKind} disabled={locked || !desk}
+            choices={(desk?.types || []).map(t=>({value:t.id,label:t.name}))}
+            placeholder={desk?'Выберите категорию':'Загрузка…'} onChange={id=>{
+              const kind=desk.types.find(t=>t.id===id);
+              onRoute?.(kind?.executor_id);
+              onChange({requestKind:id,requestName:kind?.name || '',requestFields:desk.fields[kind?.template] || [],
+                details:ticket.details?.workplace?{workplace:ticket.details.workplace}:{}});
+            }}/>
+          {issueFor('desk-kind') && <p className="tv-brief-issue">{issueFor('desk-kind')}</p>}
+        </div>
+        {desk?.actor.manager && <button type="button" className="tv-hd-settings-btn" title="Настроить IT Helpdesk"
+          aria-label="Настроить IT Helpdesk" disabled={locked} onClick={()=>setDeskSettings(true)}><Settings size={16}/></button>}
+      </div>
+      {deskSettings && <HelpdeskDeskSettings apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders} notify={toast}
+        onClose={()=>setDeskSettings(false)} onSaved={()=>setDeskVersion(v=>v+1)} />}
       {/* Описание — на месте «Что нужно сделать?» обычной задачи. */}
       <div className={`tv-hd-describe${describeIssue ? ' is-invalid' : ''}`} data-issue-anchor="ticket-description">
         <textarea
@@ -339,7 +370,6 @@ const HelpdeskTicketForm = ({
           value={ticket.description}
           readOnly={aiBusy}
           disabled={disabled}
-          autoFocus
           aria-label="Что случилось"
           placeholder="Что случилось? Где, что не работает и с какого времени — своими словами"
           onChange={(event) => onChange({ description: event.target.value })}
@@ -359,7 +389,7 @@ const HelpdeskTicketForm = ({
           </button>
           <InfoHint
             side="left"
-            text="ИИ подберёт тему и срочность, спросит недостающее (например, номер рабочего места) и соберёт короткий текст заявки. Можно и без него — заявка уйдёт с вашим описанием. Скриншот вставляется сюда же: Ctrl+V. Справа — отдел заявки: от него зависят темы, схема кабинетов и подсказки ИИ; сначала стоит ваш."
+            text="ИИ поможет уточнить проблему и составить текст заявки. Рабочее место можно выбрать через «+ РМ». Вставьте скриншот сюда с помощью Ctrl+V."
           />
           {/* Отдел — на виду с первого взгляда, как «Профиль» в «Тех причинах»: не
               тот отдел — ИИ разбирал бы по чужому каталогу и показал чужую схему. */}
@@ -378,6 +408,8 @@ const HelpdeskTicketForm = ({
 
       {boardRows}
 
+      <HelpdeskRequestFields ticket={ticket} meta={desk} onChange={onChange} locked={locked}
+        cabinets={cabinets} issueFor={issueFor} />
       <div className="tv-composer-chips">
         {SECTION_IDS.map((id) => {
           const section = sectionMeta[id];
@@ -401,16 +433,16 @@ const HelpdeskTicketForm = ({
             type="button"
             className="tv-hd-settings-btn"
             disabled={aiBusy}
-            title="Темы заявок и инструкции для ИИ"
+            title="Темы и инструкции для ИИ"
             onClick={onOpenSettings}
           >
             <Settings size={14} aria-hidden="true" />
-            Настройки
+            Настройки ИИ
           </button>
         )}
       </div>
 
-      {(isOpen('topic') || isOpen('priority')) && (
+      {isOpen('topic') && (
         <div className="tv-composer-details">
           {isOpen('topic') && (
             <>
@@ -452,21 +484,6 @@ const HelpdeskTicketForm = ({
                 </div>
               </div>
             </>
-          )}
-          {isOpen('priority') && (
-            <div className="tv-composer-row">
-              <span className="tv-composer-row-label">
-                Срочность
-                <InfoHint side="left" text="ИИ ставит срочность по массовости: сколько рабочих мест затронуто и встала ли работа. Половина кабинета и больше — критично. Можно поправить." />
-              </span>
-              <Segmented
-                value={ticket.priority}
-                options={priorityOptions}
-                ariaLabel="Срочность заявки"
-                disabled={locked}
-                onChange={(priority) => onChange({ priority })}
-              />
-            </div>
           )}
         </div>
       )}

@@ -55,6 +55,7 @@ export const TASK_TICKET_PRIORITY = Object.freeze({
 export const HELPDESK_FIELD_TYPES = ['text', 'textarea', 'select', 'date', 'time', 'number', 'workplace'];
 
 export const emptyHelpdeskTicket = () => ({
+  requestKind: '', requestName: '', requestFields: [], details: {}, departmentId: '', impact: '', phone: '',
   profile: '',
   category: '',
   subcategory: '',
@@ -235,23 +236,21 @@ export function massContext(cabinets, fields, values) {
   if (!list.length) return '';
   const index = list.map((cabinet) => ({ cabinet, seats: new Set(cabinetSeatNumbers(cabinet)) }));
   const total = index.reduce((sum, item) => sum + item.seats.size, 0);
-  const numbers = new Set();
+  const selected = new Set();
   (Array.isArray(fields) ? fields : [])
     .filter((field) => norm(field?.type) === 'workplace')
     .forEach((field) => {
-      (String(values?.[field.key] ?? '').match(/\d+/g) || []).map(Number).filter(Number.isFinite)
-        .forEach((number) => numbers.add(number));
+      selectionFromValue(values?.[field.key], list).forEach(key => selected.add(key));
     });
   const zone = `В зоне ответственности супервайзера ~${total} РМ.`;
-  if (!numbers.size) {
+  if (!selected.size) {
     return total > 0 ? `${zone} Конкретные РМ на схеме не выбраны — оцени массовость по описанию.` : '';
   }
   const perCabinet = new Map();
   let affected = 0;
-  numbers.forEach((number) => {
-    const hit = index.find((item) => item.seats.has(number));
-    if (!hit) return;
-    perCabinet.set(hit.cabinet.id, (perCabinet.get(hit.cabinet.id) || 0) + 1);
+  selected.forEach((key) => {
+    const [cabinetId] = key.split(':');
+    perCabinet.set(cabinetId, (perCabinet.get(cabinetId) || 0) + 1);
     affected += 1;
   });
   if (!affected) return total > 0 ? zone : '';
@@ -283,8 +282,10 @@ export const ticketAiRequest = (ticket, mode, cabinets) => ({
   category: ticket?.category || '',
   subcategory: ticket?.subcategory || '',
   description: ticket?.description || '',
-  fields: ticket?.values || {},
-  mass_context: massContext(cabinets, ticket?.fields, ticket?.values),
+  fields: { ...(ticket?.values || {}), ...(ticket?.details || {}),
+    ...(ticket?.requestName ? { request_type: ticket.requestName, impact: ticket.impact } : {}) },
+  mass_context: massContext(cabinets, [...(ticket?.fields || []), { type:'workplace',key:'workplace' }],
+    { ...ticket?.values, ...ticket?.details }),
 });
 
 /* Отпечаток данных, из которых собран текст: описание, тема и поля. Срочность
@@ -293,7 +294,8 @@ export const ticketSignature = (ticket) => JSON.stringify([
   trimmed(ticket?.description),
   trimmed(ticket?.category),
   trimmed(ticket?.subcategory),
-  Object.entries(ticket?.values || {})
+  ticket?.requestKind, ticket?.impact, ticket?.departmentId,
+  Object.entries({...ticket?.values,...ticket?.details})
     .map(([key, value]) => [key, trimmed(value)])
     .filter(([, value]) => value)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
@@ -352,7 +354,15 @@ export function applyTicketAiResult(ticket, result, catalog) {
     patch.aiPriority = aiPriority;
   }
 
-  const fields = sanitizeTicketFields(result?.form?.fields);
+  let fields = sanitizeTicketFields(result?.form?.fields);
+  if (current.requestKind) {
+    const workplace = fields.find(field => field.type === 'workplace');
+    if (workplace) {
+      patch.details = {...current.details, workplace: current.details?.workplace || workplace.value || ''};
+      patch.aiWorkplace = true;
+      fields = fields.filter(field => field.type !== 'workplace');
+    }
+  }
   if (fields.length) {
     // Поля нового ответа и те прежние, что уже заполнены: заполненное не пропадает.
     const keys = new Set(fields.map((field) => field.key));
@@ -486,10 +496,15 @@ export function ticketTaskDescription(ticket) {
   const addendum = ticketDescriptionAddendum(ticket);
   const extra = ticketExtraLines(ticket);
   return [
+    ticket?.requestName && `Категория: ${ticket.requestName}`,
+    ticket?.impact && `Масштаб: ${ticket.impact}`,
     topic ? `Тема: ${topic}` : '',
     ticketBodyText(ticket),
     addendum ? `Со слов заявителя:\n${addendum}` : '',
     extra.length ? ['Детали:', ...extra].join('\n') : '',
+    ...Object.entries(ticket?.details || {}).filter(([key,v]) => trimmed(v) && (key==='workplace' ||
+      ticket.requestFields?.some(f=>f.key===key && (!f.when || f.when.slice(1).includes(ticket.details[f.when[0]])))))
+      .map(([key,v])=>`${ticket.requestFields?.find(f=>f.key===key)?.label || 'Рабочее место'}: ${v}`),
   ].filter(Boolean).join('\n\n');
 }
 
@@ -513,8 +528,16 @@ export function ticketTaskSubject(ticket) {
 
 /* Чего не хватает, чтобы отправить. Ключи — якоря полей (data-issue-anchor):
    по ним подвал формы листает к первому пустому. */
-export function ticketIssues(ticket) {
+export function ticketIssues(ticket, files = []) {
   const issues = [];
+  if (!ticket?.requestKind) issues.push({key:'desk-kind',text:'Выберите категорию заявки'});
+  if (!ticket?.departmentId) issues.push({key:'desk-department',text:'Выберите отдел'});
+  if (!ticket?.impact) issues.push({key:'desk-impact',text:'Укажите масштаб проблемы'});
+  for (const f of ticket?.requestFields || []) {
+    if (!f.required || (f.when && !f.when.slice(1).includes(ticket.details?.[f.when[0]]))) continue;
+    if (!trimmed(ticket.details?.[f.key]) && !(f.attachment && files.some(file=>file.type?.startsWith(f.attachment+'/'))))
+      issues.push({key:'desk-'+f.key,text:`Заполните поле «${f.label}»`});
+  }
   if (!ticketBodyText(ticket)) issues.push({ key: 'ticket-description', text: 'Опишите, что случилось' });
   missingTicketFields(ticket?.fields, ticket?.values).forEach((field) => {
     issues.push({ key: `ticket-field-${field.key}`, text: 'Без этого заявку не возьмут в работу' });
@@ -526,7 +549,7 @@ export function ticketIssues(ticket) {
    заполненные поля. Заголовок и текст сервер берёт из самой задачи. */
 export function ticketLogPayload(ticket) {
   const fields = {};
-  Object.entries(ticket?.values || {}).forEach(([key, value]) => {
+  Object.entries({...ticket?.values,...ticket?.details}).forEach(([key, value]) => {
     const text = trimmed(value);
     if (key && text) fields[key] = text.slice(0, 2000);
   });
@@ -535,6 +558,9 @@ export function ticketLogPayload(ticket) {
     ? aiPriority
     : (TASK_TICKET_PRIORITY[ticket?.priority] || 'medium');
   return {
+    ...(ticket?.requestKind ? { kind:ticket.requestKind, details:ticket.details, impact:ticket.impact,
+      problem:[ticketBodyText(ticket),ticketDescriptionAddendum(ticket),...ticketExtraLines(ticket)].filter(Boolean).join('\n\n'),
+      department_id:ticket.departmentId, phone:ticket.phone } : {}),
     profile: HELPDESK_PROFILES.includes(ticket?.profile) ? ticket.profile : '',
     category: trimmed(ticket?.category),
     subcategory: trimmed(ticket?.subcategory),

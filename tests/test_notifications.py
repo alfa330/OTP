@@ -1159,6 +1159,7 @@ class RealtimeTriggersPinnedTest(unittest.TestCase):
                            # «Оплата счетов» (#381): уведомления процесса закупа —
                            # новая задача, согласовано, оплачено, срок.
                            'payment_notifications',
+                           'ith_notice',
                            # «Дисциплина» (#254): нарушения, объяснительные, акты
                            # и особый контроль — адресно, как у «Оплаты счетов».
                            'discipline_notifications',
