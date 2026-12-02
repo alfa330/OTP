@@ -240,6 +240,11 @@ class FleetClient:
     # попытка, как до 28.10.2026, и запрос не висит пятнадцать минут.
     THROTTLE_SPENDS_ATTEMPT = False
 
+    # Пауза перед повтором после сетевой ошибки — столько секунд на номер
+    # попытки (не больше max_delay). Обходу выгрузки спешить некуда; клиент,
+    # ответа которого ждёт человек, ставит меньше (см. «Рассылки»).
+    NETWORK_RETRY_PAUSE = 3.0
+
     def __init__(self, cookies, user_agent=None, *, concurrency=DEFAULT_CONCURRENCY,
                  max_delay=10.0, timeout=60, session=None):
         self._cookies = self._normalize_cookies(cookies)
@@ -422,7 +427,11 @@ class FleetClient:
                 last_error = error
                 logging.warning('%s: сеть недоступна (%s), попытка %s',
                                 self.LOG_LABEL, type(error).__name__, attempt)
-                time.sleep(min(self._max_delay, 3.0 * attempt))
+                # После последней попытки не ждём: повтора не будет, а пауза
+                # только держала бы вызывающего (в «Рассылках» — и его место в
+                # общем пределе запросов) лишние секунды.
+                if attempt < attempts:
+                    time.sleep(min(self._max_delay, self.NETWORK_RETRY_PAUSE * attempt))
                 continue
 
             if response.status_code == 429 or self._antirobot(response):
@@ -460,7 +469,8 @@ class FleetClient:
             if response.status_code >= 500:
                 attempt += 1
                 last_error = FleetError('HTTP {}'.format(response.status_code))
-                time.sleep(min(self._max_delay, 2.0 * attempt))
+                if attempt < attempts:
+                    time.sleep(min(self._max_delay, 2.0 * attempt))
                 continue
 
             # Удачная тишина: 204 (и вообще любой 2xx с пустым телом) — законный

@@ -77,6 +77,18 @@ from .client import MailingMissing, MailingRefused, MailingsClient
 # диспетчерской, а кнопка «Обновить список» рядом.
 PARKS_TTL_SECONDS = 24 * 60 * 60
 
+# Через сколько повторить фоновый опрос диспетчерских, если прошлый сорвался.
+# Протухший список раздел показывает сразу, а опрашивает кабинет в фоне (см.
+# parks_for_view). Без паузы каждое открытие раздела при лежащей связи запускало
+# бы новый опрос девяноста парков поверх недоделанного.
+PARKS_RETRY_SECONDS = 15 * 60
+
+# Сколько запрос ждёт опрос, когда списка нет вовсе. Шлюз прода рвёт запрос на
+# 150 секундах; сорвавшийся опрос заканчивается меньше чем за минуту (первый же
+# сорвавшийся парк его останавливает), удачный — за десятки секунд. Не дождались
+# — отдаём пустой список, опрос доделается в фоне.
+EMPTY_WAIT_SECONDS = 100
+
 # Опрос парков и сбор справочников — параллельно, но скромно. Четыре потока —
 # стартовое значение самого клиента кабинета (замерено: ~440 запросов в минуту
 # при неизменной медиане ответа), выше начинается очередь на их стороне.
@@ -366,6 +378,14 @@ def _telegram_delivered(response):
         return False
 
 
+def _start_daemon(target, name):
+    """Фоновая нить. Отдельной функцией — чтобы тест подменил её и запустил
+    работу сам, когда ему нужно, а не гадал, успела ли нить."""
+    thread = threading.Thread(target=target, name=name, daemon=True)
+    thread.start()
+    return thread
+
+
 def start_alert_watch(run, *, interval=ALERT_WATCH_SECONDS, first_delay=ALERT_FIRST_DELAY_SECONDS):
     """Своя нить проверки сбоев. Не в общий пул бота: проверка ходит в кабинет
     циклом, а у общего пула четыре места на весь бот. Нить не умирает от ошибки
@@ -419,6 +439,11 @@ def build_driver_mailings_blueprint(*, db, require_api_key, build_cors_preflight
     # MailingsClient: общая пауза на 429 и общий предел запросов в полёте).
     _client_lock = threading.Lock()
     _shared_client = {'fingerprint': None, 'client': None}
+
+    # Фоновый опрос диспетчерских: идущий сейчас (его итог — 'done' и 'error') и
+    # когда можно снова после неудачного (по time.monotonic). Один на процесс.
+    _parks_refresh_lock = threading.Lock()
+    _parks_refresh = {'run': None, 'retry_at': 0.0}
 
     # ── доступ ───────────────────────────────────────────────────────────────
 
@@ -540,9 +565,16 @@ def build_driver_mailings_blueprint(*, db, require_api_key, build_cors_preflight
 
         Девяносто запросов в четыре потока — около десяти секунд. Делается это
         редко: результат кладётся в кэш на сутки.
+
+        Опрос — всё или ничего: сорвался хоть один парк, кэш не пишется
+        (save_parks_cache удалил бы из списка всех, кого не спросили). Поэтому
+        после первого срыва остальные парки не спрашиваем: их ответы всё равно
+        выбросим, а каждый держал бы место в общем пределе запросов к кабинету
+        — до двадцати секунд, если связь легла.
         """
         parks = client.parks()
         rows = []
+        failed = threading.Event()
 
         def probe(park):
             park_id = str(park.get('id') or '')
@@ -553,9 +585,13 @@ def build_driver_mailings_blueprint(*, db, require_api_key, build_cors_preflight
                 'is_enabled': False,
                 'status': 'no_permissions',
             }
-            if not park_id:
+            if not park_id or failed.is_set():
                 return None
-            payload = client.mailing_limits(park_id)
+            try:
+                payload = client.mailing_limits(park_id)
+            except Exception:
+                failed.set()
+                raise
             if payload is None:
                 # 403 — у аккаунта нет прав на рассылку в этом парке. Строку всё
                 # равно сохраняем: иначе «проверен и запрещён» не отличить от
@@ -570,6 +606,11 @@ def build_driver_mailings_blueprint(*, db, require_api_key, build_cors_preflight
             for row in pool.map(probe, parks):
                 if row:
                     rows.append(row)
+        if failed.is_set():
+            # map отдаёт исключение сорвавшегося парка раньше пропущенных после
+            # него, так что сюда не дойти. Страховка: неполный список в кэш —
+            # это диспетчерские, пропавшие из формы.
+            raise FleetError('Опрос диспетчерских прерван')
         return rows
 
     def refresh_parks(client=None):
@@ -582,23 +623,83 @@ def build_driver_mailings_blueprint(*, db, require_api_key, build_cors_preflight
             queries.mark_session_ok(cursor)
         return rows
 
-    def parks_for_view(refresh_if_stale=True):
-        """Список диспетчерских для интерфейса: из кэша, обновив его при нужде."""
+    def refresh_parks_in_background(respect_pause=True):
+        """Опрос диспетчерских в фоне — один на процесс.
+
+        Возвращает итог идущего опроса — нового или уже шедшего — словарём
+        {'done': Event, 'error': исключение или None}; None, если после
+        сорвавшегося опроса ещё не прошла пауза PARKS_RETRY_SECONDS. Срыв ничего
+        не портит: в кэше остаётся прежний список.
+        """
+        with _parks_refresh_lock:
+            current = _parks_refresh['run']
+            if current is not None:
+                return current
+            if respect_pause and time.monotonic() < _parks_refresh['retry_at']:
+                return None
+            current = {'done': threading.Event(), 'error': None}
+            _parks_refresh['run'] = current
+
+        def finish(error):
+            with _parks_refresh_lock:
+                current['error'] = error
+                _parks_refresh['run'] = None
+                _parks_refresh['retry_at'] = (
+                    0.0 if error is None else time.monotonic() + PARKS_RETRY_SECONDS)
+            current['done'].set()
+
+        def run():
+            error = None
+            try:
+                refresh_parks()
+            except FleetError as caught:
+                error = caught
+                logging.warning('Рассылки: список диспетчерских не обновлён (%s)', caught)
+            except Exception as caught:
+                error = caught
+                logging.exception('Рассылки: фоновый опрос диспетчерских сорвался')
+            finally:
+                finish(error)
+
+        try:
+            _start_daemon(run, 'mailings-parks-refresh')
+        except Exception as caught:
+            # Нить не завелась — опрос закрываем сами, иначе этот процесс больше
+            # не опросил бы диспетчерские никогда, а ждущий ждал бы зря.
+            logging.exception('Рассылки: фоновый опрос диспетчерских не запустился')
+            finish(caught)
+        return current
+
+    def parks_for_view():
+        """Список диспетчерских для интерфейса — из кэша, без ожидания кабинета.
+
+        Протухший кэш (старше суток) отдаём как есть и обновляем в фоне. До
+        02.12.2026 обновляли прямо в запросе: девяносто парков, и при сбое связи
+        с кабинетом раздел не открывался вовсе — «Загружаем раздел…» две с
+        половиной минуты, потом шлюз рвал запрос. Список меняется редко, и
+        вчерашний полезнее, чем никакой.
+
+        Пустой кэш (первый вход; сменили аккаунт, а опрос сорвался) — показать
+        нечего, поэтому опрос ждём, но тот же единственный на процесс и не
+        дольше EMPTY_WAIT_SECONDS: раньше каждый открывший раздел заводил свой
+        опрос девяноста парков. Паузы после срыва здесь нет — без списка
+        раздел бесполезен. Срыв доходит до человека как прежде: протухшая
+        сессия — своим текстом, остальное — ошибкой кабинета.
+        """
         with db._get_cursor() as cursor:
             rows = queries.parks_cache(cursor)
             age = queries.parks_cache_age(cursor)
         stale = age is None or age > PARKS_TTL_SECONDS
-        if stale and refresh_if_stale:
-            try:
-                refresh_parks()
-            except FleetSessionExpired:
-                # Кэш есть — покажем его и скажем про связь отдельной строкой.
-                # Совсем пустой кэш при мёртвой сессии — законный пустой список.
-                if not rows:
-                    raise
-            with db._get_cursor() as cursor:
-                rows = queries.parks_cache(cursor)
-        return rows
+        if not stale:
+            return rows
+        if rows:
+            refresh_parks_in_background()
+            return rows
+        current = refresh_parks_in_background(respect_pause=False)
+        if current['done'].wait(EMPTY_WAIT_SECONDS) and current['error'] is not None:
+            raise current['error']
+        with db._get_cursor() as cursor:
+            return queries.parks_cache(cursor)
 
     def enabled_parks(rows=None):
         rows = rows if rows is not None else parks_for_view()

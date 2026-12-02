@@ -1646,6 +1646,84 @@ class _FakeClock:
         self.now += max(0.0, float(seconds))
 
 
+class RetryPauseTest(unittest.TestCase):
+    """Паузы между попытками: нарастают, но после последней — ни одной.
+
+    Повтора после неё не будет, а сон перед исключением только держал
+    вызывающего: 02.12.2026 в «Рассылках» это девять лишних секунд на каждый
+    сорвавшийся вызов, пока запрос занимал место в общем пределе."""
+
+    class _Down:
+        def __init__(self, failure):
+            self.failure = failure
+            self.calls = 0
+            self.cookies = type('J', (), {'update': lambda self, value: None})()
+
+        def request(self, method, url, headers=None, data=None, timeout=None):
+            self.calls += 1
+            if isinstance(self.failure, BaseException):
+                raise self.failure
+            return self.failure
+
+    class _Status:
+        def __init__(self, status):
+            self.status_code = status
+            self.content = b'{}'
+            self.headers = {'content-type': 'application/json'}
+
+        def json(self):
+            return {}
+
+    def setUp(self):
+        self.clock = _FakeClock()
+        self._real_time = client_module.time
+        client_module.time = self.clock
+        self.pauses = []
+        real_sleep = self.clock.sleep
+
+        def sleep(seconds):
+            self.pauses.append(seconds)
+            real_sleep(seconds)
+
+        self.clock.sleep = sleep
+
+    def tearDown(self):
+        client_module.time = self._real_time
+
+    def test_network_failure_pauses_grow_and_stop_before_the_error(self):
+        import requests
+        session = self._Down(requests.ConnectionError('нет сети'))
+        client = FleetClient({'Session_id': 'x'}, 'UA', session=session)
+        with self.assertLogs(level='WARNING'):
+            with self.assertRaises(FleetError):
+                client.parks()
+        self.assertEqual(session.calls, 7)
+        # Обход выгрузки — прежние три секунды на попытку, но без сна после седьмой.
+        self.assertEqual(self.pauses, [3.0, 6.0, 9.0, 10.0, 10.0, 10.0])
+
+    def test_server_error_pauses_stop_before_the_error_too(self):
+        session = self._Down(self._Status(502))
+        client = FleetClient({'Session_id': 'x'}, 'UA', session=session)
+        with self.assertRaises(FleetError):
+            client._request('GET', '/api/x', park_id=PARK_A, attempts=3)
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(self.pauses, [2.0, 4.0])
+
+    def test_mailings_client_waits_a_second_per_attempt(self):
+        # Повисшее соединение «Рассылок» уже прождало пять секунд — долгая пауза
+        # сверху только держит место в общем пределе запросов.
+        import requests
+
+        from driver_mailings.client import MailingsClient
+        session = self._Down(requests.ConnectionError('нет сети'))
+        client = MailingsClient({'Session_id': 'x'}, 'UA', session=session)
+        with self.assertLogs(level='WARNING'):
+            with self.assertRaises(FleetError):
+                client.recipients_count(PARK_A, {})
+        self.assertEqual(session.calls, 3)
+        self.assertEqual(self.pauses, [1.0, 2.0])
+
+
 class RefusalPatienceTest(unittest.TestCase):
     """429 не тратит попыток: запрос ждёт и уходит снова, предел — по часам.
 

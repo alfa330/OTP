@@ -585,6 +585,98 @@ class GateTests(unittest.TestCase):
         self.assertEqual(FleetClient.LOG_LABEL, 'Провайдер ЭДО')
 
 
+class _ScriptedSession:
+    """Транспорт по сценарию: ответы и исключения по порядку, последний
+    повторяется. Запоминает таймаут каждого вызова. Больше двадцати вызовов —
+    ошибка теста: так видно бесконечное ожидание, а не зависший прогон."""
+
+    LIMIT = 20
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.calls = []
+        self.cookies = type('J', (), {'update': lambda self, value: None})()
+
+    def request(self, method, url, headers=None, data=None, timeout=None, params=None):
+        self.calls.append({'method': method, 'url': url, 'timeout': timeout})
+        if len(self.calls) > self.LIMIT:
+            raise AssertionError('кабинет спросили больше {} раз'.format(self.LIMIT))
+        answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+class CabinetPatienceTests(unittest.TestCase):
+    """Сколько ждём кабинет: ответа каждого запроса раздела ждёт человек.
+
+    02.12.2026 соединения прод-кластера с fleet.yandex.kz то устанавливались,
+    то висели. Повисшее ждало все 60 секунд, справочники пробовали по семь раз,
+    429 ждали до пятнадцати минут — а шлюз рвёт запрос через 150 секунд, и
+    раздел у ООЗ не открывался.
+    """
+
+    def client(self, session, **kwargs):
+        # max_delay=0 — паузы между попытками нулевые, тест не спит.
+        return MailingsClient({'Session_id': 'x'}, 'UA', max_delay=0, session=session, **kwargs)
+
+    def test_hanging_connection_is_dropped_in_seconds_but_the_answer_is_awaited(self):
+        from driver_mailings import client as client_module
+        session = _ScriptedSession(_Response(200, {'count': 5}))
+        self.assertEqual(self.client(session).recipients_count(PARK, {}), 5)
+        connect, read = session.calls[0]['timeout']
+        self.assertEqual((connect, read),
+                         (client_module.CONNECT_TIMEOUT, client_module.READ_TIMEOUT))
+        self.assertLessEqual(connect, 10)
+        # Подсчёт кабинет считает секунду и дольше, а отправку на полуслове не рвём.
+        self.assertGreaterEqual(read, 60)
+
+    def test_every_call_of_the_section_tries_three_times_not_seven(self):
+        import requests
+        calls = {
+            'parks': lambda c: c.parks(),
+            'mailing_limits': lambda c: c.mailing_limits(PARK),
+            'available_filters': lambda c: c.available_filters(PARK),
+            'available_groups': lambda c: c.available_groups(PARK),
+            'professions': lambda c: c.professions(PARK),
+            'working_cities': lambda c: c.working_cities(PARK, 'active'),
+            'references': lambda c: c.references(PARK),
+            'work_rules': lambda c: c.work_rules(PARK),
+            'recipients_count': lambda c: c.recipients_count(PARK, {}),
+            'list_mailings': lambda c: c.list_mailings(PARK),
+            'mailing_summary': lambda c: c.mailing_summary(PARK, 'm-1'),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                session = _ScriptedSession(requests.ConnectionError('нет сети'))
+                with self.assertLogs(level='WARNING'):
+                    with self.assertRaises(FleetError):
+                        call(self.client(session))
+                self.assertEqual(len(session.calls), 3)
+
+    def test_refusal_429_is_an_attempt_and_does_not_wait_fifteen_minutes(self):
+        from fleet_edm.client import FleetClient, FleetThrottled
+        session = _ScriptedSession(_Response(429, {'code': 'too_many_requests'}))
+        with self.assertLogs(level='WARNING'):
+            with self.assertRaises(FleetError) as caught:
+                self.client(session).recipients_count(PARK, {})
+        self.assertNotIsInstance(caught.exception, FleetThrottled)
+        self.assertEqual(len(session.calls), 3)
+        # Обход «Провайдера ЭДО» по-прежнему терпелив: у него 429 попыток не тратит.
+        self.assertFalse(FleetClient.THROTTLE_SPENDS_ATTEMPT)
+
+    def test_subclass_keeps_its_own_timeout_and_attempts(self):
+        # Карточка водителя в чатах (wazzup/driver_profession) — подкласс со своими
+        # тремя секундами на всё и одной попыткой; общие правила их не перебивают.
+        import requests
+        session = _ScriptedSession(requests.ConnectionError('нет сети'))
+        client = self.client(session, timeout=3)
+        with self.assertLogs(level='WARNING'):
+            with self.assertRaises(FleetError):
+                client._request('GET', '/api/fleet/x', park_id=PARK, attempts=1)
+        self.assertEqual([call['timeout'] for call in session.calls], [3])
+
+
 class FlightCacheTests(unittest.TestCase):
     """Один ключ — один запрос в кабинет, сколько бы потоков ни спрашивали."""
 
@@ -1934,6 +2026,313 @@ class AlertRouteTests(_RouteHarness):
         watch()
         self.assertEqual(calls, [5550001, 5550003])
         self.assertEqual(self.delivered, [(95, ['stuck'], 1)])
+
+
+class _ParksCabinet(_FakeCabinet):
+    """Кабинет, который помнит опрос диспетчерских и умеет сорваться на парке."""
+
+    limits_calls = []
+    limits_error = {}       # park_id → исключение
+    limits_delay = 0.0
+
+    def parks(self):
+        _FakeCabinet.events.append('parks')
+        return super().parks()
+
+    def mailing_limits(self, park_id):
+        _ParksCabinet.limits_calls.append(park_id)
+        error = _ParksCabinet.limits_error.get(park_id)
+        if error:
+            raise error
+        if _ParksCabinet.limits_delay:
+            time.sleep(_ParksCabinet.limits_delay)
+        return super().mailing_limits(park_id)
+
+
+class ParksListRouteTests(_RouteHarness):
+    """Список диспетчерских не держит раздел закрытым.
+
+    02.12.2026 кэш списка протух (он живёт сутки), и открытие раздела пошло
+    опрашивать девяносто парков прямо в запросе. Связь прод-кластера с кабинетом
+    в тот день то и дело висла — у ООЗ «Загружаем раздел…» две с половиной
+    минуты, потом шлюз рвал запрос, и так при каждом входе.
+    """
+
+    def setUp(self):
+        super().setUp()
+        from unittest import mock
+
+        from driver_mailings import queries
+
+        self.age = self.routes.PARKS_TTL_SECONDS + 60
+        self.cached = [dict(park_id=p['id'], name=p['name'], city=p['city'], is_enabled=True,
+                            max_title=120, max_message=1500, revoke_seconds=300, per_day=30)
+                       for p in _FakeCabinet.parks_list]
+        self.jobs = []
+        # False — фоновый опрос ждёт, пока тест запустит его сам (self.jobs);
+        # True — идёт сразу, в той же нити.
+        self.inline_jobs = False
+        self.real_start_daemon = self.routes._start_daemon
+        self.clock = [1000.0]
+        _ParksCabinet.limits_calls = []
+        _ParksCabinet.limits_error = {}
+        _ParksCabinet.limits_delay = 0.0
+
+        def start_daemon(target, name):
+            self.jobs.append(target)
+            if self.inline_jobs:
+                target()
+
+        def save_parks_cache(cursor, rows):
+            self.calls.append(('save_parks_cache', (rows,), {}))
+            self.cached = list(rows)
+
+        real_time = self.routes.time
+        clock = self.clock
+
+        class _Clock:
+            """time для routes: monotonic двигает тест, остальное настоящее."""
+
+            def monotonic(self):
+                return clock[0]
+
+            def __getattr__(self, name):
+                return getattr(real_time, name)
+
+        patches = [
+            mock.patch.object(self.routes, 'MailingsClient', _ParksCabinet),
+            # Фоновую нить не заводим: работу запускает сам тест.
+            mock.patch.object(self.routes, '_start_daemon', start_daemon),
+            mock.patch.object(self.routes, 'time', _Clock()),
+            mock.patch.object(queries, 'parks_cache', lambda cursor: list(self.cached)),
+            mock.patch.object(queries, 'save_parks_cache', save_parks_cache),
+            mock.patch.object(queries, 'parks_cache_age', lambda cursor: self.age),
+            mock.patch.object(queries, 'templates', lambda cursor: []),
+            mock.patch.object(queries, 'alerts_state', lambda cursor, uid: {
+                'enabled': False, 'telegram_linked': True}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def overview(self):
+        response = self.http.get('/api/driver_mailings/overview')
+        self.assertEqual(response.status_code, 200, response.get_json())
+        return response.get_json()
+
+    def saved(self):
+        return [args for name, args, _kwargs in self.calls if name == 'save_parks_cache']
+
+    def test_stale_list_opens_at_once_and_is_refreshed_in_background(self):
+        body = self.overview()
+        self.assertEqual([park['id'] for park in body['parks']], ['a', 'b', 'c'])
+        # В запросе кабинет не спрашивали — только поставили опрос.
+        self.assertEqual(_FakeCabinet.events, [])
+        self.assertEqual(_ParksCabinet.limits_calls, [])
+        self.assertEqual(len(self.jobs), 1)
+        self.jobs[0]()
+        self.assertEqual(_FakeCabinet.events, ['parks'])
+        self.assertEqual(sorted(_ParksCabinet.limits_calls), ['a', 'b', 'c'])
+        self.assertEqual(len(self.saved()), 1)
+        self.assertIn('mark_session_ok', self.names())
+
+    def test_fresh_list_does_not_ask_the_cabinet(self):
+        self.age = 10.0
+        self.overview()
+        self.assertEqual(self.jobs, [])
+        self.assertEqual(_FakeCabinet.events, [])
+
+    def test_failed_refresh_keeps_the_list_and_is_not_repeated_on_every_open(self):
+        _FakeCabinet.parks_error = FleetError('Fleet не ответил после 3 попыток: сеть недоступна')
+        self.overview()
+        with self.assertLogs(level='WARNING'):
+            self.jobs[0]()
+        self.assertEqual(self.saved(), [])
+        body = self.overview()
+        self.assertEqual(len(body['parks']), 3)
+        self.assertEqual(len(self.jobs), 1)
+        # Пауза — минуты, а не секунды: иначе при лежащей связи почти каждый
+        # вход снова занимал бы половину общего предела запросов к кабинету.
+        self.clock[0] += 5 * 60
+        self.overview()
+        self.assertEqual(len(self.jobs), 1)
+        self.clock[0] += self.routes.PARKS_RETRY_SECONDS + 1
+        self.overview()
+        self.assertEqual(len(self.jobs), 2)
+
+    def test_real_thread_refreshes_while_the_section_keeps_answering(self):
+        from unittest import mock
+        threads = []
+
+        def start(target, name):
+            thread = self.real_start_daemon(target, name)
+            threads.append(thread)
+            return thread
+
+        _ParksCabinet.limits_delay = 1.0
+        with mock.patch.object(self.routes, '_start_daemon', start):
+            started = time.time()
+            self.overview()
+            self.overview()                     # опрос в это время идёт
+            self.assertLess(time.time() - started, 0.5)
+            self.assertEqual(len(threads), 1)
+            threads[0].join(10)
+        self.assertFalse(threads[0].is_alive())
+        self.assertTrue(threads[0].daemon)
+        self.assertEqual(threads[0].name, 'mailings-parks-refresh')
+        self.assertEqual(len(self.saved()), 1)
+
+    def test_stale_list_without_allowed_parks_is_not_awaited_either(self):
+        # Строки есть, но рассылка ни в одной не разрешена — список всё равно
+        # есть что показать, и опрос идёт в фоне.
+        for row in self.cached:
+            row['is_enabled'] = False
+        body = self.overview()
+        self.assertEqual(body['parks'], [])
+        self.assertEqual(body['parks_total'], 3)
+        self.assertEqual(_FakeCabinet.events, [])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_one_refresh_at_a_time(self):
+        self.overview()
+        self.overview()
+        self.http.post('/api/driver_mailings/recipients/count',
+                       json={'park_ids': ['a'], 'filters': {}})
+        self.assertEqual(len(self.jobs), 1)
+        self.jobs[0]()
+        # Удачный опрос паузы не оставляет.
+        self.overview()
+        self.assertEqual(len(self.jobs), 2)
+
+    def test_thread_that_did_not_start_does_not_block_refreshes_for_good(self):
+        from unittest import mock
+        starts = []
+
+        def no_threads(target, name):
+            starts.append(name)
+            raise RuntimeError("can't start new thread")
+
+        with mock.patch.object(self.routes, '_start_daemon', no_threads):
+            with self.assertLogs(level='ERROR'):
+                self.assertEqual(len(self.overview()['parks']), 3)
+            self.clock[0] += self.routes.PARKS_RETRY_SECONDS + 1
+            with self.assertLogs(level='ERROR'):
+                self.overview()
+        self.assertEqual(len(starts), 2)
+
+    def test_form_actions_do_not_wait_for_the_list_either(self):
+        response = self.http.post('/api/driver_mailings/recipients/count',
+                                  json={'park_ids': ['a', 'b'], 'filters': {}})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(response.get_json()['total'], 200)
+        self.assertNotIn('parks', _FakeCabinet.events)
+        self.assertEqual(_ParksCabinet.limits_calls, [])
+        self.assertEqual(len(self.jobs), 1)
+
+    def test_expired_session_in_background_leaves_the_list(self):
+        from fleet_edm.client import FleetSessionExpired
+        _FakeCabinet.parks_error = FleetSessionExpired('протухла')
+        self.overview()
+        with self.assertLogs(level='WARNING'):
+            self.jobs[0]()
+        self.assertEqual(self.saved(), [])
+        self.assertEqual(len(self.overview()['parks']), 3)
+
+    def test_without_any_list_the_section_waits_for_the_cabinet(self):
+        # Первый вход или новый аккаунт: показать нечего — ждём опрос, как раньше.
+        self.cached = []
+        self.age = None
+        self.inline_jobs = True
+        body = self.overview()
+        self.assertEqual(len(self.jobs), 1)
+        self.assertEqual([park['id'] for park in body['parks']], ['a', 'b', 'c'])
+
+    def test_without_any_list_a_dead_cabinet_is_an_answer_not_a_hang(self):
+        self.cached = []
+        self.age = None
+        self.inline_jobs = True
+        _FakeCabinet.parks_error = FleetError('Fleet не ответил после 3 попыток: сеть недоступна')
+        with self.assertLogs(level='WARNING'):
+            response = self.http.get('/api/driver_mailings/overview')
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.get_json()['code'], 'FLEET_ERROR')
+
+    def test_without_any_list_an_expired_session_says_so(self):
+        from fleet_edm.client import FleetSessionExpired
+        self.cached = []
+        self.age = None
+        self.inline_jobs = True
+        _FakeCabinet.parks_error = FleetSessionExpired('протухла')
+        with self.assertLogs(level='WARNING'):
+            response = self.http.get('/api/driver_mailings/overview')
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()['error'], self.routes.SESSION_EXPIRED_SHARED)
+
+    def test_without_any_list_a_failed_scan_is_retried_at_once(self):
+        # Пауза после срыва бережёт кабинет, пока есть что показать; без списка
+        # раздел бесполезен, и следующий вход спрашивает снова.
+        self.cached = []
+        self.age = None
+        self.inline_jobs = True
+        _FakeCabinet.parks_error = FleetError('Fleet не ответил после 3 попыток: сеть недоступна')
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.http.get('/api/driver_mailings/overview').status_code, 502)
+        _FakeCabinet.parks_error = None
+        body = self.overview()
+        self.assertEqual(len(self.jobs), 2)
+        self.assertEqual(len(body['parks']), 3)
+
+    def test_without_any_list_everyone_waits_for_one_scan(self):
+        # Раньше каждый открывший раздел заводил свой опрос девяноста парков.
+        from unittest import mock
+        self.cached = []
+        self.age = None
+        answers = []
+
+        def open_section():
+            response = self.http.application.test_client().get('/api/driver_mailings/overview')
+            answers.append((response.status_code, len(response.get_json()['parks'])))
+
+        with mock.patch.object(self.routes, 'EMPTY_WAIT_SECONDS', 10):
+            people = [threading.Thread(target=open_section, daemon=True) for _ in range(3)]
+            for person in people:
+                person.start()
+            deadline = time.time() + 5
+            while not self.jobs and time.time() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.2)                 # остальные успевают дойти до ожидания
+            self.assertEqual(len(self.jobs), 1)
+            self.jobs[0]()
+            for person in people:
+                # С запасом на EMPTY_WAIT_SECONDS: нить, опоздавшая к общему
+                # опросу на медленной машине, дождётся своего и всё равно ответит.
+                person.join(15)
+        self.assertEqual(answers, [(200, 3)] * 3)
+        self.assertEqual(len(self.saved()), 1)
+
+    def test_without_any_list_a_slow_scan_is_not_awaited_past_the_gateway(self):
+        from unittest import mock
+        self.cached = []
+        self.age = None
+        self.assertLess(self.routes.EMPTY_WAIT_SECONDS, 150)    # шлюз прода рвёт на 150 с
+        with mock.patch.object(self.routes, 'EMPTY_WAIT_SECONDS', 0.05):
+            body = self.overview()
+        self.assertEqual(body['parks'], [])
+        self.assertEqual(len(self.jobs), 1)                    # опрос доделается в фоне
+
+    def test_scan_stops_after_the_first_failed_park(self):
+        # Опрос — всё или ничего; остальные парки после срыва только держали бы
+        # места в общем пределе запросов к кабинету.
+        _FakeCabinet.parks_list = [{'id': 'p{}'.format(i), 'name': 'P', 'city': 'X'}
+                                   for i in range(16)]
+        _FakeCabinet.enabled = {park['id'] for park in _FakeCabinet.parks_list}
+        _ParksCabinet.limits_error = {'p0': FleetError('Fleet не ответил после 3 попыток: сеть')}
+        _ParksCabinet.limits_delay = 0.02
+        with self.assertLogs(level='WARNING'):
+            response = self.http.post('/api/driver_mailings/parks/refresh')
+        self.assertEqual(response.status_code, 502)
+        self.assertLessEqual(len(_ParksCabinet.limits_calls), self.routes.SCAN_WORKERS)
+        self.assertEqual(self.saved(), [])
 
 
 class CountWiringTests(unittest.TestCase):
