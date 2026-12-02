@@ -108,7 +108,10 @@ export default function HelpdeskRequestFields({ ticket, meta, onChange, cabinets
               >
                 <span className="tv-composer-chip-sign">{shown ? '−' : '+'}</span>
                 {g.title}
-                {g.fields.some((f) => details[f.key]) && <span aria-label="Заполнено">✓</span>}
+                {/* Телефон живёт не в details, а в ticket.phone — иначе ✓ у него не появлялась. */}
+                {g.fields.some((f) => (f.key === 'phone' ? ticket.phone : details[f.key])) && (
+                  <span aria-label="Заполнено">✓</span>
+                )}
               </button>
             );
           })}

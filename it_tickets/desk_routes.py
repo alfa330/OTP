@@ -284,6 +284,13 @@ def wire(bp, db, require_api_key):
                 or r["park"] == case["fields"].get("park")
             )
         ]
+        # «Нет на складе · создать закуп» — только тем, кого пускает «Оплата счетов»
+        # (payments.access): иначе кнопка отвечала бы 403.
+        can_purchase = False
+        if case["template"] == "supply" and not case["purchase_id"] and actor["staff"]:
+            from payments import access as payment_access
+
+            can_purchase = bool(payment_access.can_create_request({"user_id": actor["id"]}))
         return {
             "item": case,
             "events": events,
@@ -293,5 +300,5 @@ def wire(bp, db, require_api_key):
             "labels": {f["key"]: f["label"] for f in w.FIELDS[case["template"]]},
             "contacts": desk.shift_contacts(cursor, desk.local_now()),
             "team": desk.roster(cursor, desk.local_now().date()),
-            "actor": actor,
+            "actor": dict(actor, can_purchase=can_purchase),
         }

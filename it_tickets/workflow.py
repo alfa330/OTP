@@ -101,9 +101,11 @@ FIELDS = {
     "calls": [
         field("called", "Номер, на который звонили", "tel"),
         field("caller", "Номер, с которого звонили", "tel"),
+        # Не «Масштаб»: так называется общее поле формы (сколько людей не может работать),
+        # и в карточке IT стояли бы две строки «Масштаб» с разным смыслом.
         field(
             "scale",
-            "Масштаб",
+            "Кого касается",
             "select",
             options=["Один оператор", "Несколько операторов", "Вся линия"],
         ),
@@ -238,10 +240,11 @@ FIELDS = {
 def priority_for(template, impact, values, today):
     if impact not in IMPACT:
         raise ValueError("Укажите, сколько людей не может работать")
-    imminent_hire = (
-        values.get("action") == "Создать"
-        and values.get("employment_date") == (today + timedelta(days=1)).isoformat()
-    )
+    # ТЗ §3: «УЗ для сотрудника, который выходит завтра» — Medium; выход сегодня (или уже
+    # вышел) ещё срочнее. Даты ISO сравниваются строкой.
+    imminent_hire = values.get("action") == "Создать" and bool(
+        values.get("employment_date")
+    ) and values["employment_date"] <= (today + timedelta(days=1)).isoformat()
     floor = template in ("calls", "hardware", "software") or (
         template == "accounts" and (values.get("action") == "Удалить" or imminent_hire)
     )
@@ -306,7 +309,10 @@ def deadlines(now, level, template, values):
         day = date.fromisoformat(values["employment_date"])
         target = datetime.combine(day, time(9), tzinfo=now.tzinfo)
         if values.get("action") == "Удалить":
-            resolution = target.replace(hour=21)
+            # В день увольнения до конца смены; увольнение, внесённое задним числом, не
+            # рождает заявку уже просроченной — тогда обычный срок от «сейчас».
+            if target.replace(hour=21) >= now:
+                resolution = target.replace(hour=21)
         elif (
             values.get("action") == "Создать"
             and elapsed_minutes(now, target, "Low") >= 720

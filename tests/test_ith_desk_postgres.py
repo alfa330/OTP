@@ -6,6 +6,7 @@ import time
 from datetime import datetime, timedelta
 from io import BytesIO
 
+import psycopg2
 import pytest
 
 from it_tickets import desk, desk_routes, jobs, schema
@@ -240,9 +241,12 @@ def test_ticket_lifecycle_and_integrations(app_env, monkeypatch):
     )
     assert "task=ITH-" in cur.fetchone()[0]
     assert change(supply, "purchase").status_code == 400
+    # Дата приёма — сегодняшняя по базе: триггер кадровых событий смотрит на настоящую
+    # дату (давние даты приёма заявок не создают), а не на часы теста.
     cur.execute(
-        "INSERT INTO users(name,role,department_id,hire_date) VALUES ('ITH QA HR','operator',%s,%s) RETURNING id",
-        (dep, clock[0].date()),
+        "INSERT INTO users(name,role,department_id,hire_date) VALUES ('ITH QA HR','operator',%s,"
+        "(now() AT TIME ZONE 'Asia/Almaty')::date) RETURNING id",
+        (dep,),
     )
     employee = cur.fetchone()[0]
     jobs.process_hr(db, cur, clock[0])
@@ -361,3 +365,286 @@ def test_night_alerts_and_resolution_reply(app_env):
         == 200
     )
     assert sources.ith(cur, {"user_id": users["head"]}, 20) == (0, [])
+
+
+# --- Разбор IC-4 перед выкладкой бэкенда (02.12.2026) ---
+DESK = "/api/it_tickets/desk"
+
+
+def _ticket(db, project, users, dep, impact="Весь отдел или линия", creator="caller"):
+    return db.create_task(
+        "Разбор IC-4", "Описание", "task", users["head"], users[creator], project_id=project,
+        helpdesk_form={"kind": "other", "details": {}, "impact": impact,
+                       "department_id": dep, "problem": "Описание"},
+    )["id"]
+
+
+def _change(client, task, action, **extra):
+    card = client.get(f"{DESK}/{task}").get_json()["item"]
+    return client.post(f"{DESK}/{task}", json=dict(revision=card["revision"], action=action, **extra))
+
+
+def _user(cur, name, dep, role="operator"):
+    cur.execute("INSERT INTO users(name,role,department_id) VALUES (%s,%s,%s) RETURNING id", (name, role, dep))
+    return cur.fetchone()[0]
+
+
+def test_member_without_executor_role_sees_only_own_tickets(app_env):
+    # Как все задачи доски в «Задачах» (database.py): участник «member» без отметки
+    # исполнителя видел на столе чужие заявки с телефонами и описаниями и комментировал их.
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep)
+    member = _user(cur, "IC4 member", dep)
+    cur.execute("INSERT INTO task_project_members(project_id,user_id,access_level,is_executor) "
+                "VALUES (%s,%s,'member',false)", (project, member))
+    active[0] = member
+    board = client.get(DESK).get_json()
+    assert board["actor"]["board"] is False
+    assert board["items"] == []
+    assert client.get(f"{DESK}/{task}").status_code == 403
+    assert client.post(f"{DESK}/{task}", json={"revision": 1, "action": "comment",
+                                                "comment": "чужое"}).status_code == 403
+    active[0] = users["reserve"]
+    board = client.get(DESK).get_json()
+    assert board["actor"]["board"] is True and task in [c["task_id"] for c in board["items"]]
+
+
+def test_department_head_opens_ticket_of_own_department(app_env):
+    # ТЗ §9: «Обновления по Disaster / High» идут главе затронутого отдела — открыть
+    # заявку из них он должен, даже не будучи в составе доски.
+    cur, db, project, dep, users, active, clock, client = app_env
+    cur.execute("INSERT INTO departments(code,slug,name) VALUES ('ic4op','ic4op','IC4 ОП') RETURNING id")
+    op = cur.fetchone()[0]
+    op_head = _user(cur, "IC4 op head", op)
+    cur.execute("UPDATE departments SET head_user_id=%s WHERE id=%s", (op_head, op))
+    mine = _ticket(db, project, users, op)
+    other = _ticket(db, project, users, dep)
+    active[0] = op_head
+    assert client.get(f"{DESK}/{mine}").status_code == 200
+    assert client.get(f"{DESK}/{other}").status_code == 403
+    assert [c["task_id"] for c in client.get(DESK).get_json()["items"]] == [mine]
+    active[0] = _user(cur, "IC4 op line", op)
+    assert client.get(f"{DESK}/{mine}").status_code == 403
+
+
+def test_night_disaster_by_it_duty(app_env):
+    # ТЗ §5: ночью дежурный IT оформляет Disaster сам, по звонку.
+    cur, db, project, dep, users, active, clock, client = app_env
+    night = clock[0].replace(hour=23)
+    form = {"kind": "other", "details": {}, "impact": "Весь офис", "department_id": dep}
+    assert desk.prepare(cur, form, desk.access(cur, users["reserve"]), night, [])["level"] == "Disaster"
+    with pytest.raises(ValueError, match="Ночью"):
+        desk.prepare(cur, form, desk.access(cur, users["caller"]), night, [])
+
+
+def test_category_executor_owns_the_ticket_and_everyone_hears_without_shifts(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    active[0] = users["head"]
+    cfg = client.get(DESK + "/settings").get_json()
+    for kind in cfg["types"]:
+        if kind["id"] == "other":
+            kind["executor_id"] = users["reserve"]
+    assert client.put(DESK + "/settings", json=cfg).status_code == 200
+    task = _ticket(db, project, users, dep, impact="Только я")
+    cur.execute("SELECT owner_id,state,taken_at FROM ith_cases WHERE task_id=%s", (task,))
+    assert cur.fetchone() == (users["reserve"], "new", None)
+    # Смен IT в графике нет — о новой заявке днём узнают все исполнители доски.
+    cur.execute("SELECT user_id FROM ith_notice WHERE event_key=%s", (f"{task}/new",))
+    assert {r[0] for r in cur.fetchall()} == {users["head"], users["reserve"]}
+    active[0] = users["reserve"]
+    board = client.get(DESK).get_json()
+    assert [c["owner_id"] for c in board["items"] if c["task_id"] == task] == [users["reserve"]]
+
+
+def test_priority_change_keeps_what_already_happened(app_env):
+    # «Реакция в срок» в отчёте не меняется задним числом от смены приоритета.
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep, impact="Только я")  # Low
+    active[0] = users["head"]
+    clock[0] += timedelta(minutes=30)
+    assert _change(client, task, "active").status_code == 200
+    before = client.get(f"{DESK}/{task}").get_json()["item"]
+    assert _change(client, task, "priority", priority="High", comment="Весь отдел").status_code == 200
+    after = client.get(f"{DESK}/{task}").get_json()["item"]
+    assert after["priority"] == "High"
+    assert after["response_due"] == before["response_due"] and after["response_late"] is False
+    assert after["solve_due"] != before["solve_due"]
+
+
+def test_comment_ignores_stale_revision_but_actions_do_not(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep)
+    active[0] = users["head"]
+    assert client.post(f"{DESK}/{task}", json={"revision": 0, "action": "comment",
+                                                "comment": "Смотрю"}).status_code == 200
+    stale = client.post(f"{DESK}/{task}", json={"revision": 0, "action": "active"})
+    assert stale.status_code == 400 and "обновлена" in stale.get_json()["error"]
+
+
+def test_duty_errors_are_specific_and_history_names_people(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    active[0] = users["head"]
+    same = {"day": "2026-12-01", "primary": users["head"], "reserve": users["head"]}
+    assert "разные" in client.put(DESK + "/duty", json=same).get_json()["error"]
+    many = {"day": "2026-12-01", "primary": users["head"], "reserve": users["reserve"], "days": 120}
+    assert "92" in client.put(DESK + "/duty", json=many).get_json()["error"]
+    stranger = {"day": "2026-12-01", "primary": users["head"], "reserve": users["caller"]}
+    assert "исполнителей" in client.put(DESK + "/duty", json=stranger).get_json()["error"]
+    ok = {"day": "2026-12-01", "primary": users["head"], "reserve": users["reserve"]}
+    assert client.put(DESK + "/duty", json=ok).status_code == 200
+    cur.execute("SELECT detail FROM ith_history WHERE kind='duty' ORDER BY id DESC LIMIT 1")
+    assert cur.fetchone()[0] == "01.12.2026: основной IC4 head, резерв IC4 reserve"
+
+
+def test_backdated_hire_date_creates_no_account_ticket(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    veteran = _user(cur, "IC4 veteran", dep)
+    cur.execute("UPDATE users SET hire_date=(now() AT TIME ZONE 'Asia/Almaty')::date - 400 WHERE id=%s", (veteran,))
+    cur.execute("INSERT INTO users(name,role,department_id,hire_date) VALUES "
+                "('IC4 newcomer','operator',%s,(now() AT TIME ZONE 'Asia/Almaty')::date + 3) RETURNING id", (dep,))
+    newcomer = cur.fetchone()[0]
+    cur.execute("SELECT employee_id,action FROM ith_hr_events WHERE employee_id=ANY(%s)", ([veteran, newcomer],))
+    assert cur.fetchall() == [(newcomer, "Создать")]
+
+
+def _old_task(cur, project, number, status, priority, creator, assignee, days_ago=10, regulation=False):
+    cur.execute(
+        """INSERT INTO tasks(subject,description,priority,status,created_by,assigned_to,project_id,project_number,
+                             is_regulation,recurrence_type,recurrence_interval,created_at,updated_at)
+           VALUES (%s,'старая',%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                   (now() AT TIME ZONE 'Asia/Almaty') - make_interval(days => %s),
+                   (now() AT TIME ZONE 'Asia/Almaty') - make_interval(days => %s)) RETURNING id""",
+        (f"старая {status} {priority}", priority, status, creator, assignee, project, number, regulation,
+         "daily" if regulation else None, 1 if regulation else None, days_ago, days_ago),
+    )
+    return cur.fetchone()[0]
+
+
+def test_import_of_old_tasks_does_not_close_or_spam(app_env):
+    # Первый старт бэкенда переносит старые задачи ITH на стол. Прежде первая же минута
+    # закрывала все «На проверке» («24 часа без ответа»), а старые critical/urgent слали
+    # заявителю и главе отдела Telegram каждые 30–60 минут бессрочно.
+    cur, db, project, dep, users, active, clock, client = app_env
+    it = users["head"]
+    checking = _old_task(cur, project, 9001, "completed", "normal", users["caller"], it)
+    burning = _old_task(cur, project, 9002, "assigned", "critical", users["caller"], it)
+    orphan = _old_task(cur, project, 9003, "in_progress", "normal", None, it)
+    template = _old_task(cur, project, 9004, "assigned", "normal", users["caller"], it, regulation=True)
+    schema.install(cur)
+    cur.execute("SELECT task_id,state,priority,imported_at FROM ith_cases WHERE task_id=ANY(%s)",
+                ([checking, burning, orphan, template],))
+    cases = {r[0]: r for r in cur.fetchall()}
+    assert set(cases) == {checking, burning, orphan}  # без постановщика — тоже; шаблон регламента — нет
+    assert cases[checking][1] == "resolved" and cases[burning][1:3] == ("new", "Disaster")
+    imported = cases[checking][3]
+
+    def updates():
+        cur.execute("SELECT count(*) FROM ith_notice WHERE task_id=%s AND event_key LIKE %s",
+                    (burning, f"{burning}/update/%"))
+        return cur.fetchone()[0]
+
+    jobs.schedule(cur, imported + timedelta(minutes=1))
+    jobs.schedule(cur, imported + timedelta(hours=5))
+    cur.execute("SELECT state FROM ith_cases WHERE task_id=%s", (checking,))
+    assert cur.fetchone() == ("resolved",)
+    assert updates() == 0
+    jobs.schedule(cur, imported + timedelta(hours=25))
+    cur.execute("SELECT state FROM ith_cases WHERE task_id=%s", (checking,))
+    assert cur.fetchone() == ("closed",)
+    # Заявку тронули на столе — дальше обновления по ТЗ.
+    clock[0] = imported + timedelta(hours=26)
+    active[0] = users["head"]
+    assert _change(client, burning, "comment", comment="Смотрим").status_code == 200
+    jobs.schedule(cur, imported + timedelta(hours=27))
+    assert updates() == 2  # заявителю и главе отдела
+
+
+def test_telegram_gives_up_on_dead_chats(app_env, monkeypatch):
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep)
+    cur.execute("UPDATE users SET telegram_id=777000+id WHERE id=%s", (users["caller"],))
+    cur.execute("DELETE FROM ith_notice WHERE task_id=%s", (task,))
+    cur.execute("INSERT INTO ith_notice(task_id,event_key,user_id,message,telegram) "
+                "VALUES (%s,'dead',%s,'x',true) RETURNING id", (task, users["caller"]))
+    dead = cur.fetchone()[0]
+    answers = [{"ok": False, "error_code": 403, "description": "bot was blocked by the user"}]
+
+    class Reply:
+        def __init__(self, body):
+            self.body = body
+
+        def json(self):
+            return self.body
+
+    monkeypatch.setattr(jobs.requests, "post", lambda url, json, timeout: Reply(answers.pop(0)))
+    jobs.dispatch(db, "offline-test", "https://example.test")
+    cur.execute("SELECT telegram,sent_at FROM ith_notice WHERE id=%s", (dead,))
+    assert cur.fetchone() == (False, None)  # больше не пытаемся, в колоколе строка осталась
+    cur.execute("INSERT INTO ith_notice(task_id,event_key,user_id,message,telegram) "
+                "VALUES (%s,'busy',%s,'x',true) RETURNING id", (task, users["caller"]))
+    busy = cur.fetchone()[0]
+    answers.append({"ok": False, "error_code": 429, "parameters": {"retry_after": 30}})
+    jobs.dispatch(db, "offline-test", "https://example.test")
+    cur.execute("SELECT telegram, retry_at > now() + interval '20 seconds', "
+                "retry_at < now() + interval '40 seconds' FROM ith_notice WHERE id=%s", (busy,))
+    assert cur.fetchone() == (True, True, True)
+
+
+def test_rules_of_change_case(app_env):
+    # Выжившие мутации разбора: подтверждает только заявитель, из «Решено» в работу — только
+    # через «Не решено», пауза сдвигает срок, смена категории — с комментарием, 24 ч до закрытия.
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep)  # High, 10:00
+    active[0] = users["head"]
+    clock[0] += timedelta(minutes=10)
+    assert client.get(f"{DESK}/{task}").get_json()["item"]["warning"] is False
+    assert _change(client, task, "priority", priority="Medium").status_code == 400
+    assert _change(client, task, "active").status_code == 200
+    before = client.get(f"{DESK}/{task}").get_json()["item"]["solve_due"]
+    assert _change(client, task, "waiting", comment="Ждём поставщика").status_code == 200
+    clock[0] += timedelta(hours=2)
+    assert _change(client, task, "active").status_code == 200
+    after = client.get(f"{DESK}/{task}").get_json()["item"]["solve_due"]
+    from email.utils import parsedate_to_datetime
+    assert parsedate_to_datetime(after) - parsedate_to_datetime(before) == timedelta(hours=2)
+    assert _change(client, task, "resolved", comment="Готово").status_code == 200
+    assert _change(client, task, "closed").status_code == 403
+    assert _change(client, task, "active").status_code == 400
+    jobs.schedule(cur, clock[0] + timedelta(hours=23))
+    active[0] = users["caller"]
+    assert client.get(f"{DESK}/{task}").get_json()["item"]["state"] == "resolved"
+
+
+def test_admin_is_not_desk_manager(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    active[0] = _user(cur, "IC4 admin", dep, role="admin")
+    assert client.get(DESK + "/settings").status_code == 403
+
+
+def test_task_row_guard(app_env):
+    # Статус и исполнитель задачи-заявки меняются только из карточки стола.
+    cur, db, project, dep, users, active, clock, client = app_env
+    task = _ticket(db, project, users, dep)
+    for sql in ("UPDATE tasks SET status='completed' WHERE id=%s",
+                "UPDATE tasks SET assigned_to=%s WHERE id=%%s" % users["reserve"],
+                "UPDATE tasks SET is_backlog=true WHERE id=%s"):
+        cur.execute("SAVEPOINT guard")
+        with pytest.raises(psycopg2.errors.CheckViolation, match="карточке IT Helpdesk"):
+            cur.execute(sql, (task,))
+        cur.execute("ROLLBACK TO SAVEPOINT guard")
+
+
+def test_warning_at_75_percent_not_earlier(app_env):
+    cur, db, project, dep, users, active, clock, client = app_env
+    cur.execute("INSERT INTO work_shifts(operator_id,shift_date,start_time,end_time) VALUES (%s,%s,'09:00','21:00')",
+                (users["reserve"], clock[0].date()))
+    task = _ticket(db, project, users, dep, impact="Весь офис")  # Disaster днём, реакция 10 мин
+
+    def warned():
+        cur.execute("SELECT count(*) FROM ith_notice WHERE task_id=%s AND message LIKE %s", (task, "%25%"))
+        return cur.fetchone()[0]
+
+    jobs.schedule(cur, clock[0] + timedelta(minutes=6))
+    assert warned() == 0
+    jobs.schedule(cur, clock[0] + timedelta(minutes=8))
+    assert warned() >= 1

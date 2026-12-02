@@ -85,6 +85,22 @@ def _is_schema_lock_conflict(error):
     return getattr(error, 'pgcode', None) in ('55P03', '40P01')
 
 
+# Отказы триггеров IT Helpdesk (it_tickets/schema.py, ERRCODE 23514): статус, срок,
+# приоритет и исполнитель задачи-заявки меняются только в карточке стола, а заявку на
+# доску ITH кладёт только форма. Это отказ по правилу, а не сбой.
+ITH_TASK_GUARD_MESSAGES = (
+    'Измените заявку в карточке IT Helpdesk',
+    'Выберите категорию и создайте заявку в IT Helpdesk',
+)
+
+
+def _ith_task_guard_message(error):
+    if getattr(error, 'pgcode', None) != '23514':
+        return None
+    message = getattr(getattr(error, 'diag', None), 'message_primary', None) or ''
+    return message if message in ITH_TASK_GUARD_MESSAGES else None
+
+
 _GCS_CREDENTIALS = {}
 _GCS_CREDENTIALS_LOCK = threading.Lock()
 _GCS_THREAD_CLIENT = threading.local()
@@ -2002,6 +2018,11 @@ class CoreMixin:
                 conn.commit()
             except Exception as e:
                 conn.rollback()
+                # Отказ триггера IT Helpdesk — ValueError с его текстом: маршруты отдают его
+                # 400 с этим текстом, а не «Internal server error».
+                guard = _ith_task_guard_message(e)
+                if guard:
+                    raise ValueError(guard) from e
                 raise e
             finally:
                 cursor.close()

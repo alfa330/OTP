@@ -39,6 +39,10 @@ import {
   toggleTicketCheck,
   triedFieldKey,
   workplaceValue,
+  historyDate,
+  localDay,
+  readableDate,
+  swimLanes,
 } from '../src/components/tasks/helpdeskTicket.js';
 import { WORKPLACE_CABINETS } from '../src/components/technical/workplaceCabinets.js';
 
@@ -459,4 +463,61 @@ test('вставка ячеек Excel или текста Word — текст, �
   assert.deepEqual(clipboardFiles(htmlOnly), []);
   const screenshot = { types: ['Files'], getData: () => '', items: [{ kind: 'file', getAsFile: () => picture }] };
   assert.equal(clipboardFiles(screenshot).length, 1, 'снимок экрана без текста — вложение');
+});
+
+/* --- Разбор IC-4 перед выкладкой бэкенда (02.12.2026) --- */
+
+test('условное поле категории не требуется, пока условие не выполнено', () => {
+  const requestFields = [
+    { key: 'action', label: 'Действие', required: true },
+    { key: 'successor', label: 'Кому передать почту и данные', required: true, when: ['action', 'Удалить'] },
+  ];
+  const base = { requestKind: 'accounts', departmentId: '1', impact: 'Только я', description: 'x', requestFields };
+  assert.deepEqual(ticketIssues({ ...base, details: { action: 'Создать' } }), []);
+  assert.deepEqual(ticketIssues({ ...base, details: { action: 'Удалить' } }).map((i) => i.key), ['desk-successor']);
+});
+
+test('даты полей заявки — по-русски, остальное как есть', () => {
+  assert.equal(readableDate('2026-12-20'), '20.12.2026');
+  assert.equal(readableDate('2026-12-01T10:30'), '01.12.2026 10:30');
+  assert.equal(readableDate('РМ 14'), 'РМ 14');
+  assert.equal(readableDate('2026-12-20 и ещё'), '2026-12-20 и ещё');
+  const ticket = {
+    ...emptyHelpdeskTicket(), description: 'нет звука', requestName: 'Ошибки телефонии', impact: 'Только я',
+    requestFields: [{ key: 'first_at', label: 'Время первого случая' }], details: { first_at: '2026-12-01T10:30' },
+  };
+  assert.match(ticketTaskDescription(ticket), /Время первого случая: 01\.12\.2026 10:30/);
+  assert.equal(historyDate('Wed, 02 Dec 2026 11:51:10 GMT'), '02.12.2026, 11:51');
+  assert.equal(historyDate(null), '—');
+});
+
+test('«Обзор» по умолчанию — день по часам человека, не по UTC', () => {
+  const almaty = new Date(2026, 11, 2, 2, 30).getTime(); // 02:30 по местным часам
+  assert.equal(localDay(almaty), '2026-12-02');
+});
+
+test('«По исполнителям»: заявку, взятую не исполнителем доски, не теряем', () => {
+  const team = [{ id: 1, name: 'Артём' }, { id: 2, name: 'Никита' }];
+  const cards = [{ task_id: 10, owner_id: null }, { task_id: 11, owner_id: 1 }, { task_id: 12, owner_id: 99 }];
+  const lanes = swimLanes(team, cards);
+  assert.deepEqual(lanes.map((l) => [l.name, l.cards.map((c) => c.task_id)]),
+    [['Не назначено', [10]], ['Артём', [11]], ['Никита', []], ['Другие', [12]]]);
+  assert.equal(swimLanes(team, cards.slice(0, 2)).length, 3, 'строки «Другие» нет, когда она пуста');
+});
+
+test('стол IT Helpdesk: разводка правок разбора', () => {
+  const board = readFileSync(new URL('../src/components/tasks/HelpdeskBoard.jsx', import.meta.url), 'utf8');
+  const settings = readFileSync(new URL('../src/components/tasks/HelpdeskDeskSettings.jsx', import.meta.url), 'utf8');
+  const fields = readFileSync(new URL('../src/components/tasks/HelpdeskRequestFields.jsx', import.meta.url), 'utf8');
+  // Esc при открытой форме действия закрывает форму, набранный комментарий не пропадает.
+  assert.match(board, /if \(actionRef\.current\) setAction\(''\);\s*else onClose\(\);/);
+  // Кнопка закупа — только тем, кого пускает «Оплата счетов».
+  assert.match(board, /!c\.purchase_id &&\s*data\.actor\.can_purchase &&\s*btn\('purchase'/);
+  assert.match(board, /useState\(\(\) => localDay\(Date\.now\(\)\)\)/);
+  assert.match(board, /swimLanes\(data\.team, visible\)/);
+  assert.match(board, /<dd>\{readableDate\(v\)\}<\/dd>/);
+  assert.match(settings, /\{h\.name \|\| 'Система'\} · \{historyDate\(h\.at\)\}/);
+  assert.match(settings, /set\(\(d\) => \(\{ \.\.\.d, history: fresh\.data\.history \}\)\)/);
+  assert.match(settings, /setTab\(t\);\s*setError\(''\);/);
+  assert.match(fields, /f\.key === 'phone' \? ticket\.phone : details\[f\.key\]/);
 });

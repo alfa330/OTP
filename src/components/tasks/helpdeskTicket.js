@@ -504,8 +504,51 @@ export function ticketTaskDescription(ticket) {
     extra.length ? ['Детали:', ...extra].join('\n') : '',
     ...Object.entries(ticket?.details || {}).filter(([key,v]) => trimmed(v) && (key==='workplace' ||
       ticket.requestFields?.some(f=>f.key===key && (!f.when || f.when.slice(1).includes(ticket.details[f.when[0]])))))
-      .map(([key,v])=>`${ticket.requestFields?.find(f=>f.key===key)?.label || 'Рабочее место'}: ${v}`),
+      .map(([key,v])=>`${ticket.requestFields?.find(f=>f.key===key)?.label || 'Рабочее место'}: ${readableDate(v)}`),
   ].filter(Boolean).join('\n\n');
+}
+
+/* День по часам человека, а не по UTC: с 00:00 до 05:00 по Алматы toISOString давал вчера,
+   и «Обзор» стола по умолчанию заканчивался вчерашним днём — без ночных вызовов этой ночи. */
+export function localDay(ms) {
+  const d = new Date(ms);
+  return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+}
+
+/* Строки режима «По исполнителям» на столе: «Не назначено», исполнители доски и «Другие» —
+   заявки, которые взял не исполнитель доски (суперадмин, руководитель): без этой строки они
+   пропадали с доски. */
+export function swimLanes(team, cards) {
+  const ids = new Set(team.map((p) => p.id));
+  const others = cards.filter((c) => c.owner_id && !ids.has(c.owner_id));
+  return [
+    { key: 'none', name: 'Не назначено', cards: cards.filter((c) => !c.owner_id) },
+    ...team.map((p) => ({ key: 'p' + p.id, name: p.name, cards: cards.filter((c) => c.owner_id === p.id) })),
+    ...(others.length ? [{ key: 'others', name: 'Другие', cards: others }] : []),
+  ];
+}
+
+/* Время записи «Истории» настроек — местное время сервера без пояса; Flask отдаёт его строкой
+   с «GMT», поэтому читаем как UTC, а показываем по-русски: «02.12.2026, 11:51». */
+export function historyDate(s) {
+  return s
+    ? new Date(s).toLocaleString('ru-RU', {
+        timeZone: 'UTC',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+      })
+    : '—';
+}
+
+/* Дата и время полей заявки в тексте задачи — как везде в портале: «20.12.2026», «01.12.2026 10:30»,
+   а не ISO с латинской «T». Остальные значения — как есть. */
+export function readableDate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(String(value ?? '').trim());
+  if (!m) return value;
+  return `${m[3]}.${m[2]}.${m[1]}` + (m[4] ? ` ${m[4]}:${m[5]}` : '');
 }
 
 const SUBJECT_MAX = 120;

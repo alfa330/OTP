@@ -99,12 +99,21 @@ def schedule(cursor, now):
     cases = desk.rows(cursor)
     duty = desk.contacts(cursor, now)
     heads = [p["id"] for p in duty if p["label"] == "Руководитель IT"]
-    day_team = [p for p in desk.roster(cursor, now.date()) if p["on_shift"]]
-    on_shift = [p["id"] for p in day_team]
+    team = desk.roster(cursor, now.date())
+    day_team = [p for p in team if p["on_shift"]]
+    on_shift = desk.day_targets(team)
     for c in cases:
         task, number, level = c["task_id"], c["project_number"], c["priority"]
+        # Перенесённая при выкладке и с тех пор не тронутая на столе заявка: её сроки и
+        # статус — из прежних «Задач», заявитель о столе не знал.
+        untouched_import = bool(c["imported_at"]) and c["last_update"] <= c["imported_at"]
         if c["state"] == "resolved":
-            if c["resolved_at"] and now >= c["resolved_at"] + timedelta(hours=24):
+            # 24 часа на «Подтверждаю / Не решено» — с момента, когда заявитель смог их
+            # нажать: у перенесённой «На проверке» это выкладка, а не давнее «выполнено».
+            since = c["resolved_at"]
+            if since and c["imported_at"]:
+                since = max(since, c["imported_at"])
+            if since and now >= since + timedelta(hours=24):
                 cursor.execute(
                     "UPDATE ith_cases SET state='closed',revision=revision+1,last_update=%s WHERE task_id=%s",
                     (now, task),
@@ -158,7 +167,10 @@ def schedule(cursor, now):
                     f"ITH-{number} · {text}",
                     True,
                 )
-        if level in ("High", "Disaster"):
+        # «Обновление по Disaster / High» (ТЗ §9) — по заявкам стола. Старая срочная
+        # задача, перенесённая при выкладке, слала бы заявителю и главе отдела Telegram
+        # каждые 30/60 минут бессрочно; молчит, пока её не тронут на столе.
+        if level in ("High", "Disaster") and not untouched_import:
             interval = 30 if level == "Disaster" else 60
             last_update = max(c["last_update"], c["imported_at"] or c["last_update"])
             elapsed = int((now - last_update).total_seconds() // (interval * 60))
@@ -239,6 +251,8 @@ def dispatch(db, token, base_url):
                     json=args,
                     timeout=8,
                 ).json()
+                if not isinstance(answer, dict):
+                    raise ValueError("unexpected Telegram answer")
             except (requests.RequestException, ValueError):
                 cursor.execute(
                     "UPDATE ith_notice SET retry_at=now()+interval '1 minute' WHERE id=%s",
@@ -246,14 +260,27 @@ def dispatch(db, token, base_url):
                 )
                 return
             if not answer.get("ok"):
+                code = answer.get("error_code")
+                if code in (400, 403) and method == "pinChatMessage":
+                    # Сообщение ушло, а закрепить бот не вправе: доставка есть, повторять нечего.
+                    cursor.execute("UPDATE ith_notice SET sent_at=now() WHERE id=%s", (key,))
+                    logging.warning("ITH Telegram pin refused for notice %s (code %s)", key, code)
+                    continue
+                if code in (400, 403):
+                    # Бот заблокирован, чата нет, сообщение отклонено — повторы не помогут и
+                    # только заслоняли бы в очереди свежие срочные. В колоколе строка остаётся.
+                    cursor.execute("UPDATE ith_notice SET telegram=false WHERE id=%s", (key,))
+                    logging.warning("ITH Telegram gave up on notice %s (code %s)", key, code)
+                    continue
+                wait = (answer.get("parameters") or {}).get("retry_after") if code == 429 else None
                 logging.warning(
                     "ITH Telegram delivery failed for notice %s (code %s)",
                     key,
-                    answer.get("error_code"),
+                    code,
                 )
                 cursor.execute(
-                    "UPDATE ith_notice SET retry_at=now()+interval '10 minutes' WHERE id=%s",
-                    (key,),
+                    "UPDATE ith_notice SET retry_at=now()+make_interval(secs => %s) WHERE id=%s",
+                    (int(wait) if isinstance(wait, (int, float)) and wait > 0 else 600, key),
                 )
                 continue
             if pin and not message_id:

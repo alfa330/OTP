@@ -53,9 +53,14 @@ def access(cursor, uid):
     role = normalize_role_value(role)
     manager = role == "super_admin" or heads_it
     if not (manager or membership or role == "admin"):
+        # Заявитель своих заявок и глава отдела, по которому заявка: ему по ТЗ идут
+        # «Обновления по Disaster / High», и ссылка из них должна открываться.
         cursor.execute(
-            "SELECT 1 FROM ith_cases c JOIN tasks t ON t.id=c.task_id WHERE t.created_by=%s LIMIT 1",
-            (uid,),
+            """SELECT 1 FROM ith_cases c JOIN tasks t ON t.id=c.task_id WHERE t.created_by=%s
+               UNION ALL
+               SELECT 1 FROM ith_cases c JOIN departments d ON d.id=c.department_id WHERE d.head_user_id=%s
+               LIMIT 1""",
+            (uid, uid),
         )
         if not cursor.fetchone():
             raise PermissionError("Нет доступа к доске IT Helpdesk")
@@ -66,7 +71,9 @@ def access(cursor, uid):
         "phone": phone or "",
         "manager": manager,
         "staff": bool(executor or manager),
-        "board": bool(manager or membership == "member"),
+        # Весь стол — как все задачи доски в «Задачах» (database.py, 01.12.2026): исполнитель
+        # доски с уровнем «участник» и руководитель; остальные участники — только свои.
+        "board": bool(manager or (membership == "member" and executor)),
         "shift_lead": role == "sv",
         "head": bool(head),
     }
@@ -140,13 +147,15 @@ def prepare(cursor, raw, actor, now, attachments):
     department = cursor.fetchone()
     if not department:
         raise ValueError("Выберите отдел")
+    # ТЗ §5: ночью Disaster оформляет старший смены, руководитель линии — или дежурный
+    # IT сам, по звонку (staff — исполнители доски, руководитель IT и суперадмин).
     if (
         level == "Disaster"
         and not w.in_shift(now)
-        and not (actor["shift_lead"] or department[0] == actor["id"])
+        and not (actor["shift_lead"] or actor["staff"] or department[0] == actor["id"])
     ):
         raise ValueError(
-            "Ночью Disaster оформляет старший смены или руководитель линии"
+            "Ночью Disaster оформляет старший смены, руководитель линии или дежурный IT"
         )
     route = next(
         (
@@ -171,12 +180,25 @@ def prepare(cursor, raw, actor, now, attachments):
     }
 
 
+def day_targets(team):
+    """Кому днём идут уведомления стола: кто на смене по графику, а если смен IT в
+    графике нет вовсе — всем исполнителям доски (иначе о новой заявке не узнал бы никто)."""
+    return [p["id"] for p in team if p["on_shift"]] or [p["id"] for p in team]
+
+
 def insert_case(cursor, task, number, info, uid, now, hr_event=None):
     kind, level = info["kind"], info["level"]
+    team = roster(cursor, now.date())
+    # «Кому направлять» у категории (ТЗ §2: от типа зависит автоназначение) — исполнитель
+    # заявки на столе сразу; «Взять» по-прежнему засчитывает реакцию тому, кто взял.
+    owner = kind.get("executor_id")
+    if owner not in {p["id"] for p in team}:
+        owner = None
     cursor.execute(
         """INSERT INTO ith_cases(task_id,kind,kind_name,template,department_id,phone,impact,fields,
-                       priority,state,opened_at,response_due,restore_due,solve_due,last_update,hr_event_id,problem)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'new',%s,%s,%s,%s,%s,%s,%s)""",
+                       priority,state,owner_id,opened_at,response_due,restore_due,solve_due,last_update,
+                       hr_event_id,problem)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,'new',%s,%s,%s,%s,%s,%s,%s,%s)""",
         (
             task,
             kind["id"],
@@ -187,6 +209,7 @@ def insert_case(cursor, task, number, info, uid, now, hr_event=None):
             info["impact"],
             Json(info["values"]),
             level,
+            owner,
             now,
             *info["deadlines"],
             now,
@@ -196,7 +219,7 @@ def insert_case(cursor, task, number, info, uid, now, hr_event=None):
     )
     urgent = level in ("High", "Disaster")
     duty = contacts(cursor, now) if urgent else []
-    targets = [p["id"] for p in roster(cursor, now.date()) if p["on_shift"]]
+    targets = day_targets(team) + [owner]
     if urgent:
         if w.in_shift(now):
             targets += [p["id"] for p in duty if p["label"] == "Руководитель IT"]
@@ -222,9 +245,10 @@ CASE_SELECT = """
       LEFT JOIN departments d ON d.id=c.department_id
      WHERE (%s OR EXISTS (SELECT 1 FROM task_project_members task_pm_me
                WHERE task_pm_me.project_id=p.id AND task_pm_me.user_id=%s AND task_pm_me.access_level='member'
-               AND NOT ({private})) OR t.created_by=%s OR c.owner_id=%s
+               AND task_pm_me.is_executor AND NOT ({private})) OR t.created_by=%s OR c.owner_id=%s
             OR EXISTS (SELECT 1 FROM task_assignees a WHERE a.task_id=t.id AND a.user_id=%s)
-            OR EXISTS (SELECT 1 FROM task_watchers v WHERE v.task_id=t.id AND v.user_id=%s))
+            OR EXISTS (SELECT 1 FROM task_watchers v WHERE v.task_id=t.id AND v.user_id=%s)
+            OR c.department_id IN (SELECT id FROM departments WHERE head_user_id=%s))
 """
 
 
@@ -232,7 +256,7 @@ def visible(cursor, actor, task=None, lock=False, since=None, until=None):
     from db.core import _TASK_MANAGER_PRIVATE_SQL
 
     uid = actor["id"]
-    args = [actor["manager"], uid, uid, uid, uid, uid]
+    args = [actor["manager"], uid, uid, uid, uid, uid, uid]
     sql = CASE_SELECT.format(private=_TASK_MANAGER_PRIVATE_SQL)
     if task is not None:
         sql += " AND c.task_id=%s"
@@ -409,13 +433,13 @@ def save_duty(cursor, actor, day, primary, reserve, repeat=1):
         raise PermissionError(
             "Менять дежурство может руководитель IT или суперадминистратор"
         )
-    eligible = {p["id"] for p in roster(cursor, day)}
-    if (
-        primary == reserve
-        or not {primary, reserve} <= eligible
-        or not 1 <= repeat <= 92
-    ):
-        raise ValueError("Выберите двух разных исполнителей доски")
+    eligible = {p["id"]: p["name"] for p in roster(cursor, day)}
+    if not 1 <= repeat <= 92:
+        raise ValueError("Можно записать от 1 до 92 ночей подряд")
+    if primary == reserve:
+        raise ValueError("Основной и резервный дежурные — разные люди")
+    if not {primary, reserve} <= set(eligible):
+        raise ValueError("Выберите исполнителей доски IT Helpdesk")
     for index in range(repeat):
         pair = (primary, reserve) if index % 4 < 2 else (reserve, primary)
         night = day + timedelta(days=index)
@@ -429,15 +453,16 @@ def save_duty(cursor, actor, day, primary, reserve, repeat=1):
             None,
             actor["id"],
             "duty",
-            f"{night}: основной №{pair[0]}, резерв №{pair[1]}",
+            f"{night:%d.%m.%Y}: основной {eligible[pair[0]]}, резерв {eligible[pair[1]]}",
         )
 
 
 def change_case(cursor, actor, task, data):
     case = visible(cursor, actor, task, lock=True)[0]
-    if data.get("revision") != case["revision"]:
-        raise ValueError("Заявка уже изменилась. Обновите карточку")
     action, old, uid = data.get("action"), case["state"], actor["id"]
+    # Комментарий заявку не меняет — чужое действие в другой вкладке ему не помеха.
+    if action != "comment" and data.get("revision") != case["revision"]:
+        raise ValueError("Заявку только что изменили — карточка обновлена. Проверьте и повторите")
     now = local_now()
     note = str(data.get("comment") or "").strip()[:4000]
     creator = case["created_by"] == uid
@@ -501,6 +526,12 @@ def change_case(cursor, actor, task, data):
         # Уже израсходованное время учитываем по прежнему календарю.
         anchor = case["paused_at"] or now
         for index, key in enumerate(("response_due", "restore_due", "solve_due")):
+            # Наступившее не пересчитываем: иначе смена приоритета задним числом
+            # меняла бы «реакцию в срок» в отчёте (и «отмывала» опоздание понижением).
+            if (key == "response_due" and case["taken_at"]) or (
+                key == "restore_due" and case["restored_at"]
+            ):
+                continue
             old_budget, new_budget = w.SLA[case["priority"]][index], w.SLA[level][index]
             if new_budget is None:
                 changes[key] = None

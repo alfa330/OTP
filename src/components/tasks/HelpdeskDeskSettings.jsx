@@ -4,6 +4,7 @@ import FullscreenSheet from '../common/FullscreenSheet';
 import { saveBlobAs } from '../file_preview/FilePreviewSheet';
 import IosDatePicker from '../ui/DatePicker';
 import { RequestSelect } from './HelpdeskRequestFields';
+import { historyDate } from './helpdeskTicket';
 
 const personOptions = (people) => people.map((p) => ({ value: p.id, label: p.name }));
 
@@ -185,6 +186,9 @@ export default function HelpdeskDeskSettings({ apiBaseUrl, buildHeaders, onClose
           { headers: buildHeaders() },
         );
         setDuty(response.data);
+        // Запись дежурств пишет «Историю» — перечитываем только её, правки других вкладок не трогаем.
+        const fresh = await axios.get(url + '/settings', { headers: buildHeaders() });
+        set((d) => ({ ...d, history: fresh.data.history }));
       } else {
         const response = await axios.put(url + '/settings', data, { headers: buildHeaders() });
         set(response.data);
@@ -202,7 +206,15 @@ export default function HelpdeskDeskSettings({ apiBaseUrl, buildHeaders, onClose
       <div className="ith-settings">
         <nav>
           {['Категории', 'Программы', 'Телефония', 'Дежурства', 'Telegram', 'История'].map((t) => (
-            <button type="button" aria-pressed={t === tab} key={t} onClick={() => setTab(t)}>
+            <button
+              type="button"
+              aria-pressed={t === tab}
+              key={t}
+              onClick={() => {
+                setTab(t);
+                setError('');
+              }}
+            >
               {t}
             </button>
           ))}
@@ -376,7 +388,7 @@ export default function HelpdeskDeskSettings({ apiBaseUrl, buildHeaders, onClose
               data.history.map((h, i) => (
                 <details key={i}>
                   <summary>
-                    {h.name} · {h.at}
+                    {h.name || 'Система'} · {historyDate(h.at)}
                   </summary>
                   <pre>{h.detail}</pre>
                 </details>

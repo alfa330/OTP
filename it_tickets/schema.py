@@ -80,9 +80,11 @@ def install(cursor):
                COALESCE(t.started_at,t.due_at,t.created_at + interval '4 hours'),
                COALESCE(t.due_at,t.created_at + interval '3 days'),t.started_at,
                CASE WHEN t.status IN ('completed','accepted') THEN t.updated_at END,t.updated_at,now() AT TIME ZONE 'Asia/Almaty'
-          FROM tasks t JOIN task_projects p ON p.id=t.project_id JOIN users u ON u.id=t.created_by
+          FROM tasks t JOIN task_projects p ON p.id=t.project_id LEFT JOIN users u ON u.id=t.created_by
           LEFT JOIN LATERAL (SELECT category,fields FROM it_tickets WHERE task_id=t.id ORDER BY id DESC LIMIT 1) j ON true
          WHERE p.code='ITH' AND NOT EXISTS (SELECT 1 FROM ith_cases c WHERE c.task_id=t.id)
+           -- Шаблон регламента — не заявка: его итерации живут обычными задачами.
+           AND NOT (t.is_regulation AND t.regulation_parent_id IS NULL)
         ON CONFLICT DO NOTHING
     """)
     cursor.execute("""
@@ -125,8 +127,11 @@ def install(cursor):
                 SELECT COALESCE((SELECT start_date FROM operator_schedule_status_periods WHERE operator_id=NEW.id
                      AND status_code='dismissal' AND start_date<=effective_day AND (end_date IS NULL OR end_date>=effective_day)
                      ORDER BY start_date DESC LIMIT 1),effective_day) INTO effective_day;
-            ELSIF NEW.hire_date IS NOT NULL AND (TG_OP='INSERT' OR OLD.hire_date IS NULL
-                    OR OLD.status IN ('dismissal','fired')) THEN
+            -- Учётки — к выходу сотрудника: дата приёма, внесённая задним числом давно
+            -- работающим (впервые заполнили карточки), заявок «Создать» не плодит.
+            ELSIF NEW.hire_date IS NOT NULL
+                    AND NEW.hire_date >= (now() AT TIME ZONE 'Asia/Almaty')::date - 7
+                    AND (TG_OP='INSERT' OR OLD.hire_date IS NULL OR OLD.status IN ('dismissal','fired')) THEN
                 action_name := 'Создать'; effective_day := NEW.hire_date;
             ELSE RETURN NEW; END IF;
             INSERT INTO ith_hr_events(employee_id,action,day,department_id,name,position)

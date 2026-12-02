@@ -4,6 +4,7 @@ import { Monitor, Phone, Settings, UserRound, Package, AppWindow, CircleHelp } f
 import HelpdeskDeskSettings, { RouteFields } from './HelpdeskDeskSettings';
 import IosDatePicker from '../ui/DatePicker';
 import { RequestSelect } from './HelpdeskRequestFields';
+import { localDay, readableDate, swimLanes } from './helpdeskTicket';
 import './helpdesk-board.css';
 
 const levels = ['Disaster', 'High', 'Medium', 'Low'];
@@ -105,6 +106,10 @@ export function HelpdeskCard({
     [note, setNote] = useState(''),
     [value, setValue] = useState(''),
     [route, setRoute] = useState(null);
+  // Esc при открытой форме действия закрывает форму, а не карточку: иначе набранный
+  // комментарий пропадал без вопроса.
+  const actionRef = useRef(action);
+  actionRef.current = action;
   const url = apiBaseUrl + '/api/it_tickets/desk/' + taskId;
   const load = useCallback(
     async (signal) => {
@@ -125,7 +130,11 @@ export function HelpdeskCard({
     panel.current?.focus();
     const fn = (e) => {
       if (document.querySelector('[data-picker-panel]')) return;
-      if (e.key === 'Escape') onClose();
+      if (e.key === 'Escape') {
+        if (actionRef.current) setAction('');
+        else onClose();
+        return;
+      }
       if (e.key !== 'Tab') return;
       const elements = Array.from(
         panel.current.querySelectorAll(
@@ -269,7 +278,7 @@ export function HelpdeskCard({
               {Object.entries(c.fields).map(([k, v]) => (
                 <React.Fragment key={k}>
                   <dt>{data.labels[k] || { workplace: 'Рабочее место', pbx: 'АТС', line: 'Линия' }[k] || k}</dt>
-                  <dd>{v}</dd>
+                  <dd>{readableDate(v)}</dd>
                 </React.Fragment>
               ))}
             </dl>
@@ -318,6 +327,7 @@ export function HelpdeskCard({
                     {c.template === 'routing' && btn('routing', 'Изменить схему линии')}
                     {c.template === 'supply' &&
                       !c.purchase_id &&
+                      data.actor.can_purchase &&
                       btn('purchase', 'Нет на складе · создать закуп')}
                   </>
                 )}
@@ -541,8 +551,8 @@ export default function HelpdeskBoard({
   const [swim, group] = useState(false),
     [settings, configure] = useState(false),
     [rev, refresh] = useState(0);
-  const [end, setEnd] = useState(() => new Date().toISOString().slice(0, 10)),
-    [start, setStart] = useState(() => new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10));
+  const [end, setEnd] = useState(() => localDay(Date.now())),
+    [start, setStart] = useState(() => localDay(Date.now() - 29 * 86400000));
   const url = apiBaseUrl + '/api/it_tickets/desk';
   useEffect(() => {
     let alive = true;
@@ -756,10 +766,10 @@ export default function HelpdeskBoard({
                 </button>
               </div>
               {swim
-                ? [{ id: null, name: 'Не назначено' }, ...data.team].map((p) => (
-                    <section key={p.id || 0}>
-                      <h3>{p.name}</h3>
-                      {grid(visible.filter((c) => c.owner_id === p.id))}
+                ? swimLanes(data.team, visible).map((lane) => (
+                    <section key={lane.key}>
+                      <h3>{lane.name}</h3>
+                      {grid(lane.cards)}
                     </section>
                   ))
                 : grid(visible)}
