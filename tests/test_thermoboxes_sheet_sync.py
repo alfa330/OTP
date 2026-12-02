@@ -695,6 +695,38 @@ class MirrorRouteTests(_Base):
         self.assertEqual(data['source']['status'], 'ok')
         self.assertEqual(self.store.rows[5]['free_boxes'], 55)
 
+    def test_sheet_file_from_admin_goes_through_the_same_mirror(self):
+        # Пока у сервера нет входа в Google, лист приносят файлом (Файл → Скачать → CSV) —
+        # владелец 02.12.2026: «разок по таблице обнови». Разбор и история те же.
+        self.store.rows = {row['id']: row for row in existing_rows()}
+        self.assertEqual(self.client.post('/api/thermoboxes/sync', json={'csv': REAL}).status_code, 403)
+        self.assertEqual(self.store.events, [])
+        self.viewer = person(role='super_admin', department_code=None)
+        with mock.patch.object(sync, 'fetch_csv', side_effect=AssertionError('файл — не чтение из Google')):
+            data = self.client.post('/api/thermoboxes/sync', json={'csv': chr(0xFEFF) + REAL}).get_json()
+        self.assertTrue(data['ok'])
+        self.assertEqual(data['summary']['updated'], 3)
+        self.assertEqual(data['summary']['triggered_by'], 'upload:10')
+        self.assertEqual(data['source']['status'], 'ok')
+        self.assertEqual(self.store.rows[5]['free_boxes'], 55)
+        self.assertEqual(self.store.rows[4]['updated_by_name'], 'Google-таблица')
+
+    def test_bad_sheet_file_is_refused_and_rows_stay(self):
+        self.viewer = person(role='super_admin', department_code=None)
+        self.store.rows = {row['id']: row for row in existing_rows()}
+        before = json.dumps(self.store.rows, sort_keys=True, default=str)
+        for body, status in (({'csv': ''}, 400), ({'csv': '  \n '}, 400), ({'csv': 5}, 400),
+                             ({'csv': 'я' * (sync.MAX_BYTES // 2 + 1)}, 413)):
+            response = self.client.post('/api/thermoboxes/sync', json=body)
+            self.assertEqual(response.status_code, status, str(body)[:40])
+            self.assertEqual(response.get_json()['code'], 'THERMO_SHEET_FILE')
+        # Не тот файл: лист не узнан — причина в состоянии, строки и история прежние.
+        data = self.client.post('/api/thermoboxes/sync', json={'csv': 'a,b\n1,2\n'}).get_json()
+        self.assertFalse(data['ok'])
+        self.assertEqual(self.store.sync_state['status'], 'error')
+        self.assertEqual(json.dumps(self.store.rows, sort_keys=True, default=str), before)
+        self.assertEqual(self.store.events, [])
+
 
 class CreateRowTests(unittest.TestCase):
     """Зеркало заводит офис из справочника вики сам — длинное имя не должно ронять прогон."""
@@ -742,6 +774,23 @@ class WiringTests(unittest.TestCase):
         self.assertIn('icon: RefreshCw', menu)
         self.assertIn('/api/thermoboxes/sync', view)
 
+    def test_admin_can_bring_the_sheet_as_a_file(self):
+        # «Загрузить лист из CSV…» — тому же, кто может «Обновить из таблицы»; файл уходит той же ручкой.
+        view = (ROOT / 'src' / 'components' / 'thermoboxes' / 'ThermoboxesView.jsx').read_text(encoding='utf-8')
+        menu = view.split('const menuItems = [')[1].split('];')[0]
+        upload = menu.split("key: 'upload'")[0].rsplit('capabilities.', 1)[1]
+        self.assertEqual(upload.split(' ')[0], 'can_sync')
+        self.assertIn("key: 'upload', label: 'Загрузить лист из CSV…', icon: FileUp, onSelect: () => sheetFileRef.current?.click()",
+                      menu)
+        self.assertIn('<input ref={sheetFileRef} type="file" accept=".csv,text/csv" className="hidden" '
+                      'onChange={uploadSheetFile} />', view)
+        handler = view.split('const uploadSheetFile = async (event) => {')[1].split('\n    };')[0]
+        self.assertIn("event.target.value = '';", handler)
+        self.assertIn('await syncNow(text);', handler)
+        sync_now = view.split('const syncNow = async (csv) => {')[1].split('\n    };')[0]
+        self.assertIn("const upload = typeof csv === 'string' ? csv : null;", sync_now)
+        self.assertIn('upload === null ? {} : { csv: upload }', sync_now)
+
     def test_open_screen_picks_up_a_sheet_edit_by_itself(self):
         # Открытый экран сверяет /source по тычку живого канала (сервер прочитал
         # лист, thermoboxes/live.py), при возврате на вкладку и — пока канала нет
@@ -768,7 +817,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn('onLive: (value) => { liveRef.current = value; }', live)
         fresh = view.split('const applyFresh = useCallback(')[1].split('}, [toast]);')[0]
         self.assertIn('if (current && !sourceNotOlder(current.source, next.source)) return;', fresh)
-        sync_now = view.split('const syncNow = async () => {')[1].split('\n    };')[0]
+        sync_now = view.split('const syncNow = async (csv) => {')[1].split('\n    };')[0]
         self.assertIn('syncingRef.current = true;', sync_now)
         self.assertIn('syncingRef.current = false;', sync_now.split('finally')[1])
         self.assertIn('rowChanges(current.rows, next.rows)', view)

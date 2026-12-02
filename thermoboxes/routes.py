@@ -388,10 +388,25 @@ def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_res
     @thermo_route('/sync', methods=('POST',), need='sync')
     def thermoboxes_sync(ctx):
         """Прочитать лист сейчас — после правки в таблице или открытия доступа,
-        чтобы не ждать планового чтения. Экран потом перечитывает себя сам."""
+        чтобы не ждать планового чтения. Экран потом перечитывает себя сам.
+
+        {"csv": "…"} — тот же лист, скачанный из таблицы файлом (Файл → Скачать →
+        CSV): пока у сервера нет входа в Google, администратор обновляет раздел
+        им разово (владелец 02.12.2026: «разок по таблице обнови»). Разбор,
+        сопоставление офисов и история — те же, что у чтения из Google."""
         if not access.SHEET_MIRROR:
             return _bad('Раздел не читает Google-таблицу', 'THERMO_SYNC_OFF', 409)
-        result = sync.run(db, triggered_by='manual:%s' % ctx['user_id'])
+        payload = request.get_json(silent=True)
+        uploaded = payload.get('csv') if isinstance(payload, dict) else None
+        if uploaded is None:
+            result = sync.run(db, triggered_by='manual:%s' % ctx['user_id'])
+        else:
+            if not isinstance(uploaded, str) or not uploaded.strip():
+                return _bad('Файл листа пустой', 'THERMO_SHEET_FILE', 400)
+            if len(uploaded.encode('utf-8')) > sync.MAX_BYTES:
+                return _bad('Файл больше 2 МБ — это не лист условий', 'THERMO_SHEET_FILE', 413)
+            text = uploaded.lstrip('\ufeff')
+            result = sync.run(db, triggered_by='upload:%s' % ctx['user_id'], fetch=lambda: text)
         with db._get_cursor() as cursor:
             if not schema.schema_is_ready(cursor):
                 return _not_ready()

@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { ChevronRight, Download, ExternalLink, Loader2, Pencil, Plus, RefreshCw, Search, TriangleAlert, X } from 'lucide-react';
+import { ChevronRight, Download, ExternalLink, FileUp, Loader2, Pencil, Plus, RefreshCw, Search, TriangleAlert, X } from 'lucide-react';
 import { APPLE_FONT, IosMenu, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { runSseStream } from '../common/sseClient';
@@ -194,6 +194,7 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
     // SOURCE_POLL_MS. Сравнение — с тем, что на экране в момент ответа.
     const mirrored = Boolean(data?.source);
     const syncingRef = useRef(false);
+    const sheetFileRef = useRef(null);
     const checkOnce = useCallback(async () => {
         const request = { headers: headers(), timeout: CHECK_TIMEOUT_MS };
         const source = (await axios.get(`${apiBaseUrl}/api/thermoboxes/source`, request)).data?.source;
@@ -358,17 +359,22 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
 
     /* ── Перечитать Google-таблицу ─────────────────────────────────────── */
 
-    const syncNow = async () => {
+    // csv — лист, скачанный из таблицы файлом: пока у сервера нет входа в Google,
+    // администратор обновляет раздел им (тем же разбором, что и чтение из Google).
+    const syncNow = async (csv) => {
         if (syncing) return;
+        const upload = typeof csv === 'string' ? csv : null;
+        const failed = upload === null ? 'Не удалось прочитать Google-таблицу' : 'Не удалось разобрать лист из файла';
         setSyncing(true);
         syncingRef.current = true;
         try {
-            const response = await axios.post(`${apiBaseUrl}/api/thermoboxes/sync`, {}, { headers: headers() });
+            const response = await axios.post(`${apiBaseUrl}/api/thermoboxes/sync`, upload === null ? {} : { csv: upload },
+                { headers: headers() });
             const summary = response.data?.summary || {};
             const touched = (summary.updated || 0) + (summary.created || 0) + (summary.hidden || 0) + (summary.shown || 0);
             if (!response.data?.ok) {
                 // Причина — в плашке над таблицей, тост её не повторяет.
-                toast('Не удалось прочитать Google-таблицу', 'error');
+                toast(failed, 'error');
             } else if (touched || summary.memo) {
                 toast(touched
                     ? `Обновлено из таблицы: ${touched} ${plural(touched, 'офис', 'офиса', 'офисов')}`
@@ -381,11 +387,26 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
                 .then((screen) => screen.data).catch(() => null);
             if (next) applyFresh(next, { quiet: true }); else await load();
         } catch (requestError) {
-            toast(errorOf(requestError, 'Не удалось прочитать Google-таблицу'), 'error');
+            toast(errorOf(requestError, failed), 'error');
         } finally {
             syncingRef.current = false;
             setSyncing(false);
         }
+    };
+
+    const uploadSheetFile = async (event) => {
+        const file = event.target.files?.[0];
+        // Тот же файл можно выбрать ещё раз — после новой правки в таблице.
+        event.target.value = '';
+        if (!file) return;
+        let text;
+        try {
+            text = await file.text();
+        } catch {
+            toast('Не удалось открыть файл', 'error');
+            return;
+        }
+        await syncNow(text);
     };
 
     /* ── Экран ─────────────────────────────────────────────────────────── */
@@ -424,6 +445,9 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
         { key: 'export', label: exporting ? 'Готовим файл…' : 'Выгрузить в Excel', icon: Download, onSelect: exportXlsx },
         capabilities.can_manage && { key: 'add', label: 'Добавить офис', icon: Plus, onSelect: () => setAdding(true) },
         capabilities.can_sync && { key: 'sync', label: syncing ? 'Читаем таблицу…' : 'Обновить из таблицы', icon: RefreshCw, onSelect: syncNow },
+        capabilities.can_sync && {
+            key: 'upload', label: 'Загрузить лист из CSV…', icon: FileUp, onSelect: () => sheetFileRef.current?.click(),
+        },
         capabilities.can_sync && data.source?.url && {
             key: 'sheet', label: 'Открыть Google-таблицу', icon: ExternalLink,
             onSelect: () => window.open(data.source.url, '_blank', 'noopener,noreferrer'),
@@ -438,6 +462,9 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
                 </button>
             )}
             {!editing && <IosMenu items={menuItems} label="Ещё" />}
+            {capabilities.can_sync && (
+                <input ref={sheetFileRef} type="file" accept=".csv,text/csv" className="hidden" onChange={uploadSheetFile} />
+            )}
         </>
     );
 
