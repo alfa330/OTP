@@ -58556,8 +58556,9 @@ def _notifications_viewer_context(requester_id, requester):
     checkpoints_scope = dict(_checkpoint_scope_for_requester(requester_id, requester))
     checkpoints_scope['is_manager'] = bool(_can_manage_checkpoints(requester_id, requester))
 
-    # Заявки на доски и решения по ним (01.12.2026) — та же граница: живут в разделе.
-    hidden_sources = () if can_see_tasks else ('tasks', 'task_board_requests', 'task_board_access')
+    # Заявки на доски и решения по ним (01.12.2026) и заявки IT Helpdesk (IC-4, 02.12.2026) —
+    # та же граница: живут в разделе.
+    hidden_sources = () if can_see_tasks else ('tasks', 'ith', 'task_board_requests', 'task_board_access')
     # «Оплата счетов» открыта поимённо: кому раздел не открыт, тому колокол о
     # нём молчит — уведомление звало бы туда, куда человека не пустят.
     if not _payments_section_open_for(requester_id):

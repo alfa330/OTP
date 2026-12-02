@@ -47,9 +47,9 @@ VIEWS_JS = ROOT / 'src' / 'utils' / 'departmentViews.js'
 BOT_PY = source_cache.monolith_flat_path()
 SOURCES_PY = ROOT / 'notifications' / 'sources.py'
 
-# Источники колокола раздела «Задачи»: сами задачи и (01.12.2026) заявки на доски
-# с решениями по ним — кому раздел закрыт, тому все три молчат.
-TASK_SOURCES = ('tasks', 'task_board_requests', 'task_board_access')
+# Источники колокола раздела «Задачи»: сами задачи, заявки IT Helpdesk (IC-4, 02.12.2026)
+# и (01.12.2026) заявки на доски с решениями по ним — кому раздел закрыт, тому все молчат.
+TASK_SOURCES = ('tasks', 'ith', 'task_board_requests', 'task_board_access')
 # Только id: ФИО в публичный репозиторий не кладём.
 ANALYST_ID = 540
 
