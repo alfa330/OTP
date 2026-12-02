@@ -3869,10 +3869,16 @@ class SchemaMixin:
                 logging.error("tasks dev board move skipped: %s", exc, exc_info=True)
 
             # Откат IC-4 (рабочий стол IT Helpdesk от Codex, владелец 02.12.2026: «Визуал просто
-            # ужаснейший… можешь сделать полный откат»). Бэкенд IC-4 успел развернуться только
-            # на dev: его триггеры на tasks (статус заявки ITH — только из карточки стола), users
-            # и периодах увольнения и таблицы ith_* снимаются один раз. На проде их не было —
-            # DROP … IF EXISTS там пустой (курсор миграции сверяет триггеры с каталогом).
+            # ужаснейший… можешь сделать полный откат»). Бэкенд IC-4 работал на dev и — с выкладкой
+            # 57cb114e в 11:34 — на проде. Один раз:
+            #  · снимаются его триггеры (статус задачи ITH — только из карточки стола; кадровые
+            #    события из users и периодов увольнения; колокол ith_notice) и их функции;
+            #  · задачи, которые стол сам закрыл «24 часа без ответа» (перенесённые при старте
+            #    «На проверке» — заявитель их не подтверждал), возвращаются «На проверку»;
+            #  · таблицы ith_* НЕ удаляются, а переименовываются в ith_ic4_backup_*: заявки,
+            #    история, дежурства и настройки, заведённые на проде, остаются для разбора.
+            # Под своим SAVEPOINT вместе со строкой задания: сбой откатывает всё, следующий старт
+            # пробует снова. На базе без IC-4 всё пусто (IF EXISTS, to_regclass).
             try:
                 cursor.execute("SAVEPOINT sp_ith_ic4_rollback")
                 cursor.execute("""
@@ -3885,13 +3891,49 @@ class SchemaMixin:
                     cursor.execute(
                         "DROP TRIGGER IF EXISTS ith_dismissal_period ON operator_schedule_status_periods"
                     )
+                    cursor.execute("SELECT to_regclass('ith_notice') IS NOT NULL, to_regclass('ith_cases') IS NOT NULL")
+                    has_notice, has_cases = cursor.fetchone()
+                    if has_notice:
+                        cursor.execute("DROP TRIGGER IF EXISTS trg_bell_ith_notice ON ith_notice")
                     cursor.execute("DROP FUNCTION IF EXISTS ith_guard_task_workflow()")
                     cursor.execute("DROP FUNCTION IF EXISTS ith_capture_employment()")
                     cursor.execute("DROP FUNCTION IF EXISTS ith_capture_dismissal_period()")
-                    cursor.execute("""
-                        DROP TABLE IF EXISTS ith_notice, ith_history, ith_duty, ith_ivr_audio,
-                                             ith_hr_events, ith_cases, ith_settings CASCADE
-                    """)
+                    reopened = []
+                    if has_cases:
+                        cursor.execute("""
+                            UPDATE tasks t
+                               SET status = 'completed', updated_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                             WHERE t.status = 'accepted'
+                               AND EXISTS (SELECT 1 FROM ith_cases c
+                                            WHERE c.task_id = t.id AND c.imported_at IS NOT NULL)
+                               AND EXISTS (SELECT 1 FROM (SELECT h.status_code, h.comment
+                                                            FROM task_status_history h
+                                                           WHERE h.task_id = t.id
+                                                           ORDER BY h.id DESC LIMIT 1) last
+                                            WHERE last.status_code = 'accepted'
+                                              AND last.comment = '24 часа без ответа')
+                            RETURNING t.id
+                        """)
+                        reopened = [row[0] for row in cursor.fetchall()]
+                        if reopened:
+                            cursor.execute("""
+                                INSERT INTO task_status_history (task_id, status_code, comment)
+                                SELECT task_id, 'completed',
+                                       'Откат IC-4: закрытие «24 часа без ответа» отменено — снова на проверке у заявителя'
+                                  FROM unnest(%s::int[]) AS task_id
+                            """, (reopened,))
+                    backed_up = 0
+                    for name in ('ith_notice', 'ith_history', 'ith_duty', 'ith_ivr_audio',
+                                 'ith_hr_events', 'ith_cases', 'ith_settings'):
+                        cursor.execute("SELECT to_regclass(%s) IS NOT NULL", (name,))
+                        if cursor.fetchone()[0]:
+                            cursor.execute(f"ALTER TABLE {name} RENAME TO ith_ic4_backup_{name[len('ith_'):]}")
+                            backed_up += 1
+                    if has_cases or backed_up:
+                        logging.info(
+                            "IC-4 rollback: «На проверку» возвращено задач — %s, таблиц ith_* в резерв ith_ic4_backup_* — %s",
+                            len(reopened), backed_up,
+                        )
                 cursor.execute("RELEASE SAVEPOINT sp_ith_ic4_rollback")
             except Exception as exc:
                 if _is_schema_lock_conflict(exc):
