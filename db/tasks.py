@@ -1685,8 +1685,7 @@ class TasksMixin:
             project_id=None,
             watcher_ids=None,
             requester_role=None,
-            section_id=None,
-            helpdesk_form=False
+            section_id=None
     ):
         subject_norm = (subject or '').strip()
         description_norm = (description or '').strip() or None
@@ -1756,22 +1755,6 @@ class TasksMixin:
             self._require_task_watchers_tx(cursor, watcher_ids_norm)
             if project_id_norm is not None:
                 project_number, project_code = self._take_task_project_number_tx(cursor, project_id_norm)
-            case = None
-            duty_contacts = []
-            if task_projects.is_helpdesk_code(project_code) and helpdesk_form is not False:
-                from it_tickets import desk
-                now = desk.local_now()
-                actor = desk.access(cursor, created_by_id)
-                case = desk.prepare(cursor, helpdesk_form, actor, now, attachments)
-                if not description_norm:
-                    raise ValueError('Добавьте описание заявки')
-                executor=case['kind'].get('executor_id')
-                if executor and executor in (self._task_project_assignable_ids_tx(cursor,project_id_norm) or ()):
-                    assigned_to_id=executor
-                    assignee_ids_norm=[executor]
-                due_at = case['deadlines'][2]
-                priority_norm = desk.w.TASK_PRIORITY[case['level']]
-                is_backlog_norm = False
             self._require_task_section_tx(cursor, section_id_norm, project_id_norm)
             # Новые элементы бэклога встают в конец очереди приоритезации.
             backlog_rank = None
@@ -1819,8 +1802,6 @@ class TasksMixin:
             ))
             task_id, created_at, updated_at = cursor.fetchone()
 
-            if case:
-                duty_contacts = desk.insert_case(cursor, task_id, project_number, case, created_by_id, now)
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_norm, added_by=created_by_id)
             if watcher_ids_norm:
                 self._sync_task_watchers_tx(cursor, task_id, watcher_ids_norm, added_by=created_by_id)
@@ -1874,8 +1855,6 @@ class TasksMixin:
             "project_id": project_id_norm,
             "project_number": project_number,
             "key": task_projects.format_task_key(project_code, project_number),
-            "helpdesk_priority": case['level'] if case else None,
-            "duty_contacts": duty_contacts,
             "watcher_ids": list(watcher_ids_norm),
             "section_id": section_id_norm
         }

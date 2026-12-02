@@ -108,9 +108,7 @@ test('доска IT Helpdesk в окне «Новая задача» — фор�
   assert.match(text, /Проект/);
   assert.match(text, /ITH · IT Helpdesk/);
   assert.match(text, /Исполнители/);
-  for (const chip of ['РМ', 'Тема', 'Файлы']) assert.match(text, new RegExp(`\\+ ${chip}`));
-  assert.ok(html.indexOf('aria-label="Категория заявки"') < html.indexOf('aria-label="Что случилось"'));
-  assert.doesNotMatch(text, /\+ Срочность/);
+  for (const chip of ['Тема', 'Срочность', 'Файлы']) assert.match(text, new RegExp(`\\+ ${chip}`));
   // Отдел заявки — на виду сразу, в строке описания (до любого ответа ИИ).
   assert.match(html, /class="tv-hd-describe-profile"><div class="tv-composer-segmented" role="group" aria-label="Отдел заявки">/);
   // У заявки нет полей задачи: ни заголовка «Что нужно сделать?», ни «В бэклог», ни «Дедлайна».
@@ -162,9 +160,10 @@ test('ответ ИИ: тема, советы, поля со схемой и т�
   // Тема и срочность раскрыты сами: их поставил ИИ. Тема — списками в панели,
   // на капсуле её не повторяем (длинная строка вытолкнула бы соседей).
   // (Каталог при серверной отрисовке не загружен — списки показывают «Загрузка…».)
-  assert.match(text, /× Тема \+ Файлы/);
+  assert.match(text, /× Тема × Срочность Срочная \+ Файлы/);
   assert.doesNotMatch(text, /Телефония и Oktell → /);
   assert.match(text, /Это про гарнитуру, а не про интернет/);
+  assert.match(text, /× Срочность/);
   // Советы: отмеченный — aria-checked="true".
   assert.match(html, /role="checkbox" aria-checked="false" class="tv-hd-check"[^>]*>.*Переподключить гарнитуру/s);
   assert.match(html, /role="checkbox" aria-checked="true" class="tv-hd-check is-done"/);

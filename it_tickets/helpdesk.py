@@ -90,8 +90,7 @@ def record_task_ticket(db, *, raw_meta, created, subject, description, requester
             profile=meta['profile'],
             category=meta['category'],
             subcategory=meta['subcategory'],
-            priority=({'Low':'low','Medium':'medium','High':'high','Disaster':'critical'}
-                      .get(created.get('helpdesk_priority'),meta['priority'])),
+            priority=meta['priority'],
             title=str(subject or '')[:480],
             body=str(description or subject or '').strip() or '—',
             fields=meta['fields'],

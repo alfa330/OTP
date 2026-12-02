@@ -3868,8 +3868,36 @@ class SchemaMixin:
                 cursor.execute("ROLLBACK TO SAVEPOINT sp_tasks_dev_board_move")
                 logging.error("tasks dev board move skipped: %s", exc, exc_info=True)
 
-            from it_tickets.schema import install as install_helpdesk
-            install_helpdesk(cursor)
+            # Откат IC-4 (рабочий стол IT Helpdesk от Codex, владелец 02.12.2026: «Визуал просто
+            # ужаснейший… можешь сделать полный откат»). Бэкенд IC-4 успел развернуться только
+            # на dev: его триггеры на tasks (статус заявки ITH — только из карточки стола), users
+            # и периодах увольнения и таблицы ith_* снимаются один раз. На проде их не было —
+            # DROP … IF EXISTS там пустой (курсор миграции сверяет триггеры с каталогом).
+            try:
+                cursor.execute("SAVEPOINT sp_ith_ic4_rollback")
+                cursor.execute("""
+                    INSERT INTO app_one_time_jobs (job_key) VALUES ('ith_ic4_rollback_0212')
+                    ON CONFLICT (job_key) DO NOTHING RETURNING job_key
+                """)
+                if cursor.fetchone():
+                    cursor.execute("DROP TRIGGER IF EXISTS ith_task_workflow ON tasks")
+                    cursor.execute("DROP TRIGGER IF EXISTS ith_employment_change ON users")
+                    cursor.execute(
+                        "DROP TRIGGER IF EXISTS ith_dismissal_period ON operator_schedule_status_periods"
+                    )
+                    cursor.execute("DROP FUNCTION IF EXISTS ith_guard_task_workflow()")
+                    cursor.execute("DROP FUNCTION IF EXISTS ith_capture_employment()")
+                    cursor.execute("DROP FUNCTION IF EXISTS ith_capture_dismissal_period()")
+                    cursor.execute("""
+                        DROP TABLE IF EXISTS ith_notice, ith_history, ith_duty, ith_ivr_audio,
+                                             ith_hr_events, ith_cases, ith_settings CASCADE
+                    """)
+                cursor.execute("RELEASE SAVEPOINT sp_ith_ic4_rollback")
+            except Exception as exc:
+                if _is_schema_lock_conflict(exc):
+                    raise
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_ith_ic4_rollback")
+                logging.error("IC-4 rollback cleanup skipped: %s", exc, exc_info=True)
 
             # Отметка «уведомление просмотрено»: гасит счётчик «ждут вас», но не задачу.
             # Ключ — пользователь+задача; kind и seen_at нужны, чтобы отметка сгорала,
@@ -6373,7 +6401,7 @@ class SchemaMixin:
                     -- Тот же водяной знак, но OLD.user_id тут не нужен: user_id
                     -- первичный ключ, при перезаписи отметки он не меняется.
                     targets := ARRAY[NEW.user_id];
-                ELSIF TG_TABLE_NAME IN ('task_action_reads','ith_notice') THEN
+                ELSIF TG_TABLE_NAME = 'task_action_reads' THEN
                     targets := ARRAY[NEW.user_id];
                 ELSIF TG_TABLE_NAME = 'crm_tickets' THEN
                     -- У обращения ровно один адресат уведомлений — его автор:
@@ -6837,7 +6865,6 @@ class SchemaMixin:
                 )""",
             ),
             ('trg_bell_task_reads', 'task_action_reads', 'AFTER INSERT OR UPDATE', ''),
-            ('trg_bell_ith_notice','ith_notice','AFTER INSERT OR UPDATE OF read_at',''),
             ('trg_bell_event_reads', 'event_reads', 'AFTER INSERT OR UPDATE', ''),
             ('trg_bell_four_you_reads', 'four_you_reads', 'AFTER INSERT OR UPDATE', ''),
             # «Доска почёта» (#318): колокол зовёт всех, когда доска месяца

@@ -8,7 +8,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { helpdeskDeskAvailable, resetHelpdeskDeskAnswers } from '../src/components/tasks/helpdeskDesk.js';
 import {
   HELPDESK_PROJECT_CODE,
   TICKET_TASK_PRIORITY,
@@ -39,10 +38,6 @@ import {
   toggleTicketCheck,
   triedFieldKey,
   workplaceValue,
-  historyDate,
-  localDay,
-  readableDate,
-  swimLanes,
 } from '../src/components/tasks/helpdeskTicket.js';
 import { WORKPLACE_CABINETS } from '../src/components/technical/workplaceCabinets.js';
 
@@ -350,65 +345,13 @@ test('задача из заявки: тема и текст без размет
 });
 
 test('чего не хватает перед отправкой', () => {
-  assert.deepEqual(ticketIssues(ticket()).map((issue) => issue.key), ['desk-kind','desk-department','desk-impact','ticket-description']);
-  const required = {requestKind:'other', departmentId:1, impact:'Только я'};
+  assert.deepEqual(ticketIssues(ticket()).map((issue) => issue.key), ['ticket-description']);
   const fields = [{ key: 'workplace', label: 'Где', required: true }, { key: 'when', label: 'Когда' }];
   assert.deepEqual(
-    ticketIssues(ticket({ ...required, description: 'нет звука', fields, values: {} })).map((issue) => issue.key),
+    ticketIssues(ticket({ description: 'нет звука', fields, values: {} })).map((issue) => issue.key),
     ['ticket-field-workplace'],
   );
-  assert.deepEqual(ticketIssues(ticket({ ...required, description: 'нет звука', fields, values: { workplace: 'РМ 3' } })), []);
-});
-
-test('сервер без рабочего стола IC-4: заявка как до него, без категории, отдела и масштаба', () => {
-  // Фронт уходит пушем раньше бэкенда прода: справочник /desk/form ответил 404 —
-  // форма показывает прежние поля, и требовать скрытое нельзя, иначе заявку не отправить.
-  assert.deepEqual(ticketIssues(ticket({ deskless: true })).map((issue) => issue.key), ['ticket-description']);
-  assert.deepEqual(ticketIssues(ticket({ deskless: true, description: 'нет звука' })), []);
-  const payload = ticketLogPayload(ticket({ deskless: true, description: 'нет звука', category: 'Телефония' }));
-  assert.equal(payload.kind, undefined, 'старому серверу — прежний журнал, без полей рабочего стола');
-  assert.equal(payload.category, 'Телефония');
-  // Справочник ответил — снова всё обязательное.
-  assert.deepEqual(
-    ticketIssues(ticket({ deskless: false, description: 'нет звука' })).map((issue) => issue.key),
-    ['desk-kind', 'desk-department', 'desk-impact'],
-  );
-});
-
-test('есть ли рабочий стол на сервере: простой GET без входа, 404 — нет', async () => {
-  // Запрос с токеном шёл бы с предзапросом OPTIONS, а его 404 браузер прячет за сбоем
-  // CORS — поэтому без заголовков: прод 02.12 отвечает 404 на неизвестный путь и 401 на
-  // существующий, оба с access-control-allow-origin.
-  resetHelpdeskDeskAnswers();
-  const calls = [];
-  const answer = (status) => (url) => { calls.push(url); return Promise.resolve({ status }); };
-  assert.equal(await helpdeskDeskAvailable('https://old.example', answer(404)), false);
-  assert.equal(await helpdeskDeskAvailable('https://new.example', answer(401)), true);
-  assert.equal(await helpdeskDeskAvailable('https://down.example', () => Promise.reject(new Error('offline'))), true,
-    'сбой сети — новый стол сам покажет ошибку загрузки');
-  assert.deepEqual(calls, ['https://old.example/api/it_tickets/desk/form', 'https://new.example/api/it_tickets/desk/form']);
-  assert.equal(await helpdeskDeskAvailable('https://old.example', answer(401)), false, 'ответ помним до перезагрузки');
-  assert.equal(calls.length, 2, 'один запрос на адрес API');
-  resetHelpdeskDeskAnswers();
-});
-
-test('раздел «Задачи» без рабочего стола на сервере остаётся прежним', () => {
-  // Стола нет — доска, обзор и карточка ITH прежние; новые экраны включаются сами,
-  // когда бэкенд прода выложат. Пока сервер не ответил — ни того, ни другого (без мигания).
-  const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
-  const form = readFileSync(new URL('../src/components/tasks/HelpdeskTicketForm.jsx', import.meta.url), 'utf8');
-  assert.match(view, /const deskBoardOpen = isHelpdeskProject\(currentProject\) && helpdeskDesk === true;/);
-  assert.match(view, /const deskBoardPending = isHelpdeskProject\(currentProject\) && helpdeskDesk === null;/);
-  assert.match(view, /helpdeskDeskAvailable\(apiBaseUrl\)\.then\(\(available\) => \{ if \(alive\) setHelpdeskDesk\(available\); \}\)/);
-  assert.match(view, /isProjectResolved && !deskBoardOpen && !deskBoardPending && \(/, 'прежний канбан — только когда стола нет');
-  assert.match(view, /workspaceTab === 'overview' && !deskBoardOpen && !deskBoardPending && \(/, 'прежний обзор — так же');
-  assert.match(view, /drawerTask && isDeskTask\(drawerTask\) && \(/);
-  assert.match(view, /drawerTask && !isDeskTask\(drawerTask\) && !isDeskTaskPending\(drawerTask\) && \(/);
-  assert.ok(!/isHelpdeskProject\(currentProject\)\s*&&\s*\(/.test(view), 'стол — только через deskBoardOpen');
-  assert.ok(!/\/\^ITH-\\d\+\$\/\.test\(taskKeyOf\(drawerTask\)\)\s*&&/.test(view), 'карточка — только через isDeskTask');
-  assert.match(form, /if \(!available\) \{ setDesk\(false\); onChange\(\{deskless:true\}\); return null; \}/);
-  assert.match(form, /\{desk !== false && <HelpdeskRequestFields/);
-  assert.match(form, /\{desk !== false && <div className="tv-composer-row" data-issue-anchor="desk-kind">/);
+  assert.deepEqual(ticketIssues(ticket({ description: 'нет звука', fields, values: { workplace: 'РМ 3' } })), []);
 });
 
 test('журнал заявок: срочность в шкале ИИ, только заполненные поля', () => {
@@ -463,61 +406,4 @@ test('вставка ячеек Excel или текста Word — текст, �
   assert.deepEqual(clipboardFiles(htmlOnly), []);
   const screenshot = { types: ['Files'], getData: () => '', items: [{ kind: 'file', getAsFile: () => picture }] };
   assert.equal(clipboardFiles(screenshot).length, 1, 'снимок экрана без текста — вложение');
-});
-
-/* --- Разбор IC-4 перед выкладкой бэкенда (02.12.2026) --- */
-
-test('условное поле категории не требуется, пока условие не выполнено', () => {
-  const requestFields = [
-    { key: 'action', label: 'Действие', required: true },
-    { key: 'successor', label: 'Кому передать почту и данные', required: true, when: ['action', 'Удалить'] },
-  ];
-  const base = { requestKind: 'accounts', departmentId: '1', impact: 'Только я', description: 'x', requestFields };
-  assert.deepEqual(ticketIssues({ ...base, details: { action: 'Создать' } }), []);
-  assert.deepEqual(ticketIssues({ ...base, details: { action: 'Удалить' } }).map((i) => i.key), ['desk-successor']);
-});
-
-test('даты полей заявки — по-русски, остальное как есть', () => {
-  assert.equal(readableDate('2026-12-20'), '20.12.2026');
-  assert.equal(readableDate('2026-12-01T10:30'), '01.12.2026 10:30');
-  assert.equal(readableDate('РМ 14'), 'РМ 14');
-  assert.equal(readableDate('2026-12-20 и ещё'), '2026-12-20 и ещё');
-  const ticket = {
-    ...emptyHelpdeskTicket(), description: 'нет звука', requestName: 'Ошибки телефонии', impact: 'Только я',
-    requestFields: [{ key: 'first_at', label: 'Время первого случая' }], details: { first_at: '2026-12-01T10:30' },
-  };
-  assert.match(ticketTaskDescription(ticket), /Время первого случая: 01\.12\.2026 10:30/);
-  assert.equal(historyDate('Wed, 02 Dec 2026 11:51:10 GMT'), '02.12.2026, 11:51');
-  assert.equal(historyDate(null), '—');
-});
-
-test('«Обзор» по умолчанию — день по часам человека, не по UTC', () => {
-  const almaty = new Date(2026, 11, 2, 2, 30).getTime(); // 02:30 по местным часам
-  assert.equal(localDay(almaty), '2026-12-02');
-});
-
-test('«По исполнителям»: заявку, взятую не исполнителем доски, не теряем', () => {
-  const team = [{ id: 1, name: 'Артём' }, { id: 2, name: 'Никита' }];
-  const cards = [{ task_id: 10, owner_id: null }, { task_id: 11, owner_id: 1 }, { task_id: 12, owner_id: 99 }];
-  const lanes = swimLanes(team, cards);
-  assert.deepEqual(lanes.map((l) => [l.name, l.cards.map((c) => c.task_id)]),
-    [['Не назначено', [10]], ['Артём', [11]], ['Никита', []], ['Другие', [12]]]);
-  assert.equal(swimLanes(team, cards.slice(0, 2)).length, 3, 'строки «Другие» нет, когда она пуста');
-});
-
-test('стол IT Helpdesk: разводка правок разбора', () => {
-  const board = readFileSync(new URL('../src/components/tasks/HelpdeskBoard.jsx', import.meta.url), 'utf8');
-  const settings = readFileSync(new URL('../src/components/tasks/HelpdeskDeskSettings.jsx', import.meta.url), 'utf8');
-  const fields = readFileSync(new URL('../src/components/tasks/HelpdeskRequestFields.jsx', import.meta.url), 'utf8');
-  // Esc при открытой форме действия закрывает форму, набранный комментарий не пропадает.
-  assert.match(board, /if \(actionRef\.current\) setAction\(''\);\s*else onClose\(\);/);
-  // Кнопка закупа — только тем, кого пускает «Оплата счетов».
-  assert.match(board, /!c\.purchase_id &&\s*data\.actor\.can_purchase &&\s*btn\('purchase'/);
-  assert.match(board, /useState\(\(\) => localDay\(Date\.now\(\)\)\)/);
-  assert.match(board, /swimLanes\(data\.team, visible\)/);
-  assert.match(board, /<dd>\{readableDate\(v\)\}<\/dd>/);
-  assert.match(settings, /\{h\.name \|\| 'Система'\} · \{historyDate\(h\.at\)\}/);
-  assert.match(settings, /set\(\(d\) => \(\{ \.\.\.d, history: fresh\.data\.history \}\)\)/);
-  assert.match(settings, /setTab\(t\);\s*setError\(''\);/);
-  assert.match(fields, /f\.key === 'phone' \? ticket\.phone : details\[f\.key\]/);
 });

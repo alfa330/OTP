@@ -1997,15 +1997,11 @@ def build_tasks_blueprint(
                     requested_by_name=requested_by_name_raw,
                     reminder_minutes_before=reminder_raw,
                     production_brief=production_brief_raw,
-                    helpdesk_form=request.form.get('it_ticket'),
                     project_id=project_id_raw,
                     watcher_ids=watcher_ids_raw,
                     requester_role=requester_role,
                     section_id=section_id_raw
                 )
-            except PermissionError as denied:
-                _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
-                return jsonify({"error": str(denied)}), 403
             except ValueError as create_error:
                 _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
                 code = str(create_error)
@@ -2040,7 +2036,7 @@ def build_tasks_blueprint(
             telegram_warning = None
             try:
                 # Один запрос на всех исполнителей вместо N вызовов get_user.
-                assignee_chat_ids = [] if created.get('helpdesk_priority') else _task_assignee_chat_ids(created.get('assignee_ids') or assignee_ids)
+                assignee_chat_ids = _task_assignee_chat_ids(created.get('assignee_ids') or assignee_ids)
                 # Карточка в бэклоге ещё не обязательство исполнителя — уведомляем только при выносе на доску.
                 if assignee_chat_ids and not is_backlog:
                     task_link = _build_current_task_deep_link(created.get("id"), task_key=created.get("key"))
@@ -2122,8 +2118,6 @@ def build_tasks_blueprint(
             }
             if telegram_warning:
                 response_payload["warning"] = telegram_warning
-            if created.get('helpdesk_priority'):
-                response_payload.update(helpdesk_priority=created['helpdesk_priority'], duty_contacts=created['duty_contacts'])
 
             return jsonify(response_payload), 201
 
