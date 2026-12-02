@@ -60,6 +60,24 @@ class PeriodTests(unittest.TestCase):
         with self.assertRaisesRegex(LeaveError, 'Укажите дату'):
             rules.parse_date('')
 
+    def test_absence_periods_of_one_person_merge_only_when_same_kind_and_touching(self):
+        d = lambda day: date(2026, 12, day)  # noqa: E731
+        # Больничный продлили новой заявкой со следующего дня — одно отсутствие.
+        self.assertEqual([('sick_leave', d(1), d(10))],
+                         rules.merge_absence_periods([('sick_leave', d(1), d(5)), ('sick_leave', d(6), d(10))]))
+        # Пересекающиеся тоже одним, короткий внутри длинного не укорачивает его.
+        self.assertEqual([('bs', d(1), d(20))],
+                         rules.merge_absence_periods([('bs', d(1), d(20)), ('bs', d(3), d(5))]))
+        # Другой вид встык и тот же вид через день — отдельно.
+        self.assertEqual(
+            [('sick_leave', d(1), d(5)), ('annual_leave', d(6), d(14)), ('annual_leave', d(16), d(20))],
+            rules.merge_absence_periods([('sick_leave', d(1), d(5)), ('annual_leave', d(6), d(14)),
+                                         ('annual_leave', d(16), d(20))]))
+        # Период без конца продолжается и поглощает следующие того же вида.
+        self.assertEqual([('bs', d(1), None)],
+                         rules.merge_absence_periods([('bs', d(1), d(5)), ('bs', d(6), None), ('bs', d(20), d(25))]))
+        self.assertEqual([], rules.merge_absence_periods([]))
+
 
 class SettingsTests(unittest.TestCase):
     def test_allowed_kinds_follow_switches(self):

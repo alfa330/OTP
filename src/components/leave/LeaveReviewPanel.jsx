@@ -1,7 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Inbox, Loader2, RotateCw, Settings2 } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ChevronDown, Inbox, Loader2, RotateCw, Settings2 } from 'lucide-react';
 import IosDatePicker from '../ui/DatePicker';
 import InfoHint from '../common/InfoHint';
+import HoursFold from '../hours/HoursFold';
 import {
     IosBadge,
     IosSegmented,
@@ -10,6 +11,7 @@ import {
     iosCard,
     iosGroupLabel,
     iosInput,
+    prefersReducedMotion,
 } from '../ui/ios';
 import ShiftRequestComment from '../schedule/ShiftRequestComment';
 import LeaveJournal from './LeaveJournal';
@@ -22,6 +24,7 @@ import {
     daysText,
     formatLeaveDateTime,
     formatLeavePeriod,
+    leaveAbsenceParts,
     leaveApiError,
     leaveKindsText,
     leavePeriodDays,
@@ -36,7 +39,8 @@ import {
  *
  * Пересечения (ТЗ п. 4) стоят жёлтым блоком прямо в заявке: это то, ради
  * чего руководитель останавливается, а «никто не отсутствует» не пишем вовсе —
- * обычное состояние не красим и не подписываем.
+ * обычное состояние не красим и не подписываем. В блоке — сколько человек
+ * отсутствует, кто именно — раскрывается по нажатию.
  *
  * Второй сегмент — «Журнал» (LeaveJournal.jsx): заявки месяца любого статуса
  * с историей и выгрузкой в Excel.
@@ -49,8 +53,8 @@ const queueHint = (kinds) => [
         ? 'Больничный подают и задним числом; другие даты по нему не предлагают.'
         : '',
     'Руководитель и администратор могут утвердить заявку сразу, не дожидаясь супервайзера.',
-    `Жёлтым показано, кто из отдела уже отсутствует в эти даты — по утверждённым ${
-        (kinds || []).includes('sick_leave') ? 'отпускам, Б/С и больничным' : 'отпускам и Б/С'} в графике.`,
+    `Жёлтым показано, сколько человек из отдела уже отсутствует в эти даты — по утверждённым ${
+        (kinds || []).includes('sick_leave') ? 'отпускам, Б/С и больничным' : 'отпускам и Б/С'} в графике; нажмите, чтобы увидеть, кто именно.`,
 ].filter(Boolean).join(' ');
 
 const TENURE_HINT = 'Период Б/С не войдёт в стаж: «Стаж» в профиле и стаж в расчётах начнутся позже даты найма на эти дни. По настройке отдела переключатель сам включён для длительного Б/С — проверьте и решите сами.';
@@ -59,28 +63,52 @@ const BTN_REJECT = 'rounded-xl bg-slate-100 px-3.5 py-2 text-[13px] font-semibol
 const BTN_SECONDARY = 'rounded-xl bg-white px-3.5 py-2 text-[13px] font-semibold text-slate-700 ring-1 ring-slate-200 transition-all hover:bg-slate-50 active:scale-[0.98] disabled:opacity-50';
 const BTN_APPROVE = 'rounded-xl bg-blue-600 px-3.5 py-2 text-[13px] font-semibold text-white shadow-sm transition-all hover:bg-blue-700 active:scale-[0.98] disabled:opacity-50';
 
+// Сколько человек отсутствует — числом, кто именно — по нажатию (владелец
+// 02.12.2026). Список раскрывается по высоте, как строки «Журнала».
 function OverlapNote({ overlaps, today, title = 'В эти даты уже отсутствуют' }) {
+    const [open, setOpen] = useState(false);
+    const boxRef = useRef(null);
     const total = Number(overlaps?.total) || 0;
     if (!total) return null;
     const items = Array.isArray(overlaps?.items) ? overlaps.items : [];
     const rest = total - items.length;
+    // Раскрытый у нижнего края окна — доводим до него прокрутку, как строку журнала.
+    const reveal = () => boxRef.current?.scrollIntoView({
+        block: 'nearest', behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    });
     return (
-        <div className="mt-2 rounded-xl bg-amber-50 px-3 py-2 ring-1 ring-amber-200/70">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-amber-800">
+        <div ref={boxRef} className="mt-2 scroll-mb-3 rounded-xl bg-amber-50 ring-1 ring-amber-200/70">
+            <button
+                type="button"
+                onClick={() => setOpen((value) => !value)}
+                aria-expanded={open}
+                className="flex w-full items-center gap-1.5 rounded-xl px-3 py-2 text-left text-[12.5px] font-semibold text-amber-800 outline-none transition-colors hover:text-amber-950 focus-visible:ring-2 focus-visible:ring-amber-400"
+            >
                 <AlertTriangle size={14} className="shrink-0" aria-hidden="true" />
-                {title}: {total}
-            </div>
-            <ul className="mt-1 space-y-0.5">
-                {items.map((row) => (
-                    <li key={`${row.operatorId}-${row.startDate}`} className="text-[12px] leading-snug tabular-nums text-amber-900/80">
-                        <span className="font-medium text-amber-900">{row.name}</span>
-                        {' · '}{LEAVE_KIND_LABELS[row.kind] || row.kindLabel}
-                        {' · '}{formatLeavePeriod(row.startDate, row.endDate, today)}
-                        {row.sameGroup ? <span className="text-amber-700"> · своя группа</span> : null}
-                    </li>
-                ))}
-            </ul>
-            {rest > 0 && <div className="mt-0.5 text-[12px] text-amber-800/80">и ещё {rest}</div>}
+                <span className="min-w-0 flex-1">{title}: <span className="tabular-nums">{total}</span></span>
+                <ChevronDown
+                    size={14}
+                    aria-hidden="true"
+                    className={`shrink-0 text-amber-700/70 transition-transform duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] motion-reduce:transition-none ${open ? 'rotate-180' : ''}`}
+                />
+            </button>
+            <HoursFold open={open} onOpened={reveal}>
+                <ul className="space-y-0.5 px-3 pb-2">
+                    {items.map((row) => (
+                        <li key={`${row.operatorId}-${row.startDate}`} className="text-[12px] leading-snug tabular-nums text-amber-900/80">
+                            <span className="font-medium text-amber-900">{row.name}</span>
+                            {leaveAbsenceParts(row, today).map((part, index) => (
+                                <React.Fragment key={part.key}>
+                                    {index ? ', ' : ' · '}{part.label}{' · '}
+                                    <span className="whitespace-nowrap">{part.period}</span>
+                                </React.Fragment>
+                            ))}
+                            {row.sameGroup ? <span className="text-amber-700"> · своя группа</span> : null}
+                        </li>
+                    ))}
+                    {rest > 0 && <li className="text-[12px] text-amber-800/80">и ещё {rest}</li>}
+                </ul>
+            </HoursFold>
         </div>
     );
 }

@@ -12,6 +12,7 @@ import {
     emptyLeaveDraft,
     formatLeaveDateTime,
     formatLeavePeriod,
+    leaveAbsenceParts,
     leaveBellTargetId,
     leaveDraftProblem,
     leaveEarliestStart,
@@ -206,4 +207,29 @@ test('очередь: второй сегмент — журнал, файл с�
     assert.doesNotMatch(journal, /window\.open/);
     // Пояснений на экране журнала нет: подписи — только у отборов и пустого списка.
     assert.doesNotMatch(journal, /<InfoHint|<p /);
+});
+
+test('отсутствующие коллеги: числом, кто именно — по нажатию; у человека все его периоды', () => {
+    const row = {
+        operatorId: 402, name: 'Оператор Вера', kind: 'sick_leave', startDate: '2026-12-02', endDate: '2026-12-08',
+        periods: [
+            { kind: 'sick_leave', kindLabel: 'Больничный', startDate: '2026-12-02', endDate: '2026-12-08' },
+            { kind: 'annual_leave', kindLabel: 'Ежегодный отпуск', startDate: '2026-12-28', endDate: '2027-01-05' },
+        ],
+    };
+    const parts = (value) => leaveAbsenceParts(value, TODAY).map(({ label, period }) => [label, period]);
+    assert.deepEqual(parts(row), [['Больничный', '02.12 — 08.12'], ['Ежегодный отпуск', '28.12 — 05.01.2027']]);
+    assert.equal(new Set(leaveAbsenceParts(row, TODAY).map((part) => part.key)).size, 2);
+    // Ответ прежнего сервера — один период полями самой строки.
+    assert.deepEqual(parts({ kind: 'bs', startDate: '2026-12-10', endDate: '2026-12-10' }), [['Б/С', '10.12']]);
+    assert.deepEqual(parts({ periods: [], kind: 'x', kindLabel: 'Иное', startDate: '2026-12-01' }), [['Иное', '01.12']]);
+    assert.deepEqual(parts(null), []);
+
+    // Список свёрнут, пока его не раскрыли: в заявке видно только число.
+    const panel = read('../src/components/leave/LeaveReviewPanel.jsx');
+    const note = panel.slice(panel.indexOf('function OverlapNote'), panel.indexOf('function LastStep'));
+    assert.match(note, /useState\(false\)/);
+    assert.match(note, /aria-expanded=\{open\}/);
+    assert.match(note, /\{title\}: <span className="tabular-nums">\{total\}<\/span>/);
+    assert.match(note, /<HoursFold open=\{open\}[^>]*>\s*<ul [^>]*>[\s\S]*<\/ul>\s*<\/HoursFold>/);
 });

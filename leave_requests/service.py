@@ -112,7 +112,7 @@ def _parse_period(data):
     return start, end
 
 
-def _overlaps_for(cursor, raw, today, *, start=None, end=None, limit=8):
+def _overlaps_for(cursor, raw, today, *, start=None, end=None, limit=rules.OVERLAPS_LIMIT):
     return queries.colleague_overlaps(
         cursor, department_id=raw['department_id'], operator_id=raw['operator_id'],
         start=start or raw['start_date'], end=end or raw['end_date'], today=today, limit=limit)

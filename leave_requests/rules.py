@@ -63,6 +63,10 @@ SICK_BACK_DAYS = 30
 REASON_MAX_CHARS = 1000
 COMMENT_MAX_CHARS = 1000
 LONG_BS_DAYS_MAX = 366
+# Сколько отсутствующих коллег присылать в заявке (ТЗ п. 4). Экран пишет их
+# числом и по нажатию раскрывает, кто именно, — то есть всех; предел только
+# страхует от отдела в сотни человек: сверх него экран допишет «и ещё N».
+OVERLAPS_LIMIT = 100
 
 
 class LeaveError(Exception):
@@ -142,6 +146,25 @@ def validate_period(start, end, today, kind=None):
 
 def periods_overlap(a_start, a_end, b_start, b_end):
     return a_start <= b_end and b_start <= a_end
+
+
+def merge_absence_periods(periods):
+    """Периоды одного человека: смежные и пересекающиеся одного вида — одним.
+
+    Больничный продлевают новой заявкой со следующего дня, и в графике встают
+    два периода подряд, а отсутствие одно. periods — (вид, первый день,
+    последний день) по порядку первого дня; последний день None — без конца.
+    """
+    merged = []
+    for kind, start, end in periods:
+        tail = merged[-1] if merged else None
+        if (tail is not None and tail[0] == kind
+                and (tail[2] is None or start <= tail[2] + timedelta(days=1))):
+            if tail[2] is not None and (end is None or end > tail[2]):
+                tail[2] = end
+            continue
+        merged.append([kind, start, end])
+    return [tuple(item) for item in merged]
 
 
 # ── Текст ───────────────────────────────────────────────────────────────────

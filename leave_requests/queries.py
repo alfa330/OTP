@@ -438,19 +438,22 @@ def schedule_periods(cursor, operator_id, start, end):
     return [{'status_code': row[0], 'start_date': row[1], 'end_date': row[2]} for row in cursor.fetchall()]
 
 
-def colleague_overlaps(cursor, *, department_id, operator_id, start, end, today, limit=8):
-    """Кто из отдела уже отсутствует в эти даты (ТЗ п. 4).
+def colleague_overlaps(cursor, *, department_id, operator_id, start, end, today, limit=rules.OVERLAPS_LIMIT):
+    """Кто из отдела уже отсутствует в эти даты (ТЗ п. 4): (сколько человек, список).
 
     Источник — периоды графика тех же видов, что у заявок («Ежегодный отпуск»,
     «Б/С», «Больничный»), то есть уже утверждённое: и заявками, и руками
     руководителя. Ожидающие заявки сюда не попадают (ТЗ: «учитывать только
-    утверждённые»). Сначала — своя группа.
+    утверждённые»).
+
+    Считаем людей, а не периоды: у человека их бывает несколько подряд — это
+    всё равно один отсутствующий (rules.merge_absence_periods). Сначала — своя
+    группа, дальше — кто раньше уходит. limit режет только список, число полное.
     """
     if department_id is None:
         return 0, []
     params = {'department_id': int(department_id), 'operator_id': int(operator_id),
-              'start': start, 'end': end, 'today': today, 'limit': int(limit),
-              'kinds': list(rules.KINDS)}
+              'start': start, 'end': end, 'today': today, 'kinds': list(rules.KINDS)}
     cursor.execute(
         """
         WITH own AS (
@@ -461,8 +464,7 @@ def colleague_overlaps(cursor, *, department_id, operator_id, start, end, today,
              LIMIT 1
         )
         SELECT p.operator_id, u.name, p.status_code, p.start_date, p.end_date, grp.id, grp.name,
-               (grp.id IS NOT NULL AND grp.id IS NOT DISTINCT FROM (SELECT group_id FROM own)) AS same_group,
-               COUNT(*) OVER () AS total
+               (grp.id IS NOT NULL AND grp.id IS NOT DISTINCT FROM (SELECT group_id FROM own)) AS same_group
           FROM operator_schedule_status_periods p
           JOIN users u ON u.id = p.operator_id
         """ + _GROUP_LATERAL.format(operator='p.operator_id', alias='grp') + """
@@ -472,20 +474,31 @@ def colleague_overlaps(cursor, *, department_id, operator_id, start, end, today,
            AND p.start_date <= %(end)s
            AND COALESCE(p.end_date, DATE '9999-12-31') >= %(start)s
            AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
-         ORDER BY same_group DESC, p.start_date, u.name
-         LIMIT %(limit)s
+         ORDER BY same_group DESC, p.start_date, u.name, p.operator_id
         """,
         params,
     )
-    rows = cursor.fetchall()
-    total = int(rows[0][8]) if rows else 0
-    return total, [{
-        'operatorId': int(row[0]),
-        'name': row[1],
-        'kind': row[2],
-        'kindLabel': rules.KIND_LABELS.get(row[2], row[2]),
-        'startDate': _iso(row[3]),
-        'endDate': _iso(row[4]),
-        'group': _person(row[5], row[6]),
-        'sameGroup': bool(row[7]),
-    } for row in rows]
+    # Человек встаёт в список по первому своему периоду; его периоды в выдаче
+    # идут по порядку дат — так их и ждёт склейка.
+    people = {}
+    for row in cursor.fetchall():
+        people.setdefault(int(row[0]), (row, []))[1].append((row[2], row[3], row[4]))
+    items = []
+    for person_id, (row, periods) in people.items():
+        merged = [{
+            'kind': kind,
+            'kindLabel': rules.KIND_LABELS.get(kind, kind),
+            'startDate': _iso(first),
+            'endDate': _iso(last),
+        } for kind, first, last in rules.merge_absence_periods(periods)]
+        items.append({
+            'operatorId': person_id,
+            'name': row[1],
+            # Первый период — и полями самой строки: так их читает прежний экран,
+            # пока выкладка интерфейса догоняет сервер.
+            **merged[0],
+            'periods': merged,
+            'group': _person(row[5], row[6]),
+            'sameGroup': bool(row[7]),
+        })
+    return len(items), (items if limit is None else items[:max(0, int(limit))])

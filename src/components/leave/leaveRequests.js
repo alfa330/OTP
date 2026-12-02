@@ -194,6 +194,21 @@ export const leaveSummary = (item, today = '') => [
     daysText(leavePeriodDays(item?.startDate, item?.endDate)),
 ].filter(Boolean).join(' · ');
 
+/** Периоды отсутствующего коллеги (ТЗ п. 4) для строки раскрытого списка:
+ *  [{ key, label: 'Больничный', period: '01.12 — 10.12' }]. Сервер присылает
+ *  их списком `periods` (смежные одного вида уже склеены); ответ прежнего
+ *  сервера — один период полями самой строки. */
+export const leaveAbsenceParts = (row, today = '') => {
+    const periods = Array.isArray(row?.periods) && row.periods.length ? row.periods : [row];
+    return periods
+        .filter((period) => period?.startDate)
+        .map((period) => ({
+            key: `${period.kind}-${period.startDate}`,
+            label: LEAVE_KIND_LABELS[period.kind] || period.kindLabel || '',
+            period: formatLeavePeriod(period.startDate, period.endDate, today),
+        }));
+};
+
 // ── Журнал ──────────────────────────────────────────────────────────────────
 
 // Отбор по статусу — те же значения, что у сервера (rules.JOURNAL_STATUSES).

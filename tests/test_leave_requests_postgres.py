@@ -483,6 +483,42 @@ def test_overlaps_show_only_approved_absences_of_the_department(db):
     assert item['overlaps']['items'][1]['kindLabel'] == 'Больничный'
 
 
+def test_overlaps_count_people_not_periods_and_list_names_everyone(db):
+    """Блок пишет, сколько человек отсутствует, и по нажатию — кто именно (владелец 02.12.2026).
+    Больничный продлевают новой заявкой со следующего дня: два периода — один человек."""
+    deps, outbox = Deps(), notify.Outbox()
+    with db.cursor() as cur:
+        cur.execute("""
+            INSERT INTO operator_schedule_status_periods (operator_id, status_code, start_date, end_date) VALUES
+                (402, 'sick_leave', '2026-12-02', '2026-12-04'),
+                (402, 'sick_leave', '2026-12-05', '2026-12-08'),    -- продление со следующего дня
+                (402, 'annual_leave', '2026-12-12', '2026-12-20'),  -- и отпуск в те же две недели
+                (401, 'bs', '2026-12-10', '2026-12-11'),
+                (403, 'annual_leave', '2026-12-01', '2026-12-03')
+        """)
+    mine = create(db, deps, OP_A, '2026-12-01', '2026-12-14', outbox=outbox)
+    assert 'В эти даты уже отсутствуют: 3' in outbox.messages[0][1]  # Telegram СВ — тоже люди
+    item = next(it for it in review(db, SV_A)['requests'] if it['id'] == mine['id'])
+    overlaps = item['overlaps']
+    assert overlaps['total'] == 3 and len(overlaps['items']) == 3
+    # Своя группа — первой, дальше — кто раньше уходит.
+    assert [o['name'] for o in overlaps['items']] == ['Оператор Борис', 'Оператор Без СВ', 'Оператор Вера']
+    vera = overlaps['items'][2]
+    assert [(p['kind'], p['startDate'], p['endDate']) for p in vera['periods']] == [
+        ('sick_leave', '2026-12-02', '2026-12-08'), ('annual_leave', '2026-12-12', '2026-12-20')]
+    # Прежний экран читает первый период полями самой строки.
+    assert (vera['kindLabel'], vera['startDate'], vera['endDate']) == ('Больничный', '2026-12-02', '2026-12-08')
+    # Окно «Другие даты» показывает то же для новых дат.
+    with db.cursor() as cur:
+        preview = service.overlaps_preview(cur, request_id=mine['id'], start=date(2026, 12, 9),
+                                           end=date(2026, 12, 11), today=TODAY)
+        # Предел режет только список, число — полное.
+        total, items = queries.colleague_overlaps(cur, department_id=1, operator_id=OP_A, start=date(2026, 12, 1),
+                                                  end=date(2026, 12, 14), today=TODAY, limit=1)
+    assert preview['total'] == 1 and preview['items'][0]['name'] == 'Оператор Борис'
+    assert total == 3 and [o['name'] for o in items] == ['Оператор Борис']
+
+
 def test_review_counts_only_requests_waiting_for_this_person(db):
     deps = Deps()
     first = create(db, deps, OP_A, '2026-12-01', '2026-12-05')

@@ -12,13 +12,17 @@ import { foldMotion } from '../../utils/foldMotion';
  * за один кадр. Тело остаётся в разметке, пока сворачивается, перехваченное
  * движение продолжается с того роста, на котором его застали. При «Уменьшить
  * движение» в системе — сразу, без анимации.
+ *
+ * onOpened — когда блок раскрылся до конца (например, докрутить к нему окно).
  */
-export default function HoursFold({ open, children }) {
+export default function HoursFold({ open, onOpened, children }) {
     const bodyRef = useRef(null);
     const [kept, setKept] = useState(open);
     if (open && !kept) setKept(true);
     const seenOpen = useRef(open);
     const running = useRef(null);
+    const openedRef = useRef(onOpened);
+    openedRef.current = onOpened;
 
     useLayoutEffect(() => {
         if (seenOpen.current === open) return;
@@ -40,7 +44,8 @@ export default function HoursFold({ open, children }) {
             : foldMotion(startHeight, open ? body.offsetHeight : 0, startOpacity);
         if (!motion) {
             body.style.overflow = '';
-            if (!open) setKept(false);
+            if (open) openedRef.current?.();
+            else setKept(false);
             return;
         }
         body.style.overflow = 'hidden';
@@ -54,7 +59,8 @@ export default function HoursFold({ open, children }) {
             if (running.current !== animation) return;
             running.current = null;
             body.style.overflow = '';
-            if (!open) setKept(false);
+            if (open) openedRef.current?.();
+            else setKept(false);
         };
     }, [open]);
 

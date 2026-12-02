@@ -33298,7 +33298,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         : (leaveReview.visible
                             ? `Смены, ${leaveKindsText(leaveReview.kinds)}`
                             : 'Заявки операторов на изменение своих смен')}
-                    maxWidth="max-w-2xl"
+                    maxWidth="max-w-3xl"
                     sizeKey={leaveSettingsOpen ? 'leave-settings' : (requestsTab === 'leave' && leaveReview.visible
                         ? (leaveReviewFilter === 'journal' ? 'leave-journal' : 'leave')
                         : 'shifts')}
