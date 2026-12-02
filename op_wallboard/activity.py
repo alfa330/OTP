@@ -2,8 +2,8 @@
 """«Активность операторов» (задача #392): завершённые смены операторов ОП за месяц.
 
 Ретроспектива, а не стена: строка — одна смена одного оператора групп «Основа», «ЯР» и
-«Поток», 14 колонок в порядке ТЗ, по строке — журнал статусов этой смены. Источники те
-же, что у «Табло ОП», второго расчёта ни у чего нет:
+«Поток», 14 колонок в порядке ТЗ и последней — «ОСС» (владелец, 02.12.2026), по строке — журнал
+статусов этой смены. Источники те же, что у «Табло ОП», второго расчёта ни у чего нет:
 
   * статусы, вход и выход — живые события iCORE Phone (`client_event_id IS NOT NULL`);
   * звонки — касания FreePBX (`cdr_touches`), которые приносит мост «Касаний»;
@@ -415,6 +415,16 @@ SHIFT_STATUS_FIELDS = ('active_seconds', 'waiting_seconds', 'break_seconds', 'te
                        'training_seconds', 'worked_seconds')
 
 
+def shift_occupancy(row):
+    """ОСС смены (владелец 02.12.2026: «он должен быть в отчёте по сменам»): разговор и набор ÷ всё
+    время на линии. Это седьмая колонка без восьмой, делённая на седьмую, — та же величина, что
+    «ОСС» «Отчёта по входу» (`cdr/inbound_staffing.py`): те же отрезки этого же движка. Смена без
+    секунды в рабочем статусе — пусто, а не ноль."""
+    online = int(row.get('active_seconds') or 0)
+    busy = max(0, online - int(row.get('waiting_seconds') or 0))
+    return {'busy_seconds': busy, 'occ': (busy / online) if online else None}
+
+
 def status_totals(shift_pieces):
     totals = defaultdict(int)
     for kind, _base, _start, _end, seconds in shift_pieces:
@@ -656,6 +666,7 @@ def build_report(*, events_by_operator, names, exts, memberships, touches, day_f
             row.update(call_columns(shift_touches, group_key, talk_min))
             totals = status_totals(pieces(shift, group_key))
             row.update({key: totals[key] for key in SHIFT_STATUS_FIELDS})
+            row.update(shift_occupancy(row))
             shifts.append(row)
             entry = operators.setdefault(operator_id, {
                 'id': operator_id, 'name': row['name'], 'group_keys': []})

@@ -438,6 +438,29 @@ class BuildReportTests(unittest.TestCase):
         self.assertTrue(night['logout_next_day'])
         self.assertEqual([op['name'] for op in report['operators']], ['Иванов', 'Петрова'])
 
+    def test_occupancy_of_a_shift(self):
+        """«ОСС» в отчёте по сменам (владелец 02.12.2026): разговор и набор ÷ всё время на линии —
+        седьмая колонка без восьмой, делённая на седьмую."""
+        yar, night = self.report()['shifts']
+        # ЯР: наборы 20 + 20 с и разговор 120 с за 9 ч в «Исходе» (09:00–18:00).
+        self.assertEqual((yar['active_seconds'], yar['waiting_seconds'], yar['busy_seconds']), (32400, 32240, 160))
+        self.assertAlmostEqual(yar['occ'], 160 / 32400)
+        # Ночь Основы — целиком у дня начала, как и остальные колонки.
+        self.assertEqual((night['active_seconds'], night['busy_seconds']), (43200, 120))
+        self.assertAlmostEqual(night['occ'], 120 / 43200)
+        self.assertEqual(A.shift_occupancy({'active_seconds': 0, 'waiting_seconds': 0}),
+                         {'busy_seconds': 0, 'occ': None})
+
+    def test_shift_occupancy_is_the_inbound_report_occupancy_of_that_shift(self):
+        """Смена в пределах суток: время на линии и в работе строки = числа «ОСС» «Отчёта по входу»
+        (cdr/inbound_staffing.py) за те сутки — одно определение на два отчёта."""
+        from cdr import inbound_staffing as I
+        yar = self.report()['shifts'][0]
+        intervals = I.online_intervals(self.events[1], [])
+        start, end = at('2026-10-05 00:00:00'), at('2026-10-06 00:00:00')
+        self.assertEqual((I.overlap_seconds(intervals, start, end), I.overlap_seconds(intervals, start, end, busy_only=True)),
+                         (yar['active_seconds'], yar['busy_seconds']))
+
     def test_filters(self):
         rows = self.report()['shifts']
         self.assertEqual(len(A.filter_shifts(rows, group_key='osnova')), 1)
@@ -491,6 +514,19 @@ class ExportTests(unittest.TestCase):
         self.assertIn('Как считается', book.sheetnames)
         notes = [sheet.cell(row=r, column=1).value for r in range(5, 9)]
         self.assertTrue(any('догружаются' in str(n) for n in notes))
+        # «ОСС» — последней колонкой, долей с форматом процента, как на экране; определение — на втором листе.
+        self.assertEqual(sheet['O1'].value, 'ОСС')
+        self.assertEqual(E.COLUMNS[-1][0], 'ОСС')
+        self.assertAlmostEqual(sheet['O2'].value, shifts[0]['occ'])
+        self.assertEqual(sheet['O2'].number_format, E.PERCENT_FORMAT)
+        rules = {row[0].value: row[1].value for row in book['Как считается'].iter_rows()}
+        self.assertIn('разговоре и наборе номера', rules['ОСС'])
+
+    def test_shift_without_time_on_line_has_an_empty_occupancy_cell(self):
+        content = E.workbook([{'date': '2026-10-05', 'name': 'Иванов', 'occ': None, 'active_seconds': 0}],
+                             month_label='Октябрь 2026', group_label='Все группы', generated_at='—')
+        sheet = load_workbook(BytesIO(content))['Смены']
+        self.assertIsNone(sheet['O2'].value)
 
 
 class GuardTests(unittest.TestCase):

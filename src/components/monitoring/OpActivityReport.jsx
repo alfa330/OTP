@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion';
 import FullscreenSheet from '../common/FullscreenSheet';
 import { SegmentedSwitch } from './SzovWallboardTiles';
-import { OP_WALLBOARD_VIEWS } from './opWallboardShared';
+import { OP_WALLBOARD_VIEWS, opOccupancy } from './opWallboardShared';
 import OpActivityJournalPanel from './OpActivityJournal';
 import { CHAT_SHIFT_JOURNAL, CHAT_SHIFT_REPORT } from './OpChatShiftReport';
 import {
@@ -44,9 +44,12 @@ import {
  * нейтральное. Как считается каждая колонка — под «i» у её заголовка.
  */
 
-/* Ячейки строки линии — в порядке колонок ТЗ #392. */
-const lineCells = (row, { nameCell }) => {
+/* Ячейки строки линии — в порядке колонок ТЗ #392 и последней «ОСС» (02.12.2026). Клетка ОСС —
+   `opOccupancy`: на линии в смене — «Время на исходе / Активный», занят — оно же без ожидания
+   (op_wallboard/activity.shift_occupancy). */
+export const lineCells = (row, { nameCell }) => {
     const cell = 'px-2.5 py-2.5 tabular-nums whitespace-nowrap';
+    const occ = opOccupancy({ occ: row.occ, online_seconds: row.active_seconds, busy_seconds: row.busy_seconds });
     return (
         <>
             <td className={`${cell} text-slate-600`}>{formatDayRu(row.date)}</td>
@@ -69,6 +72,7 @@ const lineCells = (row, { nameCell }) => {
                 {row.logout_next_day ? <sup className="ml-0.5 text-[10px] font-semibold text-slate-400" title="Следующего дня">+1</sup> : null}
             </td>
             <td className={`${cell} text-right font-medium ${row.worked_seconds ? 'text-slate-900' : 'text-slate-300'}`}>{formatHms(row.worked_seconds)}</td>
+            <td className={`${cell} text-right ${occ.zero ? 'text-slate-300' : 'text-slate-700'}`} title={occ.title}>{occ.text}</td>
         </>
     );
 };
