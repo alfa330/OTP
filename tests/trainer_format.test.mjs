@@ -165,6 +165,15 @@ test('«Работа в CRM» в журнале: счёт, тон и посто�
     assert.equal(crmTone({ done: 3, total: 6 }), 'warn');
     assert.equal(crmTone({ done: 2, total: 6 }), 'bad');
     assert.equal(crmTone(null), 'muted');
+    // С 02.12.2026 — оценка из 100: число; пока модель проверяет — «…»; сбой — прежний счёт.
+    assert.equal(fmtCrm({ done: 6, total: 8, score: 75 }), '75');
+    assert.equal(fmtCrm({ done: 6, total: 8, score: null, check: 'pending' }), '…');
+    assert.equal(fmtCrm({ done: 6, total: 8, check: { status: 'pending' } }), '…');
+    assert.equal(fmtCrm({ done: 6, total: 8, score: null, check: 'error' }), '6 из 8');
+    assert.equal(fmtCrm({ done: 2, total: 3, score: 0 }), '0', 'без обращения — ноль, а не прочерк');
+    assert.equal(crmTone({ score: 100 }), 'plain');
+    assert.equal(crmTone({ score: 75 }), 'warn');
+    assert.equal(crmTone({ done: 2, total: 3, score: 0 }), 'bad');
     assert.equal(afterCallMs('2026-11-30T10:00:00+05:00', '2026-11-30T10:02:30+05:00'), 150000);
     assert.equal(afterCallMs('2026-11-30T10:00:00+05:00', null), null);
     assert.equal(afterCallMs(null, '2026-11-30T10:02:30+05:00'), null);

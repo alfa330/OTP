@@ -308,6 +308,44 @@ test('«Работа в CRM»: верное обращение — всё зел
     assert.match(otherPhone.find((item) => item.title === 'Оформил обращение по звонку').detail, /\+7 777 000 00 00/);
 });
 
+test('оценка CRM: пункты с ключами, обращение и запрос в Яндекс уходят серверу так, как заполнены', async () => {
+    const { crmWorkPayload } = await import('../src/components/wiki/trainers/crmWork.js');
+    const { yaParkFor } = await import('../src/components/wiki/trainers/crmYandex.js');
+    const world = deskWorld();
+    const person = world.case.contractor;
+    const yaPark = yaParkFor(world.case.park.name, world.case.park.city);
+    const filled = {
+        ...world,
+        drvHistory: [{ search: person.phone, found: true }],
+        drvSeen: [person.id],
+        crmRequests: [savedRequest(world)],
+        // Так обращение в Яндекс сохраняет страница (yaAppealFrom): тема — в path.
+        yaAppeals: [{ id: 14831, topic: ['Выплаты', 'Не пришли'], path: ['Выплаты', 'Не пришли'], park: yaPark,
+            text: 'Водитель не получил выплату', values: { message: 'Водитель не получил выплату', order: '11837902' } }],
+    };
+    const items = crmWorkReport(filled);
+    const keys = items.map((item) => item.key);
+    for (const key of ['driver_found', 'card_opened', 'request', 'source', 'license', 'park_city', 'category', 'comment', 'yandex']) {
+        assert.ok(keys.includes(key), `у пункта нет ключа ${key}: ${JSON.stringify(keys)}`);
+    }
+    assert.match(items.find((item) => item.key === 'yandex').detail, /Выплаты › Не пришли/,
+        'тема обращения в Яндекс показывалась как «тема не выбрана»');
+
+    const body = crmWorkPayload(items, filled);
+    const form = Object.fromEntries(body.form);
+    assert.equal(form['Звонок/Чат'], 'Звонок');
+    assert.match(form['Категория'], /Смена номера/);
+    assert.equal(form['Комментарий'], 'Сменил номер, просим обновить реквизиты');
+    assert.deepEqual(body.yandex, {
+        topics: 'Выплаты › Не пришли', park: yaPark, text: 'Водитель не получил выплату', fields: [['order', '11837902']],
+    });
+    assert.ok(body.items.every((item) => item.key), 'ключи пунктов не ушли серверу');
+    // Без мира попытки — как прежде: только пункты.
+    assert.deepEqual(Object.keys(crmWorkPayload(items)), ['items']);
+    // Обращения на водителя звонка нет — формы нет: проверять модели нечего.
+    assert.equal(crmWorkPayload(crmWorkReport(world), world).form, undefined);
+});
+
 test('история дела голосового тренажёра — номерами CRM на день обращения', () => {
     const prepared = prepareCase(voiceCase('payout_angry'), TODAY);
     const [request] = prepared.crm.history.requests;

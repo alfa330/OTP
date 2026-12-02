@@ -40,7 +40,7 @@ from functools import lru_cache, wraps
 import httpx
 from flask import Blueprint, jsonify, request
 
-from . import driver_account, scenarios
+from . import crm_check, driver_account, qa, scenarios
 
 # ── тарифы, по которым считается стоимость прогона ───────────────────────────
 # Лежат здесь и копируются в саму сессию (rates jsonb): тарифы меняются, а
@@ -104,6 +104,13 @@ def _incidents_text(incidents):
 # их в сессии, чтобы результат видел в «Журнале» тренер, а не только стажёр
 # в окне разбора, которое закрывается навсегда.
 CRM_WORK_ITEMS = 30
+CRM_FORM_FIELDS = 30
+_CRM_KEY = re.compile(r'^[a-z_]{1,32}$')
+
+# Реплика водителя, которой нет вслух: он молча ждёт. wait — оператор попросил
+# подождать (узнано без модели, scenarios.is_wait_request), silence — модель
+# ответила «…» на оборванную фразу (правило 11 промпта).
+SILENT_KINDS = ('wait', 'silence')
 
 
 def crm_work_record(payload):
@@ -124,10 +131,41 @@ def crm_work_record(payload):
         ok = item.get('ok')
         if not title or not (ok is None or isinstance(ok, bool)):
             return None
-        out.append({'title': title, 'ok': ok,
+        # key — какой это пункт (category, comment, …): по нему на пункт ложится
+        # вердикт модели (crm_check). Чужое — без ключа, как у записей до 02.12.
+        key = str(item.get('key') or '').strip()
+        out.append({'key': key if _CRM_KEY.match(key) else None, 'title': title, 'ok': ok,
                     'detail': str(item.get('detail') or '').strip()[:300]})
     rated = [item for item in out if item['ok'] is not None]
-    return {'items': out, 'done': sum(1 for item in rated if item['ok']), 'total': len(rated)}
+    record = {'items': out, 'done': sum(1 for item in rated if item['ok']), 'total': len(rated)}
+    # Обращение и запрос в Яндекс так, как их заполнил стажёр, — по ним модель
+    # судит категорию, комментарий и текст (crm_check.form_text).
+    form = _crm_pairs((payload or {}).get('form'), CRM_FORM_FIELDS, 1000)
+    if form:
+        record['form'] = form
+    yandex = (payload or {}).get('yandex')
+    if isinstance(yandex, dict):
+        record['yandex'] = {
+            'topics': str(yandex.get('topics') or '').strip()[:300],
+            'park': str(yandex.get('park') or '').strip()[:120],
+            'text': str(yandex.get('text') or '').strip()[:2000],
+            'fields': _crm_pairs(yandex.get('fields'), 10, 300),
+        }
+    return record
+
+
+def _crm_pairs(raw, limit, value_limit):
+    """[[подпись, значение], …] из запроса — только непустые строки, с обрезкой."""
+    if not isinstance(raw, list):
+        return []
+    pairs = []
+    for pair in raw[:limit]:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        label, value = (str(part or '').strip() for part in pair)
+        if label and value:
+            pairs.append([label[:80], value[:value_limit]])
+    return pairs
 
 
 def _vertex_url(project, region, model, method):
@@ -169,9 +207,19 @@ MAX_TURNS = 60
 MAX_TEXT = 2000
 
 
+def _json_value(raw):
+    """JSONB из базы — словарь (psycopg2 разбирает сам) или строка (заглушки тестов)."""
+    if raw is None or isinstance(raw, (dict, list)):
+        return raw
+    try:
+        return json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+
+
 def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_response,
                             resolve_requester, is_super_admin_role, env,
-                            is_trainer_role=None):
+                            is_trainer_role=None, run_job=None):
     """Собирает Blueprint раздела.
 
     is_super_admin_role, is_trainer_role — (role) -> bool из монолита:
@@ -183,8 +231,20 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
     env — (key, default=None) -> str: доступ к секретам. Приходит аргументом,
     чтобы раздел не решал сам, откуда берутся ключи (на проде это окружение
     Render, локально — .env.codex.local).
+
+    run_job — (fn, *args) -> None: как запустить фоновую задачу (ИИ-оценку
+    звонка). По умолчанию — свой пул на два потока: общий пул бота занимать
+    нельзя, оценка держит поток десятки секунд. Тесты передают синхронный запуск.
     """
     bp = Blueprint('trainer', __name__, url_prefix='/api/trainer')
+
+    if run_job is None:
+        jobs = ThreadPoolExecutor(max_workers=2, thread_name_prefix='trainer-qa')
+
+        def submit_job(fn, *args):
+            jobs.submit(fn, *args)
+    else:
+        submit_job = run_job
 
     def can_open_section(role):
         """Кто входит в раздел: супер-админ и тренер (задача #362, 25.09.2026).
@@ -1020,8 +1080,16 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             })
 
         started = time.perf_counter()
-        if session['mode'] == 'driver':
+        if session['mode'] == 'driver' and scenarios.is_wait_request(text):
+            # «Минутку, сейчас посмотрю» — водитель молча ждёт (тренер,
+            # 02.12.2026: «он не дожидается ответа»). Модель не зовём вовсе.
+            reply, meta = '', {'kind': 'wait'}
+        elif session['mode'] == 'driver':
             reply, meta = _driver_reply(session, history, text)
+            # Правило 11 промпта: на оборванную фразу модель отвечает «…» —
+            # тоже молчание, озвучивать нечего.
+            if not meta.get('error') and scenarios.is_silence_reply(reply):
+                reply, meta = '', {**meta, 'kind': 'silence'}
         else:
             reply, meta = _mentor_reply(user, history, text)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -1066,6 +1134,9 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             'idx': idx + 1,
             'role': reply_role,
             'text': reply,
+            # Водитель молча ждёт: браузеру нечего озвучивать, реплика в журнале
+            # остаётся пустой строкой с видом wait/silence.
+            'silent': meta.get('kind') in SILENT_KINDS,
             'sources': meta.get('sources') or [],
             'kind': meta.get('kind'),
             'llm_ms': elapsed_ms,
@@ -1163,18 +1234,87 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         if record is None:
             return jsonify({'error': 'нет пунктов «Работы в CRM»'}), 400
         with db._get_cursor() as cursor:
-            if not _load_session(cursor, session_id, user['id']):
+            session = _load_session(cursor, session_id, user['id'])
+            if not session:
                 return jsonify({'error': 'сессия не найдена'}), 404
+            # Оценка CRM (владелец, 02.12.2026): категорию, комментарий и запрос в
+            # Яндекс проверяет модель — пока она думает, проверка «идёт».
+            checking = session['mode'] == 'driver' and crm_check.needs_check(record)
+            if checking:
+                record['check'] = {'status': 'pending'}
+            record['score'] = crm_check.score(record)
             cursor.execute(
                 "UPDATE trainer_sessions SET crm_work = %s::jsonb || jsonb_build_object('at', NOW()) "
                 ' WHERE id = %s',
                 (json.dumps(record, ensure_ascii=False), session_id))
-        return jsonify({'ok': True, 'done': record['done'], 'total': record['total']})
+        if checking:
+            record = _crm_run_check(session, session_id, record, user['id'])
+        return jsonify({'ok': True, 'done': record['done'], 'total': record['total'],
+                        'crm': crm_check.view(record)})
+
+    def _crm_run_check(session, session_id, record, user_id=None):
+        """Проверка оформления моделью → вердикты и оценка в crm_work сессии.
+
+        Прямо в запросе, как разбор разговора в /finish: Gemini Flash отвечает за
+        секунды, а окно разбора ждёт ответ этого запроса, не опрашивая сервер.
+        """
+        with db._get_cursor() as cursor:
+            history = _load_history(cursor, session_id)
+        raw, meta = _crm_review(session, history, record)
+        if raw is None:
+            check = {'status': 'error', 'error': meta.get('error'),
+                     'elapsed_ms': meta.get('elapsed_ms')}
+        else:
+            check = {'status': 'done', 'verdicts': crm_check.verdicts_from(raw),
+                     'summary': ' '.join(str(raw.get('summary') or '').split())[:600],
+                     'provider': meta.get('provider'), 'model': meta.get('model'),
+                     'elapsed_ms': meta.get('elapsed_ms')}
+        record = {**record, 'check': check}
+        record['score'] = crm_check.score(record)
+        # Счёт «N из M» — с вердиктами модели, как в разборе: строка журнала
+        # читает его из той же записи.
+        shown = crm_check.view(record)
+        record['done'], record['total'] = shown['done'], shown['total']
+        with db._get_cursor() as cursor:
+            cursor.execute(
+                "UPDATE trainer_sessions SET crm_work = COALESCE(crm_work, '{}'::jsonb) || %s::jsonb "
+                ' WHERE id = %s',
+                (json.dumps({'check': check, 'score': record['score'], 'done': record['done'],
+                             'total': record['total']}, ensure_ascii=False), session_id))
+            if check['status'] == 'error':
+                _log_event(cursor, session_id, user_id, 'error', 'crm_check_failed', check['error'])
+        return record
+
+    @trainer_route('/sessions/<int:session_id>/crm/check', methods=('POST',))
+    def trainer_crm_check(user, session_id):
+        """Проверить оформление в CRM ещё раз — после сбоя модели (из журнала).
+        Готовую проверку не повторяет."""
+        with db._get_cursor() as cursor:
+            cursor.execute(
+                'SELECT mode, scenario_key, driver_seed, crm_work FROM trainer_sessions WHERE id = %s',
+                (session_id,))
+            row = cursor.fetchone()
+        if not row:
+            return jsonify({'error': 'сессия не найдена'}), 404
+        record = _json_value(row[3])
+        if not record:
+            return jsonify({'error': 'у звонка нет «Работы в CRM»'}), 409
+        if (record.get('check') or {}).get('status') != 'done' and row[0] == 'driver' \
+                and crm_check.needs_check(record):
+            session = {'id': session_id, 'mode': row[0], 'scenario_key': row[1],
+                       'driver_seed': row[2]}
+            record = _crm_run_check(session, session_id, record, user['id'])
+        return jsonify({'crm': crm_check.view(record)})
 
     @trainer_route('/sessions/<int:session_id>/finish', methods=('POST',))
     def trainer_finish(user, session_id):
         """Закрывает разговор: сводные тайминги, стоимость и — в режиме
-        водителя — разбор вторым ИИ."""
+        водителя — разбор вторым ИИ и ИИ-оценку по шкале отдела (в фоне).
+
+        ended_by — кто положил трубку в iCORE Phone учебного места (operator /
+        transfer): «ИИ-оценка» учитывает его в критериях о завершении звонка.
+        """
+        ended_by = qa.end_party(_body().get('ended_by'))
         with db._get_cursor() as cursor:
             session = _load_session(cursor, session_id, user['id'])
             if not session:
@@ -1231,9 +1371,138 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                 _log_event(cursor, session_id, user['id'], 'error', 'review_failed',
                            review_meta['error'])
 
+        # ИИ-оценка по шкале отдела — в фоне: её модель отвечает за десятки
+        # секунд, а окно разбора открывается сразу. Браузер спрашивает итог
+        # через GET /sessions/<id>/qa.
+        qa_state = None
+        if session['mode'] == 'driver' and any(
+                h['role'] == 'trainee' and h['text'].strip() for h in history):
+            qa_state = _qa_start(session_id, ended_by)
+
         return jsonify({'ok': True, 'review': review, 'cost': cost,
                         'voice_to_voice_p50': p50, 'voice_to_voice_max': worst,
-                        'review_error': review_meta.get('error')})
+                        'review_error': review_meta.get('error'),
+                        'session_id': session_id, 'qa': qa_state})
+
+    # ── ИИ-оценка по шкале отдела (voice_trainer/qa.py) ─────────────────────
+
+    def _qa_claim(cursor, session_id, ended_by=None):
+        """Забирает оценку себе одним UPDATE: её нет, она упала или зависла.
+
+        Одной строкой, а не «прочитать и записать»: «Повторить» могут нажать
+        двое сразу, и две фоновые оценки одной сессии — двойная плата.
+        Зависшая — та, что «считается» дольше qa.STALE_AFTER_S: под с ней упал.
+        """
+        cursor.execute(
+            """
+            UPDATE trainer_sessions
+               SET qa_status = 'pending', qa_score = NULL,
+                   qa = jsonb_build_object('started_at', NOW(),
+                                           'ended_by', COALESCE(%s, qa->>'ended_by'))
+             WHERE id = %s
+               AND (qa_status IS NULL OR qa_status = 'error'
+                    OR (qa_status = 'pending'
+                        AND COALESCE((qa->>'started_at')::timestamptz, NOW() - INTERVAL '1 day')
+                            < NOW() - make_interval(secs => %s)))
+            RETURNING id
+            """, (ended_by, session_id, qa.STALE_AFTER_S))
+        return cursor.fetchone() is not None
+
+    def _qa_start(session_id, ended_by=None):
+        with db._get_cursor() as cursor:
+            claimed = _qa_claim(cursor, session_id, ended_by)
+        if claimed:
+            submit_job(_qa_job, session_id)
+        return {'status': 'pending'} if claimed else None
+
+    def _qa_job(session_id):
+        """Фоновая оценка одной сессии. Исход — в строке сессии, а не в исключении."""
+        try:
+            with db._get_cursor() as cursor:
+                cursor.execute('SELECT qa FROM trainer_sessions WHERE id = %s', (session_id,))
+                row = cursor.fetchone()
+                history = _load_history(cursor, session_id)
+            state = _json_value(row[0] if row else None) or {}
+            outcome = qa.evaluate(history, scale_id=qa.direction_id(env),
+                                  session_id=session_id, ended_by=state.get('ended_by'))
+        except Exception as exc:  # noqa: BLE001
+            logging.exception('trainer: ИИ-оценка сессии %s не удалась', session_id)
+            message = f'{type(exc).__name__}: {str(exc)[:300]}'
+            with db._get_cursor() as cursor:
+                cursor.execute(
+                    """
+                    UPDATE trainer_sessions
+                       SET qa_status = 'error',
+                           qa = COALESCE(qa, '{}'::jsonb)
+                                || jsonb_build_object('error', %s, 'finished_at', NOW())
+                     WHERE id = %s
+                    """, (message, session_id))
+                _log_event(cursor, session_id, None, 'error', 'qa_failed', message)
+            return
+        with db._get_cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE trainer_sessions
+                   SET qa_status = 'done', qa_score = %s,
+                       qa = COALESCE(qa, '{}'::jsonb) || %s::jsonb
+                            || jsonb_build_object('finished_at', NOW())
+                 WHERE id = %s
+                """, (outcome.get('score'), json.dumps(outcome, ensure_ascii=False),
+                      session_id))
+
+    def _qa_list_cell(values):
+        """Ячейка журнала: (qa_status, qa_score, зависла) → {status, score} или None."""
+        status, score, stale = (list(values) + [None, None, None])[:3]
+        if not status:
+            return None
+        if status == 'pending' and stale:
+            status = 'error'
+        return {'status': status, 'score': score}
+
+    def _qa_view(status, score, raw, stale=False):
+        """Строка сессии → ответ браузеру. Зависшая «считается» — это сбой."""
+        state = _json_value(raw) or {}
+        error = state.get('error')
+        if status == 'pending' and stale:
+            status, error = 'error', 'оценка прервалась — запустите её ещё раз'
+        if not status:
+            return None
+        return {
+            'status': status, 'score': score, 'error': error,
+            'scale': state.get('scale'), 'criteria': state.get('criteria') or [],
+            'overall': state.get('overall') or '', 'models': state.get('models') or [],
+            'rag': state.get('rag'), 'started_at': state.get('started_at'),
+            'finished_at': state.get('finished_at'),
+        }
+
+    @trainer_route('/sessions/<int:session_id>/qa', methods=('GET', 'POST'))
+    def trainer_session_qa(user, session_id):
+        """ИИ-оценка звонка: GET — где она сейчас, POST — запустить ещё раз
+        (после сбоя или если зависла; готовую не пересчитывает)."""
+        if request.method == 'POST':
+            with db._get_cursor() as cursor:
+                cursor.execute('SELECT mode FROM trainer_sessions WHERE id = %s', (session_id,))
+                row = cursor.fetchone()
+                if not row:
+                    return jsonify({'error': 'сессия не найдена'}), 404
+                if row[0] != 'driver':
+                    return jsonify({'error': 'ИИ-оценка — только у звонка с водителем'}), 409
+                claimed = _qa_claim(cursor, session_id)
+            if claimed:
+                submit_job(_qa_job, session_id)
+        with db._get_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT qa_status, qa_score, qa,
+                       qa_status = 'pending'
+                       AND COALESCE((qa->>'started_at')::timestamptz, NOW() - INTERVAL '1 day')
+                           < NOW() - make_interval(secs => %s)
+                  FROM trainer_sessions WHERE id = %s
+                """, (qa.STALE_AFTER_S, session_id))
+            row = cursor.fetchone()
+        if not row:
+            return jsonify({'error': 'сессия не найдена'}), 404
+        return jsonify({'qa': _qa_view(row[0], row[1], row[2], bool(row[3]))})
 
     # ── журнал ───────────────────────────────────────────────────────────────
 
@@ -1249,13 +1518,18 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                        s.llm_provider, s.llm_model, u.name,
                        (SELECT COUNT(*) FROM trainer_events e
                          WHERE e.session_id = s.id AND e.level = 'error'),
-                       s.crm_work->'done', s.crm_work->'total'
+                       s.crm_work->'done', s.crm_work->'total',
+                       s.qa_status, s.qa_score,
+                       s.qa_status = 'pending'
+                       AND COALESCE((s.qa->>'started_at')::timestamptz, NOW() - INTERVAL '1 day')
+                           < NOW() - make_interval(secs => %s),
+                       s.crm_work->'score', s.crm_work->'check'->>'status'
                   FROM trainer_sessions s
                   LEFT JOIN users u ON u.id = s.user_id
                  WHERE (%s IS NULL OR s.mode = %s)
                  ORDER BY s.started_at DESC
                  LIMIT 200
-                """, (mode, mode))
+                """, (qa.STALE_AFTER_S, mode, mode))
             rows = cursor.fetchall()
         return jsonify({'sessions': [{
             'id': r[0], 'mode': r[1], 'title': r[2], 'difficulty': r[3], 'lang': r[4],
@@ -1266,7 +1540,14 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             'provider': r[13], 'model': r[14], 'user': r[15], 'errors': r[16],
             # «Работа в CRM»: None — стажёр не дошёл до «Завершить постобработку»
             # (или звонок был не в учебном рабочем месте).
-            'crm': {'done': r[17], 'total': r[18]} if r[18] is not None else None,
+            'crm': ({'done': r[17], 'total': r[18],
+                     # Оценка CRM из 100 (crm_check) и где её проверка моделью.
+                     'score': r[22] if len(r) > 23 else None,
+                     'check': r[23] if len(r) > 23 else None}
+                    if r[18] is not None else None),
+            # ИИ-оценка по шкале отдела: балл, «считается» или сбой (зависшая —
+            # тоже сбой, её можно запустить заново).
+            'qa': _qa_list_cell(r[19:22]) if len(r) > 19 else None,
         } for r in rows]})
 
     @trainer_route('/sessions/<int:session_id>')
@@ -1279,9 +1560,12 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                        audio_in_ms, audio_out_ms, voice_to_voice_p50, voice_to_voice_max,
                        score, review, cost_usd, cost_breakdown, rates, client,
                        llm_provider, llm_model, tts_model, error, audio_heard_ms,
-                       crm_work
+                       crm_work, qa_status, qa_score, qa,
+                       qa_status = 'pending'
+                       AND COALESCE((qa->>'started_at')::timestamptz, NOW() - INTERVAL '1 day')
+                           < NOW() - make_interval(secs => %s)
                   FROM trainer_sessions WHERE id = %s
-                """, (session_id,))
+                """, (qa.STALE_AFTER_S, session_id))
             s = cursor.fetchone()
             if not s:
                 return jsonify({'error': 'сессия не найдена'}), 404
@@ -1319,7 +1603,9 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                 # audio_heard_ms — качество. Их отношение и есть цена перебиваний.
                 'audio_heard_ms': s[26],
                 # «Работа в CRM» звонка: {items, done, total, at} или None.
-                'crm_work': s[27],
+                'crm_work': crm_check.view(_json_value(s[27])),
+                # ИИ-оценка по шкале отдела (voice_trainer/qa.py) или None.
+                'qa': _qa_view(s[28], s[29], s[30], bool(s[31])) if len(s) > 31 else None,
             },
             'turns': [{
                 'id': t[0], 'idx': t[1], 'role': t[2], 'text': t[3],
@@ -1394,6 +1680,26 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         return (turn['heard']
                 + scenarios.CUT_MARK.format(unsaid=turn['unsaid'][:400]))
 
+    def _model_turns(history, text):
+        """Разговор для модели водителя: пустые реплики выпадают, подряд — склеены.
+
+        Пустая реплика водителя — это его молчание (SILENT_KINDS): вслух ничего не
+        было, и модели показывать нечего. После неё две реплики оператора идут
+        подряд — их склеиваем в одну, как одна сторона и звучала: «Минутку, сейчас
+        посмотрю» и «Так, вижу ваш аккаунт…» — одна мысль, а не два вопроса.
+        """
+        turns = []
+        for item in [*history, {'role': 'trainee', 'text': text}]:
+            content = _heard(item) if item.get('heard') is not None else item['text']
+            if not str(content or '').strip():
+                continue
+            role = 'assistant' if item['role'] == 'driver' else 'user'
+            if turns and turns[-1]['role'] == role:
+                turns[-1]['content'] = f"{turns[-1]['content']}\n{content}"
+            else:
+                turns.append({'role': role, 'content': content})
+        return turns
+
     def _save_turn(cursor, session_id, idx, role, text, extra):
         columns = ['session_id', 'idx', 'role', 'text']
         values = [session_id, idx, role, text]
@@ -1436,9 +1742,7 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         """
         system = scenarios.system_prompt(session['scenario_key'] or scenarios.DEFAULT,
                                          _account(session))
-        turns = [{'role': 'assistant' if h['role'] == 'driver' else 'user',
-                  'content': _heard(h)} for h in history]
-        turns.append({'role': 'user', 'content': text})
+        turns = _model_turns(history, text)
 
         order = _llm_chain()
         first = order[0]
@@ -1766,13 +2070,29 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
     _LLM_PROVIDERS = {'vertex': _vertex_chat, 'gemini': _gemini_chat,
                       'claude': _claude_chat}
 
+    def _transcript(history):
+        """Стенограмма для второго ИИ: услышанное, без молчания водителя (пустой
+        реплики): вслух его не было."""
+        return '\n'.join(
+            f"{'Стажёр' if h['role'] == 'trainee' else 'Водитель'}: {_heard(h)}"
+            for h in history if _heard(h).strip())
+
     def _review(session, history):
         """Разбор работы стажёра вторым ИИ по стенограмме."""
-        transcript = '\n'.join(
-            f"{'Стажёр' if h['role'] == 'trainee' else 'Водитель'}: {_heard(h)}"
-            for h in history)
         prompt = scenarios.review_prompt(session['scenario_key'] or scenarios.DEFAULT,
                                          _account(session))
+        return _json_call(prompt, f'СТЕНОГРАММА:\n{_transcript(history)}',
+                          scenarios.REVIEW_SCHEMA, 'разбор некому сделать')
+
+    def _crm_review(session, history, record):
+        """Оформление в CRM глазами второго ИИ: категория, комментарий, Яндекс."""
+        prompt = scenarios.crm_review_prompt(session['scenario_key'] or scenarios.DEFAULT,
+                                             _account(session))
+        text = f'СТЕНОГРАММА:\n{_transcript(history)}\n\n{crm_check.form_text(record)}'
+        return _json_call(prompt, text, scenarios.CRM_REVIEW_SCHEMA, 'проверку CRM некому сделать')
+
+    def _json_call(prompt, text, schema, nobody):
+        """Один ответ модели по JSON-схеме — цепочкой разбора (Vertex, AI Studio)."""
         started = time.perf_counter()
         # 25.11.2026: при 4000 разбор на gemini-3-flash обрывался посреди JSON —
         # «мышление» модели тарифицируется как выход и съедало лимит, и вместо
@@ -1782,8 +2102,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         generation = {'maxOutputTokens': 16000,
                       'thinkingConfig': {'thinkingLevel': 'LOW'},
                       'responseMimeType': 'application/json',
-                      'responseSchema': _gemini_schema(scenarios.REVIEW_SCHEMA)}
-        content = [{'role': 'user', 'parts': [{'text': f'СТЕНОГРАММА:\n{transcript}'}]}]
+                      'responseSchema': _gemini_schema(schema)}
+        content = [{'role': 'user', 'parts': [{'text': text}]}]
 
         # Разбор ходит той же цепочкой, что и собеседник, за вычетом Claude:
         # схема ответа здесь задана в терминах Gemini. Раньше он висел на одном
@@ -1811,16 +2131,16 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                     data = response.json()
                 candidate = (data.get('candidates') or [{}])[0]
                 parts = (candidate.get('content') or {}).get('parts') or []
-                text = ''.join(p.get('text', '') for p in parts if not p.get('thought'))
+                answer = ''.join(p.get('text', '') for p in parts if not p.get('thought'))
                 if candidate.get('finishReason') == 'MAX_TOKENS':
                     # Обрыв по лимиту — говорим прямо, а не «JSONDecodeError».
-                    raise RuntimeError(f'ответ оборван по лимиту токенов ({len(text)} симв.)')
-                return json.loads(text), {
+                    raise RuntimeError(f'ответ оборван по лимиту токенов ({len(answer)} симв.)')
+                return json.loads(answer), {
                     'provider': name, 'model': model,
                     'elapsed_ms': int((time.perf_counter() - started) * 1000)}
             except Exception as exc:  # noqa: BLE001
                 fails.append(f'{name} — {type(exc).__name__}: {str(exc)[:160]}')
-        return None, {'error': '; '.join(fails) or 'разбор некому сделать',
+        return None, {'error': '; '.join(fails) or nobody,
                       'elapsed_ms': int((time.perf_counter() - started) * 1000)}
 
     return bp

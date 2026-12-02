@@ -185,6 +185,13 @@ _MIGRATIONS: list[str] = [
     # Считает браузер (вся учебная CRM живёт там), хранит сервер — чтобы её
     # видел в «Журнале» тренер, а не только стажёр в окне разбора.
     "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS crm_work JSONB",
+    # 02.12.2026: ИИ-оценка звонка по шкале отдела (voice_trainer/qa.py) — тем же
+    # движком, что звонки линии в «ИИ-оценке». Считается в фоне после звонка:
+    # qa_status pending → done | error; qa — критерии, вердикты, шкала, модель,
+    # время запуска и кто положил трубку (нужен и для повторной оценки).
+    "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS qa_status TEXT",
+    "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS qa_score SMALLINT",
+    "ALTER TABLE trainer_sessions ADD COLUMN IF NOT EXISTS qa JSONB",
 ]
 
 

@@ -66,7 +66,10 @@ class RouteTest(unittest.TestCase):
         client, db = build()
         response = client.post('/api/trainer/sessions/1/crm', json={'items': ITEMS})
         self.assertEqual(200, response.status_code, response.get_json())
-        self.assertEqual({'ok': True, 'done': 2, 'total': 3}, response.get_json())
+        body = response.get_json()
+        self.assertEqual((True, 2, 3), (body['ok'], body['done'], body['total']))
+        # Оценка CRM из 100 приходит сразу в ответе: окно разбора её и покажет.
+        self.assertEqual(67, body['crm']['score'])
         (sql, params), = updates(db)
         # Время сохранения ставит база — по нему видно, сколько шла постобработка.
         self.assertIn("jsonb_build_object('at', NOW())", sql)
@@ -103,7 +106,7 @@ class RouteTest(unittest.TestCase):
         empty = row[:-2] + (None, None)
         db.cursor.fetchall = lambda: [row, empty]
         got = client.get('/api/trainer/sessions').get_json()['sessions']
-        self.assertEqual({'done': 4, 'total': 6}, got[0]['crm'])
+        self.assertEqual({'done': 4, 'total': 6, 'score': None, 'check': None}, got[0]['crm'])
         self.assertEqual('Стажёр Тестовый', got[0]['user'])
         self.assertIsNone(got[1]['crm'], 'не дошёл до постобработки — не «0 из 0»')
 

@@ -66,6 +66,20 @@ const DANGLING = new Set([
 
 const WORDS = /[\p{L}\d]+/gu;
 
+/* Речь, начатая позже конца отправленной фразы хотя бы на столько, — уже
+ * продолжение, а не её же опоздавший хвост. Распознавание ставит точку после
+ * 600 мс тишины, так что настоящее продолжение начинается заметно позже. */
+const RESUME_GAP_MS = 150;
+
+/* Раздумье в конце фразы: человек ещё ищет продолжение — ждать его надо как
+ * оборванную фразу. Звуки («ээ», «мм») фразу не заканчивают никогда; слова
+ * («так», «значит», «енді») — пока после них не поставлена точка. */
+const FILLER_SOUNDS = new Set(['э', 'ээ', 'эээ', 'эм', 'эмм', 'мм', 'ммм', 'хм']);
+const HESITATION = new Set([
+    'так', 'ну', 'значит', 'короче', 'сейчас', 'щас', 'вообще', 'получается',
+    'енді', 'яғни', 'сонымен', 'сосын', 'әлгі', 'анау', 'қазір',
+]);
+
 /**
  * Сколько ждать продолжения фразы после того, как распознавание поставило точку.
  *
@@ -85,6 +99,10 @@ export const utteranceHold = (text, { short = 300, long = 1200 } = {}) => {
     const words = trimmed.toLowerCase().match(WORDS) || [];
     if (words.length < 3) return long;
     if (DANGLING.has(words[words.length - 1])) return long;
+    // «Так, у вас списали, ээ» — человек подбирает слово, фраза не кончилась.
+    const last = words[words.length - 1];
+    if (FILLER_SOUNDS.has(last)) return long;
+    if (HESITATION.has(last) && !/[.!?…]$/.test(trimmed)) return long;
     return short;
 };
 
@@ -185,6 +203,21 @@ export class VoiceLink {
         this.closingOnPurpose = false;   // мы сами закрываем сокет, это не отказ
         this.pendingBarge = false;   // перебил ли человек текущую реплику
         this.lastSpoken = null;      // что услышано из прошлой реплики
+
+        // ── человек продолжил свою фразу (тренер, 02.12.2026: «он не дожидается
+        //    ответа, и получается так, будто оператор его перебивает») ──
+        // Реплика уходит в модель после паузы, а человек посреди мысли молчит
+        // дольше: ищет водителя в CRM, читает карточку. Ответ на обрывок
+        // приходил, когда человек уже говорил дальше, и звучал поверх него. Теперь
+        // каждая отправленная реплика нумеруется; заговорил человек снова раньше,
+        // чем собеседник ему ответил, — ответ на эту реплику отменяется, а
+        // продолжение уходит следующей репликой и склеивается с обрывком у модели.
+        this.flushSeq = 0;           // номер последней отправленной реплики человека
+        this.flushEndMs = null;      // где по часам микрофона кончился её голос
+        this.voiceEndMs = null;      // конец последнего звучащего токена человека
+        this.yieldSeq = 0;           // на реплики до этого номера собеседник не отвечает
+        this.doneSeq = 0;            // ответы до этого номера уже отзвучали (или отменены)
+        this.speechReplyTo = null;   // на какую реплику отвечает текущая речь
     }
 
     // ── запуск ───────────────────────────────────────────────────────────────
@@ -337,6 +370,9 @@ export class VoiceLink {
             if (text.trim()) {
                 voiced = true;
                 incoming.push(token);
+                if (typeof token.end_ms === 'number') {
+                    this.voiceEndMs = Math.max(this.voiceEndMs ?? 0, token.end_ms);
+                }
             }
         }
         this.partial = fresh;
@@ -348,6 +384,11 @@ export class VoiceLink {
             // насмерть, и реплика не уходила вовсе, пока человек не заговорит
             // снова. Перезаводим.
             this.scheduleUtterance();
+
+            // Человек продолжил свою фразу раньше, чем собеседник на неё
+            // ответил, — собеседник уступает. ДО проверки перебивания: уступив,
+            // он уже не звучит, и перебивать становится нечего.
+            if (this.resumedAfterFlush(incoming)) this.yieldReply();
 
             // Перебивание это или нет — решает speechClock, а не факт звука.
             // Пока не прозвучало ни одного сэмпла речи собеседника, перебивать
@@ -468,8 +509,76 @@ export class VoiceLink {
         if (fresh) {
             this.sentText = text;
             this.sentAt = performance.now();
-            this.emit('utterance', { text: fresh, metrics, at: this.lastVoiceAt });
+            // Номер реплики — им ответ потом говорит, на что он отвечает
+            // (speak({replyTo})). И где кончился её голос: речь, начатая позже,
+            // — уже продолжение, а не хвост этой же фразы.
+            this.flushSeq += 1;
+            this.flushEndMs = this.voiceEndMs;
+            this.emit('utterance', { text: fresh, metrics, at: this.lastVoiceAt, seq: this.flushSeq });
         }
+    }
+
+    /**
+     * Заговорил ли человек СНОВА после отправленной реплики — раньше, чем
+     * собеседник на неё ответил.
+     *
+     * Хвост той же фразы продолжением не считается: окончательные токены
+     * приходят с опозданием, и на проде 22.08.2026 такой хвост («…чем могу вам
+     * помочь?» → «Помочь?») убивал каждую пятую реплику собеседника. Отличаем по
+     * часам микрофона: продолжение начинается ПОСЛЕ конца голоса отправленной
+     * реплики. Меток времени нет — по словам, которых в отправленном не было.
+     *
+     * Собеседник уже звучал, когда человек заговорил, — это не продолжение, а
+     * перебивание, и его решает bargeVerdict.
+     */
+    resumedAfterFlush(tokens) {
+        const seq = this.flushSeq;
+        if (!seq || this.yieldSeq >= seq || this.doneSeq >= seq) return false;
+        const solid = (tokens || []).filter((t) => /[\p{L}\d]/u.test(t.text || '')
+            && (t.is_final || typeof t.confidence !== 'number'
+                || t.confidence >= this.barge.min_confidence));
+        if (!solid.length) return false;
+        const starts = solid.map((t) => t.start_ms).filter((v) => typeof v === 'number');
+        if (starts.length && this.flushEndMs !== null) {
+            const began = Math.min(...starts);
+            if (began <= this.flushEndMs + RESUME_GAP_MS) return false;
+            return this.audibleFromMicMs === null
+                || began < this.audibleFromMicMs + this.barge.grace_ms;
+        }
+        if (this.audible) return false;
+        const sent = new Set(String(this.sentText).toLowerCase().match(WORDS) || []);
+        return solid.some((t) => (String(t.text).toLowerCase().match(WORDS) || [])
+            .some((word) => !sent.has(word)));
+    }
+
+    /** Собеседник уступает: ответ на последнюю реплику человека не звучит. */
+    yieldReply() {
+        const seq = this.flushSeq;
+        this.yieldSeq = seq;
+        // Ответ ещё не пришёл — его отменит speak() по номеру реплики.
+        if (this.speechReplyTo !== seq || (!this.streaming && !this.audible)) return;
+        // Ответ уже озвучивается: гасим. Начать звучать он мог — человек и
+        // собеседник заговорили разом, и собеседник замолкает, как живой.
+        const spoken = this.audible ? this.stopPlayback() : {
+            turn_id: this.speechTurnId, spoken_ms: 0, spoken_chars: 0, cut: true,
+        };
+        this.streaming = false;
+        this.lastSpoken = { ...spoken, cut: true };
+        this.emit('yield', {
+            turn_id: this.speechTurnId,
+            spoken_ms: spoken?.spoken_ms ?? 0,
+            spoken_chars: spoken?.spoken_chars ?? 0,
+            text: this.speechText.slice(0, spoken?.spoken_chars ?? 0),
+        });
+    }
+
+    /** Ответ на реплику, которую человек уже продолжил: не звучит вовсе. */
+    cancelReply(text, turnId, replyTo) {
+        const spoken = { turn_id: turnId, spoken_ms: 0, spoken_chars: 0, cut: true };
+        if (turnId) this.lastSpoken = spoken;
+        this.doneSeq = Math.max(this.doneSeq, replyTo || 0);
+        this.emit('yield', { turn_id: turnId, spoken_ms: 0, spoken_chars: 0, text: '' });
+        return { cancelled: true, spoken };
     }
 
     /**
@@ -699,12 +808,17 @@ export class VoiceLink {
      * прихода. Возвращает замеры, включая слышимую паузу и то, сколько из
      * реплики реально дошло до уха.
      */
-    async speak(text, { turnId = null, since = 0, sessionId = null } = {}) {
+    async speak(text, { turnId = null, since = 0, sessionId = null, replyTo = null } = {}) {
         // Номер этой реплики. Всё, что пишется в общее состояние ПОСЛЕ любого
         // await, обязано сверяться с ним: пока мы ждём, человек мог заговорить,
         // и следующая реплика уже началась.
         const id = ++this.speakId;
         const mine = () => id === this.speakId;
+        // replyTo — номер реплики человека, на которую это ответ (seq события
+        // 'utterance'). Человек её уже продолжил — ответ не звучит вовсе: он
+        // про обрывок, а продолжение уйдёт модели следующей репликой.
+        const yielded = () => replyTo != null && replyTo <= this.yieldSeq;
+        if (yielded()) return this.cancelReply(text, turnId, replyTo);
 
         // Первой строкой, а не «где-нибудь»: раньше speak обнулял playAt, НЕ
         // остановив прежние источники, и вторая реплика ложилась поверх первой.
@@ -729,11 +843,13 @@ export class VoiceLink {
             });
         }
         if (!mine() || !this.ctx) return { superseded: true };
+        if (yielded()) return this.cancelReply(text, turnId, replyTo);
 
         this.streaming = true;
         this.rate = 24000;
         this.speechText = String(text || '');
         this.speechTurnId = turnId;
+        this.speechReplyTo = replyTo;
         this.speechWeight = weighText(this.speechText).total;
         // Пока поток не кончился, полной длительности мы не знаем. Берём оценку
         // по замеренному темпу речи (13,3 ЗНАКА в секунду на проде) — она нужна
@@ -766,6 +882,7 @@ export class VoiceLink {
         if (!response.ok || !response.body) {
             this.streaming = false;
             this.speechText = '';
+            this.speechReplyTo = null;
             throw new Error(`озвучка недоступна: HTTP ${response.status}`);
         }
 
@@ -852,6 +969,7 @@ export class VoiceLink {
         // тишине. Теперь тишина доходит наверх ошибкой с причиной.
         if (!chunks && !interrupted) {
             this.speechText = '';
+            this.speechReplyTo = null;
             throw new Error(failure || done.error || 'провайдер не дал ни одного куска звука');
         }
 
@@ -886,7 +1004,11 @@ export class VoiceLink {
             cut: !!spoken?.cut,
         });
         this.speechText = '';
-        return { ...done, voice_to_voice_ms: this.paceMs, spoken };
+        // Ответ на эту реплику человека отзвучал (или оборван): дальнейшая речь
+        // человека — уже новая реплика, а не продолжение прежней.
+        this.doneSeq = Math.max(this.doneSeq, replyTo || 0);
+        this.speechReplyTo = null;
+        return { ...done, voice_to_voice_ms: this.paceMs, spoken, yielded: yielded() };
     }
 
     // ── остановка ────────────────────────────────────────────────────────────

@@ -12,6 +12,7 @@ import CustomSelect from '../ui/CustomSelect';
 import { VoiceLink } from './voice';
 import InfoHint from '../common/InfoHint';
 import { PROFILE_OPTIONS, TEST_NAME, TEST_PHONE } from './driverProfile';
+import { qaScaleLabel, qaShowsComment, qaVerdict, useTrainerQa } from './trainerQa';
 import {
     afterCallMs, applySpeech, crmTone, fmtCost, fmtCrm, fmtDuration, fmtLangs, fmtMs, mergeMetrics,
     paceTone, roleLabel, roleSide, statusLabel, summarize,
@@ -153,6 +154,9 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
     const [phase, setPhase] = useState('idle');   // idle | starting | listening | thinking | speaking
     const [review, setReview] = useState(null);
     const [cost, setCost] = useState(null);
+    // ИИ-оценка по шкале отдела последнего разговора: { sessionId, qa } —
+    // считается в фоне, карточка спрашивает её сама.
+    const [graded, setGraded] = useState(null);
     const [problems, setProblems] = useState([]);
 
     const [sessions, setSessions] = useState([]);
@@ -170,6 +174,8 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
     // Реплика человека, сказанная, пока модель ещё думала над прошлой. Копим,
     // а не выбрасываем: выброшенная реплика выглядит как «бот меня не слышит».
     const pendingRef = useRef(null);
+    // Запись «отменённый ответ не прозвучал»: следующий ход уходит после неё.
+    const savingRef = useRef(null);
     // showToast пересоздаётся на каждом рендере App — в зависимостях эффекта он
     // заставлял бы раздел перезагружаться от любого чиха. Держим в ref.
     const toastRef = useRef(showToast);
@@ -216,13 +222,13 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
 
     const pushTurn = useCallback((turn) => setTurns((prev) => [...prev, turn]), []);
 
-    const speak = useCallback(async (text, turnId, since) => {
+    const speak = useCallback(async (text, turnId, since, replyTo = null) => {
         const link = linkRef.current;
         if (!link || !sessionRef.current) return;   // разговор уже завершили
         setPhase('speaking');
         try {
             const result = await link.speak(text, {
-                turnId, since, sessionId: sessionRef.current,
+                turnId, since, sessionId: sessionRef.current, replyTo,
             });
             if (turnId && (result?.voice_to_voice_ms || result?.spoken)) {
                 if (result.voice_to_voice_ms) {
@@ -233,7 +239,7 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                 // реплики, когда следующей может не быть вовсе. tts_audio_ms
                 // НЕ шлём — его уже прибавил поток озвучки, второй раз удвоило
                 // бы сессионный итог.
-                api(`/turns/${turnId}`, {
+                const saving = api(`/turns/${turnId}`, {
                     method: 'PATCH',
                     body: JSON.stringify({
                         voice_to_voice_ms: result.voice_to_voice_ms ?? undefined,
@@ -242,6 +248,15 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                         speech_cut: result.spoken?.cut,
                     }),
                 }).catch(() => {});
+                // Ответ не прозвучал, потому что человек продолжил фразу: дальше
+                // уйдёт продолжение, и сервер обязан знать, что этот ответ не
+                // слышали, ДО того, как соберёт историю для модели. Следующий
+                // ход ждёт эту запись (handleUtterance), даже если пришёл раньше.
+                if (result.cancelled || result.yielded) {
+                    savingRef.current = saving;
+                    await saving;
+                    if (savingRef.current === saving) savingRef.current = null;
+                }
             }
         } catch (error) {
             // И тост, и строка в «Что пошло не так»: тост уезжает через
@@ -263,7 +278,7 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
         }
     }, [api]);
 
-    const handleUtterance = useCallback(async ({ text, metrics, at }) => {
+    const handleUtterance = useCallback(async ({ text, metrics, at, seq = null }) => {
         if (!sessionRef.current) return;
         // Занято — значит модель ЕЩЁ ДУМАЕТ над прошлой репликой. Реплику не
         // выбрасываем: копим и склеим со следующей. Раньше busyRef держался до
@@ -271,9 +286,9 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
         // пропадало молча — то есть настоящее перебивание было невозможно.
         if (busyRef.current) {
             pendingRef.current = pendingRef.current
-                ? { text: `${pendingRef.current.text} ${text}`.trim(), at,
+                ? { text: `${pendingRef.current.text} ${text}`.trim(), at, seq,
                     metrics: mergeMetrics(pendingRef.current.metrics, metrics) }
-                : { text, at, metrics };
+                : { text, at, metrics, seq };
             return;
         }
         // Склеиваем то, что человек успел сказать, пока модель думала: иначе
@@ -290,13 +305,18 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                    text: said });
         let answer = null;
         try {
+            if (savingRef.current) await savingRef.current;
             answer = await api(`/sessions/${sessionRef.current}/turn`, {
                 method: 'POST', body: JSON.stringify({ text: said, ...sent }),
             });
-            pushTurn({
-                id: answer.turn_id, role: answer.role, text: answer.text,
-                sources: answer.sources, pace_ms: null, shown: '',
-            });
+            // Собеседник молча ждёт («минутку, сейчас посмотрю») — пузыря нет.
+            if (answer.silent) setPhase('listening');
+            else {
+                pushTurn({
+                    id: answer.turn_id, role: answer.role, text: answer.text,
+                    sources: answer.sources, pace_ms: null, shown: '',
+                });
+            }
         } catch (error) {
             toastRef.current?.(`Собеседник не ответил: ${error.message}`, 'error');
             setPhase('listening');
@@ -306,7 +326,7 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
             // состоит перебивание.
             busyRef.current = false;
         }
-        if (answer) await speak(answer.text, answer.turn_id, at);
+        if (answer && !answer.silent) await speak(answer.text, answer.turn_id, at, seq);
         // Если человек говорил, пока собеседник отвечал, и больше ничего не
         // сказал, — его реплику всё равно надо отдать, а не потерять.
         const waiting = pendingRef.current;
@@ -329,6 +349,7 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
         setTurns([]);
         setReview(null);
         setCost(null);
+        setGraded(null);
         setProblems([]);
         try {
             const created = await api('/sessions', {
@@ -356,6 +377,10 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                     else if (type === 'utterance') handleUtteranceRef.current(payload);
                     else if (type === 'speech_start') {
                         setPhase('speaking');
+                        setTurns((prev) => applySpeech(prev, type, payload));
+                    } else if (type === 'yield') {
+                        // Человек продолжил фразу раньше, чем собеседник ответил:
+                        // ответ не прозвучал — пузырь показывает его зачёркнутым.
                         setTurns((prev) => applySpeech(prev, type, payload));
                     } else if (type === 'said' || type === 'speech_end') {
                         setTurns((prev) => applySpeech(prev, type, payload));
@@ -422,6 +447,7 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
             const result = await api(`/sessions/${id}/finish`, { method: 'POST' });
             setReview(result.review);
             setCost(result.cost);
+            setGraded(result.qa ? { sessionId: id, qa: result.qa } : null);
             if (result.review_error) {
                 setProblems((prev) => [...prev, `разбор: ${result.review_error}`]);
             }
@@ -599,10 +625,13 @@ const TrainerView = ({ apiBaseUrl, withAccessTokenHeader, showToast, user }) => 
                         </IosSection>
                     )}
 
+                    {graded && <QaSection api={api} sessionId={graded.sessionId} initial={graded.qa} />}
+
                     {review && <ReviewCard review={review} cost={cost} />}
                 </div>
             ) : (
                 <LogTab
+                    api={api}
                     sessions={sessions}
                     loading={loadingLog}
                     detail={detail}
@@ -671,6 +700,87 @@ const ReviewCard = ({ review, cost }) => (
     </IosSection>
 );
 
+/** ИИ-оценка звонка по шкале отдела — как оценили бы этот звонок на линии
+    (voice_trainer/qa.py, тот же движок, что у «ИИ-оценки»). Считается в фоне:
+    пока её нет, карточка так и говорит и спрашивает сама. */
+const QA_TONE = {
+    ok: 'text-emerald-600', bad: 'text-rose-600', mid: 'text-amber-600', muted: 'text-slate-400',
+};
+const QaSection = ({ api, sessionId, initial }) => {
+    const { qa, retry } = useTrainerQa(api, sessionId, initial);
+    if (!qa) return null;
+    return (
+        <IosSection
+            title="ИИ-оценка"
+            right={qa.status === 'done' ? <span className="text-[12px] text-slate-500">{qaScaleLabel(qa)}</span> : null}
+        >
+            {qa.status === 'pending' ? (
+                <div className="flex items-start gap-2.5 text-[13.5px] text-slate-600">
+                    <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-slate-400" />
+                    <span>
+                        ИИ оценивает звонок по шкале отдела — обычно до двух минут. Можно уйти:
+                        оценка останется в «Журнале».
+                    </span>
+                </div>
+            ) : qa.status === 'error' ? (
+                <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[13.5px] text-rose-600">
+                        Оценка не получилась{qa.error ? `: ${qa.error}` : ''}.
+                    </span>
+                    <button className={iosBtnSecondary} onClick={retry}>
+                        <RefreshCw className="h-3.5 w-3.5" /> Повторить
+                    </button>
+                </div>
+            ) : (
+                <>
+                    <div className="flex items-baseline gap-2">
+                        <span className={`text-[34px] font-semibold tabular-nums ${
+                            qa.score != null ? scoreClass(qa.score) : 'text-slate-300'}`}>
+                            {qa.score ?? '—'}
+                        </span>
+                        <span className="text-[13px] text-slate-400">/ 100</span>
+                    </div>
+                    {qa.score == null && (
+                        <p className="text-[13px] text-slate-500">
+                            Оценка неполная: ИИ не вернул вердикт по части критериев.
+                        </p>
+                    )}
+                    <ul className="space-y-2">
+                        {(qa.criteria || []).map((item) => {
+                            const mark = qaVerdict(item.verdict);
+                            return (
+                                <li key={item.idx} className="flex items-start gap-2.5 border-t border-slate-100 pt-2 text-[13.5px]">
+                                    <span className={`mt-px w-4 shrink-0 text-center font-semibold ${QA_TONE[mark.tone]}`}
+                                          aria-hidden="true">
+                                        {mark.sign}
+                                    </span>
+                                    <span className="min-w-0">
+                                        <span className={mark.tone === 'muted' ? 'text-slate-500' : 'text-slate-800'}>
+                                            {item.name}
+                                        </span>
+                                        {item.critical && (
+                                            <span className={`ml-2 text-[11px] font-semibold ${
+                                                item.verdict === 'Incorrect' ? 'text-rose-600' : 'text-slate-400'}`}>
+                                                критический
+                                            </span>
+                                        )}
+                                        {qaShowsComment(item) ? (
+                                            <span className="block break-words text-[12.5px] text-slate-500">{item.comment}</span>
+                                        ) : mark.tone === 'muted' ? (
+                                            <span className="block text-[12px] text-slate-400">{mark.label}</span>
+                                        ) : null}
+                                    </span>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                    {qa.overall && <p className="text-[13.5px] leading-relaxed text-slate-700">{qa.overall}</p>}
+                </>
+            )}
+        </IosSection>
+    );
+};
+
 /** «Работа в CRM» звонка учебного рабочего места — те же пункты, что видел
     стажёр в окне разбора (crmWork.js), плюс сколько заняла постобработка. */
 const CRM_MARK = {
@@ -678,39 +788,71 @@ const CRM_MARK = {
     false: { sign: '✕', tone: 'text-rose-600' },
     null: { sign: '•', tone: 'text-slate-400' },
 };
-const CrmWorkCard = ({ crm, afterMs }) => (
-    <IosSection
-        title="Работа в CRM"
-        right={crm.total ? (
-            <span className={`text-[13px] font-semibold tabular-nums ${CRM_CLASS[crmTone(crm)]}`}>{fmtCrm(crm)}</span>
-        ) : null}
-    >
-        {afterMs != null && (
-            <div className="text-[12.5px] text-slate-500">Постобработка — {fmtDuration(afterMs)} после разговора</div>
-        )}
-        <ul className="space-y-2">
-            {(crm.items || []).map((item, index) => {
-                const mark = CRM_MARK[String(item.ok ?? null)] || CRM_MARK.null;
-                return (
-                    <li key={index} className="flex items-start gap-2.5 text-[13.5px]">
-                        <span className={`mt-px w-4 shrink-0 text-center font-semibold ${mark.tone}`} aria-hidden="true">
-                            {mark.sign}
-                        </span>
-                        <span className="min-w-0">
-                            <span className="text-slate-800">{item.title}</span>
-                            {item.detail && (
-                                <span className="block break-words text-[12.5px] text-slate-500">{item.detail}</span>
-                            )}
-                        </span>
-                    </li>
-                );
-            })}
-        </ul>
-    </IosSection>
-);
+const CrmWorkCard = ({ api, sessionId, crm: initial, afterMs }) => {
+    /* Оценка CRM (02.12.2026): из 100, категорию и комментарий проверяет модель.
+       Проверка не прошла — её можно повторить отсюда же. */
+    const [crm, setCrm] = useState(initial);
+    const [checking, setChecking] = useState(false);
+    const check = crm.check || null;
+    const retry = () => {
+        setChecking(true);
+        api(`/sessions/${sessionId}/crm/check`, { method: 'POST' })
+            .then((answer) => { if (answer?.crm) setCrm(answer.crm); })
+            .catch(() => {})
+            .finally(() => setChecking(false));
+    };
+    return (
+        <IosSection
+            title="Работа в CRM"
+            right={crm.score != null || crm.total ? (
+                <span className={`text-[13px] font-semibold tabular-nums ${CRM_CLASS[crmTone(crm)]}`}>
+                    {crm.score != null ? `${crm.score} из 100` : fmtCrm(crm)}
+                </span>
+            ) : null}
+        >
+            {afterMs != null && (
+                <div className="text-[12.5px] text-slate-500">Постобработка — {fmtDuration(afterMs)} после разговора</div>
+            )}
+            {(checking || check?.status === 'pending') && (
+                <div className="flex items-center gap-2 text-[13px] text-slate-500">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" /> ИИ проверяет категорию и комментарий…
+                </div>
+            )}
+            {!checking && check?.status === 'error' && (
+                <div className="flex flex-wrap items-center gap-3">
+                    <span className="text-[13px] text-rose-600">
+                        Категорию и комментарий проверить не получилось{check.error ? `: ${check.error}` : ''}.
+                    </span>
+                    <button className={iosBtnSecondary} onClick={retry}>
+                        <RefreshCw className="h-3.5 w-3.5" /> Повторить
+                    </button>
+                </div>
+            )}
+            <ul className="space-y-2">
+                {(crm.items || []).map((item, index) => {
+                    const mark = CRM_MARK[String(item.ok ?? null)] || CRM_MARK.null;
+                    return (
+                        <li key={index} className="flex items-start gap-2.5 text-[13.5px]">
+                            <span className={`mt-px w-4 shrink-0 text-center font-semibold ${mark.tone}`} aria-hidden="true">
+                                {mark.sign}
+                            </span>
+                            <span className="min-w-0">
+                                <span className="text-slate-800">{item.title}</span>
+                                {item.detail && (
+                                    <span className="block break-words text-[12.5px] text-slate-500">{item.detail}</span>
+                                )}
+                            </span>
+                        </li>
+                    );
+                })}
+            </ul>
+            {check?.summary && <p className="text-[13.5px] leading-relaxed text-slate-700">{check.summary}</p>}
+        </IosSection>
+    );
+};
 
 /** Журнал прогонов и разбор одного разговора по звеньям. */
-const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
+const LogTab = ({ api, sessions, loading, detail, onOpen, onBack, onReload }) => {
     if (detail) {
         const { session, turns, events } = detail;
         const crm = session.crm_work || null;
@@ -730,11 +872,15 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                         <Stat label="Длительность" value={fmtDuration(session.duration_ms)} />
                         <Stat label="Реплик" value={session.turns} />
                         <Stat label="Стоимость" value={fmtCost(session.cost_usd)} />
+                        {session.qa?.status === 'done' && session.qa.score != null && (
+                            <Stat label="ИИ-оценка" value={`${session.qa.score}/100`} tone={scoreClass(session.qa.score)} />
+                        )}
                         {session.score != null && (
-                            <Stat label="Балл" value={`${session.score}/100`} tone={scoreClass(session.score)} />
+                            <Stat label="Разбор" value={`${session.score}/100`} tone={scoreClass(session.score)} />
                         )}
                         {crm && (
-                            <Stat label="Работа в CRM" value={fmtCrm(crm)} tone={CRM_CLASS[crmTone(crm)]} />
+                            <Stat label="Работа в CRM" value={crm.score != null ? `${crm.score}/100` : fmtCrm(crm)}
+                                  tone={CRM_CLASS[crmTone(crm)]} />
                         )}
                     </div>
                     <div className="text-[12px] text-slate-400">
@@ -760,7 +906,11 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                                     <tr key={turn.id} className="border-t border-slate-100 align-top">
                                         <td className="py-2 pr-3 text-slate-500">{roleLabel(turn.role)}</td>
                                         <td className="py-2 pr-3 text-slate-800">
-                                            <div className="max-w-[280px]">{turn.text}</div>
+                                            <div className="max-w-[280px]">
+                                                {turn.text || ((turn.kind === 'wait' || turn.kind === 'silence') && (
+                                                    <span className="text-slate-400">молча ждёт</span>
+                                                ))}
+                                            </div>
                                             {fmtLangs(turn.stt?.langs) && (
                                                 <div className="text-[11px] text-slate-400">{fmtLangs(turn.stt.langs)}</div>
                                             )}
@@ -823,9 +973,16 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                     </IosSection>
                 )}
 
+                {session.mode === 'driver' && session.qa && (
+                    <QaSection key={session.id} api={api} sessionId={session.id} initial={session.qa} />
+                )}
+
                 {session.review && <ReviewCard review={session.review} cost={session.cost_breakdown} />}
 
-                {crm && <CrmWorkCard crm={crm} afterMs={afterCallMs(session.finished_at, crm.at)} />}
+                {crm && (
+                    <CrmWorkCard key={session.id} api={api} sessionId={session.id} crm={crm}
+                                 afterMs={afterCallMs(session.finished_at, crm.at)} />
+                )}
             </div>
         );
     }
@@ -845,7 +1002,7 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                 </p>
             ) : (
                 <div className="overflow-x-auto">
-                    <table className="w-full min-w-[860px] text-[13px]">
+                    <table className="w-full min-w-[920px] text-[13px]">
                         <thead>
                             <tr className="text-left text-[10.5px] uppercase tracking-wider text-slate-400">
                                 <th className="py-2 pr-3 font-semibold">Когда</th>
@@ -854,7 +1011,8 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                                 <th className="py-2 pr-3 font-semibold">Сценарий</th>
                                 <th className="py-2 pr-3 font-semibold">Реплик</th>
                                 <th className="py-2 pr-3 font-semibold">Пауза</th>
-                                <th className="py-2 pr-3 font-semibold">Балл</th>
+                                <th className="py-2 pr-3 font-semibold">ИИ-оценка</th>
+                                <th className="py-2 pr-3 font-semibold">Разбор</th>
                                 <th className="py-2 pr-3 font-semibold">CRM</th>
                                 <th className="py-2 font-semibold">Цена</th>
                             </tr>
@@ -885,6 +1043,15 @@ const LogTab = ({ sessions, loading, detail, onOpen, onBack, onReload }) => {
                                     <td className="py-2.5 pr-3 tabular-nums text-slate-500">{item.turns}</td>
                                     <td className={`py-2.5 pr-3 tabular-nums ${PACE_CLASS[paceTone(item.pace_p50)]}`}>
                                         {fmtMs(item.pace_p50)}
+                                    </td>
+                                    <td className={`py-2.5 pr-3 tabular-nums font-semibold ${
+                                        item.qa?.status === 'done' && item.qa.score != null
+                                            ? scoreClass(item.qa.score) : 'text-slate-300'}`}>
+                                        {item.qa?.status === 'done' ? (item.qa.score ?? '—')
+                                            : item.qa?.status === 'pending' ? '…'
+                                                : item.qa?.status === 'error' ? (
+                                                    <span className="text-[11px] font-normal text-rose-600">сбой</span>
+                                                ) : '—'}
                                     </td>
                                     <td className={`py-2.5 pr-3 tabular-nums font-semibold ${
                                         item.score != null ? scoreClass(item.score) : 'text-slate-300'}`}>

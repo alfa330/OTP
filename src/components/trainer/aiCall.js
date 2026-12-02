@@ -46,7 +46,8 @@ export const createAiCall = ({
     const listeners = new Set();
     const st = {
         session: null, link: null, busy: false, pending: null, held: false, micMuted: false,
-        hungUp: false, review: null, reviewWaiters: [], finished: false,
+        hungUp: false, review: null, reviewWaiters: [], finished: false, endedBy: null,
+        saving: null,   // запись «отменённый ответ не прозвучал» — следующий ход ждёт её
     };
 
     const emit = (type, payload = {}) => {
@@ -55,13 +56,13 @@ export const createAiCall = ({
         }
     };
 
-    const speak = async (text, turnId, since) => {
+    const speak = async (text, turnId, since, replyTo = null) => {
         if (!st.link || st.hungUp || !text) return;
         emit('speech', { text, turnId });
         try {
-            const result = await st.link.speak(text, { turnId, since, sessionId: st.session });
+            const result = await st.link.speak(text, { turnId, since, sessionId: st.session, replyTo });
             if (turnId && (result?.voice_to_voice_ms || result?.spoken)) {
-                api(`/turns/${turnId}`, {
+                const saving = api(`/turns/${turnId}`, {
                     method: 'PATCH',
                     body: JSON.stringify({
                         voice_to_voice_ms: result.voice_to_voice_ms ?? undefined,
@@ -70,6 +71,15 @@ export const createAiCall = ({
                         speech_cut: result.spoken?.cut,
                     }),
                 }).catch(() => {});
+                // Ответ не прозвучал, потому что стажёр продолжил фразу: дальше
+                // уйдёт продолжение, и сервер обязан знать, что этот ответ
+                // стажёр не слышал, ДО того, как соберёт историю для модели.
+                // Следующий ход ждёт эту запись (reply), даже если пришёл раньше.
+                if (result.cancelled || result.yielded) {
+                    st.saving = saving;
+                    await saving;
+                    if (st.saving === saving) st.saving = null;
+                }
             }
         } catch (error) {
             onProblem(`озвучка: ${error.message}`);
@@ -80,20 +90,23 @@ export const createAiCall = ({
 
     /* Реплика оператора → ответ водителя. Пока модель думает, сказанное
        дальше копится и уходит следующей репликой, а не теряется. */
-    const reply = async ({ text, metrics, at }) => {
+    const reply = async ({ text, metrics, at, seq = null }) => {
         if (!st.session || st.hungUp || !text) return;
         // На удержании водитель ждёт молча: сказанное в комнату — не ему.
         // С выключенным микрофоном в iCORE Phone — тем более.
         if (st.held || st.micMuted) return;
         if (st.busy) {
+            // seq — номер последней из склеенных реплик: ответ будет на неё.
             st.pending = st.pending
-                ? { text: `${st.pending.text} ${text}`.trim(), at, metrics: mergeMetrics(st.pending.metrics, metrics) }
-                : { text, at, metrics };
+                ? { text: `${st.pending.text} ${text}`.trim(), at, seq,
+                    metrics: mergeMetrics(st.pending.metrics, metrics) }
+                : { text, at, metrics, seq };
             return;
         }
         st.busy = true;
         let answer = null;
         try {
+            if (st.saving) await st.saving;
             answer = await api(`/sessions/${st.session}/turn`, {
                 method: 'POST', body: JSON.stringify({ text, ...(metrics || {}) }),
             });
@@ -102,7 +115,8 @@ export const createAiCall = ({
         } finally {
             st.busy = false;
         }
-        if (answer && !st.hungUp) await speak(answer.text, answer.turn_id, at);
+        // silent — водитель молча ждёт («минутку, сейчас посмотрю»): говорить нечего.
+        if (answer && !answer.silent && !st.hungUp) await speak(answer.text, answer.turn_id, at, seq);
         const waiting = st.pending;
         st.pending = null;
         if (waiting && !st.hungUp) await reply(waiting);
@@ -153,10 +167,12 @@ export const createAiCall = ({
     };
 
     /* Трубку положили: голос гаснет сразу, разбор собирается в фоне — пока
-       стажёр оформляет обращение, он уже будет готов. */
-    const hangup = () => {
+       стажёр оформляет обращение, он уже будет готов. endedBy — кто положил
+       трубку: «ИИ-оценка» учитывает его в критериях о завершении звонка. */
+    const hangup = (endedBy = null) => {
         if (st.hungUp) return;
         st.hungUp = true;
+        st.endedBy = endedBy;
         st.pending = null;
         try { st.link?.stop(); } catch { /* уже остановлен */ }
         st.link = null;
@@ -164,13 +180,19 @@ export const createAiCall = ({
         emit('level', { level: 0 });
         const id = st.session;
         if (!id) { deliver({ review: null, cost: null, review_error: 'разговора не было' }); return; }
-        api(`/sessions/${id}/finish`, { method: 'POST' })
+        api(`/sessions/${id}/finish`, {
+            method: 'POST', body: JSON.stringify(endedBy ? { ended_by: endedBy } : {}),
+        })
             .then((result) => deliver({
                 review: result?.review || null,
                 cost: result?.cost || null,
                 review_error: result?.review_error || null,
+                // ИИ-оценка по шкале отдела считается в фоне: окно разбора
+                // спрашивает её по номеру сессии (GET /sessions/<id>/qa).
+                session_id: id,
+                qa: result?.qa || null,
             }))
-            .catch((error) => deliver({ review: null, cost: null, review_error: error.message }));
+            .catch((error) => deliver({ review: null, cost: null, review_error: error.message, session_id: id }));
     };
 
     /** Разбор — когда стажёр закончил постобработку. */
@@ -196,7 +218,8 @@ export const createAiCall = ({
             else if (type === 'mic') st.micMuted = Boolean(payload.muted);
             else if (type === 'hold') st.held = true;
             else if (type === 'unhold') st.held = false;
-            else if (type === 'end' || type === 'transfer') hangup();
+            else if (type === 'end') hangup(payload.by === 'driver' ? 'client' : 'operator');
+            else if (type === 'transfer') hangup('transfer');
             else if (type === 'finish') finish();
         },
 

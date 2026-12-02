@@ -5398,6 +5398,29 @@
 .wt-windlg__check.is-ok > i { background: #107c10; }
 .wt-windlg__check.is-bad > i { background: #c42b1c; }
 .wt-windlg__check.is-info > i { background: #d1d1d1; color: #424242; }
+/* ИИ-оценка по шкале отдела: недочёт — янтарём, «не применимо» и «ИИ не
+   проверяет» — серым, как сведения без оценки. */
+.wt-windlg__check.is-mid > i { background: #c27c0e; }
+.wt-windlg__check.is-muted > i { background: #d1d1d1; color: #424242; }
+.wt-windlg__check.is-muted b { font-weight: 500; color: var(--win-text-2); }
+.wt-windlg__crit { margin-left: 8px; font-style: normal; font-size: 11.5px; font-weight: 600; color: var(--win-text-2); }
+.wt-windlg__crit.is-hit { color: #9f1c13; }
+/* Вкладки окна разбора: число рядом с названием — балл или «…», пока считается. */
+.wt-windlg__tabs button { display: inline-flex; align-items: baseline; gap: 6px; }
+.wt-windlg__tabs button span { font-size: 12px; font-weight: 600; font-variant-numeric: tabular-nums; opacity: .72; }
+.wt-windlg__wait { display: flex; align-items: flex-start; gap: 10px; }
+.wt-windlg__spinner {
+    flex: 0 0 16px;
+    height: 16px;
+    margin-top: 3px;
+    border: 2px solid rgba(0, 103, 192, .22);
+    border-top-color: var(--win-accent);
+    border-radius: 50%;
+    animation: wt-win-spin .9s linear infinite;
+}
+@keyframes wt-win-spin { to { transform: rotate(360deg); } }
+.wt-windlg__qa-error { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.wt-windlg__qa-error .wt-winbtn { flex: 0 0 auto; min-width: 120px; }
 .wt-windlg__check b { display: block; font-size: 13.5px; font-weight: 600; }
 .wt-windlg__check small { display: block; margin-top: 2px; font-size: 12.5px; line-height: 1.45; color: var(--win-text-2); overflow-wrap: anywhere; }
 

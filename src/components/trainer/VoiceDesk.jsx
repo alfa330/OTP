@@ -7,6 +7,7 @@ import '../wiki/trainers/trainer.css';
 import { createAiCall } from './aiCall';
 import { crmWorkPayload, crmWorkReport, crmWorkScore } from '../wiki/trainers/crmWork.js';
 import { PROFILE_OPTIONS, TEST_SEED, newSeed, seedFor } from './driverProfile';
+import { qaScaleLabel, qaShowsComment, qaVerdict, useTrainerQa } from './trainerQa';
 import { VoiceLink } from './voice';
 
 const TrainerModal = lazyWithRetry(() => import('../wiki/trainers/TrainerPlayer'));
@@ -66,9 +67,9 @@ export const launchFailure = (hasShift, choice, error) => {
 /** «Работа в CRM» звонка — в журнал его сессии (POST /sessions/<id>/crm).
     Окно разбора стажёр закроет, а тренеру результат нужен потом. Сессии нет
     (трубку так и не сняли) или пунктов нет — сохранять не к чему: null. */
-export const saveCrmWork = (api, sessionId, items) => {
+export const saveCrmWork = (api, sessionId, items, world = null) => {
     if (!sessionId || !items || !items.length) return null;
-    return api(`/sessions/${sessionId}/crm`, { method: 'POST', body: JSON.stringify(crmWorkPayload(items)) });
+    return api(`/sessions/${sessionId}/crm`, { method: 'POST', body: JSON.stringify(crmWorkPayload(items, world)) });
 };
 
 const scoreTone = (score) => (score >= 80 ? 'is-good' : score >= 50 ? 'is-mid' : 'is-low');
@@ -139,14 +140,39 @@ const DriverPicker = ({ scenarios, onPick, onCancel, busy, profile, onProfile })
     );
 };
 
-/** «Работа в CRM» — что сделано в учебной CRM за звонок (crmWork.js). */
-const CrmWork = ({ items }) => {
-    if (!items || !items.length) return null;
-    const score = crmWorkScore(items);
+/** «Работа в CRM» — что сделано в учебной CRM за звонок (crmWork.js). Во вкладке
+    окна разбора заголовок не нужен: его уже назвала вкладка.
+
+    view — ответ сервера (voice_trainer/crm_check.view): оценка из 100 и пункты
+    с вердиктами модели по категории, комментарию и запросу в Яндекс. Пока его
+    нет (сервер проверяет), видны пункты браузера и строка «проверяем». */
+const CrmWork = ({ items, titled = true, view = null, checking = false, onRetry = null }) => {
+    const shown = view?.items?.length ? view.items : items;
+    if (!shown || !shown.length) return null;
+    const score = crmWorkScore(shown);
+    const check = view?.check || null;
     return (
         <div className="wt-windlg__crm">
-            <b>Работа в CRM {score.total ? <span>{score.done} из {score.total}</span> : null}</b>
-            {items.map((item, index) => (
+            {titled ? <b>Работа в CRM {score.total ? <span>{score.done} из {score.total}</span> : null}</b> : null}
+            {view?.score != null ? (
+                <div className="wt-windlg__score">
+                    <b className={scoreTone(view.score)}>{view.score}</b>
+                    <span>из 100 · насколько верно оформлено в CRM</span>
+                </div>
+            ) : null}
+            {checking || check?.status === 'pending' ? (
+                <p className="wt-windlg__text wt-windlg__wait">
+                    <span className="wt-windlg__spinner" aria-hidden="true" />
+                    ИИ проверяет категорию и комментарий обращения…
+                </p>
+            ) : null}
+            {check?.status === 'error' ? (
+                <div className="wt-windlg__qa-error">
+                    <p className="wt-windlg__text">Категорию и комментарий проверить не получилось{check.error ? `: ${check.error}` : ''}.</p>
+                    {onRetry ? <button type="button" className="wt-winbtn" onClick={onRetry}>Повторить</button> : null}
+                </div>
+            ) : null}
+            {shown.map((item, index) => (
                 <div key={index} className={`wt-windlg__check ${item.ok === true ? 'is-ok' : item.ok === false ? 'is-bad' : 'is-info'}`}>
                     <i aria-hidden="true">{item.ok === true ? '✓' : item.ok === false ? '✕' : '•'}</i>
                     <span>
@@ -155,13 +181,91 @@ const CrmWork = ({ items }) => {
                     </span>
                 </div>
             ))}
+            {check?.summary ? <p className="wt-windlg__text">{check.summary}</p> : null}
         </div>
     );
 };
 
-/** «Разбор звонка» — оценка ИИ по критериям сценария и работа в CRM. */
-const ReviewDialog = ({ title, result, crm = null, onNext, onExit }) => {
+/** ИИ-оценка звонка по шкале отдела — та, что поставила бы «ИИ-оценка» на линии.
+    Считается в фоне: пока её нет, окно говорит, что она в работе. */
+export const QaPanel = ({ qa, onRetry }) => {
+    if (qa.status === 'pending') {
+        return (
+            <p className="wt-windlg__text wt-windlg__wait">
+                <span className="wt-windlg__spinner" aria-hidden="true" />
+                ИИ оценивает звонок по шкале отдела — обычно до двух минут. Окно можно закрыть:
+                оценка останется в «Журнале» тренажёра.
+            </p>
+        );
+    }
+    if (qa.status === 'error') {
+        return (
+            <div className="wt-windlg__qa-error">
+                <p className="wt-windlg__text">Оценка не получилась{qa.error ? `: ${qa.error}` : ''}.</p>
+                <button type="button" className="wt-winbtn" onClick={onRetry}>Повторить</button>
+            </div>
+        );
+    }
+    return (
+        <>
+            <div className="wt-windlg__score">
+                <b className={qa.score == null ? '' : scoreTone(qa.score)}>{qa.score ?? '—'}</b>
+                <span>из 100 · {qaScaleLabel(qa)}</span>
+            </div>
+            {qa.score == null ? (
+                <p className="wt-windlg__text">Оценка неполная: ИИ не вернул вердикт по части критериев.</p>
+            ) : null}
+            <div className="wt-windlg__criteria">
+                {(qa.criteria || []).map((item) => {
+                    const mark = qaVerdict(item.verdict);
+                    return (
+                        <div key={item.idx} className={`wt-windlg__check is-${mark.tone}`}>
+                            <i aria-hidden="true">{mark.sign}</i>
+                            <span>
+                                <b>
+                                    {item.name}
+                                    {item.critical ? (
+                                        <em className={`wt-windlg__crit${item.verdict === 'Incorrect' ? ' is-hit' : ''}`}>
+                                            критический
+                                        </em>
+                                    ) : null}
+                                </b>
+                                {qaShowsComment(item) ? <small>{item.comment}</small>
+                                    : mark.tone === 'muted' ? <small>{mark.label}</small> : null}
+                            </span>
+                        </div>
+                    );
+                })}
+            </div>
+            {qa.overall ? <p className="wt-windlg__text">{qa.overall}</p> : null}
+        </>
+    );
+};
+
+/** Подпись вкладки: число рядом с названием — сразу видно, куда смотреть. */
+const tabNote = (key, { qa, review, crmScore, crmView, crmChecking }) => {
+    if (key === 'qa') return qa?.status === 'done' ? (qa.score ?? '—') : qa?.status === 'pending' ? '…' : '';
+    if (key === 'review') return review ? review.score : '';
+    if (crmView?.score != null) return crmView.score;
+    if (crmChecking || crmView?.check?.status === 'pending') return '…';
+    return crmScore ? `${crmScore.done}/${crmScore.total}` : '';
+};
+
+/** «Разбор звонка»: ИИ-оценка по шкале отдела, разбор по сценарию и работа в CRM —
+    вкладками, чтобы окно не вырастало в простыню. */
+const ReviewDialog = ({
+    api, title, result, crm = null, crmView = null, crmChecking = false, onCrmRetry = null, onNext, onExit,
+}) => {
     const review = result?.review;
+    const { qa, retry } = useTrainerQa(api, result?.session_id || null, result?.qa || null);
+    const crmScore = crm && crm.length ? crmWorkScore(crm) : null;
+    const tabs = [
+        qa ? { key: 'qa', label: 'ИИ-оценка' } : null,
+        { key: 'review', label: 'Разбор' },
+        crmScore?.total ? { key: 'crm', label: 'Работа в CRM' } : null,
+    ].filter(Boolean);
+    const [picked, setPicked] = useState('qa');
+    const tab = tabs.some((item) => item.key === picked) ? picked : tabs[0].key;
     return (
         <WinDialog
             title="Разбор звонка"
@@ -174,10 +278,24 @@ const ReviewDialog = ({ title, result, crm = null, onNext, onExit }) => {
             )}
         >
             <p className="wt-windlg__text">{title}</p>
-            {review ? (
+            {tabs.length > 1 ? (
+                <div className="wt-windlg__seg-row wt-windlg__tabs" role="tablist" aria-label="Разбор звонка">
+                    {tabs.map((item) => {
+                        const note = tabNote(item.key, { qa, review, crmScore, crmView, crmChecking });
+                        return (
+                            <button key={item.key} type="button" role="tab" aria-selected={tab === item.key}
+                                className={tab === item.key ? 'is-on' : ''} onClick={() => setPicked(item.key)}>
+                                {item.label}{note !== '' ? <span>{note}</span> : null}
+                            </button>
+                        );
+                    })}
+                </div>
+            ) : null}
+            {tab === 'qa' && qa ? <QaPanel qa={qa} onRetry={retry} /> : null}
+            {tab === 'review' ? (review ? (
                 <>
                     <div className="wt-windlg__score">
-                        <b className={scoreTone(review.score)}>{review.score}</b><span>из 100</span>
+                        <b className={scoreTone(review.score)}>{review.score}</b><span>из 100 · по сценарию звонка</span>
                     </div>
                     <div className="wt-windlg__criteria">
                         {(review.criteria || []).map((item, index) => (
@@ -202,8 +320,13 @@ const ReviewDialog = ({ title, result, crm = null, onNext, onExit }) => {
                 <p className="wt-windlg__text">
                     Разбора нет{result?.review_error ? `: ${result.review_error}` : ''}.
                 </p>
-            )}
-            <CrmWork items={crm} />
+            )) : null}
+            {tab === 'crm' ? (
+                <CrmWork items={crm} titled={false} view={crmView} checking={crmChecking} onRetry={onCrmRetry} />
+            ) : null}
+            {/* Работа в CRM без оценённых пунктов (только сведения) вкладки не
+                получает — но и пропасть не должна. */}
+            {!crmScore?.total && tab === 'review' ? <CrmWork items={crm} /> : null}
         </WinDialog>
     );
 };
@@ -247,7 +370,9 @@ export default function VoiceDesk({
     // иначе экран пуст, а повторное «Начать смену» в разделе ничего не меняет.
     const [failed, setFailed] = useState(null);     // { choice, text }
     // «Работа в CRM» после «Завершить постобработку» — по миру попытки.
-    const [crmWork, setCrmWork] = useState(null);   // { nonce, items }
+    // { nonce, items, session, view, checking }: view — оценка CRM от сервера
+    // (из 100, с проверкой категории и комментария моделью), checking — ждём её.
+    const [crmWork, setCrmWork] = useState(null);
     const [busy, setBusy] = useState(false);
     const shiftRef = useRef(null);
     shiftRef.current = shift;
@@ -336,11 +461,19 @@ export default function VoiceDesk({
                         extraCases={shift.extraCases}
                         onFinished={(world) => {
                             const items = world ? crmWorkReport(world) : [];
-                            setCrmWork({ nonce: shift.nonce, items });
-                            const saving = saveCrmWork(api, shift.call.state.session, items);
+                            const { nonce } = shift;
+                            const session = shift.call.state.session;
+                            const saving = saveCrmWork(api, session, items, world);
+                            setCrmWork({ nonce, items, session, view: null, checking: Boolean(saving) });
                             if (saving) {
-                                saving.catch((error) => setProblem(
-                                    `«Работа в CRM» не сохранилась в журнал: ${error.message}`));
+                                const settle = (patch) => setCrmWork((prev) => (
+                                    prev && prev.nonce === nonce ? { ...prev, ...patch, checking: false } : prev));
+                                saving
+                                    .then((answer) => settle({ view: answer?.crm || null }))
+                                    .catch((error) => {
+                                        settle({});
+                                        setProblem(`«Работа в CRM» не сохранилась в журнал: ${error.message}`);
+                                    });
                             }
                         }}
                         onClose={exit}
@@ -367,8 +500,19 @@ export default function VoiceDesk({
                         <DriverPicker scenarios={scenarios} busy={busy} onPick={(choice) => launch(choice, profile)}
                             profile={profile} onProfile={setProfile} onCancel={() => setPicking(false)} />
                     ) : review ? (
-                        <ReviewDialog title={review.title} result={review.result}
+                        <ReviewDialog api={api} title={review.title} result={review.result}
                             crm={crmWork && shift && crmWork.nonce === shift.nonce ? crmWork.items : null}
+                            crmView={crmWork && shift && crmWork.nonce === shift.nonce ? crmWork.view : null}
+                            crmChecking={Boolean(crmWork && shift && crmWork.nonce === shift.nonce && crmWork.checking)}
+                            onCrmRetry={crmWork?.session ? () => {
+                                const { nonce, session } = crmWork;
+                                setCrmWork((prev) => (prev && prev.nonce === nonce ? { ...prev, checking: true } : prev));
+                                api(`/sessions/${session}/crm/check`, { method: 'POST' })
+                                    .then((answer) => setCrmWork((prev) => (prev && prev.nonce === nonce
+                                        ? { ...prev, view: answer?.crm || prev.view, checking: false } : prev)))
+                                    .catch(() => setCrmWork((prev) => (prev && prev.nonce === nonce
+                                        ? { ...prev, checking: false } : prev)));
+                            } : null}
                             onNext={() => { setReview(null); setPicking(true); }} onExit={exit} />
                     ) : null}
                     {problem ? (

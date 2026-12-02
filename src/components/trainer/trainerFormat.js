@@ -129,6 +129,13 @@ export const applySpeech = (turns = [], type, payload = {}) => {
             barge_in: true,
             spoken: { ms: payload.spoken_ms, chars: payload.spoken_chars, cut: true },
         }),
+        // Собеседник уступил: человек продолжил фразу раньше, чем тот ответил.
+        // Ответ не прозвучал (или успел первое слово) — остальное зачёркнуто.
+        yield: () => ({
+            yielded: true,
+            shown: payload.text ?? '',
+            spoken: { ms: payload.spoken_ms, chars: payload.spoken_chars, cut: true },
+        }),
     }[type];
     if (!patch) return turns;
     const next = patch();
@@ -161,13 +168,30 @@ export const mergeMetrics = (first = {}, second = {}) => ({
 });
 
 /** «Работа в CRM» звонка для журнала: «4 из 6»; не оформлял — прочерк. */
-export const fmtCrm = (crm) => (crm && crm.total ? `${crm.done} из ${crm.total}` : '—');
+/* Где проверка оформления моделью: в строке журнала — строка статуса, в
+   разборе — объект { status, … } (voice_trainer/crm_check.view). */
+const crmCheckStatus = (crm) => (typeof crm?.check === 'string' ? crm.check : crm?.check?.status) || null;
+
+/**
+ * «Работа в CRM» одним значением: оценка из 100 (с 02.12.2026 — насколько верно
+ * оформлено, категорию и комментарий проверяет модель), «…» — пока проверяется,
+ * у старых записей — «N из M».
+ */
+export const fmtCrm = (crm) => {
+    if (crm && crm.score != null) return String(crm.score);
+    if (crm && crmCheckStatus(crm) === 'pending') return '…';
+    return crm && crm.total ? `${crm.done} из ${crm.total}` : '—';
+};
 
 /**
  * Тон «Работы в CRM». Всё сделано — нейтрально (красим только то, что требует
  * внимания), половина и больше — жёлтый, меньше половины — красный.
  */
 export const crmTone = (crm) => {
+    if (crm && crm.score != null) {
+        if (crm.score >= 100) return 'plain';
+        return crm.score >= 50 ? 'warn' : 'bad';
+    }
     if (!crm || !crm.total) return 'muted';
     if (crm.done >= crm.total) return 'plain';
     return crm.done * 2 >= crm.total ? 'warn' : 'bad';
