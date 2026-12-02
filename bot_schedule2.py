@@ -9472,6 +9472,69 @@ def api_wazzup_analytics():
         return jsonify({"error": str(error)}), 500
 
 
+@app.route('/api/syntony/op_analytics', methods=['GET', 'OPTIONS'])
+@require_api_key
+def api_syntony_op_analytics():
+    """«Аналитика» в «Чатах Syntony» (IC-3, 02.12.2026): показатели менеджеров ОП по переписке
+    Syntony — те же, что у «Аналитики» «Чатов ОП», плюс отработанные часы и чаты в час.
+
+    Круг — тот же, что у «Аналитики» «Чатов ОП» (владелец 02.12.2026: «доступы пусть будут как и
+    были с аналитикой в чатах ОП»), поэтому и гард тот же. Направления — те же группы, что там
+    (_wazzup_direction_groups). Правила и источники — syntony_chats/op_analytics.py."""
+    if request.method == 'OPTIONS':
+        return _build_cors_preflight_response()
+    _, err = _verifier_chats_guard()
+    if err:
+        return err
+    try:
+        raw_from = _wazzup_analytics_date(request.args.get('from'))
+        raw_to = _wazzup_analytics_date(request.args.get('to'))
+    except ValueError:
+        return jsonify({"error": "from/to must be YYYY-MM-DD"}), 400
+    date_from = dt_date.fromisoformat(raw_from) if raw_from else None
+    date_to = dt_date.fromisoformat(raw_to) if raw_to else None
+    if date_from and date_to and date_to < date_from:
+        date_from, date_to = date_to, date_from
+    try:
+        from syntony_chats import op_analytics as syntony_op_analytics
+        from syntony_chats import verifiers as syntony_verifiers
+
+        today = datetime.now(syntony_op_analytics.LOCAL_TZ).date()
+        with db._get_cursor() as cursor:
+            cursor.execute('SELECT min(created_at) FROM syntony_chat_messages')
+            row = cursor.fetchone()
+            earliest = row[0] if row else None
+            not_before = syntony_verifiers.first_day()
+            window = syntony_op_analytics.period(date_from, date_to, today=today, earliest=earliest,
+                                                 not_before=not_before)
+            events, people, hours = [], {}, {}
+            if window is not None:
+                events = syntony_op_analytics.load_events(
+                    cursor, start=window[2], end=window[3], channels=syntony_verifiers.channel_ids(),
+                    is_test_sql=_op_chat_test_is_test_sql)
+                people = syntony_op_analytics.load_people(cursor, AI_QA_OP_DEPARTMENT_ID)
+        resolve = syntony_op_analytics.make_resolver(people, _op_chat_syntony_matcher)
+        rows = syntony_op_analytics.compute(events, resolve)
+        user_ids = [key[1] for key in rows if key[0] == 'u']
+        if window is not None and user_ids:
+            with db._get_cursor() as cursor:
+                hours = syntony_op_analytics.load_hours(cursor, user_ids, window[0], window[1])
+        items, summary, groups = syntony_op_analytics.report(
+            rows, people, hours, group_key=_wazzup_group_key, group_label=_wazzup_group_label,
+            direction_groups=_wazzup_direction_groups)
+        covered = syntony_op_analytics.data_start(earliest, not_before)
+        return jsonify({
+            "status": "success", "items": items, "summary": summary, "groups": groups,
+            "from": window[0].isoformat() if window else raw_from,
+            "to": window[1].isoformat() if window else raw_to,
+            "dataFrom": covered.isoformat() if covered else None,
+            "clamped": bool(window and window[4]),
+        }), 200
+    except Exception as error:
+        logging.exception("syntony op analytics failed")
+        return jsonify({"error": str(error)}), 500
+
+
 # ── Wazzup «Поток»: забор переписки внутренним API окна чатов ────────────────
 # Вебхук этого аккаунта занят другой системой, а история пользовательскому API
 # недоступна — сообщения тянет wazzup/potok_sync.py: раз в 10 минут по
@@ -58291,8 +58354,9 @@ except Exception:
     logging.exception("Активность операторов: Blueprint НЕ подключён")
 
 # --- «Отчёт по сменам» · «Чат» (SALES-1, #424): смены верификаторов в том же окне табло ОП -------
-# Смены — кнопка смены «Чатов ОП» (wazzup/shift.py), чаты — переписка Wazzup по правилам «Табло ОП ·
-# Чат». Права — те же, что у отчёта линии: guard табло плюс поимённый список.
+# Смены — кнопка смены «Чатов ОП» (wazzup/shift.py), чаты — по правилам «Табло ОП · Чат»: с 17.11.2026
+# переписка Syntony (те же номера и то же сопоставление авторов, что у табло; IC-3, владелец 02.12.2026),
+# раньше — Wazzup. Права — те же, что у отчёта линии: guard табло плюс поимённый список.
 try:
     from op_wallboard import activity_routes as op_activity_routes  # noqa: E402
     from op_wallboard import chat_shifts as op_chat_shifts  # noqa: E402
@@ -58305,8 +58369,9 @@ try:
         build_cors_preflight_response=_build_cors_preflight_response,
         guard=op_activity_routes.make_activity_guard(_op_wallboard_guard),
         # Дни, за которые нет переписки или уже нет статусов, дали бы смены с нулями: граница —
-        # меньший из двух сроков хранения.
+        # меньший из двух сроков хранения (у Syntony свой, 30 суток, — его отчёт сверяет сам).
         retention_days=min(op_chat_shifts.RETENTION_DAYS, _OP_CHAT_SHIFTS_STATUS_DAYS),
+        syntony={'matcher': _op_chat_syntony_matcher, 'is_test_sql': _op_chat_test_is_test_sql},
     ))
     logging.info("Отчёт по сменам · чат: Blueprint подключён на /api/op_wallboard/chat_shifts")
 except Exception:

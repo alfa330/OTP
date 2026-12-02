@@ -219,9 +219,14 @@ def load_window(cursor, *, since, until, channels, is_test_sql=None):
     is_test = is_test_sql('c.contact_phone') if is_test_sql else 'FALSE'
     cursor.execute(_WINDOW_SQL.format(is_test=is_test),
                    {'start': _aware(since), 'end': _aware(until), 'channels': sorted(channels)})
+    return _window(cursor.fetchall())
+
+
+def _window(rows):
+    """Строки запроса окна (_WINDOW_SQL и его выборки) → Window."""
     window = Window()
     for (message_id, channel_id, chat_key, direction, sender_type, author_name, delete_scope,
-         created_at, conversation_id, handoff_at, closed_at) in cursor.fetchall():
+         created_at, conversation_id, handoff_at, closed_at) in rows:
         at = _local(created_at)
         if at is None:
             continue
@@ -233,6 +238,63 @@ def load_window(cursor, *, since, until, channels, is_test_sql=None):
             window.conversations[conversation_id] = (
                 channel_id, chat_key, _local(rules.parse_time(handoff_at)), _local(closed_at))
     return window
+
+
+# Кто отвечал клиентам на номерах верификаторов за окно — имена авторов Syntony (их сопоставляет с
+# сотрудниками вызывающий), и окно только тех чатов, где писал кто-то из названных: «Отчёту по
+# сменам» (op_wallboard/chat_shifts_routes.py) за месяц не нужна переписка, где верификаторов не
+# было, — без неё в память едет в разы меньше строк (так же он читал Wazzup).
+_AUTHORS_SQL = """
+    SELECT DISTINCT m.author_name
+      FROM syntony_chat_messages m
+      JOIN syntony_chat_conversations c ON c.id = m.conversation_id
+     WHERE m.created_at >= %(start)s AND m.created_at < %(end)s
+       AND c.channel_id = ANY(%(channels)s)
+       AND m.direction = 'outbound' AND m.sender_type = 'human'
+       AND m.author_name IS NOT NULL
+       AND m.delete_scope IS DISTINCT FROM 'unsent'
+"""
+
+_AUTHORS_WINDOW_SQL = """
+    WITH chats AS (
+        SELECT DISTINCT c.channel_id, COALESCE(NULLIF(c.contact_id, ''), c.id) AS chat_key
+          FROM syntony_chat_messages m
+          JOIN syntony_chat_conversations c ON c.id = m.conversation_id
+         WHERE m.created_at >= %(start)s AND m.created_at < %(end)s
+           AND c.channel_id = ANY(%(channels)s)
+           AND m.direction = 'outbound' AND m.sender_type = 'human'
+           AND m.author_name = ANY(%(authors)s)
+           AND m.delete_scope IS DISTINCT FROM 'unsent'
+    )
+    SELECT m.id, c.channel_id, COALESCE(NULLIF(c.contact_id, ''), c.id), m.direction,
+           m.sender_type, m.author_name, m.delete_scope, m.created_at,
+           c.id, c.handoff ->> 'requestedAt', c.closed_at
+      FROM syntony_chat_messages m
+      JOIN syntony_chat_conversations c ON c.id = m.conversation_id
+      JOIN chats ch ON ch.channel_id = c.channel_id
+                   AND ch.chat_key = COALESCE(NULLIF(c.contact_id, ''), c.id)
+     WHERE m.created_at >= %(start)s AND m.created_at < %(end)s
+       AND c.channel_id = ANY(%(channels)s)
+       AND NOT {is_test}
+"""
+
+
+def load_authors(cursor, *, since, until, channels):
+    """Имена авторов ответов сотрудников на этих номерах за [since, until) — наивное время Алматы."""
+    cursor.execute(_AUTHORS_SQL, {'start': _aware(since), 'end': _aware(until), 'channels': sorted(channels)})
+    return sorted({row[0] for row in cursor.fetchall() if row[0]})
+
+
+def load_window_of_authors(cursor, *, since, until, channels, authors, is_test_sql=None):
+    """Окно load_window, но только чатов, где за [since, until) писал кто-то из authors."""
+    authors = sorted({name for name in authors or () if name})
+    if not authors:
+        return Window()
+    is_test = is_test_sql('c.contact_phone') if is_test_sql else 'FALSE'
+    cursor.execute(_AUTHORS_WINDOW_SQL.format(is_test=is_test),
+                   {'start': _aware(since), 'end': _aware(until), 'channels': sorted(channels),
+                    'authors': authors})
+    return _window(cursor.fetchall())
 
 
 _REPLIES_SQL = """

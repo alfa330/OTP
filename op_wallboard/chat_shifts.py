@@ -10,8 +10,14 @@
     раздела лежат в `operator_status_events` с меткой `wzws-` в client_event_id. События iCORE Phone
     тех же людей (двое верификаторов работают и на линии) — работа на линии, в смену чата они не
     идут; нужен только их выход (см. «Смена»);
-  * чаты — переписка аккаунта «op» в `wazzup_messages`: первый ответ — по правилам раздела «Чаты ОП»
-    (решение владельца 17.11.2026), что такое ответ, рассылка и бот — по правилам табло (chat.py).
+  * чаты — с 17.11.2026 переписка Syntony на номерах верификаторов (те же номера, что у «Табло ОП ·
+    Чат», syntony_chats/verifiers.py; задача IC-3, владелец 02.12.2026: «подправь»), раньше — аккаунт
+    «op» в `wazzup_messages`. Первый ответ — по правилам раздела «Чаты ОП» (решение владельца
+    17.11.2026), что такое ответ, рассылка и бот — по правилам табло (chat.py). У Syntony клиенту
+    отвечает и ИИ — правила табло 26.11.2026: ответ ИИ закрывает ожидание и ничей, передача человеку
+    открывает ожидание заново (`first_reply_days`); сотрудником ИИ не считается и разговор не
+    «заканчивает» (`processing_intervals`). Кнопки «Ответ не нужен» у Syntony нет — её журнал есть
+    только у дней Wazzup.
 
 Модуль чистый: ни базы, ни Flask. Чтение — `chat_shifts_routes.py`, проверка —
 tests/test_op_chat_shifts.py.
@@ -447,15 +453,20 @@ def _lead_start(items, position, lead_max):
     return max(items[previous]['at'], message['at'] - lead_max)
 
 
+# Не сотрудники: реплика клиента, ответ ИИ Syntony и момент передачи чата человеку — ни ленты
+# обработки, ни «разговор закончил он» им не положено.
+_NOT_STAFF = frozenset({chat_mod.KIND_CLIENT, chat_mod.KIND_AI, chat_mod.KIND_HANDOFF})
+
+
 def _stretch(items, lo, hi, chat, out, closers, lead_max):
     """Кусок переписки items[lo:hi] без пауз дольше порога: каждому верификатору одна лента — от
     подводки к его первому сообщению до последнего; последнее сообщение сотрудника в куске —
-    «закрывающее» (`closers`): разговор закончил его автор."""
+    «закрывающее» (`closers`): разговор закончил его автор. ИИ сотрудником не считается."""
     spans = {}
     last_staff = None
     for position in range(lo, hi):
         message = items[position]
-        if message['kind'] == chat_mod.KIND_CLIENT:
+        if message['kind'] in _NOT_STAFF:
             continue
         last_staff = message
         if message['kind'] != chat_mod.KIND_VERIFIER or message['user_id'] is None:
@@ -625,18 +636,31 @@ def _plural(n, one, few, many):
     return many
 
 
+# Порядок в одну и ту же миллисекунду: клиент раньше ответа, передача раньше «передаю оператору» ИИ.
+_REPLY_ORDER = {'client': 0, 'handoff': 1, 'ai': 2, 'out': 3}
+
+
 def _tap_first_reply_days(rows, days):
     """Пропускает строки дальше как есть и попутно собирает в `days` по каждому чату за каждый
-    календарный день: первое сообщение клиента и все исходящие, кроме ботов (см. first_reply_days)."""
+    календарный день его события: реплики клиента, исходящие (кроме ботов), а у Syntony — ответы ИИ и
+    передачи человеку (см. first_reply_days)."""
     for row in rows or ():
         at = row.get('at')
         if at is not None:
-            entry = days.setdefault((row.get('channel_id'), row.get('chat_id'), at.date()), [None, []])
-            if not row.get('is_echo'):
-                if entry[0] is None or at < entry[0]:
-                    entry[0] = at
-            elif not row.get('is_bot'):
-                entry[1].append((at, str(row.get('message_id') or ''), row.get('user_id')))
+            if row.get('is_handoff'):
+                kind = 'handoff'
+            elif not row.get('is_echo'):
+                kind = 'client'
+            elif row.get('is_ai'):
+                kind = 'ai'
+            elif row.get('is_bot'):
+                kind = None
+            else:
+                kind = 'out'
+            if kind is not None:
+                days.setdefault((row.get('channel_id'), row.get('chat_id'), at.date()), []).append(
+                    (at, _REPLY_ORDER[kind], str(row.get('message_id') or ''), kind, row.get('user_id'),
+                     row.get('conversation_id')))
         yield row
 
 
@@ -652,18 +676,43 @@ def first_reply_days(days, verifiers):
       * к смене ответ относит build_report — по времени ответа.
 
     Клиент, написавший вечером, а получивший ответ после полуночи, первого ответа не даёт (в новом
-    дне от него нет сообщения) — так же, как в разделе за один день."""
+    дне от него нет сообщения) — так же, как в разделе за один день.
+
+    ИИ Syntony (с 17.11.2026; правила «Табло ОП · Чат» и «Аналитики» «Чатов Syntony»): ответ ИИ
+    закрывает ожидание и ничей — первый ответ считается от следующей реплики клиента; ИИ передал
+    чат человеку — ожидание с момента передачи, и ответ ИИ после неё («передаю оператору») его уже
+    не закрывает; новый диалог Syntony того же водителя ИИ ведёт заново. У строк Wazzup ни ИИ, ни
+    передач нет, и правило то же, что было: первое исходящее после первой реплики клиента за день."""
     out = defaultdict(list)
-    for client_at, outgoing in days.values():
-        if client_at is None:
-            continue
-        after = [item for item in outgoing if item[0] > client_at]
-        if not after:
-            continue
-        at, _message_id, user_id = min(after, key=lambda item: (item[0], item[1]))
-        if user_id is None or int(user_id) not in verifiers:
-            continue
-        out[int(user_id)].append((_second(at), (at - client_at).total_seconds()))
+    for events in days.values():
+        events.sort(key=lambda item: item[:3])
+        pending = None        # с какого момента клиент ждёт ответа человека
+        awaiting = False      # ИИ передал чат человеку
+        conversation = None
+        for at, _order, _message_id, kind, user_id, conversation_id in events:
+            if conversation_id is not None and conversation_id != conversation:
+                if conversation is not None:
+                    awaiting = False
+                conversation = conversation_id
+            if kind == 'client':
+                if pending is None:
+                    pending = at
+                continue
+            if kind == 'handoff':
+                awaiting, pending = True, at
+                continue
+            if kind == 'ai':
+                if not awaiting:
+                    pending = None
+                continue
+            # Исходящее человека, рассылка или эхо без автора: первое после начала ожидания — первый
+            # ответ чата за день (засчитан, если ответил верификатор); раньше — ответом не было.
+            if pending is None or at <= pending:
+                awaiting = False
+                continue
+            if user_id is not None and int(user_id) in verifiers:
+                out[int(user_id)].append((_second(at), (at - pending).total_seconds()))
+            break
     return out
 
 

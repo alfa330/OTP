@@ -146,6 +146,44 @@ def test_window_keys_handoff_closing_and_bounds(db):
     assert [row['message_id'] for row in rows if row.get('is_handoff')] == ['handoff-cv2']
 
 
+def test_window_of_authors_for_the_shift_report(db):
+    """«Отчёт по сменам · Чат» (IC-3): авторы ответов на номерах верификаторов и окно только тех чатов,
+    где писал кто-то из названных, — целиком, с репликами клиента, ИИ и передачей."""
+    with db._get_cursor() as cur:
+        _conversation(cur, 'w1', VER, 'driver-1', _local(9), handoff=_local(9, 4))
+        _conversation(cur, 'w2', VER, 'driver-2', _local(10))                        # писал не верификатор
+        _conversation(cur, 'w3', SZOV, 'driver-3', _local(10))                       # номер СЗоВ
+        _conversation(cur, 'w4', VER, 'driver-4', _local(10), phone=TEST_PHONE)     # тестовый номер
+        _conversation(cur, 'w5', VER, 'driver-1', _local(11))                        # тот же водитель
+        _message(cur, 'x1', 'w1', 'inbound', 'contact', _local(9))
+        _message(cur, 'x2', 'w1', 'outbound', 'ai', _local(9, 1))
+        _message(cur, 'x3', 'w1', 'outbound', 'human', _local(9, 6), 'Тлеукабыл Асем')
+        _message(cur, 'x4', 'w2', 'inbound', 'contact', _local(10))
+        _message(cur, 'x5', 'w2', 'outbound', 'human', _local(10, 1), 'Чужой Автор')
+        _message(cur, 'x6', 'w3', 'outbound', 'human', _local(10, 1), 'Нұрлан Бекет')
+        _message(cur, 'x7', 'w4', 'outbound', 'human', _local(10, 1), 'Тлеукабыл Асем')
+        _message(cur, 'x8', 'w5', 'inbound', 'contact', _local(11))
+        _message(cur, 'x9', 'w1', 'outbound', 'human', _local(9, 7), 'Нұрлан Бекет', deleted='unsent')
+    since, until = _local(0).replace(tzinfo=None), _local(12).replace(tzinfo=None)
+    with db._get_cursor() as cur:
+        authors = verifiers.load_authors(cur, since=since, until=until, channels=verifiers.VERIFIER_CHANNEL_IDS)
+        window = verifiers.load_window_of_authors(cur, since=since, until=until,
+                                                  channels=verifiers.VERIFIER_CHANNEL_IDS,
+                                                  authors=['Тлеукабыл Асем'], is_test_sql=_is_test)
+        empty = verifiers.load_window_of_authors(cur, since=since, until=until,
+                                                 channels=verifiers.VERIFIER_CHANNEL_IDS, authors=[])
+    # Номер СЗоВ и не ушедшее сообщение — не авторы; тестовый номер в авторах есть, в окне — нет.
+    assert authors == ['Тлеукабыл Асем', 'Чужой Автор']
+    # Чат водителя 1 целиком — оба его диалога; чат, где писал только чужой, и тестовый — нет.
+    assert sorted(row[0] for row in window.messages) == ['x1', 'x2', 'x3', 'x8', 'x9']
+    assert {row[2] for row in window.messages} == {'driver-1'}
+    assert window.conversations['w1'][2] == datetime(2026, 11, 25, 9, 4)
+    assert empty.messages == [] and empty.conversations == {}
+    rows = verifiers.build_rows(window, AUTHORS.get, since=since, until=until)
+    assert [row['message_id'] for row in rows if row.get('is_handoff')] == ['handoff-w1']
+    assert [row['user_id'] for row in rows if row.get('is_echo') and not row.get('is_ai')] == [501]
+
+
 def test_replies_are_the_whole_network(db):
     with db._get_cursor() as cur:
         _conversation(cur, 'cv1', SZOV, 'driver-2', _local(10))

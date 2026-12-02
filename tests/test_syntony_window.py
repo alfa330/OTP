@@ -796,9 +796,15 @@ class WiringTests(unittest.TestCase):
         self.assertIn("|| view === 'syntony_chats' || view === 'syntony_leads'\n", app.replace('\r\n', '\n'))
         # Замок — всем, кому портал выдаёт QR; двойник syntony_window/access.py: requires_qr.
         self.assertIn('const syntonyLocked = sensitiveQrAvailableFor(user) && !sensitiveAccess.granted;', app)
-        # Человека без доступа ссылка на раздел не оставляет на пустом экране.
-        self.assertIn("if ((view === 'syntony_chats' || view === 'syntony_leads') && !canAccessSyntonySection) {", app)
-        self.assertIn("if ((view === 'syntony_chats' || view === 'syntony_leads') && canAccessSyntonySection) return;", app)
+        # Человека без доступа ссылка на раздел не оставляет на пустом экране. «Чаты Syntony» открыты
+        # и кругу «Аналитики» «Чатов ОП» (IC-3, 02.12.2026) — им без окна; «Заявки» — только списку.
+        self.assertIn("const canOpenSyntonyChats = canAccessSyntonySection || canAccessSyntonyOpAnalytics;", app)
+        self.assertIn("if ((view === 'syntony_chats' && !canOpenSyntonyChats)\n"
+                      "                        || (view === 'syntony_leads' && !canAccessSyntonySection)) {",
+                      app.replace('\r\n', '\n'))
+        self.assertIn("if ((view === 'syntony_chats' && canOpenSyntonyChats)\n"
+                      "                        || (view === 'syntony_leads' && canAccessSyntonySection)) return;",
+                      app.replace('\r\n', '\n'))
         # Открытое окно не переходит к другой учётке.
         self.assertIn('key={`syntony:${user?.id}`}', app)
         self.assertIn('syntonyOpenedFor === user?.id', app)

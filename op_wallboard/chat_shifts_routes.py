@@ -14,8 +14,14 @@
 
 Доступ — тот же, что у отчёта линии: guard табло плюс поимённый список
 (`activity_routes.make_activity_guard`).
+
+Переписка — с дня перехода верификаторов в Syntony (`verifiers.first_day()`, 17.11.2026) из Syntony,
+раньше — из Wazzup (задача IC-3, владелец 02.12.2026). Syntony хранит её 30 суток, Wazzup — 45:
+когда чистка Syntony срежет начало её же истории, отчёт начинается с первых полных суток Syntony —
+иначе смены тех дней показали бы нули вместо чатов.
 """
 
+import itertools
 import logging
 import threading
 import time
@@ -25,6 +31,8 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request, send_file
 
+from syntony_chats import op_analytics as syntony_analytics_mod
+from syntony_chats import verifiers as verifiers_mod
 from test_numbers import keys as test_keys
 from wazzup import shift as shift_mod
 from . import activity as activity_mod
@@ -203,14 +211,39 @@ def message_rows(rows):
         yield item
 
 
+def load_syntony_rows(cursor, since, until, *, names, matcher, channels, is_test_sql=None):
+    """Переписка Syntony за [since, until) строками входа `chat.classify` (verifiers.build_rows) — только
+    чаты, где писал кто-то из верификаторов (names — {id: ФИО}; сопоставление — правилом табло)."""
+    resolve = matcher(names)
+    authors = [name for name in verifiers_mod.load_authors(cursor, since=since, until=until, channels=channels)
+               if resolve(name) is not None]
+    if not authors:
+        return []
+    window = verifiers_mod.load_window_of_authors(cursor, since=since, until=until, channels=channels,
+                                                  authors=authors, is_test_sql=is_test_sql)
+    return verifiers_mod.build_rows(window, resolve, since=since, until=until)
+
+
+def syntony_floor(state, first_day):
+    """С какого дня у отчёта есть переписка Syntony: None — граница не мешает (данные с дня перехода
+    целы); иначе первые полные сутки Syntony — чистка через 30 суток срезала начало её истории."""
+    covered = syntony_analytics_mod.first_covered_day((state or {}).get('earliest'))
+    return covered if covered is not None and covered > first_day else None
+
+
 def public_payload(payload):
     """Ответ экрану: без журналов и тех. перерывов — они нужны ручке журнала и выгрузке."""
     return {key: value for key, value in payload.items() if key not in ('journals', 'tech_breaks')}
 
 
 def build_chat_shifts_blueprint(*, db, require_api_key, build_cors_preflight_response, guard,
-                                retention_days=shifts_mod.RETENTION_DAYS, now=None):
+                                retention_days=shifts_mod.RETENTION_DAYS, now=None, syntony=None):
+    """syntony — переписка верификаторов в Syntony: {'matcher': {id: ФИО} → resolve(имя автора) → id,
+    'is_test_sql': условие «номер тестовый», 'enabled': () → считать ли по Syntony (по умолчанию
+    verifiers.source_enabled), 'first_day': () → день перехода (verifiers.first_day), 'channels': () →
+    номера (verifiers.channel_ids)}. Без него — только Wazzup, как до перехода."""
     bp = Blueprint('op_chat_shifts', __name__, url_prefix='/api/op_wallboard/chat_shifts')
+    syntony = dict(syntony or {})
     cache = {}
     cache_lock = threading.Lock()
     label = 'Отчёт по сменам · чат'
@@ -218,35 +251,68 @@ def build_chat_shifts_blueprint(*, db, require_api_key, build_cors_preflight_res
     def _now():
         return now() if now else datetime.now(_ALMATY).replace(tzinfo=None)
 
+    def _syntony_from():
+        """День перехода на Syntony или None — отчёт считает только Wazzup."""
+        if not syntony.get('matcher'):
+            return None
+        try:
+            if not (syntony.get('enabled') or verifiers_mod.source_enabled)():
+                return None
+            return (syntony.get('first_day') or verifiers_mod.first_day)()
+        except Exception:  # noqa: BLE001
+            log.exception('%s: не понять, считать ли по Syntony — считаю по Wazzup', label)
+            return None
+
     def _compute(month_first, month_last):
         moment = _now()
         today = moment.date()
-        day_from = max(month_first, shifts_mod.retention_floor(today, retention_days))
-        start = datetime.combine(day_from, datetime.min.time())
-        until = min(datetime.combine(month_last + timedelta(days=1), datetime.min.time()) + AFTER,
-                    moment + timedelta(minutes=1))
+        syntony_from = _syntony_from()
         with db._get_cursor() as cursor:
+            floor = shifts_mod.retention_floor(today, retention_days)
+            if syntony_from is not None:
+                floor = max(floor, syntony_floor(verifiers_mod.load_state(cursor), syntony_from) or floor)
+            if month_last < floor:
+                raise ValueError('Переписка Syntony хранится %d суток — за этот месяц её уже нет'
+                                 % syntony_analytics_mod.KEEP_DAYS)
+            day_from = max(month_first, floor)
+            start = datetime.combine(day_from, datetime.min.time())
+            until = min(datetime.combine(month_last + timedelta(days=1), datetime.min.time()) + AFTER,
+                        moment + timedelta(minutes=1))
+            since = start - MESSAGES_BEFORE
+            # Граница источников: до дня перехода — Wazzup, с него — Syntony.
+            border = (datetime.combine(syntony_from, datetime.min.time()) if syntony_from is not None
+                      else until)
             roster = load_roster(cursor, day_from - timedelta(days=2), month_last)
             events = load_section_events(cursor, roster, start - EVENTS_BEFORE, until)
             people = sorted(events)
             phone_offs = load_phone_offs(cursor, people, start - EVENTS_BEFORE, until)
-            names = load_names(cursor, people)
-            journal = dismissals_journal_exists(cursor)
-            rows = load_messages(cursor, people, start - MESSAGES_BEFORE, until, with_dismissals=journal)
-            dismissals = load_dismissals(cursor, start - MESSAGES_BEFORE, until) if journal else []
+            names = load_names(cursor, sorted(set(roster) | set(people)))
+            wazzup_rows, dismissals, syntony_rows = [], [], []
+            if since < border:
+                wazzup_until = min(until, border)
+                journal = dismissals_journal_exists(cursor)
+                wazzup_rows = load_messages(cursor, people, since, wazzup_until, with_dismissals=journal)
+                dismissals = load_dismissals(cursor, since, wazzup_until) if journal else []
+            if syntony_from is not None and until > border:
+                syntony_rows = load_syntony_rows(
+                    cursor, max(since, border), until, names=names, matcher=syntony['matcher'],
+                    channels=(syntony.get('channels') or verifiers_mod.channel_ids)(),
+                    is_test_sql=syntony.get('is_test_sql'))
         # Расчёт — после того как соединение вернулось в пул: месяц переписки считается секунды.
+        # Строки Wazzup — словарями по одной (message_rows), как и раньше.
         report = shifts_mod.build_report(
-            events_by_operator=events, names=names, rows=message_rows(rows), day_from=day_from,
+            events_by_operator=events, names=names,
+            rows=itertools.chain(message_rows(wazzup_rows), syntony_rows), day_from=day_from,
             day_to=month_last, now=moment, phone_offs=phone_offs, verifier_ids=set(roster) | set(events),
             dismissals=dismissals)
-        del rows
+        del wazzup_rows, syntony_rows
         return {
             'month': '%04d-%02d' % (month_first.year, month_first.month),
             'month_label': activity_mod.month_label(month_first),
             'day_from': day_from.isoformat(),
             'day_to': month_last.isoformat(),
             'generated_at': moment.strftime('%Y-%m-%dT%H:%M:%S'),
-            'months': shifts_mod.available_months(today, retention_days),
+            'months': shifts_mod.available_months(today, (today - floor).days + 1),
             'groups': [{'key': shifts_mod.GROUP_KEY, 'label': shifts_mod.GROUP_LABEL}],
             'operators': report['operators'],
             'shifts': report['shifts'],
