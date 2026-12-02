@@ -442,13 +442,27 @@ export const hhSearchBody = ({ enabled, portrait, keywords }) => ({
    оценкам бот уточняет критерии отбора. Справочник причин и пороги приходят с сервера (feedback в обзоре «Базы hh»):
    его нет — сервер ещё прежний, и вкладка показывает прежнюю кнопку «Не подходит». */
 
+/** Нужны ли к выбранным причинам свои слова: «Другое» и любая причина, которую руководитель отметил «только своими
+ *  словами» в «Настройки → Причины» (requires_comment). */
+export const hhRatingNeedsWords = (reasons = [], feedback = {}) => {
+    const picked = new Set(reasons || []);
+    const wordy = (feedback?.reasons || []).some((reason) => reason.requires_comment && picked.has(reason.code));
+    return wordy || picked.has(feedback?.other || 'other');
+};
+
 /** Чего не хватает отметке «Не подходит»: '' — можно сохранять. */
 export const hhRatingIssue = ({ reasons = [], comment = '' } = {}, feedback = {}) => {
     const words = String(comment || '').trim();
     const enough = words.length >= (feedback.comment_min || 5);
-    if ((reasons || []).includes(feedback.other || 'other') && !enough) return 'Напишите причину своими словами';
+    if (hhRatingNeedsWords(reasons, feedback) && !enough) return 'Напишите причину своими словами';
     if (!(reasons || []).length && !enough) return 'Выберите причину или напишите её своими словами';
     return '';
+};
+
+/** Причины в окне «Не подходит»: включённые в справочнике и те, что уже стоят у оценки (выключенную можно снять). */
+export const hhRatingChoices = (feedback, selected = []) => {
+    const picked = new Set(selected || []);
+    return (feedback?.reasons || []).filter((reason) => reason.active !== false || picked.has(reason.code));
 };
 
 /** Тело оценки для сервера: {rating, reasons, comment}; у «Подходит» причин не бывает. */

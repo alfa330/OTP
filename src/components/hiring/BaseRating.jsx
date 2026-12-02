@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Check, ThumbsDown, ThumbsUp } from 'lucide-react';
 import { IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import { FIELD, Label } from './hiringUi';
-import { hhBaseName, hhRatingBody, hhRatingIssue } from './hiringMeta';
+import { hhBaseName, hhRatingBody, hhRatingChoices, hhRatingIssue, hhRatingNeedsWords } from './hiringMeta';
 
 /*
  * Оценка рекрутера в «Базе hh» (задача IC-5, 01.12.2026: «Добавить возможность оценки каждого отобранного резюме:
@@ -32,7 +32,8 @@ export const RateDialog = ({ open, mode = 'unfit', item, feedback, onClose, onSu
     }, [open, mode, item]);
     const unfit = mode === 'unfit';
     const issue = unfit ? hhRatingIssue({ reasons, comment }, feedback) : '';
-    const other = feedback?.other || 'other';
+    // Список — из «Настройки → Причины»: включённые и уже стоящие у этой оценки.
+    const choices = unfit ? hhRatingChoices(feedback, open && item?.rating === 'unfit' ? item.rating_reasons : []) : [];
     const toggle = (code) => setReasons((list) => (list.includes(code) ? list.filter((x) => x !== code) : [...list, code]));
     const submit = async () => {
         if (issue || busy) return;
@@ -63,7 +64,7 @@ export const RateDialog = ({ open, mode = 'unfit', item, feedback, onClose, onSu
             <div className="space-y-4">
                 {unfit && (
                     <div className="flex flex-wrap gap-1.5" role="group" aria-label="Причины">
-                        {(feedback?.reasons || []).map((reason) => {
+                        {choices.map((reason) => {
                             const on = reasons.includes(reason.code);
                             return (
                                 <button key={reason.code} type="button" aria-pressed={on} onClick={() => toggle(reason.code)}
@@ -76,7 +77,7 @@ export const RateDialog = ({ open, mode = 'unfit', item, feedback, onClose, onSu
                     </div>
                 )}
                 <div>
-                    <Label htmlFor="hh-rate-comment" required={unfit && reasons.includes(other)}>
+                    <Label htmlFor="hh-rate-comment" required={unfit && hhRatingNeedsWords(reasons, feedback)}>
                         {unfit ? 'Своими словами' : 'Комментарий'}
                     </Label>
                     <textarea id="hh-rate-comment" className={`${FIELD} min-h-[84px] resize-y`} value={comment}

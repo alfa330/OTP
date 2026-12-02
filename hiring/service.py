@@ -640,6 +640,7 @@ class HiringService:
             catalog, bridge = self._hh_catalog(cursor)
             searches = {str(row['hh_vacancy_id']): row for row in queries.hh_search_list(cursor)}
             counts = queries.hh_resume_counts(cursor, viewer_id=self._hh_viewer(ctx))
+            reasons = queries.hh_reason_catalog(cursor) or hh_base.default_catalog()
             running = {}
             for key in set(catalog) | set(searches):
                 task = queries.hh_task_open(cursor, 'search', hh_vacancy_id=key)
@@ -679,11 +680,14 @@ class HiringService:
                            'silent': bool(seen_at and now - seen_at > rules.hh_silent_after(bridge.get('expect_sec')))},
                 'access_labels': hh_base.ACCESS_LABELS,
                 # Оценка рекрутера (задача IC-5): есть в ответе — интерфейс показывает «Подходит / Не подходит» с причиной и
-                # статистику; без неё (сервер ещё прежний) — прежняя кнопка «Не подходит».
-                'feedback': {'reasons': [{'code': code, 'label': label} for code, label in hh_base.FEEDBACK_REASONS],
-                             'other': hh_base.OTHER_REASON, 'comment_min': hh_base.COMMENT_MIN,
-                             'comment_max': hh_base.COMMENT_MAX, 'selected_min': hh_base.SELECTED_MIN,
-                             'target': hh_base.RELEVANCE_TARGET}}
+                # статистику; без неё (сервер ещё прежний) — прежняя кнопка «Не подходит». Причины — справочник «Настройки →
+                # Причины» (02.12.2026): выключенные тоже здесь (active false) — ими подписаны старые оценки, но в окне
+                # выбора их нет; requires_comment — причина только со своими словами.
+                'feedback': {'reasons': reasons,
+                             # «Другое» — для вкладок, открытых до 02.12 (они знали только его как «своими словами»).
+                             'other': hh_base.OTHER_REASON,
+                             'comment_min': hh_base.COMMENT_MIN, 'comment_max': hh_base.COMMENT_MAX,
+                             'selected_min': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET}}
 
     def hh_search_save(self, ctx, hh_vacancy_id, payload):
         """Поиск вакансии в базе hh — руководитель (владелец 25.11.2026: «для которой включен такой поиск»): тумблер,
@@ -1265,8 +1269,10 @@ class HiringService:
         возвращается в список. У взятого в работу оценка — «Подходит», дописать к ней можно только комментарий. Оценки
         копятся по вакансии — по ним бот уточняет критерии отбора (hh_base_learn)."""
         self._hh_reader(ctx)
+        with self._cursor() as cursor:
+            catalog = queries.hh_reason_catalog(cursor) or hh_base.default_catalog()
         try:
-            feedback = hh_base.clean_feedback(payload)
+            feedback = hh_base.clean_feedback(payload, catalog)
         except hh_base.FeedbackError as exc:
             raise HiringError('HIRING_HH_BAD_FEEDBACK', str(exc))
         rating = feedback['rating']
@@ -1319,12 +1325,13 @@ class HiringService:
             raw = queries.hh_feedback_stats(cursor, key, since, hh_base.SELECTED_MIN)
             history = queries.hh_lessons_log(cursor, key, since)
             rated_total, _fit_total = queries.hh_feedback_total(cursor, key)
+            labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
         series, step = hh_base.stats_series(raw['days'], since.date() if since else None, now.date())
         totals = {name: sum(int(row[name] or 0) for row in raw['days'])
                   for name in ('found', 'selected', 'rated', 'fit', 'low_rated', 'low_fit')}
         meta = search.get('lessons_meta') or {}
         learning_at = search.get('learning_at')
-        reasons = [{'code': row['reason'], 'label': hh_base.FEEDBACK_REASON_LABELS.get(row['reason'], row['reason']),
+        reasons = [{'code': row['reason'], 'label': labels.get(row['reason'], row['reason']),
                     'count': int(row['count']), 'selected': int(row['selected'])} for row in raw['reasons']]
         return {
             'days': days, 'step': step, 'threshold': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET,
@@ -1413,9 +1420,12 @@ class HiringService:
             with self._cursor() as cursor:
                 rows = queries.hh_feedback_examples(cursor, key, hh_base.LEARN_RECENT)
                 rated_total, fit_total = queries.hh_feedback_total(cursor, key)
+                # Причины — названиями из «Настройки → Причины»: переименованную ИИ читает по-новому.
+                labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
             examples = hh_base.pick_examples(rows)
             lessons, note, meta = learner(search.get('vacancy_name'), search.get('portrait'), examples,
-                                          search.get('lessons') or [], search.get('lessons_blocked') or [])
+                                          search.get('lessons') or [], search.get('lessons_blocked') or [],
+                                          labels=labels)
         except hh_ai.HhAiError as exc:
             with self._cursor() as cursor:
                 queries.hh_search_learning_failed(cursor, key, self._now(), str(exc))

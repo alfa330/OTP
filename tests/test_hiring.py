@@ -1262,6 +1262,25 @@ class HhBaseTests(unittest.TestCase):
         # Причины — только профессиональные: в справочнике нет ни возраста, ни пола.
         labels = ' '.join(label for _code, label in hh_base.FEEDBACK_REASONS).lower()
         self.assertNotRegex(labels, 'возраст|пол\\b|женщ|мужч')
+        # Справочник руководителя (02.12.2026): порядок и «только своими словами» — его, не кода; выключенная причина у
+        # оценки принимается (стояла в окне), неизвестная — выпадает.
+        catalog = [{'code': 'r40', 'label': 'Нет продаж по телефону', 'requires_comment': True, 'active': True},
+                   {'code': 'salary', 'label': 'Хочет больше 300 000 ₸', 'requires_comment': False, 'active': False}]
+        with self.assertRaises(hh_base.FeedbackError) as caught:
+            hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['r40']}, catalog)
+        self.assertIn('«Нет продаж по телефону»', str(caught.exception))
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['salary', 'r40', 'other'],
+                                                 'comment': 'Только склад'}, catalog)['reasons'], ['r40', 'salary'])
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['other'], 'comment': 'Нет ноутбука'},
+                                                catalog)['reasons'], [])
+        self.assertEqual(hh_base.catalog_labels(catalog), {'r40': 'Нет продаж по телефону', 'salary': 'Хочет больше 300 000 ₸'})
+        self.assertEqual(hh_base.rating_words({'rating': 'unfit', 'rating_reasons': ['salary', 'gone']},
+                                              hh_base.catalog_labels(catalog)), 'не подходит: Хочет больше 300 000 ₸')
+        self.assertEqual(len(hh_base.default_catalog()), len(hh_base.FEEDBACK_REASONS))
+        for bad in ('Возраст старше 40', 'Не тот пол', 'Внешний вид', 'Семейное положение'):
+            self.assertTrue(hh_base.reason_name_error(bad), bad)
+        for good in ('Нет продаж по телефону', 'Старший оператор не нужен', 'Опыт меньше года'):
+            self.assertIsNone(hh_base.reason_name_error(good), good)
 
         raw = [{'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 4},
                {'kind': 'unfit', 'text': 'нет опыта работы с клиентами, не подходит!', 'support': 1},     # повтор

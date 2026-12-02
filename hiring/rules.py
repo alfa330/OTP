@@ -382,10 +382,15 @@ DROP_STAGE_LABELS = {'training': 'Обучение', 'line': 'Линия'}
 
 REASON_REFUSAL_OURS, REASON_REFUSAL_CANDIDATE = 'refusal_ours', 'refusal_candidate'
 REASON_DROP_SELF, REASON_DROP_WE = 'drop_self', 'drop_we'
-REASON_KINDS = (REASON_REFUSAL_OURS, REASON_REFUSAL_CANDIDATE, REASON_DROP_SELF, REASON_DROP_WE)
+# «Не подходит» в «Базе hh» (задача IC-5; владелец 02.12.2026: «Сделай настройки») — тот же справочник, свой список:
+# руководитель переименовывает, добавляет и выключает причины, по ним учится бот (hiring/hh_base.py). У причины этого
+# вида есть постоянный код — оценки хранят его, поэтому переименование не ломает статистику.
+REASON_HH_BASE = 'hh_base'
+REASON_KINDS = (REASON_REFUSAL_OURS, REASON_REFUSAL_CANDIDATE, REASON_DROP_SELF, REASON_DROP_WE, REASON_HH_BASE)
 REASON_KIND_LABELS = {
     REASON_REFUSAL_OURS: 'Наш отказ', REASON_REFUSAL_CANDIDATE: 'Отказ кандидата',
     REASON_DROP_SELF: 'Отсев «сам»', REASON_DROP_WE: 'Отсев «мы»',
+    REASON_HH_BASE: 'База hh: «Не подходит»',
 }
 # Инициатор перехода → вид причины.
 REASON_KIND_FOR = {

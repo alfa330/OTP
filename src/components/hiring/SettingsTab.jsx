@@ -494,21 +494,37 @@ const VacanciesSection = ({ api, toast, boot, reloadBoot }) => {
 };
 
 /* ─── Причины ───────────────────────────────────────────────────────────── */
+/* Пояснения списков причин под «i». «База hh» (02.12.2026): кнопка «Не подходит» во вкладке «База hh» — по этим причинам
+   бот учится отбирать резюме. */
+const REASON_HINTS = {
+    refusal_ours: 'Отказ ставится до выхода на обучение: кандидат не подошёл нам. Закрытые карточки хранят причину как была.',
+    refusal_candidate: 'Отказ ставится до выхода на обучение: не подошли мы. Закрытые карточки хранят причину как была.',
+    drop_self: 'Отсев — после выхода на обучение: кандидат ушёл сам. Закрытые карточки хранят причину как была.',
+    drop_we: 'Отсев — после выхода на обучение: отчислен нами. Закрытые карточки хранят причину как была.',
+    hh_base: 'Кнопка «Не подходит» во вкладке «База hh». По этим причинам бот учится отбирать резюме — пишите понятно и '
+        + 'только о профессиональном (опыт, навыки, график, город, зарплата). Переименованная причина подписывает и старые '
+        + 'оценки — статистика не теряется.',
+};
+
 const ReasonsSection = ({ api, toast, boot, reloadBoot }) => {
     const [items, setItems] = useState(boot.dictionaries?.reasons || []);
-    const [adding, setAdding] = useState(false);
-    const [kind, setKind] = useState('refusal_ours');
-    const [name, setName] = useState('');
-    const [saving, submit] = useSubmit(toast, 'Не удалось добавить');
-    useEffect(() => { if (adding) setName(''); }, [adding]);
-    const add = async () => {
-        if (!name.trim()) return toast('Название пустое', 'error');
+    // Списки — те, что знает сервер (с 02.12.2026 среди них «База hh»); сервер прежний — четыре списка воронки.
+    const kinds = boot.meta?.reason_kinds?.length
+        ? boot.meta.reason_kinds : Object.entries(REASON_KIND_LABELS).map(([code, label]) => ({ code, label }));
+    // Окно причины: новая (без id) или правка — название и «только своими словами».
+    const [form, setForm] = useState(null);
+    const [saving, submit] = useSubmit(toast, 'Не удалось сохранить');
+    const save = async () => {
+        if (!form.name.trim()) return toast('Название пустое', 'error');
         const done = await submit(async () => {
-            const { data } = await api.post('/reasons', { kind, name: name.trim() });
+            const body = { name: form.name.trim(), requires_comment: form.requires_comment };
+            const { data } = form.id
+                ? await api.patch(`/reasons/${form.id}`, body)
+                : await api.post('/reasons', { ...body, kind: form.kind });
             setItems(data.items);
             reloadBoot();
         });
-        if (done) setAdding(false);
+        if (done) setForm(null);
         return undefined;
     };
     const toggle = async (row) => {
@@ -520,24 +536,22 @@ const ReasonsSection = ({ api, toast, boot, reloadBoot }) => {
             toast(errorOf(error, 'Не удалось изменить'), 'error');
         }
     };
-    const hints = {
-        refusal_ours: 'Отказ ставится до выхода на обучение: кандидат не подошёл нам.',
-        refusal_candidate: 'Отказ ставится до выхода на обучение: не подошли мы.',
-        drop_self: 'Отсев — после выхода на обучение: кандидат ушёл сам.',
-        drop_we: 'Отсев — после выхода на обучение: отчислен нами.',
-    };
     return (
         <div className="space-y-3">
-            <Toolbar onAdd={() => { setKind('refusal_ours'); setAdding(true); }} />
+            <Toolbar onAdd={() => setForm({ kind: kinds[0]?.code || 'refusal_ours', name: '', requires_comment: false })} />
             <div className="grid gap-4 md:grid-cols-2">
-                {Object.keys(REASON_KIND_LABELS).map((group) => (
-                    <Group key={group} title={REASON_KIND_LABELS[group]}
-                           right={<IosHint align="right" text={`${hints[group]} Выключенная причина пропадает из выбора; закрытые карточки хранят причину как была.`} />}>
+                {kinds.map(({ code: group, label }) => (
+                    <Group key={group} title={label}
+                           right={<IosHint align="right" text={`${REASON_HINTS[group] || ''} Выключенная причина пропадает из выбора; щелчок по названию — переименовать.`} />}>
                         <div className={`${iosCard} overflow-hidden`}>
                             <ul className="divide-y divide-slate-100">
                                 {items.filter((r) => r.kind === group).map((row) => (
                                     <Row key={row.id} muted={!row.is_active}>
-                                        <div className="min-w-0 grow basis-0 text-[13px] text-slate-900">{row.name}{row.requires_comment ? <span className="ml-1.5 text-[11.5px] text-slate-400">с комментарием</span> : null}</div>
+                                        <button type="button" title="Переименовать"
+                                                onClick={() => setForm({ id: row.id, kind: row.kind, name: row.name, requires_comment: Boolean(row.requires_comment) })}
+                                                className="min-w-0 grow basis-0 text-left text-[13px] text-slate-900 transition hover:text-blue-700">
+                                            {row.name}{row.requires_comment ? <span className="ml-1.5 text-[11.5px] text-slate-400">своими словами</span> : null}
+                                        </button>
                                         <IosToggle checked={row.is_active} onChange={() => toggle(row)} />
                                     </Row>
                                 ))}
@@ -546,12 +560,30 @@ const ReasonsSection = ({ api, toast, boot, reloadBoot }) => {
                     </Group>
                 ))}
             </div>
-            <FormModal open={adding} onClose={() => setAdding(false)} title="Новая причина" onSubmit={add} saving={saving}>
-                <div>
-                    <Label hint="Отказ ставится до выхода на обучение, отсев — после. У каждого инициатора свой список.">Список</Label>
-                    <CustomSelect variant="ios" value={kind} onChange={setKind} options={(boot.meta.reason_kinds || []).map((k) => ({ value: k.code, label: k.label }))} />
-                </div>
-                <div><Label required>Причина</Label><input className={FIELD} value={name} onChange={(e) => setName(e.target.value)} /></div>
+            <FormModal open={Boolean(form)} onClose={() => setForm(null)} title={form?.id ? 'Причина' : 'Новая причина'}
+                       subtitle={form?.id ? (kinds.find((k) => k.code === form.kind)?.label || '') : ''}
+                       onSubmit={save} saving={saving} submitLabel={form?.id ? 'Сохранить' : 'Добавить'}>
+                {form && !form.id && (
+                    <div>
+                        <Label hint="Отказ ставится до выхода на обучение, отсев — после; «База hh» — кнопка «Не подходит» у резюме.">Список</Label>
+                        <CustomSelect variant="ios" value={form.kind} onChange={(kind) => setForm((prev) => ({ ...prev, kind }))}
+                                      options={kinds.map((k) => ({ value: k.code, label: k.label }))} />
+                    </div>
+                )}
+                {form && (
+                    <>
+                        <div>
+                            <Label required>Причина</Label>
+                            <input className={FIELD} value={form.name} maxLength={160}
+                                   onChange={(e) => setForm((prev) => ({ ...prev, name: e.target.value }))} />
+                        </div>
+                        <div className="grid items-center gap-3" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                            <Label hint="Выбрав эту причину, сотрудник обязан дописать комментарий — как у «Другое».">Только со своими словами</Label>
+                            <IosToggle checked={form.requires_comment} ariaLabel="Только со своими словами"
+                                       onChange={() => setForm((prev) => ({ ...prev, requires_comment: !prev.requires_comment }))} />
+                        </div>
+                    </>
+                )}
             </FormModal>
         </div>
     );

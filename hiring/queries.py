@@ -288,14 +288,26 @@ def update_vacancy(cursor, vacancy_id, now, **fields):
 
 
 def list_reasons(cursor, active_only=False):
-    cursor.execute("SELECT id, kind, name, requires_comment, is_active, position FROM hiring_reasons"
+    cursor.execute("SELECT id, kind, name, requires_comment, is_active, position, code FROM hiring_reasons"
                    + (" WHERE is_active" if active_only else "") + " ORDER BY kind, position, id")
     return _all(cursor)
 
 
 def get_reason(cursor, reason_id):
-    cursor.execute("SELECT id, kind, name, requires_comment, is_active FROM hiring_reasons WHERE id = %s", (int(reason_id),))
+    cursor.execute("SELECT id, kind, name, requires_comment, is_active, code FROM hiring_reasons WHERE id = %s",
+                   (int(reason_id),))
     return _one(cursor)
+
+
+def hh_reason_catalog(cursor):
+    """Причины «Не подходит» в «Базе hh» по порядку справочника — и выключенные (у старых оценок они остаются):
+    [{code, label, requires_comment, active}]."""
+    cursor.execute("""
+        SELECT code, name, requires_comment, is_active FROM hiring_reasons
+         WHERE kind = %s AND code IS NOT NULL ORDER BY position, id
+    """, (rules.REASON_HH_BASE,))
+    return [{'code': code, 'label': name, 'requires_comment': bool(requires), 'active': bool(active)}
+            for code, name, requires, active in cursor.fetchall()]
 
 
 def reason_by_name(cursor, kind, name):
@@ -309,7 +321,16 @@ def create_reason(cursor, kind, name, requires_comment, now):
         VALUES (%s, %s, %s, COALESCE((SELECT MAX(position) + 1 FROM hiring_reasons WHERE kind = %s), 0), %s)
         ON CONFLICT (kind, name) DO UPDATE SET is_active = TRUE RETURNING id
     """, (kind, name, bool(requires_comment), kind, now))
-    return int(cursor.fetchone()[0])
+    reason_id = int(cursor.fetchone()[0])
+    if kind == rules.REASON_HH_BASE:
+        # Причине «Базы hh» — постоянный код (оценки хранят его); у вернувшейся из выключенных он прежний. «Другое» —
+        # по-прежнему последним в списке и в окне «Не подходит».
+        cursor.execute("UPDATE hiring_reasons SET code = 'r' || id WHERE id = %s AND code IS NULL", (reason_id,))
+        cursor.execute("""
+            UPDATE hiring_reasons SET position = (SELECT MAX(position) + 1 FROM hiring_reasons WHERE kind = %s)
+             WHERE kind = %s AND code = 'other' AND id <> %s
+        """, (kind, kind, reason_id))
+    return reason_id
 
 
 def update_reason(cursor, reason_id, **fields):

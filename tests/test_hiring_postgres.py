@@ -182,8 +182,12 @@ def take_and_touch(world, user_id, phone, **extra):
 def test_seed_and_context(world):
     with world['db']._get_cursor() as cur:
         reasons = queries.list_reasons(cur)
-        assert len(reasons) == 30
+        # 30 причин воронки и 11 «Не подходит» для «Базы hh» (с кодами; второй старт их не удваивает).
+        assert len(reasons) == 41
         assert {r['kind'] for r in reasons} == set(rules.REASON_KINDS)
+        assert [r['code'] for r in reasons if r['kind'] == rules.REASON_HH_BASE] == [
+            code for code, _label in hh_base.FEEDBACK_REASONS]
+        assert [r['name'] for r in reasons if r['kind'] == rules.REASON_HH_BASE and r['requires_comment']] == ['Другое']
         sources = queries.list_sources(cur)
         codes = [s['code'] for s in sources]
         assert codes[:4] == ['hh', 'kaspi', 'olx', 'target']
@@ -4237,9 +4241,9 @@ class _Learner:
         self.calls = []
         self.fail = False
 
-    def __call__(self, vacancy, portrait, examples, current, blocked):
+    def __call__(self, vacancy, portrait, examples, current, blocked, labels=None):
         self.calls.append({'vacancy': vacancy, 'portrait': portrait, 'examples': examples, 'current': current,
-                           'blocked': blocked})
+                           'blocked': blocked, 'labels': labels})
         if self.fail:
             from hiring import hh_ai
             raise hh_ai.HhAiError('ИИ сейчас недоступен')
@@ -4412,3 +4416,51 @@ def test_hh_base_stats_relevance_reasons(base):
     with pytest.raises(HiringError) as caught:
         service.hh_base_stats(ctx_of(base, STRANGER), HH_OPERATOR)
     assert caught.value.status == 403
+
+
+def test_hh_base_reasons_from_settings(base):
+    """Владелец 02.12.2026: «Сделай настройки, после этого бот будет их подхватывать?» — причины «Не подходит» живут в
+    «Настройки → Причины»: окно оценки показывает включённые (выключенная остаётся подписью старых оценок),
+    переименованная причина подписывает и старые оценки — в статистике и в том, что читает бот; новая причина получает
+    постоянный код; «только своими словами» — не только у «Другое»; чужой код в оценку не попадает."""
+    learner = _Learner([{'kind': 'unfit', 'text': STORE, 'support': 3}])
+    service = base['service']
+    service._hh_learner = learner
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 4)])
+    one, two, three = base_ids(base, 3)
+    with base['db']._get_cursor() as cur:
+        salary = queries.reason_by_name(cur, rules.REASON_HH_BASE, 'Ожидания по зарплате выше')
+        phone = queries.get_reason(cur, queries.create_reason(cur, rules.REASON_HH_BASE, 'Нет продаж по телефону', True,
+                                                               BASE_NOW))
+        queries.update_reason(cur, salary['id'], name='Хочет больше 300 000 ₸')
+        location = queries.reason_by_name(cur, rules.REASON_HH_BASE, 'Не тот город или район')
+        queries.update_reason(cur, location['id'], is_active=False)
+    assert phone['code'] == 'r%d' % phone['id']
+    feedback = service.hh_base_overview(ctx_of(base, REC1))['feedback']
+    by_code = {item['code']: item for item in feedback['reasons']}
+    assert by_code['salary']['label'] == 'Хочет больше 300 000 ₸'
+    assert by_code[phone['code']] == {'code': phone['code'], 'label': 'Нет продаж по телефону', 'requires_comment': True,
+                                      'active': True}
+    assert by_code['location']['active'] is False and feedback['other'] == 'other'
+    assert [item['code'] for item in feedback['reasons']][-2:] == [phone['code'], 'other']     # «Другое» — последним
+    # Новая причина «только своими словами» — без слов не сохранится; чужой код молча выпадает.
+    with pytest.raises(HiringError) as caught:
+        rate(base, REC1, one, 'unfit', [phone['code']])
+    assert 'Нет продаж по телефону' in caught.value.message
+    item = rate(base, REC1, one, 'unfit', [phone['code'], 'salary', 'nope'], 'Только склад и курьер')
+    assert item['rating_reasons'] == ['salary', phone['code']]                                 # порядок справочника
+    rate(base, REC1, two, 'unfit', ['location'])               # выключенную, уже стоявшую в окне, принять можно
+    rate(base, REC1, three, 'fit')
+    stats = service.hh_base_stats(ctx_of(base, LEAD_GRANT), HH_OPERATOR, 0)
+    assert {item['code']: item['label'] for item in stats['reasons']} == {
+        'salary': 'Хочет больше 300 000 ₸', phone['code']: 'Нет продаж по телефону', 'location': 'Не тот город или район'}
+    # Бот читает причины по-новому: названия из справочника, переименованная — новым названием.
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET rating_score = 90")
+    assert service.hh_base_learn(HH_OPERATOR, kind='manual')['ok'] is True
+    labels = learner.calls[-1]['labels']
+    assert (labels['salary'], labels[phone['code']]) == ('Хочет больше 300 000 ₸', 'Нет продаж по телефону')
+    words = [hh_base.example_text(1, row, labels) for row in learner.calls[-1]['examples'] if row['rating'] == 'unfit']
+    assert any('не подходит: Хочет больше 300 000 ₸, Нет продаж по телефону; рекрутер: «Только склад и курьер»' in text
+               for text in words)

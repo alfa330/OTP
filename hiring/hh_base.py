@@ -559,9 +559,22 @@ class FeedbackError(ValueError):
     """Оценка с ошибкой — текст для человека."""
 
 
-def clean_feedback(raw):
+def default_catalog():
+    """Причины по умолчанию — те, что справочник получает при первом старте: [{code, label, requires_comment, active}].
+    Настоящий список ведёт руководитель («Настройки → Причины», queries.hh_reason_catalog)."""
+    return [{'code': code, 'label': label, 'requires_comment': code == OTHER_REASON, 'active': True}
+            for code, label in FEEDBACK_REASONS]
+
+
+def catalog_labels(catalog=None):
+    """{код: название} — и у выключенных причин: старые оценки с ними подписываются как раньше."""
+    return {item['code']: item['label'] for item in (catalog if catalog is not None else default_catalog())}
+
+
+def clean_feedback(raw, catalog=None):
     """Оценка рекрутера {rating, reasons, comment} → {rating, reasons, comment}. «Не подходит» — с причиной: хотя бы
-    одна из списка или своими словами; «Другое» — только со своими словами. Пустой rating — снять оценку."""
+    одна из справочника (catalog — queries.hh_reason_catalog) или своими словами; причина с пометкой «своими словами»
+    (requires_comment — «Другое» и те, что так отметил руководитель) — только со словами. Пустой rating — снять оценку."""
     raw = raw if isinstance(raw, dict) else {}
     rating = raw.get('rating')
     if rating in (None, ''):
@@ -571,25 +584,38 @@ def clean_feedback(raw):
     comment = hh._long_text(raw.get('comment'), COMMENT_MAX)
     if rating == 'fit':
         return {'rating': 'fit', 'reasons': [], 'comment': comment}
+    catalog = catalog if catalog is not None else default_catalog()
     picked = {code for code in (raw.get('reasons') if isinstance(raw.get('reasons'), list) else []) if isinstance(code, str)}
-    # Порядок — как в справочнике (не как нажимали): «Другое» всегда последним, подписи читаются одинаково везде.
-    reasons = [code for code, _label in FEEDBACK_REASONS if code in picked]
+    # Порядок — как в справочнике (не как нажимали): подписи читаются одинаково везде. Неизвестный код пропадает.
+    chosen = [item for item in catalog if item['code'] in picked]
+    reasons = [item['code'] for item in chosen]
     worded = bool(comment) and len(comment) >= COMMENT_MIN
-    if OTHER_REASON in reasons and not worded:
-        raise FeedbackError('«Другое» — напишите причину своими словами')
+    wordy = next((item for item in chosen if item.get('requires_comment')), None)
+    if wordy and not worded:
+        raise FeedbackError('«%s» — напишите причину своими словами' % wordy['label'])
     if not reasons and not worded:
         raise FeedbackError('Укажите, почему кандидат не подходит: бот учтёт это в следующих оценках')
     return {'rating': 'unfit', 'reasons': reasons, 'comment': comment}
 
 
-def rating_words(row):
-    """Оценка рекрутера словами — для ИИ: «не подходит: Опыт не по профилю; «работал только на складе»»."""
+def reason_name_error(name):
+    """Название причины «Не подходит» для «Базы hh» от руководителя: о личном (возраст, пол…) — нельзя, бот учится только
+    профессиональному (задача IC-5). → текст ошибки или None."""
+    if _PERSONAL.search(str(name or '')):
+        return 'Причина о личном (возраст, пол, внешность…) — бот такие не учитывает: опишите профессиональную'
+    return None
+
+
+def rating_words(row, labels=None):
+    """Оценка рекрутера словами — для ИИ: «не подходит: Опыт не по профилю; «работал только на складе»». labels — {код:
+    название} из справочника (переименованная причина звучит по-новому)."""
+    labels = labels if labels is not None else FEEDBACK_REASON_LABELS
     if row.get('rating') == 'fit':
         text = 'подходит' + (' (взят в работу)' if row.get('rating_source') == 'take' else '')
     else:
-        labels = [FEEDBACK_REASON_LABELS[code] for code in row.get('rating_reasons') or [] if code in FEEDBACK_REASON_LABELS]
-        text = 'не подходит' + (': ' + ', '.join(labels) if labels else '')
-        if not labels and not row.get('rating_comment'):
+        names = [labels[code] for code in row.get('rating_reasons') or [] if code in labels]
+        text = 'не подходит' + (': ' + ', '.join(names) if names else '')
+        if not names and not row.get('rating_comment'):
             text += ' (причина не указана)'
     if row.get('rating_comment'):
         text += '; рекрутер: «%s»' % ' '.join(str(row['rating_comment']).split())[:300]
@@ -630,12 +656,13 @@ def pick_examples(rows, limit=LEARN_EXAMPLES):
     return [row for group, count in zip(groups, taken) for row in group[:count]]
 
 
-def example_text(number, row):
-    """Одна отметка для ИИ дообучения: балл бота, решение рекрутера и резюме без личного."""
+def example_text(number, row, labels=None):
+    """Одна отметка для ИИ дообучения: балл бота, решение рекрутера (причины — названиями из справочника) и резюме без
+    личного."""
     score = row.get('rating_score')
     basis = 'по полному резюме' if row.get('rating_basis') == 'full' else 'по краткой карточке'
     head = 'Отметка %d · балл ИИ %s → %s' % (number, ('%s (%s)' % (score, basis)) if score is not None else 'не ставился',
-                                             rating_words(row))
+                                             rating_words(row, labels))
     body = candidate_text(row.get('snippet'), row.get('resume'), personal=False, jobs_max=4, description_max=160,
                           skills_max=12)
     return head + '\n' + body

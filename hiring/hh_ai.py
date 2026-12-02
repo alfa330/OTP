@@ -249,10 +249,11 @@ def score_candidates(vacancy, portrait, candidates, post=None, lessons=None):
     return out, meta
 
 
-def learn_lessons(vacancy, portrait, examples, current=None, blocked=None, post=None):
+def learn_lessons(vacancy, portrait, examples, current=None, blocked=None, post=None, labels=None):
     """Дообучение (задача IC-5): examples — отметки рекрутеров (hh_base.pick_examples), current — уточнения сейчас,
-    blocked — убранные руководителем. → (уточнения после hh_base.clean_lessons, одна фраза «что изменилось», сведения о
-    вызове). Отметок нет — учиться не на чем."""
+    blocked — убранные руководителем, labels — {код причины: название} из справочника «Настройки → Причины». →
+    (уточнения после hh_base.clean_lessons, одна фраза «что изменилось», сведения о вызове). Отметок нет — учиться не на
+    чем."""
     if not examples:
         raise HhAiError('Отметок рекрутеров пока нет — учиться не на чем', 400)
     current_text = '\n'.join('- [%s] %s' % ('не подходит' if item['kind'] == 'unfit' else 'подходит', item['text'])
@@ -261,7 +262,7 @@ def learn_lessons(vacancy, portrait, examples, current=None, blocked=None, post=
                              for item in blocked or []) or '(нет)'
     prompt = LEARN_PROMPT.format(vacancy=vacancy or 'не указана', portrait=str(portrait or '')[:hh_base.PORTRAIT_MAX],
                                  current=current_text, blocked=blocked_text,
-                                 examples='\n\n'.join(hh_base.example_text(number, row)
+                                 examples='\n\n'.join(hh_base.example_text(number, row, labels)
                                                       for number, row in enumerate(examples, start=1)))
     parsed, meta = ask(prompt, SCHEMA_LEARN, post=post, temperature=0.2)
     lessons = hh_base.clean_lessons(parsed.get('lessons'), blocked)

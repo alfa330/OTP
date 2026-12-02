@@ -88,6 +88,11 @@ _STATEMENTS = [
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_hiring_reasons_kind_name ON hiring_reasons (kind, name)",
+    # Постоянный код причины «Не подходит» в «Базе hh» (rules.REASON_HH_BASE, 02.12.2026): оценки рекрутеров хранят код,
+    # а не название — руководитель переименовывает причину, статистика и бот видят новое название у старых оценок.
+    # Стартовые причины — коды hh_base.FEEDBACK_REASONS, добавленные руководителем — «r<id>».
+    "ALTER TABLE hiring_reasons ADD COLUMN IF NOT EXISTS code VARCHAR(24)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hiring_reasons_code ON hiring_reasons (kind, code) WHERE code IS NOT NULL",
 
     # Группа на обучение: тренер видит её кандидатов, дата старта — первый день обучения.
     """
@@ -913,6 +918,7 @@ def _seed(cursor):
             VALUES (%s, %s, %s, %s, (SELECT COALESCE(MAX(position), 0) + 1 FROM hiring_sources), %s, %s)
             ON CONFLICT (code) DO NOTHING
         """, (code, name, kind, platform, now, rules.LATE_SOURCE_COLORS.get(code)))
+    _seed_hh_base_reasons(cursor, now)
     merged = _merge_channels_into_sources(cursor, now)
     if merged:
         log.info('hiring: каналы слиты с источниками — перенесено карточек с меткой: %d', merged)
@@ -922,6 +928,21 @@ def _seed(cursor):
             ON CONFLICT (code) DO NOTHING
         """, (code, now))
     _seed_hh(cursor, now)
+
+
+def _seed_hh_base_reasons(cursor, now):
+    """Причины «Не подходит» в «Базе hh» — в справочник один раз, пока этого вида там нет (02.12.2026: до этого список
+    жил в коде, оценки уже хранят его коды). Дальше список правит руководитель в «Настройки → Причины»; старт его не
+    трогает. «Другое» — со своими словами (requires_comment)."""
+    from . import hh_base   # лениво: hh_base не нужен схеме больше нигде
+    cursor.execute("SELECT EXISTS (SELECT 1 FROM hiring_reasons WHERE kind = %s)", (rules.REASON_HH_BASE,))
+    if cursor.fetchone()[0]:
+        return
+    for position, (code, name) in enumerate(hh_base.FEEDBACK_REASONS):
+        cursor.execute("""
+            INSERT INTO hiring_reasons (kind, name, requires_comment, position, created_at, code)
+            VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (kind, name) DO NOTHING
+        """, (rules.REASON_HH_BASE, name, code == hh_base.OTHER_REASON, position, now, code))
 
 
 def _seed_hh(cursor, now):

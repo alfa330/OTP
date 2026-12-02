@@ -17,6 +17,7 @@ import {
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
+    hhRatingNeedsWords, hhRatingChoices,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -37,6 +38,24 @@ test('hh base rating (IC-5): «Не подходит» only with a reason, «Д�
         { rating: 'unfit', reasons: ['salary', 'other_field'], comment: 'склад' });
     assert.deepEqual(hhRatingBody('fit', ['salary'], ''), { rating: 'fit', reasons: [], comment: null });
     assert.deepEqual(hhRatingBody(null), { rating: null, reasons: [], comment: null });
+});
+
+test('hh base rating reasons from settings (02.12): «only in own words» flag, hidden reasons stay on old ratings', () => {
+    const feedback = {
+        ...FEEDBACK,
+        reasons: [{ code: 'r40', label: 'Нет продаж по телефону', requires_comment: true, active: true },
+            { code: 'salary', label: 'Хочет больше 300 000 ₸', requires_comment: false, active: false },
+            { code: 'other', label: 'Другое', requires_comment: true, active: true }],
+    };
+    assert.equal(hhRatingNeedsWords(['r40'], feedback), true);
+    assert.equal(hhRatingNeedsWords(['salary'], feedback), false);
+    assert.equal(hhRatingIssue({ reasons: ['r40'], comment: '' }, feedback), 'Напишите причину своими словами');
+    assert.equal(hhRatingIssue({ reasons: ['salary'] }, feedback), '');
+    // Старый сервер: без requires_comment — по коду «Другое».
+    assert.equal(hhRatingNeedsWords(['other'], { other: 'other', reasons: [{ code: 'other', label: 'Другое' }] }), true);
+    assert.deepEqual(hhRatingChoices(feedback, []).map((reason) => reason.code), ['r40', 'other']);
+    assert.deepEqual(hhRatingChoices(feedback, ['salary']).map((reason) => reason.code), ['r40', 'salary', 'other']);
+    assert.equal(hhRatingReasons({ rating_reasons: ['salary'] }, feedback), 'Хочет больше 300 000 ₸');
 });
 
 test('hh base rating (IC-5): reasons and the rating line in words', () => {

@@ -916,6 +916,10 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         name = str(body.get('name') or '').strip()[:160]
         if kind not in rules.REASON_KINDS or not name:
             return _bad('Нужны вид и название причины', 'HIRING_BAD_REASON')
+        # По причинам «Базы hh» учится бот — только профессиональным (задача IC-5).
+        problem = hh_base.reason_name_error(name) if kind == rules.REASON_HH_BASE else None
+        if problem:
+            return _bad(problem, 'HIRING_BAD_REASON')
         with db._get_cursor() as cursor:
             queries.create_reason(cursor, kind, name, bool(body.get('requires_comment')), rules.now_almaty())
             rows = queries.list_reasons(cursor)
@@ -935,6 +939,16 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         if 'is_active' in body:
             fields['is_active'] = bool(body.get('is_active'))
         with db._get_cursor() as cursor:
+            reason = queries.get_reason(cursor, reason_id)
+            if not reason:
+                return _bad('Такой причины нет', 'HIRING_NOT_FOUND', 404)
+            problem = (hh_base.reason_name_error(fields['name'])
+                       if 'name' in fields and reason['kind'] == rules.REASON_HH_BASE else None)
+            if problem:
+                return _bad(problem, 'HIRING_BAD_REASON')
+            same = queries.reason_by_name(cursor, reason['kind'], fields['name']) if 'name' in fields else None
+            if same and int(same['id']) != int(reason_id):
+                return _bad('Такая причина в этом списке уже есть', 'HIRING_REASON_EXISTS', 409)
             queries.update_reason(cursor, reason_id, **fields)
             rows = queries.list_reasons(cursor)
         return jsonify({'items': _json(rows)})
