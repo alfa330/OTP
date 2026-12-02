@@ -845,7 +845,11 @@ def _whole(value, low, high, what):
         value = int(value)
     if isinstance(value, str):
         value = value.replace(' ', '').replace(' ', '')
-        value = int(value) if value.isdigit() else None
+        try:
+            # Только цифры: «²» — isdigit, но int() его не берёт.
+            value = int(value) if value.isdecimal() else None
+        except ValueError:
+            value = None
     if not isinstance(value, int) or isinstance(value, bool):
         raise FilterError('%s — целым числом' % what)
     if not low <= value <= high:
@@ -871,7 +875,7 @@ def clean_filters(raw):
     raw = raw if isinstance(raw, dict) else {}
     out = {}
     for key, _title, options in FILTER_GROUPS:
-        picked = raw.get(key) if isinstance(raw.get(key), list) else []
+        picked = [item for item in raw.get(key) if isinstance(item, str)] if isinstance(raw.get(key), list) else []
         values = [code for code, _label in options if code in picked]
         if values:
             out[key] = values
@@ -882,7 +886,7 @@ def clean_filters(raw):
     if salary:
         out['salary'] = salary
     gender = raw.get('gender') if isinstance(raw.get('gender'), dict) else {}
-    value = gender.get('value') if gender.get('value') in GENDER_WORDS else None
+    value = gender.get('value') if isinstance(gender.get('value'), str) and gender.get('value') in GENDER_WORDS else None
     if value or gender.get('only_with') is True:
         out['gender'] = {'value': value, 'only_with': gender.get('only_with') is True}
     return out
@@ -1089,7 +1093,7 @@ def screen_state(row, floor):
 
 
 def floor_meta(calibration):
-    """Сведения о пороге для хранения: без мелочей, которые меняются каждый проход, — иначе каждое сохранение будило бы
-    живой канал вкладки."""
+    """Сведения о пороге для «Статистики»: на чём он выведен. Меняются с каждой оценкой рекрутера — потому их запись
+    тычка живого канала не шлёт (schema.BASE_LIVE_NOTIFY), шлёт только смена самого порога."""
     keys = ('floor', 'below', 'fit', 'rated', 'fit_total', 'probe')
     return {key: (calibration or {}).get(key) for key in keys}

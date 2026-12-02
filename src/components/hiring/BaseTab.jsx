@@ -3,19 +3,19 @@ import {
     Check, ExternalLink, Link2, Loader2, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sparkles, UserRound, X,
 } from 'lucide-react';
 import {
-    IosHint, IosModal, IosPager, IosSegmented, IosToggle, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel,
-    iosInput,
+    IosHint, IosModal, IosPager, IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput,
 } from '../ui/ios';
 import { copyText } from '../call_qa/evalLink';
 import { runSseStream } from '../common/sseClient';
 import { RateDialog, RatingButtons } from './BaseRating';
 import BaseStats from './BaseStats';
 import { HhResume } from './HhResume';
-import { Empty, Loading, Notice } from './hiringUi';
+import { ConfirmDialog, Empty, Loading, Notice } from './hiringUi';
 import {
     errorOf, hhAddKeywords, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
-    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhFilterChips, hhFilterDraft, hhFiltersBody, hhMoney, hhRatingLine,
-    hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhWithoutFilter, initials, longTime, plural,
+    hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhFilterChips, hhFilterDraft, hhFiltersBody, hhFiltersSavedText,
+    hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhWithoutFilter,
+    initials, longTime, plural,
 } from './hiringMeta';
 
 const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контактами';
@@ -639,8 +639,8 @@ const ResumeSheet = ({ api, toast, id, meId, caps, feedback, onRate, onLike, onC
                     {item.screened && (
                         // Спокойным блоком без значка: у Notice тон slate — «ждём» с крутящимся значком.
                         <div className="rounded-2xl px-4 py-3 text-[13px] leading-snug ring-1 ring-slate-200/70">
-                            <div className="font-semibold text-slate-900">Кандидат в «Отсеяно»</div>
-                            <div className="text-slate-600">{hhScreenLine(item)}. «Вернуть в список» — и кандидат останется в «Новых».</div>
+                            <div className="font-semibold text-slate-900">Бот отсеял кандидата</div>
+                            <div className="text-slate-600">{hhScreenLine(item)}. Порог бот вывел из оценок рекрутеров.</div>
                         </div>
                     )}
                     {/* Оценка рекрутера (IC-5): кто и что отметил; «Не подходит» — изменить причину, «Подходит» — дописать
@@ -837,19 +837,21 @@ const SearchSettings = ({ api, toast, target, vacancies, onClose, onSaved }) => 
 
 /* ── Фильтры поиска как на hh (владелец 02.12.2026) ──────────────────────── */
 
-const CHIP = 'inline-flex max-w-full items-center gap-1 rounded-full bg-slate-100 py-1.5 text-[13px] text-slate-800';
+const CHIP_BASE = 'inline-flex max-w-full items-center gap-1 rounded-full bg-slate-100 py-1.5 text-[13px]';
+const CHIP = `${CHIP_BASE} text-slate-800`;
 
 /* Плашки фильтров над «Новыми», как над выдачей hh: регион вакансии, «Активно ищет работу», «Тип занятости 2», «До
    500 000 ₸», «От 16 до 26 лет 1». Рекрутер и руководитель снимают плашку крестиком (поиск на hh пойдёт заново),
-   «Сбросить» снимает все, «Фильтры» открывает окно. Плашки — переносом строк, без flex-ряда в столбик на телефоне
+   «Сбросить» снимает все (с вопросом: фильтры общие для всех рекрутеров вакансии), «Фильтры» открывает окно. Плашки — переносом строк, без flex-ряда в столбик на телефоне
    (flex-wrap оболочка не трогает). */
 const FilterBar = ({ vacancy, screening, canEdit, busy, onRemove, onReset, onOpen }) => {
     const chips = hhFilterChips(vacancy.filters, screening);
     const editable = canEdit && vacancy.has_search;
     if (!chips.length && !editable) return null;
     return (
-        <div className="flex flex-wrap items-center gap-1.5" aria-label="Фильтры поиска">
-            {vacancy.area && <span className={`${CHIP} px-3 text-slate-600`}>{vacancy.area}</span>}
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Фильтры поиска">
+            {/* Регион — бледнее фильтров: его задаёт вакансия, а не плашка (свой цвет — без text-slate-800 у CHIP). */}
+            {vacancy.area && <span className={`${CHIP_BASE} px-3 text-slate-600`}>{vacancy.area}</span>}
             {chips.map((chip) => (
                 <span key={chip.key} className={`${CHIP} ${editable ? 'pl-3 pr-1' : 'px-3'}`}>
                     <span className="truncate">{chip.text}</span>
@@ -866,9 +868,8 @@ const FilterBar = ({ vacancy, screening, canEdit, busy, onRemove, onReset, onOpe
                 <button type="button" className={iosBtnGhost} disabled={busy} onClick={onReset}>Сбросить</button>
             )}
             {editable && (
-                <button type="button" className={`${iosBtnSecondary} relative`} disabled={busy} onClick={onOpen}>
+                <button type="button" className={iosBtnSecondary} disabled={busy} onClick={onOpen}>
                     Фильтры <SlidersHorizontal size={15} />
-                    {chips.length > 0 && <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-blue-500" aria-hidden="true" />}
                 </button>
             )}
         </div>
@@ -891,8 +892,24 @@ const OptionChips = ({ options, selected, onToggle }) => (
     </div>
 );
 
-/* «От» и «до» — сеткой (оболочка телефона ставит flex-ряды столбиком), «только с указанным…» — переключателем. */
-const RangeField = ({ title, unit, from, to, only, onlyLabel, onFrom, onTo, onOnly }) => (
+/* «Возраст не указан: Показывать / Скрывать» — как «Указан возраст» на hh, но сегментами с названными вариантами
+   (правило владельца 06.10.2026: выбор из двух — сегментами, под «i» — по строке на вариант). Сеткой: оболочка
+   телефона ставит flex-ряды столбиком. */
+const MissingChoice = ({ label, what, value, onChange }) => (
+    <div className="grid items-center gap-3 py-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+        <div className="flex items-center gap-1.5 text-[13px] text-slate-700">
+            {label}
+            <IosHint text={`hh знает ${what} не у всех. Показывать — в выдаче и те, кто его не указал. Скрывать — только `
+                + 'резюме, где он указан.'} />
+        </div>
+        <IosSegmented value={value ? 'hide' : 'show'} onChange={(next) => onChange(next === 'hide')} size="sm"
+                      ariaLabel={label}
+                      options={[{ value: 'show', label: 'Показывать' }, { value: 'hide', label: 'Скрывать' }]} />
+    </div>
+);
+
+/* «От» и «до» — сеткой (оболочка телефона ставит flex-ряды столбиком). */
+const RangeField = ({ title, unit, from, to, only, missingLabel, missingWhat, onFrom, onTo, onOnly }) => (
     <div className="space-y-1.5">
         <div className={iosGroupLabel}>{title}</div>
         <div className="grid items-center gap-2" style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)' }}>
@@ -901,16 +918,14 @@ const RangeField = ({ title, unit, from, to, only, onlyLabel, onFrom, onTo, onOn
             <input className={iosInput} inputMode="numeric" placeholder={`до${unit ? `, ${unit}` : ''}`} value={to}
                    aria-label={`${title}: до`} onChange={(event) => onTo(event.target.value)} />
         </div>
-        <label className="grid cursor-pointer items-center gap-3 py-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
-            <span className="text-[13px] text-slate-700">{onlyLabel}</span>
-            <IosToggle checked={only} onChange={onOnly} ariaLabel={onlyLabel} />
-        </label>
+        <MissingChoice label={missingLabel} what={missingWhat} value={only} onChange={onOnly} />
     </div>
 );
 
 const SCREEN_HINT = 'Бот смотрит, кого рекрутеры отметили «Подходит» и «Не подходит», и находит балл, ниже которого '
-    + 'среди прошедших фильтры почти никто не подошёл. Таких он сразу убирает из «Новых» в «Отсеяно» — рекрутер может '
-    + 'вернуть любого. Возраст и пол бот сам не учитывает: их задают только фильтры поиска на hh.';
+    + 'среди кандидатов под эти фильтры почти никто не подошёл. Включён — таких он сразу убирает из «Новых» в «Отсеяно», '
+    + 'рекрутер может вернуть любого. Выключен — бот никого не убирает. Возраст и пол бот сам не учитывает: их задают '
+    + 'только фильтры поиска на hh.';
 
 const FiltersSheet = ({ api, toast, vacancy, screening, manage, onClose, onSaved }) => {
     const [draft, setDraft] = useState(() => hhFilterDraft(null));
@@ -934,12 +949,12 @@ const FiltersSheet = ({ api, toast, vacancy, screening, manage, onClose, onSaved
     }));
     const save = () => {
         if (!vacancy || saving) return;
-        const body = hhFiltersBody(draft, auto);
-        const changed = JSON.stringify(body.filters) !== JSON.stringify(hhFiltersBody(hhFilterDraft(vacancy.filters)).filters);
         setSaving(true);
-        api.put(`/hh/search/${vacancy.hh_vacancy_id}/filters`, body)
+        api.put(`/hh/search/${vacancy.hh_vacancy_id}/filters`, hhFiltersBody(draft, auto))
             .then(({ data }) => {
-                toast(changed ? 'Фильтры сохранены — поиск на hh начнётся заново' : 'Сохранено', 'success');
+                // Сменились ли фильтры и пойдёт ли поиск заново — говорит сервер: порядок отметок в окне — не смена, а у
+                // выключенного поиска он не начнётся.
+                toast(hhFiltersSavedText(data?.saved, 'Фильтры сохранены'), 'success');
                 onSaved(data);
             })
             .catch((error) => toast(errorOf(error, 'Фильтры не сохранились'), 'error'))
@@ -971,20 +986,19 @@ const FiltersSheet = ({ api, toast, vacancy, screening, manage, onClose, onSaved
                         </div>
                     ))}
                     <RangeField title="Зарплата" unit="₸" from={draft.salaryFrom} to={draft.salaryTo} only={draft.salaryOnly}
-                                onlyLabel="Только с указанной зарплатой" onFrom={(value) => set('salaryFrom', value)}
-                                onTo={(value) => set('salaryTo', value)} onOnly={(value) => set('salaryOnly', value)} />
+                                missingLabel="Зарплата не указана" missingWhat="ожидаемую зарплату"
+                                onFrom={(value) => set('salaryFrom', value)} onTo={(value) => set('salaryTo', value)}
+                                onOnly={(value) => set('salaryOnly', value)} />
                     <RangeField title="Возраст" unit="лет" from={draft.ageFrom} to={draft.ageTo} only={draft.ageOnly}
-                                onlyLabel="Только с указанным возрастом" onFrom={(value) => set('ageFrom', value)}
-                                onTo={(value) => set('ageTo', value)} onOnly={(value) => set('ageOnly', value)} />
+                                missingLabel="Возраст не указан" missingWhat="возраст"
+                                onFrom={(value) => set('ageFrom', value)} onTo={(value) => set('ageTo', value)}
+                                onOnly={(value) => set('ageOnly', value)} />
                     <div className="space-y-1.5">
                         <div className={iosGroupLabel}>Пол</div>
                         <IosSegmented value={draft.gender} onChange={(value) => set('gender', value)} size="sm" ariaLabel="Пол"
                                       options={genders} />
-                        <label className="grid cursor-pointer items-center gap-3 py-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
-                            <span className="text-[13px] text-slate-700">Только с указанным полом</span>
-                            <IosToggle checked={draft.genderOnly} onChange={(value) => set('genderOnly', value)}
-                                       ariaLabel="Только с указанным полом" />
-                        </label>
+                        <MissingChoice label="Пол не указан" what="пол" value={draft.genderOnly}
+                                       onChange={(value) => set('genderOnly', value)} />
                     </div>
                     {groups.filter((group) => group.key === 'education_level').map((group) => (
                         <div key={group.key} className="space-y-1.5">
@@ -996,9 +1010,11 @@ const FiltersSheet = ({ api, toast, vacancy, screening, manage, onClose, onSaved
                     {manage && (
                         <div className="grid items-center gap-3 border-t border-slate-100 pt-4" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
                             <div className="flex items-center gap-1.5 text-[14px] font-medium text-slate-900">
-                                Бот сам отсеивает заведомо неподходящих <IosHint text={SCREEN_HINT} />
+                                Отсев по баллу <IosHint text={SCREEN_HINT} />
                             </div>
-                            <IosToggle checked={auto} onChange={setAuto} ariaLabel="Бот сам отсеивает заведомо неподходящих" />
+                            <IosSegmented value={auto ? 'on' : 'off'} onChange={(value) => setAuto(value === 'on')} size="sm"
+                                          ariaLabel="Отсев по баллу"
+                                          options={[{ value: 'off', label: 'Выключен' }, { value: 'on', label: 'Включён' }]} />
                         </div>
                     )}
                     {waits ? (
@@ -1043,7 +1059,16 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
         if (!currentId || view === 'stats') return Promise.resolve();
         const seq = ++listSeq.current;
         return api.get(`/hh/base/${currentId}/resumes`, { view, order, page })
-            .then(({ data }) => { if (seq === listSeq.current) setList(data); })
+            .then(({ data }) => {
+                if (seq !== listSeq.current) return;
+                // Список сжался (бот отсеял, кандидата вернули или взяли, сменились фильтры) и страница оказалась за
+                // концом — на последнюю, а не пустой экран без листалки.
+                if (data && data.page > data.pages) {
+                    setPage(data.pages);
+                    return;
+                }
+                setList(data);
+            })
             .catch((requestError) => {
                 if (seq === listSeq.current && quiet !== true) toast(errorOf(requestError, 'Список не загрузился'), 'error');
             });
@@ -1160,11 +1185,18 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     const screening = overview?.screening || null;
     const [filtersFor, setFiltersFor] = useState(null);
     const [filterBusy, setFilterBusy] = useState(false);
+    const [resetting, setResetting] = useState(null);
+    // Фильтры сменились — «Новые» другие: список с первой страницы (на прежней дальней странице было бы пусто).
+    const afterFilters = (data) => {
+        setOverview(data);
+        if (page === 1) loadList(true);
+        else setPage(1);
+    };
     const saveFilters = (target, filters, message) => {
-        if (filterBusy) return;
+        if (filterBusy) return Promise.resolve();
         setFilterBusy(true);
-        api.put(`/hh/search/${target.hh_vacancy_id}/filters`, { filters, auto_screen: target.auto_screen !== false })
-            .then(({ data }) => { setOverview(data); loadList(true); toast(message, 'success'); })
+        return api.put(`/hh/search/${target.hh_vacancy_id}/filters`, { filters, auto_screen: target.auto_screen !== false })
+            .then(({ data }) => { afterFilters(data); toast(hhFiltersSavedText(data?.saved, message), 'success'); })
             .catch((error) => toast(errorOf(error, 'Фильтры не сохранились'), 'error'))
             .finally(() => setFilterBusy(false));
     };
@@ -1255,9 +1287,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                     </div>
                     {view === 'new' && screening && (
                         <FilterBar vacancy={current} screening={screening} canEdit={caps.manage || caps.take} busy={filterBusy}
-                                   onRemove={(key) => saveFilters(current, hhWithoutFilter(current.filters, key),
-                                                                  'Фильтр снят — поиск на hh начнётся заново')}
-                                   onReset={() => saveFilters(current, {}, 'Фильтры сброшены — поиск на hh начнётся заново')}
+                                   onRemove={(key) => saveFilters(current, hhWithoutFilter(current.filters, key), 'Фильтр снят')}
+                                   onReset={() => setResetting(current)}
                                    onOpen={() => setFiltersFor(current)} />
                     )}
                     {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey} />
@@ -1296,7 +1327,13 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                             onSaved={(data, savedId) => { setOverview(data); setSettings(null); choose(savedId); loadList(); }} />
             <FiltersSheet api={api} toast={toast} vacancy={filtersFor} screening={screening} manage={caps.manage}
                           onClose={() => setFiltersFor(null)}
-                          onSaved={(data) => { setOverview(data); setFiltersFor(null); loadList(true); }} />
+                          onSaved={(data) => { setFiltersFor(null); afterFilters(data); }} />
+            {/* «Сбросить» над выдачей — с вопросом: фильтры общие для всех рекрутеров вакансии, и один промах стёр бы их
+                у всех. */}
+            <ConfirmDialog open={Boolean(resetting)} onClose={() => setResetting(null)} busy={filterBusy}
+                           title="Сбросить все фильтры?" confirmLabel="Сбросить"
+                           text="Фильтры общие для всех рекрутеров этой вакансии. Поиск на hh пойдёт без них."
+                           onConfirm={() => saveFilters(resetting, {}, 'Фильтры сброшены').then(() => setResetting(null))} />
         </div>
     );
 };

@@ -1424,6 +1424,17 @@ class HhBaseFilterTests(unittest.TestCase):
                 hh_base.clean_filters(bad)
             self.assertIn(text, str(caught.exception))
         self.assertEqual(hh_base.clean_filters({'age': {'from': 20, 'to': 20}})['age'], {'from': 20, 'to': 20, 'only_with': False})
+        # Кривое тело — понятный отказ или пропуск, а не 500 (разбор 02.12): «²» — isdigit, но не число; пол и коды
+        # групп не строкой (список, словарь) не роняют проверку «in».
+        with self.assertRaises(hh_base.FilterError) as caught:
+            hh_base.clean_filters({'age': {'from': '²'}})
+        self.assertIn('целым числом', str(caught.exception))
+        self.assertEqual(hh_base.clean_filters({'gender': {'value': ['male']}, 'experience': [{'a': 1}, ['x'], 'moreThan6'],
+                                                'work_format': [None, 5]}),
+                         {'experience': ['moreThan6']})
+        self.assertEqual(hh_base.clean_filters({'gender': {'value': {'x': 1}, 'only_with': True}}),
+                         {'gender': {'value': None, 'only_with': True}})
+        self.assertEqual(hh_base.clean_filters({'salary': {'to': '500 000'}})['salary']['to'], 500000)
         # Новый мост (hh/1.7) — как страница поиска hh: списки кодов, диапазоны, label=only_with_*.
         self.assertEqual(hh_base.filter_params(filters), {
             'job_search_status': ['active_search'], 'employment_form': ['FULL', 'PART_TIME'], 'work_format': ['ON_SITE'],

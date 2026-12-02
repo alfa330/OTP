@@ -1333,6 +1333,14 @@ def hh_resume_save_found(cursor, hh_vacancy_id, found, now):
                seen_at = EXCLUDED.seen_at,
                score = CASE WHEN EXCLUDED.hh_updated_at > hiring_hh_resumes.hh_updated_at
                                  AND hiring_hh_resumes.status = 'new' THEN NULL ELSE hiring_hh_resumes.score END,
+               -- Отсев по прежнему баллу снимается вместе с ним: новый балл — новое решение бота.
+               screened = CASE WHEN EXCLUDED.hh_updated_at > hiring_hh_resumes.hh_updated_at
+                                    AND hiring_hh_resumes.status = 'new' THEN NULL ELSE hiring_hh_resumes.screened END,
+               screen_note = CASE WHEN EXCLUDED.hh_updated_at > hiring_hh_resumes.hh_updated_at
+                                       AND hiring_hh_resumes.status = 'new' THEN NULL ELSE hiring_hh_resumes.screen_note END,
+               screened_at = CASE WHEN EXCLUDED.hh_updated_at > hiring_hh_resumes.hh_updated_at
+                                       AND hiring_hh_resumes.status = 'new' AND hiring_hh_resumes.screened IS NOT NULL
+                                  THEN NULL ELSE hiring_hh_resumes.screened_at END,
                score_tries = CASE WHEN EXCLUDED.hh_updated_at > hiring_hh_resumes.hh_updated_at THEN 0
                                   ELSE hiring_hh_resumes.score_tries END,
                hh_updated_at = GREATEST(EXCLUDED.hh_updated_at, hiring_hh_resumes.hh_updated_at)
@@ -1391,7 +1399,7 @@ def hh_photo_get(cursor, resume_hash):
 def hh_resume_status(cursor, row_id, status, now, *, by=None, by_name=None, card_id=None, take_outcome=None, note=None,
                      keep=False):
     """Новый статус строки. Отсев («Отсеяно») снимается: он бывает только у «Новых». keep — кандидата вернул в список
-    человек: бот его больше не отсеивает (решение человека важнее порога и фильтров)."""
+    человек: бот его больше не отсеивает (решение человека важнее порога)."""
     cursor.execute("""
         UPDATE hiring_hh_resumes
            SET status = %s, status_by = %s, status_by_name = %s, status_at = %s,
@@ -1424,25 +1432,34 @@ def hh_screen_rows(cursor, hh_vacancy_id):
 
 def hh_screen_apply(cursor, changes, now):
     """Новый отсев строк: changes — [(id, вид или None, причина или None)]. Строку, которую тем временем взяли, оценили
-    или вернули в список, не трогает. → сколько строк поменялось."""
+    или вернули в список, не трогает; занятую другой транзакцией (приём выдачи моста, действие рекрутера) пропускает —
+    её отсеет следующий проход: ждать её, держа другие строки, — путь к дедлоку. → сколько строк поменялось."""
     if not changes:
         return 0
     ids = [int(item[0]) for item in changes]
     kinds = [item[1] for item in changes]
     notes = [str(item[2])[:200] if item[2] else None for item in changes]
     cursor.execute("""
+        WITH target AS (
+            SELECT r.id, u.kind, u.note
+              FROM hiring_hh_resumes r
+              JOIN unnest(%s::int[], %s::text[], %s::text[]) AS u(id, kind, note) ON u.id = r.id
+             WHERE r.status = 'new' AND r.rating IS NULL AND NOT r.screen_keep
+               AND (r.screened IS DISTINCT FROM u.kind OR r.screen_note IS DISTINCT FROM u.note)
+             ORDER BY r.id
+               FOR UPDATE OF r SKIP LOCKED
+        )
         UPDATE hiring_hh_resumes r
-           SET screened = u.kind, screen_note = u.note, screened_at = CASE WHEN u.kind IS NULL THEN NULL ELSE %s END
-          FROM unnest(%s::int[], %s::text[], %s::text[]) AS u(id, kind, note)
-         WHERE r.id = u.id AND r.status = 'new' AND r.rating IS NULL AND NOT r.screen_keep
-           AND (r.screened IS DISTINCT FROM u.kind OR r.screen_note IS DISTINCT FROM u.note)
-    """, (now, ids, kinds, notes))
+           SET screened = t.kind, screen_note = t.note, screened_at = CASE WHEN t.kind IS NULL THEN NULL ELSE %s END
+          FROM target t
+         WHERE r.id = t.id
+    """, (ids, kinds, notes, now))
     return cursor.rowcount
 
 
 def hh_screen_lock(cursor, hh_vacancy_id):
     """Отсев вакансии делает один процесс за раз (в облаке копий портала несколько): замок до конца транзакции. → взят
-    ли (занят — этот проход пропускается, отсев сделает тот, кто его держит)."""
+    ли (занят — этот проход пропускается; что не успел тот, кто его держит, сделает следующий сторож)."""
     # Ключ — со схемой: замок общий на всю базу, а схем у раздела бывает несколько (тесты рядом друг с другом).
     cursor.execute("SELECT pg_try_advisory_xact_lock(hashtextextended('hiring_hh_screen:' || current_schema() || ':' "
                    "|| %s::text, 0))", (int(hh_vacancy_id),))
@@ -1464,18 +1481,18 @@ def hh_rated_for_floor(cursor, hh_vacancy_id):
 
 
 def hh_screen_counts(cursor, hh_vacancy_id):
-    """Отсев вакансии сейчас: сколько «Новых» отсеяно фильтрами и порогом бота, сколько кандидатов рекрутеры вернули в
-    список и сколько из возвращённых потом подошли."""
+    """Отсев вакансии сейчас: сколько «Новых» бот отсеял по порогу; сколько отсеянных рекрутеры вернули — «Вернуть в
+    список», «Подходит» или «Взять в работу» прямо из «Отсеяно» (бот ошибся) — и сколько из них подошли. «Был в Отсеяно» —
+    screened_at: его не снимают ни действия рекрутера, ни смена статуса, только сам бот, когда отменяет отсев. Отказ из
+    «Отсеяно» — бот был прав, это не возврат."""
     cursor.execute("""
-        SELECT COUNT(*) FILTER (WHERE status = 'new' AND screened = 'filter'),
-               COUNT(*) FILTER (WHERE status = 'new' AND screened = 'floor'),
-               COUNT(*) FILTER (WHERE screen_keep),
-               COUNT(*) FILTER (WHERE screen_keep AND rating = 'fit')
+        SELECT COUNT(*) FILTER (WHERE status = 'new' AND screened = 'floor'),
+               COUNT(*) FILTER (WHERE screened_at IS NOT NULL AND screened IS NULL AND (screen_keep OR rating = 'fit')),
+               COUNT(*) FILTER (WHERE screened_at IS NOT NULL AND screened IS NULL AND rating = 'fit')
           FROM hiring_hh_resumes WHERE hh_vacancy_id = %s
     """, (int(hh_vacancy_id),))
-    by_filter, by_floor, kept, kept_fit = cursor.fetchone()
-    return {'filter': int(by_filter or 0), 'floor_count': int(by_floor or 0), 'kept': int(kept or 0),
-            'kept_fit': int(kept_fit or 0)}
+    by_floor, kept, kept_fit = cursor.fetchone()
+    return {'floor_count': int(by_floor or 0), 'kept': int(kept or 0), 'kept_fit': int(kept_fit or 0)}
 
 
 def hh_resume_note(cursor, row_id, note):

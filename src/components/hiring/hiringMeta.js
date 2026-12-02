@@ -635,18 +635,31 @@ export const hhFiltersBody = (draft, autoScreen = true) => {
     return { filters, auto_screen: Boolean(autoScreen) };
 };
 
-/** Почему кандидат в «Отсеяно» одной строкой: «Не по фильтрам: 34 года, нужно от 16 до 26 лет» / «Бот отсеял: балл
- *  12 — ниже порога 30»; не отсеян — ''. */
+/** Всплывашка после сохранения фильтров — по ответу сервера (saved: {changed, restart}): «Фильтр снят — поиск на hh
+ *  начнётся заново»; поиск вакансии выключен — без второй половины; фильтры те же (другой порядок отметок) —
+ *  «Сохранено». Сервер без saved — как раньше: поиск начнётся заново. */
+export const hhFiltersSavedText = (saved, text) => {
+    if (saved && saved.changed === false) return 'Сохранено';
+    if (saved && saved.restart === false) return text;
+    return `${text} — поиск на hh начнётся заново`;
+};
+
+/** Почему кандидат в «Отсеяно» — причина бота с большой буквы: «Балл 12 — ниже порога 30»; не отсеян — ''. */
 export const hhScreenLine = (item) => {
     if (!item?.screened) return '';
     const note = item.screen_note || '';
-    return item.screened === 'filter' ? `Не по фильтрам: ${note}` : `Бот отсеял: ${note}`;
+    return note ? note[0].toUpperCase() + note.slice(1) : 'Балл ниже порога';
 };
 
-/** Порог отсева в «Статистике»: что бот отсеивает сам и на каких оценках — или почему пока нет. */
+/** Порог отсева в «Статистике»: что бот отсеивает сам и на каких оценках — или почему пока нет. Без фильтров поиска
+ *  порога нет: в оценках смешаны отказы «по возрасту», и порог по ним прятал бы хороших. */
 export const hhFloorLine = (screening) => {
     if (!screening) return '';
     if (!screening.auto) return 'Отсев по баллу выключен руководителем — бот никого не убирает из «Новых».';
+    if (screening.has_filters === false) {
+        return 'Бот отсеивает по баллу, только когда у вакансии стоят фильтры поиска: тогда он учится на оценках '
+            + 'кандидатов, которые под них подходят.';
+    }
     const calibration = screening.calibration || {};
     if (screening.floor) {
         const below = calibration.below || 0;

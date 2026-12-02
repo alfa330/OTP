@@ -738,9 +738,15 @@ _STATEMENTS = [
     # фильтрами «Новые» и балл ИИ — только резюме с hit_epoch = filter_epoch; без фильтров — все, как раньше.
     "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS filter_epoch INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS hit_epoch INTEGER",
-    # Отсев строки «Новых»: screened — filter (не прошла фильтры) | floor (балл ниже порога бота), screen_note —
-    # причина словами; screen_keep — рекрутер вернул кандидата в список (или сам что-то с ним сделал): бот его больше
-    # не отсеивает.
+    # Фильтры, поставленные до номера фильтров (fa289a07 работала на проде 02.12.2026 до этой выкладки): номер 0 и ни
+    # одной карточки «из этого фильтра» — «Новые» пустовали бы до автопоиска через 3 часа. Номер 1 и поиск снова
+    # «первый»: мост сразу ищет с ними, а поиск, ушедший до выкладки (уже с этими фильтрами), даёт карточки номера 1.
+    # Совпадает только у таких вакансий: с номером смена фильтров всегда его увеличивает; у остальных — ни строки.
+    "UPDATE hiring_hh_searches SET filter_epoch = 1, last_run_at = NULL WHERE filters <> '{}'::jsonb AND filter_epoch = 0",
+    # Отсев строки «Новых»: screened — floor (балл ниже порога бота; filter прежней версии сторож снимает), screen_note —
+    # причина словами, screened_at — когда отсеял бот (снимает его только сам бот: по нему «Статистика» считает, кого
+    # вернули из «Отсеяно»); screen_keep — рекрутер вернул кандидата в список (или сам что-то с ним сделал): бот его
+    # больше не отсеивает.
     "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screened VARCHAR(8)",
     "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screen_note VARCHAR(200)",
     "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS screened_at TIMESTAMP",
@@ -843,15 +849,16 @@ LIVE_TRIGGERS = (
 # потому что пару рекрутеров могут брать в работу то что другой уже взял»): кандидата взяли, вернули, отметили «Не
 # подходит», пришли балл ИИ, резюме или контакты; поиск вакансии включили, он начался или кончился — тычок NOTIFY
 # hiring_hh_base с номером вакансии hh (hiring/wa_live.py). Только номер вакансии: ни имён, ни хешей резюме. Отметки
-# «взят на оценку» (scoring_at), «снова в выдаче» (seen_at) и «вакансию учат» (learning_at, IC-5) тычка не шлют; новые
+# «взят на оценку» (scoring_at), «снова в выдаче» (seen_at), «вакансию учат» (learning_at, IC-5) и сведения о пороге
+# отсева (screen_meta — меняются с каждой оценкой, сторож пишет их раз в 5 минут; сам порог — шлёт) тычка не шлют; новые
 # уточнения и оценка рекрутера — шлют (статистика и список перечитываются); сотня резюме одного поиска — одна транзакция,
 # и одинаковые тычки PostgreSQL сливает в один. Условие — в функции (она пересоздаётся при каждом старте), триггеры
 # заводятся один раз.
 BASE_LIVE_NOTIFY = """
     CREATE OR REPLACE FUNCTION hiring_hh_base_live() RETURNS TRIGGER LANGUAGE plpgsql AS $$
     BEGIN
-        IF TG_OP = 'UPDATE' AND (to_jsonb(OLD) - 'scoring_at' - 'seen_at' - 'learning_at')
-                                = (to_jsonb(NEW) - 'scoring_at' - 'seen_at' - 'learning_at') THEN
+        IF TG_OP = 'UPDATE' AND (to_jsonb(OLD) - 'scoring_at' - 'seen_at' - 'learning_at' - 'screen_meta')
+                                = (to_jsonb(NEW) - 'scoring_at' - 'seen_at' - 'learning_at' - 'screen_meta') THEN
             RETURN NULL;
         END IF;
         -- Вложенным IF: у других таблиц поля kind нет, и обращение к нему упало бы.

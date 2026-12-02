@@ -19,6 +19,7 @@ import {
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
     hhRatingNeedsWords, hhRatingChoices,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
+    hhFiltersSavedText,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -661,10 +662,13 @@ test('hh base filters: the window draft and the body for the server round-trip',
 });
 
 test('hh base screened: the reason line and what the bot screens by itself', () => {
-    assert.equal(hhScreenLine({ screened: 'filter', screen_note: '34 года, нужно от 16 до 26 лет' }),
-        'Не по фильтрам: 34 года, нужно от 16 до 26 лет');
-    assert.equal(hhScreenLine({ screened: 'floor', screen_note: 'балл 12 — ниже порога 30' }), 'Бот отсеял: балл 12 — ниже порога 30');
+    // Под подписью «Отсеян» и заголовком «Бот отсеял кандидата» — одна причина, без повтора «Бот отсеял».
+    assert.equal(hhScreenLine({ screened: 'floor', screen_note: 'балл 12 — ниже порога 30' }), 'Балл 12 — ниже порога 30');
+    assert.equal(hhScreenLine({ screened: 'floor', screen_note: '' }), 'Балл ниже порога');
     assert.equal(hhScreenLine({ screened: null }), '');
+    // Без фильтров поиска порога нет — «Статистика» говорит, когда он появится.
+    assert.match(hhFloorLine({ auto: true, floor: null, has_filters: false, calibration: null }),
+        /^Бот отсеивает по баллу, только когда у вакансии стоят фильтры поиска/);
     assert.equal(hhFloorLine({ auto: true, floor: 30, calibration: { below: 37, fit: 0 } }),
         'Бот отсеивает сам кандидатов с баллом ниже 30: из 37 оценённых рекрутерами с таким баллом не подошёл никто.');
     assert.equal(hhFloorLine({ auto: true, floor: 45, calibration: { below: 121, fit: 1 } }),
@@ -674,4 +678,11 @@ test('hh base screened: the reason line and what the bot screens by itself', () 
     assert.match(hhFloorLine({ auto: true, floor: null, calibration: null }), /хотя бы 35 оценок с низким баллом/);
     assert.equal(hhFloorLine({ auto: false, floor: 30 }), 'Отсев по баллу выключен руководителем — бот никого не убирает из «Новых».');
     assert.equal(hhFloorLine(null), '');
+});
+
+test('hh base filters saved: the toast follows what the server did', () => {
+    assert.equal(hhFiltersSavedText({ changed: true, restart: true }, 'Фильтр снят'), 'Фильтр снят — поиск на hh начнётся заново');
+    assert.equal(hhFiltersSavedText({ changed: true, restart: false }, 'Фильтры сброшены'), 'Фильтры сброшены');
+    assert.equal(hhFiltersSavedText({ changed: false, restart: false }, 'Фильтры сохранены'), 'Сохранено');
+    assert.equal(hhFiltersSavedText(undefined, 'Фильтры сохранены'), 'Фильтры сохранены — поиск на hh начнётся заново');
 });
