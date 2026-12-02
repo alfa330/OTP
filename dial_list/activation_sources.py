@@ -126,7 +126,8 @@ class CrmSource:
 
 class FleetSource:
     """Провайдер ЭДО из карточки водителя кабинета Fleet — учётками раздела «Провайдер ЭДО» (своя, затем
-    «Рассылок»: fleet_edm.accounts.choose). db — та же база; make_client — подмена клиента в тестах."""
+    дополнительные: fleet_edm.accounts.choose; учётку «Рассылок» с 02.12.2026 не берём — см.
+    fleet_edm.queries.load_helper_sessions). db — та же база; make_client — подмена клиента в тестах."""
 
     def __init__(self, db, make_client=None, clock=time.monotonic):
         self.db = db
@@ -146,7 +147,7 @@ class FleetSource:
             try:
                 helpers = queries.load_helper_sessions(cur)
             except Exception:
-                log.exception("dial_list: активация — учётку «Рассылок» кабинета Fleet не прочитали")
+                log.exception("dial_list: активация — дополнительные учётки кабинета Fleet не прочитали")
         return [(accounts.OWN, own)] + [(accounts.candidate_name(row), row) for row in helpers]
 
     def configured(self):

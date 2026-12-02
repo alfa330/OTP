@@ -3010,16 +3010,93 @@ class RunJobAccountTest(unittest.TestCase):
         self.assertEqual([row['account'] for row in data['accounts']], ['extra1@', 'dead@'])
         self.assertNotIn('cookies', data['accounts'][0])
 
-    def test_overview_tells_the_screen_about_the_spare_account(self):
-        self.clients = {'own': FakeClient(self.drivers), 'mailings': FakeClient(self.drivers)}
+    # ── учётка «Рассылок» отвязана от выгрузок (решение владельца 02.12.2026) ──
+    #
+    # Это единственная учётка с правом рассылки во всех диспетчерских; под
+    # выгрузками 01.12 через неё ушло ~14 тысяч запросов, а 30.11 Яндекс уже
+    # требовал подтвердить её телефон. Строка «Рассылок» в базе при этом жива
+    # (fallback_status в стенде отвечает «настроена») — раздел не должен её брать.
+
+    def test_overview_no_longer_offers_the_mailings_account(self):
         self.own_row['last_error'] = EXPIRED_401
         data = self.http.get('/api/fleet_edm/overview').get_json()
-        self.assertEqual(data['fallback']['account'], 'ooz@')
-        self.assertNotIn('cookies', data['fallback'])
-        # Свой вход жив — про запасную экрану знать незачем.
-        self.own_row['last_error'] = None
-        data = self.http.get('/api/fleet_edm/overview').get_json()
         self.assertIsNone(data['fallback'])
+
+    def test_upload_without_own_and_extra_accounts_is_refused(self):
+        from unittest import mock
+
+        from fleet_edm import queries as queries_module
+        with mock.patch.object(queries_module, 'session_status',
+                               lambda cursor: {'configured': False}):
+            response = self.http.post('/api/fleet_edm/jobs', data={
+                'file': (BytesIO(self.source), 'ids.xlsx')}, content_type='multipart/form-data')
+        self.assertEqual(response.status_code, 503, response.get_json())
+        self.assertEqual(response.get_json()['code'], 'SESSION_NOT_CONFIGURED')
+
+    def test_link_check_does_not_ask_the_mailings_account(self):
+        class Checkable(FakeClient):
+            def __init__(self, drivers, account, error=None):
+                super().__init__(drivers)
+                self.account, self.error, self.checked = account, error, 0
+
+            def check(self):
+                self.checked += 1
+                if self.error:
+                    raise self.error
+                return {'account': self.account, 'parks_count': 89}
+
+        mailings = Checkable(self.drivers, 'ooz@')
+        self.clients = {'own': Checkable(self.drivers, 'edm@', FleetSessionExpired(EXPIRED_401)),
+                        'mailings': mailings}
+        data = self.http.post('/api/fleet_edm/session/check').get_json()
+        self.assertFalse(data['alive'])
+        self.assertIsNone(data['fallback'])
+        self.assertEqual(mailings.checked, 0)
+
+    def test_mailings_account_cannot_come_back_as_an_extra_one(self):
+        response = self._post_account('OOZ@')
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.get_json()['code'], 'ACCOUNT_TAKEN')
+        self.assertIn('«Рассылки»', response.get_json()['error'])
+        self.assertEqual(self.calls['extra_saved'], [])
+
+
+class HelperSessionsTest(unittest.TestCase):
+    """queries.load_helper_sessions — кем выгрузки (и активация удалённого КЦ) ходят
+    в кабинет кроме своей учётки: только дополнительными, без учётки «Рассылок»."""
+
+    class _Cursor:
+        def __init__(self, tables):
+            self.tables = tables
+            self.sql = []
+
+        def execute(self, sql, params=None):
+            self.sql.append(sql)
+
+        def fetchone(self):
+            return (self.tables,)
+
+    def _load(self, cursor, extras):
+        from unittest import mock
+
+        from fleet_edm import queries as queries_module
+        with mock.patch.object(queries_module, 'extra_sessions',
+                               lambda cur, with_cookies=False: [dict(row) for row in extras]):
+            return queries_module.load_helper_sessions(cursor)
+
+    def test_only_live_extra_accounts_and_never_the_mailings_one(self):
+        cursor = self._Cursor('fleet_edm_extra_sessions')
+        rows = self._load(cursor, [
+            {'account': 'bot_1@', 'cookies': [{'name': 'Session_id', 'value': '1'}]},
+            {'account': 'bot_3@', 'cookies': [{'name': 'Session_id', 'value': '3'}],
+             'last_error': EXPIRED_401},
+            {'account': 'bot_9@', 'cookies': []},
+        ])
+        self.assertEqual([(row['account'], row['kind']) for row in rows], [('bot_1@', 'extra')])
+        self.assertFalse(any('driver_mailing_session' in sql for sql in cursor.sql), cursor.sql)
+
+    def test_without_the_extra_table_there_are_no_helpers(self):
+        self.assertEqual(self._load(self._Cursor(None), [{'account': 'x', 'cookies': [1]}]), [])
 
 
 # ── мелочи, на которых уже обжигались ────────────────────────────────────────

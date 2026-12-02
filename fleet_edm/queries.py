@@ -681,33 +681,32 @@ def session_status(cursor):
 
 
 def load_helper_sessions(cursor):
-    """Куки ДРУГИХ учёток того же кабинета — только для карточек водителей.
+    """Куки ДРУГИХ учёток того же кабинета — дополнительных (fleet_edm_extra_sessions,
+    kind 'extra', 27.11.2026), кроме тех, чей вход уже признан мёртвым (last_error):
+    их вернёт новый вход. Нет таблицы — обходимся тем, что есть, это не ошибка.
 
     Лимит на карточки у кабинета — на учётку (измерено 28.10.2026: ~22 ответа в
     минуту, чужой парк и чужой адрес не помогают, а вторая учётка отвечает 200,
     пока первая получает 429). Значит каждая учётка — ещё 22 карточки в минуту.
-    Порядок: учётка раздела «Рассылки» (driver_mailing_session, kind 'mailings'),
-    затем дополнительные (fleet_edm_extra_sessions, kind 'extra', 27.11.2026) —
-    кроме тех, чей вход уже признан мёртвым (last_error): их вернёт новый вход.
-    Нет таблицы или строки — обходимся теми, что есть, это не ошибка.
+
+    Учётку раздела «Рассылки» (driver_mailing_session, ooz@) отсюда НЕ берём с
+    02.12.2026 — решение владельца. С 28.10 она помогала с карточками, а с 01.12,
+    когда своей учётки у раздела не стало, вела выгрузки основной: 01.12 под ней
+    ушло около 14 тысяч запросов, а 30.11 Яндекс уже требовал подтвердить её
+    телефон. Это единственная учётка с правом рассылки во всех 89 диспетчерских:
+    заблокируют её — встанут рассылки водителям. Выгрузки идут дополнительными
+    учётками (02.12: bot_1 и bot_2 видят все 89 диспетчерских). Этим же набором
+    ходит активация удалённого КЦ (dial_list/activation_sources.FleetSource).
     """
+    cursor.execute("SELECT to_regclass('fleet_edm_extra_sessions')")
+    row = cursor.fetchone()
+    if not row or not row[0]:
+        return []
     helpers = []
-    cursor.execute("SELECT to_regclass('driver_mailing_session'), "
-                   "to_regclass('fleet_edm_extra_sessions')")
-    mailings_table, extra_table = cursor.fetchone() or (None, None)
-    if mailings_table:
-        cursor.execute(
-            "SELECT cookies, user_agent, account FROM driver_mailing_session WHERE id = 1"
-        )
-        row = _row_to_dict(cursor, cursor.fetchone())
-        if row and _parse_cookies(row):
-            row['kind'] = 'mailings'
+    for row in extra_sessions(cursor, with_cookies=True):
+        if row.get('cookies') and not row.get('last_error'):
+            row['kind'] = 'extra'
             helpers.append(row)
-    if extra_table:
-        for row in extra_sessions(cursor, with_cookies=True):
-            if row.get('cookies') and not row.get('last_error'):
-                row['kind'] = 'extra'
-                helpers.append(row)
     return helpers
 
 

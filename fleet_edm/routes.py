@@ -326,9 +326,10 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                        .format(ready, meta['rows_total']) if ready
                        else 'Файл разобран: {} строк'.format(meta['rows_total'])))
 
-            # Учётки кабинета по старшинству: своя, «Рассылок», дополнительные.
+            # Учётки кабинета по старшинству: своя, затем дополнительные (учётку
+            # «Рассылок» выгрузки с 02.12.2026 не берут — queries.load_helper_sessions).
             # Основной становится первая живая (accounts.choose), остальные помогают
-            # с карточками — у каждой учётки свой лимит (см. queries.load_helper_sessions).
+            # с карточками — у каждой учётки свой лимит.
             helper_sessions = []
             try:
                 with db._get_cursor() as cursor:
@@ -723,16 +724,16 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
         can_manage = access.can_manage_session(requester)
         with db._get_cursor() as cursor:
             session = queries.session_status(cursor)
-            # Запасная учётка экрану нужна, только когда своя не действует: тогда
-            # по ней решается, принимать ли файлы (см. accounts.choose).
-            fallback = None if _own_alive(session) else queries.fallback_status(cursor)
             jobs = queries.list_jobs(cursor, limit=request.args.get('limit', 50))
             running = queries.has_running_job(cursor)
             extras = queries.extra_status(cursor)
         return jsonify({
             'status': 'success',
             'session': session,
-            'fallback': fallback,
+            # Запасной учёткой была учётка «Рассылок»; с 02.12.2026 выгрузки ею не
+            # ходят (queries.load_helper_sessions), и без своей экран показывает
+            # дополнительные. Ключ остаётся — его читает экран.
+            'fallback': None,
             # Дополнительные учётки (27.11.2026): всем — сколько живых (по ним
             # тоже идут выгрузки), админу — список, чтобы видеть, какую перезайти.
             'extra_accounts': {'total': len(extras),
@@ -782,9 +783,7 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
             session = queries.session_status(cursor)
             extras_alive = [row for row in queries.extra_status(cursor)
                             if not row.get('last_error')]
-            if (not session.get('configured')
-                    and not queries.fallback_status(cursor).get('configured')
-                    and not extras_alive):
+            if not session.get('configured') and not extras_alive:
                 return jsonify({
                     "error": "Сессия кабинета Fleet не настроена — выгрузка не сможет "
                              "туда зайти.",
@@ -951,12 +950,12 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
         """Жива ли сессия прямо сейчас. Отдельной кнопкой: узнавать об этом из
         упавшей через десять минут выгрузки — плохой способ.
 
-        Своя не действует — проверяем и запасную (учётку «Рассылок»): выгрузки
-        пойдут ею (см. accounts.choose), и ответ «связи нет» при рабочих
-        выгрузках был бы неправдой. Строку «Рассылок» при этом не пишем.
-
         Дополнительные учётки (27.11.2026) проверяем всегда, каждую: итог — в их
-        строки (жива / вход не действует), чтобы админ видел, какую перезайти."""
+        строки (жива / вход не действует), чтобы админ видел, какую перезайти.
+        Своя не действует — выгрузки пойдут первой живой из них (accounts.choose),
+        и ответ «связи нет» при рабочих выгрузках был бы неправдой. Учётку
+        «Рассылок» не проверяем: с 02.12.2026 выгрузки ею не ходят
+        (queries.load_helper_sessions)."""
         with db._get_cursor() as cursor:
             session = queries.load_session(cursor)
         extras = _check_extras()
@@ -971,32 +970,19 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 with db._get_cursor() as cursor:
                     queries.mark_session_error(cursor, error_text)
         if error_text is not None:
-            with db._get_cursor() as cursor:
-                spare_rows = [row for row in queries.load_helper_sessions(cursor)
-                              if row.get('kind') != accounts.EXTRA]
-            spare = None
-            for row in spare_rows:
-                try:
-                    spare = FleetClient(row['cookies'], row.get('user_agent')).check()
-                    break
-                except FleetError as error:
-                    logging.warning('Провайдер ЭДО: запасная учётка тоже не отвечает (%s)',
-                                    str(error)[:160])
-            if spare is None:
-                # «Рассылок» нет или она мертва — выгрузки пойдут первой живой
-                # дополнительной (её только что проверили выше).
-                spare = next((checked_extra for alive, checked_extra in extras.values()
-                              if alive), None)
+            # Выгрузки пойдут первой живой дополнительной — её только что
+            # проверили выше.
+            spare = next((checked_extra for alive, checked_extra in extras.values()
+                          if alive), None)
             with db._get_cursor() as cursor:
                 status = queries.session_status(cursor)
-                fallback = queries.fallback_status(cursor)
                 accounts_now = queries.extra_status(cursor)
             return jsonify({'status': 'success', 'alive': bool(spare),
                             'via_fallback': bool(spare),
                             'account': (spare or {}).get('account'),
                             'parks_count': (spare or {}).get('parks_count'),
                             'error': error_text, 'session': status,
-                            'fallback': fallback, 'accounts': accounts_now}), 200
+                            'fallback': None, 'accounts': accounts_now}), 200
         with db._get_cursor() as cursor:
             queries.mark_session_ok(cursor)
             status = queries.session_status(cursor)
@@ -1077,10 +1063,16 @@ def build_fleet_edm_blueprint(*, db, require_api_key, build_cors_preflight_respo
                                        ('«Рассылок»', queries.fallback_status(cursor)))
                      if row and row.get('account')}
             if account.lower() in taken:
-                return jsonify({
-                    "error": "Учётка {} уже подключена как {} — вторая копия не ускорит, "
-                             "а удвоит отказы кабинета.".format(account, taken[account.lower()]),
-                    "code": "ACCOUNT_TAKEN"}), 409
+                if taken[account.lower()] == '«Рассылок»':
+                    # Не в помощницы и под другим именем: с 02.12.2026 выгрузки ею
+                    # не ходят вовсе (queries.load_helper_sessions).
+                    message = ("Учётка {} — учётка раздела «Рассылки»: выгрузки ею не ходят, "
+                               "иначе Яндекс может её заблокировать, и встанут рассылки "
+                               "водителям.".format(account))
+                else:
+                    message = ("Учётка {} уже подключена как {} — вторая копия не ускорит, "
+                               "а удвоит отказы кабинета.".format(account, taken[account.lower()]))
+                return jsonify({"error": message, "code": "ACCOUNT_TAKEN"}), 409
             queries.save_extra_session(
                 cursor, account=account, cookies=cookies, user_agent=user_agent,
                 parks_count=checked.get('parks_count'), updated_by=requester_id)
@@ -1113,12 +1105,6 @@ def _compact_verify(verify):
     compact['fixed'] = fixed[:engine.CONTROL_LIST_LIMIT]
     compact['fixed_total'] = len(fixed)
     return compact
-
-
-def _own_alive(session):
-    """Своя сессия настроена и последний раз не падала — то же правило, по
-    которому экран решает, жива ли связь."""
-    return bool(session and session.get('configured') and not session.get('last_error'))
 
 
 def _safe_name(filename):
