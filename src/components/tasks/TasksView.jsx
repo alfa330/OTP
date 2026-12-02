@@ -140,6 +140,7 @@ import {
   ticketTaskDescription,
   ticketTaskSubject,
 } from './helpdeskTicket';
+import { helpdeskDeskAvailable } from './helpdeskDesk';
 import {
   ACTION_NEED_META,
   actionNeedSeenKey,
@@ -10064,6 +10065,16 @@ const TasksView = ({
     const action = params.get('ith_action'), key = normalizeTaskKey(params.get('task'));
     return /^ITH-\d+$/.test(key) && ['closed','returned'].includes(action) ? {key, action} : null;
   });
+  /* Рабочий стол IT Helpdesk (IC-4) живёт на ручках /api/it_tickets/desk*. Фронт уходит
+     пушем раньше бэкенда прода, поэтому сначала спрашиваем сервер (helpdeskDesk.js):
+     null — ответа ещё нет, false — стола нет, и доска ITH, её обзор и карточка заявки
+     прежние (обычный канбан и карточка задачи), true — новый стол. */
+  const [helpdeskDesk, setHelpdeskDesk] = useState(null);
+  const isDeskTask = useCallback(
+    (task) => helpdeskDesk === true && /^ITH-\d+$/.test(taskKeyOf(task)),
+    [helpdeskDesk],
+  );
+  const isDeskTaskPending = (task) => helpdeskDesk === null && /^ITH-\d+$/.test(taskKeyOf(task));
   const [projectFilter,       setProjectFilter]       = useState(null);
   // Раздел открытой доски. При смене доски — снова «Все разделы».
   const [sectionFilter,       setSectionFilter]       = useState(() => normalizeSectionValue(initialLink.section));
@@ -10193,6 +10204,21 @@ const TasksView = ({
   /* Фильтр разделов — у открытой доски, где разделы заведены. Раздел, которого
      уже нет (удалили), сам возвращается на «Все разделы». */
   const currentProject = useMemo(() => findProject(projects, projectFilter), [projects, projectFilter]);
+  // Доска ITH: новый стол, пока сервер не ответил — пусто (без мигания прежней доски).
+  const deskBoardOpen = isHelpdeskProject(currentProject) && helpdeskDesk === true;
+  const deskBoardPending = isHelpdeskProject(currentProject) && helpdeskDesk === null;
+  const deskTabsOnly = isHelpdeskProject(currentProject) && helpdeskDesk !== false;
+  // Спрашиваем, только когда человеку есть что показать: доска ITH в списке или заявка ITH по ссылке.
+  const needsHelpdeskDesk = useMemo(
+    () => (projects || []).some(isHelpdeskProject) || /^ITH-\d+$/.test(taskKeyOf(drawerTask)),
+    [projects, drawerTask],
+  );
+  useEffect(() => {
+    if (!needsHelpdeskDesk || helpdeskDesk !== null) return undefined;
+    let alive = true;
+    helpdeskDeskAvailable(apiBaseUrl).then((available) => { if (alive) setHelpdeskDesk(available); });
+    return () => { alive = false; };
+  }, [apiBaseUrl, needsHelpdeskDesk, helpdeskDesk]);
   const previousDeskProject = useRef(null);
   useEffect(() => {
     if (!currentProject) return;
@@ -11532,7 +11558,7 @@ const TasksView = ({
 
   /* Смена статуса с доски: действия с обязательным комментарием уходят в свои модалки. */
   const handleBoardStatusAction = useCallback((task, action) => {
-    if (/^ITH-\d+$/.test(taskKeyOf(task))) {
+    if (isDeskTask(task)) {
       setDrawerTask(task);
       return;
     }
@@ -11545,7 +11571,7 @@ const TasksView = ({
       return;
     }
     updateStatus(task.id, action);
-  }, [openCompleteModal, openStatusModal, updateStatus]);
+  }, [isDeskTask, openCompleteModal, openStatusModal, updateStatus]);
 
   /* Перенос задачи в бэклог кнопкой — то же действие, что и перетаскивание
      карточки в колонку «Бэклог», но доступное из карточки задачи. */
@@ -12011,7 +12037,7 @@ const TasksView = ({
 
       {/* Обзор / Бэклог / Доска / Таймлайн */}
       <div className="tv-workspace-tabs">
-        {WORKSPACE_TABS.filter(tab=>!isHelpdeskProject(currentProject) || ['overview','board'].includes(tab.id)).map((tab) => (
+        {WORKSPACE_TABS.filter(tab=>!deskTabsOnly || ['overview','board'].includes(tab.id)).map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -12038,11 +12064,11 @@ const TasksView = ({
         </div>
       )}
 
-      {isProjectResolved && isHelpdeskProject(currentProject) && (
+      {isProjectResolved && deskBoardOpen && (
         <HelpdeskBoard report={workspaceTab==='overview'} apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders}
           notify={notify} reloadToken={boardReloadToken} openCard={setDrawerTask}/>
       )}
-      {workspaceTab !== 'overview' && isProjectResolved && !isHelpdeskProject(currentProject) && (
+      {workspaceTab !== 'overview' && isProjectResolved && !deskBoardOpen && !deskBoardPending && (
         <div className="tv-section">
           <TaskBoardWorkspace
             mode={workspaceTab}
@@ -12076,7 +12102,7 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab === 'overview' && !isHelpdeskProject(currentProject) && (
+      {workspaceTab === 'overview' && !deskBoardOpen && !deskBoardPending && (
       <>
       {/* Stats strip */}
       {/* Виджеты, как смарт-списки «Напоминаний»: цветной кружок со значком,
@@ -12319,13 +12345,13 @@ const TasksView = ({
       )}
 
       {/* Drawer */}
-      {drawerTask && /^ITH-\d+$/.test(taskKeyOf(drawerTask)) && (
+      {drawerTask && isDeskTask(drawerTask) && (
         <HelpdeskCard key={drawerTask.id} taskId={drawerTask.id} urgent={drawerTask.urgent}
           initialAction={drawerTask.deskAction} replyAction={ticketReply?.key===taskKeyOf(drawerTask)?ticketReply.action:null}
           onReplyOpened={setTicketReply} apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders}
           onClose={closeDrawer} onChange={refreshTasksData} downloadAttachment={downloadAttachment}/>
       )}
-      {drawerTask && !/^ITH-\d+$/.test(taskKeyOf(drawerTask)) && (
+      {drawerTask && !isDeskTask(drawerTask) && !isDeskTaskPending(drawerTask) && (
         <TaskDrawer
           task={drawerTask}
           onClose={closeDrawer}

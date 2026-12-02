@@ -8,6 +8,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { helpdeskDeskAvailable, resetHelpdeskDeskAnswers } from '../src/components/tasks/helpdeskDesk.js';
 import {
   HELPDESK_PROJECT_CODE,
   TICKET_TASK_PRIORITY,
@@ -353,6 +354,57 @@ test('чего не хватает перед отправкой', () => {
     ['ticket-field-workplace'],
   );
   assert.deepEqual(ticketIssues(ticket({ ...required, description: 'нет звука', fields, values: { workplace: 'РМ 3' } })), []);
+});
+
+test('сервер без рабочего стола IC-4: заявка как до него, без категории, отдела и масштаба', () => {
+  // Фронт уходит пушем раньше бэкенда прода: справочник /desk/form ответил 404 —
+  // форма показывает прежние поля, и требовать скрытое нельзя, иначе заявку не отправить.
+  assert.deepEqual(ticketIssues(ticket({ deskless: true })).map((issue) => issue.key), ['ticket-description']);
+  assert.deepEqual(ticketIssues(ticket({ deskless: true, description: 'нет звука' })), []);
+  const payload = ticketLogPayload(ticket({ deskless: true, description: 'нет звука', category: 'Телефония' }));
+  assert.equal(payload.kind, undefined, 'старому серверу — прежний журнал, без полей рабочего стола');
+  assert.equal(payload.category, 'Телефония');
+  // Справочник ответил — снова всё обязательное.
+  assert.deepEqual(
+    ticketIssues(ticket({ deskless: false, description: 'нет звука' })).map((issue) => issue.key),
+    ['desk-kind', 'desk-department', 'desk-impact'],
+  );
+});
+
+test('есть ли рабочий стол на сервере: простой GET без входа, 404 — нет', async () => {
+  // Запрос с токеном шёл бы с предзапросом OPTIONS, а его 404 браузер прячет за сбоем
+  // CORS — поэтому без заголовков: прод 02.12 отвечает 404 на неизвестный путь и 401 на
+  // существующий, оба с access-control-allow-origin.
+  resetHelpdeskDeskAnswers();
+  const calls = [];
+  const answer = (status) => (url) => { calls.push(url); return Promise.resolve({ status }); };
+  assert.equal(await helpdeskDeskAvailable('https://old.example', answer(404)), false);
+  assert.equal(await helpdeskDeskAvailable('https://new.example', answer(401)), true);
+  assert.equal(await helpdeskDeskAvailable('https://down.example', () => Promise.reject(new Error('offline'))), true,
+    'сбой сети — новый стол сам покажет ошибку загрузки');
+  assert.deepEqual(calls, ['https://old.example/api/it_tickets/desk/form', 'https://new.example/api/it_tickets/desk/form']);
+  assert.equal(await helpdeskDeskAvailable('https://old.example', answer(401)), false, 'ответ помним до перезагрузки');
+  assert.equal(calls.length, 2, 'один запрос на адрес API');
+  resetHelpdeskDeskAnswers();
+});
+
+test('раздел «Задачи» без рабочего стола на сервере остаётся прежним', () => {
+  // Стола нет — доска, обзор и карточка ITH прежние; новые экраны включаются сами,
+  // когда бэкенд прода выложат. Пока сервер не ответил — ни того, ни другого (без мигания).
+  const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
+  const form = readFileSync(new URL('../src/components/tasks/HelpdeskTicketForm.jsx', import.meta.url), 'utf8');
+  assert.match(view, /const deskBoardOpen = isHelpdeskProject\(currentProject\) && helpdeskDesk === true;/);
+  assert.match(view, /const deskBoardPending = isHelpdeskProject\(currentProject\) && helpdeskDesk === null;/);
+  assert.match(view, /helpdeskDeskAvailable\(apiBaseUrl\)\.then\(\(available\) => \{ if \(alive\) setHelpdeskDesk\(available\); \}\)/);
+  assert.match(view, /isProjectResolved && !deskBoardOpen && !deskBoardPending && \(/, 'прежний канбан — только когда стола нет');
+  assert.match(view, /workspaceTab === 'overview' && !deskBoardOpen && !deskBoardPending && \(/, 'прежний обзор — так же');
+  assert.match(view, /drawerTask && isDeskTask\(drawerTask\) && \(/);
+  assert.match(view, /drawerTask && !isDeskTask\(drawerTask\) && !isDeskTaskPending\(drawerTask\) && \(/);
+  assert.ok(!/isHelpdeskProject\(currentProject\)\s*&&\s*\(/.test(view), 'стол — только через deskBoardOpen');
+  assert.ok(!/\/\^ITH-\\d\+\$\/\.test\(taskKeyOf\(drawerTask\)\)\s*&&/.test(view), 'карточка — только через isDeskTask');
+  assert.match(form, /if \(!available\) \{ setDesk\(false\); onChange\(\{deskless:true\}\); return null; \}/);
+  assert.match(form, /\{desk !== false && <HelpdeskRequestFields/);
+  assert.match(form, /\{desk !== false && <div className="tv-composer-row" data-issue-anchor="desk-kind">/);
 });
 
 test('журнал заявок: срочность в шкале ИИ, только заполненные поля', () => {

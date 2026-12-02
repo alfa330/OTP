@@ -8,6 +8,7 @@ import { WORKPLACE_CABINETS } from '../technical/workplaceCabinets';
 import HelpdeskWorkplacePicker from './HelpdeskWorkplacePicker';
 import HelpdeskRequestFields, { RequestSelect } from './HelpdeskRequestFields';
 import HelpdeskDeskSettings from './HelpdeskDeskSettings';
+import { helpdeskDeskAvailable } from './helpdeskDesk';
 import {
   HELPDESK_PROFILES,
   aiErrorText,
@@ -202,14 +203,21 @@ const HelpdeskTicketForm = ({
 
   useEffect(() => {
     let alive = true;
-    axios.get(`${apiBaseUrl}/api/it_tickets/desk/form`, {headers:buildHeaders()}).then(({data})=>{
-      if (!alive) return;
-      setDesk(data);
-      const current=ticketRef.current, kind=data.types.find(t=>t.id===current.requestKind);
-      const patch = {requestKind:kind?.id || '',requestName:kind?.name || '',requestFields:data.fields[kind?.template] || []};
-      if (!current.departmentId) patch.departmentId=String(data.actor.department_id || '');
-      if (!current.phone && !current.departmentId) patch.phone=data.actor.phone;
-      onChange(patch);
+    /* Рабочего стола IT Helpdesk на сервере ещё нет (фронт выкладывается раньше бэкенда
+       прода, helpdeskDesk.js) — прежняя форма без категории, отдела и масштаба, заявка
+       уходит как до IC-4. */
+    helpdeskDeskAvailable(apiBaseUrl).then((available)=>{
+      if (!alive) return null;
+      if (!available) { setDesk(false); onChange({deskless:true}); return null; }
+      return axios.get(`${apiBaseUrl}/api/it_tickets/desk/form`, {headers:buildHeaders()}).then(({data})=>{
+        if (!alive) return;
+        setDesk(data);
+        const current=ticketRef.current, kind=data.types.find(t=>t.id===current.requestKind);
+        const patch = {deskless:false,requestKind:kind?.id || '',requestName:kind?.name || '',requestFields:data.fields[kind?.template] || []};
+        if (!current.departmentId) patch.departmentId=String(data.actor.department_id || '');
+        if (!current.phone && !current.departmentId) patch.phone=data.actor.phone;
+        onChange(patch);
+      });
     }).catch(()=>{ if(alive) toast('Не удалось загрузить справочник заявок','error'); });
     return ()=>{alive=false;};
   }, [apiBaseUrl, buildHeaders, deskVersion, onChange, toast]);
@@ -345,7 +353,7 @@ const HelpdeskTicketForm = ({
 
   return (
     <>
-      <div className="tv-composer-row" data-issue-anchor="desk-kind">
+      {desk !== false && <div className="tv-composer-row" data-issue-anchor="desk-kind">
         <span className="tv-composer-row-label">Категория *</span>
         <div className="tv-composer-row-body">
           <RequestSelect label="Категория заявки" value={ticket.requestKind} disabled={locked || !desk}
@@ -360,7 +368,7 @@ const HelpdeskTicketForm = ({
         </div>
         {desk?.actor.manager && <button type="button" className="tv-hd-settings-btn" title="Настроить IT Helpdesk"
           aria-label="Настроить IT Helpdesk" disabled={locked} onClick={()=>setDeskSettings(true)}><Settings size={16}/></button>}
-      </div>
+      </div>}
       {deskSettings && <HelpdeskDeskSettings apiBaseUrl={apiBaseUrl} buildHeaders={buildHeaders} notify={toast}
         onClose={()=>setDeskSettings(false)} onSaved={()=>setDeskVersion(v=>v+1)} />}
       {/* Описание — на месте «Что нужно сделать?» обычной задачи. */}
@@ -408,8 +416,8 @@ const HelpdeskTicketForm = ({
 
       {boardRows}
 
-      <HelpdeskRequestFields ticket={ticket} meta={desk} onChange={onChange} locked={locked}
-        cabinets={cabinets} issueFor={issueFor} />
+      {desk !== false && <HelpdeskRequestFields ticket={ticket} meta={desk} onChange={onChange} locked={locked}
+        cabinets={cabinets} issueFor={issueFor} />}
       <div className="tv-composer-chips">
         {SECTION_IDS.map((id) => {
           const section = sectionMeta[id];

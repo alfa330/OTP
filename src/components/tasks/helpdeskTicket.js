@@ -530,13 +530,17 @@ export function ticketTaskSubject(ticket) {
    по ним подвал формы листает к первому пустому. */
 export function ticketIssues(ticket, files = []) {
   const issues = [];
-  if (!ticket?.requestKind) issues.push({key:'desk-kind',text:'Выберите категорию заявки'});
-  if (!ticket?.departmentId) issues.push({key:'desk-department',text:'Выберите отдел'});
-  if (!ticket?.impact) issues.push({key:'desk-impact',text:'Укажите масштаб проблемы'});
-  for (const f of ticket?.requestFields || []) {
-    if (!f.required || (f.when && !f.when.slice(1).includes(ticket.details?.[f.when[0]]))) continue;
-    if (!trimmed(ticket.details?.[f.key]) && !(f.attachment && files.some(file=>file.type?.startsWith(f.attachment+'/'))))
-      issues.push({key:'desk-'+f.key,text:`Заполните поле «${f.label}»`});
+  // deskless — на сервере ещё нет рабочего стола IC-4 (ручка справочника ответила 404):
+  // категория, отдел и масштаб в форме не показаны, заявка уходит как до IC-4.
+  if (!ticket?.deskless) {
+    if (!ticket?.requestKind) issues.push({key:'desk-kind',text:'Выберите категорию заявки'});
+    if (!ticket?.departmentId) issues.push({key:'desk-department',text:'Выберите отдел'});
+    if (!ticket?.impact) issues.push({key:'desk-impact',text:'Укажите масштаб проблемы'});
+    for (const f of ticket?.requestFields || []) {
+      if (!f.required || (f.when && !f.when.slice(1).includes(ticket.details?.[f.when[0]]))) continue;
+      if (!trimmed(ticket.details?.[f.key]) && !(f.attachment && files.some(file=>file.type?.startsWith(f.attachment+'/'))))
+        issues.push({key:'desk-'+f.key,text:`Заполните поле «${f.label}»`});
+    }
   }
   if (!ticketBodyText(ticket)) issues.push({ key: 'ticket-description', text: 'Опишите, что случилось' });
   missingTicketFields(ticket?.fields, ticket?.values).forEach((field) => {

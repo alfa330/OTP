@@ -1940,8 +1940,10 @@ class ProjectSwitcherTests(unittest.TestCase):
         # Иначе первый экран показал бы все проекты и тут же перерисовался на свой.
         self.assertIn("const isProjectResolved = projectFilter !== null;", self.view_src)
         self.assertIn("if (!user || !canAccessTasks || !isProjectResolved) return;", self.view_src)
-        self.assertIn("{workspaceTab !== 'overview' && isProjectResolved && !isHelpdeskProject(currentProject) && (", self.view_src)
-        self.assertIn("{isProjectResolved && isHelpdeskProject(currentProject) && (", self.view_src)
+        # Доска ITH: новый стол, только когда сервер ответил, что он есть (helpdeskDesk.js);
+        # пока ответа нет — ни стола, ни прежнего канбана.
+        self.assertIn("{workspaceTab !== 'overview' && isProjectResolved && !deskBoardOpen && !deskBoardPending && (", self.view_src)
+        self.assertIn("{isProjectResolved && deskBoardOpen && (", self.view_src)
 
     def test_stale_or_unknown_project_falls_back_instead_of_showing_nothing(self):
         start = self.projects_src.index("export const resolveInitialProject =")
