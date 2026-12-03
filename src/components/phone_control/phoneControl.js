@@ -3,8 +3,9 @@
  * удаленно менять статусы операторов и разлогиневать их»). Здесь — чистая логика меню руководителя: какие
  * пункты показать, что сказать о телефоне и чем кончилась команда. Разметка — в PhoneControlMenu.jsx.
  *
- * Телефон забирает команду своим «пульсом» (раз в ~10 секунд), поэтому итог приходит не сразу: меню
- * отдаёт команду, а итог догоняет опросом и показывает уведомлением.
+ * Телефон держит живой канал с сервером: команда будит его сразу, и итог приходит за секунды. Меню отдаёт
+ * команду и закрывается, итог догоняет короткий опрос этой одной команды и показывает уведомлением. Телефон,
+ * у которого канал не держится (прокси), сверяется сам раз в poll_s — тогда итог дольше, и меню так и говорит.
  */
 
 export const PHONE_CONTROL_OPERATORS_PATH = '/api/phone_control/operators';
@@ -25,14 +26,15 @@ const FALLBACK_STATUSES = [
     { code: 'offline', label: 'Офлайн' },
 ];
 
-/** «5 с», «3 мин», «2 ч» — давность последней связи. */
+/** «5 с», «3 мин», «2 ч», «3 дн» — давность последней связи. */
 export function agoLabel(seconds) {
     if (seconds === null || seconds === undefined || seconds === '') return '';
     const value = Number(seconds);
     if (!Number.isFinite(value) || value < 0) return '';
     if (value < 60) return `${Math.round(value)} с`;
     if (value < 3600) return `${Math.floor(value / 60)} мин`;
-    return `${Math.floor(value / 3600)} ч`;
+    if (value < 86400) return `${Math.floor(value / 3600)} ч`;
+    return `${Math.floor(value / 86400)} дн`;
 }
 
 /** Можно ли отдать команду: рабочий компьютер оператора на связи. */
@@ -48,10 +50,12 @@ export function canCommand(info) {
 export function deviceLine(info) {
     const device = info?.device;
     if (!device) {
+        // Сервер помнит компьютеры за 30 дней: здесь — телефон, который ни разу за месяц не выходил на связь с
+        // новой версией. Чаще всего это старая версия (обновится сама), реже — оператор не работал.
         return {
-            title: 'Старая версия',
-            hint: 'обновится сама',
-            reason: 'Удалённое управление появится, когда iCORE Phone оператора обновится (при входе или в течение нескольких часов).',
+            title: 'Телефон',
+            hint: 'не на связи',
+            reason: 'iCORE Phone оператора не выходил на связь: старая версия (обновится сама при входе) или выключен.',
         };
     }
     const machine = device.machine || 'Компьютер';
@@ -72,13 +76,15 @@ export function deviceLine(info) {
             reason: 'Телефон оператора сейчас не на связи — команда не дойдёт.',
         };
     }
-    return { title: machine, hint: device.in_call ? 'в разговоре' : 'на связи', reason: '' };
+    return { title: machine, hint: 'на связи', reason: '' };
 }
 
 /**
  * Статусы для меню: из набора самого оператора (что он видит у себя в меню), «Офлайн» — всегда (это «не
  * работает», выйти из него оператор может сам). Телефон не прислал набор — общий список сервера.
- * → [{ code, label, current }]
+ * Текущий статус не отмечается: телефон не шлёт его по кругу, а снимок последней сверки врал бы и гасил бы
+ * нужный пункт. Настоящий статус руководитель видит на самом табло, рядом с меню.
+ * → [{ code, label }]
  */
 export function statusItems(info, serverStatuses) {
     const known = (Array.isArray(serverStatuses) && serverStatuses.length) ? serverStatuses : FALLBACK_STATUSES;
@@ -87,7 +93,7 @@ export function statusItems(info, serverStatuses) {
     const picked = own.length
         ? known.filter((item) => own.includes(item.code) || item.code === 'offline')
         : known;
-    return picked.map((item) => ({ ...item, current: Boolean(device && device.status === item.code) }));
+    return picked.map((item) => ({ code: item.code, label: item.label }));
 }
 
 /** Итог команды для уведомления: { text, tone } или null, пока команда в пути. */
@@ -114,10 +120,15 @@ export function resultMessage(command, operatorName) {
     }
 }
 
-/** Что сказать сразу после отправки. */
-export function sentMessage(command, operatorName, heartbeatSec) {
+/**
+ * Что сказать сразу после отправки. device.live — канал телефона открыт: команда дойдёт за секунды; иначе
+ * телефон сверяется сам раз в pollSec.
+ */
+export function sentMessage(command, operatorName, device, pollSec) {
     const who = operatorName ? ` — ${operatorName}` : '';
-    const seconds = Number(heartbeatSec) > 0 ? Number(heartbeatSec) : 10;
     const label = command?.label || 'команда';
-    return `Отправлено: ${label.charAt(0).toLowerCase()}${label.slice(1)}${who}. Телефон применит в течение ~${seconds} с`;
+    const head = `Отправлено: ${label.charAt(0).toLowerCase()}${label.slice(1)}${who}.`;
+    if (device?.live) return `${head} Телефон применит через пару секунд`;
+    const seconds = Number(pollSec) > 0 ? Number(pollSec) : 60;
+    return `${head} Телефон применит в течение ~${seconds} с`;
 }

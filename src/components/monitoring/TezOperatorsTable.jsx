@@ -1,4 +1,4 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useLayoutEffect, useState } from 'react';
 import { Section } from './SzovWallboardTiles';
 import { formatCount, formatSeconds, tezStatusChip } from './tezWallboardShared';
 import PhoneControlMenu from '../phone_control/PhoneControlMenu';
@@ -112,9 +112,19 @@ export default function TezOperatorsTable({ rows, direction, scale = 1, control 
     const openMenu = useCallback((row, anchor) => {
         setMenu((current) => (current && current.operatorId === row.operator_id
             ? null
-            : { operatorId: row.operator_id, name: row.name, anchor }));
+            : { operatorId: row.operator_id, name: row.name, anchor,
+                top: anchor?.getBoundingClientRect ? anchor.getBoundingClientRect().top : null }));
     }, []);
     const closeMenu = useCallback(() => setMenu(null), []);
+    // Строки пересортировываются каждые 20 с (класс статуса, время в нём): меню осталось бы на месте, под
+    // чужой строкой, — закрываем, как только строка уехала или пропала (разбор 03.12.2026).
+    useLayoutEffect(() => {
+        if (!menu?.anchor) return;
+        const gone = !menu.anchor.isConnected;
+        const moved = !gone && menu.top !== null
+            && Math.abs(menu.anchor.getBoundingClientRect().top - menu.top) > 4;
+        if (gone || moved) setMenu(null);
+    });
     const nameSize = `clamp(0.9375rem, ${(1 * scale).toFixed(2)}vw, ${(1.125 * scale).toFixed(3)}rem)`;
     // Сколько человек не прислали ни одного события: пока флот телефонов обновляется, это
     // ровно те строки, где статус неизвестен. Молча показывать их серыми мало — руководитель

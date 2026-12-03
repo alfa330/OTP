@@ -22,12 +22,17 @@ from . import sources as notif_sources
 
 def build_notifications_blueprint(*, db, require_api_key, build_cors_preflight_response,
                                   resolve_requester, viewer_context,
-                                  listen_connect=None, stream_limit=50):
+                                  listen_connect=None, stream_limit=50, phone_stream=None):
     """viewer_context(requester_id, requester) -> dict для sources.collect.
 
     listen_connect() -> новое psycopg2-соединение для LISTEN (своё, вне пула).
     Без него /stream отвечает 503 и колокол живёт на обновлении по фокусу —
     так же блюпринт ведёт себя в юнит-тестах, где базы нет.
+
+    phone_stream() -> ответ: живой канал iCORE Phone (phone_control/live.py) на этом
+    же пути с ?client=icore-phone. Путь общий потому, что на проде на поды realtime
+    ведут только пять путей SSE и только точным совпадением; места, канал NOTIFY и
+    слушатель у телефонов свои — колокол они не делят.
     """
 
     bp = Blueprint('notifications', __name__, url_prefix='/api/notifications')
@@ -146,6 +151,9 @@ def build_notifications_blueprint(*, db, require_api_key, build_cors_preflight_r
         """
         if request.method == 'OPTIONS':
             return build_cors_preflight_response()
+        # iCORE Phone — свой поток со своими местами (phone_control/routes.py::build_phone_stream).
+        if phone_stream is not None and request.args.get('client') == 'icore-phone':
+            return phone_stream()
         if listen_connect is None:
             return jsonify({"error": "Реалтайм-канал не подключён"}), 503
 

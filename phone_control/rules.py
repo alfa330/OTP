@@ -1,31 +1,39 @@
 # -*- coding: utf-8 -*-
-"""Правила «пульса» iCORE Phone — чистые функции: ни базы, ни сети.
+"""Правила связи iCORE Phone с сервером — чистые функции: ни базы, ни сети.
 
-Пульс — короткий запрос телефона раз в heartbeat_s секунд (POST /api/operator/phone/heartbeat). Он
-несёт три вещи сразу (владелец 03.12.2026):
-  * один телефон на оператора: «при открытии icore phone с одного устройства с других устройств просто
-    выкидывало». Первый пульс после входа или запуска — заявка (claim): этот компьютер становится
-    рабочим, прежние — вытесненными. Вытесненный узнаёт об этом своим следующим пульсом и выходит из
-    аккаунта, не трогая статус оператора (его уже ведёт новый компьютер);
-  * команды руководителя: «возможность удаленно менять статусы операторов и разлогиневать их».
-    Портал кладёт команду, телефон забирает её пульсом, исполняет и отвечает в следующем пульсе;
-  * живость: когда компьютер в последний раз выходил на связь, его версия и статус на нём.
+Владелец 03.12.2026: «при открытии icore phone с одного устройства с других устройств просто выкидывало»
+и «возможность удаленно менять статусы операторов и разлогиневать их». Про первый вариант — опрос раз в
+10 с — «Можно ли более мало ресурсно затратный и архитектурно правильный вариант использовать?», выбор:
+«Пуш но максимально безопасный вариант, самый безопасный». Поэтому связь — постоянный канал (live.py):
+  * сверка — POST /api/operator/phone/sync: при запуске и входе (заявка, claim), по тычку канала, с итогом
+    команды. Первая сверка после входа или запуска делает компьютер рабочим, прежние — вытесненными;
+    вытесненный узнаёт об этом тычком и выходит из аккаунта, не трогая статус оператора (его уже ведёт
+    новый компьютер);
+  * команды руководителя: портал кладёт команду и тычет телефон, тот забирает её сверкой, исполняет и
+    отвечает следующей сверкой;
+  * «на связи» — поток открыт (is_online). Телефон, у которого поток не держится (прокси режет SSE), сам
+    сверяется раз в poll_s секунд — запасной путь, а не основной.
 
 Все моменты здесь — осознанные (aware) datetime; база хранит их в TIMESTAMPTZ.
 """
 import re
 from datetime import timedelta
 
-HEARTBEAT_DEFAULT_SEC = 10
-HEARTBEAT_MIN_SEC = 5
-HEARTBEAT_MAX_SEC = 120
-# Когда пульс выключен рубильником, телефон всё равно спрашивает — но редко: включили обратно — заработает
-# без выпуска.
-HEARTBEAT_DISABLED_SEC = 300
-# Телефон «на связи», если пульс был не раньше стольких интервалов назад (и не меньше ONLINE_MIN_SEC):
-# один-два пропуска — это сеть, а не выключенный компьютер.
-ONLINE_FACTOR = 3
-ONLINE_MIN_SEC = 30
+# Запасной опрос: только у телефона, чей поток не держится. Основной путь — поток, опроса нет.
+POLL_DEFAULT_SEC = 60
+POLL_MIN_SEC = 30
+POLL_MAX_SEC = 600
+# Связь выключена рубильником: телефон всё равно спрашивает — но редко: включили обратно — заработает без
+# выпуска.
+POLL_DISABLED_SEC = 300
+# Поток: предел жизни и пауза комментария — те же, что у live.py (сервер и телефон считают одинаково).
+STREAM_MAX_SEC = 600
+STREAM_HEARTBEAT_SEC = 25
+# Поток закрылся — компьютер ещё столько «на связи»: телефон переподключается за секунды (bye по пределу
+# жизни, перезапуск пода при выкладке).
+STREAM_RECONNECT_GRACE_SEC = 30
+# Поток «открыт» дольше предела жизни — его под умер, не успев отметить закрытие: не в счёт.
+STREAM_STALE_SEC = STREAM_MAX_SEC + 60
 # Сколько команда ждёт телефон. Руководитель смотрит на табло сейчас: команда, исполненная через час, когда
 # оператор уже сам сменил статус, хуже, чем отказ.
 COMMAND_TTL_DEFAULT_SEC = 120
@@ -52,7 +60,7 @@ STATUS_ORDER = ('active', 'outbound', 'break', 'training', 'tech_break', 'offlin
 # работает», выйти из него оператор может своим выбором статуса.
 COMMANDABLE = ('active', 'outbound', 'break', 'training', 'tech_break', 'offline')
 
-# Заявка компьютера в первом пульсе. open — оператор открыл телефон (запуск, вход): этот компьютер становится
+# Заявка компьютера в первой сверке. open — оператор открыл телефон (запуск, вход): этот компьютер становится
 # рабочим, прочие вытесняются. resume — телефон сам перезапустился (обновление, смена режима): рабочим он
 # становится, только если другого рабочего компьютера на связи нет — иначе вытесняется сам. Без этого
 # телефон, забытый включённым на старом компьютере, после автообновления выкинул бы оператора с нового.
@@ -83,13 +91,13 @@ def clean_text(value, limit):
 
 
 def clean_status(value):
-    """Код статуса команды или пульса. None — незнакомый."""
+    """Код статуса команды или сверки. None — незнакомый."""
     code = str(value or '').strip().lower()
     return code if code in STATUS_LABELS else None
 
 
 def clean_claim(value):
-    """Заявка из тела пульса: open | resume | None. true из ранних сборок — open."""
+    """Заявка из тела сверки: open | resume | None. true — тоже open."""
     if value is True:
         return CLAIM_OPEN
     text = str(value or '').strip().lower()
@@ -105,12 +113,13 @@ def clean_statuses(values):
     return [code for code in STATUS_ORDER if code in known]
 
 
-def heartbeat_seconds(raw):
+def poll_seconds(raw):
+    """Пауза запасного опроса (телефон без потока). Мусор — по умолчанию."""
     try:
-        value = int(str(raw).strip()) if raw not in (None, '') else HEARTBEAT_DEFAULT_SEC
+        value = int(str(raw).strip()) if raw not in (None, '') else POLL_DEFAULT_SEC
     except (TypeError, ValueError):
-        value = HEARTBEAT_DEFAULT_SEC
-    return max(HEARTBEAT_MIN_SEC, min(HEARTBEAT_MAX_SEC, value))
+        value = POLL_DEFAULT_SEC
+    return max(POLL_MIN_SEC, min(POLL_MAX_SEC, value))
 
 
 def command_ttl_seconds(raw):
@@ -121,14 +130,32 @@ def command_ttl_seconds(raw):
     return max(COMMAND_TTL_MIN_SEC, min(COMMAND_TTL_MAX_SEC, value))
 
 
-def online_window_seconds(heartbeat_sec):
-    return max(ONLINE_MIN_SEC, ONLINE_FACTOR * int(heartbeat_sec or HEARTBEAT_DEFAULT_SEC))
+def sync_online_seconds(poll_sec):
+    """Телефон без потока «на связи», если сверялся не раньше двух пауз опроса назад (одна пропущенная —
+    это сеть, а не выключенный компьютер)."""
+    return 2 * int(poll_sec or POLL_DEFAULT_SEC) + 30
 
 
-def is_online(last_seen_at, now, heartbeat_sec):
-    if last_seen_at is None:
+def stream_open_now(device, now):
+    """Поток компьютера открыт сейчас (или только что закрылся и телефон переподключается)."""
+    if not device or not device.get('stream_id'):
         return False
-    return (now - last_seen_at).total_seconds() <= online_window_seconds(heartbeat_sec)
+    closed = device.get('stream_closed_at')
+    if closed is not None:
+        return (now - closed).total_seconds() <= STREAM_RECONNECT_GRACE_SEC
+    opened = device.get('stream_at')
+    return opened is not None and (now - opened).total_seconds() <= STREAM_STALE_SEC
+
+
+def is_online(device, now, poll_sec=POLL_DEFAULT_SEC):
+    """«На связи»: открыт поток — или телефон без потока сверялся недавно (запасной опрос, первая сверка
+    до открытия потока)."""
+    if not device:
+        return False
+    if stream_open_now(device, now):
+        return True
+    last_seen = device.get('last_seen_at')
+    return last_seen is not None and (now - last_seen).total_seconds() <= sync_online_seconds(poll_sec)
 
 
 def is_active(device):
@@ -137,15 +164,15 @@ def is_active(device):
                 and device.get('logged_out_at') is None)
 
 
-def pick_device(devices, now, heartbeat_sec):
+def pick_device(devices, now, poll_sec=POLL_DEFAULT_SEC):
     """Какой компьютер оператора показать руководителю и куда слать команду: рабочий на связи, иначе
-    рабочий вообще, иначе последний выходивший на связь. None — пульса не было ни разу (старый телефон)."""
+    рабочий вообще, иначе последний выходивший на связь. None — связи не было ни разу (старый телефон)."""
     devices = [d for d in (devices or []) if d]
     if not devices:
         return None
 
     def rank(device):
-        return (1 if is_active(device) and is_online(device.get('last_seen_at'), now, heartbeat_sec) else 0,
+        return (1 if is_active(device) and is_online(device, now, poll_sec) else 0,
                 1 if is_active(device) else 0,
                 device.get('last_seen_at').timestamp() if device.get('last_seen_at') else 0.0)
 
@@ -155,8 +182,8 @@ def pick_device(devices, now, heartbeat_sec):
 def event_allowed(device, event_at):
     """Пускать ли запрос телефона с этого компьютера.
 
-    device   — строка компьютера (None — пульса с него не было: старый телефон или первый запрос после
-               запуска, ещё до первого пульса; такие пускаем, как раньше);
+    device   — строка компьютера (None — сверки с него не было: старый телефон или первый запрос после
+               запуска, ещё до первой сверки; такие пускаем, как раньше);
     event_at — момент события статуса (aware) или None для прочих запросов (настройки).
     Вытесненный компьютер может досылать события, случившиеся ДО вытеснения (очередь на диске пережила
     разрыв сети), — это его законная история. Всё, что после, — уже не его: оператор работает на другом

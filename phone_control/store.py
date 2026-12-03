@@ -1,14 +1,18 @@
 # -*- coding: utf-8 -*-
-"""SQL пульса телефона. Каждая функция получает курсор: транзакцию держит вызывающий.
+"""SQL связи телефона с сервером. Каждая функция получает курсор: транзакцию держит вызывающий.
 
 Время — часы базы (NOW()), а не процесса: подов несколько, и «на связи» должно считаться одними часами
-для всех (память процесса на проде врёт — у /api несколько процессов)."""
+для всех (память процесса на проде врёт — у /api несколько процессов).
 
-from . import rules
+Тычки живого канала (live.notify) уходят из тех же транзакций, что и то, о чём они: команда записана —
+тычок её компьютеру; вход вытеснил другие компьютеры — тычок им. NOTIFY доставляется при коммите, поэтому
+телефон, спросивший по тычку, всегда видит записанное."""
+
+from . import live, rules
 
 _DEVICE_COLUMNS = ('id', 'user_id', 'device_id', 'machine', 'win_user', 'phone_version', 'session_id', 'status',
                    'statuses', 'in_call', 'first_seen_at', 'last_seen_at', 'claimed_at', 'superseded_at',
-                   'superseded_by', 'logged_out_at')
+                   'superseded_by', 'logged_out_at', 'stream_id', 'stream_at', 'stream_closed_at', 'reassert_at')
 _COMMAND_COLUMNS = ('id', 'user_id', 'device_id', 'kind', 'status', 'created_by', 'created_at', 'expires_at',
                     'delivered_at', 'done_at', 'result', 'result_text')
 _DEVICE_SELECT = ', '.join(_DEVICE_COLUMNS)
@@ -38,40 +42,66 @@ def device(cursor, user_id, device_id):
     return _device_row(cursor.fetchone())
 
 
-def _live_rival(cursor, user_id, device_id, online_sec):
-    """Другой рабочий компьютер оператора, который сейчас на связи (имя машины), или None."""
+def _live_rival(cursor, user_id, device_id, poll_sec):
+    """Другой рабочий компьютер оператора, который сейчас на связи (строка), или None. «На связи» — то же
+    правило, что видит руководитель (rules.is_online): одни часы базы, одна формула."""
     cursor.execute(
-        """
-        SELECT machine FROM icore_phone_devices
+        'SELECT NOW(), ' + _DEVICE_SELECT + """
+          FROM icore_phone_devices
          WHERE user_id = %s AND device_id <> %s
            AND claimed_at IS NOT NULL AND superseded_at IS NULL AND logged_out_at IS NULL
-           AND last_seen_at > NOW() - make_interval(secs => %s)
          ORDER BY last_seen_at DESC
-         LIMIT 1
         """,
-        (int(user_id), device_id, int(online_sec)))
-    row = cursor.fetchone()
-    return (row[0] or '?') if row else None
+        (int(user_id), device_id))
+    for row in cursor.fetchall():
+        rival = _device_row(row[1:])
+        if rules.is_online(rival, row[0], poll_sec):
+            return rival
+    return None
 
 
-def beat(cursor, *, user_id, device_id, machine, win_user, version, session_id, status, statuses, in_call,
-         claim=None, bye=False, exclusive=True, online_sec=rules.ONLINE_MIN_SEC):
-    """Записать пульс компьютера. → {'device': строка, 'superseded': [вытесненные компьютеры], 'lost': машина}.
+def _ask_reassert(cursor, user_id, device_ids):
+    """Рабочему компьютеру — повторить регистрацию линии и статус: другой компьютер оператора только что их
+    трогал (проснулся вытесненным и зарегистрировался, перезапуск уступил после старта). Регистрация линии и
+    presence у сотрудника общие на все компьютеры, и уходящий своим выходом снял бы их с рабочего (разбор
+    03.12.2026). Тычок — сразу; не чаще раза в минуту на компьютер."""
+    ids = [d for d in (device_ids or []) if d]
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        UPDATE icore_phone_devices SET reassert_at = NOW()
+         WHERE user_id = %s AND device_id = ANY(%s)
+           AND (reassert_at IS NULL OR reassert_at < NOW() - INTERVAL '1 minute')
+        RETURNING device_id
+        """,
+        (int(user_id), ids))
+    marked = [row[0] for row in cursor.fetchall()]
+    if marked:
+        live.notify(cursor, user_id, marked)
+    return marked
 
-    claim — первый пульс после входа или запуска (rules.CLAIMS): компьютер становится рабочим, все прочие
-    рабочие компьютеры оператора — вытесненными, а невыполненные команды — отменёнными (их отдавали прошлому
-    сеансу: «выйти», доставленное новому входу, выкинуло бы оператора сразу после входа). Заявка resume
-    (телефон перезапустился сам) уступает рабочему компьютеру на связи: тогда вытесняется сама ('lost').
-    Заявки одного оператора идут по очереди (рекомендательная блокировка на оператора): из двух компьютеров,
-    запущенных разом, рабочим остаётся заявивший последним.
+
+def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, status, statuses, in_call,
+         claim=None, bye=False, exclusive=True, poll_sec=rules.POLL_DEFAULT_SEC):
+    """Записать сверку компьютера. → {'device': строка, 'superseded': [вытесненные компьютеры], 'lost': машина}.
+
+    claim — первая сверка после входа или запуска (rules.CLAIMS): компьютер становится рабочим, все прочие
+    рабочие компьютеры оператора — вытесненными (и получают тычок канала — узнают сразу), а невыполненные
+    команды — отменёнными (их отдавали прошлому сеансу: «выйти», доставленное новому входу, выкинуло бы
+    оператора сразу после входа). Заявка resume (телефон перезапустился сам) уступает рабочему компьютеру на
+    связи: тогда вытесняется сама ('lost'). Заявки одного оператора идут по очереди (рекомендательная
+    блокировка на оператора): из двух компьютеров, запущенных разом, рабочим остаётся заявивший последним.
     exclusive=False — рубильник «один компьютер» выключен: заявка никого не вытесняет.
     bye — телефон вышел из аккаунта или закрывается: компьютер больше не рабочий."""
     user_id = int(user_id)
     lost = None
+    rival = None
     if claim:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtext('icore_phone_claim'), %s)", (user_id,))
         if claim == rules.CLAIM_RESUME and exclusive:
-            lost = _live_rival(cursor, user_id, device_id, online_sec)
+            rival = _live_rival(cursor, user_id, device_id, poll_sec)
+            lost = (rival.get('machine') or '?') if rival else None
     cursor.execute(
         """
         INSERT INTO icore_phone_devices
@@ -123,16 +153,75 @@ def beat(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
             RETURNING """ + _DEVICE_SELECT,
             (machine or '', user_id, device_id))
         superseded = [_device_row(r) for r in cursor.fetchall()]
+        if superseded:
+            # Вытесненные узнают сразу: поток будит телефон, тот сверяется и выходит.
+            live.notify(cursor, user_id, [d['device_id'] for d in superseded])
     if claim and lost is None:
+        # Просроченные — «просрочено», а не «отменено входом»; отданные телефону ждут своего ответа (или
+        # срока): их исполнение уже случилось, и журнал не должен говорить «отменена» (разбор 03.12.2026).
+        expire_commands(cursor, user_id)
         cursor.execute(
             """
             UPDATE icore_phone_commands
                SET done_at = NOW(), result = %s,
                    result_text = 'Оператор заново вошёл в телефон — команда отменена'
-             WHERE user_id = %s AND done_at IS NULL
+             WHERE user_id = %s AND done_at IS NULL AND delivered_at IS NULL
             """,
             (rules.RESULT_SUPERSEDED, user_id))
-    return {'device': row, 'superseded': superseded, 'lost': lost}
+    if rival is not None:
+        # Перезапуск уступил рабочему компьютеру — но до сверки уже успел зарегистрировать линию.
+        _ask_reassert(cursor, user_id, [rival['device_id']])
+    elif row is not None and row.get('superseded_at') is not None and not claim and not bye and exclusive:
+        # Вытесненный компьютер вышел на связь (проснулся, вернулась сеть): до этой сверки он мог занять
+        # общую линию и presence. Рабочим — повторить своё.
+        cursor.execute(
+            """
+            SELECT device_id FROM icore_phone_devices
+             WHERE user_id = %s AND device_id <> %s
+               AND claimed_at IS NOT NULL AND superseded_at IS NULL AND logged_out_at IS NULL
+            """,
+            (user_id, device_id))
+        _ask_reassert(cursor, user_id, [r[0] for r in cursor.fetchall()])
+    reassert = False
+    if (row is not None and row.get('reassert_at') is not None and row.get('superseded_at') is None
+            and row.get('logged_out_at') is None and not bye):
+        reassert = True
+        cursor.execute('UPDATE icore_phone_devices SET reassert_at = NULL WHERE id = %s', (row['id'],))
+    return {'device': row, 'superseded': superseded, 'lost': lost, 'reassert': reassert}
+
+
+def stream_open(cursor, user_id, device_id, stream_id):
+    """Поток компьютера открыт → {'known': знаком ли компьютер, 'sync': сверку телефону сразу}.
+
+    Сверка сразу — если компьютер ещё не сверялся (первым открылся поток), уже вытеснен или его ждёт
+    команда: тычок мог прийти, пока потока не было (переподключение, перезапуск пода). Иначе — тишина."""
+    cursor.execute(
+        """
+        UPDATE icore_phone_devices
+           SET stream_id = %(stream)s, stream_at = NOW(), stream_closed_at = NULL, last_seen_at = NOW()
+         WHERE user_id = %(user)s AND device_id = %(device)s
+        RETURNING superseded_at IS NOT NULL,
+                  EXISTS (SELECT 1 FROM icore_phone_commands c
+                           WHERE c.user_id = %(user)s AND c.done_at IS NULL AND c.delivered_at IS NULL
+                             AND c.expires_at > NOW() AND (c.device_id = %(device)s OR c.device_id = ''))
+        """,
+        {'stream': str(stream_id), 'user': int(user_id), 'device': str(device_id)})
+    row = cursor.fetchone()
+    if not row:
+        return {'known': False, 'sync': True}
+    return {'known': True, 'sync': bool(row[0] or row[1])}
+
+
+def stream_close(cursor, user_id, device_id, stream_id):
+    """Поток закрылся. Только свой: если компьютер уже открыл новый (переподключился раньше, чем сервер
+    заметил обрыв старого), отметка нового потока не трогается."""
+    cursor.execute(
+        """
+        UPDATE icore_phone_devices SET stream_closed_at = NOW()
+         WHERE user_id = %s AND device_id = %s AND stream_id = %s AND stream_closed_at IS NULL
+        """,
+        (int(user_id), str(device_id), str(stream_id)))
+    return cursor.rowcount or 0
 
 
 def apply_acks(cursor, user_id, acks):
@@ -179,13 +268,15 @@ def take_commands(cursor, user_id, device_id):
 
 
 def create_command(cursor, *, user_id, device_id, kind, status, created_by, ttl_sec):
-    """Новая команда. Прежние открытые команды того же оператора отменяются: действует последнее
-    распоряжение (руководитель передумал и нажал другой статус)."""
+    """Новая команда. Прежние, ещё не отданные телефону, отменяются: действует последнее распоряжение
+    (руководитель передумал и нажал другой статус). Отданные ждут своего ответа — их исполнение уже идёт;
+    просроченные закрываются как просроченные. Телефону — тычок канала."""
+    expire_commands(cursor, user_id)
     cursor.execute(
         """
         UPDATE icore_phone_commands
            SET done_at = NOW(), result = %s, result_text = 'Заменена новой командой'
-         WHERE user_id = %s AND done_at IS NULL
+         WHERE user_id = %s AND done_at IS NULL AND delivered_at IS NULL
         """,
         (rules.RESULT_CANCELLED, int(user_id)))
     cursor.execute(
@@ -194,7 +285,9 @@ def create_command(cursor, *, user_id, device_id, kind, status, created_by, ttl_
         VALUES (%s, %s, %s, %s, %s, NOW(), NOW() + make_interval(secs => %s))
         RETURNING """ + _COMMAND_SELECT,
         (int(user_id), device_id or '', kind, status or '', created_by, int(ttl_sec)))
-    return _command_row(cursor.fetchone())
+    row = _command_row(cursor.fetchone())
+    live.notify(cursor, user_id, [device_id] if device_id else None)
+    return row
 
 
 def command(cursor, command_id):
@@ -203,14 +296,15 @@ def command(cursor, command_id):
 
 
 def devices_for(cursor, user_ids):
-    """Компьютеры операторов за последние сутки: {user_id: [строки]}."""
+    """Компьютеры операторов за последние 30 дней: {user_id: [строки]}. Не сутки: выключенный со вчера
+    телефон — «нет связи 2 дн», а не «старая версия» (разбор 03.12.2026)."""
     ids = sorted({int(u) for u in (user_ids or [])})
     if not ids:
         return {}
     cursor.execute(
         'SELECT ' + _DEVICE_SELECT + """
           FROM icore_phone_devices
-         WHERE user_id = ANY(%s) AND last_seen_at > NOW() - INTERVAL '1 day'
+         WHERE user_id = ANY(%s) AND last_seen_at > NOW() - INTERVAL '30 days'
          ORDER BY last_seen_at DESC
         """,
         (ids,))

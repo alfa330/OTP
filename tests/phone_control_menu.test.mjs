@@ -24,8 +24,8 @@ const SERVER_STATUSES = [
 
 const live = (extra = {}) => ({
     user_id: 7,
-    device: { machine: 'RM87', active: true, online: true, status: 'outbound', statuses: ['active', 'outbound', 'break'],
-              in_call: false, last_seen_s: 4, ...extra },
+    device: { machine: 'RM87', active: true, online: true, live: true, statuses: ['active', 'outbound', 'break'],
+              last_seen_s: 4, ...extra },
 });
 
 test('команду можно отдать только рабочему компьютеру на связи', () => {
@@ -40,20 +40,25 @@ test('шапка меню говорит, что с телефоном', () => {
     // Меню узкое: слева только имя компьютера, состояние — подсказкой справа.
     assert.deepEqual(deviceLine(live()), { title: 'RM87', hint: 'на связи', reason: '' });
     assert.equal(deviceLine(live({ machine: '' })).title, 'Компьютер');
-    assert.equal(deviceLine(live({ in_call: true })).hint, 'в разговоре');
+    // «В разговоре» не показываем: телефон не шлёт это по кругу, снимок последней сверки врал бы.
+    assert.equal(deviceLine(live({ in_call: true })).hint, 'на связи');
     assert.equal(deviceLine(live({ online: false, last_seen_s: 400 })).hint, 'нет связи 6 мин');
     assert.match(deviceLine(live({ online: false })).reason, /не дойдёт/);
     const replaced = deviceLine(live({ active: false, superseded_by: 'RM12' }));
     assert.equal(replaced.hint, 'вытеснен');
     assert.match(replaced.reason, /RM12/);
     assert.equal(deviceLine(live({ active: false, logged_out: true })).hint, 'вышел');
-    assert.deepEqual([deviceLine({ device: null }).title, deviceLine({ device: null }).hint], ['Старая версия', 'обновится сама']);
+    // Компьютера нет даже за 30 дней — нейтрально: старая версия или не работал (не «старая версия» у выключенного
+    // со вчера — его сервер теперь отдаёт как «нет связи 2 дн»).
+    assert.deepEqual([deviceLine({ device: null }).title, deviceLine({ device: null }).hint], ['Телефон', 'не на связи']);
+    assert.equal(deviceLine(live({ online: false, last_seen_s: 2 * 86400 + 5 })).hint, 'нет связи 2 дн');
 });
 
-test('статусы — из набора оператора, «Офлайн» всегда, текущий отмечен', () => {
-    const items = statusItems(live(), SERVER_STATUSES);
+test('статусы — из набора оператора, «Офлайн» всегда, текущий не отмечается и не гасится', () => {
+    const items = statusItems(live({ status: 'outbound' }), SERVER_STATUSES);
     assert.deepEqual(items.map((item) => item.code), ['active', 'outbound', 'break', 'offline']);
-    assert.deepEqual(items.filter((item) => item.current).map((item) => item.code), ['outbound']);
+    // Снимок статуса последней сверки устарел бы: пункт «как сейчас» не должен гаснуть.
+    assert.equal(items.some((item) => 'current' in item), false);
     // Удалённый КЦ: «Активного» нет — в меню руководителя его тоже нет.
     const remote = statusItems(live({ statuses: ['outbound', 'break'] }), SERVER_STATUSES);
     assert.deepEqual(remote.map((item) => item.code), ['outbound', 'break', 'offline']);
@@ -81,18 +86,19 @@ test('итог команды — уведомлением', () => {
     assert.equal(PHONE_CONTROL_DONE_STATES.has('delivered'), false);
 });
 
-test('после отправки — сколько ждать', () => {
-    assert.equal(sentMessage({ label: 'Статус «Перерыв»' }, 'Алия', 10),
-        'Отправлено: статус «Перерыв» — Алия. Телефон применит в течение ~10 с');
-    assert.equal(sentMessage({ label: 'Выйти из iCORE Phone' }, '', 10),
-        'Отправлено: выйти из iCORE Phone. Телефон применит в течение ~10 с');
-    assert.match(sentMessage(null, '', 0), /~10 с/);
+test('после отправки — сколько ждать: канал открыт — секунды, без канала — пауза опроса', () => {
+    assert.equal(sentMessage({ label: 'Статус «Перерыв»' }, 'Алия', { live: true }, 60),
+        'Отправлено: статус «Перерыв» — Алия. Телефон применит через пару секунд');
+    assert.equal(sentMessage({ label: 'Выйти из iCORE Phone' }, '', { live: false }, 60),
+        'Отправлено: выйти из iCORE Phone. Телефон применит в течение ~60 с');
+    assert.match(sentMessage(null, '', null, 0), /~60 с/);
 });
 
 test('давность', () => {
     assert.equal(agoLabel(5), '5 с');
     assert.equal(agoLabel(61), '1 мин');
     assert.equal(agoLabel(7300), '2 ч');
+    assert.equal(agoLabel(3 * 86400), '3 дн');
     assert.equal(agoLabel(null), '');
     assert.equal(agoLabel(-1), '');
 });
