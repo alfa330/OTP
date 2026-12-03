@@ -1666,63 +1666,59 @@ class ReportsMixin:
 
             return False
 
-        # Фильтруем уволенных операторов:
-        # - оставляем, если увольнение попадает в выбранный месяц
+        # Фильтруем уволенных операторов по той же дате увольнения, что и вкладки экрана:
+        # - оставляем, если увольнение пришлось на выбранный месяц или позже, но не на
+        #   1-е число: дата увольнения — первый день без работы, и уволенный с 1-го в этом
+        #   месяце не отработал ни дня (владелец 03.12: такой висел в ноябрьском файле
+        #   чат-менеджеров — норма есть, часов нет);
         # - либо если у оператора есть любые показатели за период отчета.
+        # Дату берём из строки: dismissal_date отдают все загрузчики часов
+        # (_load_dismissal_dates_tx — начало периода «Увольнение», фолбэк — смена статуса
+        # в истории). Строке без этого ключа (старый ответ) дату ищем той же формулой в БД.
         try:
             year, mon = map(int, month.split('-'))
             month_start = date(year, mon, 1)
-            fired_candidates = set()
-            for op in operators:
-                status_norm = str(op.get('status') or '').strip().lower()
-                if status_norm in ('fired', 'dismissal'):
-                    try:
-                        fired_candidates.add(int(op.get('operator_id')))
-                    except Exception:
-                        continue
 
-            if fired_candidates:
+            def _fired_like(op: Dict[str, Any]) -> bool:
+                return str(op.get('status') or '').strip().lower() in ('fired', 'dismissal')
+
+            def _operator_id_int(op: Dict[str, Any]):
+                try:
+                    return int(op.get('operator_id'))
+                except Exception:
+                    return None
+
+            def _as_date(value: Any):
+                raw = str(value or '').strip()[:10]
+                try:
+                    return date.fromisoformat(raw) if raw else None
+                except ValueError:
+                    return None
+
+            dismissal_by_id = {}
+            missing_dismissal_ids = set()
+            for op in operators:
+                op_id_int = _operator_id_int(op)
+                if op_id_int is None or not _fired_like(op):
+                    continue
+                if 'dismissal_date' in op:
+                    dismissal_by_id[op_id_int] = _as_date(op.get('dismissal_date'))
+                else:
+                    missing_dismissal_ids.add(op_id_int)
+            if missing_dismissal_ids:
                 with self._get_cursor() as cursor:
-                    cursor.execute(
-                        """
-                        SELECT user_id, changed_at
-                        FROM user_history
-                        WHERE user_id = ANY(%s)
-                          AND field_changed = 'status'
-                          AND lower(new_value) IN ('fired', 'dismissal')
-                        """,
-                        (list(fired_candidates),)
-                    )
-                    rows = cursor.fetchall()
-                allowed_fired_ids = set()
-                for r in rows:
-                    try:
-                        uid = r[0]
-                        changed_at = r[1]
-                        if changed_at is None:
-                            continue
-                        ch_date = changed_at.date() if hasattr(changed_at, 'date') else changed_at
-                        if ch_date >= month_start:
-                            allowed_fired_ids.add(uid)
-                    except Exception:
-                        continue
-            else:
-                allowed_fired_ids = set()
+                    loaded_dates = self._load_dismissal_dates_tx(cursor, sorted(missing_dismissal_ids))
+                for op_id_int in missing_dismissal_ids:
+                    dismissal_by_id[op_id_int] = _as_date(loaded_dates.get(op_id_int))
 
             filtered_operators = []
             for op in operators:
-                status_norm = str(op.get('status') or '').strip().lower()
-                if status_norm not in ('fired', 'dismissal'):
+                if not _fired_like(op):
                     filtered_operators.append(op)
                     continue
 
-                op_id_int = None
-                try:
-                    op_id_int = int(op.get('operator_id'))
-                except Exception:
-                    op_id_int = None
-
-                keep_by_dismissal_month = bool(op_id_int in allowed_fired_ids) if op_id_int is not None else False
+                dismissed_on = dismissal_by_id.get(_operator_id_int(op))
+                keep_by_dismissal_month = dismissed_on is not None and dismissed_on > month_start
                 keep_by_metrics = _has_any_hours_indicators(op)
                 if keep_by_dismissal_month or keep_by_metrics:
                     filtered_operators.append(op)

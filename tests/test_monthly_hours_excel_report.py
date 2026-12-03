@@ -442,5 +442,96 @@ class MonthlyHoursExcelReportTests(unittest.TestCase):
             self.assertTrue(sheet.cell(row, headers["Итого"]).border.left.style)
 
 
+class _FakeDatabaseWithDismissalDates(_FakeDatabase):
+    """Строки без ключа dismissal_date (старый ответ): дату ищем формулой экрана в БД."""
+
+    def __init__(self, dismissal_dates):
+        self.dismissal_dates = dismissal_dates
+        self.requested_ids = []
+
+    def _get_cursor(self):
+        from contextlib import nullcontext
+        return nullcontext(object())
+
+    def _load_dismissal_dates_tx(self, cursor, operator_ids):
+        self.requested_ids.append(list(operator_ids))
+        return {op_id: self.dismissal_dates[op_id] for op_id in operator_ids if op_id in self.dismissal_dates}
+
+
+class FiredOperatorsInMonthlyReportTests(unittest.TestCase):
+    """Кто из уволенных попадает в файл «Учета часов».
+
+    Владелец 03.12: в ноябре у чат-менеджеров висел уволенный с 01.11 — норма есть,
+    часов нет; с экрана его убрали (a2f0ab95), «убери из выгрузки тоже». Дата
+    увольнения — первый день без работы, та же, что у вкладок экрана.
+    """
+
+    month = "2026-11"
+    worked = {"1": {"work_time": 8.0}}
+
+    def _names(self, operators, database=None):
+        database = database or _FakeDatabase()
+        _, content = database.generate_excel_report_from_view(
+            {"operators": [_operator(1, "Работает", daily=self.worked)] + operators},
+            {},
+            {},
+            self.month,
+            offline_activities_map={},
+        )
+        sheet = load_workbook(BytesIO(content))["Отработанные часы"]
+        return {str(sheet.cell(row, 1).value) for row in range(1, sheet.max_row + 1)}
+
+    def _fired(self, operator_id, name, dismissal_date, daily=None):
+        return _operator(operator_id, name, daily=daily, status="fired", dismissal_date=dismissal_date)
+
+    def test_dismissed_on_first_day_without_hours_is_left_out(self):
+        names = self._names([self._fired(2, "Уволен с 1-го", "2026-11-01")])
+        self.assertIn("Работает", names)
+        self.assertNotIn("Уволен с 1-го", names)
+
+    def test_dismissed_on_first_day_with_hours_stays(self):
+        names = self._names([self._fired(2, "Уволен с 1-го, часы есть", "2026-11-01", daily=self.worked)])
+        self.assertIn("Уволен с 1-го, часы есть", names)
+
+    def test_dismissed_within_month_stays_even_without_hours(self):
+        names = self._names([
+            self._fired(2, "Уволен 2-го", "2026-11-02"),
+            self._fired(3, "Уволен 14-го", "2026-11-14"),
+        ])
+        self.assertIn("Уволен 2-го", names)
+        self.assertIn("Уволен 14-го", names)
+
+    def test_dismissed_after_month_stays(self):
+        # Уволен с 01.12 — ноябрь отработал.
+        names = self._names([self._fired(2, "Уволен с 1 декабря", "2026-12-01")])
+        self.assertIn("Уволен с 1 декабря", names)
+
+    def test_dismissed_earlier_is_kept_only_with_hours(self):
+        # Прежнее правило файла: уволенный раньше месяца остаётся, если показатели есть.
+        names = self._names([
+            self._fired(2, "Уволен в октябре", "2026-10-20"),
+            self._fired(3, "Уволен в октябре, часы есть", "2026-10-20", daily=self.worked),
+        ])
+        self.assertNotIn("Уволен в октябре", names)
+        self.assertIn("Уволен в октябре, часы есть", names)
+
+    def test_unknown_dismissal_date_is_kept_only_with_hours(self):
+        names = self._names([
+            self._fired(2, "Без даты", None),
+            self._fired(3, "Без даты, часы есть", None, daily=self.worked),
+        ])
+        self.assertNotIn("Без даты", names)
+        self.assertIn("Без даты, часы есть", names)
+
+    def test_row_without_dismissal_key_uses_screen_formula_from_db(self):
+        old_payload = _operator(2, "Старый ответ", status="fired")
+        old_payload_mid_month = _operator(3, "Старый ответ, уволен 14-го", status="fired")
+        database = _FakeDatabaseWithDismissalDates({2: date(2026, 11, 1), 3: date(2026, 11, 14)})
+        names = self._names([old_payload, old_payload_mid_month], database=database)
+        self.assertEqual(database.requested_ids, [[2, 3]])
+        self.assertNotIn("Старый ответ", names)
+        self.assertIn("Старый ответ, уволен 14-го", names)
+
+
 if __name__ == "__main__":
     unittest.main()
