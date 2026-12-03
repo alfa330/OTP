@@ -442,7 +442,10 @@ const ThermoboxesView = ({ apiBaseUrl, withAccessTokenHeader, showToast }) => {
     // IosMenu ждёт в icon сам компонент иконки, а не элемент: <Download /> здесь
     // роняет страницу целиком (React #130) в момент открытия меню.
     const menuItems = [
-        { key: 'export', label: exporting ? 'Готовим файл…' : 'Выгрузить в Excel', icon: Download, onSelect: exportXlsx },
+        // Выгрузка — руководителям отделов и глобальному админу (владелец 03.12.2026); сервер держит то же.
+        capabilities.can_export && {
+            key: 'export', label: exporting ? 'Готовим файл…' : 'Выгрузить в Excel', icon: Download, onSelect: exportXlsx,
+        },
         capabilities.can_manage && { key: 'add', label: 'Добавить офис', icon: Plus, onSelect: () => setAdding(true) },
         capabilities.can_sync && { key: 'sync', label: syncing ? 'Читаем таблицу…' : 'Обновить из таблицы', icon: RefreshCw, onSelect: syncNow },
         capabilities.can_sync && {

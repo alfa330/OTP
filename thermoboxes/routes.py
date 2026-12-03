@@ -74,7 +74,8 @@ def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_res
         need='edit'   — остатки и условия (фронт-офисы, глобальный админ);
         need='manage' — состав таблицы (глава фронт-офисов, глобальный админ);
         need='memo'   — памятка (супервайзер, глобальный админ);
-        need='sync'   — перечитать Google-таблицу (глобальный админ).
+        need='sync'   — перечитать Google-таблицу (глобальный админ);
+        need='export' — выгрузка в Excel (руководитель отдела раздела, глобальный админ).
 
         Пока раздел — зеркало таблицы, правка (edit, manage, memo) закрыта
         всем: 409, а не 403 — дело не в правах человека, а в том, где правят.
@@ -106,6 +107,8 @@ def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_res
                                     'обновится сам', 'THERMO_SHEET_MIRROR', 409)
                     if need == 'sync' and not access.can_sync(ctx):
                         return _bad('Перечитать таблицу может администратор', 'THERMO_SYNC_FORBIDDEN', 403)
+                    if need == 'export' and not access.can_export(ctx):
+                        return _bad('Выгрузка — у руководителей отделов', 'THERMO_EXPORT_FORBIDDEN', 403)
                     if need == 'edit' and not access.can_edit(ctx):
                         return _bad('Данные заполняют сотрудники фронт-офисов', 'THERMO_EDIT_FORBIDDEN', 403)
                     if need == 'manage' and not access.can_manage(ctx):
@@ -415,7 +418,7 @@ def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_res
                         "summary": result.get('summary') or {}})
 
     # ── Выгрузка ──────────────────────────────────────────────────────────
-    @thermo_route('/export')
+    @thermo_route('/export', need='export')
     def thermoboxes_export(ctx):
         city = request.args.get('city') or ''
         query = request.args.get('q') or ''

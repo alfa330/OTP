@@ -64,30 +64,51 @@ def person(role='operator', department_code='front_office', headed_codes=(), use
 # Права
 # ─────────────────────────────────────────────────────────────────────────────
 
-class PilotTests(unittest.TestCase):
-    """Пилот «только супер-админ» (02.10.2026): сервер и меню закрыты вместе."""
+class PerimeterTests(unittest.TestCase):
+    """Раздел открыт (владелец 03.12.2026): смотрят фронт-офисы, СЗоВ и отдел продаж;
+    выгрузка — руководителям отделов; «Обновить из таблицы» — глобальному админу; править
+    не может никто, пока данные приходят из Google-таблицы."""
 
-    def test_only_super_admin_while_pilot(self):
-        self.assertTrue(access.PILOT_SUPER_ADMIN_ONLY)
-        self.assertTrue(access.can_open_section(person(role='super_admin', department_code=None)))
-        for kwargs in ({}, {'department_code': 'szov'}, {'role': 'admin', 'department_code': None},
-                       {'role': 'admin', 'department_code': None, 'headed_codes': ('front_office',)}):
-            ctx = person(**kwargs)
-            self.assertFalse(access.can_open_section(ctx), kwargs)
-            self.assertFalse(any(access.capabilities(ctx).values()), kwargs)
+    def caps(self, **kwargs):
+        return access.capabilities(person(**kwargs))
 
-    def test_pilot_flag_is_the_same_on_both_sides(self):
-        app = _read(APP_JSX)
-        self.assertIn('const THERMOBOXES_PILOT_SUPER_ADMIN_ONLY = %s;' % str(access.PILOT_SUPER_ADMIN_ONLY).lower(), app)
-        predicate = app.split('const canAccessThermoboxesSectionForUser = (userLike) => {')[1].split('\n};')[0]
-        self.assertLess(predicate.index("if (role === 'super_admin') return true;"),
-                        predicate.index('if (THERMOBOXES_PILOT_SUPER_ADMIN_ONLY) return false;'))
+    def test_pilot_is_gone_on_both_sides(self):
+        self.assertFalse(hasattr(access, 'PILOT_SUPER_ADMIN_ONLY'))
+        self.assertNotIn('THERMOBOXES_PILOT_SUPER_ADMIN_ONLY', _read(APP_JSX))
+
+    def test_staff_and_supervisors_only_look(self):
+        # «у обычных сотрудников и супервайзеров только просмотр, даже не могут принудительно обновить»
+        for code in ('front_office', 'szov', 'op'):
+            for role in ('operator', 'sv'):
+                self.assertEqual(self.caps(role=role, department_code=code), {
+                    'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
+                    'can_export': False, 'can_sync': False}, (code, role))
+
+    def test_department_heads_also_export(self):
+        for code in ('front_office', 'szov', 'op'):
+            self.assertEqual(self.caps(role='admin', department_code=None, headed_codes=(code,)), {
+                'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
+                'can_export': True, 'can_sync': False}, code)
+
+    def test_head_of_another_department_is_not_let_in(self):
+        self.assertFalse(any(self.caps(role='admin', department_code=None, headed_codes=('hr',)).values()))
+
+    def test_other_departments_and_trainers_are_not_let_in(self):
+        for kwargs in ({'department_code': 'tez'}, {'department_code': 'hr'}, {'department_code': None},
+                       {'role': 'sv', 'department_code': 'tez'},
+                       {'role': 'trainer', 'department_code': 'szov'}, {'role': 'trainer', 'department_code': 'op'}):
+            self.assertFalse(any(self.caps(**kwargs).values()), kwargs)
+
+    def test_global_admin_exports_and_refreshes(self):
+        for role in ('super_admin', 'admin'):
+            self.assertEqual(self.caps(role=role, department_code=None), {
+                'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
+                'can_export': True, 'can_sync': True}, role)
 
 
 @mock.patch.object(access, 'SHEET_MIRROR', False)
-@mock.patch.object(access, 'PILOT_SUPER_ADMIN_ONLY', False)
 class AccessTests(unittest.TestCase):
-    """Периметр после пилота — с правкой в разделе (без зеркала таблицы)."""
+    """Периметр с правкой в разделе (если её вернут вместо зеркала таблицы)."""
 
     def caps(self, **kwargs):
         return access.capabilities(person(**kwargs))
@@ -95,18 +116,24 @@ class AccessTests(unittest.TestCase):
     def test_front_office_edits_data_but_not_memo_or_composition(self):
         self.assertEqual(self.caps(), {
             'can_open': True, 'can_edit': True, 'can_manage': False, 'can_edit_memo': False,
-            'can_sync': False})
+            'can_export': False, 'can_sync': False})
 
     def test_call_center_only_looks(self):
-        self.assertEqual(self.caps(department_code='szov'), {
-            'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
-            'can_sync': False})
+        for code in ('szov', 'op'):
+            self.assertEqual(self.caps(department_code=code), {
+                'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
+                'can_export': False, 'can_sync': False}, code)
 
     def test_supervisor_edits_memo_but_not_numbers(self):
         caps = self.caps(role='sv', department_code='szov')
         self.assertTrue(caps['can_edit_memo'])
         self.assertFalse(caps['can_edit'])
         self.assertTrue(self.caps(role='supervisor', department_code='szov')['can_edit_memo'])
+
+    def test_sales_supervisor_reads_the_memo_but_does_not_edit_it(self):
+        caps = self.caps(role='sv', department_code='op')
+        self.assertTrue(caps['can_open'])
+        self.assertFalse(caps['can_edit_memo'] or caps['can_edit'] or caps['can_export'])
 
     def test_supervisor_of_another_department_is_not_let_in(self):
         caps = self.caps(role='sv', department_code='tez')
@@ -117,7 +144,7 @@ class AccessTests(unittest.TestCase):
         self.assertFalse(self.caps(role='trainer', department_code='szov')['can_open'])
 
     def test_other_departments_are_not_let_in(self):
-        for code in ('op', 'tez', None):
+        for code in ('tez', 'hr', None):
             self.assertFalse(self.caps(department_code=code)['can_open'], code)
 
     def test_global_admin_does_everything(self):
@@ -136,6 +163,7 @@ class AccessTests(unittest.TestCase):
     def test_call_center_head_only_looks(self):
         caps = self.caps(role='admin', department_code=None, headed_codes=('szov',))
         self.assertTrue(caps['can_open'])
+        self.assertTrue(caps['can_export'])
         self.assertFalse(caps['can_edit'])
         self.assertFalse(caps['can_manage'])
 
@@ -451,10 +479,6 @@ class _Base(unittest.TestCase):
         ))
         app.config['TESTING'] = True
         self.client = app.test_client()
-        # Ручки проверяются с периметром ПОСЛЕ пилота; сам пилот — PilotTests.
-        pilot = mock.patch.object(access, 'PILOT_SUPER_ADMIN_ONLY', False)
-        pilot.start()
-        self.addCleanup(pilot.stop)
         # Ручки правки проверяются так, будто правку вернули в раздел; зеркало
         # таблицы — MirrorRouteTests.
         mirror = mock.patch.object(access, 'SHEET_MIRROR', self.mirror)
@@ -482,10 +506,17 @@ class ScreenTests(_Base):
         self.assertEqual([office['id'] for office in data['directory']], [50])
 
     def test_other_department_is_closed(self):
-        self.viewer = person(department_code='op')
+        self.viewer = person(department_code='tez')
         response = self.client.get('/api/thermoboxes')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.get_json()['code'], 'THERMO_SECTION_CLOSED')
+
+    def test_sales_department_sees_the_screen_without_export(self):
+        self.viewer = person(department_code='op')
+        data = self.client.get('/api/thermoboxes').get_json()
+        self.assertEqual(len(data['rows']), 2)
+        self.assertTrue(data['capabilities']['can_open'])
+        self.assertFalse(data['capabilities']['can_export'])
 
 
 class SaveTests(_Base):
@@ -604,7 +635,20 @@ class MemoAndHistoryTests(_Base):
 @unittest.skipIf(load_workbook is None, 'openpyxl не установлен')
 class ExportTests(_Base):
 
+    def test_export_is_for_department_heads(self):
+        # «выгрузка доступна только руководителям отделов» (владелец 03.12.2026)
+        for viewer in (person(), person(role='sv', department_code='szov'), person(department_code='op')):
+            self.viewer = viewer
+            response = self.client.get('/api/thermoboxes/export')
+            self.assertEqual(response.status_code, 403, viewer['role'])
+            self.assertEqual(response.get_json()['code'], 'THERMO_EXPORT_FORBIDDEN')
+        for viewer in (person(role='admin', department_code=None, headed_codes=('op',)),
+                       person(role='super_admin', department_code=None)):
+            self.viewer = viewer
+            self.assertEqual(self.client.get('/api/thermoboxes/export').status_code, 200, viewer['role'])
+
     def test_export_follows_the_screen_filter_and_writes_numbers(self):
+        self.viewer = person(role='admin', department_code=None, headed_codes=('front_office',))
         self.store.rows[2].update(deposit_tenge=0, special_condition='НЕ новички')
         response = self.client.get('/api/thermoboxes/export?city=Астана')
         self.assertEqual(response.status_code, 200)
@@ -724,8 +768,8 @@ class WiringTests(unittest.TestCase):
                         self.app.index("handleSidebarViewNavigation(e, 'thermoboxes')"))
 
     def test_predicate_mirrors_the_backend_perimeter(self):
-        self.assertIn("const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov'];", self.app)
-        self.assertEqual(set(access.SECTION_DEPARTMENT_CODES), {'front_office', 'szov'})
+        self.assertIn("const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov', 'op'];", self.app)
+        self.assertEqual(set(access.SECTION_DEPARTMENT_CODES), {'front_office', 'szov', 'op'})
         predicate = self.app.split('const canAccessThermoboxesSectionForUser = (userLike) => {')[1].split('\n};')[0]
         self.assertIn("if (role === 'trainer') return false;", predicate)
         self.assertIn("role === 'admin' && !isDepartmentHead(userLike)", predicate)
@@ -746,10 +790,12 @@ class WiringTests(unittest.TestCase):
         menu = view.split('const menuItems = [')[1].split('];')[0]
         self.assertNotRegex(menu, r'icon:\s*<')
         self.assertIn('icon: Download', menu)
+        # Выгрузку меню показывает по праву с сервера, а не всем.
+        self.assertIn("capabilities.can_export && {\n            key: 'export'", menu)
 
     def test_guards_and_registries(self):
         self.assertIn("if (view === 'thermoboxes' && canAccessThermoboxesSection) return;", self.app)
-        self.assertIn("    thermoboxes: ['front_office', 'szov'],", self.app)
+        self.assertIn("    thermoboxes: ['front_office', 'szov', 'op'],", self.app)
         self.assertIn("    thermoboxes: 'Thermoboxes',", self.app)
         self.assertIn("canAccessThermoboxesSection && deptAllowsInner('thermoboxes'),", self.app)
         trainer = self.app.split('const TRAINER_ALLOWED_VIEWS = Object.freeze([')[1].split(']);')[0]

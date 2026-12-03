@@ -735,7 +735,7 @@ const SIDEBAR_SECTION_DEPARTMENTS = {
     // Реестры
     parcels: ['front_office', 'szov'],
     water: ['front_office', 'szov', 'op'],
-    thermoboxes: ['front_office', 'szov'],
+    thermoboxes: ['front_office', 'szov', 'op'],
     baiga: ['marketing', 'op', 'szov'],
     sign_links: ['front_office', 'szov', 'op'],
 };
@@ -3018,23 +3018,19 @@ const isDisciplineMenuVisibleFor = (userLike, ownTotal) => canAccessDisciplineSe
 
 /* «Термокороба» (#363) — условия выдачи термокоробов по фронт-офисам.
 
-   Фронт-офисы заполняют остатки и условия, колл-центр СЗоВ смотрит и по ним
-   отправляет курьеров, глобальный админ — всё. Тренер раздел не просил.
+   Смотрят фронт-офисы, колл-центр СЗоВ и отдел продаж (владелец 03.12.2026:
+   «открыть доступ для СЗоВ и ОП, только просмотр»; «фронт-офисам тоже»).
+   Выгрузка — руководителям отделов, «Обновить из таблицы» — глобальному
+   админу (capabilities с сервера). Тренер не входит: у него свой набор разделов.
 
    Здесь решается только «показывать ли пункт меню»; кто правит данные и
    памятку, считает thermoboxes/access.py. QR-замка нет: в разделе адреса
    офисов и числа, ни одного водителя. */
-const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov'];
-
-/* ПИЛОТ (02.10.2026): «открой доступ для суперадминов» — пока флаг стоит, пункт
-   меню и экран есть только у супер-админа. Сервер закрыт тем же флагом
-   (thermoboxes/access.py: PILOT_SUPER_ADMIN_ONLY); снимать — в обоих местах. */
-const THERMOBOXES_PILOT_SUPER_ADMIN_ONLY = true;
+const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov', 'op'];
 
 const canAccessThermoboxesSectionForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
-    if (THERMOBOXES_PILOT_SUPER_ADMIN_ONLY) return false;
     if (role === 'trainer') return false;
     // Глава чужого отдела с базовой admin-ролью — не глобальный админ.
     if (role === 'admin' && !isDepartmentHead(userLike)) return true;

@@ -1,16 +1,23 @@
 """Права раздела «Термокороба». Чистая логика: ни базы, ни Flask.
 
 Постановка #363: «Данные заполняют сотрудники фронт-офисов, КЦ их только
-просматривает», памятку «редактирует только Супервайзер». На портал это
-ложится так:
+просматривает», памятку «редактирует только Супервайзер». С 03.12.2026
+(владелец, при снятии пилота): «открыть доступ для СЗоВ и ОП, только просмотр
+данного раздела», «фронт-офисам тоже; выгрузка доступна только руководителям
+отделов, у обычных сотрудников и супервайзеров только просмотр, даже не могут
+принудительно обновить». На портал это ложится так:
 
-    фронт-офисы (front_office)   правят остатки и условия — любой роли
+    фронт-офисы (front_office)   смотрят; правят остатки и условия — когда
+                                 правку вернут в раздел (сейчас данные — из
+                                 Google-таблицы, SHEET_MIRROR)
     колл-центр СЗоВ (szov)       смотрят («КЦ» — это СЗоВ, решение владельца
                                  по соседнему «Учёту воды», 29.09.2026)
-    супервайзер (sv)             правит памятку — СВ любого из двух отделов
-    глава фронт-офисов           правит данные и заводит офисы в таблицу
-    глобальный админ             всё
-    тренер                       не входит: раздел он не просил
+    отдел продаж (op)            смотрят
+    глава любого из трёх         ещё и выгрузка в Excel
+    супервайзер (sv)             смотрит; памятку правит СВ фронт-офисов или
+                                 СЗоВ — когда правку вернут в раздел
+    глобальный админ             всё, и «Обновить из таблицы»
+    тренер                       не входит: у тренера свой набор разделов
 
 Граница «только свой офис» не проводится, как в «Посылках» и «Учёте воды»:
 сотрудники к офисам в iCore не привязаны, а подменять коллегу из соседнего
@@ -26,12 +33,6 @@ QR-подтверждения у раздела нет: на экране адр
 
 from parcels.access import is_department_head, is_global_admin, normalize_role
 
-# ПИЛОТ (02.10.2026): «сделай деплой и открой доступ для суперадминов» — пока
-# флаг стоит, раздел открыт только супер-админу; всё, что ниже, — периметр
-# ПОСЛЕ пилота. Снимать флаг вместе с зеркалом во фронте
-# (THERMOBOXES_PILOT_SUPER_ADMIN_ONLY в App.jsx) — тест сверяет их.
-PILOT_SUPER_ADMIN_ONLY = True
-
 # ЗЕРКАЛО (24.11.2026): «сделать так, чтобы таблица читалась и обновлялась» —
 # данные приходят из Google-таблицы (thermoboxes/sync.py), раздел их только
 # показывает. Пока флаг стоит, правка остатков, условий, состава таблицы и
@@ -41,9 +42,12 @@ PILOT_SUPER_ADMIN_ONLY = True
 SHEET_MIRROR = True
 
 EDIT_DEPARTMENT_CODE = 'front_office'   # заполняют данные
-READ_DEPARTMENT_CODE = 'szov'           # колл-центр: смотрят
+CALL_CENTER_CODE = 'szov'               # колл-центр: смотрят
+SALES_CODE = 'op'                       # отдел продаж: смотрит
 
-SECTION_DEPARTMENT_CODES = (EDIT_DEPARTMENT_CODE, READ_DEPARTMENT_CODE)
+SECTION_DEPARTMENT_CODES = (EDIT_DEPARTMENT_CODE, CALL_CENTER_CODE, SALES_CODE)
+# Памятку правил бы СВ отделов из постановки #363; отдел продаж её не получал.
+MEMO_DEPARTMENT_CODES = (EDIT_DEPARTMENT_CODE, CALL_CENTER_CODE)
 
 _SUPERVISOR_ROLES = ('sv', 'supervisor')
 
@@ -62,8 +66,6 @@ def _belongs_to(ctx, code):
 def can_open_section(ctx):
     """Пускать ли в раздел. Проверяется на КАЖДОМ роуте: спрятанный пункт меню
     доступом не является. Зеркало — canAccessThermoboxesSectionForUser."""
-    if PILOT_SUPER_ADMIN_ONLY:
-        return normalize_role(ctx.get('role')) == 'super_admin'
     if is_global_admin(ctx):
         return True
     if normalize_role(ctx.get('role')) == 'trainer':
@@ -95,15 +97,25 @@ def can_manage(ctx):
 def can_edit_memo(ctx):
     """Памятка — «редактирует блок только Супервайзер».
 
-    СВ любого из двух отделов раздела (у фронт-офисов СВ пока нет, но роль
+    СВ фронт-офисов или СЗоВ (у фронт-офисов СВ пока нет, но роль
     предусмотрена) и глобальный админ. Глава отдела сюда не входит: постановка
-    называет именно супервайзера.
+    называет именно супервайзера. Отдел продаж памятку только читает.
     """
     if is_global_admin(ctx):
         return True
     if normalize_role(ctx.get('role')) not in _SUPERVISOR_ROLES:
         return False
-    return any(_belongs_to(ctx, code) for code in SECTION_DEPARTMENT_CODES)
+    return any(_belongs_to(ctx, code) for code in MEMO_DEPARTMENT_CODES)
+
+
+def can_export(ctx):
+    """Выгрузка в Excel — руководитель любого из отделов раздела и глобальный
+    админ. Сотрудник и супервайзер только смотрят (владелец 03.12.2026:
+    «выгрузка доступна только руководителям отделов»)."""
+    if is_global_admin(ctx):
+        return True
+    return is_department_head(ctx) and bool(
+        _codes(ctx.get('headed_department_codes')) & set(SECTION_DEPARTMENT_CODES))
 
 
 def can_sync(ctx):
@@ -116,7 +128,7 @@ def can_sync(ctx):
 def capabilities(ctx):
     """Сводка для фронта: экран рисует кнопки по ней, а не по роли.
 
-    Кто в раздел не пущен (пилот, чужой отдел), не получает и прав внутри: иначе
+    Кто в раздел не пущен (чужой отдел, тренер), не получает и прав внутри: иначе
     сводка обещала бы кнопки, на которые каждая ручка ответит 403.
     """
     opened = can_open_section(ctx)
@@ -126,5 +138,6 @@ def capabilities(ctx):
         'can_edit': writable and can_edit(ctx),
         'can_manage': writable and can_manage(ctx),
         'can_edit_memo': writable and can_edit_memo(ctx),
+        'can_export': opened and can_export(ctx),
         'can_sync': opened and SHEET_MIRROR and can_sync(ctx),
     }
