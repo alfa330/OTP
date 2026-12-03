@@ -18750,14 +18750,14 @@ def _resolve_reevaluation_request(call_id, approver_user_id, decision, comment=N
                     requester_message += f"💬 <b>Комментарий:</b> {_escape_telegram_html(decision_comment, 700)}\n"
                 requester_message += "🔔 <b>Что дальше:</b> супервайзер уже получил уведомление и сможет перейти к переоценке звонка."
             else:
-                performer_name = (
-                    resolved_ctx.get('supervisor_name') if requester_role == 'operator' else resolved_ctx.get('requester_name')
-                ) or 'Сотрудник'
+                # Заявку подавал СВ, админ или глава отдела. Переоценить по одобренной заявке
+                # может он сам или любой СВ отдела оператора (receive_call_evaluation в
+                # call_evaluation/routes.py), не только он один.
                 requester_message = (
                     "✅ <b>Запрос на переоценку одобрен</b>\n\n"
                     f"🆔 <b>Call ID:</b> <code>{_escape_telegram_html(call_id, 32)}</code>\n"
                     f"👤 <b>Одобрил:</b> {_escape_telegram_html(approver_name, 120)}\n"
-                    f"📝 <b>Переоценит:</b> {_escape_telegram_html(performer_name, 120)}"
+                    "📝 <b>Переоценить может:</b> вы или любой супервайзер отдела"
                 )
                 if decision_comment:
                     requester_message += f"\n💬 <b>Комментарий:</b> {_escape_telegram_html(decision_comment, 700)}"

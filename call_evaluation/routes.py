@@ -143,7 +143,7 @@ def build_call_evaluation_blueprint(
             f"<b>Оператор:</b> {_escape_telegram_html(call_ctx.get('operator_name') or '—', 120)}\n"
             f"<b>Супервайзер:</b> {_escape_telegram_html(call_ctx.get('supervisor_name') or '—', 120)}\n"
             f"<b>Запросил:</b> {_escape_telegram_html(requester_name or 'Сотрудник', 120)}\n"
-            f"<b>Переоценит:</b> {_escape_telegram_html(performer_name, 120)}\n"
+            f"<b>Переоценит:</b> {_escape_telegram_html(performer_name, 120)} или любой супервайзер отдела\n"
             f"<b>Номер:</b> {_escape_telegram_html(call_ctx.get('phone_number') or '—', 64)}\n"
             f"<b>Дата обращения:</b> {_escape_telegram_html(call_ctx.get('appeal_date_text') or '—', 32)}\n"
             f"<b>Месяц:</b> {_escape_telegram_html(call_ctx.get('month') or '—', 16)}\n"
@@ -896,57 +896,31 @@ def build_call_evaluation_blueprint(
                 if not _ensure_call_access_for_requester(previous_call.get("operator_id"), requester, requester_id):
                     return jsonify({"error": "Forbidden for this previous evaluation"}), 403
             if is_correction:
-                # admins всегда могут делать переоценки
-                if _is_admin_role(requester_role) or requester_headed_dept is not None:
-                    allowed = True
-                else:
-                    # non-admin может переоценивать ТОЛЬКО если:
-                    # - передан previous_version_id
-                    # - previous call exists AND sv_request == TRUE AND sv_request_approved == TRUE
-                    # - и sv_request_by == requester_id (т.е. именно этот СВ отправил запрос)
-                    allowed = False
-                    if previous_version_id:
-                        try:
-                            prev_id = int(previous_version_id)
-                        except Exception:
-                            prev_id = None
-                        if prev_id:
-                            try:
-                                with db._get_cursor() as cursor:
-                                    cursor.execute(
-                                        """
-                                    SELECT
-                                        sv_request,
-                                        sv_request_approved,
-                                        sv_request_by,
-                                        sv_request_by_role,
-                                        operator_id
-                                    FROM calls
-                                    WHERE id = %s
-                                    """,
-                                        (prev_id,)
-                                    )
-                                    prev = cursor.fetchone()
-                            except Exception as e:
-                                logging.error(f"Error checking previous call for re-eval permissions: {e}")
-                                prev = None
-
-                            if prev:
-                                sv_request_flag = bool(prev[0])
-                                sv_request_approved_flag = bool(prev[1])
-                                sv_request_by_id = prev[2]
-                                sv_request_by_role = _normalize_reevaluation_request_role(prev[3])
-                                prev_operator_id = int(prev[4]) if prev[4] is not None else None
-                                if sv_request_flag and sv_request_approved_flag:
-                                    if sv_request_by_role == 'sv' and sv_request_by_id == requester_id:
-                                        allowed = True
-                                    elif sv_request_by_role == 'operator' and prev_operator_id:
-                                        prev_operator = db.get_user(id=prev_operator_id)
-                                        if prev_operator and int(prev_operator[6] or 0) == int(requester_id):
-                                            allowed = True
+                # Админ и глава отдела переоценивают всегда. СВ — по одобренному запросу на
+                # переоценку этой оценки, причём любой СВ, которому оператор доступен: доступ
+                # к оператору формы и к оператору прошлой версии проверен выше
+                # (_ensure_call_access_for_requester). Раньше пускали только СВ, подавшего
+                # запрос, или СВ, закреплённого за оператором: правило писали, когда СВ видел
+                # одних своих операторов. С 15.06.2026 СВ видит и оценивает весь отдел,
+                # «Переоценить» после одобрения есть у каждого из них, а сервер отвечал 403 —
+                # 03.12.2026 оценщик чатов не мог переоценить ЧМ, закреплённого за другим СВ.
+                allowed = _is_admin_role(requester_role) or requester_headed_dept is not None
+                if not allowed and previous_version_id:
+                    prev = None
+                    try:
+                        with db._get_cursor() as cursor:
+                            cursor.execute(
+                                "SELECT sv_request, sv_request_approved FROM calls WHERE id = %s",
+                                (int(previous_version_id),)
+                            )
+                            prev = cursor.fetchone()
+                    except Exception as e:
+                        logging.error(f"Error checking previous call for re-eval permissions: {e}")
+                    allowed = bool(prev and prev[0] and prev[1])
 
                 if not allowed:
-                    return jsonify({"error": "Only admins or the approved supervisor can perform re-evaluations"}), 403
+                    return jsonify({"error": "Переоценка — только по одобренному запросу: отправьте «Запрос», "
+                                             "его одобрит администратор или глава отдела"}), 403
 
 
             audio_path = None
