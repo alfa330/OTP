@@ -153,8 +153,8 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id))
 
-    # Подписанные условия сотрудника — контроль игры супер-админом (03.12.2026).
-    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/agreement', need='manage')
+    # Подписанные условия сотрудника — контроль игры: супер-админ и глава группы (03.12.2026).
+    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/agreement', need='settings')
     def secret_santa_member_agreement(ctx, season, today, now, department_id, user_id):
         with db._get_cursor() as cursor:
             return jsonify(service.member_agreement(cursor, ctx, season=season, department_id=department_id,

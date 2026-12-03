@@ -393,8 +393,8 @@ def test_fired_giver_pair_is_cleaned_at_next_draw(db):
 
 
 def test_department_people_marks_on_real_sql(db):
-    """Учёт сотрудников на настоящем SQL: кто в списке и какие у него отметки.
-    Пожелания, подписи и пары — только флагами."""
+    """Учёт сотрудников на настоящем SQL: кто в списке и какие у него отметки
+    (глава своей группы видит и пары — test_game_leaders_see_pairs_on_real_sql)."""
     _schedule(db)
     _join(db, 1, 2, 3)
     with db._get_cursor() as cur:
@@ -411,16 +411,16 @@ def test_department_people_marks_on_real_sql(db):
         assert people[3]['joined'] and people[3]['pair'] == 'none' and not people[3]['has_santa']
         assert not people[4]['joined'] and people[4]['joined_at'] is None
         assert data['counts'] == {'people': 5, 'joined': 3, 'drawn': 1, 'with_santa': 1}
-        assert 'Пожелание' not in repr(data) and 'signature' not in repr(data)
+        assert 'signature' not in repr(data)                # подпись — отдельной ручкой
         with pytest.raises(service.SantaError):
             service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=7)   # отдел закрыт
         with pytest.raises(service.SantaError):
             service.department_people(cur, _ctx(db, 1), season=SEASON, department_id=5)   # рядовой
 
 
-def test_super_admin_sees_pairs_on_real_sql(db):
-    """Контроль игры (03.12.2026): супер-админу — пожелание, кого вытянул и кто
-    Санта; главе тот же запрос отдаёт только отметки."""
+def test_game_leaders_see_pairs_on_real_sql(db):
+    """Контроль игры (03.12.2026): супер-админу и главе группы — пожелание, кого
+    вытянул и кто Санта; участнику учёт закрыт."""
     _schedule(db)
     _join(db, 1, 2, 3)
     with db._get_cursor() as cur:
@@ -430,11 +430,13 @@ def test_super_admin_sees_pairs_on_real_sql(db):
         full = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5)
         head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5)
         agreement = service.member_agreement(cur, _ctx(db, 9), season=SEASON, department_id=5, user_id=1)
-        with pytest.raises(service.SantaError) as error:
-            service.member_agreement(cur, _ctx(db, 4), season=SEASON, department_id=5, user_id=1)
-        assert error.value.status == 403
+        assert service.member_agreement(cur, _ctx(db, 4), season=SEASON, department_id=5, user_id=1)['name']
+        for viewer in (1, 8):                                  # участник; сотрудник другого отдела
+            with pytest.raises(service.SantaError) as error:
+                service.member_agreement(cur, _ctx(db, viewer), season=SEASON, department_id=5, user_id=1)
+            assert error.value.status == 403
     rows = {p['id']: p for p in full['people']}
-    assert full['details'] and not head['details']
+    assert full['details'] and head['details']
     assert rows[1]['wish'] == 'Пожелание 1'
     assert rows[1]['receiver']['id'] == 2 and rows[1]['receiver']['in_game'] is True
     assert rows[2]['receiver']['id'] == 6 and rows[2]['receiver']['in_game'] is False
@@ -442,7 +444,7 @@ def test_super_admin_sees_pairs_on_real_sql(db):
     assert rows[3]['santa'] is None and rows[3]['receiver'] is None
     assert rows[4]['wish'] is None and rows[4]['accepted_at'] is None
     assert len(full['people']) == len(head['people'])         # джойны не плодят строки
-    assert 'Пожелание' not in repr(head) and "'receiver'" not in repr(head)
+    assert {p['id']: p for p in head['people']}[1]['receiver']['id'] == 2
     assert agreement['name'] and agreement['wish'] == 'Пожелание 1'
     assert isinstance(agreement['signature'], list) and agreement['signature']
 

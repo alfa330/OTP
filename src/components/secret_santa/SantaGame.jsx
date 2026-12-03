@@ -558,7 +558,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     <span className="whitespace-nowrap">
                         в подарок?
                         <InfoHint side="left" className="ml-1.5 align-middle"
-                                  text="Пожелание увидит только тот, кто вытянет ваше имя. Кто ваш Санта — тайна." />
+                                  text="Пожелание увидят тот, кто вытянет ваше имя, и руководитель группы, который ведёт игру. Кто ваш Санта — тайна до самого праздника." />
                     </span>
                 </CardTitle>
                 {(deadline || giftLimit) && (

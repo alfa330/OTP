@@ -1044,8 +1044,9 @@ class SettingsTests(StoreTestCase):
         self.store.save_schedule(None, SEASON, 5, dict(SCHEDULE, gift_limit=1), 40)
         self.assertEqual(self.store.schedules[(SEASON, 5)]['gift_limit'], 7000)
 
-    def test_department_people_marks_not_pairs(self):
-        """Учёт: у каждого — вступил, вытянул ли, есть ли Санта. Ни текстов, ни пар."""
+    def test_department_people_for_game_leaders(self):
+        """Учёт: у каждого — вступил, вытянул ли, есть ли Санта; ведущим игру группы
+        (глава отдела и супер-админ) — ещё пары, пожелания и подписи (03.12.2026)."""
         self.store.add(7, status='annual_leave')
         self.store.add(9, status='fired')
         self.store.join(1, wish='Секретная книга')
@@ -1061,13 +1062,11 @@ class SettingsTests(StoreTestCase):
         self.assertTrue(people[receiver]['has_santa'])
         self.assertEqual(people[7]['status'], 'annual_leave')
         self.assertEqual(data['counts'], {'people': 6, 'joined': 3, 'drawn': 1, 'with_santa': 1})
-        text = json.dumps(data, ensure_ascii=False)
-        self.assertFalse(data['details'])
-        self.assertNotIn('Секретная книга', text)
-        self.assertNotIn('receiver', text)
-        self.assertNotIn('"santa":', text)
-        self.assertNotIn('signature', text)
-        # Супер-админ видит всё — для контроля игры (владелец 03.12.2026).
+        # Глава своей группы видит пары — «админ панель своей группы» (владелец 03.12.2026).
+        self.assertTrue(data['details'])
+        self.assertEqual({p['id']: p for p in data['people']}[1]['wish'], 'Секретная книга')
+        self.assertNotIn('signature', json.dumps(data, ensure_ascii=False))     # подпись — отдельной ручкой
+        # Супер-админ — любой отдел.
         full = service.department_people(None, self.me(50), season=SEASON, department_id=5)
         self.assertTrue(full['details'])
         rows = {p['id']: p for p in full['people']}
@@ -1081,21 +1080,27 @@ class SettingsTests(StoreTestCase):
         again = {p['id']: p for p in service.department_people(None, self.me(50), season=SEASON,
                                                                 department_id=5)['people']}
         self.assertEqual(again[1]['pair'], 'gone')
-        with self.assertRaises(service.SantaError) as error:
-            service.department_people(None, self.me(1), season=SEASON, department_id=5)
-        self.assertEqual(error.exception.status, 403)
+        # Участнику и главе ЧУЖОЙ группы учёт с парами закрыт.
+        self.store.enabled.add((SEASON, 6))
+        for viewer in (1, 41):
+            with self.assertRaises(service.SantaError) as error:
+                service.department_people(None, self.me(viewer), season=SEASON, department_id=5)
+            self.assertEqual(error.exception.status, 403)
         with self.assertRaises(service.SantaError) as error:
             service.department_people(None, self.me(50), season=SEASON, department_id=777)
         self.assertEqual(error.exception.status, 404)
 
-    def test_member_agreement_only_super_admin(self):
+    def test_member_agreement_for_game_leaders(self):
         self.store.join(1, wish='Плед')
         self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
         data = service.member_agreement(None, self.me(50), season=SEASON, department_id=5, user_id=1)
         self.assertEqual((data['name'], data['wish']), ('Сотрудник 1', 'Плед'))
         self.assertEqual(data['signature'], json.loads(SIGNATURE))
         self.assertEqual(data['schedule']['gift_limit'], 10000)
-        for viewer in (40, 1):                                       # главе и участнику — нет
+        head = service.member_agreement(None, self.me(40), season=SEASON, department_id=5, user_id=1)
+        self.assertEqual(head['wish'], 'Плед')                       # глава своей группы — да
+        self.store.enabled.add((SEASON, 6))
+        for viewer in (41, 1):                                       # глава чужой группы и участник — нет
             with self.assertRaises(service.SantaError) as error:
                 service.member_agreement(None, self.me(viewer), season=SEASON, department_id=5, user_id=1)
             self.assertEqual(error.exception.status, 403)
@@ -1378,9 +1383,13 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((bad.status_code, bad.get_json()['code']), (400, 'SANTA_DATES_REQUIRED'))
         people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
         self.assertEqual(sorted(p['id'] for p in people['people']), [1, 2, 3, 40])
-        self.assertFalse(people['details'])
+        self.assertTrue(people['details'])                                         # глава своей группы
         agreement = self.client.get('/api/secret_santa/settings/departments/5/people/1/agreement')
-        self.assertEqual((agreement.status_code, agreement.get_json()['code']), (403, 'SANTA_MANAGE_FORBIDDEN'))
+        self.assertEqual((agreement.status_code, agreement.get_json()['code']), (404, 'SANTA_AGREEMENT_NOT_FOUND'))
+        self.viewer = 60                                                           # глава отдела не в игре
+        foreign = self.client.get('/api/secret_santa/settings/departments/5/people/1/agreement')
+        self.assertEqual(foreign.status_code, 403)
+        self.viewer = 40
         # Супер-админ: все отделы и тумблер.
         self.viewer = 50
         data = self.client.get('/api/secret_santa/settings').get_json()

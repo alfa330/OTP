@@ -330,14 +330,15 @@ def department_people(cursor, ctx, *, season, department_id):
     каждому отделу»): каждый работающий сотрудник и его отметки. Супер-админу —
     любой отдел, главе — свой.
 
-    Главе — только отметки: пар, пожеланий и подписей у него нет (тайна игры).
-    Супер-админу — ещё и пары, пожелания и подписи (владелец 03.12.2026: «игру
-    нужно контролировать») — access.can_see_pairs.
+    И супер-админу, и главе своей группы — с парами, пожеланиями и подписями
+    (владелец 03.12.2026: «игру нужно контролировать», «у руководителей будет
+    админ панель своей группы… видеть какой участник кому попался») —
+    access.can_see_pairs. Участникам учёт закрыт.
     """
     if not access.can_schedule(ctx, department_id):
         raise SantaError('Учёт отдела видят его руководитель и супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
     department = _department_or_404(cursor, department_id)
-    details = access.can_see_pairs(ctx)
+    details = access.can_see_pairs(ctx, department_id)
     people = queries.department_people(cursor, season, department_id, details=details)
     joined = [p for p in people if p['joined']]
     return {
@@ -355,9 +356,9 @@ def department_people(cursor, ctx, *, season, department_id):
 
 
 def member_agreement(cursor, ctx, *, season, department_id, user_id):
-    """Подписанные условия сотрудника — только супер-админу (контроль игры)."""
-    if not access.can_see_pairs(ctx):
-        raise SantaError('Подписанные условия видит только супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
+    """Подписанные условия сотрудника — супер-админу и главе его группы (контроль игры)."""
+    if not access.can_see_pairs(ctx, department_id):
+        raise SantaError('Подписанные условия видят руководитель группы и супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
     _department_or_404(cursor, department_id)
     agreement = queries.member_agreement(cursor, season, department_id, user_id)
     if not agreement:
