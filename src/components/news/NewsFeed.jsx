@@ -71,6 +71,21 @@ function RowMarks({ item }) {
     return <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px] text-slate-400">{marks}</div>;
 }
 
+/* Сама новость — заголовок, кадры, текст — так, как её видит сотрудник. Одна
+   разметка на окно ленты и на просмотр редактора (WikiNews: NewsPostView):
+   редактор смотрит ровно то, что ушло людям, и вид не разъедется. */
+export function NewsContent({ post }) {
+    return (
+        <>
+            <h2 className="text-[18px] font-semibold leading-snug text-slate-900">{post.title}</h2>
+            <div className="mt-3">
+                <NewsGallery photos={post.photos} />
+                <div className="news-body" dangerouslySetInnerHTML={{ __html: post.body || '' }} />
+            </div>
+        </>
+    );
+}
+
 function FeedPost({ open, postId, apiBaseUrl, headers, onClose, onPassed }) {
     const [post, setPost] = useState(null);
     const [loading, setLoading] = useState(false);
@@ -120,11 +135,7 @@ function FeedPost({ open, postId, apiBaseUrl, headers, onClose, onPassed }) {
             {error && <p className="py-6 text-center text-[13px] text-rose-600">{error}</p>}
             {post && (
                 <div className={`${iosCard} px-4 py-4 sm:px-5`}>
-                    <h2 className="text-[18px] font-semibold leading-snug text-slate-900">{post.title}</h2>
-                    <div className="mt-3">
-                        <NewsGallery photos={post.photos} />
-                        <div className="news-body" dangerouslySetInnerHTML={{ __html: post.body || '' }} />
-                    </div>
+                    <NewsContent post={post} />
                     {/* В ленте «Проверить» есть у любого непройденного теста:
                         подтверждения здесь нет, и пройти тест можно только так. */}
                     <NewsPasses

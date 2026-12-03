@@ -2854,3 +2854,32 @@ class NewsResultsNeutralWordingTests(unittest.TestCase):
         report = form[start:form.index('\n}\n', start)]
         self.assertIn('прочитано {publishedLabel(row.confirmed_at)}', report)
         self.assertNotIn('ознакомился', report)
+
+
+class NewsEditorViewTests(unittest.TestCase):
+    """Просьба владельца 03.12.2026: «у редакторов при нажатии на карточку
+    новости нельзя посмотреть само содержимое новости, нужно это исправить,
+    чтобы не только три точки — изменить»."""
+
+    def test_the_card_opens_the_news_itself(self):
+        code = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
+        # Нажатие на карточку — просмотр; заголовок — кнопка (с клавиатуры).
+        self.assertIn('onClick={(event) => openView(event, post)}', code)
+        self.assertIn('onClick={() => setViewPost(post)}', code)
+        # Кнопки внутри карточки делают своё: «Прочитали», «⋯», снятие.
+        self.assertIn("target.closest('button, a, input", code)
+        view = code[code.index('function NewsPostView('):code.index('export default function WikiNews(')]
+        # Текста в строке списка нет — карточку берём с сервера той же
+        # дверью, что форма правки: черновик и снятая открываются так же.
+        self.assertIn('/api/news/posts/${postId}', view)
+        # Вид — тот же, что у сотрудника; правка — только по праву сервера.
+        self.assertIn('<NewsContent post={full} />', view)
+        self.assertIn('headerActions={post?.can_edit ? (', view)
+        # Окно только для чтения: ни теста, ни подтверждения.
+        self.assertNotIn('NewsPasses', view)
+
+    def test_feed_and_editor_share_one_news_markup(self):
+        feed = _jsx_code_only(_read('src', 'components', 'news', 'NewsFeed.jsx'))
+        self.assertIn('export function NewsContent(', feed)
+        self.assertIn('<NewsContent post={post} />', feed)
+        self.assertEqual(feed.count('className="news-body"'), 1)

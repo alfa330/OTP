@@ -8,7 +8,7 @@ import Highlight from '@tiptap/extension-highlight';
 import { Table, TableCell, TableHeader, TableRow } from '@tiptap/extension-table';
 import {
     AlertTriangle, Bold, Check, ChevronDown, ChevronLeft, ChevronRight, Download, Image as ImageIcon,
-    Italic, Link2, List, ListChecks, ListOrdered, Loader2, Megaphone, PlayCircle, Plus,
+    Italic, Link2, List, ListChecks, ListOrdered, Loader2, Megaphone, Pencil, PlayCircle, Plus,
     Search, Sparkles, Underline as UnderlineIcon, Users, X,
 } from 'lucide-react';
 import {
@@ -24,7 +24,7 @@ import {
 } from '../surveys/resultsKit';
 import useIsMobileShell from '../common/useIsMobileShell';
 import useScreenBackGesture from '../common/useScreenBackGesture';
-import NewsFeed from '../news/NewsFeed';
+import NewsFeed, { NewsContent } from '../news/NewsFeed';
 import NewsGallery from '../news/NewsGallery';
 import NewsQuizEditor from '../news/NewsQuizEditor';
 import { quizForForm, quizProblem } from './questionQuiz';
@@ -161,6 +161,16 @@ const takedownLabel = (post) => {
         ? post.archived_by_name : '';
     return who ? `снята ${when} · ${who}` : `снята ${when}`;
 };
+
+/* Момент новости: у запланированной — время ЗАПУСКА, а не дата создания
+   («когда это выйдет» — весь смысл такой строки, а созданием её никто не
+   меряет), у снятой — когда и кем снята. Один на карточку списка и на
+   просмотр. */
+const postMoment = (post) => (post.state === 'scheduled'
+    ? `запуск ${publishedLabel(post.scheduled_at)}`
+    : (post.status === 'archived' && post.archived_at
+        ? takedownLabel(post)
+        : publishedLabel(post.published_at || post.created_at)));
 
 const whenLabel = (iso) => {
     if (!iso) return '';
@@ -2534,6 +2544,73 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
     );
 }
 
+/* ПРОСМОТР НОВОСТИ РЕДАКТОРОМ (просьба владельца 03.12.2026: «при нажатии на
+   карточку новости нельзя посмотреть само содержимое — не только „⋯ →
+   Изменить“»). Вид — тот же, что у сотрудника (NewsContent): редактор
+   смотрит то, что ушло людям. Без теста и подтверждения: здесь читают, а не
+   проходят. Текста в строке списка нет — карточку берём с сервера целиком,
+   как и форма правки; черновик и снятая открываются так же. «Изменить» —
+   тому, кому сервер разрешил правку (can_edit), остальным окно только для
+   чтения. */
+function NewsPostView({ post, apiBaseUrl, headers, onClose, onEdit }) {
+    const [full, setFull] = useState(null);
+    const [error, setError] = useState('');
+    const postId = post?.id || null;
+    /* headers приходят новым объектом на чужих рендерах — держим ссылкой, иначе
+       карточка перезапрашивалась бы на каждый рендер списка. */
+    const headersRef = useRef(headers);
+    useEffect(() => { headersRef.current = headers; }, [headers]);
+
+    useEffect(() => {
+        if (!postId) return undefined;
+        let alive = true;
+        setFull(null);
+        setError('');
+        axios.get(`${apiBaseUrl}/api/news/posts/${postId}`, { headers: headersRef.current })
+            .then((r) => { if (alive) setFull(r.data); })
+            .catch((e) => { if (alive) setError(errText(e, 'Не удалось открыть новость')); });
+        return () => { alive = false; };
+    }, [apiBaseUrl, postId]);
+
+    return (
+        <IosModal
+            open={!!post}
+            onClose={onClose}
+            /* Заголовок новости — в теле, целиком, как у сотрудника: шапка окна
+               режет строку, а два одинаковых заголовка подряд были бы дублем. */
+            title="Новость"
+            /* Под заголовком — только момент, как в окне сотрудника: автор и
+               отдел стоят на карточке, а длинная строка в шапке срезала бы
+               как раз дату. */
+            subtitle={post ? (post.state === 'draft' ? 'черновик' : postMoment(post)) : undefined}
+            maxWidth="max-w-xl"
+            /* Высота окна меняется плавно, когда вместо «Открываем» встаёт
+               новость, — без рывка. */
+            sizeKey={full ? 'ready' : 'loading'}
+            /* «Изменить» — в шапке, как «Править» в просмотре iOS и в
+               карточке кандидата «Воронки найма»: окно для чтения, правка —
+               отдельное действие сверху, а не кнопка под текстом. */
+            headerActions={post?.can_edit ? (
+                <button type="button" className={iosBtnGhost} onClick={() => onEdit?.(post)}>
+                    <Pencil size={14} aria-hidden="true" /> Изменить
+                </button>
+            ) : null}
+        >
+            {!full && !error && (
+                <p className="py-10 text-center text-[13px] text-slate-400">
+                    <Loader2 className="mr-1.5 inline h-4 w-4 animate-spin" />Открываем
+                </p>
+            )}
+            {error && <p className="py-6 text-center text-[13px] text-rose-600">{error}</p>}
+            {full && (
+                <div className={`${iosCard} px-4 py-4 sm:px-5`}>
+                    <NewsContent post={full} />
+                </div>
+            )}
+        </IosModal>
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Витрина
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2560,6 +2637,7 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
     const [saving, setSaving] = useState(false);
     const [formPost, setFormPost] = useState(undefined);   // undefined — закрыта
     const [reportPost, setReportPost] = useState(null);
+    const [viewPost, setViewPost] = useState(null);
     /* Какую новость сейчас снимают: подтверждение стоит прямо в её строке.
        Не отдельное окно — на телефоне любое окно здесь целый экран, а вопрос в
        одну строку целого экрана не стоит. */
@@ -2650,6 +2728,22 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
             .then((r) => setFormPost(r.data))
             .catch((e) => toastRef.current?.(errText(e, 'Не удалось открыть новость'), 'error'));
     }, [apiBaseUrl, headers]);
+
+    /* Нажатие на карточку — просмотр. Кнопка или ссылка внутри карточки
+       делает своё; меню «⋯» рисуется слоем вне карточки, и его нажатие доходит
+       сюда только по дереву React — оно тоже не наше. Выделение текста мышью —
+       не нажатие, и пока в строке спрашивают «Снять с показа?», окно не
+       открываем: человек отвечает на вопрос. */
+    const openView = (event, post) => {
+        const card = event.currentTarget;
+        const target = event.target;
+        if (!(target instanceof Element) || !card.contains(target)) return;
+        const control = target.closest('button, a, input, textarea, select, label, [role="menu"], [role="menuitem"]');
+        if (control && card.contains(control)) return;
+        if (window.getSelection?.()?.toString()) return;
+        if (takingDown === post.id) return;
+        setViewPost(post);
+    };
 
     const save = useCallback((payload) => {
         setSaving(true);
@@ -2845,10 +2939,25 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
             )}
 
             {bucket !== 'mine' && !loading && items.map((post) => (
-                <div key={post.id} className={`${iosCard} flex items-start gap-3 px-4 py-3.5`}>
+                /* Нажатие на карточку открывает саму новость (просьба владельца
+                   03.12.2026), а не только «⋯ → Изменить». Кнопки внутри —
+                   «Прочитали», «⋯», подтверждение снятия — делают своё. С
+                   клавиатуры открывает заголовок: он кнопка. */
+                <div
+                    key={post.id}
+                    onClick={(event) => openView(event, post)}
+                    className={`${iosCard} flex items-start gap-3 px-4 py-3.5 ${takingDown === post.id
+                        ? '' : 'cursor-pointer transition-colors hover:bg-slate-50/70'}`}
+                >
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                            <p className="text-[15px] font-medium text-slate-900">{post.title}</p>
+                            <button
+                                type="button"
+                                onClick={() => setViewPost(post)}
+                                className="rounded-md text-left text-[15px] font-medium text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
+                            >
+                                {post.title}
+                            </button>
                             {/* Плашка только у того, что не опубликовано:
                                 «опубликована» и так видно по вкладке, а метка
                                 на каждой строке была бы шумом. */}
@@ -2881,15 +2990,7 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                             {post.trainer_key && <IosBadge tone="slate">с тренажёром</IosBadge>}
                         </div>
                         <p className="mt-1 truncate text-[12px] text-slate-400">
-                            {[post.author_name, post.author_department,
-                              /* У запланированной в строке стоит ВРЕМЯ ЗАПУСКА, а
-                                 не дата создания: «когда это выйдет» — весь смысл
-                                 такой строки, а созданием её никто не меряет. */
-                              post.state === 'scheduled'
-                                  ? `запуск ${publishedLabel(post.scheduled_at)}`
-                                  : (post.status === 'archived' && post.archived_at
-                                      ? takedownLabel(post)
-                                      : publishedLabel(post.published_at || post.created_at))]
+                            {[post.author_name, post.author_department, postMoment(post)]
                                 .filter(Boolean).join(' · ')}
                         </p>
                         {/* Журнал — и у СНЯТОЙ новости (ТЗ #300, п.16: «публикация
@@ -3038,6 +3139,13 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 spaceId={spaceId}
                 onClose={() => setMenuOffer(null)}
                 onChoose={(request) => onNewsToArticle?.(request)}
+            />
+            <NewsPostView
+                post={viewPost}
+                apiBaseUrl={apiBaseUrl}
+                headers={headers}
+                onClose={() => setViewPost(null)}
+                onEdit={(post) => { setViewPost(null); openForm(post); }}
             />
             <NewsReport
                 open={!!reportPost}
