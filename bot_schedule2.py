@@ -43767,6 +43767,62 @@ def resolve_work_schedule_auto_flag():
         return jsonify({"error": "Internal server error"}), 500
 
 
+@app.route('/api/work_schedules/chat_closing/decide', methods=['POST'])
+@require_api_key
+def decide_work_schedule_chat_closing():
+    """Решение СВ по «Закрытию чатов» дольше 10 минут у чатника (решение владельца 30.11.2026,
+    work_schedules/chat_closing.py): такой интервал идёт в часы только после «Подтвердить».
+
+    Body: {
+        "operator_id": int,
+        "day": "YYYY-MM-DD",
+        "action": "confirm" | "reject" | "reset",
+        "intervals": [{"start": "YYYY-MM-DDTHH:MM:SS", "end": "YYYY-MM-DDTHH:MM:SS"}]
+    }
+    Интервалы — как их отдали флаги дня (chatClosingIntervals). Права — как у подтверждения
+    флагов дня (auto_flags/resolve). Ответ — флаги дня после пересчёта часов.
+    """
+    try:
+        requester_id, user_data, auth_error = _resolve_management_requester()
+        if auth_error:
+            message, status_code = auth_error
+            return jsonify({"error": message}), status_code
+
+        data = request.get_json(silent=True) or {}
+        operator_id = data.get('operator_id')
+        day = data.get('day') or data.get('date')
+        action = data.get('action')
+        intervals = data.get('intervals')
+
+        if not operator_id or not day or not action:
+            return jsonify({"error": "Missing required fields"}), 400
+        if not isinstance(intervals, list) or not intervals:
+            return jsonify({"error": "intervals is required"}), 400
+        if len(intervals) > 100:
+            return jsonify({"error": "Too many intervals"}), 400
+
+        target_operator, scope_error = _resolve_scoped_operator_for_requester(
+            user_data, requester_id, operator_id, allow_employee_accounting=False)
+        if scope_error:
+            message, status_code = scope_error
+            return jsonify({"error": message}), status_code
+
+        result = db.decide_chat_closing_intervals(
+            operator_id=int(target_operator[0]),
+            day=day,
+            action=action,
+            intervals=intervals,
+            decided_by=requester_id
+        )
+        return jsonify({"message": "Chat closing decision saved", "result": result}), 200
+
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        logging.error(f"Error deciding chat closing intervals: {e}", exc_info=True)
+        return jsonify({"error": "Internal server error"}), 500
+
+
 @app.route('/api/work_schedules/fines', methods=['POST'])
 @require_api_key
 def add_work_schedule_fine():

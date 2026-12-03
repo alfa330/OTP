@@ -1274,6 +1274,31 @@ class SchemaMixin:
                 CREATE INDEX IF NOT EXISTS idx_daily_hours_group_day
                 ON daily_hours(group_id, operator_id, day);
             """)
+            # «Закрытие чатов» дольше 10 минут у чатников — на подтверждение СВ (решение
+            # владельца 30.11.2026, work_schedules/chat_closing.py): сколько такого времени в
+            # смене, флаг дня (pending/confirmed/rejected, как у тренинга) и сами интервалы с
+            # решениями — для окна дня в «Графиках работы». В часы (work_time) из них идут только
+            # подтверждённые. Решения СВ по интервалам — в chat_closing_reviews.
+            cursor.execute("""
+                ALTER TABLE daily_hours
+                ADD COLUMN IF NOT EXISTS chat_closing_minutes INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS chat_closing_seconds INTEGER NOT NULL DEFAULT 0,
+                ADD COLUMN IF NOT EXISTS chat_closing_status VARCHAR(16),
+                ADD COLUMN IF NOT EXISTS chat_closing_intervals JSONB;
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chat_closing_reviews (
+                    id SERIAL PRIMARY KEY,
+                    operator_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    start_at TIMESTAMP NOT NULL,
+                    end_at TIMESTAMP NOT NULL,
+                    decision VARCHAR(16) NOT NULL CHECK (decision IN ('confirmed', 'rejected')),
+                    decided_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    decided_at TIMESTAMP NOT NULL DEFAULT (now() AT TIME ZONE 'Asia/Almaty'),
+                    CHECK (end_at > start_at),
+                    UNIQUE (operator_id, start_at)
+                );
+            """)
 
             # Table for multiple fines per day (new schema)
             cursor.execute("""

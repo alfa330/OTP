@@ -3,6 +3,7 @@
 Методы класса Database, вынесено из database.py скриптом scripts/split_database_mixins.py, 02.11.2026,
 без изменений тел. Модульные помощники и константы — в db/core.py."""
 from db.core import (  # noqa: F401
+    CALCULATION_MODEL_CHAT_MANAGER,
     CALCULATION_MODEL_OPERATOR,
     date,
     datetime,
@@ -18,6 +19,7 @@ from db.core import (  # noqa: F401
     timedelta,
     WORK_SHIFT_TYPE_PHONE_SHIFT,
 )
+from work_schedules import chat_closing
 
 
 class GroupLateMixin:
@@ -511,6 +513,18 @@ class GroupLateMixin:
         if not target_days:
             return {'updated_days': 0, 'aggregated_months': 0}
 
+        # «Закрытие чатов» дольше 10 минут у чатников идёт в часы только после подтверждения СВ
+        # (решение владельца 30.11.2026, с 01.12.2026). Интервалы — целиком, а не по суткам:
+        # отрезки читаются тем же окном дат, что и статусы выше, плюс неделя назад — чтобы
+        # забытый с вечера статус сложился с настоящим началом, а не с полуночью окна.
+        chat_closing_by_operator = {}
+        if calc_end_date_obj >= chat_closing.REVIEW_START_DATE:
+            chat_closing_by_operator = chat_closing.long_intervals_with_decisions(
+                cursor, op_ids,
+                status_start_for_query - timedelta(days=chat_closing.LOOKBACK_DAYS),
+                status_end_for_query
+            )
+
         upsert_rows = []
         affected_months = set()
         calculation_model_by_operator_day = {}
@@ -586,7 +600,49 @@ class GroupLateMixin:
                 for seg in (shifts_segments_by_day.get((op_id, day_value)) or [])
                 if seg.get('shift_type') == WORK_SHIFT_TYPE_PHONE_SHIFT
             ])
-            work_seconds = self._schedule_auto_overlap_minutes(day_shift_intervals, day_work_status)
+            # Часы чатника: «Закрытие чатов» дольше 10 минут, пока СВ его не подтвердил (ждёт
+            # решения или отклонён), из рабочего времени вычитается. Только из часов: опоздание,
+            # ранний уход и переработка ниже считаются по day_work_status — присутствие на месте.
+            day_work_status_paid = day_work_status
+            chat_closing_seconds_in_shift = 0.0
+            chat_closing_items = []
+            if (
+                status_profile.get('code') == CALCULATION_MODEL_CHAT_MANAGER
+                and chat_closing.applies_on(day_value)
+            ):
+                unpaid_closing_chunks = []
+                reviewed_closing_chunks = []
+                for closing_item in (chat_closing_by_operator.get(op_id) or []):
+                    chunk = chat_closing.day_chunk(closing_item['start'], closing_item['end'], day_value)
+                    if chunk is None:
+                        continue
+                    chunk_interval = {'start': int(chunk[0]), 'end': int(chunk[1])}
+                    if closing_item['status'] != chat_closing.CONFIRMED:
+                        unpaid_closing_chunks.append(chunk_interval)
+                    in_shift_seconds = self._schedule_auto_overlap_minutes(day_shift_intervals, [chunk_interval])
+                    if in_shift_seconds > 0:
+                        reviewed_closing_chunks.append(chunk_interval)
+                        chat_closing_items.append(chat_closing.interval_payload(closing_item, in_shift_seconds))
+                if unpaid_closing_chunks:
+                    day_closing_status = pick_status_intervals(
+                        day_statuses,
+                        lambda seg: str(seg.get('status_key') or '') in work_status_keys
+                        and chat_closing.is_closing_key(seg.get('status_key'))
+                    )
+                    day_other_work_status = pick_status_intervals(
+                        day_statuses,
+                        lambda seg: str(seg.get('status_key') or '') in work_status_keys
+                        and not chat_closing.is_closing_key(seg.get('status_key'))
+                    )
+                    day_work_status_paid = self._merge_break_intervals(
+                        (day_other_work_status or [])
+                        + self._schedule_auto_subtract_intervals(day_closing_status, unpaid_closing_chunks)
+                    )
+                chat_closing_seconds_in_shift = self._schedule_auto_overlap_minutes(
+                    day_shift_intervals, reviewed_closing_chunks
+                )
+            chat_closing_status = chat_closing.day_status([item['status'] for item in chat_closing_items])
+            work_seconds = self._schedule_auto_overlap_minutes(day_shift_intervals, day_work_status_paid)
             talk_seconds = self._schedule_auto_overlap_minutes(day_shift_intervals, day_talk_status)
             # Перерывы считаем по фактическим статусам в пределах смены, независимо от
             # запланированных break-интервалов графика.
@@ -711,6 +767,8 @@ class GroupLateMixin:
             training_minutes_int = self._schedule_auto_seconds_to_display_minutes(training_seconds_int)
             technical_reason_minutes_int = self._schedule_auto_seconds_to_display_minutes(technical_reason_seconds_int)
             no_phone_minutes_int = self._schedule_auto_seconds_to_display_minutes(no_phone_seconds_int)
+            chat_closing_seconds_int = max(0, int(round(chat_closing_seconds_in_shift)))
+            chat_closing_minutes_int = self._schedule_auto_seconds_to_display_minutes(chat_closing_seconds_int)
 
             existing = existing_by_day.get((op_id, day_value)) or {}
             prev_late_status = self._schedule_auto_normalize_flag_status(existing.get('late_status'))
@@ -753,7 +811,11 @@ class GroupLateMixin:
                 existing.get('late_fine_id'),
                 existing.get('early_leave_fine_id'),
                 existing.get('training_fine_id'),
-                existing.get('technical_reason_fine_id')
+                existing.get('technical_reason_fine_id'),
+                int(chat_closing_minutes_int),
+                int(chat_closing_seconds_int),
+                chat_closing_status,
+                Json(chat_closing_items) if chat_closing_items else None
             ))
             affected_months.add((int(op_id), day_value.strftime('%Y-%m')))
 
@@ -775,6 +837,7 @@ class GroupLateMixin:
                     no_phone_minutes, no_phone_seconds,
                     late_status, early_leave_status, training_status, technical_reason_status,
                     late_fine_id, early_leave_fine_id, training_fine_id, technical_reason_fine_id,
+                    chat_closing_minutes, chat_closing_seconds, chat_closing_status, chat_closing_intervals,
                     auto_aggregated, auto_aggregated_at
                 )
                 VALUES %s
@@ -808,6 +871,10 @@ class GroupLateMixin:
                     early_leave_fine_id = EXCLUDED.early_leave_fine_id,
                     training_fine_id = EXCLUDED.training_fine_id,
                     technical_reason_fine_id = EXCLUDED.technical_reason_fine_id,
+                    chat_closing_minutes = EXCLUDED.chat_closing_minutes,
+                    chat_closing_seconds = EXCLUDED.chat_closing_seconds,
+                    chat_closing_status = EXCLUDED.chat_closing_status,
+                    chat_closing_intervals = EXCLUDED.chat_closing_intervals,
                     auto_aggregated = TRUE,
                     auto_aggregated_at = CURRENT_TIMESTAMP,
                     created_at = CURRENT_TIMESTAMP
@@ -822,6 +889,7 @@ class GroupLateMixin:
                     %s, %s,
                     %s, %s,
                     %s, %s,
+                    %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     TRUE, CURRENT_TIMESTAMP

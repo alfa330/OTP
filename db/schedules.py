@@ -40,6 +40,8 @@ from db.core import (  # noqa: F401
     WORK_SHIFT_CHANGE_SOURCES,
     ZoneInfo,
 )
+from db.core import CALCULATION_MODEL_CHAT_MANAGER
+from work_schedules import chat_closing
 
 
 class SchedulesMixin:
@@ -1406,6 +1408,98 @@ class SchedulesMixin:
                 'fine_sync': fine_sync_result
             }
 
+    def decide_chat_closing_intervals(self, operator_id, day, action, intervals, decided_by):
+        """Решение СВ по интервалам «Закрытия чатов» дольше 10 минут (work_schedules/chat_closing.py).
+
+        intervals — [{'start', 'end'}] такими, какими их показало окно дня (daily_hours
+        .chat_closing_intervals); «Подтвердить все» шлёт все ожидающие. Каждый находится среди
+        нынешних интервалов по пересечению; решение пишется с границами из review_bounds: если
+        статус после показа вырос, выросший снова ждёт решения. Пропал (пересинк) — ValueError,
+        экран перечитает день. action: confirm / reject / reset (вернуть на решение).
+        Часы затронутых суток пересчитываются в той же транзакции, ответ — флаги дня.
+        """
+        operator_id_int = int(operator_id)
+        day_obj = self._normalize_schedule_date(day)
+        action_norm = str(action or '').strip().lower()
+        if action_norm not in chat_closing.ACTION_DECISIONS:
+            raise ValueError("Unsupported action. Allowed: confirm, reject, reset")
+        decision = chat_closing.ACTION_DECISIONS[action_norm]
+        if not chat_closing.applies_on(day_obj):
+            raise ValueError(
+                "Подтверждение закрытия чатов действует с "
+                + chat_closing.REVIEW_START_DATE.strftime('%d.%m.%Y')
+            )
+        requested = []
+        for item in (intervals or []):
+            item = item if isinstance(item, dict) else {}
+            start = chat_closing.parse_moment(item.get('start'))
+            end = chat_closing.parse_moment(item.get('end'))
+            if start is None or end is None or end <= start:
+                raise ValueError("Некорректный интервал закрытия чатов")
+            requested.append((start, end))
+        if not requested:
+            raise ValueError("Не выбраны интервалы закрытия чатов")
+
+        with self._get_cursor() as cursor:
+            model = self._get_operator_calculation_model_tx(cursor, operator_id_int, as_of=day_obj)
+            if self._status_profile_for_calculation_model(model).get('code') != CALCULATION_MODEL_CHAT_MANAGER:
+                raise ValueError("Подтверждение закрытия чатов — только у чат-менеджеров")
+
+            # Окно — шире, чем у пересчёта: интервал через полночь (или забытый на сутки статус)
+            # должен сложиться целиком, чтобы решение легло на его настоящие границы.
+            lookback = timedelta(days=chat_closing.LOOKBACK_DAYS + 1)
+            current = chat_closing.long_intervals_with_decisions(
+                cursor, [operator_id_int], day_obj - lookback, day_obj + lookback
+            ).get(operator_id_int) or []
+            targets = []
+            runs = []
+            for start, end in requested:
+                run = chat_closing.pick_run(current, start, end)
+                if run is None:
+                    raise ValueError("Интервал закрытия чатов изменился — обновите день")
+                if decision is None:
+                    bounds = (run['start'], run['end'])
+                else:
+                    bounds = chat_closing.review_bounds(run, start, end)
+                if bounds not in targets:
+                    targets.append(bounds)
+                    runs.append(run)
+
+            for start, end in targets:
+                chat_closing.save_decision(
+                    cursor,
+                    operator_id=operator_id_int,
+                    start=start,
+                    end=end,
+                    decision=decision,
+                    decided_by=int(decided_by) if decided_by is not None else None
+                )
+
+            # Пересчёт — всех суток, которые задевают сами интервалы (через полночь — двух).
+            first_day = max(min(run['start'].date() for run in runs), chat_closing.REVIEW_START_DATE)
+            last_day = max((run['end'] - timedelta(microseconds=1)).date() for run in runs)
+            self._recalculate_auto_daily_hours_tx(
+                cursor=cursor,
+                operator_ids=[operator_id_int],
+                start_date=first_day,
+                end_date=max(first_day, last_day)
+            )
+
+            flags_map = self._load_auto_schedule_flags_for_operators(
+                cursor=cursor,
+                operator_ids=[operator_id_int],
+                start_date_obj=day_obj,
+                end_date_obj=day_obj
+            )
+            day_key = day_obj.strftime('%Y-%m-%d')
+            return {
+                'operator_id': operator_id_int,
+                'day': day_key,
+                'action': action_norm,
+                'decided': len(targets),
+                'day_flags': (flags_map.get(operator_id_int) or {}).get(day_key, {})
+            }
+
     def _normalize_schedule_status_code(self, status_code):
         code = str(status_code or '').strip()
         if code not in SCHEDULE_SPECIAL_STATUS_META:
@@ -1549,7 +1643,11 @@ class SchedulesMixin:
                 late_fine_id,
                 early_leave_fine_id,
                 training_fine_id,
-                technical_reason_fine_id
+                technical_reason_fine_id,
+                COALESCE(chat_closing_minutes, 0),
+                COALESCE(chat_closing_seconds, 0),
+                chat_closing_status,
+                chat_closing_intervals
             FROM daily_hours
             WHERE operator_id = ANY(%s)
               AND (
@@ -1569,6 +1667,7 @@ class SchedulesMixin:
                  OR early_leave_status IS NOT NULL
                  OR training_status IS NOT NULL
                  OR technical_reason_status IS NOT NULL
+                 OR chat_closing_status IS NOT NULL
               )
         """
         params = [op_ids]
@@ -1610,7 +1709,11 @@ class SchedulesMixin:
                 late_fine_id,
                 early_fine_id,
                 training_fine_id,
-                technical_reason_fine_id
+                technical_reason_fine_id,
+                chat_closing_minutes,
+                chat_closing_seconds,
+                chat_closing_status,
+                chat_closing_intervals
             ) = row
             op_id = int(operator_id)
             day_key = day_value.strftime('%Y-%m-%d') if hasattr(day_value, 'strftime') else str(day_value or '')
@@ -1661,11 +1764,25 @@ class SchedulesMixin:
             has_training = training_minutes_int > 0 and training_status_norm != SCHEDULE_AUTO_FLAG_REJECTED
             has_technical_reason = technical_reason_minutes_int > 0 and technical_reason_status_norm != SCHEDULE_AUTO_FLAG_REJECTED
             has_no_phone = no_phone_minutes_int > 0
+            # «Закрытие чатов» дольше 10 минут (work_schedules/chat_closing.py): флаг дня считает
+            # пересчёт часов по решениям СВ, здесь он только отдаётся вместе с интервалами.
+            chat_closing_seconds_int = max(0, int(chat_closing_seconds or 0))
+            chat_closing_minutes_int = max(
+                max(0, int(chat_closing_minutes or 0)),
+                self._schedule_auto_seconds_to_display_minutes(chat_closing_seconds_int)
+            )
+            chat_closing_status_norm = (
+                self._schedule_auto_normalize_flag_status(chat_closing_status)
+                if chat_closing_minutes_int > 0 else None
+            )
+            chat_closing_intervals_list = chat_closing_intervals if isinstance(chat_closing_intervals, list) else []
+
             has_pending = (
                 (late_status_norm == SCHEDULE_AUTO_FLAG_PENDING and late_minutes_int > 0)
                 or (early_status_norm == SCHEDULE_AUTO_FLAG_PENDING and early_leave_minutes_int > 0)
                 or (training_status_norm == SCHEDULE_AUTO_FLAG_PENDING and training_minutes_int > 0)
                 or (technical_reason_status_norm == SCHEDULE_AUTO_FLAG_PENDING and technical_reason_minutes_int > 0)
+                or (chat_closing_status_norm == SCHEDULE_AUTO_FLAG_PENDING and chat_closing_minutes_int > 0)
             )
 
             result.setdefault(op_id, {})[day_key] = {
@@ -1696,6 +1813,10 @@ class SchedulesMixin:
                 'hasNoPhone': bool(has_no_phone),
                 'hasDefect': bool(has_late or has_early_leave or has_training or has_technical_reason or has_no_phone),
                 'hasOvertime': bool(overtime_minutes_int > 0),
+                'chatClosingMinutes': chat_closing_minutes_int,
+                'chatClosingSeconds': chat_closing_seconds_int,
+                'chatClosingStatus': chat_closing_status_norm,
+                'chatClosingIntervals': chat_closing_intervals_list,
                 'hasPending': bool(has_pending)
             }
 

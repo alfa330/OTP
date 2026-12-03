@@ -299,7 +299,8 @@ class SavedTrainingTests(unittest.TestCase):
         self.assertIn('<TrainingNewsLine matches={plannerTrainingModalState.news} />', self.app)
 
     def test_the_phone_row_names_the_news_of_the_day(self):
-        self.assertIn("note={item.key === 'training' ? (modalTrainingNewsNote || null) : null}", self.app)
+        # С 30.11.2026 у строки «Закрытие чатов > 10 мин» своя пометка — ветка тренинга та же.
+        self.assertRegex(self.app, r"note=\{item\.key === 'training'\s*\?\s*\(modalTrainingNewsNote \|\| null\)")
 
     def test_the_news_line_survives_the_phone_shell(self):
         """Телефонная оболочка переписывает разделам общие раскладки: ряду на

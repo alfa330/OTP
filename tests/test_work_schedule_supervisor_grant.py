@@ -555,6 +555,9 @@ class WiringTests(unittest.TestCase):
         "aggregate_work_schedule_metrics", "resolve_work_schedule_auto_flag",
         # Смены и выходные (с 21.11.2026) — через неё; допуск действует так же.
         "_resolve_shift_target_for_requester",
+        # «Закрытие чатов» дольше 10 минут (30.11.2026) — решение по флагу дня, как
+        # resolve_work_schedule_auto_flag: допуск действует так же.
+        "decide_work_schedule_chat_closing",
     }
     SHIFT_WRITES = {
         "save_work_shift", "delete_work_shift", "toggle_work_day_off", "save_shifts_bulk",

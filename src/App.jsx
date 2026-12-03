@@ -18097,6 +18097,25 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const technicalReasonStatus = (technicalReasonMinutes > 0)
                     ? (normalizePlannerAutoFlagStatus(raw?.technicalReasonStatus ?? raw?.technical_reason_status) || 'pending')
                     : null;
+                // «Закрытие чатов» дольше 10 минут у чатника (с 01.12.2026): в часы — только
+                // подтверждённое СВ. Минуты — в смене; интервалы с решениями считает сервер.
+                const chatClosingMinutes = Math.max(0, Math.round(Number(raw?.chatClosingMinutes ?? raw?.chat_closing_minutes ?? 0) || 0));
+                const chatClosingStatus = (chatClosingMinutes > 0)
+                    ? (normalizePlannerAutoFlagStatus(raw?.chatClosingStatus ?? raw?.chat_closing_status) || 'pending')
+                    : null;
+                const chatClosingIntervals = (chatClosingMinutes > 0 && Array.isArray(raw?.chatClosingIntervals))
+                    ? raw.chatClosingIntervals
+                    : [];
+                // Ждут решения — только минуты ожидающих интервалов, а не всего дня: после
+                // решения по одному интервалу «45 мин ждут» было бы неправдой.
+                const chatClosingPendingSeconds = chatClosingIntervals
+                    .filter(iv => String(iv?.status || 'pending') === 'pending')
+                    .reduce((sum, iv) => sum + Math.max(0, Number(iv?.shift_seconds) || 0), 0);
+                const chatClosingPendingMinutes = chatClosingStatus === 'pending'
+                    ? (chatClosingPendingSeconds > 0 ? Math.ceil(chatClosingPendingSeconds / 60) : chatClosingMinutes)
+                    : 0;
+                const chatClosingDecidedCount = chatClosingIntervals
+                    .filter(iv => iv?.status === 'confirmed' || iv?.status === 'rejected').length;
 
                 const lateActive = lateMinutes > 0 && lateStatus !== 'rejected';
                 const earlyLeaveActive = earlyLeaveMinutes > 0 && earlyLeaveStatus !== 'rejected';
@@ -18106,6 +18125,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const pendingEarlyLeave = earlyLeaveMinutes > 0 && earlyLeaveStatus === 'pending';
                 const pendingTraining = trainingMinutes > 0 && trainingStatus === 'pending';
                 const pendingTechnicalReason = technicalReasonMinutes > 0 && technicalReasonStatus === 'pending';
+                const pendingChatClosing = chatClosingMinutes > 0 && chatClosingStatus === 'pending';
 
                 return {
                     lateMinutes,
@@ -18115,10 +18135,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     technicalReasonMinutes,
                     noPhoneMinutes,
                     noPhoneSeconds,
+                    chatClosingMinutes,
+                    chatClosingIntervals,
+                    chatClosingPendingMinutes,
+                    chatClosingDecidedCount,
                     lateStatus,
                     earlyLeaveStatus,
                     trainingStatus,
                     technicalReasonStatus,
+                    chatClosingStatus,
                     lateActive,
                     earlyLeaveActive,
                     trainingActive,
@@ -18127,7 +18152,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     pendingEarlyLeave,
                     pendingTraining,
                     pendingTechnicalReason,
-                    hasPending: pendingLate || pendingEarlyLeave || pendingTraining || pendingTechnicalReason
+                    pendingChatClosing,
+                    hasPending: pendingLate || pendingEarlyLeave || pendingTraining || pendingTechnicalReason || pendingChatClosing
                 };
             };
             const paginatePlannerDates = useCallback((direction = 1) => {
@@ -23753,6 +23779,66 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
             };
 
+            // «Закрытие чатов» дольше 10 минут (решение владельца 30.11.2026): СВ решает по
+            // интервалам — confirm (в часы), reject (не в часы), reset (снова ждёт решения).
+            // Интервалы шлются такими, какими их отдали флаги дня; сервер найдёт их среди
+            // нынешних статусов и пересчитает часы.
+            const decidePlannerChatClosing = async (action, intervals) => {
+                if (plannerReadOnly) return;
+                const operatorId = Number(modalState?.opId);
+                const dayKey = String(modalState?.date || '').trim();
+                if (!Number.isFinite(operatorId) || !dayKey || isBulkSelectionModal) return;
+                const list = (Array.isArray(intervals) ? intervals : [intervals])
+                    .filter(iv => iv && iv.start && iv.end)
+                    .map(iv => ({ start: iv.start, end: iv.end }));
+                if (list.length === 0) return;
+
+                setPlannerAutoFlagActionLoading(`chat_closing:${action}`);
+                try {
+                    const response = await fetch(`${API_BASE_URL}/api/work_schedules/chat_closing/decide`, {
+                        method: 'POST',
+                        credentials: 'include',
+                        headers: withAccessTokenHeader({ 'Content-Type': 'application/json' }),
+                        body: JSON.stringify({ operator_id: operatorId, day: dayKey, action, intervals: list })
+                    });
+                    const payload = await response.json().catch(() => ({}));
+                    if (!response.ok) {
+                        throw new Error(payload?.error || `HTTP ${response.status}`);
+                    }
+                    await fetchPlannerSchedulesByMonths(plannerPreloadMonthKeys, { force: true });
+                    // Статус ещё шёл, пока СВ смотрел: решение легло на показанное, а выросший
+                    // интервал снова ждёт (сервер, review_bounds). Об успехе тогда не говорим.
+                    // Время в ответе — одной записью 'YYYY-MM-DDTHH:MM:SS', строки сравнимы.
+                    const returned = Array.isArray(payload?.result?.day_flags?.chatClosingIntervals)
+                        ? payload.result.day_flags.chatClosingIntervals
+                        : [];
+                    const grewMeanwhile = action !== 'reset' && list.some(iv => returned.some(r => (
+                        String(r?.status || 'pending') === 'pending'
+                        && String(r?.start || '') < String(iv.end) && String(iv.start) < String(r?.end || '')
+                    )));
+                    if (grewMeanwhile) {
+                        emitAppToast('Статус «Закрытие чатов» ещё шёл — интервал вырос и снова ждёт решения. Проверьте его длительность и решите заново.', 'warning');
+                        return;
+                    }
+                    const many = list.length > 1;
+                    emitAppToast(
+                        action === 'confirm'
+                            ? (many ? 'Закрытие чатов подтверждено — интервалы идут в часы' : 'Закрытие чатов подтверждено — идёт в часы')
+                            : action === 'reject'
+                                ? (many ? 'Закрытие чатов отклонено — интервалы не идут в часы' : 'Закрытие чатов отклонено — не идёт в часы')
+                                : 'Решение снято — интервал снова ждёт подтверждения',
+                        'success'
+                    );
+                } catch (error) {
+                    console.error('Error deciding chat closing intervals:', error);
+                    emitAppToast(`Ошибка решения по закрытию чатов: ${error?.message || error}`, 'error');
+                    // Интервал мог измениться (пересинк статусов) — показываем день заново.
+                    fetchPlannerSchedulesByMonths(plannerPreloadMonthKeys, { force: true }).catch(() => {});
+                } finally {
+                    setPlannerAutoFlagActionLoading('');
+                }
+            };
+
             const openPlannerOfflineActivityModal = ({ operatorId, date, startMin, endMin }) => {
                 if (!plannerCanManageLine) return;
                 if (isPlannerRowLocked(operatorId)) return;
@@ -25479,6 +25565,29 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const op = operators.find(o => o.id === modalState.opId);
                 return getPlannerAggregatedFlagsForDate(op, modalState.date);
             }, [isBulkSelectionModal, modalState?.opId, modalState?.date, operators]);
+            // Интервалы «Закрытия чатов» дольше 10 минут, задевшие смену дня, с решениями СВ.
+            const modalChatClosingIntervals = useMemo(
+                () => (Array.isArray(modalAggregatedFlags?.chatClosingIntervals) ? modalAggregatedFlags.chatClosingIntervals : []),
+                [modalAggregatedFlags]
+            );
+            const modalChatClosingPendingIntervals = useMemo(
+                () => modalChatClosingIntervals.filter(iv => String(iv?.status || 'pending') === 'pending'),
+                [modalChatClosingIntervals]
+            );
+            // «10:05–10:30»; край в другие сутки — с датой: «30.11 23:55–00:08».
+            const formatChatClosingRange = (iv, dayKey) => {
+                const side = (value) => {
+                    const text = String(value || '');
+                    const datePart = text.slice(0, 10);
+                    const timePart = text.slice(11, 16) || '—';
+                    return datePart && datePart !== dayKey
+                        ? `${datePart.slice(8, 10)}.${datePart.slice(5, 7)}\u00a0${timePart}`
+                        : timePart;
+                };
+                // Диапазон не рвётся переносом: у тире — «склейка» (word joiner), у даты — неразрывный пробел.
+                return `${side(iv?.start)}\u2060–\u2060${side(iv?.end)}`;
+            };
+            const formatChatClosingMinutes = (seconds) => `${Math.max(1, Math.round((Number(seconds) || 0) / 60))} мин`;
             const modalSavedTrainings = useMemo(() => {
                 if (isBulkSelectionModal || !modalState?.opId || !modalState?.date) return [];
                 return (plannerTrainingsByOperator[String(modalState.opId)] || [])
@@ -33920,17 +34029,25 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     { key: 'late', label: 'Опоздание', minutes: Number(modalAggregatedFlags?.lateMinutes || 0), status: modalAggregatedFlags?.lateStatus || null, penalty: true },
                     { key: 'early_leave', label: 'Ранний уход', minutes: Number(modalAggregatedFlags?.earlyLeaveMinutes || 0), status: modalAggregatedFlags?.earlyLeaveStatus || null, penalty: true },
                     { key: 'training', label: 'Тренинг по статусам', minutes: Number(modalAggregatedFlags?.trainingMinutes || 0), status: modalAggregatedFlags?.trainingStatus || null, penalty: false },
-                    { key: 'technical_reason', label: 'Тех. причина по статусам', minutes: Number(modalAggregatedFlags?.technicalReasonMinutes ?? modalTechReasonMinutesFromStatuses ?? 0), status: modalAggregatedFlags?.technicalReasonStatus || null, penalty: false }
+                    { key: 'technical_reason', label: 'Тех. причина по статусам', minutes: Number(modalAggregatedFlags?.technicalReasonMinutes ?? modalTechReasonMinutesFromStatuses ?? 0), status: modalAggregatedFlags?.technicalReasonStatus || null, penalty: false },
+                    // На телефоне строка узкая: «> 10 мин» обрезалось бы — оно в пометке под строкой.
+                    { key: 'chat_closing', label: 'Закрытие чатов', minutes: Number(modalAggregatedFlags?.chatClosingMinutes || 0), status: modalAggregatedFlags?.chatClosingStatus || null, penalty: false }
                 ].map(item => {
                     const minutes = Math.max(0, Math.round(item.minutes || 0));
                     const status = String(item.status || '').trim().toLowerCase();
                     const hasMinutes = minutes > 0;
                     if (!hasMinutes && !status) return null;
-                    const statusLabel = status === 'confirmed'
-                        ? (item.penalty ? 'Штраф' : 'Подтверждено')
-                        : status === 'rejected'
-                            ? (item.penalty ? 'Согласовано' : 'Отклонено')
-                            : 'Ожидает решения';
+                    const statusLabel = (item.key === 'chat_closing' && status === 'confirmed'
+                        && modalChatClosingIntervals.some(iv => iv?.status === 'rejected'))
+                        ? 'Частично в часах'
+                        : (item.key === 'chat_closing' && status === 'pending'
+                            && Number(modalAggregatedFlags?.chatClosingDecidedCount || 0) > 0)
+                            ? `Ждёт ${Number(modalAggregatedFlags?.chatClosingPendingMinutes || 0)} мин`
+                            : status === 'confirmed'
+                                ? (item.penalty ? 'Штраф' : 'Подтверждено')
+                                : status === 'rejected'
+                                    ? (item.penalty ? 'Согласовано' : 'Отклонено')
+                                    : 'Ожидает решения';
                     const statusTone = status === 'confirmed'
                         ? (item.penalty ? 'penalty' : 'confirmed')
                         : status === 'rejected'
@@ -34616,7 +34733,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     minutes={`${item.minutes} мин`}
                                                     statusLabel={item.statusLabel}
                                                     statusTone={item.statusTone}
-                                                    note={item.key === 'training' ? (modalTrainingNewsNote || null) : null}
+                                                    note={item.key === 'training'
+                                                        ? (modalTrainingNewsNote || null)
+                                                        : item.key === 'chat_closing'
+                                                            ? (modalChatClosingIntervals.length > 0
+                                                                ? `Дольше 10 мин: ${modalChatClosingIntervals.map(iv => `${formatChatClosingRange(iv, String(modalState?.date || ''))} — ${
+                                                                    iv?.status === 'confirmed' ? 'в часах' : iv?.status === 'rejected' ? 'не в часах' : 'ожидает'
+                                                                }`).join(' · ')}`
+                                                                : null)
+                                                            : null}
                                                     actions={plannerReadOnly ? [] : (item.penalty ? [
                                                         {
                                                             label: 'Согласовано',
@@ -34662,10 +34787,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                     }
                                                                     return;
                                                                 }
+                                                                if (item.key === 'chat_closing') {
+                                                                    decidePlannerChatClosing('confirm', modalChatClosingPendingIntervals);
+                                                                    return;
+                                                                }
                                                                 resolvePlannerAutoFlag(item.key, 'confirm');
                                                             },
                                                             disabled: !item.hasMinutes || Boolean(plannerAutoFlagActionLoading)
-                                                                || (item.key === 'training' && modalTrainingPendingSegments.length === 0),
+                                                                || (item.key === 'training' && modalTrainingPendingSegments.length === 0)
+                                                                || (item.key === 'chat_closing' && modalChatClosingPendingIntervals.length === 0),
                                                             busy: plannerAutoFlagActionLoading === `${item.key}:confirm`
                                                         },
                                                         {
@@ -34675,10 +34805,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                     rejectPlannerTrainingIntervals(modalTrainingPendingSegments);
                                                                     return;
                                                                 }
+                                                                if (item.key === 'chat_closing') {
+                                                                    decidePlannerChatClosing('reject', modalChatClosingPendingIntervals);
+                                                                    return;
+                                                                }
                                                                 resolvePlannerAutoFlag(item.key, 'reject');
                                                             },
                                                             disabled: !item.hasMinutes || Boolean(plannerAutoFlagActionLoading)
-                                                                || (item.key === 'training' && modalTrainingPendingSegments.length === 0),
+                                                                || (item.key === 'training' && modalTrainingPendingSegments.length === 0)
+                                                                || (item.key === 'chat_closing' && modalChatClosingPendingIntervals.length === 0),
                                                             busy: plannerAutoFlagActionLoading === `${item.key}:reject`
                                                         }
                                                     ])}
@@ -36010,6 +36145,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             if ((aggregatedFlagsForCell?.earlyLeaveStatus || null) === 'rejected') defectEarlyLeaveMin = 0;
                                             const defectTrainingMin = Number(aggregatedFlagsForCell?.trainingActive ? aggregatedFlagsForCell?.trainingMinutes : 0);
                                             const defectTechnicalReasonMin = Number(aggregatedFlagsForCell?.technicalReasonActive ? aggregatedFlagsForCell?.technicalReasonMinutes : 0);
+                                            // «Закрытие чатов» дольше 10 минут — отметка, только пока ждёт решения СВ;
+                                            // минуты — ожидающих интервалов, не всего дня.
+                                            const pendingChatClosingMin = Number(aggregatedFlagsForCell?.pendingChatClosing ? aggregatedFlagsForCell?.chatClosingPendingMinutes : 0);
                                             const defectNoPhoneSec = shouldComputeDefectMetrics ? liveNoPhoneSec : aggregatedNoPhoneSec;
                                             const overtimeOutsideShiftMin = Math.max(
                                                 shouldComputeDefectMetrics ? liveOvertimeOutsideShiftMin : 0,
@@ -36021,6 +36159,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 defectEarlyLeaveMin > 0 ||
                                                 defectTrainingMin > 0 ||
                                                 defectTechnicalReasonMin > 0 ||
+                                                pendingChatClosingMin > 0 ||
                                                 defectNoPhoneSec > 60
                                             );
                                             const hasOvertimeMarker = (viewMode === 'day' || viewMode === 'week' || viewMode === 'month') && overtimeOutsideShiftMin > 10;
@@ -36067,7 +36206,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 aggregatedFlagsForCell?.pendingLate && defectLateMin > 0 ? 'Опоздание' : '',
                                                 aggregatedFlagsForCell?.pendingEarlyLeave && defectEarlyLeaveMin > 0 ? 'Ранний уход' : '',
                                                 aggregatedFlagsForCell?.pendingTraining && defectTrainingMin > 0 ? 'Тренинг' : '',
-                                                aggregatedFlagsForCell?.pendingTechnicalReason && defectTechnicalReasonMin > 0 ? 'Тех.причина' : ''
+                                                aggregatedFlagsForCell?.pendingTechnicalReason && defectTechnicalReasonMin > 0 ? 'Тех.причина' : '',
+                                                pendingChatClosingMin > 0 ? `Закрытие чатов ${Math.round(pendingChatClosingMin)} мин` : ''
                                             ].filter(Boolean);
                                             const overtimeIssues = hasOvertimeMarker
                                                 ? [`Вне смены: ${Math.round(overtimeOutsideShiftMin)} мин`]
@@ -37183,6 +37323,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     label: 'Тех.причина (по статусам)',
                                     minutes: Number(modalAggregatedFlags?.technicalReasonMinutes ?? modalTechReasonMinutesFromStatuses ?? 0),
                                     status: modalAggregatedFlags?.technicalReasonStatus || null
+                                },
+                                {
+                                    key: 'chat_closing',
+                                    label: 'Закрытие чатов > 10 мин',
+                                    minutes: Number(modalAggregatedFlags?.chatClosingMinutes || 0),
+                                    status: modalAggregatedFlags?.chatClosingStatus || null
                                 }
                             ].map(item => {
                                 const minutes = Math.max(0, Math.round(item.minutes || 0));
@@ -37207,13 +37353,29 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     : hasMinutes
                                             ? 'border-amber-200 bg-amber-50 text-amber-700'
                                             : 'border-slate-200 bg-white text-slate-500';
+                                // У «Закрытия чатов» флаг дня «подтверждено», даже если часть интервалов
+                                // отклонена (как у тренинга). Рядом с минутами всего дня это читалось бы
+                                // как «всё в часах» — такой день подписан «Частично в часах». А пока часть
+                                // интервалов уже решена, а часть ждёт, — сколько минут ждёт решения.
+                                const headerStatusLabel = item.key !== 'chat_closing'
+                                    ? statusLabel
+                                    : (status === 'confirmed' && modalChatClosingIntervals.some(iv => iv?.status === 'rejected'))
+                                        ? 'Частично в часах'
+                                        : (status === 'pending' && Number(modalAggregatedFlags?.chatClosingDecidedCount || 0) > 0)
+                                            ? `Ждёт решения: ${Number(modalAggregatedFlags?.chatClosingPendingMinutes || 0)} мин`
+                                            : statusLabel;
 
                                 return (
                                     <div key={`planner-auto-flag-${item.key}`} className="rounded-lg border border-slate-200 bg-white px-3 py-2 flex flex-wrap items-center gap-2">
-                                        <div className="min-w-[180px] text-sm font-medium text-slate-800">{item.label}</div>
+                                        <div className="min-w-[180px] text-sm font-medium text-slate-800 flex items-center gap-1.5">
+                                            <span>{item.label}</span>
+                                            {item.key === 'chat_closing' && (
+                                                <InfoHint text="«Закрытие чатов» до 10 минут идёт в часы сразу. Дольше 10 минут — весь интервал идёт в часы только после «Подтвердить»; пока ждёт решения или отклонён — не идёт. Минуты — в смене." />
+                                            )}
+                                        </div>
                                         <div className="text-xs text-slate-600 tabular-nums">{minutes} мин</div>
                                         <span className={`px-2 py-0.5 rounded-full border text-[11px] font-semibold ${statusClass}`}>
-                                            {statusLabel}
+                                            {headerStatusLabel}
                                         </span>
                                         <div className="ml-auto flex items-center gap-2">
                                             {isPenaltyDecisionFlag ? (
@@ -37276,9 +37438,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                 }
                                                                 return;
                                                             }
+                                                            if (item.key === 'chat_closing') {
+                                                                decidePlannerChatClosing('confirm', modalChatClosingPendingIntervals);
+                                                                return;
+                                                            }
                                                             resolvePlannerAutoFlag(item.key, 'confirm');
                                                         }}
-                                                        disabled={!hasMinutes || anyBusy || (item.key === 'training' && modalTrainingPendingSegments.length === 0)}
+                                                        disabled={!hasMinutes || anyBusy
+                                                            || (item.key === 'training' && modalTrainingPendingSegments.length === 0)
+                                                            || (item.key === 'chat_closing' && (plannerReadOnly || modalChatClosingPendingIntervals.length === 0))}
+                                                        title={item.key === 'chat_closing' ? 'Все ожидающие интервалы пойдут в часы' : undefined}
                                                         className="px-2.5 py-1 rounded-md border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                                     >
                                                         <FaIcon className={`fas ${busyConfirm ? 'fa-spinner fa-spin' : 'fa-check'}`}></FaIcon>
@@ -37291,9 +37460,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                 rejectPlannerTrainingIntervals(modalTrainingPendingSegments);
                                                                 return;
                                                             }
+                                                            if (item.key === 'chat_closing') {
+                                                                decidePlannerChatClosing('reject', modalChatClosingPendingIntervals);
+                                                                return;
+                                                            }
                                                             resolvePlannerAutoFlag(item.key, 'reject');
                                                         }}
-                                                        disabled={!hasMinutes || anyBusy || (item.key === 'training' && modalTrainingPendingSegments.length === 0)}
+                                                        disabled={!hasMinutes || anyBusy
+                                                            || (item.key === 'training' && modalTrainingPendingSegments.length === 0)
+                                                            || (item.key === 'chat_closing' && (plannerReadOnly || modalChatClosingPendingIntervals.length === 0))}
+                                                        title={item.key === 'chat_closing' ? 'Все ожидающие интервалы не пойдут в часы' : undefined}
                                                         className="px-2.5 py-1 rounded-md border border-slate-300 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed flex items-center gap-1"
                                                     >
                                                         <FaIcon className={`fas ${busyReject ? 'fa-spinner fa-spin' : 'fa-times'}`}></FaIcon>
@@ -37515,6 +37691,83 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                         Интервалы тех.причины не найдены в статусах за этот день.
                                                     </div>
                                                 )}
+                                            </div>
+                                        )}
+                                        {item.key === 'chat_closing' && modalChatClosingIntervals.length > 0 && (
+                                            <div className="w-full mt-1 pt-2 border-t border-slate-100 space-y-1.5">
+                                                {modalChatClosingIntervals.map((iv) => {
+                                                    const ivStatus = String(iv?.status || 'pending');
+                                                    const ivPending = ivStatus === 'pending';
+                                                    const ivStatusLabel = ivStatus === 'confirmed'
+                                                        ? 'В часах'
+                                                        : ivStatus === 'rejected'
+                                                            ? 'Не в часах'
+                                                            : 'Ожидает';
+                                                    const ivStatusClass = ivStatus === 'confirmed'
+                                                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                                        : ivStatus === 'rejected'
+                                                            ? 'border-slate-300 bg-slate-100 text-slate-600'
+                                                            : 'border-amber-200 bg-amber-50 text-amber-700';
+                                                    const ivSeconds = Number(iv?.seconds || 0);
+                                                    const ivShiftSeconds = Number(iv?.shift_seconds || 0);
+                                                    // Минуты вне смены в часы не идут при любом решении — показываем,
+                                                    // сколько из интервала лежит в смене, только когда это не весь он.
+                                                    const ivPartInShift = ivShiftSeconds > 0 && ivSeconds - ivShiftSeconds >= 60;
+                                                    const ivDecidedBy = String(iv?.decided_by_name || '').trim();
+                                                    const ivBusy = Boolean(plannerAutoFlagActionLoading);
+                                                    return (
+                                                        <div key={`chat-closing-${iv?.start || ''}`} className="flex flex-wrap items-center gap-2 rounded-md border border-fuchsia-100 bg-fuchsia-50/40 px-2 py-1.5">
+                                                            <span className="text-xs font-semibold text-fuchsia-800 tabular-nums">
+                                                                {formatChatClosingRange(iv, String(modalState?.date || ''))}
+                                                            </span>
+                                                            <span className="text-[11px] text-fuchsia-700 tabular-nums">
+                                                                {formatChatClosingMinutes(ivSeconds)}
+                                                                {ivPartInShift ? `, в смене ${formatChatClosingMinutes(ivShiftSeconds)}` : ''}
+                                                            </span>
+                                                            <span
+                                                                className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold ${ivStatusClass}`}
+                                                                title={!ivPending && ivDecidedBy ? `Решение: ${ivDecidedBy}` : undefined}
+                                                            >
+                                                                {ivStatusLabel}
+                                                            </span>
+                                                            {!plannerReadOnly && (
+                                                                <div className="ml-auto flex items-center gap-1.5">
+                                                                    {ivPending && modalChatClosingPendingIntervals.length > 1 && (
+                                                                        <>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => decidePlannerChatClosing('confirm', iv)}
+                                                                                disabled={ivBusy}
+                                                                                className="px-2 py-1 rounded-md border border-emerald-200 bg-white hover:bg-emerald-50 text-emerald-700 text-[11px] font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                                                                            >
+                                                                                Подтвердить
+                                                                            </button>
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => decidePlannerChatClosing('reject', iv)}
+                                                                                disabled={ivBusy}
+                                                                                className="px-2 py-1 rounded-md border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                                                                            >
+                                                                                Отклонить
+                                                                            </button>
+                                                                        </>
+                                                                    )}
+                                                                    {!ivPending && (
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={() => decidePlannerChatClosing('reset', iv)}
+                                                                            disabled={ivBusy}
+                                                                            className="px-2 py-1 rounded-md text-slate-500 hover:text-slate-700 hover:bg-slate-100 text-[11px] font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                                                                            title="Снять решение: интервал снова будет ждать подтверждения"
+                                                                        >
+                                                                            Отменить решение
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })}
                                             </div>
                                         )}
                                     </div>
