@@ -328,6 +328,10 @@ const TpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
                         widgetOpen, onToggleWidget, canManageBroadcast }) => {
     const config = TEZ_WALLBOARD_DIRECTIONS.tez_tp;
     const { snapshot, error, loading, refresh } = useTezTpWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
+    // Меню телефона оператора у статуса в списке: сменить статус или выйти (phone_control). Исполнили — табло
+    // перечитываем сразу, не дожидаясь своего опроса.
+    const control = useMemo(() => ({ apiBaseUrl, withAccessTokenHeader, showToast, onDone: refresh }),
+        [apiBaseUrl, withAccessTokenHeader, showToast, refresh]);
     const [fullscreen, setFullscreen] = useState(false);
 
     const staleNotice = useMemo(() => wallboardStaleNotice(snapshot, error, config.source), [config.source, error, snapshot]);
@@ -364,7 +368,7 @@ const TpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
     return (
         <div className="space-y-5" style={{ fontFamily: APPLE_FONT }}>
             {header}
-            <TezTpWallboardBody snapshot={snapshot} scale={1} />
+            <TezTpWallboardBody snapshot={snapshot} scale={1} control={control} />
             {fullscreen ? createPortal(
                 <FullscreenSheet
                     open
@@ -375,7 +379,7 @@ const TpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
                     subtitle={`${clockLabel(snapshot) ? `${clockLabel(snapshot)} · ` : ''}Esc чтобы выйти`}
                     onClose={() => setFullscreen(false)}
                 >
-                    <TezTpWallboardBody snapshot={snapshot} scale={1.5} />
+                    <TezTpWallboardBody snapshot={snapshot} scale={1.5} control={control} />
                 </FullscreenSheet>,
                 document.body,
             ) : null}
@@ -388,6 +392,10 @@ const OpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
                         widgetOpen, onToggleWidget, canManageBroadcast }) => {
     const config = TEZ_WALLBOARD_DIRECTIONS.tez_op;
     const { snapshot, error, loading, refresh } = useTezOpWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
+    // Меню телефона оператора у статуса в списке: сменить статус или выйти (phone_control). Исполнили — табло
+    // перечитываем сразу, не дожидаясь своего опроса.
+    const control = useMemo(() => ({ apiBaseUrl, withAccessTokenHeader, showToast, onDone: refresh }),
+        [apiBaseUrl, withAccessTokenHeader, showToast, refresh]);
     const [fullscreen, setFullscreen] = useState(false);
 
     const staleNotice = useMemo(() => wallboardStaleNotice(snapshot, error, config.source), [config.source, error, snapshot]);
@@ -424,7 +432,7 @@ const OpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
     return (
         <div className="space-y-5" style={{ fontFamily: APPLE_FONT }}>
             {header}
-            <TezOpWallboardBody snapshot={snapshot} scale={1} />
+            <TezOpWallboardBody snapshot={snapshot} scale={1} control={control} />
             {fullscreen ? createPortal(
                 <FullscreenSheet
                     open
@@ -435,7 +443,7 @@ const OpWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, direction, 
                     subtitle={`${clockLabel(snapshot) ? `${clockLabel(snapshot)} · ` : ''}Esc чтобы выйти`}
                     onClose={() => setFullscreen(false)}
                 >
-                    <TezOpWallboardBody snapshot={snapshot} scale={1.5} />
+                    <TezOpWallboardBody snapshot={snapshot} scale={1.5} control={control} />
                 </FullscreenSheet>,
                 document.body,
             ) : null}

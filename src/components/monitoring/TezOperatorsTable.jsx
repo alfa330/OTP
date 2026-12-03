@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useCallback, useState } from 'react';
 import { Section } from './SzovWallboardTiles';
 import { formatCount, formatSeconds, tezStatusChip } from './tezWallboardShared';
+import PhoneControlMenu from '../phone_control/PhoneControlMenu';
 
 /*
  * Список операторов направления: кто в каком статусе и что у него за день.
@@ -53,10 +54,13 @@ const COLUMNS = {
     ],
 };
 
-/** Строка человека. Счётчиков нет вовсе, когда номер не нашёлся в кабинете — тогда прочерки. */
-const OperatorRow = ({ row, columns, nameSize }) => {
+/** Строка человека. Счётчиков нет вовсе, когда номер не нашёлся в кабинете — тогда прочерки.
+ *  onStatusClick — у руководителя в разделе статус открывает меню телефона оператора (сменить статус, выйти);
+ *  на стене, в виджете и в отбивке его нет, и статус остаётся просто подписью. */
+const OperatorRow = ({ row, columns, nameSize, onStatusClick }) => {
     const chip = tezStatusChip(row);
     const stats = row.stats || null;
+    const chipClass = `inline-block rounded-md px-2 py-0.5 text-[12.5px] font-medium ${chip.className}`;
     return (
         <tr className={`border-t border-slate-100 ${chip.muted ? 'opacity-60' : ''}`}>
             <td className="py-2.5 pr-3">
@@ -65,9 +69,18 @@ const OperatorRow = ({ row, columns, nameSize }) => {
                 </span>
             </td>
             <td className="py-2.5 pr-3">
-                <span className={`inline-block rounded-md px-2 py-0.5 text-[12.5px] font-medium ${chip.className}`}>
-                    {chip.label}
-                </span>
+                {onStatusClick && row.operator_id ? (
+                    <button
+                        type="button"
+                        className={`${chipClass} cursor-pointer transition hover:ring-2 hover:ring-slate-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400`}
+                        title="Телефон оператора: сменить статус или выйти"
+                        onClick={(event) => onStatusClick(row, event.currentTarget)}
+                    >
+                        {chip.label}
+                    </button>
+                ) : (
+                    <span className={chipClass}>{chip.label}</span>
+                )}
             </td>
             {/* Время в статусе: события у телефона бывают и без него (первое после входа),
                 поэтому прочерк здесь — обычное дело, а не поломка. */}
@@ -90,9 +103,18 @@ const OperatorRow = ({ row, columns, nameSize }) => {
     );
 };
 
-export default function TezOperatorsTable({ rows, direction, scale = 1 }) {
+/* control — { apiBaseUrl, withAccessTokenHeader, showToast, onDone } у руководителя в разделе; без него
+   (стена, виджет поверх окон, картинка отбивки) статус — просто подпись. */
+export default function TezOperatorsTable({ rows, direction, scale = 1, control = null }) {
     const columns = COLUMNS[direction] || COLUMNS.tp;
     const items = Array.isArray(rows) ? rows : [];
+    const [menu, setMenu] = useState(null);
+    const openMenu = useCallback((row, anchor) => {
+        setMenu((current) => (current && current.operatorId === row.operator_id
+            ? null
+            : { operatorId: row.operator_id, name: row.name, anchor }));
+    }, []);
+    const closeMenu = useCallback(() => setMenu(null), []);
     const nameSize = `clamp(0.9375rem, ${(1 * scale).toFixed(2)}vw, ${(1.125 * scale).toFixed(3)}rem)`;
     // Сколько человек не прислали ни одного события: пока флот телефонов обновляется, это
     // ровно те строки, где статус неизвестен. Молча показывать их серыми мало — руководитель
@@ -141,12 +163,23 @@ export default function TezOperatorsTable({ rows, direction, scale = 1 }) {
                                     row={row}
                                     columns={columns}
                                     nameSize={nameSize}
+                                    onStatusClick={control ? openMenu : null}
                                 />
                             ))}
                         </tbody>
                     </table>
                 </div>
             )}
+            {control ? (
+                <PhoneControlMenu
+                    open={Boolean(menu)}
+                    anchor={menu?.anchor || null}
+                    operatorId={menu?.operatorId || null}
+                    operatorName={menu?.name || ''}
+                    control={control}
+                    onClose={closeMenu}
+                />
+            ) : null}
         </Section>
     );
 }

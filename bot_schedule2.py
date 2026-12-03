@@ -23858,6 +23858,19 @@ def operator_status_event_endpoint():
         else:
             event_at_value = datetime.now()
 
+        # Один компьютер на оператора (phone_control, владелец 03.12.2026): компьютер, который вытеснил вход на
+        # другом, своих событий после вытеснения больше не пишет — иначе его «выключен» или «перезвон» сбил бы
+        # статус, который ведёт новый компьютер. Телефон до 3.22.73 заголовка не шлёт — его события как раньше.
+        device_header = request.headers.get('X-ICore-Device')
+        if device_header and _phone_control_device_gate is not None:
+            allowed, replaced = _phone_control_device_gate.device_gate(
+                db, requester_id, device_header, event_at_value)
+            if not allowed:
+                logging.info("Пульс телефона: событие «%s» (%s) сотрудника %s с вытесненного компьютера %s "
+                             "отклонено", status_key, event_at_raw, requester_id,
+                             (replaced or {}).get('machine') or device_header)
+                return jsonify(_phone_control_device_gate.replaced_payload(replaced)), 409
+
         result = db.append_operator_status_event(
             operator_id=requester_id,
             event_at=event_at_value,
@@ -57746,6 +57759,65 @@ try:
     logging.info("Журнал телефона: Blueprint подключён на /api/operator/phone_diag и /api/admin/phone-diag")
 except Exception:
     logging.exception("Журнал телефона: Blueprint НЕ подключён")
+
+
+# Пульс iCORE Phone (phone_control/, владелец 03.12.2026): «при открытии icore phone с одного устройства с других
+# устройств просто выкидывало» и «удаленно менять статусы операторов и разлогиневать их». Телефон 3.22.73+ раз в
+# несколько секунд выходит на связь; первый пульс после входа делает компьютер рабочим и вытесняет прежний, а
+# руководитель кладёт телефону команду. Схема — своей транзакцией, сбой не роняет приложение (ручки ответят 503).
+def _phone_control_allowed_ids(requester_id, requester, user_ids):
+    """Чьими телефонами руководитель вправе управлять: глобальный админ — всеми, глава отдела — своего отдела
+    (всех возглавляемых), СВ — своего отдела. Себя — нельзя: своим телефоном человек управляет сам."""
+    try:
+        requester_id = int(requester_id)
+        ids = sorted({int(u) for u in (user_ids or [])} - {requester_id})
+    except (TypeError, ValueError):
+        return set()
+    if not ids:
+        return set()
+    try:
+        role = _normalize_user_role(requester[3])
+        if _is_global_admin_requester(role, requester_id):
+            return set(ids)
+        departments = set()
+        for item in (db.get_headed_departments_for_user(requester_id) or []):
+            try:
+                departments.add(int((item or {}).get('id')))
+            except (TypeError, ValueError):
+                continue
+        if _is_supervisor_role(role):
+            own = db.get_user_department_id(requester_id)
+            if own is not None:
+                departments.add(int(own))
+        if not departments:
+            return set()
+        with db._get_cursor() as cursor:
+            cursor.execute("SELECT id, department_id FROM users WHERE id = ANY(%s)", (ids,))
+            return {row[0] for row in cursor.fetchall() if row[1] is not None and int(row[1]) in departments}
+    except Exception:
+        logging.exception("Пульс телефона: права %s на телефоны сотрудников не определены", requester_id)
+        return set()
+
+
+def _phone_control_can_control(requester_id, requester, user_id):
+    return int(user_id) in _phone_control_allowed_ids(requester_id, requester, [user_id])
+
+
+_phone_control_device_gate = None
+try:
+    from phone_control import schema as _phone_control_schema  # noqa: E402
+    from phone_control import routes as _phone_control_routes  # noqa: E402
+
+    _phone_control_schema.ensure_schema(db)
+    for _phone_control_bp in _phone_control_routes.build_phone_control_blueprints(
+            db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+            resolve_requester=_resolve_requester, can_control=_phone_control_can_control,
+            allowed_ids=_phone_control_allowed_ids):
+        app.register_blueprint(_phone_control_bp)
+    _phone_control_device_gate = _phone_control_routes
+    logging.info("Пульс телефона: Blueprint подключён на /api/operator/phone/heartbeat и /api/phone_control")
+except Exception:
+    logging.exception("Пульс телефона: Blueprint НЕ подключён")
 
 
 def _phone_liveness_start():

@@ -1,0 +1,320 @@
+# -*- coding: utf-8 -*-
+"""Пульс iCORE Phone — настоящим SQL и настоящими ручками (phone_control/).
+
+PHONE_CONTROL_TEST_PORT — порт локального Postgres: своя схема со случайным именем, в конце удаляется; ни
+боевых учёток, ни импорта монолита. Запуск:
+
+    PHONE_CONTROL_TEST_PORT=55731 python -m pytest tests/test_phone_control_postgres.py
+
+Что сторожится (владелец 03.12.2026: «при открытии icore phone с одного устройства с других устройств просто
+выкидывало», «удаленно менять статусы операторов и разлогиневать их»):
+* вход на втором компьютере вытесняет первый: тот узнаёт об этом своим пульсом, его события статуса после
+  вытеснения не пускаются, а досланные из очереди события до вытеснения — пускаются;
+* перезапуск телефона самим собой (resume) уступает рабочему компьютеру на связи и забирает работу у
+  замолчавшего;
+* команда руководителя отдаётся телефону один раз, ответ закрывает её, просрочка и новый вход — отменяют;
+* права: чужой отдел — 403, телефон не на связи или не обновлён — 409, статуса нет в наборе — 400;
+* рубильники: пульс выключен, «один компьютер» выключен.
+
+Люди выдуманы.
+"""
+import contextlib
+import os
+import uuid
+from datetime import datetime, timedelta
+
+import pytest
+
+PORT = os.environ.get('PHONE_CONTROL_TEST_PORT')
+pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (PHONE_CONTROL_TEST_PORT)')
+
+DEV_A = '{AAAAAAAA-0000-4000-8000-000000000001}'
+DEV_B = '{BBBBBBBB-0000-4000-8000-000000000002}'
+OP, OTHER_OP, SV, STRANGER = 11, 12, 21, 31
+
+
+class _Db:
+    def __init__(self, schema):
+        self.schema = schema
+
+    def connect(self):
+        import psycopg2
+        conn = psycopg2.connect(host='127.0.0.1', port=int(PORT), user='postgres', dbname='postgres',
+                                connect_timeout=10)
+        with conn.cursor() as cur:
+            cur.execute('SET search_path TO ' + self.schema)
+            cur.execute("SET statement_timeout TO '10s'")
+        conn.commit()
+        return conn
+
+    @contextlib.contextmanager
+    def _get_cursor(self):
+        conn = self.connect()
+        cur = conn.cursor()
+        try:
+            yield cur
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+            conn.close()
+
+    def rows(self, sql, params=()):
+        with self._get_cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+    def run(self, sql, params=()):
+        with self._get_cursor() as cur:
+            cur.execute(sql, params)
+
+
+@pytest.fixture()
+def env(monkeypatch):
+    import psycopg2
+    from flask import Flask, g, request
+
+    from phone_control import routes, schema
+
+    name = 'phone_control_%s' % uuid.uuid4().hex[:10]
+    admin = psycopg2.connect(host='127.0.0.1', port=int(PORT), user='postgres', dbname='postgres')
+    admin.autocommit = True
+    with admin.cursor() as cur:
+        cur.execute('CREATE SCHEMA ' + name)
+    db = _Db(name)
+    db.run('CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, department_id integer)')
+    db.run("INSERT INTO users (id, name, department_id) VALUES (11, 'Выдуманная Алия', 5), "
+           "(12, 'Придуманный Ерлан', 5), (21, 'Сочинённая Дана', 5), (31, 'Небывалый Марат', 9)")
+    schema._reset_for_tests()
+    for key in ('ICORE_PHONE_CONTROL', 'ICORE_PHONE_SINGLE_DEVICE', 'ICORE_PHONE_HEARTBEAT_SEC',
+                'ICORE_PHONE_COMMAND_TTL_SEC'):
+        monkeypatch.delenv(key, raising=False)
+
+    app = Flask(__name__)
+
+    def require_api_key(fn):
+        def wrapper(*args, **kwargs):
+            g.user_id = int(request.headers.get('X-Test-User') or 0)
+            g.auth_session_id = 'sess-%s' % g.user_id
+            return fn(*args, **kwargs)
+        wrapper.__name__ = fn.__name__
+        return wrapper
+
+    def resolve_requester():
+        uid = int(getattr(g, 'user_id', 0) or 0)
+        if not uid:
+            return None, None, ('Unauthorized', 401)
+        return uid, (uid, 'name', 'login', 'sv' if uid == SV else 'operator'), None
+
+    # СВ отдела 5 управляет операторами отдела 5; сам себя и чужой отдел — нет.
+    def can_control(requester_id, _requester, user_id):
+        return requester_id == SV and user_id in (OP, OTHER_OP)
+
+    for bp in routes.build_phone_control_blueprints(
+            db=db, require_api_key=require_api_key, preflight=lambda: ('', 204),
+            resolve_requester=resolve_requester, can_control=can_control):
+        app.register_blueprint(bp)
+    client = app.test_client()
+    try:
+        yield {'db': db, 'client': client, 'routes': routes}
+    finally:
+        schema._reset_for_tests()
+        with admin.cursor() as cur:
+            cur.execute('DROP SCHEMA %s CASCADE' % name)
+        admin.close()
+
+
+def beat(env, user, device, claim=None, status='outbound', statuses=('active', 'outbound', 'break'), acks=None,
+         machine=None, bye=False):
+    body = {'device_id': device, 'machine': machine or ('PC-' + device[1]), 'win_user': 'op', 'version': '3.22.73',
+            'status': status, 'statuses': list(statuses), 'in_call': False, 'claim': claim, 'bye': bye}
+    if acks is not None:
+        body['acks'] = acks
+    response = env['client'].post('/api/operator/phone/heartbeat', json=body, headers={'X-Test-User': str(user)})
+    return response.status_code, response.get_json()
+
+
+def command(env, user_id, kind='set_status', status='break', requester=SV):
+    response = env['client'].post('/api/phone_control/commands', json={'user_id': user_id, 'kind': kind,
+                                                                         'status': status},
+                                  headers={'X-Test-User': str(requester)})
+    return response.status_code, response.get_json()
+
+
+def command_state(env, command_id, requester=SV):
+    response = env['client'].get('/api/phone_control/commands/%s' % command_id, headers={'X-Test-User': str(requester)})
+    return response.status_code, response.get_json()
+
+
+def age_device(env, device, seconds):
+    env['db'].run("UPDATE icore_phone_devices SET last_seen_at = NOW() - make_interval(secs => %s) "
+                  "WHERE device_id = %s", (seconds, device))
+
+
+def gate(env, user, device, event_at):
+    return env['routes'].device_gate(env['db'], user, device, event_at)
+
+
+def almaty_now(env):
+    return env['db'].rows("SELECT (NOW() AT TIME ZONE 'Asia/Almaty')")[0][0]
+
+
+def test_second_computer_kicks_the_first(env):
+    code, body = beat(env, OP, DEV_A, claim='open')
+    assert code == 200 and body['enabled'] and 'superseded' not in body and body['heartbeat_s'] == 10
+    before_b = almaty_now(env)
+    code, body = beat(env, OP, DEV_B, claim='open', machine='RM-NEW')
+    assert code == 200 and 'superseded' not in body and body['replaced_devices'] == 1
+    # Первый компьютер узнаёт об этом своим пульсом — и от кого.
+    code, body = beat(env, OP, DEV_A)
+    assert code == 200 and body['superseded']['machine'] == 'RM-NEW' and body['commands'] == []
+    # Его события после вытеснения не пускаются, досланные из очереди события до — пускаются.
+    assert gate(env, OP, DEV_A, almaty_now(env) + timedelta(seconds=1)) == (False, gate(env, OP, DEV_A, None)[1])
+    assert gate(env, OP, DEV_A, before_b - timedelta(seconds=5))[0] is True
+    # Новый компьютер, старый телефон без заголовка и чужой оператор — как раньше.
+    assert gate(env, OP, DEV_B, almaty_now(env))[0] is True
+    assert gate(env, OP, None, almaty_now(env))[0] is True
+    assert gate(env, OTHER_OP, DEV_A, almaty_now(env))[0] is True
+    payload = env['routes'].replaced_payload(gate(env, OP, DEV_A, None)[1])
+    assert payload['error'] == 'device_replaced' and 'RM-NEW' in payload['message']
+
+
+def test_reopening_on_the_first_computer_takes_work_back(env):
+    beat(env, OP, DEV_A, claim='open', machine='RM-OLD')
+    beat(env, OP, DEV_B, claim='open', machine='RM-NEW')
+    code, body = beat(env, OP, DEV_A, claim='open', machine='RM-OLD')
+    assert 'superseded' not in body and body['replaced_devices'] == 1
+    code, body = beat(env, OP, DEV_B)
+    assert body['superseded']['machine'] == 'RM-OLD'
+
+
+def test_self_restart_yields_to_the_live_computer(env):
+    beat(env, OP, DEV_B, claim='open', machine='RM-NEW')
+    # Забытый на старом компьютере телефон обновился и перезапустился сам: рабочий компьютер на связи —
+    # перезапуск уступает и вытесняется сам.
+    code, body = beat(env, OP, DEV_A, claim='resume', machine='RM-OLD')
+    assert body['superseded']['machine'] == 'RM-NEW' and body['replaced_devices'] == 0
+    code, body = beat(env, OP, DEV_B)
+    assert 'superseded' not in body
+    # Рабочий компьютер замолчал (выключили, сеть) — перезапуск забирает работу.
+    age_device(env, DEV_B, 120)
+    code, body = beat(env, OP, DEV_A, claim='resume', machine='RM-OLD')
+    assert 'superseded' not in body and body['replaced_devices'] == 1
+
+
+def test_command_is_delivered_once_and_closed_by_ack(env):
+    beat(env, OP, DEV_A, claim='open')
+    code, body = command(env, OP, status='break')
+    assert code == 200, body
+    cid = body['command']['id']
+    assert body['command']['state'] == 'pending' and body['command']['label'] == 'Статус «Перерыв»'
+    assert body['command']['by'] == 'Сочинённая Дана'
+    code, body = beat(env, OP, DEV_A)
+    assert body['commands'] == [{'id': cid, 'kind': 'set_status', 'status': 'break', 'by': 'Сочинённая Дана'}]
+    assert command_state(env, cid)[1]['command']['state'] == 'delivered'
+    # Второй пульс до ответа команду не повторяет.
+    assert beat(env, OP, DEV_A)[1]['commands'] == []
+    beat(env, OP, DEV_A, acks=[{'id': cid, 'ok': True}])
+    assert command_state(env, cid)[1]['command']['state'] == 'ok'
+
+
+def test_rejected_and_expired_commands(env):
+    beat(env, OP, DEV_A, claim='open')
+    cid = command(env, OP, status='break')[1]['command']['id']
+    beat(env, OP, DEV_A)
+    beat(env, OP, DEV_A, acks=[{'id': cid, 'ok': False, 'text': 'Нет статуса в наборе'}])
+    state = command_state(env, cid)[1]['command']
+    assert state['state'] == 'rejected' and state['text'] == 'Нет статуса в наборе'
+    cid = command(env, OP, status='outbound')[1]['command']['id']
+    env['db'].run("UPDATE icore_phone_commands SET expires_at = NOW() - INTERVAL '1 second' WHERE id = %s", (cid,))
+    assert beat(env, OP, DEV_A)[1]['commands'] == []
+    state = command_state(env, cid)[1]['command']
+    assert state['state'] == 'expired' and state['text'] == 'Телефон не вышел на связь'
+
+
+def test_new_command_replaces_old_and_new_login_cancels(env):
+    beat(env, OP, DEV_A, claim='open')
+    first = command(env, OP, status='break')[1]['command']['id']
+    second = command(env, OP, kind='logout', status=None)[1]['command']['id']
+    assert command_state(env, first)[1]['command']['state'] == 'cancelled'
+    # «Выйти», не дошедшее до телефона, новому входу не достаётся.
+    beat(env, OP, DEV_A, claim='open')
+    assert command_state(env, second)[1]['command']['state'] == 'superseded'
+    assert beat(env, OP, DEV_A)[1]['commands'] == []
+
+
+def test_superseded_computer_gets_no_commands(env):
+    beat(env, OP, DEV_A, claim='open')
+    cid = command(env, OP, status='break')[1]['command']['id']
+    beat(env, OP, DEV_B, claim='open')
+    # Команда была для прежнего сеанса — отменена входом на другом компьютере, и вытесненному не выдаётся.
+    assert command_state(env, cid)[1]['command']['state'] == 'superseded'
+    assert beat(env, OP, DEV_A)[1]['commands'] == []
+
+
+def test_command_guards(env):
+    # Пульса не было ни разу (старый телефон).
+    code, body = command(env, OP)
+    assert code == 409 and 'не обновлён' in body['error']
+    beat(env, OP, DEV_A, claim='open', statuses=('outbound', 'break'))
+    # Чужой отдел и сам себе.
+    assert command(env, OP, requester=STRANGER)[0] == 403
+    assert command(env, SV, requester=SV)[0] == 403
+    # Статуса нет в наборе оператора (удалённый КЦ без «Активного»), а «Офлайн» — можно всегда.
+    code, body = command(env, OP, status='active')
+    assert code == 400 and 'Активный' in body['error']
+    assert command(env, OP, status='offline')[0] == 200
+    # Автодозвон и мусор удалённо не ставятся.
+    assert command(env, OP, status='autodial')[0] == 400
+    assert command(env, OP, kind='reboot')[0] == 400
+    # Телефон замолчал.
+    age_device(env, DEV_A, 120)
+    code, body = command(env, OP, status='break')
+    assert code == 409 and 'не на связи' in body['error']
+    # Вышел из аккаунта.
+    beat(env, OP, DEV_A, bye=True)
+    assert command(env, OP, status='break')[0] == 409
+    # Чужую команду не посмотреть.
+    assert command_state(env, 1, requester=STRANGER)[0] == 404
+
+
+def test_operators_list_only_controllable(env):
+    beat(env, OP, DEV_A, claim='open', status='outbound', machine='RM87')
+    response = env['client'].get('/api/phone_control/operators?ids=%d,%d,%d,%d' % (OP, OTHER_OP, STRANGER, SV),
+                                 headers={'X-Test-User': str(SV)})
+    body = response.get_json()
+    assert response.status_code == 200
+    assert [item['user_id'] for item in body['operators']] == [OP, OTHER_OP]
+    first = body['operators'][0]['device']
+    assert first['machine'] == 'RM87' and first['online'] and first['active'] and first['status'] == 'outbound'
+    assert first['status_label'] == 'Исход' and first['statuses'] == ['active', 'outbound', 'break']
+    assert body['operators'][1]['device'] is None
+    assert [s['code'] for s in body['statuses']] == ['active', 'outbound', 'break', 'training', 'tech_break',
+                                                     'offline']
+    assert env['client'].get('/api/phone_control/operators?ids=x', headers={'X-Test-User': str(SV)}).status_code == 400
+
+
+def test_switches(env, monkeypatch):
+    monkeypatch.setenv('ICORE_PHONE_SINGLE_DEVICE', '0')
+    beat(env, OP, DEV_A, claim='open')
+    code, body = beat(env, OP, DEV_B, claim='open')
+    assert body['replaced_devices'] == 0
+    assert 'superseded' not in beat(env, OP, DEV_A)[1]
+    assert gate(env, OP, DEV_A, almaty_now(env))[0] is True
+    monkeypatch.setenv('ICORE_PHONE_CONTROL', '0')
+    code, body = beat(env, OP, DEV_A)
+    assert code == 200 and body['enabled'] is False and body['heartbeat_s'] == 300
+    assert command(env, OP)[0] == 503
+    monkeypatch.setenv('ICORE_PHONE_CONTROL', '1')
+    monkeypatch.setenv('ICORE_PHONE_HEARTBEAT_SEC', '15')
+    assert beat(env, OP, DEV_A)[1]['heartbeat_s'] == 15
+
+
+def test_bad_heartbeat_requests(env):
+    response = env['client'].post('/api/operator/phone/heartbeat', json={'device_id': 'не guid'},
+                                  headers={'X-Test-User': str(OP)})
+    assert response.status_code == 400
+    response = env['client'].post('/api/operator/phone/heartbeat', json={'device_id': DEV_A})
+    assert response.status_code == 401

@@ -145,7 +145,7 @@ export const TezStatusColumn = ({ now, scale = 1 }) => {
 };
 
 /** Тело табло ТП. Отдельный компонент, чтобы встроенный и полноэкранный режим шли одной разметкой. */
-export default function TezTpWallboardBody({ snapshot, scale = 1 }) {
+export default function TezTpWallboardBody({ snapshot, scale = 1, control = null }) {
     const now = snapshot?.now || {};
     // Порог берём из снимка: его пишет сам кабинет в подписи колонки, и меняют его там же.
     const slSeconds = Number(snapshot?.sl_threshold_seconds) || TEZ_SL_THRESHOLD_SECONDS;
@@ -232,7 +232,7 @@ export default function TezTpWallboardBody({ snapshot, scale = 1 }) {
 
             {/* Поимённо — под всей сеткой: плитка отвечает «сколько», строка — «кто именно и
                 что у него за день», и семи колонкам нужна вся ширина стены. */}
-            <TezOperatorsTable rows={snapshot?.roster} direction="tp" scale={scale} />
+            <TezOperatorsTable rows={snapshot?.roster} direction="tp" scale={scale} control={control} />
         </div>
     );
 }

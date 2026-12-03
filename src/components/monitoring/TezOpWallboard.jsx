@@ -31,7 +31,7 @@ const MetricStatTile = ({ metricKey, snapshot, scale = 1 }) => {
 };
 
 /** Тело табло ОП. Отдельный компонент, чтобы встроенный и полноэкранный режим шли одной разметкой. */
-export default function TezOpWallboardBody({ snapshot, scale = 1 }) {
+export default function TezOpWallboardBody({ snapshot, scale = 1, control = null }) {
     const now = snapshot?.now || {};
 
     // «Работа в CRM» и «не на линии» своей плитки не имеют — чтобы люди в этих статусах не
@@ -99,7 +99,7 @@ export default function TezOpWallboardBody({ snapshot, scale = 1 }) {
             {/* Поимённо: у продавца дневная величина — исходящие, поэтому в строке стоят
                 набрано и дозвонились, а не «принято». Колонки задаёт сама таблица по
                 направлению — здесь только говорится, какое оно. */}
-            <TezOperatorsTable rows={snapshot?.roster} direction="op" scale={scale} />
+            <TezOperatorsTable rows={snapshot?.roster} direction="op" scale={scale} control={control} />
         </div>
     );
 }
