@@ -36,6 +36,18 @@ class HoursFiredTabFrontendTests(unittest.TestCase):
         self.assertIn("firedMonth === null", self.memo)
         self.assertIn("? hasAnyHoursIndicators(op)", self.memo)
 
+    def test_dismissed_on_first_day_of_month_leaves_active_tab(self):
+        # Владелец 03.12: в ноябре у чат-менеджеров висел уволенный с 01.11 —
+        # норма 126, часов нет. Уволенный с 1-го числа в месяце не работал.
+        self.assertIn(
+            "&& (!isDismissedByMonthStart(op, month) || hasAnyHoursIndicators(op));",
+            self.memo,
+        )
+        start = self.src.index("const isDismissedByMonthStart = (op, monthKey) => {")
+        helper = self.src[start:self.src.index("};", start)]
+        self.assertIn("String(op?.dismissal_date || '').trim().slice(0, 10)", helper)
+        self.assertIn("raw <= `${monthKey}-01`", helper)
+
     def test_memo_recomputes_when_month_changes(self):
         deps = self.memo[self.memo.rindex("}, ["):]
         self.assertIn("month]", deps)
@@ -183,7 +195,10 @@ class DismissalTabRuleTests(unittest.TestCase):
         fired_month = raw[:7] if re.match(r"^\d{4}-\d{2}", raw) else None
         if fired_month is None:
             return bool(has_indicators)
-        return fired_month >= month
+        dismissed_by_month_start = (
+            re.match(r"^\d{4}-\d{2}-\d{2}$", raw[:10]) is not None and raw[:10] <= f"{month}-01"
+        )
+        return fired_month >= month and (not dismissed_by_month_start or bool(has_indicators))
 
     def test_operator_dismissed_earlier_leaves_active_tab(self):
         # Асанова Айсулу (id 25): период увольнения с 2026-06-19, но импорт
@@ -204,6 +219,22 @@ class DismissalTabRuleTests(unittest.TestCase):
     def test_future_months_keep_operator_active(self):
         # Смотрим июль у уволенного в августе — тогда он ещё работал.
         self.assertTrue(self._keeps_active("2026-08-10", "2026-07", has_indicators=False))
+
+    def test_dismissed_on_first_day_without_hours_leaves_active_tab(self):
+        # Б/С по 31.10, увольнение с 01.11 — в ноябре ни дня работы.
+        self.assertFalse(self._keeps_active("2026-11-01", "2026-11", has_indicators=False))
+
+    def test_dismissed_on_first_day_with_hours_stays_active(self):
+        # Часы за месяц всё же есть — отработанное не теряем.
+        self.assertTrue(self._keeps_active("2026-11-01", "2026-11", has_indicators=True))
+
+    def test_dismissed_on_second_day_stays_active(self):
+        # 1-го числа ещё работал — месяц его.
+        self.assertTrue(self._keeps_active("2026-11-02", "2026-11", has_indicators=False))
+
+    def test_month_before_first_day_dismissal_keeps_operator_active(self):
+        # Октябрь у уволенного с 01.11 — тогда он ещё числился.
+        self.assertTrue(self._keeps_active("2026-11-01", "2026-10", has_indicators=False))
 
     def test_missing_date_falls_back_to_previous_behaviour(self):
         self.assertTrue(self._keeps_active(None, "2026-08", has_indicators=True))

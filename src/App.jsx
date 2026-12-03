@@ -7297,6 +7297,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return `${d}.${m}.${y}`;
         };
 
+        // Уволен с 1-го числа месяца monthKey ('YYYY-MM') или раньше. Дата увольнения —
+        // первый день периода «Увольнение», то есть первый день без работы: уволенный
+        // с 1-го в этом месяце не отработал ни дня.
+        const isDismissedByMonthStart = (op, monthKey) => {
+            const raw = String(op?.dismissal_date || '').trim().slice(0, 10);
+            return /^\d{4}-\d{2}-\d{2}$/.test(raw) && raw <= `${monthKey}-01`;
+        };
+
         const isFiredLikeOperator = (op) => {
             const status = String(op?.status || '').trim().toLowerCase();
             return status === 'fired' || status === 'dismissal';
@@ -7425,9 +7433,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // вкладке «Уволенные», даже если импорт задним числом записал ему
                 // какие-то показатели. hasAnyHoursIndicators — фолбэк на случай, когда
                 // бэкенд не отдал dismissal_date (старый ответ/кэш): поведение прежнее.
+                // Уволенный с 1-го числа месяца в нём не работал — тоже «Уволенные»
+                // (владелец 03.12: в ноябре у чат-менеджеров висел уволенный с 01.11 —
+                // норма есть, часов нет). Если часы за месяц всё же есть — остаётся.
                 const keepInActive = firedMonth === null
                     ? hasAnyHoursIndicators(op)
-                    : firedMonth >= month;
+                    : firedMonth >= month
+                        && (!isDismissedByMonthStart(op, month) || hasAnyHoursIndicators(op));
                 if (!keepInActive) {
                 firedList.push(op);
                 continue;
