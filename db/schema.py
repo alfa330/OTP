@@ -2850,6 +2850,27 @@ class SchemaMixin:
                     END IF;
                 END $$;
             """)
+            # Оригинал заявления на Б/С / приостановление (порядок HR, 03.12.2026): сотрудник
+            # пишет заявление от руки на листе А4 и несёт в отдел кадров; «А» в табель «Кадров»
+            # встаёт только после того, как кадровик отметит оригинал полученным. needs_original —
+            # период поставил не отдел кадров (СВ, глава, утверждение заявки); у старых периодов
+            # FALSE — прошлые табели не меняются. Без REFERENCES users: внешний ключ на живой
+            # базе взял бы блокировку users, и входы ждали бы конца миграции.
+            cursor.execute("""
+                DO $$
+                BEGIN
+                    IF (SELECT COUNT(*) FROM information_schema.columns
+                         WHERE table_schema = current_schema()
+                           AND table_name = 'operator_schedule_status_periods'
+                           AND column_name IN ('needs_original', 'original_received_at',
+                                               'original_received_by')) < 3 THEN
+                        ALTER TABLE operator_schedule_status_periods
+                            ADD COLUMN IF NOT EXISTS needs_original BOOLEAN NOT NULL DEFAULT FALSE,
+                            ADD COLUMN IF NOT EXISTS original_received_at TIMESTAMP NULL,
+                            ADD COLUMN IF NOT EXISTS original_received_by INTEGER NULL;
+                    END IF;
+                END $$;
+            """)
             # Временная ставка оператора на период — ТОЛЬКО для расчёта ресурсов и
             # аукциона смен. Заводится решением владельца 29.08.2026: график на
             # следующую неделю строится по ставкам, которых в карточках ещё нет
@@ -2957,6 +2978,12 @@ class SchemaMixin:
                 CREATE INDEX IF NOT EXISTS idx_op_sched_status_periods_tenure
                 ON operator_schedule_status_periods(operator_id)
                 WHERE exclude_from_tenure;
+            """)
+            # Список «Ждут оригинала» в «Кадрах» — только ждущие периоды, их единицы.
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_op_sched_status_periods_original_wait
+                ON operator_schedule_status_periods(start_date)
+                WHERE needs_original AND original_received_at IS NULL;
             """)
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_op_sched_status_periods_operator_range

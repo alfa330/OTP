@@ -37,6 +37,13 @@ const periodText = (start, end, today) => `${formatLeavePeriod(start, end, today
 
 const proposerName = (item) => item?.proposal?.by?.name || 'Супервайзер';
 
+/* Утверждённый Б/С учитывается в табеле только по бумажному оригиналу заявления (порядок HR,
+   03.12.2026): сотрудник видит, что его нужно написать от руки и отнести, а потом — что он получен. */
+const ORIGINAL_TEXT = {
+    wait: 'Напишите заявление от руки на листе А4, подпишите и отнесите в отдел кадров',
+    received: 'Оригинал заявления получен отделом кадров',
+};
+
 const SMALL_PRIMARY = 'rounded-lg bg-blue-600 px-3 py-1.5 text-[12.5px] font-semibold text-white transition hover:bg-blue-700 active:scale-[0.98] disabled:opacity-50';
 const SMALL_SECONDARY = 'rounded-lg bg-white px-3 py-1.5 text-[12.5px] font-semibold text-slate-600 ring-1 ring-slate-200 transition hover:bg-slate-50 active:scale-[0.98] disabled:opacity-50';
 const ROW_ACTION = 'shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-700 active:scale-[0.98] disabled:opacity-50';
@@ -88,6 +95,11 @@ function DesktopRow({ item, today, busy, onAccept, onDecline, onEdit, onCancel }
                         <div className="mt-1 text-[12px] leading-snug text-slate-600">
                             <span className="text-slate-400">Ответ: </span>
                             {item.decisionComment}
+                        </div>
+                    )}
+                    {ORIGINAL_TEXT[item.original] && (
+                        <div className={`mt-1 text-[12px] leading-snug ${item.original === 'wait' ? 'text-amber-700' : 'text-slate-500'}`}>
+                            {ORIGINAL_TEXT[item.original]}
                         </div>
                     )}
                 </div>
@@ -167,6 +179,10 @@ export function LeaveRequestListPhone({ items = [], kinds = [], today, busyId = 
                             proposal ? `${proposerName(item)} предлагает: ${periodText(proposal.startDate, proposal.endDate, today)}` : null,
                             proposal?.comment ? `«${proposal.comment}»` : null,
                             item.decisionComment ? `Ответ: ${item.decisionComment}` : null,
+                            // Ждёт бумаги — янтарным, как на компьютере: это просьба к сотруднику, не справка.
+                            item.original === 'wait'
+                                ? <span className="text-amber-700">{ORIGINAL_TEXT.wait}</span>
+                                : ORIGINAL_TEXT[item.original] || null,
                         ]}
                         actions={pills}
                     />

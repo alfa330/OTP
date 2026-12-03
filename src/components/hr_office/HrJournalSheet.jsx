@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-    Building2, CalendarClock, ChevronRight, CircleCheck, FileDown, FileSpreadsheet, FileText, History, Lock, LockOpen,
-    MessageSquareText, Receipt, Search, Table2, TriangleAlert, UserPen, UserPlus,
+    Building2, CalendarClock, ChevronRight, CircleCheck, FileCheck2, FileDown, FileSpreadsheet, FileText, History, Lock,
+    LockOpen, MessageSquareText, Receipt, Search, Table2, TriangleAlert, UserPen, UserPlus,
 } from 'lucide-react';
 import { IosModal, IosPager, IosSegmented, iosCard } from '../ui/ios';
 import { PAGE_SIZE, pagerProps } from './hrUi';
@@ -44,6 +44,8 @@ const ACTIONS = {
     act: { icon: Receipt, tone: 'bg-emerald-50 text-emerald-600' },
     // Выгрузки Excel: «Список по компаниям» в «Приеме», табель месяца.
     export: { icon: FileSpreadsheet, tone: 'bg-sky-50 text-sky-600' },
+    // Оригинал заявления на Б/С получен или отметка снята (порядок HR, 03.12.2026).
+    original: { icon: FileCheck2, tone: 'bg-emerald-50 text-emerald-600' },
 };
 const OTHER = { icon: History, tone: 'bg-slate-100 text-slate-500' };
 

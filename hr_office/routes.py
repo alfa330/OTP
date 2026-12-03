@@ -23,6 +23,8 @@
     GET    /timesheet/export              Excel
     POST   /timesheet/close               закрыть месяц {month, project}
     DELETE /timesheet/close               открыть заново (?month&project)
+    GET    /originals                     Б/С и приостановления, которые ждут оригинала заявления
+    POST   /originals/<period_id>         отметка «Оригинал получен» {received: true|false}
     GET    /acts/people                   «АВР»: страница людей охвата, отделы и выборка всех (?q&project&department_id&offset&limit)
     POST   /acts/export                   собрать АВР {period_from, period_to, act_date, items}
     POST   /import/preview                таблица HR → сверка с iCORE: что поменяется (multipart file, project)
@@ -489,11 +491,48 @@ def build_hr_office_blueprint(*, db, require_api_key, build_cors_preflight_respo
         if not model.get('facts_ok') or model.get('pending_days'):
             raise HrError('«Отметки» за месяц собраны не полностью — закрыть табель можно, когда они соберутся',
                           status=409, code='HR_TIMESHEET_FACTS_INCOMPLETE')
+        # Дни Б/С без оригинала заявления пустые — в бухгалтерию табель с ними не уходит: кадровик
+        # отмечает «Оригинал получен» или сам ставит значение дня (порядок HR, 03.12.2026).
+        waiting = timesheet.unresolved_originals(model)
+        if waiting:
+            raise HrError(service.originals_block_text(waiting), status=409, code='HR_TIMESHEET_ORIGINALS')
         with db._get_cursor() as cursor:
             queries.save_closure(cursor, project, bounds[0], timesheet.model_json(model), ctx['user_id'])
             queries.audit(cursor, section='timesheet', action='close', actor_id=ctx['user_id'],
                           summary=f'Табель «{project}», {rules.month_title(bounds[0]).lower()}: закрыт')
         return jsonify({'ok': True}), 200
+
+    # ── Оригиналы заявлений на Б/С и приостановление ────────────────────────
+    # Порядок HR (03.12.2026): заявление сотрудник пишет от руки на листе А4 и несёт в отдел
+    # кадров; «А» в табеле встаёт только после отметки кадровика «Оригинал получен».
+
+    @route('/originals')
+    def hr_originals(*, ctx, today):
+        service.require(ctx, 'timesheet')
+        with db._get_cursor() as cursor:
+            items = queries.waiting_originals(cursor)
+            requests = queries.leave_request_numbers(cursor, [item['period_id'] for item in items])
+        return jsonify({'items': [service.original_item(item, requests) for item in items]}), 200
+
+    @route('/originals/<int:period_id>', methods=('POST',))
+    def hr_original_mark(period_id, *, ctx, today):
+        service.require(ctx, 'timesheet')
+        received = _body().get('received', True) is not False
+        with db._get_cursor() as cursor:
+            period = queries.lock_original_period(cursor, period_id)
+            if not period or period['code'] != 'bs' or not period['needs_original']:
+                raise HrError('Этому периоду оригинал заявления не нужен — обновите табель', status=404,
+                              code='HR_ORIGINAL_NOT_FOUND')
+            if (period['received_at'] is not None) == received:
+                return jsonify({'ok': True, 'changed': False}), 200
+            queries.set_original_received(cursor, period_id, received, ctx['user_id'])
+            person = queries.get_person(cursor, period['user_id']) or {}
+            kind = rules.clean_employment_type(person.get('contract_employment_type') or person.get('employment_type'))
+            queries.audit(cursor, section='timesheet', action='original', user_id=period['user_id'],
+                          actor_id=ctx['user_id'],
+                          summary=journal.original_summary(rules.status_label('bs', kind), period['start'],
+                                                           period['end'], received))
+        return jsonify({'ok': True, 'changed': True}), 200
 
     # ── АВР ─────────────────────────────────────────────────────────────────
 

@@ -116,6 +116,14 @@ def status_summary(status, kind, start=None, end=None, closed_on=None, removed=F
     return f'Статус «{label}»'
 
 
+def original_summary(label, start, end, received):
+    """«Оригинал заявления получен: «Приостановление договора» 10.12.2026 – 12.12.2026»."""
+    period = rules.date_dots(start) if not end or start == end else f'{rules.date_dots(start)} – {rules.date_dots(end)}'
+    if received:
+        return f'Оригинал заявления получен: «{label}» {period}'
+    return f'Отметка об оригинале заявления снята: «{label}» {period}'
+
+
 def cell_summary(day, field, old, new, computed=None, reset=False):
     where = rules.date_dots(day) + (', под ячейкой' if field == 'minutes' else '')
     before = old if old not in (None, '') else (computed if computed not in (None, '') else '·')

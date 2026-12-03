@@ -1510,9 +1510,15 @@ class SchedulesMixin:
         period_id, operator_id, status_code, start_date_value, end_date_value, dismissal_reason, comment = row[:7]
         is_blacklist = bool(row[7]) if len(row) > 7 else False
         exclude_from_tenure = bool(row[8]) if len(row) > 8 else False
+        # Б/С ждёт бумажного оригинала в отделе кадров: только что поставленный период
+        # (ответ сохранения) — заявка пишет сотруднику, что заявление нужно отнести.
+        waits_original = False
+        if len(row) > 9 and row[9]:
+            waits_original = len(row) <= 10 or row[10] is None
         meta = SCHEDULE_SPECIAL_STATUS_META.get(status_code, {})
         return {
             'excludeFromTenure': exclude_from_tenure,
+            'waitsOriginal': waits_original,
             'id': int(period_id),
             'operatorId': int(operator_id),
             'statusCode': status_code,
@@ -2932,11 +2938,13 @@ class SchedulesMixin:
         dismissal_reason=None,
         is_blacklist=False,
         comment=None,
-        created_by=None
+        created_by=None,
+        needs_original=None
     ):
         """
         Сохранить период специального статуса оператора.
         Новая запись замещает пересекающиеся периоды (с обрезкой/разделением при необходимости).
+        needs_original — см. _save_schedule_status_period_tx (Б/С ждёт оригинала заявления).
         """
         with self._get_cursor() as cursor:
             return self._save_schedule_status_period_tx(
@@ -2948,7 +2956,8 @@ class SchedulesMixin:
                 dismissal_reason=dismissal_reason,
                 is_blacklist=is_blacklist,
                 comment=comment,
-                created_by=created_by
+                created_by=created_by,
+                needs_original=needs_original
             )
 
     def _save_schedule_status_period_tx(
@@ -2962,7 +2971,9 @@ class SchedulesMixin:
         is_blacklist=False,
         comment=None,
         created_by=None,
-        exclude_from_tenure=False
+        exclude_from_tenure=False,
+        needs_original=None,
+        original_received=None
     ):
         """То же, что save_schedule_status_period, но в транзакции вызывающего.
 
@@ -2972,6 +2983,15 @@ class SchedulesMixin:
 
         exclude_from_tenure — период не идёт в стаж (длительный Б/С, п. 8 ТЗ).
         При разрезании пересекающегося периода его остатки флаг сохраняют.
+
+        needs_original — Б/С ждёт бумажного оригинала заявления в отделе кадров (порядок
+        HR, 03.12.2026): до отметки кадровика «Оригинал получен» табель «Кадров» не ставит
+        за эти дни «А». None — решает вид: Б/С ждёт оригинала; отдел кадров передаёт
+        False — бумага уже у него. original_received — (когда, кто) от заменяемого периода
+        того же вида, чтобы правка дат не теряла уже полученный оригинал. Без него состояние
+        бумаги берётся у перекрытого Б/С, если его даты целиком покрывают новые (пересохранение
+        карточки, правка комментария): не ждал оригинала — не ждёт, получен — получен. У
+        остатков разрезанного периода всё это сохраняется, как и exclude_from_tenure.
         """
         operator_id = int(operator_id)
         status_code_norm = self._normalize_schedule_status_code(status_code)
@@ -3005,12 +3025,16 @@ class SchedulesMixin:
             is_blacklist_norm = False
 
         created_by_id = int(created_by) if created_by is not None else None
+        needs_original_norm = status_code_norm == 'bs' and (needs_original is None or bool(needs_original))
+        received_at, received_by = (
+            tuple(original_received) if needs_original_norm and original_received else (None, None))
         infinite_date = date(9999, 12, 31)
         new_end_cmp = end_date_obj or infinite_date
 
         cursor.execute("""
             SELECT id, status_code, start_date, end_date, dismissal_reason, comment, created_by, COALESCE(is_blacklist, FALSE),
-                   COALESCE(exclude_from_tenure, FALSE)
+                   COALESCE(exclude_from_tenure, FALSE), COALESCE(needs_original, FALSE),
+                   original_received_at, original_received_by
             FROM operator_schedule_status_periods
             WHERE operator_id = %s
               AND start_date <= %s
@@ -3036,9 +3060,23 @@ class SchedulesMixin:
                 existing_comment,
                 existing_created_by,
                 existing_is_blacklist,
-                existing_exclude_from_tenure
+                existing_exclude_from_tenure,
+                existing_needs_original,
+                existing_received_at,
+                existing_received_by
             ) = row
             existing_end_cmp = existing_end or infinite_date
+            # Новые даты целиком внутри прежнего Б/С — это пересохранение, а не новое
+            # заявление: карточка «Сотрудники» шлёт период заново при каждом сохранении,
+            # СВ правит комментарий. Состояние бумаги наследуется: Б/С от отдела кадров
+            # или старше правила оригинала не ждёт, полученный оригинал не теряется.
+            # Дни сверх прежнего периода (продлили) ждут нового заявления.
+            if (needs_original_norm and received_at is None and existing_status_code == 'bs'
+                    and existing_start <= start_date_obj and existing_end_cmp >= new_end_cmp):
+                if not existing_needs_original:
+                    needs_original_norm = False
+                elif existing_received_at is not None:
+                    received_at, received_by = existing_received_at, existing_received_by
 
             left_exists = existing_start < start_date_obj
             right_exists = (end_date_obj is not None) and (existing_end_cmp > end_date_obj)
@@ -3057,9 +3095,10 @@ class SchedulesMixin:
                     INSERT INTO operator_schedule_status_periods (
                         operator_id, status_code, start_date, end_date,
                         dismissal_reason, is_blacklist, comment, created_by, exclude_from_tenure,
+                        needs_original, original_received_at, original_received_by,
                         created_at, updated_at
                     )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                 """, (
                     operator_id,
                     existing_status_code,
@@ -3069,7 +3108,10 @@ class SchedulesMixin:
                     bool(existing_is_blacklist),
                     existing_comment,
                     existing_created_by,
-                    bool(existing_exclude_from_tenure)
+                    bool(existing_exclude_from_tenure),
+                    bool(existing_needs_original),
+                    existing_received_at,
+                    existing_received_by
                 ))
                 continue
 
@@ -3100,11 +3142,12 @@ class SchedulesMixin:
             INSERT INTO operator_schedule_status_periods (
                 operator_id, status_code, start_date, end_date,
                 dismissal_reason, is_blacklist, comment, created_by, exclude_from_tenure,
+                needs_original, original_received_at, original_received_by,
                 created_at, updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
             RETURNING id, operator_id, status_code, start_date, end_date, dismissal_reason, comment, is_blacklist,
-                      exclude_from_tenure
+                      exclude_from_tenure, needs_original, original_received_at
         """, (
             operator_id,
             status_code_norm,
@@ -3114,7 +3157,10 @@ class SchedulesMixin:
             is_blacklist_norm,
             comment_norm,
             created_by_id,
-            bool(exclude_from_tenure)
+            bool(exclude_from_tenure),
+            needs_original_norm,
+            received_at,
+            received_by
         ))
         saved_row = cursor.fetchone()
         # В истории графика отпуск/больничный/увольнение виден как снятие смен:

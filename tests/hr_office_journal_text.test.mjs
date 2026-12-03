@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { dayTitle, plural, timeOf } from '../src/components/hr_office/hrOffice.js';
+import { dayTitle, periodText, plural, timeOf } from '../src/components/hr_office/hrOffice.js';
 
 const PEOPLE_GEN = ['сотрудника', 'сотрудников', 'сотрудников'];
 const FIELDS = ['поле', 'поля', 'полей'];
@@ -33,4 +33,12 @@ test('день в журнале: сегодня, вчера, дата, друг
 test('время записи — из строки по Алматы, без пересчёта поясом браузера', () => {
     assert.equal(timeOf('2026-11-10T15:42:10.793076'), '15:42');
     assert.equal(timeOf('2026-11-10'), '');
+});
+
+test('период Б/С коротко: день, внутри месяца, через месяц, через год', () => {
+    assert.equal(periodText('2026-12-10', '2026-12-10'), '10.12.2026');
+    assert.equal(periodText('2026-12-10', null), '10.12.2026');
+    assert.equal(periodText('2026-12-08', '2026-12-10'), '08–10.12.2026');
+    assert.equal(periodText('2026-11-24', '2026-12-02'), '24.11–02.12.2026');
+    assert.equal(periodText('2026-12-28', '2027-01-03'), '28.12.2026 – 03.01.2027');
 });

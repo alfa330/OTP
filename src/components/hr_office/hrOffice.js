@@ -56,6 +56,18 @@ export function dateText(iso) {
     return day && mon && year ? `${day}.${mon}.${year}` : String(iso);
 }
 
+/* Период коротко: «10.12.2026», «08–10.12.2026», «24.11–02.12.2026», через год — обе даты целиком.
+   Запись «08.12.2026 – 10.12.2026» в узком окне ячейки рвалась посреди периода. */
+export function periodText(start, end) {
+    const from = dateText(start);
+    if (!end || end === start) return from;
+    const to = dateText(end);
+    const [fromDay, fromMonth, fromYear] = from.split('.');
+    const [, toMonth, toYear] = to.split('.');
+    if (fromYear !== toYear) return `${from} – ${to}`;
+    return fromMonth === toMonth ? `${fromDay}–${to}` : `${fromDay}.${fromMonth}–${to}`;
+}
+
 export function moneyText(value) {
     if (value === null || value === undefined || value === '') return '';
     const number = Number(value);

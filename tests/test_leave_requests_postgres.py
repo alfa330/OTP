@@ -45,7 +45,9 @@ BASE_DDL = '''
     CREATE TABLE operator_schedule_status_periods (
         id serial PRIMARY KEY, operator_id integer NOT NULL, status_code text NOT NULL,
         start_date date NOT NULL, end_date date, comment text, created_by integer,
-        exclude_from_tenure boolean NOT NULL DEFAULT FALSE);
+        exclude_from_tenure boolean NOT NULL DEFAULT FALSE,
+        needs_original boolean NOT NULL DEFAULT FALSE, original_received_at timestamp,
+        original_received_by integer);
     INSERT INTO departments (id, code, name, head_user_id) VALUES
         (1, 'szov', 'СЗоВ', 100), (2, 'op', 'Отдел продаж', 200);
     INSERT INTO directions (id, name) VALUES (7, 'Линия водителей');

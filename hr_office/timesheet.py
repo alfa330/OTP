@@ -3,7 +3,9 @@
 
 Ячейка дня — по ТЗ п. 8: «Работает» → плановые часы дня, выходной/праздник → «В»,
 периоды графика → «О» (отпуск), «А» (без содержания / приостановление), «Б»
-(больничный). План считается здесь, а не берётся из кэша «Отметок» (разбор
+(больничный). Б/С, поставленный не отделом кадров, ждёт бумажного оригинала заявления
+(порядок HR, 03.12.2026): пока кадровик не отметит «Оригинал получен», день пустой и
+помечен — ни «А», ни часов, — а закрыть месяц с такими днями нельзя. План считается здесь, а не берётся из кэша «Отметок» (разбор
 10.11.2026: в кэше нет будущих дней и планового обеда):
 
   1. смены «Графиков работы» iCore — у кого они есть в месяце;
@@ -180,7 +182,7 @@ def person_plan(person, days, holidays, shift_rows, day_offs, facts, fact_until,
     def excused(day):
         # Отпуск и до приема/после увольнения смен в «Отметках» нет, а «план дней»
         # у HR — норма месяца (образец: принятая 12.10 — план 21). Такие дни — по календарю.
-        return _period_on(periods, day) in rules.PERIOD_CODES or not_employed(day, hired, dismissals)
+        return _period_on(periods, day) in rules.EXCUSED_PERIODS or not_employed(day, hired, dismissals)
 
     plan = {}
     from_otmetki = set()
@@ -207,7 +209,7 @@ def dismissal_starts(person, periods):
     всегда; открытый — только у уволенного: у работающего он остался по ошибке (на проде у
     действующего СВ с весны висит открытое «Увольнение»), и пустой табель был бы неправдой."""
     fired = person.get('status') in ('fired', 'dismissal')
-    return [(start, end) for code, start, end in periods or ()
+    return [(start, end) for code, start, end, *_ in periods or ()
             if code == 'dismissal' and (end is not None or fired)]
 
 
@@ -219,19 +221,49 @@ def not_employed(day, hired, dismissals):
     return any(start < day and (end is None or day <= end) for start, end in dismissals)
 
 
-def _period_on(periods, day):
+def _period_at(periods, day):
+    """Период графика на день (позже начавшийся главнее) — кортеж целиком или None."""
     found = None
-    for code, start, end in periods or ():
+    for period in periods or ():
+        start, end = period[1], period[2]
         if start <= day and (end is None or end >= day):
             if found is None or start >= found[1]:
-                found = (code, start)
+                found = period
+    return found
+
+
+def _period_on(periods, day):
+    found = _period_at(periods, day)
     return found[0] if found else None
 
 
+def original_info(period, employment_type, names=None, requests=None):
+    """Сведения об оригинале заявления для окна ячейки: что за период, кто поставил, по какой
+    заявке, получен ли оригинал и кем."""
+    code, start, end, original = period[0], period[1], period[2], period[3]
+    names = names or {}
+    received_at = original.get('received_at')
+    created_at = original.get('created_at')
+    return {
+        'id': original['period_id'],
+        'wait': code == rules.ORIGINAL_WAIT,
+        'label': rules.status_label('bs', employment_type),
+        'start': start.isoformat(),
+        'end': end.isoformat() if end else None,
+        'by': names.get(original.get('created_by')) or '',
+        'at': created_at.isoformat() if hasattr(created_at, 'isoformat') else created_at,
+        'request_id': (requests or {}).get(original['period_id']),
+        'received_by': (names.get(original.get('received_by')) or '') if received_at else '',
+        'received_at': received_at.isoformat() if hasattr(received_at, 'isoformat') else received_at,
+    }
+
+
 def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_source, pattern, periods, facts,
-                     edits, note, editor_names=None):
+                     edits, note, editor_names=None, original_names=None, original_requests=None):
     hired = person.get('hire_date')
     dismissals = dismissal_starts(person, periods)
+    kind = rules.clean_employment_type(person.get('contract_employment_type') or person.get('employment_type'))
+    originals = {}
     cells = []
     over_total = 0
     for day in days:
@@ -241,11 +273,21 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
             # Выгрузка пишет поверх таких дней «Прием дд/мм/гггг» / «Увольнение …» — как табель HR.
             cell['out'] = 'hire' if hired and day < hired else 'dismissal'
         if employed and day <= until:
-            period = _period_on(periods, day)
+            found = _period_at(periods, day)
+            period = found[0] if found else None
             fact = facts.get(day)
             if period == 'dismissal':
                 period = None   # день увольнения — последний рабочий
-            if period in rules.PERIOD_CODES:
+            if found and len(found) > 3 and found[3]:
+                info = originals.get(found[3]['period_id'])
+                if info is None:
+                    info = original_info(found, kind, original_names, original_requests)
+                    originals[info['id']] = info
+                cell['original'] = {'id': info['id'], 'wait': info['wait']}
+            if period == rules.ORIGINAL_WAIT:
+                # Оригинала заявления ещё нет: ни «А», ни часов — кадровик решит, получив бумагу.
+                cell['cv'] = ''
+            elif period in rules.PERIOD_CODES:
                 cell['cv'] = rules.PERIOD_CODES[period]
             elif day in plan:
                 cell['cv'] = _hours_text(plan[day])
@@ -258,7 +300,7 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
                     cell['no_marks'] = True
             else:
                 cell['cv'] = rules.CODE_DAY_OFF
-            if fact and day <= fact_until and fact['over'] > 0 and period not in rules.PERIOD_CODES:
+            if fact and day <= fact_until and fact['over'] > 0 and period not in rules.EXCUSED_PERIODS:
                 over_total += int(fact['over'])
         edit = edits.get(day)
         cell['v'] = cell['cv']
@@ -312,7 +354,20 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
         'note': note if note is not None else '',
         'note_auto': '; '.join(auto_parts),
         'active': person.get('status') not in ('fired', 'dismissal'),
+        'originals': list(originals.values()),
     }
+
+
+def unresolved_originals(model):
+    """Имена тех, у кого в табеле есть дни Б/С без оригинала заявления и без ручного значения HR:
+    такой табель в бухгалтерию не уходит."""
+    names = []
+    for group in model.get('groups') or ():
+        for person in group.get('people') or ():
+            if any((cell.get('original') or {}).get('wait') and cell.get('v') in ('', None)
+                   for cell in person.get('cells') or ()):
+                names.append(person.get('name') or '')
+    return names
 
 
 def _contract_label(person, companies_by_id, company_index):
@@ -355,6 +410,11 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
         cards = queries.roster_cards(cursor)
         links = queries.manual_links(cursor)
         editor_names = queries.user_names(cursor, {edit.get('edited_by') for edit in edits.values()})
+        # Б/С, которым нужен оригинал заявления: кто поставил и отметил, номер заявки — для окна ячейки.
+        originals = [period[3] for rows in periods.values() for period in rows if len(period) > 3]
+        original_names = queries.user_names(cursor, {value for original in originals
+                                                     for value in (original['created_by'], original['received_by'])})
+        original_requests = queries.leave_request_numbers(cursor, [original['period_id'] for original in originals])
     # Сбор дней «Отметок» ходит в Workpace/Clockster и бывает долгим — без открытого курсора:
     # иначе слот пула занят на всё время сборки (так же устроен табель фронт-офисов).
     rows, pending, facts_ok = [], [], True
@@ -399,7 +459,8 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
         person_edits = {day: edit for (uid, day), edit in edits.items() if uid == user_id}
         row = build_person_row(person, days, holidays=holidays, until=until, fact_until=fact_until, plan=plan,
                                plan_source=source, pattern=pattern, periods=periods.get(user_id, ()),
-                               facts=facts, edits=person_edits, note=notes.get(user_id), editor_names=editor_names)
+                               facts=facts, edits=person_edits, note=notes.get(user_id), editor_names=editor_names,
+                               original_names=original_names, original_requests=original_requests)
         groups[person['group_value']].append(row)
 
     ordered = []

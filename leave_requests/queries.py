@@ -298,6 +298,17 @@ def journal_requests(cursor, *, operator_ids, start, end, kind=None, statuses=No
     )
 
 
+def original_states(cursor, period_ids):
+    """{период графика: 'wait' | 'received'} — у Б/С, которому нужен бумажный оригинал заявления."""
+    ids = sorted({int(value) for value in period_ids or () if value})
+    if not ids:
+        return {}
+    cursor.execute(
+        "SELECT id, original_received_at IS NOT NULL FROM operator_schedule_status_periods "
+        "WHERE id = ANY(%s) AND needs_original", (ids,))
+    return {int(row[0]): ('received' if row[1] else 'wait') for row in cursor.fetchall()}
+
+
 def fetch_request(cursor, request_id, today=None):
     found = fetch_requests(cursor, 'r.id = %(id)s', {'id': int(request_id), 'today': today or date.today()},
                            limit=1)

@@ -39,6 +39,34 @@ def capabilities(ctx):
             'settings': hr}
 
 
+def original_item(row, requests=None):
+    """Строка списка «Ждут оригинала»: кто, что, какие дни, кто поставил и по какой заявке."""
+    kind = rules.clean_employment_type(row.get('employment_type'))
+    start, end = row['start'], row['end']
+    created_at = row.get('created_at')
+    return {
+        'period_id': int(row['period_id']),
+        'user_id': int(row['user_id']),
+        'name': row.get('name') or '',
+        'department': row.get('department_name') or '',
+        'label': rules.status_label('bs', kind),
+        'start': start.isoformat(),
+        'end': end.isoformat() if end else None,
+        'days': (end - start).days + 1 if end else None,
+        'by': row.get('created_by_name') or '',
+        'at': created_at.isoformat() if hasattr(created_at, 'isoformat') else created_at,
+        'request_id': (requests or {}).get(int(row['period_id'])),
+        'fired': row.get('status') in ('fired', 'dismissal'),
+    }
+
+
+def originals_block_text(names):
+    """Почему табель не закрывается: дни Б/С без оригинала заявления — у кого."""
+    shown = ', '.join(names[:3]) + (f' и ещё {len(names) - 3}' if len(names) > 3 else '')
+    return (f'Дни Б/С без оригинала заявления: {shown}. Отметьте «Оригинал получен» '
+            f'или поставьте значение этих дней вручную — тогда табель закроется')
+
+
 def require(ctx, capability):
     if not capabilities(ctx).get(capability):
         raise HrError('Этот раздел вам не открыт', status=403, code='HR_FORBIDDEN')
@@ -905,14 +933,16 @@ def change_status(cursor, db, ctx, user_id, payload, today):
         except (TypeError, ValueError):
             raise HrError('Период указан неверно', code='HR_STATUS_BAD_PERIOD') from None
         cursor.execute(
-            "SELECT id, lower(status_code), start_date, end_date, comment, COALESCE(exclude_from_tenure, FALSE) "
+            "SELECT id, lower(status_code), start_date, end_date, comment, COALESCE(exclude_from_tenure, FALSE), "
+            "COALESCE(needs_original, FALSE), original_received_at, original_received_by "
             "FROM operator_schedule_status_periods WHERE id = %s AND operator_id = %s FOR UPDATE",
             (period_id, int(user_id)))
         row = cursor.fetchone()
         if not row:
             raise HrError('Период не найден — обновите карточку', status=404, code='HR_STATUS_NO_PERIOD')
         period = {'id': row[0], 'code': row[1], 'start': row[2], 'end': row[3], 'comment': row[4],
-                  'exclude_from_tenure': bool(row[5])}
+                  'exclude_from_tenure': bool(row[5]), 'needs_original': bool(row[6]),
+                  'original_received': (row[7], row[8]) if row[7] is not None else None}
         if period['code'] not in rules.PERIOD_STATUSES:
             raise HrError('Увольнение меняется в «Учете сотрудников»', status=409, code='HR_STATUS_DISMISSAL')
     yesterday = today - timedelta(days=1)
@@ -957,11 +987,16 @@ def change_status(cursor, db, ctx, user_id, payload, today):
     same_kind = bool(period and period['code'] == status)
     if period:
         cursor.execute("DELETE FROM operator_schedule_status_periods WHERE id = %s", (period['id'],))
+    # Оригинал заявления на Б/С: правка дат того же статуса его состояние не меняет (ждал —
+    # ждёт, получен — получен); новый Б/С от кадровика — бумага уже у него, от суперадмина —
+    # ждёт, как у СВ и глав (порядок HR, 03.12.2026).
     try:
         db._save_schedule_status_period_tx(
             cursor, int(user_id), status, start, end_date=end,
             comment=period['comment'] if same_kind else None, created_by=ctx['user_id'],
-            exclude_from_tenure=period['exclude_from_tenure'] if same_kind else False)
+            exclude_from_tenure=period['exclude_from_tenure'] if same_kind else False,
+            needs_original=period['needs_original'] if same_kind else not ctx.get('is_hr'),
+            original_received=period['original_received'] if same_kind else None)
     except ValueError as exc:
         raise HrError(str(exc), code='HR_STATUS_REJECTED', status=409) from None
     note(journal.status_summary(status, kind, start, end))

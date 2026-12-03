@@ -1,13 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronLeft, ChevronRight, Download, History, Loader2, Lock, MoreHorizontal, Printer, Unlock } from 'lucide-react';
+import { ChevronLeft, ChevronRight, Download, History, Hourglass, Loader2, Lock, MoreHorizontal, Printer, Unlock } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
 import { IosMenu, IosModal, IosPager, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
-import { blobErrorText, cellTone, dateText, errorText, monthBounds, monthLabel, shiftMonth, todayIso } from './hrOffice';
-import { CELL_TONE, Empty, FIELD, Loading, PAGE_SIZE, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY, pagerProps, useNarrowScreen, useReloadOnRules, useSheetState } from './hrUi';
+import { blobErrorText, cellTone, dateText, errorText, monthBounds, monthLabel, periodText, shiftMonth, todayIso } from './hrOffice';
+import { CELL_TONE, Empty, FIELD, Loading, OriginalSource, OriginalWaitMark, PAGE_SIZE, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY, pagerProps, useNarrowScreen, useReloadOnRules, useSheetState } from './hrUi';
 import { PersonMonthSheet, TimesheetPhoneList } from './HrTimesheetPhone';
 import HrJournalSheet from './HrJournalSheet';
+import HrOriginalsSheet from './HrOriginalsSheet';
 
 /*
  * Табель учёта рабочего времени (ТЗ п. 6–10). Ячейка — как в табеле HR: часы по графику
@@ -99,8 +100,53 @@ thead{display:table-header-group}tr{page-break-inside:avoid}</style></head><body
     return true;
 }
 
+/* Б/С этого дня, которому нужен бумажный оригинал заявления (порядок HR, 03.12.2026): ждёт — кнопка
+   «Оригинал получен», и за дни периода встанет «А»; получен — кто отметил и «Снять отметку» на случай ошибки. */
+function OriginalBox({ api, toast, original, onDone }) {
+    const [busy, setBusy] = useState(false);
+    const send = async (received) => {
+        setBusy(true);
+        try {
+            await api.post(`/originals/${original.id}`, { received });
+            onDone();
+        } catch (requestError) {
+            toast?.(errorText(requestError, 'Не получилось'), 'error');
+            setBusy(false);
+        }
+    };
+    const title = `${original.label} · ${periodText(original.start, original.end)}`;
+    if (original.wait) {
+        return (
+            <div className="rounded-xl bg-amber-50/70 px-3.5 py-3 ring-1 ring-amber-100">
+                <div className="text-[13px] font-semibold tabular-nums text-slate-800">{title}</div>
+                <div className="mt-0.5 text-[12.5px] leading-snug text-slate-600">
+                    Ждёт оригинала заявления. Отметьте его полученным — за эти дни встанет «А».
+                </div>
+                <OriginalSource item={original} className="mt-0.5 text-[12px] text-slate-500" />
+                <button type="button" className={`${iosBtnPrimary} mt-2.5 w-full`} disabled={busy} onClick={() => send(true)}>
+                    {busy && <Loader2 size={14} className="animate-spin" />} Оригинал получен
+                </button>
+            </div>
+        );
+    }
+    return (
+        /* Столбиком, как и «ждёт»: кнопка справа зажимала текст — ФИО рвалось на три строки. */
+        <div className="rounded-xl bg-slate-50 px-3.5 pb-1.5 pt-3 ring-1 ring-slate-100">
+            <div className="text-[13px] font-medium tabular-nums text-slate-700">{title}</div>
+            <div className="mt-0.5 text-[12px] text-slate-500">
+                Оригинал получен{original.received_by ? `: ${original.received_by}` : ''}
+                {original.received_at && <span className="whitespace-nowrap"> · {dateText(original.received_at)}</span>}
+            </div>
+            <button type="button" className={`${iosBtnGhost} -mx-3 mt-0.5`} disabled={busy} onClick={() => send(false)}>
+                {busy && <Loader2 size={14} className="animate-spin" />} Снять отметку
+            </button>
+        </div>
+    );
+}
+
 function CellEditor({ open = true, api, toast, target, onClose, onSaved }) {
     const { person, day, cell, month } = target;
+    const original = cell.original ? (person.originals || []).find((item) => item.id === cell.original.id) : null;
     const [value, setValue] = useState(cell.v ?? '');
     const [minutes, setMinutes] = useState(cell.m === null || cell.m === undefined ? '' : String(cell.m));
     const [busy, setBusy] = useState(false);
@@ -148,6 +194,7 @@ function CellEditor({ open = true, api, toast, target, onClose, onSaved }) {
                       </div>
                   )}>
             <div className="space-y-3">
+                {original && <OriginalBox api={api} toast={toast} original={original} onDone={onSaved} />}
                 <div className="space-y-1">
                     <div className="px-1 text-[12px] font-medium text-slate-500">Значение дня</div>
                     <div className="flex gap-1.5">
@@ -222,7 +269,15 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
     const [confirmClose, setConfirmClose] = useState(false);
     const [journal, keptJournal, openJournal, closeJournal, , journalToken] = useSheetState(false);
     const [monthPersonId, keptMonthPerson, openMonthPerson, closeMonthPerson, , monthToken] = useSheetState(null);
+    const [originalsOpen, keptOriginals, openOriginals, closeOriginals, , originalsToken] = useSheetState(false);
     const narrow = useNarrowScreen();
+    /* Б/С и приостановления без оригинала заявления — по всей компании, не только этот месяц: кнопка
+       со счётчиком видна, пока такие есть (порядок HR, 03.12.2026). */
+    const [originals, setOriginals] = useState([]);
+    const loadOriginals = useCallback(() => {
+        api.get('/originals').then(({ data }) => setOriginals(data?.items || [])).catch(() => {});
+    }, [api]);
+    useEffect(() => { loadOriginals(); }, [loadOriginals]);
 
     const params = useMemo(() => ({ month, project, ...(until ? { until } : {}) }), [month, project, until]);
     // Ответ применяется, только если он на последний запрос: быстрое листание месяцев иначе
@@ -305,6 +360,7 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
     const projectOptions = (boot.projects || []).map((item) => ({ value: item, label: item }));
     const peopleOptions = everyone.map((person) => ({ value: person.user_id, label: person.name, meta: person.job_title }));
     const legend = (boot.legend || []).map((item) => `${item.code} — ${item.text}`).join('\n')
+        + '\nПесочные часы — Б/С или приостановление ждёт оригинала заявления: «А» встанет, когда HR отметит «Оригинал получен».'
         + '\nПод ячейкой — минуты опоздания по «Отметкам». Точка — ручная правка HR; янтарная — в «Отметках» нет отметок.';
 
     const printNow = () => {
@@ -313,7 +369,10 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
     const closeOrReopen = () => (closed ? toggleClose() : setConfirmClose(true));
     /* Телефон: печать, журнал, Excel и закрытие месяца — одним меню «Действия», а не четырьмя рядами кнопок. */
     const actions = [
-        model && { key: 'print', label: 'Печать', icon: Printer, onSelect: printNow },
+        originals.length > 0 && {
+            key: 'originals', label: `Ждут оригинала · ${originals.length}`, icon: Hourglass, onSelect: () => openOriginals(true),
+        },
+        model && { key: 'print', label: 'Печать', icon: Printer, onSelect: printNow, separatorBefore: originals.length > 0 },
         { key: 'journal', label: 'Журнал', icon: History, onSelect: () => openJournal(true) },
         model && busy !== 'excel' && { key: 'excel', label: 'Excel', icon: Download, onSelect: exportExcel },
         model && !stale && !chosen.length && busy !== 'close' && {
@@ -367,6 +426,11 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                     </div>
                 </div>
                 <div className="ml-auto hidden flex-wrap gap-2 sm:flex">
+                    {originals.length > 0 && (
+                        <button type="button" className={TOOLBAR_BTN} onClick={() => openOriginals(true)}>
+                            <Hourglass size={15} className="text-amber-600" /> Ждут оригинала · {originals.length}
+                        </button>
+                    )}
                     <button type="button" className={TOOLBAR_BTN} onClick={printNow} disabled={!model}>
                         <Printer size={15} /> Печать
                     </button>
@@ -466,7 +530,9 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                                                                         className={`flex h-full min-h-[40px] w-full flex-col items-center justify-center gap-0.5 leading-none ${clickable ? 'hover:bg-blue-50/60' : 'cursor-default'}`}>
                                                                     {cell.edited && <span className="absolute left-1 top-1 h-1.5 w-1.5 rounded-full bg-blue-500" />}
                                                                     {cell.no_marks && !cell.edited && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-400" title="Нет отметок в «Отметках»" />}
-                                                                    <span className={CELL_TONE[tone]}>{cell.v || '·'}</span>
+                                                                    {cell.original?.wait && !cell.v
+                                                                        ? <OriginalWaitMark />
+                                                                        : <span className={CELL_TONE[tone]}>{cell.v || '·'}</span>}
                                                                     {cell.m !== null && cell.m !== undefined && cell.m !== '' && (
                                                                         <span className={`text-[10.5px] tabular-nums ${typeof cell.m === 'number' && cell.m < 0 ? 'text-rose-500' : 'text-slate-500'}`}>{cell.m}</span>
                                                                     )}
@@ -513,7 +579,11 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
             )}
             {keptCell && (
                 <CellEditor key={cellToken} open={editCell === keptCell} api={api} toast={toast} target={keptCell} onClose={closeCell}
-                            onSaved={() => { closeCell(); load(); }} />
+                            onSaved={() => { closeCell(); load(); loadOriginals(); }} />
+            )}
+            {keptOriginals && (
+                <HrOriginalsSheet key={originalsToken} open={originalsOpen} api={api} toast={toast} items={originals}
+                                  onClose={closeOriginals} onChanged={() => { loadOriginals(); load(); }} />
             )}
             {keptNote && (
                 <NoteEditor key={noteToken} open={editNote === keptNote} api={api} toast={toast} target={keptNote} onClose={closeNote}

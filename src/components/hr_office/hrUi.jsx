@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Loader2 } from 'lucide-react';
+import { Hourglass, Loader2 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import { SCREEN_LEAVE_MS, WINDOW_LEAVE_MS } from '../ui/ios';
-import { errorText } from './hrOffice';
+import { dateText, errorText } from './hrOffice';
 
 /*
  * Списки страницами с сервера (владелец 12.11.2026: «сделать нормальную пагинацию») — как в «Учете
@@ -173,6 +173,30 @@ export const CELL_TONE = {
     sick: 'rounded-md bg-sky-50 px-1 text-[11px] font-semibold text-sky-700 ring-1 ring-sky-100',
     empty: 'text-[11px] text-slate-200',
 };
+
+/* День Б/С или приостановления без оригинала заявления (порядок HR, 03.12.2026): ни «А», ни часов —
+   песочные часы в пунктирной рамке цвета «А», пока кадровик не отметит «Оригинал получен». */
+export function OriginalWaitMark() {
+    return (
+        <span className="inline-flex h-[18px] items-center rounded-md border border-dashed border-amber-400 px-1 text-amber-600"
+              title="Ждёт оригинала заявления" aria-label="Ждёт оригинала заявления">
+            <Hourglass size={11} strokeWidth={2.2} />
+        </span>
+    );
+}
+
+/* Откуда период Б/С: заявка сотрудника или отметка в графике — кто и когда поставил. Дата в nowrap
+   вместе с «·»: при переносе она уходит на новую строку с последним словом имени, а не оставляет
+   точку висеть в конце строки. */
+export function OriginalSource({ item, className }) {
+    const who = item.by || 'не указано';
+    if (item.request_id) return <div className={className}>Заявка №{item.request_id} · утвердил(а) {who}</div>;
+    return (
+        <div className={className}>
+            Поставил(а) {who}{item.at && <span className="whitespace-nowrap"> · {dateText(item.at)}</span>}
+        </div>
+    );
+}
 
 export function Loading({ text = 'Загружаем…' }) {
     return (

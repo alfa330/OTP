@@ -238,17 +238,92 @@ def last_acts(cursor, user_ids):
 
 # ── Табель ──────────────────────────────────────────────────────────────────
 
+# created_at периода графика пишется CURRENT_TIMESTAMP в часовом поясе сессии (на проде — UTC):
+# без перевода запись после полуночи по Алматы показала бы вчерашнюю дату.
+_CREATED_AT_ALMATY = "(({alias}created_at AT TIME ZONE current_setting('TimeZone')) AT TIME ZONE 'Asia/Almaty')"
+
+
 def status_periods(cursor, user_ids, start, end):
+    """{сотрудник: [(код, начало, конец[, оригинал])]} — периоды графика, задевающие месяц.
+
+    Б/С, который ждёт бумажного оригинала заявления (порядок HR, 03.12.2026), приходит кодом
+    rules.ORIGINAL_WAIT; у Б/С с оригиналом код прежний. Четвёртым — сведения об оригинале
+    (только у периодов, которым он нужен): id, кто и когда поставил, кто и когда отметил."""
     if not user_ids:
         return {}
     cursor.execute(
-        "SELECT operator_id, lower(status_code), start_date, end_date FROM operator_schedule_status_periods "
+        "SELECT operator_id, lower(status_code), start_date, end_date, id, COALESCE(needs_original, FALSE), "
+        "original_received_at, original_received_by, created_by, " + _CREATED_AT_ALMATY.format(alias='') + " "
+        "FROM operator_schedule_status_periods "
         "WHERE operator_id = ANY(%s) AND start_date <= %s AND COALESCE(end_date, DATE '9999-12-31') >= %s "
         "ORDER BY operator_id, start_date, id", (list(user_ids), end, start))
     out = defaultdict(list)
-    for operator_id, code, period_start, period_end in cursor.fetchall():
-        out[int(operator_id)].append((code, period_start, period_end))
+    for (operator_id, code, period_start, period_end, period_id, needs_original, received_at, received_by,
+         created_by, created_at) in cursor.fetchall():
+        if code == 'bs' and needs_original:
+            original = {'period_id': int(period_id), 'received_at': received_at, 'received_by': received_by,
+                        'created_by': created_by, 'created_at': created_at}
+            out[int(operator_id)].append((rules.ORIGINAL_WAIT if received_at is None else code,
+                                          period_start, period_end, original))
+        else:
+            out[int(operator_id)].append((code, period_start, period_end))
     return dict(out)
+
+
+# ── Оригиналы заявлений на Б/С и приостановление ────────────────────────────
+
+def waiting_originals(cursor):
+    """Б/С и приостановления, которые ждут бумажного оригинала заявления, — все, с ранних дат."""
+    cursor.execute(
+        "SELECT p.id, p.operator_id, u.name, d.name, COALESCE(c.employment_type, u.employment_type), "
+        "       p.start_date, p.end_date, p.created_by, cb.name, " + _CREATED_AT_ALMATY.format(alias='p.') + ", "
+        "       lower(COALESCE(u.status, '')) "
+        "  FROM operator_schedule_status_periods p "
+        "  JOIN users u ON u.id = p.operator_id "
+        "  LEFT JOIN departments d ON d.id = u.department_id "
+        "  LEFT JOIN hr_contracts c ON c.user_id = u.id AND c.is_current "
+        "  LEFT JOIN users cb ON cb.id = p.created_by "
+        " WHERE p.needs_original AND p.original_received_at IS NULL AND lower(p.status_code) = 'bs' "
+        " ORDER BY p.start_date, u.name, p.id")
+    keys = ('period_id', 'user_id', 'name', 'department_name', 'employment_type', 'start', 'end', 'created_by',
+            'created_by_name', 'created_at', 'status')
+    return [dict(zip(keys, row)) for row in cursor.fetchall()]
+
+
+def leave_request_numbers(cursor, period_ids):
+    """{период: номер заявки}, по которой период встал в график (заявки на отпуск и Б/С, #358)."""
+    ids = sorted({int(value) for value in period_ids or () if value})
+    if not ids:
+        return {}
+    cursor.execute("SELECT to_regclass('leave_requests') IS NOT NULL")
+    if not cursor.fetchone()[0]:
+        return {}
+    cursor.execute("SELECT status_period_id, MAX(id) FROM leave_requests WHERE status_period_id = ANY(%s) "
+                   "GROUP BY status_period_id", (ids,))
+    return {int(row[0]): int(row[1]) for row in cursor.fetchall()}
+
+
+def lock_original_period(cursor, period_id):
+    cursor.execute(
+        "SELECT id, operator_id, lower(status_code), start_date, end_date, COALESCE(needs_original, FALSE), "
+        "original_received_at FROM operator_schedule_status_periods WHERE id = %s FOR UPDATE", (int(period_id),))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    keys = ('period_id', 'user_id', 'code', 'start', 'end', 'needs_original', 'received_at')
+    return dict(zip(keys, row))
+
+
+def set_original_received(cursor, period_id, received, actor_id):
+    """Отметка кадровика: оригинал заявления получен (или отметка снята). Это не правка графика —
+    updated_at периода не трогаем."""
+    if received:
+        cursor.execute("UPDATE operator_schedule_status_periods SET original_received_at = "
+                       "(now() AT TIME ZONE 'Asia/Almaty'), original_received_by = %s WHERE id = %s",
+                       (actor_id, int(period_id)))
+    else:
+        cursor.execute("UPDATE operator_schedule_status_periods SET original_received_at = NULL, "
+                       "original_received_by = NULL WHERE id = %s", (int(period_id),))
 
 
 def shifts(cursor, user_ids, start, end):

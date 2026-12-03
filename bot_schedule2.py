@@ -43395,7 +43395,10 @@ def save_work_schedule_status_period():
             dismissal_reason=dismissal_reason,
             is_blacklist=is_blacklist,
             comment=comment,
-            created_by=requester_id
+            created_by=requester_id,
+            # Б/С от СВ, главы или админа ждёт бумажного оригинала заявления в отделе
+            # кадров (порядок HR, 03.12.2026); кадровик ставит его сам — оригинал у него.
+            needs_original=not _is_employee_accounting_manager(requester_id)
         )
 
         operator_snapshot = None
@@ -55776,6 +55779,8 @@ def _leave_requests_apply_period(cursor, *, operator_id, kind, start, end, creat
         return db._save_schedule_status_period_tx(
             cursor, operator_id, kind, start, end_date=end, comment=comment,
             created_by=created_by, exclude_from_tenure=exclude_from_tenure,
+            # Утверждённый Б/С ждёт оригинала заявления в отделе кадров (порядок HR, 03.12.2026).
+            needs_original=not _is_employee_accounting_manager(created_by),
         )
     except ValueError as exc:
         # График отказал (например, ЧС-увольнение в эти даты) — это ответ

@@ -2,7 +2,7 @@
 
 ФИО в тестах выдуманы: таблицы HR с настоящими людьми в репозиторий не кладём."""
 import unittest
-from datetime import date
+from datetime import date, datetime
 from io import BytesIO
 from pathlib import Path
 
@@ -109,18 +109,18 @@ class ChangeStatusTests(unittest.TestCase):
     PERSON = {'user_id': 5, 'name': 'Тестов Тест', 'role': 'operator', 'department_id': 10,
               'employment_type': 'gph', 'contract_employment_type': 'gph'}
 
-    def run_change(self, payload, period_row):
+    def run_change(self, payload, period_row, viewer=None):
         cursor, db = FakeCursor(period_row), FakeDb()
         original = service.queries.get_person
         service.queries.get_person = lambda _cursor, _uid: dict(self.PERSON)
         try:
-            service.change_status(cursor, db, ctx(is_hr=True, user_id=1), 5, payload, self.TODAY)
+            service.change_status(cursor, db, viewer or ctx(is_hr=True, user_id=1), 5, payload, self.TODAY)
         finally:
             service.queries.get_person = original
         return cursor, db
 
     def test_working_closes_started_period_on_yesterday_keeping_the_record(self):
-        row = (7, 'bs', date(2026, 11, 1), date(2026, 11, 30), 'по заявке', True)
+        row = (7, 'bs', date(2026, 11, 1), date(2026, 11, 30), 'по заявке', True, False, None, None)
         cursor, db = self.run_change({'status': 'working', 'period_id': 7}, row)
         writes = [(sql, params) for sql, params in cursor.sql if sql.startswith(('UPDATE', 'DELETE'))]
         self.assertEqual(len(writes), 1)
@@ -133,12 +133,12 @@ class ChangeStatusTests(unittest.TestCase):
         self.assertIn('закончен 09.11.2026', journal_rows[0][3])
 
     def test_working_removes_future_period(self):
-        row = (7, 'annual_leave', date(2026, 11, 16), date(2026, 11, 20), None, False)
+        row = (7, 'annual_leave', date(2026, 11, 16), date(2026, 11, 20), None, False, False, None, None)
         cursor, _db = self.run_change({'status': 'working', 'period_id': 7}, row)
         self.assertTrue(any(sql.startswith('DELETE') for sql, _ in cursor.sql))
 
     def test_shortening_updates_dates_of_the_same_record(self):
-        row = (7, 'annual_leave', date(2026, 11, 5), date(2026, 11, 20), None, False)
+        row = (7, 'annual_leave', date(2026, 11, 5), date(2026, 11, 20), None, False, False, None, None)
         cursor, db = self.run_change({'status': 'annual_leave', 'period_id': 7, 'start': '2026-11-05',
                                       'end': '2026-11-15'}, row)
         self.assertTrue(any(sql.startswith('UPDATE operator_schedule_status_periods SET start_date') for sql, _ in cursor.sql))
@@ -146,15 +146,43 @@ class ChangeStatusTests(unittest.TestCase):
         self.assertEqual(db.saved, [])
 
     def test_extending_replaces_the_period_keeping_comment_and_tenure_flag(self):
-        row = (7, 'bs', date(2026, 11, 5), date(2026, 11, 20), 'длительный', True)
+        row = (7, 'bs', date(2026, 11, 5), date(2026, 11, 20), 'длительный', True, False, None, None)
         cursor, db = self.run_change({'status': 'bs', 'period_id': 7, 'start': '2026-11-05', 'end': '2026-12-20'}, row)
         self.assertTrue(any(sql.startswith('DELETE') for sql, _ in cursor.sql))
         self.assertEqual(db.saved[0][1], 'bs')
         self.assertEqual(db.saved[0][3]['comment'], 'длительный')
         self.assertTrue(db.saved[0][3]['exclude_from_tenure'])
 
+    # Оригинал заявления на Б/С (порядок HR, 03.12.2026): кадровик ставит Б/С, когда бумага уже
+    # у него; суперадмин в «Кадрах» — нет, его Б/С ждёт отметки, как Б/С от СВ и глав.
+    def test_new_bs_from_hr_does_not_wait_for_original(self):
+        _cursor, db = self.run_change({'status': 'bs', 'start': '2026-11-11', 'end': '2026-11-12'}, None)
+        self.assertIs(db.saved[0][3]['needs_original'], False)
+        self.assertIsNone(db.saved[0][3]['original_received'])
+
+    def test_new_bs_from_super_admin_waits_for_original(self):
+        _cursor, db = self.run_change({'status': 'bs', 'start': '2026-11-11', 'end': '2026-11-12'}, None,
+                                      viewer=ctx(is_super=True, user_id=1))
+        self.assertIs(db.saved[0][3]['needs_original'], True)
+
+    def test_editing_dates_keeps_original_state(self):
+        received = (datetime(2026, 11, 6, 10, 0), 9)
+        row = (7, 'bs', date(2026, 11, 5), date(2026, 11, 20), None, False, True) + received
+        _cursor, db = self.run_change({'status': 'bs', 'period_id': 7, 'start': '2026-11-05', 'end': '2026-12-20'}, row)
+        self.assertIs(db.saved[0][3]['needs_original'], True)
+        self.assertEqual(db.saved[0][3]['original_received'], received)
+        row = (7, 'bs', date(2026, 11, 5), date(2026, 11, 20), None, False, True, None, None)
+        _cursor, db = self.run_change({'status': 'bs', 'period_id': 7, 'start': '2026-11-05', 'end': '2026-12-20'}, row)
+        self.assertIs(db.saved[0][3]['needs_original'], True)
+        self.assertIsNone(db.saved[0][3]['original_received'])
+
+    def test_switching_kind_to_bs_by_hr_needs_no_original(self):
+        row = (7, 'annual_leave', date(2026, 11, 5), date(2026, 11, 20), None, False, False, None, None)
+        _cursor, db = self.run_change({'status': 'bs', 'period_id': 7, 'start': '2026-11-05', 'end': '2026-11-25'}, row)
+        self.assertIs(db.saved[0][3]['needs_original'], False)
+
     def test_dismissal_is_not_touched(self):
-        row = (7, 'dismissal', date(2026, 3, 1), None, 'причина', False)
+        row = (7, 'dismissal', date(2026, 3, 1), None, 'причина', False, False, None, None)
         with self.assertRaises(service.HrError) as caught:
             self.run_change({'status': 'working', 'period_id': 7}, row)
         self.assertEqual(caught.exception.status, 409)

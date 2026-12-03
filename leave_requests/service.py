@@ -129,10 +129,15 @@ def operator_payload(cursor, user, today):
         cursor, 'r.operator_id = %(operator_id)s', {'operator_id': int(user['id']), 'today': today},
         limit=100) if user else []
     events = queries.fetch_events(cursor, [raw['id'] for raw in raws])
+    # Утверждённый Б/С ждёт бумажного оригинала заявления в отделе кадров (порядок HR, 03.12.2026):
+    # оператор видит в заявке, что его нужно отнести, а после отметки кадровика — что он получен.
+    originals = queries.original_states(cursor, [
+        raw['status_period_id'] for raw in raws if raw['kind'] == 'bs' and raw['status'] == 'approved'])
     items = []
     attention = 0
     for raw in raws:
         item = queries.serialize_request(raw, events.get(int(raw['id']), []))
+        item['original'] = originals.get(raw.get('status_period_id')) if raw['kind'] == 'bs' else None
         item['actions'] = list(rules.operator_actions(raw['status']))
         item['unseen'] = raw['status'] in ('approved', 'rejected') and raw['operator_seen_at'] is None
         if raw['status'] == 'proposal' or item['unseen']:
@@ -501,7 +506,8 @@ def decide(cursor, deps, outbox, *, viewer, actor, request_id, data, in_scope, t
         _actor_event(cursor, locked['id'], actor, 'approved', 'approved', start=start, end=end, comment=comment)
         raw = queries.fetch_request(cursor, locked['id'], today)
         notify.on_decided(cursor, outbox, raw, approved=True, actor_id=viewer['user_id'], comment=comment,
-                          today=today, base_url=base_url)
+                          today=today, base_url=base_url,
+                          original_needed=bool((period or {}).get('waitsOriginal')))
 
     settings = _settings_map(cursor, [raw['department_id']])
     extra = _review_extra(viewer, raw, settings)

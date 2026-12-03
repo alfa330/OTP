@@ -115,6 +115,13 @@ CODE_UNPAID = 'А'
 CODE_SICK = 'Б'
 PERIOD_CODES = {'annual_leave': CODE_LEAVE, 'bs': CODE_UNPAID, 'unpaid_leave': CODE_UNPAID, 'sick_leave': CODE_SICK}
 ABSENCE_CODES = (CODE_LEAVE, CODE_UNPAID, CODE_SICK)
+# Б/С или приостановление, поставленное не отделом кадров, ждёт бумажного оригинала заявления
+# (порядок HR, 03.12.2026: сотрудник пишет его от руки на листе А4 и несёт в отдел кадров; табель
+# кадровик правит только после оригинала). Пока оригинала нет, день в табеле пустой — ни «А», ни
+# часов; «А» встаёт после отметки «Оригинал получен». Внутренний код периода, не обозначение.
+ORIGINAL_WAIT = 'bs_wait'
+# Дни, которые план считает по календарю, а не по «Отметкам», — отсутствие по статусу.
+EXCUSED_PERIODS = frozenset(PERIOD_CODES) | {ORIGINAL_WAIT}
 LETTER_CODES = (CODE_DAY_OFF,) + ABSENCE_CODES
 
 LEGEND = (

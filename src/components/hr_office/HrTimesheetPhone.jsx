@@ -2,7 +2,7 @@ import React from 'react';
 import { ChevronRight } from 'lucide-react';
 import { IosModal, iosCard } from '../ui/ios';
 import { cellTone } from './hrOffice';
-import { CELL_TONE, Empty } from './hrUi';
+import { CELL_TONE, Empty, OriginalWaitMark } from './hrUi';
 
 /*
  * Табель на телефоне (владелец 12.11.2026: «адаптив … и для телефона тоже»). Таблица на 31 день в
@@ -108,7 +108,14 @@ export function PersonMonthSheet({ open = true, model, person, editable, onClose
                                 <span className="min-w-0 grow basis-0">
                                     {cell.out && !cell.v
                                         ? <span className="text-[13px] text-slate-400">{cell.out === 'hire' ? 'до приема' : 'после увольнения'}</span>
-                                        : <span className={CELL_TONE[tone]}>{cell.v || '·'}</span>}
+                                        : cell.original?.wait && !cell.v
+                                            ? (
+                                                <span className="inline-flex items-center gap-1.5">
+                                                    <OriginalWaitMark />
+                                                    <span className="text-[12.5px] text-amber-700">ждёт оригинала</span>
+                                                </span>
+                                            )
+                                            : <span className={CELL_TONE[tone]}>{cell.v || '·'}</span>}
                                     {day.holiday && <span className="ml-2 text-[11.5px] text-rose-400">праздник</span>}
                                 </span>
                                 {minutes !== null && (

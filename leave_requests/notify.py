@@ -147,9 +147,16 @@ def on_proposal_answered(cursor, outbox, raw, *, accepted, proposer_id, actor_id
           request_id=raw['id'], base_url=base_url, exclude=(actor_id,))
 
 
-def on_decided(cursor, outbox, raw, *, approved, actor_id, comment, today, base_url):
+# Порядок HR (03.12.2026): Б/С учитывается в табеле только по бумажному оригиналу заявления.
+ORIGINAL_HINT = ('Напишите заявление от руки на листе А4, подпишите и отнесите в отдел кадров: '
+                 'без оригинала Б/С в табель не попадёт.')
+
+
+def on_decided(cursor, outbox, raw, *, approved, actor_id, comment, today, base_url, original_needed=False):
     if approved:
         text = '<b>Заявка утверждена</b>\n%s\nПериод уже стоит в графике.' % _esc(_summary(raw, today))
+        if original_needed:
+            text += '\n' + _esc(ORIGINAL_HINT)
     else:
         text = '<b>Заявка отклонена</b>\n%s%s' % (_esc(_summary(raw, today)), _comment_line(comment))
     _send(cursor, outbox, [raw['operator_id']], text,
