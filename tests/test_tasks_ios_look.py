@@ -197,7 +197,9 @@ class FiredPeopleTests(unittest.TestCase):
         """Статусы постановщика и первого исполнителя — в конце главного запроса
         (номера прежних колонок не сдвигаются), исполнителей — в их пакетном запросе."""
         listing = self.DB_TASKS[self.DB_TASKS.index('    def get_tasks_for_requester('):self.DB_TASKS.index('    def get_tasks_for_export(')]
-        self.assertIn('t.priority_score,\n                    creator.status, assignee.status, origin_user.status\n                FROM tasks t', listing)
+        # За ними — уровень заявки в IT (IC-4, 03.12.2026): тоже в конце, номера прежних не сдвигаются.
+        self.assertIn('t.priority_score,\n                    creator.status, assignee.status, origin_user.status,\n'
+                      '                    t.it_level\n                FROM tasks t', listing)
         creator = listing[listing.index('"creator": {'):]
         self.assertIn('"is_fired": self._task_person_is_fired(row[51])', creator[:400])
         assignee = listing[listing.index('"assignee": {'):]
@@ -248,7 +250,9 @@ class TaskCardTests(unittest.TestCase):
         self.assertIn('<span className={`tv-task-row-check is-${statusTone}`} aria-hidden="true">', DESKTOP_ROW)
         self.assertIn('{isDone && <Check', DESKTOP_ROW)
         self.assertIn("{task.tag && task.tag !== 'task' && <span", DESKTOP_ROW)
-        self.assertIn("{task?.priority && task.priority !== 'normal' && <span", DESKTOP_ROW)
+        # Метка срочности — priorityMarkOf: «Обычную» не пишет (у заявки в IT вместо неё уровень ТЗ).
+        self.assertIn("{priorityMark && (", DESKTOP_ROW)
+        self.assertIn("if (task?.priority === 'urgent' || task?.priority === 'critical') {", VIEW)
         self.assertIn('tv-deadline-chip', DESKTOP_ROW)
         self.assertIn('<span className="tv-clar-waiting">Ждёт ответа</span>', DESKTOP_ROW)
         self.assertNotIn('tv-task-row-indicator', VIEW)
@@ -283,7 +287,8 @@ class SectionTests(unittest.TestCase):
         self.assertIn('body:not(.mobile-shell) .tv-drawer-body > hr.tv-divider { display: none; }', LOOK)
         # Участники в две колонки: столбиком «История» уходила под нижнюю панель.
         self.assertIn('grid-template-columns: repeat(2, minmax(0, 1fr));', LOOK[LOOK.index('.tv-drawer-body > .tv-participants {'):])
-        self.assertIn("{task?.priority && task.priority !== 'normal' && (", VIEW)
+        # Метка срочности (уровня заявки) — в строке списка и в карточке: «Обычную» не пишем.
+        self.assertEqual(VIEW.count("{priorityMark && ("), 2)
 
     def test_comparison_variants_are_gone(self):
         """Три вида для сравнения (?look=1|2|3) убраны после выбора: на компьютере

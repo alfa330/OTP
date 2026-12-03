@@ -268,7 +268,11 @@ class WorkspaceFrontendTests(unittest.TestCase):
         start = self.src.index("export const compareBoardTasks =")
         block = self.src[start:self.src.index("const startOfDay", start)]
         self.assertIn("sortMode === 'importance'", block)
-        self.assertIn("critical: 0, urgent: 1, normal: 2", self.src)
+        # Важность — importanceRank: у заявки в IT её уровень по ТЗ (Disaster → Low, IC-4),
+        # у прочих задач — срочность в прежнем порядке.
+        self.assertIn("const leftPriority = importanceRank(left);", block)
+        level_src = _read(ROOT / 'src' / 'components' / 'tasks' / 'helpdeskLevel.js')
+        self.assertIn("critical: 0, urgent: 1, normal: 2", level_src)
         self.assertIn("rightCreatedAt - leftCreatedAt", block)
         self.assertIn("Number(right?.id || 0) - Number(left?.id || 0)", block)
 
@@ -1414,8 +1418,10 @@ class BoardPaginationTests(unittest.TestCase):
         db_src = _read(DATABASE_PATH)
         start = db_src.index("            importance_sql = (")
         block = db_src[start:db_src.index("            task_query = f", start)]
-        # Тот же порядок, что в compareBoardTasks: важность, затем свежесть и id.
-        self.assertIn("CASE t.priority WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END ASC", block)
+        # Тот же порядок, что в compareBoardTasks (importanceRank): у заявки в IT — уровень
+        # по ТЗ, у прочих — срочность; затем свежесть и id.
+        self.assertIn("CASE t.it_level WHEN 'Disaster' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ", block)
+        self.assertIn("WHEN 'Low' THEN 3 ELSE CASE t.priority WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ", block)
         self.assertIn("t.created_at DESC, t.id DESC", block)
         # Ручная очередь бэклога сортировке не подчиняется.
         self.assertIn("if backlog_norm == 'only':", block)

@@ -351,8 +351,11 @@ class FrontWiringTests(unittest.TestCase):
 
     def test_issues_and_seed_are_wired(self):
         view = (ROOT / 'src' / 'components' / 'tasks' / 'TasksView.jsx').read_text(encoding='utf-8')
-        # Пустые обязательные поля заявки краснеют и листаются стрелками подвала.
-        self.assertIn('const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket) : [', view)
+        # Пустые обязательные поля заявки краснеют и листаются стрелками подвала; приложенный
+        # скриншот или аудио заменяет текст поля категории — проверка видит файлы формы.
+        self.assertIn('const createBaseIssues = useMemo(() => (createIsHelpdesk '
+                      '? ticketIssues(form.ticket, filesFromList(selectedFiles)) : [', view)
+        self.assertIn('if (ticketIssues(ticket, filesFromList(selectedFiles)).length) {', view)
         # Написанное до выбора доски становится описанием проблемы.
         self.assertIn('const seed = seedTicketDescription(values);', view)
         self.assertIn('if (seed) onTicketChange({ description: seed });', view)

@@ -73,7 +73,56 @@ def is_helpdesk_task(created):
     return bool(parsed) and task_projects.is_helpdesk_code(parsed[0])
 
 
-def record_task_ticket(db, *, raw_meta, created, subject, description, requester_id, requester_name):
+def _local_now():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    return datetime.now(ZoneInfo('Asia/Almaty')).replace(tzinfo=None, microsecond=0)
+
+
+def ticket_plan(db, *, raw_meta, project_id, files, requester_id, requester_role, now=None):
+    """Заявка с категорией (IC-4): приоритет и срок решения задачи по ТЗ — до её создания.
+
+    None — заявка без категории (прежняя форма, вкладка, открытая до выкладки) или
+    задача не на доску ITH: тогда всё как раньше. ValueError — понятный отказ: нет такой
+    категории, не заполнено обязательное поле категории, ночной Disaster не от старшего.
+    files — загружаемые файлы (mimetype): скриншот или аудио может заменить текст поля.
+    """
+    from it_tickets import workflow
+
+    try:
+        data = json.loads(raw_meta) if isinstance(raw_meta, (str, bytes, bytearray)) else raw_meta
+    except (TypeError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not str(data.get('kind') or '').strip():
+        return None
+    if not task_projects.is_helpdesk_code(db.get_task_project_code(project_id)):
+        return None
+    settings, _ = db.get_it_ticket_request_settings()
+    kind = next((t for t in settings['types'] if t['id'] == str(data.get('kind')).strip()), None)
+    if not kind:
+        raise ValueError('Такой категории больше нет — выберите категорию заново')
+    details = data.get('details') if isinstance(data.get('details'), dict) else {}
+    attachments = [{'content_type': getattr(f, 'mimetype', '') or ''} for f in (files or [])]
+    values = workflow.validate_fields(kind['template'], details, attachments)
+    now = now or _local_now()
+    impact = data.get('impact')
+    level = workflow.priority_for(kind['template'], impact, values, now.date())
+    if (level == 'Disaster' and not workflow.in_shift(now)
+            and not db.it_ticket_night_disaster_allowed(requester_id, requester_role)):
+        raise ValueError('Ночью Disaster оформляет старший смены, руководитель линии или дежурный IT')
+    _, _, resolution = workflow.deadlines(now, level, kind['template'], values)
+    return {
+        'kind': kind,
+        'impact': impact,
+        'level': level,
+        'priority': workflow.TASK_PRIORITY[level],
+        'due_at': resolution,
+        'values': values,
+    }
+
+
+def record_task_ticket(db, *, raw_meta, created, subject, description, requester_id, requester_name, plan=None):
     """Пишет заявку в журнал it_tickets, если задача — с доски заявок.
 
     Возвращает запись журнала или None (не доска заявок, нет данных, сбой базы).
@@ -86,14 +135,24 @@ def record_task_ticket(db, *, raw_meta, created, subject, description, requester
         meta = parse_ticket_meta(raw_meta)
         if meta is None:
             return None
+        fields = dict(meta['fields'])
+        priority = meta['priority']
+        if plan:
+            # Категория и массовость — данные заявки; срочность журнала — по ТЗ, не ИИ.
+            from it_tickets import workflow
+
+            fields = {'Категория': plan['kind']['name'], 'Сколько людей не может работать': str(plan['impact']),
+                      **{k: str(v)[:MAX_FIELD_VALUE] for k, v in plan['values'].items()}, **fields}
+            fields = dict(list(fields.items())[:MAX_FIELDS])
+            priority = workflow.LOG_PRIORITY[plan['level']]
         return db.record_it_ticket(
             profile=meta['profile'],
             category=meta['category'],
             subcategory=meta['subcategory'],
-            priority=meta['priority'],
+            priority=priority,
             title=str(subject or '')[:480],
             body=str(description or subject or '').strip() or '—',
-            fields=meta['fields'],
+            fields=fields,
             channel_id=None,
             channel_chat_id=None,
             channel_title=None,

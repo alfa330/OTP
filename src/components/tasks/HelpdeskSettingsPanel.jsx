@@ -2,6 +2,7 @@ import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from '
 import axios from 'axios';
 import { ChevronDown, Plus, Trash2, X } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
+import CustomSelect from '../ui/CustomSelect';
 import { HELPDESK_PROFILES, helpdeskProfileLabel } from './helpdeskTicket';
 
 /*
@@ -20,6 +21,13 @@ const TABS = [
   { value: 'topics', label: 'Темы заявок' },
   { value: 'ai', label: 'Инструкции для ИИ' },
 ];
+// Категории заявок (IC-4) — первой вкладкой у руководителя IT и суперадминов.
+const CATEGORIES_TAB = { value: 'categories', label: 'Категории' };
+const requestDraftOf = (data) => ({
+  types: deepCopy(data?.request_types || []),
+  systems: [...(data?.request_directories?.systems || [])],
+  programs: [...(data?.request_directories?.programs || [])],
+});
 
 const INSTRUCTION_LABELS = { common: 'Общие', op: 'ОП', szov: 'СЗоВ' };
 const INSTRUCTIONS_MAX = 8000;
@@ -149,6 +157,151 @@ const TopicsEditor = ({ draft, setDraft, profile, disabled }) => {
   );
 };
 
+/* ─── Категории заявок (IC-4; правят руководитель IT и суперадмины) ─── */
+
+const CategoriesEditor = ({ draft, setDraft, templates, executors, disabled }) => {
+  const [expanded, setExpanded] = useState(null);
+  const types = draft?.types || [];
+  const update = (mutate) => setDraft((prev) => {
+    const next = deepCopy(prev);
+    mutate(next);
+    return next;
+  });
+  const templateOptions = Object.entries(templates || {}).map(([value, label]) => ({ value, label }));
+  const executorOptions = [
+    { value: '', label: 'Все исполнители доски' },
+    ...(executors || []).map((person) => ({ value: String(person.id), label: person.name })),
+  ];
+  const addType = () => {
+    update((next) => { next.types.push({ id: '', name: '', template: 'other' }); });
+    setExpanded(types.length);
+  };
+  return (
+    <div className="tv-hd-topics">
+      {types.map((type, index) => {
+        const open = expanded === index;
+        return (
+          <div key={index} className={`tv-hd-topic-card${open ? ' is-open' : ''}`}>
+            <div className="tv-hd-topic-head">
+              <button
+                type="button"
+                className="tv-hd-topic-toggle"
+                aria-expanded={open}
+                onClick={() => setExpanded(open ? null : index)}
+              >
+                <ChevronDown size={15} className="tv-hd-topic-chevron" aria-hidden="true" />
+                <span className={`tv-hd-topic-name${type.name ? '' : ' is-empty'}`}>{type.name || 'Без названия'}</span>
+                <span className="tv-hd-topic-hint">{templates?.[type.template] || ''}</span>
+              </button>
+              <button
+                type="button"
+                className="tv-hd-icon-btn is-danger"
+                title="Убрать категорию"
+                aria-label={`Убрать категорию «${type.name || 'без названия'}»`}
+                disabled={disabled || types.length <= 1}
+                onClick={() => { update((next) => { next.types.splice(index, 1); }); setExpanded(null); }}
+              >
+                <Trash2 size={14} />
+              </button>
+            </div>
+            {open && (
+              <div className="tv-hd-topic-body">
+                <input
+                  className="tv-input"
+                  value={type.name}
+                  disabled={disabled}
+                  maxLength={160}
+                  placeholder="Название категории, например «Не работает оборудование»"
+                  aria-label="Название категории"
+                  autoFocus={!type.name}
+                  onChange={(event) => update((next) => { next.types[index].name = event.target.value; })}
+                />
+                <div className="tv-composer-row tv-hd-settings-row">
+                  <span className="tv-composer-row-label">
+                    Поля
+                    <InfoHint side="left" text="Набор полей, которые заявитель заполняет под «+ Поля категории», и приоритет по умолчанию (ТЗ, разделы 3 и 6)." />
+                  </span>
+                  <CustomSelect
+                    className="tv-person-select"
+                    variant="ios"
+                    ariaLabel="Набор полей категории"
+                    value={type.template}
+                    options={templateOptions}
+                    disabled={disabled}
+                    onChange={(next) => update((draftNext) => { draftNext.types[index].template = String(next); })}
+                  />
+                </div>
+                <div className="tv-composer-row tv-hd-settings-row">
+                  <span className="tv-composer-row-label">
+                    Кому направлять
+                    <InfoHint side="left" text="Исполнитель заявок этой категории подставляется в форме сам. «Все исполнители доски» — заявку видят и берут все." />
+                  </span>
+                  <CustomSelect
+                    className="tv-person-select"
+                    variant="ios"
+                    ariaLabel="Кому направлять заявки категории"
+                    value={type.executor_id ? String(type.executor_id) : ''}
+                    options={executorOptions}
+                    disabled={disabled}
+                    onChange={(next) => update((draftNext) => {
+                      if (next) draftNext.types[index].executor_id = Number(next);
+                      else delete draftNext.types[index].executor_id;
+                    })}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+      <button type="button" className="tv-hd-add is-block" disabled={disabled} onClick={addType}>
+        <Plus size={14} /> Категория
+      </button>
+    </div>
+  );
+};
+
+/* Справочник строк («Системы», «Программа») — тем же видом, что типы проблем у темы. */
+const DirectoryEditor = ({ title, hint, items, onChange, addLabel, disabled }) => (
+  <div className="tv-hd-topic-card is-open">
+    <div className="tv-hd-topic-head">
+      <span className="tv-hd-topic-toggle is-static">
+        <span className="tv-hd-topic-name">{title}</span>
+        <InfoHint side="left" text={hint} />
+      </span>
+    </div>
+    <div className="tv-hd-topic-body">
+      <div className="tv-hd-topic-items">
+        {items.map((item, index) => (
+          <div key={index} className="tv-hd-topic-item">
+            <input
+              className="tv-input"
+              value={item}
+              disabled={disabled}
+              maxLength={150}
+              aria-label={title}
+              onChange={(event) => onChange(items.map((value, i) => (i === index ? event.target.value : value)))}
+            />
+            <button
+              type="button"
+              className="tv-hd-icon-btn"
+              title="Убрать"
+              aria-label="Убрать"
+              disabled={disabled}
+              onClick={() => onChange(items.filter((_, i) => i !== index))}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ))}
+        <button type="button" className="tv-hd-add" disabled={disabled} onClick={() => onChange([...items, ''])}>
+          <Plus size={13} /> {addLabel}
+        </button>
+      </div>
+    </div>
+  </div>
+);
+
 /* ─── Экран настроек ─── */
 
 const HelpdeskSettingsPanel = ({ apiBaseUrl, buildHeaders, notify, onBack, onSaved, onDirtyChange }) => {
@@ -164,6 +317,9 @@ const HelpdeskSettingsPanel = ({ apiBaseUrl, buildHeaders, notify, onBack, onSav
   // Черновики инструкций по отделам: переключили «Общие / ОП / СЗоВ» — набранное на месте.
   const [instructionDrafts, setInstructionDrafts] = useState({});
   const [saving, setSaving] = useState(false);
+  const [requestSaved, setRequestSaved] = useState(null);
+  const [requestDraft, setRequestDraft] = useState(null);
+  const [requestMeta, setRequestMeta] = useState({ editable: false, templates: {}, executors: [], revision: 0 });
 
   useEffect(() => {
     let alive = true;
@@ -178,6 +334,20 @@ const HelpdeskSettingsPanel = ({ apiBaseUrl, buildHeaders, notify, onBack, onSav
         if (!alive) return;
         const nextCatalog = catalogRes?.data?.catalog || null;
         const editable = (catalogRes?.data?.catalog_editable_profiles || []).filter((profile) => HELPDESK_PROFILES.includes(profile));
+        const typesEditable = Boolean(catalogRes?.data?.request_types_editable) && Array.isArray(catalogRes?.data?.request_types);
+        setRequestMeta({
+          editable: typesEditable,
+          templates: catalogRes?.data?.request_templates || {},
+          executors: catalogRes?.data?.request_executors || [],
+          revision: Number(catalogRes?.data?.request_revision || 0),
+        });
+        if (typesEditable) {
+          const nextRequest = requestDraftOf(catalogRes.data);
+          setRequestSaved(nextRequest);
+          setRequestDraft(deepCopy(nextRequest));
+          // Кто правит категории (руководитель IT, суперадмин), видит их сразу — вкладка первая.
+          setTab('categories');
+        }
         setCatalog(nextCatalog);
         setDraft(deepCopy(nextCatalog));
         setCatalogProfiles(editable);
@@ -207,9 +377,13 @@ const HelpdeskSettingsPanel = ({ apiBaseUrl, buildHeaders, notify, onBack, onSav
 
   const catalogDirty = useMemo(() => JSON.stringify(draft) !== JSON.stringify(catalog), [draft, catalog]);
   const instructionsDirty = (instructionItem?.instructions || '') !== instructionDraft;
-  const dirty = tab === 'topics' ? catalogDirty : instructionsDirty;
+  const requestDirty = useMemo(
+    () => JSON.stringify(requestDraft) !== JSON.stringify(requestSaved),
+    [requestDraft, requestSaved],
+  );
+  const dirty = tab === 'categories' ? requestDirty : tab === 'topics' ? catalogDirty : instructionsDirty;
   // Окну — есть ли несохранённое хоть где-то: «назад» к заявке тогда спросит.
-  const anyDirty = catalogDirty || Object.entries(instructionDrafts)
+  const anyDirty = catalogDirty || requestDirty || Object.entries(instructionDrafts)
     .some(([profile, text]) => text !== savedInstructions(profile));
   const dirtyRef = useRef(onDirtyChange);
   dirtyRef.current = onDirtyChange;
@@ -257,16 +431,66 @@ const HelpdeskSettingsPanel = ({ apiBaseUrl, buildHeaders, notify, onBack, onSav
     }
   }, [apiBaseUrl, buildHeaders, instructionDraft, instructionProfile, notify]);
 
-  const save = tab === 'topics' ? saveCatalog : saveInstructions;
+  const saveRequest = useCallback(async () => {
+    setSaving(true);
+    try {
+      const res = await axios.put(
+        `${apiBaseUrl}/api/it_tickets/request_types`,
+        { ...requestDraft, revision: requestMeta.revision },
+        { headers: buildHeaders() }
+      );
+      const saved = requestDraftOf(res?.data);
+      setRequestSaved(saved);
+      setRequestDraft(deepCopy(saved));
+      setRequestMeta((prev) => ({ ...prev, revision: Number(res?.data?.request_revision || prev.revision) }));
+      notify('Категории заявок сохранены');
+      onSaved?.();
+    } catch (error) {
+      notify(error?.response?.data?.error || 'Не удалось сохранить категории', 'error');
+    } finally {
+      setSaving(false);
+    }
+  }, [apiBaseUrl, buildHeaders, notify, onSaved, requestDraft, requestMeta.revision]);
+
+  const save = tab === 'categories' ? saveRequest : tab === 'topics' ? saveCatalog : saveInstructions;
+  const tabs = requestMeta.editable ? [CATEGORIES_TAB, ...TABS] : TABS;
 
   return (
     <>
       <div className="tv-modal-body tv-hd-settings">
         <div className="tv-hd-settings-tabs">
-          <Segmented value={tab} options={TABS} onChange={setTab} ariaLabel="Что настроить" disabled={saving} />
+          <Segmented value={tab} options={tabs} onChange={setTab} ariaLabel="Что настроить" disabled={saving} />
         </div>
         {loading ? (
           <p className="tv-hd-empty">Загружаю настройки…</p>
+        ) : tab === 'categories' ? (
+          requestDraft && (
+            <>
+              <CategoriesEditor
+                draft={requestDraft}
+                setDraft={setRequestDraft}
+                templates={requestMeta.templates}
+                executors={requestMeta.executors}
+                disabled={saving}
+              />
+              <DirectoryEditor
+                title="Системы"
+                hint="Список для поля «Системы» у категорий учётных записей: где завести или закрыть доступ."
+                items={requestDraft.systems}
+                addLabel="Система"
+                disabled={saving}
+                onChange={(systems) => setRequestDraft((prev) => ({ ...prev, systems }))}
+              />
+              <DirectoryEditor
+                title="Программы"
+                hint="Список для поля «Программа» у категории «Не работает программа». Пустой — заявитель пишет название сам."
+                items={requestDraft.programs}
+                addLabel="Программа"
+                disabled={saving}
+                onChange={(programs) => setRequestDraft((prev) => ({ ...prev, programs }))}
+              />
+            </>
+          )
         ) : tab === 'topics' ? (
           catalogProfiles.length === 0 ? (
             <p className="tv-hd-empty">Темы правят администраторы и главы ОП и СЗоВ.</p>

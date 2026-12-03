@@ -16,6 +16,7 @@ import {
   clipboardFiles,
   helpdeskProfileLabel,
   isTicketTextFresh,
+  requestFieldShown,
   ticketAiRequest,
   ticketDescriptionAddendum,
   ticketExtraLines,
@@ -79,7 +80,7 @@ const Segmented = ({ value, options, onChange, ariaLabel, disabled = false }) =>
 
 /* Поле, которое подобрал ИИ. Обёртка одна при любой ошибке — меняется только
    класс: иначе первая же буква, снявшая ошибку, пересоздавала бы поле ввода. */
-const TicketField = memo(function TicketField({ field, value, onChange, cabinets, disabled, issue }) {
+const TicketField = memo(function TicketField({ field, value, onChange, cabinets, disabled, issue, anchor }) {
   const labelId = useId();
   const type = field.type;
   const wide = type === 'workplace' || type === 'textarea';
@@ -121,8 +122,31 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
         onChange={(next) => change(String(next ?? ''))}
       />
     );
+  } else if (type === 'multi') {
+    // Несколько значений из справочника («Системы»): строкой «iCore, Почта», как в журнале.
+    const chosen = String(value ?? '').split(', ').filter(Boolean);
+    control = (
+      <div className="tv-hd-multi" role="group" aria-labelledby={labelId}>
+        {field.options.map((option) => {
+          const on = chosen.includes(option);
+          return (
+            <button
+              key={option}
+              type="button"
+              className={`tv-composer-chip${on ? ' is-active' : ''}`}
+              aria-pressed={on}
+              disabled={disabled}
+              onClick={() => change((on ? chosen.filter((item) => item !== option) : [...chosen, option]).join(', '))}
+            >
+              {on && <Check size={13} aria-hidden="true" />}
+              {option}
+            </button>
+          );
+        })}
+      </div>
+    );
   } else {
-    const inputType = ['date', 'time', 'number'].includes(type) ? type : 'text';
+    const inputType = ['date', 'time', 'number', 'datetime-local', 'tel'].includes(type) ? type : 'text';
     control = (
       <input
         className="tv-input"
@@ -137,8 +161,8 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
   }
   return (
     <div
-      className={`tv-hd-field${wide ? ' is-wide' : ''}${issue ? ' is-invalid' : ''}`}
-      data-issue-anchor={`ticket-field-${field.key}`}
+      className={`tv-hd-field${wide || type === 'multi' ? ' is-wide' : ''}${issue ? ' is-invalid' : ''}`}
+      data-issue-anchor={anchor || `ticket-field-${field.key}`}
     >
       <div className="tv-hd-field-label">
         <span id={labelId}>{field.label}</span>
@@ -151,7 +175,13 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
   );
 });
 
+/* Капсулы внизу формы. С категорией (IC-4, владелец 01.12: «моменты касательно выбора РМ
+   и т.д в нижней части где стоят +»): РМ, поля категории и телефон рядом с темой и
+   файлами; «Срочность» не выбирают — приоритет считает система (ТЗ §3). Без справочника
+   категорий на сервере — прежние капсулы. */
 const SECTION_IDS = ['topic', 'priority', 'files'];
+const REQUEST_SECTION_IDS = ['workplace', 'details', 'phone', 'topic', 'files'];
+const WORKPLACE_FIELD = { key: 'workplace', label: 'Рабочее место / кабинет', type: 'workplace', options: [] };
 
 const HelpdeskTicketForm = ({
   ticket,
@@ -162,6 +192,8 @@ const HelpdeskTicketForm = ({
   notify,
   boardRows = null,
   priorityOptions = [],
+  // Категория с «Кому направлять» — окно ставит этого исполнителя (без него — всех).
+  onRoute,
   files = [],
   onAddFiles,
   onClearFiles,
@@ -172,7 +204,10 @@ const HelpdeskTicketForm = ({
   // Окну — «ИИ занят»: пока он разбирает или собирает, заявку не отправить.
   onBusyChange,
 }) => {
-  const [meta, setMeta] = useState({ loading: true, catalog: null, defaultProfile: '', editable: [] });
+  const [meta, setMeta] = useState({
+    loading: true, catalog: null, defaultProfile: '', editable: [],
+    requestTypes: null, requestFields: {}, impactOptions: [], directories: {}, typesEditable: false,
+  });
   const [aiMode, setAiMode] = useState(null);
   const [openIds, setOpenIds] = useState(() => new Set());
   const [editingText, setEditingText] = useState(false);
@@ -203,12 +238,34 @@ const HelpdeskTicketForm = ({
       try {
         const res = await axios.get(`${apiBaseUrl}/api/it_tickets/catalog`, { headers: buildHeaders() });
         if (!alive) return;
+        const data = res?.data || {};
+        // Справочника категорий нет в ответе — сервер ещё без IC-4: форма прежняя.
+        const requestTypes = Array.isArray(data.request_types) && data.request_types.length ? data.request_types : null;
+        const requestFields = data.request_fields && typeof data.request_fields === 'object' ? data.request_fields : {};
         setMeta({
           loading: false,
-          catalog: res?.data?.catalog || null,
-          defaultProfile: res?.data?.default_profile || '',
-          editable: (res?.data?.catalog_editable_profiles || []).filter((profile) => HELPDESK_PROFILES.includes(profile)),
+          catalog: data.catalog || null,
+          defaultProfile: data.default_profile || '',
+          editable: (data.catalog_editable_profiles || []).filter((profile) => HELPDESK_PROFILES.includes(profile)),
+          requestTypes,
+          requestFields,
+          impactOptions: Array.isArray(data.impact_options) ? data.impact_options : [],
+          directories: data.request_directories || {},
+          typesEditable: Boolean(data.request_types_editable),
         });
+        if (requestTypes) {
+          const current = ticketRef.current;
+          const kind = requestTypes.find((type) => type.id === current.requestKind);
+          onChange({
+            typesOn: true,
+            // Категорию поправили в настройках — подписи и поля берём свежие; убрали — выбор снимаем.
+            requestKind: kind ? kind.id : '',
+            requestName: kind ? kind.name : '',
+            requestTemplate: kind ? kind.template : '',
+            requestFields: kind ? (requestFields[kind.template] || []) : [],
+            phone: current.phone || String(data.requester_phone || ''),
+          });
+        }
       } catch (error) {
         if (!alive) return;
         setMeta((prev) => ({ ...prev, loading: false }));
@@ -216,7 +273,7 @@ const HelpdeskTicketForm = ({
       }
     })();
     return () => { alive = false; };
-  }, [apiBaseUrl, buildHeaders, toast, settingsVersion]);
+  }, [apiBaseUrl, buildHeaders, toast, settingsVersion, onChange]);
 
   // Отдел заявки — по отделу заявителя, пока человек не выбрал другой.
   useEffect(() => {
@@ -261,7 +318,36 @@ const HelpdeskTicketForm = ({
   /* ─── Капсулы «+ Тема», «+ Срочность», «+ Файлы» ───
      Раскрыто то, что открыли руками, и то, у чего есть значение (тему и
      срочность ставит ИИ). Закрыть капсулу — снять значение, как у задачи. */
+  const details = ticket.details || {};
+  const categoryFields = useMemo(
+    () => (ticket.requestFields || []).filter((field) => field.key !== 'workplace'),
+    [ticket.requestFields],
+  );
+  const shownCategoryFields = categoryFields.filter((field) => requestFieldShown(field, details));
+  const filledCategoryFields = shownCategoryFields.filter((field) => String(details[field.key] ?? '').trim()).length;
+  const setDetail = useCallback((key, value) => {
+    onChange({ details: { ...(ticketRef.current.details || {}), [key]: value } });
+  }, [onChange]);
+
   const sectionMeta = useMemo(() => ({
+    workplace: {
+      label: 'РМ',
+      hasValue: Boolean(String(details.workplace || '').trim()),
+      summary: String(details.workplace || '').trim().slice(0, 24),
+      clear: () => onChange({ details: { ...(ticketRef.current.details || {}), workplace: '' } }),
+    },
+    details: {
+      label: 'Поля категории',
+      hasValue: filledCategoryFields > 0,
+      summary: shownCategoryFields.length ? `${filledCategoryFields}/${shownCategoryFields.length}` : '',
+      clear: () => onChange({ details: { workplace: (ticketRef.current.details || {}).workplace || '' } }),
+    },
+    phone: {
+      label: 'Телефон',
+      hasValue: Boolean(String(ticket.phone || '').trim()),
+      summary: String(ticket.phone || '').trim(),
+      clear: () => onChange({ phone: '' }),
+    },
     topic: {
       label: 'Тема',
       hasValue: Boolean(ticket.category),
@@ -282,8 +368,18 @@ const HelpdeskTicketForm = ({
       summary: files.length ? String(files.length) : '',
       clear: () => onClearFiles?.(),
     },
-  }), [ticket.category, ticket.subcategory, ticket.priority, priorityOptions, files.length, onChange, onClearFiles]);
-  const isOpen = (id) => openIds.has(id) || sectionMeta[id].hasValue;
+  }), [ticket.category, ticket.subcategory, ticket.priority, ticket.phone, details.workplace, filledCategoryFields,
+    shownCategoryFields.length, priorityOptions, files.length, onChange, onClearFiles]);
+  // Пустое обязательное раскрывает свою капсулу: подвал «Не хватает» листает к полю.
+  const sectionIssue = (id) => (id === 'workplace' ? Boolean(issueFor('request-workplace'))
+    : id === 'details' ? shownCategoryFields.some((field) => issueFor(`request-field-${field.key}`)) : false);
+  const isOpen = (id) => openIds.has(id) || sectionMeta[id].hasValue || sectionIssue(id);
+  const sectionIds = ticket.typesOn
+    ? REQUEST_SECTION_IDS.filter((id) => id !== 'details' || categoryFields.length > 0)
+    : SECTION_IDS;
+  const workplaceRequired = (ticket.requestFields || []).some((field) => field.key === 'workplace' && field.required);
+  // С категорией срочность не выбирают (ТЗ §3): её ставит сервер, а срочность от ИИ панель не раскрывает.
+  const showPriority = !ticket.typesOn && isOpen('priority');
   const toggleSection = (id) => {
     const open = isOpen(id);
     setOpenIds((prev) => {
@@ -328,10 +424,74 @@ const HelpdeskTicketForm = ({
   const describeIssue = issueFor('ticket-description');
   const fieldIssue = (field) => issueFor(`ticket-field-${field.key}`)
     || (askedMissing && field.required && !String(ticket.values?.[field.key] ?? '').trim() ? 'Без этого заявку не возьмут в работу' : '');
-  const canConfigure = meta.editable.length > 0 && typeof onOpenSettings === 'function';
+  const canConfigure = (meta.editable.length > 0 || meta.typesEditable) && typeof onOpenSettings === 'function';
+  const kindIssue = issueFor('request-kind');
+  const impactIssue = issueFor('request-impact');
+  const chooseKind = (id) => {
+    const kind = (meta.requestTypes || []).find((type) => type.id === id);
+    if (!kind || kind.id === ticket.requestKind) return;
+    onChange({
+      requestKind: kind.id,
+      requestName: kind.name,
+      requestTemplate: kind.template,
+      requestFields: meta.requestFields[kind.template] || [],
+      // Поля прежней категории к новой не относятся; рабочее место — общее.
+      details: details.workplace ? { workplace: details.workplace } : {},
+    });
+    onRoute?.(kind.executor_id || null);
+  };
+  /* Поле категории: варианты — свои или из справочника («Системы», «Программа»). */
+  const categoryField = (field) => {
+    const list = field.options?.length ? field.options : (meta.directories?.[field.directory] || []);
+    const type = field.type === 'multi' ? (list.length ? 'multi' : 'text') : (list.length ? 'select' : field.type);
+    return { ...field, type, options: list };
+  };
 
   return (
     <>
+      {/* Категория — первой строкой (владелец 01.12: «добавить выбор категории сразу сверху»;
+          ТЗ §2: тип выбирается первым и обязателен), за ней — массовость: из неё и
+          категории система считает приоритет и срок. */}
+      {ticket.typesOn && meta.requestTypes && (
+        <div className="tv-hd-request">
+          <div className={`tv-composer-row${kindIssue ? ' is-invalid' : ''}`} data-issue-anchor="request-kind">
+            <span className="tv-composer-row-label">Категория</span>
+            <div className="tv-composer-row-body">
+              <CustomSelect
+                className="tv-person-select"
+                variant="ios"
+                ariaLabel="Категория заявки"
+                value={ticket.requestKind}
+                options={meta.requestTypes.map((type) => ({ value: type.id, label: type.name }))}
+                placeholder="Выберите категорию"
+                disabled={locked}
+                onChange={(next) => chooseKind(String(next ?? ''))}
+              />
+              {kindIssue && <p className="tv-brief-issue">{kindIssue}</p>}
+            </div>
+          </div>
+          <div className={`tv-composer-row${impactIssue ? ' is-invalid' : ''}`} data-issue-anchor="request-impact">
+            <span className="tv-composer-row-label">
+              Масштаб
+              <InfoHint side="left" text="Сколько людей не может работать. По ответу и категории система сама ставит приоритет (Low, Medium, High, Disaster) и срок решения." />
+            </span>
+            <div className="tv-composer-row-body">
+              <CustomSelect
+                className="tv-person-select"
+                variant="ios"
+                ariaLabel="Сколько людей не может работать"
+                value={ticket.impact}
+                options={meta.impactOptions.map((option) => ({ value: option, label: option }))}
+                placeholder="Сколько людей не может работать?"
+                disabled={locked}
+                onChange={(next) => onChange({ impact: String(next ?? '') })}
+              />
+              {impactIssue && <p className="tv-brief-issue">{impactIssue}</p>}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Описание — на месте «Что нужно сделать?» обычной задачи. */}
       <div className={`tv-hd-describe${describeIssue ? ' is-invalid' : ''}`} data-issue-anchor="ticket-description">
         <textarea
@@ -379,7 +539,7 @@ const HelpdeskTicketForm = ({
       {boardRows}
 
       <div className="tv-composer-chips">
-        {SECTION_IDS.map((id) => {
+        {sectionIds.map((id) => {
           const section = sectionMeta[id];
           const active = isOpen(id);
           return (
@@ -401,7 +561,7 @@ const HelpdeskTicketForm = ({
             type="button"
             className="tv-hd-settings-btn"
             disabled={aiBusy}
-            title="Темы заявок и инструкции для ИИ"
+            title={meta.typesEditable ? 'Категории, темы заявок и инструкции для ИИ' : 'Темы заявок и инструкции для ИИ'}
             onClick={onOpenSettings}
           >
             <Settings size={14} aria-hidden="true" />
@@ -410,7 +570,50 @@ const HelpdeskTicketForm = ({
         )}
       </div>
 
-      {(isOpen('topic') || isOpen('priority')) && (
+      {ticket.typesOn && isOpen('workplace') && (
+        <div className="tv-composer-details tv-hd-fields">
+          <TicketField
+            field={{ ...WORKPLACE_FIELD, required: workplaceRequired }}
+            value={details.workplace}
+            onChange={setDetail}
+            cabinets={cabinets}
+            disabled={locked}
+            issue={issueFor('request-workplace')}
+            anchor="request-workplace"
+          />
+        </div>
+      )}
+
+      {ticket.typesOn && categoryFields.length > 0 && isOpen('details') && (
+        <div className="tv-composer-details tv-hd-fields">
+          {shownCategoryFields.map((field) => (
+            <TicketField
+              key={field.key}
+              field={categoryField(field)}
+              value={details[field.key]}
+              onChange={setDetail}
+              cabinets={cabinets}
+              disabled={locked}
+              issue={issueFor(`request-field-${field.key}`)}
+              anchor={`request-field-${field.key}`}
+            />
+          ))}
+        </div>
+      )}
+
+      {ticket.typesOn && isOpen('phone') && (
+        <div className="tv-composer-details tv-hd-fields">
+          <TicketField
+            field={{ key: 'phone', label: 'Контактный телефон', type: 'tel', options: [] }}
+            value={ticket.phone}
+            onChange={(_, value) => onChange({ phone: value })}
+            disabled={locked}
+            anchor="request-phone"
+          />
+        </div>
+      )}
+
+      {(isOpen('topic') || showPriority) && (
         <div className="tv-composer-details">
           {isOpen('topic') && (
             <>
@@ -453,7 +656,7 @@ const HelpdeskTicketForm = ({
               </div>
             </>
           )}
-          {isOpen('priority') && (
+          {showPriority && (
             <div className="tv-composer-row">
               <span className="tv-composer-row-label">
                 Срочность

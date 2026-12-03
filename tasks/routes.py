@@ -1964,6 +1964,24 @@ def build_tasks_blueprint(
                 return jsonify({"error": "You cannot assign a task to this user"}), 403
 
             files = request.files.getlist('files')
+            # Заявка в IT с категорией (IC-4, ТЗ §2–4): обязательные поля категории, а
+            # приоритет и срок решения считает система — до загрузки файлов, чтобы отказ
+            # не оставлял их в хранилище. Без категории (прежняя форма) — как раньше.
+            try:
+                ticket_plan = it_ticket_helpdesk.ticket_plan(
+                    db,
+                    raw_meta=request.form.get('it_ticket'),
+                    project_id=project_id_raw,
+                    files=files,
+                    requester_id=requester_id,
+                    requester_role=requester_role,
+                )
+            except ValueError as plan_error:
+                return jsonify({"error": str(plan_error)}), 400
+            if ticket_plan:
+                priority = ticket_plan['priority']
+                due_at_raw = ticket_plan['due_at']
+                deadline_minutes = None
             try:
                 attachments, uploaded_blob_paths, gcs_bucket = _upload_task_attachments_to_gcs(files, stage='initial')
             except ValueError as upload_error:
@@ -2000,7 +2018,9 @@ def build_tasks_blueprint(
                     project_id=project_id_raw,
                     watcher_ids=watcher_ids_raw,
                     requester_role=requester_role,
-                    section_id=section_id_raw
+                    section_id=section_id_raw,
+                    # Уровень по ТЗ — меткой на доске ITH (ТЗ §8).
+                    it_level=ticket_plan['level'] if ticket_plan else None
                 )
             except ValueError as create_error:
                 _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
@@ -2104,6 +2124,7 @@ def build_tasks_blueprint(
                         description=description,
                         requester_id=requester_id,
                         requester_name=requester[2] if requester else None,
+                        plan=ticket_plan,
                     )
                 except Exception:
                     logging.warning("IT ticket journal skipped for task %s", created.get("id"), exc_info=True)
@@ -2116,6 +2137,10 @@ def build_tasks_blueprint(
                 "is_backlog": bool(is_backlog),
                 "due_at": created.get("due_at")
             }
+            if ticket_plan:
+                # Приоритет ТЗ (Disaster / High / Medium / Low): форма показывает его в
+                # сообщении об отправке.
+                response_payload["helpdesk_priority"] = ticket_plan['level']
             if telegram_warning:
                 response_payload["warning"] = telegram_warning
 

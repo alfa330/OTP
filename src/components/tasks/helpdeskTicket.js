@@ -55,6 +55,17 @@ export const TASK_TICKET_PRIORITY = Object.freeze({
 export const HELPDESK_FIELD_TYPES = ['text', 'textarea', 'select', 'date', 'time', 'number', 'workplace'];
 
 export const emptyHelpdeskTicket = () => ({
+  /* Категория заявки (IC-4, ТЗ §2): выбирается первой, задаёт поля «+ Поля категории»
+     и вместе с массовостью — приоритет и срок (их считает сервер). typesOn — сервер
+     прислал справочник категорий: без него (старый бэкенд) форма прежняя. */
+  typesOn: false,
+  requestKind: '',
+  requestName: '',
+  requestTemplate: '',
+  requestFields: [],
+  details: {},
+  impact: '',
+  phone: '',
   profile: '',
   category: '',
   subcategory: '',
@@ -283,8 +294,18 @@ export const ticketAiRequest = (ticket, mode, cabinets) => ({
   category: ticket?.category || '',
   subcategory: ticket?.subcategory || '',
   description: ticket?.description || '',
-  fields: ticket?.values || {},
-  mass_context: massContext(cabinets, ticket?.fields, ticket?.values),
+  // ИИ видит и категорию с массовостью, и уже заполненные поля категории (РМ, номера).
+  fields: {
+    ...(ticket?.values || {}),
+    ...(ticket?.details || {}),
+    ...(ticket?.requestName ? { category_type: ticket.requestName } : {}),
+    ...(ticket?.impact ? { impact: ticket.impact } : {}),
+  },
+  mass_context: massContext(
+    cabinets,
+    [...(ticket?.fields || []), { type: 'workplace', key: 'workplace' }],
+    { ...(ticket?.values || {}), ...(ticket?.details || {}) },
+  ),
 });
 
 /* Отпечаток данных, из которых собран текст: описание, тема и поля. Срочность
@@ -293,7 +314,9 @@ export const ticketSignature = (ticket) => JSON.stringify([
   trimmed(ticket?.description),
   trimmed(ticket?.category),
   trimmed(ticket?.subcategory),
-  Object.entries(ticket?.values || {})
+  trimmed(ticket?.requestKind),
+  trimmed(ticket?.impact),
+  Object.entries({ ...(ticket?.values || {}), ...(ticket?.details || {}) })
     .map(([key, value]) => [key, trimmed(value)])
     .filter(([, value]) => value)
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
@@ -352,7 +375,18 @@ export function applyTicketAiResult(ticket, result, catalog) {
     patch.aiPriority = aiPriority;
   }
 
-  const fields = sanitizeTicketFields(result?.form?.fields);
+  let fields = sanitizeTicketFields(result?.form?.fields);
+  if (current.requestKind) {
+    // Категория выбрана: рабочее место живёт в «+ РМ» — ИИ его не дублирует отдельным полем,
+    // а найденное в описании место кладёт туда, если человек его ещё не выбрал.
+    const workplace = fields.find((field) => field.type === 'workplace');
+    if (workplace) {
+      if (!trimmed(current.details?.workplace) && trimmed(workplace.value)) {
+        patch.details = { ...(current.details || {}), workplace: trimmed(workplace.value) };
+      }
+      fields = fields.filter((field) => field.type !== 'workplace');
+    }
+  }
   if (fields.length) {
     // Поля нового ответа и те прежние, что уже заполнены: заполненное не пропадает.
     const keys = new Set(fields.map((field) => field.key));
@@ -481,11 +515,41 @@ export function ticketDescriptionAddendum(ticket) {
   return description === trimmed(ticket?.composedDescription) ? '' : description;
 }
 
+/* Поле категории показано сейчас: без условия или условие выполнено
+   («Кому передать почту» — только при «Удалить»). */
+export const requestFieldShown = (field, details) => !field?.when
+  || field.when.slice(1).includes((details || {})[field.when[0]]);
+
+/* Дата и время полей заявки в тексте задачи — как везде в портале: «20.12.2026»,
+   «01.12.2026 10:30», а не ISO с латинской «T». Остальные значения — как есть. */
+export function readableDate(value) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}))?$/.exec(String(value ?? '').trim());
+  if (!m) return value;
+  return `${m[3]}.${m[2]}.${m[1]}` + (m[4] ? ` ${m[4]}:${m[5]}` : '');
+}
+
+/* Строки категории в тексте задачи: что выбрал и заполнил заявитель, в порядке полей. */
+export function ticketRequestLines(ticket) {
+  if (!ticket?.requestKind) return [];
+  const details = ticket.details || {};
+  const lines = [`Категория: ${ticket.requestName || ticket.requestKind}`];
+  if (trimmed(ticket.impact)) lines.push(`Сколько людей не может работать: ${trimmed(ticket.impact)}`);
+  const fields = ticket.requestFields || [];
+  // Подпись-вопрос («Можно пересесть на другое место?») — без двоеточия после знака вопроса.
+  fields.filter((f) => f.key !== 'workplace' && requestFieldShown(f, details) && trimmed(details[f.key]))
+    .forEach((f) => lines.push(`${f.label}${/[?:]$/.test(f.label) ? '' : ':'} ${readableDate(trimmed(details[f.key]))}`));
+  if (trimmed(details.workplace)) lines.push(`Рабочее место: ${trimmed(details.workplace)}`);
+  if (trimmed(ticket.phone)) lines.push(`Контактный телефон: ${trimmed(ticket.phone)}`);
+  return lines;
+}
+
 export function ticketTaskDescription(ticket) {
   const topic = ticketTopic(ticket?.category, ticket?.subcategory);
   const addendum = ticketDescriptionAddendum(ticket);
   const extra = ticketExtraLines(ticket);
+  const request = ticketRequestLines(ticket);
   return [
+    request.length ? request.join('\n') : '',
     topic ? `Тема: ${topic}` : '',
     ticketBodyText(ticket),
     addendum ? `Со слов заявителя:\n${addendum}` : '',
@@ -513,8 +577,23 @@ export function ticketTaskSubject(ticket) {
 
 /* Чего не хватает, чтобы отправить. Ключи — якоря полей (data-issue-anchor):
    по ним подвал формы листает к первому пустому. */
-export function ticketIssues(ticket) {
+export function ticketIssues(ticket, files = []) {
   const issues = [];
+  // Категория и массовость (ТЗ §2, §6) — только когда сервер прислал справочник категорий.
+  if (ticket?.typesOn) {
+    if (!ticket.requestKind) issues.push({ key: 'request-kind', text: 'Выберите категорию заявки' });
+    if (!trimmed(ticket.impact)) issues.push({ key: 'request-impact', text: 'Ответьте, сколько людей не может работать' });
+    const details = ticket.details || {};
+    (ticket.requestFields || []).forEach((f) => {
+      if (!f.required || !requestFieldShown(f, details) || trimmed(details[f.key])) return;
+      // Скриншот или аудио, приложенные через «+ Файлы», заменяют текст поля (ТЗ §6).
+      if (f.attachment && files.some((file) => String(file?.type || '').startsWith(`${f.attachment}/`))) return;
+      issues.push({
+        key: f.key === 'workplace' ? 'request-workplace' : `request-field-${f.key}`,
+        text: `Заполните «${f.label}»`,
+      });
+    });
+  }
   if (!ticketBodyText(ticket)) issues.push({ key: 'ticket-description', text: 'Опишите, что случилось' });
   missingTicketFields(ticket?.fields, ticket?.values).forEach((field) => {
     issues.push({ key: `ticket-field-${field.key}`, text: 'Без этого заявку не возьмут в работу' });
@@ -534,12 +613,24 @@ export function ticketLogPayload(ticket) {
   const priority = aiPriority && TICKET_TASK_PRIORITY[aiPriority] === ticket?.priority
     ? aiPriority
     : (TASK_TICKET_PRIORITY[ticket?.priority] || 'medium');
+  const details = {};
+  Object.entries(ticket?.details || {}).forEach(([key, value]) => {
+    const text = trimmed(value);
+    if (key && text) details[key] = text.slice(0, 2000);
+  });
   return {
     profile: HELPDESK_PROFILES.includes(ticket?.profile) ? ticket.profile : '',
     category: trimmed(ticket?.category),
     subcategory: trimmed(ticket?.subcategory),
     priority,
     fields,
+    // Категория (IC-4): по ней сервер проверяет обязательные поля и считает приоритет и срок.
+    ...(ticket?.requestKind ? {
+      kind: ticket.requestKind,
+      impact: trimmed(ticket.impact),
+      details,
+      phone: trimmed(ticket.phone).slice(0, 80),
+    } : {}),
   };
 }
 

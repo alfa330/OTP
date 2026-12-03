@@ -13,6 +13,7 @@ from db.core import (  # noqa: F401
     json,
     logging,
     role_has_min,
+    task_projects,
     technical_issue_comment_required_error,
     technical_issue_comment_rule,
     TECHNICAL_ISSUE_REASONS,
@@ -832,6 +833,125 @@ class ItTicketsMixin:
                 (json.dumps(sanitized, ensure_ascii=False), updated_by),
             )
         return sanitized
+
+    # ─── Категории заявок в IT (IC-4, ТЗ §2; правят руководитель IT и суперадмины) ──
+    def get_it_ticket_request_settings(self):
+        """(справочник, ревизия): категории заявок и списки «Системы» / «Программа».
+
+        Строки нет или она битая — категории ТЗ (it_tickets.workflow), ревизия 0.
+        """
+        from it_tickets import workflow
+
+        data, revision = None, 0
+        try:
+            with self._get_cursor() as cursor:
+                cursor.execute("SELECT data, revision FROM it_ticket_request_types WHERE id = 1")
+                row = cursor.fetchone()
+            if row:
+                data, revision = row[0], int(row[1] or 0)
+        except Exception:
+            logging.exception("Failed to load IT-ticket request types; using defaults")
+        return workflow.request_settings(data), revision
+
+    def set_it_ticket_request_settings(self, payload, revision, updated_by):
+        """Сохранить справочник. Ревизия — защита от затирания чужой правки из второго окна."""
+        from it_tickets import workflow
+
+        conflict = "Категории уже изменили в другом окне — откройте настройки заново"
+        try:
+            expected = int(revision or 0)
+        except (TypeError, ValueError):
+            raise ValueError(conflict) from None
+        with self._get_cursor() as cursor:
+            clean = workflow.clean_request_settings(
+                payload, [person['id'] for person in self._it_helpdesk_executors_tx(cursor)])
+            data = json.dumps(clean, ensure_ascii=False)
+            # Сравнить и записать одним оператором: из двух одновременных сохранений с одной
+            # ревизией второе не находит строку (UPDATE) или упирается в ключ (первая запись).
+            if expected == 0:
+                cursor.execute("""
+                    INSERT INTO it_ticket_request_types (id, data, revision, updated_by, updated_at)
+                    VALUES (1, %s::jsonb, 1, %s, CURRENT_TIMESTAMP)
+                    ON CONFLICT (id) DO NOTHING
+                    RETURNING revision
+                """, (data, updated_by))
+            else:
+                cursor.execute("""
+                    UPDATE it_ticket_request_types
+                       SET data = %s::jsonb, revision = revision + 1,
+                           updated_by = %s, updated_at = CURRENT_TIMESTAMP
+                     WHERE id = 1 AND revision = %s
+                    RETURNING revision
+                """, (data, updated_by, expected))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError(conflict)
+        return workflow.request_settings(clean), int(row[0])
+
+    def _it_helpdesk_executors_tx(self, cursor):
+        cursor.execute("""
+            SELECT u.id, u.name FROM task_project_members m
+              JOIN task_projects p ON p.id = m.project_id
+              JOIN users u ON u.id = m.user_id AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+             WHERE m.is_executor AND UPPER(BTRIM(p.code)) = %s AND NOT p.is_archived
+             ORDER BY u.name, u.id
+        """, (task_projects.HELPDESK_PROJECT_CODE,))
+        return [{'id': r[0], 'name': r[1]} for r in cursor.fetchall()]
+
+    def list_it_helpdesk_executors(self):
+        """Исполнители доски ITH (для «Кому направлять» у категории)."""
+        with self._get_cursor() as cursor:
+            return self._it_helpdesk_executors_tx(cursor)
+
+    def get_user_phone(self, user_id):
+        """Телефон из профиля — «Контактный телефон» заявки по умолчанию (ТЗ §6)."""
+        with self._get_cursor() as cursor:
+            cursor.execute("SELECT phone FROM users WHERE id = %s", (int(user_id),))
+            row = cursor.fetchone()
+        return str(row[0] or '') if row else ''
+
+    def is_it_department_head(self, user_id):
+        """Руководитель IT — глава действующего отдела, к которому привязана доска ITH, или отдела
+        с кодом it (так доска привязывается к отделу в task_projects.SEED_PROJECTS; отдела с таким
+        кодом может и не быть)."""
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                SELECT 1 FROM departments d
+                 WHERE d.head_user_id = %s AND d.is_active
+                   AND (LOWER(BTRIM(d.code)) = 'it'
+                        OR d.id IN (SELECT p.department_id FROM task_projects p
+                                     WHERE UPPER(BTRIM(p.code)) = %s AND NOT p.is_archived))
+                 LIMIT 1
+            """, (int(user_id), task_projects.HELPDESK_PROJECT_CODE))
+            return cursor.fetchone() is not None
+
+    def get_task_project_code(self, project_id):
+        try:
+            project_id = int(project_id)
+        except (TypeError, ValueError):
+            return None
+        with self._get_cursor() as cursor:
+            cursor.execute("SELECT code FROM task_projects WHERE id = %s", (project_id,))
+            row = cursor.fetchone()
+        return row[0] if row else None
+
+    def it_ticket_night_disaster_allowed(self, user_id, role):
+        """ТЗ §3, §5: ночью Disaster оформляет старший смены, руководитель линии (глава
+        отдела) — или дежурный IT сам, по звонку (исполнитель доски ITH, руководитель IT)."""
+        if str(role or '').strip().lower() in ('sv', 'super_admin'):
+            return True
+        with self._get_cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT EXISTS (SELECT 1 FROM departments WHERE head_user_id = %s AND is_active)
+                    OR EXISTS (SELECT 1 FROM task_project_members m
+                                 JOIN task_projects p ON p.id = m.project_id
+                                WHERE m.user_id = %s AND m.is_executor
+                                  AND UPPER(BTRIM(p.code)) = %s AND NOT p.is_archived)
+                """,
+                (int(user_id), int(user_id), task_projects.HELPDESK_PROJECT_CODE),
+            )
+            return bool(cursor.fetchone()[0])
 
     # ─── IT-ticket pinned channels (закрепляет админ / глава отдела) ────────────
     def get_it_ticket_pinned_channels(self):

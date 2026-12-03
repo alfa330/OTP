@@ -168,6 +168,34 @@ def build_it_tickets_blueprint(
         profile = _strict_it_ticket_profile_for_requester(requester_id)
         return [profile] if profile in ('op', 'szov') else []
 
+    def _it_ticket_request_types_editable(requester_id, role):
+        """Категории заявок правят руководитель IT и суперадмины (владелец 01.12.2026)."""
+        if role == 'super_admin':
+            return True
+        try:
+            return db.is_it_department_head(requester_id)
+        except Exception:
+            logging.warning("IT head check failed", exc_info=True)
+            return False
+
+    def _it_ticket_request_payload(requester_id, role):
+        """Категории заявок для формы: поля по типам, массовость, списки, право править."""
+        from it_tickets import workflow
+
+        settings, revision = db.get_it_ticket_request_settings()
+        editable = _it_ticket_request_types_editable(requester_id, role)
+        return {
+            "request_types": settings['types'],
+            "request_directories": {"systems": settings['systems'], "programs": settings['programs']},
+            "request_fields": workflow.FIELDS,
+            "request_templates": workflow.TEMPLATE_LABELS,
+            "impact_options": list(workflow.IMPACT),
+            "request_revision": revision,
+            "request_types_editable": editable,
+            "request_executors": db.list_it_helpdesk_executors() if editable else [],
+            "requester_phone": db.get_user_phone(requester_id),
+        }
+
     def _it_ticket_pinnable_profiles(requester_id, role):
         """Кто может закреплять канал: админ — оба профиля, глава отдела — только свой (строго)."""
         if _is_admin_role(role):
@@ -257,9 +285,31 @@ def build_it_tickets_blueprint(
                 "pinned": pinned,
                 "pinnable_profiles": _it_ticket_settings_profiles(requester_id, role),
                 "catalog_editable_profiles": _it_ticket_settings_profiles(requester_id, role),
+                **_it_ticket_request_payload(requester_id, role),
             }), 200
         except Exception as e:
             logging.error(f"Error fetching IT-ticket catalog: {e}", exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
+    @bp.route('/it_tickets/request_types', methods=['PUT'])
+    @require_api_key
+    def it_ticket_request_types_update():
+        """Справочник категорий заявок (IC-4): правят руководитель IT и суперадмины.
+
+        Пропуск «по доске» не нужен: глава отдела и суперадмин проходят по роли."""
+        try:
+            requester_id, requester, role, err = _it_ticket_authorize()
+            if err:
+                return err
+            if not _it_ticket_request_types_editable(requester_id, role):
+                return jsonify({"error": "Категории правят руководитель IT и суперадмины"}), 403
+            payload = request.get_json(silent=True) or {}
+            db.set_it_ticket_request_settings(payload, payload.get('revision'), requester_id)
+            return jsonify({"status": "success", **_it_ticket_request_payload(requester_id, role)}), 200
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+        except Exception as e:
+            logging.error(f"Error updating IT-ticket request types: {e}", exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
 
     @bp.route('/it_tickets/catalog', methods=['PUT', 'POST'])

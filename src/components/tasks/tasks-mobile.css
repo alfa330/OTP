@@ -448,6 +448,18 @@ body.mobile-shell .tv-root .tv-task-row-priority.is-urgent {
     font-weight: 600;
 }
 
+/* Уровни заявки в IT по ТЗ: Medium — синий, Low — серый (High и Disaster — как срочная
+   и критичная). */
+body.mobile-shell .tv-root .tv-task-row-priority.is-medium {
+    color: var(--blue);
+    font-weight: 600;
+}
+
+body.mobile-shell .tv-root .tv-task-row-priority.is-low {
+    color: var(--ink-3);
+    font-weight: 600;
+}
+
 body.mobile-shell .tv-root .tv-task-row-priority.is-critical,
 body.mobile-shell .tv-root .tv-task-row-facts .is-overdue {
     color: var(--rose);

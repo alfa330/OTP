@@ -2327,6 +2327,18 @@ class SchemaMixin:
                     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
+            # Категории заявок в IT (IC-4, ТЗ §2): выбираются первыми в форме заявки, от них
+            # зависят поля формы и приоритет. Справочник правят руководитель IT и суперадмины;
+            # строки нет — действуют категории ТЗ (it_tickets/workflow.py DEFAULT_TYPES).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS it_ticket_request_types (
+                    id INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+                    data JSONB NOT NULL,
+                    revision INTEGER NOT NULL DEFAULT 1,
+                    updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS user_history (
                     id SERIAL PRIMARY KEY,
@@ -3440,6 +3452,13 @@ class SchemaMixin:
             cursor.execute("""
                 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS priority_score SMALLINT
                     CHECK (priority_score IS NULL OR priority_score BETWEEN 1 AND 5);
+            """)
+            # Уровень заявки в IT по ТЗ IC-4 (Disaster / High / Medium / Low): считает сервер,
+            # когда заявку подают с категорией; на доске ITH — цветной меткой (ТЗ §8: Disaster
+            # красная, High оранжевая, Medium синяя, Low серая). У остальных задач — NULL.
+            cursor.execute("""
+                ALTER TABLE tasks ADD COLUMN IF NOT EXISTS it_level VARCHAR(16)
+                    CHECK (it_level IS NULL OR it_level IN ('Low', 'Medium', 'High', 'Disaster'));
             """)
             # Источник задачи: кто её поручил, если это не тот, кто создал карточку
             # (устная просьба руководителя, запрос клиента и т.п.).

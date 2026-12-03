@@ -139,6 +139,7 @@ import {
   ticketTaskDescription,
   ticketTaskSubject,
 } from './helpdeskTicket';
+import { IT_LEVEL_META, itLevelOf } from './helpdeskLevel';
 import {
   ACTION_NEED_META,
   actionNeedSeenKey,
@@ -4233,6 +4234,23 @@ const PRIORITY_META = {
   critical: { label: 'Критичная', badge: 'tv-badge-rose',   chipCls: 'is-active-rose' },
 };
 
+/* Метка срочности в строке списка, карточке и закреплённой задаче. У заявки в IT — её
+   уровень по ТЗ (Disaster / High / Medium / Low, цветом уровня, ТЗ §8); у прочих задач —
+   «Срочная» и «Критичная»: «Обычную» не пишем нигде. tone — класс строки на телефоне. */
+const LEVEL_ROW_TONE = { Disaster: 'critical', High: 'urgent', Medium: 'medium', Low: 'low' };
+const priorityMarkOf = (task) => {
+  const level = itLevelOf(task);
+  if (level) {
+    const meta = IT_LEVEL_META[level];
+    return { label: meta.label, badge: meta.badge, hint: meta.hint, tone: LEVEL_ROW_TONE[level] };
+  }
+  if (task?.priority === 'urgent' || task?.priority === 'critical') {
+    const meta = PRIORITY_META[task.priority];
+    return { label: meta.label, badge: meta.badge, hint: undefined, tone: task.priority };
+  }
+  return null;
+};
+
 const RECURRENCE_OPTIONS = [
   { value: 'daily',   label: 'Ежедневно' },
   { value: 'weekly',  label: 'Еженедельно' },
@@ -6830,6 +6848,16 @@ const TaskComposerForm = ({
           notify={helpdesk.notify}
           boardRows={boardRows}
           priorityOptions={PRIORITY_OPTIONS}
+          onRoute={(executor) => {
+            /* «Кому направлять» у категории — этот исполнитель, если он ещё на доске; иначе
+               (или без него) — все исполнители доски, как при выборе доски заявок. */
+            const id = executor ? String(executor) : '';
+            if (id && boardPeople.some((person) => String(person.id) === id)) {
+              onChange({ assigneeIds: [id], assignAll: false });
+            } else if (everyoneIds.length) {
+              onChange({ assigneeIds: everyoneIds, assignAll: offersAll });
+            }
+          }}
           files={filesFromList(files)}
           onAddFiles={supportsFiles ? (incoming) => onFilesChange(mergeSelectedFiles(files, incoming)) : undefined}
           onClearFiles={supportsFiles ? () => onFilesChange([]) : undefined}
@@ -7239,7 +7267,7 @@ const TaskRow = React.memo(({
 }) => {
   const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray', dot: '#ccc' };
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
-  const pm = PRIORITY_META[task.priority] || PRIORITY_META.normal;
+  const priorityMark = priorityMarkOf(task);
   const deadlineLabel = taskDeadlineLabel(task);
   const creatorName = task?.creator?.name || '—';
   const assigneePeople = taskAssignees(task);
@@ -7267,8 +7295,12 @@ const TaskRow = React.memo(({
     ];
     // Ключ задачи проекта — первым: по нему задачу называют в переписке.
     if (taskKey) facts.unshift(<span key="key" className={keyClass}>{taskKey}</span>);
-    if (task.priority === 'urgent' || task.priority === 'critical') {
-      facts.push(<span key="priority" className={`tv-task-row-priority is-${task.priority}`}>{pm.label}</span>);
+    if (priorityMark) {
+      facts.push(
+        <span key="priority" className={`tv-task-row-priority is-${priorityMark.tone}`} title={priorityMark.hint}>
+          {priorityMark.label}
+        </span>
+      );
     }
     if (task.tag && task.tag !== 'task') facts.push(<span key="tag">{tm.label}</span>);
     if (task?.due_at) {
@@ -7331,7 +7363,9 @@ const TaskRow = React.memo(({
       </span>
       <span className="tv-task-row-meta">
         {task.tag && task.tag !== 'task' && <span className={`tv-badge ${tm.badge}`}>{tm.label}</span>}
-        {task?.priority && task.priority !== 'normal' && <span className={`tv-badge ${pm.badge}`}>{pm.label}</span>}
+        {priorityMark && (
+          <span className={`tv-badge ${priorityMark.badge}`} title={priorityMark.hint}>{priorityMark.label}</span>
+        )}
         <span className={`tv-task-row-state is-${statusTone}`}>{stateLabel}</span>
         <span className="tv-task-row-date">{fmt(task.created_at)}</span>
         {typeof onPin === 'function' && (
@@ -7743,7 +7777,7 @@ const TaskDrawer = React.memo(({
 }) => {
   const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray' };
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
-  const pm = PRIORITY_META[task.priority] || PRIORITY_META.normal;
+  const priorityMark = priorityMarkOf(task);
   // Файлы, приехавшие с уточнением, показывает само уточнение — в «Файлах
   // задачи» они были бы вторым экземпляром того же файла.
   const attachments     = (Array.isArray(task.attachments) ? task.attachments : [])
@@ -7856,9 +7890,10 @@ const TaskDrawer = React.memo(({
         <span className={`tv-badge ${sm.badge}`}>{sm.label}</span>
         <span className={`tv-badge ${tm.badge}`}>{tm.label}</span>
         {/* «Обычная» — срочность по умолчанию, а не признак: не пишем её нигде —
-            ни в строке списка, ни в карточке, ни в закреплённой задаче. */}
-        {task?.priority && task.priority !== 'normal' && (
-          <span className={`tv-badge ${pm.badge}`}>{pm.label}</span>
+            ни в строке списка, ни в карточке, ни в закреплённой задаче. У заявки в IT
+            вместо неё — уровень по ТЗ. */}
+        {priorityMark && (
+          <span className={`tv-badge ${priorityMark.badge}`} title={priorityMark.hint}>{priorityMark.label}</span>
         )}
         {task?.is_regulation && <span className="tv-badge tv-badge-teal">Регламент</span>}
       </div>
@@ -8425,7 +8460,6 @@ export const PinnedTaskWidget = React.memo(({
   const currentUserId = Number(user?.id || 0);
   const sm = STATUS_META[task?.status] || { label: task?.status || '—', badge: 'tv-badge-gray' };
   const tm = TAG_META[task?.tag] || { label: task?.tag || '—', badge: 'tv-badge-gray' };
-  const pm = PRIORITY_META[task?.priority] || PRIORITY_META.normal;
   // Как и в карточке: файл уточнения живёт в уточнении, а не в «Файлах задачи».
   const attachments = (Array.isArray(task?.attachments) ? task.attachments : [])
     .filter((att) => !att?.message_id);
@@ -9090,7 +9124,8 @@ export const PinnedTaskWidget = React.memo(({
   const assignees = taskAssignees(task);
   const statusTone = pinToneOf(sm.badge) || 'gray';
   const tagTone = pinToneOf(tm.badge) || 'gray';
-  const priorityTone = task?.priority && task.priority !== 'normal' ? (pinToneOf(pm.badge) || 'gray') : '';
+  const priorityMark = priorityMarkOf(task);
+  const priorityTone = priorityMark ? (pinToneOf(priorityMark.badge) || 'gray') : '';
   const overdue = isTaskOverdue(task);
   const dragProps = pipWindow ? {} : {
     onPointerDown: handlePointerDown,
@@ -9580,7 +9615,7 @@ export const PinnedTaskWidget = React.memo(({
             {task?.tag && <span className={`tv-pin-tag is-${tagTone}`}>{tm.label}</span>}
             {/* «Обычная» срочность — не признак, а её отсутствие: как и в списке
                 задач, капсулу ставим только срочной и критичной. */}
-            {priorityTone && <span className={`tv-pin-tag is-${priorityTone}`}>{pm.label}</span>}
+            {priorityTone && <span className={`tv-pin-tag is-${priorityTone}`} title={priorityMark.hint}>{priorityMark.label}</span>}
             {task?.is_regulation && <span className="tv-pin-tag is-teal">Регламент</span>}
             {/* Закреплённая задача — та, над которой работают: если работа
                 стоит из-за незакрытого вопроса, это надо видеть сразу. */}
@@ -10929,12 +10964,12 @@ const TasksView = ({
      Своих пунктов «чего не хватает» у неё два: описание и обязательные поля,
      подобранные ИИ; срок, тип и бриф у заявки не задаются. */
   const createIsHelpdesk = isHelpdeskProject(findProject(projects, form.projectId));
-  const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket) : [
+  const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket, filesFromList(selectedFiles)) : [
     ...(composerProjects.length && !form.projectId
       ? [{ key: 'project', text: 'Выберите проект — задача попадёт на его доску' }]
       : []),
     ...formIssues(form),
-  ]), [createIsHelpdesk, composerProjects, formIssues, form]);
+  ]), [createIsHelpdesk, composerProjects, formIssues, form, selectedFiles]);
   const editBaseIssues = useMemo(() => formIssues(editForm, editModal), [formIssues, editForm, editModal]);
   /* Срок в прошлом сверяется с часами на каждой отрисовке и ещё раз при
      сохранении, а не запоминается вместе с формой: форму со сроком «сегодня,
@@ -10995,7 +11030,7 @@ const TasksView = ({
     // ответа, а сам ответ лёг бы в следующую заявку (кнопка на это время выключена).
     if (helpdeskAiBusy) return;
     const ticket = form.ticket || emptyHelpdeskTicket();
-    if (ticketIssues(ticket).length) {
+    if (ticketIssues(ticket, filesFromList(selectedFiles)).length) {
       setCreateIssuesShown(true);
       createIssueNav.first();
       return;
@@ -11011,7 +11046,9 @@ const TasksView = ({
     try {
       const res = await axios.post(`${apiBaseUrl}/api/tasks`, body, { headers: buildHeaders() });
       const createdKey = res?.data?.key;
-      notify(createdKey ? `Заявка ${createdKey} отправлена в IT` : 'Заявка отправлена в IT');
+      // Приоритет по ТЗ считает сервер (категория + массовость) — сразу показываем, какой вышел.
+      const level = res?.data?.helpdesk_priority ? ` · ${res.data.helpdesk_priority}` : '';
+      notify(createdKey ? `Заявка ${createdKey} отправлена в IT${level}` : 'Заявка отправлена в IT');
       if (res?.data?.warning) notify(res.data.warning, 'error');
       /* Доску заявок «последней» не запоминаем: заявка — случай, а следующая
          «Новая задача» должна открыться обычной задачей. */

@@ -26,6 +26,7 @@ import TaskDateTimeField from './TaskDateTimeField';
 import { groupTasksByDay } from './boardGrouping';
 import { taskAssignees, taskAssigneesLabel } from './taskAssignees';
 import { taskKeyOf } from './taskProjects';
+import { IT_LEVEL_META, importanceRank, itLevelOf, levelBars } from './helpdeskLevel';
 
 export { BOARD_COLUMN_QUERY, BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, boardQueryParams, normalizeBoardChunk } from './boardQuery';
 export { BOARD_COLUMNS, columnOfTask, resolveBoardDrop, transientColumnsKnown, visibleBoardColumns } from './boardColumns';
@@ -61,7 +62,6 @@ const PRIORITY_DOT = {
   urgent:   { color: '#f59e0b', label: 'Срочная' },
 };
 
-const BOARD_PRIORITY_ORDER = { critical: 0, urgent: 1, normal: 2 };
 
 // «Сначала новые» и «Сначала важные» — бывшие «По свежести» и «По важности» (#401, Зарина и
 // владелец 16.11.2026). Порядок прежний: по дате создания, новые сверху / срочность, затем новые;
@@ -97,8 +97,9 @@ const parseDate = (value) => {
 /** Стабильный порядок канбана: новые карточки сверху, важность — с тем же tie-break. */
 export const compareBoardTasks = (left, right, sortMode = 'freshness') => {
   if (sortMode === 'importance') {
-    const leftPriority = BOARD_PRIORITY_ORDER[left?.priority] ?? BOARD_PRIORITY_ORDER.normal;
-    const rightPriority = BOARD_PRIORITY_ORDER[right?.priority] ?? BOARD_PRIORITY_ORDER.normal;
+    // У заявки в IT важность — уровень по ТЗ (Disaster → Low), у прочих — срочность.
+    const leftPriority = importanceRank(left);
+    const rightPriority = importanceRank(right);
     if (leftPriority !== rightPriority) return leftPriority - rightPriority;
   }
 
@@ -388,6 +389,35 @@ const PriorityDot = ({ priority }) => {
       style={{ backgroundColor: meta.color }}
     />
   );
+};
+
+/* Уровень заявки в IT по ТЗ (Disaster / High / Medium / Low) — шкалой из четырёх полосок цвета
+   уровня (ТЗ §8: Disaster красная, High оранжевая, Medium синяя, Low серая) на месте точки
+   срочности; название уровня и срок — в подсказке. Подписью словом карточка была перегружена
+   (владелец 03.12.2026). У задач не из заявки с категорией уровня нет — у них прежняя точка. */
+const LevelScale = ({ level }) => {
+  const meta = IT_LEVEL_META[level];
+  return (
+    <span
+      role="img"
+      aria-label={`Уровень ${meta.label}`}
+      title={meta.hint}
+      className="tb-level-scale inline-flex shrink-0 items-end gap-[1.5px]"
+    >
+      {levelBars(level).map((on, index) => (
+        <span
+          key={index}
+          className="w-[3px] rounded-[1px]"
+          style={{ height: 4 + index * 2, backgroundColor: on ? meta.dot : 'rgba(148, 163, 184, 0.35)' }}
+        />
+      ))}
+    </span>
+  );
+};
+
+export const ImportanceMark = ({ task }) => {
+  const level = itLevelOf(task);
+  return level ? <LevelScale level={level} /> : <PriorityDot priority={task?.priority} />;
 };
 
 const MetaChip = ({ tone = 'slate', title, children }) => (
@@ -807,7 +837,7 @@ const BacklogRow = ({
       <span className="w-5 shrink-0 text-right text-[11.5px] tabular-nums text-slate-300 group-hover:text-slate-400">
         {index + 1}
       </span>
-      <PriorityDot priority={task?.priority} />
+      <ImportanceMark task={task} />
 
       <span className="min-w-0 flex-1">
         <span className="tb-backlog-subject block truncate text-[14.5px] font-medium text-slate-900">{task?.subject}</span>
@@ -1296,8 +1326,9 @@ const BoardCard = ({
     >
       <div className="tb-card-head flex items-start gap-1.5">
         {/* flex: без строки текста вокруг точки — иначе она садится на базовую линию
-            строки в 24 px и съезжает на полстроки ниже первой строки темы. */}
-        <span className="mt-[6px] flex shrink-0"><PriorityDot priority={task?.priority} /></span>
+            строки в 24 px и съезжает на полстроки ниже первой строки темы. Шкала уровня
+            заявки (10 px) выше точки (7 px) — поднята, чтобы стоять по центру первой строки. */}
+        <span className={`${itLevelOf(task) ? 'mt-[5px]' : 'mt-[6px]'} flex shrink-0`}><ImportanceMark task={task} /></span>
         <p className="min-w-0 flex-1 text-[14px] font-medium leading-snug text-slate-900 line-clamp-3">
           {task?.subject}
         </p>
@@ -1834,7 +1865,7 @@ const TimelineView = ({ tasks, onOpen }) => {
                   className="flex cursor-pointer border-t border-slate-100 transition first:border-t-0 hover:bg-slate-50/70"
                 >
                   <div className="tb-timeline-name flex w-[190px] shrink-0 items-center gap-2 px-3 py-2 sm:w-[240px]">
-                    <PriorityDot priority={task?.priority} />
+                    <ImportanceMark task={task} />
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[13.5px] font-medium text-slate-900">{task.subject}</span>
                       <span className="block truncate text-[12px] text-slate-500">{taskAssigneesLabel(task)}</span>

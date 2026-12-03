@@ -298,3 +298,16 @@ body.mobile-shell .tv-root .tv-modal-overlay .tv-hd-ai-btn,
 body.mobile-shell .tv-root .tv-modal-overlay .tv-hd-compose-btn { min-height: 36px; font-size: 14px; }
 body.mobile-shell .tv-root .tv-modal-overlay .tv-hd-check-text { font-size: 15px; }
 body.mobile-shell .tv-root .tv-modal-overlay .tv-hd-map-tabs button { flex: 1 1 auto; }
+
+/* Категория заявки и массовость — первыми строками формы (IC-4). */
+.tv-root .tv-hd-request { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.tv-root .tv-hd-request .tv-composer-row.is-invalid .tv-person-select { box-shadow: 0 0 0 1px var(--red, #ff3b30); border-radius: 10px; }
+/* Набор полей в шапке карточки категории — тихой подписью, как число типов у темы. */
+.tv-root .tv-hd-topic-hint {
+  flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 12px; color: var(--ink-3);
+}
+.tv-root .tv-hd-topic-toggle.is-static { cursor: default; }
+/* «Системы» — несколько значений капсулами. */
+.tv-root .tv-hd-multi { display: flex; flex-wrap: wrap; gap: 6px; }
+.tv-root .tv-hd-multi .tv-composer-chip { display: inline-flex; align-items: center; gap: 4px; }

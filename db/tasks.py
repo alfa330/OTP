@@ -35,6 +35,15 @@ class TasksMixin:
     # (владелец 24.11.2026: «Все» снимает потолок TASK_MAX_ASSIGNEES). Больше, чем
     # людей на доске, их не бывает, — это и потолок разбора состава из запроса.
     TASK_MAX_ASSIGNEES_PROJECT = task_projects.MAX_MEMBERS
+    # Уровни заявки в IT по ТЗ IC-4 (tasks.it_level), от высшего к низшему.
+    TASK_IT_LEVELS = ('Disaster', 'High', 'Medium', 'Low')
+    # Срочность, поменянная в правке задачи, ведёт за собой уровень (SQL — по новой срочности):
+    # «Критичная» — Disaster, «Срочная» — High, «Обычная» опускает High/Disaster до Medium.
+    TASK_IT_LEVEL_FOR_PRIORITY_SQL = {
+        'critical': "'Disaster'",
+        'urgent': "'High'",
+        'normal': "CASE WHEN it_level IN ('High', 'Disaster') THEN 'Medium' ELSE it_level END",
+    }
 
     @staticmethod
     def _task_assignee_tuples(assignees):
@@ -1685,11 +1694,14 @@ class TasksMixin:
             project_id=None,
             watcher_ids=None,
             requester_role=None,
-            section_id=None
+            section_id=None,
+            it_level=None
     ):
         subject_norm = (subject or '').strip()
         description_norm = (description or '').strip() or None
         tag_norm = (tag or 'task').strip().lower() or 'task'
+        # Уровень заявки в IT по ТЗ (считает it_tickets.helpdesk.ticket_plan); прочее — без уровня.
+        it_level_norm = it_level if it_level in self.TASK_IT_LEVELS else None
         # Исполнителей может быть несколько. assigned_to остаётся ради вызовов,
         # которые знают только одного, но состав всегда считается одним и тем же
         # нормализатором: первый в списке и есть tasks.assigned_to. Потолок здесь —
@@ -1769,9 +1781,11 @@ class TasksMixin:
                     recurrence_interval, recurrence_next_at, regulation_iteration,
                     is_backlog, backlog_rank, estimate_minutes, planned_start_at,
                     requested_by_id, requested_by_name, reminder_minutes_before,
-                    production_brief, project_id, project_number, section_id, created_at, updated_at
+                    production_brief, project_id, project_number, section_id, created_at, updated_at,
+                    it_level
                 )
-                VALUES (%s, %s, %s, %s, 'assigned', %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, 'assigned', %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                        %s)
                 RETURNING id, created_at, updated_at
             """, (
                 subject_norm,
@@ -1798,7 +1812,8 @@ class TasksMixin:
                 project_number,
                 section_id_norm,
                 now,
-                now
+                now,
+                it_level_norm
             ))
             task_id, created_at, updated_at = cursor.fetchone()
 
@@ -1856,7 +1871,8 @@ class TasksMixin:
             "project_number": project_number,
             "key": task_projects.format_task_key(project_code, project_number),
             "watcher_ids": list(watcher_ids_norm),
-            "section_id": section_id_norm
+            "section_id": section_id_norm,
+            "it_level": it_level_norm
         }
 
     def edit_task(
@@ -2227,10 +2243,20 @@ class TasksMixin:
                     production_brief = %s,
                     {reset_reminder_sql}
                     {reset_info_request_sql}
+                    {it_level_sql}
                     updated_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
                 WHERE id = %s
-                RETURNING updated_at
+                RETURNING updated_at, it_level
             """.format(
+                # Уровень заявки в IT (ТЗ IC-4) идёт за срочностью, которую поменяли в правке;
+                # у задач без уровня (не заявки) он так и остаётся пустым. SQL — из словаря
+                # по нормализованной срочности, значений от клиента в нём нет.
+                it_level_sql=(
+                    'it_level = CASE WHEN it_level IS NULL THEN NULL ELSE {} END,'.format(
+                        self.TASK_IT_LEVEL_FOR_PRIORITY_SQL[priority_new])
+                    if priority_new != current_priority and priority_new in self.TASK_IT_LEVEL_FOR_PRIORITY_SQL
+                    else ''
+                ),
                 reset_reminder_sql=(
                     'reminder_sent_at = NULL,'
                     if ('deadline' in changed_fields or 'reminder' in changed_fields) else ''
@@ -2268,6 +2294,7 @@ class TasksMixin:
             ))
             updated_row = cursor.fetchone()
             updated_at = updated_row[0] if updated_row else None
+            it_level_new = updated_row[1] if updated_row else None
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_new, added_by=requester_id)
 
@@ -2310,6 +2337,7 @@ class TasksMixin:
                 "description": description_new,
                 "tag": tag_new,
                 "priority": priority_new,
+                "it_level": it_level_new,
                 "assigned_to": assigned_to_new,
                 "previous_assigned_to": current_assigned_to,
                 # Состав целиком и его диф: роут по added рассылает «вам поручили»,
@@ -3968,8 +3996,11 @@ class TasksMixin:
             # Бэклог — упорядоченная очередь приоритезации, остальные списки — свежие сверху.
             # Порядок должен совпадать с compareBoardTasks во фронте: та же важность,
             # тот же tie-break по created_at и id.
+            # У заявки в IT важность — её уровень по ТЗ (Disaster → Low), у прочих — срочность.
             importance_sql = (
-                "CASE t.priority WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END ASC, "
+                "CASE t.it_level WHEN 'Disaster' THEN 0 WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 "
+                "WHEN 'Low' THEN 3 ELSE CASE t.priority WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 "
+                "ELSE 2 END END ASC, "
             )
             if backlog_norm == 'only':
                 # Бэклог — очередь приоритезации, её порядок важнее сортировки: сперва
@@ -4014,7 +4045,8 @@ class TasksMixin:
                     t.project_id, t.project_number, project.code, project.name,
                     section.id, section.name,
                     t.priority_score,
-                    creator.status, assignee.status, origin_user.status
+                    creator.status, assignee.status, origin_user.status,
+                    t.it_level
                 FROM tasks t
                 LEFT JOIN users assignee ON assignee.id = t.assigned_to
                 LEFT JOIN users creator ON creator.id = t.created_by
@@ -4273,6 +4305,8 @@ class TasksMixin:
                 "backlog_rank": float(row[32]) if row[32] is not None else None,
                 # Балл приоритета 1–5 от суперадминов; None — ещё не оценена.
                 "priority_score": row[50],
+                # Уровень заявки в IT по ТЗ (Disaster / High / Medium / Low); у прочих задач None.
+                "it_level": row[54],
                 "estimate_minutes": row[33],
                 "planned_start_at": self._task_dt_to_iso(row[34]),
                 "started_at": self._task_dt_to_iso(row[35]),

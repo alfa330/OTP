@@ -24,6 +24,8 @@ import {
   isTicketTextFresh,
   massContext,
   missingTicketFields,
+  readableDate,
+  requestFieldShown,
   sanitizeTicketFields,
   seedTicketDescription,
   selectionFromValue,
@@ -32,6 +34,7 @@ import {
   ticketIssues,
   ticketLogPayload,
   ticketNeedsCompose,
+  ticketRequestLines,
   ticketSignature,
   ticketTaskDescription,
   ticketTaskSubject,
@@ -406,4 +409,110 @@ test('вставка ячеек Excel или текста Word — текст, �
   assert.deepEqual(clipboardFiles(htmlOnly), []);
   const screenshot = { types: ['Files'], getData: () => '', items: [{ kind: 'file', getAsFile: () => picture }] };
   assert.equal(clipboardFiles(screenshot).length, 1, 'снимок экрана без текста — вложение');
+});
+
+/* ─── Категории заявок (IC-4 заново, шаг 1; владелец 02.12.2026: «выбор категории сразу
+   сверху», РМ и прочее — «в нижней части где стоят +») ─── */
+const HW_FIELDS = [
+  { key: 'equipment', label: 'Что не работает', type: 'select', required: true, options: ['Гарнитура'] },
+  { key: 'inventory', label: 'Инвентарный номер', type: 'text', required: true },
+  { key: 'workplace', label: 'Рабочее место / кабинет', type: 'workplace', required: true },
+  { key: 'action', label: 'Действие', type: 'select', required: false, options: ['Создать', 'Удалить'] },
+  { key: 'successor', label: 'Кому передать', type: 'text', required: true, when: ['action', 'Удалить'] },
+  { key: 'error', label: 'Текст ошибки или скриншот', type: 'textarea', required: true, attachment: 'image' },
+  { key: 'model', label: 'Доступы как у', type: 'text', required: false },
+];
+const withKind = (patch = {}) => ticket({
+  typesOn: true, description: 'нет звука', requestKind: 'hardware', requestName: 'Не работает оборудование',
+  requestTemplate: 'hardware', requestFields: HW_FIELDS, impact: 'Только я', ...patch,
+});
+const issueKeys = (issues) => issues.map((issue) => issue.key);
+
+test('категория: не хватает категории и массовости — только когда сервер прислал справочник', () => {
+  assert.deepEqual(issueKeys(ticketIssues(ticket({ typesOn: true, description: 'нет звука' }))), ['request-kind', 'request-impact']);
+  // Старый сервер (без справочника) — прежняя форма, новых пунктов нет.
+  assert.deepEqual(
+    issueKeys(ticketIssues(ticket({ description: 'нет звука', requestKind: 'hardware', requestFields: HW_FIELDS }))), []);
+});
+
+test('категория: обязательные поля — с учётом условий, скриншот заменяет текст поля', () => {
+  assert.deepEqual(issueKeys(ticketIssues(withKind())), [
+    'request-field-equipment', 'request-field-inventory', 'request-workplace', 'request-field-error',
+  ]);
+  const filled = { equipment: 'Гарнитура', inventory: 'INV-1', workplace: 'РМ 70' };
+  assert.deepEqual(issueKeys(ticketIssues(withKind({ details: filled }), [{ type: 'image/png' }])), []);
+  assert.deepEqual(issueKeys(ticketIssues(withKind({ details: filled }), [{ type: 'application/pdf' }])), ['request-field-error']);
+  // «Кому передать» — только при «Удалить».
+  assert.deepEqual(
+    issueKeys(ticketIssues(withKind({ details: { ...filled, error: 'x', action: 'Удалить' } }))), ['request-field-successor']);
+  assert.equal(requestFieldShown(HW_FIELDS[4], { action: 'Создать' }), false);
+  assert.equal(requestFieldShown(HW_FIELDS[4], { action: 'Удалить' }), true);
+  assert.equal(requestFieldShown(HW_FIELDS[0], {}), true);
+});
+
+test('категория: строки в тексте задачи — по порядку полей, даты по-русски, вопрос без двоеточия', () => {
+  const fields = [
+    { key: 'equipment', label: 'Что не работает' },
+    { key: 'can_move', label: 'Можно пересесть на другое место?' },
+    { key: 'first_at', label: 'Когда началось' },
+    { key: 'successor', label: 'Кому передать', when: ['action', 'Удалить'] },
+    { key: 'workplace', label: 'Рабочее место / кабинет' },
+  ];
+  const lines = ticketRequestLines(ticket({
+    requestKind: 'hardware', requestName: 'Не работает оборудование', impact: 'Только я', requestFields: fields,
+    details: { equipment: 'Гарнитура', can_move: 'Да', first_at: '2026-12-01T10:30', successor: 'Тест', workplace: 'РМ 70' },
+    phone: ' +7 700 000-00-04 ',
+  }));
+  assert.deepEqual(lines, [
+    'Категория: Не работает оборудование',
+    'Сколько людей не может работать: Только я',
+    'Что не работает: Гарнитура',
+    'Можно пересесть на другое место? Да',
+    'Когда началось: 01.12.2026 10:30',
+    'Рабочее место: РМ 70',
+    'Контактный телефон: +7 700 000-00-04',
+  ]);
+  assert.deepEqual(ticketRequestLines(ticket()), []);
+  assert.equal(readableDate('2026-12-20'), '20.12.2026');
+  assert.equal(readableDate('РМ 5'), 'РМ 5');
+  const description = ticketTaskDescription(withKind({ details: { equipment: 'Гарнитура' } }));
+  assert.ok(description.startsWith(
+    'Категория: Не работает оборудование\nСколько людей не может работать: Только я\nЧто не работает: Гарнитура'));
+});
+
+test('категория: в журнал уходит только выбранная, с очищенными полями', () => {
+  const payload = ticketLogPayload(withKind({ details: { inventory: ' INV-1 ', empty: '  ' }, phone: ' +7 700 ' }));
+  assert.equal(payload.kind, 'hardware');
+  assert.equal(payload.impact, 'Только я');
+  assert.deepEqual(payload.details, { inventory: 'INV-1' });
+  assert.equal(payload.phone, '+7 700');
+  const plain = ticketLogPayload(ticket({ description: 'x' }));
+  assert.equal('kind' in plain || 'details' in plain || 'impact' in plain, false);
+});
+
+test('категория: ИИ видит категорию и массовость, найденное место кладёт в «+ РМ»', () => {
+  const request = ticketAiRequest(withKind({ details: { workplace: 'РМ 5', inventory: 'INV-1' } }), 'parse', SUPPORT);
+  assert.equal(request.fields.category_type, 'Не работает оборудование');
+  assert.equal(request.fields.impact, 'Только я');
+  assert.equal(request.fields.workplace, 'РМ 5');
+  const answer = { form: { fields: [
+    { key: 'workplace', label: 'Рабочее место', type: 'workplace', value: 'РМ 14', required: true },
+    { key: 'since', label: 'С какого времени', type: 'text', value: '' },
+  ] } };
+  const { patch } = applyTicketAiResult(withKind({ details: {} }), answer, CATALOG);
+  assert.equal(patch.details.workplace, 'РМ 14');
+  assert.deepEqual(patch.fields.map((field) => field.key), ['since'], 'второго поля РМ рядом с «+ РМ» нет');
+  // Место уже выбрал человек — ИИ его не переписывает.
+  const kept = applyTicketAiResult(withKind({ details: { workplace: 'РМ 70' } }), answer, CATALOG).patch;
+  assert.equal(kept.details, undefined);
+  // Без категории ответ ИИ ложится по-старому — полем РМ.
+  const old = applyTicketAiResult(ticket({ description: 'x' }), answer, CATALOG).patch;
+  assert.deepEqual(old.fields.map((field) => field.key), ['workplace', 'since']);
+});
+
+test('категория: отпечаток текста меняется от категории, массовости и полей категории', () => {
+  const base = withKind({ details: { inventory: 'INV-1' } });
+  assert.notEqual(ticketSignature(base), ticketSignature({ ...base, requestKind: 'software' }));
+  assert.notEqual(ticketSignature(base), ticketSignature({ ...base, impact: 'Весь офис' }));
+  assert.notEqual(ticketSignature(base), ticketSignature({ ...base, details: { inventory: 'INV-2' } }));
 });
