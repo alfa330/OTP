@@ -1,10 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CalendarClock, Check, ChevronDown, Minus } from 'lucide-react';
+import { AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, Minus, ShieldCheck } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import IosDatePicker from '../ui/DatePicker';
 import { IosSegmented, IosToggle } from '../ui/ios';
+import SantaAgreement from './SantaAgreement';
 import { SantaCard } from './SantaDecor';
-import { errorText, formatDay } from './santaModel';
+import {
+    GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, errorText, formatDay, formatMoney, giftLimitProblem, groupDigits, parseMoney,
+} from './santaModel';
 
 /*
  * Настройки игры за шестерёнкой в углу шапки — на месте содержимого раздела,
@@ -12,18 +15,20 @@ import { errorText, formatDay } from './santaModel';
  *
  *   супер-админ — какие отделы участвуют (тумблер; владелец 02.12.2026:
  *                 «суперадмин может включить для конкретного отдела этот ивент»),
- *                 сроки и учёт любого отдела в игре;
- *   глава       — только свои отделы в игре: сроки и учёт сотрудников
- *                 («даты проставляются главой отдела для своего отдела… у
- *                 руководителя отображаются настройки, где нужно выставить даты»).
+ *                 сроки и учёт любого отдела в игре, а в учёте — кто кого вытянул,
+ *                 пожелания и подписанные условия (владелец 03.12.2026: «суперадмины
+ *                 должны видеть у кого кто попался… так как игру нужно контролировать»);
+ *   глава       — только свои отделы в игре: сроки и учёт сотрудников без пар
+ *                 («даты проставляются главой отдела для своего отдела»).
  *
- * Сроки — три даты: до какого дня принимают условия и пожелания (включительно),
- * с какого дня тянут подопечных и день подарков. Календарь — IosDatePicker
- * портала (эталон пикера), не системное поле даты.
+ * Сроки — три даты и сумма подарка: до какого дня принимают условия и пожелания
+ * (включительно), с какого дня тянут подопечных, день подарков и предел суммы.
+ * Сумма вписывается один раз — с первого сохранения она закреплена (владелец
+ * 03.12.2026: «после этого его изменить не получится»), поэтому перед первым
+ * сохранением её переспрашиваем. Календарь — IosDatePicker портала.
  *
- * Учёт (владелец 24.11.2026: «учёт всех сотрудников по каждому отделу»): каждый
- * работающий сотрудник и отметки — вступил ли в игру, вытянул ли имя, есть ли у
- * него Санта. Пар, текстов пожеланий и подписей не видно и здесь.
+ * Окно шире, чем было (владелец 03.12.2026: «увеличь модальное окно, чтобы место
+ * для информации хватало»): у супер-админа в учёте пять колонок.
  */
 
 function Counts({ department }) {
@@ -43,6 +48,10 @@ function ScheduleLine({ department }) {
     return (
         <span className="tabular-nums">
             письма до {formatDay(schedule.wish_deadline)} · жеребьёвка {formatDay(schedule.draw_from)} · подарки {formatDay(schedule.gift_day)}
+            {' · '}
+            {schedule.gift_limit
+                ? <>сумма до {formatMoney(schedule.gift_limit)}</>
+                : <span className="santa-schedule-missing">сумма не указана</span>}
         </span>
     );
 }
@@ -68,12 +77,26 @@ const FILTERS = {
     all: () => true,
     not_joined: (person) => !person.joined,
     not_drawn: (person) => person.joined && person.pair !== 'active',
+    no_santa: (person) => person.joined && !person.has_santa,
 };
+
+/* Кто кого вытянул и кто Санта — ячейка учёта супер-админа. */
+function PairCell({ person, gone }) {
+    if (!person) return <span className="santa-person-none">—</span>;
+    return (
+        <span className="min-w-0">
+            <span className="santa-person-link">{person.name}</span>
+            {gone && <span className="santa-person-warn">{gone}</span>}
+        </span>
+    );
+}
 
 function DepartmentPeople({ api, departmentId, version }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [filter, setFilter] = useState('all');
+    const [signed, setSigned] = useState(null);       // подписанные условия, открытые супер-админом
+    const [signedError, setSignedError] = useState('');
 
     useEffect(() => {
         let alive = true;
@@ -84,40 +107,93 @@ function DepartmentPeople({ api, departmentId, version }) {
         return () => { alive = false; };
     }, [api, departmentId, version]);
 
+    const openSigned = async (person) => {
+        setSignedError('');
+        try {
+            const { data: payload } = await api.get(`/settings/departments/${departmentId}/people/${person.id}/agreement`);
+            setSigned(payload);
+        } catch (requestError) {
+            setSignedError(errorText(requestError, 'Условия не открылись — попробуйте ещё раз'));
+        }
+    };
+
     if (error) return <div className="santa-people-empty">{error}</div>;
     if (!data) return <div className="santa-people-empty">Загружаем сотрудников…</div>;
     if (!data.people.length) return <div className="santa-people-empty">В отделе нет работающих сотрудников</div>;
 
+    const details = Boolean(data.details);
     const people = data.people.filter(FILTERS[filter]);
     const count = (key) => data.people.filter(FILTERS[key]).length;
+    const options = [
+        { value: 'all', label: 'Все', count: count('all') },
+        { value: 'not_joined', label: 'Не вступили', count: count('not_joined') },
+        { value: 'not_drawn', label: 'Не вытянули', count: count('not_drawn') },
+    ];
+    if (details) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
     return (
-        <div className="santa-people">
+        <div className={`santa-people ${details ? 'is-full' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
-                <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать"
-                              options={[
-                                  { value: 'all', label: 'Все', count: count('all') },
-                                  { value: 'not_joined', label: 'Не вступили', count: count('not_joined') },
-                                  { value: 'not_drawn', label: 'Не вытянули', count: count('not_drawn') },
-                              ]} />
+                <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать" options={options} />
                 <span className="santa-muted text-[12px] tabular-nums">
                     Санта есть у {data.counts.with_santa} из {data.counts.joined}
                 </span>
             </div>
-            <div className="santa-people-head" aria-hidden="true">
-                <span>Сотрудник</span>
-                <span>Вступил</span>
-                <span>Вытянул</span>
-                <span>Санта</span>
-            </div>
+            {details && (
+                <p className="santa-people-secret">
+                    <ShieldCheck size={14} strokeWidth={2.3} aria-hidden="true" />
+                    <span>Пары, пожелания и подписи видны только супер-админам — для контроля игры. Участникам и руководителю они не показываются.</span>
+                </p>
+            )}
+            {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
+            {details ? (
+                <div className="santa-people-head" aria-hidden="true">
+                    <span>Сотрудник</span>
+                    <span>Вступил</span>
+                    <span>Пожелание</span>
+                    <span>Дарит подарок</span>
+                    <span>Его Санта</span>
+                </div>
+            ) : (
+                <div className="santa-people-head" aria-hidden="true">
+                    <span>Сотрудник</span>
+                    <span>Вступил</span>
+                    <span>Вытянул</span>
+                    <span>Санта</span>
+                </div>
+            )}
             <ul className="santa-people-list">
                 {people.map((person) => {
                     const note = STATUS_NOTE[person.status];
+                    const name = (
+                        <span className="min-w-0">
+                            <span className="santa-person-name">{person.name}</span>
+                            {note && <span className="santa-person-note">{note}</span>}
+                        </span>
+                    );
+                    if (details) {
+                        return (
+                            <li key={person.id} className="santa-person">
+                                {name}
+                                <span>
+                                    {person.joined ? (
+                                        <button type="button" className="santa-signed" onClick={() => openSigned(person)}
+                                                title="Открыть подписанные условия">
+                                            <FileSignature size={13} strokeWidth={2.3} aria-hidden="true" />
+                                            {formatDay(String(person.accepted_at || person.joined_at || '').slice(0, 10)) || 'подписал'}
+                                        </button>
+                                    ) : <Mark state={false} no="Ещё не вступил в игру" />}
+                                </span>
+                                <span className="santa-person-wish" title={person.wish || ''}>{person.wish || '—'}</span>
+                                <PairCell person={person.receiver}
+                                          gone={person.receiver && !person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
+                                <PairCell person={person.santa}
+                                          gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
+                            </li>
+                        );
+                    }
                     return (
                         <li key={person.id} className="santa-person">
-                            <span className="min-w-0">
-                                <span className="santa-person-name">{person.name}</span>
-                                {note && <span className="santa-person-note">{note}</span>}
-                            </span>
+                            {name}
                             <Mark state={person.joined} yes="Принял условия и написал пожелание" no="Ещё не вступил в игру" />
                             <Mark state={person.pair === 'gone' ? 'warn' : person.pair === 'active'}
                                   yes="Имя вытянуто" no="Имя ещё не вытянуто"
@@ -128,6 +204,15 @@ function DepartmentPeople({ api, departmentId, version }) {
                 })}
                 {!people.length && <li className="santa-people-empty">Таких сотрудников нет</li>}
             </ul>
+            <SantaAgreement open={Boolean(signed)} mode="view"
+                            giftDay={signed?.schedule?.gift_day || null}
+                            deadline={signed?.schedule?.wish_deadline || null}
+                            giftLimit={signed?.schedule?.gift_limit || null}
+                            acceptedAt={signed?.accepted_at || null}
+                            savedSignature={signed?.signature || null}
+                            signerName={signed?.name || ''}
+                            signerWish={signed?.wish || ''}
+                            onClose={() => setSigned(null)} />
         </div>
     );
 }
@@ -138,6 +223,12 @@ const DATE_FIELDS = [
     { key: 'gift_day', label: 'День подарков', hint: 'Когда дарят подарки — до него у вытянувших идёт отсчёт' },
 ];
 
+const LIMIT_PROBLEM_TEXT = {
+    required: 'Впишите сумму',
+    invalid: 'Сумма — целое число тенге',
+    range: `От ${formatMoney(GIFT_LIMIT_MIN)} до ${formatMoney(GIFT_LIMIT_MAX)}`,
+};
+
 const addDays = (iso, days) => {
     if (!iso) return '';
     const date = new Date(`${iso}T12:00:00Z`);
@@ -147,36 +238,54 @@ const addDays = (iso, days) => {
 
 function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast }) {
     const saved = department.schedule;
+    const savedLimit = saved?.gift_limit ?? null;
+    const limitLocked = savedLimit !== null && savedLimit !== undefined;
     const initial = useMemo(() => ({
         wish_deadline: saved?.wish_deadline || '',
         draw_from: saved?.draw_from || '',
         gift_day: saved?.gift_day || '',
-    }), [saved?.wish_deadline, saved?.draw_from, saved?.gift_day]);
+        gift_limit: limitLocked ? groupDigits(savedLimit) : '',
+    }), [saved?.wish_deadline, saved?.draw_from, saved?.gift_day, limitLocked, savedLimit]);
     const [form, setForm] = useState(initial);
     const [missing, setMissing] = useState([]);
+    const [limitError, setLimitError] = useState('');
+    const [confirming, setConfirming] = useState(false);
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
-    useEffect(() => { setForm(initial); setMissing([]); setError(''); }, [initial]);
+    useEffect(() => {
+        setForm(initial);
+        setMissing([]);
+        setLimitError('');
+        setConfirming(false);
+        setError('');
+    }, [initial]);
 
     const locked = department.dates_locked;
-    const changed = DATE_FIELDS.some(({ key }) => form[key] !== initial[key]);
+    const changed = DATE_FIELDS.some(({ key }) => form[key] !== initial[key])
+        || (!limitLocked && form.gift_limit !== initial.gift_limit);
     const set = (key) => (value) => {
         setForm((prev) => ({ ...prev, [key]: value }));
         setMissing((prev) => prev.filter((item) => item !== key));
+        setConfirming(false);
         setError('');
     };
+    const setLimit = (text) => {
+        set('gift_limit')(groupDigits(String(text).replace(/\D/g, '').slice(0, 8)));
+        setLimitError('');
+    };
 
-    const save = async () => {
-        // Чего не хватает — красным у поля, кнопка не серая (правило раздела).
-        const empty = DATE_FIELDS.filter(({ key }) => !form[key]).map(({ key }) => key);
-        if (empty.length) {
-            setMissing(empty);
-            return;
-        }
+    const send = async () => {
         setBusy(true);
         setError('');
         try {
-            const { data } = await api.put(`/settings/departments/${department.id}/schedule`, form);
+            const payload = {
+                wish_deadline: form.wish_deadline,
+                draw_from: form.draw_from,
+                gift_day: form.gift_day,
+                ...(limitLocked ? {} : { gift_limit: parseMoney(form.gift_limit) }),
+            };
+            const { data } = await api.put(`/settings/departments/${department.id}/schedule`, payload);
+            setConfirming(false);
             onSaved?.(data);
             toast?.('Сроки сохранены', 'success');
         } catch (requestError) {
@@ -186,12 +295,34 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
         }
     };
 
+    const save = () => {
+        // Чего не хватает — красным у поля, кнопка не серая (правило раздела).
+        const empty = DATE_FIELDS.filter(({ key }) => !form[key]).map(({ key }) => key);
+        const problem = limitLocked ? null : giftLimitProblem(form.gift_limit);
+        if (problem === 'required') empty.push('gift_limit');
+        if (empty.length) {
+            setMissing(empty);
+            return;
+        }
+        if (problem) {
+            setLimitError(LIMIT_PROBLEM_TEXT[problem]);
+            return;
+        }
+        // Сумма закрепится навсегда — переспросить перед первой записью.
+        if (!limitLocked) {
+            setConfirming(true);
+            return;
+        }
+        send();
+    };
+
     const mins = {
         wish_deadline: today,
         draw_from: form.wish_deadline ? addDays(form.wish_deadline, 1) : today,
         gift_day: form.draw_from || today,
     };
     const disabledField = (key) => locked && key !== 'gift_day';
+    const limitMissing = missing.includes('gift_limit');
     return (
         <div className="santa-schedule">
             <div className="santa-schedule-head">
@@ -209,23 +340,67 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
                         {missing.includes(key) && <span className="santa-field-error">Выберите день</span>}
                     </div>
                 ))}
+                <div className={`santa-field ${limitMissing || limitError ? 'is-missing' : ''}`}>
+                    <span className="santa-field-label">
+                        Сумма подарка — до
+                        <InfoHint side="left" className="ml-1 align-middle"
+                                  text="Предел стоимости подарка для всего отдела. Участники видят его в письме, в условиях и в карточке подопечного. Вписывается один раз — потом сумму не изменить." />
+                    </span>
+                    {limitLocked ? (
+                        <div className="santa-money is-locked" title="Сумма закреплена при назначении сроков — изменить нельзя">
+                            <span className="tabular-nums">{formatMoney(savedLimit)}</span>
+                            <Lock size={14} strokeWidth={2.4} aria-label="Закреплена" />
+                        </div>
+                    ) : (
+                        <label className="santa-money">
+                            <input value={form.gift_limit} onChange={(event) => setLimit(event.target.value)}
+                                   inputMode="numeric" autoComplete="off" placeholder="10 000"
+                                   aria-label="Сумма подарка, тенге" disabled={busy} />
+                            <span className="santa-money-sign" aria-hidden="true">₸</span>
+                        </label>
+                    )}
+                    {limitMissing && <span className="santa-field-error">Впишите сумму</span>}
+                    {limitError && <span className="santa-field-error">{limitError}</span>}
+                </div>
             </div>
             {locked && (
                 <p className="santa-muted mt-2 text-[12px]">
                     Жеребьёвка уже идёт: срок писем и день жеребьёвки не меняются — только день подарков.
                 </p>
             )}
+            {limitLocked && (
+                <p className="santa-muted mt-2 flex items-center gap-1.5 text-[12px]">
+                    <Lock size={12} strokeWidth={2.4} aria-hidden="true" /> Сумма закреплена при назначении сроков — изменить её нельзя.
+                </p>
+            )}
             {error && <p className="santa-field-error mt-2" role="alert">{error}</p>}
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-                <span className="santa-muted text-[12px]">
-                    {saved
-                        ? (saved.set_by_name ? `Сроки выставил(а): ${saved.set_by_name}` : 'Сроки назначены')
-                        : 'Без дат жеребьёвка не начнётся'}
-                </span>
-                <button type="button" className="santa-btn santa-btn-sm" onClick={save} disabled={busy || (!changed && Boolean(saved))}>
-                    {busy ? 'Сохраняем…' : (saved ? 'Сохранить сроки' : 'Назначить сроки')}
-                </button>
-            </div>
+            {confirming ? (
+                <div className="santa-confirm" role="alertdialog" aria-label="Подтвердите сумму подарка">
+                    <span className="santa-confirm-text">
+                        <Lock size={15} strokeWidth={2.4} aria-hidden="true" />
+                        <span>Сумма <b className="tabular-nums">{formatMoney(parseMoney(form.gift_limit))}</b> закрепится — потом её не изменить ни вам, ни супер-админу.</span>
+                    </span>
+                    <span className="flex flex-wrap justify-end gap-2">
+                        <button type="button" className="santa-btn-secondary santa-btn-sm" onClick={() => setConfirming(false)} disabled={busy}>
+                            Изменить
+                        </button>
+                        <button type="button" className="santa-btn santa-btn-sm" onClick={send} disabled={busy}>
+                            {busy ? 'Сохраняем…' : 'Да, назначить'}
+                        </button>
+                    </span>
+                </div>
+            ) : (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                    <span className="santa-muted text-[12px]">
+                        {saved
+                            ? (saved.set_by_name ? `Сроки выставил(а): ${saved.set_by_name}` : 'Сроки назначены')
+                            : 'Без дат жеребьёвка не начнётся'}
+                    </span>
+                    <button type="button" className="santa-btn santa-btn-sm" onClick={save} disabled={busy || (!changed && Boolean(saved))}>
+                        {busy ? 'Сохраняем…' : (saved ? 'Сохранить сроки' : 'Назначить сроки')}
+                    </button>
+                </div>
+            )}
         </div>
     );
 }
@@ -302,7 +477,7 @@ export default function SantaSettings({ api, toast, onChanged }) {
     });
 
     if (error && !data) {
-        return <SantaCard as="div" seed={9} className="mx-auto w-full max-w-[720px] px-6 pb-6 text-center text-[14px] santa-text">{error}</SantaCard>;
+        return <SantaCard as="div" seed={9} className="santa-settings-wrap mx-auto w-full px-6 pb-6 text-center text-[14px] santa-text">{error}</SantaCard>;
     }
     if (!data) {
         return <div className="mt-6 text-center text-[14px] santa-on-dark-muted">Загружаем отделы…</div>;
@@ -311,15 +486,15 @@ export default function SantaSettings({ api, toast, onChanged }) {
     const manage = Boolean(data.can_manage);
     const playing = data.departments.filter((d) => d.enabled);
     return (
-        <div className="mx-auto w-full max-w-[720px] space-y-6 santa-rise">
+        <div className="santa-settings-wrap mx-auto w-full space-y-6 santa-rise">
             <div className="flex items-end justify-between gap-3 px-1">
                 <div className="santa-on-dark text-[14px] font-semibold">
                     <span className="whitespace-nowrap">
                         {manage ? 'Отделы в игре' : (data.departments.length > 1 ? 'Ваши отделы' : 'Ваш отдел')}
                         <InfoHint side="left" className="ml-1.5 align-middle"
                                   text={manage
-                                      ? 'Включённый отдел играет целиком: каждый работающий сотрудник видит раздел и может вступить в игру своего отдела. Сроки выставляет глава отдела (или вы). Нажмите на отдел — сроки и учёт сотрудников. Пар не видит никто, даже здесь.'
-                                      : 'Выставьте сроки игры для своего отдела и следите, кто уже вступил и вытянул имя. Пар не видит никто, даже руководитель.'} />
+                                      ? 'Включённый отдел играет целиком: каждый работающий сотрудник видит раздел и может вступить в игру своего отдела. Сроки и сумму подарка выставляет глава отдела (или вы). Нажмите на отдел — сроки и учёт: кто вступил, кто кого вытянул и пожелания. Пары видны только супер-админам.'
+                                      : 'Выставьте сроки игры и сумму подарка для своего отдела и следите, кто уже вступил и вытянул имя. Пар не видит никто, даже руководитель.'} />
                     </span>
                 </div>
                 {manage && (

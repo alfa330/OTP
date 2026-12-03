@@ -58,6 +58,7 @@ def schedule_view(schedule):
         'gift_day': _iso_day(schedule['gift_day']),
         'set_at': set_at.isoformat() if isinstance(set_at, datetime) else set_at,
         'set_by_name': schedule.get('set_by_name'),
+        'gift_limit': schedule.get('gift_limit'),
     }
 
 
@@ -327,23 +328,43 @@ def set_schedule(cursor, ctx, *, season, today, department_id, raw):
 def department_people(cursor, ctx, *, season, department_id):
     """Учёт сотрудников отдела (владелец 24.11.2026: «учёт всех сотрудников по
     каждому отделу»): каждый работающий сотрудник и его отметки. Супер-админу —
-    любой отдел, главе — свой. Пар, текстов пожеланий и подписей нет — тайна игры.
+    любой отдел, главе — свой.
+
+    Главе — только отметки: пар, пожеланий и подписей у него нет (тайна игры).
+    Супер-админу — ещё и пары, пожелания и подписи (владелец 03.12.2026: «игру
+    нужно контролировать») — access.can_see_pairs.
     """
     if not access.can_schedule(ctx, department_id):
         raise SantaError('Учёт отдела видят его руководитель и супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
     department = _department_or_404(cursor, department_id)
-    people = queries.department_people(cursor, season, department_id)
+    details = access.can_see_pairs(ctx)
+    people = queries.department_people(cursor, season, department_id, details=details)
+    joined = [p for p in people if p['joined']]
     return {
         'season': season,
         'department': {'id': department['id'], 'name': department['name']},
+        'details': details,
         'people': people,
         'counts': {
             'people': len(people),
-            'joined': sum(1 for p in people if p['joined']),
+            'joined': len(joined),
             'drawn': sum(1 for p in people if p['pair'] == 'active'),
-            'with_santa': sum(1 for p in people if p['has_santa'] and p['joined']),
+            'with_santa': sum(1 for p in joined if p['has_santa']),
         },
     }
+
+
+def member_agreement(cursor, ctx, *, season, department_id, user_id):
+    """Подписанные условия сотрудника — только супер-админу (контроль игры)."""
+    if not access.can_see_pairs(ctx):
+        raise SantaError('Подписанные условия видит только супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    agreement = queries.member_agreement(cursor, season, department_id, user_id)
+    if not agreement:
+        raise SantaError('Сотрудник не принимал условия в этом сезоне', 'SANTA_AGREEMENT_NOT_FOUND', 404)
+    schedule = queries.get_schedule(cursor, season, department_id)
+    agreement['schedule'] = schedule_view(schedule)
+    return agreement
 
 
 def set_department(cursor, ctx, *, season, department_id, enabled):
@@ -357,7 +378,7 @@ def set_department(cursor, ctx, *, season, department_id, enabled):
 
 def bell_reminder(cursor, user_id, *, today):
     """Состояние для строки колокола (её собирает notifications/sources.py):
-    {'season', 'draw_from', 'gift_day'} — у вступившего в игру, когда день
+    {'season', 'draw_from', 'gift_day', 'gift_limit'} — у вступившего в игру, когда день
     жеребьёвки настал, а имя ещё не вытянуто; иначе None.
 
     Не запись в таблицу, а состояние: строка появляется в полночь дня жеребьёвки
@@ -370,4 +391,5 @@ def bell_reminder(cursor, user_id, *, today):
     state = queries.draw_reminder_state(cursor, season, user_id)
     if not state or state['drawn'] or today < state['draw_from']:
         return None
-    return {'season': season, 'draw_from': state['draw_from'], 'gift_day': state['gift_day']}
+    return {'season': season, 'draw_from': state['draw_from'], 'gift_day': state['gift_day'],
+            'gift_limit': state.get('gift_limit')}

@@ -105,7 +105,7 @@ export default function SecretSantaView({ apiBaseUrl, withAccessTokenHeader, sho
         body = (
             <div className="mt-8">
                 {!plays && (
-                    <SantaCard as="div" seed={7} className="mx-auto mb-8 w-full max-w-[720px] px-4 pb-4 text-[13.5px] santa-text">
+                    <SantaCard as="div" seed={7} className="santa-settings-wrap mx-auto mb-8 w-full px-4 pb-4 text-[13.5px] santa-text">
                         {!screen.capabilities?.can_manage
                             ? 'Вы ставите сроки игры отделу, который возглавляете. Сами вы играете в своём отделе, если его включат в игру.'
                             : screen.department
@@ -135,7 +135,7 @@ export default function SecretSantaView({ apiBaseUrl, withAccessTokenHeader, sho
                                 <div className="santa-h2 text-[16px]">Назначьте сроки игры</div>
                                 <p className="santa-muted mt-0.5 text-[13px]">
                                     {scheduleTodo.length === 1 ? `Отдел «${scheduleTodo[0].name}»: ` : ''}
-                                    до какого дня принимаются письма, когда жеребьёвка и день подарков. Без дат жеребьёвка не начнётся.
+                                    до какого дня принимаются письма, когда жеребьёвка, день подарков и сумма подарка. Без дат жеребьёвка не начнётся.
                                 </p>
                             </div>
                             <button type="button" className="santa-btn santa-btn-sm" onClick={() => setSettingsShown(true)}>

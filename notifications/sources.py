@@ -234,6 +234,9 @@ def secret_santa(cursor, viewer, limit):
     body = 'Жеребьёвка в отделе открыта — зайдите в «Тайного Санту» и вытяните имя коллеги.'
     if state['gift_day']:
         body += ' День подарков — %s.' % state['gift_day'].strftime('%d.%m.%Y')
+    if state.get('gift_limit'):
+        from secret_santa import rules as santa_rules
+        body += ' Сумма подарка — до %s.' % santa_rules.format_money(state['gift_limit'])
     return 1, [{
         'source': 'secret_santa',
         'id': 'draw-%d' % state['season'],

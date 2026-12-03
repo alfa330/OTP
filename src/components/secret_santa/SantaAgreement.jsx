@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Eraser, Feather, Lock, Undo2, X } from 'lucide-react';
+import { Eraser, Feather, Gift, Lock, Undo2, X } from 'lucide-react';
 import { prefersReducedMotion } from '../ui/ios';
 import { holdPageScroll } from '../../utils/pageScrollLock';
 import {
-    SIGNATURE_HEIGHT, SIGNATURE_WIDTH, formatDay, normalizeStrokes, signatureFits, signatureReady,
+    SIGNATURE_HEIGHT, SIGNATURE_WIDTH, formatDay, formatMoney, normalizeStrokes, signatureFits, signatureReady,
 } from './santaModel';
 import fawnImage from './assets/fawn.webp';
 import fawnBlinkImage from './assets/fawn-blink.webp';
@@ -27,6 +27,11 @@ import fawnBlinkImage from './assets/fawn-blink.webp';
  * (container query даёт корню свой блок), а не окна.
  *
  * mode='view' — уже подписанное соглашение: та же бумага с подписью человека.
+ * Супер-админ открывает так условия любого сотрудника отдела (контроль игры,
+ * 03.12.2026) — тогда в письме ещё имя подписавшего и его пожелание.
+ *
+ * Сумма подарка (giftLimit) — во втором ряду главного правила, рядом с днём
+ * подарков: «принесите подарок вовремя» и «не дороже суммы» — одно правило.
  */
 
 const READ_SECONDS = 5;
@@ -152,9 +157,24 @@ function SignaturePad({ strokes, onStrokesChange, readOnly, invalid }) {
     );
 }
 
+/* «Подарки дарим 25 декабря · сумма до 10 000 ₸» — что известно из сроков. */
+function giftTerms(giftDay, giftLimit) {
+    const parts = [];
+    if (giftDay) parts.push(`подарки дарим ${formatDay(giftDay)}`);
+    if (giftLimit) parts.push(`сумма до ${formatMoney(giftLimit)}`);
+    const text = parts.join(' · ');
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : '';
+}
+
+/* «Подписано 2 декабря 2026» — или «Иванова Анна · подписано 2 декабря 2026». */
+function signedLine(signerName, acceptedAt) {
+    const when = acceptedAt ? `подписано ${formatDay(String(acceptedAt).slice(0, 10), { withYear: true })}` : 'подписано';
+    return signerName ? `${signerName} · ${when}` : when.charAt(0).toUpperCase() + when.slice(1);
+}
+
 export default function SantaAgreement({
-    open, mode = 'sign', giftDay = null, deadline = null, acceptedAt = null, savedSignature = null,
-    busy = false, onAccept, onClose,
+    open, mode = 'sign', giftDay = null, deadline = null, giftLimit = null, acceptedAt = null, savedSignature = null,
+    signerName = '', signerWish = '', busy = false, onAccept, onClose,
 }) {
     const readOnly = mode === 'view';
     const reduced = useMemo(() => prefersReducedMotion(), []);
@@ -295,7 +315,7 @@ export default function SantaAgreement({
                                 <span className="santa-agree-num">1</span>
                                 <span>
                                     <span className="santa-agree-rule-title">Не обижайте подопечного и принесите подарок вовремя</span>
-                                    {giftDay && <span className="santa-agree-rule-sub">Подарки дарим {formatDay(giftDay)}</span>}
+                                    {giftTerms(giftDay, giftLimit) && <span className="santa-agree-rule-sub">{giftTerms(giftDay, giftLimit)}</span>}
                                 </span>
                             </li>
                             <li className="santa-agree-rule">
@@ -315,12 +335,19 @@ export default function SantaAgreement({
                             </span>
                         </p>
 
+                        {readOnly && signerWish && (
+                            <p className="santa-agree-wish">
+                                <Gift size={15} strokeWidth={2.3} aria-hidden="true" />
+                                <span><b>Пожелание:</b> {signerWish}</span>
+                            </p>
+                        )}
+
                         <div className="santa-agree-sign" ref={signRef}>
                             <div className="santa-agree-sign-head">
                                 <span className="santa-agree-sign-label"><Feather size={15} strokeWidth={2.2} aria-hidden="true" /> Подпись</span>
                                 {readOnly ? (
                                     <span className="santa-agree-sign-hint">
-                                        {acceptedAt ? `Подписано ${formatDay(String(acceptedAt).slice(0, 10), { withYear: true })}` : 'Подписано'}
+                                        {signedLine(signerName, acceptedAt)}
                                     </span>
                                 ) : (
                                     <span className="santa-agree-sign-hint">

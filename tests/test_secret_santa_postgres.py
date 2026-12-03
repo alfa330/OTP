@@ -416,3 +416,77 @@ def test_department_people_marks_on_real_sql(db):
             service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=7)   # отдел закрыт
         with pytest.raises(service.SantaError):
             service.department_people(cur, _ctx(db, 1), season=SEASON, department_id=5)   # рядовой
+
+
+def test_super_admin_sees_pairs_on_real_sql(db):
+    """Контроль игры (03.12.2026): супер-админу — пожелание, кого вытянул и кто
+    Санта; главе тот же запрос отдаёт только отметки."""
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        queries.insert_pair(cur, SEASON, 5, 2, 6)          # подопечный уволен
+    with db._get_cursor() as cur:
+        full = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5)
+        head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5)
+        agreement = service.member_agreement(cur, _ctx(db, 9), season=SEASON, department_id=5, user_id=1)
+        with pytest.raises(service.SantaError) as error:
+            service.member_agreement(cur, _ctx(db, 4), season=SEASON, department_id=5, user_id=1)
+        assert error.value.status == 403
+    rows = {p['id']: p for p in full['people']}
+    assert full['details'] and not head['details']
+    assert rows[1]['wish'] == 'Пожелание 1'
+    assert rows[1]['receiver']['id'] == 2 and rows[1]['receiver']['in_game'] is True
+    assert rows[2]['receiver']['id'] == 6 and rows[2]['receiver']['in_game'] is False
+    assert rows[2]['santa']['id'] == 1 and rows[2]['santa']['in_game'] is True
+    assert rows[3]['santa'] is None and rows[3]['receiver'] is None
+    assert rows[4]['wish'] is None and rows[4]['accepted_at'] is None
+    assert len(full['people']) == len(head['people'])         # джойны не плодят строки
+    assert 'Пожелание' not in repr(head) and "'receiver'" not in repr(head)
+    assert agreement['name'] and agreement['wish'] == 'Пожелание 1'
+    assert isinstance(agreement['signature'], list) and agreement['signature']
+
+
+def test_gift_limit_is_written_once(db):
+    """Сумма подарка: обязательна при назначении, после записи не меняется —
+    и сервисом, и самим запросом (COALESCE), и вне диапазона её не записать."""
+    with db._get_cursor() as cur:
+        service.set_schedule(cur, _ctx(db, 4), season=SEASON, today=TODAY, department_id=5,
+                             raw={**{k: v.isoformat() for k, v in DAYS.items()}, 'gift_limit': '10 000'})
+    with db._get_cursor() as cur:
+        assert queries.get_schedule(cur, SEASON, 5)['gift_limit'] == 10000
+    with pytest.raises(service.SantaError) as error:
+        with db._get_cursor() as cur:
+            service.set_schedule(cur, _ctx(db, 9), season=SEASON, today=TODAY, department_id=5,
+                                 raw={**{k: v.isoformat() for k, v in DAYS.items()}, 'gift_limit': 20000})
+    assert error.value.code == 'SANTA_LIMIT_LOCKED'
+    with db._get_cursor() as cur:                             # мимо сервиса — запрос сам не перезапишет
+        queries.save_schedule(cur, SEASON, 5, {**DAYS, 'gift_limit': 20000}, 4)
+    with db._get_cursor() as cur:
+        assert queries.get_schedule(cur, SEASON, 5)['gift_limit'] == 10000
+        overview = {d['id']: d for d in queries.settings_overview(cur, SEASON)}
+        assert overview[5]['schedule']['gift_limit'] == 10000
+    import psycopg2
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        with db._get_cursor() as cur:
+            cur.execute('UPDATE secret_santa_schedules SET gift_limit = 50 WHERE department_id = 5')
+
+
+def test_gift_limit_migration_on_old_table(db):
+    """Живая база с таблицей сроков без суммы: старт добавляет колонку и
+    ограничение, прежние сроки получают NULL и следующее сохранение просит сумму."""
+    with db._get_cursor() as cur:
+        cur.execute('ALTER TABLE secret_santa_schedules DROP CONSTRAINT secret_santa_schedules_gift_limit')
+        cur.execute('ALTER TABLE secret_santa_schedules DROP COLUMN gift_limit')
+        cur.execute("INSERT INTO secret_santa_schedules (season, department_id, wish_deadline, draw_from, gift_day) "
+                    "VALUES (%s, 5, '2026-12-10', '2026-12-15', '2026-12-25')", (SEASON,))
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                   # повторный старт — без ошибок
+        cur.execute("SELECT count(*) FROM pg_constraint WHERE conname = 'secret_santa_schedules_gift_limit'")
+        assert cur.fetchone()[0] == 1
+        assert queries.get_schedule(cur, SEASON, 5)['gift_limit'] is None
+    with pytest.raises(service.SantaError) as error:
+        with db._get_cursor() as cur:
+            service.set_schedule(cur, _ctx(db, 4), season=SEASON, today=TODAY, department_id=5,
+                                 raw={k: v.isoformat() for k, v in DAYS.items()})
+    assert error.value.code == 'SANTA_LIMIT_REQUIRED'

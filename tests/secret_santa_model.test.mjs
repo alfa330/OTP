@@ -7,9 +7,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    CAP_HEIGHT, LETTER_COLORS, RING_BRAKE_MS, RING_SPEED, RING_SPIN_UP_MS, SIGNATURE_HEIGHT, SIGNATURE_MAX_POINTS,
-    SIGNATURE_MAX_STROKES, SIGNATURE_WIDTH, WISH_MAX_LENGTH, almatyMidnight, blockedText, cleanWish, clockOffset,
-    countdownParts, counterVisible, easeOutCubic, formatDay, normalizeStrokes, phaseAfterRefresh, planStop, plural,
+    CAP_HEIGHT, GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, LETTER_COLORS, RING_BRAKE_MS, RING_SPEED, RING_SPIN_UP_MS,
+    SIGNATURE_HEIGHT, SIGNATURE_MAX_POINTS, SIGNATURE_MAX_STROKES, SIGNATURE_WIDTH, WISH_MAX_LENGTH, almatyMidnight,
+    blockedText, cleanWish, clockOffset, countdownParts, counterVisible, easeOutCubic, formatDay, formatMoney,
+    giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, phaseAfterRefresh, planStop, plural,
     ringFront, signatureFits, signatureReady, spinDistance, stageOf, stopPosition, snowCapLayout, strokesLength,
     wishLength, wishProblem,
 } from '../src/components/secret_santa/santaModel.js';
@@ -192,4 +193,25 @@ test('снежная шапка: замкнутый контур по ширин
     assert.equal(snowCapLayout(600, 7).d, snowCapLayout(600, 7).d);
     assert.notEqual(snowCapLayout(600, 7).d, snowCapLayout(600, 8).d);
     assert.deepEqual(snowCapLayout(0, 1), { d: '', drips: 0 });
+});
+
+test('сумма подарка: формат как у сервера, ввод с пробелами, границы те же', () => {
+    const NB = '\u00a0';
+    assert.equal(formatMoney(10000), `10${NB}000${NB}₸`);
+    assert.equal(formatMoney(1250000), `1${NB}250${NB}000${NB}₸`);
+    assert.equal(formatMoney(null), '');
+    assert.equal(groupDigits('10000'), `10${NB}000`);
+    assert.equal(groupDigits('10 0a00'), `10${NB}000`);
+    assert.equal(parseMoney(`10${NB}000 ₸`), 10000);
+    assert.equal(parseMoney('12,5'), null);
+    assert.equal(parseMoney(''), null);
+    assert.equal(giftLimitProblem(''), 'required');
+    assert.equal(giftLimitProblem('десять'), 'invalid');
+    assert.equal(giftLimitProblem('99'), 'range');
+    assert.equal(giftLimitProblem('100'), null);
+    assert.equal(giftLimitProblem('10 000 001'), 'range');
+    // Границы — те же, что в secret_santa/rules.py.
+    const rules = readFileSync(new URL('../secret_santa/rules.py', import.meta.url), 'utf8');
+    assert.equal(Number(/GIFT_LIMIT_MIN = ([\d_]+)/.exec(rules)[1].replace(/_/g, '')), GIFT_LIMIT_MIN);
+    assert.equal(Number(/GIFT_LIMIT_MAX = ([\d_]+)/.exec(rules)[1].replace(/_/g, '')), GIFT_LIMIT_MAX);
 });

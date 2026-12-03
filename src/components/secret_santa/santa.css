@@ -1020,6 +1020,120 @@ html[data-otp-theme="dark"] .santa-root .santa-date > button[aria-haspopup="dial
 .santa-schedule-missing { color: #b45309; font-weight: 600; }
 .santa-btn-sm { min-height: 38px; padding: 0 18px; font-size: 13.5px; }
 
+/* Настройки шире (владелец 03.12.2026: «увеличь модальное окно, чтобы место для
+   информации хватало»): у супер-админа в учёте пять колонок. */
+.santa-settings-wrap { max-width: 1080px; }
+@container santa (min-width: 700px) {
+    .santa-schedule-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container santa (min-width: 1000px) {
+    .santa-schedule-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+/* Сумма подарка: поле как кнопка календаря рядом; закреплённая — с замком. */
+.santa-money {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 38px;
+    padding: 0 12px;
+    border-radius: 12px;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 13px;
+    font-weight: 500;
+    transition: box-shadow 0.15s ease;
+}
+.santa-money:focus-within { background: #ffffff; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.7); }
+.santa-money input {
+    min-width: 0;
+    flex: 1 1 auto;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+}
+.santa-money input::placeholder { color: #94a3b8; }
+.santa-money-sign { color: #94a3b8; font-weight: 600; }
+.santa-money.is-locked { justify-content: space-between; color: #0f172a; font-weight: 600; background: #eef2f7; cursor: default; }
+.santa-money.is-locked svg { color: #94a3b8; }
+.santa-field.is-missing .santa-money { box-shadow: 0 0 0 2px #fda4af; }
+html[data-otp-theme="dark"] .santa-root .santa-money { background: #eef2f7 !important; color: #334155 !important; }
+html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !important; }
+
+/* Перед первой записью суммы — переспросить: потом её не изменить. */
+.santa-confirm {
+    margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 16px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: #fff7ed;
+    box-shadow: inset 0 0 0 1px #fed7aa;
+    animation: santa-rise 0.25s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.santa-confirm-text { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1 1 320px;
+    color: #7c2d12; font-size: 13px; line-height: 1.45; }
+.santa-confirm-text svg { flex-shrink: 0; margin-top: 1px; color: #c2410c; }
+
+/* Учёт супер-админа: кто кого вытянул, кто Санта, пожелание (контроль игры). */
+.santa-people-secret {
+    margin-top: 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    color: #475569;
+    font-size: 12px;
+    line-height: 1.45;
+}
+.santa-people-secret svg { flex-shrink: 0; margin-top: 1px; color: #2563eb; }
+.santa-people.is-full .santa-people-head,
+.santa-people.is-full .santa-person {
+    grid-template-columns: minmax(150px, 1.1fr) 116px minmax(170px, 1.7fr) minmax(140px, 1fr) minmax(140px, 1fr);
+    gap: 12px;
+    align-items: start;
+}
+.santa-people.is-full .santa-people-head span:not(:first-child) { justify-self: start; }
+.santa-people.is-full .santa-people-list { max-height: 560px; }
+.santa-people.is-full { overflow-x: auto; }
+.santa-people.is-full .santa-people-head,
+.santa-people.is-full .santa-people-list { min-width: 780px; }
+.santa-signed {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    color: #15803d;
+    background: #e8f7ee;
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background-color 0.15s ease;
+}
+.santa-signed:hover { background: #d3f1de; }
+.santa-signed:focus-visible { outline: 2px solid #86efac; outline-offset: 1px; }
+.santa-person-wish {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    color: #334155;
+    font-size: 12.5px;
+    line-height: 1.4;
+}
+.santa-person-link { display: block; color: #0f172a; font-size: 13px; font-weight: 500; }
+.santa-person-warn { display: block; color: #b45309; font-size: 11.5px; font-weight: 600; }
+.santa-person-none { color: #b6c2d2; }
+
+/* Сумма подарка в тексте участника. */
+.santa-limit { font-weight: 600; color: #8f1d2e; white-space: nowrap; }
+
 /* ── Условия участия: оленёнок с письмом ─────────────────────────────────
    Слой — в портале на body, поэтому всё здесь своими классами и без опоры на
    .santa-root (тёмная тема портала перекрашивает утилиты Tailwind). */
@@ -1050,7 +1164,8 @@ html[data-otp-theme="dark"] .santa-root .santa-date > button[aria-haspopup="dial
     --fawn-w: 180px;
     --fawn-edge: calc(var(--fawn-w) * 1.012);
     position: relative;
-    width: min(560px, calc(100vw - 24px));
+    /* Шире, чем было (560): «увеличь модальное окно, чтобы место для информации хватало» (03.12.2026). */
+    width: min(680px, calc(100vw - 24px));
     padding-top: var(--fawn-edge);
     margin: 12px 0;
     animation: santa-agree-rise 0.82s cubic-bezier(0.18, 0.9, 0.3, 1.1) both;
@@ -1321,4 +1436,32 @@ html[data-otp-theme="dark"] .santa-root .santa-date > button[aria-haspopup="dial
 .santa-agree.is-reduced { animation: none !important; }
 @media (prefers-reduced-motion: reduce) {
     .santa-agree *, .santa-agree, .santa-tick-digits { animation: none !important; }
+}
+
+/* Пожелание подписавшего — когда условия открыл супер-админ (контроль игры). */
+.santa-agree-wish {
+    margin-top: 10px;
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    color: #334155;
+    font-size: 13px;
+    line-height: 1.45;
+    background: rgba(255, 241, 242, 0.85);
+    box-shadow: inset 0 0 0 1px #fecdd3;
+}
+.santa-agree-wish svg { flex-shrink: 0; margin-top: 2px; color: #be123c; }
+
+/* Окно шире — и на большом экране текст крупнее, места хватает. */
+@media (min-width: 900px) and (min-height: 820px) {
+    .santa-agree-body { padding: 20px 30px 6px; }
+    .santa-agree-lead { font-size: 15px; }
+    .santa-agree-rule { font-size: 16px; }
+    .santa-agree-rule-title { font-size: 21px; }
+    .santa-agree-rule-sub { font-size: 14px; }
+    .santa-agree-note,
+    .santa-agree-wish { font-size: 13.5px; }
+    .santa-agree-sign-field { height: 132px; }
 }

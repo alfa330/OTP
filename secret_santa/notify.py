@@ -23,7 +23,7 @@ log = logging.getLogger(__name__)
 ANNOUNCE_HOUR = 10
 
 
-def announcement_text(department_name, gift_day):
+def announcement_text(department_name, gift_day, gift_limit=None):
     lines = [
         '<b>Тайный Санта</b>',
         'В отделе «%s» открыта жеребьёвка: зайдите в раздел «Тайный Санта» на портале '
@@ -31,6 +31,8 @@ def announcement_text(department_name, gift_day):
     ]
     if gift_day:
         lines.append('День подарков — %s.' % rules.format_day(gift_day))
+    if gift_limit:
+        lines.append('Сумма подарка — до %s.' % rules.format_money(gift_limit))
     return '\n'.join(lines)
 
 
@@ -59,7 +61,8 @@ def announce_draws(db, send, *, now=None):
         except (TypeError, ValueError):
             continue
         try:
-            response = send(chat_id, announcement_text(department['department_name'], department['gift_day']))
+            response = send(chat_id, announcement_text(department['department_name'], department['gift_day'],
+                                                       department.get('gift_limit')))
             if getattr(response, 'ok', True):
                 sent += 1
             else:

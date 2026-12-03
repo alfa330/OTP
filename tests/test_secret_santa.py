@@ -277,8 +277,8 @@ class ScheduleTests(unittest.TestCase):
         return error.exception.message
 
     def test_validate_schedule(self):
-        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
-        self.assertEqual(rules.validate_schedule(raw, today=TODAY, season=SEASON), SCHEDULE)
+        raw = dict({k: _iso(v) for k, v in SCHEDULE.items()}, gift_limit='10 000')
+        self.assertEqual(rules.validate_schedule(raw, today=TODAY, season=SEASON), dict(SCHEDULE, gift_limit=10000))
         for field in rules.SCHEDULE_FIELDS:
             for bad in (None, '', '10.12.2026', '2026-13-01', 20261210, ['2026-12-10']):
                 self._check({**raw, field: bad}, 'SANTA_DATES_REQUIRED')
@@ -292,7 +292,8 @@ class ScheduleTests(unittest.TestCase):
         self.assertEqual(rules.validate_schedule(same, today=TODAY, season=SEASON)['gift_day'], DRAW_DAY)
 
     def test_unchanged_past_date_is_fine_changed_is_not(self):
-        current = {'wish_deadline': date(2026, 11, 30), 'draw_from': date(2026, 12, 1), 'gift_day': GIFT_DAY}
+        current = {'wish_deadline': date(2026, 11, 30), 'draw_from': date(2026, 12, 1), 'gift_day': GIFT_DAY,
+                   'gift_limit': 8000}
         raw = {'wish_deadline': '2026-11-30', 'draw_from': '2026-12-01', 'gift_day': '2026-12-28'}
         days = rules.validate_schedule(raw, today=TODAY, season=SEASON, current=current)
         self.assertEqual(days['gift_day'], date(2026, 12, 28))
@@ -300,7 +301,7 @@ class ScheduleTests(unittest.TestCase):
         self._check({**raw, 'wish_deadline': '2026-11-29'}, 'SANTA_DATES_PAST', current=current)
 
     def test_locked_after_first_pair(self):
-        current = dict(SCHEDULE)
+        current = dict(SCHEDULE, gift_limit=10000)
         raw = {k: _iso(v) for k, v in SCHEDULE.items()}
         moved = {**raw, 'draw_from': '2026-12-16'}
         self._check(moved, 'SANTA_DATES_LOCKED', current=current, locked=True)
@@ -308,6 +309,32 @@ class ScheduleTests(unittest.TestCase):
         gift = {**raw, 'gift_day': '2026-12-27'}
         self.assertEqual(rules.validate_schedule(gift, today=TODAY, season=SEASON, current=current,
                                                  locked=True)['gift_day'], date(2026, 12, 27))
+
+    def test_gift_limit_required_then_fixed(self):
+        """Сумма подарка (владелец 03.12.2026): вписывается вместе со сроками и с первой
+        записи не меняется — ни главой, ни супер-админом."""
+        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
+        self._check(raw, 'SANTA_LIMIT_REQUIRED')
+        self._check({**raw, 'gift_limit': ''}, 'SANTA_LIMIT_REQUIRED')
+        for bad in ('десять тысяч', '12,5', 12.5, True, [10000], '1e4'):
+            self._check({**raw, 'gift_limit': bad}, 'SANTA_LIMIT_INVALID')
+        self._check({**raw, 'gift_limit': 99}, 'SANTA_LIMIT_RANGE')
+        self._check({**raw, 'gift_limit': 10_000_001}, 'SANTA_LIMIT_RANGE')
+        for good, value in (('10 000', 10000), ('10\u00a0000 \u20b8', 10000), (5000, 5000), ('100', 100),
+                            ('7000 тг', 7000), (10_000_000, 10_000_000), (15000.0, 15000)):
+            self.assertEqual(rules.validate_schedule({**raw, 'gift_limit': good}, today=TODAY, season=SEASON)['gift_limit'],
+                             value, good)
+        current = dict(SCHEDULE, gift_limit=10000)
+        # Закреплена: прислали ту же (в любом виде) или ничего — остаётся; другую — отказ.
+        for same in (10000, '10 000', None, ''):
+            self.assertEqual(rules.validate_schedule({**raw, 'gift_limit': same}, today=TODAY, season=SEASON,
+                                                     current=current)['gift_limit'], 10000)
+        self.assertIn('закреплена', self._check({**raw, 'gift_limit': 15000}, 'SANTA_LIMIT_LOCKED', current=current))
+        self._check({**raw, 'gift_limit': 'abc'}, 'SANTA_LIMIT_LOCKED', current=current)
+        # Сроки, поставленные до появления суммы, при следующем сохранении её требуют.
+        self._check(raw, 'SANTA_LIMIT_REQUIRED', current=dict(SCHEDULE, gift_limit=None))
+        self.assertEqual(rules.format_money(10000), '10\u00a0000\u00a0\u20b8')
+        self.assertEqual(rules.format_money(1_250_000), '1\u00a0250\u00a0000\u00a0\u20b8')
 
 
 class SignatureTests(unittest.TestCase):
@@ -451,12 +478,14 @@ class FakeStore:
         if not row:
             return None
         return {'wish_deadline': row['wish_deadline'], 'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
-                'set_at': datetime(2026, 12, 1, 9, 0), 'set_by_name': 'Глава'}
+                'set_at': datetime(2026, 12, 1, 9, 0), 'set_by_name': 'Глава', 'gift_limit': row.get('gift_limit')}
 
     def save_schedule(self, cursor, season, department_id, days, actor_id):
+        """Как в SQL: записанная сумма не перезаписывается (COALESCE)."""
         old = self.schedules.get((season, department_id))
         notified = old['notified'] if old and old['draw_from'] == days['draw_from'] else None
-        self.schedules[(season, department_id)] = dict(days, notified=notified)
+        limit = old.get('gift_limit') if old and old.get('gift_limit') is not None else days.get('gift_limit')
+        self.schedules[(season, department_id)] = dict(days, notified=notified, gift_limit=limit)
 
     def department_has_pairs(self, cursor, season, department_id):
         return any(s == season and d == department_id for s, d, _g, _r in self.pairs)
@@ -554,11 +583,12 @@ class FakeStore:
                          'people': len(members),
                          'joined': sum(1 for m in members.values() if m['joined']),
                          'drawn': sum(1 for s, d, g, _r in self.pairs if s == season and d == dep_id and g in members),
-                         'schedule': ({k: schedule[k] for k in rules.SCHEDULE_FIELDS} if schedule else None)})
+                         'schedule': (dict({k: schedule[k] for k in rules.SCHEDULE_FIELDS},
+                                           gift_limit=schedule.get('gift_limit')) if schedule else None)})
         return rows
 
-    def department_people(self, cursor, season, department_id):
-        """Как _PEOPLE_SQL: работающие сотрудники отдела, отметки без пар."""
+    def department_people(self, cursor, season, department_id, details=False):
+        """Как _PEOPLE_SQL: работающие сотрудники отдела; пары и пожелания — только с details."""
         people = []
         for uid, u in sorted(self.users.items(), key=lambda item: (item[1]['name'], item[0])):
             if u['department_id'] != department_id or not rules.is_playing_status(u['status']):
@@ -574,10 +604,27 @@ class FakeStore:
                 and self.users.get(g, {}).get('department_id') == department_id
                 and rules.is_playing_status(self.users.get(g, {}).get('status'))
                 for s, d, g, r in self.pairs)
-            people.append({'id': uid, 'name': u['name'], 'status': u['status'],
-                           'joined': self._joined(season, uid), 'joined_at': None,
-                           'pair': pair, 'drawn_at': None, 'has_santa': has_santa})
+            person = {'id': uid, 'name': u['name'], 'status': u['status'],
+                      'joined': self._joined(season, uid), 'joined_at': None,
+                      'pair': pair, 'drawn_at': None, 'has_santa': has_santa}
+            if details:
+                santa = next((g for s, d, g, r in self.pairs if s == season and d == department_id and r == uid), None)
+                person['accepted_at'] = '2026-12-02T10:00:00' if (season, uid) in self.agreements else None
+                person['wish'] = self.wishes.get((season, uid))
+                person['receiver'] = ({'id': own, 'name': self.users[own]['name'], 'in_game': pair == 'active'}
+                                      if own is not None else None)
+                person['santa'] = ({'id': santa, 'name': self.users[santa]['name'], 'in_game': has_santa,
+                                    'drawn_at': '2026-12-15T10:00:00'} if santa is not None else None)
+            people.append(person)
         return people
+
+    def member_agreement(self, cursor, season, department_id, user_id):
+        user = self.users.get(user_id)
+        signature = self.agreements.get((season, user_id))
+        if not user or user['department_id'] != department_id or not signature:
+            return None
+        return {'name': user['name'], 'accepted_at': '2026-12-02T10:00:00', 'signature': json.loads(signature),
+                'wish': self.wishes.get((season, user_id))}
 
     def load_context(self, cursor, user_id, season):
         user = self.users.get(user_id)
@@ -602,7 +649,8 @@ class FakeStore:
             return None
         drawn = any(s == season and g == user_id and d == dept for s, d, g, _r in self.pairs)
         return {'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
-                'department_name': self.departments[dept]['name'], 'drawn': drawn}
+                'department_name': self.departments[dept]['name'], 'drawn': drawn,
+                'gift_limit': row.get('gift_limit')}
 
     def claim_draw_announcements(self, cursor, season, today):
         out = []
@@ -610,7 +658,7 @@ class FakeStore:
             if s == season and (s, dept) in self.enabled and row['draw_from'] <= today and row['notified'] is None:
                 row['notified'] = today
                 out.append({'department_id': dept, 'department_name': self.departments[dept]['name'],
-                            'gift_day': row['gift_day']})
+                            'gift_day': row['gift_day'], 'gift_limit': row.get('gift_limit')})
         return out
 
     def draw_announcement_recipients(self, cursor, season, department_ids):
@@ -624,8 +672,8 @@ class FakeStore:
                 'get_wish', 'insert_wish', 'own_pair', 'load_receiver', 'load_members', 'load_pairs',
                 'lock_department', 'delete_pairs_of_givers', 'delete_foreign_pair', 'insert_pair',
                 'department_info', 'department_enabled', 'set_department_enabled', 'settings_overview',
-                'department_people', 'load_context', 'draw_reminder_state', 'claim_draw_announcements',
-                'draw_announcement_recipients')
+                'department_people', 'member_agreement', 'load_context', 'draw_reminder_state',
+                'claim_draw_announcements', 'draw_announcement_recipients')
 
     @contextmanager
     def patched(self):
@@ -900,7 +948,7 @@ class SettingsTests(StoreTestCase):
         return service.settings(None, self.me(user_id), season=SEASON, today=today)
 
     def set_schedule(self, user_id, department_id=5, today=TODAY, **days):
-        raw = {k: _iso(v) for k, v in SCHEDULE.items()}
+        raw = dict({k: _iso(v) for k, v in SCHEDULE.items()}, gift_limit=10000)
         raw.update(days)
         return service.set_schedule(None, self.me(user_id), season=SEASON, today=today,
                                     department_id=department_id, raw=raw)
@@ -928,7 +976,9 @@ class SettingsTests(StoreTestCase):
         self.assertEqual(self.screen(40)['schedule_todo'], [{'id': 5, 'name': 'Отдел 5'}])
         self.set_schedule(40)
         self.assertEqual(self.store.schedules[(SEASON, 5)]['draw_from'], DRAW_DAY)
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['gift_limit'], 10000)
         self.assertEqual(self.screen(40)['schedule_todo'], [])
+        self.assertEqual(self.screen(1)['schedule']['gift_limit'], 10000)          # участник видит сумму
         with self.assertRaises(service.SantaError) as error:
             self.set_schedule(40, department_id=6)
         self.assertEqual((error.exception.code, error.exception.status), ('SANTA_SCHEDULE_FORBIDDEN', 403))
@@ -976,6 +1026,24 @@ class SettingsTests(StoreTestCase):
             self.set_schedule(40, today=DRAW_DAY, wish_deadline='2026-12-09', draw_from='2026-12-16')
         self.assertEqual(error.exception.code, 'SANTA_DATES_LOCKED')
 
+    def test_gift_limit_fixed_after_first_save(self):
+        self.store.schedules.clear()
+        with self.assertRaises(service.SantaError) as error:
+            self.set_schedule(40, gift_limit='')
+        self.assertEqual((error.exception.code, error.exception.status), ('SANTA_LIMIT_REQUIRED', 400))
+        self.set_schedule(40, gift_limit='7 000')
+        self.assertEqual(self.settings(40)['departments'][0]['schedule']['gift_limit'], 7000)
+        for who in (40, 50):                                         # ни глава, ни супер-админ
+            with self.assertRaises(service.SantaError) as error:
+                self.set_schedule(who, gift_limit=9000)
+            self.assertEqual((error.exception.code, error.exception.status), ('SANTA_LIMIT_LOCKED', 400))
+        self.set_schedule(40, gift_limit=None, gift_day='2026-12-27')  # сроки правятся, сумма та же
+        row = self.store.schedules[(SEASON, 5)]
+        self.assertEqual((row['gift_day'], row['gift_limit']), (date(2026, 12, 27), 7000))
+        # Даже если до записи дойдёт другая сумма, хранилище её не возьмёт (как COALESCE в SQL).
+        self.store.save_schedule(None, SEASON, 5, dict(SCHEDULE, gift_limit=1), 40)
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['gift_limit'], 7000)
+
     def test_department_people_marks_not_pairs(self):
         """Учёт: у каждого — вступил, вытянул ли, есть ли Санта. Ни текстов, ни пар."""
         self.store.add(7, status='annual_leave')
@@ -994,9 +1062,21 @@ class SettingsTests(StoreTestCase):
         self.assertEqual(people[7]['status'], 'annual_leave')
         self.assertEqual(data['counts'], {'people': 6, 'joined': 3, 'drawn': 1, 'with_santa': 1})
         text = json.dumps(data, ensure_ascii=False)
+        self.assertFalse(data['details'])
         self.assertNotIn('Секретная книга', text)
         self.assertNotIn('receiver', text)
+        self.assertNotIn('"santa":', text)
         self.assertNotIn('signature', text)
+        # Супер-админ видит всё — для контроля игры (владелец 03.12.2026).
+        full = service.department_people(None, self.me(50), season=SEASON, department_id=5)
+        self.assertTrue(full['details'])
+        rows = {p['id']: p for p in full['people']}
+        self.assertEqual(rows[1]['wish'], 'Секретная книга')
+        self.assertEqual(rows[1]['receiver'], {'id': receiver, 'name': self.store.users[receiver]['name'],
+                                               'in_game': True})
+        self.assertEqual(rows[receiver]['santa']['id'], 1)
+        self.assertIsNone(rows[2]['receiver'])
+        self.assertIsNone(rows[3]['wish'])
         self.store.users[receiver]['status'] = 'fired'
         again = {p['id']: p for p in service.department_people(None, self.me(50), season=SEASON,
                                                                 department_id=5)['people']}
@@ -1007,6 +1087,23 @@ class SettingsTests(StoreTestCase):
         with self.assertRaises(service.SantaError) as error:
             service.department_people(None, self.me(50), season=SEASON, department_id=777)
         self.assertEqual(error.exception.status, 404)
+
+    def test_member_agreement_only_super_admin(self):
+        self.store.join(1, wish='Плед')
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        data = service.member_agreement(None, self.me(50), season=SEASON, department_id=5, user_id=1)
+        self.assertEqual((data['name'], data['wish']), ('Сотрудник 1', 'Плед'))
+        self.assertEqual(data['signature'], json.loads(SIGNATURE))
+        self.assertEqual(data['schedule']['gift_limit'], 10000)
+        for viewer in (40, 1):                                       # главе и участнику — нет
+            with self.assertRaises(service.SantaError) as error:
+                service.member_agreement(None, self.me(viewer), season=SEASON, department_id=5, user_id=1)
+            self.assertEqual(error.exception.status, 403)
+        for user_id, department_id in ((2, 5), (1, 6)):              # не вступал / чужой отдел
+            with self.assertRaises(service.SantaError) as error:
+                service.member_agreement(None, self.me(50), season=SEASON, department_id=department_id,
+                                         user_id=user_id)
+            self.assertEqual(error.exception.status, 404)
 
 
 class BellTests(StoreTestCase):
@@ -1025,6 +1122,10 @@ class BellTests(StoreTestCase):
                          ('secret_santa', 'secret_santa', 'default', None))
         self.assertEqual(item['title'], 'Пора выбрать подопечного')
         self.assertIn('25.12.2026', item['body'])
+        self.assertNotIn('Сумма', item['body'])                     # суммы нет — строки о ней нет
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        self.assertIn('Сумма подарка — до 10\u00a0000\u00a0\u20b8.',
+                      self._bell(1, datetime(2026, 12, 15, 0, 1))[1][0]['body'])
         self.assertEqual(item['at'], '2026-12-15T12:00:00')
         self.assertEqual(self._bell(3, datetime(2026, 12, 15, 9, 0)), (0, []))      # не вступил
         self.draw(1)
@@ -1095,7 +1196,13 @@ class AnnounceTests(StoreTestCase):
         self.assertIn('Тайный Санта', self.sent[0][1])
         self.assertIn('Отдел 5', self.sent[0][1])
         self.assertIn('25.12.2026', self.sent[0][1])
+        self.assertNotIn('Сумма', self.sent[0][1])
         self.assertEqual(self.announce(datetime(2026, 12, 15, 10, 10)), (0, 0))      # второй раз — нет
+
+    def test_message_names_gift_limit(self):
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 15000
+        self.announce(datetime(2026, 12, 15, 10, 0))
+        self.assertIn('Сумма подарка — до 15\u00a0000\u00a0\u20b8.', self.sent[0][1])
 
     def test_moving_draw_day_announces_again(self):
         self.announce(datetime(2026, 12, 15, 10, 0))
@@ -1254,14 +1361,26 @@ class RouteTests(unittest.TestCase):
         self.assertEqual([d['id'] for d in data['departments']], [5])
         toggle = self.client.put('/api/secret_santa/settings/departments/5', json={'enabled': False})
         self.assertEqual((toggle.status_code, toggle.get_json()['code']), (403, 'SANTA_MANAGE_FORBIDDEN'))
+        no_limit = self.client.put('/api/secret_santa/settings/departments/5/schedule',
+                                   json={'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28'})
+        self.assertEqual((no_limit.status_code, no_limit.get_json()['code']), (400, 'SANTA_LIMIT_REQUIRED'))
         saved = self.client.put('/api/secret_santa/settings/departments/5/schedule',
-                                json={'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28'})
+                                json={'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28',
+                                      'gift_limit': '10 000'})
         self.assertEqual(saved.status_code, 200)
         self.assertEqual(saved.get_json()['departments'][0]['schedule']['draw_from'], '2026-12-20')
+        self.assertEqual(saved.get_json()['departments'][0]['schedule']['gift_limit'], 10000)
+        locked = self.client.put('/api/secret_santa/settings/departments/5/schedule',
+                                 json={'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28',
+                                       'gift_limit': 20000})
+        self.assertEqual((locked.status_code, locked.get_json()['code']), (400, 'SANTA_LIMIT_LOCKED'))
         bad = self.client.put('/api/secret_santa/settings/departments/5/schedule', json={'wish_deadline': '2026-12-12'})
         self.assertEqual((bad.status_code, bad.get_json()['code']), (400, 'SANTA_DATES_REQUIRED'))
         people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
         self.assertEqual(sorted(p['id'] for p in people['people']), [1, 2, 3, 40])
+        self.assertFalse(people['details'])
+        agreement = self.client.get('/api/secret_santa/settings/departments/5/people/1/agreement')
+        self.assertEqual((agreement.status_code, agreement.get_json()['code']), (403, 'SANTA_MANAGE_FORBIDDEN'))
         # Супер-админ: все отделы и тумблер.
         self.viewer = 50
         data = self.client.get('/api/secret_santa/settings').get_json()
@@ -1273,6 +1392,12 @@ class RouteTests(unittest.TestCase):
         on = self.client.put('/api/secret_santa/settings/departments/6', json={'enabled': True}).get_json()
         self.assertTrue(next(d for d in on['departments'] if d['id'] == 6)['enabled'])
         self.assertEqual(self.client.get('/api/secret_santa/settings/departments/777/people').status_code, 404)
+        self.assertTrue(self.client.get('/api/secret_santa/settings/departments/5/people').get_json()['details'])
+        self.store.join(1)
+        signed = self.client.get('/api/secret_santa/settings/departments/5/people/1/agreement')
+        self.assertEqual(signed.status_code, 200)
+        self.assertIn('signature', signed.get_json())
+        self.assertEqual(self.client.get('/api/secret_santa/settings/departments/5/people/2/agreement').status_code, 404)
 
     def test_manager_without_department_sees_section_but_does_not_play(self):
         self.viewer = 50

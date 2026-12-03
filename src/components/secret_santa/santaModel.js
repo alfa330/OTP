@@ -164,6 +164,38 @@ export const plural = (n, one, few, many) => {
 // Подпись пёрышком — зеркало rules.validate_signature
 // ─────────────────────────────────────────────────────────────────────────
 
+/* Сумма подарка (владелец 03.12.2026: «назначаешь жеребьёвку и нужно вписать
+   сумму, после этого его изменить не получится»). Те же границы, что у сервера
+   (secret_santa/rules.py: GIFT_LIMIT_MIN/MAX) — тест сверяет. */
+export const GIFT_LIMIT_MIN = 100;
+export const GIFT_LIMIT_MAX = 10000000;
+const NBSP = '\u00a0';
+
+/** Цифры разрядами через неразрывный пробел: «10000» → «10 000». */
+export const groupDigits = (value) => String(value ?? '').replace(/\D/g, '').replace(/\B(?=(\d{3})+(?!\d))/g, NBSP);
+
+/** 10000 → «10 000 ₸» — как rules.format_money на сервере. */
+export const formatMoney = (amount) => {
+    const value = Number(amount);
+    if (!Number.isFinite(value) || amount === null || amount === '') return '';
+    return `${groupDigits(Math.round(value))}${NBSP}₸`;
+};
+
+/** Ввод суммы → целое число или null: пробелы и знак тенге не мешают. */
+export const parseMoney = (text) => {
+    const digits = String(text ?? '').replace(/[\s\u00a0\u202f\u2009_₸]/g, '');
+    return /^\d{1,12}$/.test(digits) ? Number(digits) : null;
+};
+
+/** Что не так с суммой: 'required' | 'invalid' | 'range' | null. */
+export const giftLimitProblem = (text) => {
+    if (!String(text ?? '').trim()) return 'required';
+    const value = parseMoney(text);
+    if (value === null) return 'invalid';
+    if (value < GIFT_LIMIT_MIN || value > GIFT_LIMIT_MAX) return 'range';
+    return null;
+};
+
 export const SIGNATURE_WIDTH = 1000;
 export const SIGNATURE_HEIGHT = 300;
 export const SIGNATURE_MIN_LENGTH = 80;

@@ -77,12 +77,15 @@ _STATEMENTS = [
         wish_deadline     DATE NOT NULL,
         draw_from         DATE NOT NULL,
         gift_day          DATE NOT NULL,
+        gift_limit        INTEGER,
         set_by            INTEGER REFERENCES users(id) ON DELETE SET NULL,
         set_at            TIMESTAMP NOT NULL DEFAULT %s,
         draw_notified_at  TIMESTAMP,
         PRIMARY KEY (season, department_id),
         CONSTRAINT secret_santa_schedules_order
-            CHECK (wish_deadline < draw_from AND draw_from <= gift_day)
+            CHECK (wish_deadline < draw_from AND draw_from <= gift_day),
+        CONSTRAINT secret_santa_schedules_gift_limit
+            CHECK (gift_limit IS NULL OR gift_limit BETWEEN 100 AND 10000000)
     )
     """ % _NOW,
 
@@ -163,7 +166,23 @@ _STATEMENTS = [
 
 # Миграции по живой базе — после таблиц и перед индексами (порядок держит
 # init_secret_santa_schema; у «Обращений» обратный порядок уронил прод 17.08.2026).
-_MIGRATIONS = []
+_MIGRATIONS = [
+    # Сумма подарка (03.12.2026): у сроков, поставленных раньше, её нет — NULL,
+    # и следующее сохранение сроков её потребует (rules.validate_schedule).
+    "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS gift_limit INTEGER",
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conname = 'secret_santa_schedules_gift_limit'
+                          AND conrelid = 'secret_santa_schedules'::regclass) THEN
+            ALTER TABLE secret_santa_schedules ADD CONSTRAINT secret_santa_schedules_gift_limit
+                CHECK (gift_limit IS NULL OR gift_limit BETWEEN 100 AND 10000000);
+        END IF;
+    END
+    $$
+    """,
+]
 
 
 def _is_table(statement):

@@ -108,6 +108,7 @@ def _schedule_row(row):
         'gift_day': row[2],
         'set_at': row[3],
         'set_by_name': row[4],
+        'gift_limit': row[5],
     }
 
 
@@ -117,7 +118,7 @@ def get_schedule(cursor, season, department_id):
         return None
     cursor.execute(
         """
-        SELECT s.wish_deadline, s.draw_from, s.gift_day, s.set_at, u.name
+        SELECT s.wish_deadline, s.draw_from, s.gift_day, s.set_at, u.name, s.gift_limit
           FROM secret_santa_schedules s
           LEFT JOIN users u ON u.id = s.set_by
          WHERE s.season = %s AND s.department_id = %s
@@ -127,17 +128,21 @@ def get_schedule(cursor, season, department_id):
 
 
 def save_schedule(cursor, season, department_id, days, actor_id):
-    """Записать даты главы. Сдвинули день жеребьёвки — сообщение «жеребьёвка
-    открыта» уйдёт заново в новый день (draw_notified_at сбрасывается)."""
+    """Записать даты главы и сумму подарка. Сдвинули день жеребьёвки — сообщение
+    «жеребьёвка открыта» уйдёт заново в новый день (draw_notified_at
+    сбрасывается). Сумма, раз записанная, не перезаписывается и здесь, в самом
+    запросе: «изменить не получится» не держится на одной проверке сервиса."""
     cursor.execute(
         """
         INSERT INTO secret_santa_schedules
-               (season, department_id, wish_deadline, draw_from, gift_day, set_by)
-        VALUES (%(season)s, %(department_id)s, %(wish_deadline)s, %(draw_from)s, %(gift_day)s, %(actor)s)
+               (season, department_id, wish_deadline, draw_from, gift_day, gift_limit, set_by)
+        VALUES (%(season)s, %(department_id)s, %(wish_deadline)s, %(draw_from)s, %(gift_day)s, %(gift_limit)s,
+                %(actor)s)
         ON CONFLICT (season, department_id) DO UPDATE
            SET wish_deadline = EXCLUDED.wish_deadline,
                draw_from = EXCLUDED.draw_from,
                gift_day = EXCLUDED.gift_day,
+               gift_limit = COALESCE(secret_santa_schedules.gift_limit, EXCLUDED.gift_limit),
                set_by = EXCLUDED.set_by,
                set_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
                draw_notified_at = CASE
@@ -145,7 +150,8 @@ def save_schedule(cursor, season, department_id, days, actor_id):
                    ELSE secret_santa_schedules.draw_notified_at END
         """,
         {'season': int(season), 'department_id': int(department_id), 'actor': actor_id,
-         'wish_deadline': days['wish_deadline'], 'draw_from': days['draw_from'], 'gift_day': days['gift_day']})
+         'wish_deadline': days['wish_deadline'], 'draw_from': days['draw_from'], 'gift_day': days['gift_day'],
+         'gift_limit': days.get('gift_limit')})
 
 
 def department_has_pairs(cursor, season, department_id):
@@ -353,7 +359,7 @@ SELECT d.id, d.name, h.name AS head_name,
        (SELECT count(*) FROM members m WHERE m.department_id = d.id AND m.joined) AS joined,
        (SELECT count(*) FROM secret_santa_pairs p JOIN members m ON m.id = p.giver_id
          WHERE p.season = %(season)s AND p.department_id = d.id AND m.department_id = d.id) AS drawn,
-       sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name
+       sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name, sc.gift_limit
   FROM departments d
   LEFT JOIN users h ON h.id = d.head_user_id
   LEFT JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = d.id
@@ -367,8 +373,8 @@ SELECT d.id, d.name, h.name AS head_name,
 def settings_overview(cursor, season, only_ids=None):
     """Отделы со счётчиками и сроками: сколько людей, вступили, вытянули.
 
-    only_ids — только эти отделы (главе — его отделы в игре). Пар здесь нет и
-    не будет: даже ведущий игру не видит, кто кому дарит.
+    only_ids — только эти отделы (главе — его отделы в игре). Пар здесь нет:
+    они — в учёте отдела, и только у супер-админа (department_people).
     """
     cursor.execute(_OVERVIEW_SQL, {
         'season': int(season),
@@ -380,7 +386,7 @@ def settings_overview(cursor, season, only_ids=None):
         schedule = None
         if row[7] is not None:
             schedule = {'wish_deadline': row[7], 'draw_from': row[8], 'gift_day': row[9],
-                        'set_at': row[10], 'set_by_name': row[11]}
+                        'set_at': row[10], 'set_by_name': row[11], 'gift_limit': row[12]}
         out.append({
             'id': int(row[0]),
             'name': row[1],
@@ -403,29 +409,36 @@ SELECT u.id, u.name, u.status,
            SELECT 1 FROM users r
             WHERE r.id = p.receiver_id AND r.department_id = u.department_id
               AND r.status = ANY(%(statuses)s)) AS receiver_in_game,
-       EXISTS (SELECT 1 FROM secret_santa_pairs q
-                 JOIN users g ON g.id = q.giver_id
-                WHERE q.season = %(season)s AND q.department_id = u.department_id AND q.receiver_id = u.id
-                  AND g.department_id = u.department_id AND g.status = ANY(%(statuses)s)) AS has_santa
+       sp.giver_id IS NOT NULL AND g.department_id = u.department_id
+           AND g.status = ANY(%(statuses)s) AS has_santa,
+       w.wish,
+       p.receiver_id, rp.name AS receiver_name,
+       sp.giver_id AS santa_id, g.name AS santa_name, sp.drawn_at AS santa_drawn_at
   FROM users u
   LEFT JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
   LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
   LEFT JOIN secret_santa_pairs p ON p.season = %(season)s AND p.giver_id = u.id
                                 AND p.department_id = u.department_id
+  LEFT JOIN users rp ON rp.id = p.receiver_id
+  LEFT JOIN secret_santa_pairs sp ON sp.season = %(season)s AND sp.receiver_id = u.id
+                                 AND sp.department_id = u.department_id
+  LEFT JOIN users g ON g.id = sp.giver_id
  WHERE u.department_id = %(department_id)s
    AND u.status = ANY(%(statuses)s)
  ORDER BY u.name, u.id
 """
 
 
-def department_people(cursor, season, department_id):
-    """Сотрудники отдела для ведущего и главы: как у каждого идёт игра.
+def department_people(cursor, season, department_id, details=False):
+    """Сотрудники отдела для учёта: как у каждого идёт игра.
 
-    Только отметки — вступил ли (принял условия и написал пожелание), вытянул
-    ли имя (и не ушёл ли его подопечный), есть ли у него самого Санта. Ни
-    текстов пожеланий, ни подписей, ни пар: кто кому дарит, не видит никто.
-    Санта засчитывается, только если дарящий ещё в игре — пару ушедшего
-    следующая жеребьёвка всё равно сотрёт.
+    Всем, кому учёт открыт (глава и супер-админ), — только отметки: вступил ли
+    (принял условия и написал пожелание), вытянул ли имя (и не ушёл ли его
+    подопечный), есть ли у него самого Санта. details — для супер-админа
+    (владелец 03.12.2026: «суперадмины должны видеть у кого кто попался… так как
+    игру нужно контролировать»): ещё текст пожелания, кого человек вытянул и
+    кто его Санта. Санта засчитывается, только если дарящий ещё в игре — пару
+    ушедшего следующая жеребьёвка всё равно сотрёт.
     """
     cursor.execute(_PEOPLE_SQL, {
         'season': int(season),
@@ -434,11 +447,12 @@ def department_people(cursor, season, department_id):
     })
     people = []
     for row in cursor.fetchall():
-        user_id, name, status, accepted_at, wish_at, drawn_at, receiver_in_game, has_santa = row
+        (user_id, name, status, accepted_at, wish_at, drawn_at, receiver_in_game, has_santa,
+         wish, receiver_id, receiver_name, santa_id, santa_name, santa_drawn_at) = row
         pair = 'none'
         if drawn_at is not None:
             pair = 'active' if receiver_in_game else 'gone'
-        people.append({
+        person = {
             'id': int(user_id),
             'name': name or '',
             'status': status,
@@ -447,8 +461,39 @@ def department_people(cursor, season, department_id):
             'pair': pair,
             'drawn_at': _iso(drawn_at),
             'has_santa': bool(has_santa),
-        })
+        }
+        if details:
+            person['accepted_at'] = _iso(accepted_at)
+            person['wish'] = wish or None
+            person['receiver'] = ({'id': int(receiver_id), 'name': receiver_name or '', 'in_game': bool(receiver_in_game)}
+                                  if receiver_id is not None else None)
+            person['santa'] = ({'id': int(santa_id), 'name': santa_name or '', 'in_game': bool(has_santa),
+                                'drawn_at': _iso(santa_drawn_at)}
+                               if santa_id is not None else None)
+        people.append(person)
     return people
+
+
+def member_agreement(cursor, season, department_id, user_id):
+    """Подписанные условия сотрудника отдела (для супер-админа): когда принял,
+    подпись и пожелание — или None, если он не вступал или он не из отдела."""
+    cursor.execute(
+        """
+        SELECT u.name, a.accepted_at, a.signature, w.wish
+          FROM users u
+          JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
+          LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
+         WHERE u.id = %(user_id)s AND u.department_id = %(department_id)s
+        """,
+        {'season': int(season), 'user_id': int(user_id), 'department_id': int(department_id)})
+    row = cursor.fetchone()
+    if not row:
+        return None
+    try:
+        strokes = json.loads(row[2])
+    except (TypeError, ValueError):
+        strokes = []
+    return {'name': row[0] or '', 'accepted_at': _iso(row[1]), 'signature': strokes, 'wish': row[3]}
 
 
 def department_info(cursor, department_id):
@@ -489,7 +534,8 @@ def set_department_enabled(cursor, season, department_id, enabled, actor_id):
 _REMINDER_SQL = """
 SELECT sc.draw_from, sc.gift_day, d.name,
        EXISTS (SELECT 1 FROM secret_santa_pairs p
-                WHERE p.season = %(season)s AND p.giver_id = u.id AND p.department_id = u.department_id) AS drawn
+                WHERE p.season = %(season)s AND p.giver_id = u.id AND p.department_id = u.department_id) AS drawn,
+       sc.gift_limit
   FROM users u
   JOIN departments d ON d.id = u.department_id AND d.is_active
   JOIN secret_santa_departments s ON s.season = %(season)s AND s.department_id = u.department_id
@@ -508,7 +554,8 @@ def draw_reminder_state(cursor, season, user_id):
     row = cursor.fetchone()
     if not row:
         return None
-    return {'draw_from': row[0], 'gift_day': row[1], 'department_name': row[2] or '', 'drawn': bool(row[3])}
+    return {'draw_from': row[0], 'gift_day': row[1], 'department_name': row[2] or '', 'drawn': bool(row[3]),
+            'gift_limit': row[4]}
 
 
 def claim_draw_announcements(cursor, season, today):
@@ -524,10 +571,10 @@ def claim_draw_announcements(cursor, season, today):
            AND d.id = sc.department_id AND d.is_active
            AND sc.draw_from <= %(today)s
            AND sc.draw_notified_at IS NULL
-        RETURNING sc.department_id, d.name, sc.gift_day
+        RETURNING sc.department_id, d.name, sc.gift_day, sc.gift_limit
         """,
         {'season': int(season), 'today': today})
-    return [{'department_id': int(r[0]), 'department_name': r[1] or '', 'gift_day': r[2]}
+    return [{'department_id': int(r[0]), 'department_name': r[1] or '', 'gift_day': r[2], 'gift_limit': r[3]}
             for r in cursor.fetchall()]
 
 

@@ -141,15 +141,63 @@ def parse_day(value):
         return None
 
 
+# Сумма подарка (владелец 03.12.2026: «назначаешь жеребьёвку и нужно вписать
+# сумму, после этого его изменить не получится»): целые тенге, вписывается
+# вместе со сроками и с первого сохранения закреплена — не меняет никто.
+GIFT_LIMIT_MIN = 100
+GIFT_LIMIT_MAX = 10_000_000
+_MONEY_NOISE = re.compile('[\\s\u00a0\u202f\u2009_₸]|тг\\.?$', re.IGNORECASE)
+
+
+def parse_gift_limit(value):
+    """Сумма из числа или строки («10 000», «10000 ₸») — целое число или None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value.is_integer() else None
+    if isinstance(value, str):
+        text = _MONEY_NOISE.sub('', value.strip())
+        if text.isdigit() and len(text) <= 12:
+            return int(text)
+    return None
+
+
+def format_money(amount):
+    """10000 → «10 000 ₸»: разряды неразрывными пробелами, как на экране."""
+    return '{:,}'.format(int(amount)).replace(',', '\u00a0') + '\u00a0₸'
+
+
+def _validate_gift_limit(raw_value, current_limit):
+    """Сумма для записи. Уже закреплена — только она же (пусто — тоже она)."""
+    given = None if raw_value in (None, '') else parse_gift_limit(raw_value)
+    if current_limit is not None:
+        if raw_value not in (None, '') and given != current_limit:
+            raise ScheduleError('Сумму подарка не меняют: она закреплена при назначении сроков',
+                                'SANTA_LIMIT_LOCKED')
+        return current_limit
+    if raw_value in (None, ''):
+        raise ScheduleError('Впишите сумму подарка', 'SANTA_LIMIT_REQUIRED')
+    if given is None:
+        raise ScheduleError('Сумма подарка — целое число тенге', 'SANTA_LIMIT_INVALID')
+    if not GIFT_LIMIT_MIN <= given <= GIFT_LIMIT_MAX:
+        raise ScheduleError('Сумма подарка — от %s до %s' % (format_money(GIFT_LIMIT_MIN), format_money(GIFT_LIMIT_MAX)),
+                            'SANTA_LIMIT_RANGE')
+    return given
+
+
 def validate_schedule(raw, *, today, season, current=None, locked=False):
-    """Три даты главы — или ScheduleError с текстом для человека.
+    """Три даты главы и сумма подарка — или ScheduleError с текстом для человека.
 
     current — даты, которые уже стоят (None — ставятся впервые); locked —
     в отделе уже вытянули хоть одно имя: тогда срок приёма и день жеребьёвки
     не двигаются (состав и порядок уже сложились), меняется только день
     подарков. Новая или изменённая дата не может быть в прошлом; неизменённая —
     может (срок приёма прошёл — его не надо «переставлять», чтобы поменять
-    день подарков).
+    день подарков). Сумма обязательна, пока её нет, и после записи не меняется
+    (сроки, поставленные до появления суммы, при следующем сохранении её
+    требуют).
     """
     raw = raw if isinstance(raw, dict) else {}
     days = {}
@@ -175,6 +223,7 @@ def validate_schedule(raw, *, today, season, current=None, locked=False):
         if days[field] < today:
             raise ScheduleError('%s не может быть в прошлом' % _SCHEDULE_LABELS[field].capitalize(),
                                 'SANTA_DATES_PAST')
+    days['gift_limit'] = _validate_gift_limit(raw.get('gift_limit'), (current or {}).get('gift_limit'))
     return days
 
 
