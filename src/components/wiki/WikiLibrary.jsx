@@ -288,6 +288,12 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
     // здесь, а не в редакторе: путь начинается в проверке дублей на другой
     // статье, и пережить смену открытого документа он обязан.
     const [pendingUpdateFile, setPendingUpdateFile] = useState(null);
+    /* Новость, которую надо внести в открытую статью или собрать в новую
+       («Сохранить в вики», 03.12.2026), и откуда пришли — закрытый без
+       сохранения редактор возвращает туда же. Здесь по той же причине, что
+       документ выше: редактор получает её уже открытым. */
+    const [pendingNews, setPendingNews] = useState(null);     // {mode, news}
+    const [editorFrom, setEditorFrom] = useState(null);       // 'news' | null
     const [query, setQuery] = useState('');
     /* Фильтры выдачи: тип документа, создатель и область поиска. Живут рядом с
        запросом и никуда не деваются, пока человек на витрине — их выбор виден
@@ -417,6 +423,8 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
     useEffect(() => {
         if (!createRequest) return;
         consumeCreate();
+        setPendingNews(createRequest.news ? { mode: 'create', news: createRequest.news } : null);
+        setEditorFrom(createRequest.from || null);
         setEditing({});
     }, [createRequest, consumeCreate]);
 
@@ -426,9 +434,15 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
     useEffect(() => {
         const slug = editTarget?.slug;
         if (!slug) return;
+        const news = editTarget.news || null;
+        const from = editTarget.from || null;
         consumeEditTarget();
         axios.get(`${base}/articles/${encodeURIComponent(slug)}`, { headers })
-            .then((r) => setEditing(r.data))
+            .then((r) => {
+                setPendingNews(news ? { mode: 'update', news } : null);
+                setEditorFrom(from);
+                setEditing(r.data);
+            })
             .catch((e) => toast(errText(e, 'Не удалось открыть статью на правку'), 'error'));
     }, [editTarget, consumeEditTarget, base, headers, toast]);
 
@@ -840,6 +854,8 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                     onPublishAsNews={publishAsNews}
                     pendingUpdateFile={pendingUpdateFile}
                     onPendingUsed={() => setPendingUpdateFile(null)}
+                    pendingNews={pendingNews}
+                    onPendingNewsUsed={() => setPendingNews(null)}
                     /* Документ оказался новой версией другой статьи: открываем
                        ТУ статью и несём файл с собой, чтобы человеку не искать
                        его заново. Статью тянем целиком — редактору нужен её
@@ -852,7 +868,14 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                             })
                             .catch((e) => showToast?.(errText(e, 'Не удалось открыть статью'), 'error'));
                     }}
-                    onClose={() => { setEditing(null); setPendingUpdateFile(null); }}
+                    onClose={() => {
+                        setEditing(null);
+                        setPendingUpdateFile(null);
+                        setPendingNews(null);
+                        setEditorFrom(null);
+                        // Пришли из «Новостей» и передумали — туда и вернём.
+                        if (editorFrom === 'news') onReturnTo?.({ tab: 'news' });
+                    }}
                     /* Сохранение меняет и центр, и правую колонку: статья
                        обязана появиться на своём месте сразу, иначе после
                        сохранения кажется, что её нет. Черновик при этом
@@ -860,6 +883,8 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                        одно опубликованное (WikiIndexPanel). */
                     onSaved={(slug) => {
                         setEditing(null);
+                        setPendingNews(null);
+                        setEditorFrom(null);
                         load();
                         loadIndex();
                         loadHome();

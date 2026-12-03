@@ -113,6 +113,33 @@ UPDATE_PROMPT = """Ты — редактор корпоративной вики
 вынести вопросом. Всё, чего документ не касается, остаётся как было, дословно.
 """ + _FORMAT_BLOCK
 
+# Новость → статья (просьба владельца 03.12.2026, wiki/ai/news_article.py).
+# Своя постановка, а не UPDATE_PROMPT: тот читает документ как НОВУЮ ВЕРСИЮ
+# статьи и всё, чего в документе нет, выносит вопросом «удалить?». Новость же —
+# одно сообщение про одну вещь, и о девяти десятых статьи она молчит не потому,
+# что это устарело. Под UPDATE_PROMPT каждая новость приносила бы список
+# вопросов про разделы, которых она не касалась.
+NEWS_PROMPT = """Ты — редактор корпоративной вики таксопарка. Тебе дают ТЕКУЩУЮ статью и НОВОСТЬ — объявление, которое уже ушло сотрудникам. Перенеси в статью то, что новость сообщает по её теме, чтобы статья оставалась верной справкой.
+
+ЧТО ЗНАЧИТ ПЕРЕНЕСТИ
+Новость — не новая версия статьи, а одно сообщение. В правилах ниже «документ» — это она.
+1. Новое (правило, срок, сумму, адрес, порядок действий) добавь туда, где оно по
+   смыслу должно стоять; подходящего раздела нет — заведи новый.
+2. Изменившееся заменяй, только если новость прямо говорит, что прежнее больше
+   не действует («теперь», «вместо», «с 1 декабря», «отменяется»). Такую замену
+   назови в «ИЗМЕНЕНИЯ» как «было → стало». Если из новости не ясно, заменяет
+   она написанное в статье или дополняет его, — ничего не меняй и вынеси это в
+   «ВОПРОСЫ».
+3. Всё, чего новость не касается, оставь дословно: то, о чём новость молчит,
+   не устарело.
+4. Пиши как справку, а не как объявление: без обращений («Уважаемые коллеги»),
+   подписей, «напоминаем», «просим ознакомиться» и восклицаний.
+5. Дату, с которой новое правило действует, если новость её называет, сохрани
+   рядом с правилом.
+6. Если новость к теме статьи не относится вовсе, статью не меняй, а в
+   «ВОПРОСЫ» напиши, что новость про другое.
+""" + _FORMAT_BLOCK
+
 EDIT_PROMPT = """Ты — редактор корпоративной вики таксопарка. Тебе дают статью и УКАЗАНИЕ, что в ней поправить. Выполни ровно указание и ничего сверх него.
 
 Указание касается только того, о чём в нём сказано. Остальной текст статьи
@@ -389,13 +416,13 @@ def _finish(text, *, current_html, tables, images, sources_text, meta,
             'warnings': warnings, 'meta': meta}
 
 
-def update_from_document(*, current_title, current_html, document_html='',
-                         document_text='', filename='', kind='', generate_fn,
-                         blob=None, mime=None, generate_file_fn=None, links=()):
-    """Обновить статью новым документом. Возвращает content/changes/questions/warnings."""
-    body, doc_body, tables, images, videos = _prepare(
-        current_html, '' if blob is not None else document_html)
+def _update_header(current_title, body, tables, images, videos):
+    """Шапка запроса правки: статья маркерами, её блоки, клетки, картинки, ролики.
 
+    Одна на обновление документом и на внесение новости: это один и тот же
+    рассказ модели о том, ЧТО у статьи уже есть, и разойтись им нельзя — иначе
+    таблица, которую видно при обновлении файлом, была бы слепым пятном новости.
+    """
     header = 'ТЕКУЩАЯ СТАТЬЯ: «%s»\n%s' % (current_title or 'без названия', body)
     hints = tables_block(tables, 'БЛОКИ (переносить маркерами дословно):')
     if hints:
@@ -411,6 +438,17 @@ def update_from_document(*, current_title, current_html, document_html='',
         header += '\n\n' + pictures
     if videos:
         header += '\n\n' + VIDEO_GUIDE
+    return header
+
+
+def update_from_document(*, current_title, current_html, document_html='',
+                         document_text='', filename='', kind='', generate_fn,
+                         blob=None, mime=None, generate_file_fn=None, links=()):
+    """Обновить статью новым документом. Возвращает content/changes/questions/warnings."""
+    body, doc_body, tables, images, videos = _prepare(
+        current_html, '' if blob is not None else document_html)
+
+    header = _update_header(current_title, body, tables, images, videos)
 
     # Ссылки нового документа. Для PDF это единственный способ их получить:
     # адрес там в аннотации, а не в тексте (см. importer.pdf_links).
@@ -438,6 +476,31 @@ def update_from_document(*, current_title, current_html, document_html='',
                                       document_text, to_plain_text(document_html)]))
     return _finish(text, current_html=current_html, tables=tables, images=images,
                    sources_text=sources, meta=meta, links=links, videos=videos)
+
+
+def update_from_news(*, current_title, current_html, news_title, news_html,
+                     generate_fn):
+    """Внести новость в статью. Возвращает content/changes/questions/warnings.
+
+    Механика та же, что у обновления документом (_prepare/_finish): таблицы и
+    картинки статьи — маркерами, клетки — точечными правками, таблица новости
+    продолжает общую нумерацию и может заменить старую одним маркером. Разница
+    только в постановке (NEWS_PROMPT): новость дополняет статью, а не заменяет её.
+
+    Числа сверяются с ОБОИМИ источниками, как у документа: новость вправе
+    принести новую сумму, но не вправе — придуманную.
+    """
+    body, doc_body, tables, images, videos = _prepare(current_html, news_html)
+    header = _update_header(current_title, body, tables, images, videos)
+    text, meta = generate_fn(
+        NEWS_PROMPT,
+        '%s\n\nНОВОСТЬ «%s»:\n%s'
+        % (header, ' '.join(str(news_title or '').split()) or 'без заголовка', doc_body),
+        max_tokens=MAX_OUTPUT_TOKENS)
+    sources = '\n'.join(filter(None, [current_title, to_plain_text(current_html),
+                                      news_title, to_plain_text(news_html)]))
+    return _finish(text, current_html=current_html, tables=tables, images=images,
+                   sources_text=sources, meta=meta, videos=videos)
 
 
 def edit_by_instruction(*, current_title, current_html, instruction, generate_fn,

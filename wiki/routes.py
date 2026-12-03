@@ -400,6 +400,12 @@ def build_wiki_blueprint(*, db, require_api_key, build_cors_preflight_response,
     from . import routes_news
     routes_news.register(bp, wiki_route, db, _ip, gcs or {})
 
+    # Обратное направление — «новость → статья» (03.12.2026): после публикации
+    # новости ИИ ищет похожие статьи и готовит правку или новую статью. Права
+    # на статьи — помощниками routes_edit, как у «Вопросов операторов».
+    from . import routes_news_article
+    routes_news_article.register(bp, wiki_route, db, _ip, edit_helpers, gcs or {})
+
     # Перенос из внешней вики — после routes_edit: берёт у него помощники.
     from . import routes_migration
     routes_migration.register(bp, wiki_route, db, _ip, session_id_provider,

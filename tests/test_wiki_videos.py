@@ -251,7 +251,9 @@ class VideoFrontTextTest(unittest.TestCase):
         self.assertIn("unfinishedVideo('импортируйте, когда он догрузится')", code)
         self.assertIn('!node.attrs.src', code)
         draft = strip_comments((WIKI_SRC / 'WikiAiDraft.jsx').read_text(encoding='utf-8'))
-        self.assertEqual(draft.count('blockedBy('), 3)  # правка, обновление, черновик
+        # Правка, обновление, черновик и перенос новости («новость → статья»,
+        # 03.12.2026): все четыре заменяют текст редактора целиком.
+        self.assertEqual(draft.count('blockedBy('), 4)
 
     def test_poster_address_is_expanded_for_display(self):
         file_urls = (WIKI_SRC / 'fileUrls.js').read_text(encoding='utf-8')

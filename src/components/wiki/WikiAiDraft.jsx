@@ -1,8 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import {
-    AlertTriangle, Check, FileUp, HelpCircle, Loader2, Paperclip, RefreshCw,
-    Search, Sparkles, Wand2, X,
+    AlertTriangle, Check, FileUp, HelpCircle, Loader2, Megaphone, Paperclip, RefreshCw,
+    RotateCw, Search, Sparkles, Wand2, X,
 } from 'lucide-react';
 import {
     iosCard, iosGroupLabel, iosInput, iosBtnSecondary, IosBadge, IosHint, IosToggle,
@@ -174,6 +174,10 @@ export default function WikiAiDraft({
     base, headers, showToast, enabled, onEnabledChange, onDraft, onContent,
     getSnapshot, excludeId = null, pendingUpdateFile = null, onPendingUsed = null,
     onUpdateExisting = null,
+    /* Новость с экрана «Сохранить в вики» (03.12.2026): {mode: 'update' |
+       'create', news: {id, title, body, photoCount}}. Одноразово, как
+       документ из проверки дублей. */
+    pendingNews = null, onPendingNewsUsed = null,
     /* Имя раздела, который закрыт от помощника (сам или папкой выше), — если
        статья лежит в нём. Флажок при этом по-прежнему решает про инструменты
        правки ниже, а в ответы помощника статья не попадёт всё равно. */
@@ -196,6 +200,20 @@ export default function WikiAiDraft({
     // статьи, его надо унести в неё, а не заставлять человека выбирать заново.
     const lastFile = useRef(null);
     const isExisting = !!excludeId;
+    /* Перенос новости: {mode, news, status: 'running' | 'done' | 'failed',
+       error}. Строка живёт, пока открыт редактор: по ней видно, откуда взялся
+       текст, а при сбое — что повторить. */
+    const [newsRun, setNewsRun] = useState(null);
+    /* Редактор открывается сверху, а панель помощника — ниже «О статье», у
+       края экрана: работу ИИ, ради которой человек сюда и пришёл, не было бы
+       видно. Поэтому строку переноса один раз плавно выводим в середину. */
+    const newsRowRef = useRef(null);
+    const revealNews = useRef(false);
+    useEffect(() => {
+        if (newsRun?.status !== 'running' || !revealNews.current) return;
+        revealNews.current = false;
+        newsRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, [newsRun?.status]);
 
     /* Правка, обновление и черновик ЗАМЕНЯЮТ текст редактора. Пока в нём едет
        ролик (WikiVideoNode.jsx), замена выкинула бы его узел и отменила бы
@@ -240,6 +258,52 @@ export default function WikiAiDraft({
         onPendingUsed?.();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingUpdateFile, enabled]);
+
+    /* Новость → статья. update — правка набранного в редакторе текста (как
+       обновление документом: ИИ правит то, что человек видит), create —
+       черновик новой статьи целиком. Ничего не сохраняется. */
+    const fromNews = (request) => {
+        if (!request?.news) return;
+        const snapshot = getSnapshot?.() || {};
+        if (blockedBy(snapshot)) return;
+        const update = request.mode === 'update';
+        setBusy('news');
+        setResult(null);
+        setNewsRun({ ...request, status: 'running', error: '' });
+        axios.post(`${base}/articles/from-news/draft`, {
+            mode: update ? 'update' : 'create',
+            news_id: request.news.id || undefined,
+            news_title: request.news.title || '',
+            news_body: request.news.body || '',
+            ...(update ? { content: snapshot.content || '', title: snapshot.title || '',
+                           article_id: excludeId } : {}),
+            ai_support: enabled,
+            space_id: spaceId || undefined,
+        }, { headers })
+            .then((r) => {
+                const data = r.data || {};
+                if (update) onContent?.(data.content);
+                else onDraft?.(data);
+                setResult(data);
+                setNewsRun({ ...request, status: 'done', error: '' });
+                showToast?.(update
+                    ? (data.changes?.length
+                        ? `Новость внесена в статью, изменений: ${data.changes.length}`
+                        : 'ИИ не нашёл, что поменять в статье')
+                    : 'Статья собрана из новости', 'success');
+            })
+            .catch((e) => setNewsRun({ ...request, status: 'failed',
+                                       error: errText(e, 'Не удалось перенести новость') }))
+            .finally(() => setBusy(null));
+    };
+
+    useEffect(() => {
+        if (!pendingNews || !enabled || busy) return;
+        revealNews.current = true;
+        fromNews(pendingNews);
+        onPendingNewsUsed?.();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [pendingNews, enabled]);
 
     const buildFromDocument = (file, task) => {
         if (!file) return;
@@ -482,6 +546,40 @@ export default function WikiAiDraft({
                             {attachProblem
                                 || 'Напишите, что сделать с документом, — без указания сборка не начнётся.'}
                         </p>
+                    )}
+
+                    {newsRun && (
+                        <div ref={newsRowRef}
+                             className="flex scroll-mt-24 items-start gap-2.5 rounded-xl bg-slate-50 px-3 py-2.5 ring-1 ring-slate-200/60">
+                            <span className="mt-[1px] shrink-0">
+                                {newsRun.status === 'running' && <Loader2 size={15} className="animate-spin text-slate-400" />}
+                                {newsRun.status === 'done' && <Check size={15} className="text-emerald-600" />}
+                                {newsRun.status === 'failed' && <AlertTriangle size={15} className="text-amber-500" />}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                                <div className={`text-[13px] ${newsRun.status === 'failed' ? 'text-amber-800' : 'text-slate-800'}`}>
+                                    {newsRun.status === 'running' && (newsRun.mode === 'update'
+                                        ? 'ИИ вносит новость в статью…'
+                                        : 'ИИ собирает статью из новости…')}
+                                    {newsRun.status === 'done' && 'Черновик готов — проверьте и сохраните'}
+                                    {newsRun.status === 'failed' && newsRun.error}
+                                </div>
+                                <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[11.5px] text-slate-400">
+                                    <Megaphone size={11} className="shrink-0" />
+                                    <span className="truncate">Новость «{newsRun.news?.title || 'без заголовка'}»</span>
+                                </div>
+                            </div>
+                            {newsRun.status === 'failed' && (
+                                <button
+                                    type="button"
+                                    disabled={busy !== null || !enabled}
+                                    onClick={() => fromNews(newsRun)}
+                                    className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] font-medium text-blue-600 transition hover:bg-blue-50 disabled:opacity-40"
+                                >
+                                    <RotateCw size={12} /> Повторить
+                                </button>
+                            )}
+                        </div>
                     )}
 
                     {result && (

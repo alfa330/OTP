@@ -961,6 +961,22 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                 || 'Не удалось подготовить новость из статьи', 'error'));
     }, [base, headers, showToast]);
 
+    /* «НОВОСТЬ → СТАТЬЯ» (просьба владельца 03.12.2026) — обратное направление.
+       Новость вышла, человек выбрал на экране «Сохранить в вики», что сделать:
+       открываем редактор выбранной статьи или новой и несём новость с собой —
+       черновик ИИ готовит уже там (WikiAiDraft), а сохраняет человек. Просьбы
+       те же одноразовые, что у кнопки «Новая статья» и правки из каталога;
+       from: 'news' — закрытый без сохранения редактор вернёт к «Новостям». */
+    const newsToArticle = useCallback(({ mode, article, news }) => {
+        if (!news) return;
+        setTab('library');
+        if (mode === 'update' && article?.slug) {
+            setEditTarget({ slug: article.slug, news, from: 'news' });
+        } else {
+            setCreateRequest({ news, from: 'news' });
+        }
+    }, []);
+
     /* Пришли по уведомлению об ознакомлении — открываем вкладку со статьями,
        даже если в прошлый раз ушли, например, в «Структуру». */
     useEffect(() => {
@@ -1715,6 +1731,12 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                                читает как ответ, а «ваше пространство» — как
                                отговорку. */
                             spaceName={activeSpace?.name || ''}
+                            /* «Сохранить в вики» после выпуска — тому, кто
+                               вправе заводить статьи в этой вике; в гостевом
+                               пространстве человек читатель. */
+                            wikiBase={base}
+                            canCreateArticles={!!capabilities.can_create && !activeSpace?.guest_only}
+                            onNewsToArticle={newsToArticle}
                         />
                     </Suspense>
                 )}

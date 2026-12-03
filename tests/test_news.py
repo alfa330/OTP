@@ -1847,11 +1847,18 @@ class NewsOktellSipWarningTests(unittest.TestCase):
         for gone in ('function AudiencePicker(', 'function TrainerPicker(',
                      'pickerOpen', 'trainerPickerOpen'):
             self.assertNotIn(gone, code, gone)
-        # Шеврон «назад» ведёт на предыдущий уровень, а не наружу.
-        self.assertIn("onBack={screen === 'main' ? null : back}", form)
+        # Шеврон «назад» ведёт на предыдущий уровень, а не наружу. Корневых
+        # уровней два: главный и «Новость опубликована» — экран «Сохранить в
+        # вики» после выпуска (просьба владельца 03.12.2026). С него назад не
+        # ведут: новость уже у людей, и вернуться к форме значило бы править
+        # выпущенное объявление из окна, которое об этом не предупреждает.
+        self.assertIn("const rootScreen = screen === 'main' || screen === 'article';", form)
+        self.assertIn("onBack={rootScreen ? null : back}", form)
         self.assertIn("setScreen(screen === 'trainer' ? 'passes' : 'main')", form)
-        # Кнопки формы — только на главном экране.
-        self.assertIn("footer={screen !== 'main' ? null : (", form)
+        # Кнопки формы — только на главном экране; у экрана после выпуска —
+        # свои («Не сейчас» и действие со статьёй), а не кнопки формы.
+        self.assertIn("footer={screen === 'article' ? (", form)
+        self.assertIn(") : screen !== 'main' ? null : (", form)
         # Каждая настройка — строка со значением справа.
         for label in ('label="Тип"', 'label="Кому"', 'label="Куда отправить"',
                       'label="Тест и тренажёр"', 'label="Публикация и показ"'):

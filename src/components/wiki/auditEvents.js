@@ -78,6 +78,7 @@ export const ACTION_META = {
     'article.ai_draft': { label: 'Черновик статьи от ИИ', tone: CHANGED, icon: Sparkles },
     'article.ai_update': { label: 'ИИ сверил статью с файлом', tone: CHANGED, icon: Sparkles },
     'article.ai_edit': { label: 'Правка статьи через ИИ', tone: CHANGED, icon: Sparkles },
+    'article.ai_news': { label: 'ИИ перенёс новость в статью', tone: CHANGED, icon: Sparkles },
 
     /* Перенос из внешней вики и разбор страниц Яндекс Про. Десять действий
        этого файла оставались без подписи и выводились сырым ключом — на проде
@@ -306,6 +307,7 @@ const CONSUMED = {
     'article.ai_draft': ['file', 'kind', 'tables', 'warnings', 'model'],
     'article.ai_update': ['file', 'kind', 'changes', 'questions', 'model'],
     'article.ai_edit': ['changes', 'instruction', 'model'],
+    'article.ai_news': ['mode', 'news_id', 'news', 'changes', 'questions', 'photos', 'model'],
     'article.strict_bypass': ['reason'],
     'guest.grant': ['expires_at', 'permanent', 'include_subsections', 'reason', 'user_name'],
     'guest.extend': ['expires_at', 'permanent', 'include_subsections', 'reason', 'user_name'],
@@ -582,6 +584,17 @@ export function auditFacts(item, nameOf = null) {
         case 'article.ai_edit':
             if (details.changes != null) facts.push(`правок: ${details.changes}`);
             if (details.instruction) facts.push(`указание: «${details.instruction}»`);
+            facts.push(NOT_SAVED);
+            break;
+        /* «Новость → статья» (03.12.2026): правка готовой статьи или новая
+           статья по опубликованной новости. Новость названа заголовком — по
+           нему её и ищут в ленте. */
+        case 'article.ai_news':
+            facts.push(details.mode === 'create' ? 'новая статья' : 'правка статьи');
+            if (details.news) facts.push(`из новости «${details.news}»`);
+            if (details.changes != null) facts.push(`правок: ${details.changes}`);
+            if (details.questions) facts.push(`вопросов: ${details.questions}`);
+            if (details.photos) facts.push(`фото: ${details.photos}`);
             facts.push(NOT_SAVED);
             break;
 

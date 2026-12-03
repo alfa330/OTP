@@ -31,6 +31,12 @@ import { quizForForm, quizProblem } from './questionQuiz';
 /* Реестр тренажёров — без экранов и без React (см. шапку registry.js): форме
    нужны только названия, проигрыватель сюда не едет. */
 import { TRAINER_CARDS } from './trainers/registry';
+/* «Новость → статья» (03.12.2026): после публикации окно предлагает сохранить
+   сведения статьёй вики — ИИ сначала ищет похожие статьи. */
+import {
+    NewsArticleButtons, NewsArticleChoice, NewsArticleOffer, useNewsArticleTargets,
+} from './NewsToArticle';
+import { newsForArticle, shouldOfferArticle } from './newsArticle';
 /* Клиентский конвейер берём готовым у «Посылок»: модуль ничего не импортирует
    и уже решает три вещи, которые пришлось бы решать заново и хуже — поворот из
    EXIF (иначе половина снимков с телефона ляжет боком), сторож зависшего
@@ -568,7 +574,13 @@ function SettingRow({ label, value, muted = false, badge = null, onOpen }) {
 }
 
 function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, headers,
-                   spaceId = null, spaceName = '' }) {
+                   spaceId = null, spaceName = '',
+                   /* «Сохранить в вики» после публикации (03.12.2026): wikiBase —
+                      адрес /api/wiki, articleOffer — {news, nonce} выпущенной
+                      новости, onToArticle — выбранное действие,
+                      onArticleUnavailable — сервер этих дверей не знает. */
+                   wikiBase = '', articleOffer = null, onToArticle = null,
+                   onArticleUnavailable = null }) {
     const [title, setTitle] = useState('');
     /* Тип решает и за обязательность, и за обязательность прохождения (ТЗ #300,
        п.5): отдельного тумблера «обязательно к прочтению» в форме больше нет —
@@ -649,6 +661,29 @@ function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, hea
         setAnim('animate-pop-in');
         setScreen(screen === 'trainer' ? 'passes' : 'main');
     };
+    /* Экран «Сохранить в вики» открывается САМ, сдвигом, когда новость вышла
+       (articleOffer от родителя), и назад с него не ведёт: новость уже у
+       людей, и вернуться к её форме значило бы править выпущенное объявление
+       из окна, которое об этом не предупреждает. */
+    const articleNonce = articleOffer?.nonce || null;
+    useEffect(() => {
+        if (!open || !articleNonce) return;
+        setAnim('animate-push-in');
+        setScreen('article');
+    }, [open, articleNonce]);
+    const articleTargets = useNewsArticleTargets({
+        base: wikiBase, headers, news: articleOffer?.news || null, spaceId,
+        active: open && screen === 'article',
+    });
+    /* Сервер без этих дверей (новый сайт раньше нового сервера) — экрана нет:
+       форма закрывается так же, как до него. */
+    const articleUnavailable = !!articleTargets.unavailable;
+    useEffect(() => {
+        if (open && screen === 'article' && articleUnavailable) onArticleUnavailable?.();
+        // onArticleUnavailable — новая стрелка на каждом рендере родителя.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [open, screen, articleUnavailable]);
+    const rootScreen = screen === 'main' || screen === 'article';
     /* Что навязывает тип — тем же правилом, что на сервере (kind_flags). */
     const rule = kindRule(kind);
     const mandatory = rule.mandatory;
@@ -1044,6 +1079,9 @@ function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, hea
         passes: 'Тест и тренажёр',
         trainer: 'Тренажёр к новости',
         schedule: 'Публикация и показ',
+        /* Заголовок — итог публикации: окно не закрылось, и шапка говорит,
+           что новость ушла. Вопрос «сохранить в вики?» задаёт сам экран. */
+        article: 'Новость опубликована',
     };
 
     return (
@@ -1052,8 +1090,8 @@ function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, hea
                 /* Крестик и клик мимо окна на втором уровне возвращают на шаг
                    назад, а не закрывают форму: промах мышью по затемнению не
                    должен стоить набранного текста. */
-                onClose={screen === 'main' ? onClose : back}
-                onBack={screen === 'main' ? null : back}
+                onClose={rootScreen ? onClose : back}
+                onBack={rootScreen ? null : back}
                 title={SCREEN_TITLES[screen]}
                 /* Подзаголовка нет: у опубликованной там стояло «правка не
                    сбрасывает подтверждения», и IosModal резал эту строку
@@ -1065,7 +1103,14 @@ function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, hea
                    значение применяется сразу, как в «Настройках», и «Готово»
                    рядом с шевроном «назад» было бы второй кнопкой того же
                    действия. */
-                footer={screen !== 'main' ? null : (
+                footer={screen === 'article' ? (
+                    <NewsArticleButtons
+                        targets={articleTargets}
+                        news={articleOffer?.news || null}
+                        onSkip={onClose}
+                        onChoose={onToArticle}
+                    />
+                ) : screen !== 'main' ? null : (
                     <>
                         {error && <span className="mr-auto text-[12px] text-rose-600">{error}</span>}
                         {post?.status === 'published' && (
@@ -1100,6 +1145,9 @@ function NewsForm({ open, post, access, onClose, onSave, saving, apiBaseUrl, hea
                     шевроном в шапке: окно поверх окна — это два окна об одной
                     новости, и закрытие одного из них попадает не туда. */}
                 <div key={screen} className={anim}>
+                    {screen === 'article' && (
+                        <NewsArticleChoice targets={articleTargets} news={articleOffer?.news || null} />
+                    )}
                     {screen === 'main' && (
                         <>
                             <label className={iosGroupLabel}>Заголовок</label>
@@ -2497,7 +2545,13 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
    этой вике и принадлежит. Сервер держит ту же границу сам — параметр не
    «уточнение выборки», но и единственной дверью он не остаётся. */
 export default function WikiNews({ apiBaseUrl, headers, showToast, compose = null,
-                                   onComposeFinished, spaceId = null, spaceName = '' }) {
+                                   onComposeFinished, spaceId = null, spaceName = '',
+                                   /* «Новость → статья» (03.12.2026): адрес вики,
+                                      вправе ли человек заводить статьи в этой
+                                      вике и куда унести выбор. null — не
+                                      предлагать вовсе. */
+                                   wikiBase = '', canCreateArticles = false,
+                                   onNewsToArticle = null }) {
     const [bucket, setBucket] = useState('published');
     const [items, setItems] = useState([]);
     const [access, setAccess] = useState(null);
@@ -2511,6 +2565,11 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
        одну строку целого экрана не стоит. */
     const [takingDown, setTakingDown] = useState(null);
     const [takeDownBusy, setTakeDownBusy] = useState(false);
+    /* «Сохранить в вики» после выпуска: в форме — её экраном (articleOffer),
+       после «Опубликовать» из меню черновика — отдельным окном (menuOffer). */
+    const [articleOffer, setArticleOffer] = useState(null);   // {news, nonce}
+    const [menuOffer, setMenuOffer] = useState(null);         // news
+    const offerArticles = !!(canCreateArticles && onNewsToArticle && wikiBase);
 
     /* «Опубликовать как новость» из вкладки «Вопросы» (задача #321): форма
        открывается сама — с заголовком, текстом и отделом оператора. Один раз на
@@ -2608,18 +2667,40 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                          { headers });
         request
             .then((response) => {
-                setFormPost(undefined);
+                const state = response?.data?.state;
+                /* Новость вышла — окно не закрывается, а переходит на экран
+                   «Сохранить в вики» (просьба владельца 03.12.2026). Не
+                   предлагаем там, где новость сама родилась из вики: статья
+                   как новость и ответ на вопрос оператора уже лежат в базе
+                   знаний, и форма, закрывшись, вернёт к ним. */
+                const offer = offerArticles && !composeActive.current && shouldOfferArticle({
+                    canCreate: true,
+                    wasPublished: post?.status === 'published' || !!post?.published_at,
+                    publish: payload.publish,
+                    state,
+                });
+                if (offer) {
+                    setArticleOffer({
+                        news: newsForArticle({ id: response?.data?.id || post?.id }, payload,
+                                             (payload.photos || []).length),
+                        nonce: Date.now(),
+                    });
+                } else {
+                    setFormPost(undefined);
+                }
                 closeCompose(payload.publish ? response?.data?.id : null);
                 /* Что сказать, решает ОТВЕТ СЕРВЕРА, а не нажатая кнопка:
                    «Опубликовать» с отложенным запуском новость не публикует, и
                    тост «Новость опубликована» соврал бы ровно в тот момент,
-                   когда автор проверяет, что всё сделал верно. */
-                const state = response?.data?.state;
-                toastRef.current?.(
-                    !payload.publish ? 'Черновик сохранён'
-                        : state === 'scheduled' ? 'Запуск запланирован'
-                            : 'Новость опубликована',
-                    'success');
+                   когда автор проверяет, что всё сделал верно. Экран «Сохранить
+                   в вики» говорит это сам — тост поверх него был бы повтором. */
+                if (!offer) {
+                    toastRef.current?.(
+                        !payload.publish ? 'Черновик сохранён'
+                            : state === 'scheduled' ? 'Запуск запланирован'
+                                : 'Новость опубликована',
+                        'success');
+                }
                 /* Уводим в ту корзину, где сохранённое теперь лежит: иначе
                    черновик, сохранённый со вкладки «Опубликованные», исчезает
                    без следа — список перечитывается, а его в нём нет. */
@@ -2630,7 +2711,7 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
             })
             .catch((e) => toastRef.current?.(errText(e, 'Не удалось сохранить'), 'error'))
             .finally(() => setSaving(false));
-    }, [apiBaseUrl, headers, formPost, bucket, load, closeCompose, spaceId]);
+    }, [apiBaseUrl, headers, formPost, bucket, load, closeCompose, spaceId, offerArticles]);
 
     const act = useCallback((post, action) => {
         /* Удаление выпускавшейся новости спрашивают вслух: вместе с ней
@@ -2673,6 +2754,16 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 }[action], 'success');
                 if (action === 'archive') setTakingDown(null);
                 load();
+                /* Выпуск из меню черновика — тоже публикация: «Сохранить в
+                   вики» открывается отдельным окном (формы здесь нет). Текста
+                   в строке списка нет — карточку берём целиком. */
+                if (offerArticles && ['publish', 'launch_now'].includes(action)
+                    && response?.data?.state !== 'scheduled') {
+                    axios.get(`${apiBaseUrl}/api/news/posts/${post.id}`, { headers })
+                        .then((r) => setMenuOffer(newsForArticle(
+                            r.data, null, (r.data?.photos || []).length)))
+                        .catch(() => { /* подсказка, а не шаг выпуска: молча */ });
+                }
             })
             .catch((e) => {
                 /* Сняли раньше нас (сервер: NEWS_NOT_ON_AIR) — вопрос в строке
@@ -2684,7 +2775,7 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 toastRef.current?.(errText(e, 'Не получилось'), 'error');
             })
             .finally(() => { if (action === 'archive') setTakeDownBusy(false); });
-    }, [apiBaseUrl, headers, load]);
+    }, [apiBaseUrl, headers, load, offerArticles]);
 
     /* «Раздел разворачивается» и «нет прав» — разные ответы, и путать их
        нельзя: первый пройдёт сам, а второй человек понесёт в поддержку. */
@@ -2920,11 +3011,33 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 headers={headers}
                 spaceId={spaceId}
                 spaceName={spaceName}
+                wikiBase={wikiBase}
+                articleOffer={articleOffer}
+                onToArticle={(request) => {
+                    setFormPost(undefined);
+                    setArticleOffer(null);
+                    onNewsToArticle?.(request);
+                }}
+                onArticleUnavailable={() => {
+                    setFormPost(undefined);
+                    setArticleOffer(null);
+                    toastRef.current?.('Новость опубликована', 'success');
+                }}
                 onClose={() => {
                     setFormPost(undefined);
+                    setArticleOffer(null);
                     closeCompose(null);
                 }}
                 onSave={save}
+            />
+            <NewsArticleOffer
+                open={!!menuOffer}
+                news={menuOffer}
+                base={wikiBase}
+                headers={headers}
+                spaceId={spaceId}
+                onClose={() => setMenuOffer(null)}
+                onChoose={(request) => onNewsToArticle?.(request)}
             />
             <NewsReport
                 open={!!reportPost}

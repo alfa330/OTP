@@ -181,6 +181,10 @@ const WikiLink = Link.extend({
 export default function WikiEditor({
     base, headers, showToast, article, sections, spaces = [], onClose, onSaved,
     pendingUpdateFile = null, onPendingUsed = null, onUpdateExisting = null,
+    /* Новость с экрана «Сохранить в вики» (03.12.2026): {mode, news}. Внести
+       её в эту статью или собрать из неё новую помощник начинает сам, как
+       только редактор открылся. */
+    pendingNews = null, onPendingNewsUsed = null,
     features = null,
     /* Пространство, в котором человек сейчас работает. Нужно ЖУРНАЛУ: пока
        статьи нет, её пространство вывести не из чего, и запись о черновике
@@ -1183,6 +1187,8 @@ export default function WikiEditor({
                 })}
                 pendingUpdateFile={pendingUpdateFile}
                 onPendingUsed={onPendingUsed}
+                pendingNews={pendingNews}
+                onPendingNewsUsed={onPendingNewsUsed}
                 onUpdateExisting={onUpdateExisting}
                 onContent={(content) => {
                     // Обновление и правка меняют ТОЛЬКО текст: название и
