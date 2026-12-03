@@ -2019,8 +2019,9 @@ def build_tasks_blueprint(
                     watcher_ids=watcher_ids_raw,
                     requester_role=requester_role,
                     section_id=section_id_raw,
-                    # Уровень по ТЗ — меткой на доске ITH (ТЗ §8).
-                    it_level=ticket_plan['level'] if ticket_plan else None
+                    # Уровень по ТЗ — меткой на доске ITH (ТЗ §8), сроки SLA — строкой it_ticket_sla (§4).
+                    it_level=ticket_plan['level'] if ticket_plan else None,
+                    it_sla=ticket_plan['sla'] if ticket_plan else None
                 )
             except ValueError as create_error:
                 _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
@@ -2943,6 +2944,35 @@ def build_tasks_blueprint(
         except Exception as e:
             logging.error(f"Error in update_task_status: {e}")
             return jsonify({"error": f"Internal server error"}), 500
+
+    @bp.route('/tasks/<int:task_id>/sla', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    def update_task_sla(task_id):
+        """SLA заявки в IT (IC-4, ТЗ §4): пауза «Ожидание» с причиной, снятие паузы, «Работа восстановлена»."""
+        try:
+            requester_id, requester, guard_response, guard_status = _task_route_guard()
+            if guard_response is not None:
+                return guard_response, guard_status
+            data = request.get_json(silent=True) or {}
+            try:
+                row = db.it_ticket_sla_action(
+                    task_id,
+                    str(data.get('action') or '').strip().lower(),
+                    requester_id,
+                    getattr(g, 'effective_task_role', requester[3]),
+                    reason=str(data.get('reason') or '').strip().lower() or None,
+                    comment=str(data.get('comment') or '').strip() or None,
+                )
+            except LookupError:
+                return jsonify({"error": "Task not found"}), 404
+            except PermissionError:
+                return jsonify({"error": "SLA заявки меняют исполнители IT и руководитель IT"}), 403
+            except ValueError as value_error:
+                return jsonify({"error": str(value_error)}), 400
+            return jsonify({"status": "success", "level": row.get('level') if row else None}), 200
+        except Exception as e:
+            logging.error(f"Error in update_task_sla: {e}", exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
 
     @bp.route('/tasks/<int:task_id>/checklist/<int:item_id>', methods=['PATCH', 'OPTIONS'])
     @require_api_key

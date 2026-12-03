@@ -129,6 +129,7 @@ import TaskProjectsSheet from './TaskProjectsSheet';
 import TaskWatchersSheet from './TaskWatchersSheet';
 import HelpdeskTicketForm from './HelpdeskTicketForm';
 import HelpdeskSettingsPanel from './HelpdeskSettingsPanel';
+import HelpdeskSlaBlock from './HelpdeskSlaBlock';
 import {
   assigneeBaseForBoardChange,
   emptyHelpdeskTicket,
@@ -4238,6 +4239,12 @@ const PRIORITY_META = {
    уровень по ТЗ (Disaster / High / Medium / Low, цветом уровня, ТЗ §8); у прочих задач —
    «Срочная» и «Критичная»: «Обычную» не пишем нигде. tone — класс строки на телефоне. */
 const LEVEL_ROW_TONE = { Disaster: 'critical', High: 'urgent', Medium: 'medium', Low: 'low' };
+// Что сказать после действия по SLA заявки в IT (блок SLA в карточке задачи).
+const SLA_ACTION_DONE = {
+  pause: 'Заявка на паузе — таймер стоит',
+  resume: 'Пауза снята — таймер идёт',
+  restored: 'Отмечено: работа восстановлена',
+};
 const priorityMarkOf = (task) => {
   const level = itLevelOf(task);
   if (level) {
@@ -7773,11 +7780,13 @@ const TaskDrawer = React.memo(({
   onEditTask, onDeleteTask, onTogglePinTask, onCopyTaskLink, onMoveToBacklog, onToggleChecklistItem, onSaveChecklistNote,
   isPinned, currentUserId, currentUserRole, onSubmitReport, onPatchReport, onRemoveReport,
   onSubmitTaskMessage, onWithdrawInfoRequest, isMobileShell = false, loadTaskPhotos, onOpenProduction = null,
-  onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [],
+  onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [], onSlaAction = null,
 }) => {
   const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray' };
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
   const priorityMark = priorityMarkOf(task);
+  // Заявка в IT с SLA (IC-4): сроки — блоком SLA, обычная строка «Дедлайн» не нужна.
+  const hasSla = Boolean(task?.it_sla?.level);
   // Файлы, приехавшие с уточнением, показывает само уточнение — в «Файлах
   // задачи» они были бы вторым экземпляром того же файла.
   const attachments     = (Array.isArray(task.attachments) ? task.attachments : [])
@@ -8015,6 +8024,18 @@ const TaskDrawer = React.memo(({
         <div className="tv-drawer-body">
           {isMobileShell && titleBlock}
 
+          {/* SLA заявки в IT (ТЗ §4) — первым блоком: сколько осталось, видно сразу, и с телефона
+              ночью тоже. Кнопки паузы и «Работа восстановлена» — исполнителям заявки и суперадмину
+              (сервер пускает ещё исполнителей доски и руководителя IT). */}
+          {hasSla && (
+            <HelpdeskSlaBlock
+              task={task}
+              canAct={assigneeIdSet.has(Number(currentUserId)) || normalizeRole(currentUserRole) === 'super_admin'}
+              busy={actionLoadingKey === `sla:${task.id}`}
+              onAction={onSlaAction}
+            />
+          )}
+
           {/* Participants */}
           <div className="tv-participants">
             {/* Исполнителей столько, сколько отметили. Никого не помечаем
@@ -8118,7 +8139,7 @@ const TaskDrawer = React.memo(({
                 )}
               </div>
             )}
-            {deadlineLabel && (
+            {deadlineLabel && !hasSla && (
               <div className="tv-info-item"><label>Дедлайн</label><span className={isTaskOverdue(task) ? 'tv-deadline-chip is-overdue' : ''}>{deadlineLabel}</span></div>
             )}
             <div className="tv-info-item"><label>Повторение</label><span>{task?.recurrence_type ? `${RECURRENCE_OPTIONS.find(item => item.value === task.recurrence_type)?.label || task.recurrence_type}${Number(task?.recurrence_interval || 1) > 1 ? ` · раз в ${task.recurrence_interval}` : ''}` : (task?.is_regulation ? 'Разовый регламент' : '—')}</span></div>
@@ -11436,6 +11457,24 @@ const TasksView = ({
     }
   }, [apiBaseUrl, buildHeaders, notify, refreshTasksData]);
 
+  /* SLA заявки в IT (IC-4, ТЗ §4): «Ожидание» с причиной, снятие паузы, «Работа восстановлена». */
+  const updateTaskSla = useCallback(async (task, action, payload = {}) => {
+    const taskId = Number(task?.id || 0);
+    if (!taskId) return false;
+    setActionLoadingKey(`sla:${taskId}`);
+    try {
+      await axios.post(`${apiBaseUrl}/api/tasks/${taskId}/sla`, { action, ...payload }, { headers: buildHeaders() });
+      notify(SLA_ACTION_DONE[action] || 'SLA обновлён');
+      await refreshTasksData();
+      return true;
+    } catch (e) {
+      notify(e?.response?.data?.error || 'Не удалось изменить SLA', 'error');
+      return false;
+    } finally {
+      setActionLoadingKey('');
+    }
+  }, [apiBaseUrl, buildHeaders, notify, refreshTasksData]);
+
   /* ── Complete modal ── */
   const openCompleteModal = useCallback((task) => {
     if (!task?.id) return;
@@ -12356,6 +12395,7 @@ const TasksView = ({
           onSubmitReport={submitTaskReport}
           onSubmitTaskMessage={submitTaskMessage}
           onWithdrawInfoRequest={withdrawTaskInfoRequest}
+          onSlaAction={updateTaskSla}
           onPatchReport={patchTaskReport}
           onRemoveReport={removeTaskReport}
           onTogglePinTask={(task) => {

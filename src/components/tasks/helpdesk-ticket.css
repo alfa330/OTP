@@ -311,3 +311,41 @@ body.mobile-shell .tv-root .tv-modal-overlay .tv-hd-map-tabs button { flex: 1 1 
 /* «Системы» — несколько значений капсулами. */
 .tv-root .tv-hd-multi { display: flex; flex-wrap: wrap; gap: 6px; }
 .tv-root .tv-hd-multi .tv-composer-chip { display: inline-flex; align-items: center; gap: 4px; }
+
+/* SLA заявки в IT в карточке задачи (IC-4, ТЗ §4): строки «срок — до — как сейчас». */
+.tv-root .tv-sla-block { display: flex; flex-direction: column; gap: 10px; }
+.tv-root .tv-sla-block .tv-block-label { margin-bottom: 0; }
+.tv-root .tv-sla-card { display: flex; flex-direction: column; gap: 10px; }
+.tv-root .tv-sla-rows { display: flex; flex-direction: column; }
+.tv-root .tv-sla-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, auto); align-items: baseline;
+  gap: 12px; padding: 7px 0; font-size: 14px;
+}
+.tv-root .tv-sla-row + .tv-sla-row { border-top: 1px solid var(--border); }
+.tv-root .tv-sla-name { color: var(--ink); }
+.tv-root .tv-sla-due { color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.tv-root .tv-sla-state { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.tv-root .tv-sla-state.is-done { color: var(--emerald); }
+.tv-root .tv-sla-state.is-late,
+.tv-root .tv-sla-state.is-overdue { color: var(--rose); }
+.tv-root .tv-sla-state.is-warn { color: var(--amber); }
+.tv-root .tv-sla-state.is-running { color: var(--ink); }
+.tv-root .tv-sla-state.is-paused { color: var(--ink-3); }
+.tv-root .tv-sla-pause {
+  margin: 0; padding: 8px 10px; border-radius: 10px; background: var(--fill);
+  font-size: 13px; color: var(--ink-2); line-height: 1.45;
+}
+.tv-root .tv-sla-pause b { color: var(--ink); font-weight: 600; }
+.tv-root .tv-sla-pause-comment { display: block; margin-top: 2px; color: var(--ink-3); }
+.tv-root .tv-sla-note { margin: 0; font-size: 12.5px; color: var(--ink-3); }
+.tv-root .tv-sla-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tv-root .tv-sla-pause-form { display: flex; flex-direction: column; gap: 8px; }
+.tv-root .tv-sla-pause-form .tv-composer-segmented { align-self: flex-start; flex-wrap: wrap; }
+.tv-root .tv-sla-form-title { margin: 0; font-size: 13px; color: var(--ink-2); }
+body.mobile-shell .tv-root .tv-sla-row { grid-template-columns: minmax(0, 1fr) auto; }
+body.mobile-shell .tv-root .tv-sla-row .tv-sla-state { grid-column: 1 / -1; text-align: left; }
+body.mobile-shell .tv-root .tv-drawer-screen .tv-sla-block { gap: 0; }
+body.mobile-shell .tv-root .tv-drawer-screen .tv-sla-card {
+  padding: 4px 14px 12px; border-radius: 12px; background: var(--surface);
+}
+body.mobile-shell .tv-root .tv-drawer-screen .tv-sla-row { padding: 9px 0; font-size: 15px; }

@@ -662,7 +662,9 @@ class ProjectRouteContractTests(unittest.TestCase):
             block,
         )
         # Уровень заявки в IT по ТЗ (IC-4, 03.12.2026) — следом, только у заявки с категорией.
-        self.assertIn("it_level=ticket_plan['level'] if ticket_plan else None\n", block)
+        self.assertIn("it_level=ticket_plan['level'] if ticket_plan else None,\n", block)
+        # …и сроки SLA заявки (IC-4, ТЗ §4) — строкой it_ticket_sla в той же транзакции.
+        self.assertIn("it_sla=ticket_plan['sla'] if ticket_plan else None\n", block)
         self.assertIn("task_key=task_key_filter", block)
         self.assertIn('"key": created.get("key"),', block)
         patch_start = BOT_SOURCE.index("def handle_single_task(")

@@ -18,6 +18,7 @@ import ast
 import copy
 import json
 import logging
+import re
 import types
 import unittest
 from datetime import datetime
@@ -152,6 +153,11 @@ class TicketPlanTests(unittest.TestCase):
         whole = _plan(_PlanDb(), {'kind': 'hardware', 'impact': 'Весь отдел или линия', 'details': HARDWARE})
         self.assertEqual((whole['level'], whole['priority']), ('High', 'urgent'))
         self.assertEqual(whole['due_at'], datetime(2026, 12, 2, 18, 0), 'High — 8 часов подряд')
+        # Сроки SLA (ТЗ §4) — от создания: реакция, восстановление (только High/Disaster), решение.
+        self.assertEqual(whole['sla'], {'level': 'High', 'opened_at': DAY, 'response_due': datetime(2026, 12, 2, 10, 15),
+                                        'restore_due': datetime(2026, 12, 2, 12, 0), 'solve_due': datetime(2026, 12, 2, 18, 0)})
+        self.assertEqual(plan['sla']['restore_due'], None, 'у Medium восстановления нет')
+        self.assertEqual(plan['sla']['response_due'], datetime(2026, 12, 2, 11, 0))
 
     def test_category_from_the_settings_uses_its_field_set(self):
         db = _PlanDb(types_=[{'id': 'headset', 'name': 'Гарнитура', 'template': 'hardware'}])
@@ -391,8 +397,35 @@ class TaskLevelStorageTests(unittest.TestCase):
         select = listing[listing.index('task_query = f"""'):]
         select = select[select.index('SELECT') + len('SELECT'):select.index('FROM tasks t')]
         columns = _top_level_items(select)
-        self.assertEqual(columns[-1], 't.it_level')
-        self.assertIn('"it_level": row[{}]'.format(len(columns) - 1), listing)
+        self.assertIn('"it_level": row[{}]'.format(columns.index('t.it_level')), listing)
+        # SLA заявки (ТЗ §4) — следом, из LEFT JOIN it_ticket_sla; номер каждого поля — его столбец.
+        self.assertIn('LEFT JOIN it_ticket_sla sla ON sla.task_id = t.id', listing)
+        for field in ('level', 'opened_at', 'response_due', 'restore_due', 'solve_due', 'taken_at', 'restored_at',
+                      'resolved_at', 'paused_at', 'pause_reason', 'pause_comment', 'paused_minutes'):
+            index = columns.index('sla.' + field)
+            self.assertTrue(re.search(r'"%s": [^\n]*row\[%d\]' % (field, index), listing), (field, index))
+        self.assertEqual(columns[-1], 'sla.paused_minutes', 'новые поля — в конце, прежние номера не сдвигаются')
+
+    def test_sla_follows_every_status_path(self):
+        # SLA заявки (ТЗ §4) живёт в той же транзакции, что задача: создание, смена статуса,
+        # перенос суперадмином, смена уровня правкой. Триггеров на tasks нет намеренно.
+        create = self._segment('create_task')
+        self.assertIn('it_sla=None', create)
+        self.assertIn('if it_level_norm and it_sla:', create)
+        self.assertIn('it_sla_rules.insert_tx(cursor, task_id, it_sla)', create)
+        status = self._segment('update_task_status')
+        hook = status.index('it_sla_rules.on_status_tx(cursor, task_id, target_status, action_norm, requester_id)')
+        self.assertLess(status.index('INSERT INTO task_status_history'), hook)
+        fired = self._segment('move_fired_employee_task')
+        self.assertIn("it_sla_rules.on_status_tx(cursor, task_id, target_status, 'moved', requester_id)", fired)
+        edit = self._segment('edit_task')
+        self.assertIn('if it_level_new and priority_new != current_priority:', edit)
+        self.assertIn('it_sla_rules.relevel_tx(cursor, task_id, it_level_new, requester_id)', edit)
+        schema = (ROOT / 'db' / 'schema.py').read_text(encoding='utf-8-sig')
+        self.assertNotIn('ON tasks FOR EACH ROW EXECUTE FUNCTION it_', schema)
+        self.assertLess(schema.index('CREATE TABLE IF NOT EXISTS tasks ('),
+                        schema.index('CREATE TABLE IF NOT EXISTS it_ticket_sla ('),
+                        'таблица SLA ссылается на tasks — заводится после неё (пустая база)')
 
     def test_edit_moves_the_level_with_the_priority(self):
         edit = self._segment('edit_task')

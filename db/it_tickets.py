@@ -903,6 +903,47 @@ class ItTicketsMixin:
         with self._get_cursor() as cursor:
             return self._it_helpdesk_executors_tx(cursor)
 
+    def it_ticket_sla_action(self, task_id, action, actor_id, actor_role, reason=None, comment=None):
+        """Действия IT по SLA заявки (ТЗ §4, §7): пауза «Ожидание» с причиной, снятие паузы,
+        «Работа восстановлена». Могут исполнители задачи и доски ITH, руководитель IT, суперадмин.
+
+        Возвращает строку SLA (dict с datetime); ValueError — понятный отказ, PermissionError — чужой.
+        """
+        from it_tickets import sla
+
+        task_id, actor_id = int(task_id), int(actor_id)
+        with self._get_cursor() as cursor:
+            cursor.execute("SELECT status FROM tasks WHERE id = %s FOR UPDATE", (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                raise LookupError('TASK_NOT_FOUND')
+            status = row[0]
+            if str(actor_role or '').strip().lower() != 'super_admin':
+                cursor.execute("""
+                    SELECT EXISTS (SELECT 1 FROM task_assignees WHERE task_id = %s AND user_id = %s)
+                        OR EXISTS (SELECT 1 FROM task_project_members m
+                                     JOIN task_projects p ON p.id = m.project_id
+                                    WHERE m.user_id = %s AND m.is_executor
+                                      AND UPPER(BTRIM(p.code)) = %s AND NOT p.is_archived)
+                        OR EXISTS (SELECT 1 FROM departments d
+                                    WHERE d.head_user_id = %s AND d.is_active
+                                      AND (LOWER(BTRIM(d.code)) = 'it'
+                                           OR d.id IN (SELECT p.department_id FROM task_projects p
+                                                        WHERE UPPER(BTRIM(p.code)) = %s AND NOT p.is_archived)))
+                """, (task_id, actor_id, actor_id, task_projects.HELPDESK_PROJECT_CODE, actor_id,
+                      task_projects.HELPDESK_PROJECT_CODE))
+                if not cursor.fetchone()[0]:
+                    raise PermissionError('ONLY_IT')
+            if action == 'pause':
+                if status not in ('assigned', 'in_progress', 'returned'):
+                    raise ValueError('На паузу ставят открытую заявку')
+                return sla.pause_tx(cursor, task_id, reason, comment, actor_id)
+            if action == 'resume':
+                return sla.resume_tx(cursor, task_id, actor_id)
+            if action == 'restored':
+                return sla.restored_tx(cursor, task_id, actor_id)
+            raise ValueError('Неизвестное действие')
+
     def get_user_phone(self, user_id):
         """Телефон из профиля — «Контактный телефон» заявки по умолчанию (ТЗ §6)."""
         with self._get_cursor() as cursor:
