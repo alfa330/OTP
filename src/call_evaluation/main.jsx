@@ -8,6 +8,7 @@ import FaIcon from '../components/common/FaIcon';
 import { absolutizeSnapshotMedia } from '../components/c2d_eval/syntonyMedia';
 import { CALL_KIND_ANY, CALL_KIND_OPTIONS, callKindFlags } from './randomCallKind';
 import { criticalDeficiencyPenalty, journalTotalScore } from './journalScore';
+import { aiReevaluationTooltip, journalStatusMeta } from './journalStatus';
 import { cachedAudioUrl, isLocalAudioUrl, rememberAudioUrl } from './audioLinks';
 import EvaluationAudio from './EvaluationAudio';
 import {
@@ -1148,6 +1149,34 @@ const HoverTooltip = ({ text, children }) => {
                 document.body
             )}
         </span>
+    );
+};
+
+// Статус строки журнала. Переоценённая человеком оценка ИИ сохраняет метку «Оценён ИИ»
+// со значком переоценки; балл ИИ и кто переоценил — в подсказке (journalStatus.js).
+const JournalStatusBadge = ({ call, evaluatedAt }) => {
+    const status = journalStatusMeta(call);
+    const badge = (
+        <span className={`badge badge-${status.tone}`}>
+            <span className="badge-dot" />
+            {status.label}
+            {status.aiReevaluated && (
+                <FaIcon className="fas fa-redo" style={{ fontSize: 9, marginLeft: 1 }} aria-label="переоценена" />
+            )}
+        </span>
+    );
+    if (!status.aiReevaluated) return badge;
+    return (
+        <HoverTooltip
+            text={aiReevaluationTooltip({
+                aiScore: call?.aiScore,
+                evaluator: call?._rawEvaluation?.evaluator,
+                evaluatedAt,
+                score: call?.totalScore,
+            })}
+        >
+            {badge}
+        </HoverTooltip>
     );
 };
 
@@ -4961,6 +4990,9 @@ const App = ({ user, initialSelection }) => {
         checkpoint: ev.checkpoint || null,
         // Оценка ИИ в качестве (SZOV-7): в средний балл входит, прослушанным звонком не считается.
         isAi: Boolean(ev.is_ai),
+        // Оценку ИИ переоценил человек: балл и счёт уже его, а метка ИИ остаётся (journalStatus.js).
+        aiOrigin: Boolean(ev.is_ai || ev.ai_origin),
+        aiScore: ev.ai_score ?? null,
         _rawEvaluation: ev
     }), []);
 
@@ -7140,10 +7172,10 @@ const App = ({ user, initialSelection }) => {
                                                         <div style={{width:12,height:12,border:'2px solid var(--border-strong)',borderTopColor:'var(--accent)',borderRadius:'50%',animation:'spin 0.6s linear infinite'}} /> Загрузка
                                                     </span>
                                                 ) : (
-                                                    <span className={`badge ${call.is_imported ? 'badge-amber' : call.isDraft ? 'badge-blue' : 'badge-green'}`}>
-                                                        <span className="badge-dot" />
-                                                        {call.is_imported ? 'Не оценён' : call.isDraft ? 'Черновик' : call.isAi ? 'Оценён ИИ' : 'Оценён'}
-                                                    </span>
+                                                    <JournalStatusBadge
+                                                        call={call}
+                                                        evaluatedAt={fmtDate(call._rawEvaluation?.evaluation_date || call.date)}
+                                                    />
                                                 )}
                                             </td>
                                             <td style={{color:'var(--text-2)'}}>{call.selectedDirection || '—'}</td>
@@ -7250,6 +7282,11 @@ const App = ({ user, initialSelection }) => {
                                                         <h4>Детали оценки</h4>
                                                         <div className="expanded-meta">
                                                             <div className="expanded-meta-item"><strong>Оценщик:</strong> {call._rawEvaluation?.evaluator || '—'}</div>
+                                                            {journalStatusMeta(call).aiReevaluated && (
+                                                                <div className="expanded-meta-item">
+                                                                    <strong>Оценка ИИ до переоценки:</strong> {call.aiScore != null ? Math.round(Number(call.aiScore)) : '—'}
+                                                                </div>
+                                                            )}
                                                             <div className="expanded-meta-item"><strong>Дата оценки:</strong> {fmtDate(call._rawEvaluation?.evaluation_date||call.date)}</div>
                                                             <div className="expanded-meta-item"><strong>Дата обращения:</strong> {fmtDate(call._rawEvaluation?.appeal_date||call.appeal_date)}</div>
                                                             <CallEndedBadge party={resolveCallEndParty(call)} />

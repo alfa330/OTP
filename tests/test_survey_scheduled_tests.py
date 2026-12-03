@@ -380,10 +380,11 @@ class KnowledgeTestQualityIntegrationTests(unittest.TestCase):
 
     def test_sv_excel_report_counts_only_listened_calls(self):
         self.assertIn('"is_knowledge_test": row[2] is not None', self.app_src)
-        # «Кол-во» — только прослушанные: без теста и без оценки ИИ в качестве (SZOV-7).
+        # «Кол-во» — только прослушанные: без теста и без оценки ИИ в качестве (SZOV-7). Оценки ИИ
+        # с 03.12.2026 — своей таблицей выгрузки (tests/test_call_evaluation_ai_label_postgres.py).
+        self.assertIn("people_rows = [row for row in score_rows if not row.get('is_ai')]", self.app_src)
         self.assertIn(
-            "'score_count': sum(1 for row in score_rows\n"
-            "                                       if not row.get('is_knowledge_test') and not row.get('is_ai'))",
+            "'score_count': sum(1 for row in people_rows if not row.get('is_knowledge_test'))",
             self.app_src,
         )
         self.assertIn('"is_ai": len(row) > 3 and row[3] is not None', self.app_src)

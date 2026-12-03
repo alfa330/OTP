@@ -1797,29 +1797,40 @@ class CallsMixin:
         очередь проверяющих («Журнал оценок»); сотруднику в «Моих оценках» и в боте
         их не показывают (решение владельца 12.11.2026), и тогда вторая половина
         запроса не выполняется вовсе.
+
+        ai_origin — в истории оценки (её ключе журнала) есть оценка ИИ (SZOV-7): человек
+        переоценил оценку ИИ, а метка ИИ в журнале остаётся (владелец 03.12.2026: «когда
+        супервайзер делает переоценку оценки, которую сделала ИИ, метка ИИ исчезает — надо,
+        чтобы оставалась»). ai_score — последний балл ИИ по этому ключу. is_ai по-прежнему
+        говорит, чей балл сейчас: план прослушки, ОС и средний балл считают по нему.
         """
         from test_numbers import keys as test_keys
         query = """
             WITH latest_versions AS (
-                SELECT 
+                SELECT
                     operator_id,
                     phone_number,
                     month,
                     appeal_date,
-                    MAX(created_at) AS latest_date
+                    MAX(created_at) AS latest_date,
+                    BOOL_OR(ai_subject_kind IS NOT NULL) AS ai_origin,
+                    (ARRAY_AGG(score ORDER BY created_at DESC, id DESC)
+                        FILTER (WHERE ai_subject_kind IS NOT NULL))[1] AS ai_score
                 FROM calls
                 WHERE operator_id = %s
                   AND """ + test_keys.sql_calls_not_test() + """
                 GROUP BY operator_id, phone_number, month, appeal_date
             ),
             latest_calls AS (
-                SELECT 
+                SELECT
                     c.id::text AS id_text,
                     c.operator_id,
                     c.phone_number,
                     c.month,
                     c.appeal_date,
-                    c.created_at
+                    c.created_at,
+                    lv.ai_origin,
+                    lv.ai_score
                 FROM calls c
                 JOIN latest_versions lv ON 
                     c.operator_id = lv.operator_id
@@ -1893,7 +1904,9 @@ class CallsMixin:
                 tr.max_points AS knowledge_test_max_points,
                 tr.is_auto_submitted AS knowledge_test_auto_submitted,
                 c.ai_subject_kind,
-                c.ai_subject_id
+                c.ai_subject_id,
+                lc.ai_origin,
+                lc.ai_score
             FROM calls c
             JOIN latest_calls lc ON c.id::text = lc.id_text
             LEFT JOIN directions d ON c.direction_id = d.id
@@ -1978,7 +1991,9 @@ class CallsMixin:
                 NULL::numeric AS knowledge_test_max_points,
                 NULL::boolean AS knowledge_test_auto_submitted,
                 NULL::text AS ai_subject_kind,
-                NULL::bigint AS ai_subject_id
+                NULL::bigint AS ai_subject_id,
+                FALSE AS ai_origin,
+                NULL::numeric AS ai_score
             FROM imported_calls ic
             WHERE ic.operator_id = %s AND ic.status = 'not_evaluated'
               AND """ + test_keys.sql_not_test(
@@ -2047,6 +2062,9 @@ class CallsMixin:
                 # Оценка ИИ в качестве (SZOV-7) — не прослушанный звонок: ОС по ней СВ
                 # не обязан, и срока у неё нет.
                 is_ai = len(row) > 59 and row[59] is not None
+                ai_origin = is_ai or (len(row) > 61 and bool(row[61]))
+                ai_score = (float(row[62]) if ai_origin and len(row) > 62 and row[62] is not None
+                            else None)
                 feedback_sla_payload = None
                 if not bool(row[34]) and not bool(row[7]) and not is_ai:
                     feedback_sla_payload = self._build_feedback_sla_payload(
@@ -2129,6 +2147,10 @@ class CallsMixin:
                         "is_ai": is_ai,
                         "ai_subject_kind": row[59] if is_ai else None,
                         "ai_subject_id": row[60] if is_ai else None,
+                        # Метка ИИ остаётся и после переоценки человеком: последняя
+                        # версия уже его, но первой оценку поставил ИИ (ai_score — его балл).
+                        "ai_origin": ai_origin,
+                        "ai_score": ai_score,
                     }
                 )
 

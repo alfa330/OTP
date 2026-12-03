@@ -20745,6 +20745,10 @@ def handle_monthly_report():
                 # прослушанным звонком не считается — статус говорит, кто оценил.
                 if evaluation.get('is_ai'):
                     return 'Оценён ИИ', g_status_evaluated
+                # Оценку ИИ переоценил человек: балл уже его, а метка ИИ остаётся,
+                # как в журнале (владелец 03.12.2026).
+                if evaluation.get('ai_origin'):
+                    return 'Оценён ИИ, переоценён', g_status_evaluated
                 return 'Оценён', g_status_evaluated
 
             def _group_resolution(evaluation):
@@ -20798,36 +20802,20 @@ def handle_monthly_report():
                 '#', 'Статус', 'Направление', 'Телефон', 'Балл',
                 'Решение', 'Дата обращения', 'Дата оценки'
             ]
-            group_col_widths = [5, 12, 18, 16, 8, 22, 20, 20]
+            group_col_widths = [5, 22, 18, 16, 8, 22, 20, 20]
 
-            def _write_group_operator_sheet(sheet_title, evaluations, is_supervisor=False):
-                worksheet = group_workbook.add_worksheet(_unique_group_sheet_name(sheet_title))
-
+            def _group_count_and_avg(evaluations):
                 evaluated = [
                     ev for ev in evaluations
                     if not ev.get('is_imported') and not ev.get('is_draft') and ev.get('score') is not None
                 ]
                 evaluated_count = len(evaluated)
                 avg_score = (sum(float(ev['score']) for ev in evaluated) / evaluated_count) if evaluated_count else None
-                avg_text = f"{avg_score:.1f}" if avg_score is not None else '—'
-                # Оценки ИИ в качестве (SZOV-7) — отдельным числом рядом: средний балл
-                # их включает, а «Оценок» — прослушанное людьми.
-                ai_count = sum(1 for ev in evaluated if ev.get('is_ai'))
-                human_count = evaluated_count - ai_count
-                count_text = f"{human_count} (+ ИИ: {ai_count})" if ai_count else f"{evaluated_count}"
+                return evaluated_count, (f"{avg_score:.1f}" if avg_score is not None else '—')
 
-                display_name = sheet_title
-                worksheet.merge_range(0, 0, 0, len(group_headers) - 1, display_name, g_title_format)
-                subtitle = (
-                    f"Супервайзер: {group_sv_name}  ·  Месяц: {month}  ·  "
-                    f"Оценок: {count_text}  ·  Средний балл: {avg_text}"
-                )
-                worksheet.merge_range(1, 0, 1, len(group_headers) - 1, subtitle, g_subtitle_format)
-
-                header_row = 3
+            def _write_group_rows(worksheet, header_row, evaluations):
                 for col, header in enumerate(group_headers):
                     worksheet.write(header_row, col, header, g_header_format)
-
                 first_data_row = header_row + 1
                 for offset, ev in enumerate(evaluations):
                     row_idx = first_data_row + offset
@@ -20854,12 +20842,45 @@ def handle_monthly_report():
                         _group_datetime(ev.get('evaluation_date') or ev.get('created_at')),
                         g_center_format
                     )
+                return first_data_row
 
-                if not evaluations:
+            def _write_group_operator_sheet(sheet_title, evaluations, is_supervisor=False):
+                worksheet = group_workbook.add_worksheet(_unique_group_sheet_name(sheet_title))
+
+                # Оценки ИИ в качестве (SZOV-7) — второй таблицей под оценками людей:
+                # владелец 03.12.2026 — «не понятно, где оценка ИИ, а где оценка супера».
+                # Оценка ИИ, которую переоценил человек, — уже его: остаётся в первой
+                # таблице со статусом «Оценён ИИ, переоценён».
+                people_rows = [ev for ev in evaluations if not ev.get('is_ai')]
+                ai_rows = [ev for ev in evaluations if ev.get('is_ai')]
+                people_count, people_avg = _group_count_and_avg(people_rows)
+
+                display_name = sheet_title
+                worksheet.merge_range(0, 0, 0, len(group_headers) - 1, display_name, g_title_format)
+                subtitle = (
+                    f"Супервайзер: {group_sv_name}  ·  Месяц: {month}  ·  "
+                    f"Оценок: {people_count}  ·  Средний балл: {people_avg}"
+                )
+                worksheet.merge_range(1, 0, 1, len(group_headers) - 1, subtitle, g_subtitle_format)
+
+                first_data_row = _write_group_rows(worksheet, 3, people_rows)
+                next_row = first_data_row + len(people_rows)
+                if not people_rows:
                     worksheet.merge_range(
                         first_data_row, 0, first_data_row, len(group_headers) - 1,
-                        'Нет данных за выбранный месяц', g_muted_format
+                        'Нет оценок, кроме оценок ИИ' if ai_rows else 'Нет данных за выбранный месяц',
+                        g_muted_format
                     )
+                    next_row += 1
+
+                if ai_rows:
+                    ai_count, ai_avg = _group_count_and_avg(ai_rows)
+                    ai_title_row = next_row + 1
+                    worksheet.merge_range(
+                        ai_title_row, 0, ai_title_row, len(group_headers) - 1,
+                        f"Оценки ИИ  ·  Оценок: {ai_count}  ·  Средний балл: {ai_avg}", g_title_format
+                    )
+                    _write_group_rows(worksheet, ai_title_row + 1, ai_rows)
 
                 for col, width in enumerate(group_col_widths):
                     worksheet.set_column(col, col, width)
@@ -21037,10 +21058,14 @@ def handle_monthly_report():
                 logging.exception("Failed to check monthly evaluation data for user %s", target_user_id)
                 return False
 
-        def _write_date_matrix(worksheet, start_row, title, report_rows, score_key, count_key, avg_key, evaluation_targets):
+        def _write_date_matrix(worksheet, start_row, title, report_rows, score_key, count_key, avg_key,
+                               evaluation_targets, with_plan=True):
             worksheet.write(start_row, 0, title, section_format)
             header_row = start_row + 1
-            headers = ['ФИО'] + [day.strftime('%d.%m') for day in month_days] + ['Средний балл', 'Кол-во', 'План']
+            # План прослушки закрывают только оценки людей — у таблицы ИИ его нет.
+            headers = ['ФИО'] + [day.strftime('%d.%m') for day in month_days] + ['Средний балл', 'Кол-во']
+            if with_plan:
+                headers.append('План')
             for col, header in enumerate(headers):
                 worksheet.write(header_row, col, header, header_format)
 
@@ -21079,9 +21104,40 @@ def handle_monthly_report():
                 planned_calls = int(evaluation_target.get('required_calls') or 0) if isinstance(evaluation_target, dict) else 0
                 worksheet.write(row_idx, avg_col, op_row.get(avg_key) or 0.0, total_format)
                 worksheet.write(row_idx, count_col, op_row.get(count_key) or 0, total_int_format)
-                worksheet.write(row_idx, plan_col, planned_calls, total_int_format)
+                if with_plan:
+                    worksheet.write(row_idx, plan_col, planned_calls, total_int_format)
 
             return first_data_row + len(report_rows) + 1
+
+        def _report_row(row_id, row_name, score_rows, special_score_rows):
+            """Строка отчёта: оценки людей, оценки ИИ и проверяющего — порознь.
+
+            Оценки ИИ в качестве (SZOV-7) — своей таблицей под оценками людей: владелец
+            03.12.2026 — «не понятно, где оценка ИИ, а где оценка супера». Оценку ИИ, которую
+            переоценил человек, балл которой уже его, считаем оценкой человека — как журнал,
+            план прослушки и качество. Тест в средний балл людей входит, а в «Кол-во» нет."""
+            people_rows = [row for row in score_rows if not row.get('is_ai')]
+            ai_rows = [row for row in score_rows if row.get('is_ai')]
+            scores = [row.get('score') for row in people_rows]
+            ai_scores = [row.get('score') for row in ai_rows]
+            special_scores = [row.get('score') for row in special_score_rows]
+            return {
+                'id': row_id,
+                'name': row_name,
+                'score_rows': people_rows,
+                'ai_score_rows': ai_rows,
+                'special_score_rows': special_score_rows,
+                'scores': scores,
+                'ai_scores': ai_scores,
+                'special_scores': special_scores,
+                'score_count': sum(1 for row in people_rows if not row.get('is_knowledge_test')),
+                'ai_score_count': len(ai_rows),
+                'special_score_count': sum(1 for row in special_score_rows
+                                           if not row.get('is_knowledge_test') and not row.get('is_ai')),
+                'avg_score': (sum(scores) / len(scores)) if scores else 0.0,
+                'ai_avg_score': (sum(ai_scores) / len(ai_scores)) if ai_scores else 0.0,
+                'special_avg_score': (sum(special_scores) / len(special_scores)) if special_scores else 0.0
+            }
 
         for sv in svs:
             sv_id, sv_name = sv.get('id'), sv.get('name') or ''
@@ -21106,28 +21162,14 @@ def handle_monthly_report():
 
                 score_rows = _fetch_latest_score_rows_for_user(op_id, month, evaluator_id=None)
                 special_score_rows = _fetch_latest_score_rows_for_user(op_id, month, evaluator_id=special_evaluator_id)
-                scores = [row.get('score') for row in score_rows]
-                special_scores = [row.get('score') for row in special_score_rows]
 
                 is_dismissed_operator = op_status in ('fired', 'dismissal')
                 # Keep dismissed operators in export only when they have monthly journal data.
-                if is_dismissed_operator and not scores and not special_scores and not _has_monthly_evaluation_data(op_id, month):
+                if is_dismissed_operator and not score_rows and not special_score_rows \
+                        and not _has_monthly_evaluation_data(op_id, month):
                     continue
 
-                report_rows.append({
-                    'id': op_id,
-                    'name': op_name,
-                    'score_rows': score_rows,
-                    'special_score_rows': special_score_rows,
-                    'scores': scores,
-                    'special_scores': special_scores,
-                    'score_count': sum(1 for row in score_rows
-                                       if not row.get('is_knowledge_test') and not row.get('is_ai')),
-                    'special_score_count': sum(1 for row in special_score_rows
-                                               if not row.get('is_knowledge_test') and not row.get('is_ai')),
-                    'avg_score': (sum(scores) / len(scores)) if scores else 0.0,
-                    'special_avg_score': (sum(special_scores) / len(special_scores)) if special_scores else 0.0
-                })
+                report_rows.append(_report_row(op_id, op_name, score_rows, special_score_rows))
 
             target_ids.append(sv_id)
             try:
@@ -21138,25 +21180,12 @@ def handle_monthly_report():
             # Добавляем самого супервайзера в его группу, если за месяц есть оценки.
             sv_score_rows = _fetch_latest_score_rows_for_user(sv_id, month, evaluator_id=None)
             sv_special_score_rows = _fetch_latest_score_rows_for_user(sv_id, month, evaluator_id=special_evaluator_id)
-            sv_scores = [row.get('score') for row in sv_score_rows]
-            sv_special_scores = [row.get('score') for row in sv_special_score_rows]
-            if sv_scores or sv_special_scores:
-                report_rows.append({
-                    'id': sv_id,
-                    'name': f"{sv_name} (СВ)",
-                    'score_rows': sv_score_rows,
-                    'special_score_rows': sv_special_score_rows,
-                    'scores': sv_scores,
-                    'special_scores': sv_special_scores,
-                    'score_count': sum(1 for row in sv_score_rows
-                                       if not row.get('is_knowledge_test') and not row.get('is_ai')),
-                    'special_score_count': sum(1 for row in sv_special_score_rows
-                                               if not row.get('is_knowledge_test') and not row.get('is_ai')),
-                    'avg_score': (sum(sv_scores) / len(sv_scores)) if sv_scores else 0.0,
-                    'special_avg_score': (sum(sv_special_scores) / len(sv_special_scores)) if sv_special_scores else 0.0
-                })
+            if sv_score_rows or sv_special_score_rows:
+                report_rows.append(_report_row(sv_id, f"{sv_name} (СВ)", sv_score_rows, sv_special_score_rows))
 
             report_rows.sort(key=lambda row: str(row.get('name') or '').strip().casefold())
+            # Таблица ИИ — только на листе, где оценки ИИ есть: пустая была бы шумом.
+            has_ai_scores = any(row.get('ai_scores') for row in report_rows)
 
             safe_sheet_name = sv_name[:31].replace('/', '_').replace('\\', '_').replace('?', '_').replace('*', '_').replace('[', '_').replace(']', '_')
             worksheet = workbook.add_worksheet(safe_sheet_name)
@@ -21172,6 +21201,18 @@ def handle_monthly_report():
                     'avg_score',
                     evaluation_targets
                 )
+                if has_ai_scores:
+                    next_row = _write_date_matrix(
+                        worksheet,
+                        next_row,
+                        f"Оценки ИИ · {scope_label}",
+                        report_rows,
+                        'ai_score_rows',
+                        'ai_score_count',
+                        'ai_avg_score',
+                        evaluation_targets,
+                        with_plan=False
+                    )
                 _write_date_matrix(
                     worksheet,
                     next_row,
@@ -21188,12 +21229,12 @@ def handle_monthly_report():
                 worksheet.set_column(len(month_days) + 1, len(month_days) + 3, 14)
                 continue
 
-            special_table_header_row = len(report_rows) + 2
             score_column_count = max(
                 1,
                 max(
                     (
-                        max(len(row.get('scores') or []), len(row.get('special_scores') or []))
+                        max(len(row.get('scores') or []), len(row.get('ai_scores') or []),
+                            len(row.get('special_scores') or []))
                         for row in report_rows
                     ),
                     default=0
@@ -21210,71 +21251,57 @@ def handle_monthly_report():
             headers.append('Средний балл')
             headers.append('Кол-во оцененных звонков')
             headers.append('План')
+            # У таблицы ИИ плана нет: план прослушки закрывают только оценки людей.
+            ai_headers = headers[:avg_score_col] + ['Средний балл', 'Кол-во оценок ИИ']
 
-            for col, header in enumerate(headers):
-                worksheet.write(0, col, header, header_format)
+            def _write_scores_table(header_row, table_headers, scores_key, count_key, with_plan):
+                """Таблица «ФИО · баллы подряд · средний · кол-во [· план]»; → строка под ней."""
+                for col, header in enumerate(table_headers):
+                    worksheet.write(header_row, col, header, header_format)
 
-            for col, header in enumerate(headers):
-                worksheet.write(special_table_header_row, col, header, header_format)
+                for offset, op_row in enumerate(report_rows, start=1):
+                    row_idx = header_row + offset
+                    op_id = op_row.get('id')
+                    scores = op_row.get(scores_key) or []
+                    count = len(scores)
+                    avg_score = sum(scores) / count if count > 0 else 0.0
 
-            for row_idx, op_row in enumerate(report_rows, start=1):
-                op_id = op_row.get('id')
-                op_name = op_row['name']
-                scores = op_row['scores']
-                special_scores = op_row['special_scores']
-                evaluation_target = evaluation_targets.get(int(op_id)) if op_id is not None else None
-                planned_calls = int(evaluation_target.get('required_calls') or 0) if isinstance(evaluation_target, dict) else 0
+                    # ФИО
+                    worksheet.write(row_idx, 0, op_row['name'], fio_format)
 
-                count = len(scores)
-                avg_score = sum(scores) / count if count > 0 else 0.0
-
-                special_count = len(special_scores)
-                special_avg_score = sum(special_scores) / special_count if special_count > 0 else 0.0
-
-                # ФИО
-                worksheet.write(row_idx, 0, op_name, fio_format)
-
-                special_row_idx = special_table_header_row + row_idx
-                worksheet.write(special_row_idx, 0, op_name, fio_format)
-
-                # Оценки с цветом
-                for col in range(1, score_column_count + 1):
-                    if col-1 < count:
-                        score = scores[col-1]
-                        if score < 80:
-                            fmt = red_format
-                        elif score < 95:
-                            fmt = yellow_format
+                    # Оценки с цветом
+                    for col in range(1, score_column_count + 1):
+                        if col-1 < count:
+                            score = scores[col-1]
+                            if score < 80:
+                                fmt = red_format
+                            elif score < 95:
+                                fmt = yellow_format
+                            else:
+                                fmt = green_format
+                            worksheet.write(row_idx, col, score, fmt)
                         else:
-                            fmt = green_format
-                        worksheet.write(row_idx, col, score, fmt)
-                    else:
-                        worksheet.write(row_idx, col, '', float_format)
+                            worksheet.write(row_idx, col, '', float_format)
 
-                    if col-1 < special_count:
-                        score = special_scores[col-1]
-                        if score < 80:
-                            fmt = red_format
-                        elif score < 95:
-                            fmt = yellow_format
-                        else:
-                            fmt = green_format
-                        worksheet.write(special_row_idx, col, score, fmt)
-                    else:
-                        worksheet.write(special_row_idx, col, '', float_format)
+                    # Итоговые колонки. «Кол-во оцененных звонков» рядом с планом — только
+                    # прослушанные: тест в среднем балле есть, а плана прослушки не закрывает.
+                    worksheet.write(row_idx, avg_score_col, avg_score, total_format)
+                    worksheet.write(row_idx, evaluated_calls_col, int(op_row.get(count_key, count) or 0),
+                                    total_int_format)
+                    if with_plan:
+                        evaluation_target = evaluation_targets.get(int(op_id)) if op_id is not None else None
+                        planned_calls = (int(evaluation_target.get('required_calls') or 0)
+                                         if isinstance(evaluation_target, dict) else 0)
+                        worksheet.write(row_idx, planned_calls_col, planned_calls, total_int_format)
+                return header_row + len(report_rows) + 2
 
-                # Итоговые колонки. «Кол-во оцененных звонков» рядом с планом — только
-                # прослушанные: тест и оценка ИИ в качестве (SZOV-7) в среднем балле
-                # есть, а плана прослушки не закрывают.
-                worksheet.write(row_idx, avg_score_col, avg_score, total_format)
-                worksheet.write(row_idx, evaluated_calls_col, int(op_row.get('score_count', count) or 0),
-                                total_int_format)
-                worksheet.write(row_idx, planned_calls_col, planned_calls, total_int_format)
-
-                worksheet.write(special_row_idx, avg_score_col, special_avg_score, total_format)
-                worksheet.write(special_row_idx, evaluated_calls_col,
-                                int(op_row.get('special_score_count', special_count) or 0), total_int_format)
-                worksheet.write(special_row_idx, planned_calls_col, planned_calls, total_int_format)
+            # 1) Оценки людей, 2) оценки ИИ — второй таблицей, 3) проверяющий — как прежде, внизу.
+            next_header_row = _write_scores_table(0, headers, 'scores', 'score_count', True)
+            if has_ai_scores:
+                worksheet.write(next_header_row, 0, 'Оценки ИИ', section_format)
+                next_header_row = _write_scores_table(next_header_row + 1, ai_headers, 'ai_scores',
+                                                      'ai_score_count', False)
+            _write_scores_table(next_header_row, headers, 'special_scores', 'special_score_count', True)
 
             worksheet.set_column('A:A', 30)
             for i in range(1, score_column_count + 1):
