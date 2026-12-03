@@ -658,9 +658,11 @@ class ProjectRouteContractTests(unittest.TestCase):
         # а создание обязано идти под ролью раздела (глава-админ здесь 'sv').
         self.assertIn(
             "project_id=project_id_raw,\n                watcher_ids=watcher_ids_raw,\n"
-            "                requester_role=requester_role,\n                section_id=section_id_raw\n",
+            "                requester_role=requester_role,\n                section_id=section_id_raw,\n",
             block,
         )
+        # Уровень заявки в IT по ТЗ (IC-4, 03.12.2026) — следом, только у заявки с категорией.
+        self.assertIn("it_level=ticket_plan['level'] if ticket_plan else None\n", block)
         self.assertIn("task_key=task_key_filter", block)
         self.assertIn('"key": created.get("key"),', block)
         patch_start = BOT_SOURCE.index("def handle_single_task(")

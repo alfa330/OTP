@@ -189,9 +189,14 @@ class PanelBehaviourTests(unittest.TestCase):
         self.assertIn('gap <= 32 ? window.innerHeight - gap - height : prev.y', WIDGET)
 
     def test_normal_priority_is_not_a_tag(self):
-        """«Обычная» — отсутствие признака: как в списке задач, капсулы у неё нет."""
-        self.assertIn("task?.priority && task.priority !== 'normal'", WIDGET)
-        self.assertIn('{priorityTone && <span className={`tv-pin-tag is-${priorityTone}`}>{pm.label}</span>}', WIDGET)
+        """«Обычная» — отсутствие признака: как в списке задач, капсулы у неё нет. У заявки в IT
+        вместо срочности — её уровень по ТЗ (IC-4, 03.12.2026): метка — из priorityMarkOf."""
+        self.assertIn('const priorityMark = priorityMarkOf(task);', WIDGET)
+        self.assertIn("const priorityTone = priorityMark ? (pinToneOf(priorityMark.badge) || 'gray') : '';", WIDGET)
+        self.assertIn('{priorityTone && <span className={`tv-pin-tag is-${priorityTone}`} title={priorityMark.hint}>'
+                      '{priorityMark.label}</span>}', WIDGET)
+        # priorityMarkOf у задачи без уровня отдаёт метку только «Срочной» и «Критичной».
+        self.assertIn("if (task?.priority === 'urgent' || task?.priority === 'critical') {", VIEW)
 
     def test_footer_has_no_empty_phrase(self):
         """Своя задача без шагов по статусу: вместо «быстрых действий нет» —
