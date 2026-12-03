@@ -111,7 +111,9 @@ def ticket_plan(db, *, raw_meta, project_id, files, requester_id, requester_role
     if (level == 'Disaster' and not workflow.in_shift(now)
             and not db.it_ticket_night_disaster_allowed(requester_id, requester_role)):
         raise ValueError('Ночью Disaster оформляет старший смены, руководитель линии или дежурный IT')
-    _, _, resolution = workflow.deadlines(now, level, kind['template'], values)
+    response, restore, resolution = workflow.deadlines(now, level, kind['template'], values)
+    from it_tickets import sla
+
     return {
         'kind': kind,
         'impact': impact,
@@ -119,6 +121,8 @@ def ticket_plan(db, *, raw_meta, project_id, files, requester_id, requester_role
         'priority': workflow.TASK_PRIORITY[level],
         'due_at': resolution,
         'values': values,
+        # Сроки SLA (ТЗ §4) — строкой it_ticket_sla вместе с задачей.
+        'sla': sla.plan_row(level, now, response, restore, resolution),
     }
 
 

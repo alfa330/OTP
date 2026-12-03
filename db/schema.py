@@ -3460,6 +3460,41 @@ class SchemaMixin:
                 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS it_level VARCHAR(16)
                     CHECK (it_level IS NULL OR it_level IN ('Low', 'Medium', 'High', 'Disaster'));
             """)
+            # SLA заявки в IT (IC-4, ТЗ §4; владелец 03.12.2026): сроки реакции, восстановления
+            # (High и Disaster) и решения от создания заявки с категорией, отметки их выполнения и
+            # пауза «Ожидание» с причиной. Время — местное, как tasks.due_at. Правила — it_tickets/sla.py.
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS it_ticket_sla (
+                    task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+                    level VARCHAR(16) NOT NULL CHECK (level IN ('Low', 'Medium', 'High', 'Disaster')),
+                    opened_at TIMESTAMP NOT NULL,
+                    response_due TIMESTAMP NOT NULL,
+                    restore_due TIMESTAMP,
+                    solve_due TIMESTAMP NOT NULL,
+                    taken_at TIMESTAMP,
+                    restored_at TIMESTAMP,
+                    resolved_at TIMESTAMP,
+                    paused_at TIMESTAMP,
+                    pause_reason VARCHAR(16) CHECK (pause_reason IS NULL OR pause_reason IN ('user', 'supplier', 'approval')),
+                    pause_comment TEXT,
+                    paused_minutes INTEGER NOT NULL DEFAULT 0,
+                    updated_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                );
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS it_ticket_sla_events (
+                    id SERIAL PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    kind VARCHAR(16) NOT NULL CHECK (kind IN ('pause', 'resume', 'restored', 'returned', 'relevel')),
+                    reason VARCHAR(16),
+                    comment TEXT,
+                    actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    created_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                );
+            """)
+            cursor.execute(
+                "CREATE INDEX IF NOT EXISTS idx_it_ticket_sla_events_task ON it_ticket_sla_events(task_id, id);"
+            )
             # Источник задачи: кто её поручил, если это не тот, кто создал карточку
             # (устная просьба руководителя, запрос клиента и т.п.).
             # Оба поля пустые = своя инициатива.

@@ -27,6 +27,8 @@ import { groupTasksByDay } from './boardGrouping';
 import { taskAssignees, taskAssigneesLabel } from './taskAssignees';
 import { taskKeyOf } from './taskProjects';
 import { IT_LEVEL_META, importanceRank, itLevelOf, levelBars } from './helpdeskLevel';
+import { slaChip, slaNextDue, slaShowsTimer } from './helpdeskSla';
+import useMinuteNow from './useMinuteNow';
 
 export { BOARD_COLUMN_QUERY, BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, boardQueryParams, normalizeBoardChunk } from './boardQuery';
 export { BOARD_COLUMNS, columnOfTask, resolveBoardDrop, transientColumnsKnown, visibleBoardColumns } from './boardColumns';
@@ -101,6 +103,14 @@ export const compareBoardTasks = (left, right, sortMode = 'freshness') => {
     const leftPriority = importanceRank(left);
     const rightPriority = importanceRank(right);
     if (leftPriority !== rightPriority) return leftPriority - rightPriority;
+    // Внутри уровня — по ближайшему сроку SLA (ТЗ §8); без SLA — дальше свежесть.
+    const leftDue = slaNextDue(left)?.getTime() ?? null;
+    const rightDue = slaNextDue(right)?.getTime() ?? null;
+    if (leftDue !== rightDue) {
+      if (leftDue === null) return 1;
+      if (rightDue === null) return -1;
+      return leftDue - rightDue;
+    }
   }
 
   const leftCreatedAt = parseDate(left?.created_at)?.getTime() || 0;
@@ -437,6 +447,31 @@ const ClockIcon = () => (
     <path d="M6 3.6V6l1.7 1.1" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
   </svg>
 );
+
+/* Таймер SLA заявки в IT (ТЗ §4, §8) на месте обычного срока: сколько осталось до ближайшего
+   срока — зелёный, ≤ 25 % — жёлтый, просрочено — красный с минусом, «Ожидание» — серая «пауза».
+   Что за срок и до скольки — в подсказке. Тикает сам, раз в полминуты. */
+const SLA_TONE_CLASS = {
+  ok: 'bg-emerald-50 text-emerald-700 ring-emerald-100',
+  warn: 'bg-amber-50 text-amber-700 ring-amber-200',
+  overdue: 'bg-rose-50 text-rose-600 ring-rose-200',
+  paused: 'bg-slate-100 text-slate-500 ring-transparent',
+};
+
+const SlaChip = ({ task }) => {
+  const now = useMinuteNow();
+  const chip = slaChip(task, new Date(now));
+  if (!chip) return null;
+  return (
+    <span
+      title={chip.title}
+      className={`tb-sla-chip inline-flex items-center gap-1 rounded-md px-1.5 py-[2px] text-[11px] font-semibold tabular-nums ring-1 ${SLA_TONE_CLASS[chip.tone]}`}
+    >
+      <ClockIcon />
+      {chip.text}
+    </span>
+  );
+};
 
 const FlagIcon = () => (
   <svg width="10" height="10" viewBox="0 0 12 12" fill="none" aria-hidden="true">
@@ -855,7 +890,7 @@ const BacklogRow = ({
             {effort.label}
           </MetaChip>
         )}
-        {task?.due_at && (
+        {slaShowsTimer(task) ? <SlaChip task={task} /> : task?.due_at && (
           <MetaChip tone={tone} title={`Дедлайн: ${formatDateTimeLabel(task.due_at)}`}>
             <FlagIcon />
             {formatShortDate(task.due_at)}
@@ -1348,7 +1383,7 @@ const BoardCard = ({
         <span className="flex flex-1 flex-wrap items-center gap-1">
           {/* Ключ задачи проекта (HR-125): по нему задачу называют в переписке. */}
           <TaskKeyLabel task={task} className="tb-task-key text-[11px] font-medium tabular-nums text-slate-400" />
-          {task?.due_at && (
+          {slaShowsTimer(task) ? <SlaChip task={task} /> : task?.due_at && (
             <MetaChip tone={tone} title={`Дедлайн: ${formatDateTimeLabel(task.due_at)}`}>
               <FlagIcon />
               {formatShortDate(task.due_at)}

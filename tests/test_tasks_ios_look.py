@@ -199,7 +199,7 @@ class FiredPeopleTests(unittest.TestCase):
         listing = self.DB_TASKS[self.DB_TASKS.index('    def get_tasks_for_requester('):self.DB_TASKS.index('    def get_tasks_for_export(')]
         # За ними — уровень заявки в IT (IC-4, 03.12.2026): тоже в конце, номера прежних не сдвигаются.
         self.assertIn('t.priority_score,\n                    creator.status, assignee.status, origin_user.status,\n'
-                      '                    t.it_level\n                FROM tasks t', listing)
+                      '                    t.it_level,\n', listing)
         creator = listing[listing.index('"creator": {'):]
         self.assertIn('"is_fired": self._task_person_is_fired(row[51])', creator[:400])
         assignee = listing[listing.index('"assignee": {'):]

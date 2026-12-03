@@ -1695,7 +1695,8 @@ class TasksMixin:
             watcher_ids=None,
             requester_role=None,
             section_id=None,
-            it_level=None
+            it_level=None,
+            it_sla=None
     ):
         subject_norm = (subject or '').strip()
         description_norm = (description or '').strip() or None
@@ -1816,6 +1817,10 @@ class TasksMixin:
                 it_level_norm
             ))
             task_id, created_at, updated_at = cursor.fetchone()
+            if it_level_norm and it_sla:
+                # Сроки SLA заявки в IT (ТЗ §4) — в той же транзакции, что задача.
+                from it_tickets import sla as it_sla_rules
+                it_sla_rules.insert_tx(cursor, task_id, it_sla)
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_norm, added_by=created_by_id)
             if watcher_ids_norm:
@@ -2295,6 +2300,10 @@ class TasksMixin:
             updated_row = cursor.fetchone()
             updated_at = updated_row[0] if updated_row else None
             it_level_new = updated_row[1] if updated_row else None
+            if it_level_new and priority_new != current_priority:
+                # Уровень сменился — невыполненные сроки SLA заново от создания заявки.
+                from it_tickets import sla as it_sla_rules
+                it_sla_rules.relevel_tx(cursor, task_id, it_level_new, requester_id)
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_new, added_by=requester_id)
 
@@ -4002,6 +4011,14 @@ class TasksMixin:
                 "WHEN 'Low' THEN 3 ELSE CASE t.priority WHEN 'critical' THEN 0 WHEN 'urgent' THEN 1 "
                 "ELSE 2 END END ASC, "
             )
+            # ТЗ §8: внутри уровня — по оставшемуся времени SLA (ближайший невыполненный срок);
+            # у задач без SLA ключ пустой — дальше свежесть, как раньше.
+            importance_sla_sql = (
+                "CASE WHEN sla.task_id IS NOT NULL THEN COALESCE("
+                "CASE WHEN sla.taken_at IS NULL THEN sla.response_due END, "
+                "CASE WHEN sla.restored_at IS NULL AND sla.resolved_at IS NULL THEN sla.restore_due END, "
+                "CASE WHEN sla.resolved_at IS NULL THEN sla.solve_due END) END ASC NULLS LAST, "
+            )
             if backlog_norm == 'only':
                 # Бэклог — очередь приоритезации, её порядок важнее сортировки: сперва
                 # балл суперадминов (1 — важнее, без балла — в конце), внутри балла —
@@ -4011,7 +4028,7 @@ class TasksMixin:
                     "t.created_at DESC, t.id DESC"
                 )
             elif sort_norm == 'importance':
-                order_by_sql = f"{importance_sql}t.created_at DESC, t.id DESC"
+                order_by_sql = f"{importance_sql}{importance_sla_sql}t.created_at DESC, t.id DESC"
             else:
                 order_by_sql = "t.created_at DESC, t.id DESC"
             # Страница поиска — уже нарезанные ранжированием находки: берём их по
@@ -4046,7 +4063,10 @@ class TasksMixin:
                     section.id, section.name,
                     t.priority_score,
                     creator.status, assignee.status, origin_user.status,
-                    t.it_level
+                    t.it_level,
+                    sla.level, sla.opened_at, sla.response_due, sla.restore_due, sla.solve_due,
+                    sla.taken_at, sla.restored_at, sla.resolved_at, sla.paused_at, sla.pause_reason,
+                    sla.pause_comment, sla.paused_minutes
                 FROM tasks t
                 LEFT JOIN users assignee ON assignee.id = t.assigned_to
                 LEFT JOIN users creator ON creator.id = t.created_by
@@ -4054,6 +4074,7 @@ class TasksMixin:
                 LEFT JOIN users origin_user ON origin_user.id = t.requested_by_id
                 LEFT JOIN task_projects project ON project.id = t.project_id
                 LEFT JOIN task_project_sections section ON section.id = t.section_id
+                LEFT JOIN it_ticket_sla sla ON sla.task_id = t.id
                 LEFT JOIN task_action_reads action_read
                        ON action_read.task_id = t.id AND action_read.user_id = %s
                 {page_where_sql}
@@ -4307,6 +4328,22 @@ class TasksMixin:
                 "priority_score": row[50],
                 # Уровень заявки в IT по ТЗ (Disaster / High / Medium / Low); у прочих задач None.
                 "it_level": row[54],
+                # SLA заявки в IT (ТЗ §4): сроки и их выполнение; таймер считает доска
+                # (helpdeskSla.js) теми же правилами, что it_tickets/sla.py.
+                "it_sla": ({
+                    "level": row[55],
+                    "opened_at": self._task_dt_to_iso(row[56]),
+                    "response_due": self._task_dt_to_iso(row[57]),
+                    "restore_due": self._task_dt_to_iso(row[58]),
+                    "solve_due": self._task_dt_to_iso(row[59]),
+                    "taken_at": self._task_dt_to_iso(row[60]),
+                    "restored_at": self._task_dt_to_iso(row[61]),
+                    "resolved_at": self._task_dt_to_iso(row[62]),
+                    "paused_at": self._task_dt_to_iso(row[63]),
+                    "pause_reason": row[64],
+                    "pause_comment": row[65],
+                    "paused_minutes": int(row[66] or 0),
+                } if row[55] else None),
                 "estimate_minutes": row[33],
                 "planned_start_at": self._task_dt_to_iso(row[34]),
                 "started_at": self._task_dt_to_iso(row[35]),
@@ -4687,6 +4724,11 @@ class TasksMixin:
             """, (task_id, history_status, requester_id, history_comment))
             history_row = cursor.fetchone()
 
+            # SLA заявки в IT (ТЗ §4): «В работе» — реакция, «На проверке» — решено, возврат —
+            # «Решить полностью» заново. У задач без строки SLA — пустой запрос.
+            from it_tickets import sla as it_sla_rules
+            it_sla_rules.on_status_tx(cursor, task_id, target_status, action_norm, requester_id)
+
             # Сдача задачи = итоговый отчёт о проделанной работе в журнале.
             completion_report_id = None
             if action_norm == 'completed' and (completion_summary_norm or spent_minutes_norm):
@@ -4913,6 +4955,9 @@ class TasksMixin:
                     RETURNING id
                 """, (task_id, target_status, requester_id, self.TASK_FIRED_MOVE_COMMENTS[fired_whom]))
                 history_id = cursor.fetchone()[0]
+                # SLA заявки в IT идёт за статусом и при переносе суперадмином.
+                from it_tickets import sla as it_sla_rules
+                it_sla_rules.on_status_tx(cursor, task_id, target_status, 'moved', requester_id)
 
             # О своём же шаге автор переноса уведомлений не получает: суперадмин-
             # исполнитель, закрывший сданную задачу уволенного постановщика (задача
