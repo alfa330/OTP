@@ -12,7 +12,7 @@ POST /api/operator/phone/sync                       сверка iCORE Phone: п
      "in_call": false, "acks": [{"id": 12, "ok": true, "text": ""}]}
     → {"status": "success", "enabled": true, "poll_s": 60, "replaced_devices": 0,
        ["stream": {"path": "/api/notifications/stream?client=icore-phone", "hb_s": 25, "max_s": 600},]
-       ["superseded": {"machine": "RM12", "at": "…"},] ["reassert": true,]
+       ["superseded": {"machine": "RM12", "at": "…", "age_s": 4},] ["reassert": true,]
        "commands": [{"id": 12, "kind": "set_status"|"logout", "status": "break"|"", "by": "ФИО"}]}
     Чей запрос — решает токен (как у status_event), не тело. superseded — только у вытесненного компьютера
     (оператор открыл телефон на другом): этот выходит из аккаунта, не трогая статус (его ведёт тот компьютер).
@@ -341,7 +341,11 @@ def build_phone_control_blueprints(*, db, require_api_key, preflight, resolve_re
                 if not enabled:
                     pass  # ни вытеснения, ни команд, ни канала
                 elif device and device.get('superseded_at') is not None:
-                    superseded = {"machine": device.get('superseded_by') or '', "at": _iso(device['superseded_at'])}
+                    # age_s — сколько секунд назад вытеснен, по часам базы (часы компьютера могут врать): телефон
+                    # в режиме автодозвона при свежем вытеснении ещё и выходит из FOP2 номера автодозвона.
+                    age = (store.db_now(cursor) - device['superseded_at']).total_seconds()
+                    superseded = {"machine": device.get('superseded_by') or '', "at": _iso(device['superseded_at']),
+                                  "age_s": int(max(0, age))}
                 elif not data.get('bye'):
                     commands = store.take_commands(cursor, requester_id, device_id)
                 names = store.user_names(cursor, [c.get('created_by') for c in commands])

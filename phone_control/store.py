@@ -42,9 +42,14 @@ def device(cursor, user_id, device_id):
     return _device_row(cursor.fetchone())
 
 
-def _live_rival(cursor, user_id, device_id, poll_sec):
+def _live_rival(cursor, user_id, device_id, poll_sec, since=None):
     """Другой рабочий компьютер оператора, который сейчас на связи (строка), или None. «На связи» — то же
-    правило, что видит руководитель (rules.is_online): одни часы базы, одна формула."""
+    правило, что видит руководитель (rules.is_online): одни часы базы, одна формула.
+
+    since — заявка самого перезапускающегося компьютера, если он и так рабочий: тогда уступать только тому, кто
+    заявил ПОЗЖЕ. Двух рабочих компьютеров обычно не бывает, но рубильники (ICORE_PHONE_CONTROL,
+    ICORE_PHONE_SINGLE_DEVICE) их допускают, и после включения перезапуск того, за которым оператор сидит, не должен
+    уступать забытому (разбор 03.12.2026)."""
     cursor.execute(
         'SELECT NOW(), ' + _DEVICE_SELECT + """
           FROM icore_phone_devices
@@ -55,6 +60,8 @@ def _live_rival(cursor, user_id, device_id, poll_sec):
         (int(user_id), device_id))
     for row in cursor.fetchall():
         rival = _device_row(row[1:])
+        if since is not None and rival.get('claimed_at') is not None and rival['claimed_at'] <= since:
+            continue
         if rules.is_online(rival, row[0], poll_sec):
             return rival
     return None
@@ -97,10 +104,16 @@ def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
     user_id = int(user_id)
     lost = None
     rival = None
+    keep_claimed_at = False
     if claim:
         cursor.execute("SELECT pg_advisory_xact_lock(hashtext('icore_phone_claim'), %s)", (user_id,))
         if claim == rules.CLAIM_RESUME and exclusive:
-            rival = _live_rival(cursor, user_id, device_id, poll_sec)
+            # Перезапуск того, кто и так рабочий, уступает только более поздней заявке и свою не освежает: иначе
+            # забытый компьютер своим перезапуском обгонял бы тот, за которым оператор сидит.
+            mine = device(cursor, user_id, device_id)
+            since = mine['claimed_at'] if rules.is_active(mine) else None
+            keep_claimed_at = since is not None
+            rival = _live_rival(cursor, user_id, device_id, poll_sec, since=since)
             lost = (rival.get('machine') or '?') if rival else None
     cursor.execute(
         """
@@ -119,7 +132,8 @@ def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
             statuses = EXCLUDED.statuses,
             in_call = EXCLUDED.in_call,
             last_seen_at = NOW(),
-            claimed_at = CASE WHEN %(claim)s THEN NOW() ELSE icore_phone_devices.claimed_at END,
+            claimed_at = CASE WHEN %(claim)s AND NOT %(keep_claimed_at)s THEN NOW()
+                              ELSE icore_phone_devices.claimed_at END,
             superseded_at = CASE WHEN %(lost)s IS NOT NULL THEN NOW()
                                  WHEN %(claim)s THEN NULL
                                  ELSE icore_phone_devices.superseded_at END,
@@ -134,6 +148,7 @@ def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
             'user_id': user_id, 'device_id': device_id, 'machine': machine, 'win_user': win_user,
             'version': version, 'session_id': session_id, 'status': status, 'statuses': ','.join(statuses or []),
             'in_call': bool(in_call), 'claim': bool(claim), 'bye': bool(bye), 'lost': lost,
+            'keep_claimed_at': keep_claimed_at,
         })
     row = _device_row(cursor.fetchone())
     if lost is not None and row is not None and row.get('superseded_at') is None:
@@ -171,9 +186,11 @@ def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
     if rival is not None:
         # Перезапуск уступил рабочему компьютеру — но до сверки уже успел зарегистрировать линию.
         _ask_reassert(cursor, user_id, [rival['device_id']])
-    elif row is not None and row.get('superseded_at') is not None and not claim and not bye and exclusive:
+    elif row is not None and row.get('superseded_at') is not None and not claim and exclusive:
         # Вытесненный компьютер вышел на связь (проснулся, вернулась сеть): до этой сверки он мог занять
-        # общую линию и presence. Рабочим — повторить своё.
+        # общую линию и presence. Рабочим — повторить своё. И прощание (bye) тоже: телефон, узнавший о
+        # вытеснении, уходит тихо и прощания не шлёт — значит, это был обычный выход того, кто НЕ знал, и он только
+        # что снял общую регистрацию, поставил «Неактивен» и вышел из FOP2 (разбор 03.12.2026).
         cursor.execute(
             """
             SELECT device_id FROM icore_phone_devices
@@ -193,14 +210,15 @@ def sync(cursor, *, user_id, device_id, machine, win_user, version, session_id, 
 def stream_open(cursor, user_id, device_id, stream_id):
     """Поток компьютера открыт → {'known': знаком ли компьютер, 'sync': сверку телефону сразу}.
 
-    Сверка сразу — если компьютер ещё не сверялся (первым открылся поток), уже вытеснен или его ждёт
-    команда: тычок мог прийти, пока потока не было (переподключение, перезапуск пода). Иначе — тишина."""
+    Сверка сразу — если компьютер ещё не сверялся (первым открылся поток), уже вытеснен, его ждёт команда или
+    просьба повторить регистрацию (reassert): тычок мог прийти, пока потока не было (переподключение раз в 10
+    минут, перезапуск пода, обрыв). Иначе — тишина."""
     cursor.execute(
         """
         UPDATE icore_phone_devices
            SET stream_id = %(stream)s, stream_at = NOW(), stream_closed_at = NULL, last_seen_at = NOW()
          WHERE user_id = %(user)s AND device_id = %(device)s
-        RETURNING superseded_at IS NOT NULL,
+        RETURNING superseded_at IS NOT NULL OR (reassert_at IS NOT NULL AND logged_out_at IS NULL),
                   EXISTS (SELECT 1 FROM icore_phone_commands c
                            WHERE c.user_id = %(user)s AND c.done_at IS NULL AND c.delivered_at IS NULL
                              AND c.expires_at > NOW() AND (c.device_id = %(device)s OR c.device_id = ''))

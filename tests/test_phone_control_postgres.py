@@ -219,9 +219,11 @@ def test_second_computer_kicks_the_first_and_pokes_it(env):
         assert listener.take() == [(OP, frozenset({DEV_A}))]
     finally:
         listener.close()
-    # Первый компьютер узнаёт об этом сверкой — и от кого; канал ему больше не предлагается.
+    # Первый компьютер узнаёт об этом сверкой — и от кого, и как давно (по часам базы); канал ему больше не
+    # предлагается.
     code, body = sync(env, OP, DEV_A)
     assert code == 200 and body['superseded']['machine'] == 'RM-NEW' and body['commands'] == []
+    assert 0 <= body['superseded']['age_s'] < 10
     assert 'stream' not in body
     # Его события после вытеснения не пускаются, досланные из очереди события до — пускаются.
     assert gate(env, OP, DEV_A, almaty_now(env) + timedelta(seconds=1)) == (False, gate(env, OP, DEV_A, None)[1])
@@ -482,6 +484,61 @@ def test_working_computer_reasserts_after_a_rival_touched_the_line(env):
     assert sync(env, OP, DEV_B)[1].get('reassert') is True
     # Вытесненному reassert не положен.
     assert 'reassert' not in sync(env, OP, DEV_A)[1]
+
+
+def test_reassert_waiting_through_a_reconnect_is_not_lost(env):
+    """Разбор 03.12.2026: тычок «повтори регистрацию», пришедший, пока канал рабочего ПК переподключался (1–4 с
+    раз в 10 минут), терялся — открытие канала его не перепроверяло."""
+    sync(env, OP, DEV_B, claim='open', machine='RM-NEW')
+    _opened, stream_id = open_stream(env, OP, DEV_B)
+    close_stream(env, OP, DEV_B, stream_id)  # окно переподключения: ещё «на связи» по запасу 30 с
+    code, body = sync(env, OP, DEV_A, claim='resume', machine='RM-OLD')
+    assert body['superseded']['machine'] == 'RM-NEW', 'перезапуск уступил рабочему'
+    assert open_stream(env, OP, DEV_B)[0]['sync'] is True, 'переподключённый канал сразу просит сверку'
+    assert sync(env, OP, DEV_B)[1].get('reassert') is True
+    assert open_stream(env, OP, DEV_B)[0]['sync'] is False, 'просьба выполнена — дальше тишина'
+
+
+def test_bye_of_an_unaware_superseded_computer_asks_the_working_one_to_reassert(env):
+    """Разбор 03.12.2026: компьютер, не узнавший о вытеснении (сон, сеть), выходит обычным путём — снимает общую
+    регистрацию, ставит «Неактивен», выходит из FOP2 — и прощается. Рабочему — повторить своё."""
+    sync(env, OP, DEV_A, claim='open', machine='RM-OLD')
+    sync(env, OP, DEV_B, claim='open', machine='RM-NEW')  # A вытеснен, но не знает
+    listener = _Listener(env['db'])
+    try:
+        sync(env, OP, DEV_A, bye=True)
+        assert listener.take() == [(OP, frozenset({DEV_B}))]
+    finally:
+        listener.close()
+    assert sync(env, OP, DEV_B)[1].get('reassert') is True
+
+
+def test_after_the_switches_the_later_claim_wins_between_two_working_computers(env, monkeypatch):
+    """Разбор 03.12.2026: рубильник допускает два рабочих компьютера; после включения перезапуск (resume) того, за
+    которым оператор сидит, уступал забытому. Теперь из двух рабочих побеждает более поздняя заявка."""
+    sync(env, OP, DEV_B, claim='open', machine='RM-B')  # вчера работал на B, телефон там так и открыт
+    monkeypatch.setenv('ICORE_PHONE_CONTROL', '0')
+    sync(env, OP, DEV_A, claim='open', machine='RM-A')  # сегодня вошёл на A, пока рубильник выключен
+    monkeypatch.setenv('ICORE_PHONE_CONTROL', '1')
+    open_stream(env, OP, DEV_B)  # забытый B на связи
+    # Телефон A держал заявку до включения, и она залежалась — пришла как resume.
+    code, body = sync(env, OP, DEV_A, claim='resume', machine='RM-A')
+    assert code == 200 and 'superseded' not in body, 'A заявил позже — не уступает забытому B'
+    assert body['replaced_devices'] == 1
+    assert sync(env, OP, DEV_B)[1]['superseded']['machine'] == 'RM-A'
+
+
+def test_resume_of_the_forgotten_computer_still_yields(env, monkeypatch):
+    monkeypatch.setenv('ICORE_PHONE_SINGLE_DEVICE', '0')
+    sync(env, OP, DEV_B, claim='open', machine='RM-B')
+    sync(env, OP, DEV_A, claim='open', machine='RM-A')  # оба рабочие, A — позже
+    monkeypatch.setenv('ICORE_PHONE_SINGLE_DEVICE', '1')
+    open_stream(env, OP, DEV_A)
+    code, body = sync(env, OP, DEV_B, claim='resume', machine='RM-B')  # обновился забытый B
+    assert body['superseded']['machine'] == 'RM-A', 'забытый уступает тому, кто заявил позже'
+    # И собственная заявка A не освежается перезапуском: следующий resume A по-прежнему главнее.
+    code, body = sync(env, OP, DEV_A, claim='resume', machine='RM-A')
+    assert 'superseded' not in body
 
 
 def test_switched_off_yesterday_is_not_an_old_version(env):

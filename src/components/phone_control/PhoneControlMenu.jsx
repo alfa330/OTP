@@ -198,7 +198,8 @@ export default function PhoneControlMenu({ open, anchor, operatorId, operatorNam
             >
                 <p className="text-[13.5px] leading-relaxed text-slate-600">
                     Телефон на {confirmLogout?.machine || 'компьютере оператора'} завершит сеанс: статус станет
-                    «выключен», линия отключится, оператор увидит окно входа.
+                    «выключен», оператор увидит окно входа. Если оператор в разговоре, телефон откажет — выйти
+                    можно будет после звонка.
                 </p>
             </IosModal>
         </>

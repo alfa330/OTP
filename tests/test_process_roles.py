@@ -29,6 +29,10 @@ STREAM_PATHS = {
 }
 # Стрим на секунды (озвучка тренажёра), остаётся в api — см. Caddyfile.
 SHORT_STREAM_FILES = {'voice_trainer/routes.py'}
+# Поток на чужом пути: канал iCORE Phone отдаётся на пути колокольчика с ?client=icore-phone —
+# на проде в realtime ведут только пять точных путей, своего у телефона нет. Разводит их
+# notifications/routes.py, маршрут в realtime у них общий.
+SHARED_PATH_STREAM_FILES = {'phone_control/routes.py': '/api/notifications/stream'}
 SKIP_DIRS = {'.git', '.claude', 'node_modules', 'outputs', 'tests', 'scripts', '__pycache__',
              'asr_test', 'microsip_dnd_shield', 'oktell_recall_guard', 'cdr_bridge', 'dist'}
 
@@ -91,12 +95,27 @@ def test_caddy_routes_every_stream_to_realtime():
 def test_every_event_stream_file_is_accounted_for():
     """Новый файл с SSE — либо путь в STREAM_PATHS и в Caddyfile, либо осознанно короткий стрим."""
     files = _files_with_event_stream()
-    known = set(STREAM_PATHS.values()) | SHORT_STREAM_FILES
+    known = set(STREAM_PATHS.values()) | SHORT_STREAM_FILES | set(SHARED_PATH_STREAM_FILES)
     unknown = files - known
     assert not unknown, (f'новые SSE-ручки без маршрута в realtime: {sorted(unknown)} — '
                          f'добавь путь в STREAM_PATHS и в @realtime Caddyfile')
     gone = known - files
     assert not gone, f'файлы со стримами переехали, обнови STREAM_PATHS: {sorted(gone)}'
+
+
+def test_shared_path_streams_ride_a_routed_path():
+    """Поток на чужом пути: путь — среди уведённых в realtime, а хозяин пути его разводит."""
+    phone = (ROOT / 'phone_control' / 'routes.py').read_text(encoding='utf-8')
+    bell = (ROOT / 'notifications' / 'routes.py').read_text(encoding='utf-8')
+    for file, path in SHARED_PATH_STREAM_FILES.items():
+        assert path in STREAM_PATHS and path in _realtime_matcher_paths(), (file, path)
+    assert "STREAM_PATH = '/api/notifications/stream?client=' + STREAM_CLIENT" in phone
+    assert "STREAM_CLIENT = 'icore-phone'" in phone
+    assert "if phone_stream is not None and request.args.get('client') == 'icore-phone':" in bell
+    # Телефон — поток колокольчика по маршруту, но со своими местами: свой предел и свой потолок нитей.
+    assert "phone_stream=_phone_control_stream" in MONOLITH
+    assert re.search(r"_env_int\('ICORE_PHONE_STREAM_LIMIT', \d+, minimum=\d+, maximum=max\(10, WAITRESS_THREADS // 3\)\)",
+                     MONOLITH)
 
 
 def test_compose_runs_three_roles_of_one_image():
