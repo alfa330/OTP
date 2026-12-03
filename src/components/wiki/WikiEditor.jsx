@@ -615,11 +615,22 @@ export default function WikiEditor({
                    Только у ВЫШЕДШЕЙ статьи — новость о черновике разослала бы
                    то, чего в вике ещё нет. Черновик готовит сервер (картинки
                    переезжают в кадры новости), это пара секунд — о них и
-                   говорит тост. */
+                   говорит тост.
+
+                   Правка уже выходившей статьи — новость о том, ЧТО
+                   ИЗМЕНИЛОСЬ, а не статья целиком (просьба владельца
+                   03.12.2026). Сервер сравнит её со снимком, который записало
+                   это сохранение (version_id из ответа правки). */
                 if (alsoNews && onPublishAsNews) {
                     if (applied === 'published') {
-                        showToast?.('Готовим новость из статьи…', 'info');
-                        onPublishAsNews({ id: r.data?.id || article?.id, slug });
+                        const sinceVersion = isPublished ? (r.data?.version_id || null) : null;
+                        showToast?.(sinceVersion ? 'Готовим новость об изменениях…'
+                            : 'Готовим новость из статьи…', 'info');
+                        onPublishAsNews({
+                            id: r.data?.id || article?.id,
+                            slug,
+                            since_version: sinceVersion,
+                        });
                     } else {
                         showToast?.('Новостью рассылается опубликованная статья — '
                                     + 'сначала опубликуйте её', 'info');
@@ -629,8 +640,8 @@ export default function WikiEditor({
             .catch((e) => showToast?.(errText(e, 'Не удалось сохранить'), 'error'))
             .finally(() => setSaving(false));
     }, [editor, title, summary, articleType, sectionIds, sectionsTouched, aiSupport,
-        copyProtected, historical, isNew, base, headers, article, showToast, onSaved,
-        alsoNews, onPublishAsNews]);
+        copyProtected, historical, isNew, isPublished, base, headers, article, showToast,
+        onSaved, alsoNews, onPublishAsNews]);
 
     const importDocument = (file) => {
         if (!file) return;
@@ -1156,9 +1167,13 @@ export default function WikiEditor({
                                     Разослать новостью
                                 </div>
                                 <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-400">
-                                    После {isPublished ? 'сохранения' : 'публикации'} откроется
-                                    форма новости с текстом и картинками статьи — останется
-                                    выбрать, кому и как её показать.
+                                    {isPublished
+                                        ? 'После сохранения откроется форма новости только с тем, '
+                                          + 'что изменилось в статье: новое выделено, убранное '
+                                          + 'зачёркнуто — останется выбрать, кому и как её показать.'
+                                        : 'После публикации откроется форма новости с текстом и '
+                                          + 'картинками статьи — останется выбрать, кому и как её '
+                                          + 'показать.'}
                                 </p>
                             </div>
                             <IosToggle checked={alsoNews} onChange={setAlsoNews} />

@@ -225,6 +225,19 @@ def snapshot_version(cursor, article_id, *, editor_id, session_id, comment):
     )
 
 
+def latest_version_id(cursor, article_id):
+    """Последний снимок статьи. Сразу после update_article в той же
+    транзакции — снимок ЭТОЙ правки, то есть статья до неё: «Разослать
+    новостью» сравнивает с ним правку (wiki/routes_news.py)."""
+    cursor.execute(
+        'SELECT id FROM wiki_article_versions WHERE article_id = %s '
+        'ORDER BY version_number DESC, id DESC LIMIT 1',
+        (article_id,),
+    )
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
 _VERSION_KEYS = ('id', 'version_number', 'title', 'summary', 'status',
                  'change_comment', 'editor_id', 'editor_name', 'created_at')
 

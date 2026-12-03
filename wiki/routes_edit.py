@@ -691,7 +691,12 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
                                     'title': article['title'],
                                     'ai_index': indexed.get('action')},
                            ip_address=log_ip())
-        return jsonify({"status": "ok", "ai_index": indexed})
+        # Снимок, записанный этим сохранением, — статья ДО правки. Редактор
+        # отдаёт его «Разослать новостью»: новость о правке собирается из
+        # разницы с ним, а не из статьи целиком (wiki/routes_news.py).
+        version_id = (wiki_edit.latest_version_id(cursor, article_id)
+                      if 'content' in fields else None)
+        return jsonify({"status": "ok", "ai_index": indexed, "version_id": version_id})
 
     # ── Версии ───────────────────────────────────────────────────────────
     @wiki_route('/articles/<int:article_id>/versions')

@@ -75,6 +75,15 @@ import './wiki-theme.css';
 
 const ACCESS_MODE_LABELS = { auto: 'Автоматический', manual: 'Ручная выдача' };
 
+/* «Разослать новостью» после правки: просили новость об изменениях, а сервер
+   отдал статью целиком (wiki/routes_news.py: reason) — почему, словами. Первая
+   публикация в списке нет: там статья целиком и есть новость. */
+const ARTICLE_NEWS_WHOLE = {
+    unchanged: 'Текст статьи не изменился — в новость вошла вся статья',
+    rewritten: 'Статья переписана почти целиком — в новость вошла вся статья',
+    no_baseline: 'Прежняя редакция не нашлась — в новость вошла вся статья',
+};
+
 const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
 
 const StatTile = ({ icon: Icon, value, label }) => (
@@ -935,8 +944,18 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
        в статье крутилась, пока черновик едет. */
     const composeArticleNews = useCallback((article, door = null) => {
         if (!article?.id) return Promise.resolve();
-        return axios.post(`${base}/articles/${article.id}/news-draft`, {}, { headers })
+        /* Из редактора после правки вышедшей статьи приходит since_version —
+           статья до этого сохранения: новость тогда собирается из того, что
+           изменилось (просьба владельца 03.12.2026). Кнопка «Новостью» в
+           статье его не шлёт — там новостью идёт статья целиком. */
+        const since = article.since_version || null;
+        return axios.post(`${base}/articles/${article.id}/news-draft`,
+                          since ? { since_version: since } : {}, { headers })
             .then(({ data }) => {
+                // Просили изменения, а пришла статья целиком — говорим почему.
+                const whole = since && data?.mode !== 'changes'
+                    ? ARTICLE_NEWS_WHOLE[data?.reason] : null;
+                if (whole) showToast?.(whole, 'info');
                 if (data?.skipped_photos) {
                     showToast?.(`Не все картинки статьи вошли в новость — пропущено ${
                         data.skipped_photos}`, 'info');

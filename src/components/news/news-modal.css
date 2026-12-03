@@ -54,6 +54,11 @@
 
 .news-body mark { background: #fef3c7; padding: 0 2px; border-radius: 3px; }
 
+/* Зачёркнутое в новости о правке статьи — то, что из статьи убрали
+   (news/article_update.py: «~~3 %~~ 4 %»). Приглушено: читать надо новое,
+   прежнее — лишь для сверки. */
+.news-body s { color: #94a3b8; }
+
 .news-body img { max-width: 100%; height: auto; border-radius: 10px; margin: 10px 0; }
 
 /* Таблица не должна распирать окно: узкая колонка на телефоне иначе выносит

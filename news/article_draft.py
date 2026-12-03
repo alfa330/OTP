@@ -131,10 +131,21 @@ def _video_line(match):
     return '<p>▶ %s — смотрите в статье вики</p>' % words
 
 
+def trainer_keys(html):
+    """Все тренажёры статьи в порядке текста, без повторов."""
+    seen, order = set(), []
+    for found in _TRAINER_KEY.finditer(str(html or '')):
+        key = found.group(1).lower()
+        if key not in seen:
+            seen.add(key)
+            order.append(key)
+    return order
+
+
 def trainer_key(html):
     """Первый тренажёр статьи. У новости тренажёр один — второй уйдёт текстом."""
-    found = _TRAINER_KEY.search(str(html or ''))
-    return found.group(1).lower() if found else None
+    keys = trainer_keys(html)
+    return keys[0] if keys else None
 
 
 def _unwrap_wiki_links(html):
@@ -142,6 +153,28 @@ def _unwrap_wiki_links(html):
         href = _attr(_HREF, match.group(1))
         return match.group(2) if is_wiki_link(href) else match.group(0)
     return _LINK.sub(replace, html)
+
+
+def clean(html):
+    """Разметка → словарь новости: только NEWS_TAGS, без пустых абзацев.
+
+    Ею же чистится и новость об изменениях (news/article_update.py): у обеих
+    одна и та же граница того, что умеют редактор новости и окно."""
+    if nh3 is None:
+        raise RuntimeError('Не установлен nh3 — разметку статьи не очистить')
+    text = nh3.clean(
+        str(html or ''),
+        tags=NEWS_TAGS,
+        attributes={tag: set(attrs) for tag, attrs in NEWS_ATTRIBUTES.items()},
+        url_schemes={'http', 'https', 'mailto', 'tel'},
+        link_rel='noopener noreferrer',
+        strip_comments=True,
+    )
+    # Абзацы, от которых осталась одна рамка: картинка ушла в карусель, а её
+    # <p> остался. Два прохода — пустой пункт мог держать пустой абзац.
+    for _ in range(2):
+        text = _EMPTY_BLOCK.sub('', text)
+    return text.strip()
 
 
 def news_body(html):
@@ -157,19 +190,7 @@ def news_body(html):
     text = _DEEP_HEADING_OPEN.sub('<h3', text)
     text = _DEEP_HEADING_CLOSE.sub('</h3>', text)
     text = _unwrap_wiki_links(text)
-    text = nh3.clean(
-        text,
-        tags=NEWS_TAGS,
-        attributes={tag: set(attrs) for tag, attrs in NEWS_ATTRIBUTES.items()},
-        url_schemes={'http', 'https', 'mailto', 'tel'},
-        link_rel='noopener noreferrer',
-        strip_comments=True,
-    )
-    # Абзацы, от которых осталась одна рамка: картинка ушла в карусель, а её
-    # <p> остался. Два прохода — пустой пункт мог держать пустой абзац.
-    for _ in range(2):
-        text = _EMPTY_BLOCK.sub('', text)
-    return text.strip()
+    return clean(text)
 
 
 def draft(article):

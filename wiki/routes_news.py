@@ -23,23 +23,38 @@
 импорта документов (wiki/routes_import.py): отдельный слой проверки прав ради
 того, чтобы отпустить соединение на пару секунд, дороже самого соединения.
 Действие редкое — несколько раз в день, — и кадров не больше десяти.
+
+ПРАВКА ВЫШЕДШЕЙ СТАТЬИ — НОВОСТЬ О ТОМ, ЧТО ИЗМЕНИЛОСЬ (просьба владельца
+03.12.2026: «именно там должна быть обновлённая информация, а не сама
+статья»). Редактор присылает since_version — снимок, записанный его
+сохранением, то есть статью ДО правки (PATCH статьи отдаёт его как
+version_id). Черновик тогда собирает news/article_update.py: изменённое,
+новое и убранное, а в карусель — только новые картинки. Сравнение редакций —
+тем, кто статью правит: прошлые редакции хранят то, что из статьи убрали, и
+гостю, который её лишь читает, история не открывается и здесь
+(routes_edit: _history_denied). Статья целиком уходит, когда сравнивать не с
+чем: первая публикация, текст не менялся, статья переписана почти целиком —
+причину ответ называет, и форма говорит о ней словами.
 """
 
 import base64
 import logging
 import re
 
-from flask import jsonify
+from flask import jsonify, request
 
 from news import access as news_access
 from news import article_draft
+from news import article_update
 from news import photos as news_photos
 from news import queries as news_queries
 from news import schema as news_schema
 
 from . import articles as wiki_articles
+from . import edit as wiki_edit
 from . import file_urls as wiki_file_urls
 from . import perimeter as wiki_perimeter
+from . import queries as wiki_queries
 
 # Картинки старых статей, перенесённые из прежней вики строкой data: (см.
 # WikiEditor.jsx: allowBase64). Внешние адреса НЕ качаем вовсе: сервер,
@@ -142,10 +157,35 @@ def register(bp, wiki_route, db, log_ip, gcs):
                 uploaded_by=ctx['user_id']))
         return news_photos.sign_urls(news_gcs, stored), skipped
 
+    def _baseline(cursor, ctx, article, subjects, sections, version_id):
+        """Редакция статьи до правки — (редакция, None) или (None, причина).
+
+        Права — те же, что у редактора (effective_permissions), и нужна
+        именно правка: черновик изменений открывается сразу после сохранения,
+        а тому, кто статью только читает, прошлые редакции не положены."""
+        permissions = wiki_articles.effective_permissions(
+            cursor, ctx, article, subjects, sections, wiki_queries.section_rules_for_user)
+        if not permissions.get('can_edit'):
+            return None, 'no_baseline'
+        version = wiki_edit.get_version(cursor, article['id'], version_id)
+        if not version:
+            return None, 'no_baseline'
+        # Черновик, ставший статьёй, — для читателя целиком новый текст.
+        if version.get('status') != 'published':
+            return None, 'first_publication'
+        return version, None
+
+    def _since_version(raw):
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
     @wiki_route('/articles/<int:article_id>/news-draft', methods=('POST',))
     def wiki_article_news_draft(cursor, ctx, article_id):
         """Черновик новости из статьи. Сама новость здесь НЕ создаётся."""
-        _subjects, _sections, visible = wiki_perimeter.read_perimeter(cursor, ctx)
+        subjects, sections, visible = wiki_perimeter.read_perimeter(cursor, ctx)
         article = wiki_articles.get_article(cursor, article_id=article_id)
         # 404, а не 403 — как у чтения статьи: «нет доступа» само по себе
         # сказало бы, что статья с таким номером есть.
@@ -168,7 +208,20 @@ def register(bp, wiki_route, db, log_ip, gcs):
             return jsonify({"error": "Публиковать новости может супервайзер и выше",
                             "code": "WIKI_NEWS_FORBIDDEN"}), 403
 
-        result = article_draft.draft(article)
+        result, mode, reason = None, 'article', None
+        since = _since_version((request.get_json(silent=True) or {}).get('since_version'))
+        if since:
+            baseline, reason = _baseline(cursor, ctx, article, subjects, sections, since)
+            if baseline:
+                update = article_update.changes_draft(baseline, article)
+                if not update['changed']:
+                    reason = 'unchanged'
+                elif update['rewritten']:
+                    reason = 'rewritten'
+                else:
+                    result, mode = update, 'changes'
+        if result is None:
+            result = article_draft.draft(article)
         photos, skipped = _copy_images(cursor, ctx, result['images'], visible)
         key, problem = news_access.normalize_trainer_key(result['trainer_key'])
         return jsonify({
@@ -180,4 +233,8 @@ def register(bp, wiki_route, db, log_ip, gcs):
             # открылась, внешний адрес. Форма скажет об этом автору.
             'skipped_photos': skipped,
             'article_id': article['id'],
+            # changes — новость о правке, article — статья целиком; reason —
+            # почему целиком, хотя просили изменения (форма скажет словами).
+            'mode': mode,
+            'reason': reason,
         })
