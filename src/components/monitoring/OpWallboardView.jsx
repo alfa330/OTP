@@ -9,6 +9,8 @@ import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboa
 import { BroadcastControls, ChatExportControls, WidgetButton } from './SzovWallboardView';
 import OpStatusJournalPanel from './OpStatusJournal';
 import OpChatWallboardBody from './OpChatWallboard';
+import PhoneControlMenu from '../phone_control/PhoneControlMenu';
+import usePhoneControlMenu from '../phone_control/usePhoneControlMenu';
 import { OP_GROUP_ALL, opEntryTime, opGroupOptions, opGroupView, opHourRange, opSelectedGroup } from './opWallboardGroups';
 import { opStatusElapsed } from './opWallboardLive';
 import {
@@ -147,9 +149,14 @@ const isIdleRow = (row) => (
  * строке. Строка с журналом нажимается целиком, как строка списка в macOS: подсветка при наведении,
  * шеврон справа, ФИО — кнопка для клавиатуры. Журнал есть только у тех, от чьего телефона были
  * статусы: у «Нет событий» он всегда пуст. Нули — светло-серые, чтобы глаз цеплялся за ненулевое.
+ *
+ * control — { apiBaseUrl, withAccessTokenHeader, showToast, onDone } у руководителя в разделе: статус сотрудника
+ * открывает меню его iCORE Phone — сменить статус, выйти (владелец 03.12.2026: «Надо сделать это не только в тез
+ * но и в ОП»). Щелчок по статусу журнал строки не открывает. Номер без сотрудника (row.id нет) — без меню.
  */
-const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null }) => {
+const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null, control = null }) => {
     const [showIdle, setShowIdle] = useState(false);
+    const { menu, openMenu, closeMenu } = usePhoneControlMenu();
     const rows = snapshot?.operators || [];
     if (!rows.length) {
         return (
@@ -235,10 +242,25 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
                                     <td className="px-3 py-2.5 tabular-nums text-slate-500">{row.ext || '—'}</td>
                                     {showGroup ? <td className="px-3 py-2.5 text-slate-500">{row.group_label || '—'}</td> : null}
                                     <td className="px-3 py-2.5">
-                                        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium ${chip.className}`}>
-                                            {chip.label}
-                                            {elapsed ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(elapsed)}</span> : null}
-                                        </span>
+                                        {control && row.id != null ? (
+                                            <button
+                                                type="button"
+                                                title="Телефон сотрудника: сменить статус или выйти"
+                                                onClick={(event) => {
+                                                    event.stopPropagation();
+                                                    openMenu(row.id, row.name, event.currentTarget);
+                                                }}
+                                                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium transition hover:ring-2 hover:ring-slate-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 ${chip.className}`}
+                                            >
+                                                {chip.label}
+                                                {elapsed ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(elapsed)}</span> : null}
+                                            </button>
+                                        ) : (
+                                            <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium ${chip.className}`}>
+                                                {chip.label}
+                                                {elapsed ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(elapsed)}</span> : null}
+                                            </span>
+                                        )}
                                     </td>
                                     <td className={`px-3 py-2.5 tabular-nums ${entry.time === '—' ? 'text-slate-300' : ''}`}>
                                         {entry.time}
@@ -261,12 +283,22 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
                 </table>
             </div>
             {toggle}
+            {control ? (
+                <PhoneControlMenu
+                    open={Boolean(menu)}
+                    anchor={menu?.anchor || null}
+                    operatorId={menu?.operatorId || null}
+                    operatorName={menu?.name || ''}
+                    control={control}
+                    onClose={closeMenu}
+                />
+            ) : null}
         </div>
     );
 };
 
 /** Тело табло — одно и то же встроенным и на весь экран, различается только масштабом. */
-function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null }) {
+function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null, control = null }) {
     return (
         <div className="space-y-4" style={{ fontFamily: APPLE_FONT }}>
             <Section icon="fa-bolt" title="Ключевые показатели · сейчас">
@@ -307,7 +339,7 @@ function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = fa
             </Section>
             <Section icon="fa-users" title="Сотрудники" right={<span className="text-[12px] text-slate-500">статусы — iCORE Phone, счётчики — касания за день</span>}>
                 <OperatorsTable snapshot={snapshot} scale={scale} showGroup={showGroup}
-                                selectedId={selectedId} onOpenJournal={onOpenJournal} />
+                                selectedId={selectedId} onOpenJournal={onOpenJournal} control={control} />
             </Section>
         </div>
     );
@@ -333,6 +365,10 @@ function OpLineWallboard({
     const [fullscreen, setFullscreen] = useState(false);
     const [groupKey, setGroupKey] = useState(readStoredGroup);
     const [journalOperatorId, setJournalOperatorId] = useState(null);
+    // Меню iCORE Phone сотрудника — от статуса в списке (как на «Табло Тез КЦ»); права решает сервер. Исполненная
+    // команда — табло перечитывается, не дожидаясь своего опроса.
+    const control = useMemo(() => ({ apiBaseUrl, withAccessTokenHeader, showToast, onDone: refresh }),
+        [apiBaseUrl, withAccessTokenHeader, showToast, refresh]);
 
     const chooseGroup = useCallback((value) => {
         setGroupKey(value);
@@ -455,7 +491,7 @@ function OpLineWallboard({
         <div className="space-y-5" style={{ fontFamily: APPLE_FONT }}>
             {header}
             <OpWallboardBody snapshot={view} hourRange={hourRange} scale={1} showGroup={showGroupColumn}
-                             selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} />
+                             selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control} />
             {fullscreen ? createPortal(
                 <FullscreenSheet
                     open
@@ -470,7 +506,7 @@ function OpLineWallboard({
                     onClose={() => setFullscreen(false)}
                 >
                     <OpWallboardBody snapshot={view} hourRange={hourRange} scale={1.5} showGroup={showGroupColumn}
-                                     selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} />
+                                     selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control} />
                 </FullscreenSheet>,
                 document.body,
             ) : null}

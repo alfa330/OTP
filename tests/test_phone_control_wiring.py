@@ -65,6 +65,33 @@ class StatusEventGateTests(unittest.TestCase):
         self.assertLess(branch, routes_text.index('realtime.ensure_listener(listen_connect)'),
                         'развилка — до всего, что делает колокол')
 
+    def test_menu_is_on_the_op_wallboard_too(self):
+        """Владелец 03.12.2026: «Надо сделать это не только в тез но и в ОП». Табло ОП (направление «Линия») —
+        тот же меню телефона от статуса сотрудника; щелчок по статусу не открывает журнал строки; номер без
+        сотрудника и направление «Чат» — без меню."""
+        view = (ROOT / 'src' / 'components' / 'monitoring' / 'OpWallboardView.jsx').read_text(encoding='utf-8')
+        self.assertIn("import PhoneControlMenu from '../phone_control/PhoneControlMenu';", view)
+        self.assertIn("import usePhoneControlMenu from '../phone_control/usePhoneControlMenu';", view)
+        table = view[view.index('const OperatorsTable = ('):view.index('function OpWallboardBody(')]
+        self.assertIn('{control && row.id != null ? (', table)
+        self.assertLess(table.index('event.stopPropagation();'),
+                        table.index('openMenu(row.id, row.name, event.currentTarget);'))
+        self.assertIn('<PhoneControlMenu', table)
+        line = view[view.index('function OpLineWallboard('):view.index('function OpChatBoard(')]
+        self.assertIn('const control = useMemo(() => ({ apiBaseUrl, withAccessTokenHeader, showToast, onDone: refresh }),',
+                      line)
+        self.assertEqual(2, line.count('control={control}'), 'встроенное табло и на весь экран')
+        chat = view[view.index('function OpChatBoard('):]
+        self.assertNotIn('control={control}', chat)
+
+    def test_both_boards_share_the_menu_hook(self):
+        hook = (ROOT / 'src' / 'components' / 'phone_control' / 'usePhoneControlMenu.js').read_text(encoding='utf-8')
+        self.assertIn('const gone = !menu.anchor.isConnected;', hook)
+        self.assertIn('Math.abs(menu.anchor.getBoundingClientRect().top - menu.top) > 4', hook)
+        tez = (ROOT / 'src' / 'components' / 'monitoring' / 'TezOperatorsTable.jsx').read_text(encoding='utf-8')
+        self.assertIn('usePhoneControlMenu()', tez)
+        self.assertNotIn('useLayoutEffect', tez, 'логика меню — в общем хуке, без второй копии')
+
     def test_prod_route_list_still_carries_the_bell_path(self):
         """Канал телефонов держится на том, что путь колокола ведёт на realtime (Caddy compose и HTTPRoute
         прода, проверено 03.12.2026). Убрать путь колокола из Caddyfile — значит увести и телефоны."""
