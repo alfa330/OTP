@@ -737,6 +737,12 @@ _STATEMENTS = [
     # смене фильтров, слов или региона; hit_epoch резюме — номер фильтров поиска, который его вернул. У вакансии с
     # фильтрами «Новые» и балл ИИ — только резюме с hit_epoch = filter_epoch; без фильтров — все, как раньше.
     "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS filter_epoch INTEGER NOT NULL DEFAULT 0",
+    # Свои причины «Не подходит» у вакансии (владелец 03.12.2026: «Почему в причине не подходит нельзя указать каждой
+    # вакансии свои? Потому что сейчас это делается через настройки что не удобно»): reasons — [{code: v1…, label,
+    # active}] (убранная остаётся — ею подписаны старые оценки), reasons_hidden — коды общих причин из «Настройки →
+    # Причины», которые у этой вакансии не показываются. Правит руководитель прямо из окна «Не подходит».
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS reasons JSONB NOT NULL DEFAULT '[]'::jsonb",
+    "ALTER TABLE hiring_hh_searches ADD COLUMN IF NOT EXISTS reasons_hidden JSONB NOT NULL DEFAULT '[]'::jsonb",
     "ALTER TABLE hiring_hh_resumes ADD COLUMN IF NOT EXISTS hit_epoch INTEGER",
     # Фильтры, поставленные до номера фильтров (fa289a07 работала на проде 02.12.2026 до этой выкладки): номер 0 и ни
     # одной карточки «из этого фильтра» — «Новые» пустовали бы до автопоиска через 3 часа. Номер 1 и поиск снова

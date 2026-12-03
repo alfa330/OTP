@@ -367,19 +367,25 @@ def test_upload_reports_and_settings(client):
     assert client.post('/api/hiring/vacancies', json={'name': 'Курьер', 'department_id': 367, 'office_interview': False}, headers=lead).status_code == 201
     assert client.post('/api/hiring/reasons', json={'kind': 'drop_we', 'name': 'Опоздания'}, headers=lead).status_code == 201
     assert client.post('/api/hiring/reasons', json={'kind': 'nope', 'name': 'x'}, headers=lead).status_code == 400
-    # Причины «Не подходит» в «Базе hh» (02.12.2026): свой список; новая получает постоянный код, о личном — нельзя ни
-    # добавить, ни переименовать в такое; переименовать в уже существующую — нельзя.
+    # Причины «Не подходит» в «Базе hh» (02.12.2026): свой список; новая получает постоянный код; о возрасте — можно
+    # (владелец 03.12.2026: «это важная часть»; бот на ней не учится); переименовать в уже существующую — нельзя.
     added = client.post('/api/hiring/reasons', json={'kind': 'hh_base', 'name': 'Нет опыта продаж по телефону',
                                                      'requires_comment': True}, headers=lead)
     assert added.status_code == 201
     mine = next(r for r in added.get_json()['items'] if r['name'] == 'Нет опыта продаж по телефону')
     assert (mine['kind'], mine['code'], mine['requires_comment']) == ('hh_base', 'r%d' % mine['id'], True)
     assert client.post('/api/hiring/reasons', json={'kind': 'hh_base', 'name': 'Возраст старше 40'},
-                       headers=lead).status_code == 400
+                       headers=lead).status_code == 201
     assert client.post('/api/hiring/reasons', json={'kind': 'refusal_ours', 'name': 'Возраст старше 40'},
                        headers=lead).status_code == 201                                       # в воронке — как раньше
-    assert client.patch('/api/hiring/reasons/%s' % mine['id'], json={'name': 'Пол не тот'}, headers=lead).status_code == 400
+    assert client.patch('/api/hiring/reasons/%s' % mine['id'], json={'name': 'Возраст старше 40'},
+                        headers=lead).status_code == 409
     assert client.patch('/api/hiring/reasons/%s' % mine['id'], json={'name': 'Другое'}, headers=lead).status_code == 409
+    # Свои причины вакансии «Базы hh» — руководитель; вакансия без поиска — 409, рекрутер — 403.
+    assert client.post('/api/hiring/hh/search/555/reasons', json={'label': 'Старше 26 лет'}, headers=lead).status_code == 409
+    assert client.post('/api/hiring/hh/search/555/reasons', json={'label': 'Старше 26 лет'},
+                       headers=as_user(REC1)).status_code == 403
+    assert client.patch('/api/hiring/hh/search/555/reasons/v1', json={'hidden': True}, headers=lead).status_code == 409
     renamed = client.patch('/api/hiring/reasons/%s' % mine['id'], json={'name': 'Нет продаж по телефону'}, headers=lead)
     assert next(r for r in renamed.get_json()['items'] if r['id'] == mine['id'])['code'] == mine['code']
     assert client.patch('/api/hiring/reasons/999999', json={'name': 'x'}, headers=lead).status_code == 404

@@ -1277,11 +1277,66 @@ class HhBaseTests(unittest.TestCase):
         self.assertEqual(hh_base.rating_words({'rating': 'unfit', 'rating_reasons': ['salary', 'gone']},
                                               hh_base.catalog_labels(catalog)), 'не подходит: Хочет больше 300 000 ₸')
         self.assertEqual(len(hh_base.default_catalog()), len(hh_base.FEEDBACK_REASONS))
-        for bad in ('Возраст старше 40', 'Не тот пол', 'Внешний вид', 'Семейное положение'):
-            self.assertTrue(hh_base.reason_name_error(bad), bad)
-        for good in ('Нет продаж по телефону', 'Старший оператор не нужен', 'Опыт меньше года'):
-            self.assertIsNone(hh_base.reason_name_error(good), good)
+        # О личном (владелец 03.12.2026: «нельзя задать свои про возраст но это важная часть») — можно, но помечается:
+        # бот на такой причине не учится.
+        for personal in ('Возраст старше 40', 'Старше 26 лет', 'Слишком молодой', 'Не тот пол', 'Внешний вид',
+                         'Семейное положение'):
+            self.assertTrue(hh_base.reason_personal(personal), personal)
+        for work in ('Нет продаж по телефону', 'Старший оператор не нужен', 'Опыт меньше года', 'Не говорит по-казахски'):
+            self.assertFalse(hh_base.reason_personal(work), work)
 
+    def test_vacancy_reasons_own_common_hidden_and_personal(self):
+        """Причины «Не подходит» у каждой вакансии свои (владелец 03.12.2026): свои — первыми, общие — за ними, «Другое» —
+        последним; скрытые у вакансии общие и убранные свои остаются в списке (ими подписаны старые оценки), но с
+        пометкой; о личном — personal."""
+        from hiring import hh_base
+        common = [{'code': 'salary', 'label': 'Ожидания по зарплате выше', 'requires_comment': False, 'active': True},
+                  {'code': 'other', 'label': 'Другое', 'requires_comment': True, 'active': True},
+                  {'code': 'r7', 'label': 'Не тот пол', 'requires_comment': False, 'active': False}]
+        own = [{'code': 'v2', 'label': 'Не говорит по-казахски', 'active': True},
+               {'code': 'v1', 'label': ' Старше 26 лет ', 'active': False},
+               {'code': 'x9', 'label': 'чужой код'}, {'code': 'v3', 'label': ''}, 'мусор',
+               {'code': 'v2', 'label': 'повтор кода'}]
+        catalog = hh_base.vacancy_catalog(common, own, ['salary'])
+        self.assertEqual([(item['code'], item['own'], item['active'], item['hidden'], item['personal']) for item in catalog], [
+            ('v2', True, True, False, False), ('v1', True, False, False, True), ('salary', False, True, True, False),
+            ('r7', False, False, False, True), ('other', False, True, False, False)])
+        self.assertEqual(catalog[1]['label'], 'Старше 26 лет')
+        self.assertEqual(hh_base.vacancy_catalog(common)[-1]['code'], 'other')
+        # Оценка — в порядке списка вакансии; своя причина чужой вакансии здесь неизвестна и выпадает.
+        self.assertEqual(hh_base.clean_feedback({'rating': 'unfit', 'reasons': ['salary', 'v2', 'v9']}, catalog)['reasons'],
+                         ['v2', 'salary'])
+        self.assertEqual(hh_base.next_own_code(hh_base.own_reasons(own)), 'v3')
+        self.assertEqual(hh_base.next_own_code([]), 'v1')
+        self.assertEqual(hh_base.clean_reason_label('  Старше   26 лет '), 'Старше 26 лет')
+        for bad in ('', ' x ', None, 5, 'а' * 81):
+            with self.assertRaises(hh_base.ReasonError):
+                hh_base.clean_reason_label(bad)
+
+    def test_learning_skips_personal_only_refusals(self):
+        """Бот учится только профессиональному (задача IC-5): отказ только по причине о личном (и своими словами о
+        личном) в примеры не идёт; у смешанного личная причина снимается, профессиональная остаётся."""
+        from hiring import hh_base
+        personal = {'v1', 'r7'}
+        rows = [{'id': 1, 'rating': 'unfit', 'rating_reasons': ['v1']},
+                {'id': 2, 'rating': 'unfit', 'rating_reasons': ['v1'], 'rating_comment': 'Старше 30'},
+                {'id': 3, 'rating': 'unfit', 'rating_reasons': ['v1'], 'rating_comment': 'И нет опыта звонков'},
+                {'id': 4, 'rating': 'unfit', 'rating_reasons': ['v1', 'no_experience']},
+                {'id': 5, 'rating': 'unfit', 'rating_reasons': [], 'rating_comment': 'Возраст не подходит'},
+                {'id': 6, 'rating': 'unfit', 'rating_reasons': [], 'rating_comment': None},
+                {'id': 7, 'rating': 'fit', 'rating_reasons': []}]
+        kept = hh_base.learning_rows(rows, personal)
+        self.assertEqual([(row['id'], row['rating_reasons']) for row in kept],
+                         [(3, []), (4, ['no_experience']), (6, []), (7, [])])
+        self.assertEqual(rows[3]['rating_reasons'], ['v1', 'no_experience'])        # исходная строка не тронута
+        self.assertEqual(hh_base.rating_words(kept[1], {'no_experience': 'Нет нужного опыта', 'v1': 'Старше 26 лет'}),
+                         'не подходит: Нет нужного опыта')
+
+    def test_lessons_examples_and_learning_pace(self):
+        """Уточнения бота — без правил о личном, повторов и убранного руководителем; учится по ошибкам бота в первую
+        очередь и не чаще LEARN_GAP."""
+        from datetime import timedelta
+        from hiring import hh_base
         raw = [{'kind': 'unfit', 'text': 'Нет опыта работы с клиентами — не подходит', 'support': 4},
                {'kind': 'unfit', 'text': 'нет опыта работы с клиентами, не подходит!', 'support': 1},     # повтор
                {'kind': 'unfit', 'text': 'Женщины после декрета не подходят', 'support': 3},

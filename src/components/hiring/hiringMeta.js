@@ -459,10 +459,26 @@ export const hhRatingIssue = ({ reasons = [], comment = '' } = {}, feedback = {}
     return '';
 };
 
-/** Причины в окне «Не подходит»: включённые в справочнике и те, что уже стоят у оценки (выключенную можно снять). */
+/** Причины в окне «Не подходит»: включённые и не скрытые у вакансии, и те, что уже стоят у оценки (выключенную или
+ *  скрытую можно снять). */
 export const hhRatingChoices = (feedback, selected = []) => {
     const picked = new Set(selected || []);
-    return (feedback?.reasons || []).filter((reason) => reason.active !== false || picked.has(reason.code));
+    return (feedback?.reasons || []).filter((reason) => (reason.active !== false && !reason.hidden) || picked.has(reason.code));
+};
+
+/** feedback с причинами этой вакансии (владелец 03.12.2026: «каждой вакансии свои»): свои, общие (скрытые — hidden),
+ *  «Другое»; у вакансии их нет (сервер прежний, поиск не настроен) — общий список. */
+export const hhVacancyFeedback = (feedback, vacancy) => (
+    feedback && Array.isArray(vacancy?.reasons) ? { ...feedback, reasons: vacancy.reasons } : feedback);
+
+/** Причины вакансии для окна «Причины»: свои действующие (по порядку добавления) и общие (кроме выключенных в
+ *  «Настройки → Причины»), у каждой — hidden (не показывается у этой вакансии). */
+export const hhReasonGroups = (reasons) => {
+    const list = reasons || [];
+    return {
+        own: list.filter((reason) => reason.own && reason.active !== false),
+        common: list.filter((reason) => !reason.own && reason.active !== false),
+    };
 };
 
 /** Тело оценки для сервера: {rating, reasons, comment}; у «Подходит» причин не бывает. */

@@ -120,18 +120,30 @@ const RelevanceChart = ({ rows, target }) => {
     );
 };
 
-const Reasons = ({ stats }) => {
+/* Причины «Не подходит» вакансии: сколько раз выбрали каждую. О личном (возраст, пол) — с пометкой: бот на них не учится
+   (задача IC-5), но видеть, сколько отказов по возрасту, руководителю важно (владелец 03.12.2026). onEdit — у
+   руководителя: окно «Причины» этой вакансии. */
+const Reasons = ({ stats, onEdit = null }) => {
     const total = (stats.reasons || []).reduce((sum, item) => sum + item.count, 0);
     const top = Math.max(1, ...(stats.reasons || []).map((item) => item.count));
     return (
         <div>
-            <div className="text-[13px] font-semibold text-slate-900">Причины «Не подходит»</div>
-            <div className="mt-0.5 text-[11.5px] text-slate-500">сколько раз рекрутеры выбрали причину</div>
+            {/* Сеткой: оболочка телефона ставит flex-ряды столбиком. */}
+            <div className="grid items-start gap-3" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                <div className="min-w-0">
+                    <div className="text-[13px] font-semibold text-slate-900">Причины «Не подходит»</div>
+                    <div className="mt-0.5 text-[11.5px] text-slate-500">сколько раз рекрутеры выбрали причину</div>
+                </div>
+                {onEdit && <button type="button" className={iosBtnSecondary} onClick={onEdit}>Причины вакансии</button>}
+            </div>
             {total === 0 ? <Empty>Причин пока нет — они появятся с отметками «Не подходит»</Empty> : (
                 <ul className="mt-3 space-y-2.5">
                     {stats.reasons.map((item) => (
                         <li key={item.code} className="grid items-center gap-x-3 gap-y-1" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
-                            <span className="truncate text-[13px] text-slate-800">{item.label}</span>
+                            <span className="truncate text-[13px] text-slate-800">
+                                {item.label}
+                                {item.personal && <span className="text-[12px] text-slate-400"> · бот не учится</span>}
+                            </span>
                             <span className="text-right text-[13px] font-medium tabular-nums text-slate-900"
                                   title={item.selected ? `из них с баллом от 70: ${item.selected}` : undefined}>{item.count}</span>
                             <span className="col-span-2 block h-1.5 rounded-full bg-slate-100" aria-hidden="true">
@@ -246,7 +258,7 @@ const Lessons = ({ stats, manage, onRemove }) => {
     );
 };
 
-const BaseStats = ({ api, toast, vacancy, refreshKey = 0 }) => {
+const BaseStats = ({ api, toast, vacancy, refreshKey = 0, onEditReasons = null }) => {
     const [days, setDays] = useState(30);
     const [stats, setStats] = useState(null);
     const [learning, setLearning] = useState(false);
@@ -331,7 +343,7 @@ const BaseStats = ({ api, toast, vacancy, refreshKey = 0 }) => {
                     )}
                     <div className="grid gap-4 lg:grid-cols-2">
                         <section className={CARD}><RelevanceChart rows={rows} target={stats.target} /></section>
-                        <section className={CARD}><Reasons stats={stats} /></section>
+                        <section className={CARD}><Reasons stats={stats} onEdit={onEditReasons} /></section>
                     </div>
                     {stats.screening && <section className={CARD}><Screening screening={stats.screening} /></section>}
                     <section className={CARD}><Lessons stats={stats} manage={manage} onRemove={setRemoving} /></section>

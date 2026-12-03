@@ -45,7 +45,10 @@ Blueprint собирается фабрикой и получает зависи
     POST   /hh/base/resume/<id>/rate         оценка рекрутера «Подходит» / «Не подходит» с причиной (IC-5)
     GET    /hh/base/<вакансия hh>/stats      статистика отбора: релевантность, её ход, причины, уточнения бота (IC-5)
     PUT    /hh/search/<вакансия hh>          поиск по базе: тумблер, портрет сотрудника, ключевые слова (руководитель)
-    PUT    /hh/search/<вакансия hh>/filters  фильтры поиска как на hh и «бот отсеивает сам» (руководитель)
+    PUT    /hh/search/<вакансия hh>/filters  фильтры поиска как на hh (рекрутер и руководитель; «отсев по баллу» —
+                                             руководитель)
+    POST   /hh/search/<вакансия hh>/reasons, PATCH …/reasons/<код>   свои причины «Не подходит» у вакансии, скрыть
+                                             общую у неё (руководитель)
     POST   /hh/search/<вакансия hh>/keywords|run   «Подобрать с ИИ» / «Искать сейчас»
     POST   /hh/search/<вакансия hh>/learn|lessons/remove   уточнить критерии сейчас / убрать уточнение (руководитель)
     GET    /groups[?pick=1], POST /groups,   группы на обучение с вместимостью: тренер ведёт свои, руководитель —
@@ -918,10 +921,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         name = str(body.get('name') or '').strip()[:160]
         if kind not in rules.REASON_KINDS or not name:
             return _bad('Нужны вид и название причины', 'HIRING_BAD_REASON')
-        # По причинам «Базы hh» учится бот — только профессиональным (задача IC-5).
-        problem = hh_base.reason_name_error(name) if kind == rules.REASON_HH_BASE else None
-        if problem:
-            return _bad(problem, 'HIRING_BAD_REASON')
+        # Причины «Базы hh» о личном (возраст) — можно (владелец 03.12.2026: «это важная часть»): бот на них не учится
+        # (hh_base.reason_personal, задача IC-5).
         with db._get_cursor() as cursor:
             queries.create_reason(cursor, kind, name, bool(body.get('requires_comment')), rules.now_almaty())
             rows = queries.list_reasons(cursor)
@@ -944,11 +945,7 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             reason = queries.get_reason(cursor, reason_id)
             if not reason:
                 return _bad('Такой причины нет', 'HIRING_NOT_FOUND', 404)
-            problem = (hh_base.reason_name_error(fields['name'])
-                       if 'name' in fields and reason['kind'] == rules.REASON_HH_BASE else None)
-            if problem:
-                return _bad(problem, 'HIRING_BAD_REASON')
-            same = queries.reason_by_name(cursor, reason['kind'], fields['name']) if 'name' in fields else None
+            same =queries.reason_by_name(cursor, reason['kind'], fields['name']) if 'name' in fields else None
             if same and int(same['id']) != int(reason_id):
                 return _bad('Такая причина в этом списке уже есть', 'HIRING_REASON_EXISTS', 409)
             queries.update_reason(cursor, reason_id, **fields)
@@ -1259,6 +1256,16 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         [...], "work_format": [...], "experience": [...], "education_level": [...], "age": {"from", "to", "only_with"},
         "salary": {…}, "gender": {"value", "only_with"}}, "auto_screen": bool} → обзор вкладки."""
         return jsonify(_json(service.hh_search_filters(ctx, vacancy_key, _body())))
+
+    @hiring_route('/hh/search/<vacancy_key>/reasons', methods=('POST',))
+    def hiring_hh_reason_add(vacancy_key, ctx):
+        """Своя причина «Не подходит» у вакансии (владелец 03.12.2026, руководитель): {"label": "…"} → обзор и code."""
+        return jsonify(_json(service.hh_reason_add(ctx, vacancy_key, _body()))), 201
+
+    @hiring_route('/hh/search/<vacancy_key>/reasons/<code>', methods=('PATCH',))
+    def hiring_hh_reason_edit(vacancy_key, code, ctx):
+        """Своя причина — {"label"} / {"active": false}; общая — {"hidden": bool} у этой вакансии → обзор и code."""
+        return jsonify(_json(service.hh_reason_edit(ctx, vacancy_key, code, _body())))
 
     @hiring_route('/hh/search/<vacancy_key>/keywords', methods=('POST',))
     def hiring_hh_search_keywords(vacancy_key, ctx):

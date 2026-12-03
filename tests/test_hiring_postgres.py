@@ -4441,7 +4441,7 @@ def test_hh_base_reasons_from_settings(base):
     by_code = {item['code']: item for item in feedback['reasons']}
     assert by_code['salary']['label'] == 'Хочет больше 300 000 ₸'
     assert by_code[phone['code']] == {'code': phone['code'], 'label': 'Нет продаж по телефону', 'requires_comment': True,
-                                      'active': True}
+                                      'active': True, 'personal': False, 'own': False, 'hidden': False}
     assert by_code['location']['active'] is False and feedback['other'] == 'other'
     assert [item['code'] for item in feedback['reasons']][-2:] == [phone['code'], 'other']     # «Другое» — последним
     # Новая причина «только своими словами» — без слов не сохранится; чужой код молча выпадает.
@@ -4814,6 +4814,113 @@ def test_hh_base_screen_apply_never_touches_rows_taken_meanwhile(base):
         holder.close()
     with base['db']._get_cursor() as cur:
         assert queries.hh_screen_apply(cur, [(four, None, None)], BASE_NOW) == 1
+
+
+def test_hh_base_vacancy_reasons(base):
+    """Владелец 03.12.2026: «Почему в причине не подходит нельзя указать каждой вакансии свои? Потому что сейчас это
+    делается через настройки что не удобно, так же там нельзя задать свои про возраст но это важная часть + можно ли
+    выбрать сразу несколько видов не подходит?». Руководитель добавляет причину вакансии прямо из «Базы hh» (рекрутер —
+    нет), она только у этой вакансии и первой в списке; о возрасте — можно, с пометкой personal; повтор — нельзя; общую
+    можно скрыть у вакансии и вернуть; убранная своя подписывает старые оценки и возвращается тем же кодом; в оценке —
+    несколько причин сразу, только этой вакансии; «Статистика» подписывает своими названиями."""
+    service = base['service']
+    lead, rec = ctx_of(base, LEAD_GRANT), ctx_of(base, REC1)
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 6)])
+    enable_search(base, vacancy=HH_SUPERVISOR, keywords=('супервайзер',))
+    one, two, three, four, five = base_ids(base, 5)
+
+    def reasons(overview, vacancy=HH_OPERATOR):
+        return next(item for item in overview['vacancies'] if item['hh_vacancy_id'] == vacancy)['reasons']
+
+    with pytest.raises(HiringError) as caught:
+        service.hh_reason_add(rec, HH_OPERATOR, {'label': 'Старше 26 лет'})
+    assert caught.value.status == 403
+    overview = service.hh_reason_add(lead, HH_OPERATOR, {'label': '  Старше   26 лет '})
+    assert overview['code'] == 'v1' and overview['feedback']['vacancy_reasons'] is True
+    first = reasons(overview)[0]
+    assert (first['code'], first['label'], first['own'], first['personal'], first['active']) == (
+        'v1', 'Старше 26 лет', True, True, True)
+    assert reasons(overview)[-1]['code'] == 'other'
+    assert 'v1' not in {item['code'] for item in reasons(overview, HH_SUPERVISOR)}            # у другой вакансии нет
+    assert 'v1' not in {item['code'] for item in overview['feedback']['reasons']}             # и в общем списке
+    for label, status in (('старше 26 ЛЕТ', 400), ('Ожидания по зарплате выше', 400), ('x', 400)):
+        with pytest.raises(HiringError) as caught:
+            service.hh_reason_add(lead, HH_OPERATOR, {'label': label})
+        assert caught.value.status == status, label
+    overview = service.hh_reason_add(lead, HH_OPERATOR, {'label': 'Не говорит по-казахски'})
+    assert [item['code'] for item in reasons(overview) if item['own']] == ['v1', 'v2']
+    # Общую — скрыть у этой вакансии и вернуть (общий список не меняется); добавление того же названия её показывает.
+    overview = service.hh_reason_edit(lead, HH_OPERATOR, 'salary', {'hidden': True})
+    assert next(item for item in reasons(overview) if item['code'] == 'salary')['hidden'] is True
+    assert next(item for item in reasons(overview, HH_SUPERVISOR) if item['code'] == 'salary')['hidden'] is False
+    overview = service.hh_reason_add(lead, HH_OPERATOR, {'label': 'ожидания по зарплате выше'})
+    assert overview['code'] == 'salary' and next(item for item in reasons(overview)
+                                                 if item['code'] == 'salary')['hidden'] is False
+    # Несколько причин сразу — в порядке списка вакансии; своя причина другой вакансии — неизвестна.
+    item = rate(base, REC1, one, 'unfit', ['salary', 'v1', 'v2'])
+    assert item['rating_reasons'] == ['v1', 'v2', 'salary']
+    with base['db']._get_cursor() as cur:
+        cur.execute("INSERT INTO hiring_hh_resumes (hh_vacancy_id, resume_hash, snippet, found_at, seen_at) "
+                    "VALUES (%s, %s, '{}'::jsonb, %s, %s) RETURNING id", (int(HH_SUPERVISOR), base_hash(90), BASE_NOW, BASE_NOW))
+        supervisor_row = cur.fetchone()[0]
+    with pytest.raises(HiringError) as caught:
+        rate(base, REC1, supervisor_row, 'unfit', ['v1'])
+    assert caught.value.code == 'HIRING_HH_BAD_FEEDBACK'
+    # Переименовать — старые оценки подписаны по-новому; убрать — в списке, но не действует; вернуть — тот же код.
+    service.hh_reason_edit(lead, HH_OPERATOR, 'v1', {'label': 'Старше 25 лет'})
+    stats = service.hh_base_stats(lead, HH_OPERATOR, 0)
+    assert {item['code']: (item['label'], item['personal']) for item in stats['reasons']} == {
+        'v1': ('Старше 25 лет', True), 'v2': ('Не говорит по-казахски', False), 'salary': ('Ожидания по зарплате выше', False)}
+    with pytest.raises(HiringError) as caught:
+        service.hh_reason_edit(lead, HH_OPERATOR, 'v1', {'label': 'не говорит по-казахски'})
+    assert caught.value.status == 400
+    overview = service.hh_reason_edit(lead, HH_OPERATOR, 'v1', {'active': False})
+    assert next(item for item in reasons(overview) if item['code'] == 'v1')['active'] is False
+    assert rate(base, REC1, one, 'unfit', ['v1', 'v2'])['rating_reasons'] == ['v1', 'v2']      # снять со старой можно
+    assert service.hh_reason_add(lead, HH_OPERATOR, {'label': 'Старше 25 лет'})['code'] == 'v1'
+    for bad_code, status in (('nope', 404),):
+        with pytest.raises(HiringError) as caught:
+            service.hh_reason_edit(lead, HH_OPERATOR, bad_code, {'hidden': True})
+        assert caught.value.status == status
+    with pytest.raises(HiringError) as caught:
+        service.hh_reason_add(lead, '555', {'label': 'Нет поиска'})
+    assert caught.value.status == 409
+
+
+def test_hh_base_learning_skips_personal_only_refusals(base):
+    """Причины о возрасте можно ставить (владелец 03.12.2026), но бот учится только профессиональному (задача IC-5):
+    отказ только «Старше 26 лет» в примеры не идёт, у отказа «Старше 26 лет» + «Нет нужного опыта» ИИ видит только опыт;
+    таких отказов так много, что профессиональных меньше LEARN_MIN, — бот не учится и пишет почему."""
+    learner = _Learner([{'kind': 'unfit', 'text': STORE, 'support': 3}])
+    service = base['service']
+    service._hh_learner = learner
+    lead = ctx_of(base, LEAD_GRANT)
+    enable_search(base)
+    search_and_find(base, [base_found(n) for n in range(1, 31)])
+    ids = base_ids(base, 30)
+    service.hh_reason_add(lead, HH_OPERATOR, {'label': 'Старше 26 лет'})
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'rejected', rating = 'unfit', rating_source = 'reject', "
+                    "rating_reasons = '[\"v1\"]'::jsonb, rating_score = 80, rating_at = %s WHERE id = ANY(%s)",
+                    (BASE_NOW, ids[:10]))
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'rejected', rating = 'unfit', rating_source = 'reject', "
+                    "rating_reasons = '[\"v1\", \"no_experience\"]'::jsonb, rating_score = 80, rating_at = %s "
+                    "WHERE id = ANY(%s)", (BASE_NOW, ids[10:15]))
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'taken', rating = 'fit', rating_source = 'take', "
+                    "rating_score = 80, rating_at = %s WHERE id = ANY(%s)", (BASE_NOW, ids[15:20]))
+    result = service.hh_base_learn(HH_OPERATOR, kind='manual')
+    assert result['ok'] is False and learner.calls == []
+    assert 'без отказа только по личной причине (возраст, пол) пока 10' in result['error']
+    with base['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_hh_resumes SET status = 'taken', rating = 'fit', rating_source = 'take', "
+                    "rating_score = 80, rating_at = %s WHERE id = ANY(%s)", (BASE_NOW, ids[20:30]))
+    assert service.hh_base_learn(HH_OPERATOR, kind='manual')['ok'] is True
+    examples = learner.calls[-1]['examples']
+    assert len(examples) == 20 and not any(row['id'] in ids[:10] for row in examples)
+    assert {tuple(row['rating_reasons']) for row in examples if row['rating'] == 'unfit'} == {('no_experience',)}
+    labels = learner.calls[-1]['labels']
+    assert all('Старше' not in hh_base.example_text(1, row, labels) for row in examples)
 
 
 def test_hh_base_filters_set_before_epochs_get_a_fresh_search(base):

@@ -7,15 +7,15 @@ import {
 } from '../ui/ios';
 import { copyText } from '../call_qa/evalLink';
 import { runSseStream } from '../common/sseClient';
-import { RateDialog, RatingButtons } from './BaseRating';
+import { RateDialog, RatingButtons, ReasonsSheet } from './BaseRating';
 import BaseStats from './BaseStats';
 import { HhResume } from './HhResume';
 import { ConfirmDialog, Empty, Loading, Notice } from './hiringUi';
 import {
     errorOf, hhAddKeywords, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
     hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhFilterChips, hhFilterDraft, hhFiltersBody, hhFiltersSavedText,
-    hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhWithoutFilter,
-    initials, longTime, plural,
+    hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhVacancyFeedback,
+    hhWithoutFilter, initials, longTime, plural,
 } from './hiringMeta';
 
 const HIDDEN_NAME_HINT = 'hh покажет имя вместе с контактами';
@@ -439,9 +439,11 @@ const Points = ({ items, tone }) => (items?.length ? (
     </ul>
 ) : null);
 
-const ResumeSheet = ({ api, toast, id, meId, caps, feedback, onRate, onLike, onClose, onChanged, onOpenCard, onLoaded,
-    refreshKey = 0 }) => {
+const ResumeSheet = ({ api, toast, id, meId, caps, feedback: baseFeedback, feedbackFor = null, onRate, onLike, onClose,
+    onChanged, onOpenCard, onLoaded, refreshKey = 0 }) => {
     const [item, setItem] = useState(null);
+    // Причины «Не подходит» — вакансии этого резюме (у каждой вакансии свои, владелец 03.12.2026).
+    const feedback = feedbackFor && item ? feedbackFor(item.hh_vacancy_id) : baseFeedback;
     const [loadError, setLoadError] = useState('');
     const [busy, setBusy] = useState(false);
     const polls = useRef(0);
@@ -1148,8 +1150,35 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     // Оценка рекрутера (IC-5): «Не подходит» — окном с причиной, «Подходит» — одним нажатием (повторное снимает),
     // комментарий к «Подходит» — окном из резюме. Сервер без оценок — прежний «Не подходит» без причины.
     const feedback = overview?.feedback || null;
+    // Причины «Не подходит» — у каждой вакансии свои (владелец 03.12.2026): свои, общие, «Другое».
+    const feedbackFor = useCallback((vacancyId) => hhVacancyFeedback(
+        feedback, vacancies.find((item) => String(item.hh_vacancy_id) === String(vacancyId))), [feedback, vacancies]);
     const [rateTarget, setRateTarget] = useState(null);
     const askRate = useCallback((item, mode) => setRateTarget({ item, mode }), []);
+    // Причины вакансии правит руководитель прямо из окна «Не подходит»: «+ Своя причина» и окно «Причины».
+    const [reasonsFor, setReasonsFor] = useState(null);
+    const [reasonsBusy, setReasonsBusy] = useState(false);
+    const canEditReasons = (vacancyId) => Boolean(caps.manage && feedback?.vacancy_reasons
+        && vacancies.some((item) => String(item.hh_vacancy_id) === String(vacancyId) && item.has_search));
+    const reasonCall = (request, message) => {
+        setReasonsBusy(true);
+        return request
+            .then(({ data }) => {
+                setOverview(data);
+                if (message) toast(message, 'success');
+                return data.code;
+            })
+            .catch((error) => {
+                toast(errorOf(error, 'Причина не сохранилась'), 'error');
+                throw error;
+            })
+            .finally(() => setReasonsBusy(false));
+    };
+    const addReason = (vacancyId, label) => reasonCall(
+        api.post(`/hh/search/${vacancyId}/reasons`, { label }), 'Причина добавлена — только у этой вакансии');
+    const editReason = (vacancyId, code, body, message) => reasonCall(
+        api.patch(`/hh/search/${vacancyId}/reasons/${encodeURIComponent(code)}`, body), message);
+    const reasonsVacancy = reasonsFor ? vacancies.find((item) => String(item.hh_vacancy_id) === String(reasonsFor)) : null;
     const afterRate = useCallback(() => { changed(); setSheetKey((n) => n + 1); }, [changed]);
     const submitRate = (body) => api.post(`/hh/base/resume/${rateTarget.item.id}/rate`, body)
         .then(() => {
@@ -1291,7 +1320,8 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                                    onReset={() => setResetting(current)}
                                    onOpen={() => setFiltersFor(current)} />
                     )}
-                    {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey} />
+                    {stats ? <BaseStats api={api} toast={toast} vacancy={current} refreshKey={sheetKey}
+                                        onEditReasons={canEditReasons(current.hh_vacancy_id) ? () => setReasonsFor(current.hh_vacancy_id) : null} />
                         : list === null ? <Loading text="Загружаем кандидатов…" /> : items.length === 0 ? (
                             <Empty>{view === 'new'
                                 ? (current.running
@@ -1305,7 +1335,7 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                             <div className="max-w-5xl space-y-3">
                                 {items.map((item) => (
                                     <ResumeCard key={item.id} api={api} item={item} meId={meId} caps={caps} busy={cardBusy === item.id}
-                                                feedback={feedback} onOpen={onOpenId} onTake={takeFromCard} onReject={rejectFromCard}
+                                                feedback={feedbackFor(currentId)} onOpen={onOpenId} onTake={takeFromCard} onReject={rejectFromCard}
                                                 onLike={likeItem} onKeep={keepFromCard} />
                                 ))}
                             </div>
@@ -1318,11 +1348,25 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
                 </>
             )}
 
-            <ResumeSheet api={api} toast={toast} id={openId} meId={meId} caps={caps} feedback={feedback} onRate={askRate}
-                         onLike={likeItem} onClose={() => onOpenId(null)} onChanged={changed} onOpenCard={onOpenCard}
-                         onLoaded={resumeLoaded} refreshKey={sheetKey} />
-            <RateDialog open={Boolean(rateTarget)} mode={rateTarget?.mode} item={rateTarget?.item} feedback={feedback}
-                        onClose={() => setRateTarget(null)} onSubmit={submitRate} />
+            <ResumeSheet api={api} toast={toast} id={openId} meId={meId} caps={caps} feedback={feedback} feedbackFor={feedbackFor}
+                         onRate={askRate} onLike={likeItem} onClose={() => onOpenId(null)} onChanged={changed}
+                         onOpenCard={onOpenCard} onLoaded={resumeLoaded} refreshKey={sheetKey} />
+            <RateDialog open={Boolean(rateTarget)} mode={rateTarget?.mode} item={rateTarget?.item}
+                        feedback={feedbackFor(rateTarget?.item?.hh_vacancy_id)}
+                        onClose={() => setRateTarget(null)} onSubmit={submitRate}
+                        onAddReason={canEditReasons(rateTarget?.item?.hh_vacancy_id)
+                            ? (label) => addReason(rateTarget.item.hh_vacancy_id, label) : null}
+                        onEditReasons={canEditReasons(rateTarget?.item?.hh_vacancy_id)
+                            ? () => setReasonsFor(rateTarget.item.hh_vacancy_id) : null} />
+            {/* Причины «Не подходит» вакансии (руководитель): поверх окна оценки — закрылось, и выбор в нём на месте. */}
+            <ReasonsSheet open={Boolean(reasonsVacancy)} vacancy={reasonsVacancy} max={feedback?.label_max || 80} busy={reasonsBusy}
+                          onClose={() => setReasonsFor(null)}
+                          onAdd={(label) => addReason(reasonsVacancy.hh_vacancy_id, label)}
+                          onRename={(reason, label) => editReason(reasonsVacancy.hh_vacancy_id, reason.code, { label }, 'Причина переименована')}
+                          onRemove={(reason) => editReason(reasonsVacancy.hh_vacancy_id, reason.code, { active: false },
+                                                           `«${reason.label}» убрана — старые оценки остаются с ней`).catch(() => {})}
+                          onHide={(reason, hide) => editReason(reasonsVacancy.hh_vacancy_id, reason.code, { hidden: hide }, null)
+                              .catch(() => {})} />
             <SearchSettings api={api} toast={toast} target={settings} vacancies={vacancies} onClose={() => setSettings(null)}
                             onSaved={(data, savedId) => { setOverview(data); setSettings(null); choose(savedId); loadList(); }} />
             <FiltersSheet api={api} toast={toast} vacancy={filtersFor} screening={screening} manage={caps.manage}

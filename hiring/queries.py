@@ -1127,8 +1127,9 @@ def _jsons(row, *names):
 _SEARCH_COLUMNS = ("hh_vacancy_id, vacancy_name, enabled, portrait, keywords, area_id, last_run_at, last_total, last_found, "
                    "last_new, last_error, runs, requested_at, updated_by, updated_by_name, created_at, updated_at, "
                    "lessons, lessons_version, lessons_at, lessons_meta, lessons_blocked, learning_at, "
-                   "filters, auto_screen, screen_floor, screen_meta, reset_at, filter_epoch")
-_SEARCH_JSON = ('keywords', 'lessons', 'lessons_meta', 'lessons_blocked', 'filters', 'screen_meta')
+                   "filters, auto_screen, screen_floor, screen_meta, reset_at, filter_epoch, reasons, reasons_hidden")
+_SEARCH_JSON = ('keywords', 'lessons', 'lessons_meta', 'lessons_blocked', 'filters', 'screen_meta', 'reasons',
+                'reasons_hidden')
 
 # Резюме «из нынешнего поиска» (владелец 02.12.2026: «ии давала скоринг уже по карточкам которые вышли с этого
 # фильтра»): у вакансии без фильтров — любое, с фильтрами — возвращённое поиском с нынешними фильтрами (hit_epoch =
@@ -1182,6 +1183,16 @@ def hh_search_filters_save(cursor, hh_vacancy_id, filters, auto_screen, *, reset
          WHERE hh_vacancy_id = %s
     """, (json.dumps(filters or {}, ensure_ascii=False), bool(auto_screen), bool(reset), bool(reset), now, bool(reset),
           by, by_name, now, int(hh_vacancy_id)))
+
+
+def hh_search_reasons_save(cursor, hh_vacancy_id, own, hidden, *, by, by_name, now):
+    """Свои причины «Не подходит» вакансии и скрытые у неё общие (владелец 03.12.2026)."""
+    cursor.execute("""
+        UPDATE hiring_hh_searches
+           SET reasons = %s::jsonb, reasons_hidden = %s::jsonb, updated_by = %s, updated_by_name = %s, updated_at = %s
+         WHERE hh_vacancy_id = %s
+    """, (json.dumps(own or [], ensure_ascii=False), json.dumps(sorted(set(hidden or [])), ensure_ascii=False), by,
+          by_name, now, int(hh_vacancy_id)))
 
 
 def hh_resumes_mark_hits(cursor, row_ids, epoch):

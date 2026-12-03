@@ -524,7 +524,9 @@ RATINGS = ('fit', 'unfit')
 # Откуда оценка: like — «Подходит», reject — «Не подходит» с причиной, take — «Взять в работу», quick — «Не подходит» без
 # причины из вкладки, открытой до IC-5, legacy — решения до IC-5 (взяли в работу / «Не подходит» без причин).
 RATING_SOURCES = ('like', 'reject', 'take', 'quick', 'legacy')
-# Причины «Не подходит» — только профессиональные (возраст, пол и прочее личное причиной отказа не бывает).
+# Причины «Не подходит» по умолчанию — общие для всех вакансий («Настройки → Причины»). У вакансии — ещё свои (владелец
+# 03.12.2026: «Почему в причине не подходит нельзя указать каждой вакансии свои?»), и о личном (возраст) — можно: «это
+# важная часть». Бот на причинах о личном не учится (задача IC-5: «только профессиональные требования») — reason_personal.
 FEEDBACK_REASONS = (
     ('no_experience', 'Нет нужного опыта'),
     ('other_field', 'Опыт не по профилю'),
@@ -558,9 +560,11 @@ RESCORE_TOP = 60
 LESSONS_MAX = 10
 LESSON_MAX = 220
 LESSON_KINDS = ('unfit', 'fit')
-# Правило о личном (задача IC-5: «только профессиональные требования») не проходит, даже если ИИ его предложил.
+# Правило о личном (задача IC-5: «только профессиональные требования») не проходит, даже если ИИ его предложил; отказ
+# только по личной причине бот в обучение не берёт (learning_rows).
 _PERSONAL = re.compile(
-    r'возраст|моложе|старше|пенсионер|женщин|мужчин|девушк|\bпарн[иеяю]|\bпол(?:а|у|ом)?\b|гендер|национальност|этническ'
+    r'возраст|моложе|старше|\bмолод|пожил|пенсионер|женщин|мужчин|девушк|\bпарн[иеяю]|\bпол(?:а|у|ом)?\b|гендер'
+    r'|национальност|этническ'
     r'|расов|религи|вероисповед|семейн\w*\s+положени|замужем|женат|беремен|декрет|внешн\w*\s+вид|внешност|привлекательн'
     r'|инвалидн|состояни\w*\s+здоровь|\bфото\b', re.IGNORECASE)
 # Верхний предел стажа у признака «не подходит» («стаж больше 4 лет — не подходит») — скрытый возраст: тоже не проходит.
@@ -612,12 +616,95 @@ def clean_feedback(raw, catalog=None):
     return {'rating': 'unfit', 'reasons': reasons, 'comment': comment}
 
 
-def reason_name_error(name):
-    """Название причины «Не подходит» для «Базы hh» от руководителя: о личном (возраст, пол…) — нельзя, бот учится только
-    профессиональному (задача IC-5). → текст ошибки или None."""
-    if _PERSONAL.search(str(name or '')):
-        return 'Причина о личном (возраст, пол, внешность…) — бот такие не учитывает: опишите профессиональную'
-    return None
+REASON_LABEL_MAX = 80
+OWN_REASONS_MAX = 40
+
+
+class ReasonError(ValueError):
+    """Причина с ошибкой — текст для человека."""
+
+
+def reason_personal(label):
+    """Причина о личном — возраст, пол, внешность… (владелец 03.12.2026: «нельзя задать свои про возраст но это важная
+    часть»). Ставить её можно, видна она в «Статистике», но бот на ней не учится: задача IC-5 — «учитывая только
+    профессиональные требования»; возраст и пол в поиске задают фильтры hh."""
+    return bool(_PERSONAL.search(str(label or '')))
+
+
+def clean_reason_label(raw):
+    """Название своей причины вакансии: без лишних пробелов, 2–80 знаков. → название или ReasonError."""
+    label = ' '.join(str(raw or '').split()) if isinstance(raw, str) else ''
+    if len(label) < 2:
+        raise ReasonError('Напишите причину — хотя бы пару слов')
+    if len(label) > REASON_LABEL_MAX:
+        raise ReasonError('Причина длиннее %d знаков — короче, суть' % REASON_LABEL_MAX)
+    return label
+
+
+def own_reasons(raw):
+    """Свои причины вакансии из базы → [{code, label, active}] (битые записи пропускаются)."""
+    out, seen = [], set()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        code, label = item.get('code'), item.get('label')
+        if not isinstance(code, str) or not re.fullmatch(r'v\d{1,6}', code) or code in seen:
+            continue
+        if not isinstance(label, str) or not label.strip():
+            continue
+        seen.add(code)
+        out.append({'code': code, 'label': label.strip()[:REASON_LABEL_MAX], 'active': item.get('active') is not False})
+    return out
+
+
+def next_own_code(own):
+    """Код новой своей причины: v1, v2… — не повторяется, даже если прежнюю убрали (ею подписаны старые оценки)."""
+    numbers = [int(item['code'][1:]) for item in own or [] if re.fullmatch(r'v\d{1,6}', str(item.get('code') or ''))]
+    return 'v%d' % (max(numbers) + 1 if numbers else 1)
+
+
+def vacancy_catalog(common, own=None, hidden=None):
+    """Причины «Не подходит» одной вакансии: сначала свои (own: [{code, label, active}]), потом общие из «Настройки →
+    Причины» (common — queries.hh_reason_catalog), «Другое» — последним. hidden — коды общих, скрытых у этой вакансии.
+    → [{code, label, requires_comment, active, personal, own, hidden}]: выключенные и скрытые тоже здесь — ими подписаны
+    старые оценки и их можно снять, но в окне выбора их нет."""
+    hidden = set(hidden or [])
+    mine = [{'code': item['code'], 'label': item['label'], 'requires_comment': False, 'active': item['active'],
+             'personal': reason_personal(item['label']), 'own': True, 'hidden': False} for item in own_reasons(own)]
+    shared = [{'code': item['code'], 'label': item['label'], 'requires_comment': bool(item.get('requires_comment')),
+               'active': item.get('active') is not False, 'personal': reason_personal(item['label']), 'own': False,
+               'hidden': item['code'] in hidden} for item in common if item.get('code')]
+    other = [item for item in shared if item['code'] == OTHER_REASON]
+    return mine + [item for item in shared if item['code'] != OTHER_REASON] + other
+
+
+def personal_only(row, personal_codes):
+    """Отказ объясняют только личные причины (и свои слова, если они тоже о личном): о профессиональном он боту ничего не
+    скажет, а научить может как раз личному («стаж больше 4 лет» — скрытый возраст)."""
+    if row.get('rating') != 'unfit':
+        return False
+    reasons = list(row.get('rating_reasons') or [])
+    comment = ' '.join(str(row.get('rating_comment') or '').split())
+    if any(code not in personal_codes for code in reasons):
+        return False
+    if comment and not _PERSONAL.search(comment):
+        return False
+    return bool(reasons or comment)
+
+
+def learning_rows(rows, personal_codes):
+    """Оценки для дообучения — без личного (задача IC-5): отказы только по личным причинам не берутся, у остальных личные
+    причины снимаются — ИИ видит только профессиональные."""
+    personal_codes = set(personal_codes or ())
+    out = []
+    for row in rows or []:
+        if personal_only(row, personal_codes):
+            continue
+        reasons = row.get('rating_reasons') or []
+        if personal_codes & set(reasons):
+            row = dict(row, rating_reasons=[code for code in reasons if code not in personal_codes])
+        out.append(row)
+    return out
 
 
 def rating_words(row, labels=None):

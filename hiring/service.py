@@ -678,6 +678,10 @@ class HiringService:
                 # настройка поиска (фильтры ставятся к ней).
                 'has_search': bool(search), 'filters': search.get('filters') or {},
                 'auto_screen': search.get('auto_screen') is not False, 'screen_floor': search.get('screen_floor'),
+                # Причины «Не подходит» этой вакансии (владелец 03.12.2026: «каждой вакансии свои»): свои, общие (скрытые
+                # у неё — hidden), «Другое» последним; personal — о личном (бот на ней не учится).
+                'reasons': hh_base.vacancy_catalog(reasons, search.get('reasons'), search.get('reasons_hidden'))
+                if search else None,
             })
         seen_at = hh.parse_moment(bridge.get('seen_at'))
         return {'vacancies': vacancies, 'can_manage': manage, 'can_take': access.can_take(ctx),
@@ -689,7 +693,9 @@ class HiringService:
                 # статистику; без неё (сервер ещё прежний) — прежняя кнопка «Не подходит». Причины — справочник «Настройки →
                 # Причины» (02.12.2026): выключенные тоже здесь (active false) — ими подписаны старые оценки, но в окне
                 # выбора их нет; requires_comment — причина только со своими словами.
-                'feedback': {'reasons': reasons,
+                'feedback': {'reasons': hh_base.vacancy_catalog(reasons),
+                             # Свои причины у вакансии правит руководитель прямо из окна «Не подходит» (03.12.2026).
+                             'vacancy_reasons': True, 'label_max': hh_base.REASON_LABEL_MAX,
                              # «Другое» — для вкладок, открытых до 02.12 (они знали только его как «своими словами»).
                              'other': hh_base.OTHER_REASON,
                              'comment_min': hh_base.COMMENT_MIN, 'comment_max': hh_base.COMMENT_MAX,
@@ -828,6 +834,109 @@ class HiringService:
         # (у выключенного поиска — нет).
         overview['saved'] = {'changed': changed, 'restart': bool(changed and search.get('enabled'))}
         return overview
+
+    # ─── Причины «Не подходит» у вакансии (владелец 03.12.2026) ─────────────────
+    #
+    # «Почему в причине не подходит нельзя указать каждой вакансии свои? Потому что сейчас это делается через настройки что
+    # не удобно, так же там нельзя задать свои про возраст но это важная часть». Общие причины — по-прежнему в «Настройки →
+    # Причины»; у вакансии — свои и скрытые у неё общие, правит руководитель прямо из окна «Не подходит». О личном
+    # (возраст) — можно; бот на таких не учится (задача IC-5), в «Статистике» они видны.
+
+    @staticmethod
+    def _hh_reasons(cursor, hh_vacancy_id, search=None):
+        """Причины «Не подходит» вакансии (hh_base.vacancy_catalog): свои, общие, «Другое» последним."""
+        common = queries.hh_reason_catalog(cursor) or hh_base.default_catalog()
+        search = search if search is not None else (queries.hh_search_get(cursor, hh_vacancy_id) or {})
+        return hh_base.vacancy_catalog(common, search.get('reasons'), search.get('reasons_hidden'))
+
+    def _hh_reasons_edit(self, ctx, hh_vacancy_id, change):
+        """Правка причин вакансии под замком её строки поиска: change(own, hidden, common) → код затронутой причины.
+        → обзор вкладки и code."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Причины «Не подходит» вакансии правит руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        with self._cursor() as cursor:
+            search = queries.hh_search_get(cursor, key, lock=True)
+            if not search:
+                raise HiringError('HIRING_HH_SEARCH_OFF', 'Сначала настройте поиск по базе для этой вакансии', 409)
+            own = hh_base.own_reasons(search.get('reasons'))
+            hidden = set(search.get('reasons_hidden') or [])
+            common = queries.hh_reason_catalog(cursor) or hh_base.default_catalog()
+            try:
+                code = change(own, hidden, common)
+            except hh_base.ReasonError as exc:
+                raise HiringError('HIRING_BAD_REASON', str(exc))
+            queries.hh_search_reasons_save(cursor, key, own, hidden, by=ctx['user_id'], by_name=ctx['name'],
+                                           now=self._now())
+        overview = self.hh_base_overview(ctx)
+        overview['code'] = code
+        return overview
+
+    @staticmethod
+    def _hh_reason_taken(label, own, hidden, common, skip=None):
+        """Такая причина у вакансии уже видна (своя действующая или общая не скрытая) — та же, без учёта регистра."""
+        key = label.casefold()
+        for item in own:
+            if item['code'] != skip and item['active'] and item['label'].casefold() == key:
+                return True
+        return any(item.get('active') is not False and item['code'] not in hidden and item['label'].casefold() == key
+                   for item in common)
+
+    def hh_reason_add(self, ctx, hh_vacancy_id, payload):
+        """Своя причина вакансии: {"label": "Старше 26 лет"} → обзор и code новой причины (окно «Не подходит» сразу её
+        отмечает). Такая уже была и её убрали — возвращается прежняя (тот же код: ею подписаны старые оценки); общая с
+        таким названием скрыта у вакансии — снова показывается."""
+        label = (payload or {}).get('label') if isinstance(payload, dict) else None
+
+        def change(own, hidden, common):
+            name = hh_base.clean_reason_label(label)
+            if self._hh_reason_taken(name, own, hidden, common):
+                raise hh_base.ReasonError('Такая причина у этой вакансии уже есть')
+            shared = next((item for item in common if item['label'].casefold() == name.casefold()
+                           and item.get('active') is not False), None)
+            if shared:
+                hidden.discard(shared['code'])
+                return shared['code']
+            back = next((item for item in own if item['label'].casefold() == name.casefold()), None)
+            if back:
+                back['active'] = True
+                return back['code']
+            if sum(1 for item in own if item['active']) >= hh_base.OWN_REASONS_MAX:
+                raise hh_base.ReasonError('У вакансии уже %d своих причин — уберите лишние' % hh_base.OWN_REASONS_MAX)
+            item = {'code': hh_base.next_own_code(own), 'label': name, 'active': True}
+            own.append(item)
+            return item['code']
+
+        return self._hh_reasons_edit(ctx, hh_vacancy_id, change)
+
+    def hh_reason_edit(self, ctx, hh_vacancy_id, code, payload):
+        """Правка причины у вакансии: своя — {"label": "…"} переименовать, {"active": false} убрать (старые оценки
+        остаются подписаны ею); общая — {"hidden": true|false} скрыть у этой вакансии или показать снова (общий список в
+        «Настройки → Причины» не меняется). → обзор и code."""
+        payload = payload if isinstance(payload, dict) else {}
+        code = str(code or '')
+
+        def change(own, hidden, common):
+            mine = next((item for item in own if item['code'] == code), None)
+            if mine is not None:
+                if 'label' in payload:
+                    name = hh_base.clean_reason_label(payload.get('label'))
+                    if self._hh_reason_taken(name, own, hidden, common, skip=code):
+                        raise hh_base.ReasonError('Такая причина у этой вакансии уже есть')
+                    mine['label'] = name
+                if isinstance(payload.get('active'), bool):
+                    mine['active'] = payload['active']
+                return code
+            if not any(item['code'] == code for item in common):
+                raise HiringError('HIRING_NOT_FOUND', 'Такой причины нет', 404)
+            if isinstance(payload.get('hidden'), bool):
+                if payload['hidden']:
+                    hidden.add(code)
+                else:
+                    hidden.discard(code)
+            return code
+
+        return self._hh_reasons_edit(ctx, hh_vacancy_id, change)
 
     @staticmethod
     def _hh_search_task(cursor, search, catalog, now, *, manual=False, by=None, bridge=None):
@@ -1383,18 +1492,17 @@ class HiringService:
         возвращается в список. У взятого в работу оценка — «Подходит», дописать к ней можно только комментарий. Оценки
         копятся по вакансии — по ним бот уточняет критерии отбора (hh_base_learn)."""
         self._hh_reader(ctx)
-        with self._cursor() as cursor:
-            catalog = queries.hh_reason_catalog(cursor) or hh_base.default_catalog()
-        try:
-            feedback = hh_base.clean_feedback(payload, catalog)
-        except hh_base.FeedbackError as exc:
-            raise HiringError('HIRING_HH_BAD_FEEDBACK', str(exc))
-        rating = feedback['rating']
         now = self._now()
         with self._cursor() as cursor:
             row = queries.hh_resume_get(cursor, row_id, lock=True)
             if not row:
                 raise HiringError('HIRING_NOT_FOUND', 'Резюме не найдено', 404)
+            # Причины — этой вакансии: свои у неё и общие (владелец 03.12.2026: «каждой вакансии свои»).
+            try:
+                feedback = hh_base.clean_feedback(payload, self._hh_reasons(cursor, row['hh_vacancy_id']))
+            except hh_base.FeedbackError as exc:
+                raise HiringError('HIRING_HH_BAD_FEEDBACK', str(exc))
+            rating = feedback['rating']
             if row['status'] == 'taking' and row.get('status_by') != ctx['user_id'] and not access.can_manage(ctx):
                 raise _forbidden('Кандидата берёт %s' % (row.get('status_by_name') or 'другой рекрутер'))
             # Взятого ведут в воронке — у него только «Подходит» (дописать комментарий). У «берут» можно «Не подходит» (как
@@ -1439,15 +1547,20 @@ class HiringService:
             raw = queries.hh_feedback_stats(cursor, key, since, hh_base.SELECTED_MIN)
             history = queries.hh_lessons_log(cursor, key, since)
             rated_total, _fit_total = queries.hh_feedback_total(cursor, key)
-            labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
+            # Подписи — из причин этой вакансии: свои у неё и общие (переименованная подписывает и старые оценки).
+            catalog = self._hh_reasons(cursor, key, search=search)
+            labels = hh_base.catalog_labels(catalog)
+            personal = {item['code'] for item in catalog if item['personal']}
             screen_counts = queries.hh_screen_counts(cursor, key)
         series, step = hh_base.stats_series(raw['days'], since.date() if since else None, now.date())
         totals = {name: sum(int(row[name] or 0) for row in raw['days'])
                   for name in ('found', 'selected', 'rated', 'fit', 'low_rated', 'low_fit')}
         meta = search.get('lessons_meta') or {}
         learning_at = search.get('learning_at')
+        # personal — причина о личном (возраст, пол): видна здесь, но бот на ней не учится.
         reasons = [{'code': row['reason'], 'label': labels.get(row['reason'], row['reason']),
-                    'count': int(row['count']), 'selected': int(row['selected'])} for row in raw['reasons']]
+                    'count': int(row['count']), 'selected': int(row['selected']), 'personal': row['reason'] in personal}
+                   for row in raw['reasons']]
         return {
             'days': days, 'step': step, 'threshold': hh_base.SELECTED_MIN, 'target': hh_base.RELEVANCE_TARGET,
             'found': totals['found'], 'selected': totals['selected'], 'rated': totals['rated'], 'fit': totals['fit'],
@@ -1541,19 +1654,26 @@ class HiringService:
             with self._cursor() as cursor:
                 rows = queries.hh_feedback_examples(cursor, key, hh_base.LEARN_RECENT)
                 rated_total, fit_total = queries.hh_feedback_total(cursor, key)
-                # Причины — названиями из «Настройки → Причины»: переименованную ИИ читает по-новому.
-                labels = hh_base.catalog_labels(queries.hh_reason_catalog(cursor) or None)
+                # Причины — названиями этой вакансии (свои и общие): переименованную ИИ читает по-новому.
+                catalog = self._hh_reasons(cursor, key, search=search)
+                labels = hh_base.catalog_labels(catalog)
+            # Только профессиональное (задача IC-5): отказ только по причине о личном (возраст, пол — владелец 03.12.2026
+            # разрешил такие причины) в примеры не идёт, у остальных такие причины снимаются.
+            fetched = len(rows)
+            rows = hh_base.learning_rows(rows, {item['code'] for item in catalog if item['personal']})
+            personal_cut = len(rows) < fetched
             # Только прошедшие фильтры руководителя (владелец 02.12.2026): отказ, который объясняет фильтр (возраст вне
             # диапазона), — не профессиональная закономерность, и бот не должен выводить из него правило.
             filters = search.get('filters') or {}
             if filters:
                 rows = [row for row in rows if not hh_base.screen_reason(row.get('snippet'), filters)]
-                if len(rows) < hh_base.LEARN_MIN:
-                    # Учиться по двум-трём примерам — переписать уточнения наугад: ждём, пока под фильтры наберётся
-                    # LEARN_MIN оценённых (сторож попробует снова не раньше hh_base.LEARN_GAP).
-                    raise hh_ai.HhAiError('Оценённых кандидатов, подходящих под фильтры поиска, пока %d — бот начнёт '
-                                          'уточнять отбор, когда их будет хотя бы %d' % (len(rows), hh_base.LEARN_MIN),
-                                          400)
+            if (filters or personal_cut) and len(rows) < hh_base.LEARN_MIN:
+                # Учиться по двум-трём примерам — переписать уточнения наугад: ждём, пока наберётся LEARN_MIN оценённых
+                # с профессиональной причиной под фильтры (сторож попробует снова не раньше hh_base.LEARN_GAP).
+                raise hh_ai.HhAiError(
+                    ('Оценённых кандидатов, подходящих под фильтры поиска, пока %d' if filters else
+                     'Оценённых кандидатов без отказа только по личной причине (возраст, пол) пока %d')
+                    % len(rows) + ' — бот начнёт уточнять отбор, когда их будет хотя бы %d' % hh_base.LEARN_MIN, 400)
             examples = hh_base.pick_examples(rows)
             lessons, note, meta = learner(search.get('vacancy_name'), search.get('portrait'), examples,
                                           search.get('lessons') or [], search.get('lessons_blocked') or [],

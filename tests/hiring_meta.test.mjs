@@ -17,7 +17,7 @@ import {
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
-    hhRatingNeedsWords, hhRatingChoices,
+    hhRatingNeedsWords, hhRatingChoices, hhVacancyFeedback, hhReasonGroups,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
     hhFiltersSavedText,
 } from '../src/components/hiring/hiringMeta.js';
@@ -58,6 +58,31 @@ test('hh base rating reasons from settings (02.12): «only in own words» flag, 
     assert.deepEqual(hhRatingChoices(feedback, []).map((reason) => reason.code), ['r40', 'other']);
     assert.deepEqual(hhRatingChoices(feedback, ['salary']).map((reason) => reason.code), ['r40', 'salary', 'other']);
     assert.equal(hhRatingReasons({ rating_reasons: ['salary'] }, feedback), 'Хочет больше 300 000 ₸');
+});
+
+test('hh base reasons: each vacancy has its own list, hidden common ones are not offered', () => {
+    // Владелец 03.12.2026: «каждой вакансии свои»; скрытая у вакансии общая и убранная своя не предлагаются, но уже
+    // стоящую у оценки можно снять.
+    const vacancy = { reasons: [
+        { code: 'v1', label: 'Старше 26 лет', own: true, active: true, personal: true },
+        { code: 'v2', label: 'Был лишний', own: true, active: false },
+        { code: 'salary', label: 'Ожидания по зарплате выше', own: false, active: true, hidden: true },
+        { code: 'r9', label: 'Выключена в настройках', own: false, active: false },
+        { code: 'other', label: 'Другое', own: false, active: true, requires_comment: true },
+    ] };
+    const base = { other: 'other', comment_min: 5, reasons: [{ code: 'other', label: 'Другое', active: true }] };
+    const feedback = hhVacancyFeedback(base, vacancy);
+    assert.equal(feedback.comment_min, 5);
+    assert.deepEqual(hhRatingChoices(feedback, []).map((reason) => reason.code), ['v1', 'other']);
+    assert.deepEqual(hhRatingChoices(feedback, ['salary', 'v2']).map((reason) => reason.code), ['v1', 'v2', 'salary', 'other']);
+    assert.equal(hhRatingReasons({ rating_reasons: ['salary', 'v1'] }, feedback), 'Старше 26 лет, Ожидания по зарплате выше');
+    // Сервер прежний (у вакансии нет reasons) или вакансия без поиска — общий список.
+    assert.equal(hhVacancyFeedback(base, {}), base);
+    assert.equal(hhVacancyFeedback(null, vacancy), null);
+    const groups = hhReasonGroups(vacancy.reasons);
+    assert.deepEqual(groups.own.map((reason) => reason.code), ['v1']);
+    assert.deepEqual(groups.common.map((reason) => [reason.code, Boolean(reason.hidden)]),
+        [['salary', true], ['other', false]]);
 });
 
 test('hh base rating (IC-5): reasons and the rating line in words', () => {
