@@ -93,7 +93,7 @@ class FakeBlob:
         self.store, self.bucket, self.path = store, bucket, path
         self.cache_control = None
 
-    def upload_from_string(self, data, content_type=None):
+    def upload_from_string(self, data, content_type=None, timeout=None, retry=None):
         self.store[(self.bucket, self.path)] = data
 
     def download_as_bytes(self):
@@ -315,6 +315,28 @@ def test_not_an_image_is_refused_before_ai(db, gcs):
     with pytest.raises(PhotoError):
         service.submit(db, gcs.as_factory(), ANNA, b'<html>', analyze=ai)
     assert ai.calls == 0 and gcs.store == {}
+
+
+def _storage_down(patch, error):
+    def fail(self, data, content_type=None, timeout=None, retry=None):
+        raise error
+    patch.setattr(FakeBlob, 'upload_from_string', fail)
+
+
+def test_storage_down_tells_what_to_do_and_keeps_the_day_open(db, gcs, monkeypatch):
+    # 03.12.2026: токен хранилища не получен — сотрудник видел «Внутренняя ошибка раздела».
+    import requests
+    from google.auth.exceptions import TransportError
+    down = TransportError(requests.exceptions.ConnectionError('Remote end closed connection without response'))
+    with monkeypatch.context() as patch:
+        _storage_down(patch, down)
+        with pytest.raises(photos.PhotoError) as error:
+            _submit(db, gcs, ANNA)
+    assert (error.value.status, error.value.code, error.value.message) == (
+        503, 'DRESS_CODE_STORAGE_UNAVAILABLE', photos.STORAGE_UNAVAILABLE)
+    assert gcs.store == {} and _sql(db, 'SELECT COUNT(*) FROM dress_code_checks')[0][0] == 0
+    # Связь вернулась — то же «Отправить» проходит: неудачная попытка день не закрыла.
+    assert _submit(db, gcs, ANNA)['check']['ai_status'] == AI_OK
 
 
 # ── Решения руководителя ────────────────────────────────────────────────────
@@ -666,6 +688,28 @@ def test_routes_employee_flow_and_head_notified(db, gcs):
     # Главе отдела — одно сообщение со ссылкой, без фото.
     assert [chat for chat, _ in sent] == [700532]
     assert 'Анна Фронт' in sent[0][1] and 'майка' in sent[0][1]
+
+
+def test_routes_storage_down_is_503_with_the_hint_misconfig_stays_internal(db, gcs, monkeypatch):
+    import requests
+    from google.api_core.exceptions import Forbidden
+
+    def send():
+        return _client(db, gcs).post('/api/dress_code/photo', data={'photo': (io.BytesIO(_jpeg()), 'p.jpg'),
+                                                                    'attempt': '1'},
+                                     content_type='multipart/form-data')
+    with monkeypatch.context() as patch:
+        _storage_down(patch, requests.exceptions.ConnectionError('Connection aborted.'))
+        response = send()
+    assert response.status_code == 503
+    assert response.get_json() == {'error': photos.STORAGE_UNAVAILABLE, 'code': 'DRESS_CODE_STORAGE_UNAVAILABLE'}
+    # Ошибка настройки бакета — не «нет связи»: остаётся внутренней и видна в журнале.
+    with monkeypatch.context() as patch:
+        _storage_down(patch, Forbidden('bucket access denied'))
+        response = send()
+    assert response.status_code == 500
+    assert response.get_json()['error'] == 'Внутренняя ошибка раздела «Дресс-код»'
+    assert _sql(db, 'SELECT COUNT(*) FROM dress_code_checks')[0][0] == 0
 
 
 def test_routes_reviewer_scope_decision_and_settings(db, gcs):

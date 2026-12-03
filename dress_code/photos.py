@@ -20,6 +20,12 @@ MAX_SIDE = 1600
 MIN_SIDE = 240
 JPEG_QUALITY = 85
 PREFIX = 'dress_code'
+# Сотрудник стоит с телефоном и ждёт: обрыв связи с хранилищем повторяется сам, но не дольше
+# UPLOAD_RETRY_SECONDS, а одна попытка ждёт ответа не дольше UPLOAD_TIMEOUT (подключение, ответ).
+UPLOAD_TIMEOUT = (10, 30)
+UPLOAD_RETRY_SECONDS = 20
+STORAGE_UNAVAILABLE = 'Фото не сохранилось: нет связи с хранилищем. Нажмите «Отправить» ещё раз'
+_UNAVAILABLE_CODES = {408, 429, 500, 502, 503, 504}
 _SIGN_MINUTES = 60
 _RESIGN_BEFORE = timedelta(minutes=15)
 _SIGNED = {}
@@ -68,13 +74,42 @@ def blob_path(user_id, day):
     return '%s/%s/%s_%s.jpg' % (PREFIX, day.strftime('%Y/%m/%d'), int(user_id), uuid.uuid4().hex)
 
 
+def _upload_retry():
+    """Повтор загрузки при сбое сети и 5xx: без явной политики библиотека загрузку не
+    повторяет вовсе. Путь у фото свой (uuid), так что повтор только перезапишет те же байты."""
+    from google.cloud.storage.retry import DEFAULT_RETRY
+    if hasattr(DEFAULT_RETRY, 'with_timeout'):
+        return DEFAULT_RETRY.with_timeout(UPLOAD_RETRY_SECONDS)
+    return DEFAULT_RETRY.with_deadline(UPLOAD_RETRY_SECONDS)
+
+
+def storage_unavailable(error):
+    """Сбой связи с хранилищем (сеть, токен, 5xx, кончился срок повторов), а не ошибка
+    настройки или данных — те остаются «внутренней ошибкой» и видны в журнале."""
+    import requests
+    from google.api_core.exceptions import RetryError
+    from google.auth import exceptions as auth_exceptions
+    if isinstance(error, (requests.exceptions.RequestException, auth_exceptions.TransportError,
+                          RetryError, ConnectionError, TimeoutError)):
+        return True
+    return getattr(error, 'code', None) in _UNAVAILABLE_CODES
+
+
 def upload(gcs, prepared, path):
     bucket = gcs['bucket_name']() if gcs and gcs.get('bucket_name') else None
     if not bucket:
         raise PhotoError('Хранилище фото не настроено', code='DRESS_CODE_STORAGE_OFF', status=503)
     blob = gcs['client']().bucket(bucket).blob(path)
     blob.cache_control = 'private, max-age=3600'
-    blob.upload_from_string(prepared['data'], content_type='image/jpeg')
+    try:
+        blob.upload_from_string(prepared['data'], content_type='image/jpeg',
+                                timeout=UPLOAD_TIMEOUT, retry=_upload_retry())
+    except Exception as error:
+        if not storage_unavailable(error):
+            raise
+        # Сотруднику — что делать, а не «Внутренняя ошибка раздела» (так было 02–03.12.2026).
+        log.warning('Дресс-код: фото %s не сохранилось в хранилище', path, exc_info=True)
+        raise PhotoError(STORAGE_UNAVAILABLE, code='DRESS_CODE_STORAGE_UNAVAILABLE', status=503)
     return bucket
 
 
