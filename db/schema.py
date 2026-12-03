@@ -3505,9 +3505,19 @@ class SchemaMixin:
                     pause_reason VARCHAR(16) CHECK (pause_reason IS NULL OR pause_reason IN ('user', 'supplier', 'approval')),
                     pause_comment TEXT,
                     paused_minutes INTEGER NOT NULL DEFAULT 0,
+                    level_from VARCHAR(16),
+                    level_changed_at TIMESTAMP,
+                    level_note TEXT,
+                    level_changed_by INTEGER,
                     updated_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
                 );
             """)
+            # Последняя смена уровня (ТЗ §8: «категорию с историей изменений»): с какого, когда, кто и
+            # комментарий IT для заявителя (ТЗ §9). Таблица на проде с 03.12 — колонки догоняют её здесь.
+            cursor.execute("ALTER TABLE it_ticket_sla ADD COLUMN IF NOT EXISTS level_from VARCHAR(16);")
+            cursor.execute("ALTER TABLE it_ticket_sla ADD COLUMN IF NOT EXISTS level_changed_at TIMESTAMP;")
+            cursor.execute("ALTER TABLE it_ticket_sla ADD COLUMN IF NOT EXISTS level_note TEXT;")
+            cursor.execute("ALTER TABLE it_ticket_sla ADD COLUMN IF NOT EXISTS level_changed_by INTEGER;")
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS it_ticket_sla_events (
                     id SERIAL PRIMARY KEY,
@@ -3522,6 +3532,45 @@ class SchemaMixin:
             cursor.execute(
                 "CREATE INDEX IF NOT EXISTS idx_it_ticket_sla_events_task ON it_ticket_sla_events(task_id, id);"
             )
+            # Уведомления по заявкам в IT (IC-4, ТЗ §9; правила — it_tickets/notices.py): строка — одному
+            # человеку об одном событии. dedupe_key не даёт повторить событие (задание worker раз в
+            # минуту, второй под); stage и ref_at — к какому сроку SLA или паузе строка относится, по
+            # ним колокол гасит устаревшее. bell — строка в колоколе «Заявки в IT» (у части событий
+            # колокол уже есть в «Задачах»), telegram_state — очередь Telegram: pending → sent /
+            # dropped (погасло, нет чата, бот заблокирован) / failed (сбои кончились).
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS it_ticket_notices (
+                    id BIGSERIAL PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    kind VARCHAR(16) NOT NULL
+                        CHECK (kind IN ('new', 'warn', 'overdue', 'relevel', 'waiting', 'update')),
+                    stage VARCHAR(16) CHECK (stage IS NULL OR stage IN ('response', 'restore', 'solve')),
+                    ref_at TIMESTAMP,
+                    dedupe_key VARCHAR(80) NOT NULL,
+                    body TEXT NOT NULL,
+                    tone VARCHAR(16) NOT NULL DEFAULT 'default',
+                    bell BOOLEAN NOT NULL DEFAULT TRUE,
+                    telegram_state VARCHAR(8)
+                        CHECK (telegram_state IS NULL OR telegram_state IN ('pending', 'sent', 'dropped', 'failed')),
+                    telegram_tries SMALLINT NOT NULL DEFAULT 0,
+                    telegram_at TIMESTAMP,
+                    created_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                    read_at TIMESTAMP
+                );
+            """)
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS ux_it_ticket_notices_dedupe
+                    ON it_ticket_notices (task_id, user_id, dedupe_key);
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_it_ticket_notices_bell
+                    ON it_ticket_notices (user_id, id DESC) WHERE read_at IS NULL AND bell;
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_it_ticket_notices_telegram
+                    ON it_ticket_notices (id) WHERE telegram_state = 'pending';
+            """)
             # Источник задачи: кто её поручил, если это не тот, кто создал карточку
             # (устная просьба руководителя, запрос клиента и т.п.).
             # Оба поля пустые = своя инициатива.
@@ -6654,6 +6703,16 @@ class SchemaMixin:
                         targets := targets || ARRAY[OLD.assigned_to,
                                                     COALESCE(OLD.requested_by_id, OLD.created_by)];
                     END IF;
+                    -- Заявки в IT (IC-4): «новая заявка» у всех исполнителей доски гаснет, когда
+                    -- заявку взяли, — будим и тех, у кого по задаче висят непрочитанные уведомления.
+                    -- to_regclass — чтобы на базе без таблицы не уронить весь тычок задачи.
+                    IF to_regclass('it_ticket_notices') IS NOT NULL THEN
+                        targets := targets || ARRAY(
+                            SELECT n.user_id FROM it_ticket_notices n
+                             WHERE n.task_id = NEW.id AND n.read_at IS NULL AND n.bell);
+                    END IF;
+                ELSIF TG_TABLE_NAME = 'it_ticket_notices' THEN
+                    targets := ARRAY[NEW.user_id];
                 ELSIF TG_TABLE_NAME = 'operator_checkpoints' THEN
                     -- Контрольная точка: будим супервайзера, который её ведёт,
                     -- и самого сотрудника — но сотрудника ТОЛЬКО если ему
@@ -6976,6 +7035,15 @@ class SchemaMixin:
             # триггер, иначе добавленный соисполнитель не увидит задачу в колоколе
             # до следующего обновления по фокусу.
             ('trg_bell_task_assignees', 'task_assignees', 'AFTER INSERT OR DELETE', ''),
+            # «Заявки в IT» (IC-4, ТЗ §9): новая строка колокола и её прочтение. Строки только для
+            # Telegram (bell = FALSE) колокол не меняют — их WHEN отсекает.
+            ('trg_bell_it_ticket_notices_insert', 'it_ticket_notices', 'AFTER INSERT', 'WHEN (NEW.bell)'),
+            (
+                'trg_bell_it_ticket_notices',
+                'it_ticket_notices',
+                'AFTER UPDATE OF read_at',
+                'WHEN (OLD.read_at IS DISTINCT FROM NEW.read_at AND NEW.bell)',
+            ),
             # Заявки на участие в доске «Задач» (01.12.2026): подача будит
             # руководителя доски, решение и отзыв — его и заявителя, а отметка
             # «решение увидел» — гасит строку во всех вкладках заявителя.

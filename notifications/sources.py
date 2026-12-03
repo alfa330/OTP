@@ -48,7 +48,12 @@ from leave_requests import access as leave_access
 # Доски «Задач» (01.12.2026) — сразу за задачами, двумя источниками: заявка
 # сотрудника ждёт руководителя доски и гаснет только решением, а решение ждёт
 # самого сотрудника и гасится кнопкой, как новость.
-SOURCES = ('twofa', 'wiki_ack', 'tasks', 'task_board_requests', 'task_board_access', 'payments', 'mail',
+#
+# «Заявки в IT» (IC-4, ТЗ §9; 03.12.2026) — сразу за задачами: новая заявка, срок SLA
+# на исходе или просрочен, смена уровня, обновления по авариям. Строки гаснут сами,
+# когда событие потеряло смысл (заявку взяли, срок выполнен), и кнопкой, как новость.
+SOURCES = ('twofa', 'wiki_ack', 'tasks', 'it_tickets', 'task_board_requests', 'task_board_access', 'payments',
+           'mail',
            'hiring', 'wiki_questions', 'checkpoints', 'shift_requests', 'leave_requests', 'crm',
            'client_cards', 'complaints', 'training_plans', 'discipline', 'secret_santa', 'lms', 'surveys', 'events',
            'honor_board', 'four_you', 'birthdays')
@@ -64,6 +69,7 @@ SOURCE_VIEWS = {
     'twofa': ('twofa',),
     'wiki_ack': ('wiki',),
     'tasks': ('tasks',),
+    'it_tickets': ('tasks',),
     'task_board_requests': ('tasks',),
     'task_board_access': ('tasks',),
     'payments': ('payments',),
@@ -535,6 +541,25 @@ def tasks(cursor, viewer, limit):
         'view': 'tasks',
         'target': row[0],
         'tone': 'warning' if row[4] == 'overdue' else 'default',
+    } for row in rows]
+
+
+# ── «Заявки в IT» (IC-4, ТЗ §9) ─────────────────────────────────────────────
+def it_tickets(cursor, viewer, limit):
+    """Уведомления по заявкам в IT — живые и непрочитанные (правила в it_tickets/notices.py).
+    Строка открывает саму заявку на доске, как строка «Задач»."""
+    from it_tickets import notices as it_ticket_notices
+
+    total, rows = it_ticket_notices.bell_rows_tx(cursor, viewer['user_id'], _almaty_now(), limit)
+    return total, [{
+        'source': 'it_tickets',
+        'id': row['id'],
+        'title': row['title'],
+        'body': row['body'],
+        'at': _iso(row['at']),
+        'view': 'tasks',
+        'target': row['task_id'],
+        'tone': 'warning' if row['warning'] else 'default',
     } for row in rows]
 
 
@@ -1481,6 +1506,7 @@ _HANDLERS = {
     'twofa': twofa,
     'wiki_ack': wiki_ack,
     'tasks': tasks,
+    'it_tickets': it_tickets,
     'task_board_requests': task_board_requests,
     'task_board_access': task_board_access,
     'payments': payments,
@@ -1701,6 +1727,13 @@ def mark_seen(cursor, user_id, source):
     прошёл), а не фактом того, что пользователь их увидел. Иначе счётчик
     обязательных документов обнулялся бы просмотром колокола — то есть врал.
     """
+    if source == 'it_tickets':
+        # «К сведению», как новости: живая строка и так гаснет сама, когда событие
+        # потеряло смысл (заявку взяли, срок выполнен) — кнопка снимает остальное.
+        from it_tickets import notices as it_ticket_notices
+
+        it_ticket_notices.mark_seen_tx(cursor, user_id, _almaty_now())
+        return True
     if source == 'task_board_access':
         # Решения по своим заявкам на доски — «к сведению». Ждущие заявки у
         # руководителя доски (task_board_requests) снимаются решением, а не взглядом.

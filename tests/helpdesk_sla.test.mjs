@@ -9,6 +9,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
+  SLA_LEVELS,
   SLA_MINUTES,
   elapsedMinutes,
   formatSlaMinutes,
@@ -16,8 +17,11 @@ import {
   slaChip,
   slaCurrent,
   slaNextDue,
+  slaPauseReady,
+  slaRelevelReady,
   slaShowsTimer,
   slaStages,
+  slaSupportsRelevel,
 } from '../src/components/tasks/helpdeskSla.js';
 
 const at = (day, hour, minute = 0) => new Date(2026, 11, day, hour, minute, 0, 0);
@@ -123,4 +127,38 @@ test('разводка: таймер вместо срока на карточк
   assert.ok(view.includes('<HelpdeskSlaBlock'));
   assert.ok(view.includes('onSlaAction={updateTaskSla}'));
   assert.ok(view.includes('await axios.post(`${apiBaseUrl}/api/tasks/${taskId}/sla`, { action, ...payload }'));
+});
+
+test('формы блока SLA: «ждём пользователя» — с вопросом, смена уровня — с комментарием (ТЗ §9)', () => {
+  assert.deepEqual([...SLA_LEVELS], ['Disaster', 'High', 'Medium', 'Low']);
+  assert.equal(slaPauseReady('', 'что-то'), false, 'без причины — нельзя');
+  assert.equal(slaPauseReady('supplier', ''), true, 'поставщик — пояснение по желанию');
+  assert.equal(slaPauseReady('user', '   '), false, 'заявителю нечего ответить на пустой вопрос');
+  assert.equal(slaPauseReady('user', 'Пришлите фото ошибки'), true);
+  assert.equal(slaRelevelReady('High', 'Medium', 'Работает один оператор'), true);
+  assert.equal(slaRelevelReady('High', 'High', 'тот же'), false, 'тот же уровень — нечего менять');
+  assert.equal(slaRelevelReady('High', 'Medium', ' '), false, 'заявитель получит причину — она обязательна');
+  assert.equal(slaRelevelReady('High', 'Urgent', 'чужое слово'), false, 'только уровни ТЗ');
+  assert.equal(slaRelevelReady('High', '', 'без уровня'), false);
+  // Фронт выходит на сайт раньше сервера: «Изменить уровень» — только у сервера, который отдаёт историю уровня.
+  assert.equal(slaSupportsRelevel({ level: 'High', level_from: null }), true);
+  assert.equal(slaSupportsRelevel({ level: 'High' }), false, 'сервер шага 2 — кнопки нет');
+  assert.equal(slaSupportsRelevel(null), false);
+});
+
+test('разводка: смена уровня и вопрос заявителю из блока SLA, «Заявки в IT» в колоколе', () => {
+  const block = readFileSync(new URL('../src/components/tasks/HelpdeskSlaBlock.jsx', import.meta.url), 'utf8');
+  assert.ok(block.includes("act('relevel', { level: nextLevel, comment: levelNote })"));
+  assert.ok(block.includes('disabled={busy || !slaRelevelReady(sla.level, nextLevel, levelNote)}'));
+  assert.ok(block.includes('disabled={busy || !slaPauseReady(reason, comment)}'));
+  assert.ok(block.includes('{sla.level_from && ('), 'история уровня в карточке (ТЗ §8)');
+  assert.ok(block.includes('{canRelevel && ('), 'кнопка — только с новым сервером');
+  assert.ok(block.includes("{canAct && isOpen && canRelevel && form === 'relevel' && ("));
+  assert.ok(block.includes('{askingUser && canRelevel && ('), 'подсказка про вопрос — только когда сервер его шлёт');
+  const view = readFileSync(new URL('../src/components/tasks/TasksView.jsx', import.meta.url), 'utf8');
+  assert.ok(view.includes('notify(slaActionDoneText(action, payload));'));
+  assert.ok(view.includes("relevel: 'Уровень изменён — заявитель получит уведомление',"));
+  const bell = readFileSync(new URL('../src/components/notifications/NotificationsBell.jsx', import.meta.url), 'utf8');
+  assert.ok(bell.includes("it_tickets: { label: 'IT‑заявки', icon: LifeBuoy,"), 'одно слово — подпись не переносится');
+  assert.match(bell, /const CLEARABLE = \[[^\]]*'it_tickets'[^\]]*\];/);
 });

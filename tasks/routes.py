@@ -2948,7 +2948,9 @@ def build_tasks_blueprint(
     @bp.route('/tasks/<int:task_id>/sla', methods=['POST', 'OPTIONS'])
     @require_api_key
     def update_task_sla(task_id):
-        """SLA заявки в IT (IC-4, ТЗ §4): пауза «Ожидание» с причиной, снятие паузы, «Работа восстановлена»."""
+        """SLA заявки в IT (IC-4, ТЗ §4, §9): пауза «Ожидание» с причиной (у «ждём пользователя» —
+        вопрос заявителю), снятие паузы, «Работа восстановлена», смена уровня с комментарием.
+        Telegram отсюда не шлётся — уведомления встают в очередь, её отправляет задание worker."""
         try:
             requester_id, requester, guard_response, guard_status = _task_route_guard()
             if guard_response is not None:
@@ -2962,6 +2964,7 @@ def build_tasks_blueprint(
                     getattr(g, 'effective_task_role', requester[3]),
                     reason=str(data.get('reason') or '').strip().lower() or None,
                     comment=str(data.get('comment') or '').strip() or None,
+                    level=str(data.get('level') or '').strip() or None,
                 )
             except LookupError:
                 return jsonify({"error": "Task not found"}), 404

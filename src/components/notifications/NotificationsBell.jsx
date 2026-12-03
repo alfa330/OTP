@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import axios from 'axios';
-import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, Gift, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, Users, X } from 'lucide-react';
+import { Bell, BookLock, Cake, CalendarCheck, CalendarClock, CalendarRange, Gift, GraduationCap, Headset, Image, Inbox, ClipboardList, CalendarDays, ChevronRight, KeyRound, LifeBuoy, ListChecks, Loader2, Mail, MessageCircleQuestion, MessageSquareWarning, Receipt, ShieldAlert, ShieldCheck, Trophy, UserPlus, Users, X } from 'lucide-react';
 import { APPLE_FONT, IosToggle } from '../ui/ios';
 import { createCoalescedReload } from './coalescedReload.js';
 import { bellResumeHeaders, parseBellFrame } from './bellStream.js';
@@ -38,6 +38,11 @@ const SOURCE_META = {
     twofa: { label: 'Коды 2FA', icon: KeyRound, tint: 'text-indigo-600 bg-indigo-50' },
     wiki_ack: { label: 'Ознакомление', icon: BookLock, tint: 'text-amber-600 bg-amber-50' },
     tasks: { label: 'Задачи', icon: ListChecks, tint: 'text-blue-600 bg-blue-50' },
+    // Заявки в IT (IC-4, ТЗ §9): новая заявка, срок SLA на исходе или просрочен, смена уровня,
+    // обновления по авариям — notifications/sources.py::it_tickets.
+    // Одно слово с неразрывным дефисом: подпись стоит в строке рядом с текстом и «Заявки в IT»
+    // переносилась на две строки.
+    it_tickets: { label: 'IT‑заявки', icon: LifeBuoy, tint: 'text-rose-600 bg-rose-50' },
     // Доски «Задач» (01.12.2026): заявка сотрудника на участие ждёт руководителя доски,
     // решение по ней — самого сотрудника.
     // Метка короткая: в строке колокола она стоит рядом с текстом и длинная переносилась.
@@ -76,7 +81,8 @@ const SOURCE_META = {
 // вчерашняя отметка его не прячет.
 // «Доступ к доскам» — решения по своим заявкам на доски «Задач», к сведению; сами
 // заявки у руководителя доски («Заявки на доски») снимаются решением.
-const CLEARABLE = ['events', 'honor_board', 'four_you', 'lms', 'birthdays', 'task_board_access'];
+// «Заявки в IT» — к сведению: устаревшее (заявку взяли, срок выполнен) гаснет само.
+const CLEARABLE = ['events', 'honor_board', 'four_you', 'lms', 'birthdays', 'task_board_access', 'it_tickets'];
 
 /* Отпечаток состава сводки по источникам: {source: 'id:at,id:at'}.
    Раздел сравнивает свой отпечаток с предыдущим и перечитывает данные только

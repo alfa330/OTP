@@ -58828,7 +58828,8 @@ def _notifications_viewer_context(requester_id, requester):
     checkpoints_scope['is_manager'] = bool(_can_manage_checkpoints(requester_id, requester))
 
     # Заявки на доски и решения по ним (01.12.2026) — та же граница: живут в разделе.
-    hidden_sources = () if can_see_tasks else ('tasks', 'task_board_requests', 'task_board_access')
+    # «Заявки в IT» (IC-4) — тоже: строка открывает заявку на доске ITH.
+    hidden_sources = () if can_see_tasks else ('tasks', 'it_tickets', 'task_board_requests', 'task_board_access')
     # «Оплата счетов» открыта поимённо: кому раздел не открыт, тому колокол о
     # нём молчит — уведомление звало бы туда, куда человека не пустят.
     if not _payments_section_open_for(requester_id):
@@ -61144,6 +61145,44 @@ async def run_task_reminders_async():
         logging.exception("task reminders job failed")
 
 
+# Уведомления по заявкам в IT (IC-4, ТЗ §9): сроки SLA и очередь Telegram — своим потоком, не общим
+# пулом бота: Telegram с прода отвечает с перебоями, и зависшая отправка держала бы его потоки.
+_IT_TICKET_NOTICES_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='it-ticket-notices')
+
+
+def it_ticket_notices_job():
+    """75 % срока, просрочка, обновления по Disaster/High — в очередь; очередь — в Telegram."""
+    from it_tickets import notices as it_ticket_notices
+
+    try:
+        created = db.it_ticket_sla_watch()
+        if created:
+            logging.info("IT-заявки: новых уведомлений по срокам SLA — %s", created)
+    except Exception:
+        logging.exception("IT-заявки: проверка сроков SLA не прошла")
+    try:
+        stats = it_ticket_notices.send_pending(
+            fetch=db.it_ticket_telegram_batch,
+            mark=db.it_ticket_telegram_mark,
+            send=lambda chat_id, text, markup: _send_telegram_text_message(
+                chat_id, text, parse_mode='HTML', reply_markup=markup),
+            # Вне запроса — ссылка от адреса портала из настроек (заголовков запроса здесь нет).
+            link_for=lambda item: _build_task_deep_link(item['task_id'], task_key=item.get('key')) or None,
+        )
+        if any(stats.values()):
+            logging.info("IT-заявки: Telegram — %s", stats)
+    except Exception:
+        logging.exception("IT-заявки: отправка уведомлений в Telegram не прошла")
+
+
+async def run_it_ticket_notices_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(_IT_TICKET_NOTICES_POOL, it_ticket_notices_job)
+    except Exception:
+        logging.exception("IT-заявки: задание уведомлений упало")
+
+
 def publish_scheduled_news_job():
     """Планировщик раздела «Новости» (ТЗ #300, п.8): выпуск и волны.
 
@@ -62560,6 +62599,17 @@ if __name__ == '__main__':
         CronTrigger(minute='*/5', timezone=ZoneInfo('Asia/Almaty')),
         id='task_deadline_reminders',
         misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Заявки в IT (IC-4, ТЗ §9): каждую минуту — у Disaster реакция 10 минут, и предупреждение
+    # «осталось 25 %» наступает через 7,5 минуты; пятиминутный шаг его бы проглотил.
+    scheduler.add_job(
+        run_it_ticket_notices_async,
+        CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
+        id='it_ticket_notices',
+        misfire_grace_time=120,
         max_instances=1,
         coalesce=True
     )

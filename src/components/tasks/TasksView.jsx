@@ -4244,7 +4244,14 @@ const SLA_ACTION_DONE = {
   pause: 'Заявка на паузе — таймер стоит',
   resume: 'Пауза снята — таймер идёт',
   restored: 'Отмечено: работа восстановлена',
+  relevel: 'Уровень изменён — заявитель получит уведомление',
 };
+// «Ждём пользователя» — вопрос уходит заявителю (ТЗ §9), об этом и тост.
+const slaActionDoneText = (action, payload) => (
+  action === 'pause' && payload?.reason === 'user'
+    ? 'Заявка на паузе — вопрос ушёл заявителю'
+    : SLA_ACTION_DONE[action] || 'SLA обновлён'
+);
 const priorityMarkOf = (task) => {
   const level = itLevelOf(task);
   if (level) {
@@ -11464,7 +11471,7 @@ const TasksView = ({
     setActionLoadingKey(`sla:${taskId}`);
     try {
       await axios.post(`${apiBaseUrl}/api/tasks/${taskId}/sla`, { action, ...payload }, { headers: buildHeaders() });
-      notify(SLA_ACTION_DONE[action] || 'SLA обновлён');
+      notify(slaActionDoneText(action, payload));
       await refreshTasksData();
       return true;
     } catch (e) {

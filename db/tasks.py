@@ -1823,6 +1823,12 @@ class TasksMixin:
                 it_sla_rules.insert_tx(cursor, task_id, it_sla)
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_norm, added_by=created_by_id)
+            if it_level_norm and it_sla and not is_backlog_norm:
+                # Новая заявка — исполнителям доски ITH, у Disaster/High и руководителю IT (ТЗ §9).
+                from it_tickets import notices as it_notices
+                it_notices.on_created_tx(cursor, task_id, it_level_norm, creator_id=created_by_id,
+                                         assignee_ids=assignee_ids_norm, response_due=it_sla.get('response_due'),
+                                         now=now)
             if watcher_ids_norm:
                 self._sync_task_watchers_tx(cursor, task_id, watcher_ids_norm, added_by=created_by_id)
 
@@ -2301,9 +2307,15 @@ class TasksMixin:
             updated_at = updated_row[0] if updated_row else None
             it_level_new = updated_row[1] if updated_row else None
             if it_level_new and priority_new != current_priority:
-                # Уровень сменился — невыполненные сроки SLA заново от создания заявки.
-                from it_tickets import sla as it_sla_rules
+                # Уровень сменился — невыполненные сроки SLA заново от создания заявки, заявителю —
+                # уведомление (ТЗ §9; комментарий IT пишут в «Изменить уровень» блока SLA).
+                from it_tickets import notices as it_notices, sla as it_sla_rules
+                cursor.execute("SELECT level FROM it_ticket_sla WHERE task_id = %s", (task_id,))
+                level_before = cursor.fetchone()
                 it_sla_rules.relevel_tx(cursor, task_id, it_level_new, requester_id)
+                if level_before:
+                    it_notices.on_relevel_tx(cursor, task_id, level_before[0], it_level_new,
+                                             actor_id=requester_id, now=it_sla_rules.local_now())
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_new, added_by=requester_id)
 
@@ -2781,6 +2793,9 @@ class TasksMixin:
                         updated_at = %s
                     WHERE id = %s
                 """, (now, task_id))
+                # Заявка в IT на паузе «ждём пользователя» — ответ заявителя её снимает (IC-4, ТЗ §7).
+                from it_tickets import sla as it_sla_rules
+                it_sla_rules.resume_on_answer_tx(cursor, task_id, requester_id, now)
             else:
                 cursor.execute("""
                     UPDATE tasks
@@ -4066,7 +4081,8 @@ class TasksMixin:
                     t.it_level,
                     sla.level, sla.opened_at, sla.response_due, sla.restore_due, sla.solve_due,
                     sla.taken_at, sla.restored_at, sla.resolved_at, sla.paused_at, sla.pause_reason,
-                    sla.pause_comment, sla.paused_minutes
+                    sla.pause_comment, sla.paused_minutes,
+                    sla.level_from, sla.level_changed_at, sla.level_note
                 FROM tasks t
                 LEFT JOIN users assignee ON assignee.id = t.assigned_to
                 LEFT JOIN users creator ON creator.id = t.created_by
@@ -4343,6 +4359,10 @@ class TasksMixin:
                     "pause_reason": row[64],
                     "pause_comment": row[65],
                     "paused_minutes": int(row[66] or 0),
+                    # Последняя смена уровня (ТЗ §8): с какого, когда и комментарий IT заявителю.
+                    "level_from": row[67],
+                    "level_changed_at": self._task_dt_to_iso(row[68]),
+                    "level_note": row[69],
                 } if row[55] else None),
                 "estimate_minutes": row[33],
                 "planned_start_at": self._task_dt_to_iso(row[34]),

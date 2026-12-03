@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import {
+  SLA_LEVELS,
   SLA_PAUSE_REASONS,
   SLA_UPDATE_EVERY,
   formatSlaMinutes,
@@ -7,15 +8,20 @@ import {
   parseSlaDate,
   pauseReasonLabel,
   slaCountsWorkHours,
+  slaPauseReady,
+  slaRelevelReady,
   slaStages,
+  slaSupportsRelevel,
 } from './helpdeskSla';
 import useMinuteNow from './useMinuteNow';
 import './helpdesk-ticket.css';
 
 /*
- * Блок SLA в карточке заявки в IT (IC-4, ТЗ §4, §7, §8; владелец 03.12.2026: «SLA нужно сделать
+ * Блок SLA в карточке заявки в IT (IC-4, ТЗ §4, §7, §8, §9; владелец 03.12.2026: «SLA нужно сделать
  * обязательно… Надо расположить все удобно и понятно»). Три срока строками — что, до скольки,
- * как сейчас; «Ожидание» — пауза с причиной; кнопки — только тем, кто ведёт заявку в IT.
+ * как сейчас; «Ожидание» — пауза с причиной («ждём пользователя» — с вопросом заявителю: он
+ * приходит ему в задачу, ответ снимает паузу); «Изменить уровень» — с комментарием, который
+ * получит заявитель. Кнопки — только тем, кто ведёт заявку в IT.
  */
 const OPEN_STATUSES = new Set(['assigned', 'in_progress', 'returned']);
 const DONE_WORD = { response: 'взята', restore: 'восстановлено', solve: 'решено' };
@@ -30,23 +36,33 @@ function stageText(stage, now) {
 
 const HelpdeskSlaBlock = ({ task, canAct = false, busy = false, onAction }) => {
   const now = new Date(useMinuteNow());
-  const [pauseOpen, setPauseOpen] = useState(false);
+  const [form, setForm] = useState('');
   const [reason, setReason] = useState('');
   const [comment, setComment] = useState('');
+  const [nextLevel, setNextLevel] = useState('');
+  const [levelNote, setLevelNote] = useState('');
   const sla = task?.it_sla;
   if (!sla?.level) return null;
   const stages = slaStages(sla, now);
   const pausedAt = parseSlaDate(sla.paused_at);
+  const levelChangedAt = parseSlaDate(sla.level_changed_at);
   const isOpen = OPEN_STATUSES.has(task?.status);
   const restoreRunning = stages.some((stage) => stage.key === 'restore' && !stage.doneAt);
+  // Сервер со сменой уровня отдаёт историю уровня (level_from, пусть и пустую). Фронт выходит на сайт
+  // раньше сервера — до его выкладки кнопки нет, иначе она отвечала бы «Неизвестное действие».
+  const canRelevel = slaSupportsRelevel(sla);
+  const closeForm = () => {
+    setForm('');
+    setReason('');
+    setComment('');
+    setNextLevel('');
+    setLevelNote('');
+  };
   const act = async (action, payload) => {
     const ok = await onAction?.(task, action, payload);
-    if (ok !== false && action === 'pause') {
-      setPauseOpen(false);
-      setReason('');
-      setComment('');
-    }
+    if (ok !== false && (action === 'pause' || action === 'relevel')) closeForm();
   };
+  const askingUser = reason === 'user';
 
   return (
     <div className="tv-sla-block">
@@ -70,16 +86,23 @@ const HelpdeskSlaBlock = ({ task, canAct = false, busy = false, onAction }) => {
           {sla.pause_comment ? <span className="tv-sla-pause-comment">{sla.pause_comment}</span> : null}
         </p>
       )}
+      {sla.level_from && (
+        <p className="tv-sla-pause tv-sla-level-change">
+          <b>Уровень изменён:</b> {sla.level_from} → {sla.level}
+          {levelChangedAt ? ` · ${formatSlaMoment(levelChangedAt, now)}` : ''}
+          {sla.level_note ? <span className="tv-sla-pause-comment">«{sla.level_note}»</span> : null}
+        </p>
+      )}
       <p className="tv-sla-note">Обновлять статус заявки: {SLA_UPDATE_EVERY[sla.level]}</p>
 
-      {canAct && isOpen && !pauseOpen && (
+      {canAct && isOpen && !form && (
         <div className="tv-sla-actions">
           {pausedAt ? (
             <button type="button" className="tv-btn tv-btn-emerald" disabled={busy} onClick={() => act('resume')}>
               Продолжить — снять паузу
             </button>
           ) : (
-            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={() => setPauseOpen(true)}>
+            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={() => setForm('pause')}>
               Ожидание…
             </button>
           )}
@@ -88,10 +111,15 @@ const HelpdeskSlaBlock = ({ task, canAct = false, busy = false, onAction }) => {
               Работа восстановлена
             </button>
           )}
+          {canRelevel && (
+            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={() => setForm('relevel')}>
+              Изменить уровень…
+            </button>
+          )}
         </div>
       )}
 
-      {canAct && isOpen && pauseOpen && !pausedAt && (
+      {canAct && isOpen && form === 'pause' && !pausedAt && (
         <div className="tv-sla-pause-form">
           <p className="tv-sla-form-title">Почему ждём? Таймер встанет, сроки сдвинутся на время паузы.</p>
           <div className="tv-composer-segmented" role="group" aria-label="Причина ожидания">
@@ -111,20 +139,65 @@ const HelpdeskSlaBlock = ({ task, canAct = false, busy = false, onAction }) => {
             className="tv-input"
             value={comment}
             maxLength={500}
-            placeholder="Что именно ждём (необязательно)"
-            aria-label="Что именно ждём"
+            placeholder={askingUser ? 'Что нужно от заявителя' : 'Что именно ждём (необязательно)'}
+            aria-label={askingUser ? 'Что нужно от заявителя' : 'Что именно ждём'}
             onChange={(event) => setComment(event.target.value)}
           />
+          {askingUser && canRelevel && (
+            <p className="tv-sla-note">Заявитель получит вопрос в задаче и в Telegram; его ответ снимет паузу сам.</p>
+          )}
           <div className="tv-sla-actions">
             <button
               type="button"
               className="tv-btn tv-btn-amber"
-              disabled={busy || !reason}
+              disabled={busy || !slaPauseReady(reason, comment)}
               onClick={() => act('pause', { reason, comment })}
             >
               Поставить на паузу
             </button>
-            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={() => setPauseOpen(false)}>
+            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={closeForm}>
+              Отмена
+            </button>
+          </div>
+        </div>
+      )}
+
+      {canAct && isOpen && canRelevel && form === 'relevel' && (
+        <div className="tv-sla-pause-form">
+          <p className="tv-sla-form-title">Новый уровень — невыполненные сроки пересчитаются от создания заявки.</p>
+          <div className="tv-composer-segmented" role="group" aria-label="Новый уровень">
+            {SLA_LEVELS.map((value) => (
+              <button
+                key={value}
+                type="button"
+                className={nextLevel === value ? 'is-active' : ''}
+                aria-pressed={nextLevel === value}
+                disabled={value === sla.level}
+                title={value === sla.level ? 'Текущий уровень' : undefined}
+                onClick={() => setNextLevel(value)}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
+          <input
+            className="tv-input"
+            value={levelNote}
+            maxLength={500}
+            placeholder="Почему меняете — увидит заявитель"
+            aria-label="Почему меняете уровень"
+            onChange={(event) => setLevelNote(event.target.value)}
+          />
+          <div className="tv-sla-actions">
+            <button
+              type="button"
+              className="tv-btn tv-btn-indigo"
+              disabled={busy || !slaRelevelReady(sla.level, nextLevel, levelNote)}
+              onClick={() => act('relevel', { level: nextLevel, comment: levelNote })}
+            >
+              Изменить уровень
+            </button>
+            <button type="button" className="tv-btn tv-btn-ghost" disabled={busy} onClick={closeForm}>
               Отмена
             </button>
           </div>
