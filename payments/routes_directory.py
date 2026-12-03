@@ -13,8 +13,8 @@ from io import BytesIO
 from flask import request, send_file
 
 from . import access, audit, cards, directory, files, fixed, mail, queries, requisites_mail, schema, workflow
-from .web import (ApiError, XLSX_MIME, actor as _actor, as_bool, as_choice, as_date, as_int, as_money, as_text,
-                  digits, jsonify, party_kind, payload as _payload)
+from .web import (ApiError, XLSX_MIME, actor as _actor, as_bool, as_choice, as_date, as_doc_number, as_int,
+                  as_money, as_text, digits, jsonify, party_kind, payload as _payload)
 
 # Справочник → как его читать списком.
 _READERS = {
@@ -319,7 +319,7 @@ def register(api):
         saved = directory.upsert_contract(cursor, contract_id=row_id, fields={
             'counterparty_id': counterparty_id,
             'legal_entity_id': as_int(data.get('legal_entity_id'), 'legal_entity_id'),
-            'number': as_text(data.get('number'), 'Номер договора', required=True, limit=100),
+            'number': as_doc_number(data.get('number'), 'Номер договора', required=True),
             'signed_on': as_date(data.get('signed_on'), 'signed_on'),
             'starts_on': starts_on, 'ends_on': ends_on, 'status': status,
             'subject': as_text(data.get('subject'), 'Предмет', limit=2000),
@@ -406,7 +406,7 @@ def register(api):
         all_projects = as_bool(data.get('all_projects')) or not project_ids
         all_counterparties = as_bool(data.get('all_counterparties')) or not counterparty_ids
         return directory.upsert_limit(cursor, limit_id=row_id, fields={
-            'number': as_text(data.get('number'), 'Номер Приказа', limit=100),
+            'number': as_doc_number(data.get('number'), 'Номер Приказа'),
             'issued_on': issued_on, 'starts_on': starts_on, 'ends_on': ends_on, 'status': status,
             'replaces_role': workflow.ROLE_APPROVER, 'delegate_user_id': delegate_id,
             'amount_limit': as_money(data.get('amount_limit'), 'Лимит суммы'),

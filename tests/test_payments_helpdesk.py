@@ -160,7 +160,8 @@ class ActionTests(unittest.TestCase):
 
     def test_actions_of_the_stage(self):
         self.assertEqual(wf.ACTIONS[wf.KIND_IT], ('it_offers', 'it_stock', 'return'))
-        self.assertEqual(wf.ACTION_LABELS['it_offers'], 'Передать на утверждение')
+        # После Helpdesk IT заявка идёт в бухгалтерию — выбрать юр. лицо (разбор роликов 02.12.2026).
+        self.assertEqual(wf.ACTION_LABELS['it_offers'], 'Передать в бухгалтерию')
         self.assertEqual(wf.ACTION_LABELS['it_stock'], 'Выдать из наличия')
         self.assertTrue(wf.can_move(wf.KIND_IT, 'in_progress'))
         self.assertFalse(wf.can_move(wf.KIND_IT, 'offers'), 'итоговые колонки — только действием')
@@ -371,6 +372,9 @@ class ReportTests(unittest.TestCase):
         self.assertEqual((bought['state_label'], bought['total_amount']), ('Закрыта', Decimal('450000')))
 
 
+CONTRACT = {'number': '5', 'status': 'active', 'counterparty_id': 100, 'starts_on': None, 'ends_on': None}
+
+
 class _FlowBase(unittest.TestCase):
     """flow.act на подменённых запросах: заявка в памяти, подзадачи — списком."""
 
@@ -412,6 +416,10 @@ class _FlowBase(unittest.TestCase):
         directory.list_routes.return_value = []
         directory.list_legal_entities.return_value = [{'id': 2}]
         directory.get_settings.return_value = {}
+        # Договор №5 — с поставщиком 100, рекомендуемым по умолчанию (offers): счёт свыше 300 000 ₸ без
+        # договора на согласование не уходит (ТЗ Колкомбаевой, 03.12.2026).
+        directory.read_contract.side_effect = lambda cursor, contract_id: dict(
+            CONTRACT, id=contract_id) if contract_id else None
         self.queries, self.directory = queries, directory
         self.notify_initiator = mock.MagicMock()
         self.advance = mock.MagicMock(return_value=wf.KIND_APPROVAL)
@@ -436,10 +444,12 @@ class _FlowBase(unittest.TestCase):
 
 
 class OffersFlowTests(_FlowBase):
-    def fields(self, amount='450000'):
+    def fields(self, amount='450000', payment=None):
         rows = offers(amount, '470000', '455000')
+        # Договор IT-закупа выбирает Helpdesk IT вместе с поставщиком — по умолчанию №5 с рекомендуемым.
         return dict(items=items(amount), offers=rows, supplier_choice_reason='Дешевле и есть в Алматы',
-                    counterparty_id=rows[0]['counterparty_id'], comment='Модель — ThinkPad E14')
+                    counterparty_id=rows[0]['counterparty_id'], comment='Модель — ThinkPad E14',
+                    payment={'contract_id': 5} if payment is None else payment)
 
     def test_suppliers_prices_and_a_new_route(self):
         result = self.act('it_offers', **self.fields())
@@ -470,8 +480,45 @@ class OffersFlowTests(_FlowBase):
 
     def test_changed_supplier_drops_the_old_contract(self):
         self.row.update(counterparty_id=55, contract_id=9, counterparty_account_id=4)
-        self.act('it_offers', **self.fields())
+        self.act('it_offers', **self.fields('250000', payment={}))
         self.assertEqual((self.row['contract_id'], self.row['counterparty_account_id']), (None, None))
+
+    def test_invoice_over_the_threshold_without_a_contract_changes_nothing(self):
+        """ТЗ Колкомбаевой (с 03.12.2026 — до утверждения): счёт свыше 300 000 ₸ без действующего договора и
+        без «Без договора» на согласование не уходит — отказ Helpdesk IT, который выбирает договор."""
+        with self.assertRaises(flow.FlowError) as caught:
+            self.act('it_offers', **self.fields(payment={}))
+        self.assertEqual(caught.exception.code, 'PAYMENT_ACTION_INCOMPLETE')
+        self.assertIn('Договор не указан — до этого счёт не может быть отправлен на согласование',
+                      caught.exception.missing[-1])
+        self.queries.save_offers.assert_not_called()
+        self.queries.update_request_fields.assert_not_called()
+        # Договор прежнего поставщика к новому не относится — как и в самой записи (_it_offers).
+        self.row.update(counterparty_id=55, contract_id=9)
+        with self.assertRaises(flow.FlowError):
+            self.act('it_offers', **self.fields(payment={}))
+        # Поставщик прежний — его договор годится и без нового выбора.
+        self.row.update(counterparty_id=100, contract_id=9)
+        self.assertEqual(self.act('it_offers', **self.fields(payment={}))['next'], wf.KIND_APPROVAL)
+        self.assertEqual(self.row['contract_id'], 9)
+
+    def test_contract_of_another_supplier_or_not_in_force_is_no_contract(self):
+        for contract, words in (({'counterparty_id': 101}, 'заключён с другим контрагентом'),
+                                ({'status': 'terminated'}, 'имеет статус «Расторгнут»'),
+                                ({'ends_on': date(2026, 11, 1)}, 'просрочен: срок действия истёк 01.11.2026')):
+            with self.subTest(words):
+                self.directory.read_contract.side_effect = lambda cursor, contract_id, patch=contract: dict(
+                    CONTRACT, id=contract_id, **patch)
+                with self.assertRaises(flow.FlowError) as caught:
+                    self.act('it_offers', **self.fields())
+                self.assertIn(words, caught.exception.missing[-1])
+
+    def test_card_payment_needs_no_contract(self):
+        self.queries.role_member_ids.return_value = dict(self.queries.role_member_ids.return_value, finance={9})
+        payment = {'payment_method': 'card', 'card_recipient': 'supplier', 'card_holder_name': 'ИП Алсер',
+                   'card_id': 15, 'payment_purpose': 'Ноутбук'}
+        result = self.act('it_offers', **self.fields(payment=payment), card={'card_id': 15}, card_number_ok=True)
+        self.assertEqual(result['next'], wf.KIND_APPROVAL)
 
     def test_helpdesk_contract_choice_lands_after_the_reset(self):
         """Договор или «Без договора» Helpdesk IT выбирает вместе с оплатой счётом (10.11.2026): сброс при
@@ -481,7 +528,7 @@ class OffersFlowTests(_FlowBase):
         self.act('it_offers', **dict(self.fields(), payment={'payment_method': 'invoice', 'no_contract': True}))
         self.assertEqual((self.row['contract_id'], self.row['no_contract']), (None, True))
         self.row.update(counterparty_id=55, no_contract=True)
-        self.act('it_offers', **dict(self.fields(), payment={'payment_method': 'invoice'}))
+        self.act('it_offers', **dict(self.fields('250000'), payment={'payment_method': 'invoice'}))
         self.assertIs(self.row['no_contract'], False)
 
     def test_incomplete_offers_change_nothing(self):
@@ -516,13 +563,13 @@ class OffersFlowTests(_FlowBase):
         self.queries.role_member_ids.return_value = dict(self.queries.role_member_ids.return_value, finance={9})
         self.row.update(payment_method='card', card_recipient='supplier', counterparty_id=55, card_id=12,
                         card_holder_name='ИП Прежний', payment_purpose='Ноутбук')
-        self.act('it_offers', **self.fields())
+        self.act('it_offers', **self.fields(payment={}))
         self.queries.set_card_number.assert_called_once_with(mock.ANY, REQUEST_ID, '')
         self.assertIsNone(self.row['card_id'])
         # Карта сотрудника от смены поставщика не зависит.
         self.queries.set_card_number.reset_mock()
         self.row.update(card_recipient='employee', counterparty_id=55, card_id=12)
-        self.act('it_offers', **self.fields())
+        self.act('it_offers', **self.fields(payment={}))
         self.queries.set_card_number.assert_not_called()
         self.assertEqual(self.row['card_id'], 12)
 
@@ -546,7 +593,7 @@ class HelpdeskPaymentFlowTests(_FlowBase):
 
     def test_invoice_and_asset(self):
         self.act('it_offers', **self.fields(payment={'object_type': 'goods', 'accounting_category': 'asset',
-                                                     'payment_method': 'invoice'}))
+                                                     'payment_method': 'invoice', 'contract_id': 5}))
         self.assertEqual((self.row['object_type'], self.row['accounting_category'], self.row['payment_method']),
                          ('goods', 'asset', 'invoice'))
         route = self.route_kinds()
@@ -722,7 +769,8 @@ class WiringTests(unittest.TestCase):
                 mock.patch.object(routes.files, 'upload', side_effect=lambda gcs, **kw: order.append('upload') or ('b', 'p')):
             from io import BytesIO
             import json
-            payload = {'kind': 'it_review', 'action': 'it_offers', 'no_alternatives': True,
+            # Счёт 450 000 ₸ — выше порога: без «Без договора» Helpdesk IT его не передаст (03.12.2026).
+            payload = {'kind': 'it_review', 'action': 'it_offers', 'no_alternatives': True, 'no_contract': True,
                        'no_alternatives_reason': 'single_supplier',
                        'items': [{'name': 'Ноутбук', 'quantity': 1, 'unit_price': 450000}],
                        'offers': [{'counterparty_id': 100, 'amount': 450000, 'is_recommended': True}]}
@@ -851,7 +899,7 @@ class WiringTests(unittest.TestCase):
         client = self.acting()
         self.queries.list_attachments.side_effect = [[{'kind': 'invoice', 'subtask_kind': wf.KIND_IT}]] + [[] for _ in range(8)]
         self.directory.read_counterparty.side_effect = lambda cursor, cid: {'id': cid, 'name': 'Поставщик %s' % cid}
-        payload = {'kind': 'it_review', 'action': 'it_offers', 'no_alternatives': False,
+        payload = {'kind': 'it_review', 'action': 'it_offers', 'no_alternatives': False, 'no_contract': True,
                    'supplier_choice_reason': 'Дешевле и доставка завтра',
                    'items': [{'name': 'Ноутбук', 'quantity': 1, 'unit_price': 450000}],
                    'offers': [{'counterparty_id': 100, 'amount': 450000, 'is_recommended': True},

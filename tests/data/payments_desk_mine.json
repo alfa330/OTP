@@ -120,7 +120,7 @@
     {
       "amount": 25000,
       "approved_by_name": null,
-      "brief": null,
+      "brief": "Подтвердите, что услуга оказана, и укажите дату. Приложите акт выполненных работ (АВР) или чек, если они уже есть.",
       "can_act": false,
       "card_holder_name": null,
       "card_mask": "•••• 4242",

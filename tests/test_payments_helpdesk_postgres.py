@@ -3,7 +3,7 @@
 
 IT-закуп через Helpdesk IT (просьба владельца 04.11.2026). В tests/test_payments_helpdesk.py
 запросы подменены и видно только, что они НАПИСАНЫ. Что они ЗНАЧАТ — какой маршрут строит
-отправка IT-заявки, у кого она на столе и на доске, что пишут «Передать на утверждение» и
+отправка IT-заявки, у кого она на столе и на доске, что пишут «Передать в бухгалтерию» и
 «Выдать из наличия», что остаётся пройденным после пересборки маршрута, — исполняется здесь,
 на настоящей схеме раздела (payments.schema) и через тот же ход заявки (payments.flow), что
 у ручек.
@@ -125,11 +125,15 @@ def seed(cur):
     for name in ('Sulpak', 'Technodom', 'Alser'):
         cur.execute("INSERT INTO payment_counterparties (name) VALUES (%s) RETURNING id", (name,))
         suppliers.append(cur.fetchone()[0])
+    cur.execute("INSERT INTO payment_contracts (counterparty_id, number, status) VALUES (%s, 'Д-3', 'active') "
+                "RETURNING id", (suppliers[0],))
+    contract = cur.fetchone()[0]
     directory.upsert_limit(cur, fields={
         'number': '7', 'issued_on': '2026-09-01', 'starts_on': '2026-09-01', 'status': 'active',
         'replaces_role': 'founder', 'delegate_user_id': APPROVER, 'amount_limit': Decimal('500000'),
         'all_projects': True, 'all_counterparties': True}, project_ids=[], counterparty_ids=[])
-    return {'it': it_category, 'plain': plain_category, 'entity': entity, 'suppliers': suppliers}
+    return {'it': it_category, 'plain': plain_category, 'entity': entity, 'suppliers': suppliers,
+            'contract': contract}
 
 
 def it_request(cur, ids, *, category=None, prices=('0',)):
@@ -156,6 +160,12 @@ def act(cur, rid, kind, action, who, files=(), **fields):
 # Счёт поставщика у IT-закупа с оплатой счётом прикладывает Helpdesk IT вместе с поставщиками
 # (владелец 13.11.2026, ecb35447): файл — видом вложения, номер и дата — полями.
 INVOICE = {'files': ('invoice',), 'invoice_number': 'СЧ-17', 'invoice_date': '2026-11-10'}
+
+
+def invoice(ids):
+    """Счёт и договор с Sulpak: счёт свыше 300 000 ₸ без действующего договора на согласование не уходит
+    (ТЗ Колкомбаевой, 03.12.2026), а договор с подобранным поставщиком выбирает Helpdesk IT."""
+    return dict(INVOICE, payment={'contract_id': ids['contract']})
 
 
 def offers_fields(ids, *amounts, recommended=0):
@@ -197,7 +207,7 @@ def test_it_purchase_goes_manager_helpdesk_approver(db):
 
         fields = dict(offers_fields(ids, '450000', '470000', '455000'), comment='Модель — ThinkPad E14',
                       items=[{'name': 'Ноутбук Lenovo ThinkPad E14', 'quantity': Decimal('1'), 'unit': 'шт',
-                              'unit_price': Decimal('450000')}], **INVOICE)
+                              'unit_price': Decimal('450000')}], **invoice(ids))
         result = act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK, **fields)
         assert len(result['offer_ids']) == 3
         request = queries.read_request(cur, rid)
@@ -325,7 +335,7 @@ def test_company_clarified_after_helpdesk_keeps_its_check(db):
         act(cur, rid, workflow.KIND_MANAGER, 'approve', MANAGER)
         act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK,
             items=[{'name': 'Ноутбук', 'quantity': Decimal('1'), 'unit': 'шт', 'unit_price': Decimal('450000')}],
-            **offers_fields(ids, '450000', '470000', '455000'), **INVOICE)
+            **offers_fields(ids, '450000', '470000', '455000'), **invoice(ids))
         assert state(cur, rid)['entity_clarify'] == 'open'
         act(cur, rid, workflow.KIND_ENTITY, 'set_entity', ACCOUNTANT, legal_entity_id=ids['entity'])
         steps = {item['kind']: item for item in queries.list_subtasks(cur, rid)}
@@ -348,7 +358,7 @@ def test_helpdesk_role_emptied_after_the_check_blocks_nothing(db):
         act(cur, rid, workflow.KIND_MANAGER, 'approve', MANAGER)
         act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK,
             items=[{'name': 'Ноутбук', 'quantity': Decimal('1'), 'unit': 'шт', 'unit_price': Decimal('450000')}],
-            **offers_fields(ids, '450000', '470000', '455000'), **INVOICE)
+            **offers_fields(ids, '450000', '470000', '455000'), **invoice(ids))
         assert queries.role_backlog(cur, 'asset_keeper') == 0, 'по пройденному этапу роль убрать можно'
         queries.remove_role_member(cur, 'asset_keeper', HELPDESK)
         queries.remove_role_member(cur, 'asset_keeper', KEEPER)
@@ -369,7 +379,7 @@ def test_step_given_to_someone_outside_the_emptied_role(db):
         queries.remove_role_member(cur, 'asset_keeper', KEEPER)
         act(cur, rid, workflow.KIND_IT, 'it_offers', ACCOUNTANT,
             items=[{'name': 'Ноутбук', 'quantity': Decimal('1'), 'unit': 'шт', 'unit_price': Decimal('450000')}],
-            **offers_fields(ids, '450000', '470000', '455000'), **INVOICE)
+            **offers_fields(ids, '450000', '470000', '455000'), **invoice(ids))
         steps = {item['kind']: item for item in queries.list_subtasks(cur, rid)}
         assert (steps['it_review']['state'], steps['it_review']['done_by']) == ('done', ACCOUNTANT)
         # Дальше — согласование с бухгалтерией (16.11.2026), потом утверждение.
@@ -403,9 +413,56 @@ def test_price_over_the_limit_goes_to_the_whole_role(db):
         act(cur, rid, workflow.KIND_MANAGER, 'approve', MANAGER)
         act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK,
             items=[{'name': 'Сервер', 'quantity': Decimal('1'), 'unit': 'шт', 'unit_price': Decimal('900000')}],
-            **offers_fields(ids, '900000', '950000', '990000'), **INVOICE)
+            **offers_fields(ids, '900000', '950000', '990000'), **invoice(ids))
         assert queries.read_subtask(cur, rid, workflow.KIND_APPROVAL)['assignee_id'] is None
         assert queries.read_request(cur, rid)['route_basis']['source'] == 'role'
+
+
+def test_helpdesk_cannot_pass_an_invoice_over_the_threshold_without_a_contract(db):
+    """ТЗ Колкомбаевой (с 03.12.2026 — до утверждения): счёт свыше 300 000 ₸ без действующего договора и без
+    «Без договора» на согласование не уходит. Договор IT-закупа выбирает Helpdesk IT — отказ ему, в его этапе,
+    и из его выбора ничего не записано."""
+    with db.cursor() as cur:
+        ids = seed(cur)
+        rid = it_request(cur, ids)
+        flow.submit(cur, rid, person(cur, INITIATOR), outbox=[], base_url=None)
+        act(cur, rid, workflow.KIND_MANAGER, 'approve', MANAGER)
+        laptop = [{'name': 'Ноутбук', 'quantity': Decimal('1'), 'unit': 'шт', 'unit_price': Decimal('450000')}]
+        with pytest.raises(flow.FlowError) as bare:
+            act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK, items=laptop,
+                **offers_fields(ids, '450000', '470000', '455000'), **INVOICE)
+        assert bare.value.code == 'PAYMENT_ACTION_INCOMPLETE'
+        text = bare.value.missing[-1]
+        assert text.startswith('Сумма счёта ') and text.endswith(workflow.CONTRACT_FIX)
+        assert 'Договор не указан — до этого счёт не может быть отправлен на согласование' in text
+        assert state(cur, rid)['it_review'] == 'open' and queries.list_offers(cur, rid) == []
+        assert queries.read_request(cur, rid)['amount'] == Decimal('0.00'), 'цены Helpdesk IT не записаны'
+        # Договор с другим поставщиком — не договор: рекомендован Technodom, а договор — с Sulpak.
+        with pytest.raises(flow.FlowError) as other:
+            act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK, items=laptop,
+                **offers_fields(ids, '450000', '470000', '455000', recommended=1), **invoice(ids))
+        assert 'Договор №Д-3 заключён с другим контрагентом' in other.value.missing[-1]
+        # «Без договора» пропускает — дальше бухгалтерия, как обычно.
+        act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK, items=laptop,
+            **offers_fields(ids, '450000', '470000', '455000'), **dict(INVOICE, payment={'no_contract': True}))
+        assert state(cur, rid)['entity_clarify'] == 'open'
+        assert queries.read_request(cur, rid)['no_contract'] is True
+
+
+def test_helpdesk_invoice_at_the_threshold_needs_no_contract(db):
+    """Договор нужен строго свыше 300 000 ₸: ровно 300 000 ₸ уходит дальше и без него."""
+    with db.cursor() as cur:
+        ids = seed(cur)
+        rid = it_request(cur, ids)
+        flow.submit(cur, rid, person(cur, INITIATOR), outbox=[], base_url=None)
+        act(cur, rid, workflow.KIND_MANAGER, 'approve', MANAGER)
+        act(cur, rid, workflow.KIND_IT, 'it_offers', HELPDESK,
+            items=[{'name': 'Ноутбук', 'quantity': Decimal('2'), 'unit': 'шт', 'unit_price': Decimal('150000')}],
+            **offers_fields(ids, '300000', '310000', '320000'), **INVOICE)
+        assert state(cur, rid)['entity_clarify'] == 'open'
+        request = queries.read_request(cur, rid)
+        assert (request['amount'], request['contract_id'], request['no_contract']) == (
+            Decimal('300000.00'), None, False)
 
 
 def test_issued_from_stock_closes_without_purchase(db):

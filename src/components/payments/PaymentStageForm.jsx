@@ -11,7 +11,7 @@ import {
     ACCOUNTING_CATEGORY_OPTIONS, ALTERNATIVES_OPTIONS, ASSET_STATUS_META, CARD_RECIPIENT_LABELS, CONTRACT_THRESHOLD,
     DOCS_STATUS_META, HINTS, NO_CONTRACT, NO_CONTRACT_LABEL, OBJECT_TYPE_OPTIONS, PAYMENT_METHOD_OPTIONS, STOCK_OPTIONS, VAT_OPTIONS, cardDigits, fileKindOptions, fmtDate, fmtMoney,
     PAYMENT_ORDER_OPTIONS, POWER_OF_ATTORNEY_OPTIONS, TRANSFER_PROOF_OPTIONS, proofsAsked, stageDeadlineLabel,
-    helpdeskIssues, isBlankItem, isBlankOffer, issueKeys, issueSentence, issuesByKey, itemQuantity, itemsTotal, parseAmount,
+    closingDocsWords, contractIssueFor, helpdeskIssues, helpdeskPassLabel, isBlankItem, numbered, isBlankOffer, issueKeys, issueSentence, issuesByKey, itemQuantity, itemsTotal, parseAmount,
     pricedByOffer, quantityText, recommendedOffer, stageAtFinal, stageTaken, todayISO, vatLabel,
     contractChoice, contractPick, supplierKeyOf, taxText,
 } from './paymentsMeta';
@@ -193,7 +193,7 @@ const ReasonPanel = ({ mode, busy, reasons = [], onSubmit, onCancel }) => {
 const STOCK_SEARCH_MS = 300;
 // Порядок полей сверху вниз — по нему стрелки «Не хватает» ходят от поля к полю.
 const HELPDESK_FIELDS = ['in_stock', 'stock_ids', 'no_alternatives_reason', 'no_alternatives_comment', 'offers',
-    'supplier_choice_reason', 'items', 'object_type', 'accounting_category', 'payment_method', 'invoice_file',
+    'supplier_choice_reason', 'items', 'object_type', 'accounting_category', 'payment_method', 'contract_id', 'invoice_file',
     'invoice_number', 'invoice_date', 'card_recipient',
     'card_holder_user_id', 'card_holder_name', 'card_number', 'payment_purpose'];
 
@@ -298,18 +298,6 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
         enabled: inStock === false && draft.payment_method === 'card', apiBaseUrl, headers,
         recipient: draft.card_recipient, userId: draft.card_holder_user_id, counterpartyId: recommended?.counterparty_id,
     });
-    // Проверка видит то же, что на экране и уйдёт на сервер: при «альтернатив нет» — один вариант.
-    const issues = helpdeskIssues({ ...draft, offers: offersShown, stock_ids: chosen.map((item) => item.id) },
-        { minSuppliers, inStock, hasCard: cardKept, hasInvoice: savedInvoice || invoiceFiles.length > 0 });
-    const byKey = issuesByKey(issues);
-    const keys = issueKeys(issues, HELPDESK_FIELDS);
-    const nav = useIssueNav(formRef, keys);
-    const issueOf = (key) => (reveal && byKey[key] ? issueSentence(byKey[key].map((item) => item.text)) : '');
-    const attempt = (run) => (event) => {
-        if (busy) return;
-        if (issues.length) { setMode(null); setReveal(true); nav.first({ focus: fromKeyboard(event) }); return; }
-        run();
-    };
     // Первый выбор — и карточка на доске Helpdesk IT встаёт в «В работе»: отдельной кнопки нет.
     const take = () => { if (subtask.status === 'new') onTake?.(); };
     const pick = (value) => {
@@ -345,13 +333,31 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
         .filter((item) => supplierId && item.counterparty_id === supplierId)
         .map((item) => ({
             value: item.id,
-            label: `№${item.number}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}${item.status !== 'active' ? ' · недействующий' : ''}`,
+            label: `${numbered(item.number)}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}${item.status !== 'active' ? ' · недействующий' : ''}`,
         })), [dictionaries, supplierId]);
     // Сменили рекомендуемого поставщика — «Без договора», выбранное при прежнем, не действует.
     const supplierKey = supplierKeyOf(recommended);
     const { contractId, noContract } = contractChoice(draft, contractOptions, supplierKey);
     const threshold = meta?.contract_threshold || CONTRACT_THRESHOLD;
-    const contractNeeded = draft.payment_method === 'invoice' && Math.max(total, price) > threshold && !contractId && !noContract;
+    /* Счёт свыше порога без действующего договора и без «Без договора» на согласование не уходит (ТЗ
+       Колкомбаевой, 03.12.2026): договор с подобранным поставщиком — выбор Helpdesk IT, поле красное у него. */
+    const contractMissing = draft.payment_method === 'invoice' ? contractIssueFor({
+        amount: Math.max(total, price), threshold, contractId, noContract,
+        contract: contractId ? (dictionaries?.contracts || []).find((item) => item.id === contractId) || null : null,
+        onDate: draft.invoice_date || todayISO(),
+    }) : '';
+    // Проверка видит то же, что на экране и уйдёт на сервер: при «альтернатив нет» — один вариант.
+    const issues = helpdeskIssues({ ...draft, offers: offersShown, stock_ids: chosen.map((item) => item.id) },
+        { minSuppliers, inStock, hasCard: cardKept, hasInvoice: savedInvoice || invoiceFiles.length > 0, contractMissing });
+    const byKey = issuesByKey(issues);
+    const keys = issueKeys(issues, HELPDESK_FIELDS);
+    const nav = useIssueNav(formRef, keys);
+    const issueOf = (key) => (reveal && byKey[key] ? issueSentence(byKey[key].map((item) => item.text)) : '');
+    const attempt = (run) => (event) => {
+        if (busy) return;
+        if (issues.length) { setMode(null); setReveal(true); nav.first({ focus: fromKeyboard(event) }); return; }
+        run();
+    };
     // Позиция одна, а сумма с поставщиком не сходится — цену можно поставить одной кнопкой.
     const priced = recommended && price > 0 && Math.round(total * 100) !== Math.round(price * 100)
         ? pricedByOffer(draft.items, price) : null;
@@ -573,7 +579,8 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
                         {draft.payment_method === 'invoice' && (
                             <>
                                 <div className="grid gap-3 sm:grid-cols-2">
-                                    <Field label="Договор" required={Math.max(total, price) > threshold} hint={HINTS.helpdeskContract}>
+                                    <Field label="Договор" required={Math.max(total, price) > threshold} hint={HINTS.helpdeskContract}
+                                        anchor="contract_id" issue={issueOf('contract_id')}>
                                         <FormSelect
                                             value={noContract ? NO_CONTRACT : contractId}
                                             onChange={(value) => setDraft((prev) => ({ ...prev, ...contractPick(value, supplierKey) }))}
@@ -583,12 +590,6 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
                                         />
                                     </Field>
                                 </div>
-                                {/* Строка, а не плашка: выбрали — уходит, окно почти не сдвигается (разбор 10.11.2026). */}
-                                {contractNeeded && (
-                                    <div className="px-1 text-[12.5px] text-amber-700">
-                                        Сумма выше {fmtMoney(threshold)}: выберите договор или «{NO_CONTRACT_LABEL}», иначе после утверждения заявка вернётся инициатору.
-                                    </div>
-                                )}
                                 {/* Счёт поставщика — от Helpdesk IT (владелец 13.11.2026): инициатор IT-закупа с поставщиком не работает. */}
                                 <div className="grid gap-3 sm:grid-cols-3">
                                     <Field as="div" label="Счёт поставщика" required optionalMark={false} anchor="invoice_file" issue={issueOf('invoice_file')}>
@@ -643,7 +644,7 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
                         onChange={(value) => set('comment', value)}
                         // Выдают из наличия — без отмеченной вещи на складе словами о выдаче не обойтись.
                         optional={!inStock}
-                        placeholder={inStock ? 'Что выдаёте и где сотрудник может забрать' : 'Что важно знать утверждающему (необязательно)'}
+                        placeholder={inStock ? 'Что выдаёте и где сотрудник может забрать' : 'Что важно знать бухгалтерии и утверждающему (необязательно)'}
                     />
                 )}
                 <div className="flex flex-wrap items-center gap-2">
@@ -654,7 +655,7 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
                     )}
                     {inStock === false && (
                         <button type="button" className={iosBtnPrimary} disabled={busy} onClick={attempt(passOffers)}>
-                            {busy && <Loader2 size={14} className="animate-spin" />} Передать на утверждение
+                            {busy && <Loader2 size={14} className="animate-spin" />} {helpdeskPassLabel(data.subtasks)}
                         </button>
                     )}
                     <button type="button" className={iosBtnSecondary} disabled={busy} onClick={() => { setMode((prev) => (prev === 'return' ? null : 'return')); setReveal(false); }}>
@@ -680,7 +681,7 @@ const HelpdeskStage = ({ data, subtask, dictionaries, users, meta, apiBaseUrl, h
    у бухгалтерии, а у инициатора — своя задача со сроком (на рабочем столе — «Приложите закрывающие
    документы»). Файл ложится в «Документы» заявки, и статус сам становится «Скан получен» — тогда
    задача гаснет. Заявку могли закрыть раньше документов — задача та же. */
-const DOCS_UPLOAD_KINDS = fileKindOptions('closing_docs').filter((option) => option.value !== 'other');
+const docsUploadKinds = (objectType) => fileKindOptions('closing_docs', objectType).filter((option) => option.value !== 'other');
 
 export const DocsUploadTask = ({ data, busy, onAttach }) => {
     const request = data.request;
@@ -689,6 +690,7 @@ export const DocsUploadTask = ({ data, busy, onAttach }) => {
     const due = data.stage_deadline?.kind === 'closing_docs' ? data.stage_deadline : null;
     // Срок — словами в первой строке; красная метка — только когда он прошёл (иначе это та же дата второй раз).
     const overdue = Boolean(due?.due_on) && Number(due.days_left) < 0;
+    const docs = closingDocsWords(request.object_type);
     const send = async () => {
         if (busy) return;
         if (!files.length) { setReveal(true); return; }
@@ -698,12 +700,12 @@ export const DocsUploadTask = ({ data, busy, onAttach }) => {
         <div data-stage-form="docs_upload" className="space-y-3 rounded-2xl bg-white p-3.5 ring-1 ring-blue-100">
             <div className="text-[12.5px] text-slate-600">
                 {request.docs_tail ? 'Заявка закрыта, а закрывающие документы бухгалтерия ещё ждёт. ' : ''}
-                Приложите накладную, акт или чек{due?.due_on && !overdue ? ` — до ${fmtDate(due.due_on)}` : ''}. Оригиналы передайте в бухгалтерию.
+                Приложите {docs.ask}{due?.due_on && !overdue ? ` — до ${fmtDate(due.due_on)}` : ''}. Оригиналы передайте в бухгалтерию.
             </div>
             {overdue && <div><TonePill tone="overdue">{stageDeadlineLabel(due)}</TonePill></div>}
             <Field as="div" label="Закрывающие документы" required optionalMark={false} anchor="files"
-                issue={reveal && !files.length ? 'приложите накладную, акт или чек' : ''}>
-                <FilePicker files={files} onChange={setFiles} kinds={DOCS_UPLOAD_KINDS} label="Приложить документ" />
+                issue={reveal && !files.length ? `приложите ${docs.ask}` : ''}>
+                <FilePicker files={files} onChange={setFiles} kinds={docsUploadKinds(request.object_type)} label="Приложить документ" />
             </Field>
             <button type="button" className={iosBtnPrimary} disabled={busy} onClick={send}>
                 {busy && <Loader2 size={14} className="animate-spin" />} Отправить в бухгалтерию
@@ -866,7 +868,7 @@ const PaymentStageForm = ({
                     <Row label="Компания-плательщик">{[request.legal_entity_name, data.legal_entity?.bin && `БИН ${data.legal_entity.bin}`].filter(Boolean).join(' · ') || '—'}</Row>
                     <Row label="Назначение платежа">{request.payment_purpose}</Row>
                     <Row label="Счёт">{request.invoice_required === false ? 'не нужен — оплата по договору'
-                        : (request.invoice_number ? `№${request.invoice_number}${request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}` : 'ответственный приложит перед оплатой')}</Row>
+                        : (request.invoice_number ? `${numbered(request.invoice_number)}${request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}` : 'ответственный приложит перед оплатой')}</Row>
                 </div>
                 <ChecksPanel checks={(data.checks || []).filter((item) => item.code !== 'contract' && item.code !== 'limit')} onOpenRequest={onOpenRequest} />
                 {mode !== 'return' && <Comment value={comment} onChange={setComment} placeholder="Комментарий (необязательно)" />}
@@ -1009,7 +1011,7 @@ const PaymentStageForm = ({
                     <Row label="Счёт">
                         {/* Регулярный платёж «без счёта» (17.11.2026, п. 1) — платят по договору. */}
                         {request.invoice_required === false && !request.invoice_number ? 'не нужен — оплата по договору' : (
-                            <>{request.invoice_number ? `№${request.invoice_number}` : '—'}{request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}</>
+                            <>{request.invoice_number ? numbered(request.invoice_number) : '—'}{request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}</>
                         )}
                     </Row>
                     {/* П. 8: договор. «Без договора» — выбор инициатора (10.11.2026): счёт с ним приходит
@@ -1164,8 +1166,8 @@ const PaymentStageForm = ({
                         </Field>
                     )}
                 </div>
-                <Field as="div" label="Закрывающие документы" hint="Накладная, акт или чек — если уже на руках. Можно приложить и позже: бухгалтерия будет ждать.">
-                    <FilePicker files={files} onChange={setFiles} kinds={fileKindOptions('receiving')} label="Приложить документ" />
+                <Field as="div" label="Закрывающие документы" hint={`${closingDocsWords(request.object_type).list} — если уже на руках. Можно приложить и позже: бухгалтерия будет ждать.`}>
+                    <FilePicker files={files} onChange={setFiles} kinds={fileKindOptions('receiving', request.object_type)} label="Приложить документ" />
                 </Field>
                 <Comment value={comment} onChange={setComment} placeholder="Комментарий (необязательно)" />
                 <button type="button" className={iosBtnPrimary} disabled={busy} onClick={attempt(() => act('confirm', received))}>
@@ -1231,7 +1233,7 @@ const PaymentStageForm = ({
                 )}
                 <Field as="div" label="Добавить скан" hint="Если скан или оригинал пришёл к вам, а не через инициатора, — приложите его сами." anchor="files" issue={issueOf('files')}>
                     {/* Скан выбран, но не загружен — красной рамкой обведена «Загрузить», а не выбор файла. */}
-                    <FilePicker files={files} onChange={setFiles} kinds={fileKindOptions('closing_docs')} label="Приложить документ" invalid={files.length > 0 ? false : undefined} />
+                    <FilePicker files={files} onChange={setFiles} kinds={fileKindOptions('closing_docs', request.object_type)} label="Приложить документ" invalid={files.length > 0 ? false : undefined} />
                     {files.length > 0 && (
                         <button type="button" className={`${iosBtnSecondary} mt-2${issueOf('files') ? ` ${INVALID_RING}` : ''}`} disabled={busy} onClick={async () => { if (await onAttach(files)) setFiles([]); }}>
                             {busy && <Loader2 size={14} className="animate-spin" />} Загрузить

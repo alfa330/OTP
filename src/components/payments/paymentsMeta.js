@@ -248,8 +248,20 @@ export const FILE_KINDS = {
 };
 /* Закрывающие документы — те же виды, что у сервера (workflow.CLOSING_DOC_KINDS): по ним ставится «скан получен». */
 export const CLOSING_DOC_KINDS = ['act', 'waybill', 'receipt'];
-export const fileKindOptions = (place) => (FILE_KINDS[place] || Object.keys(ATTACHMENT_LABELS))
-    .map((value) => ({ value, label: ATTACHMENT_LABELS[value] || value }));
+/* Документы получения и закрывающие: первым — тот, что подходит заявке (он же выбран в FilePicker по
+   умолчанию): у услуги — акт (АВР), у товара — накладная. Разбор роликов 02.12.2026: у услуги по
+   умолчанию стояла «Накладная». */
+const DOC_FIRST = { service: 'act', goods: 'waybill' };
+export const fileKindOptions = (place, objectType = null) => {
+    let kinds = FILE_KINDS[place] || Object.keys(ATTACHMENT_LABELS);
+    const first = (place === 'receiving' || place === 'closing_docs') ? DOC_FIRST[objectType] : null;
+    if (first && kinds.includes(first)) kinds = [first, ...kinds.filter((kind) => kind !== first)];
+    return kinds.map((value) => ({ value, label: ATTACHMENT_LABELS[value] || value }));
+};
+/* Какие закрывающие документы просить словами: у услуги накладной нет. */
+export const closingDocsWords = (objectType) => (objectType === 'service'
+    ? { ask: 'акт (АВР) или чек', list: 'Акт (АВР) или чек' }
+    : { ask: 'накладную, акт или чек', list: 'Накладная, акт или чек' });
 
 export const CONTRACT_STATUS_META = {
     active: { label: 'Действующий', tone: 'done' },
@@ -509,7 +521,7 @@ export const HINTS = {
     itStock: {
         intro: 'Есть ли нужное у вас в наличии — среди имущества «На складе».',
         options: [
-            ['Нет', 'подходящего нет: приложите варианты поставщиков, цены и способ оплаты — заявка уйдёт на утверждение'],
+            ['Нет', 'подходящего нет: приложите варианты поставщиков, цены и способ оплаты — заявка уйдёт в бухгалтерию, затем на утверждение'],
             ['Есть', 'отметьте вещь на складе (или опишите в комментарии) и выдайте — заявка закроется без закупа и оплаты'],
         ],
     },
@@ -650,7 +662,7 @@ export const HINTS = {
         intro: 'Кто заводит заявку по этому платежу.',
         options: [
             ['Создавать самому', 'раздел заводит заявку в начале периода и сразу отправляет на согласование; счёт ответственный приложит перед оплатой'],
-            ['Только вручную', 'заявку заводит человек: «Создать заявку» → «Регулярный платёж»'],
+            ['Только вручную', 'заявку заводит человек: «Создать заявку» → «Оплата по действующему/регулярному обязательству»'],
         ],
     },
     templateLimit: { intro: 'До какой суммы заявка по этому платежу уходит его согласующему. Больше — идёт по общим лимитам и маршрутам.' },
@@ -740,11 +752,82 @@ export const CONTRACT_THRESHOLD = 300000;
 export const NO_CONTRACT = 'none';
 export const NO_CONTRACT_LABEL = 'Без договора';
 
+/* Номер документа без знака «№» впереди: подпись ставит его сама («Договор №…»), а люди вписывают
+   номер вместе со знаком — выходило «№№12» (разбор роликов 02.12.2026). Как сервер: workflow.plain_number. */
+const NUMBER_SIGN = /^(?:\s*(?:№|#|N[°º])\s*)+/;
+export const plainNumber = (value) => String(value ?? '').trim().replace(NUMBER_SIGN, '').trim();
+/* «№12» из «12», «№12» и «№ 12»; пустой номер — «№—». */
+export const numbered = (value) => `№${plainNumber(value) || '—'}`;
+
+/* Договор до согласования (ТЗ Колкомбаевой, 03.12.2026): счёт свыше порога без действующего договора и
+   без «Без договора» на согласование не уходит — ни утверждающему, ни бухгалтерии. Сервер проверяет то же
+   (flow.approval_contract_stop) — пока согласование впереди или ждёт ответа инициатора. */
+export const approvalAhead = (request, subtasks = []) => {
+    if (!request?.submitted_at) return true;
+    const approval = (subtasks || []).find((item) => item.kind === 'approval');
+    return Boolean(approval && ['pending', 'waiting'].includes(approval.state));
+};
+
+/* Что не так с выбранным договором на дату счёта — как workflow.contract_gate: недействующий, истёк,
+   ещё не вступил в силу. '' — годится; нет договора — тоже '' (это отдельный пункт «выберите договор»). */
+export const contractProblem = (contract, onDate = todayISO()) => {
+    if (!contract) return '';
+    const number = numbered(contract.number);
+    if (contract.status && contract.status !== 'active') return `договор ${number} недействующий`;
+    const day = String(onDate || todayISO()).slice(0, 10);
+    const ends = String(contract.ends_on || '').slice(0, 10);
+    const starts = String(contract.starts_on || '').slice(0, 10);
+    if (ends && ends < day) return `срок договора ${number} истёк ${fmtDate(ends)}`;
+    if (starts && starts > day) return `договор ${number} вступает в силу только ${fmtDate(starts)}`;
+    return '';
+};
+
+/* Пункт «Договор» у счёта свыше порога (новый закуп, IT-закуп, этап Helpdesk IT): '' — всё в порядке,
+   иначе — что исправить. Договор не найден в справочнике формы — проверит сервер. */
+export const contractIssueFor = ({ amount, threshold = CONTRACT_THRESHOLD, contract = null, contractId = null,
+    noContract = false, onDate } = {}) => {
+    if (!(parseAmount(amount) > (threshold || CONTRACT_THRESHOLD))) return '';
+    if (!contractId) return noContract ? '' : CONTRACT_ISSUE;
+    const problem = contractProblem(contract, onDate);
+    return problem ? `${problem} — выберите действующий договор или «${NO_CONTRACT_LABEL}»` : '';
+};
+
+/* То же у регулярного платежа: договор задаёт справочник, исправляет его администратор раздела. */
+export const templateContractIssue = ({ amount, threshold = CONTRACT_THRESHOLD, template = null, contract = null, onDate } = {}) => {
+    if (!template || !(parseAmount(amount) > (threshold || CONTRACT_THRESHOLD))) return '';
+    if (!template.contract_id) {
+        return template.no_contract ? '' : 'в справочнике у платежа не указан договор или «Без договора» — попросите администратора дополнить';
+    }
+    const problem = contractProblem(contract, onDate);
+    return problem
+        ? `в справочнике у платежа ${problem} — попросите администратора указать действующий договор или «${NO_CONTRACT_LABEL}»`
+        : '';
+};
+
+/* Куда уходит IT-закуп после Helpdesk IT (разбор роликов 02.12.2026: кнопка звала «на утверждение», а
+   заявка шла в бухгалтерию — выбрать юр. лицо). Следующий этап — первый не начатый после проверки. */
+export const helpdeskNext = (subtasks = []) => {
+    const check = (subtasks || []).find((item) => item.kind === 'it_review');
+    const after = (subtasks || [])
+        .filter((item) => item.state === 'pending' && item.kind !== 'it_review'
+            && (!check || Number(item.position) > Number(check.position)))
+        .sort((a, b) => Number(a.position) - Number(b.position))[0];
+    return after?.kind || null;
+};
+const HELPDESK_PASS = {
+    entity_clarify: { button: 'Передать в бухгалтерию', done: 'Передано в бухгалтерию: она выберет юр. лицо' },
+    approval: { button: 'Передать на утверждение', done: 'Передано на утверждение' },
+};
+export const helpdeskPassLabel = (subtasks) => HELPDESK_PASS[helpdeskNext(subtasks)]?.button || 'Передать дальше';
+/* Тост после «Передать…»: `next` — этап, который открыл сервер (ответ act). */
+export const helpdeskPassedText = (next) => HELPDESK_PASS[next]?.done
+    || (next === 'initiation' ? 'Заявка вернулась инициатору' : 'Передано дальше');
+
 /* Договор заявки для карточки и окна бухгалтера: номер, «Без договора» или ничего.
    `marked` — пометка «счёт больше порога» у «Без договора»: её видят утвердитель и бухгалтер. */
 export const contractSummary = (request, threshold = CONTRACT_THRESHOLD) => {
     const over = parseAmount(request?.amount) > (threshold || CONTRACT_THRESHOLD);
-    if (request?.contract_number) return { text: `№${request.contract_number}`, chosen: true, over, marked: false };
+    if (request?.contract_number) return { text: numbered(request.contract_number), chosen: true, over, marked: false };
     if (request?.no_contract) return { text: NO_CONTRACT_LABEL, chosen: true, over, marked: over };
     return { text: '', chosen: false, over, marked: false };
 };
@@ -1411,6 +1494,41 @@ export const boardHidden = (columns, layout, scrollLeft, areaWidth) => {
 export const boardPageStep = (layout) => (
     Math.max(1, (layout.visible || 1) - 1) * (layout.width + BOARD_COLUMN_GAP));
 
+/* Куда листать доску меткой у края (BoardMore) — scrollLeft. Разбор роликов 02.12.2026: метка «‹ 2»
+   закрывала заголовок первой целой колонки — листание ставило её вплотную к краю, ровно под метку.
+   Теперь под меткой у края всегда выглядывающая колонка, а не целая:
+   — у начала и у конца доски — как в раскладке: выглядывает треть колонки (BOARD_COLUMN_PEEK);
+   — в середине, где колонки скрыты с обеих сторон, целые колонки стоят по центру, а соседние
+     выглядывают по краям не уже BOARD_EDGE_ZONE — места хватает и метке «ещё N».
+   Последняя виденная колонка остаётся на экране — взгляд не теряет место; если её уже показывает
+   конец (или начало) доски — листаем сразу туда. Каждое нажатие сдвигает хотя бы на колонку. */
+export const BOARD_EDGE_ZONE = 72;
+export const boardPageTarget = (scrollLeft, layout, direction, count, areaWidth) => {
+    const area = Math.max(0, Math.floor(Number(areaWidth) || 0));
+    const total = Math.max(0, Math.trunc(Number(count) || 0));
+    const width = Number(layout?.width) || BOARD_COLUMN_MIN;
+    const step = width + BOARD_COLUMN_GAP;
+    const max = Math.max(0, total * width + Math.max(0, total - 1) * BOARD_COLUMN_GAP - area);
+    if (layout?.fits || !total || !area || max <= 0) return 0;
+    const from = Math.min(max, Math.max(0, Number(scrollLeft) || 0));
+    // Целые колонки при прокрутке x (пара пикселей — округление, как в boardHidden).
+    const firstFull = (x) => Math.min(total - 1, Math.max(0, Math.ceil((x - 2) / step)));
+    const lastFull = (x) => Math.min(total - 1, Math.max(0, Math.floor((x + area + 2 - width) / step)));
+    // Середина: сколько целых колонок встаёт с выглядывающими соседями по обоим краям и где первая.
+    const inner = Math.max(1, Math.floor((area - 2 * BOARD_EDGE_ZONE - BOARD_COLUMN_GAP) / step));
+    const offset = (area - (inner * width + (inner - 1) * BOARD_COLUMN_GAP)) / 2;
+    let first;
+    if (direction > 0) {
+        first = Math.max(lastFull(from), firstFull(from) + 1);
+        if (firstFull(max) <= first) return max;
+    } else {
+        const last = Math.min(firstFull(from), lastFull(from) - 1);
+        if (lastFull(0) >= last) return 0;
+        first = last - (inner - 1);
+    }
+    return Math.min(max, Math.max(0, Math.round(first * step - offset)));
+};
+
 /** Ползунок тонкой полосы под доской: { left, width } в пикселях дорожки либо null,
  *  когда листать нечего. */
 export const BOARD_THUMB_MIN = 48;
@@ -1907,9 +2025,12 @@ export const cardIssues = (draft, { hasCard = false, staffed = {} } = {}) => {
    пишет, что и сколько нужно, срок и пожелания (06.11.2026), а поставщиков, цены, товар или
    услугу, категорию учёта и способ оплаты выберет Helpdesk IT — их здесь не требуем. Название
    закупа у него складывается из позиций (itemsTitle), отдельного поля нет. */
-/* `contractMissing` — заявку вернули с оплаты счёта, а сумма выше порога и ни договор, ни «Без
-   договора» не выбраны: без этого выбора ответ не пройдёт (flow.answer_problems), поле красное. */
+/* `contractMissing` — сумма выше порога, а ни договор, ни «Без договора» не выбраны (или выбранный
+   договор не действует — тогда это текст пункта): без этого заявка не уйдёт на согласование
+   (flow.approval_contract_stop, 03.12.2026) и ответ бухгалтерии не пройдёт (flow.answer_problems) —
+   поле красное. */
 export const CONTRACT_ISSUE = 'выберите договор или «Без договора»';
+const contractIssueText = (value, fallback = CONTRACT_ISSUE) => (typeof value === 'string' && value ? value : fallback);
 export const purchaseIssues = (draft, { minSuppliers = 3, fileKinds = [], hasCard = false, staffed = {}, helpdesk = false, contractMissing = false } = {}) => {
     const issues = [];
     const add = (key, text, extra) => issues.push(issueOf(key, text, extra));
@@ -1934,7 +2055,7 @@ export const purchaseIssues = (draft, { minSuppliers = 3, fileKinds = [], hasCar
     if (!draft.due_on) add('due_on', 'укажите желаемый срок');
     if (helpdesk) {
         // IT-закуп: оплату счётом выбрал Helpdesk IT, а договор в ответе бухгалтерии — инициатор.
-        if (contractMissing) add('contract_id', CONTRACT_ISSUE);
+        if (contractMissing) add('contract_id', contractIssueText(contractMissing));
         return issues;
     }
     issues.push(...objectIssues(draft, { staffed }));
@@ -1945,7 +2066,7 @@ export const purchaseIssues = (draft, { minSuppliers = 3, fileKinds = [], hasCar
     if (draft.payment_method === 'card') {
         issues.push(...cardIssues(draft, { hasCard, staffed }));
     } else if (draft.payment_method === 'invoice') {
-        if (contractMissing) add('contract_id', CONTRACT_ISSUE);
+        if (contractMissing) add('contract_id', contractIssueText(contractMissing));
         // Счёт у нового закупа обычно появляется после согласования; но если его
         // уже прикладывают — номер и дата нужны сразу.
         const started = fileKinds.includes('invoice') || String(draft.invoice_number || '').trim() || draft.invoice_date;
@@ -1979,7 +2100,7 @@ export const recommendedOffer = (draft) => {
    совпасть с его стоимостью — по ней выберут утверждающего и её же оплатят. С 06.11.2026 —
    и товар или услуга, категория учёта и способ оплаты: инициатор IT-закупа их не выбирает.
    `hasCard` — номер карты уже лежит в заявке и годится для этого получателя. */
-export const helpdeskIssues = (draft, { minSuppliers = 3, inStock = null, hasCard = false, hasInvoice = false, staffed = {} } = {}) => {
+export const helpdeskIssues = (draft, { minSuppliers = 3, inStock = null, hasCard = false, hasInvoice = false, staffed = {}, contractMissing = false } = {}) => {
     const issues = [];
     const add = (key, text, extra) => issues.push(issueOf(key, text, extra));
     if (inStock === null) {
@@ -2017,6 +2138,9 @@ export const helpdeskIssues = (draft, { minSuppliers = 3, inStock = null, hasCar
         if (!hasInvoice) add('invoice_file', 'приложите счёт поставщика');
         if (!String(draft.invoice_number || '').trim()) add('invoice_number', 'укажите номер счёта');
         if (!draft.invoice_date) add('invoice_date', 'укажите дату счёта');
+        // Счёт свыше порога без действующего договора на согласование не уходит (03.12.2026) — договор с
+        // подобранным поставщиком выбирает Helpdesk IT (сервер: flow.helpdesk_contract_stop).
+        if (contractMissing) add('contract_id', contractIssueText(contractMissing));
     }
     return issues;
 };
@@ -2067,8 +2191,10 @@ export const regularIssues = (draft, { fileKinds = [], template = null, staffed 
         if (gaps.length) {
             issues.push(issueOf('fixed_template_id', `в справочнике у платежа не указаны: ${gaps.join(', ')} — попросите администратора дополнить`));
         } else if (contractMissing) {
-            // Счёт вернули с оплаты за договором, а договор регулярного платежа задаёт справочник (10.11.2026).
-            issues.push(issueOf('fixed_template_id', 'в справочнике у платежа не указан договор или «Без договора» — попросите администратора дополнить'));
+            // Договор регулярного платежа задаёт справочник (10.11.2026): нет его или он не действует — без
+            // этого заявка не уйдёт на согласование (03.12.2026) и ответ бухгалтерии не пройдёт.
+            issues.push(issueOf('fixed_template_id', contractIssueText(contractMissing,
+                'в справочнике у платежа не указан договор или «Без договора» — попросите администратора дополнить')));
         } else if (template.accounting_category === 'asset' && staffed.asset_keeper === false) {
             issues.push(issueOf('fixed_template_id', UNSTAFFED.asset_keeper));
         }

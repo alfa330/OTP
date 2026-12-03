@@ -16,7 +16,7 @@ import {
     REQUEST_KIND_OPTIONS, STATE_FILTERS, activeFilterCount, closedGroupStart, defaultRegistryColumns, deletedLine, dueLabel, expenseSubline,
     CURRENT_KIND_LABELS, amountLabel, exportFileName, filtersToParams, fmtDate, fmtDateShort, fmtMoney, normalizeRegistryColumns, pageRange,
     registryTableMinWidth, registryWhere, requestState, requestType, responsibleLines, rowTone, stageLine,
-    tonePill, toneText, projectLine,
+    tonePill, toneText, projectLine, numbered,
 } from './paymentsMeta';
 import {
     Bone, CARD_ROW, CARD_TABLE, CARD_TH, ColumnsMenu, DueChip, GroupDivider, NoticeBox, Pager, SECTION_COLUMN, StatePill,
@@ -552,7 +552,7 @@ const PaymentsView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusReque
             case 'invoice':
                 return request.invoice_number || request.invoice_date ? (
                     <>
-                        <div className={`truncate tabular-nums ${text.main}`}>{request.invoice_number ? `№${request.invoice_number}` : '—'}</div>
+                        <div className={`truncate tabular-nums ${text.main}`}>{request.invoice_number ? numbered(request.invoice_number) : '—'}</div>
                         {request.invoice_date && <div className={`text-[12px] leading-4 tabular-nums ${text.meta}`}>от {fmtDate(request.invoice_date)}</div>}
                     </>
                 ) : muted('—');

@@ -28,6 +28,8 @@ from decimal import Decimal
 
 from psycopg2.extras import Json
 
+from . import workflow
+
 ACTION_LABELS = {
     'create': 'Создание', 'update': 'Изменение', 'delete': 'Удаление', 'view': 'Просмотр',
     'download': 'Скачивание', 'export': 'Выгрузка', 'extract': 'Автозаполнение', 'import': 'Загрузка файлом',
@@ -176,7 +178,7 @@ def _title(row):
     for key in ('name', 'number', 'email', 'holder_name', 'iik'):
         value = row.get(key)
         if value:
-            return ('№%s' % value) if key == 'number' else str(value)
+            return ('№%s' % workflow.plain_number(value)) if key == 'number' else str(value)
     return None
 
 

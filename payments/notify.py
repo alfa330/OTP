@@ -103,7 +103,6 @@ def task(request, subtask):
     """Новая задача исполнителю подзадачи (п. 17: «назначении новой задачи»)."""
     kind = subtask.get('kind')
     title = TASK_TITLES.get(kind) or workflow.subtask_title(kind)
-    definition = workflow.subtask(kind) or {}
     return {
         'kind': 'task',
         # Вид подзадачи — по нему наблюдатель получает свой заголовок (for_observer).
@@ -112,7 +111,7 @@ def task(request, subtask):
         'body': brief(request),
         'telegram': _message('💳 Оплата счетов — новая задача', request, [
             '<b>%s</b>' % _esc(title),
-            _esc(definition.get('brief')),
+            _esc(workflow.subtask_brief(kind, request)),
             '',
             _who(request),
         ]),
@@ -164,7 +163,8 @@ def entity_set(request):
 
 def it_offers(request):
     """Helpdesk IT подобрал поставщиков и поставил цены (просьба владельца 04.11.2026):
-    инициатор видит, у кого и за сколько предлагают купить, — дальше заявка у утверждающего."""
+    инициатор видит, у кого и за сколько предлагают купить; дальше заявка у бухгалтерии (юр. лицо),
+    потом у утверждающего."""
     supplier = request.get('counterparty_name') or 'поставщик выбран'
     return {
         'kind': 'it_offers',

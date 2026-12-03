@@ -11,6 +11,7 @@ import {
     fileKindOptions, fileSizeLabel, fmtDate, fmtMoney, isBlankItem, isBlankOffer,
     issueKeys, issueSentence, issuesByKey, itemQuantity, itemsTitle, itemsTotal, legacyIssues, observersClosedLine, observersPatch,
     parseAmount, priceTrend, purchaseIssues, regularIssues, trendLabel, contractChoice, contractPick, supplierKeyOf,
+    approvalAhead, contractIssueFor, numbered, templateContractIssue, todayISO,
     PAYMENT_ORDER_OPTIONS, POWER_OF_ATTORNEY_OPTIONS, TRANSFER_PROOF_OPTIONS,
 } from './paymentsMeta';
 import {
@@ -401,7 +402,7 @@ const PaymentRequestForm = ({
         .filter((item) => item.counterparty_id === supplierId)
         .map((item) => ({
             value: item.id,
-            label: `№${item.number}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}${item.status !== 'active' ? ' · недействующий' : ''}`,
+            label: `${numbered(item.number)}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}${item.status !== 'active' ? ' · недействующий' : ''}`,
         })), [dictionaries, supplierId]);
     const accountOptions = useMemo(() => (dictionaries?.counterparty_accounts || [])
         .filter((item) => item.counterparty_id === supplierId)
@@ -428,12 +429,22 @@ const PaymentRequestForm = ({
     const contractNeeded = draft.payment_method === 'invoice' && total > threshold && !contractId && !noContract;
     const contractChoices = useMemo(() => [{ value: NO_CONTRACT, label: NO_CONTRACT_LABEL }, ...contractOptions], [contractOptions]);
     const pickContract = (value) => setDraft((prev) => ({ ...prev, ...contractPick(value, supplierKey) }));
-    /* Заявку вернули с оплаты счёта, а сумма выше порога и договор не выбран: ответ без выбора не пройдёт
-       (flow.answer_problems) — поле красное и окно ведёт к нему. У регулярного платежа договор задаёт справочник. */
+    /* Счёт свыше порога без действующего договора и без «Без договора» на согласование не уходит (ТЗ
+       Колкомбаевой, 03.12.2026; сервер — flow.approval_contract_stop): поле красное и окно ведёт к нему.
+       Так же — когда заявку вернули с оплаты счёта за договором (flow.answer_problems). У регулярного
+       платежа договор задаёт справочник; у IT-закупа его выбирает Helpdesk IT — пока его этап впереди,
+       проверять нечего. */
     const answering = Boolean(editing && request?.current_kind === 'initiation' && request?.clarify_from === 'invoice_payment');
-    const contractMissing = answering && total > threshold && (regular
-        ? !template?.contract_id && !template?.no_contract
-        : (draft.payment_method === 'invoice' || itInvoice) && !contractId && !noContract);
+    const itChecked = (data?.subtasks || []).some((item) => item.kind === 'it_review' && item.state === 'done');
+    const contractDue = answering || (approvalAhead(request, data?.subtasks) && (!helpdesk || (sentSameCategory && itChecked)));
+    const contractOf = (id) => (id ? (dictionaries?.contracts || []).find((item) => item.id === id) || null : null);
+    const contractDate = draft.invoice_date || request?.invoice_date || todayISO();
+    let contractMissing = '';
+    if (contractDue && regular) {
+        contractMissing = templateContractIssue({ amount: total, threshold, template, contract: contractOf(template?.contract_id), onDate: contractDate });
+    } else if (contractDue && (draft.payment_method === 'invoice' || itInvoice)) {
+        contractMissing = contractIssueFor({ amount: total, threshold, contractId, noContract, contract: contractOf(contractId), onDate: contractDate });
+    }
     const trend = useMemo(() => priceTrend(history), [history]);
     // Сохранённый номер карты действует, пока получатель прежний. Сменили получателя,
     // сотрудника или поставщика — это уже карта другого человека: номер вводится заново.
@@ -804,13 +815,11 @@ const PaymentRequestForm = ({
         </Field>
     );
     /* Одна строка под полем, а не плашка: выбрали — строка уходит, и окно почти не сдвигается (разбор
-       10.11.2026). Заявку вернули за этим выбором — вместо строки красное поле (contractMissing). Уже
-       согласованная заявка («после согласования» наступило) — без обещания выбрать позже. */
-    const contractNotice = contractNeeded && !contractMissing ? (
+       10.11.2026). До согласования договор проверяется при отправке — там поле краснеет само
+       (contractMissing), строки нет; она осталась только у уже согласованной заявки. */
+    const contractNotice = contractNeeded && approvedBefore && !contractMissing ? (
         <div className="px-1 text-[12.5px] text-amber-700">
-            {approvedBefore
-                ? `Сумма выше ${fmtMoney(threshold)}: без договора или «${NO_CONTRACT_LABEL}» счёт не уйдёт в оплату.`
-                : `Сумма выше ${fmtMoney(threshold)}: выберите договор или «${NO_CONTRACT_LABEL}», иначе после согласования заявка вернётся к вам.`}
+            {`Сумма выше ${fmtMoney(threshold)}: без договора или «${NO_CONTRACT_LABEL}» счёт не уйдёт в оплату.`}
         </div>
     ) : null;
     const clarifyLabel = (data?.subtasks || []).find((item) => item.kind === 'initiation')?.clarify_label;
@@ -1027,7 +1036,7 @@ const PaymentRequestForm = ({
                                     {/* Договор задаёт справочник (п. 4.4): не выбран — строка видна всегда (её рост не меняется
                                         от суммы), а свыше порога — оранжевым; что делать — под «i». */}
                                     <Row label="Договор">
-                                        {template.contract_number ? `№${template.contract_number}` : template.no_contract ? NO_CONTRACT_LABEL : (
+                                        {template.contract_number ? numbered(template.contract_number) : template.no_contract ? NO_CONTRACT_LABEL : (
                                             <span className="inline-flex items-center gap-1">
                                                 <span className={parseAmount(draft.amount) > threshold ? 'text-amber-700' : 'text-slate-500'}>не указан в справочнике</span>
                                                 <FieldHint hint={HINTS.regularContract} />

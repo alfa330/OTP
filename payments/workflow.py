@@ -30,8 +30,13 @@
 владельца). Где постановка молчит, выбор назван в докстроке.
 """
 
+import re
 from datetime import date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+
+# Подпись действий самой системы (flow.SYSTEM): остановить заявку за счётом или договором,
+# вернуть её инициатору. Номера человека у них нет.
+SYSTEM_NAME = 'iCore'
 
 # ─── Роли ────────────────────────────────────────────────────────────────────
 
@@ -303,6 +308,19 @@ def subtask(kind):
     return SUBTASK_BY_KIND.get(kind)
 
 
+# Получение услуги: количества у неё нет, а документ — акт, не накладная (разбор роликов 02.12.2026:
+# подсказка просила количество, которого в окне услуги нет).
+RECEIVING_BRIEF_SERVICE = ('Подтвердите, что услуга оказана, и укажите дату. Приложите акт выполненных работ '
+                           '(АВР) или чек, если они уже есть.')
+
+
+def subtask_brief(kind, request=None):
+    """Что сделать исполнителю подзадачи — с поправкой на заявку (получение услуги — без количества)."""
+    if kind == KIND_RECEIVING and (request or {}).get('object_type') == OBJECT_SERVICE:
+        return RECEIVING_BRIEF_SERVICE
+    return (subtask(kind) or {}).get('brief')
+
+
 def subtask_title(kind):
     item = subtask(kind)
     return item['title'] if item else str(kind or '')
@@ -435,7 +453,8 @@ COLUMN_CAPTIONS = {
         'new': 'Согласованы руководителем',
         'in_progress': 'Проверяем наличие, подбираем поставщиков',
         'clarification': 'Ждут ответа инициатора',
-        'offers': 'Ушли на утверждение',
+        # После Helpdesk IT заявка идёт в бухгалтерию (юр. лицо), потом на утверждение (разбор 02.12.2026).
+        'offers': 'Переданы в бухгалтерию',
         'stock': 'За последние 30 дней',
     },
 }
@@ -746,7 +765,28 @@ CONTRACT_FIX_REGULAR = ('Договор регулярного платежа з
                         'затем откройте заявку и отправьте её снова.')
 
 
-def contract_gate(amount, contract, *, counterparty_id=None, on_date=None, no_contract=False, regular=False):
+# Куда счёт не уходит без договора. С 03.12.2026 договор проверяется дважды: при отправке на
+# согласование (ТЗ Колкомбаевой: «Счёт не может быть отправлен на согласование» — ни утверждающему,
+# ни бухгалтерии) и, как прежде, перед оплатой — договор мог истечь, пока заявка шла.
+GATE_APPROVAL = 'approval'
+GATE_PAYMENT = 'payment'
+_GATE_STOP = {
+    GATE_APPROVAL: 'счёт не может быть отправлен на согласование',
+    GATE_PAYMENT: 'счёт не может быть передан в оплату',
+}
+
+# Знак номера, который люди вписывают вместе с номером: подпись его уже ставит («Договор №…»),
+# и выходило «№№12» (разбор роликов 02.12.2026).
+_NUMBER_SIGN = re.compile(r'^(?:\s*(?:№|#|N[°º])\s*)+')
+
+
+def plain_number(value):
+    """Номер документа без знака «№» впереди: «№ 12/А» → «12/А». Пусто — пустая строка."""
+    return _NUMBER_SIGN.sub('', str(value or '').strip()).strip()
+
+
+def contract_gate(amount, contract, *, counterparty_id=None, on_date=None, no_contract=False, regular=False,
+                  stage=GATE_PAYMENT):
     """(пропускать ли счёт дальше, причина отказа).
 
     Правило дополнения Колкомбаевой: сумма > 300 000 ₸ и при этом договора нет,
@@ -762,18 +802,20 @@ def contract_gate(amount, contract, *, counterparty_id=None, on_date=None, no_co
     поле («не выбрано») держит счёт у инициатора, как раньше. Выбранный договор
     проверяется всегда — отметка рядом с ним не ставится (её снимает сервер).
     `regular` — заявка по регулярному платежу: договор в ней из справочника.
+    `stage` — куда счёт не уходит: на согласование (GATE_APPROVAL) или в оплату (GATE_PAYMENT).
     """
     total = to_decimal(amount)
     if total <= CONTRACT_REQUIRED_OVER:
         return True, None
     if not contract and no_contract:
         return True, None
-    on_date = on_date or date.today()
+    on_date = _as_date(on_date) or date.today()
     prefix = 'Сумма счёта %s превышает %s. ' % (fmt_money(total), fmt_money(CONTRACT_REQUIRED_OVER))
     fix = CONTRACT_FIX_REGULAR if regular else CONTRACT_FIX
+    stop = _GATE_STOP.get(stage) or _GATE_STOP[GATE_PAYMENT]
     if not contract:
-        return False, (prefix + 'Договор не указан — до этого счёт не может быть передан в оплату. ' + fix)
-    number = contract.get('number') or '—'
+        return False, (prefix + 'Договор не указан — до этого %s. %s' % (stop, fix))
+    number = plain_number(contract.get('number')) or '—'
     status = str(contract.get('status') or '').strip().lower()
     if status != 'active':
         return False, (prefix + 'Договор №%s имеет статус «%s» и для проверки считается '
@@ -783,8 +825,8 @@ def contract_gate(amount, contract, *, counterparty_id=None, on_date=None, no_co
         return False, (prefix + 'Договор №%s заключён с другим контрагентом. %s' % (number, fix))
     ends_on = _as_date(contract.get('ends_on'))
     if ends_on and ends_on < on_date:
-        return False, (prefix + 'Договор №%s просрочен: срок действия истёк %s, и счёт не может быть '
-                       'передан в оплату. %s' % (number, fmt_date(ends_on), fix))
+        return False, (prefix + 'Договор №%s просрочен: срок действия истёк %s, и %s. %s'
+                       % (number, fmt_date(ends_on), stop, fix))
     starts_on = _as_date(contract.get('starts_on'))
     if starts_on and starts_on > on_date:
         return False, (prefix + 'Договор №%s вступает в силу только %s. %s'
@@ -1014,7 +1056,8 @@ def auto_checks(request, *, contract_info=None, counterparty=None, duplicates=()
     amount = to_decimal(request.get('amount'))
     if contract_info:
         checks.append({'code': 'contract', 'title': 'Договор', 'level': contract_info['term']['level'],
-                       'text': '№%s · %s' % (contract_info.get('number') or '—', contract_info['term']['text'])})
+                       'text': '№%s · %s' % (plain_number(contract_info.get('number')) or '—',
+                                            contract_info['term']['text'])})
         limit = contract_info.get('limit')
         if limit:
             # Откуда перерасход: оплачено и в работе по другим заявкам договора — иначе «выходит за лимит
@@ -1071,7 +1114,7 @@ def auto_checks(request, *, contract_info=None, counterparty=None, duplicates=()
 def limit_label(limit):
     """Как лимит называется в карточке: «Приказ №15 от 01.09.2026» либо
     «лимит согласования (Иванов И.)», если основания-Приказа у него нет."""
-    number = str(limit.get('number') or '').strip()
+    number = plain_number(limit.get('number'))
     if number:
         issued = _as_date(limit.get('issued_on'))
         return 'Приказ №%s%s' % (number, ' от %s' % fmt_date(issued) if issued else '')
@@ -1917,7 +1960,7 @@ ACTION_LABELS = {
     'provide': 'Отправить чек', 'confirm': 'Подтвердить получение', 'register': 'Поставить на учёт',
     'docs_original': 'Оригинал получен', 'docs_close': 'Закрыть документы', 'set_entity': 'Согласовать',
     'docs_due': 'Срок документов', 'docs_defer': 'Закрыть заявку, документы — позже',
-    'it_offers': 'Передать на утверждение', 'it_stock': 'Выдать из наличия',
+    'it_offers': 'Передать в бухгалтерию', 'it_stock': 'Выдать из наличия',
 }
 
 ASSET_REQUIRED_FIELDS = (
@@ -2048,6 +2091,11 @@ def missing_for_action(kind, action, *, request, fields=None, file_kinds=(), ass
             # Раньше счёт просили после утверждения у инициатора, а он с поставщиком IT-закупа не работает.
             missing += _invoice_missing({'invoice_number': fields.get('invoice_number') or request.get('invoice_number'),
                                          'invoice_date': fields.get('invoice_date') or request.get('invoice_date')}, kinds)
+            # Счёт свыше порога без договора на согласование не уходит (ТЗ Колкомбаевой, 03.12.2026):
+            # договор с подобранным поставщиком выбирает Helpdesk IT. Проверку на справочнике
+            # договоров делает ход заявки (flow.helpdesk_contract_stop) — здесь только её итог.
+            if fields.get('contract_stop'):
+                missing.append(fields['contract_stop'])
     if action == 'it_stock' and not fields.get('stock_assets') and not comment:
         missing.append('Выберите, что выдаёте из наличия, или напишите об этом в комментарии')
     if action == 'docs_close' and CLOSING_DOC_ORDER.get(request.get('closing_docs_status'), 0) < CLOSING_DOC_ORDER[DOCS_SCAN]:

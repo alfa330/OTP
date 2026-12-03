@@ -15,7 +15,10 @@
   что сделал; имена видят сами подразделения и администратор раздела;
 * согласующие — люди заявки, их знают все её участники («текущего согласующего»
   и «согласовавшего» карточка обязана показывать, пп. 7 и 9);
-* действия самого инициатора и системы подписаны своими именами.
+* действия самого инициатора и системы подписаны своими именами: заявку, которую
+  остановила сама система (нет счёта, нет договора — flow.SYSTEM), все видят
+  подписанной «iCore», а не «Бухгалтерия» одни и «iCore» другие (разбор роликов
+  02.12.2026).
 
 Кому показывать имена, решает access.sees_department_people; здесь — только
 замена в уже собранной карточке.
@@ -62,7 +65,7 @@ def department_of(user_id, role_members, known=()):
 def hide_in_row(row):
     """Строка реестра или рабочего стола: кто запросил уточнение — подразделение, не человек."""
     role = DEPARTMENT_KINDS.get((row or {}).get('clarify_from'))
-    if role and row.get('clarify_by_name'):
+    if role and row.get('clarify_by_name') and not row.get('clarify_by_system'):
         row['clarify_by_name'] = _label(role)
     if row and row.get('current_role_code') in DEPARTMENT_ROLES and row.get('current_assignee_id'):
         # Сотрудника задаче подразделения не назначают (routes.request_assignee); окажись он
@@ -79,9 +82,11 @@ def hide_in_subtask(item, payment_method=None):
     запрашивало информацию у инициатора (счёт — бухгалтерия, карта — финансовый отдел).
     """
     role = DEPARTMENT_KINDS.get(item.get('kind'))
+    # Запрос системы (flow.SYSTEM) номера человека не имеет — его подпись «iCore» не прячут.
+    by_system = item.get('clarify_by') is None and item.get('clarify_by_name') == workflow.SYSTEM_NAME
     if role:
         for key in ('assignee_name', 'done_by_name', 'clarify_by_name'):
-            if item.get(key):
+            if item.get(key) and not (key == 'clarify_by_name' and by_system):
                 item[key] = _label(role)
         for key in ('assignee_id', 'done_by', 'clarify_by'):
             item[key] = None
@@ -89,7 +94,7 @@ def hide_in_subtask(item, payment_method=None):
     # Подзадача инициатора помнит, кто последним вернул ему заявку, — и после его
     # ответа тоже. Возврат на доработку делает согласующий (его имя остаётся);
     # любая другая причина — это «Запросить информацию» этапа оплаты.
-    if (item.get('kind') == workflow.KIND_INITIATION and item.get('clarify_by_name')
+    if (item.get('kind') == workflow.KIND_INITIATION and item.get('clarify_by_name') and not by_system
             and item.get('clarify_reason') and item.get('clarify_reason') != workflow.CLARIFY_REWORK):
         asked_by = workflow.ROLE_FINANCE if payment_method == workflow.METHOD_CARD else workflow.ROLE_ACCOUNTING
         item['clarify_by_name'] = _label(asked_by)

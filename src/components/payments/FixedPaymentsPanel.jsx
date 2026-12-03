@@ -5,7 +5,7 @@ import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosInput, IosMenu
 import IosDatePicker from '../ui/DatePicker';
 import {
     ACCOUNTING_CATEGORY_OPTIONS, AUTO_CREATE_OPTIONS, HINTS, INVOICE_REQUIRED_OPTIONS, NO_CONTRACT, NO_CONTRACT_LABEL,
-    OBJECT_TYPE_OPTIONS, PERIOD_META, PERIOD_OPTIONS, arrivalISO, fmtDate, fmtMoney, repeatText,
+    OBJECT_TYPE_OPTIONS, PERIOD_META, PERIOD_OPTIONS, arrivalISO, fmtDate, fmtMoney, numbered, repeatText,
 } from './paymentsMeta';
 import {
     AmountInput, CARD_ROW, CARD_TABLE, CARD_TH, Choice, DATE_TRIGGER, ErrorBox, Field, FormSelect, NoticeBox, UserSelect, cardCell,
@@ -27,7 +27,7 @@ const TEMPLATE_ACTIVE_OPTIONS = [{ value: true, label: 'Активен' }, { val
  * компанию-плательщика, банковские реквизиты, назначение платежа, лимит,
  * периодичность и согласующего. Инициатору остаётся период, сумма и счёт.
  *
- * Заявку по платежу заводит человек («Создать заявку» → «Регулярный платёж»)
+ * Заявку по платежу заводит человек («Создать заявку» → «Оплата по действующему/регулярному обязательству»)
  * либо сам раздел в начале периода — это выбирается у каждого платежа. Здесь же
  * импорт перечня из Excel с предпросмотром.
  *
@@ -46,7 +46,7 @@ const emptyDraft = (me) => ({
 });
 
 // Договор платежа в строке списка: номер либо «без договора» — выбор администратора (10.11.2026).
-const contractShort = (row) => (row.contract_number ? `договор №${row.contract_number}` : row.no_contract ? 'без договора' : null);
+const contractShort = (row) => (row.contract_number ? `договор ${numbered(row.contract_number)}` : row.no_contract ? 'без договора' : null);
 
 const FixedPaymentsPanel = ({
     apiBaseUrl, headers, users, dictionaries, me, showToast, canEdit, onChanged, onRequestsChanged, onOpenRequest,
@@ -99,7 +99,7 @@ const FixedPaymentsPanel = ({
     // выбор, а не пустое поле (10.11.2026): с ним счёт заявки уходит в оплату любой суммы.
     const contractOptions = useMemo(() => [{ value: NO_CONTRACT, label: NO_CONTRACT_LABEL }, ...(dictionaries?.contracts || [])
         .filter((item) => item.counterparty_id === draft.counterparty_id && (item.status === 'active' || item.id === draft.contract_id))
-        .map((item) => ({ value: item.id, label: `№${item.number}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}` }))], [dictionaries, draft.counterparty_id, draft.contract_id]);
+        .map((item) => ({ value: item.id, label: `${numbered(item.number)}${item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ''}` }))], [dictionaries, draft.counterparty_id, draft.contract_id]);
     const accountOptions = useMemo(() => [{ value: '', label: 'Не выбраны' }, ...(dictionaries?.counterparty_accounts || [])
         .filter((item) => item.counterparty_id === draft.counterparty_id)
         .map((item) => ({ value: item.id, label: item.text || item.iik }))], [dictionaries, draft.counterparty_id]);
@@ -295,8 +295,10 @@ const FixedPaymentsPanel = ({
                 <div>
                     <table className={CARD_TABLE} data-templates>
                         <colgroup>
-                            <col /><col style={{ width: 184 }} /><col style={{ width: 184 }} /><col style={{ width: 172 }} />
-                            <col style={{ width: 92 }} />{canEdit && <col style={{ width: 52 }} />}
+                            {/* Ширина та же (TABLE_MIN): «Заявке» — дата, когда она создастся (разбор роликов 02.12.2026:
+                                в «Сумме и сроке» она обрезала срок оплаты). */}
+                            <col /><col style={{ width: 172 }} /><col style={{ width: 172 }} /><col style={{ width: 172 }} />
+                            <col style={{ width: 116 }} />{canEdit && <col style={{ width: 52 }} />}
                         </colgroup>
                         <thead>
                             <tr>
@@ -333,12 +335,19 @@ const FixedPaymentsPanel = ({
                                         </td>
                                         <td className={`${cell} text-right`}>
                                             <div className={`font-semibold tabular-nums ${main}`}>{fmtMoney(row.amount)}</div>
-                                            <div className="truncate text-[12px] tabular-nums text-slate-500">{dueLine(row)}</div>
+                                            <div className="truncate text-[12px] tabular-nums text-slate-500">оплатить к {fmtDate(row.next_due_on)}</div>
                                         </td>
                                         <td className={cell}>
-                                            {row.open_request_id
-                                                ? <button type="button" className="text-[13px] tabular-nums text-blue-600 hover:underline" onClick={(event) => { event.stopPropagation(); onOpenRequest?.(row.open_request_id); }} title="Открыть заявку по этому платежу">№{row.open_request_id}</button>
-                                                : <span className="text-slate-400">—</span>}
+                                            {row.open_request_id ? (
+                                                <button type="button" className="text-[13px] tabular-nums text-blue-600 hover:underline" onClick={(event) => { event.stopPropagation(); onOpenRequest?.(row.open_request_id); }} title="Открыть заявку по этому платежу">№{row.open_request_id}</button>
+                                            ) : row.is_due ? (
+                                                <span className="text-[13px] text-rose-600">пора создать</span>
+                                            ) : row.auto_create !== false && row.generate_on ? (
+                                                <>
+                                                    <div className={`tabular-nums ${main}`}>{fmtDate(row.generate_on)}</div>
+                                                    <div className="truncate text-[12px] text-slate-500">создастся сама</div>
+                                                </>
+                                            ) : <span className="text-slate-400">—</span>}
                                         </td>
                                         {canEdit && (
                                             <td className={`${cell} !px-1.5`} onClick={(event) => event.stopPropagation()}>

@@ -139,9 +139,12 @@ class CardTests(_Routes):
         asked = dict(current_kind=wf.KIND_INITIATION, clarify_from=wf.KIND_INVOICE)
         self.assertEqual(self.card(purchase(**asked))['submit_problems'], [wf.contract_missing_text(purchase())])
         self.assertEqual(self.card(purchase(no_contract=True, **asked))['submit_problems'], [])
-        # Вернули не с оплаты (согласующий — на доработку) — выбор договора не требуется.
-        self.assertEqual(self.card(purchase(current_kind=wf.KIND_INITIATION, clarify_from=wf.KIND_APPROVAL))
-                         ['submit_problems'], [])
+        # Вернул согласующий — ответ снова уйдёт на согласование, а без договора счёт туда не уходит (ТЗ
+        # Колкомбаевой, 03.12.2026): выбор называется заранее, как в ответе бухгалтерии. После согласования
+        # его не требуют — tests/test_payments_contract_before_approval.py.
+        returned = dict(current_kind=wf.KIND_INITIATION, clarify_from=wf.KIND_APPROVAL)
+        self.assertEqual(self.card(purchase(**returned))['submit_problems'], [wf.contract_missing_text(purchase())])
+        self.assertEqual(self.card(purchase(no_contract=True, **returned))['submit_problems'], [])
 
     def test_regular_request_reads_the_template_choice(self):
         regular = dict(request_kind='regular', fixed_template_id=7, current_kind=wf.KIND_INITIATION,

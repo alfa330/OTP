@@ -14,6 +14,8 @@ notices.py; общие мелочи (время, plain, разбор строк�
 раз с проверкой прав у вызывающего и записью в журнал доступа.
 """
 
+import re
+
 from psycopg2.extras import Json
 
 from . import cards, workflow
@@ -258,13 +260,16 @@ _REQUEST_FIELDS = (
 _REQUEST_EXTRA = ('project_name', 'category_name', 'subcategory_name', 'counterparty_name',
                   'counterparty_bin', 'counterparty_vat', 'legal_entity_name', 'contract_number',
                   'template_name', 'current_kind', 'current_status', 'current_state',
-                  'clarify_reason', 'clarify_comment', 'clarify_by_name', 'clarify_from',
+                  'clarify_reason', 'clarify_comment', 'clarify_by_name', 'clarify_from', 'clarify_by_system',
                   'has_card', 'attachments_count', 'category_helpdesk', 'issued_from_stock',
                   'project_department_name')
 _REQUEST_SQL = """
     SELECT %s,
            p.name, c1.name, c2.name, cp.name, cp.bin, cp.vat_payer, le.name, ct.number, ft.name,
            cs.kind, cs.status, cs.state, cs.clarify_reason, cs.clarify_comment, cs.clarify_by_name, cs.outcome,
+           -- Заявку остановила сама система (счёт или договор, flow.SYSTEM — без номера человека):
+           -- подпись «iCore» одна для всех, а не «Бухгалтерия» одним и «iCore» другим (privacy).
+           (cs.clarify_by IS NULL AND cs.clarify_by_name IS NOT NULL),
            (r.card_number_enc IS NOT NULL),
            (SELECT COUNT(*) FROM payment_attachments a WHERE a.request_id = r.id),
            COALESCE(c1.via_helpdesk, FALSE),
@@ -317,6 +322,8 @@ def _request_row(row):
     item['it_purchase'] = bool(item.get('it_purchase'))
     item['category_helpdesk'] = bool(item.get('category_helpdesk'))
     item['issued_from_stock'] = bool(item.get('issued_from_stock'))
+    item['clarify_by_system'] = (bool(item.get('clarify_by_system'))
+                                 and item.get('clarify_by_name') == workflow.SYSTEM_NAME)
     for flag in workflow.PROOF_FLAGS:
         item[flag] = bool(item.get(flag))
     # Заявку закрыли раньше закрывающих документов — их ещё ждут (16.11.2026, п. 6).
@@ -420,6 +427,9 @@ def copy_card_from_directory(cursor, request_id, card_id):
 
 # Поиск: по номеру заявки, номеру счёта, поставщику и назначению платежа (п. 19);
 # название закупа и инициатор оставлены из первой версии — ими ищут чаще всего.
+# Дополнения #179: по примечаниям — «Комментарий», «Описание и обоснование»
+# («Пожелания» у Helpdesk), описание счёта — и по номеру карты. Открытого номера
+# в базе нет, поэтому карта ищется по последним четырём цифрам (_card_last4_query).
 _SEARCH_SQL = """
     (CAST(r.id AS TEXT) = %(q)s
      OR COALESCE(r.invoice_number, '') ILIKE %(like)s
@@ -427,8 +437,23 @@ _SEARCH_SQL = """
      OR COALESCE(cp.bin, '') ILIKE %(like)s
      OR COALESCE(r.payment_purpose, '') ILIKE %(like)s
      OR r.expense_name ILIKE %(like)s
-     OR COALESCE(r.initiator_name, '') ILIKE %(like)s)
+     OR COALESCE(r.initiator_name, '') ILIKE %(like)s
+     OR COALESCE(r.notes, '') ILIKE %(like)s
+     OR COALESCE(r.justification, '') ILIKE %(like)s
+     OR COALESCE(r.invoice_description, '') ILIKE %(like)s
+     OR r.card_last4 = %(card4)s)
 """
+
+# Карту вводят как «1234», «•••• 1234», «*1234» или полным номером с пробелами и
+# дефисами: из 13–19 цифр берутся последние четыре.
+_CARD_QUERY_NOISE = re.compile(r'[\s*•·.\-]+')
+_CARD_QUERY = re.compile(r'[0-9]{4}|[0-9]{13,19}')
+
+
+def _card_last4_query(query):
+    """Последние четыре цифры карты из строки поиска, иначе None."""
+    compact = _CARD_QUERY_NOISE.sub('', str(query or ''))
+    return compact[-4:] if _CARD_QUERY.fullmatch(compact) else None
 
 # Что видит человек без полного реестра: заявки, где он инициатор, руководитель,
 # исполнитель (лично либо ролью) или наблюдатель.
@@ -504,7 +529,8 @@ def _filter_clause(params, *, query=None, state=None, legal_entity_id=None, depa
     elif not include_deleted:
         clauses.append(_LIVE_SQL)
     if query:
-        params.update({'like': like_pattern(query.strip()), 'q': query.strip().lstrip('№#')})
+        params.update({'like': like_pattern(query.strip()), 'q': query.strip().lstrip('№#'),
+                       'card4': _card_last4_query(query)})
         clauses.append(_SEARCH_SQL)
     if state == 'mine' or mine:
         clauses.append(mine_sql)

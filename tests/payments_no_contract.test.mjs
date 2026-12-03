@@ -256,7 +256,7 @@ test('форма: «Договор» при оплате счёта — всег
     assert.ok(helpdeskBlock.includes('{itInvoice && (') && helpdeskBlock.includes('{contractField}'));
     assert.ok(!form.includes('<IosSection title="Оплата счёта">'), 'отдельного раздела из одного поля нет');
     // Регулярный платёж: выбор из справочника — строкой сводки, пояснение под «i».
-    assert.ok(form.includes('template.contract_number ? `№${template.contract_number}` : template.no_contract ? NO_CONTRACT_LABEL : ('));
+    assert.ok(form.includes('template.contract_number ? numbered(template.contract_number) : template.no_contract ? NO_CONTRACT_LABEL : ('));
     assert.ok(form.includes('<FieldHint hint={HINTS.regularContract} />'));
     assert.ok(form.includes("request?.clarify_from === 'invoice_payment'"), 'ответ бухгалтерии — по подзадаче, которая спросила');
 });

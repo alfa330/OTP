@@ -33,8 +33,8 @@ from flask import Blueprint, g, request, send_file
 
 from . import (access, assets as assets_sql, audit, cards, directory, extract, files, fixed, flow, legacy, notices,
                notify, people, privacy, queries, report, routes_assets, routes_directory, schema, workflow)
-from .web import (ApiError, XLSX_MIME, actor as _actor, as_bool, as_choice, as_date, as_int, as_money, as_text,
-                  jsonify, payload as _payload, uploaded_files)
+from .web import (ApiError, XLSX_MIME, actor as _actor, as_bool, as_choice, as_date, as_doc_number, as_int, as_money,
+                  as_text, jsonify, payload as _payload, uploaded_files)
 
 PAGE_SIZE_MAX = 200
 EXPORT_MAX_ROWS = 5000
@@ -312,6 +312,9 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
             raise ApiError('Заявка не найдена', code='PAYMENT_REQUEST_NOT_FOUND', status=404)
         members = queries.role_member_ids(cursor)
         subtasks = queries.list_subtasks(cursor, request_id)
+        for item in subtasks:
+            # Подсказка этапа — по этой заявке: получение услуги без количества и накладной.
+            item['brief'] = workflow.subtask_brief(item['kind'], request_row)
         attachments = queries.list_attachments(cursor, request_id)
         contract = directory.read_contract(cursor, request_row.get('contract_id'))
         gate_ok, gate_reason = workflow.contract_gate(
@@ -552,9 +555,11 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
             fields['department_id'] = department_id
             department = directory.department_brief(cursor, department_id)
             fields['department_name'] = (department or {}).get('name')
-        for key in ('payment_period', 'notes', 'invoice_number', 'invoice_description'):
+        for key in ('payment_period', 'notes', 'invoice_description'):
             if has(key):
                 fields[key] = as_text(data.get(key), key)
+        if has('invoice_number'):
+            fields['invoice_number'] = as_doc_number(data.get('invoice_number'), 'invoice_number')
         for key in ('due_on', 'invoice_date'):
             if has(key):
                 fields[key] = as_date(data.get(key), key)
@@ -669,7 +674,8 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
                 if not contract:
                     errors.append('Договор не найден')
                 elif counterparty_id and contract['counterparty_id'] != counterparty_id:
-                    errors.append('Договор №%s заключён с другим поставщиком' % contract['number'])
+                    errors.append('Договор №%s заключён с другим поставщиком'
+                                  % workflow.plain_number(contract['number']))
             if fields.get('counterparty_account_id'):
                 account = directory.read_account(cursor, fields['counterparty_account_id'])
                 if not account:
@@ -1161,7 +1167,7 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
             fields['supplier_choice_reason'] = as_text(data.get('supplier_choice_reason'), 'supplier_choice_reason')
         if 'invoice_number' in data:
             # Счёт поставщика от Helpdesk IT вместе с поставщиками (владелец 13.11.2026).
-            fields['invoice_number'] = as_text(data.get('invoice_number'), 'invoice_number')
+            fields['invoice_number'] = as_doc_number(data.get('invoice_number'), 'invoice_number')
         if 'invoice_date' in data:
             fields['invoice_date'] = as_date(data.get('invoice_date'), 'Дата счёта')
         if 'supplier_vat' in data:
@@ -1278,6 +1284,7 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
                 recommended = next((offer for offer in fields['offers'] if offer['is_recommended']), None)
                 fields['counterparty_id'] = (recommended or {}).get('counterparty_id')
                 _helpdesk_payment(cursor, data, ctx, request_row, fields)
+                fields['contract_stop'] = flow.helpdesk_contract_stop(cursor, request_row, fields)
             if action == 'it_stock':
                 fields['stock_assets'] = _stock_assets(cursor, data.get('stock_asset_ids'), request_id)
             # Проверка до загрузки файлов: считаем уже лежащие файлы подзадачи и присланные.
@@ -1815,7 +1822,8 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
                 privacy.hide_in_subtask(subtask, request_row.get('payment_method'))
             card = _card(request_row, subtask, None, ctx, members, docs_due_on=docs_due_on)
             card.update({'task': subtask['kind'], 'title': _desk_title(request_row, subtask),
-                         'brief': subtask.get('brief'), 'opened_at': subtask.get('opened_at'),
+                         'brief': workflow.subtask_brief(subtask['kind'], request_row),
+                         'opened_at': subtask.get('opened_at'),
                          'clarify_label': subtask.get('clarify_label'),
                          'clarify_comment': subtask.get('clarify_comment'),
                          'clarify_by_name': subtask.get('clarify_by_name'),
@@ -1829,7 +1837,8 @@ def build_payments_blueprint(*, db, require_api_key, build_cors_preflight_respon
             card = _card(request_row, None, None, ctx, members)
             card.update({'task': 'docs_needed', 'title': 'Приложите закрывающие документы',
                          'brief': ('Заявка закрыта, документы ждут. ' if request_row.get('docs_tail') else '')
-                                  + 'Накладная, акт или чек. Оригиналы передайте в бухгалтерию.',
+                                  + ('Акт (АВР) или чек' if request_row.get('object_type') == workflow.OBJECT_SERVICE
+                                     else 'Накладная, акт или чек') + '. Оригиналы передайте в бухгалтерию.',
                          'docs_due_on': docs_due_on, 'opened_at': None, 'own': True})
             tasks.append(card)
         return jsonify({'tasks': tasks, 'total': total, 'limit': limit, 'offset': offset,

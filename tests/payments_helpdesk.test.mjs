@@ -343,7 +343,8 @@ test('этап, справочник, стол и окно заявки знаю
     const desk = source('src/components/payments/PaymentsDesk.jsx');
     assert.ok(desk.includes('    it_review: MonitorCheck,\n'));
     const card = source('src/components/payments/PaymentRequestCard.jsx');
-    assert.ok(card.includes("it_offers: 'Передано на утверждение', it_stock: 'Выдано из наличия — заявка закрыта',"));
+    // Тост называет, куда ушла заявка: обычно — в бухгалтерию за юр. лицом (разбор роликов 02.12.2026).
+    assert.ok(card.includes("it_offers: (body) => helpdeskPassedText(body.next), it_stock: 'Выдано из наличия — заявка закрыта',"));
     assert.ok(card.includes('data-card-helpdesk'));
     // До решения Helpdesk тип объекта и способ оплаты — «выберет Helpdesk IT»; у IT-закупа — «Пожелания».
     assert.equal((card.match(/itPending \? <span className="text-slate-500">выберет Helpdesk IT<\/span> : null/g) || []).length, 2);

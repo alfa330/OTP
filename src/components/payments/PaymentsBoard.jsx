@@ -8,9 +8,9 @@ import { groupTasksByDay } from '../tasks/boardGrouping';
 import PaymentsFilters from './PaymentsFilters';
 import {
     BOARD_CHUNK_SIZES, BOARD_CHUNK_STORAGE_KEY, BOARD_COLUMN_GAP, CARD_RECIPIENT_SHORT, COLUMN_SHEET_PAGE, DOCS_STATUS_META,
-    EMPTY_FILTERS, REQUEST_FORMS, activeFilterCount, boardColumnsWithPhotos, boardHidden, boardLayout, boardPageStep,
+    EMPTY_FILTERS, REQUEST_FORMS, activeFilterCount, boardColumnsWithPhotos, boardHidden, boardLayout, boardPageTarget,
     amountLabel, boardFaces, boardScrollFor, boardThumb, canDropTo, edgeFade, filtersToParams, fmtDateShort,
-    normalizeBoardChunk, plural, requestType,
+    normalizeBoardChunk, numbered, plural, requestType,
 } from './paymentsMeta';
 import {
     CardNumber, CardPeople, DueChip, FormSelect, MetaChip, NoticeBox, TypePill, errorText, requestCardFrame,
@@ -133,7 +133,7 @@ const BoardCard = ({ card, board, draggable = false, dragging = false, soonDays,
             )}
             {accounting && card.invoice_number && (
                 <p className="truncate text-[11.5px] tabular-nums text-slate-500" title="Счёт поставщика">
-                    Счёт №{card.invoice_number}{card.invoice_date ? ` от ${fmtDateShort(card.invoice_date)}` : ''}
+                    Счёт {numbered(card.invoice_number)}{card.invoice_date ? ` от ${fmtDateShort(card.invoice_date)}` : ''}
                 </p>
             )}
             {place && <p className="mt-0.5 truncate text-[11.5px] text-slate-400" title={`Компания и подразделение: ${place}`}>{place}</p>}
@@ -463,8 +463,13 @@ const BoardLanes = ({ columns, dragging, renderColumn }) => {
         if (node) setLeft(node.scrollLeft);
     }, [content, area]);
 
+    // К границе колонки и так, чтобы метка у края легла на выглядывающую колонку, а не на заголовок целой
+    // (разбор роликов 02.12.2026: «‹ 2» закрывала заголовок) — boardPageTarget.
     const page = (direction) => {
-        scrollerRef.current?.scrollBy({ left: direction * boardPageStep(layout), behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+        const node = scrollerRef.current;
+        if (!node) return;
+        const target = boardPageTarget(node.scrollLeft, layout, direction, columns.length, area);
+        node.scrollTo({ left: target, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
     };
 
     const onDragOver = (event) => {

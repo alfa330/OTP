@@ -15,7 +15,7 @@ import {
     ATTACHMENT_LABELS, CONTRACT_THRESHOLD, HINTS, PERIOD_META, REQUEST_FORMS, approvalSummary, cardNumberLabel, contractSummary,
     docsDueChip, dueChip, edgeFade,
     fileSizeLabel, fmtMoney, initialsOf,
-    issueKeys, issueStep, pageRange, parseAmount, peopleParts, plural, requestState, requestType, requisitesText,
+    issueKeys, issueStep, numbered, pageRange, parseAmount, peopleParts, plural, requestState, requestType, requisitesText,
     shortPersonName, stateMeta, toneEdge, tonePill, toneRow,
 } from './paymentsMeta';
 
@@ -485,7 +485,7 @@ export const ContractTerms = ({ view, strong = false }) => {
     const body = (
         <>
             <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-1">
-                <span className="font-medium">№{view.number || '—'}</span>
+                <span className="font-medium">{numbered(view.number)}</span>
                 {term?.text && <LevelText level={term.level}>{term.text}</LevelText>}
             </div>
             {limit && (

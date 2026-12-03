@@ -9,7 +9,7 @@ import {
     ACCOUNTING_CATEGORY_LABELS, ASSET_STATUS_META, CARD_FOLDS, CARD_RECIPIENT_LABELS, CLOSING_DOC_KINDS, CONTRACT_THRESHOLD, DOCS_STATUS_META, HINTS,
     MAX_OBSERVERS, OBJECT_TYPE_LABELS, PAYMENT_METHOD_LABELS, REQUEST_KIND_LABELS, REQUEST_SKELETON, approvalSummary, deletedLine,
     contractSummary, describeEvent, amountLabel, dueLabel, fileKindOptions, filesSummary, fmtDate, fmtDateTime, fmtMoney, fmtQty,
-    historySummary, isClosed, isOverdue, issuedFromStock, itPriceMissing, observersClosedLine, observersSummary, paidLabel,
+    helpdeskPassedText, historySummary, numbered, isClosed, isOverdue, issuedFromStock, itPriceMissing, observersClosedLine, observersSummary, paidLabel,
     paidWord, parseAmount, recordView, requestState, routeSummary, stageDeadlineLabel, stageStatusLabel, stageStep, tonePill,
     projectLine, proofsAsked, similarSummary,
 } from './paymentsMeta';
@@ -262,7 +262,9 @@ const PaymentRequestCard = ({
         try {
             const response = await fn();
             apply(response);
-            if (successText) toastRef.current?.(successText, 'success');
+            // Текст может зависеть от ответа: куда ушла заявка, решил сервер.
+            const text = typeof successText === 'function' ? successText(response?.data || {}) : successText;
+            if (text) toastRef.current?.(text, 'success');
             setMode(null);
             setComment('');
             setExtraFiles([]);
@@ -284,7 +286,8 @@ const PaymentRequestCard = ({
         request_info: 'Запрос отправлен инициатору', pay: 'Оплата записана', top_up: 'Пополнение записано',
         provide: 'Чек отправлен', confirm: 'Получение подтверждено', register: 'Имущество поставлено на учёт',
         docs_original: 'Отмечено: оригинал получен', docs_close: 'Документы закрыты', set_entity: 'Согласовано — юр. лицо выбрано',
-        it_offers: 'Передано на утверждение', it_stock: 'Выдано из наличия — заявка закрыта',
+        // После Helpdesk IT заявка идёт в бухгалтерию (юр. лицо), а не сразу на утверждение (разбор 02.12.2026).
+        it_offers: (body) => helpdeskPassedText(body.next), it_stock: 'Выдано из наличия — заявка закрыта',
         docs_due: 'Срок документов изменён', docs_defer: 'Заявка закрыта — документы ждём до срока',
     };
 
@@ -917,7 +920,7 @@ const PaymentRequestCard = ({
                                             </>
                                         ) : (
                                             <>
-                                                <Row label="Счёт" wide>{request.invoice_number || request.invoice_date ? `${request.invoice_number ? `№${request.invoice_number}` : ''}${request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}`.trim()
+                                                <Row label="Счёт" wide>{request.invoice_number || request.invoice_date ? `${request.invoice_number ? numbered(request.invoice_number) : ''}${request.invoice_date ? ` от ${fmtDate(request.invoice_date)}` : ''}`.trim()
                                                     : (request.invoice_required === false ? 'не нужен — оплата по договору' : null)}</Row>
                                                 {/* Не выбран, а счёт больше порога — коротко, что значит — под «i» (разбор 10.11.2026).
                                                     Договор с лимитом и сроком — у всех участников заявки (владелец 17.11.2026, пп. 2–4). */}
@@ -1105,7 +1108,7 @@ const PaymentRequestCard = ({
                                                 <AttachmentList attachments={data.attachments} apiBaseUrl={apiBaseUrl} headers={headers} canRemove={canRemoveAttachment} onRemove={removeAttachment} showToast={showToast} showStep />
                                                 {permissions.can_attach && (
                                                     <div className="px-2 pt-1">
-                                                        <FilePicker files={extraFiles} onChange={setExtraFiles} kinds={fileKindOptions(closingStarted ? 'closing_docs' : 'request')} label="Добавить документ" />
+                                                        <FilePicker files={extraFiles} onChange={setExtraFiles} kinds={fileKindOptions(closingStarted ? 'closing_docs' : 'request', request.object_type)} label="Добавить документ" />
                                                         {extraFiles.length > 0 && (
                                                             <button type="button" className={`${iosBtnPrimary} mb-1 mt-2`} disabled={busy} onClick={() => attach(extraFiles)}>
                                                                 {busy && <Loader2 size={14} className="animate-spin" />} Загрузить

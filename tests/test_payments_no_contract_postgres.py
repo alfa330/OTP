@@ -4,9 +4,10 @@
 «Без договора» (решение владельца 10.11.2026) на схеме раздела (payments.schema) и его
 настоящем ходе (flow.submit / flow.act / flow.advance):
 
-* счёт свыше 300 000 ₸ без договора и без отметки после согласования возвращается
-  инициатору («Нужен действующий договор»); ответ с отметкой «Без договора» уводит
-  его обратно бухгалтерии без нового согласования;
+* счёт свыше 300 000 ₸ без договора и без отметки на согласование не уходит (ТЗ Колкомбаевой,
+  с 03.12.2026 — до утверждения), заявку календаря возвращает ответственному; договор, ставший
+  недействующим после утверждения, возвращает счёт инициатору перед оплатой («Нужен действующий
+  договор»), и ответ с отметкой «Без договора» уводит его бухгалтерии без нового согласования;
 * отметка, поставленная сразу, пускает счёт к бухгалтерии без возврата, а бухгалтер
   может сам запросить договор — причиной из списка;
 * регулярный платёж хранит отметку, заявка по нему берёт её из справочника; рядом с
@@ -167,19 +168,55 @@ def accounting_picks(cur, rid):
         legal_entity_id=queries.read_request(cur, rid)['legal_entity_id'])
 
 
-def test_empty_field_returns_the_invoice_and_no_contract_answers_it(db):
+def test_empty_field_keeps_the_invoice_from_approval(db):
+    """ТЗ Колкомбаевой: «Счёт не может быть отправлен на согласование… Необходимо указать действующий
+    договор» — с 03.12.2026 и до утверждения, а не только перед оплатой: свыше порога без договора и без
+    отметки заявка остаётся у инициатора, и окно заявки называет это заранее."""
     with db.cursor() as cur:
         rid = new_purchase(cur, amount=900000)
-        assert queries.read_request(cur, rid)['no_contract'] is False, 'не выбрано — не «Без договора»'
+        row = queries.read_request(cur, rid)
+        assert row['no_contract'] is False, 'не выбрано — не «Без договора»'
+        assert flow.answer_problems(cur, row) == [workflow.contract_missing_text(row)]
+        with pytest.raises(flow.FlowError) as empty:
+            submit(cur, rid)
+        assert empty.value.code == 'PAYMENT_INCOMPLETE'
+        assert empty.value.missing == [
+            'Сумма счёта %s превышает %s. Договор не указан — до этого счёт не может быть отправлен на '
+            'согласование. %s' % (workflow.fmt_money(900000), workflow.fmt_money(300000), workflow.CONTRACT_FIX)]
+        assert queries.read_request(cur, rid)['submitted_at'] is None
+        assert state(cur, rid, workflow.KIND_APPROVAL) is None, 'ни утверждающему, ни бухгалтерии'
+
+        # Инициатор выбрал «Без договора» — заявка уходит, утверждение и оплата без возврата.
+        queries.update_request_fields(cur, rid, {'no_contract': True})
+        assert flow.answer_problems(cur, queries.read_request(cur, rid)) == []
+        submit(cur, rid)
+        accounting_picks(cur, rid)
+        act(cur, rid, workflow.KIND_APPROVAL, 'approve', APPROVER)
+        assert state(cur, rid, workflow.KIND_INVOICE) == 'open'
+        assert state(cur, rid, workflow.KIND_INITIATION) == 'done'
+
+
+def test_contract_ended_after_approval_returns_the_invoice_and_no_contract_answers_it(db):
+    """Договор расторгли, пока заявка шла к оплате: перед оплатой счёт по-прежнему возвращается
+    инициатору («Нужен действующий договор»), пустой ответ не проходит, а ответ «Без договора» уводит
+    счёт бухгалтерии без нового согласования."""
+    with db.cursor() as cur:
+        rid = new_purchase(cur, amount=900000)
+        cur.execute("INSERT INTO payment_contracts (counterparty_id, number, status) VALUES (%s, '12', 'active') "
+                    "RETURNING id", (queries.read_request(cur, rid)['counterparty_id'],))
+        contract = cur.fetchone()[0]
+        queries.update_request_fields(cur, rid, {'contract_id': contract})
         submit(cur, rid)
         accounting_picks(cur, rid)
         assert state(cur, rid, workflow.KIND_APPROVAL) == 'open'
+        cur.execute("UPDATE payment_contracts SET status = 'terminated' WHERE id = %s", (contract,))
         act(cur, rid, workflow.KIND_APPROVAL, 'approve', APPROVER)
 
-        # Свыше порога без договора и без отметки — назад к инициатору, как и раньше.
         initiation = queries.read_subtask(cur, rid, workflow.KIND_INITIATION)
         assert initiation['state'] == 'open' and initiation['clarify_reason'] == 'contract_required'
+        assert 'Договор №12 имеет статус «Расторгнут»' in initiation['clarify_comment']
         assert '«Без договора»' in initiation['clarify_comment']
+        assert initiation['clarify_by_name'] == workflow.SYSTEM_NAME, 'возврат системы подписан «iCore»'
         assert state(cur, rid, workflow.KIND_INVOICE) == 'waiting'
 
         # Пустой ответ не проходит — правило то же, что у бухгалтерии.
@@ -188,7 +225,7 @@ def test_empty_field_returns_the_invoice_and_no_contract_answers_it(db):
         assert empty.value.code == 'PAYMENT_INCOMPLETE'
 
         # Инициатор выбрал «Без договора» — счёт уходит бухгалтерии без нового согласования.
-        queries.update_request_fields(cur, rid, {'no_contract': True})
+        queries.update_request_fields(cur, rid, {'contract_id': None, 'no_contract': True})
         result = submit(cur, rid)
         assert result == {'rerouted': False, 'next': workflow.KIND_INVOICE, 'changed': []}
         assert state(cur, rid, workflow.KIND_INVOICE) == 'open'
@@ -302,7 +339,9 @@ def test_accountant_asking_for_a_contract_breaks_the_loop(db):
 
 def test_regular_reply_takes_the_choice_from_the_directory(db):
     """Разбор 10.11.2026: «Отправить ответ» регулярной заявки не видел «Без договора», которое
-    администратор поставил в справочнике после её возврата."""
+    администратор поставил в справочнике после её возврата. С 03.12.2026 (ТЗ Колкомбаевой — до
+    утверждения) такую заявку календарь не пускает и к проверке бухгалтерией: она сразу у
+    ответственного, с тем, кого просить."""
     with db.cursor() as cur:
         entity, category, supplier = setup_directories(cur)
         template_id = directory.upsert_template(cur, fields=template_fields(
@@ -316,21 +355,34 @@ def test_regular_reply_takes_the_choice_from_the_directory(db):
         queries.add_attachment(cur, rid, kind='invoice', file_name='счёт.pdf', content_type='application/pdf',
                                file_size=1, bucket='b', blob_path='p/rent.pdf', actor=person(cur, INITIATOR),
                                subtask_kind=workflow.KIND_INITIATION)
-        submit(cur, rid)
-        # С 17.11.2026 (владелец, п. 7) регулярный платёж сначала проверяет бухгалтерия.
-        act(cur, rid, workflow.KIND_REGULAR_CHECK, 'approve', ACCOUNTANT)
-        act(cur, rid, workflow.KIND_APPROVAL, 'approve', APPROVER)
+        # Человек такую заявку не отправит вовсе — причина называет справочник.
+        with pytest.raises(flow.FlowError) as refused:
+            submit(cur, rid)
+        assert refused.value.missing[-1].endswith(workflow.CONTRACT_FIX_REGULAR)
+
+        # Календарь отправляет — заявка возвращается ответственному до проверки бухгалтерией.
+        flow.submit(cur, rid, {'id': None, 'name': 'Календарь платежей'}, outbox=[], base_url=None, by_calendar=True)
         initiation = queries.read_subtask(cur, rid, workflow.KIND_INITIATION)
-        assert initiation['clarify_reason'] == 'contract_required'
+        assert (initiation['state'], initiation['clarify_reason']) == ('open', 'contract_required')
         assert '«Регулярные платежи»' in initiation['clarify_comment'], 'инициатору — кого просить, а не «выберите»'
+        assert 'не может быть отправлен на согласование' in initiation['clarify_comment']
+        assert initiation['clarify_by_name'] == workflow.SYSTEM_NAME
+        assert (state(cur, rid, workflow.KIND_REGULAR_CHECK), state(cur, rid, workflow.KIND_APPROVAL)) == (
+            'pending', 'pending'), 'ни бухгалтерии, ни утверждающему'
         assert flow.answer_problems(cur, queries.read_request(cur, rid)) == [
             workflow.contract_missing_text({'request_kind': 'regular'})]
+        with pytest.raises(flow.FlowError):
+            submit(cur, rid)
 
         # Администратор поставил в справочнике «Без договора» — ответ из окна заявки проходит.
         directory.upsert_template(cur, template_id=template_id, fields=dict(template_fields(
             supplier, legal_entity_id=entity, category_id=category), no_contract=True), actor_id=ADMIN_ID)
         assert flow.answer_problems(cur, queries.read_request(cur, rid)) == []
-        assert submit(cur, rid)['next'] == workflow.KIND_INVOICE
+        assert submit(cur, rid)['next'] == workflow.KIND_REGULAR_CHECK
         assert queries.read_request(cur, rid)['no_contract'] is True
         edited = [event for event in queries.list_events(cur, rid) if event['kind'] == 'edited']
         assert edited and edited[-1]['payload']['changes'] == {'no_contract': [False, True]}
+        # С 17.11.2026 (владелец, п. 7) регулярный платёж сначала проверяет бухгалтерия.
+        act(cur, rid, workflow.KIND_REGULAR_CHECK, 'approve', ACCOUNTANT)
+        act(cur, rid, workflow.KIND_APPROVAL, 'approve', APPROVER)
+        assert state(cur, rid, workflow.KIND_INVOICE) == 'open'

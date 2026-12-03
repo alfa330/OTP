@@ -16,7 +16,7 @@ import {
     METHOD_SHORT_OPTIONS, PARTY_KIND_OPTIONS, PAYMENT_METHOD_OPTIONS, PERIOD_META, PERIOD_OPTIONS, REQUEST_KIND_OPTIONS,
     DICTIONARY_PAGE_SIZE, RECORD_FORMS, VAT_OPTIONS, addressLetterState, cardNumberLabel, emailsIssue, emailsShort, fileSizeLabel,
     fmtDate, fmtMoney, lettersEmailIssue, mailingPill, pageRange, parseAmount, parseEmails, plural, vatLabel,
-    KGD_SERVICE_URL, TAX_REGIME_OPTIONS, TAX_VAT_OPTIONS, contractTermView, taxText,
+    KGD_SERVICE_URL, TAX_REGIME_OPTIONS, TAX_VAT_OPTIONS, contractTermView, numbered, taxText,
 } from './paymentsMeta';
 import {
     AmountInput, CARD_ROW, CARD_TABLE, CARD_TH, CardNumber, Choice, CopyButton, DATE_TRIGGER, ErrorBox, Field, FormInput, FormSelect,
@@ -297,7 +297,7 @@ export const dictionaryColumns = (name, { loadCardNumber, showToast, mailWide = 
             ];
         case 'contracts':
             return [
-                { key: 'number', label: 'Договор', cell: (row) => ({ main: `№${row.number}`, strong: true, sub: [row.signed_on && `от ${fmtDate(row.signed_on)}`, row.has_file ? 'файл приложен' : 'без файла'].filter(Boolean).join(' · ') }) },
+                { key: 'number', label: 'Договор', cell: (row) => ({ main: numbered(row.number), strong: true, sub: [row.signed_on && `от ${fmtDate(row.signed_on)}`, row.has_file ? 'файл приложен' : 'без файла'].filter(Boolean).join(' · ') }) },
                 { key: 'party', label: 'Поставщик', width: 180, cell: (row) => ({ main: row.counterparty_name, sub: row.legal_entity_name }) },
                 {
                     // Розовым — подходит к концу, красным — истёк (17.11.2026, п. 4). Спокойный срок — без цвета.
@@ -380,7 +380,7 @@ export const dictionaryColumns = (name, { loadCardNumber, showToast, mailWide = 
                     key: 'basis', label: 'Основание и срок', width: 188,
                     cell: (row) => {
                         const until = row.ends_on ? `до ${fmtDate(row.ends_on)}` : '';
-                        if (row.number) return { main: `Приказ №${row.number}`, sub: [row.issued_on && `от ${fmtDate(row.issued_on)}`, until].filter(Boolean).join(' · ') };
+                        if (row.number) return { main: `Приказ ${numbered(row.number)}`, sub: [row.issued_on && `от ${fmtDate(row.issued_on)}`, until].filter(Boolean).join(' · ') };
                         return until ? { main: until } : { main: 'бессрочно', muted: true };
                     },
                 },
@@ -864,7 +864,7 @@ const PaymentsDictionaries = ({
                 };
             case 'contracts':
                 return {
-                    title: `№${row.number} · ${row.counterparty_name || '—'}`,
+                    title: `${numbered(row.number)} · ${row.counterparty_name || '—'}`,
                     sub: [row.signed_on && `от ${fmtDate(row.signed_on)}`, row.starts_on && `с ${fmtDate(row.starts_on)}`, row.ends_on ? `до ${fmtDate(row.ends_on)}` : 'бессрочный',
                         row.legal_entity_name, row.amount && fmtMoney(row.amount), row.periodicity && (PERIOD_META[row.periodicity]?.label || '').toLowerCase(),
                         row.has_file ? 'файл приложен' : 'без файла'].filter(Boolean).join(' · '),
@@ -881,7 +881,7 @@ const PaymentsDictionaries = ({
                     title: `${row.delegate_name || '—'} · ${row.amount_limit ? `до ${fmtMoney(row.amount_limit)}` : 'без лимита суммы'}`,
                     sub: [row.all_counterparties ? 'все поставщики' : `поставщиков: ${(row.counterparty_ids || []).length}`,
                         row.all_projects ? null : `проектов: ${(row.project_ids || []).length}`, conditionsLine(row),
-                        row.number && `Приказ №${row.number}${row.issued_on ? ` от ${fmtDate(row.issued_on)}` : ''}`,
+                        row.number && `Приказ ${numbered(row.number)}${row.issued_on ? ` от ${fmtDate(row.issued_on)}` : ''}`,
                         row.ends_on && `до ${fmtDate(row.ends_on)}`].filter(Boolean).join(' · '),
                     side: LIMIT_STATUS_META[row.status] && <TonePill tone={LIMIT_STATUS_META[row.status].tone}>{LIMIT_STATUS_META[row.status].label}</TonePill>,
                 };
@@ -1112,7 +1112,7 @@ const PaymentsDictionaries = ({
                                 </Field>
                                 <Field as="div" label="Действующие договоры" optionalMark={false} hint="Ведутся в справочнике «Договоры».">
                                     <div className="space-y-1 rounded-xl bg-slate-50 px-3 py-2 text-[12.5px] text-slate-700">
-                                        {contracts.length ? contracts.map((item) => <div key={item.id}>№{item.number}{item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ' · бессрочный'}</div>) : <span className="text-slate-500">нет</span>}
+                                        {contracts.length ? contracts.map((item) => <div key={item.id}>{numbered(item.number)}{item.ends_on ? ` до ${fmtDate(item.ends_on)}` : ' · бессрочный'}</div>) : <span className="text-slate-500">нет</span>}
                                     </div>
                                 </Field>
                             </div>

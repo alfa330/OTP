@@ -34,7 +34,7 @@ import logging
 
 from . import access, assets as assets_sql, directory, notices, notify, queries, workflow
 
-SYSTEM = {'id': None, 'name': 'iCore'}
+SYSTEM = {'id': None, 'name': workflow.SYSTEM_NAME}
 
 
 class FlowError(Exception):
@@ -278,6 +278,75 @@ def _invoice_gate(cursor, request):
     return None, None
 
 
+def _approval_gate(cursor, request):
+    """Можно ли отдавать заявку на согласование: (пропустить ли, причина отказа).
+
+    ТЗ Колкомбаевой («Счёт не может быть отправлен на согласование… Необходимо указать
+    действующий договор»; с 03.12.2026 — до утверждения, а не только перед оплатой): счёт
+    свыше порога без действующего договора и без «Без договора» не уходит ни утверждающему,
+    ни бухгалтерии — остаётся у инициатора. Карта договора не требует."""
+    if request.get('payment_method') != workflow.METHOD_INVOICE:
+        return True, None
+    return workflow.contract_gate(
+        request.get('amount'), directory.read_contract(cursor, request.get('contract_id')),
+        counterparty_id=request.get('counterparty_id'),
+        on_date=request.get('invoice_date') or queries.today_almaty(),
+        no_contract=bool(request.get('no_contract')),
+        regular=request.get('request_kind') == workflow.KIND_REGULAR, stage=workflow.GATE_APPROVAL)
+
+
+def _new_route(request):
+    """Отправка сейчас строит маршрут заново (первая отправка или сменились существенные
+    условия) — как решает submit."""
+    return not request.get('submitted_at') or workflow.essentials_changed(request.get('submitted_snapshot'), request)
+
+
+def approval_contract_stop(cursor, request):
+    """Причина, по которой отправка сейчас не пройдёт из-за договора (_approval_gate), или None.
+
+    Проверяется, только пока согласование впереди или ждёт ответа инициатора: заявку, которую
+    уже утвердили, перед оплатой проверяет _invoice_gate. Договор IT-закупа выбирает Helpdesk IT
+    вместе с поставщиком — пока его этап впереди, у инициатора проверять нечего (свою проверку
+    Helpdesk IT проходит в окне этапа). У регулярного платежа договор — из справочника."""
+    if _new_route(request):
+        if workflow.it_category(request):
+            return None
+    else:
+        approval = queries.read_subtask(cursor, request['id'], workflow.KIND_APPROVAL)
+        if not approval or approval['state'] not in ('pending', 'waiting'):
+            return None
+        if workflow.needs_it_step(request):
+            it_step = queries.read_subtask(cursor, request['id'], workflow.KIND_IT)
+            if not it_step or it_step['state'] != 'done':
+                return None
+    probe = dict(request, **(_template_contract(cursor, request) or {}))
+    ok, reason = _approval_gate(cursor, probe)
+    return None if ok else reason
+
+
+def helpdesk_contract_stop(cursor, request, fields):
+    """Договор IT-закупа выбирает Helpdesk IT вместе с поставщиком — ему и отказ, если счёт свыше
+    порога остаётся без действующего договора и без «Без договора» (ТЗ Колкомбаевой: на согласование
+    такой счёт не уходит; 03.12.2026). Договор — как его запишет _it_offers: сменился рекомендуемый
+    поставщик — прежние договор и «Без договора» не в счёт. Сумма — по ценам этапа. Текст причины
+    либо None."""
+    payment = fields.get('payment') or {}
+    if payment.get('payment_method', request.get('payment_method')) != workflow.METHOD_INVOICE:
+        return None
+    recommended = next((offer for offer in fields.get('offers') or () if offer.get('is_recommended')), None) or {}
+    supplier = recommended.get('counterparty_id')
+    same_supplier = supplier == request.get('counterparty_id')
+    contract_id = payment.get('contract_id', request.get('contract_id') if same_supplier else None)
+    no_contract = payment.get('no_contract', bool(request.get('no_contract')) if same_supplier else False)
+    ok, reason = workflow.contract_gate(
+        workflow.items_total(fields.get('items') or []), directory.read_contract(cursor, contract_id),
+        counterparty_id=supplier,
+        on_date=fields.get('invoice_date') or request.get('invoice_date') or queries.today_almaty(),
+        no_contract=bool(no_contract), regular=request.get('request_kind') == workflow.KIND_REGULAR,
+        stage=workflow.GATE_APPROVAL)
+    return None if ok else reason
+
+
 def _template_contract(cursor, request):
     """Договор и «Без договора» из справочника для заявки по регулярному платежу — их задаёт он
     (п. 4.4, fixed.request_fields), а не инициатор. У остальных заявок — None."""
@@ -308,10 +377,12 @@ def _sync_template_contract(cursor, request, actor):
 def answer_problems(cursor, request):
     """Чего не хватает инициатору, которому бухгалтерия вернула счёт свыше порога без договора и без
     «Без договора»: ответ «Отправить ответ» без этого выбора не пройдёт (submit), поэтому окно заявки
-    называет его заранее и ведёт в форму, а не к кнопке, которая откажет."""
+    называет его заранее и ведёт в форму, а не к кнопке, которая откажет. То же — пока согласование
+    впереди (approval_contract_stop, 03.12.2026): без договора заявка на согласование не уйдёт."""
     if (request.get('current_kind') != workflow.KIND_INITIATION
             or request.get('clarify_from') != workflow.KIND_INVOICE):
-        return []
+        stop = approval_contract_stop(cursor, request)
+        return [workflow.contract_missing_text(request)] if stop else []
     probe = dict(request, **(_template_contract(cursor, request) or {}))
     ok, _reason = workflow.contract_gate(
         probe.get('amount'), directory.read_contract(cursor, probe.get('contract_id')),
@@ -339,6 +410,25 @@ def advance(cursor, request_id, actor, *, outbox=None, base_url=None):
     kind = following['kind']
     members = queries.role_member_ids(cursor)
 
+    if kind in (workflow.KIND_REGULAR_CHECK, workflow.KIND_APPROVAL):
+        ok, text = _approval_gate(cursor, request)
+        if not ok:
+            # ТЗ Колкомбаевой: без договора счёт не уходит ни утверждающему, ни бухгалтерии. Обычно его
+            # не пустит уже отправка (submit); здесь — заявка, которую отправил календарь регулярных
+            # платежей (её проверка бухгалтерией — первый шаг после отправки), и договор, ставший
+            # недействующим, пока заявка шла. Этап остаётся «не начат» — тому, кто его выполняет,
+            # заявки не видно; она у инициатора и после ответа идёт сюда же, на ту же проверку.
+            reason = 'contract_required'
+            initiation = queries.reopen_initiation(cursor, request_id, status='clarification', reason=reason,
+                                                   comment=text, actor=SYSTEM, asked_by=kind)
+            queries.log_event(cursor, request_id, 'clarification', SYSTEM, comment=text,
+                              payload={'kind': kind, 'reason': reason, 'system': True})
+            request = queries.read_request(cursor, request_id)
+            _notify_initiator(cursor, request, notify.clarification(
+                request, reason_label=workflow.clarify_label(reason), comment=text, by_label=SYSTEM['name']),
+                outbox=outbox, base_url=base_url, subtask_id=initiation['id'], actionable=True)
+            return workflow.KIND_INITIATION
+
     if kind == workflow.KIND_INVOICE:
         reason, text = _invoice_gate(cursor, request)
         if reason:
@@ -353,8 +443,7 @@ def advance(cursor, request_id, actor, *, outbox=None, base_url=None):
                               payload={'kind': kind, 'reason': reason, 'system': True})
             request = queries.read_request(cursor, request_id)
             _notify_initiator(cursor, request, notify.clarification(
-                request, reason_label=workflow.clarify_label(reason), comment=text,
-                by_label=workflow.ROLE_LABELS[workflow.ROLE_ACCOUNTING]),
+                request, reason_label=workflow.clarify_label(reason), comment=text, by_label=SYSTEM['name']),
                 outbox=outbox, base_url=base_url, subtask_id=initiation['id'], actionable=True)
             return workflow.KIND_INITIATION
 
@@ -416,6 +505,13 @@ def submit(cursor, request_id, actor, *, comment=None, outbox=None, base_url=Non
         raise FlowError('Заявка уже отправлена', code='PAYMENT_NOT_WITH_INITIATOR', status=409)
     request = _sync_template_contract(cursor, request, actor)
     missing = submit_problems(cursor, request, invoice_required=not by_calendar)
+    if not by_calendar:
+        # Счёт свыше порога без договора на согласование не уходит (ТЗ Колкомбаевой, 03.12.2026).
+        # Заявку календаря проверяет advance перед первым шагом после отправки: отказ здесь не создал бы
+        # её вовсе, а так она у ответственного — с тем, что исправить.
+        stop = approval_contract_stop(cursor, request)
+        if stop:
+            missing.append(stop)
     if missing:
         _fail_missing(missing)
 
@@ -532,6 +628,8 @@ def act(cursor, request_id, kind, action, actor, *, fields=None, new_file_kinds=
     # платёжка из прошлой попытки оплаты не подтверждает новую.
     own_kinds = {item['kind'] for item in queries.list_attachments(cursor, request_id)
                  if item.get('subtask_kind') == kind} | set(new_file_kinds or ())
+    if action == 'it_offers':
+        fields['contract_stop'] = helpdesk_contract_stop(cursor, request, fields)
     missing = workflow.missing_for_action(kind, action, request=request, fields=fields,
                                           file_kinds=own_kinds, assets=assets or (),
                                           settings=directory.get_settings(cursor) if action == 'it_offers' else None,
@@ -835,7 +933,8 @@ def _it_offers(cursor, request, subtask, actor, fields, comment, *, outbox=None,
         'kind': subtask['kind'], 'offers': len(offers), 'recommended': recommended.get('supplier_name'),
         'amount': amount, 'amount_before': amount_before,
         'approver': basis.get('approver_name'), 'basis': basis.get('basis')})
-    # Инициатор видит, у кого и за сколько предлагают купить, — дальше заявка у утверждающего.
+    # Инициатор видит, у кого и за сколько предлагают купить; дальше заявка у бухгалтерии (юр. лицо), потом —
+    # у утверждающего.
     _notify_initiator(cursor, refreshed, notify.it_offers(refreshed), outbox=outbox, base_url=base_url, actor=actor)
     return {'next': advance(cursor, request_id, actor, outbox=outbox, base_url=base_url), 'offer_ids': offer_ids}
 

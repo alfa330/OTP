@@ -128,8 +128,10 @@ test('задача инициатора: срок, только закрываю
     assert.match(late, /Документы — просрочено на 6 дней, срок был 10\.11\.2026/);
     assert.equal((late.match(/10\.11\.2026/g) || []).length, 1);
     const stage = source('src/components/payments/PaymentStageForm.jsx');
-    assert.ok(stage.includes("const DOCS_UPLOAD_KINDS = fileKindOptions('closing_docs').filter((option) => option.value !== 'other');"),
+    // У услуги первым — акт (АВР), у товара — накладная (разбор роликов 02.12.2026).
+    assert.ok(stage.includes("const docsUploadKinds = (objectType) => fileKindOptions('closing_docs', objectType).filter((option) => option.value !== 'other');"),
         '«Другое» скан не даст: статус «скан получен» ставят только накладная, акт и чек');
+    assert.ok(stage.includes('kinds={docsUploadKinds(request.object_type)}'));
 });
 
 test('бухгалтерия: срок документов сохраняется выбором даты, «Закрыть заявку, документы — позже» — с подтверждением', () => {

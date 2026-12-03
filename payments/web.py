@@ -10,7 +10,7 @@ from datetime import date, datetime
 
 from flask import jsonify as _flask_jsonify, request
 
-from . import schema
+from . import schema, workflow
 from .sqlutil import plain
 
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -76,6 +76,15 @@ def as_text(value, field, *, required=False, limit=None):
     limit = limit or _MAX_LENGTHS.get(field)
     if limit and len(text) > limit:
         raise ApiError('Поле «%s» длиннее %s символов' % (field, limit))
+    return text or None
+
+
+def as_doc_number(value, field, *, required=False, limit=100):
+    """Номер документа — договора, Приказа, счёта — без знака «№» впереди: подпись ставит его
+    сама, и введённое «№ 12» выходило «№№12» (разбор роликов 02.12.2026)."""
+    text = workflow.plain_number(as_text(value, field, limit=limit))
+    if required and not text:
+        raise ApiError('Заполните поле «%s»' % field)
     return text or None
 
 

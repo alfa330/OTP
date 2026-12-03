@@ -279,6 +279,7 @@ class SubmitWithoutCompanyTests(unittest.TestCase):
         queries.today_almaty.return_value = date(2026, 10, 15)
         directory = mock.MagicMock()
         directory.read_counterparty.return_value = None
+        directory.read_contract.return_value = None
         directory.list_limits.return_value = []
         directory.list_routes.return_value = []
         directory.list_legal_entities.return_value = list(entities)
@@ -333,8 +334,9 @@ class SubmitWithoutCompanyTests(unittest.TestCase):
         # Бухгалтерия выбрала юр. лицо, потом инициатор на доработке сменил сумму — согласование заново,
         # и согласование с бухгалтерией тоже (16.11.2026: это этап согласования, а не справка).
         sent = purchase_row(legal_entity_id=2)
+        # 900 000 ₸ — выше порога: «Без договора», иначе на согласование не уйдёт (03.12.2026).
         queries, result = self.submit(
-            clarified=dict(entity_subtask('done'), outcome='entity_set'), legal_entity_id=2,
+            clarified=dict(entity_subtask('done'), outcome='entity_set'), legal_entity_id=2, no_contract=True,
             submitted_at='2026-10-15T10:00:00', submitted_snapshot=wf.essentials(sent), amount=Decimal('900000'))
         self.assertTrue(result['rerouted'])
         self.assertEqual(queries.write_route.call_args.kwargs, {'keep': ()})
