@@ -7,8 +7,8 @@ import ReportCardsModal from './ReportCardsModal';
 import { addDays, errorOf, sourceTone, todayIso } from './hiringMeta';
 import { DATE_TRIGGER, Loading, TOOLBAR_BTN } from './hiringUi';
 import {
-    NOTE_MAX, cellKey, cellOpens, dayReportQuery, defaultPeriod, firstPartIndex, noteCounter, noteDay, personKey,
-    rawExportQuery, scopeLabel, splitNotes, talkClock, totalKey, withMyNote,
+    NOTE_MAX, cellKey, cellOpens, dayReportQuery, defaultPeriod, noteCounter, noteDay, personKey,
+    rawExportQuery, scopeLabel, splitNotes, startsParts, talkClock, totalKey, withMyNote,
 } from './dayReportMeta';
 
 /*
@@ -17,8 +17,9 @@ import {
  * (решение владельца); руками — только «Другая работа за день».
  *
  * Лист: воронка дня по каналам владельца (hh, «Таргет», WhatsApp, «Вручную»): поступило, отработано и где отработанные
- * оказались к концу дня (строки «из них» дают «Отработано»), провели собеседование; у руководителя — разрез по
- * рекрутерам; эффективность — звонки, разговоры, среднее время разговора, WhatsApp; «Другая работа» — текст за день.
+ * оказались к концу дня (строки «из них» дают «Отработано»), провели собеседование — в офисе и онлайн вместе, под
+ * строкой разбивка (решение владельца 04.12.2026); у руководителя — разрез по рекрутерам; эффективность — звонки,
+ * разговоры, среднее время разговора, WhatsApp, проведённые собеседования; «Другая работа» — текст за день.
  * Рекрутеру сервер отдаёт только его отчёт, руководителю — команду или выбранного рекрутера. Цифра раскрывается списком
  * карточек, как в дашборде. Цвет — только точка источника в шапке столбца (тот же, что на карточках).
  *
@@ -85,7 +86,6 @@ const SCROLL = 'overflow-x-auto pb-1 lg:overflow-visible';
 
 const FunnelTable = ({ data, caps, onCell }) => {
     const channels = data.channels || [];
-    const partsFrom = firstPartIndex(data.rows);
     return (
         <div className={SCROLL}>
             <table className="w-full min-w-[620px] text-[13px]">
@@ -110,7 +110,7 @@ const FunnelTable = ({ data, caps, onCell }) => {
                         const open = (code, value, label) => (cellOpens(row.key, value, caps) ? () => onCell(cellKey(row.key, code), label) : null);
                         return (
                             <React.Fragment key={row.key}>
-                                {index === partsFrom && (
+                                {startsParts(data.rows, index) && (
                                     <tr><td colSpan={channels.length + 2} className="pb-0.5 pl-9 pt-0.5 text-[11px] text-slate-400 sm:pl-10">из них</td></tr>
                                 )}
                                 <tr className={ruled ? 'border-t border-slate-100' : ''}>
@@ -388,14 +388,19 @@ const DayReport = ({ api, toast, boot, caps, onOpenCard, version, switcher }) =>
                     <Section title="Эффективность">
                         <PeopleTable columns={data.efficiency_columns}
                                      people={people.length ? people : [{ ...data.totals, id: 'all', name: data.recruiter?.name || 'Все рекрутеры' }]}
-                                     totals={data.totals} minWidth="min-w-[560px]"
+                                     totals={data.totals} minWidth="min-w-[720px]"
                                      cell={(person, column, total) => {
                                          const value = person[column.key];
                                          if (column.key === 'avg_talk_sec' || column.key === 'talk_sec') {
                                              const clock = talkClock(value);
                                              return <span className={clock ? `px-1 text-slate-900 ${total ? 'font-semibold' : ''}` : 'px-1 text-slate-300'}>{clock || '—'}</span>;
                                          }
-                                         return <Num value={value} strong={total} />;
+                                         // Проведённые собеседования раскрываются списком карточек (column.cards) — как цифры
+                                         // таблицы выше; строка «все рекрутеры» и «Итого» — по общему ключу.
+                                         const all = total || person.id === 'all';
+                                         const key = all ? totalKey(column.key) : personKey(person.id, column.key);
+                                         const label = all ? column.label : `${person.name} · ${column.label}`;
+                                         return <Num value={value} strong={total} onOpen={column.cards && value > 0 ? () => onCell(key, label) : null} />;
                                      }} />
                     </Section>
 

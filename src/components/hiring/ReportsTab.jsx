@@ -138,7 +138,10 @@ const ReportsTab = ({ api, toast, boot, caps, onOpenCard, version }) => {
     const dictionaries = boot.dictionaries || {};
     // Колонки этапов — те же, что строки воронки, с «Отработал 10 дней» (SZOV-10). Ответ сервера без этой категории
     // (старый экземпляр во время выкладки) — пустая клетка, а не падение отчёта.
+    // «Собеседование онлайн» (схема владельца 04.12.2026) — только у сервера с этим этапом: иначе у колонки одни прочерки.
+    const servedStages = new Set((boot.meta?.stages || []).map((stage) => stage.code));
     const stageColumns = (boot.meta?.stages ? FUNNEL_STAGES : [])
+        .filter((code) => code !== 'online_interview' || servedStages.has(code))
         .map((code) => ({ key: code, label: FUNNEL_LABELS[code], align: 'right', render: (row) => row.stages[code]?.count ?? '—', keyOf: (row) => row.stages[code]?.key }));
     const groupColumns = (withMotivation, extra = []) => [
         { key: 'label', label: '' },
@@ -288,6 +291,11 @@ const ReportsTab = ({ api, toast, boot, caps, onOpenCard, version }) => {
                         <Group title="Разрез по рекрутерам">
                             <Table rows={data.by_recruiter} keyOf={(row) => String(row.id)} onCell={onCell} empty="В когорте нет карточек"
                                    columns={groupColumns(true, [
+                                       // Проведённые собеседования — в офисе и онлайн — карточки когорты рекрутера, засчитанные ему.
+                                       ...(data.by_recruiter.some((row) => row.interviews) ? [{
+                                           key: 'interviews', label: 'Собесед.', align: 'right', render: (row) => row.interviews?.count ?? '—',
+                                           keyOf: (row) => row.interviews?.key,
+                                       }] : []),
                                        { key: 'touches', label: 'Касаний', align: 'right', render: (row) => row.touches },
                                        { key: 'returned', label: 'В пул', align: 'right', render: (row) => row.returned },
                                    ])} />

@@ -11,6 +11,7 @@ import {
     sourceRequestBody, sourceTone, splitDateTime, stepCapacity, toggleInList, withExpanded, ARCHIVE_STAGE, columnCollapsed,
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
+    CONTACT_STATUSES, FLOW_VERSION, cardFlow, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind, rescheduleLabel,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
@@ -205,13 +206,17 @@ test('call goes to iCore Phone through a hidden frame, number as digits only', (
 });
 
 test('ten stages in the order of the spec and the «no response» archive last', () => {
-    assert.equal(STAGES.length, 11);
-    assert.deepEqual(STAGES.slice(0, 3), ['contacts', 'responses', 'in_work']);
+    // Одиннадцать этапов ТЗ с архивом и «Собеседование онлайн» рядом с офисом (схема владельца 04.12.2026).
+    assert.equal(STAGES.length, 12);
+    assert.deepEqual(STAGES.slice(0, 6), ['contacts', 'responses', 'in_work', 'invited_office', 'online_interview', 'invited_training']);
+    assert.equal(STAGE_LABELS.online_interview, 'Собеседование онлайн');
+    assert.equal(SUBSTAGE_LABELS.done, 'Проведено');
     assert.equal(STAGE_LABELS.hired, 'Отработал 7 дней');
-    assert.equal(STAGES[10], 'no_response');
+    assert.equal(STAGES.at(-1), 'no_response');
     assert.equal(STAGE_LABELS.no_response, 'Не отвечает звонок/чат');
     // «Отработал 10 дней» (SZOV-10) — категория тренера: строка воронки и подпись есть, этапа — нет.
-    assert.deepEqual(FUNNEL_STAGES, ['in_work', 'dialed', 'invited_office', 'invited_training', 'on_training', 'on_line', 'hired', 'hired_10']);
+    assert.deepEqual(FUNNEL_STAGES, ['in_work', 'dialed', 'invited_office', 'online_interview', 'invited_training', 'on_training',
+        'on_line', 'hired', 'hired_10']);
     assert.equal(STAGE_LABELS.hired_10, 'Отработал 10 дней');
     assert.ok(!STAGES.includes('hired_10'));
 });
@@ -323,10 +328,13 @@ test('collapsed groups: open goes with every board request, «-» when nothing i
 
 test('invited columns by day: open and expanded days go with the board request', () => {
     // Владелец 24.11.2026: «Приглашен в офис» и «Приглашен на обучение» — по дням, раскрываются как группы «Откликов».
-    assert.deepEqual(DATED_STAGES, ['invited_office', 'invited_training']);
+    // «Собеседование онлайн» (схема владельца 04.12.2026) — третья колонка по дням: по дням своего времени.
+    assert.deepEqual(DATED_STAGES, ['invited_office', 'online_interview', 'invited_training']);
     assert.deepEqual(boardQuery({ openDays: { invited_office: ['2026-11-24', 'none', 'x', '24.11.2026'] } }),
-        { office_open: '2026-11-24,none', training_open: '-' });
-    assert.deepEqual(boardQuery({ openDays: {} }), { office_open: '-', training_open: '-' });
+        { office_open: '2026-11-24,none', online_open: '-', training_open: '-' });
+    assert.deepEqual(boardQuery({ openDays: {} }), { office_open: '-', online_open: '-', training_open: '-' });
+    assert.deepEqual(boardQuery({ openDays: { online_interview: ['none', '2026-12-05'] }, expandedDays: { online_interview: ['2026-12-05'] } }),
+        { office_open: '-', online_open: 'none,2026-12-05', online_expand: '2026-12-05', training_open: '-' });
     assert.ok(!('office_open' in boardQuery({})));                    // без openDays — сервер отдаёт карточки всем дням
     assert.deepEqual(boardQuery({ expandedDays: { invited_training: ['2026-11-30', 'none'] } }), { training_expand: '2026-11-30' });
     assert.equal(dayKey({ day: '2026-11-24' }), '2026-11-24');
@@ -337,9 +345,9 @@ test('invited columns by day: open and expanded days go with the board request',
     assert.deepEqual(withExpandedDay(undefined, { day: '2026-11-25' }), ['2026-11-25']);
     // Из браузера — только свои этапы и разборчивые ключи; прошедшие дни не копятся без конца.
     assert.deepEqual(openDaysFrom({ invited_office: ['2026-11-24', 'none', 5, 'x'], responses: ['4'] }),
-        { invited_office: ['2026-11-24', 'none'], invited_training: [] });
-    assert.deepEqual(openDaysFrom(null), { invited_office: [], invited_training: [] });
-    assert.deepEqual(openDaysFrom('[]'), { invited_office: [], invited_training: [] });
+        { invited_office: ['2026-11-24', 'none'], online_interview: [], invited_training: [] });
+    assert.deepEqual(openDaysFrom(null), { invited_office: [], online_interview: [], invited_training: [] });
+    assert.deepEqual(openDaysFrom('[]'), { invited_office: [], online_interview: [], invited_training: [] });
     const many = Array.from({ length: 70 }, (_, index) => addDays('2026-01-01', index));
     assert.equal(openDaysFrom({ invited_office: many }).invited_office.length, 60);
     assert.equal(openDaysFrom({ invited_office: many }).invited_office.at(-1), many.at(-1));
@@ -364,6 +372,11 @@ test('day headers: today, tomorrow, yesterday, weekday; past days; visit time on
     assert.equal(visitTime({ office_visit_at: '2026-11-24T14:00:00' }), '14:00');
     assert.equal(visitTime({ office_visit_at: '2026-11-24' }), '');
     assert.equal(visitTime({}), '');
+    // Встреча на карточке внутри дня: визит в офис и собеседование онлайн — со своим словом.
+    assert.equal(meetingLine({ stage: 'invited_office', office_visit_at: '2026-11-24T14:00:00' }), 'визит 14:00');
+    assert.equal(meetingLine({ stage: 'online_interview', online_at: '2026-11-24T15:30:00' }), 'онлайн 15:30');
+    assert.equal(meetingLine({ stage: 'online_interview', online_at: null }), '');
+    assert.equal(meetingLine({ stage: 'in_work', office_visit_at: '2026-11-24T14:00:00' }), '');
 });
 
 test('reschedule: who may, what the form needs, what goes to the server', () => {
@@ -736,4 +749,120 @@ test('hh base filters saved: the toast follows what the server did', () => {
     assert.equal(hhFiltersSavedText({ changed: true, restart: false }, 'Фильтры сброшены'), 'Фильтры сброшены');
     assert.equal(hhFiltersSavedText({ changed: false, restart: false }, 'Фильтры сохранены'), 'Сохранено');
     assert.equal(hhFiltersSavedText(undefined, 'Фильтры сохранены'), 'Фильтры сохранены — поиск на hh начнётся заново');
+});
+
+// ── Цепочка кнопок карточки (схема владельца 04.12.2026) ──
+
+const flowOf = (card, { ownerOrLead = true, allowed = null } = {}) => {
+    const flow = cardFlow(card, { ownerOrLead, can: (target) => (allowed ? allowed.includes(target) : true) });
+    return { step: flow.step, buttons: (flow.actions || []).map((action) => action.label), closing: flow.closing,
+             primary: (flow.actions || []).filter((action) => action.primary).map((action) => action.label) };
+};
+
+test('card flow: the server says it runs the chain; without the mark the card keeps the old buttons', () => {
+    assert.equal(FLOW_VERSION, 2);
+    assert.equal(flowReady({ meta: { flow: 2 } }), true);
+    assert.equal(flowReady({ meta: { flow: 3 } }), true);
+    assert.equal(flowReady({ meta: {} }), false);                       // сервер ещё прежний
+    assert.equal(flowReady(null), false);
+});
+
+test('card flow: in work — contact status first, the two ways only after a dial or a chat', () => {
+    assert.deepEqual(CONTACT_STATUSES.map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
+    assert.deepEqual(flowOf({ stage: 'in_work' }), { step: 'status', buttons: [], closing: 'refused', primary: [] });
+    assert.deepEqual(flowOf({ stage: 'in_work', substage: 'no_answer' }), { step: 'no_answer', buttons: [], closing: 'refused', primary: [] });
+    for (const substage of ['dial', 'whatsapp']) {
+        assert.deepEqual(flowOf({ stage: 'in_work', substage }),
+            { step: 'contact', buttons: ['Пригласить в офис', 'Собеседование онлайн'], closing: 'refused',
+              primary: ['Пригласить в офис', 'Собеседование онлайн'] });       // два пути схемы равноправны
+    }
+    assert.equal(cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true }).statuses.length, 3);
+    // Тренер читает чужую карточку: ни статуса, ни кнопок.
+    const reader = cardFlow({ stage: 'in_work', substage: 'dial' }, { ownerOrLead: false, can: () => false });
+    assert.deepEqual([reader.step, reader.statuses, reader.actions, reader.closing], [null, [], [], null]);
+    assert.equal(flowHeadline({ stage: 'in_work' }, { step: 'status' }), 'Дальше — после дозвона или переписки');
+    assert.equal(flowHeadline({ stage: 'in_work' }, { step: 'no_answer' }, { noResponseHours: 48 }),
+        'Ждём ответа. Через 48 часов без него — в «Не отвечает звонок/чат»');
+    assert.equal(flowHeadline({ stage: 'in_work' }, { step: 'contact' }), '');
+    assert.deepEqual([1, 2, 5, 21, 48, 72].map(hoursText), ['1 час', '2 часа', '5 часов', '21 час', '48 часов', '72 часа']);
+});
+
+test('card flow: office visit — came / move the visit / no-show, then the result, then training', () => {
+    const office = { stage: 'invited_office', substage: 'expected', office_visit_at: '2026-12-05T10:00:00' };
+    assert.deepEqual(flowOf(office),
+        { step: 'waiting', buttons: ['Пришел', 'Перенести визит', 'Не пришел'], closing: 'refused', primary: ['Пришел'] });
+    assert.equal(flowHeadline(office, { step: 'waiting' }), 'Визит в офис — 5 декабря, 10:00');
+    // Пришёл — итог обязателен: кнопок шага нет, только снять ошибочную отметку; «Отказ» остаётся.
+    const came = { ...office, substage: 'came', interview_at: '2026-12-05T10:00:00' };
+    assert.deepEqual(flowOf(came), { step: 'write_result', buttons: ['Снять «Пришел»'], closing: 'refused', primary: [] });
+    assert.deepEqual(flowOf({ ...came, interview_result: 'Берём' }),
+        { step: 'result', buttons: ['Пригласить на обучение'], closing: 'refused', primary: ['Пригласить на обучение'] });
+    assert.equal(flowHeadline(came, { step: 'result' }), 'Итог собеседования');
+    // Карточка с прежним «Не пришел» (до 04.12.2026) — те же три кнопки.
+    assert.equal(flowOf({ ...office, substage: 'no_show' }).step, 'waiting');
+    // Руководитель отдела видит карточку, но визит не ведёт.
+    assert.deepEqual(flowOf(office, { ownerOrLead: false, allowed: [] }), { step: 'waiting', buttons: [], closing: null, primary: [] });
+});
+
+test('card flow: online interview — time now or later, the result opens training', () => {
+    const untimed = { stage: 'online_interview', substage: 'expected', online_at: null };
+    assert.deepEqual(flowOf(untimed),
+        { step: 'waiting', buttons: ['Назначить время', 'Написать итог'], closing: 'refused', primary: ['Назначить время'] });
+    assert.equal(flowHeadline(untimed, { step: 'waiting' }), 'Время собеседования онлайн ещё не назначено');
+    const timed = { ...untimed, online_at: '2026-12-05T15:00:00' };
+    assert.deepEqual(flowOf(timed),
+        { step: 'waiting', buttons: ['Написать итог', 'Перенести собеседование'], closing: 'refused', primary: ['Написать итог'] });
+    assert.equal(flowHeadline(timed, { step: 'waiting' }), 'Собеседование онлайн — 5 декабря, 15:00');
+    const done = { ...timed, substage: 'done', interview_at: '2026-12-05T15:00:00', interview_result: 'Подходит' };
+    assert.deepEqual(flowOf(done),
+        { step: 'result', buttons: ['Пригласить на обучение'], closing: 'refused', primary: ['Пригласить на обучение'] });
+    assert.equal(flowHeadline(done, { step: 'result' }), 'Итог собеседования онлайн');
+});
+
+test('card flow: later stages keep their steps; refusal on every stage before training, drop-out after', () => {
+    const training = { stage: 'invited_training', group_name: 'Группа 10.12', group_start_date: '2026-12-10' };
+    assert.deepEqual(flowOf(training),
+        { step: 'training', buttons: ['Вышел на обучение', 'Перенести обучение'], closing: 'refused', primary: ['Вышел на обучение'] });
+    assert.equal(flowHeadline(training, { step: 'training' }), 'Обучение с 10 декабря · Группа 10.12');
+    // Тренер группы: отмечает выход на обучение, дату не переносит и не отказывает.
+    assert.deepEqual(flowOf(training, { ownerOrLead: false, allowed: ['on_training'] }),
+        { step: 'training', buttons: ['Вышел на обучение'], closing: null, primary: ['Вышел на обучение'] });
+    assert.deepEqual(flowOf({ stage: 'on_training' }), { step: 'on_training', buttons: ['Вышел на линию'], closing: 'dropped', primary: ['Вышел на линию'] });
+    assert.deepEqual(flowOf({ stage: 'on_line' }), { step: 'on_line', buttons: [], closing: 'dropped', primary: [] });
+    assert.deepEqual(flowOf({ stage: 'no_response' }), { step: 'no_response', buttons: ['Снова в работу'], closing: 'refused', primary: [] });
+    for (const stage of ['in_work', 'invited_office', 'online_interview', 'invited_training', 'no_response']) {
+        assert.equal(flowOf({ stage }).closing, 'refused', stage);
+    }
+    // Завершённую возвращает руководитель; закрытый найм и пул шага не имеют.
+    assert.deepEqual(flowOf({ stage: 'refused', is_closed: true }, { allowed: ['in_work'] }),
+        { step: 'closed', buttons: ['Вернуть в работу'], closing: null, primary: [] });
+    assert.equal(flowOf({ stage: 'hired', is_closed: true }, { allowed: [] }).step, null);
+    assert.equal(flowOf({ stage: 'responses' }).step, null);
+    assert.equal(cardFlow(null).step, null);
+});
+
+test('reschedule: an online interview gets its time without a reason, moving it needs one', () => {
+    const untimed = { stage: 'online_interview', online_at: null, is_closed: false };
+    const timed = { ...untimed, online_at: '2026-12-05T15:00:00' };
+    assert.deepEqual(rescheduleKind(untimed), { stage: 'online_interview', timed: true, first: true, current: '' });
+    assert.deepEqual(rescheduleKind(timed), { stage: 'online_interview', timed: true, first: false, current: '2026-12-05T15:00:00' });
+    assert.equal(rescheduleKind({ stage: 'invited_training', group_start_date: '2026-12-10' }).current, '2026-12-10');
+    assert.deepEqual([untimed, timed, { stage: 'invited_office' }, { stage: 'invited_training' }].map(rescheduleLabel),
+        ['Назначить время', 'Перенести собеседование', 'Перенести визит', 'Перенести обучение']);
+    const reasons = [{ code: 'plans' }, { code: 'other', needs_comment: true }];
+    assert.equal(rescheduleProblem({ date: '', time: '10:00' }, rescheduleKind(untimed), reasons), 'Укажите дату и время собеседования онлайн');
+    assert.equal(rescheduleProblem({ date: '2026-12-05', time: '15:00', reason: '' }, rescheduleKind(untimed), reasons), '');
+    assert.deepEqual(rescheduleBody({ date: '2026-12-05', time: '15:00', reason: 'plans' }, rescheduleKind(untimed)),
+        { when: '2026-12-05T15:00', reason: null, comment: null });
+    assert.equal(rescheduleProblem({ date: '2026-12-06', time: '15:00', reason: '' }, rescheduleKind(timed), reasons), 'Укажите причину переноса');
+    assert.equal(rescheduleProblem({ date: '2026-12-05', time: '15:00', reason: 'plans' }, rescheduleKind(timed), reasons),
+        'Это та же дата — выберите новую');
+    assert.deepEqual(rescheduleBody({ date: '2026-12-06', time: '11:00', reason: 'plans', comment: '' }, rescheduleKind(timed)),
+        { when: '2026-12-06T11:00', reason: 'plans', comment: null });
+    // Состоявшееся собеседование не переносят; дату обучения приглашённому в группу — можно.
+    assert.equal(canReschedule(timed, true), true);
+    assert.equal(canReschedule({ ...timed, interview_at: '2026-12-05T15:00:00' }, true), false);
+    assert.equal(canReschedule({ stage: 'invited_office', interview_at: '2026-12-05T10:00:00' }, true), false);
+    assert.equal(canReschedule({ stage: 'invited_training', interview_at: '2026-12-05T10:00:00' }, true), true);
+    assert.equal(SYSTEM_TOUCH_LABELS.interview_result, 'Итог');
 });

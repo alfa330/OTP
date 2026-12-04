@@ -73,6 +73,10 @@ export const cellOpens = (rowKey, value, caps = {}) => Number(value) > 0 && (Boo
 /** Строки «из них» — подряд после «Отработано»: подпись «из них» стоит перед первой. */
 export const firstPartIndex = (rows) => (Array.isArray(rows) ? rows.findIndex((row) => row.part) : -1);
 
+/** С этой строки начинается группа «из них»: у «Отработано» — где кандидаты оказались, у «Провели собеседование» —
+ *  разбивка «в офисе / онлайн» (решение владельца 04.12.2026). Подпись «из них» стоит перед первой строкой каждой группы. */
+export const startsParts = (rows, index) => Boolean(Array.isArray(rows) && rows[index]?.part && !rows[index - 1]?.part);
+
 /** Чей отчёт и на какой момент — подпись рядом с заголовком (отчёт за сегодня живой: «на 18:40»). */
 export const scopeLabel = (data) => {
     const who = data?.recruiter ? (data.recruiter.name || 'Рекрутер') : 'Все рекрутеры';

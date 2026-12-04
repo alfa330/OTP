@@ -255,7 +255,13 @@ class StageTests(unittest.TestCase):
                          'Собеседование онлайн перенесено: 05.12 15:00 → 06.12 11:30 · Поменялись планы')
         # Подписи ленты на экране — те же коды причин, что у сервера (экран берёт их из меты раздела).
         meta = (ROOT / 'src' / 'components' / 'hiring' / 'hiringMeta.js').read_text(encoding='utf-8')
-        self.assertIn("export const SYSTEM_TOUCH_LABELS = { %s: 'Перенос даты' };" % rules.TOUCH_RESCHEDULED, meta)
+        block = re.search(r'export const SYSTEM_TOUCH_LABELS = \{(.*?)\n\};', meta, re.S).group(1)
+        self.assertIn("%s: 'Перенос даты'," % rules.TOUCH_RESCHEDULED, block)
+        # Цепочка кнопок (схема владельца 04.12.2026): у отметок статуса связи, «Пришел», «Не пришел» и итога в ленте —
+        # свои подписи; коды — те же, что пишет сервер.
+        labelled = set(re.findall(r'(\w+): \'', block))
+        self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
+                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -398,7 +404,10 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn(': dated ? column.days.map(dayGroup) :', self.board)
         self.assertIn('{past && !isPastDay(column.days[index - 1]?.day, today) && (', self.board)
         self.assertIn('Прошедшие дни', self.board)
-        self.assertIn("visit: column.stage === 'invited_office' ? visitTime(card) : ''", self.board)
+        # В дне на карточке — встреча: «визит 10:00» в офисе, «онлайн 15:00» у собеседования онлайн (meetingLine).
+        self.assertIn('{cards.map((card) => tile(card, { inGroup: true, visit: meetingLine(card) }))}', self.board)
+        self.assertIn("const DAY_ARG = { invited_office: 'office', online_interview: 'online', invited_training: 'training' };",
+                      self.meta)
         # «Показаны N из M» — только у колонок без групп: у дней свёрнутые группы — не «недогрузка».
         self.assertIn('{!grouped && !dated && column.total > column.cards.length && (', self.board)
 
@@ -406,7 +415,11 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         """Владелец 24.11.2026: дату визита и обучения переносят с причиной — кнопкой в карточке и значком на карточке доски
         (она открывается сразу с окном переноса); правка карточки дату визита больше не меняет."""
         self.assertIn("await api.post(`/cards/${card.id}/reschedule`, body);", self.sheet)
-        self.assertIn('const problem = rescheduleProblem(form, office, reasons, current);', self.sheet)
+        self.assertIn('const kind = rescheduleKind(card);', self.sheet)
+        self.assertIn('const problem = rescheduleProblem(form, kind, reasons);', self.sheet)
+        self.assertIn('const body = rescheduleBody(form, kind);', self.sheet)
+        # Назначить время собеседованию онлайн — ещё не перенос: причины в окне нет.
+        self.assertIn('{!kind.first && (', self.sheet)
         self.assertIn('{reschedulable && (\n                                            <button type="button" onClick={() => setRescheduling(true)}',
                       self.sheet)
         self.assertIn('<RescheduleDialog open={rescheduling}', self.sheet)
@@ -423,6 +436,40 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('const loadedHere = Boolean(data?.card) && Number(data.card.id) === Number(cardId);', self.sheet)
         self.assertIn('if (!initialReschedule || !loadedHere) return;', self.sheet)
         self.assertIn('if (initialCall && loadedHere) { onCallConsumed?.(); startCall(); }', self.sheet)
+
+    def test_card_flow_wiring(self):
+        """Схема владельца 04.12.2026 («в карточках построить правильную последовательность нажиманий кнопок»): шаг карточки
+        — по cardFlow (кнопки и их порядок проверяет tests/hiring_meta.test.mjs), только у сервера с цепочкой (meta.flow);
+        у прежнего сервера — прежние кнопки. Статус связи и «Пришел» — PUT /substage, итог — POST /interview, «Не пришел» —
+        с подтверждением."""
+        from hiring import routes
+        self.assertIn('export const FLOW_VERSION = %d;' % routes.FLOW_VERSION, self.meta)
+        self.assertIn('const flow = card && flowReady(boot) ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo }) : null;',
+                      self.sheet)
+        self.assertIn('{flow && (\n                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}',
+                      self.sheet)
+        self.assertIn('{!flow && (targets.length > 0 || reschedulable) && (', self.sheet)
+        self.assertIn('{!flow && substages.length > 0 && isOwnerOrLead && !card.is_closed && (', self.sheet)
+        self.assertIn("if (act === 'came') return setSubstage('came');", self.sheet)
+        self.assertIn("if (act === 'undo_came') return setSubstage('expected');", self.sheet)
+        self.assertIn("if (act === 'no_show') return setMove('no_response');", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/interview`, { result: text });", self.sheet)
+        self.assertIn("<ConfirmDialog open={move === 'no_response'}", self.sheet)
+        self.assertIn("<MoveDialog open={Boolean(move) && move !== 'no_response'}", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/move`, { target: 'no_response' });", self.sheet)
+        # «Отказ» («Отсев») — справа на каждом шаге; время собеседования онлайн в окне перехода — необязательное.
+        self.assertIn('<button type="button" className={`${FLOW_CLOSE_BTN} ml-auto`} onClick={() => onMove(flow.closing)}>', self.sheet)
+        self.assertIn("if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;",
+                      self.sheet)
+        # Коды те же, что у сервера: этапы, статусы связи, срок молчания — из меты.
+        self.assertIn("export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];", self.meta)
+        self.assertEqual(tuple(re.findall(r"\{ value: '(\w+)', label:", self.meta[self.meta.index('export const CONTACT_STATUSES'):][:400])),
+                         ('dial', 'whatsapp', 'no_answer'))
+        self.assertEqual(set(rules.CONTACT_SUBSTAGES), {'dial', 'whatsapp'})
+        self.assertIn("flowHeadline(card, flow, { noResponseHours: meta?.no_response_hours })", self.sheet)
+        # Рабочий стол: собеседования онлайн сегодняшнего дня — своей группой задач.
+        desk = (ROOT / 'src' / 'components' / 'hiring' / 'DeskTab.jsx').read_text(encoding='utf-8')
+        self.assertIn("{ key: 'online', label: 'Собеседования онлайн сегодня', icon: Video },", desk)
 
     def test_chat_handled_button_under_last_candidate_message(self):
         """Владелец 20.11.2026: «Ответ не нужен» — снизу под последним сообщением кандидата, как в «Чатах ОП», а не в

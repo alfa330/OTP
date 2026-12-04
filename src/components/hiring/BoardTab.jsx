@@ -6,8 +6,8 @@ import { IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from 
 import { quickPeriods } from '../ui/periodRange';
 import {
     ARCHIVE_STAGE, DATED_STAGES, POOL_STAGES, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf,
-    columnCollapsed, dayKey, dayLabel, daysSince, errorOf, groupCards, groupKey, initials, isPastDay, openDaysFrom, openICorePhoneCall,
-    shortTime, sourceTone, todayIso, toggleInList, visitTime, withExpanded, withExpandedDay,
+    columnCollapsed, dayKey, dayLabel, daysSince, errorOf, groupCards, groupKey, initials, isPastDay, meetingLine, openDaysFrom,
+    openICorePhoneCall, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
 } from './hiringMeta';
 import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loading, Pill, SourcePill, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY } from './hiringUi';
 
@@ -36,12 +36,14 @@ import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loadin
  *
  * «Приглашен в офис» и «Приглашен на обучение» поделены по дням (владелец 24.11.2026: «разбивку по датам приглашения
  * начиная от сегодня… как в откликах раскрыть и посмотреть людей, которые приглашены к этому дню»; «прошлые дни должны
- * уходить вниз»): в офисе — день визита, на обучении — старт группы. Сверху сегодня и дальше по порядку, ниже, под
+ * уходить вниз»): в офисе — день визита, на обучении — старт группы. «Собеседование онлайн» (схема владельца
+ * 04.12.2026) — так же по дням своего времени, карточки без назначенного времени — группой «Без даты». Сверху сегодня и дальше по порядку, ниже, под
  * подписью «Прошедшие дни», — прошедшие от вчерашнего назад. Дни свёрнуты и раскрываются так же, как группы «Откликов»
  * (раскрытые помнит браузер); в дне визита у карточки — время визита.
  *
  * Последняя колонка — «Не отвечает звонок/чат» (владелец 20.11.2026: «отдельный список как архив», «по умолчанию
- * завёрнутый и серый»): туда сторож уводит из «В работе» тех, кто 72 часа не отвечает ни на звонок, ни на WhatsApp.
+ * завёрнутый и серый»): туда сторож уводит из «В работе» тех, кто 48 часов не отвечает ни на звонок, ни на WhatsApp, и
+ * рекрутер — тех, кто не пришёл в офис.
  * Свёрнута, пока её не раскрыли (раскрытие запоминается в браузере), и приглушена серым.
  */
 
@@ -97,13 +99,13 @@ const saveStored = (key, value) => {
 };
 
 /* showSource — плашка источника на карточке; в группах «Откликов» её нет: источник уже в шапке группы. inGroup — карточка
-   под липкой шапкой группы; visit — время визита в офис, когда день визита уже в шапке; reschedulable — значок переноса
-   даты (карточка откроется сразу с окном переноса). */
+   под липкой шапкой группы; visit — встреча внутри дня («визит 10:00», «онлайн 15:00»), когда сам день уже в шапке;
+   reschedulable — значок переноса даты (карточка откроется сразу с окном переноса). */
 const CardTile = ({
     card, canTake, canCall, reschedulable = false, onOpen, onTake, onCall, onReschedule, draggable, onDragStart, onDragEnd,
     showSource = true, inGroup = false, visit = '',
 }) => {
-    const rescheduleLabel = card.stage === 'invited_office' ? 'Перенести визит' : 'Перенести обучение';
+    const moveDateLabel = rescheduleLabel(card);
     const idle = card.last_touch_at || card.taken_at;
     const idleDays = idle && !POOL_STAGES.includes(card.stage) && !card.is_closed ? daysSince(idle) : null;
     const overdue = card.next_contact_at && !card.is_closed && daysSince(card.next_contact_at) > 0;
@@ -159,9 +161,9 @@ const CardTile = ({
                     </button>
                 ) : (
                     <span className="truncate">
-                        {visit ? `визит ${visit}` : card.next_contact_at && !card.is_closed ? `контакт ${shortTime(card.next_contact_at)}`
+                        {visit || (card.next_contact_at && !card.is_closed ? `контакт ${shortTime(card.next_contact_at)}`
                             : idleDays !== null && idleDays >= 7 ? `без касаний ${idleDays} дн`
-                                : card.candidate_no ? boardCardDay(card) : ''}
+                                : card.candidate_no ? boardCardDay(card) : '')}
                     </span>
                 )}
             </div>
@@ -170,7 +172,7 @@ const CardTile = ({
                    и звонок. */
                 <div className={`absolute bottom-1.5 right-1.5 flex gap-1 ${HOVER_REVEAL}`}>
                     {reschedulable && (
-                        <button type="button" aria-label={rescheduleLabel} title={rescheduleLabel}
+                        <button type="button" aria-label={moveDateLabel} title={moveDateLabel}
                                 onClick={(event) => { event.stopPropagation(); onReschedule(card); }}
                                 className={`${ICON_BTN} bg-white ring-1 ring-slate-200/70`}>
                             <CalendarClock size={14} />
@@ -277,7 +279,7 @@ const Column = ({
                 )}
                 <BoardGroup label={dayLabel(group.day, today)} muted={past} total={group.total} open={openDays.includes(key)}
                             cards={cards} expandable={key !== 'none'} onToggle={() => onToggleDay(key)} onExpand={() => onExpandDay(group)}>
-                    {cards.map((card) => tile(card, { inGroup: true, visit: column.stage === 'invited_office' ? visitTime(card) : '' }))}
+                    {cards.map((card) => tile(card, { inGroup: true, visit: meetingLine(card) }))}
                 </BoardGroup>
             </React.Fragment>
         );
