@@ -311,6 +311,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     # Журнал группы у тренера: дни обучения и присутствие (портал без этой отметки открывает по
                     # нажатию на группу её настройки, как раньше).
                     'journal': True,
+                    # Сервер заводит стажёрские учётки при переводе на обучение.
+                    'accounts': service.has_accounts(),
                     'no_response_hours': rules.NO_RESPONSE_HOURS,
                 },
                 'integrations': _json(queries.list_integrations(cursor)) if caps['manage'] else [],
@@ -502,6 +504,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 'interviews': _json(queries.card_interviews(cursor, card_id)),
                 # Отметки журнала группы: в какие дни обучения стажёр был и не был.
                 'attendance': [{'day': day.isoformat(), 'present': present} for day, present in queries.card_attendance(cursor, card_id)],
+                # Стажёрская учётка карточки — тем, кто ею распоряжается (рекрутер, руководитель, тренер группы).
+                'account': service.account_brief(ctx, card),
                 'motivation': _json(queries.get_motivation(cursor, card_id)),
                 # Звонки из телефонии Binotel (исход, длительность, запись) — к касаниям по touch_id.
                 'calls': _json(queries.card_calls(cursor, card_id)),
@@ -566,6 +570,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         target = str(body.get('target') or '').strip()
         try:
             card = service.move(ctx, card_id, target, body)
+            # Логин и пароль только что созданной учётки стажёра — в ответ на перевод, один раз.
+            issued = card.pop('account_issued', None)
         except HiringError as exc:
             since, appears = STALE_PAGE_HINTS.get(exc.code, (0, ''))
             if (_int(body.get('flow')) or 0) < since:
@@ -574,7 +580,18 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         with db._get_cursor() as cursor:
             stages = queries.card_stages(cursor, card_id)
             motivation = queries.get_motivation(cursor, card_id)
-        return jsonify({'card': public_card(card, ctx), 'stages': _json(stages), 'motivation': _json(motivation)})
+        return jsonify({'card': public_card(card, ctx), 'stages': _json(stages), 'motivation': _json(motivation),
+                        'account': issued})
+
+    # Стажёрская учётка карточки (hiring/accounts.py): новый пароль и перевод в операторскую вручную.
+    @hiring_route('/cards/<int:card_id>/account/password', methods=('POST',))
+    def hiring_account_password(card_id, ctx):
+        return jsonify({'account': service.account_password(ctx, card_id)})
+
+    @hiring_route('/cards/<int:card_id>/account/operator', methods=('POST',))
+    def hiring_account_operator(card_id, ctx):
+        card = service.account_to_operator(ctx, card_id)
+        return jsonify({'card': public_card(card, ctx), 'account': service.account_brief(ctx, card)})
 
     @hiring_route('/cards/<int:card_id>/reschedule', methods=('POST',))
     def hiring_reschedule(card_id, ctx):

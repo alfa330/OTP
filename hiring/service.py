@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 
 import psycopg2
 
-from . import access, calls, hh, hh_ai, hh_base, notices, queries, rules, upload, wa_chat, wa_media, whatsapp
+from . import access, accounts, calls, hh, hh_ai, hh_base, notices, queries, rules, upload, wa_chat, wa_media, whatsapp
 
 log = logging.getLogger(__name__)
 
@@ -90,12 +90,15 @@ def _spawn_thread(target, *args):
 
 class HiringService:
     def __init__(self, cursor_factory, *, send_telegram=None, web_app_base_url=None, now=None,
-                 dial_list=None, storage=None, transcriber=None, spawn=None, hh_scorer=None, hh_learner=None):
+                 dial_list=None, storage=None, transcriber=None, spawn=None, hh_scorer=None, hh_learner=None,
+                 trainee_accounts=None):
         """dial_list — () -> сервис «Удаленного КЦ» или None: клиент Binotel отдела для истории звонков
         линии рекрутера и ссылки на запись разговора. storage — бакет файлов WhatsApp найма
         (wa_media.Storage), transcriber — (байты, тип) -> расшифровка голосового, spawn — запуск фоновой
-        работы (по умолчанию свой поток; тесты делают её сразу)."""
+        работы (по умолчанию свой поток; тесты делают её сразу). trainee_accounts — учётки портала для стажёров
+        (accounts.TraineeAccounts) или None: без них карточка учётку не заводит."""
         self._cursor = cursor_factory
+        self._accounts = trainee_accounts
         self._send_telegram = send_telegram
         self._base_url = web_app_base_url
         self._now = now or rules.now_almaty
@@ -2163,6 +2166,14 @@ class HiringService:
                     queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, 'source_changed', 'Источник: %s → %s' % (
                         card.get('source_name') or '—', queries.get_source(cursor, source_id)['name']),
                         ctx['user_id'], ctx['name'], now, meta={'from_source_id': card.get('source_id'), 'to_source_id': source_id})
+            if self._accounts is not None and card.get('employee_user_id') and card['stage'] in rules.TRAINEE_STAGES \
+                    and (fields.get('full_name') or fields.get('birth_date')):
+                # ФИО и дата рождения стажёрской учётки идут за карточкой; учётку сотрудника правка карточки не трогает.
+                try:
+                    self._accounts.sync(card['employee_user_id'], full_name=fields.get('full_name') or None,
+                                        birth_date=fields.get('birth_date'), by=ctx['user_id'])
+                except accounts.AccountError as exc:
+                    raise HiringError(exc.code, exc.message, 409)
             queries.update_card(cursor, card_id, **fields)
             return queries.get_card(cursor, card_id)
 
@@ -2646,7 +2657,133 @@ class HiringService:
                                                                  rules.STAGE_LABELS[rules.NO_RESPONSE]),
                                   ctx['user_id'], ctx['name'], now)
             self._after_move(cursor, card, target, fields, ctx, now)
-            return queries.get_card(cursor, card_id)
+            issued = self._attach_account(cursor, ctx, card, fields, now) if target == rules.INVITED_TRAINING else None
+            moved = queries.get_card(cursor, card_id)
+        self._account_after(ctx, moved, target, now)
+        if issued and issued.get('password'):
+            # Логин и пароль только что созданной учётки — их показывают один раз, в ответе на перевод.
+            moved['account_issued'] = {'login': issued['login'], 'password': issued['password']}
+        return moved
+
+    # ─── Стажёрская учётка карточки (accounts.py) ─────────────────────────────
+    # Владелец 04.12.2026: при переводе на обучение «стажеру должен создаться стажерский аккаунт… и прикрепиться»;
+    # срок — «пока идёт обучение»; «должна быть возможность их перевести на обычный операторский аккаунт что бы привязка
+    # к расчет кол-во отработанных дней была правильная».
+
+    def has_accounts(self):
+        return self._accounts is not None
+
+    def _attach_account(self, cursor, ctx, card, fields, now):
+        """Учётка стажёра карточки, приглашённой на обучение: создать (или открыть прежнюю) и прикрепить к карточке.
+        Вызывается последним шагом перехода: отказ учётки (ФИО занято) отменяет весь переход."""
+        if self._accounts is None:
+            return None
+        name = fields['full_name']
+        # Два перевода с одним ФИО разом идут по очереди: второй увидит учётку первого, а не заведёт её дважды.
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ('hiring:trainee:' + ' '.join(name.lower().split()),))
+        moved = queries.get_card(cursor, card['id'])
+        try:
+            account = self._accounts.ensure(
+                account_id=card.get('employee_user_id'), full_name=name, birth_date=fields['birth_date'],
+                department_id=moved.get('department_id'), hire_date=moved.get('group_start_date') or now.date(), by=ctx['user_id'],
+                in_use=lambda user_id: queries.card_of_employee(cursor, user_id, exclude_card_id=card['id']) is not None)
+        except accounts.AccountError as exc:
+            raise HiringError(exc.code, exc.message, 409)
+        if account['id'] != card.get('employee_user_id'):
+            queries.update_card(cursor, card['id'], employee_user_id=account['id'])
+        text = ('Создана учётка стажёра: %s' if account['created'] else
+                'Прикреплена учётка стажёра, заведённая раньше: %s' if account.get('adopted') else
+                'Вход стажёрской учётки открыт снова: %s' if account['reopened'] else None)
+        if text:
+            queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_ACCOUNT, text % account['login'],
+                              ctx['user_id'], ctx['name'], now)
+        return account
+
+    def _account_note(self, card_id, ctx, text, now):
+        with self._cursor() as cursor:
+            queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_ACCOUNT, text, ctx['user_id'], ctx['name'], now)
+
+    def _account_after(self, ctx, card, target, now):
+        """Учётка после записанного перехода карточки: отказ, отсев и возврат в пул закрывают вход стажёра, «Вышел на
+        линию» переводит учётку в операторскую. Сбой учётки переход не отменяет — причина остаётся строкой в ленте
+        карточки, перевод в операторскую можно повторить кнопкой."""
+        user_id = card.get('employee_user_id')
+        if self._accounts is None or not user_id:
+            return
+        try:
+            if target in (rules.REFUSED, rules.DROPPED) or target in rules.POOL_STAGES:
+                if self._accounts.close(user_id, ctx['user_id']):
+                    self._account_note(card['id'], ctx, 'Вход стажёрской учётки закрыт', now)
+            elif target == rules.ON_LINE:
+                # Учётку сотрудника этому человеку уже завели вручную (тот же телефон): смены считаются по ней, вторая
+                # учётка ему не нужна — стажёрская закрывается.
+                employee = self._accounts.find_employee_by_phone(rules.phone_key(card.get('phone')), exclude_id=user_id)
+                if employee and self._accounts.get(user_id) and self._accounts.get(user_id)['role'] == accounts.ROLE_TRAINEE:
+                    with self._cursor() as cursor:
+                        queries.update_card(cursor, card['id'], employee_user_id=employee['id'])
+                    self._accounts.close(user_id, ctx['user_id'])
+                    self._account_note(card['id'], ctx, 'У кандидата уже есть учётка сотрудника %s — смены считаются по ней, '
+                                                        'стажёрская учётка закрыта' % employee['login'], now)
+                elif self._accounts.to_operator(user_id, ctx['user_id'], phone=card.get('phone')):
+                    self._account_note(card['id'], ctx, 'Учётка переведена в операторскую', now)
+        except accounts.AccountError as exc:
+            self._account_note(card['id'], ctx, exc.message, now)
+        except Exception:  # noqa: BLE001
+            log.exception('hiring: учётка карточки %s после перехода в %s не обновилась', card['id'], target)
+            self._account_note(card['id'], ctx, 'Учётка стажёра не обновилась — проверьте её в карточке', now)
+
+    def _manages_account(self, ctx, card):
+        """Учёткой стажёра распоряжаются закреплённый рекрутер, руководитель и тренер группы карточки."""
+        kinds = rules.actor_kinds(self._caps(ctx), card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
+        return bool(kinds & {'owner', 'lead', 'trainer'})
+
+    def account_brief(self, ctx, card):
+        """Учётка карточки для экрана: {'login', 'state', 'can_password', 'can_operator'} или None — учётки нет либо
+        человек ею не распоряжается. state: trainee — стажёрская, operator — операторская, closed — вход закрыт."""
+        if self._accounts is None or not card.get('employee_user_id') or not self._manages_account(ctx, card):
+            return None
+        account = self._accounts.get(card['employee_user_id'])
+        state = accounts.state(account)
+        if not state:
+            return None
+        trainee = state == 'trainee' and not card.get('is_closed')
+        return {'login': account['login'], 'state': state, 'can_password': trainee,
+                'can_operator': trainee and card['stage'] in (rules.ON_LINE, rules.HIRED)}
+
+    def _account_card(self, ctx, card_id):
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id)
+        if self._accounts is None or not card.get('employee_user_id'):
+            raise HiringError('HIRING_NO_ACCOUNT', 'У карточки нет стажёрской учётки', 409)
+        if not self._manages_account(ctx, card):
+            raise _forbidden('Учёткой стажёра распоряжаются закреплённый рекрутер, руководитель и тренер группы')
+        if card['is_closed']:
+            raise HiringError('HIRING_CLOSED', 'Карточка завершена', 409)
+        return card
+
+    def account_password(self, ctx, card_id):
+        """Новый пароль стажёрской учётки карточки — прежний перестаёт действовать. Отдаёт {'login', 'password'}."""
+        card = self._account_card(ctx, card_id)
+        try:
+            issued = self._accounts.issue_password(card['employee_user_id'])
+        except accounts.AccountError as exc:
+            raise HiringError(exc.code, exc.message, 409)
+        self._account_note(card['id'], ctx, 'Выдан новый пароль учётки стажёра', self._now())
+        return issued
+
+    def account_to_operator(self, ctx, card_id):
+        """Перевести учётку карточки в операторскую вручную — когда при «Вышел на линию» это не получилось."""
+        card = self._account_card(ctx, card_id)
+        if card['stage'] not in (rules.ON_LINE, rules.HIRED):
+            raise HiringError('HIRING_ACCOUNT_EARLY', 'В операторскую учётку переводят после выхода на линию', 409)
+        try:
+            changed = self._accounts.to_operator(card['employee_user_id'], ctx['user_id'], phone=card.get('phone'))
+        except accounts.AccountError as exc:
+            raise HiringError(exc.code, exc.message, 409)
+        if changed:
+            self._account_note(card['id'], ctx, 'Учётка переведена в операторскую', self._now())
+        with self._cursor() as cursor:
+            return queries.get_card(cursor, card['id'])
 
     def _closing_fields(self, cursor, card, target, payload, now):
         initiator = payload.get('initiator')
@@ -2745,7 +2882,10 @@ class HiringService:
                 queries.add_stage(cursor, card_id, pool, None, ctx['user_id'], ctx['name'], now)
                 queries.add_assignment(cursor, card_id, None, 'release', ctx['user_id'], ctx['name'], now, comment)
             notices.reassigned(cursor, card, old, new, now, comment)
-            return queries.get_card(cursor, card_id)
+            moved = queries.get_card(cursor, card_id)
+        if not new:
+            self._account_after(ctx, moved, moved['stage'], now)
+        return moved
 
     # ─── Смены на линии — из статусов работы (владелец 30.10.2026) ───────────
     # Руками смены не ведутся: кандидат, вышедший на линию, — это сотрудник в «Учете сотрудников»

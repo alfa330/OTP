@@ -56229,6 +56229,7 @@ def _hiring_bucket_name():
 
 try:
     from hiring import wa_media as _hiring_wa_media  # noqa: E402
+    from hiring.accounts import TraineeAccounts as _HiringTraineeAccounts  # noqa: E402
     from hiring.routes import build_hiring_blueprint, build_hiring_external_blueprint  # noqa: E402
     from hiring.service import HiringService as _HiringService  # noqa: E402
     from partner_keys import auth as _hiring_partner_auth  # noqa: E402
@@ -56247,6 +56248,9 @@ try:
         # как голосовые «Чатов ОП»; без ключа сервисного аккаунта — плеер без текста).
         storage=_hiring_wa_media.Storage(get_gcs_client, _hiring_bucket_name),
         transcriber=_hiring_wa_media.transcribe if _hiring_wa_media.transcription_available() else None,
+        # Стажёрская учётка кандидата (владелец 04.12.2026, задача IC-355): создаётся при переводе карточки на обучение,
+        # закрывается отказом и отсевом, при выходе на линию становится операторской — hiring/accounts.py.
+        trainee_accounts=_HiringTraineeAccounts(db),
     )
     # HR-процесс, очередь 1 (ТЗ «HR-процесс в iCore — от найма до увольнения»): вкладка «Заявки» воронки —
     # заявки на найм, согласование, штатные единицы, месячная задача из заявок. Файлы мониторинга ЗП — в тот же

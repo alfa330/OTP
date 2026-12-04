@@ -942,6 +942,8 @@ export const rescheduleBody = (form, kind) => {
 /* Системные строки ленты со своим названием (остальные подписаны «Система»). */
 export const SYSTEM_TOUCH_LABELS = {
     rescheduled: 'Перенос даты',
+    // Стажёрская учётка карточки: создана, вход закрыт или открыт снова, новый пароль, переведена в операторскую.
+    account: 'Учётка',
     // Цепочка кнопок (схема владельца 04.12.2026): отметки статуса связи, «Пришел», итог, «Не пришел».
     mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи',
     came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
@@ -1219,6 +1221,19 @@ export const attendanceSummary = (attendance) => {
     const present = rows.filter((item) => item.present).length;
     return `${present} из ${rows.length} ${plural(rows.length, 'дня', 'дней', 'дней')}`;
 };
+
+/*
+ * Стажёрская учётка карточки (владелец 04.12.2026; задача IC-355): создаётся при переводе на обучение и прикрепляется
+ * к карточке, отказ и отсев закрывают вход, выход на линию делает её операторской. account карточки —
+ * { login, state, can_password, can_operator } (hiring/service.py, account_brief): её получают закреплённый рекрутер,
+ * руководитель и тренер группы; сервер без учёток её не отдаёт.
+ */
+export const ACCOUNT_STATE_LABELS = { trainee: 'стажёрская', operator: 'операторская', closed: 'вход закрыт' };
+/** «trainee_ab12cd34 · стажёрская» — строка учётки в карточке. */
+export const accountLine = (account) => (account?.login
+    ? [account.login, ACCOUNT_STATE_LABELS[account.state]].filter(Boolean).join(' · ') : '');
+/** Логин и пароль двумя строками — так их пересылают стажёру. */
+export const credentialsText = (issued) => (issued?.login ? `Логин: ${issued.login}\nПароль: ${issued.password || ''}` : '');
 
 /** «48 часов», «72 часа», «1 час» — срок молчания до «Не отвечает звонок/чат» из меты раздела. */
 export const hoursText = (hours) => {

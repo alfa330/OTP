@@ -261,7 +261,7 @@ class StageTests(unittest.TestCase):
         # свои подписи; коды — те же, что пишет сервер.
         labelled = set(re.findall(r'(\w+): \'', block))
         self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
-                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT})
+                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -440,6 +440,46 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("grouped = {'today': [], 'overdue': [], 'office': [], 'online': [], 'retry': [], 'absent': absent}", routes_text)
         self.assertIn('{attendanceSummary(data.attendance) && <InfoRow label="Был на обучении">{attendanceSummary(data.attendance)}</InfoRow>}',
                       self.sheet)
+
+    def test_trainee_account_wiring(self):
+        """Владелец 04.12.2026: при переводе на обучение «стажеру должен создаться стажерский аккаунт согласно задаче
+        IC-355 и прикрепиться»; «должна быть возможность их перевести на обычный операторский аккаунт». Учётки заводит
+        hiring/accounts.py через Database монолита; экран показывает логин и пароль один раз."""
+        monolith = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        service = (ROOT / 'hiring' / 'service.py').read_text(encoding='utf-8')
+        module = (ROOT / 'hiring' / 'accounts.py').read_text(encoding='utf-8')
+        # Приложение отдаёт сервису воронки настоящие учётки портала.
+        self.assertIn('from hiring.accounts import TraineeAccounts as _HiringTraineeAccounts  # noqa: E402', monolith)
+        self.assertIn('trainee_accounts=_HiringTraineeAccounts(db),', monolith)
+        # Учётка создаётся последним шагом перевода на обучение; её срок ведёт сам переход карточки.
+        self.assertIn("issued = self._attach_account(cursor, ctx, card, fields, now) if target == rules.INVITED_TRAINING else None", service)
+        self.assertIn('self._account_after(ctx, moved, target, now)', service)
+        self.assertIn("if target in (rules.REFUSED, rules.DROPPED) or target in rules.POOL_STAGES:", service)
+        self.assertIn("if self._accounts.to_operator(user_id, ctx['user_id'], phone=card.get('phone')):", service)
+        # Пароль уходит только в ответ на перевод и на «Новый пароль» — в карточку и в ленту он не попадает.
+        self.assertIn("issued = card.pop('account_issued', None)", routes_text)
+        self.assertIn("'account': issued})", routes_text)
+        self.assertNotIn("issued['password']) %", service)
+        self.assertIn("return {'login': account['login'], 'state': state, 'can_password': trainee,", service)
+        # Телефона у стажёрской учётки нет — он появляется вместе с ролью оператора.
+        create = module[module.index('    def _create(self'):module.index('    def sync(self')]
+        self.assertNotIn('phone', create)
+        self.assertIn("telegram_id=None, name=full_name, role=ROLE_TRAINEE, rate=1.0, hire_date=_iso(hire_date), login=login,", create)
+        # create_user при занятой паре «ФИО + роль» отдаёт чужую учётку — своя только с нашим логином.
+        self.assertIn("if not created or created['login'] != login:", create)
+        # Экран: окно с логином и паролем после перевода и после «Нового пароля»; строка «Учётка» с действиями.
+        self.assertIn("if (reply?.account?.password) setIssued(reply.account);", self.sheet)
+        self.assertIn('target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={moved} />}', self.sheet)
+        self.assertIn("const { data: reply } = await api.post(`/cards/${card.id}/account/password`);", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/account/operator`);", self.sheet)
+        self.assertIn("data.account.can_password && { key: 'password', label: 'Новый пароль', onSelect: () => setResetting(true) },", self.sheet)
+        self.assertIn("data.account.can_operator && { key: 'operator', label: 'Перевести в операторы', onSelect: toOperator },", self.sheet)
+        self.assertIn('<CredentialsDialog issued={issued} onClose={() => setIssued(null)} toast={toast} />', self.sheet)
+        for route in ("@hiring_route('/cards/<int:card_id>/account/password', methods=('POST',))",
+                      "@hiring_route('/cards/<int:card_id>/account/operator', methods=('POST',))"):
+            self.assertIn(route, routes_text)
+        self.assertIn("account: 'Учётка',", self.meta)
 
     def test_board_and_card_wiring_for_sources(self):
         """Связки интерфейса правки 20.11.2026 (каналы → источники, «Отклики» группами); период — общий (24.11.2026)."""

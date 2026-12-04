@@ -462,6 +462,14 @@ def card_attendance(cursor, card_id):
     return [(day, bool(present)) for day, present in cursor.fetchall()]
 
 
+def card_of_employee(cursor, user_id, exclude_card_id=None):
+    """Другая открытая карточка, к которой прикреплена эта учётка, — её id или None."""
+    cursor.execute("SELECT id FROM hiring_cards WHERE employee_user_id = %s AND id <> %s AND NOT is_closed ORDER BY id LIMIT 1",
+                   (int(user_id), int(exclude_card_id or 0)))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
 def drop_last_stage(cursor, card_id, stage):
     """Убрать последнюю строку истории этапов карточки, если это вход в stage (журнал возвращает ошибочный «Вышел на
     обучение»). Возвращает, убрана ли строка."""

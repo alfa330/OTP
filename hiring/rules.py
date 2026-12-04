@@ -213,6 +213,8 @@ TOUCH_MARK_PREFIX = 'mark_'
 TOUCH_MARKS = {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer'}
 # Собеседование — в офисе и онлайн — события ленты: кандидат пришёл, итог записан, не пришёл.
 TOUCH_CAME, TOUCH_CAME_UNDONE, TOUCH_NO_SHOW, TOUCH_RESULT = 'came', 'came_undone', 'no_show', 'interview_result'
+# Системная строка ленты о стажёрской учётке карточки: создана, вход закрыт или открыт снова, переведена в операторскую.
+TOUCH_ACCOUNT = 'account'
 INTERVIEW_OFFICE, INTERVIEW_ONLINE = 'office', 'online'
 INTERVIEW_LABELS = {INTERVIEW_OFFICE: 'Собеседование в офисе', INTERVIEW_ONLINE: 'Собеседование онлайн'}
 INTERVIEW_RESULT_MAX = 4000

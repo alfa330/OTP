@@ -16,6 +16,7 @@ import {
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
     journalRowNote, markLabel, markOf, withMark,
+    ACCOUNT_STATE_LABELS, accountLine, credentialsText,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
@@ -888,6 +889,18 @@ test('group journal: a mark shows at once, before the server answers', () => {
     assert.deepEqual(withMark(marked, 2, '2026-12-04', null).rows[1].marks, {});
     assert.deepEqual(withMark(journal, '1', '2026-12-03', null).rows[0].marks, {});   // id строкой — та же строка
     assert.equal(withMark(null, 1, '2026-12-04', true), null);
+});
+
+test('trainee account: the line in the card and the text handed to the trainee', () => {
+    assert.equal(accountLine({ login: 'trainee_ab12cd34', state: 'trainee' }), 'trainee_ab12cd34 · стажёрская');
+    assert.equal(accountLine({ login: 'trainee_ab12cd34', state: 'closed' }), 'trainee_ab12cd34 · вход закрыт');
+    assert.equal(accountLine({ login: 'user_77', state: 'operator' }), 'user_77 · операторская');
+    assert.equal(accountLine({ login: 'sv_1', state: 'other' }), 'sv_1');
+    assert.equal(accountLine(null), '');
+    assert.equal(accountLine({ state: 'trainee' }), '');
+    assert.deepEqual(Object.keys(ACCOUNT_STATE_LABELS).sort(), ['closed', 'operator', 'trainee']);
+    assert.equal(credentialsText({ login: 'trainee_ab12cd34', password: 'k7mq2xwd' }), 'Логин: trainee_ab12cd34\nПароль: k7mq2xwd');
+    assert.equal(credentialsText(null), '');
 });
 
 test('trainee step: the group opens only after the name and the birth date', () => {

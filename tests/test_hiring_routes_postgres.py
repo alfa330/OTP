@@ -617,6 +617,60 @@ def test_group_journal_through_routes(client):
     assert client.delete(base + '/days/%s' % iso(1), headers=trainer).status_code == 200
 
 
+def test_trainee_account_through_routes(client):
+    """Стажёрская учётка (владелец 04.12.2026; IC-355): перевод на обучение отдаёт логин и пароль один раз, карточка
+    показывает учётку тем, кто ею распоряжается, новый пароль и перевод в операторскую — своими ручками."""
+    from hiring import accounts
+    from tests.test_hiring_accounts_postgres import PORTAL_DDL, PortalDb
+
+    rec, other, trainer, lead = as_user(REC1), as_user(REC2), as_user(TRAINER), as_user(HR_HEAD)
+    assert client.get('/api/hiring', headers=rec).get_json()['meta']['accounts'] is False      # сервис без учёток
+    with client.world['db']._get_cursor() as cur:
+        cur.execute(PORTAL_DDL)
+    client.world['service']._accounts = accounts.TraineeAccounts(PortalDb(client.world['db']))
+    boot = client.get('/api/hiring', headers=rec).get_json()
+    assert boot['meta']['accounts'] is True
+    manual = next(s for s in boot['dictionaries']['sources'] if s['code'] == 'manual')
+    card = client.post('/api/hiring/cards', json={'phone': '8 705 610 00 01', 'source_id': manual['id']}, headers=rec).get_json()['card']
+    base = '/api/hiring/cards/%s' % card['id']
+    assert client.post(base + '/take', headers=rec).status_code == 200
+    client.post(base + '/touches', json={'kind': 'call', 'result': 'dial'}, headers=rec)
+    assert client.post(base + '/move', json={'target': 'online_interview'}, headers=rec).status_code == 200
+    assert client.post(base + '/interview', json={'result': 'Подходит'}, headers=rec).status_code == 200
+    assert client.get(base, headers=rec).get_json()['account'] is None
+    moved = client.post(base + '/move', headers=rec, json={
+        'target': 'invited_training', 'group_id': client.world['group_id'], 'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12',
+        'flow': 3})
+    assert moved.status_code == 200
+    issued = moved.get_json()['account']
+    assert set(issued) == {'login', 'password'} and issued['login'].startswith('trainee_') and len(issued['password']) == 8
+    assert 'account_issued' not in moved.get_json()['card']
+    # Карточка: учётка — рекрутеру, руководителю и тренеру группы; чужому рекрутеру карточка не видна вовсе.
+    brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True, 'can_operator': False}
+    for who in (rec, lead, trainer):
+        assert client.get(base, headers=who).get_json()['account'] == brief
+    assert client.get(base, headers=other).status_code == 404
+    assert client.post(base + '/account/password', headers=other).status_code == 404
+    assert client.post(base + '/account/password', headers=as_user(STRANGER)).status_code in (403, 404)
+    # Повторный перевод другого шага пароль не отдаёт; новый пароль — отдельной ручкой.
+    again = client.post(base + '/account/password', headers=trainer)
+    assert again.status_code == 200
+    fresh = again.get_json()['account']
+    assert fresh['login'] == issued['login'] and fresh['password'] != issued['password']
+    early = client.post(base + '/account/operator', headers=rec)
+    assert early.status_code == 409 and early.get_json()['code'] == 'HIRING_ACCOUNT_EARLY'
+    # Линия: учётка становится операторской сама, кнопка больше не нужна.
+    assert client.post(base + '/move', json={'target': 'on_training'}, headers=trainer).status_code == 200
+    on_line = client.post(base + '/move', json={'target': 'on_line', 'line_started_at': '2026-11-10'}, headers=trainer)
+    assert on_line.status_code == 200 and on_line.get_json()['account'] is None
+    full = client.get(base, headers=rec).get_json()
+    assert full['account'] == {'login': issued['login'], 'state': 'operator', 'can_password': False, 'can_operator': False}
+    assert [touch['body'] for touch in full['touches'] if touch['result'] == 'account'] == [
+        'Создана учётка стажёра: %s' % issued['login'], 'Выдан новый пароль учётки стажёра', 'Учётка переведена в операторскую']
+    done = client.post(base + '/account/operator', headers=rec)
+    assert done.status_code == 200 and done.get_json()['account']['state'] == 'operator'
+
+
 def test_sources_with_color_through_routes(client):
     """Владелец 20.11.2026: каналы слиты с источниками, цвет — у источника. Справочник руководителя с цветом, источник
     карточки — PATCH карточки; ручек каналов больше нет."""

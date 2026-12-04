@@ -1,17 +1,18 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    ArrowRight, CalendarClock, Check, ChevronDown, ExternalLink, Info, Loader2, MessageCircle, MessageSquareText, Pencil, Phone,
-    PhoneIncoming, PhoneMissed, PhoneOutgoing, Play, Repeat, UserCog, X,
+    ArrowRight, CalendarClock, Check, ChevronDown, ExternalLink, Info, Loader2, MessageCircle, MessageSquareText, MoreHorizontal,
+    Pencil, Phone, PhoneIncoming, PhoneMissed, PhoneOutgoing, Play, Repeat, UserCog, X,
 } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
 import IosTimePicker from '../ui/TimePicker';
+import { copyText } from '../call_qa/evalLink';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
-    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, ageText, attendanceSummary, birthDateIso, birthDateProblem,
-    canReschedule, cardFlow,
+    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
+    birthDateProblem, canReschedule, cardFlow, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime,
     markGroupFull, maskBirthDate, openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
@@ -287,7 +288,10 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                 {traineeStep && (
                     <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_172px]">
                         <div>
-                            <Label required htmlFor="hiring-trainee-name">ФИО стажёра</Label>
+                            <Label required htmlFor="hiring-trainee-name"
+                                   hint={boot.meta?.accounts ? 'По ФИО и дате рождения стажёру заводится учётка портала — логин и пароль появятся сразу после перевода.' : undefined}>
+                                ФИО стажёра
+                            </Label>
                             <input id="hiring-trainee-name" className={FIELD} value={form.full_name || ''} onChange={set('full_name')}
                                    maxLength={200} autoComplete="off" placeholder="Фамилия Имя Отчество" />
                         </div>
@@ -829,6 +833,34 @@ const StageHistory = ({ stages, assignments, interviews = [] }) => (
     </div>
 );
 
+/* Логин и пароль стажёрской учётки. Пароль портал не хранит в открытом виде, поэтому показывает его один раз: когда
+   учётка создана переводом на обучение и после «Новый пароль». */
+const CredentialsDialog = ({ issued, onClose, toast }) => {
+    // Пока окно уходит с экрана, в нём остаются прежние логин и пароль, а не пустые строки.
+    const last = useRef(issued);
+    if (issued) last.current = issued;
+    const shown = issued || last.current;
+    const copy = async () => {
+        const copied = await copyText(credentialsText(shown));
+        toast(copied ? 'Логин и пароль скопированы' : 'Скопировать не получилось — выделите текст', copied ? 'success' : 'error');
+    };
+    return (
+        <IosModal open={Boolean(issued)} onClose={onClose} title="Учётка стажёра" maxWidth="max-w-md"
+                  subtitle="Пароль показывается один раз"
+                  footer={(
+                      <div className="flex justify-end gap-2">
+                          <button type="button" className={iosBtnSecondary} onClick={onClose}>Закрыть</button>
+                          <button type="button" className={iosBtnPrimary} onClick={copy}>Скопировать</button>
+                      </div>
+                  )}>
+            <div className="rounded-2xl bg-slate-50 px-4 py-2 ring-1 ring-slate-200/60">
+                <InfoRow label="Логин"><span className="select-all break-all font-mono text-[14px]">{shown?.login}</span></InfoRow>
+                <InfoRow label="Пароль"><span className="select-all break-all font-mono text-[14px]">{shown?.password}</span></InfoRow>
+            </div>
+        </IosModal>
+    );
+};
+
 /* Статус связи — три кнопки одним контролом, как «Причина» в окне переноса: на широком экране строкой, на телефоне —
    столбиком (подписи длинные). Выбранный — белым, без цвета: цвет статуса несёт плашка в шапке карточки. */
 const StatusChoice = ({ value, options, onChange, disabled }) => (
@@ -847,6 +879,8 @@ const StatusChoice = ({ value, options, onChange, disabled }) => (
     </div>
 );
 
+// Меню строки «Учётка» — кнопка в высоту строки, чтобы строка не раздвигалась.
+const ACCOUNT_MENU_BTN = 'grid h-6 w-6 place-items-center rounded-full text-slate-400 transition hover:bg-slate-200/70 hover:text-slate-700 active:scale-95';
 const FLOW_CLOSE_BTN = 'inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-medium '
     + 'text-rose-700 ring-1 ring-rose-200 transition hover:bg-rose-50 active:scale-[0.98] disabled:opacity-50';
 const FLOW_QUIET_BTN = 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[12.5px] font-medium text-slate-500 '
@@ -1154,6 +1188,37 @@ const CardSheet = ({
             throw requestError;
         }
     };
+    // Стажёрская учётка: логин и пароль к показу (после перевода на обучение и «Нового пароля») и подтверждение сброса.
+    const [issued, setIssued] = useState(null);
+    const [resetting, setResetting] = useState(false);
+    const [resetBusy, setResetBusy] = useState(false);
+    useEffect(() => { setIssued(null); setResetting(false); }, [cardId]);
+    const moved = (reply) => {
+        changed();
+        if (reply?.account?.password) setIssued(reply.account);
+    };
+    const newPassword = async () => {
+        setResetBusy(true);
+        try {
+            const { data: reply } = await api.post(`/cards/${card.id}/account/password`);
+            setResetting(false);
+            setIssued(reply.account);
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Пароль не выдан'), 'error');
+        } finally {
+            setResetBusy(false);
+        }
+    };
+    const toOperator = async () => {
+        try {
+            await api.post(`/cards/${card.id}/account/operator`);
+            toast('Учётка переведена в операторскую', 'success');
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Учётка не переведена'), 'error');
+        }
+    };
     // «Не пришел» — с подтверждением: карточка уходит в «Не отвечает звонок/чат» до активности кандидата.
     const [noShowBusy, setNoShowBusy] = useState(false);
     const confirmNoShow = async () => {
@@ -1358,6 +1423,18 @@ const CardSheet = ({
                                         {card.group_name && <InfoRow label="Группа">{card.group_name}{card.group_start_date ? ` · с ${fullDate(card.group_start_date)}` : ''}</InfoRow>}
                                         {/* Отметки тренера в журнале группы: в скольких днях обучения стажёр был. */}
                                         {attendanceSummary(data.attendance) && <InfoRow label="Был на обучении">{attendanceSummary(data.attendance)}</InfoRow>}
+                                        {/* Стажёрская учётка: создаётся переводом на обучение; пароль выдают заново отсюда же. */}
+                                        {data.account && (
+                                            <InfoRow label="Учётка">
+                                                <span className="-my-0.5 inline-flex items-center justify-end gap-1">
+                                                    <span className="break-all">{accountLine(data.account)}</span>
+                                                    <IosMenu label="Действия с учёткой" trigger={{ className: ACCOUNT_MENU_BTN, icon: <MoreHorizontal size={15} /> }} items={[
+                                                        data.account.can_password && { key: 'password', label: 'Новый пароль', onSelect: () => setResetting(true) },
+                                                        data.account.can_operator && { key: 'operator', label: 'Перевести в операторы', onSelect: toOperator },
+                                                    ]} />
+                                                </span>
+                                            </InfoRow>
+                                        )}
                                         {/* Обучение переносили — у кандидата своя дата, группа та же (владелец 24.11.2026). */}
                                         {card.training_date && card.stage === 'invited_training' && (
                                             <InfoRow label="Дата обучения">{fullDate(card.training_date)}</InfoRow>
@@ -1449,13 +1526,16 @@ const CardSheet = ({
                     </div>
                 )}
             </IosModal>
-            {card && <MoveDialog open={Boolean(move) && move !== 'no_response'} onClose={() => setMove(null)} card={card} target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={changed} />}
+            {card && <MoveDialog open={Boolean(move) && move !== 'no_response'} onClose={() => setMove(null)} card={card} target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={moved} />}
             {card && (
                 <ConfirmDialog open={move === 'no_response'} onClose={() => setMove(null)} title="Не пришел" confirmLabel="Не пришел"
                                busy={noShowBusy} onConfirm={confirmNoShow}
                                text="Карточка уйдёт в «Не отвечает звонок/чат» и останется за вами. Выйдет кандидат на связь — она сама вернётся «В работу»." />
             )}
             {card && <RescheduleDialog open={rescheduling} onClose={() => setRescheduling(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
+            <ConfirmDialog open={resetting} onClose={() => setResetting(false)} title="Новый пароль" confirmLabel="Выдать" busy={resetBusy}
+                           onConfirm={newPassword} text="Прежний пароль перестанет действовать — стажёру придётся войти заново." />
+            <CredentialsDialog issued={issued} onClose={() => setIssued(null)} toast={toast} />
             {card && <EditDialog open={editing} onClose={() => setEditing(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && <ReassignDialog open={reassigning} onClose={() => setReassigning(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && (
