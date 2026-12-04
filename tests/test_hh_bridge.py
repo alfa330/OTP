@@ -62,7 +62,7 @@ def vacancy_row(vacancy_id, name, archived=False, responses=None):
             'status': {'archived': archived}, 'negotiations': {'responsesCount': responses}}
 
 
-def grouped_vacancies_page(rows=None, open_total='8', active=None, groups=None, **extra):
+def grouped_vacancies_page(rows=None, open_total='8', active=None, groups=None, with_list=False, **extra):
     """Страница «Вакансии» в виде новой вёрстки hh (снята с живого кабинета 04.12.2026): список — в группах
     vacanciesGroups.vacanciesGroupList[{groupId, vacanciesList}], счёт открытых вакансий компании — numOfOpenVacancies
     строкой, видимых учётке активных — activeVacanciesCount. rows=None — как 04.12: учётке не видно ни одной."""
@@ -79,6 +79,10 @@ def grouped_vacancies_page(rows=None, open_total='8', active=None, groups=None, 
                  'vacanciesGroupList': groups if groups is not None else [{'groupId': 'all_vacancies', 'vacanciesList': rows}]}}}
     if open_total is None:
         state.pop('numOfOpenVacancies')
+    if with_list:
+        # Видны вакансии — hh кладёт тот же список ещё и в прежний vacanciesGroups.list (проба 04.12.2026 после выдачи
+        # доступа: 8 и те же 8; без видимых вакансий ключа list нет).
+        state['managerVacancies']['vacanciesGroups']['list'] = list(rows)
     state.update(extra)
     return '<html><body><template id="HH-Lux-InitialState">%s</template></body></html>' % html_lib.escape(
         json.dumps(state, ensure_ascii=False))
@@ -460,6 +464,21 @@ class HhBridgeTests(unittest.TestCase):
             _account, vacancies = catalog(grouped_vacancies_page(rows + [{'vacancyId': None, 'name': ''}]))
         self.assertEqual([v['id'] for v in vacancies], [OPERATOR, MARKETER])
         self.assertIn('без номера или названия', logged.output[0])
+
+    def test_same_list_under_both_keys_is_read_once(self):
+        """Учётке дали доступ (04.12.2026) — hh отдаёт тот же список и в vacanciesGroups.list, и в группах новой вёрстки.
+        Мост hh/1.8.0 брал оба: 16 вакансий вместо 8 и счётчики каждой дважды за такт (двойная нагрузка на hh, к вечеру
+        — суточный предохранитель). Вакансия — один раз, и запрос её счётчиков за такт — один."""
+        rows = [vacancy_row(OPERATOR, 'Оператор call-центра', responses=152), vacancy_row(MARKETER, 'Младший маркетолог')]
+        _account, vacancies = hh_bridge.catalog_from_state(hh_bridge.initial_state(grouped_vacancies_page(rows, with_list=True)))
+        self.assertEqual([v['id'] for v in vacancies], [OPERATOR, MARKETER])
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(
+            200, grouped_vacancies_page(rows, with_list=True), url='https://almaty.hh.kz/employer/vacancies')
+        self.portal.off = []
+        bridge = self.bridge()
+        bridge.cycle()
+        self.assertEqual(sorted(p['vacancyId'] for p in self.calls('/shards/employer/candidates/counts')), sorted([OPERATOR, MARKETER]))
+        self.assertEqual([v['id'] for v in self.portal.payloads[-1]['vacancies']], [OPERATOR, MARKETER])
 
     def test_site_trouble_kinds(self):
         site = hh_bridge.Site(self.config, http=self.http, sleep=lambda _s: None)

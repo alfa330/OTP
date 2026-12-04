@@ -72,7 +72,8 @@ POST /api/hiring/hh/agent/tasks в паузах между тактами — о
 ним hh ей отдаёт пустыми (counts: null). И hh сменил вид страницы «Вакансии»: список теперь не в vacanciesGroups.list, а
 в группах vacanciesGroups.vacanciesGroupList[].vacanciesList — прежний разбор показал бы ноль и при вернувшемся доступе,
 а незнакомый вид он молча принимал за «вакансий нет» (тот же сбой, что 26–27.11 с выдачей откликов).
-Теперь читаются оба вида. Незнакомый вид списка, записи без номера или названия, «hh насчитал активные вакансии, а
+Теперь читаются оба вида; когда вакансии видны, hh отдаёт один и тот же список в обоих (проба после выдачи доступа
+04.12) — вакансия берётся один раз (hh/1.8.1: до этого 1.8.0 читал счётчики каждой дважды). Незнакомый вид списка, записи без номера или названия, «hh насчитал активные вакансии, а
 списка нет» — ошибка сайта. «Ни одной видимой при открытых вакансиях компании» — своя беда no_access: портал пишет её в
 «Интеграциях» и через 10 минут шлёт тревогу руководителям рекрутинга; мост проверяет снова через 15, потом раз в 30
 минут. Доступ к вакансиям даёт тот, кто управляет менеджерами компании на hh. Поиск по базе резюме при этом работает:
@@ -157,7 +158,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.8.0'
+VERSION = 'hh/1.8.1'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -389,13 +390,19 @@ def catalog_from_state(state):
     rows = _vacancy_rows(groups)
     if rows is None:
         raise SiteTrouble(SITE_ERROR, 'список вакансий в незнакомом виде — hh поменял страницу «Вакансии»')
-    vacancies, broken = [], 0
+    # Видны вакансии — hh отдаёт один и тот же список дважды: в прежнем vacanciesGroups.list и в группах новой вёрстки
+    # (проба 04.12.2026 после выдачи доступа: 8 и те же 8). Вакансия — один раз, иначе мост читал бы её счётчики дважды
+    # за такт и к вечеру упирался бы в суточный предохранитель запросов к hh.
+    vacancies, broken, numbered = [], 0, set()
     for item in rows:
         vacancy_id = _scalar(item.get('vacancyId')) if isinstance(item, dict) else None
         name = item.get('name') if isinstance(item, dict) else None
         if not vacancy_id or not vacancy_id.isdigit() or not isinstance(name, str) or not name.strip():
             broken += 1
             continue
+        if vacancy_id in numbered:
+            continue
+        numbered.add(vacancy_id)
         status = item.get('status') if isinstance(item.get('status'), dict) else {}
         if status.get('archived') or status.get('disabled'):
             continue
@@ -413,8 +420,8 @@ def catalog_from_state(state):
     if active and not rows:
         raise SiteTrouble(SITE_ERROR, 'hh насчитал активных вакансий %d, а списка на странице нет — hh поменял страницу '
                                       '«Вакансии»' % active)
-    if active and active > len(rows):
-        log.warning('в списке вакансий %d записей, а активных hh насчитал %d — список неполный', len(rows), active)
+    if active and active > len(numbered):
+        log.warning('в списке вакансий %d, а активных hh насчитал %d — список неполный', len(numbered), active)
     if not vacancies and open_total:
         raise SiteTrouble(NO_ACCESS, 'учётке «%s» на hh не видно ни одной из %d открытых вакансий компании — нужен доступ '
                                      'к ним в кабинете hh' % (account['manager'] or 'моста', open_total))
