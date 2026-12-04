@@ -1475,6 +1475,27 @@ def test_hh_bridge_alerts(world):
     assert service.hh_watchdog() is None and len(hh_alerts(world)) == 2
     hh_push(world)                                              # вход вернулся
     assert hh_alerts(world) == []
+    # Мост hh/1.8.0: вход жив, а учётке не видно ни одной из открытых вакансий компании (так было 02–04.12.2026) — своя
+    # причина в «Интеграциях» с пояснением моста и та же одна тревога через 10 минут; число открытых — во «входе».
+    hh_push(world, account={'manager': 'Руслан Тестов', 'employer': 'Ресурс Плюс KZ', 'employer_id': '10106941',
+                            'open_vacancies': 8})
+    with world['db']._get_cursor() as cur:
+        assert queries.get_integration(cur, 'hh')['cursor']['account']['open_vacancies'] == 8
+    detail = 'учётке «Руслан Тестов» на hh не видно ни одной из 8 открытых вакансий компании'
+    hh_push(world, session='no_access', detail=detail, vacancies=None, account=None, pause_sec=900)
+    with world['db']._get_cursor() as cur:
+        row = queries.get_integration(cur, 'hh')
+        assert row['state'] == 'error'
+        assert row['last_error'] == 'Мосту не видно вакансий компании на hh.kz — новые отклики не приходят (%s)' % detail
+        assert row['cursor']['account']['open_vacancies'] == 8          # доклад без входа — прежний вход
+    assert hh_alerts(world) == []
+    world['clock'].now += timedelta(minutes=11)
+    hh_push(world, session='no_access', detail=detail, vacancies=None, account=None, pause_sec=1800)
+    alerts = hh_alerts(world)
+    assert [user for user, _title, _body in alerts] == [HR_HEAD, LEAD_GRANT]
+    assert 'не видно вакансий компании' in alerts[0][2]
+    hh_push(world)                                              # доступ дали
+    assert hh_alerts(world) == []
     # Мост замолчал: сторож через 20 минут — «не на связи» и тревога; повтор сторожа — та же тревога.
     world['clock'].now += timedelta(minutes=15)
     assert service.hh_watchdog() is None

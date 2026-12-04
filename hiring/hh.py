@@ -46,6 +46,10 @@ PAUSE_MAX_SECONDS = 4 * 3600
 SESSION_OK = 'ok'
 SESSION_TEXTS = {
     'login_required': 'Мост потерял вход в кабинет hh.kz — новые отклики не приходят. Нужно войти заново',
+    # Мост hh/1.8.0 (владелец 04.12.2026: «почему не поступают отклики… не отображаются вакансии»): вход жив, а учётке
+    # моста не видно ни одной из открытых вакансий компании — доступ к ним даётся в кабинете hh. Пояснение моста — чья
+    # учётка и сколько вакансий открыто — идёт следом в скобках.
+    'no_access': 'Мосту не видно вакансий компании на hh.kz — новые отклики не приходят',
     'blocked': 'hh.kz не пускает мост (защита сайта) — новые отклики не приходят',
     'error': 'hh.kz отвечает мосту с ошибкой — новые отклики не приходят',
 }
@@ -292,9 +296,14 @@ def clean_pause(payload):
 
 
 def clean_account(raw):
+    """Чья учётка в кабинете hh и сколько вакансий у компании открыто (мост hh/1.8.0, None — не сообщил): «Интеграции»
+    показывают, если мосту видна только часть открытых вакансий."""
     raw = raw if isinstance(raw, dict) else {}
+    open_total = raw.get('open_vacancies')
+    if isinstance(open_total, bool) or not isinstance(open_total, int) or not 0 <= open_total <= 100000:
+        open_total = None
     return {'manager': _text(raw.get('manager'), 120), 'employer': _text(raw.get('employer'), 160),
-            'employer_id': _digits(raw.get('employer_id'))}
+            'employer_id': _digits(raw.get('employer_id')), 'open_vacancies': open_total}
 
 
 # ─── Настройки руководителя ───────────────────────────────────────────────────

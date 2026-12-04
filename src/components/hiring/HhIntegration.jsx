@@ -2,8 +2,8 @@ import React, { useMemo, useState } from 'react';
 import CustomSelect from '../ui/CustomSelect';
 import { IosHint, IosToggle } from '../ui/ios';
 import {
-    HH_LINK_ICORE, INTEGRATION_STATE_LABELS, errorOf, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta,
-    shortTime,
+    HH_LINK_ICORE, INTEGRATION_STATE_LABELS, errorOf, hhHiddenNote, hhIcoreOptions, hhIcoreValue, hhSettingsBody,
+    hhVacancyMeta, shortTime,
 } from './hiringMeta';
 import { Pill } from './hiringUi';
 
@@ -60,6 +60,8 @@ export const HhIntegration = ({ row, api, toast, vacancies, onItems }) => {
         `получено всего ${row.received_total}`,
     ].filter(Boolean).join(' · ');
     const list = (view.vacancies || []).map((v) => (pending[v.id] ? { ...v, ...pending[v.id] } : v));
+    // Мосту видна только часть открытых вакансий компании. При беде (вход, доступ) причину и так пишет строка ошибки.
+    const hidden = row.state === 'ok' ? hhHiddenNote(view) : null;
 
     return (
         <li className="flex items-start gap-3 px-4 py-2.5">
@@ -73,6 +75,7 @@ export const HhIntegration = ({ row, api, toast, vacancies, onItems }) => {
                 </div>
                 <div className="mt-0.5 text-[12px] tabular-nums text-slate-500">{status}</div>
                 {row.last_error && <div className="mt-0.5 text-[12px] text-rose-600">{row.last_error}</div>}
+                {hidden && <div className="mt-0.5 text-[12px] text-amber-700">{hidden}</div>}
                 {list.length > 0 && (
                     <div className="mt-2.5">
                         <div className="flex items-center gap-1.5 text-[12px] font-medium text-slate-500">

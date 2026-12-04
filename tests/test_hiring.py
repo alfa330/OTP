@@ -766,6 +766,15 @@ class HHTests(unittest.TestCase):
         self.assertEqual(hh.clean_session({'session': 'login_required', 'detail': ' редирект  на вход '}),
                          ('login_required', 'редирект на вход'))
         self.assertEqual(hh.clean_session({'session': 'что-то'})[0], 'error')
+        # Мост hh/1.8.0: вход жив, а вакансий компании учётке не видно — своя беда, не «ошибка hh».
+        self.assertEqual(hh.clean_session({'session': 'no_access', 'detail': 'учётке не видно ни одной из 8'}),
+                         ('no_access', 'учётке не видно ни одной из 8'))
+        self.assertIn('не видно вакансий компании', hh.SESSION_TEXTS['no_access'])
+        # Сколько вакансий у компании открыто — число или None (прежний мост не сообщает).
+        self.assertEqual(hh.clean_account({'manager': ' Руслан  Тестов ', 'employer_id': 10106941, 'open_vacancies': 8}),
+                         {'manager': 'Руслан Тестов', 'employer': None, 'employer_id': '10106941', 'open_vacancies': 8})
+        for odd in (None, '8', True, -1, 10 ** 9, 8.5):
+            self.assertIsNone(hh.clean_account({'open_vacancies': odd})['open_vacancies'], odd)
         self.assertIsNone(hh.clean_vacancies(None))
         self.assertEqual(hh.clean_vacancies([{'id': '1', 'name': 'A', 'area': 'Алматы', 'area_id': 160, 'responses': 5},
                                              {'id': '1', 'name': 'дубль'}, {'id': 'x', 'name': 'B'},

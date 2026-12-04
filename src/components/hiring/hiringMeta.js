@@ -232,6 +232,17 @@ export const hhVacancyMeta = (vacancy) => [
     vacancy.on && vacancy.tracked_since ? `отслеживается с ${shortTime(vacancy.tracked_since)}` : null,
 ].filter(Boolean).join(' · ');
 
+/* Сколько открытых вакансий компании учётке моста на hh не видно (владелец 04.12.2026: «почему не отображаются вакансии
+ * head hunter в интеграции»): их отклики мост не читает, а доступ к ним даёт тот, кто управляет менеджерами компании на
+ * hh. Число открытых мост сообщает с hh/1.8.0; прежний мост его не знает — строки нет. Видно всё — строки нет. */
+export const hhHiddenNote = (view) => {
+    const open = view?.account?.open_vacancies;
+    const seen = Array.isArray(view?.vacancies) ? view.vacancies.length : 0;
+    if (!Number.isInteger(open) || open <= seen) return null;
+    return `Открытых вакансий компании на hh — ${open}, мосту видно ${seen}: отклики остальных не переносятся. `
+        + 'Доступ к ним учётке моста даёт тот, кто управляет менеджерами компании на hh.';
+};
+
 /* Тело PUT /integrations/hh/settings: прежние правила (и вакансий, которых мост сейчас не видит) + правка одной.
  * Выключение связь с вакансией iCORE не стирает: включили снова — она на месте. */
 export const hhSettingsBody = (savedRules, id, change) => {

@@ -19,11 +19,15 @@
     паузе — раз в 5 минут.
 """
 import html as html_lib
+import io
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from flask import Flask
@@ -51,6 +55,49 @@ def vacancies_page(user_type='employer', escaped=True):
     if escaped:
         text = html_lib.escape(text)
     return '<html><body><template id="HH-Lux-InitialState">%s</template></body></html>' % text
+
+
+def vacancy_row(vacancy_id, name, archived=False, responses=None):
+    return {'vacancyId': int(vacancy_id), 'name': name, 'area': {'name': 'Алматы'},
+            'status': {'archived': archived}, 'negotiations': {'responsesCount': responses}}
+
+
+def grouped_vacancies_page(rows=None, open_total='8', active=None, groups=None, **extra):
+    """Страница «Вакансии» в виде новой вёрстки hh (снята с живого кабинета 04.12.2026): список — в группах
+    vacanciesGroups.vacanciesGroupList[{groupId, vacanciesList}], счёт открытых вакансий компании — numOfOpenVacancies
+    строкой, видимых учётке активных — activeVacanciesCount. rows=None — как 04.12: учётке не видно ни одной."""
+    rows = [] if rows is None else rows
+    state = {'userType': 'employer', 'employerId': '10106941', 'employerName': 'Ресурс Плюс KZ',
+             'employerManager': {'id': '17061955', 'firstName': 'Руслан', 'lastName': 'Тестов', 'type': 'MANAGER'},
+             'numOfOpenVacancies': open_total, 'isUseMagritteLayout': True,
+             'vacanciesCount': {'active': {'active': len(rows), 'totalCount': len(rows)}, 'archived': {'totalCount': 0}},
+             'managerVacanciesFilteredGroups': [{'groupId': 'all', 'vacanciesCount': len(rows), 'default': True}],
+             'managerVacancies': {'vacanciesGroups': {
+                 'activeVacanciesCount': len(rows) if active is None else active, 'vacancyOrder': 'BY_CREATION_TIME_DESC',
+                 'permissions': {'canViewAllResponsesOfEmployerManager': {'17061955': True}},
+                 'shouldShowAiAssistantUXFeedback': False,
+                 'vacanciesGroupList': groups if groups is not None else [{'groupId': 'all_vacancies', 'vacanciesList': rows}]}}}
+    if open_total is None:
+        state.pop('numOfOpenVacancies')
+    state.update(extra)
+    return '<html><body><template id="HH-Lux-InitialState">%s</template></body></html>' % html_lib.escape(
+        json.dumps(state, ensure_ascii=False))
+
+
+def raw_page(state):
+    return '<html><body><template id="HH-Lux-InitialState">%s</template></body></html>' % html_lib.escape(
+        json.dumps(state, ensure_ascii=False))
+
+
+# Часы такта. Отклики в тестах — 23.11.2026, а правило первого взгляда на вакансию (hh/1.8.0) считает от «сейчас»:
+# мост живёт в 23.11 12:30 по Алматы, часы идут.
+ALMATY = timezone(timedelta(hours=5))
+FIXTURE_NOW = datetime(2026, 11, 23, 12, 30, tzinfo=ALMATY).timestamp()
+
+
+def fixture_clock(start=FIXTURE_NOW):
+    origin = time.time()
+    return lambda: start + (time.time() - origin)
 
 
 def counts(total=31, unread=24):
@@ -275,10 +322,11 @@ class HhBridgeTests(unittest.TestCase):
         os.environ['CDR_AGENT_KEYS'] = PUBLIC_B64
         self.addCleanup(os.environ.pop, 'CDR_AGENT_KEYS', None)
         self.portal = FakePortal(self)
+        self.clock = fixture_clock()
 
     def bridge(self):
         site = hh_bridge.Site(self.config, http=self.http, sleep=lambda _s: None)
-        return hh_bridge.HhBridge(self.config, site=site, portal_session=self.portal)
+        return hh_bridge.HhBridge(self.config, site=site, portal_session=self.portal, clock=lambda: self.clock())
 
     def calls(self, path):
         return [params for called, params in self.http.calls if called == path]
@@ -288,7 +336,8 @@ class HhBridgeTests(unittest.TestCase):
     def test_parsing(self):
         for escaped in (True, False):
             account, vacancies = hh_bridge.catalog_from_state(hh_bridge.initial_state(vacancies_page(escaped=escaped)))
-            self.assertEqual(account, {'manager': 'Руслан Тестов', 'employer': 'Ресурс Плюс KZ', 'employer_id': '10106941'})
+            self.assertEqual(account, {'manager': 'Руслан Тестов', 'employer': 'Ресурс Плюс KZ', 'employer_id': '10106941',
+                                       'open_vacancies': None})
             self.assertEqual([(v['id'], v['area'], v['responses']) for v in vacancies],
                              [(OPERATOR, 'Алматы', 152), (MARKETER, 'Алматы', 250)])   # архивная — мимо
         with self.assertRaises(hh_bridge.SiteTrouble) as caught:
@@ -345,6 +394,61 @@ class HhBridgeTests(unittest.TestCase):
             with self.subTest(name), self.assertRaises(hh_bridge.SiteTrouble) as caught:
                 hh_bridge.items_from_page(broken, vacancy)
             self.assertEqual(caught.exception.kind, 'error')
+
+    def test_vacancies_page_of_december(self):
+        """С декабря 2026 hh отдаёт страницу «Вакансии» новой вёрсткой: список — в группах vacanciesGroupList. Мост
+        hh/1.7.0 читал только vacanciesGroups.list, видел ноль вакансий и молчал (владелец 04.12.2026: «почему не
+        поступают отклики… не отображаются вакансии»). Оба вида дают одно и то же; незнакомый вид — ошибка сайта, а не
+        «вакансий нет»; учётке не видно ни одной из открытых вакансий компании — своя беда no_access."""
+        def catalog(text):
+            return hh_bridge.catalog_from_state(hh_bridge.initial_state(text))
+
+        rows = [vacancy_row(OPERATOR, 'Оператор call-центра', responses=152),
+                vacancy_row(MARKETER, 'Младший маркетолог', responses=250),
+                vacancy_row(1, 'Архивная', archived=True)]
+        account, vacancies = catalog(grouped_vacancies_page(rows, open_total='8'))
+        self.assertEqual(vacancies, catalog(vacancies_page())[1])
+        self.assertEqual(account, {'manager': 'Руслан Тестов', 'employer': 'Ресурс Плюс KZ', 'employer_id': '10106941',
+                                   'open_vacancies': 8})
+        # Группы — несколько (по менеджерам): вакансии всех групп.
+        split = [{'groupId': 'a', 'vacanciesList': rows[:1]}, {'groupId': 'b', 'vacanciesList': rows[1:]}]
+        self.assertEqual(catalog(grouped_vacancies_page(groups=split, active=2))[1], vacancies)
+        # Ровно как на живом кабинете 04.12.2026: открыто 8, учётке не видно ни одной — нужен доступ, а не «пусто».
+        with self.assertRaises(hh_bridge.SiteTrouble) as caught:
+            catalog(grouped_vacancies_page())
+        self.assertEqual(caught.exception.kind, 'no_access')
+        self.assertIn('«Руслан Тестов»', str(caught.exception))
+        self.assertIn('ни одной из 8 открытых вакансий', str(caught.exception))
+        # Открытых у компании нет (или hh этого не сказал) — пусто по-настоящему, без тревоги. Явный null — тоже пусто.
+        self.assertEqual(catalog(grouped_vacancies_page(open_total='0'))[1], [])
+        self.assertEqual(catalog(grouped_vacancies_page(open_total=None))[1], [])
+        self.assertEqual(catalog(grouped_vacancies_page(groups=[{'groupId': 'all_vacancies', 'vacanciesList': None}],
+                                                        open_total='0'))[1], [])
+        # Видна часть открытых — читаются видимые; сколько открыто, «Интеграции» узнают из входа.
+        account, vacancies = catalog(grouped_vacancies_page(rows[:1], open_total='8'))
+        self.assertEqual(([v['id'] for v in vacancies], account['open_vacancies']), ([OPERATOR], 8))
+        # Незнакомый вид — ошибка сайта (портал узнаёт «ошибку», руководителям — тревога), не ноль вакансий.
+        broken_pages = {
+            'другой ключ списка': grouped_vacancies_page(groups=None, managerVacancies={'vacanciesGroups': {'items': rows}}),
+            'группы не списком': grouped_vacancies_page(groups='все'),
+            'группа не словарём': grouped_vacancies_page(groups=[rows]),
+            'группа без списка': grouped_vacancies_page(groups=[{'groupId': 'all_vacancies', 'vacancies': rows}]),
+            'список не списком': grouped_vacancies_page(groups=[{'groupId': 'all_vacancies', 'vacanciesList': {'1': rows[0]}}]),
+            'нет managerVacancies': grouped_vacancies_page(managerVacancies=None),
+            'прежний list не списком': raw_page({'userType': 'employer', 'numOfOpenVacancies': '8',
+                                                 'managerVacancies': {'vacanciesGroups': {'list': {'x': rows}}}}),
+            'записи без номеров': grouped_vacancies_page([{'id': OPERATOR, 'title': 'Оператор'}]),
+            'активные есть, списка нет': grouped_vacancies_page(active=3, open_total='8'),
+        }
+        for name, text in broken_pages.items():
+            with self.subTest(name), self.assertRaises(hh_bridge.SiteTrouble) as caught:
+                catalog(text)
+            self.assertEqual(caught.exception.kind, 'error')
+        # Одна странная запись среди знакомых — остальные читаются, о пропуске — в журнал.
+        with self.assertLogs('cdr_bridge.hh_bridge', level='WARNING') as logged:
+            _account, vacancies = catalog(grouped_vacancies_page(rows + [{'vacancyId': None, 'name': ''}]))
+        self.assertEqual([v['id'] for v in vacancies], [OPERATOR, MARKETER])
+        self.assertIn('без номера или названия', logged.output[0])
 
     def test_site_trouble_kinds(self):
         site = hh_bridge.Site(self.config, http=self.http, sleep=lambda _s: None)
@@ -626,6 +730,118 @@ class HhBridgeTests(unittest.TestCase):
         self.portal.next_poll = 5400
         self.assertEqual(bridge.cycle(), 5400.0)
 
+    def test_no_access_to_vacancies_is_reported_and_polled_rarely(self):
+        """Как на живом кабинете 04.12.2026: вход в порядке, а учётке моста не видно ни одной из 8 открытых вакансий
+        компании. Мост hh/1.7.0 сутками докладывал «в порядке, вакансий 0»; теперь портал узнаёт «нет доступа к
+        вакансиям» с пояснением (и шлёт тревогу руководителям), мост смотрит список снова через 15 минут, дальше раз в
+        полчаса. Доступ вернули — вакансии и отклики идут с первого же такта."""
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(200, grouped_vacancies_page(),
+                                                                              url='https://almaty.hh.kz/employer/vacancies')
+        bridge = self.bridge()
+        self.assertEqual(bridge.cycle(), 900.0)
+        last = self.portal.payloads[-1]
+        self.assertEqual((last['session'], last['items'], last['vacancies'], last['pause_sec']), ('no_access', [], None, 900.0))
+        self.assertIn('ни одной из 8 открытых вакансий компании', last['detail'])
+        self.assertEqual(self.calls('/shards/employer/candidates/counts'), [])          # читать нечего
+        self.assertFalse(os.path.exists(self.heartbeat))
+        self.assertEqual(bridge.cycle(), 1800.0)
+        self.assertEqual(bridge.cycle(), 1800.0)
+        self.assertEqual(len(self.calls('/employer/vacancies')), 3)                     # список — каждый раз заново
+        # Доступ дали: список новой вёрстки, отклики после отсечки уходят тем же тактом.
+        rows = [vacancy_row(OPERATOR, 'Оператор call-центра', responses=152), vacancy_row(MARKETER, 'Младший маркетолог')]
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(200, grouped_vacancies_page(rows),
+                                                                              url='https://almaty.hh.kz/employer/vacancies')
+        self.assertEqual(bridge.cycle(), 180.0)
+        last = self.portal.payloads[-1]
+        self.assertEqual((last['session'], last['pause_sec']), ('ok', None))
+        self.assertEqual([v['id'] for v in last['vacancies']], [OPERATOR, MARKETER])
+        self.assertEqual(last['account']['open_vacancies'], 8)
+        self.assertEqual([i['topic_id'] for i in last['items']], ['5000000003', '5000000002'])
+        self.assertTrue(os.path.exists(self.heartbeat))
+
+    def test_first_sight_of_a_vacancy_the_bridge_never_carried(self):
+        """Вернувшийся доступ открывает мосту вакансии, которых он раньше не видел (у компании их 8, а 23.11 он читал
+        три). Отклики на них с 23.11 — сотни карточек чужих вакансий, и мост открыл бы каждое резюме (на hh отклик стал
+        бы «Просмотрен»). Вакансия, чьих откликов мост ни разу не переносил, — только отклики не старше 6 часов; отсечка
+        запоминается: старшие не всплывают ни со следующим откликом, ни после перезапуска, ни когда вакансия пропала из
+        списка и вернулась."""
+        self.clock = lambda: datetime(2026, 11, 27, 12, 0, tzinfo=ALMATY).timestamp()       # часы стоят: отсечка — до секунды
+        old = response(5000000101, '2026-11-27T00:30:00+03:00')         # 02:30 Алматы — старше 6 часов
+        mid = response(5000000102, '2026-11-27T05:00:00+03:00')         # 07:00
+        new = response(5000000103, '2026-11-27T09:30:00+03:00')         # 11:30
+        self.rows[:] = [new, mid, old]
+        bridge = self.bridge()
+        with self.assertLogs('cdr_bridge.hh_bridge', level='INFO') as logged:
+            bridge.cycle()
+        self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000103', '5000000102'])
+        self.assertTrue(any('мост видит её впервые' in line and 'старших не переносится 1' in line for line in logged.output))
+        opened = [path for path, _params in self.http.calls if path.startswith('/resume/')]
+        self.assertEqual(opened, ['/resume/%038x' % 5000000103, '/resume/%038x' % 5000000102])   # старое резюме не открыто
+        with open(self.config['state_file'], encoding='utf-8') as handle:
+            self.assertEqual(json.load(handle)['cutoffs'], {OPERATOR: '2026-11-27T01:00:00+00:00'})   # 06:00 Алматы
+        # Новый отклик — уходит он один: старый за отсечкой не всплывает.
+        self.rows.insert(0, response(5000000104, '2026-11-27T09:50:00+03:00'))
+        self.fingerprint = counts(32, 25)
+        bridge.cycle()
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['5000000104'])
+        # Перезапуск — то же.
+        self.fingerprint = counts(33, 26)
+        self.bridge().cycle()
+        self.assertEqual(self.portal.payloads[-1]['items'], [])
+        # Вакансия пропала из списка (доступ сняли) и вернулась через двое суток: её отклики мост уже переносил — он
+        # догоняет пропущенное, но не раньше прежней отсечки.
+        self.clock = lambda: datetime(2026, 11, 29, 12, 0, tzinfo=ALMATY).timestamp()
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(
+            200, grouped_vacancies_page([vacancy_row(MARKETER, 'Младший маркетолог')]), url='https://almaty.hh.kz/employer/vacancies')
+        bridge.catalog_at = None
+        bridge.cycle()
+        self.assertNotIn(OPERATOR, bridge.state['fingerprints'])
+        gap = response(5000000105, '2026-11-28T10:00:00+03:00')         # пришёл, пока вакансии не было видно
+        self.rows.insert(0, gap)
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(200, vacancies_page(),
+                                                                              url='https://almaty.hh.kz/employer/vacancies')
+        bridge.catalog_at = None
+        bridge.cycle()
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['5000000105'])
+        self.assertEqual(bridge.state['cutoffs'][OPERATOR], '2026-11-27T01:00:00+00:00')
+
+    def test_first_sight_of_a_vacancy_the_bridge_carried_before(self):
+        """Знакомая вакансия (мост переносил её отклики — их номера есть в выдаче) после простоя доступа: пропущенное
+        доходит, но не старше недели — давно ушедших откликов в «Отклики» не высыпать."""
+        self.clock = lambda: datetime(2026, 12, 4, 12, 0, tzinfo=ALMATY).timestamp()
+        carried = response(5000000201, '2026-11-24T10:00:00+03:00')     # перенесён до простоя
+        stale = response(5000000202, '2026-11-26T10:00:00+03:00')       # 26.11 12:00 — старше недели
+        missed = response(5000000203, '2026-12-02T20:00:00+03:00')      # простой с 02.12 — доходит
+        fresh = response(5000000204, '2026-12-04T09:00:00+03:00')
+        self.rows[:] = [fresh, missed, stale, carried]
+        with open(self.config['state_file'], 'w', encoding='utf-8') as handle:
+            json.dump({'seen': ['5000000201'], 'pending': [], 'photos': [], 'fingerprints': {},
+                       'listing': hh_bridge.LISTING_VERSION}, handle)
+        bridge = self.bridge()
+        with self.assertLogs('cdr_bridge.hh_bridge', level='INFO') as logged:
+            bridge.cycle()
+        self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000204', '5000000203'])
+        self.assertTrue(any('отклики её мост уже переносил' in line for line in logged.output))
+        self.assertEqual(bridge.state['cutoffs'][OPERATOR], '2026-11-27T07:00:00+00:00')          # 27.11 12:00 Алматы
+
+    def test_check_reports_missing_access_but_passes_the_install(self):
+        """Проверка выкладки: вход и подпись в порядке, а вакансий не видно — громкая строка, но установка проходит
+        (прежний мост в том же положении видит тот же ноль; доступ даёт человек в кабинете hh). Незнакомый вид
+        страницы — провал проверки."""
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(200, grouped_vacancies_page(),
+                                                                              url='https://almaty.hh.kz/employer/vacancies')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(hh_bridge.check(self.bridge()), 0)
+        self.assertIn('ВАКАНСИЙ НЕ ВИДНО', out.getvalue())
+        self.assertEqual(self.portal.payloads[-1]['session'], 'no_access')
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(
+            200, grouped_vacancies_page(groups='все'), url='https://almaty.hh.kz/employer/vacancies')
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(hh_bridge.check(self.bridge()), 1)
+        self.assertIn('НЕ читается', out.getvalue())
+
     def test_daily_request_cap(self):
         """Предохранитель от ошибки в коде: за сутки (Алматы) не больше DAILY_REQUEST_CAP запросов к hh."""
         now = [1795400000.0]
@@ -754,9 +970,7 @@ class HhBaseBridgeTests(unittest.TestCase):
         self.portal.tasks = []
         return {'accepted': [item.get('id') for item in payload.get('done') or []], 'tasks': tasks, 'wait_sec': 20}
 
-    def bridge(self):
-        site = hh_bridge.Site(self.config, http=self.http, sleep=lambda _s: None)
-        return hh_bridge.HhBridge(self.config, site=site, portal_session=self.portal)
+    bridge = HhBridgeTests.bridge
 
     def test_parsing_search_and_resume_pages(self):
         found = hh_bridge.found_from_search(search_item(1, status='AVAILABLE_WITHOUT_SPEND', topic={
@@ -853,8 +1067,7 @@ class HhBaseBridgeTests(unittest.TestCase):
         параметра, который не бывает списком, на hh не уходят. Портал шлёт списки только мосту от 1.7.0."""
         import requests
         from hiring import hh_base
-        self.assertEqual(hh_bridge.VERSION, 'hh/1.7.0')
-        self.assertTrue(hh_base.bridge_multi(hh_bridge.VERSION))
+        self.assertTrue(hh_base.bridge_multi(hh_bridge.VERSION))                  # 1.7.0 и новее
         self.assertFalse(hh_base.bridge_multi('hh/1.6.0/3.12.14'))
         bridge = self.bridge()
         self.portal.tasks = [{'id': '1', 'kind': 'search', 'vacancy_id': OPERATOR, 'pages': 1, 'params': {
@@ -933,6 +1146,16 @@ class HhBaseBridgeTests(unittest.TestCase):
         self.assertNotIn('contacts', done['7'])
         self.assertNotIn('123-45-67', json.dumps(done['7'], ensure_ascii=False))
         self.assertNotIn('anna@example.kz', json.dumps(done['7'], ensure_ascii=False))
+
+    def test_tasks_run_while_vacancies_are_hidden(self):
+        """Учётке не видно вакансий (no_access) — поиск по базе резюме работает: ему вакансии не нужны, а вход жив."""
+        bridge = self.bridge()
+        bridge.trouble = ('no_access', 'учётке не видно ни одной из 8 открытых вакансий компании')
+        self.portal.tasks = [{'id': '1', 'kind': 'search', 'params': {'text': 'оператор'}, 'pages': 1}]
+        bridge.tasks_round(0)
+        done = self.portal.task_payloads[-1]['done']
+        self.assertEqual((done[0]['id'], done[0]['ok']), ('1', True))
+        self.assertEqual(len(self.calls('/search/resume')), 1)
 
     def test_tasks_not_run_while_login_lost_and_gone_resume(self):
         bridge = self.bridge()

@@ -11,7 +11,7 @@ import {
     sourceRequestBody, sourceTone, splitDateTime, stepCapacity, toggleInList, withExpanded, ARCHIVE_STAGE, columnCollapsed,
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
-    HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta,
+    HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
@@ -536,6 +536,21 @@ test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked o
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 251, on: true, tracked_since: '2026-11-24T10:15' }),
         'Алматы · откликов 251 · отслеживается с 24.11 10:15');
     assert.equal(hhVacancyMeta({ area: null, responses: null, on: false, tracked_since: '2026-11-24T10:15' }), '');
+});
+
+test('hh integration: how many open vacancies the bridge does not see (мост hh/1.8.0)', () => {
+    const three = [{ id: '1' }, { id: '2' }, { id: '3' }];
+    assert.equal(hhHiddenNote({ account: { open_vacancies: 8 }, vacancies: three }),
+        'Открытых вакансий компании на hh — 8, мосту видно 3: отклики остальных не переносятся. '
+        + 'Доступ к ним учётке моста даёт тот, кто управляет менеджерами компании на hh.');
+    assert.match(hhHiddenNote({ account: { open_vacancies: 8 }, vacancies: [] }), /на hh — 8, мосту видно 0/);
+    // Видно всё (или больше: архивная в списке ещё не ушла), прежний мост без счёта, пустой ответ — строки нет.
+    assert.equal(hhHiddenNote({ account: { open_vacancies: 3 }, vacancies: three }), null);
+    assert.equal(hhHiddenNote({ account: { open_vacancies: 2 }, vacancies: three }), null);
+    assert.equal(hhHiddenNote({ account: { manager: 'Руслан' }, vacancies: three }), null);
+    assert.equal(hhHiddenNote({ account: { open_vacancies: '8' }, vacancies: [] }), null);
+    assert.equal(hhHiddenNote(null), null);
+    assert.equal(hhHiddenNote({}), null);
 });
 
 test('hh base search: card lines, score colour, who needs hh for contacts, state word, search line', () => {

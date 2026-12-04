@@ -63,6 +63,32 @@ POST /api/hiring/hh/agent/tasks в паузах между тактами — о
 Мост до 1.7.0 приводил каждое значение к строке и сломал бы такой поиск, поэтому портал шлёт списки только мосту от
 1.7.0 (по версии в докладе), прежнему — одиночные значения.
 
+Список вакансий и доступ к ним (hh/1.8.0)
+-----------------------------------------
+Владелец 04.12.2026: «почему не поступают отклики head hunter и почему не отображаются вакансии head hunter в
+интеграции». С вечера 02.12 мост докладывал «вход в порядке, вакансий в опросе 0» и не нёс ни одного отклика. Проба из
+контейнера 04.12 показала две причины сразу. Учётке моста в кабинете hh перестали быть видны вакансии компании: открыто
+8 (numOfOpenVacancies, их видно и в публичном поиске hh), а у неё в «Моих вакансиях» — ни одной, и счётчики откликов по
+ним hh ей отдаёт пустыми (counts: null). И hh сменил вид страницы «Вакансии»: список теперь не в vacanciesGroups.list, а
+в группах vacanciesGroups.vacanciesGroupList[].vacanciesList — прежний разбор показал бы ноль и при вернувшемся доступе,
+а незнакомый вид он молча принимал за «вакансий нет» (тот же сбой, что 26–27.11 с выдачей откликов).
+Теперь читаются оба вида. Незнакомый вид списка, записи без номера или названия, «hh насчитал активные вакансии, а
+списка нет» — ошибка сайта. «Ни одной видимой при открытых вакансиях компании» — своя беда no_access: портал пишет её в
+«Интеграциях» и через 10 минут шлёт тревогу руководителям рекрутинга; мост проверяет снова через 15, потом раз в 30
+минут. Доступ к вакансиям даёт тот, кто управляет менеджерами компании на hh. Поиск по базе резюме при этом работает:
+ему вакансии не нужны. Порталу мост сообщает и число открытых вакансий компании (account.open_vacancies) — «Интеграции»
+показывают, если учётке видна только часть.
+
+Первый взгляд на вакансию
+-------------------------
+Вакансию, которую мост видит впервые (новую, вернувшуюся после того, как её не было видно, после сброса отпечатков), он
+читает до общей отсечки, но отдаёт из неё только отклики не старше FIRST_SIGHT_NEW (6 часов), если ни разу не переносил
+её откликов, и не старше FIRST_SIGHT_KNOWN (неделя), если переносил (их номера встретились в выдаче). Иначе
+вернувшийся доступ к вакансиям, которых мост раньше не видел (юрист, сисадмин, маркетинг), высыпал бы в «Отклики» всё,
+что пришло на них с 23.11, — сотни карточек, — и мост открыл бы каждое резюме: на hh эти отклики стали бы
+«Просмотрен» у чужого менеджера. Пропущенное знакомой вакансией (простой доступа, сбой разбора) за неделю доходит.
+Отсечка запоминается у вакансии (cutoffs в состоянии): не отданное при первом взгляде не всплывает и позже.
+
 Что мост НЕ делает
 ------------------
 Ничего не меняет в hh: только GET тех же адресов, что открывает страница рекрутера; кроме отметки «Просмотрен» у нового
@@ -75,6 +101,8 @@ hh чаще одного запроса за раз, между запросам
 ----------------------------
   * вход потерян (вместо кабинета — страница входа) — портал узнаёт «нужен вход», руководителям рекрутинга уходит
     тревога, мост проверяет вход раз в полчаса. Лечится новым входом владельца и заменой файла сессии;
+  * учётке моста не видно ни одной из открытых вакансий компании — портал узнаёт «нет доступа к вакансиям», та же
+    тревога; мост смотрит список снова через 15 минут, дальше раз в полчаса;
   * hh не пускает (защита сайта) — то же, мост отступает на 15 минут, потом на полчаса и на час: стук в закрытую
     дверь — худшее, что можно сделать; прочие сбои hh — паузы 2, 5, 10 минут. Отступ не короче паузы портала: ночью
     hh не опрашивается чаще ночного правила и при сбоях;
@@ -123,7 +151,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.7.0'
+VERSION = 'hh/1.8.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -174,9 +202,11 @@ MAX_INTERVAL_SECONDS = 3 * 3600.0
 # прошёл как надо, пульс обновляется и во время паузы.
 HEARTBEAT_SECONDS = 300.0
 # Беда с hh — отступить надолго, а не стучать: вход потерян — сам он не вернётся (нужен человек), проверка раз в
-# полчаса; защита сайта не пускает — 15 минут, потом полчаса и час; прочие сбои hh — 2, 5, 10 минут. Отступ не короче
-# паузы портала: ночное правило действует и при сбоях.
-TROUBLE_PAUSES = {'login_required': (1800,), 'blocked': (900, 1800, 3600), 'error': (120, 300, 600)}
+# полчаса; учётке не видно вакансий компании — доступ тоже даёт человек: 15 минут, дальше раз в полчаса; защита сайта не
+# пускает — 15 минут, потом полчаса и час; прочие сбои hh — 2, 5, 10 минут. Отступ не короче паузы портала: ночное
+# правило действует и при сбоях.
+TROUBLE_PAUSES = {'login_required': (1800,), 'no_access': (900, 1800), 'blocked': (900, 1800, 3600),
+                  'error': (120, 300, 600)}
 PORTAL_BACKOFF_SECONDS = (5, 15, 30, 60, 120)
 # Пауза между запросами к hh внутри такта — случайная, как у человека, листающего страницы.
 REQUEST_PAUSE_SECONDS = (1.5, 3.5)
@@ -208,13 +238,20 @@ LISTING_VERSION = 2
 WATCHED_STATES = ('CONSIDER', 'PHONE_INTERVIEW', 'ASSESSMENT', 'INTERVIEW', 'OFFER', 'HIRED')
 SUMMARY_SECONDS = 600
 CRASH_PAUSE_SECONDS = 30.0
+# Первый взгляд на вакансию (см. «Первый взгляд на вакансию»): мост не переносил её откликов — берёт не старше 6 часов
+# (новая вакансия попадает в опрос не позже чем через час с небольшим, ночью — до трёх часов), переносил — догоняет
+# пропущенное за неделю (простой с 02.12.2026 19:45 — больше суток).
+FIRST_SIGHT_NEW = timedelta(hours=6)
+FIRST_SIGHT_KNOWN = timedelta(days=7)
+CUTOFFS_LIMIT = 500
 
-SESSION_OK, LOGIN_REQUIRED, BLOCKED, SITE_ERROR = 'ok', 'login_required', 'blocked', 'error'
+SESSION_OK, LOGIN_REQUIRED, BLOCKED, SITE_ERROR, NO_ACCESS = 'ok', 'login_required', 'blocked', 'error', 'no_access'
 
 
 class SiteTrouble(Exception):
-    """hh не отдал кабинет: kind — login_required (вход потерян) | blocked (защита сайта) | error (сбой); status — код
-    ответа hh, если он был (404 у резюме — скрыто или удалено)."""
+    """hh не отдал кабинет: kind — login_required (вход потерян) | blocked (защита сайта) | no_access (учётке не видно
+    ни одной из открытых вакансий компании) | error (сбой); status — код ответа hh, если он был (404 у резюме — скрыто
+    или удалено)."""
 
     def __init__(self, kind, message, status=None):
         super().__init__(message)
@@ -286,29 +323,95 @@ def initial_state(html_text):
     return None
 
 
+def _count(value):
+    """Счёт из начального состояния hh (число или строка цифр: numOfOpenVacancies — '8') → int; иное — None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _vacancy_rows(groups):
+    """Записи вакансий страницы «Вакансии» → список (пусто — []), незнакомый вид — None. Два вида: прежний —
+    vacanciesGroups.list (записи подряд), с новой вёрсткой hh (проба 04.12.2026) — группы
+    vacanciesGroups.vacanciesGroupList: [{"groupId": "all_vacancies", "vacanciesList": [записи]}]. Пустым считается
+    только явно пустое (null, []); список другого типа, группа не словарём или без vacanciesList — незнакомый вид."""
+    if not isinstance(groups, dict):
+        return None
+    rows, known = [], False
+    if 'list' in groups:
+        listing = groups['list']
+        if listing is not None and not isinstance(listing, list):
+            return None
+        rows.extend(listing or [])
+        known = True
+    if 'vacanciesGroupList' in groups:
+        group_list = groups['vacanciesGroupList']
+        if group_list is not None and not isinstance(group_list, list):
+            return None
+        for group in group_list or []:
+            if not isinstance(group, dict) or 'vacanciesList' not in group:
+                return None
+            listing = group['vacanciesList']
+            if listing is not None and not isinstance(listing, list):
+                return None
+            rows.extend(listing or [])
+        known = True
+    return rows if known else None
+
+
 def catalog_from_state(state):
-    """Страница «Вакансии» → (кто вошёл, активные вакансии). SiteTrouble — это не кабинет работодателя."""
+    """Страница «Вакансии» → (кто вошёл, активные вакансии). Во «входе» — и сколько вакансий у компании открыто
+    (open_vacancies, None — hh не сказал). SiteTrouble: это не кабинет работодателя (login_required); список в
+    незнакомом виде (error) — тихий ноль хуже тревоги; учётке не видно ни одной из открытых вакансий компании
+    (no_access) — доступ к ним даётся в кабинете hh."""
     if not isinstance(state, dict):
         raise SiteTrouble(SITE_ERROR, 'страница вакансий без начального состояния')
     if state.get('userType') != 'employer':
         raise SiteTrouble(LOGIN_REQUIRED, 'hh открыл страницу не работодателю (userType=%s)' % state.get('userType'))
-    manager = state.get('employerManager') or {}
+    manager = state.get('employerManager') if isinstance(state.get('employerManager'), dict) else {}
+    open_total = _count(state.get('numOfOpenVacancies'))
     account = {'manager': ' '.join(str(manager.get(key) or '').strip() for key in ('firstName', 'lastName')).strip() or None,
                'employer': state.get('employerName') or None,
-               'employer_id': str(state.get('employerId') or '') or None}
-    groups = ((state.get('managerVacancies') or {}).get('vacanciesGroups')) or {}
-    vacancies = []
-    for item in groups.get('list') or []:
-        if not isinstance(item, dict) or not item.get('vacancyId'):
+               'employer_id': str(state.get('employerId') or '') or None,
+               'open_vacancies': open_total}
+    managed = state.get('managerVacancies')
+    groups = managed.get('vacanciesGroups') if isinstance(managed, dict) else None
+    rows = _vacancy_rows(groups)
+    if rows is None:
+        raise SiteTrouble(SITE_ERROR, 'список вакансий в незнакомом виде — hh поменял страницу «Вакансии»')
+    vacancies, broken = [], 0
+    for item in rows:
+        vacancy_id = _scalar(item.get('vacancyId')) if isinstance(item, dict) else None
+        name = item.get('name') if isinstance(item, dict) else None
+        if not vacancy_id or not vacancy_id.isdigit() or not isinstance(name, str) or not name.strip():
+            broken += 1
             continue
-        status = item.get('status') or {}
+        status = item.get('status') if isinstance(item.get('status'), dict) else {}
         if status.get('archived') or status.get('disabled'):
             continue
         area = item.get('area') if isinstance(item.get('area'), dict) else {}
-        negotiations = item.get('negotiations') or {}
-        vacancies.append({'id': str(item['vacancyId']), 'name': str(item.get('name') or '').strip()[:200],
-                          'area': area.get('name'), 'area_id': area.get('id'),
-                          'responses': negotiations.get('responsesCount')})
+        negotiations = item.get('negotiations') if isinstance(item.get('negotiations'), dict) else {}
+        vacancies.append({'id': vacancy_id, 'name': name.strip()[:200], 'area': area.get('name'),
+                          'area_id': area.get('id'), 'responses': negotiations.get('responsesCount')})
+    if broken and broken == len(rows):
+        raise SiteTrouble(SITE_ERROR, 'в списке вакансий ни у одной записи нет номера и названия — hh поменял страницу '
+                                      '«Вакансии»')
+    if broken:
+        # Остальные вакансии читаются; пропущенную «Интеграции» покажут сами: открытых у компании больше, чем видно.
+        log.warning('в списке вакансий %d из %d записей без номера или названия — пропущены', broken, len(rows))
+    active = _count(groups.get('activeVacanciesCount'))
+    if active and not rows:
+        raise SiteTrouble(SITE_ERROR, 'hh насчитал активных вакансий %d, а списка на странице нет — hh поменял страницу '
+                                      '«Вакансии»' % active)
+    if active and active > len(rows):
+        log.warning('в списке вакансий %d записей, а активных hh насчитал %d — список неполный', len(rows), active)
+    if not vacancies and open_total:
+        raise SiteTrouble(NO_ACCESS, 'учётке «%s» на hh не видно ни одной из %d открытых вакансий компании — нужен доступ '
+                                     'к ним в кабинете hh' % (account['manager'] or 'моста', open_total))
     return account, vacancies
 
 
@@ -958,7 +1061,7 @@ class HhBridge:
         """Что уже отдано порталу, отпечатки счётчиков вакансий и очередь, которую портал ещё не подтвердил: очередь
         на диске — иначе перезапуск между чтением выдачи и ответом портала терял бы отклики (счётчики-то уже сошлись)."""
         path = self.config.get('state_file')
-        state = {'seen': [], 'fingerprints': {}, 'photos': [], 'listing': LISTING_VERSION}
+        state = {'seen': [], 'fingerprints': {}, 'photos': [], 'listing': LISTING_VERSION, 'cutoffs': {}}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding='utf-8') as handle:
@@ -966,6 +1069,9 @@ class HhBridge:
                 if isinstance(loaded, dict):
                     state['seen'] = [str(x) for x in loaded.get('seen') or []][-SEEN_LIMIT:]
                     state['fingerprints'] = {str(k): str(v) for k, v in (loaded.get('fingerprints') or {}).items()}
+                    # Отсечки первого взгляда (hh/1.8.0): вакансия → не раньше этого момента.
+                    cutoffs = loaded.get('cutoffs') if isinstance(loaded.get('cutoffs'), dict) else {}
+                    state['cutoffs'] = {str(k): str(v) for k, v in cutoffs.items() if parse_moment(v) is not None}
                     if state['fingerprints'] and loaded.get('listing') != LISTING_VERSION:
                         # Отпечатки записал прежний разбор выдачи: он мог принять сдвиг счётчиков, не найдя откликов.
                         log.info('разбор выдачи откликов обновлён (%s) — первый такт заново посмотрит «Отклики» и '
@@ -987,6 +1093,11 @@ class HhBridge:
             return
         self.state['seen'] = self.state['seen'][-SEEN_LIMIT:]
         self.state['photos'] = self.state.get('photos', [])[-PHOTOS_LIMIT:]
+        cutoffs = self.state.get('cutoffs') or {}
+        if len(cutoffs) > CUTOFFS_LIMIT:
+            # Вакансий за жизнь моста — десятки; предел — от ошибки. Остаются самые поздние отсечки.
+            cutoffs = dict(sorted(cutoffs.items(), key=lambda pair: parse_moment(pair[1]))[-CUTOFFS_LIMIT:])
+        self.state['cutoffs'] = cutoffs
         self.state['pending'] = self.pending
         self._seen = set(self.state['seen'])
         self._photos = set(self.state['photos'])
@@ -1103,16 +1214,23 @@ class HhBridge:
 
     # ── hh ──────────────────────────────────────────────────────────────────
 
-    def _scan(self, vacancy, collection=None):
-        """Свежие отклики вакансии, которых портал ещё не видел. Выдача «по дате»: следующая страница нужна, только
-        если на этой все отклики ещё новее отсечки (с запасом в сутки — порядок у hh почти, а не строго, по дате).
-        Отсечка — общая или своя у вакансии, которую включили позже: её прежние отклики порталу не нужны."""
+    def _vacancy_floor(self, vacancy_id):
+        """С какого момента нужны отклики вакансии: общая отсечка, своя у вакансии, которую включили позже, или
+        отсечка первого взгляда (hh/1.8.0) — самая поздняя из них."""
         since = self.since
-        own = self.vacancy_since.get(vacancy['id'])
-        if own is not None and (since is None or own > since):
-            since = own
+        for own in (self.vacancy_since.get(vacancy_id), parse_moment((self.state.get('cutoffs') or {}).get(vacancy_id))):
+            if own is not None and (since is None or own > since):
+                since = own
+        return since
+
+    def _scan(self, vacancy, collection=None):
+        """Свежие отклики вакансии, которых портал ещё не видел, и сколько уже отданных встретилось в выдаче. Выдача
+        «по дате»: следующая страница нужна, только если на этой все отклики ещё новее отсечки (с запасом в сутки —
+        порядок у hh почти, а не строго, по дате). Отсечка — общая, своя у вакансии, которую включили позже, или
+        отсечка первого взгляда: прежние отклики порталу не нужны."""
+        since = self._vacancy_floor(vacancy['id'])
         horizon = (since - ORDER_SLACK) if since else None
-        fresh = []
+        fresh, delivered = [], 0
         for page in range(MAX_PAGES):
             items = self.site.responses(vacancy, page, collection)
             reached_old = False
@@ -1120,13 +1238,33 @@ class HhBridge:
                 moment = parse_moment(item.get('responded_at'))
                 if moment is not None and horizon is not None and moment < horizon:
                     reached_old = True
-                if (item['topic_id'] in self._seen or moment is None
-                        or (since is not None and moment < since)):
+                if item['topic_id'] in self._seen:
+                    delivered += 1
+                    continue
+                if moment is None or (since is not None and moment < since):
                     continue
                 fresh.append(item)
             if len(items) < PAGE_SIZE or reached_old:
                 break
-        return fresh
+        return fresh, delivered
+
+    def _first_sight(self, vacancy, found, delivered, now):
+        """Первый взгляд на вакансию — нет отпечатка её счётчиков: новая, вернулась после того, как её не было видно,
+        сброс отпечатков. Отдаются отклики не старше FIRST_SIGHT_NEW, если мост её откликов ещё не переносил, и не
+        старше FIRST_SIGHT_KNOWN, если переносил (их номера встретились в выдаче). Отсечка запоминается у вакансии —
+        отклики старше неё не всплывут и в следующих тактах; прежняя отсечка, если она позже, остаётся."""
+        cutoffs = self.state.setdefault('cutoffs', {})
+        cutoff = datetime.fromtimestamp(now, timezone.utc) - (FIRST_SIGHT_KNOWN if delivered else FIRST_SIGHT_NEW)
+        before = parse_moment(cutoffs.get(vacancy['id']))
+        if before is not None and before > cutoff:
+            cutoff = before
+        cutoffs[vacancy['id']] = cutoff.isoformat(timespec='seconds')
+        kept = [item for item in found if (parse_moment(item.get('responded_at')) or cutoff) >= cutoff]
+        if len(kept) < len(found):
+            log.info('вакансия %s «%s» — %s: отклики с %s, старших не переносится %d', vacancy['id'], vacancy.get('name'),
+                     'отклики её мост уже переносил' if delivered else 'мост видит её впервые',
+                     cutoff.astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'), len(found) - len(kept))
+        return kept
 
     def read_site(self):
         """Один проход по кабинету: список вакансий (раз в час), счётчики, выдача сдвинувшихся."""
@@ -1146,12 +1284,18 @@ class HhBridge:
                 continue
             # «Отклики» — всегда; этапы, где прибавилось, — тоже: свежий отклик могли успеть перевести туда.
             collections = [None] + [state.lower() for state in grown_states(previous, mark)]
+            found, delivered = [], 0
             for collection in collections:
-                for item in self._scan(vacancy, collection):
-                    if item['topic_id'] not in queued:
-                        self._attach_resume(item)
-                        self.pending.append(item)
-                        queued.add(item['topic_id'])
+                fresh, hits = self._scan(vacancy, collection)
+                found.extend(fresh)
+                delivered += hits
+            if previous is None:
+                found = self._first_sight(vacancy, found, delivered, now)
+            for item in found:
+                if item['topic_id'] not in queued:
+                    self._attach_resume(item)
+                    self.pending.append(item)
+                    queued.add(item['topic_id'])
             fingerprints[vacancy['id']] = mark
         live = {vacancy['id'] for vacancy in self.vacancies}
         for key in [key for key in fingerprints if key not in live]:
@@ -1229,12 +1373,13 @@ class HhBridge:
             return
         if now - self._summary_at < SUMMARY_SECONDS:
             return
-        log.info('за %d мин: отдано откликов %d, исходы %s, вход %s, вакансий в опросе %d, заданий базы резюме %d, '
-                 'запросов к hh за сутки %d',
+        open_total = (self.account or {}).get('open_vacancies')
+        log.info('за %d мин: отдано откликов %d, исходы %s, вход %s, вакансий в опросе %d (видно %d, открыто у компании '
+                 '%s), заданий базы резюме %d, запросов к hh за сутки %d',
                  int((now - self._summary_at) // 60), self._sent, self._outcomes or '—',
                  'в порядке' if self.trouble is None else self.trouble[0],
-                 len([v for v in self.vacancies or [] if v['id'] not in self.off]), self._tasks_done,
-                 getattr(self.site, 'requests_today', 0))
+                 len([v for v in self.vacancies or [] if v['id'] not in self.off]), len(self.vacancies or []),
+                 '?' if open_total is None else open_total, self._tasks_done, getattr(self.site, 'requests_today', 0))
         self._summary_at, self._sent, self._outcomes, self._tasks_done = now, 0, {}, 0
 
     # ── задания поиска по базе резюме (hh/1.4.0) ─────────────────────────────
@@ -1459,9 +1604,9 @@ def check(bridge):
         bridge.account, bridge.vacancies = bridge.site.catalog()
         bridge.catalog_at = bridge.clock()
         account = bridge.account or {}
-        print('кабинет  %s — вход: %s, работодатель %s (%s), активных вакансий %d'
+        print('кабинет  %s — вход: %s, работодатель %s (%s), видно вакансий %d из открытых у компании %s'
               % (bridge.config['host'], account.get('manager'), account.get('employer'), account.get('employer_id'),
-                 len(bridge.vacancies)))
+                 len(bridge.vacancies), account.get('open_vacancies') if account.get('open_vacancies') is not None else '?'))
         for vacancy in bridge.vacancies:
             mark = json.loads(bridge.site.counts(vacancy['id']))
             items = bridge.site.responses(vacancy, 0)
@@ -1471,9 +1616,14 @@ def check(bridge):
                      json.dumps(mark['total'], ensure_ascii=False, sort_keys=True), len(items), with_phone))
         bridge.site.save_session()
     except SiteTrouble as exc:
-        ok = False
         bridge.trouble = (exc.kind, str(exc))
-        print('кабинет  %s — НЕ читается: %s (%s)' % (bridge.config['host'], exc, exc.kind))
+        if exc.kind == NO_ACCESS:
+            # Вход и сайт в порядке, установка тоже: учётке не дали доступ к вакансиям — это решает человек в кабинете
+            # hh, а прежний мост в том же положении видит те же ноль вакансий. Портал узнает об этом с первым докладом.
+            print('кабинет  %s — вход в порядке, но ВАКАНСИЙ НЕ ВИДНО: %s' % (bridge.config['host'], exc))
+        else:
+            ok = False
+            print('кабинет  %s — НЕ читается: %s (%s)' % (bridge.config['host'], exc, exc.kind))
     if not bridge.portal:
         print('портал   не задан (CDR_BRIDGE_PORTAL) — пропущен')
         return 0 if ok else 1
