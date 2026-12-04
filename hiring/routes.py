@@ -545,7 +545,14 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     def hiring_move(card_id, ctx):
         body = _body()
         target = str(body.get('target') or '').strip()
-        card = service.move(ctx, card_id, target, body)
+        try:
+            card = service.move(ctx, card_id, target, body)
+        except HiringError as exc:
+            # Страница, открытая до цепочки кнопок (04.12.2026), шлёт переход без отметки flow, и поля итога
+            # собеседования в её карточке нет — говорим, что страницу надо обновить.
+            if exc.code == 'HIRING_NEED_RESULT' and not body.get('flow'):
+                raise HiringError(exc.code, exc.message + '. Обновите страницу — в карточке появится поле итога', exc.status)
+            raise
         with db._get_cursor() as cursor:
             stages = queries.card_stages(cursor, card_id)
             motivation = queries.get_motivation(cursor, card_id)

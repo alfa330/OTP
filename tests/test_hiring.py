@@ -456,7 +456,11 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("await api.post(`/cards/${card.id}/interview`, { result: text });", self.sheet)
         self.assertIn("<ConfirmDialog open={move === 'no_response'}", self.sheet)
         self.assertIn("<MoveDialog open={Boolean(move) && move !== 'no_response'}", self.sheet)
-        self.assertIn("await api.post(`/cards/${card.id}/move`, { target: 'no_response' });", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/move`, { target: 'no_response', flow: FLOW_VERSION });", self.sheet)
+        # Переходы шлют отметку flow: страницу, открытую до выкладки цепочки, сервер просит обновить.
+        self.assertIn('const payload = { target, flow: FLOW_VERSION };', self.sheet)
+        self.assertIn("if exc.code == 'HIRING_NEED_RESULT' and not body.get('flow'):",
+                      (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
         # «Отказ» («Отсев») — справа на каждом шаге; время собеседования онлайн в окне перехода — необязательное.
         self.assertIn('<button type="button" className={`${FLOW_CLOSE_BTN} ml-auto`} onClick={() => onMove(flow.closing)}>', self.sheet)
         self.assertIn("if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;",

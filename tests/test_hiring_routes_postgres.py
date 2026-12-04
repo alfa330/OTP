@@ -330,8 +330,14 @@ def test_card_flow_through_routes(client):
     assert early.status_code == 409 and early.get_json()['code'] == 'HIRING_NOT_CAME'
     came = client.put('/api/hiring/cards/%s/substage' % card['id'], json={'substage': 'came'}, headers=as_user(REC1)).get_json()['card']
     assert came['substage'] == 'came' and came['interview_at'] and came['interview_result'] is None
-    no_result = client.post('/api/hiring/cards/%s/move' % card['id'], json={'target': 'invited_training', 'group_id': 1}, headers=as_user(REC1))
+    no_result = client.post('/api/hiring/cards/%s/move' % card['id'], json={'target': 'invited_training', 'group_id': 1, 'flow': 2},
+                            headers=as_user(REC1))
     assert no_result.status_code == 409 and no_result.get_json()['code'] == 'HIRING_NEED_RESULT'
+    assert no_result.get_json()['error'] == 'Сначала запишите итог собеседования'
+    # Страница, открытая до выкладки цепочки (без отметки flow): поля итога в ней нет — сервер просит её обновить.
+    stale = client.post('/api/hiring/cards/%s/move' % card['id'], json={'target': 'invited_training', 'group_id': 1}, headers=as_user(REC1))
+    assert stale.status_code == 409 and stale.get_json()['code'] == 'HIRING_NEED_RESULT'
+    assert stale.get_json()['error'] == 'Сначала запишите итог собеседования. Обновите страницу — в карточке появится поле итога'
     empty = client.post(interview_url, json={'result': ' '}, headers=as_user(REC1))
     assert empty.status_code == 400 and empty.get_json()['code'] == 'HIRING_NEED_RESULT'
     assert client.post(interview_url, json={'result': 'Чужой'}, headers=as_user(REC2)).status_code == 404

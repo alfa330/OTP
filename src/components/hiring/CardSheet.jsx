@@ -8,7 +8,7 @@ import IosDatePicker from '../ui/DatePicker';
 import IosTimePicker from '../ui/TimePicker';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
-    ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES,
+    ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, canReschedule, cardFlow, codeOf, errorOf, flowHeadline, flowReady,
     fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime, markGroupFull,
@@ -189,7 +189,8 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
 
     const submit = async () => {
-        const payload = { target };
+        // flow — отметка «страница знает цепочку кнопок»: по ней сервер отличает страницу, открытую до выкладки.
+        const payload = { target, flow: FLOW_VERSION };
         if (target === 'invited_office') payload.office_visit_at = joinDateTime(form.office_date, form.office_time);
         // Время собеседования онлайн — сразу или позже, в карточке (схема владельца 04.12.2026).
         if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;
@@ -1101,7 +1102,7 @@ const CardSheet = ({
     const confirmNoShow = async () => {
         setNoShowBusy(true);
         try {
-            await api.post(`/cards/${card.id}/move`, { target: 'no_response' });
+            await api.post(`/cards/${card.id}/move`, { target: 'no_response', flow: FLOW_VERSION });
             toast(`Карточка — «${STAGE_LABELS.no_response}»`, 'success');
             setMove(null);
             changed();
