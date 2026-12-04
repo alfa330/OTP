@@ -6,7 +6,9 @@ import {
     TEZ_OP_OKLAD,
     OSNOVA_HOURLY_RATE,
     OSNOVA_DEAL_PRICE_STEPS,
-    POTOK_HOURLY_RATE,
+    POTOK_FULL_TIME_OKLAD,
+    POTOK_CHURN_PRICE_STEPS,
+    POTOK_FOCUS_PRICE_STEPS,
     VERIFICATOR_HOURLY_RATE,
     VERIFICATOR_QUALITY_POINT_STEPS,
     VERIFICATOR_CHAT_POINT_STEPS,
@@ -534,16 +536,32 @@ const OsnovaCalculationResult = ({ salaryResult, label }) => {
     );
 };
 
+// Шкала цены сделки «Потока» строками — из самой шкалы формул, текущая ступень выделена.
+const PotokPriceSteps = ({ steps, current }) => (
+    <div className="text-xs text-gray-600 tabular-nums mb-2">
+        {steps.map((step) => (
+            <div
+                key={step.label}
+                className={`flex justify-between gap-3${step.price === current ? ' font-semibold text-gray-900' : ''}`}
+            >
+                <span>{step.label}</span>
+                <span>{step.price.toLocaleString('ru-RU')} ₸</span>
+            </div>
+        ))}
+    </div>
+);
+
 /**
- * Карточка результата для модели ОП «Поток»: часы по ставке плюс два потока
- * продаж со своими ступенями цены сделки. Качество на выплату не влияет.
- * Формулы — calculatePotokSalary (таблица владельца «Поток_калькулятор_зарплаты»).
+ * Карточка результата для модели ОП «Поток»: оклад пропорционально часам плюс
+ * два потока продаж со своими ступенями цены сделки. Качество на выплату не влияет.
+ * Формулы — calculatePotokSalary (памятка группы «Поток», IC-6).
  */
 const PotokCalculationResult = ({ salaryResult, label }) => {
     const hoursWorked = num(salaryResult.hoursWorked);
     const hoursNorm = num(salaryResult.hoursNorm);
     const hoursPercentage = num(salaryResult.hoursPercentage);
-    const hourlyRate = num(salaryResult.hourlyRate) || POTOK_HOURLY_RATE;
+    const fullTimeOklad = salaryResult.fullTimeOklad == null ? POTOK_FULL_TIME_OKLAD : num(salaryResult.fullTimeOklad);
+    const normHoursFte = num(salaryResult.normHoursFte);
     const oklad = num(salaryResult.oklad);
     const churnSales = num(salaryResult.churnSales);
     const focusSales = num(salaryResult.focusSales);
@@ -600,14 +618,16 @@ const PotokCalculationResult = ({ salaryResult, label }) => {
                 <h4 className="text-sm font-semibold text-gray-700 mb-3">Компоненты выплаты</h4>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
                     <ComponentTile
-                        title="Сумма за часы"
+                        title="Оклад"
                         value={money(oklad)}
                         tooltip={(
                             <>
                                 <div className="font-medium mb-1">Формула</div>
-                                <div className="text-xs text-gray-600 mb-2">Часы × ставка {fmtNum(hourlyRate)} ₸/ч</div>
+                                <div className="text-xs text-gray-600 mb-2">
+                                    Оклад на полную занятость × отработанные часы ÷ норма 1 FTE
+                                </div>
                                 <div className="text-sm font-semibold">
-                                    Подстановка: {fmtNum(hoursWorked)} × {fmtNum(hourlyRate)} = <b>{fmtNum(oklad)}</b>
+                                    Подстановка: {fmtNum(fullTimeOklad)} × {fmtNum(hoursWorked)} ÷ {simple(normHoursFte)} = <b>{fmtNum(oklad)}</b>
                                 </div>
                             </>
                         )}
@@ -617,11 +637,8 @@ const PotokCalculationResult = ({ salaryResult, label }) => {
                         value={money(bonusChurn)}
                         tooltip={(
                             <>
-                                <div className="font-medium mb-1">Ступени по % плана</div>
-                                <div className="text-xs text-gray-600 mb-2">
-                                    &lt;70% → 200 ₸, 70–80% → 300 ₸, 80–90% → 400 ₸, 90–100% → 450 ₸,
-                                    100–120% → 500 ₸, 120–150% → 550 ₸, 150–200% → 600 ₸, от 200% → 800 ₸
-                                </div>
+                                <div className="font-medium mb-1">Цена сделки по % плана</div>
+                                <PotokPriceSteps steps={POTOK_CHURN_PRICE_STEPS} current={churnPrice} />
                                 <div className="text-sm font-semibold">
                                     Подстановка: {simple(churnSales)} × {fmtNum(churnPrice)} = <b>{fmtNum(bonusChurn)}</b>
                                 </div>
@@ -633,12 +650,8 @@ const PotokCalculationResult = ({ salaryResult, label }) => {
                         value={money(bonusFocus)}
                         tooltip={(
                             <>
-                                <div className="font-medium mb-1">Ступени по % плана</div>
-                                <div className="text-xs text-gray-600 mb-2">
-                                    &lt;70% → 700 ₸, 70% → 750 ₸, 80% → 800 ₸, 90% → 850 ₸, 100% → 900 ₸,
-                                    120% → 950 ₸, 140% → 1000 ₸, 160% → 1100 ₸, 180% → 1200 ₸,
-                                    200% → 1400 ₸, 220% → 1600 ₸
-                                </div>
+                                <div className="font-medium mb-1">Цена сделки по % плана</div>
+                                <PotokPriceSteps steps={POTOK_FOCUS_PRICE_STEPS} current={focusPrice} />
                                 <div className="text-sm font-semibold">
                                     Подстановка: {simple(focusSales)} × {fmtNum(focusPrice)} = <b>{fmtNum(bonusFocus)}</b>
                                 </div>
@@ -665,7 +678,7 @@ const PotokCalculationResult = ({ salaryResult, label }) => {
                     <DetailRow label="Норма часов" value={hoursNorm.toFixed(2)} />
                     <DetailRow alt label="Отработанные часы" value={hoursWorked.toFixed(2)} />
                     <DetailRow label="Выполнение нормы" value={pct(hoursPercentage)} />
-                    <DetailRow alt label="Ставка, ₸/час" value={money(hourlyRate)} />
+                    <DetailRow alt label="Оклад на полную занятость" value={money(fullTimeOklad)} />
                     <DetailRow label="План на 1 FTE" value={num(salaryResult.planPerFte) > 0 ? simple(num(salaryResult.planPerFte)) : '—'} />
                     <DetailRow alt label="Норма часов на 1 FTE" value={simple(num(salaryResult.normHoursFte))} />
                     <DetailRow label={`План продаж${salaryResult.isNewbie ? ' (новичок ×0,8)' : ''}`} value={planValue} />
@@ -681,7 +694,7 @@ const PotokCalculationResult = ({ salaryResult, label }) => {
                 </DetailGroup>
 
                 <DetailGroup title="Компоненты выплаты">
-                    <DetailRow label="Сумма за часы" value={money(oklad)} />
+                    <DetailRow label="Оклад" value={money(oklad)} />
                     <DetailRow alt label="Бонус «Отток»" value={money(bonusChurn)} />
                     <DetailRow label="Бонус «Фокус»" value={money(bonusFocus)} />
                     <DetailRow alt label="Штрафы" value={`− ${money(fines)}`} />

@@ -170,7 +170,7 @@ import {
 } from './components/hours/frontOfficeTimesheet';
 import { downloadTimesheet, fetchTimesheetScope } from './components/hours/frontOfficeTimesheetApi';
 import { getHoursGroupLeave } from './components/hours/hoursGroupLeave';
-import { calculateOperatorSalary, calculateChatSalary, resolveMonthlySalaryQuality, calculateTezOpMonthlyPlan, calculateTezOpSalary, calculateTezLineSalary, calculateOsnovaSalary, calculatePotokSalary, calculateVerificatorSalary, calculateYandexRegSalary } from './utils/salaryFormula';
+import { calculateOperatorSalary, calculateChatSalary, resolveMonthlySalaryQuality, calculateTezOpMonthlyPlan, calculateTezOpSalary, calculateTezLineSalary, calculateOsnovaSalary, calculatePotokSalary, calculateVerificatorSalary, calculateYandexRegSalary, opFteNormHoursForMonth } from './utils/salaryFormula';
 import { calculateWeightedChatAverage, getChatScoreContribution } from './utils/chatScore';
 import { stripTechnicalQueryParams } from './utils/urlHygiene';
 import { viewFromSearchParams } from './utils/taskLink';
@@ -46187,7 +46187,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // обязательно, иначе раздел подменяется заглушкой на время загрузки.
             const isOwnCalculationModelKnown = Boolean(ownHoursRow);
             // Отдел продаж считает по своим моделям: «Основа» (часы × 600 + бонус за
-            // сделки) и «Поток» (часы × ставку + два потока продаж). Оператору/стажёру
+            // сделки) и «Поток» (оклад по часам + два потока продаж). Оператору/стажёру
             // ОП другого направления формулы не подходят — ему остаётся заглушка;
             // СВ и главе доступны обе вкладки для ручного расчёта.
             const isOpSalaryDept = normalizeDepartmentCode(salaryDepartment.code) === 'op';
@@ -63104,7 +63104,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             const isTezLineModel = !hasMixedCalculationModels && calculationModelCode === 'tez_line';
                                             // ОП «Основа»: часы × 600 + бонус за сделки минус удержание по качеству.
                                             const isOsnovaModel = !hasMixedCalculationModels && calculationModelCode === 'op_osnova';
-                                            // ОП «Поток»: часы × ставку + два потока продаж, качество не влияет.
+                                            // ОП «Поток»: оклад 150 000 ₸ за норму 1 FTE по часам + два потока продаж, качество не влияет.
                                             const isPotokModel = !hasMixedCalculationModels && calculationModelCode === 'op_potok';
                                             // ОП «Верификатор»: сумма за часы × баллы трёх шкал (качество, план, чаты/час).
                                             const isVerificatorModel = !hasMixedCalculationModels && calculationModelCode === 'op_verificator';
@@ -63359,12 +63359,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     bonuses,
                                                 })
                                                 : null;
-                                            // «Поток»: в часах видна только часть за часы — продажи и план вносятся
-                                            // в калькуляторе (источника в системе нет).
+                                            // «Поток»: в часах виден только оклад — продажи и план вносятся
+                                            // в калькуляторе (источника в системе нет). Оклад идёт от нормы
+                                            // 1 FTE этого месяца (176 / 168 / 160 ч), как в самом калькуляторе.
                                             const estimatedPotokSalary = isPotokModel
                                                 ? calculatePotokSalary({
                                                     hoursWorked: regular,
                                                     hoursNorm: norm,
+                                                    normHoursFte: opFteNormHoursForMonth(selectedMonth),
                                                     churnSales: 0,
                                                     focusSales: 0,
                                                     planTarget: 0,
@@ -63662,7 +63664,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 : isOsnovaModel
                                                 ? 'Только постоянная часть: часы × 600 ₸, минус штрафы. Бонус за сделки — в калькуляторе.'
                                                 : isPotokModel
-                                                ? 'Только сумма за часы: часы × 700 ₸, минус штрафы. Бонусы за продажи — в калькуляторе.'
+                                                ? 'Только оклад: 150 000 ₸ за полную норму, пропорционально часам, минус штрафы. Бонусы за продажи — в калькуляторе.'
                                                 : isVerificatorModel
                                                 ? 'Сумма за часы (часы × 500 ₸) и баллы за качество, минус штрафы. Баллы за план и за чаты — в калькуляторе.'
                                                 : isYandexRegModel

@@ -525,55 +525,73 @@ export function calculateOsnovaSalary({
 
 // ──────────────────────────────────────────────────────────────────────────
 // МОДЕЛЬ ОП «ПОТОК» (op_potok).
-// Перенесена из файла владельца «Поток_калькулятор_зарплаты.xlsx» (лист «Поток»)
-// и сверена с презентацией отдела продаж (слайды «Из чего состоит твоя зарплата»,
-// «Точные цифры», «Детализация переменного KPI»):
-//   Сумма за часы = отработанные часы × ставка (700 ₸/ч)        (G28 = F28×E28)
-//   Итог продаж   = Отток + Фокус                               (D5)
-//   План продаж   = план_1FTE ÷ норма_1FTE × отработанные часы   (F5), новичку ×0,8 (F6)
-//   % плана       = итог продаж ÷ план — ОДИН на оба потока      (G5)
-//   Цена сделки   — своя ступень у «Оттока» и у «Фокуса»        (H28 / J28)
-//   Бонусы        = продажи потока × его цену сделки            (I28 / K28)
-//   Итого         = часы + бонус Отток + бонус Фокус − штрафы − удержано 50%  (N28)
+// С декабря 2026 — по памятке «Расчёт дохода оператора и мотивационная сетка.
+// Группа «Поток»» (задача IC-6):
+//   Оклад         = 150 000 ₸ × отработанные часы ÷ норма 1 FTE месяца:
+//                   8 ч в день (1,0 FTE) — 150 000 ₸, 6 ч (0,75) — 112 500 ₸,
+//                   4 ч (0,5) — 75 000 ₸ за полную норму, меньше часов — пропорционально.
+//                   Ставка уже в часах: норма сотрудника = ставка × норма 1 FTE.
+//   Итог продаж   = Отток + Фокус
+//   План продаж   = план_1FTE ÷ норма_1FTE × отработанные часы, новичку ×0,8
+//   % плана       = итог продаж ÷ план — ОДИН на оба потока
+//   Цена сделки   — своя ступень у «Оттока» и у «Фокуса» (таблицы памятки)
+//   Бонусы        = продажи потока × его цену сделки
+//   Итого         = оклад + бонус Отток + бонус Фокус − штрафы − удержано 50%
+// План, новичок и вычеты памятка не трогала — они из файла владельца
+// «Поток_калькулятор_зарплаты.xlsx» (август 2026). До IC-6 оклад был 700 ₸ за час.
 // Качество звонков в этой модели на выплату не влияет (в отличие от «Основы»).
 // ──────────────────────────────────────────────────────────────────────────
-export const POTOK_HOURLY_RATE = 700;        // F28 «Ставка, ₸/час» + слайд «Гарантированный оклад»
+export const POTOK_FULL_TIME_OKLAD = 150000; // окладная часть на полную занятость (1,0 FTE)
 export const POTOK_NORM_HOURS_FTE = 176;     // ставка 1,0 = 22 раб. дня × 8 ч
 export const POTOK_PLAN_PER_FTE = 150;       // J4 «План» на 1 FTE
 export const POTOK_NEWBIE_COEF = 0.8;        // F6 — план новичка ×0,8
 
-// Ступени цены сделки. В файле это INDEX/MATCH по массиву порогов, поэтому
-// границы берём из массива формулы, а не из подписей столбца.
-const potokPriceFromLadder = (ladder, planRatio) => {
+// Цена одной успешной сделки по % плана — таблицы памятки, подписи оттуда же.
+export const POTOK_CHURN_PRICE_STEPS = [
+    { from: 0, price: 400, label: 'Менее 70%' },
+    { from: 0.7, price: 600, label: '70–79,9%' },
+    { from: 0.8, price: 800, label: '80–89,9%' },
+    { from: 0.9, price: 900, label: '90–99,9%' },
+    { from: 1, price: 1000, label: '100–119,9%' },
+    { from: 1.2, price: 1250, label: '120–149,9%' },
+    { from: 1.5, price: 1300, label: '150–199,9%' },
+    { from: 2, price: 1400, label: '200% и выше' },
+];
+
+// У «Фокуса» последняя строка памятки — 180–199,9%, строки «200% и выше» нет.
+// Решение владельца 04.12.2026: выше 200% платится те же 2 900 ₸.
+export const POTOK_FOCUS_PRICE_STEPS = [
+    { from: 0, price: 1000, label: 'Менее 70%' },
+    { from: 0.7, price: 1500, label: '70–79,9%' },
+    { from: 0.8, price: 1700, label: '80–89,9%' },
+    { from: 0.9, price: 1900, label: '90–99,9%' },
+    { from: 1, price: 2100, label: '100–119,9%' },
+    { from: 1.2, price: 2300, label: '120–139,9%' },
+    { from: 1.4, price: 2500, label: '140–159,9%' },
+    { from: 1.6, price: 2700, label: '160–179,9%' },
+    { from: 1.8, price: 2900, label: '180% и выше' },
+];
+
+// План — дробь (150 ÷ 168 × 156 ч), и ровно 140% плана выходит 1,3999999999999997:
+// без допуска сделка на самой границе платилась бы по ступени ниже.
+const POTOK_STEP_EPSILON = 1e-9;
+
+const potokPriceFromSteps = (steps, planRatio) => {
     const r = parseFloat(planRatio) || 0;
-    let price = ladder[0][1];
-    for (const [threshold, value] of ladder) {
-        if (r >= threshold) price = value;
+    let price = steps[0].price;
+    for (const step of steps) {
+        if (r + POTOK_STEP_EPSILON >= step.from) price = step.price;
         else break;
     }
     return price;
 };
 
-// «Отток»: MATCH(%, {0;0,7;0,8;0,9;1;1,2;1,5;2}) → E13:E20.
-const POTOK_CHURN_LADDER = [
-    [0, 200], [0.7, 300], [0.8, 400], [0.9, 450], [1, 500], [1.2, 550], [1.5, 600], [2, 800],
-];
-
-// «Фокус»: MATCH(%, {0;0,7;0,8;0,9;1;1,2;1,4;1,6;1,8;2;2,2}) → B13:B23.
-// ВАЖНО: в файле последний порог задан как 2 (дубль предыдущего), из-за чего
-// ступень 1400 ₸ недостижима и при 200% сразу платится 1600 ₸. В презентации
-// таблица читается однозначно: 200% → 1400, 220% → 1600 — берём её.
-const POTOK_FOCUS_LADDER = [
-    [0, 700], [0.7, 750], [0.8, 800], [0.9, 850], [1, 900], [1.2, 950],
-    [1.4, 1000], [1.6, 1100], [1.8, 1200], [2, 1400], [2.2, 1600],
-];
-
 export function potokChurnDealPrice(planRatio) {
-    return potokPriceFromLadder(POTOK_CHURN_LADDER, planRatio);
+    return potokPriceFromSteps(POTOK_CHURN_PRICE_STEPS, planRatio);
 }
 
 export function potokFocusDealPrice(planRatio) {
-    return potokPriceFromLadder(POTOK_FOCUS_LADDER, planRatio);
+    return potokPriceFromSteps(POTOK_FOCUS_PRICE_STEPS, planRatio);
 }
 
 /**
@@ -604,15 +622,17 @@ export function calculatePotokMonthlyPlan({
 
 /**
  * Зарплата оператора ОП «Поток» за месяц.
- * Проценты выполнения плана считаются по СУММЕ обоих потоков продаж, а цена
- * сделки после этого берётся по своей ступени для «Оттока» и для «Фокуса».
+ * Оклад — 150 000 ₸ за полную норму 1 FTE, пропорционально отработанным часам
+ * (неполная ставка — это меньше часов в норме). Проценты выполнения плана
+ * считаются по СУММЕ обоих потоков продаж, а цена сделки после этого берётся
+ * по своей ступени для «Оттока» и для «Фокуса».
  */
 export function calculatePotokSalary({
     hoursWorked = 0,
     hoursNorm = 0,
     churnSales = 0,
     focusSales = 0,
-    hourlyRate = POTOK_HOURLY_RATE,
+    fullTimeOklad = POTOK_FULL_TIME_OKLAD,
     planTarget = null,
     planPerFte = POTOK_PLAN_PER_FTE,
     normHoursFte = POTOK_NORM_HOURS_FTE,
@@ -624,15 +644,17 @@ export function calculatePotokSalary({
     const norm = Math.max(0, parseFloat(hoursNorm) || 0);
     const churn = Math.max(0, parseFloat(churnSales) || 0);
     const focus = Math.max(0, parseFloat(focusSales) || 0);
-    const rate = parseFloat(hourlyRate);
-    const rateV = Number.isFinite(rate) ? rate : POTOK_HOURLY_RATE;
+    const parsedOklad = parseFloat(fullTimeOklad);
+    const fullTimeOkladV = Number.isFinite(parsedOklad) ? Math.max(0, parsedOklad) : POTOK_FULL_TIME_OKLAD;
 
     const planInfo = calculatePotokMonthlyPlan({ planPerFte, normHoursFte, hoursWorked: hours, newbie });
     const parsedTarget = planTarget === null || planTarget === '' ? null : parseFloat(planTarget);
     const target = Number.isFinite(parsedTarget) ? Math.max(0, parsedTarget) : planInfo.plan;
 
     const totalSales = churn + focus;
-    const oklad = hours * rateV;
+    // Сначала умножение: 150 000 × 132 ÷ 176 — ровно 112 500, без хвоста дробей.
+    const normFte = planInfo.normHoursFte;
+    const oklad = normFte > 0 ? (fullTimeOkladV * hours) / normFte : 0;
     const planPercent = target > 0 ? totalSales / target : 0;
     const churnPrice = potokChurnDealPrice(planPercent);
     const focusPrice = potokFocusDealPrice(planPercent);
@@ -644,7 +666,7 @@ export function calculatePotokSalary({
 
     return {
         model: 'op_potok',
-        hourlyRate: rateV,
+        fullTimeOklad: fullTimeOkladV,
         oklad,
         churnSales: churn,
         focusSales: focus,

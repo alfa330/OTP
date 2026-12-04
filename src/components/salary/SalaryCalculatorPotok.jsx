@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import FaIcon from '../common/FaIcon';
 import SalaryCalculationResult from './SalaryCalculationResult';
 import {
-  POTOK_HOURLY_RATE,
+  POTOK_FULL_TIME_OKLAD,
   POTOK_PLAN_PER_FTE,
   calculatePotokMonthlyPlan,
   calculatePotokSalary,
@@ -34,10 +34,13 @@ const fmtPlan = (v) => {
   return (Math.round(n * 10) / 10).toString().replace('.', ',');
 };
 
+const fmtMoney = (v) => Math.round(Number(v) || 0).toLocaleString('ru-RU');
+
 /**
  * Калькулятор зарплаты направления «Поток» отдела продаж (модель op_potok).
- * Формулы — src/utils/salaryFormula.js, перенесены из файла владельца
- * «Поток_калькулятор_зарплаты.xlsx» и сверены с презентацией отдела продаж.
+ * Формулы — src/utils/salaryFormula.js: оклад и цены сделок — по памятке группы
+ * «Поток» (IC-6, декабрь 2026), план и вычеты — из файла владельца
+ * «Поток_калькулятор_зарплаты.xlsx».
  * prefill: часы/норма/штрафы из «Моих часов» (по смене prefillNonce).
  * month: 'YYYY-MM' — от него зависит норма часов на 1 FTE (176 / 168 / 160).
  */
@@ -45,7 +48,7 @@ const SalaryCalculatorPotok = ({ prefill = null, prefillNonce = 0, month = '' })
   const monthNormFte = opFteNormHoursForMonth(month);
   const [hoursNorm, setHoursNorm] = useState(String(monthNormFte));
   const [hoursWorked, setHoursWorked] = useState('');
-  const [hourlyRate, setHourlyRate] = useState(String(POTOK_HOURLY_RATE));
+  const [fullTimeOklad, setFullTimeOklad] = useState(String(POTOK_FULL_TIME_OKLAD));
   const [churnSales, setChurnSales] = useState('');
   const [focusSales, setFocusSales] = useState('');
   const [planPerFte, setPlanPerFte] = useState(String(POTOK_PLAN_PER_FTE));
@@ -86,7 +89,7 @@ const SalaryCalculatorPotok = ({ prefill = null, prefillNonce = 0, month = '' })
       hoursNorm,
       churnSales,
       focusSales,
-      hourlyRate,
+      fullTimeOklad,
       planTarget: planInfo.plan,
       planPerFte,
       normHoursFte,
@@ -94,13 +97,13 @@ const SalaryCalculatorPotok = ({ prefill = null, prefillNonce = 0, month = '' })
       fines,
       withholding,
     }),
-    [hoursWorked, hoursNorm, churnSales, focusSales, hourlyRate, planInfo.plan, planPerFte, normHoursFte, isNewbie, fines, withholding]
+    [hoursWorked, hoursNorm, churnSales, focusSales, fullTimeOklad, planInfo.plan, planPerFte, normHoursFte, isNewbie, fines, withholding]
   );
 
   const reset = () => {
     setHoursNorm(String(monthNormFte));
     setHoursWorked('');
-    setHourlyRate(String(POTOK_HOURLY_RATE));
+    setFullTimeOklad(String(POTOK_FULL_TIME_OKLAD));
     setChurnSales('');
     setFocusSales('');
     setPlanPerFte(String(POTOK_PLAN_PER_FTE));
@@ -126,15 +129,16 @@ const SalaryCalculatorPotok = ({ prefill = null, prefillNonce = 0, month = '' })
         <Field label="Отработанные часы:" icon="fa-briefcase" iconColor="text-indigo-500">
           {numberInput(hoursWorked, setHoursWorked, { min: 0, max: 744, step: '0.01' })}
           <div className="mt-2 text-xs text-gray-500">
-            Сумма за часы: <span className="font-medium text-gray-700">{Math.round(result.oklad).toLocaleString('ru-RU')} ₸</span>
-            <span className="ml-1 text-gray-400">— часы × ставку</span>
+            Оклад: <span className="font-medium text-gray-700">{fmtMoney(result.oklad)} ₸</span>
+            <span className="ml-1 text-gray-400">— {fmtMoney(result.fullTimeOklad)} × часы ÷ {fmtPlan(result.normHoursFte)} ч</span>
           </div>
         </Field>
 
-        <Field label="Ставка, ₸/час:" icon="fa-coins" iconColor="text-amber-500">
-          {numberInput(hourlyRate, setHourlyRate, { min: 0, step: '1' })}
+        <Field label="Оклад на полную занятость, ₸:" icon="fa-coins" iconColor="text-amber-500">
+          {numberInput(fullTimeOklad, setFullTimeOklad, { min: 0, step: '1' })}
           <div className="mt-2 text-xs text-gray-500">
-            По схеме — {POTOK_HOURLY_RATE} ₸/час за каждый отработанный час.
+            8 ч в день — {fmtMoney(result.fullTimeOklad)} ₸, 6 ч — {fmtMoney(result.fullTimeOklad * 0.75)} ₸,
+            4 ч — {fmtMoney(result.fullTimeOklad * 0.5)} ₸ за полную норму; меньше часов — пропорционально.
           </div>
         </Field>
         <Field label="План продаж на 1 FTE:" icon="fa-bullseye" iconColor="text-rose-500">
@@ -170,15 +174,15 @@ const SalaryCalculatorPotok = ({ prefill = null, prefillNonce = 0, month = '' })
         <Field label="Продажи «Отток», шт:" icon="fa-rotate-left" iconColor="text-sky-500">
           {numberInput(churnSales, setChurnSales, { min: 0, step: '1' })}
           <div className="mt-2 text-xs text-gray-500">
-            Цена сделки: <span className="font-medium text-gray-700">{result.churnPrice} ₸</span>
-            <span className="ml-1 text-gray-400">— {Math.round(result.bonusChurn).toLocaleString('ru-RU')} ₸</span>
+            Цена сделки: <span className="font-medium text-gray-700">{fmtMoney(result.churnPrice)} ₸</span>
+            <span className="ml-1 text-gray-400">— {fmtMoney(result.bonusChurn)} ₸</span>
           </div>
         </Field>
         <Field label="Продажи «Фокус», шт:" icon="fa-bullseye" iconColor="text-green-500">
           {numberInput(focusSales, setFocusSales, { min: 0, step: '1' })}
           <div className="mt-2 text-xs text-gray-500">
-            Цена сделки: <span className="font-medium text-gray-700">{result.focusPrice} ₸</span>
-            <span className="ml-1 text-gray-400">— {Math.round(result.bonusFocus).toLocaleString('ru-RU')} ₸</span>
+            Цена сделки: <span className="font-medium text-gray-700">{fmtMoney(result.focusPrice)} ₸</span>
+            <span className="ml-1 text-gray-400">— {fmtMoney(result.bonusFocus)} ₸</span>
           </div>
         </Field>
 

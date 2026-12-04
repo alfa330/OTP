@@ -211,14 +211,18 @@ class OpSalesSalaryCalculatorWiringTests(unittest.TestCase):
         self.assertIn("activeSalaryModel === 'op_potok' ? (", self.app)
         self.assertIn("salaryResult.model === 'op_potok'", self.result_card)
         self.assertIn("PotokCalculationResult", self.result_card)
-        # Оба потока продаж и обе удерживаемые суммы должны вводиться.
-        for state in ("setChurnSales", "setFocusSales", "setHourlyRate", "setFines", "setWithholding", "setIsNewbie"):
+        # Оба потока продаж, оклад на полную занятость и обе удерживаемые суммы должны вводиться.
+        for state in ("setChurnSales", "setFocusSales", "setFullTimeOklad", "setFines", "setWithholding", "setIsNewbie"):
             self.assertIn(state, self.potok_calculator)
 
     def test_hours_section_knows_potok_model(self):
         self.assertIn("const isPotokModel = !hasMixedCalculationModels && calculationModelCode === 'op_potok';", self.app)
         self.assertIn("const isOpSalesModel = isOsnovaModel || isPotokModel || isVerificatorModel || isYandexRegModel;", self.app)
         self.assertIn("Открыть калькулятор «Поток»", self.app)
+        # Превью считает оклад «Потока» от нормы 1 FTE своего месяца, как сам калькулятор
+        # (IC-6): без неё 168-часовой месяц дал бы полной ставке 143 182 ₸ вместо 150 000.
+        self.assertIn("normHoursFte: opFteNormHoursForMonth(selectedMonth),", self.app)
+        self.assertNotIn("часы × 700 ₸", self.app)
         # Переход из часов работает для обеих моделей ОП одной веткой.
         handler = self.app[self.app.index("const openSalaryCalculatorWithHours = () => {"):]
         self.assertIn("if (isOpSalesModel) {", handler[:4000])
