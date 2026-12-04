@@ -825,6 +825,42 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_plan_items_request ON hiring_plan_items (request_id) WHERE request_id IS NOT NULL",
     # Колокол по заявке на найм (согласование, мониторинг ЗП, просрочка SLA) — ссылка на заявку, а не на карточку.
     "ALTER TABLE hiring_notifications ADD COLUMN IF NOT EXISTS request_id INTEGER",
+
+    # ── Цепочка кнопок карточки (схема владельца 04.12.2026) ──
+    # «Собеседование онлайн» — второй путь после дозвона: время (его можно назначить и позже приглашения) и отметка о том,
+    # что рекрутеру о его начале уже напомнили.
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS online_at TIMESTAMP",
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS online_notified TIMESTAMP",
+    # Встреча нынешнего этапа карточки (визит в офис с отметкой «Пришел» или собеседование онлайн): ссылка на строку
+    # hiring_interviews, когда она прошла и её итог — без итога на обучение не пригласить.
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS interview_id INTEGER",
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS interview_at TIMESTAMP",
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS interview_result TEXT",
+    # Состоявшиеся собеседования в офисе (kind office) и собеседования онлайн (online): по строке на встречу. По held_at и
+    # recruiter_id отчёты считают «Провели собеседование» — до этого число бралось из даты назначенного визита и
+    # нынешнего подстатуса карточки, и кандидат, которому после собеседования отказали, из счёта выпадал. source:
+    # manual — отметка рекрутера, backfill — встречи до 04.12.2026, восстановленные из карточек (_backfill_interviews).
+    """
+    CREATE TABLE IF NOT EXISTS hiring_interviews (
+        id               SERIAL PRIMARY KEY,
+        card_id          INTEGER NOT NULL,
+        kind             VARCHAR(8) NOT NULL,
+        planned_at       TIMESTAMP,
+        held_at          TIMESTAMP NOT NULL,
+        recruiter_id     INTEGER,
+        by_user_id       INTEGER,
+        by_user_name     VARCHAR(200),
+        result           TEXT,
+        result_at        TIMESTAMP,
+        result_by        INTEGER,
+        source           VARCHAR(16) NOT NULL DEFAULT 'manual',
+        created_at       TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_interviews_card ON hiring_interviews (card_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_interviews_held ON hiring_interviews (held_at)",
+    # Напоминание о начале собеседования онлайн — раз в минуту по назначенному времени открытых карточек.
+    "CREATE INDEX IF NOT EXISTS idx_hiring_cards_online ON hiring_cards (online_at) WHERE online_at IS NOT NULL AND NOT is_closed",
 ]
 
 
@@ -963,6 +999,44 @@ def _seed(cursor):
             ON CONFLICT (code) DO NOTHING
         """, (code, now))
     _seed_hh(cursor, now)
+    restored = _backfill_interviews(cursor, now)
+    if restored:
+        log.info('hiring: собеседования до 04.12.2026 восстановлены из карточек: %d', restored)
+
+
+def _backfill_interviews(cursor, now):
+    """Собеседования, состоявшиеся до цепочки кнопок 04.12.2026, — строками hiring_interviews, один раз: пока в
+    таблице нет ни одной восстановленной строки. До этого «Провели собеседование» считалось на лету: визит был назначен
+    на день, и карточка сейчас «Пришел» либо после визита приглашена на обучение. То же правило — сюда, и сверх него
+    кандидаты, которым после собеседования отказали с причиной «Не прошел собеседование в офисе»: раньше они из счёта
+    выпадали (отказ затирал подстатус «Пришел»). Встреча — в назначенное время визита, засчитана закреплённому
+    рекрутеру. Карточкам, которые сейчас «Приглашен в офис · Пришел», встреча ставится нынешней: итог допишут к ней.
+    Возвращает, сколько встреч восстановлено."""
+    cursor.execute("SELECT EXISTS (SELECT 1 FROM hiring_interviews WHERE source = 'backfill')")
+    if cursor.fetchone()[0]:
+        return 0
+    cursor.execute("""
+        INSERT INTO hiring_interviews (card_id, kind, planned_at, held_at, recruiter_id, by_user_name, source, created_at)
+        SELECT c.id, %(kind)s, c.office_visit_at, c.office_visit_at, c.recruiter_id, 'Система', 'backfill', %(now)s
+          FROM hiring_cards c
+         WHERE c.office_visit_at IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM hiring_interviews i WHERE i.card_id = c.id)
+           AND ((c.stage = 'invited_office' AND c.substage = 'came')
+                OR EXISTS (SELECT 1 FROM hiring_card_stages st
+                            WHERE st.card_id = c.id AND st.stage = 'invited_training'
+                              AND st.entered_at >= date_trunc('day', c.office_visit_at))
+                OR (c.stage = 'refused' AND c.close_reason_text = %(failed)s))
+         ORDER BY c.id
+    """, {'kind': rules.INTERVIEW_OFFICE, 'now': now, 'failed': rules.REASON_FAILED_INTERVIEW})
+    restored = cursor.rowcount
+    if restored:
+        cursor.execute("""
+            UPDATE hiring_cards c SET interview_id = i.id, interview_at = i.held_at
+              FROM hiring_interviews i
+             WHERE i.card_id = c.id AND i.source = 'backfill' AND c.stage = 'invited_office' AND c.substage = 'came'
+               AND c.interview_id IS NULL AND NOT c.is_closed
+        """)
+    return restored
 
 
 def _seed_hh_base_reasons(cursor, now):

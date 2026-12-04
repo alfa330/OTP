@@ -36,6 +36,9 @@ class BucketTests(unittest.TestCase):
         bucket = day_report.end_of_day_bucket
         self.assertEqual(bucket('invited_office', 'expected'), 'office')
         self.assertEqual(bucket('invited_office', 'came'), 'office')
+        # Собеседование онлайн (схема владельца 04.12.2026) — тоже «Приглашены на собеседование».
+        self.assertEqual(bucket('online_interview', 'expected'), 'office')
+        self.assertEqual(bucket('online_interview', 'done'), 'office')
         for stage in ('invited_training', 'on_training', 'on_line', 'hired', 'hired_10', 'dropped'):
             self.assertEqual(bucket(stage), 'training', stage)
         self.assertEqual(bucket('refused', 'ours'), 'refused_ours')
@@ -50,14 +53,20 @@ class BucketTests(unittest.TestCase):
             self.assertIsNone(bucket(stage), stage)                                 # вернулся в пул — в отчёте нет
 
     def test_rows_and_parts(self):
-        parts = [key for key, _label, part, _hint in day_report.ROWS if part]
+        parts = [key for key, _label, part, _hint in day_report.ROWS if part == 'done']
         self.assertEqual(tuple(parts), day_report.BUCKETS)
         self.assertEqual(day_report.ROW_KEYS[:2], ('arrived', 'done'))
-        self.assertEqual(day_report.ROW_KEYS[-1], 'interviews')
+        # Решение владельца 04.12.2026: «Провели собеседование» — офис и онлайн вместе, под строкой — разбивка.
+        self.assertEqual(day_report.ROW_KEYS[-3:], ('interviews', 'interviews_office', 'interviews_online'))
+        self.assertEqual([(key, label) for key, label, part, _hint in day_report.ROWS if part == 'interviews'],
+                         [('interviews_office', 'в офисе'), ('interviews_online', 'онлайн')])
+        self.assertEqual(day_report.MEETING_ROWS, {'office': 'interviews_office', 'online': 'interviews_online'})
         keys = {key for key, _label, _hint in day_report.RESULT_COLUMNS}
         self.assertEqual(keys, {'done'} | set(day_report.BUCKETS))
         self.assertEqual([key for key, _l, _h in day_report.EFFICIENCY_COLUMNS],
-                         ['calls', 'talked', 'avg_talk_sec', 'talk_sec', 'whatsapp'])
+                         ['calls', 'talked', 'avg_talk_sec', 'talk_sec', 'whatsapp', 'interviews', 'interviews_office',
+                          'interviews_online'])
+        self.assertEqual(day_report.EFFICIENCY_CARD_COLUMNS, ('interviews', 'interviews_office', 'interviews_online'))
         # Подсказка «В работе» отвечает на вопрос владельца, когда карточка получает этот статус.
         hint = dict((key, hint) for key, _label, _part, hint in day_report.ROWS)['in_work']
         self.assertIn('Взять в работу', hint)

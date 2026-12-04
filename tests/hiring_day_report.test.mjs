@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 import {
     NOTE_COUNTER_FROM, NOTE_MAX, REPORT_VIEW_KEY, cellKey, cellOpens, dayReportQuery, defaultPeriod, firstPartIndex, noteCounter,
-    noteDay, personKey, pickReportView, rawExportQuery, reportViews, scopeLabel, splitNotes, talkClock, totalKey,
+    noteDay, personKey, pickReportView, rawExportQuery, reportViews, scopeLabel, splitNotes, startsParts, talkClock, totalKey,
 } from '../src/components/hiring/dayReportMeta.js';
 
 test('report views by rights: «За день» first for recruiters and the lead, not for a department head', () => {
@@ -57,6 +57,11 @@ test('«из них» stands before the first part row', () => {
     assert.equal(firstPartIndex(rows), 2);
     assert.equal(firstPartIndex([{ key: 'done' }]), -1);
     assert.equal(firstPartIndex(null), -1);
+    // Групп «из них» две: у «Отработано» и у «Провели собеседование» (в офисе / онлайн — решение владельца 04.12.2026).
+    const sheet = [{ key: 'arrived' }, { key: 'done' }, { key: 'office', part: true }, { key: 'in_work', part: true },
+        { key: 'interviews' }, { key: 'interviews_office', part: true }, { key: 'interviews_online', part: true }];
+    assert.deepEqual(sheet.map((_, index) => startsParts(sheet, index)), [false, false, true, false, false, true, false]);
+    assert.equal(startsParts(null, 0), false);
 });
 
 test('scope label: team or recruiter, today with the time of the snapshot', () => {

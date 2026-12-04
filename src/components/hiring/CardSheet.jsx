@@ -8,14 +8,17 @@ import IosDatePicker from '../ui/DatePicker';
 import IosTimePicker from '../ui/TimePicker';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
-    ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES,
+    ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
-    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, canReschedule, codeOf, errorOf, fmtDuration, fullDate, groupSeats,
-    groupWhen, hhResumeSummary, joinDateTime, longTime, markGroupFull,
-    openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleProblem, shortTime, sourceChoices, sourceTone, splitDateTime, todayIso,
-    trainingDay,
+    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, canReschedule, cardFlow, codeOf, errorOf, flowHeadline, flowReady,
+    fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime, markGroupFull,
+    openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem, shortTime, sourceChoices,
+    sourceTone, splitDateTime, todayIso, trainingDay,
 } from './hiringMeta';
-import { DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN } from './hiringUi';
+import {
+    ConfirmDialog, DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN,
+    TOOLBAR_BTN_PRIMARY,
+} from './hiringUi';
 import { HhResume } from './HhResume';
 import { WhatsAppThread } from './WhatsAppPanel';
 
@@ -162,8 +165,8 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     }, [open, target, loadGroups]);
     useEffect(() => {
         if (!open) return;
-        const initial = { office_date: '', office_time: '10:00', group_id: '', initiator: '', reason_id: '', comment: '', day: '',
-            date: '', recruiter_id: card?.recruiter_id ? String(card.recruiter_id) : '' };
+        const initial = { office_date: '', office_time: '10:00', online_date: '', online_time: '10:00', group_id: '', initiator: '',
+            reason_id: '', comment: '', day: '', date: '', recruiter_id: card?.recruiter_id ? String(card.recruiter_id) : '' };
         if (target === 'on_training') initial.date = trainingDay(card) || todayIso();
         if (target === 'on_line') initial.date = todayIso();
         if (target === 'refused' && card?.stage === 'invited_office' && card?.substage === 'no_show') initial.presetReason = 'Не пришел в офис';
@@ -186,8 +189,11 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
 
     const submit = async () => {
-        const payload = { target };
+        // flow — отметка «страница знает цепочку кнопок»: по ней сервер отличает страницу, открытую до выкладки.
+        const payload = { target, flow: FLOW_VERSION };
         if (target === 'invited_office') payload.office_visit_at = joinDateTime(form.office_date, form.office_time);
+        // Время собеседования онлайн — сразу или позже, в карточке (схема владельца 04.12.2026).
+        if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;
         if (target === 'invited_training') payload.group_id = form.group_id ? Number(form.group_id) : null;
         if (target === 'on_training') payload.training_started_at = form.date;
         if (target === 'on_line') payload.line_started_at = form.date;
@@ -220,10 +226,11 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
 
     const title = `В «${STAGE_LABELS[target] || target}»`;
     const subtitle = {
-        invited_office: 'Дата и время собеседования в офисе', invited_training: 'Группа на обучение: старт и свободные места',
+        invited_office: 'Дата и время собеседования в офисе', online_interview: 'Время можно указать сразу или позже',
+        invited_training: 'Группа на обучение: старт и свободные места',
         refused: 'Сначала инициатор, затем причина из его списка', dropped: 'Инициатор, причина и день отсева',
         on_training: 'Дата первого дня обучения', on_line: 'Дата выхода на линию',
-        in_work: backToWork ? 'Снова к закреплённому рекрутеру — 72 часа без ответа считаются заново'
+        in_work: backToWork ? 'Снова к закреплённому рекрутеру — срок без ответа считается заново'
             : 'Повторная активация: закрепление сохраняется или назначается заново',
     }[target];
     const recruiters = boot.dictionaries?.recruiters || [];
@@ -240,6 +247,14 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                     <div>
                         <Label required>Собеседование в офисе</Label>
                         <DateTimeField date={form.office_date} time={form.office_time} onDate={set('office_date')} onTime={set('office_time')} />
+                    </div>
+                )}
+                {target === 'online_interview' && (
+                    <div>
+                        <Label hint="В назначенное время придёт уведомление. Время не обязательно — его можно указать позже в карточке.">
+                            Дата и время
+                        </Label>
+                        <DateTimeField date={form.online_date} time={form.online_time} onDate={set('online_date')} onTime={set('online_time')} />
                     </div>
                 )}
                 {target === 'invited_training' && (
@@ -464,13 +479,20 @@ const ReasonChoice = ({ value, options, onChange }) => (
     </div>
 );
 
+const RESCHEDULED_TEXT = { invited_office: 'Визит перенесён на', online_interview: 'Собеседование перенесено на',
+    invited_training: 'Обучение перенесено на' };
+const RESCHEDULE_FIELD = { invited_office: 'Новые дата и время визита', online_interview: 'Новые дата и время собеседования',
+    invited_training: 'Новая дата обучения', first: 'Дата и время' };
+
 /* Перенос даты приглашения (владелец 24.11.2026: «менять дату приглашения с указанием причины в категориях — форс-мажор,
    поменялись планы, учёба, другое с комментом»; HR-6: «кандидат перенёс обучение — просто изменить дату в карточке, без
    нового приглашения»). Визиту — новые дата и время, обучению — новая дата: группа и место в ней остаются. Прежняя дата,
    новая и причина ложатся строкой в ленту карточки. */
 const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
-    const office = card?.stage === 'invited_office';
-    const current = office ? String(card?.office_visit_at || '') : trainingDay(card);
+    // Что переносят: визит в офис, собеседование онлайн (ему время назначают и после приглашения — без причины) или обучение.
+    const kind = rescheduleKind(card);
+    const office = kind.timed;
+    const { current } = kind;
     const [form, setForm] = useState({ date: '', time: '10:00', reason: '', comment: '' });
     const [saving, setSaving] = useState(false);
     useEffect(() => {
@@ -482,13 +504,14 @@ const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => 
     const needsComment = Boolean(reasons.find((reason) => reason.code === form.reason)?.needs_comment);
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
     const submit = async () => {
-        const problem = rescheduleProblem(form, office, reasons, current);
+        const problem = rescheduleProblem(form, kind, reasons);
         if (problem) return toast(problem, 'error');
         setSaving(true);
         try {
-            const body = rescheduleBody(form, office);
+            const body = rescheduleBody(form, kind);
             await api.post(`/cards/${card.id}/reschedule`, body);
-            toast(office ? `Визит перенесён на ${longTime(body.when)}` : `Обучение перенесено на ${longTime(body.when)}`, 'success');
+            toast(kind.first ? `Собеседование онлайн — ${longTime(body.when)}`
+                : `${RESCHEDULED_TEXT[kind.stage]} ${longTime(body.when)}`, 'success');
             onDone();
             onClose();
         } catch (error) {
@@ -499,31 +522,37 @@ const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => 
         return undefined;
     };
     return (
-        <IosModal open={open} onClose={onClose} title={office ? 'Перенести визит' : 'Перенести обучение'}
+        <IosModal open={open} onClose={onClose} title={kind.first ? 'Время собеседования онлайн' : rescheduleLabel(card)}
                   subtitle={current ? `Сейчас: ${longTime(current)}${office ? '' : card?.group_name ? ` · ${card.group_name}` : ''}` : ''}
                   footer={(
                       <div className="flex justify-end gap-2">
                           <button type="button" className={iosBtnSecondary} onClick={onClose}>Отмена</button>
-                          <button type="button" className={iosBtnPrimary} onClick={submit} disabled={saving}>Перенести</button>
+                          <button type="button" className={iosBtnPrimary} onClick={submit} disabled={saving}>{kind.first ? 'Назначить' : 'Перенести'}</button>
                       </div>
                   )}>
             <div className="space-y-3">
                 <div>
-                    <Label required hint={office ? undefined : 'Кандидат остаётся в своей группе — меняется только его дата.'}>
-                        {office ? 'Новые дата и время визита' : 'Новая дата обучения'}
+                    <Label required hint={kind.first ? 'В назначенное время придёт уведомление.'
+                        : office ? undefined : 'Кандидат остаётся в своей группе — меняется только его дата.'}>
+                        {RESCHEDULE_FIELD[kind.first ? 'first' : kind.stage]}
                     </Label>
                     {office ? <DateTimeField date={form.date} time={form.time} onDate={set('date')} onTime={set('time')} />
                         : <IosDatePicker value={form.date} onChange={set('date')} triggerClassName={DATE_TRIGGER} ariaLabel="Дата обучения" />}
                 </div>
-                <div>
-                    <Label required>Причина</Label>
-                    <ReasonChoice value={form.reason} options={reasons} onChange={set('reason')} />
-                </div>
-                <div>
-                    <Label required={needsComment}>Комментарий</Label>
-                    <textarea className={`${FIELD} min-h-[72px]`} value={form.comment} onChange={set('comment')}
-                              placeholder={needsComment ? 'Что случилось' : 'Если нужно'} />
-                </div>
+                {/* Назначить время собеседованию онлайн — ещё не перенос: причина не нужна. */}
+                {!kind.first && (
+                    <>
+                        <div>
+                            <Label required>Причина</Label>
+                            <ReasonChoice value={form.reason} options={reasons} onChange={set('reason')} />
+                        </div>
+                        <div>
+                            <Label required={needsComment}>Комментарий</Label>
+                            <textarea className={`${FIELD} min-h-[72px]`} value={form.comment} onChange={set('comment')}
+                                      placeholder={needsComment ? 'Что случилось' : 'Если нужно'} />
+                        </div>
+                    </>
+                )}
             </div>
         </IosModal>
     );
@@ -550,7 +579,7 @@ const ReassignDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
         }
         return undefined;
     };
-    const canReturn = ['in_work', 'invited_office', 'invited_training'].includes(card?.stage);
+    const canReturn = ['in_work', 'invited_office', 'online_interview', 'invited_training'].includes(card?.stage);
     return (
         <IosModal open={open} onClose={onClose} title="Переназначить" subtitle="История закреплений сохраняется, причина — обязательна"
                   footer={(
@@ -682,9 +711,32 @@ const Timeline = ({ touches, calls = [], api, canEdit, onSetResult }) => {
     );
 };
 
-/* Вкладка «История»: входы в этапы и закрепления — то, что в ленте касаний только мешало бы. */
-const StageHistory = ({ stages, assignments }) => (
+const INTERVIEW_KIND_LABELS = { office: 'В офисе', online: 'Онлайн' };
+
+/* Вкладка «История»: входы в этапы и закрепления — то, что в ленте касаний только мешало бы; собеседования карточки с
+   итогами (и прошлых кругов) — отдельным списком, когда они были. */
+const StageHistory = ({ stages, assignments, interviews = [] }) => (
     <div className="grid gap-4 md:grid-cols-2">
+        {interviews.length > 0 && (
+            <div className="md:col-span-2">
+                <Section title="Собеседования">
+                    <ul className="divide-y divide-slate-200/70">
+                        {[...interviews].reverse().map((row) => (
+                            <li key={row.id} className="flex gap-3 py-2 text-[13px]">
+                                <span className="w-[88px] shrink-0 text-[12px] tabular-nums text-slate-400">{shortTime(row.held_at)}</span>
+                                <div className="min-w-0 text-slate-700">
+                                    <span className="font-medium">{INTERVIEW_KIND_LABELS[row.kind] || row.kind}</span>
+                                    {row.recruiter_name ? <span className="text-slate-400"> · {row.recruiter_name}</span> : null}
+                                    {row.result
+                                        ? <div className="whitespace-pre-wrap break-words text-slate-600">{row.result}</div>
+                                        : <div className="text-slate-400">итог не записан</div>}
+                                </div>
+                            </li>
+                        ))}
+                    </ul>
+                </Section>
+            </div>
+        )}
         <Section title="Этапы">
             {stages.length === 0 ? <div className="py-3 text-center text-[12.5px] text-slate-500">Переходов ещё не было</div> : (
                 <ul className="divide-y divide-slate-200/70">
@@ -719,6 +771,142 @@ const StageHistory = ({ stages, assignments }) => (
         </Section>
     </div>
 );
+
+/* Статус связи — три кнопки одним контролом, как «Причина» в окне переноса: на широком экране строкой, на телефоне —
+   столбиком (подписи длинные). Выбранный — белым, без цвета: цвет статуса несёт плашка в шапке карточки. */
+const StatusChoice = ({ value, options, onChange, disabled }) => (
+    <div role="radiogroup" aria-label="Связь с кандидатом" className="grid grid-cols-1 gap-[3px] rounded-[10px] bg-slate-100 p-[3px] sm:flex">
+        {options.map((option) => {
+            const active = option.value === value;
+            return (
+                <button key={option.value} type="button" role="radio" aria-checked={active} disabled={disabled}
+                        onClick={() => { if (!active) onChange(option.value); }}
+                        className={`whitespace-nowrap rounded-[8px] px-3 py-[6px] text-[13px] font-medium transition active:scale-[0.98] sm:flex-1 ${active
+                            ? 'bg-white text-slate-900 shadow-[0_1px_3px_rgba(15,23,42,0.10)]' : 'text-slate-500 hover:text-slate-800'}`}>
+                    {option.label}
+                </button>
+            );
+        })}
+    </div>
+);
+
+const FLOW_CLOSE_BTN = 'inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-white px-3.5 text-[13px] font-medium '
+    + 'text-rose-700 ring-1 ring-rose-200 transition hover:bg-rose-50 active:scale-[0.98] disabled:opacity-50';
+const FLOW_QUIET_BTN = 'inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[12.5px] font-medium text-slate-500 '
+    + 'transition hover:bg-slate-100 hover:text-slate-700 active:scale-[0.98] disabled:opacity-50';
+const RESULT_MAX = 4000;
+
+/* Шаг цепочки карточки (схема владельца 04.12.2026: «в карточках построить правильную последовательность нажиманий
+   кнопок»): что сейчас делать с кандидатом. «В работе» — статус связи, после дозвона или переписки — «Пригласить в офис»
+   и «Собеседование онлайн»; в офисе — «Пришел / Перенести визит / Не пришел»; после «Пришел» и после собеседования
+   онлайн — итог, и только потом «Пригласить на обучение». «Отказ» (на обучении и на линии — «Отсев») — справа на каждом
+   шаге. Какие кнопки и в каком порядке — cardFlow (hiringMeta, проверен node-тестом); здесь — их вид и поле итога. */
+const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
+    const [writing, setWriting] = useState(false);
+    const [text, setText] = useState('');
+    const [saving, setSaving] = useState(false);
+    const result = String(card.interview_result || '');
+    // Поле итога открыто, пока итога нет после «Пришел», и по кнопкам «Написать итог» и «Изменить».
+    const editorOpen = flow.step === 'write_result' || writing;
+    useEffect(() => { setWriting(false); setText(''); }, [card.id, card.stage, card.substage]);
+    // Курсор в поле итога — когда поле открыли сами: кнопкой («Написать итог», «Изменить») или отметкой «Пришел» в
+    // открытой карточке. Карточка, открытая уже с ожидающим итогом, клавиатуру телефона сама не поднимает.
+    const fieldRef = useRef(null);
+    const shown = useRef({ id: card.id, step: flow.step });
+    useEffect(() => {
+        const before = shown.current;
+        shown.current = { id: card.id, step: flow.step };
+        if (before.id === card.id && before.step !== flow.step && flow.step === 'write_result') fieldRef.current?.focus();
+    }, [card.id, flow.step]);
+    const openEditor = () => { setText(result); setWriting(true); };
+    // Нажатый статус связи выделяется сразу, не дожидаясь ответа сервера; не записался — выделение возвращается.
+    const [picked, setPicked] = useState(null);
+    useEffect(() => { setPicked(null); }, [card.id, card.stage, card.substage]);
+    const pickStatus = async (value) => {
+        setPicked(value);
+        if (!(await onStatus(value))) setPicked(null);
+    };
+    const save = async () => {
+        if (!text.trim() || saving) return;
+        setSaving(true);
+        try {
+            await onResult(text.trim());
+            setWriting(false);
+            setText('');
+        } catch (error) {
+            // Ошибку показала карточка; написанное остаётся в поле.
+        } finally {
+            setSaving(false);
+        }
+    };
+    const run = (action) => {
+        if (action.move) return onMove(action.move);
+        if (action.act === 'result') return openEditor();
+        return onAct(action.act);
+    };
+    const headline = flowHeadline(card, flow, { noResponseHours: meta?.no_response_hours });
+    // Пока пишут итог, кнопок шага нет — только тихие (снять ошибочный «Пришел») и «Отказ».
+    const actions = (flow.actions || []).filter((action) => !editorOpen || action.quiet);
+    if (!flow.step && !actions.length && !flow.closing) return null;
+    // Шаг без кнопок (ждём ответа кандидата, кандидат на линии): строка о состоянии встаёт на их место, в ряд с «Отказом».
+    const inline = Boolean(headline) && !editorOpen && (flow.actions || []).length === 0 && flow.step !== 'result';
+    const quietLine = flow.step === 'no_response';
+    const canWrite = editorOpen && flow.editable !== false;
+    return (
+        <section className="space-y-2.5 rounded-2xl bg-slate-50 px-4 py-3 ring-1 ring-slate-200/60">
+            {(flow.statuses || []).length > 0 && (
+                <div>
+                    <Label hint="Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.">
+                        Связь с кандидатом
+                    </Label>
+                    <StatusChoice value={picked ?? (card.substage || '')} options={flow.statuses} onChange={pickStatus} />
+                </div>
+            )}
+            {flow.step === 'result' ? (
+                <div>
+                    <div className="flex min-h-[28px] items-center justify-between gap-2">
+                        <span className="text-[12px] font-medium text-slate-500">{headline}</span>
+                        {flow.editable && !editorOpen && (
+                            <button type="button" className={`${FLOW_QUIET_BTN} -mr-2 h-7`} onClick={openEditor}><Pencil size={12} /> Изменить</button>
+                        )}
+                    </div>
+                    {!editorOpen && <div className="whitespace-pre-wrap break-words text-[13.5px] leading-snug text-slate-900">{result}</div>}
+                </div>
+            ) : headline && !inline ? (
+                <div className={`text-[13px] leading-snug ${quietLine ? 'text-slate-500' : 'font-medium text-slate-900'}`}>{headline}</div>
+            ) : null}
+            {canWrite && (
+                <textarea ref={fieldRef} className={`${FIELD} min-h-[76px]`} value={text} maxLength={RESULT_MAX} autoFocus={writing}
+                          aria-label="Итог собеседования" placeholder="Как прошло собеседование, что решили"
+                          onChange={(event) => setText(event.target.value)} />
+            )}
+            {(actions.length > 0 || flow.closing || inline || canWrite) && (
+                <div className="flex flex-wrap items-center gap-2">
+                    {inline && <span className="min-w-0 grow basis-0 text-[13px] leading-snug text-slate-500">{headline}</span>}
+                    {/* Пишут итог — в ряду кнопок шага «Сохранить итог» (и «Отмена», если поле открыли кнопкой). */}
+                    {canWrite && (
+                        <button type="button" className={TOOLBAR_BTN_PRIMARY} onClick={save} disabled={saving || !text.trim()}>Сохранить итог</button>
+                    )}
+                    {canWrite && writing && (
+                        <button type="button" className={TOOLBAR_BTN} onClick={() => setWriting(false)} disabled={saving}>Отмена</button>
+                    )}
+                    {actions.map((action) => (
+                        <button key={action.key} type="button" onClick={() => run(action)}
+                                className={action.quiet ? FLOW_QUIET_BTN : action.primary ? TOOLBAR_BTN_PRIMARY : TOOLBAR_BTN}>
+                            {action.act === 'reschedule' && <CalendarClock size={14} className="opacity-70" />}
+                            {action.label}
+                        </button>
+                    ))}
+                    {flow.closing && (
+                        <button type="button" className={`${FLOW_CLOSE_BTN} ml-auto`} onClick={() => onMove(flow.closing)}>
+                            {STAGE_LABELS[flow.closing]}
+                        </button>
+                    )}
+                </div>
+            )}
+        </section>
+    );
+};
 
 const CardSheet = ({
     api, toast, boot, reloadBoot, caps, cardId, onClose, onChanged, onOpenChat, initialMove = null, onMoveConsumed, initialCall = false,
@@ -884,8 +1072,44 @@ const CardSheet = ({
         try {
             await api.put(`/cards/${card.id}/substage`, { substage });
             changed();
+            return true;
         } catch (requestError) {
             toast(errorOf(requestError, 'Подстатус не изменён'), 'error');
+            return false;
+        }
+    };
+    // Цепочка кнопок (схема владельца 04.12.2026): шаг карточки, если сервер её ведёт (meta.flow); иначе — прежние кнопки.
+    const flow = card && flowReady(boot) ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo }) : null;
+    const flowAct = (act) => {
+        if (act === 'came') return setSubstage('came');
+        if (act === 'undo_came') return setSubstage('expected');
+        if (act === 'no_show') return setMove('no_response');
+        if (act === 'reschedule') return setRescheduling(true);
+        return undefined;
+    };
+    const saveResult = async (text) => {
+        try {
+            await api.post(`/cards/${card.id}/interview`, { result: text });
+            toast('Итог записан', 'success');
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Итог не записан'), 'error');
+            throw requestError;
+        }
+    };
+    // «Не пришел» — с подтверждением: карточка уходит в «Не отвечает звонок/чат» до активности кандидата.
+    const [noShowBusy, setNoShowBusy] = useState(false);
+    const confirmNoShow = async () => {
+        setNoShowBusy(true);
+        try {
+            await api.post(`/cards/${card.id}/move`, { target: 'no_response', flow: FLOW_VERSION });
+            toast(`Карточка — «${STAGE_LABELS.no_response}»`, 'success');
+            setMove(null);
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Переход не выполнен'), 'error');
+        } finally {
+            setNoShowBusy(false);
         }
     };
     const setSource = async (sourceId) => {
@@ -993,7 +1217,11 @@ const CardSheet = ({
 
                         {activeTab === 'card' && (
                             <>
-                                {(targets.length > 0 || reschedulable) && (
+                                {flow && (
+                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}
+                                               onAct={flowAct} onResult={saveResult} />
+                                )}
+                                {!flow && (targets.length > 0 || reschedulable) && (
                                     <div className="flex flex-wrap items-center gap-1.5">
                                         {/* Шаги вперёд — первыми, перенос даты — за ними, завершения («Отказ», «Отсев») — в конце и
                                             красным контуром. */}
@@ -1007,7 +1235,7 @@ const CardSheet = ({
                                     </div>
                                 )}
 
-                                {substages.length > 0 && isOwnerOrLead && !card.is_closed && (
+                                {!flow && substages.length > 0 && isOwnerOrLead && !card.is_closed && (
                                     <IosSegmented value={card.substage || ''} onChange={setSubstage} ariaLabel="Подстатус" size="xs"
                                                   options={substages.map((item) => ({ value: item.code, label: item.label }))} />
                                 )}
@@ -1054,7 +1282,21 @@ const CardSheet = ({
                                         <InfoRow label="Рекрутер">{card.recruiter_name || <span className="text-slate-400">в общем пуле</span>}</InfoRow>
                                         {card.taken_at && <InfoRow label="В работе с">{longTime(card.taken_at)}</InfoRow>}
                                         {card.next_contact_at && !card.is_closed && <InfoRow label="Следующий контакт">{longTime(card.next_contact_at)}</InfoRow>}
-                                        {card.office_visit_at && <InfoRow label="Визит в офис">{longTime(card.office_visit_at)}</InfoRow>}
+                                        {/* Время встречи, которой ждут, уже стоит в шаге над разделами — здесь не повторяется. */}
+                                        {card.office_visit_at && !(flow?.step === 'waiting' && card.stage === 'invited_office') && (
+                                            <InfoRow label="Визит в офис">{longTime(card.office_visit_at)}</InfoRow>
+                                        )}
+                                        {card.online_at && !(flow?.step === 'waiting' && card.stage === 'online_interview') && (
+                                            <InfoRow label="Собеседование онлайн">{longTime(card.online_at)}</InfoRow>
+                                        )}
+                                        {/* Прошло не в назначенное время (раньше него или время не назначали) — отдельной строкой. */}
+                                        {card.interview_at && card.interview_at !== card.office_visit_at && card.interview_at !== card.online_at && (
+                                            <InfoRow label="Собеседование прошло">{longTime(card.interview_at)}</InfoRow>
+                                        )}
+                                        {/* Итог — в шаге, пока карточка на собеседовании; дальше он остаётся здесь. */}
+                                        {card.interview_result && !['invited_office', 'online_interview'].includes(card.stage) && (
+                                            <InfoRow label="Итог собеседования"><span className="whitespace-pre-wrap">{card.interview_result}</span></InfoRow>
+                                        )}
                                         {card.group_name && <InfoRow label="Группа">{card.group_name}{card.group_start_date ? ` · с ${fullDate(card.group_start_date)}` : ''}</InfoRow>}
                                         {/* Обучение переносили — у кандидата своя дата, группа та же (владелец 24.11.2026). */}
                                         {card.training_date && card.stage === 'invited_training' && (
@@ -1143,11 +1385,16 @@ const CardSheet = ({
 
                         {activeTab === 'resume' && <HhResume responses={hhResponses} />}
                         {activeTab === 'whatsapp' && <WhatsAppThread api={api} cardId={card.id} />}
-                        {activeTab === 'history' && <StageHistory stages={data.stages || []} assignments={data.assignments || []} />}
+                        {activeTab === 'history' && <StageHistory stages={data.stages || []} assignments={data.assignments || []} interviews={data.interviews || []} />}
                     </div>
                 )}
             </IosModal>
-            {card && <MoveDialog open={Boolean(move)} onClose={() => setMove(null)} card={card} target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={changed} />}
+            {card && <MoveDialog open={Boolean(move) && move !== 'no_response'} onClose={() => setMove(null)} card={card} target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={changed} />}
+            {card && (
+                <ConfirmDialog open={move === 'no_response'} onClose={() => setMove(null)} title="Не пришел" confirmLabel="Не пришел"
+                               busy={noShowBusy} onConfirm={confirmNoShow}
+                               text="Карточка уйдёт в «Не отвечает звонок/чат» и останется за вами. Выйдет кандидат на связь — она сама вернётся «В работу»." />
+            )}
             {card && <RescheduleDialog open={rescheduling} onClose={() => setRescheduling(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && <EditDialog open={editing} onClose={() => setEditing(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && <ReassignDialog open={reassigning} onClose={() => setReassigning(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}

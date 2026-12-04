@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Building2, CalendarClock, MessageCircle, Phone, PhoneMissed } from 'lucide-react';
+import { AlertTriangle, Building2, CalendarClock, MessageCircle, Phone, PhoneMissed, Video } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import { iosCard } from '../ui/ios';
 import {
@@ -28,12 +28,15 @@ const TASK_GROUPS = [
     { key: 'today', label: 'Перезвонить сегодня', icon: CalendarClock },
     { key: 'retry', label: 'Повторный дозвон', icon: PhoneMissed },
     { key: 'office', label: 'Приглашены в офис сегодня', icon: Building2 },
+    // Собеседования онлайн с назначенным на сегодня временем (схема владельца 04.12.2026).
+    { key: 'online', label: 'Собеседования онлайн сегодня', icon: Video },
 ];
 
 const EMPTY_FILTERS = { vacancy_id: '', city: '', source_id: '', stage: '' };
 
 const TaskRow = ({ card, onOpen, onCall, onWhatsapp }) => {
-    const when = card.stage === 'invited_office' && card.office_visit_at ? card.office_visit_at : card.next_contact_at;
+    const when = card.stage === 'invited_office' && card.office_visit_at ? card.office_visit_at
+        : card.stage === 'online_interview' && card.online_at ? card.online_at : card.next_contact_at;
     return (
         <li className="group relative">
             <button type="button" onClick={() => onOpen(card.id)}

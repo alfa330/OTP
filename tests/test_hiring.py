@@ -50,22 +50,45 @@ class PhoneTests(unittest.TestCase):
 
 class StageTests(unittest.TestCase):
     def test_ten_columns_in_tz_order(self):
-        # Десять колонок ТЗ 4.1 и одиннадцатая — архив «Не отвечает звонок/чат» (владелец 20.11.2026).
-        self.assertEqual(rules.STAGE_CODES, ('contacts', 'responses', 'in_work', 'invited_office', 'invited_training',
-                                             'refused', 'on_training', 'on_line', 'dropped', 'hired', 'no_response'))
+        # Десять колонок ТЗ 4.1, «Собеседование онлайн» рядом с офисом (схема владельца 04.12.2026) и последняя — архив
+        # «Не отвечает звонок/чат» (владелец 20.11.2026).
+        self.assertEqual(rules.STAGE_CODES, ('contacts', 'responses', 'in_work', 'invited_office', 'online_interview',
+                                             'invited_training', 'refused', 'on_training', 'on_line', 'dropped', 'hired',
+                                             'no_response'))
         self.assertEqual(rules.STAGE_LABELS['no_response'], 'Не отвечает звонок/чат')
+        self.assertEqual(rules.STAGE_LABELS['online_interview'], 'Собеседование онлайн')
         self.assertEqual(rules.TARGETS_FROM['no_response'], ['in_work', 'refused'])
         self.assertNotIn('no_response', rules.ASSIGNED_STAGES)          # без задач и без возврата в пул через месяц
         self.assertIn('no_response', rules.RELEASABLE_STAGES)
-        self.assertNotIn('no_response', [dst for (_src, dst) in rules.TRANSITIONS])   # туда — только сторож
+        self.assertIn('online_interview', rules.ASSIGNED_STAGES)        # закреплена, с задачами и возвратом в пул
+        # Туда — сторож молчащих и «Не пришел» из «Приглашен в офис»; из «В работе» руками туда не уводят.
+        self.assertEqual([src for (src, dst) in rules.TRANSITIONS if dst == 'no_response'], ['invited_office'])
+
+    def test_no_response_after_48_hours(self):
+        # Схема владельца 04.12.2026: «После 48 часов переходит на не ответивших» (до этого 72).
+        self.assertEqual(rules.NO_RESPONSE_HOURS, 48)
+        self.assertEqual([rules.hours_text(n) for n in (1, 2, 5, 11, 21, 22, 48, 72, 112)],
+                         ['1 час', '2 часа', '5 часов', '11 часов', '21 час', '22 часа', '48 часов', '72 часа', '112 часов'])
+
+    def test_interview_moment_is_the_planned_time_once_it_has_come(self):
+        # «Пришел» часто отмечают позже визита: собеседование засчитывается в назначенное время; раньше него — сейчас.
+        from datetime import datetime as dt
+        now = dt(2026, 12, 4, 15, 0)
+        self.assertEqual(rules.interview_moment(dt(2026, 12, 3, 11, 0), now), dt(2026, 12, 3, 11, 0))
+        self.assertEqual(rules.interview_moment(dt(2026, 12, 4, 15, 0), now), now)
+        self.assertEqual(rules.interview_moment(dt(2026, 12, 5, 10, 0), now), now)
+        self.assertEqual(rules.interview_moment(None, now), now)
+        self.assertEqual(rules.CONTACT_SUBSTAGES, ('dial', 'whatsapp'))
+        self.assertEqual(rules.TOUCH_MARKS, {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer'})
+        self.assertEqual(rules.INTERVIEW_LABELS, {'office': 'Собеседование в офисе', 'online': 'Собеседование онлайн'})
 
     def test_ten_days_is_a_category_next_to_seven(self):
         # «Отработал 10 дней» (SZOV-10) — категория тренера, а не этап: колонка доски и строка воронки сразу за
         # «Отработал 7 дней», карточка же остаётся в «7 днях» — поэтому в этапах и переходах её нет.
         self.assertNotIn('hired_10', rules.STAGE_CODES)
         self.assertEqual([code for code, _ in rules.BOARD_COLUMNS],
-                         ['contacts', 'responses', 'in_work', 'invited_office', 'invited_training', 'refused', 'on_training',
-                          'on_line', 'dropped', 'hired', 'hired_10', 'no_response'])
+                         ['contacts', 'responses', 'in_work', 'invited_office', 'online_interview', 'invited_training',
+                          'refused', 'on_training', 'on_line', 'dropped', 'hired', 'hired_10', 'no_response'])
         self.assertEqual(dict(rules.BOARD_COLUMNS)['hired_10'], 'Отработал 10 дней')
         self.assertEqual(rules.FUNNEL_STAGES[-2:], ('hired', 'hired_10'))
         self.assertEqual(rules.FUNNEL_LABELS['hired_10'], 'Отработал 10 дней')
@@ -103,6 +126,7 @@ class StageTests(unittest.TestCase):
     def test_substages_of_tz_4_1(self):
         self.assertEqual([c for c, _ in rules.SUBSTAGES['in_work']], ['dial', 'no_answer', 'whatsapp'])
         self.assertEqual([c for c, _ in rules.SUBSTAGES['invited_office']], ['expected', 'came', 'no_show'])
+        self.assertEqual(rules.SUBSTAGES['online_interview'], (('expected', 'Ожидается'), ('done', 'Проведено')))
         self.assertEqual([c for c, _ in rules.SUBSTAGES['refused']], ['ours', 'candidate'])
         self.assertEqual([c for c, _ in rules.SUBSTAGES['dropped']], ['self', 'we'])
         self.assertTrue(rules.substage_allowed('in_work', None))
@@ -110,8 +134,24 @@ class StageTests(unittest.TestCase):
         self.assertFalse(rules.substage_allowed('in_work', 'came'))
 
     def test_targets_follow_tz_4_2(self):
-        self.assertEqual(rules.TARGETS_FROM['in_work'], ['invited_office', 'invited_training', 'refused'])
-        self.assertEqual(rules.TARGETS_FROM['invited_office'], ['invited_training', 'refused'])
+        # Схема владельца 04.12.2026: после дозвона — офис или собеседование онлайн; в группу — только после них.
+        self.assertEqual(rules.TARGETS_FROM['in_work'], ['invited_office', 'online_interview', 'refused'])
+        self.assertEqual(rules.TARGETS_FROM['invited_office'], ['invited_training', 'refused', 'no_response'])
+        self.assertEqual(rules.TARGETS_FROM['online_interview'], ['invited_training', 'refused'])
+        self.assertEqual(rules.FUNNEL_STAGES, ('in_work', 'dialed', 'invited_office', 'online_interview', 'invited_training',
+                                               'on_training', 'on_line', 'hired', 'hired_10'))
+        # Офис и онлайн — два пути из одной точки: оба считаются от дозвона, обучение — от прошедших любой из них.
+        counts = {'dialed': 10, 'invited_office': 4, 'online_interview': 5, 'invited_any': 8, 'invited_training': 6}
+        self.assertEqual(rules.funnel_previous_count('invited_office', 10, counts), 10)
+        self.assertEqual(rules.funnel_previous_count('online_interview', 4, counts), 10)
+        self.assertEqual(rules.funnel_previous_count('invited_training', 5, counts), 8)
+        self.assertEqual(rules.funnel_previous_count('on_training', 6, counts), 6)
+        # «Отказ» — с каждого этапа до обучения, на обучении и на линии — «Отсев» (владелец 04.12.2026: «Отказ должен
+        # быть доступной кнопкой на каждом этапе воронки»).
+        for stage in ('in_work', 'invited_office', 'online_interview', 'invited_training', 'no_response'):
+            self.assertIn('refused', rules.TARGETS_FROM[stage], stage)
+        for stage in ('on_training', 'on_line'):
+            self.assertIn('dropped', rules.TARGETS_FROM[stage], stage)
         self.assertEqual(rules.TARGETS_FROM['on_line'], ['dropped'])   # «Отработал 7 дней» — сам, по сменам
         self.assertEqual(rules.TARGETS_FROM['refused'], ['in_work'])
         self.assertNotIn('hired', rules.TARGETS_FROM)
@@ -165,7 +205,11 @@ class StageTests(unittest.TestCase):
         from datetime import date
         from hiring import routes
         today = date(2026, 11, 24)
-        self.assertEqual(rules.DATED_STAGES, ('invited_office', 'invited_training'))
+        self.assertEqual(rules.DATED_STAGES, ('invited_office', 'online_interview', 'invited_training'))
+        # «Собеседование онлайн» — по дням своего времени; время ещё не назначили — без даты.
+        self.assertEqual(rules.board_day({'stage': 'online_interview', 'online_at': datetime(2026, 11, 26, 15, 0),
+                                          'office_visit_at': datetime(2026, 11, 20, 10, 0)}), date(2026, 11, 26))
+        self.assertIsNone(rules.board_day({'stage': 'online_interview', 'online_at': None}))
         self.assertEqual(rules.board_day({'stage': 'invited_office', 'office_visit_at': datetime(2026, 11, 25, 14, 0)}),
                          date(2026, 11, 25))
         self.assertEqual(rules.board_day({'stage': 'invited_training', 'group_start_date': date(2026, 11, 30),
@@ -204,9 +248,20 @@ class StageTests(unittest.TestCase):
                          'Обучение перенесено: 23.11 → 25.11 · Другое\nСессия')
         self.assertEqual(rules.reschedule_text('invited_office', None, datetime(2026, 11, 27, 9, 0), 'study'),
                          'Визит перенесён: — → 27.11 09:00 · Учёба')
+        # Собеседованию онлайн время назначают и позже приглашения — это не перенос, причины нет.
+        self.assertEqual(rules.reschedule_text('online_interview', None, datetime(2026, 12, 5, 15, 0), None),
+                         'Собеседование онлайн назначено: 05.12 15:00')
+        self.assertEqual(rules.reschedule_text('online_interview', datetime(2026, 12, 5, 15, 0), datetime(2026, 12, 6, 11, 30), 'plans'),
+                         'Собеседование онлайн перенесено: 05.12 15:00 → 06.12 11:30 · Поменялись планы')
         # Подписи ленты на экране — те же коды причин, что у сервера (экран берёт их из меты раздела).
         meta = (ROOT / 'src' / 'components' / 'hiring' / 'hiringMeta.js').read_text(encoding='utf-8')
-        self.assertIn("export const SYSTEM_TOUCH_LABELS = { %s: 'Перенос даты' };" % rules.TOUCH_RESCHEDULED, meta)
+        block = re.search(r'export const SYSTEM_TOUCH_LABELS = \{(.*?)\n\};', meta, re.S).group(1)
+        self.assertIn("%s: 'Перенос даты'," % rules.TOUCH_RESCHEDULED, block)
+        # Цепочка кнопок (схема владельца 04.12.2026): у отметок статуса связи, «Пришел», «Не пришел» и итога в ленте —
+        # свои подписи; коды — те же, что пишет сервер.
+        labelled = set(re.findall(r'(\w+): \'', block))
+        self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
+                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -349,7 +404,10 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn(': dated ? column.days.map(dayGroup) :', self.board)
         self.assertIn('{past && !isPastDay(column.days[index - 1]?.day, today) && (', self.board)
         self.assertIn('Прошедшие дни', self.board)
-        self.assertIn("visit: column.stage === 'invited_office' ? visitTime(card) : ''", self.board)
+        # В дне на карточке — встреча: «визит 10:00» в офисе, «онлайн 15:00» у собеседования онлайн (meetingLine).
+        self.assertIn('{cards.map((card) => tile(card, { inGroup: true, visit: meetingLine(card) }))}', self.board)
+        self.assertIn("const DAY_ARG = { invited_office: 'office', online_interview: 'online', invited_training: 'training' };",
+                      self.meta)
         # «Показаны N из M» — только у колонок без групп: у дней свёрнутые группы — не «недогрузка».
         self.assertIn('{!grouped && !dated && column.total > column.cards.length && (', self.board)
 
@@ -357,7 +415,11 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         """Владелец 24.11.2026: дату визита и обучения переносят с причиной — кнопкой в карточке и значком на карточке доски
         (она открывается сразу с окном переноса); правка карточки дату визита больше не меняет."""
         self.assertIn("await api.post(`/cards/${card.id}/reschedule`, body);", self.sheet)
-        self.assertIn('const problem = rescheduleProblem(form, office, reasons, current);', self.sheet)
+        self.assertIn('const kind = rescheduleKind(card);', self.sheet)
+        self.assertIn('const problem = rescheduleProblem(form, kind, reasons);', self.sheet)
+        self.assertIn('const body = rescheduleBody(form, kind);', self.sheet)
+        # Назначить время собеседованию онлайн — ещё не перенос: причины в окне нет.
+        self.assertIn('{!kind.first && (', self.sheet)
         self.assertIn('{reschedulable && (\n                                            <button type="button" onClick={() => setRescheduling(true)}',
                       self.sheet)
         self.assertIn('<RescheduleDialog open={rescheduling}', self.sheet)
@@ -374,6 +436,44 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('const loadedHere = Boolean(data?.card) && Number(data.card.id) === Number(cardId);', self.sheet)
         self.assertIn('if (!initialReschedule || !loadedHere) return;', self.sheet)
         self.assertIn('if (initialCall && loadedHere) { onCallConsumed?.(); startCall(); }', self.sheet)
+
+    def test_card_flow_wiring(self):
+        """Схема владельца 04.12.2026 («в карточках построить правильную последовательность нажиманий кнопок»): шаг карточки
+        — по cardFlow (кнопки и их порядок проверяет tests/hiring_meta.test.mjs), только у сервера с цепочкой (meta.flow);
+        у прежнего сервера — прежние кнопки. Статус связи и «Пришел» — PUT /substage, итог — POST /interview, «Не пришел» —
+        с подтверждением."""
+        from hiring import routes
+        self.assertIn('export const FLOW_VERSION = %d;' % routes.FLOW_VERSION, self.meta)
+        self.assertIn('const flow = card && flowReady(boot) ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo }) : null;',
+                      self.sheet)
+        self.assertIn('{flow && (\n                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}',
+                      self.sheet)
+        self.assertIn('{!flow && (targets.length > 0 || reschedulable) && (', self.sheet)
+        self.assertIn('{!flow && substages.length > 0 && isOwnerOrLead && !card.is_closed && (', self.sheet)
+        self.assertIn("if (act === 'came') return setSubstage('came');", self.sheet)
+        self.assertIn("if (act === 'undo_came') return setSubstage('expected');", self.sheet)
+        self.assertIn("if (act === 'no_show') return setMove('no_response');", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/interview`, { result: text });", self.sheet)
+        self.assertIn("<ConfirmDialog open={move === 'no_response'}", self.sheet)
+        self.assertIn("<MoveDialog open={Boolean(move) && move !== 'no_response'}", self.sheet)
+        self.assertIn("await api.post(`/cards/${card.id}/move`, { target: 'no_response', flow: FLOW_VERSION });", self.sheet)
+        # Переходы шлют отметку flow: страницу, открытую до выкладки цепочки, сервер просит обновить.
+        self.assertIn('const payload = { target, flow: FLOW_VERSION };', self.sheet)
+        self.assertIn("if exc.code == 'HIRING_NEED_RESULT' and not body.get('flow'):",
+                      (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
+        # «Отказ» («Отсев») — справа на каждом шаге; время собеседования онлайн в окне перехода — необязательное.
+        self.assertIn('<button type="button" className={`${FLOW_CLOSE_BTN} ml-auto`} onClick={() => onMove(flow.closing)}>', self.sheet)
+        self.assertIn("if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;",
+                      self.sheet)
+        # Коды те же, что у сервера: этапы, статусы связи, срок молчания — из меты.
+        self.assertIn("export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];", self.meta)
+        self.assertEqual(tuple(re.findall(r"\{ value: '(\w+)', label:", self.meta[self.meta.index('export const CONTACT_STATUSES'):][:400])),
+                         ('dial', 'whatsapp', 'no_answer'))
+        self.assertEqual(set(rules.CONTACT_SUBSTAGES), {'dial', 'whatsapp'})
+        self.assertIn("flowHeadline(card, flow, { noResponseHours: meta?.no_response_hours })", self.sheet)
+        # Рабочий стол: собеседования онлайн сегодняшнего дня — своей группой задач.
+        desk = (ROOT / 'src' / 'components' / 'hiring' / 'DeskTab.jsx').read_text(encoding='utf-8')
+        self.assertIn("{ key: 'online', label: 'Собеседования онлайн сегодня', icon: Video },", desk)
 
     def test_chat_handled_button_under_last_candidate_message(self):
         """Владелец 20.11.2026: «Ответ не нужен» — снизу под последним сообщением кандидата, как в «Чатах ОП», а не в
@@ -462,8 +562,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
 
 
 class TransitionTests(unittest.TestCase):
-    def check(self, card, target, kinds, has_touch=True, payload=None):
-        return rules.check_transition(card, target, set(kinds), has_touch=has_touch, payload=payload or {})
+    def check(self, card, target, kinds, payload=None):
+        return rules.check_transition(card, target, set(kinds), payload=payload or {})
 
     def test_take_requires_free_card(self):
         rule = self.check({'stage': 'contacts', 'recruiter_id': None}, 'in_work', ['recruiter'])
@@ -472,44 +572,90 @@ class TransitionTests(unittest.TestCase):
             self.check({'stage': 'contacts', 'recruiter_id': 5}, 'in_work', ['recruiter'])
         self.assertEqual(caught.exception.code, 'HIRING_ALREADY_TAKEN')
 
-    def test_in_work_needs_a_touch_and_fields(self):
-        card = {'stage': 'in_work', 'recruiter_id': 7}
-        with self.assertRaises(rules.TransitionError) as caught:
-            self.check(card, 'invited_office', ['owner'], has_touch=False)
-        self.assertEqual(caught.exception.code, 'HIRING_NO_TOUCH')
-        with self.assertRaises(rules.TransitionError) as caught:
-            self.check(card, 'invited_office', ['owner'])
-        self.assertEqual(caught.exception.code, 'HIRING_NEED_OFFICE_DATE')
-        self.check(card, 'invited_office', ['owner'], payload={'office_visit_at': '2026-11-01T10:00'})
-        with self.assertRaises(rules.TransitionError) as caught:
-            self.check(card, 'refused', ['owner'], payload={'initiator': 'ours'})
-        self.assertEqual(caught.exception.code, 'HIRING_NEED_REASON')
-
-    def test_refusal_needs_no_touch_but_still_a_reason(self):
-        """Владелец 24.11.2026: отказ — без обязательного звонка или WhatsApp перед ним, причины обязательны."""
-        card = {'stage': 'in_work', 'recruiter_id': 7}
-        self.check(card, 'refused', ['owner'], has_touch=False, payload={'initiator': 'candidate', 'reason_id': 3})
-        with self.assertRaises(rules.TransitionError) as caught:
-            self.check(card, 'refused', ['owner'], has_touch=False, payload={'reason_id': 3})
-        self.assertEqual(caught.exception.code, 'HIRING_NEED_INITIATOR')
-        with self.assertRaises(rules.TransitionError) as caught:
-            self.check(card, 'refused', ['owner'], has_touch=False, payload={'initiator': 'ours'})
-        self.assertEqual(caught.exception.code, 'HIRING_NEED_REASON')
-        # Приглашения связь по-прежнему требуют.
-        for target, payload in (('invited_office', {'office_visit_at': '2026-11-01T10:00'}), ('invited_training', {'group_id': 1})):
+    def test_in_work_needs_contact_and_fields(self):
+        """Схема владельца 04.12.2026: дальше «В работе» — после «Дозвона» или «Переписки в WhatsApp»; путей два — офис
+        и собеседование онлайн; время онлайн-собеседования необязательно; прямо в группу из «В работе» не приглашают."""
+        office = {'office_visit_at': '2026-11-01T10:00'}
+        for substage in (None, 'no_answer'):
+            for target, payload in (('invited_office', office), ('online_interview', {})):
+                with self.assertRaises(rules.TransitionError) as caught:
+                    self.check({'stage': 'in_work', 'recruiter_id': 7, 'substage': substage}, target, ['owner'], payload=payload)
+                self.assertEqual(caught.exception.code, 'HIRING_NO_CONTACT', (substage, target))
+        for substage in ('dial', 'whatsapp'):
+            card = {'stage': 'in_work', 'recruiter_id': 7, 'substage': substage}
             with self.assertRaises(rules.TransitionError) as caught:
-                self.check(card, target, ['owner'], has_touch=False, payload=payload)
-            self.assertEqual(caught.exception.code, 'HIRING_NO_TOUCH')
-        self.assertEqual([pair for pair, rule in rules.TRANSITIONS.items() if pair[1] == 'refused' and rule.get('needs_touch')], [])
+                self.check(card, 'invited_office', ['owner'])
+            self.assertEqual(caught.exception.code, 'HIRING_NEED_OFFICE_DATE')
+            self.check(card, 'invited_office', ['owner'], payload=office)
+            self.check(card, 'online_interview', ['owner'])                       # время — сразу или позже
+            self.check(card, 'online_interview', ['lead'], payload={'online_at': '2026-11-02T15:00'})
+            with self.assertRaises(rules.TransitionError) as caught:
+                self.check(card, 'invited_training', ['owner'], payload={'group_id': 1})
+            self.assertEqual(caught.exception.code, 'HIRING_BAD_TRANSITION')
+            with self.assertRaises(rules.TransitionError) as caught:
+                self.check(card, 'refused', ['owner'], payload={'initiator': 'ours'})
+            self.assertEqual(caught.exception.code, 'HIRING_NEED_REASON')
+        with self.assertRaises(rules.TransitionError) as caught:                 # тренер и чужой рекрутер не приглашают
+            self.check({'stage': 'in_work', 'substage': 'dial'}, 'online_interview', ['trainer', 'recruiter'])
+        self.assertEqual(caught.exception.code, 'HIRING_FORBIDDEN')
 
-    def test_office_to_training_only_when_came(self):
+    def test_refusal_needs_no_contact_but_still_a_reason(self):
+        """Владелец 24.11.2026: отказ — без обязательного звонка или WhatsApp перед ним, причины обязательны; 04.12.2026:
+        «Отказ должен быть доступной кнопкой на каждом этапе воронки»."""
+        for card in ({'stage': 'in_work', 'recruiter_id': 7}, {'stage': 'in_work', 'substage': 'no_answer'},
+                     {'stage': 'invited_office', 'substage': 'expected'}, {'stage': 'invited_office', 'substage': 'came'},
+                     {'stage': 'online_interview', 'substage': 'expected'},
+                     {'stage': 'online_interview', 'substage': 'done', 'interview_result': 'не подошёл'},
+                     {'stage': 'invited_training'}, {'stage': 'no_response'}):
+            self.check(card, 'refused', ['owner'], payload={'initiator': 'candidate', 'reason_id': 3})
+            with self.assertRaises(rules.TransitionError) as caught:
+                self.check(card, 'refused', ['owner'], payload={'reason_id': 3})
+            self.assertEqual(caught.exception.code, 'HIRING_NEED_INITIATOR', card)
+            with self.assertRaises(rules.TransitionError) as caught:
+                self.check(card, 'refused', ['owner'], payload={'initiator': 'ours'})
+            self.assertEqual(caught.exception.code, 'HIRING_NEED_REASON', card)
+        self.assertEqual([pair for pair, rule in rules.TRANSITIONS.items() if pair[1] == 'refused' and rule.get('contact')], [])
+
+    def test_training_only_after_interview_with_a_result(self):
+        """«Пришел» → «Написать итог» → «Приглашен на обучение»; собеседование онлайн — итог → обучение."""
         card = {'stage': 'invited_office', 'recruiter_id': 7, 'substage': 'no_show'}
         with self.assertRaises(rules.TransitionError) as caught:
             self.check(card, 'invited_training', ['owner'], payload={'group_id': 1})
         self.assertEqual(caught.exception.code, 'HIRING_NOT_CAME')
-        self.check(dict(card, substage='came'), 'invited_training', ['owner'], payload={'group_id': 1})
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check(dict(card, substage='came'), 'invited_training', ['owner'], payload={'group_id': 1})
+        self.assertEqual(caught.exception.code, 'HIRING_NEED_RESULT')
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check(dict(card, substage='came', interview_result='   '), 'invited_training', ['owner'], payload={'group_id': 1})
+        self.assertEqual(caught.exception.code, 'HIRING_NEED_RESULT')
+        came = dict(card, substage='came', interview_result='Подходит')
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check(came, 'invited_training', ['owner'])
+        self.assertEqual(caught.exception.code, 'HIRING_NEED_GROUP')
+        self.check(came, 'invited_training', ['owner'], payload={'group_id': 1})
+        online = {'stage': 'online_interview', 'substage': 'expected'}
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check(online, 'invited_training', ['owner'], payload={'group_id': 1})
+        self.assertEqual(caught.exception.code, 'HIRING_NEED_RESULT')
+        self.assertIn('онлайн', caught.exception.message)
+        self.check(dict(online, substage='done', interview_result='Берём'), 'invited_training', ['lead'], payload={'group_id': 1})
         # Не пришёл — отказ с причиной можно оформить из любого подстатуса.
         self.check(card, 'refused', ['owner'], payload={'initiator': 'candidate', 'reason_id': 3})
+
+    def test_no_show_goes_to_no_response(self):
+        """«Не пришел» — в «Не отвечает звонок/чат» (схема владельца 04.12.2026); пришедшего туда не отправить."""
+        for substage in ('expected', 'no_show', None):
+            self.check({'stage': 'invited_office', 'substage': substage}, 'no_response', ['owner'])
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check({'stage': 'invited_office', 'substage': 'came'}, 'no_response', ['owner'])
+        self.assertEqual(caught.exception.code, 'HIRING_ALREADY_CAME')
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check({'stage': 'invited_office', 'substage': 'expected'}, 'no_response', ['trainer', 'dept_head'])
+        self.assertEqual(caught.exception.code, 'HIRING_FORBIDDEN')
+        for stage in ('in_work', 'online_interview', 'invited_training'):
+            with self.assertRaises(rules.TransitionError) as caught:
+                self.check({'stage': stage, 'substage': 'dial'}, 'no_response', ['owner', 'lead'])
+            self.assertEqual(caught.exception.code, 'HIRING_BAD_TRANSITION', stage)
 
     def test_who_may_do_what(self):
         # «Отработал 7 дней» не переход ни для кого — ни для руководителя отдела с семью сменами (SZOV-10).
@@ -545,7 +691,8 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(rules.seats_free(10, None), 10)
         self.assertIsNone(rules.seats_free(None, 4))    # группа до 18.11.2026: вместимость не задана
         # До приглашения на обучение карточка — работа рекрутера: тренер её не видит, даже если она помнит группу.
-        self.assertEqual(rules.TRAINER_HIDDEN_STAGES, ('contacts', 'responses', 'in_work', 'invited_office', 'no_response'))
+        self.assertEqual(rules.TRAINER_HIDDEN_STAGES, ('contacts', 'responses', 'in_work', 'invited_office', 'online_interview',
+                                                       'no_response'))
         self.assertFalse(set(rules.TRAINER_HIDDEN_STAGES) & set(rules.SEAT_STAGES))
 
     def test_parse_capacity(self):

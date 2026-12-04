@@ -87,6 +87,11 @@ class Day:
         self.clock(moment)
         self.service.set_substage(ctx_of(self.world, user), self.cards[name], substage)
 
+    def result(self, name, user, moment, text='Подходит'):
+        """Итог собеседования — в офисе (после «Пришел») или онлайн."""
+        self.clock(moment)
+        self.service.interview_result(ctx_of(self.world, user), self.cards[name], {'result': text})
+
     def wa_inbound(self, name, moment):
         """Кандидат написал на номер WhatsApp найма (чат привязан к карточке)."""
         card_id = self.cards[name]
@@ -129,7 +134,7 @@ def day(world):
     group_id = world['group_id']
     ours, candidate = reason_id(world, 'refusal_ours'), reason_id(world, 'refusal_candidate')
 
-    # За четыре дня до D: «Таргет» руками у второго рекрутера, звонок без ответа, через 72 часа — в «Не отвечает».
+    # За четыре дня до D: «Таргет» руками у второго рекрутера, звонок без ответа, спустя срок молчания — в «Не отвечает».
     s.add('L', REC2, '8 705 100 00 20', 'target', at(-4, 9))
     s.take('L', REC2, at(-4, 9, 1))
     s.touch('L', REC2, at(-4, 9, 5), 'call', 'no_answer')
@@ -175,11 +180,14 @@ def day(world):
     s.add('H', REC1, '8 705 200 00 07', 'hh', at(0, 9, 50))
     s.take('H', REC1, at(0, 9, 51))
     s.touch('H', REC1, at(0, 9, 52), 'call', 'dial')
-    s.move('H', REC1, at(0, 9, 53), 'invited_training', group_id=group_id)
+    s.move('H', REC1, at(0, 9, 53), 'online_interview')                       # собеседование онлайн, время не назначали
+    s.result('H', REC1, at(0, 9, 53, 30), 'Прошёл онлайн')                    # → проведено сегодня
+    s.move('H', REC1, at(0, 9, 54), 'invited_training', group_id=group_id)
     s.touch('A', REC1, at(0, 10), 'call', 'dial')                             # вчерашний недозвон дозвонились → в работе
     s.touch('I', REC1, at(0, 10, 5), 'whatsapp', body='ждём вас в 12:00')       # напоминание приглашённому — не обработка
     s.substage('I', REC1, at(0, 12, 10), 'came')                              # пришёл на собеседование
     s.substage('J', REC1, at(0, 11, 10), 'came')
+    s.result('J', REC1, at(0, 11, 15))
     s.move('J', REC1, at(0, 11, 20), 'invited_training', group_id=group_id)   # после собеседования — на обучение
     s.intake('K', '8 705 200 00 08', 'target', at(0, 10, 15))
     s.take('K', REC2, at(0, 10, 20))
@@ -229,11 +237,16 @@ def test_team_day_by_channels_adds_up(world, day):
     assert row(data, 'refused_candidate') == {'hh': 0, 'target': 0, 'whatsapp': 0, 'manual': 1, 'all': 1}
     assert row(data, 'no_answer') == {'hh': 0, 'target': 1, 'whatsapp': 1, 'manual': 0, 'all': 2}
     assert row(data, 'in_work') == {'hh': 2, 'target': 0, 'whatsapp': 1, 'manual': 1, 'all': 4}
-    parts = [item for item in data['rows'] if item['part']]
+    parts = [item for item in data['rows'] if item['of'] == 'done']
     assert [item['key'] for item in parts] == list(day_report.BUCKETS)
     for code in ('hh', 'target', 'whatsapp', 'manual', 'all'):
         assert sum(item['cells'][code] for item in parts) == row(data, 'done')[code]
-    assert row(data, 'interviews') == {'hh': 2, 'target': 0, 'whatsapp': 0, 'manual': 0, 'all': 2}
+    # «Провели собеседование» — офис и онлайн вместе (I и J пришли в офис, H прошёл онлайн), под строкой — разбивка.
+    assert row(data, 'interviews') == {'hh': 3, 'target': 0, 'whatsapp': 0, 'manual': 0, 'all': 3}
+    assert row(data, 'interviews_office') == {'hh': 2, 'target': 0, 'whatsapp': 0, 'manual': 0, 'all': 2}
+    assert row(data, 'interviews_online') == {'hh': 1, 'target': 0, 'whatsapp': 0, 'manual': 0, 'all': 1}
+    assert [(item['key'], item['part']) for item in data['rows'] if item['of'] == 'interviews'] == [
+        ('interviews_office', True), ('interviews_online', True)]
     assert data['title'] == '15 октября 2026, четверг' and data['day'] == '2026-10-15' and data['recruiter'] is None
     assert not data['is_today']
 
@@ -247,11 +260,17 @@ def test_people_and_efficiency(world, day):
     # Звонки: три отметки с исходом (B, H, A — дозвон) и три исходящих из телефонии (90 с, 30 с, без ответа).
     assert (first['calls'], first['talked'], first['talk_sec'], first['avg_talk_sec']) == (6, 5, 120, 60)
     assert first['whatsapp'] == 2                                       # C и напоминание I
+    # Проведённые собеседования — тому, кому засчитаны: два в офисе и одно онлайн.
+    assert (first['interviews'], first['interviews_office'], first['interviews_online']) == (3, 2, 1)
+    assert [column['key'] for column in data['efficiency_columns'] if column['cards']] == [
+        'interviews', 'interviews_office', 'interviews_online']
     second = person(data, REC2)
     assert (second['done'], second['no_answer'], second['in_work'], second['refused_ours']) == (5, 2, 2, 1)
     # E1, E2, L — без ответа, F и K — дозвон; занято из телефонии. Разговоров с длительностью нет — среднего тоже.
     assert (second['calls'], second['talked'], second['talk_sec'], second['avg_talk_sec'], second['whatsapp']) == (6, 2, None, None, 0)
+    assert (second['interviews'], second['interviews_office'], second['interviews_online']) == (0, 0, 0)
     totals = data['totals']
+    assert (totals['interviews'], totals['interviews_office'], totals['interviews_online']) == (3, 2, 1)
     assert (totals['done'], totals['calls'], totals['talked'], totals['talk_sec'], totals['avg_talk_sec']) == (11, 12, 7, 120, 60)
     assert [note['body'] for note in data['notes']] == ['Помогала бухгалтерии с собеседованием']
     assert data['notes'][0]['mine'] is True and data['notes'][0]['name'] == 'Первый Рекрутер'
@@ -264,7 +283,7 @@ def test_single_recruiter_report(world, day):
     # Пул общий: hh, «Таргет», WhatsApp — все; «Вручную» — только внесённые им (Kaspi второго рекрутера — нет).
     assert row(data, 'arrived') == {'hh': 4, 'target': 2, 'whatsapp': 2, 'manual': 1, 'all': 9}
     assert row(data, 'done') == {'hh': 3, 'target': 1, 'whatsapp': 0, 'manual': 2, 'all': 6}
-    assert row(data, 'interviews')['all'] == 2
+    assert row(data, 'interviews')['all'] == 3 and row(data, 'interviews_online')['all'] == 1
     assert [item['id'] for item in data['people']] == [REC1]
     assert data['totals']['calls'] == 6 and data['totals']['whatsapp'] == 2
     other = report(world, recruiter_id=REC2)
@@ -303,10 +322,10 @@ def test_period_adds_days_and_counts_a_card_once(world, day):
     # «Из них» — на конец периода: I (вчера) и C — на собеседовании, A сегодня дозвонились — в работе.
     assert row(data, 'office') == {'hh': 1, 'target': 1, 'whatsapp': 0, 'manual': 0, 'all': 2}
     assert (row(data, 'training')['all'], row(data, 'no_answer')['all'], row(data, 'in_work')['all']) == (2, 2, 4)
-    parts = [item for item in data['rows'] if item['part']]
+    parts = [item for item in data['rows'] if item['of'] == 'done']
     for code in ('hh', 'target', 'whatsapp', 'manual', 'all'):
         assert sum(item['cells'][code] for item in parts) == row(data, 'done')[code]
-    assert row(data, 'interviews')['all'] == 2
+    assert row(data, 'interviews')['all'] == 3
     # По рекрутерам — карточки за все дни, звонки — суммой (вчера у первого три отметки звонка, две — дозвон).
     assert (person(data, REC1)['done'], person(data, REC2)['done']) == (7, 5)
     assert (person(data, REC1)['calls'], person(data, REC1)['talked'], person(data, REC1)['talk_sec']) == (9, 7, 120)
@@ -359,7 +378,11 @@ def test_cards_behind_a_number_and_excel(world, day):
     with world['db']._get_cursor() as cur:
         assert day_report.card_ids_for(cur, D, 'in_work:hh') == sorted([cards['B'], cards['P']])
         assert day_report.card_ids_for(cur, D, 'rec:%d:no_answer' % REC2) == sorted([cards['E1'], cards['L']])
-        assert day_report.card_ids_for(cur, D, 'interviews:all') == sorted([cards['I'], cards['J']])
+        assert day_report.card_ids_for(cur, D, 'interviews:all') == sorted([cards['H'], cards['I'], cards['J']])
+        assert day_report.card_ids_for(cur, D, 'interviews_office:all') == sorted([cards['I'], cards['J']])
+        assert day_report.card_ids_for(cur, D, 'interviews_online:hh') == [cards['H']]
+        assert day_report.card_ids_for(cur, D, 'rec:%d:interviews' % REC1) == sorted([cards['H'], cards['I'], cards['J']])
+        assert day_report.card_ids_for(cur, D, 'rec:%d:interviews_online' % REC1) == [cards['H']]
         assert day_report.card_ids_for(cur, D, 'done:manual', recruiter_id=REC1) == sorted([cards['A'], cards['G']])
         assert day_report.card_ids_for(cur, D, 'nope:all') == []
     from openpyxl import load_workbook
@@ -368,9 +391,62 @@ def test_cards_behind_a_number_and_excel(world, day):
     assert values[0] == ['Воронка найма · отчёт за 15 октября 2026, четверг · Все рекрутеры']
     assert ['Отработано', 4, 2, 2, 3, 11] in values
     assert ['   Недозвон', 0, 1, 1, 0, 2] in values
-    assert ['Первый Рекрутер', 6, 5, '1:00', '2:00', 2] in values      # звонки, разговоры, среднее, всего, WhatsApp
-    assert ['Второй Рекрутер', 6, 2, '—', '—', 0] in values
+    # Звонки, разговоры, среднее, всего, WhatsApp, собеседований — всего, в офисе, онлайн.
+    assert ['Первый Рекрутер', 6, 5, '1:00', '2:00', 2, 3, 2, 1] in values
+    assert ['Второй Рекрутер', 6, 2, '—', '—', 0, 0, 0, 0] in values
+    assert ['Провели собеседование', 3, 0, 0, 0, 3] in values and ['   в офисе', 2, 0, 0, 0, 2] in values
+    assert ['   онлайн', 1, 0, 0, 0, 1] in values
     assert ['Первый Рекрутер', 'Помогала бухгалтерии с собеседованием'] in values
+
+
+def test_interview_counts_on_its_day_and_survives_refusal(world):
+    """«Провели собеседование» считается по состоявшейся встрече, а не по дате назначенного визита и нынешнему подстатусу
+    (владелец 04.12.2026: «цифры в отчетах о проведенных собеседованиях чуть не корректные»): кандидат, которому после
+    собеседования отказали, остаётся в счёте; день — когда встреча прошла; засчитано рекрутеру, который её провёл, даже
+    если карточку потом передали; снятый «Пришел» и «Не пришел» — не собеседование."""
+    s = Day(world)
+    ours = reason_id(world, 'refusal_ours')
+
+    def invited(name, phone, source, taken, visit):
+        s.add(name, REC1, phone, source, taken)
+        s.take(name, REC1, taken + timedelta(minutes=1))
+        s.touch(name, REC1, taken + timedelta(minutes=2), 'call', 'dial')
+        s.move(name, REC1, taken + timedelta(minutes=3), 'invited_office', office_visit_at=visit.isoformat())
+
+    # V: визит вчера в 11:00; «Пришел» рекрутер отметил сегодня утром и сразу отказал — собеседование вчерашнее.
+    invited('V', '8 705 400 00 01', 'hh', at(-2, 10), at(-1, 11))
+    s.substage('V', REC1, at(0, 9), 'came')
+    s.move('V', REC1, at(0, 9, 5), 'refused', initiator='ours', reason_id=ours)
+    # W: визит назначен на завтра, пришёл сегодня — собеседование сегодняшнее; потом карточку передали второму рекрутеру.
+    invited('W', '8 705 400 00 02', 'target', at(-1, 10), at(1, 10))
+    s.substage('W', REC1, at(0, 15), 'came')
+    s.result('W', REC1, at(0, 15, 40), 'Берём')
+    s.clock(at(0, 16))
+    s.service.reassign(ctx_of(world, LEAD_GRANT), s.cards['W'], REC2, 'отпуск')
+    # X: «Пришел» по ошибке — снят; Y: не пришёл — в «Не отвечает звонок/чат».
+    invited('X', '8 705 400 00 03', 'hh', at(-1, 12), at(0, 12))
+    s.substage('X', REC1, at(0, 12, 5), 'came')
+    s.substage('X', REC1, at(0, 12, 6), 'expected')
+    invited('Y', '8 705 400 00 04', 'hh', at(-1, 13), at(0, 13))
+    s.move('Y', REC1, at(0, 14), 'no_response')
+
+    yesterday = report(world, D - timedelta(days=1))
+    assert row(yesterday, 'interviews') == {'hh': 1, 'target': 0, 'whatsapp': 0, 'manual': 0, 'all': 1}
+    assert row(yesterday, 'interviews_office')['all'] == 1 and row(yesterday, 'interviews_online')['all'] == 0
+    today = report(world)
+    assert row(today, 'interviews') == {'hh': 0, 'target': 1, 'whatsapp': 0, 'manual': 0, 'all': 1}
+    # Засчитано тому, кто провёл: первому рекрутеру, хотя карточка теперь у второго.
+    assert person(today, REC1)['interviews'] == 1
+    assert all(item['interviews'] == 0 for item in today['people'] if item['id'] != REC1)
+    assert row(report(world, recruiter_id=REC1), 'interviews')['all'] == 1
+    assert row(report(world, recruiter_id=REC2), 'interviews')['all'] == 0
+    with world['db']._get_cursor() as cur:
+        assert day_report.card_ids_for(cur, D - timedelta(days=1), 'interviews:all') == [s.cards['V']]
+        assert day_report.card_ids_for(cur, D, 'rec:%d:interviews_office' % REC1) == [s.cards['W']]
+    # За оба дня — два собеседования; «Не пришел» сегодня — не «Отработано» (карточку сегодня не обрабатывали).
+    with world['db']._get_cursor() as cur:
+        both = day_report.build(cur, D - timedelta(days=1), day_to=D, today=D + timedelta(days=1))
+    assert row(both, 'interviews')['all'] == 2 and both['totals']['interviews'] == 2
 
 
 def test_new_cycle_forgets_old_no_answer_and_linked_call_counts_once(world):

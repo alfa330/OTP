@@ -40,6 +40,13 @@ def _forbidden(message='Это действие вам не доступно'):
 
 READ_ONLY_MESSAGE = 'Карточка открыта вам только для чтения'
 
+# Карточка уходит в пул или начинает новый круг: назначенные встречи (визит в офис, собеседование онлайн), отметка «Пришел» и
+# итог остаются прошлому кругу — в строках hiring_interviews и в ленте, а с самой карточки снимаются.
+_MEETING_RESET = {'office_visit_at': None, 'online_at': None, 'online_notified': None, 'interview_id': None,
+                  'interview_at': None, 'interview_result': None}
+# О начале собеседования онлайн напоминаем, пока оно «только что»: после простоя портала о вчерашнем уже не будим.
+ONLINE_DUE_WINDOW = timedelta(hours=6)
+
 
 def _parse_moment(value, field='дата'):
     """ISO-строка ('2026-10-30T14:00' / '2026-10-30 14:00' / '2026-10-30') → наивное время Алматы."""
@@ -268,9 +275,9 @@ class HiringService:
     def archive_silent(self, now=None):
         """Сторож «Не отвечает звонок/чат» (владелец 20.11.2026: «те, кто в работе, не отвечают ни на звонок, ни на
         ватсап в течение 72 часов, уходили в «Не отвечает звонок/чат». Это отдельный список, как архив. И сразу тех,
-        кто подходит, отправить туда»): 72 часа с первой попытки связаться без единого ответа — карточка уходит из
-        «В работе» и остаётся за рекрутером. Правило перепроверяется под блокировкой карточки: ответ, пришедший во время
-        прогона, её оставляет. Возвращает, сколько карточек ушло."""
+        кто подходит, отправить туда»; срок с 04.12.2026 — 48 часов, rules.NO_RESPONSE_HOURS): столько с первой попытки
+        связаться без единого ответа — карточка уходит из «В работе» и остаётся за рекрутером. Правило перепроверяется
+        под блокировкой карточки: ответ, пришедший во время прогона, её оставляет. Возвращает, сколько карточек ушло."""
         now = now or self._now()
         deadline = now - timedelta(hours=rules.NO_RESPONSE_HOURS)
         moved = 0
@@ -284,8 +291,9 @@ class HiringService:
                 queries.update_card(cursor, card_id, stage=rules.NO_RESPONSE, substage=None, updated_at=now)
                 queries.add_stage(cursor, card_id, rules.NO_RESPONSE, None, None, 'Система', now)
                 queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, 'no_response',
-                                  'Не отвечает на звонки и WhatsApp %d часа — в «%s»'
-                                  % (rules.NO_RESPONSE_HOURS, rules.STAGE_LABELS[rules.NO_RESPONSE]), None, 'Система', now)
+                                  'Не отвечает на звонки и WhatsApp %s — в «%s»'
+                                  % (rules.hours_text(rules.NO_RESPONSE_HOURS), rules.STAGE_LABELS[rules.NO_RESPONSE]),
+                                  None, 'Система', now)
                 moved += 1
         if moved:
             log.info('Воронка найма: в «%s» ушло карточек: %d', rules.STAGE_LABELS[rules.NO_RESPONSE], moved)
@@ -1994,6 +2002,13 @@ class HiringService:
             return queries.get_card(cursor, card_id)
 
     def set_substage(self, ctx, card_id, substage):
+        """Подстатус рукой рекрутера — кнопки цепочки карточки (схема владельца 04.12.2026).
+
+        «В работе»: «Дозвон», «Переписка в WhatsApp», «Недозвон / не ответил» — кандидату звонили или писали мимо
+        портала (со звонка с линии и из окна «Чаты» статус ставится сам). Отметка — строка ленты: «Недозвон» — попытка
+        связаться, с неё идёт срок до «Не отвечает звонок/чат»; «Дозвон» и «Переписка» — ответ кандидата.
+        «Приглашен в офис»: «Пришел» — собеседование состоялось (строка hiring_interviews, по ней отчёты считают
+        проведённые собеседования); любой другой подстатус снимает «Пришел», поставленный по ошибке."""
         now = self._now()
         with self._cursor() as cursor:
             card = self._load_visible(cursor, ctx, card_id, lock=True)
@@ -2001,7 +2016,84 @@ class HiringService:
                 raise _forbidden()
             if card['stage'] not in (rules.IN_WORK, rules.INVITED_OFFICE) or not rules.substage_allowed(card['stage'], substage):
                 raise HiringError('HIRING_BAD_SUBSTAGE', 'Такого подстатуса у этапа нет')
-            queries.update_card(cursor, card_id, substage=substage, updated_at=now)
+            if card['is_closed']:
+                raise HiringError('HIRING_CLOSED', 'Карточка завершена', 409)
+            if substage == card.get('substage'):
+                return card
+            fields = {'substage': substage, 'updated_at': now}
+            if card['stage'] == rules.IN_WORK:
+                if substage:
+                    queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_MARKS[substage],
+                                      'Отмечено: %s' % rules.SUBSTAGE_LABELS[rules.IN_WORK][substage],
+                                      ctx['user_id'], ctx['name'], now, meta={'substage': substage})
+                    fields['last_touch_at'] = now
+                    fields['no_answer_streak'] = int(card['no_answer_streak'] or 0) + 1 if substage == 'no_answer' else 0
+            elif substage == 'came':
+                fields.update(self._interview_held(cursor, ctx, card, rules.INTERVIEW_OFFICE, now))
+                queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_CAME, 'Пришёл на собеседование в офис',
+                                  ctx['user_id'], ctx['name'], now)
+            elif card.get('substage') == 'came':
+                fields.update(self._interview_undone(cursor, card))
+                queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_CAME_UNDONE, 'Отметка «Пришел» снята',
+                                  ctx['user_id'], ctx['name'], now)
+            queries.update_card(cursor, card_id, **fields)
+            return queries.get_card(cursor, card_id)
+
+    # ─── Собеседование в офисе и онлайн: «Пришел» и итог (схема владельца 04.12.2026) ─────
+    # Проведённое собеседование — строка hiring_interviews: когда прошло и за кем засчитано. По ней, а не по дате
+    # назначенного визита и нынешнему подстатусу, отчёты считают «Провели собеседование» — кандидат, которому после
+    # собеседования отказали, из счёта больше не выпадает. Итог — обязательный шаг перед приглашением на обучение.
+
+    @staticmethod
+    def _interview_held(cursor, ctx, card, kind, now, result=None):
+        """Собеседование в офисе (kind office) или собеседование онлайн (online) состоялось. Засчитывается закреплённому
+        рекрутеру (отметку мог поставить и руководитель); время — назначенное, если оно уже наступило, иначе сейчас
+        (rules.interview_moment). Возвращает поля карточки."""
+        planned = card.get('office_visit_at') if kind == rules.INTERVIEW_OFFICE else card.get('online_at')
+        held_at = rules.interview_moment(planned, now)
+        interview_id = queries.insert_interview(cursor, card['id'], kind, planned, held_at,
+                                                card.get('recruiter_id') or ctx['user_id'], ctx['user_id'], ctx['name'], now,
+                                                result=result)
+        return {'interview_id': interview_id, 'interview_at': held_at, 'interview_result': result}
+
+    @staticmethod
+    def _interview_undone(cursor, card):
+        """Отметку «Пришел» сняли: собеседования не было — его строка убирается, итог тоже."""
+        if card.get('interview_id'):
+            queries.delete_interview(cursor, card['interview_id'])
+        return {'interview_id': None, 'interview_at': None, 'interview_result': None}
+
+    def interview_result(self, ctx, card_id, payload):
+        """«Написать итог»: итог собеседования в офисе — после «Пришел»; итог собеседования онлайн — когда оно прошло (запись
+        итога и отмечает его проведённым). Без итога на обучение не пригласить. Итог можно поправить, пока карточка на
+        этом этапе; каждая запись — строкой в ленте."""
+        text = _text((payload or {}).get('result'), rules.INTERVIEW_RESULT_MAX)
+        if not text:
+            raise HiringError('HIRING_NEED_RESULT', 'Напишите итог')
+        now = self._now()
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id, lock=True)
+            if not self._is_owner_or_lead(ctx, card):
+                raise _forbidden('Итог пишет закреплённый рекрутер или руководитель')
+            if card['is_closed']:
+                raise HiringError('HIRING_CLOSED', 'Карточка завершена', 409)
+            if card['stage'] == rules.INVITED_OFFICE:
+                if card.get('substage') != 'came':
+                    raise HiringError('HIRING_NOT_CAME', 'Сначала отметьте «Пришел»', 409)
+                kind, fields, title = rules.INTERVIEW_OFFICE, {}, 'Итог собеседования'
+            elif card['stage'] == rules.ONLINE_INTERVIEW:
+                kind, fields, title = rules.INTERVIEW_ONLINE, {'substage': 'done'}, 'Итог собеседования онлайн'
+            else:
+                raise HiringError('HIRING_NO_INTERVIEW', 'Итог пишут после визита в офис или собеседования онлайн', 409)
+            if card.get('interview_id'):
+                queries.update_interview(cursor, card['interview_id'], text, ctx['user_id'], now)
+                fields['interview_result'] = text
+            else:
+                # Собеседование онлайн проведено этой записью; «Пришел», поставленный до 04.12.2026, строки ещё не имеет.
+                fields.update(self._interview_held(cursor, ctx, card, kind, now, result=text))
+            queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RESULT, '%s: %s' % (title, text),
+                              ctx['user_id'], ctx['name'], now, meta={'kind': kind})
+            queries.update_card(cursor, card_id, updated_at=now, last_touch_at=now, **fields)
             return queries.get_card(cursor, card_id)
 
     def edit_card(self, ctx, card_id, payload):
@@ -2063,23 +2155,39 @@ class HiringService:
         payload = payload or {}
         now = self._now()
         reason = str(payload.get('reason') or '')
-        if reason not in rules.RESCHEDULE_LABELS:
-            raise HiringError('HIRING_NEED_RESCHEDULE_REASON', 'Укажите причину переноса')
         comment = _text(payload.get('comment'), 2000)
-        if reason in rules.RESCHEDULE_NEEDS_COMMENT and not comment:
-            raise HiringError('HIRING_NEED_COMMENT', 'Для «Другое» нужен комментарий')
         with self._cursor() as cursor:
             card = self._load_visible(cursor, ctx, card_id, lock=True)
             if not self._is_owner_or_lead(ctx, card):
                 raise _forbidden('Дату переносит закреплённый рекрутер или руководитель')
             if card['is_closed'] or card['stage'] not in rules.DATED_STAGES:
                 raise HiringError('HIRING_NOT_RESCHEDULABLE', 'Перенести можно только визит в офис или обучение', 409)
+            # Собеседованию онлайн время назначают и после приглашения («время будет указано позднее», схема 04.12.2026) —
+            # это ещё не перенос, причина не нужна; сменить уже назначенное время — перенос, как у визита.
+            first_time = card['stage'] == rules.ONLINE_INTERVIEW and not card.get('online_at')
+            if first_time:
+                reason = ''
+            elif reason not in rules.RESCHEDULE_LABELS:
+                raise HiringError('HIRING_NEED_RESCHEDULE_REASON', 'Укажите причину переноса')
+            if reason in rules.RESCHEDULE_NEEDS_COMMENT and not comment:
+                raise HiringError('HIRING_NEED_COMMENT', 'Для «Другое» нужен комментарий')
+            if card['stage'] != rules.INVITED_TRAINING and card.get('interview_id'):
+                # Собеседование уже отмечено состоявшимся («Пришел», итог собеседования онлайн) — переносить нечего.
+                # Дату обучения у приглашённого в группу переносят как раньше: его собеседование осталось позади.
+                raise HiringError('HIRING_ALREADY_HELD', 'Собеседование уже состоялось — перенести его нельзя', 409)
             if card['stage'] == rules.INVITED_OFFICE:
                 before = card.get('office_visit_at')
                 after = _parse_moment(payload.get('when'), 'дату визита')
                 if not after:
                     raise HiringError('HIRING_NEED_OFFICE_DATE', 'Укажите новые дату и время визита')
                 fields = {'office_visit_at': after, 'substage': 'expected'}
+            elif card['stage'] == rules.ONLINE_INTERVIEW:
+                before = card.get('online_at')
+                after = _parse_moment(payload.get('when'), 'время собеседования онлайн')
+                if not after:
+                    raise HiringError('HIRING_NEED_ONLINE_TIME', 'Укажите дату и время собеседования онлайн')
+                # Новое время — новое напоминание рекрутеру.
+                fields = {'online_at': after, 'online_notified': None, 'substage': 'expected'}
             else:
                 before = card.get('training_date') or card.get('group_start_date')
                 after = _parse_date(payload.get('when'), 'дату обучения')
@@ -2092,9 +2200,9 @@ class HiringService:
                 raise HiringError('HIRING_SAME_DATE', 'Это та же дата — выберите новую', 409)
             queries.update_card(cursor, card_id, updated_at=now, **fields)
             queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RESCHEDULED,
-                              rules.reschedule_text(card['stage'], before, after, reason, comment), ctx['user_id'], ctx['name'], now,
+                              rules.reschedule_text(card['stage'], before, after, reason or None, comment), ctx['user_id'], ctx['name'], now,
                               meta={'stage': card['stage'], 'from': before.isoformat() if before else None,
-                                    'to': after.isoformat(), 'reason': reason, 'comment': comment})
+                                    'to': after.isoformat(), 'reason': reason or None, 'comment': comment})
             return queries.get_card(cursor, card_id)
 
     @staticmethod
@@ -2305,18 +2413,27 @@ class HiringService:
         with self._cursor() as cursor:
             card = self._load_visible(cursor, ctx, card_id, lock=True)
             kinds = rules.actor_kinds(caps, card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
-            has_touch = queries.has_human_touch(cursor, card_id, since=card.get('taken_at'))
-            if not has_touch and rules.TRANSITIONS.get((card['stage'], target), {}).get('needs_touch'):
-                has_touch = queries.wa_our_message(cursor, [card.get('phone'), card.get('whatsapp')],
-                                                   self._wa_contact_since(cursor, card), whatsapp.AUTO_REPLY_GAP)
+            checked = card
+            if rules.TRANSITIONS.get((card['stage'], target), {}).get('contact') and not card.get('substage'):
+                # Статус связи ещё не стоит, а с номера WhatsApp найма кандидату уже писали в этом круге — это переписка
+                # (владелец 09.11.2026). Отмеченный «Недозвон / не ответил» так не снимается: его снимает ответ кандидата.
+                if queries.wa_our_message(cursor, [card.get('phone'), card.get('whatsapp')],
+                                          self._wa_contact_since(cursor, card), whatsapp.AUTO_REPLY_GAP):
+                    checked = dict(card, substage='whatsapp')
             try:
-                rule = rules.check_transition(card, target, kinds, has_touch=has_touch, payload=payload)
+                rule = rules.check_transition(checked, target, kinds, payload=payload)
             except rules.TransitionError as exc:
                 raise HiringError(exc.code, exc.message, 403 if exc.code == 'HIRING_FORBIDDEN' else 409)
             fields = {'stage': target, 'substage': None, 'updated_at': now}
-            if target == rules.INVITED_OFFICE:
-                fields['office_visit_at'] = _parse_moment(payload.get('office_visit_at'), 'дату визита')
-                fields['substage'] = 'expected'
+            if target in (rules.INVITED_OFFICE, rules.ONLINE_INTERVIEW):
+                # Новая встреча — прежние «Пришел» и итог (прошлый круг карточки) к ней не относятся.
+                fields.update(substage='expected', interview_id=None, interview_at=None, interview_result=None)
+                if target == rules.INVITED_OFFICE:
+                    fields['office_visit_at'] = _parse_moment(payload.get('office_visit_at'), 'дату визита')
+                else:
+                    # Время собеседования онлайн — сразу или позже (reschedule); к назначенному времени — напоминание.
+                    fields['online_at'] = _parse_moment(payload.get('online_at'), 'время собеседования онлайн')
+                    fields['online_notified'] = None
             elif target == rules.INVITED_TRAINING:
                 # Строка группы — под блокировкой: два рекрутера, приглашающих на последнее место, идут по
                 # очереди, и второй видит место уже занятым (владелец 18.11.2026: полная группа не принимает).
@@ -2350,6 +2467,14 @@ class HiringService:
                 raise HiringError('HIRING_PHONE_OPEN', 'По этому телефону уже есть открытая карточка', 409)
             cursor.execute("RELEASE SAVEPOINT hiring_move")
             queries.add_stage(cursor, card_id, target, fields.get('substage'), ctx['user_id'], ctx['name'], now)
+            if target == rules.NO_RESPONSE:
+                # «Не пришел» (схема 04.12.2026): в «Не отвечает звонок/чат» до активности кандидата — сообщение в
+                # WhatsApp, дозвон или повторный отклик вернут карточку «В работу» (_back_to_work).
+                visit = card.get('office_visit_at')
+                queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_NO_SHOW,
+                                  'Не пришёл в офис%s — в «%s»' % (visit.strftime(' %d.%m %H:%M') if visit else '',
+                                                                 rules.STAGE_LABELS[rules.NO_RESPONSE]),
+                                  ctx['user_id'], ctx['name'], now)
             self._after_move(cursor, card, target, fields, ctx, now)
             return queries.get_card(cursor, card_id)
 
@@ -2385,6 +2510,8 @@ class HiringService:
             'close_reason_id': None, 'close_reason_text': None, 'close_stage': None, 'close_day': None,
             'close_comment': None, 'hired_at': None, 'hired_by': None, 'reactivations': int(card['reactivations'] or 0) + 1,
             'taken_at': now, 'no_answer_streak': 0, 'last_touch_at': None,
+            # Новый круг: встречи прошлого (визит, собеседование онлайн, итог) к нему не относятся.
+            **_MEETING_RESET,
         }
 
     def _after_move(self, cursor, card, target, fields, ctx, now):
@@ -2444,7 +2571,7 @@ class HiringService:
                     raise HiringError('HIRING_NOT_RETURNABLE', 'В пул возвращаются карточки до выхода на обучение', 409)
                 pool = rules.pool_stage_for(card['kind'])
                 queries.update_card(cursor, card_id, stage=pool, substage=None, recruiter_id=None, next_contact_at=None,
-                                    group_id=None, training_date=None, office_visit_at=None, updated_at=now)
+                                    group_id=None, training_date=None, updated_at=now, **_MEETING_RESET)
                 queries.add_stage(cursor, card_id, pool, None, ctx['user_id'], ctx['name'], now)
                 queries.add_assignment(cursor, card_id, None, 'release', ctx['user_id'], ctx['name'], now, comment)
             notices.reassigned(cursor, card, old, new, now, comment)
@@ -2734,7 +2861,7 @@ class HiringService:
                 pool = rules.pool_stage_for(card['kind'])
                 queries.release_assignments(cursor, card['id'], now)
                 queries.update_card(cursor, card['id'], stage=pool, substage=None, recruiter_id=None, next_contact_at=None,
-                                    group_id=None, training_date=None, office_visit_at=None, updated_at=now)
+                                    group_id=None, training_date=None, updated_at=now, **_MEETING_RESET)
                 queries.add_stage(cursor, card['id'], pool, None, ctx['user_id'], ctx['name'], now)
                 queries.add_assignment(cursor, card['id'], None, 'recruiter_off', ctx['user_id'], ctx['name'], now)
                 returned += 1
@@ -2754,7 +2881,7 @@ class HiringService:
                 recruiter_id = card.get('recruiter_id')
                 queries.release_assignments(cursor, card['id'], now)
                 queries.update_card(cursor, card['id'], stage=pool, substage=None, recruiter_id=None, next_contact_at=None,
-                                    office_visit_at=None, updated_at=now)
+                                    updated_at=now, **_MEETING_RESET)
                 queries.add_stage(cursor, card['id'], pool, None, None, 'Система', now)
                 queries.add_assignment(cursor, card['id'], None, 'auto_timeout', None, 'Система', now,
                                        'Без касаний %s дней' % rules.IDLE_RETURN_DAYS)
@@ -2769,6 +2896,19 @@ class HiringService:
                 link = notices.card_link(self._base_url, card['id'])
                 self._telegram(chat_id, notices.returned_html(card, link), notices.reply_markup(link))
         return returned
+
+    def notify_online_due(self, now=None):
+        """Время собеседования онлайн пришло — колокол закреплённому рекрутеру (схема владельца 04.12.2026: «В момент когда
+        время приходит, ответственному рекрутеру приходит уведомление о начале»). Одно на назначенное время:
+        перенесли — напомнит к новому. Возвращает, сколько напоминаний ушло."""
+        now = now or self._now()
+        sent = 0
+        with self._cursor() as cursor:
+            for card in queries.due_online(cursor, now, now - ONLINE_DUE_WINDOW):
+                notices.online_due(cursor, card, now)
+                queries.update_card(cursor, card['id'], online_notified=now)
+                sent += 1
+        return sent
 
     def notify_next_contacts(self, now=None):
         """Наступила дата следующего контакта — колокол рекрутеру (ТЗ 8.3)."""

@@ -8,7 +8,7 @@
  */
 
 export const STAGES = [
-    'contacts', 'responses', 'in_work', 'invited_office', 'invited_training', 'refused', 'on_training',
+    'contacts', 'responses', 'in_work', 'invited_office', 'online_interview', 'invited_training', 'refused', 'on_training',
     'on_line', 'dropped', 'hired', 'no_response',
 ];
 export const STAGE_LABELS = {
@@ -16,6 +16,9 @@ export const STAGE_LABELS = {
     responses: 'Отклики',
     in_work: 'В работе',
     invited_office: 'Приглашен в офис',
+    // Второй путь после дозвона — рядом с офисом (схема владельца 04.12.2026; в схеме подписан «Обучение онлайн»,
+    // владелец уточнил: это онлайн-собеседование вместо визита).
+    online_interview: 'Собеседование онлайн',
     invited_training: 'Приглашен на обучение',
     refused: 'Отказ',
     on_training: 'Вышел на обучение',
@@ -32,14 +35,15 @@ export const STAGE_LABELS = {
 export const ARCHIVE_STAGE = 'no_response';
 export const POOL_STAGES = ['contacts', 'responses'];
 export const FINAL_STAGES = ['refused', 'dropped', 'hired'];
-export const FUNNEL_STAGES = ['in_work', 'dialed', 'invited_office', 'invited_training', 'on_training', 'on_line', 'hired', 'hired_10'];
+export const FUNNEL_STAGES = ['in_work', 'dialed', 'invited_office', 'online_interview', 'invited_training', 'on_training', 'on_line',
+    'hired', 'hired_10'];
 export const FUNNEL_LABELS = { ...STAGE_LABELS, dialed: 'Дозвон' };
 
 /* «Недозвон / не ответил» — кандидат не ответил ни на звонок, ни на сообщение в WhatsApp (владелец
    09.11.2026). Исход самого звонка в ленте — TOUCH_RESULT_LABELS: там «Недозвон» без WhatsApp. */
 export const SUBSTAGE_LABELS = {
     dial: 'Дозвон', no_answer: 'Недозвон / не ответил', whatsapp: 'Переписка в WhatsApp',
-    expected: 'Ожидается', came: 'Пришел', no_show: 'Не пришел',
+    expected: 'Ожидается', came: 'Пришел', no_show: 'Не пришел', done: 'Проведено',
     ours: 'Наш отказ', candidate: 'Отказ кандидата', self: 'Сам', we: 'Мы',
 };
 export const TOUCH_RESULT_LABELS = { dial: 'Дозвон', no_answer: 'Недозвон' };
@@ -91,8 +95,8 @@ const GROUP_KEY_RE = /^(\d+|none)$/;
    начиная от сегодня… как в откликах раскрыть и посмотреть людей, которые приглашены к этому дню»; «прошлые дни должны
    уходить вниз»). День в офисе — дата визита, на обучении — старт группы; порядок дней задаёт сервер (rules.day_order).
    Дни свёрнуты, пока их не раскрыли, — как группы «Откликов». */
-export const DATED_STAGES = ['invited_office', 'invited_training'];
-const DAY_ARG = { invited_office: 'office', invited_training: 'training' };
+export const DATED_STAGES = ['invited_office', 'online_interview', 'invited_training'];
+const DAY_ARG = { invited_office: 'office', online_interview: 'online', invited_training: 'training' };
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DAY_KEY_RE = /^(\d{4}-\d{2}-\d{2}|none)$/;
 // Сколько раскрытых дней колонки помнит браузер: прошедшие дни иначе копились бы в нём без конца.
@@ -167,7 +171,7 @@ export const sourceRequestBody = (form, existing = null) => {
 /* Цвет только со смыслом: завершения (отказ, отсев — красный; найм закрыт — зелёный),
    просрочка — янтарный. Рабочие этапы не красятся. */
 export const STAGE_TONES = { refused: 'red', dropped: 'red', hired: 'green', hired_10: 'green', no_response: 'gray' };
-export const SUBSTAGE_TONES = { no_answer: 'amber', no_show: 'red', came: 'green', dial: 'green' };
+export const SUBSTAGE_TONES = { no_answer: 'amber', no_show: 'red', came: 'green', dial: 'green', done: 'green' };
 
 export const TOUCH_LABELS = {
     call: 'Звонок', whatsapp: 'WhatsApp', comment: 'Комментарий', repeat_response: 'Повторный отклик', system: 'Система',
@@ -866,6 +870,14 @@ export const visitTime = (card) => {
     return p?.hasTime ? `${p.hour}:${p.minute}` : '';
 };
 
+/** Встреча карточки на доске внутри её дня: «визит 14:00» в офисе, «онлайн 15:00» у собеседования онлайн; иначе ''. */
+export const meetingLine = (card) => {
+    if (card?.stage === 'invited_office') return visitTime(card) ? `визит ${visitTime(card)}` : '';
+    if (card?.stage !== 'online_interview') return '';
+    const p = parts(card?.online_at);
+    return p?.hasTime ? `онлайн ${p.hour}:${p.minute}` : '';
+};
+
 /** Дата обучения кандидата: своя, если обучение переносили (training_date), иначе старт группы. */
 export const trainingDay = (card) => String(card?.training_date || card?.group_start_date || '').slice(0, 10);
 
@@ -875,29 +887,185 @@ export const trainingDay = (card) => String(card?.training_date || card?.group_s
  * Причины — из меты раздела (rules.RESCHEDULE_REASONS), у «Другое» нужен комментарий. Переносить можно закреплённому
  * рекрутеру и руководителю, пока карточка в одной из двух колонок и не закрыта.
  */
-export const canReschedule = (card, ownerOrLead) => Boolean(card && ownerOrLead && !card.is_closed && DATED_STAGES.includes(card.stage));
+export const canReschedule = (card, ownerOrLead) => Boolean(card && ownerOrLead && !card.is_closed && DATED_STAGES.includes(card.stage)
+    // Собеседование уже состоялось («Пришел», итог собеседования онлайн) — переносить нечего; дату обучения переносят.
+    && (card.stage === 'invited_training' || !card.interview_at));
 
-/** Что не так с формой переноса — строкой для тоста; всё в порядке — ''. current — нынешняя дата (визиту — со временем). */
-export const rescheduleProblem = (form, office, reasons = [], current = '') => {
-    if (!form?.date) return office ? 'Укажите новую дату и время визита' : 'Укажите новую дату обучения';
-    if (!form.reason) return 'Укажите причину переноса';
-    if ((reasons || []).find((reason) => reason.code === form.reason)?.needs_comment && !String(form.comment || '').trim()) {
-        return 'Для «Другое» нужен комментарий';
+/* Что переносят у карточки: визит в офис и собеседование онлайн — дата со временем, обучение — дата. Собеседованию
+   онлайн время назначают и после приглашения (схема 04.12.2026: «время будет указано позднее») — это ещё не перенос,
+   причина не нужна (first). */
+export const rescheduleKind = (card) => {
+    const stage = card?.stage;
+    if (stage === 'invited_office') return { stage, timed: true, first: false, current: String(card.office_visit_at || '') };
+    if (stage === 'online_interview') return { stage, timed: true, first: !card.online_at, current: String(card.online_at || '') };
+    return { stage: 'invited_training', timed: false, first: false, current: trainingDay(card) };
+};
+
+/** Подпись действия переноса на карточке и в окне: «Перенести визит», «Назначить время», «Перенести собеседование»… */
+export const rescheduleLabel = (card) => {
+    const kind = rescheduleKind(card);
+    if (kind.stage === 'invited_office') return 'Перенести визит';
+    if (kind.stage === 'online_interview') return kind.first ? 'Назначить время' : 'Перенести собеседование';
+    return 'Перенести обучение';
+};
+
+/** Что не так с формой переноса — строкой для тоста; всё в порядке — ''. kind — rescheduleKind(card); прежний вызов с
+ *  office (true — визит, false — обучение) и current работает как раньше. */
+export const rescheduleProblem = (form, kind, reasons = [], current = '') => {
+    const what = typeof kind === 'object' && kind ? kind : { stage: kind ? 'invited_office' : 'invited_training', timed: Boolean(kind), first: false, current };
+    if (!form?.date) {
+        return { invited_office: 'Укажите новую дату и время визита', online_interview: 'Укажите дату и время собеседования онлайн' }[what.stage]
+            || 'Укажите новую дату обучения';
     }
-    const chosen = office ? joinDateTime(form.date, form.time) : form.date;
-    if (current && chosen === String(current).slice(0, chosen.length)) return 'Это та же дата — выберите новую';
+    if (!what.first) {
+        if (!form.reason) return 'Укажите причину переноса';
+        if ((reasons || []).find((reason) => reason.code === form.reason)?.needs_comment && !String(form.comment || '').trim()) {
+            return 'Для «Другое» нужен комментарий';
+        }
+    }
+    const chosen = what.timed ? joinDateTime(form.date, form.time) : form.date;
+    if (what.current && chosen === String(what.current).slice(0, chosen.length)) return 'Это та же дата — выберите новую';
     return '';
 };
 
-/** Тело POST /cards/<id>/reschedule: визиту — дата со временем, обучению — дата. */
-export const rescheduleBody = (form, office) => ({
-    when: office ? joinDateTime(form.date, form.time) : form.date,
-    reason: form.reason,
-    comment: String(form.comment || '').trim() || null,
-});
+/** Тело POST /cards/<id>/reschedule: визиту и собеседованию онлайн — дата со временем, обучению — дата; назначению
+ *  времени (first) причина не нужна. */
+export const rescheduleBody = (form, kind) => {
+    const what = typeof kind === 'object' && kind ? kind : { timed: Boolean(kind), first: false };
+    return {
+        when: what.timed ? joinDateTime(form.date, form.time) : form.date,
+        reason: what.first ? null : form.reason,
+        comment: String(form.comment || '').trim() || null,
+    };
+};
 
 /* Системные строки ленты со своим названием (остальные подписаны «Система»). */
-export const SYSTEM_TOUCH_LABELS = { rescheduled: 'Перенос даты' };
+export const SYSTEM_TOUCH_LABELS = {
+    rescheduled: 'Перенос даты',
+    // Цепочка кнопок (схема владельца 04.12.2026): отметки статуса связи, «Пришел», итог, «Не пришел».
+    mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи',
+    came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
+};
+
+/*
+ * Цепочка кнопок карточки (схема владельца 04.12.2026: «в карточках построить правильную последовательность нажиманий
+ * кнопок»). Сервер с цепочкой говорит о ней отметкой в мете раздела (flow ≥ 2): портал выходит раньше сервера, и без
+ * отметки карточка рисует прежние кнопки.
+ *
+ * cardFlow — что сейчас делать с кандидатом: вид шага (step), кнопки в порядке схемы (actions) и можно ли оформить
+ * отказ или отсев (closing). Кнопка: { key, label, primary? } и одно из — status (статус связи: PUT /substage),
+ * move (переход: окно с его полями), act (действие карточки: came, no_show, result, reschedule, undo_came).
+ * can(target) — вправе ли человек на переход (права считает карточка по ролям), ownerOrLead — закреплённый рекрутер
+ * или руководитель: статус связи, «Пришел», итог и перенос — его.
+ */
+export const FLOW_VERSION = 2;
+export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_VERSION;
+export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];
+export const CONTACT_STATUSES = [
+    { value: 'dial', label: 'Дозвон' },
+    { value: 'whatsapp', label: 'Переписка в WhatsApp' },
+    { value: 'no_answer', label: 'Недозвон / не ответил' },
+];
+
+export const cardFlow = (card, { ownerOrLead = false, can = () => false } = {}) => {
+    const empty = { step: null, actions: [], closing: null };
+    if (!card || card.is_closed && !can('in_work')) return empty;
+    const stage = card.stage;
+    const closingOf = (target) => (can(target) ? target : null);
+    const moves = (...targets) => targets.filter((target) => can(target))
+        .map((target) => ({ key: target, move: target, label: FLOW_MOVE_LABELS[target] || STAGE_LABELS[target] }));
+    if (card.is_closed) {
+        return { step: 'closed', actions: [{ key: 'in_work', move: 'in_work', label: 'Вернуть в работу' }], closing: null };
+    }
+    if (stage === 'in_work') {
+        const contact = CONTACT_SUBSTAGES.includes(card.substage);
+        return {
+            step: ownerOrLead ? (contact ? 'contact' : card.substage === 'no_answer' ? 'no_answer' : 'status') : null,
+            statuses: ownerOrLead ? CONTACT_STATUSES : [],
+            // Два пути схемы равноправны — обе кнопки одного веса.
+            actions: contact ? moves('invited_office', 'online_interview').map((action) => ({ ...action, primary: true })) : [],
+            closing: closingOf('refused'),
+        };
+    }
+    if (stage === 'invited_office' || stage === 'online_interview') {
+        const office = stage === 'invited_office';
+        const held = office ? card.substage === 'came' : Boolean(card.interview_at);
+        const result = String(card.interview_result || '').trim();
+        const closing = closingOf('refused');
+        if (held && result) {
+            return { step: 'result', actions: moves('invited_training').map((action) => ({ ...action, primary: true })), closing,
+                     editable: ownerOrLead };
+        }
+        if (office && held) {
+            return { step: 'write_result', actions: ownerOrLead ? [{ key: 'undo_came', act: 'undo_came', label: 'Снять «Пришел»', quiet: true }] : [],
+                     closing, editable: ownerOrLead };
+        }
+        if (!ownerOrLead) return { step: 'waiting', actions: [], closing };
+        return {
+            step: 'waiting',
+            actions: office ? [
+                { key: 'came', act: 'came', label: 'Пришел', primary: true },
+                { key: 'reschedule', act: 'reschedule', label: 'Перенести визит' },
+                ...(can('no_response') ? [{ key: 'no_show', act: 'no_show', label: 'Не пришел' }] : []),
+            ] : card.online_at ? [
+                { key: 'result', act: 'result', label: 'Написать итог', primary: true },
+                { key: 'reschedule', act: 'reschedule', label: rescheduleLabel(card) },
+            ] : [
+                // Время ещё не назначили: сначала оно, итог — когда собеседование пройдёт.
+                { key: 'reschedule', act: 'reschedule', label: rescheduleLabel(card), primary: true },
+                { key: 'result', act: 'result', label: 'Написать итог' },
+            ],
+            closing,
+        };
+    }
+    if (stage === 'invited_training') {
+        return {
+            step: 'training',
+            actions: [...moves('on_training').map((action) => ({ ...action, primary: true })),
+                ...(ownerOrLead ? [{ key: 'reschedule', act: 'reschedule', label: 'Перенести обучение' }] : [])],
+            closing: closingOf('refused'),
+        };
+    }
+    if (stage === 'on_training') return { step: 'on_training', actions: moves('on_line').map((action) => ({ ...action, primary: true })), closing: closingOf('dropped') };
+    if (stage === 'on_line') return { step: 'on_line', actions: [], closing: closingOf('dropped') };
+    if (stage === ARCHIVE_STAGE) return { step: 'no_response', actions: moves('in_work'), closing: closingOf('refused') };
+    return empty;
+};
+
+/* Подписи кнопок-переходов цепочки — действием, а не названием колонки. */
+export const FLOW_MOVE_LABELS = {
+    invited_office: 'Пригласить в офис', online_interview: 'Собеседование онлайн', invited_training: 'Пригласить на обучение',
+    on_training: 'Вышел на обучение', on_line: 'Вышел на линию', in_work: 'Снова в работу',
+};
+
+/** Строка о состоянии над кнопками шага: что с кандидатом сейчас. Пустая — кнопки говорят сами. */
+export const flowHeadline = (card, flow, { noResponseHours = 48 } = {}) => {
+    switch (flow?.step) {
+        case 'status': return 'Дальше — после дозвона или переписки';
+        case 'no_answer': return `Ждём ответа. Через ${hoursText(noResponseHours)} без него — в «Не отвечает звонок/чат»`;
+        case 'waiting':
+            if (card.stage === 'invited_office') {
+                return card.office_visit_at ? `Визит в офис — ${longTime(card.office_visit_at)}` : 'Визит в офис — дата не указана';
+            }
+            return card.online_at ? `Собеседование онлайн — ${longTime(card.online_at)}` : 'Время собеседования онлайн ещё не назначено';
+        case 'write_result': return 'Кандидат пришёл — запишите итог собеседования';
+        case 'result': return card.stage === 'invited_office' ? 'Итог собеседования' : 'Итог собеседования онлайн';
+        case 'training': {
+            const day = trainingDay(card);
+            return [day ? `Обучение с ${longTime(day)}` : 'Обучение', card.group_name].filter(Boolean).join(' · ');
+        }
+        case 'on_training': return card.training_started_at ? `На обучении с ${longTime(card.training_started_at)}` : 'На обучении';
+        case 'on_line': return card.line_started_at ? `На линии с ${longTime(card.line_started_at)}` : 'На линии';
+        case 'no_response': return 'Вернётся в работу, когда кандидат выйдет на связь';
+        default: return '';
+    }
+};
+
+/** «48 часов», «72 часа», «1 час» — срок молчания до «Не отвечает звонок/чат» из меты раздела. */
+export const hoursText = (hours) => {
+    const n = Math.trunc(Number(hours) || 0);
+    return `${n} ${plural(n, 'час', 'часа', 'часов')}`;
+};
 
 /*
  * Звонок из карточки — в iCore Phone на этом же компьютере (владелец 30.10.2026: «заменить tel:
