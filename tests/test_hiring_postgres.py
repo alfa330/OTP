@@ -190,11 +190,15 @@ def ready_for_training(world, user_id, phone, **extra):
     return interview_online(world, user_id, card['id'])
 
 
+def trainee(group_id, full_name='Ахметова Асель Сериковна', birth_date='2001-03-12'):
+    """Тело перевода на обучение: ФИО и дата рождения стажёра, затем группа (владелец 04.12.2026)."""
+    return {'group_id': group_id, 'full_name': full_name, 'birth_date': birth_date}
+
+
 def to_training(world, user_id, card_id, group_id=None):
     """Из «В работе» со связью до группы: собеседование онлайн, итог, «Приглашен на обучение»."""
     interview_online(world, user_id, card_id)
-    return world['service'].move(ctx_of(world, user_id), card_id, 'invited_training',
-                                 {'group_id': group_id or world['group_id']})
+    return world['service'].move(ctx_of(world, user_id), card_id, 'invited_training', trainee(group_id or world['group_id']))
 
 
 # ─── Схема и справочники ───────────────────────────────────────────────────────
@@ -390,7 +394,7 @@ def test_full_path_to_hired(world):
     service.touch(me, card['id'], {'kind': 'call', 'result': 'dial'})
     # Прямого пути из «В работе» в группу в схеме нет: сначала собеседование — в офисе или онлайн.
     with pytest.raises(HiringError) as caught:
-        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+        service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert caught.value.code == 'HIRING_BAD_TRANSITION'
     with pytest.raises(HiringError) as caught:
         service.move(me, card['id'], 'invited_office', {})
@@ -398,7 +402,7 @@ def test_full_path_to_hired(world):
     card = service.move(me, card['id'], 'invited_office', {'office_visit_at': '2026-10-16T10:00'})
     assert card['stage'] == 'invited_office' and card['substage'] == 'expected'
     with pytest.raises(HiringError) as caught:
-        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+        service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert caught.value.code == 'HIRING_NOT_CAME'
     with pytest.raises(HiringError) as caught:
         service.interview_result(me, card['id'], {'result': 'Хороший кандидат'})
@@ -415,7 +419,7 @@ def test_full_path_to_hired(world):
         assert queries.card_touches(cur, card['id'])[-1]['result'] == 'came'
     # «Пришел» → «Написать итог» → «Приглашен на обучение»: без итога в группу не пригласить.
     with pytest.raises(HiringError) as caught:
-        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+        service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert caught.value.code == 'HIRING_NEED_RESULT'
     with pytest.raises(HiringError) as caught:
         service.interview_result(me, card['id'], {'result': '   '})
@@ -441,7 +445,7 @@ def test_full_path_to_hired(world):
         assert [t['body'] for t in feed] == ['Итог собеседования: Грамотная речь, готова к сменам',
                                              'Итог собеседования: Грамотная речь, готова к сменам 2/2']
     clock.now = NOW
-    card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    card = service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert card['stage'] == 'invited_training' and card['group_id'] == world['group_id']
     assert card['interview_result'] == 'Грамотная речь, готова к сменам 2/2'      # итог остаётся в карточке
     assert service.visible(trainer, card)
@@ -737,7 +741,7 @@ def _add_trainer(world, user_id=NEW_TRAINER):
 
 def _invite(world, user_id, phone, group_id):
     card = ready_for_training(world, user_id, phone)
-    return world['service'].move(ctx_of(world, user_id), card['id'], 'invited_training', {'group_id': group_id})
+    return world['service'].move(ctx_of(world, user_id), card['id'], 'invited_training', trainee(group_id))
 
 
 def _group(world, group_id):
@@ -790,7 +794,7 @@ def test_trainer_runs_own_groups_with_capacity(world):
     third = ready_for_training(world, REC1, '8 705 600 00 03')
     for who in (REC1, LEAD_GRANT):
         with pytest.raises(HiringError) as caught:
-            service.move(ctx_of(world, who), third['id'], 'invited_training', {'group_id': group_id})
+            service.move(ctx_of(world, who), third['id'], 'invited_training', trainee(group_id))
         assert caught.value.code == 'HIRING_GROUP_FULL' and caught.value.status == 409
         assert '«Группа 19.10»' in caught.value.message and '2 из 2' in caught.value.message
     with world['db']._get_cursor() as cur:
@@ -802,7 +806,7 @@ def test_trainer_runs_own_groups_with_capacity(world):
     assert _group(world, group_id)['capacity'] == 2
     service.edit_group(newbie, group_id, {'capacity': 2})                     # ровно по занятым — можно
     service.edit_group(newbie, group_id, {'capacity': 3, 'name': 'Группа 19.10 · вечер'})
-    assert service.move(ctx_of(world, REC1), third['id'], 'invited_training', {'group_id': group_id})['group_id'] == group_id
+    assert service.move(ctx_of(world, REC1), third['id'], 'invited_training', trainee(group_id))['group_id'] == group_id
     # Вышедший на обучение место держит, отказ до обучения место освобождает.
     service.move(newbie, first['id'], 'on_training', {})
     with world['db']._get_cursor() as cur:
@@ -822,7 +826,7 @@ def test_trainer_runs_own_groups_with_capacity(world):
     assert group_id not in [g['id'] for g in service.groups(ctx_of(world, REC1), pick=True)]
     fourth = ready_for_training(world, REC2, '8 705 600 00 04')
     with pytest.raises(HiringError) as caught:
-        service.move(ctx_of(world, REC2), fourth['id'], 'invited_training', {'group_id': group_id})
+        service.move(ctx_of(world, REC2), fourth['id'], 'invited_training', trainee(group_id))
     assert caught.value.code == 'HIRING_BAD_GROUP'
     assert [g['status'] for g in service.edit_group(newbie, group_id, {'status': 'active'})] == ['active']
     # Руководитель правит любую группу и назначает её другому тренеру; группа без вместимости (до 18.11) — без предела.
@@ -852,7 +856,7 @@ def test_last_seat_goes_to_one_of_two_recruiters(world):
 
     def invite(user_id):
         try:
-            results[user_id] = service.move(ctx_of(world, user_id), cards[user_id]['id'], 'invited_training', {'group_id': group_id})['stage']
+            results[user_id] = service.move(ctx_of(world, user_id), cards[user_id]['id'], 'invited_training', trainee(group_id))['stage']
         except HiringError as exc:
             results[user_id] = exc.code
 
@@ -2314,7 +2318,7 @@ def test_reschedule_office_visit_and_training_with_a_reason(world):
     service.interview_result(me, card['id'], {'result': 'Подходит'})
 
     # Обучение: своя дата кандидата, группа и место те же; доска — по новому дню; «Вышел на обучение» по умолчанию — она.
-    card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})      # группа стартует 20.10
+    card = service.move(me, card['id'], 'invited_training', trainee(world['group_id']))      # группа стартует 20.10
     assert card['training_date'] is None
     for payload, code in (({'when': '2026-10-20', 'reason': 'study'}, 'HIRING_SAME_DATE'),
                           ({'reason': 'study'}, 'HIRING_NEED_TRAINING_DATE')):
@@ -2400,7 +2404,7 @@ def test_online_interview_time_result_and_reminder(world):
     assert service.notify_online_due() == 1
     # Без итога — в группу нельзя; итог отмечает собеседование проведённым — в назначенное время, оно уже прошло.
     with pytest.raises(HiringError) as caught:
-        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+        service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert caught.value.code == 'HIRING_NEED_RESULT' and 'онлайн' in caught.value.message
     clock.now = datetime(2026, 10, 15, 19, 10)
     card = service.interview_result(me, card['id'], {'result': 'Уверенно прошла, берём'})
@@ -2417,7 +2421,7 @@ def test_online_interview_time_result_and_reminder(world):
         service.reschedule(me, card['id'], {'when': '2026-10-16T10:00', 'reason': 'plans'})
     assert caught.value.code == 'HIRING_ALREADY_HELD'
     assert service.notify_online_due() == 0                                     # проведённое не напоминает
-    card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    card = service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
     assert card['stage'] == 'invited_training' and card['interview_result'] == 'Уверенно прошла, берём'
 
     # Время сразу при переводе. Провели раньше назначенного — засчитано моментом итога; итог записал руководитель —

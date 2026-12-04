@@ -131,6 +131,8 @@ FINAL_STAGES = (REFUSED, DROPPED, HIRED)
 # Карточка «в работе» у рекрутера — закреплена и ещё не на обучении: по этим этапам
 # считается срок без касаний (ТЗ 7.1) и задачи на сегодня.
 ASSIGNED_STAGES = (IN_WORK, INVITED_OFFICE, ONLINE_INTERVIEW, INVITED_TRAINING)
+# Кандидат уже стажёр (приглашён на обучение и дальше): его ФИО и дата рождения спрошены переводом и остаются полными.
+TRAINEE_STAGES = (INVITED_TRAINING, ON_TRAINING, ON_LINE, HIRED)
 # Сколько кандидат может молчать с первой попытки связаться (звонок без ответа, наше сообщение в WhatsApp или отметка
 # «Недозвон / не ответил»), прежде чем карточка уйдёт из «В работе» в «Не отвечает звонок/чат» (решение владельца
 # 20.11.2026: «с первой попытки»). Срок — 48 часов (схема владельца 04.12.2026: «После 48 часов переходит на не
@@ -336,13 +338,14 @@ TRANSITIONS = {
     # звонку перед отказом (причины и т.д. обязательны)»; HR-6: кандидат отказался или не подошёл по звонку не с линии, а
     # статус меняли только после сообщения в WhatsApp). Инициатор и причина по-прежнему обязательны.
     (IN_WORK, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
-    (INVITED_OFFICE, INVITED_TRAINING): {'who': ('owner', 'lead'), 'substage_in': ('came',), 'result': True, 'needs': ('group',)},
+    (INVITED_OFFICE, INVITED_TRAINING): {'who': ('owner', 'lead'), 'substage_in': ('came',), 'result': True,
+                                         'needs': ('trainee', 'group')},
     (INVITED_OFFICE, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
     # «Не пришел» — в «Не отвечает звонок/чат» до активности кандидата (схема 04.12.2026: «Переходит в последнюю колонку
     # не ответивших до момента активности (с подтверждением)»; подтверждение спрашивает интерфейс). Пришедшего туда не
     # отправить: у него собеседование уже состоялось.
     (INVITED_OFFICE, NO_RESPONSE): {'who': ('owner', 'lead'), 'substage_not': ('came',)},
-    (ONLINE_INTERVIEW, INVITED_TRAINING): {'who': ('owner', 'lead'), 'result': True, 'needs': ('group',)},
+    (ONLINE_INTERVIEW, INVITED_TRAINING): {'who': ('owner', 'lead'), 'result': True, 'needs': ('trainee', 'group')},
     (ONLINE_INTERVIEW, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
     (INVITED_TRAINING, ON_TRAINING): {'who': ('trainer', 'owner', 'lead')},
     (INVITED_TRAINING, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
@@ -439,6 +442,8 @@ def _check_need(need, payload):
     payload = payload or {}
     if need == 'office' and not payload.get('office_visit_at'):
         raise TransitionError('HIRING_NEED_OFFICE_DATE', 'Укажите дату и время собеседования в офисе')
+    if need == 'trainee':
+        trainee_fields(payload, now_almaty().date())
     if need == 'group' and not payload.get('group_id'):
         raise TransitionError('HIRING_NEED_GROUP', 'Укажите группу на обучение')
     if need == 'refusal':
@@ -462,6 +467,60 @@ def _positive_int(value):
         return int(value) > 0
     except (TypeError, ValueError):
         return False
+
+
+# ─── Стажёр: ФИО и дата рождения при переводе на обучение ─────────────────────
+# Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего выбирается
+# группа». Имя из отклика бывает ником («Асель», «Алия hh») — на обучение идёт человек с фамилией и именем; дата рождения
+# отличает однофамильцев. Возраст — защита от опечатки в годе, а не правило найма.
+TRAINEE_AGE_MIN, TRAINEE_AGE_MAX = 14, 80
+TRAINEE_NAME_MAX = 200
+
+
+def trainee_name(value):
+    """ФИО стажёра: пробелы схлопнуты; нужны хотя бы фамилия и имя — два слова с буквами. Не годится — ''."""
+    name = ' '.join(str(value or '').split())[:TRAINEE_NAME_MAX]
+    words = [word for word in name.split(' ') if re.search(r'[^\W\d_]', word)]
+    return name if len(words) >= 2 else ''
+
+
+def parse_birth_date(value):
+    """Дата рождения из 'ГГГГ-ММ-ДД' (или date/datetime); пусто или не дата — None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if hasattr(value, 'year') and hasattr(value, 'month') and hasattr(value, 'day'):
+        return value
+    try:
+        return datetime.strptime(str(value or '').strip()[:10], '%Y-%m-%d').date()
+    except ValueError:
+        return None
+
+
+def age_on(birth_date, day):
+    """Полных лет на день."""
+    return day.year - birth_date.year - ((day.month, day.day) < (birth_date.month, birth_date.day))
+
+
+def birth_date_problem(birth_date, today):
+    """Почему дата рождения не годится — текстом человеку; годится — None."""
+    if birth_date is None:
+        return 'Укажите дату рождения стажёра'
+    if not TRAINEE_AGE_MIN <= age_on(birth_date, today) <= TRAINEE_AGE_MAX:
+        return 'Проверьте дату рождения: стажёру должно быть от %d до %d лет' % (TRAINEE_AGE_MIN, TRAINEE_AGE_MAX)
+    return None
+
+
+def trainee_fields(payload, today):
+    """(ФИО, дата рождения) стажёра из тела перехода на обучение — проверенные; иначе TransitionError."""
+    payload = payload or {}
+    name = trainee_name(payload.get('full_name'))
+    if not name:
+        raise TransitionError('HIRING_NEED_TRAINEE_NAME', 'Укажите ФИО стажёра: фамилию и имя')
+    birth_date = parse_birth_date(payload.get('birth_date'))
+    problem = birth_date_problem(birth_date, today)
+    if problem:
+        raise TransitionError('HIRING_NEED_BIRTH_DATE' if birth_date is None else 'HIRING_BAD_BIRTH_DATE', problem)
+    return name, birth_date
 
 
 def drop_stage_for(source_stage):

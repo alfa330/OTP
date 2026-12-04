@@ -2108,6 +2108,10 @@ class HiringService:
             fields = {'updated_at': now}
             if 'full_name' in payload:
                 fields['full_name'] = _text(payload.get('full_name'), 200) or ''
+                if card['stage'] in rules.TRAINEE_STAGES:
+                    fields['full_name'] = rules.trainee_name(fields['full_name'])
+                    if not fields['full_name']:
+                        raise HiringError('HIRING_NEED_TRAINEE_NAME', 'У стажёра ФИО — фамилия и имя')
             if 'whatsapp' in payload:
                 value = payload.get('whatsapp')
                 fields['whatsapp'] = rules.normalize_phone(value) if value else None
@@ -2124,6 +2128,17 @@ class HiringService:
                 fields['referred_by'] = _text(payload.get('referred_by'), 200)
             if 'comment' in payload:
                 fields['comment'] = _text(payload.get('comment'), 4000)
+            if 'birth_date' in payload:
+                # Дата рождения: у приглашённого на обучение и дальше она обязательна (её спросил перевод) — исправить
+                # можно, стереть нельзя.
+                birth_date = rules.parse_birth_date(payload.get('birth_date'))
+                if birth_date is None and payload.get('birth_date') not in (None, ''):
+                    raise HiringError('HIRING_BAD_BIRTH_DATE', 'Не разобрать дату рождения')
+                if birth_date is not None or card['stage'] in rules.TRAINEE_STAGES:
+                    problem = rules.birth_date_problem(birth_date, now.date())
+                    if problem:
+                        raise HiringError('HIRING_BAD_BIRTH_DATE', problem)
+                fields['birth_date'] = birth_date
             if 'next_contact_at' in payload:
                 fields['next_contact_at'] = _parse_moment(payload.get('next_contact_at'), 'дату следующего контакта')
                 fields['next_contact_notified'] = None
@@ -2448,6 +2463,8 @@ class HiringService:
                 fields['group_id'] = group['id']
                 # Новое приглашение — дата обучения снова по старту группы: прежний перенос к ней не относится.
                 fields['training_date'] = None
+                # ФИО и дата рождения стажёра — их спрашивает окно перевода до выбора группы (проверены правилом перехода).
+                fields['full_name'], fields['birth_date'] = rules.trainee_fields(payload, now.date())
                 if not card.get('vacancy_id') and group.get('vacancy_id'):
                     fields['vacancy_id'] = group['vacancy_id']
             elif target == rules.ON_TRAINING:

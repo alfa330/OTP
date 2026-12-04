@@ -357,8 +357,9 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
     def test_recruiter_sees_free_seats_when_inviting(self):
         self.assertIn("api.get('/groups', { pick: 1 })", self.sheet)
         self.assertIn("if (!open || target !== 'invited_training') return;", self.sheet)
-        self.assertIn("<GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} />", self.sheet)
-        self.assertIn('disabled={seats.full}', self.sheet)
+        self.assertIn("<GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} />",
+                      self.sheet)
+        self.assertIn('disabled={seats.full || locked}', self.sheet)
         self.assertIn("if (codeOf(error) === 'HIRING_GROUP_FULL') {", self.sheet)
         self.assertIn('setPickGroups((prev) => markGroupFull(prev, payload.group_id));', self.sheet)
         self.assertIn("setForm((f) => ({ ...f, group_id: '' }));", self.sheet)
@@ -366,6 +367,31 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('{pickStale && (', self.sheet)
         self.assertIn('sm:max-h-[272px] sm:overflow-y-auto', self.sheet)
         self.assertNotIn("boot.dictionaries?.groups || []).filter((g) => g.status === 'active');\n    const kind", self.sheet)
+
+    def test_trainee_name_and_birth_date_before_the_group_wiring(self):
+        """Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего
+        выбирается группа». Окно перевода: поля стажёра, группа заперта до них; сервер без шага — окно прежнее."""
+        self.assertIn('export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;', self.meta)
+        self.assertIn("const traineeStep = target === 'invited_training' && traineeStepReady(boot);", self.sheet)
+        self.assertIn("const traineeIssue = traineeStep ? traineeProblem(form) : '';", self.sheet)
+        self.assertIn("if (traineeIssue) { toast(traineeIssue, 'error'); return; }", self.sheet)
+        self.assertIn('if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth); }',
+                      self.sheet)
+        self.assertIn("full_name: card?.full_name || '', birth: card?.birth_date ? fullDate(card.birth_date) : '' };", self.sheet)
+        self.assertIn('<BirthDateField id="hiring-trainee-birth" value={form.birth}', self.sheet)
+        self.assertIn('Группа выбирается после ФИО и даты рождения', self.sheet)
+        # Поля стажёра стоят в окне раньше группы.
+        self.assertLess(self.sheet.index('{traineeStep && ('), self.sheet.index("{target === 'invited_training' && ("))
+        # Границы возраста и подписи — одни у сервера и окна.
+        self.assertIn('export const TRAINEE_AGE_MIN = %d;' % rules.TRAINEE_AGE_MIN, self.meta)
+        self.assertIn('export const TRAINEE_AGE_MAX = %d;' % rules.TRAINEE_AGE_MAX, self.meta)
+        self.assertIn("return 'Укажите ФИО стажёра: фамилию и имя';", self.meta)
+        self.assertIn("return 'Укажите дату рождения стажёра';", self.meta)
+        # Дата рождения видна в карточке и правится в «Изменить карточку»; без телефона её не отдают.
+        self.assertIn('{card.birth_date && <InfoRow label="Дата рождения">{fullDate(card.birth_date)} · {ageText(card.birth_date)}</InfoRow>}',
+                      self.sheet)
+        self.assertIn('if (withBirth) payload.birth_date = birthDateIso(form.birth) || null;', self.sheet)
+        self.assertIn("data['birth_date'] = None", (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
 
     def test_board_and_card_wiring_for_sources(self):
         """Связки интерфейса правки 20.11.2026 (каналы → источники, «Отклики» группами); период — общий (24.11.2026)."""
@@ -459,8 +485,9 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("await api.post(`/cards/${card.id}/move`, { target: 'no_response', flow: FLOW_VERSION });", self.sheet)
         # Переходы шлют отметку flow: страницу, открытую до выкладки цепочки, сервер просит обновить.
         self.assertIn('const payload = { target, flow: FLOW_VERSION };', self.sheet)
-        self.assertIn("if exc.code == 'HIRING_NEED_RESULT' and not body.get('flow'):",
-                      (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
+        routes = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        self.assertIn("since, appears = STALE_PAGE_HINTS.get(exc.code, (0, ''))", routes)
+        self.assertIn("if (_int(body.get('flow')) or 0) < since:", routes)
         # «Отказ» («Отсев») — справа на каждом шаге; время собеседования онлайн в окне перехода — необязательное.
         self.assertIn('<button type="button" className={`${FLOW_CLOSE_BTN} ml-auto`} onClick={() => onMove(flow.closing)}>', self.sheet)
         self.assertIn("if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;",
@@ -616,6 +643,44 @@ class TransitionTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'HIRING_NEED_REASON', card)
         self.assertEqual([pair for pair, rule in rules.TRANSITIONS.items() if pair[1] == 'refused' and rule.get('contact')], [])
 
+    def test_training_asks_trainee_name_and_birth_date_before_the_group(self):
+        """Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего
+        выбирается группа» — без них перевод отказывает раньше, чем спросит группу."""
+        for card in ({'stage': 'invited_office', 'substage': 'came', 'interview_result': 'Подходит'},
+                     {'stage': 'online_interview', 'substage': 'done', 'interview_result': 'Подходит'}):
+            self.assertEqual(rules.TRANSITIONS[(card['stage'], 'invited_training')]['needs'], ('trainee', 'group'))
+            for payload, code in (({'group_id': 1}, 'HIRING_NEED_TRAINEE_NAME'),
+                                  ({'group_id': 1, 'full_name': 'Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_TRAINEE_NAME'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель'}, 'HIRING_NEED_BIRTH_DATE'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '12.03.2001'}, 'HIRING_NEED_BIRTH_DATE'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '2099-01-01'}, 'HIRING_BAD_BIRTH_DATE'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '1901-01-01'}, 'HIRING_BAD_BIRTH_DATE')):
+                with self.assertRaises(rules.TransitionError) as caught:
+                    self.check(card, 'invited_training', ['owner'], payload=payload)
+                self.assertEqual(caught.exception.code, code, payload)
+            self.check(card, 'invited_training', ['owner'],
+                       payload={'group_id': 1, 'full_name': '  Ахметова   Асель Сериковна ', 'birth_date': '2001-03-12'})
+
+    def test_trainee_name_and_birth_date_rules(self):
+        from datetime import date
+        self.assertEqual(rules.trainee_name('  Ахметова   Асель  '), 'Ахметова Асель')
+        self.assertEqual(rules.trainee_name('Асель'), '')
+        self.assertEqual(rules.trainee_name('Асель 87011234567'), '')          # номер — не фамилия
+        self.assertEqual(rules.trainee_name('Ким Ю'), 'Ким Ю')
+        self.assertEqual(rules.trainee_name(None), '')
+        self.assertEqual(rules.parse_birth_date('2001-03-12'), date(2001, 3, 12))
+        self.assertIsNone(rules.parse_birth_date('2001-02-30'))
+        self.assertIsNone(rules.parse_birth_date(''))
+        today = date(2026, 12, 4)
+        self.assertEqual(rules.age_on(date(2001, 12, 4), today), 25)
+        self.assertEqual(rules.age_on(date(2001, 12, 5), today), 24)
+        self.assertIsNone(rules.birth_date_problem(date(2012, 12, 4), today))   # ровно 14
+        self.assertIn('от 14 до 80', rules.birth_date_problem(date(2012, 12, 5), today))
+        self.assertIn('от 14 до 80', rules.birth_date_problem(date(1945, 1, 1), today))
+        self.assertEqual(rules.birth_date_problem(None, today), 'Укажите дату рождения стажёра')
+        self.assertEqual(rules.trainee_fields({'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12'}, today),
+                         ('Ахметова Асель', date(2001, 3, 12)))
+
     def test_training_only_after_interview_with_a_result(self):
         """«Пришел» → «Написать итог» → «Приглашен на обучение»; собеседование онлайн — итог → обучение."""
         card = {'stage': 'invited_office', 'recruiter_id': 7, 'substage': 'no_show'}
@@ -629,16 +694,18 @@ class TransitionTests(unittest.TestCase):
             self.check(dict(card, substage='came', interview_result='   '), 'invited_training', ['owner'], payload={'group_id': 1})
         self.assertEqual(caught.exception.code, 'HIRING_NEED_RESULT')
         came = dict(card, substage='came', interview_result='Подходит')
+        trainee = {'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12'}
         with self.assertRaises(rules.TransitionError) as caught:
-            self.check(came, 'invited_training', ['owner'])
+            self.check(came, 'invited_training', ['owner'], payload=trainee)
         self.assertEqual(caught.exception.code, 'HIRING_NEED_GROUP')
-        self.check(came, 'invited_training', ['owner'], payload={'group_id': 1})
+        self.check(came, 'invited_training', ['owner'], payload=dict(trainee, group_id=1))
         online = {'stage': 'online_interview', 'substage': 'expected'}
         with self.assertRaises(rules.TransitionError) as caught:
             self.check(online, 'invited_training', ['owner'], payload={'group_id': 1})
         self.assertEqual(caught.exception.code, 'HIRING_NEED_RESULT')
         self.assertIn('онлайн', caught.exception.message)
-        self.check(dict(online, substage='done', interview_result='Берём'), 'invited_training', ['lead'], payload={'group_id': 1})
+        self.check(dict(online, substage='done', interview_result='Берём'), 'invited_training', ['lead'],
+                   payload=dict(trainee, group_id=1))
         # Не пришёл — отказ с причиной можно оформить из любого подстатуса.
         self.check(card, 'refused', ['owner'], payload={'initiator': 'candidate', 'reason_id': 3})
 

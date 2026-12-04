@@ -168,9 +168,16 @@ DAY_ARGS = ((rules.INVITED_OFFICE, 'office_open', 'office_expand'),
             (rules.ONLINE_INTERVIEW, 'online_open', 'online_expand'),
             (rules.INVITED_TRAINING, 'training_open', 'training_expand'))
 # Версия цепочки кнопок карточки, которую ведёт сервер: 2 — схема владельца 04.12.2026 (статус связи, «Собеседование онлайн»,
-# «Пришел» → итог → обучение, «Не пришел» → «Не отвечает звонок/чат»). Портал выходит раньше сервера и без этой отметки
-# в мете раздела рисует прежние кнопки.
-FLOW_VERSION = 2
+# «Пришел» → итог → обучение, «Не пришел» → «Не отвечает звонок/чат»); 3 — перевод на обучение спрашивает ФИО и дату
+# рождения стажёра. Портал выходит раньше сервера и без этой отметки в мете раздела рисует прежние кнопки и окна.
+FLOW_VERSION = 3
+# Страница, открытая до выкладки шага цепочки, шлёт переход со старой отметкой flow (или без неё) и нужного поля не
+# знает — к отказу добавляется просьба обновить её. Код отказа → (с какой версии страница поле знает, что в ней появится).
+STALE_PAGE_HINTS = {
+    'HIRING_NEED_RESULT': (2, 'в карточке появится поле итога'),
+    'HIRING_NEED_TRAINEE_NAME': (3, 'в окне перевода появятся ФИО и дата рождения стажёра'),
+    'HIRING_NEED_BIRTH_DATE': (3, 'в окне перевода появятся ФИО и дата рождения стажёра'),
+}
 
 
 def public_card(card, ctx):
@@ -180,6 +187,8 @@ def public_card(card, ctx):
         data['phone'] = None
         data['whatsapp'] = None
         data['phone_hidden'] = True
+        # Дата рождения — личные данные того же круга, что и телефон.
+        data['birth_date'] = None
     else:
         data['phone_pretty'] = rules.pretty_phone(card.get('phone'))
         data['whatsapp_link'] = rules.whatsapp_link(card.get('whatsapp') or card.get('phone'))
@@ -548,10 +557,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         try:
             card = service.move(ctx, card_id, target, body)
         except HiringError as exc:
-            # Страница, открытая до цепочки кнопок (04.12.2026), шлёт переход без отметки flow, и поля итога
-            # собеседования в её карточке нет — говорим, что страницу надо обновить.
-            if exc.code == 'HIRING_NEED_RESULT' and not body.get('flow'):
-                raise HiringError(exc.code, exc.message + '. Обновите страницу — в карточке появится поле итога', exc.status)
+            since, appears = STALE_PAGE_HINTS.get(exc.code, (0, ''))
+            if (_int(body.get('flow')) or 0) < since:
+                raise HiringError(exc.code, '%s. Обновите страницу — %s' % (exc.message, appears), exc.status)
             raise
         with db._get_cursor() as cursor:
             stages = queries.card_stages(cursor, card_id)

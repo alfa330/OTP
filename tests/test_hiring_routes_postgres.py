@@ -236,7 +236,7 @@ def test_boot_rights_and_dictionaries(client):
                                            {'code': 'invited_training', 'label': 'Приглашен на обучение'}]
     # Цепочка кнопок — версия 2: портал выходит раньше сервера и по этой отметке включает новые шаги; срок молчания —
     # тоже из меты (подсказки карточки).
-    assert lead['meta']['flow'] == 2 and lead['meta']['no_response_hours'] == 48
+    assert lead['meta']['flow'] == 3 and lead['meta']['no_response_hours'] == 48
     assert lead['meta']['targets']['in_work'] == ['invited_office', 'online_interview', 'refused']
     assert lead['meta']['substages']['online_interview'] == [{'code': 'expected', 'label': 'Ожидается'},
                                                              {'code': 'done', 'label': 'Проведено'}]
@@ -346,6 +346,18 @@ def test_card_flow_through_routes(client):
     full = client.get('/api/hiring/cards/%s' % card['id'], headers=as_user(REC1)).get_json()
     assert [(row['kind'], row['result'], row['recruiter_id']) for row in full['interviews']] == [
         ('office', 'Готова выйти с понедельника', REC1)]
+    # Перевод на обучение спрашивает ФИО и дату рождения стажёра раньше группы; странице без этого шага (flow 2) —
+    # подсказка обновиться.
+    move_url = '/api/hiring/cards/%s/move' % card['id']
+    nameless = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 3}, headers=as_user(REC1))
+    assert nameless.status_code == 409 and nameless.get_json()['code'] == 'HIRING_NEED_TRAINEE_NAME'
+    assert nameless.get_json()['error'] == 'Укажите ФИО стажёра: фамилию и имя'
+    old_page = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 2}, headers=as_user(REC1))
+    assert old_page.get_json()['error'] == ('Укажите ФИО стажёра: фамилию и имя. Обновите страницу — в окне перевода появятся '
+                                            'ФИО и дата рождения стажёра')
+    dateless = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 3, 'full_name': 'Ахметова Асель'},
+                           headers=as_user(REC1))
+    assert dateless.status_code == 409 and dateless.get_json()['code'] == 'HIRING_NEED_BIRTH_DATE'
     assert [touch['result'] for touch in full['touches']][-2:] == ['came', 'interview_result']
     desk = client.get('/api/hiring/desk', query_string={'month': '2026-10'}, headers=as_user(REC1)).get_json()
     assert desk['recruiter_id'] == REC1 and desk['funnel'][0]['stage'] == 'in_work' and desk['motivation']['counted'] == 0
@@ -677,7 +689,8 @@ def test_board_invited_days_through_routes(client):
         """До группы — через собеседование онлайн с итогом (схема владельца 04.12.2026)."""
         card_id = move(worked(phone), {'target': 'online_interview'})
         assert client.post('/api/hiring/cards/%s/interview' % card_id, json={'result': 'Подходит'}, headers=rec).status_code == 200
-        return move(card_id, {'target': 'invited_training', 'group_id': group_id})
+        return move(card_id, {'target': 'invited_training', 'group_id': group_id, 'full_name': 'Ахметова Асель Сериковна',
+                              'birth_date': '2001-03-12', 'flow': 3})
 
     started = trained('8 705 500 00 05', groups[0])
     upcoming = trained('8 705 500 00 06', groups[1])

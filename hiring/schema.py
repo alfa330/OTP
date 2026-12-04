@@ -861,6 +861,8 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_interviews_held ON hiring_interviews (held_at)",
     # Напоминание о начале собеседования онлайн — раз в минуту по назначенному времени открытых карточек.
     "CREATE INDEX IF NOT EXISTS idx_hiring_cards_online ON hiring_cards (online_at) WHERE online_at IS NOT NULL AND NOT is_closed",
+    # Дата рождения стажёра — её спрашивает перевод на обучение вместе с ФИО (владелец 04.12.2026).
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS birth_date DATE",
 ]
 
 

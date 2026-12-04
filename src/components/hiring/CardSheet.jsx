@@ -10,10 +10,10 @@ import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondar
 import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
-    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, canReschedule, cardFlow, codeOf, errorOf, flowHeadline, flowReady,
-    fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime, markGroupFull,
-    openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem, shortTime, sourceChoices,
-    sourceTone, splitDateTime, todayIso, trainingDay,
+    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, ageText, birthDateIso, birthDateProblem, canReschedule, cardFlow,
+    codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime,
+    markGroupFull, maskBirthDate, openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem,
+    shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
 } from './hiringMeta';
 import {
     ConfirmDialog, DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN,
@@ -62,6 +62,25 @@ const DateTimeField = ({ date, time, onDate, onTime }) => (
     </div>
 );
 
+/* Дата рождения — её печатают цифрами, точки встают сами: до года рождения календарь пришлось бы листать. Набрана —
+   справа возраст: опечатку в годе видно сразу. Ругается поле, только когда дата набрана целиком. */
+const BirthDateField = ({ value, onChange, id }) => {
+    const iso = birthDateIso(value);
+    const problem = birthDateProblem(value);
+    return (
+        <div>
+            <div className="relative">
+                <input id={id} className={`${FIELD} tabular-nums`} inputMode="numeric" autoComplete="off" placeholder="ДД.ММ.ГГГГ"
+                       value={value || ''} aria-invalid={Boolean(problem)} onChange={(event) => onChange(maskBirthDate(event.target.value))} />
+                {iso && !problem && (
+                    <span className="pointer-events-none absolute inset-y-0 right-3.5 flex items-center text-[12.5px] text-slate-500">{ageText(iso)}</span>
+                )}
+            </div>
+            {problem && <div className="mt-1 text-[12px] text-rose-600">{problem}</div>}
+        </div>
+    );
+};
+
 /* Источник карточки (владелец 20.11.2026: «понятие Канал убрать и всё запихать в источник» — откуда пришёл кандидат,
    теперь одно поле с цветом). Меню из справочника «Настройки → Источники» у закреплённого рекрутера и руководителя:
    отклику — источники откликов, контакту — базы (сервер проверяет то же); остальным источник виден плашкой. */
@@ -92,7 +111,7 @@ const SourcePicker = ({ card, sources, canEdit, onChange }) => {
    группу, — справа у строки; полная группа погашена, в неё не пригласить. Сначала предстоящие (ближний старт сверху),
    начавшиеся — ниже, с подписью «идёт с …». Радиогруппа как положено: одна остановка Tab, стрелки и Home/End
    переводят выбор, пропуская полные. На телефоне список целиком — без своей прокрутки внутри экрана. */
-const GroupPicker = ({ groups, value, onChange }) => {
+const GroupPicker = ({ groups, value, onChange, locked = false }) => {
     const rows = useMemo(() => groups.map((group) => ({ group, seats: groupSeats(group) })), [groups]);
     const enabled = rows.filter((row) => !row.seats.full).map((row) => String(row.group.id));
     const current = enabled.includes(String(value)) ? String(value) : enabled[0];
@@ -111,14 +130,14 @@ const GroupPicker = ({ groups, value, onChange }) => {
         pick(enabled[(next + enabled.length) % enabled.length]);
     };
     return (
-        <div ref={listRef} role="radiogroup" aria-label="Группа на обучение" onKeyDown={onKeyDown}
-             className="thin-scroll overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60 sm:max-h-[272px] sm:overflow-y-auto">
+        <div ref={listRef} role="radiogroup" aria-label="Группа на обучение" aria-disabled={locked || undefined} onKeyDown={onKeyDown}
+             className={`thin-scroll overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60 sm:max-h-[272px] sm:overflow-y-auto ${locked ? 'opacity-55' : ''}`}>
             <ul className="divide-y divide-slate-200/60">
                 {rows.map(({ group, seats }) => {
                     const selected = String(group.id) === String(value);
                     return (
                         <li key={group.id}>
-                            <button type="button" role="radio" aria-checked={selected} disabled={seats.full} data-group-id={group.id}
+                            <button type="button" role="radio" aria-checked={selected} disabled={seats.full || locked} data-group-id={group.id}
                                     tabIndex={String(group.id) === current ? 0 : -1} onClick={() => onChange(String(group.id))}
                                     className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/70 ${selected ? 'bg-blue-50' : 'hover:bg-white'} disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:bg-transparent`}>
                                 <span className="min-w-0 grow basis-0">
@@ -166,7 +185,8 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     useEffect(() => {
         if (!open) return;
         const initial = { office_date: '', office_time: '10:00', online_date: '', online_time: '10:00', group_id: '', initiator: '',
-            reason_id: '', comment: '', day: '', date: '', recruiter_id: card?.recruiter_id ? String(card.recruiter_id) : '' };
+            reason_id: '', comment: '', day: '', date: '', recruiter_id: card?.recruiter_id ? String(card.recruiter_id) : '',
+            full_name: card?.full_name || '', birth: card?.birth_date ? fullDate(card.birth_date) : '' };
         if (target === 'on_training') initial.date = trainingDay(card) || todayIso();
         if (target === 'on_line') initial.date = todayIso();
         if (target === 'refused' && card?.stage === 'invited_office' && card?.substage === 'no_show') initial.presetReason = 'Не пришел в офис';
@@ -187,10 +207,16 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     }, [target, form.presetReason, form.initiator]);
     const reason = reasons.find((r) => String(r.id) === String(form.reason_id));
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
+    // Перевод на обучение: сначала ФИО и дата рождения стажёра, группа — после них (владелец 04.12.2026). Сервер без
+    // этого шага (портал выходит раньше него) полей не спрашивает — окно остаётся прежним.
+    const traineeStep = target === 'invited_training' && traineeStepReady(boot);
+    const traineeIssue = traineeStep ? traineeProblem(form) : '';
 
     const submit = async () => {
+        if (traineeIssue) { toast(traineeIssue, 'error'); return; }
         // flow — отметка «страница знает цепочку кнопок»: по ней сервер отличает страницу, открытую до выкладки.
         const payload = { target, flow: FLOW_VERSION };
+        if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth); }
         if (target === 'invited_office') payload.office_visit_at = joinDateTime(form.office_date, form.office_time);
         // Время собеседования онлайн — сразу или позже, в карточке (схема владельца 04.12.2026).
         if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;
@@ -227,7 +253,7 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     const title = `В «${STAGE_LABELS[target] || target}»`;
     const subtitle = {
         invited_office: 'Дата и время собеседования в офисе', online_interview: 'Время можно указать сразу или позже',
-        invited_training: 'Группа на обучение: старт и свободные места',
+        invited_training: traineeStep ? 'ФИО и дата рождения стажёра, затем группа' : 'Группа на обучение: старт и свободные места',
         refused: 'Сначала инициатор, затем причина из его списка', dropped: 'Инициатор, причина и день отсева',
         on_training: 'Дата первого дня обучения', on_line: 'Дата выхода на линию',
         in_work: backToWork ? 'Снова к закреплённому рекрутеру — срок без ответа считается заново'
@@ -257,6 +283,19 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                         <DateTimeField date={form.online_date} time={form.online_time} onDate={set('online_date')} onTime={set('online_time')} />
                     </div>
                 )}
+                {traineeStep && (
+                    <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_172px]">
+                        <div>
+                            <Label required htmlFor="hiring-trainee-name">ФИО стажёра</Label>
+                            <input id="hiring-trainee-name" className={FIELD} value={form.full_name || ''} onChange={set('full_name')}
+                                   maxLength={200} autoComplete="off" placeholder="Фамилия Имя Отчество" />
+                        </div>
+                        <div>
+                            <Label required htmlFor="hiring-trainee-birth">Дата рождения</Label>
+                            <BirthDateField id="hiring-trainee-birth" value={form.birth} onChange={set('birth')} />
+                        </div>
+                    </div>
+                )}
                 {target === 'invited_training' && (
                     <div>
                         <Label required hint="Группа задаёт дату старта и тренера, который отметит выход на обучение. Справа — сколько ещё кандидатов в неё войдёт; полную выбрать нельзя.">
@@ -267,7 +306,10 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                                 <div className="rounded-2xl bg-slate-50 px-4 py-3 text-[13px] text-slate-600 ring-1 ring-slate-200/60">
                                     Групп на обучение нет — их заводит тренер во вкладке «Группы»
                                 </div>
-                            ) : <GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} />}
+                            ) : <GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} />}
+                        {Boolean(traineeIssue) && pickGroups !== null && pickGroups.length > 0 && (
+                            <div className="mt-1.5 text-[12px] text-slate-500">Группа выбирается после ФИО и даты рождения</div>
+                        )}
                         {pickStale && (
                             <div className="mt-1.5 flex items-center gap-2 text-[12px] text-amber-700">
                                 Места не обновились — показаны на момент открытия раздела
@@ -415,16 +457,22 @@ const EditDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
         const next = splitDateTime(card.next_contact_at);
         setForm({ full_name: card.full_name || '', whatsapp: card.whatsapp || '', city: card.city || '',
             vacancy_id: card.vacancy_id ? String(card.vacancy_id) : '', referred_by: card.referred_by || '', comment: card.comment || '',
-            next_date: next.date, next_time: next.time || '10:00' });
+            next_date: next.date, next_time: next.time || '10:00', birth: card.birth_date ? fullDate(card.birth_date) : '' });
     }, [open, card]);
+    // Дата рождения — поле сервера с шагом «ФИО и дата рождения стажёра»; до него её не показываем и не шлём.
+    const withBirth = traineeStepReady(boot);
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
     const vacancies = (boot.dictionaries?.vacancies || []).filter((v) => v.is_active !== false || String(v.id) === form.vacancy_id);
     const submit = async () => {
+        // Дата рождения набрана не до конца или неверна — не шлём: сервер стёр бы её или отказал без подсказки у поля.
+        const birthIssue = withBirth && form.birth ? (birthDateIso(form.birth) ? birthDateProblem(form.birth) : 'Дата рождения набрана не до конца') : '';
+        if (birthIssue) { toast(birthIssue, 'error'); return; }
         setSaving(true);
         try {
             const payload = { full_name: form.full_name, whatsapp: form.whatsapp || null, city: form.city || null,
                 vacancy_id: form.vacancy_id ? Number(form.vacancy_id) : null, referred_by: form.referred_by || null, comment: form.comment || null,
                 next_contact_at: form.next_date ? joinDateTime(form.next_date, form.next_time) : null };
+            if (withBirth) payload.birth_date = birthDateIso(form.birth) || null;
             await api.patch(`/cards/${card.id}`, payload);
             onDone();
             onClose();
@@ -444,6 +492,12 @@ const EditDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
                   )}>
             <div className="grid gap-3 sm:grid-cols-2">
                 <div className="sm:col-span-2"><Label>ФИО</Label><input className={FIELD} value={form.full_name || ''} onChange={set('full_name')} /></div>
+                {withBirth && (
+                    <div>
+                        <Label htmlFor="hiring-edit-birth">Дата рождения</Label>
+                        <BirthDateField id="hiring-edit-birth" value={form.birth} onChange={set('birth')} />
+                    </div>
+                )}
                 <div><Label>Город</Label><input className={FIELD} value={form.city || ''} onChange={set('city')} /></div>
                 <div><Label>WhatsApp</Label><input className={FIELD} value={form.whatsapp || ''} onChange={set('whatsapp')} placeholder="если отличается" inputMode="tel" /></div>
                 <div>
@@ -451,7 +505,9 @@ const EditDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
                     <CustomSelect variant="ios" value={form.vacancy_id || ''} onChange={set('vacancy_id')} placeholder="Не указана"
                                   options={[{ value: '', label: 'Не указана' }, ...vacancies.map((v) => ({ value: String(v.id), label: v.name }))]} />
                 </div>
-                <div><Label>Кто привёл</Label><input className={FIELD} value={form.referred_by || ''} onChange={set('referred_by')} /></div>
+                <div className={withBirth ? 'sm:col-span-2' : undefined}>
+                    <Label>Кто привёл</Label><input className={FIELD} value={form.referred_by || ''} onChange={set('referred_by')} />
+                </div>
                 <div className="sm:col-span-2">
                     <Label>Следующий контакт</Label>
                     <DateTimeField date={form.next_date} time={form.next_time} onDate={set('next_date')} onTime={set('next_time')} />
@@ -1247,6 +1303,7 @@ const CardSheet = ({
                                                 : card.phone ? <span className="tabular-nums">{card.phone_pretty || card.phone}</span> : '—'}
                                         </InfoRow>
                                         {card.whatsapp && card.whatsapp !== card.phone && <InfoRow label="WhatsApp"><span className="tabular-nums">{card.whatsapp}</span></InfoRow>}
+                                        {card.birth_date && <InfoRow label="Дата рождения">{fullDate(card.birth_date)} · {ageText(card.birth_date)}</InfoRow>}
                                         <InfoRow label="Город">{card.city}</InfoRow>
                                         <InfoRow label="Вакансия">{card.vacancy_name || card.vacancy_text}</InfoRow>
                                         <InfoRow label="Тип">{card.kind === 'contact' ? 'Контакт' : 'Отклик'}</InfoRow>

@@ -38,6 +38,9 @@ def reason_id(world, kind):
         return next(row['id'] for row in queries.list_reasons(cur) if row['kind'] == kind and not row['requires_comment'])
 
 
+# ФИО и дата рождения стажёра — их спрашивает перевод на обучение (владелец 04.12.2026).
+TRAINEE = {'full_name': 'Ахметова Асель Сериковна', 'birth_date': '2001-03-12'}
+
 class Day:
     """Сценарий: часы сервиса двигаются вперёд, карточки — по имени."""
 
@@ -182,13 +185,13 @@ def day(world):
     s.touch('H', REC1, at(0, 9, 52), 'call', 'dial')
     s.move('H', REC1, at(0, 9, 53), 'online_interview')                       # собеседование онлайн, время не назначали
     s.result('H', REC1, at(0, 9, 53, 30), 'Прошёл онлайн')                    # → проведено сегодня
-    s.move('H', REC1, at(0, 9, 54), 'invited_training', group_id=group_id)
+    s.move('H', REC1, at(0, 9, 54), 'invited_training', group_id=group_id, **TRAINEE)
     s.touch('A', REC1, at(0, 10), 'call', 'dial')                             # вчерашний недозвон дозвонились → в работе
     s.touch('I', REC1, at(0, 10, 5), 'whatsapp', body='ждём вас в 12:00')       # напоминание приглашённому — не обработка
     s.substage('I', REC1, at(0, 12, 10), 'came')                              # пришёл на собеседование
     s.substage('J', REC1, at(0, 11, 10), 'came')
     s.result('J', REC1, at(0, 11, 15))
-    s.move('J', REC1, at(0, 11, 20), 'invited_training', group_id=group_id)   # после собеседования — на обучение
+    s.move('J', REC1, at(0, 11, 20), 'invited_training', group_id=group_id, **TRAINEE)   # после собеседования — на обучение
     s.intake('K', '8 705 200 00 08', 'target', at(0, 10, 15))
     s.take('K', REC2, at(0, 10, 20))
     s.touch('K', REC2, at(0, 10, 21), 'call', 'dial')

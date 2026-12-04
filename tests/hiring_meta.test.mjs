@@ -12,6 +12,8 @@ import {
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
     CONTACT_STATUSES, FLOW_VERSION, cardFlow, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind, rescheduleLabel,
+    TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
+    traineeStepReady,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
@@ -760,11 +762,71 @@ const flowOf = (card, { ownerOrLead = true, allowed = null } = {}) => {
 };
 
 test('card flow: the server says it runs the chain; without the mark the card keeps the old buttons', () => {
-    assert.equal(FLOW_VERSION, 2);
+    assert.equal(FLOW_VERSION, 3);
     assert.equal(flowReady({ meta: { flow: 2 } }), true);
     assert.equal(flowReady({ meta: { flow: 3 } }), true);
     assert.equal(flowReady({ meta: {} }), false);                       // сервер ещё прежний
     assert.equal(flowReady(null), false);
+    // ФИО и дата рождения стажёра — шаг сервера версии 3: с цепочкой версии 2 окно перевода остаётся прежним.
+    assert.equal(traineeStepReady({ meta: { flow: 2 } }), false);
+    assert.equal(traineeStepReady({ meta: { flow: 3 } }), true);
+    assert.equal(traineeStepReady({ meta: {} }), false);
+});
+
+test('trainee step: full name needs a surname and a name', () => {
+    assert.equal(traineeName('  Ахметова   Асель  '), 'Ахметова Асель');
+    assert.equal(traineeName('Ахметова Асель Сериковна'), 'Ахметова Асель Сериковна');
+    assert.equal(traineeName('Асель'), '');
+    assert.equal(traineeName('Асель 87011234567'), '');                 // номер — не фамилия
+    assert.equal(traineeName('Ким Ю'), 'Ким Ю');
+    assert.equal(traineeName(null), '');
+    assert.equal(traineeName('а б ' + 'я'.repeat(300)).length, 200);
+});
+
+test('trainee step: the birth date is typed as digits and checked only when complete', () => {
+    assert.equal(maskBirthDate('1'), '1');
+    assert.equal(maskBirthDate('12'), '12');
+    assert.equal(maskBirthDate('120'), '12.0');
+    assert.equal(maskBirthDate('1203'), '12.03');
+    assert.equal(maskBirthDate('12032001'), '12.03.2001');
+    assert.equal(maskBirthDate('12.03.2001'), '12.03.2001');
+    assert.equal(maskBirthDate('12/03/2001 г.'), '12.03.2001');
+    assert.equal(maskBirthDate('120320019'), '12.03.2001');             // лишняя цифра не входит
+    assert.equal(maskBirthDate('12.0'), '12.0');
+    assert.equal(maskBirthDate(''), '');
+    assert.equal(birthDateIso('12.03.2001'), '2001-03-12');
+    assert.equal(birthDateIso('29.02.2000'), '2000-02-29');
+    assert.equal(birthDateIso('29.02.2001'), '');                       // такой даты нет
+    assert.equal(birthDateIso('31.04.2001'), '');
+    assert.equal(birthDateIso('12.03.20'), '');
+    assert.equal(birthDateIso(''), '');
+    const today = '2026-12-04';
+    assert.equal(ageOn('2001-12-04', today), 25);
+    assert.equal(ageOn('2001-12-05', today), 24);
+    assert.equal(ageOn('', today), null);
+    assert.equal(ageText('2001-03-12', today), '25 лет');
+    assert.equal(ageText('2005-03-12', today), '21 год');
+    assert.equal(ageText('2004-03-12', today), '22 года');
+    assert.equal(ageText('', today), '');
+    // Пока печатают — поле молчит; набрано — говорит, что не так.
+    assert.equal(birthDateProblem('', today), '');
+    assert.equal(birthDateProblem('12.03.20', today), '');
+    assert.equal(birthDateProblem('12.03.2001', today), '');
+    assert.equal(birthDateProblem('30.02.2001', today), 'Такой даты нет');
+    assert.equal(birthDateProblem('04.12.2012', today), '');            // ровно 14
+    assert.equal(birthDateProblem('05.12.2012', today), `Проверьте год: стажёру должно быть от ${TRAINEE_AGE_MIN} до ${TRAINEE_AGE_MAX} лет`);
+    assert.match(birthDateProblem('12.03.1930', today), /от 14 до 80 лет/);
+    assert.match(birthDateProblem('12.03.2099', today), /от 14 до 80 лет/);
+});
+
+test('trainee step: the group opens only after the name and the birth date', () => {
+    const today = '2026-12-04';
+    assert.equal(traineeProblem({}, today), 'Укажите ФИО стажёра: фамилию и имя');
+    assert.equal(traineeProblem({ full_name: 'Асель', birth: '12.03.2001' }, today), 'Укажите ФИО стажёра: фамилию и имя');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель' }, today), 'Укажите дату рождения стажёра');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.20' }, today), 'Укажите дату рождения стажёра');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '30.02.2001' }, today), 'Такой даты нет');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.2001' }, today), '');
 });
 
 test('card flow: in work — contact status first, the two ways only after a dial or a chat', () => {

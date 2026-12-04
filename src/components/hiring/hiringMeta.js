@@ -958,8 +958,12 @@ export const SYSTEM_TOUCH_LABELS = {
  * can(target) — вправе ли человек на переход (права считает карточка по ролям), ownerOrLead — закреплённый рекрутер
  * или руководитель: статус связи, «Пришел», итог и перенос — его.
  */
-export const FLOW_VERSION = 2;
-export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_VERSION;
+export const FLOW_VERSION = 3;
+// С какой версии сервер ведёт шаг: 2 — сама цепочка кнопок, 3 — ФИО и дата рождения стажёра в окне перевода на обучение.
+const FLOW_CHAIN = 2;
+const FLOW_TRAINEE = 3;
+export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_CHAIN;
+export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;
 export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];
 export const CONTACT_STATUSES = [
     { value: 'dial', label: 'Дозвон' },
@@ -1059,6 +1063,68 @@ export const flowHeadline = (card, flow, { noResponseHours = 48 } = {}) => {
         case 'no_response': return 'Вернётся в работу, когда кандидат выйдет на связь';
         default: return '';
     }
+};
+
+/*
+ * Стажёр: ФИО и дата рождения при переводе на обучение (владелец 04.12.2026: «в момент перевода карточки сразу указать
+ * ФИО стажера и дату рождения только после чего выбирается группа»). Правила — те же, что на сервере (hiring/rules.py:
+ * trainee_name, birth_date_problem); тест сверяет границы возраста.
+ */
+export const TRAINEE_AGE_MIN = 14;
+export const TRAINEE_AGE_MAX = 80;
+
+/** ФИО стажёра: пробелы схлопнуты, нужны хотя бы фамилия и имя (два слова с буквами). Не годится — ''. */
+export const traineeName = (value) => {
+    const name = String(value || '').split(/\s+/).filter(Boolean).join(' ').slice(0, 200);
+    return name.split(' ').filter((word) => /\p{L}/u.test(word)).length >= 2 ? name : '';
+};
+
+/** Дата рождения, как её печатают: цифры сами встают в ДД.ММ.ГГГГ. */
+export const maskBirthDate = (text) => {
+    const digits = String(text || '').replace(/\D/g, '').slice(0, 8);
+    return [digits.slice(0, 2), digits.slice(2, 4), digits.slice(4, 8)].filter(Boolean).join('.');
+};
+
+/** «ДД.ММ.ГГГГ» → «ГГГГ-ММ-ДД»; набрана не до конца или такой даты нет — ''. */
+export const birthDateIso = (text) => {
+    const match = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(String(text || '').trim());
+    if (!match) return '';
+    const [, day, month, year] = match;
+    const moment = new Date(Date.UTC(+year, +month - 1, +day));
+    const real = moment.getUTCFullYear() === +year && moment.getUTCMonth() === +month - 1 && moment.getUTCDate() === +day;
+    return real ? `${year}-${month}-${day}` : '';
+};
+
+/** Полных лет на день (обе даты — ISO); не даты — null. */
+export const ageOn = (birthIso, dayIso) => {
+    const birth = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(birthIso || ''));
+    const day = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(dayIso || ''));
+    if (!birth || !day) return null;
+    const before = +day[2] < +birth[2] || (+day[2] === +birth[2] && +day[3] < +birth[3]);
+    return +day[1] - +birth[1] - (before ? 1 : 0);
+};
+
+/** «25 лет», «21 год», «33 года». */
+export const ageText = (birthIso, dayIso = todayIso()) => {
+    const age = ageOn(birthIso, dayIso);
+    return age === null ? '' : `${age} ${plural(age, 'год', 'года', 'лет')}`;
+};
+
+/** Что не так с набранной датой рождения. Пока её печатают (не все цифры) — ничего: поле не ругается раньше времени. */
+export const birthDateProblem = (text, dayIso = todayIso()) => {
+    if (String(text || '').replace(/\D/g, '').length < 8) return '';
+    const iso = birthDateIso(text);
+    if (!iso) return 'Такой даты нет';
+    const age = ageOn(iso, dayIso);
+    return age < TRAINEE_AGE_MIN || age > TRAINEE_AGE_MAX
+        ? `Проверьте год: стажёру должно быть от ${TRAINEE_AGE_MIN} до ${TRAINEE_AGE_MAX} лет` : '';
+};
+
+/** Чего не хватает в ФИО и дате рождения стажёра перед выбором группы — текстом для человека; всё есть — ''. */
+export const traineeProblem = ({ full_name: fullName, birth } = {}, dayIso = todayIso()) => {
+    if (!traineeName(fullName)) return 'Укажите ФИО стажёра: фамилию и имя';
+    if (String(birth || '').replace(/\D/g, '').length < 8) return 'Укажите дату рождения стажёра';
+    return birthDateProblem(birth, dayIso);
 };
 
 /** «48 часов», «72 часа», «1 час» — срок молчания до «Не отвечает звонок/чат» из меты раздела. */

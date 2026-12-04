@@ -512,7 +512,7 @@ _CARD_COLUMNS = """
     c.group_id, c.training_date, c.training_started_at, c.line_started_at, c.shifts_done, c.hired_at, c.hired_by, c.hired10_at,
     c.close_initiator, c.close_reason_id, c.close_reason_text, c.close_stage, c.close_day, c.close_comment,
     c.is_closed, c.closed_at, c.repeat_of_card_id, c.reactivations, c.comment, c.created_by, c.created_at, c.updated_at,
-    c.online_at, c.interview_id, c.interview_at, c.interview_result,
+    c.online_at, c.interview_id, c.interview_at, c.interview_result, c.birth_date,
     c.employee_user_id, e.name AS employee_name,
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
@@ -581,7 +581,7 @@ def update_card(cursor, card_id, **fields):
                'line_started_at', 'shifts_done', 'hired_at', 'hired_by', 'close_initiator', 'close_reason_id',
                'close_reason_text', 'close_stage', 'close_day', 'close_comment', 'is_closed', 'closed_at',
                'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at',
-               'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result')
+               'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result', 'birth_date')
     return _update('hiring_cards', card_id, fields, allowed=allowed, cursor=cursor)
 
 
