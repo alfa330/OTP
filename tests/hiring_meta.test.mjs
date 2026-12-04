@@ -11,7 +11,7 @@ import {
     sourceRequestBody, sourceTone, splitDateTime, stepCapacity, toggleInList, withExpanded, ARCHIVE_STAGE, columnCollapsed,
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
-    HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote,
+    HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
@@ -551,6 +551,17 @@ test('hh integration: how many open vacancies the bridge does not see (мост 
     assert.equal(hhHiddenNote({ account: { open_vacancies: '8' }, vacancies: [] }), null);
     assert.equal(hhHiddenNote(null), null);
     assert.equal(hhHiddenNote({}), null);
+});
+
+test('hh base: red bridge notice only when the search really stands (login lost, site protection)', () => {
+    assert.equal(hhBaseBridgeNotice({ ready: true, session: 'login_required' }).title, 'Мост hh потерял вход');
+    assert.match(hhBaseBridgeNotice({ ready: true, session: 'blocked' }).title, /защита сайта/);
+    // Учётке не видно вакансий (мост hh/1.8.0; прежний портал пишет это «ошибкой») — поиск по базе работает: плашки нет.
+    for (const session of ['ok', 'no_access', 'error', null, undefined]) {
+        assert.equal(hhBaseBridgeNotice({ ready: true, session }), null, String(session));
+    }
+    assert.equal(hhBaseBridgeNotice({ ready: false, session: 'login_required' }), null);   // своя плашка «не обновлён»
+    assert.equal(hhBaseBridgeNotice(undefined), null);
 });
 
 test('hh base search: card lines, score colour, who needs hh for contacts, state word, search line', () => {

@@ -127,6 +127,13 @@ def page(*rows):
                                         'rawEnrichingData': {'resumes': {'resumes': [r for _c, r in rows]}}}}
 
 
+def response_to(vacancy_id, topic, at):
+    """Отклик на заданную вакансию (response() — на оператора)."""
+    candidate, resume = response(topic, at)
+    candidate['vacancyId'] = int(vacancy_id)
+    return candidate, resume
+
+
 def resume_id_of(topic):
     return 290000000 + topic % 1000000
 
@@ -255,6 +262,8 @@ class FakePortal:
         self.off = [MARKETER]
         self.since = '2026-11-23T12:08:00+05:00'
         self.since_by_vacancy = {}
+        # Вакансии, чьи отклики портал уже получал (портал с hh/1.8.0); None — прежний портал, поля нет.
+        self.carried = None
         self.next_poll = 180
         # Задания поиска по базе резюме (hh/1.4.0): обработчик задаёт тест; missing_tasks — портал старой версии.
         self.tasks_handler = None
@@ -267,9 +276,11 @@ class FakePortal:
 
     def _push(self, payload):
         self.payloads.append(payload)
+        settings = {'since': self.since, 'off': list(self.off), 'since_by_vacancy': dict(self.since_by_vacancy)}
+        if self.carried is not None:
+            settings['carried'] = list(self.carried)
         return {'results': [{'topic_id': item['topic_id'], 'outcome': 'created'} for item in payload['items']],
-                'settings': {'since': self.since, 'off': list(self.off), 'since_by_vacancy': dict(self.since_by_vacancy)},
-                'next_poll_sec': self.next_poll}
+                'settings': settings, 'next_poll_sec': self.next_poll}
 
     def _tasks(self, payload):
         if self.tasks_handler is None:
@@ -823,6 +834,116 @@ class HhBridgeTests(unittest.TestCase):
         self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000204', '5000000203'])
         self.assertTrue(any('отклики её мост уже переносил' in line for line in logged.output))
         self.assertEqual(bridge.state['cutoffs'][OPERATOR], '2026-11-27T07:00:00+00:00')          # 27.11 12:00 Алматы
+
+    def at(self, *moment):
+        """Часы моста стоят на заданной минуте по Алматы."""
+        stamp = datetime(*moment, tzinfo=ALMATY).timestamp()
+        self.clock = lambda: stamp
+
+    def by_vacancy(self, listing):
+        """Выдача «Откликов» своя у каждой вакансии (listing: id → отклики); папки этапов пусты."""
+        self.http.routes['/shards/employer/vacancyresponses/candidates_list'] = lambda params: (
+            page(*listing.get(params['vacancyId'], [])) if params['page'] == 0 and not params.get('collection') else page())
+
+    def catalog(self, *rows, open_total='8'):
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(
+            200, grouped_vacancies_page(list(rows), open_total=open_total), url='https://almaty.hh.kz/employer/vacancies')
+
+    def test_vacancy_published_while_the_bridge_lay_keeps_its_responses(self):
+        """Разбор 04.12: окно первого взгляда считалось от «сейчас», и вакансия, опубликованная, пока мост лежал (вход
+        потерян на ночь), теряла всё, кроме последних 6 часов, — регресс против 1.7.0. Окно — от конца последнего
+        полного прохода по кабинету: отклики простоя доходят все; перенесённая вакансия — в памяти моста."""
+        fresh_id = '139990001'
+        operator, marketer, fresh = (vacancy_row(OPERATOR, 'Оператор call-центра'), vacancy_row(MARKETER, 'Младший маркетолог'),
+                                     vacancy_row(fresh_id, 'Новая вакансия'))
+        listing = {OPERATOR: [], fresh_id: []}
+        self.by_vacancy(listing)
+        self.catalog(operator, marketer, open_total='2')
+        self.at(2026, 12, 5, 19, 0)
+        bridge = self.bridge()
+        bridge.cycle()
+        self.assertEqual(bridge.state['read_ok_at'], '2026-12-05T14:00:00+00:00')          # 19:00 Алматы
+        # Вход потерян в 20:00 и вернулся (новый процесс с новой сессией) в 10:00; вакансию опубликовали в 21:00.
+        self.at(2026, 12, 5, 20, 0)
+        self.http.routes['/employer/vacancies'] = FakeResponse(200, '<html/>', url='https://almaty.hh.kz/account/login')
+        bridge.catalog_at = None
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['session'], 'login_required')
+        listing[fresh_id] = [response_to(fresh_id, 7100000000 + n, at) for n, at in (
+            (5, '2026-12-06T07:30:00+03:00'), (4, '2026-12-06T04:00:00+03:00'), (3, '2026-12-06T00:00:00+03:00'),
+            (2, '2026-12-05T21:00:00+03:00'), (1, '2026-12-05T19:30:00+03:00'))]          # 21:30 … 09:30 Алматы
+        self.catalog(operator, marketer, fresh, open_total='3')
+        self.at(2026, 12, 6, 10, 0)
+        restarted = self.bridge()
+        restarted.cycle()
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']],
+                         ['7100000005', '7100000004', '7100000003', '7100000002', '7100000001'])
+        self.assertEqual(restarted.state['cutoffs'][fresh_id], '2026-12-05T08:00:00+00:00')   # 19:00 − 6 ч
+        self.assertIn(fresh_id, restarted.state['carried'])
+
+    def test_after_hidden_vacancies_the_window_is_from_now_even_across_restart(self):
+        """Выход из беды «учётке не видно вакансий»: становятся видны и чужие вакансии — окно ещё не переносившихся от
+        «сейчас», хотя последний полный проход был до беды. Отметка о беде переживает перезапуск моста."""
+        foreign_id = '139961917'
+        listing = {OPERATOR: [], foreign_id: [response_to(foreign_id, 7200000000 + n, at) for n, at in (
+            (3, '2026-12-06T03:00:00+03:00'), (2, '2026-12-06T00:00:00+03:00'), (1, '2026-12-05T18:00:00+03:00'))]}
+        self.by_vacancy(listing)
+        operator = vacancy_row(OPERATOR, 'Оператор call-центра')
+        self.catalog(operator, open_total='1')
+        self.at(2026, 12, 5, 19, 0)
+        bridge = self.bridge()
+        bridge.cycle()
+        self.at(2026, 12, 5, 20, 0)
+        self.catalog()                                                          # учётке не видно ни одной из 8
+        bridge.catalog_at = None
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['session'], 'no_access')
+        self.assertEqual(bridge.state['no_access_at'], '2026-12-05T15:00:00+00:00')
+        self.at(2026, 12, 6, 10, 0)
+        self.catalog(operator, vacancy_row(foreign_id, 'Старший системный администратор'))
+        restarted = self.bridge()
+        restarted.cycle()
+        # 05:00 Алматы — да; 02:00 и 20:00 накануне — нет (окно от последнего прохода до беды взяло бы все три).
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['7200000003'])
+        self.assertEqual(restarted.state['cutoffs'][foreign_id], '2026-12-05T23:00:00+00:00')        # 10:00 − 6 ч Алматы
+        self.assertNotIn('no_access_at', restarted.state)
+
+    def test_carried_vacancy_known_from_portal_and_bridge_memory(self):
+        """Разбор 04.12: «переносил ли мост отклики вакансии» угадывалось по выдаче, а отклонённые на hh отклики мост не
+        читает — знакомая вакансия, чьи отклики рекрутер отклонил, сочлась бы чужой и потеряла бы пропущенное. Портал
+        (с 1.8.0) называет вакансии, чьи отклики получал; мост помнит перенесённые сам."""
+        self.at(2026, 11, 27, 12, 0)
+        self.rows[:] = [response(5000000301, '2026-11-25T10:00:00+03:00')]       # двое суток назад, номера отданных в выдаче нет
+        self.portal.carried = [OPERATOR]
+        bridge = self.bridge()
+        bridge.cycle()
+        self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000301'])
+        self.assertEqual(bridge.state['carried'], [OPERATOR])
+        # Прежний портал (поля нет) — помнит сам мост: вакансия пропала из списка и вернулась.
+        self.portal.carried = None
+        self.catalog(vacancy_row(MARKETER, 'Младший маркетолог'))
+        bridge.catalog_at = None
+        bridge.cycle()
+        self.at(2026, 11, 28, 12, 0)
+        self.rows[:] = [response(5000000302, '2026-11-26T10:00:00+03:00')]
+        self.http.routes['/employer/vacancies'] = lambda params: FakeResponse(200, vacancies_page(),
+                                                                              url='https://almaty.hh.kz/employer/vacancies')
+        restarted = self.bridge()
+        restarted.cycle()
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['5000000302'])
+
+    def test_unreadable_counts_bring_the_vacancy_list_now(self):
+        """Счётчики вакансии не отдались (так hh отвечает, когда доступ сняли: counts: null) — следующий такт начинается с
+        нового списка вакансий, а не через час: снятый доступ ко всем — no_access сразу, а не час «ошибки hh»."""
+        bridge = self.bridge()
+        bridge.cycle()
+        self.http.routes['/shards/employer/candidates/counts'] = lambda params: {'counts': None}
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['session'], 'error')
+        self.assertIsNone(bridge.catalog_at)
+        self.catalog()
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['session'], 'no_access')
 
     def test_check_reports_missing_access_but_passes_the_install(self):
         """Проверка выкладки: вход и подпись в порядке, а вакансий не видно — громкая строка, но установка проходит

@@ -517,6 +517,9 @@ class HiringService:
                 if now - started >= self.HH_PROBLEM_ALERT_AFTER:
                     notices.hh_alert(cursor, ('hh:%s:%s' % (session, started.isoformat(timespec='minutes')),
                                               'HeadHunter: новые отклики не приходят', error), now)
+            # Вакансии, чьи отклики мост уже приносил: мост hh/1.8.0 при первом взгляде на такую вакансию догоняет
+            # пропущенное, а впервые увиденную чужую не высыпает (cdr_bridge/hh_bridge.py, «Первый взгляд на вакансию»).
+            carried = queries.hh_carried_vacancy_ids(cursor)
         taken = {key: value for key, value in counts.items() if key != 'known'}
         if taken:
             log.info('Воронка найма: мост hh принёс откликов %s', taken)
@@ -524,7 +527,8 @@ class HiringService:
                 'settings': {'since': since.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds'),
                              'off': hh.off_ids(settings),
                              'since_by_vacancy': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
-                                                  for key, moment in hh.since_by_vacancy(settings).items()}},
+                                                  for key, moment in hh.since_by_vacancy(settings).items()},
+                             'carried': carried},
                 'next_poll_sec': next_poll}
 
     def _hh_take(self, cursor, item, settings, since, source, icore_vacancies, now):

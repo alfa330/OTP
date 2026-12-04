@@ -12,7 +12,7 @@ import BaseStats from './BaseStats';
 import { HhResume } from './HhResume';
 import { ConfirmDialog, Empty, Loading, Notice } from './hiringUi';
 import {
-    errorOf, hhAddKeywords, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
+    errorOf, hhAddKeywords, hhBaseBridgeNotice, hhBaseCanReject, hhBaseLastJob, hhBaseName, hhBaseNeedsHh, hhBaseSearchLine,
     hhBaseState, hhBaseSubline, hhBaseTags, hhBaseTone, hhFilterChips, hhFilterDraft, hhFiltersBody, hhFiltersSavedText,
     hhMoney, hhRatingLine, hhRatingReasons, hhResumeLink, hhScreenLine, hhSearchBody, hhUpdatedLabel, hhVacancyFeedback,
     hhWithoutFilter, initials, longTime, plural,
@@ -1264,14 +1264,13 @@ const BaseTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged, openI
     // Фильтры поиска — над «Новыми»: у вакансии с фильтрами там карточки, которые вернул поиск с ними.
     const filtered = Object.keys(current?.filters || {}).length > 0;
     const items = list?.items || [];
+    const bridgeNotice = hhBaseBridgeNotice(overview.bridge);
     return (
         <div className="space-y-4">
             {!overview.bridge?.ready && (
                 <Notice tone="amber" title="Мост hh на шлюзе ещё не обновлён">Поиск по базе начнёт работать после его обновления</Notice>
             )}
-            {overview.bridge?.ready && overview.bridge?.session && overview.bridge.session !== 'ok' && (
-                <Notice tone="red" title="Мост hh потерял вход">Поиск и резюме не обновляются, пока владелец не войдёт в hh заново</Notice>
-            )}
+            {bridgeNotice && <Notice tone="red" title={bridgeNotice.title}>{bridgeNotice.text}</Notice>}
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 {shown.map((item) => (
                     <VacancyTile key={item.hh_vacancy_id} vacancy={item} active={item.hh_vacancy_id === currentId}

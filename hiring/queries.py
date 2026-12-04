@@ -1105,6 +1105,14 @@ def hh_save_settings(cursor, now, vacancies):
     """, (json.dumps(vacancies, ensure_ascii=False), now))
 
 
+def hh_carried_vacancy_ids(cursor):
+    """Вакансии hh, чьи отклики мост уже приносил (с любым исходом), — номерами-строками. Мост hh/1.8.0 по ним отличает
+    знакомую вакансию, вернувшуюся после снятого доступа (догнать пропущенное), от чужой, впервые увиденной (не высыпать
+    её прежние отклики): сам он помнит это только с 1.8.0, а выдача hh не всегда показывает отданные отклики."""
+    cursor.execute("SELECT DISTINCT hh_vacancy_id FROM hiring_hh_topics")
+    return sorted(str(row[0]) for row in cursor.fetchall())
+
+
 def hh_vacancy_ids(cursor):
     """Вакансии iCORE, которые руководитель может поставить отклику hh."""
     cursor.execute("SELECT id FROM hiring_vacancies")

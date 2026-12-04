@@ -83,11 +83,17 @@ POST /api/hiring/hh/agent/tasks в паузах между тактами — о
 -------------------------
 Вакансию, которую мост видит впервые (новую, вернувшуюся после того, как её не было видно, после сброса отпечатков), он
 читает до общей отсечки, но отдаёт из неё только отклики не старше FIRST_SIGHT_NEW (6 часов), если ни разу не переносил
-её откликов, и не старше FIRST_SIGHT_KNOWN (неделя), если переносил (их номера встретились в выдаче). Иначе
-вернувшийся доступ к вакансиям, которых мост раньше не видел (юрист, сисадмин, маркетинг), высыпал бы в «Отклики» всё,
-что пришло на них с 23.11, — сотни карточек, — и мост открыл бы каждое резюме: на hh эти отклики стали бы
-«Просмотрен» у чужого менеджера. Пропущенное знакомой вакансией (простой доступа, сбой разбора) за неделю доходит.
-Отсечка запоминается у вакансии (cutoffs в состоянии): не отданное при первом взгляде не всплывает и позже.
+её откликов, и не старше FIRST_SIGHT_KNOWN (неделя), если переносил. «Переносил» — номера её откликов встретились в
+выдаче, вакансия есть в памяти моста (carried — с 1.8.0) или в списке портала (вакансии, чьи отклики он получал: выдача
+hh не показывает отданные отклики, которые рекрутер уже отклонил). Иначе вернувшийся доступ к вакансиям, которых мост
+раньше не видел (юрист, сисадмин, маркетинг), высыпал бы в «Отклики» всё, что пришло на них с 23.11, — сотни карточек, —
+и мост открыл бы каждое резюме: на hh эти отклики стали бы «Просмотрен» у чужого менеджера. Окно отсчитывается от конца
+последнего полного прохода по кабинету (read_ok_at): вакансия, опубликованная, пока мост лежал (вход потерян, защита
+сайта, сбой разбора), получает и отклики простоя, как в 1.7.0. Выход из беды «учётке не видно вакансий» (no_access_at,
+переживает перезапуск) и запуск без отметки о проходе — окно ещё не переносившихся от «сейчас»: вакансии становятся
+видны разом, и новые среди них не отличить от давно чужих. Пропущенное знакомой вакансией за неделю доходит. Отсечка
+запоминается у вакансии (cutoffs в состоянии) и только сдвигается вперёд: не отданное при первом взгляде не всплывает и
+позже. Что не перенесено, мост пишет в журнал предупреждением.
 
 Что мост НЕ делает
 ------------------
@@ -1034,6 +1040,7 @@ class HhBridge:
         self.since = None
         self.vacancy_since = {}        # вакансии, включённые позже общей отсечки: id → с какого момента
         self.off = set()
+        self.portal_carried = set()    # вакансии, чьи отклики портал от моста уже получал (портал с hh/1.8.0)
         self.account = None
         self.vacancies = None
         self.catalog_at = None
@@ -1069,9 +1076,16 @@ class HhBridge:
                 if isinstance(loaded, dict):
                     state['seen'] = [str(x) for x in loaded.get('seen') or []][-SEEN_LIMIT:]
                     state['fingerprints'] = {str(k): str(v) for k, v in (loaded.get('fingerprints') or {}).items()}
-                    # Отсечки первого взгляда (hh/1.8.0): вакансия → не раньше этого момента.
+                    # Первый взгляд на вакансию (hh/1.8.0): отсечки (вакансия → не раньше этого момента), вакансии,
+                    # чьи отклики мост переносил, конец последнего полного прохода по кабинету и начало беды «учётке
+                    # не видно вакансий».
                     cutoffs = loaded.get('cutoffs') if isinstance(loaded.get('cutoffs'), dict) else {}
                     state['cutoffs'] = {str(k): str(v) for k, v in cutoffs.items() if parse_moment(v) is not None}
+                    carried = loaded.get('carried') if isinstance(loaded.get('carried'), list) else []
+                    state['carried'] = list(dict.fromkeys(str(x) for x in carried))
+                    for key in ('read_ok_at', 'no_access_at'):
+                        if parse_moment(loaded.get(key)) is not None:
+                            state[key] = str(loaded[key])
                     if state['fingerprints'] and loaded.get('listing') != LISTING_VERSION:
                         # Отпечатки записал прежний разбор выдачи: он мог принять сдвиг счётчиков, не найдя откликов.
                         log.info('разбор выдачи откликов обновлён (%s) — первый такт заново посмотрит «Отклики» и '
@@ -1098,6 +1112,7 @@ class HhBridge:
             # Вакансий за жизнь моста — десятки; предел — от ошибки. Остаются самые поздние отсечки.
             cutoffs = dict(sorted(cutoffs.items(), key=lambda pair: parse_moment(pair[1]))[-CUTOFFS_LIMIT:])
         self.state['cutoffs'] = cutoffs
+        self.state['carried'] = (self.state.get('carried') or [])[-CUTOFFS_LIMIT:]
         self.state['pending'] = self.pending
         self._seen = set(self.state['seen'])
         self._photos = set(self.state['photos'])
@@ -1177,6 +1192,9 @@ class HhBridge:
                 log.info('портал: вакансия %s — отклики с %s', key,
                          parsed[key].astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'))
             self.vacancy_since = parsed
+        carried = settings.get('carried')
+        if isinstance(carried, list):
+            self.portal_carried = {str(x) for x in carried}
         if 'next_poll_sec' in reply:
             self.interval = _clamp_interval(reply.get('next_poll_sec'), self.interval)
         for row in reply.get('results') or []:
@@ -1194,10 +1212,13 @@ class HhBridge:
             self.catalog_unsent = False
             self._apply_reply(reply)
             done = {str(row.get('topic_id')) for row in reply.get('results') or [] if isinstance(row, dict)}
+            carried = self.state.setdefault('carried', [])
             for item in batch:
                 if item['topic_id'] in done and item['topic_id'] not in self._seen:
                     self.state['seen'].append(item['topic_id'])
                     self._seen.add(item['topic_id'])
+                if item['topic_id'] in done and str(item.get('vacancy_id') or '') not in ('', *carried):
+                    carried.append(str(item['vacancy_id']))
             self._sent += sum(1 for item in batch if item['topic_id'] in done)
             self.pending = [item for item in self.pending if item['topic_id'] not in done]
             if batch and not done:
@@ -1250,27 +1271,47 @@ class HhBridge:
 
     def _first_sight(self, vacancy, found, delivered, now):
         """Первый взгляд на вакансию — нет отпечатка её счётчиков: новая, вернулась после того, как её не было видно,
-        сброс отпечатков. Отдаются отклики не старше FIRST_SIGHT_NEW, если мост её откликов ещё не переносил, и не
-        старше FIRST_SIGHT_KNOWN, если переносил (их номера встретились в выдаче). Отсечка запоминается у вакансии —
-        отклики старше неё не всплывут и в следующих тактах; прежняя отсечка, если она позже, остаётся."""
+        сброс отпечатков. Отклики отдаются не старше FIRST_SIGHT_KNOWN, если мост её отклики уже переносил (их номера
+        встретились в выдаче, вакансия есть в его памяти carried или в списке портала), и не старше FIRST_SIGHT_NEW,
+        если нет. Окно отсчитывается от конца последнего полного прохода по кабинету (read_ok_at): вакансия, которую
+        опубликовали, пока мост лежал (вход потерян, защита сайта, сбой разбора), получает и отклики простоя — как в
+        hh/1.7.0. Кроме выхода из беды «учётке не видно вакансий» (no_access_at) и запуска без отметки о проходе: тогда
+        вакансии становятся видны разом, и окно ещё не переносившихся — от «сейчас». Отсечка запоминается у вакансии:
+        отклики старше неё не всплывут и в следующих тактах; прежняя отсечка, если она позже, остаётся — иначе чужая
+        вакансия, из которой уже отдано окно, при следующем первом взгляде высыпала бы неделю."""
         cutoffs = self.state.setdefault('cutoffs', {})
-        cutoff = datetime.fromtimestamp(now, timezone.utc) - (FIRST_SIGHT_KNOWN if delivered else FIRST_SIGHT_NEW)
+        moment = datetime.fromtimestamp(now, timezone.utc)
+        read_ok = parse_moment(self.state.get('read_ok_at'))
+        carried = (bool(delivered) or vacancy['id'] in self.portal_carried
+                   or vacancy['id'] in (self.state.get('carried') or []))
+        if carried:
+            cutoff = (min(moment, read_ok) if read_ok else moment) - FIRST_SIGHT_KNOWN
+        else:
+            hidden = bool(self.state.get('no_access_at'))
+            cutoff = (min(moment, read_ok) if read_ok and not hidden else moment) - FIRST_SIGHT_NEW
         before = parse_moment(cutoffs.get(vacancy['id']))
         if before is not None and before > cutoff:
             cutoff = before
         cutoffs[vacancy['id']] = cutoff.isoformat(timespec='seconds')
         kept = [item for item in found if (parse_moment(item.get('responded_at')) or cutoff) >= cutoff]
         if len(kept) < len(found):
-            log.info('вакансия %s «%s» — %s: отклики с %s, старших не переносится %d', vacancy['id'], vacancy.get('name'),
-                     'отклики её мост уже переносил' if delivered else 'мост видит её впервые',
-                     cutoff.astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'), len(found) - len(kept))
+            log.warning('вакансия %s «%s» — %s: отклики с %s, старших не переносится %d', vacancy['id'],
+                        vacancy.get('name'), 'отклики её мост уже переносил' if carried else 'мост видит её впервые',
+                        cutoff.astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'), len(found) - len(kept))
         return kept
 
     def read_site(self):
         """Один проход по кабинету: список вакансий (раз в час), счётчики, выдача сдвинувшихся."""
         now = self.clock()
         if self.vacancies is None or self.catalog_at is None or now - self.catalog_at >= CATALOG_SECONDS:
-            self.account, self.vacancies = self.site.catalog()
+            try:
+                self.account, self.vacancies = self.site.catalog()
+            except SiteTrouble as exc:
+                if exc.kind == NO_ACCESS and not self.state.get('no_access_at'):
+                    # Пока учётке не видно вакансий, мост не знает, какие из тех, что станут видны, — новые, а какие
+                    # давно чужие: первый взгляд после этой беды — только последние часы (_first_sight).
+                    self.state['no_access_at'] = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
+                raise
             self.catalog_at = now
             self.catalog_unsent = True
         queued = {item['topic_id'] for item in self.pending}
@@ -1278,7 +1319,15 @@ class HhBridge:
         for vacancy in self.vacancies:
             if vacancy['id'] in self.off:
                 continue
-            mark = self.site.counts(vacancy['id'])
+            try:
+                mark = self.site.counts(vacancy['id'])
+            except SiteTrouble as exc:
+                if exc.kind == SITE_ERROR:
+                    # Счётчики вакансии не отдались (так hh отвечает, когда доступ к ней сняли, — counts: null):
+                    # следующий такт начнётся с нового списка вакансий, а не через час. Снят доступ ко всем — беда
+                    # no_access с первого же такта, а не час «ошибки hh» с тревогой о другом.
+                    self.catalog_at = None
+                raise
             previous = fingerprints.get(vacancy['id'])
             if previous == mark:
                 continue
@@ -1300,6 +1349,9 @@ class HhBridge:
         live = {vacancy['id'] for vacancy in self.vacancies}
         for key in [key for key in fingerprints if key not in live]:
             fingerprints.pop(key)
+        # Проход по кабинету полный: от него считается окно первого взгляда в следующих (_first_sight).
+        self.state['read_ok_at'] = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
+        self.state.pop('no_access_at', None)
         self.site.save_session()
 
     def _attach_resume(self, item):
