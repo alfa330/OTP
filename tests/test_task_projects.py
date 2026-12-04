@@ -674,7 +674,8 @@ class ProjectRouteContractTests(unittest.TestCase):
 
     def test_watchers_only_edit_does_not_ping_assignees(self):
         start = BOT_SOURCE.index("def handle_single_task(")
-        block = BOT_SOURCE[start:start + 12000]
+        # Вся ветка PATCH — до DELETE: ручка растёт (файлы в правке, 04.12.2026).
+        block = BOT_SOURCE[start:BOT_SOURCE.index("# DELETE", start)]
         self.assertIn("notify_fields = [field for field in (result.get('changed_fields') or []) if field != 'watchers']", block)
         self.assertIn("if result.get('updated') and notify_fields:", block)
         self.assertIn("changed_fields=notify_fields,", block)

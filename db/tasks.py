@@ -1839,28 +1839,7 @@ class TasksMixin:
 
             self._insert_task_checklist_items(cursor, task_id, checklist_items)
 
-            for attachment in attachments:
-                file_name = (attachment.get('file_name') or 'attachment').strip() or 'attachment'
-                content_type = (attachment.get('content_type') or '').strip() or None
-                storage_type = (attachment.get('storage_type') or 'gcs').strip().lower() or 'gcs'
-                if storage_type != 'gcs':
-                    continue
-                gcs_bucket = (attachment.get('gcs_bucket') or '').strip() or None
-                gcs_blob_path = (attachment.get('gcs_blob_path') or '').strip() or None
-                file_size = int(attachment.get('file_size') or 0)
-                if not gcs_bucket or not gcs_blob_path:
-                    continue
-                cursor.execute("""
-                    INSERT INTO task_attachments (
-                        task_id, file_name, content_type, file_size, file_data,
-                        storage_type, gcs_bucket, gcs_blob_path, attachment_kind, uploaded_by,
-                        thumb_blob_path
-                    )
-                    VALUES (%s, %s, %s, %s, NULL, 'gcs', %s, %s, 'initial', %s, %s)
-                """, (
-                    task_id, file_name, content_type, file_size, gcs_bucket, gcs_blob_path, created_by_id,
-                    (attachment.get('thumb_blob_path') or '').strip() or None
-                ))
+            self._insert_task_initial_attachments_tx(cursor, task_id, attachments, created_by_id)
 
         return {
             "id": task_id,
@@ -1885,6 +1864,80 @@ class TasksMixin:
             "section_id": section_id_norm,
             "it_level": it_level_norm
         }
+
+    def _insert_task_initial_attachments_tx(self, cursor, task_id, attachments, uploaded_by):
+        """Файлы постановки (attachment_kind 'initial') — при создании задачи и в её правке."""
+        inserted = 0
+        for attachment in attachments or []:
+            file_name = (attachment.get('file_name') or 'attachment').strip() or 'attachment'
+            content_type = (attachment.get('content_type') or '').strip() or None
+            storage_type = (attachment.get('storage_type') or 'gcs').strip().lower() or 'gcs'
+            if storage_type != 'gcs':
+                continue
+            gcs_bucket = (attachment.get('gcs_bucket') or '').strip() or None
+            gcs_blob_path = (attachment.get('gcs_blob_path') or '').strip() or None
+            file_size = int(attachment.get('file_size') or 0)
+            if not gcs_bucket or not gcs_blob_path:
+                continue
+            cursor.execute("""
+                INSERT INTO task_attachments (
+                    task_id, file_name, content_type, file_size, file_data,
+                    storage_type, gcs_bucket, gcs_blob_path, attachment_kind, uploaded_by,
+                    thumb_blob_path
+                )
+                VALUES (%s, %s, %s, %s, NULL, 'gcs', %s, %s, 'initial', %s, %s)
+            """, (
+                task_id, file_name, content_type, file_size, gcs_bucket, gcs_blob_path, uploaded_by,
+                (attachment.get('thumb_blob_path') or '').strip() or None
+            ))
+            inserted += 1
+        return inserted
+
+    @staticmethod
+    def _normalize_task_attachment_ids(raw_ids):
+        if raw_ids is None:
+            return []
+        if not isinstance(raw_ids, (list, tuple)):
+            raise ValueError("INVALID_ATTACHMENT_IDS")
+        ids = []
+        for raw in raw_ids:
+            if isinstance(raw, bool):
+                raise ValueError("INVALID_ATTACHMENT_IDS")
+            try:
+                value = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError("INVALID_ATTACHMENT_IDS")
+            if value <= 0:
+                raise ValueError("INVALID_ATTACHMENT_IDS")
+            if value not in ids:
+                ids.append(value)
+        return ids
+
+    def _remove_task_initial_attachments_tx(self, cursor, task_id, attachment_ids):
+        """Убрать файлы постановки этой задачи. Файлы сдачи (result) и уточнений
+        (message_id) правкой задачи не трогаются: они чужие — исполнителя и ленты.
+        Объекты в бакете удаляет маршрут после коммита — по возвращённым строкам."""
+        if not attachment_ids:
+            return []
+        cursor.execute("""
+            DELETE FROM task_attachments
+            WHERE task_id = %s
+              AND id = ANY(%s)
+              AND COALESCE(attachment_kind, 'initial') = 'initial'
+              AND message_id IS NULL
+            RETURNING id, file_name, COALESCE(storage_type, 'db'), gcs_bucket, gcs_blob_path, thumb_blob_path
+        """, (task_id, list(attachment_ids)))
+        return [
+            {
+                "id": row[0],
+                "file_name": row[1],
+                "storage_type": row[2],
+                "gcs_bucket": row[3],
+                "gcs_blob_path": row[4],
+                "thumb_blob_path": row[5],
+            }
+            for row in cursor.fetchall()
+        ]
 
     def edit_task(
             self,
@@ -1911,11 +1964,23 @@ class TasksMixin:
             production_brief=_UNSET,
             project_id=_UNSET,
             watcher_ids=_UNSET,
-            section_id=_UNSET
+            section_id=_UNSET,
+            new_attachments=_UNSET,
+            remove_attachment_ids=_UNSET
     ):
         task_id = int(task_id)
         requester_id = int(requester_id)
         role = normalize_role_value(requester_role)
+
+        # Файлы постановки (владелец 04.12.2026: «после постановки задачи заменить
+        # прикреплённый файл не получается»): новые — уже в бакете, их строки пишем
+        # здесь; убранные — только свои файлы постановки этой задачи.
+        new_attachments_list = list(new_attachments or []) if new_attachments is not _UNSET else []
+        remove_attachment_ids_norm = (
+            self._normalize_task_attachment_ids(remove_attachment_ids)
+            if remove_attachment_ids is not _UNSET else []
+        )
+        has_attachments = bool(new_attachments_list or remove_attachment_ids_norm)
 
         has_subject = subject is not None
         has_description = description is not None
@@ -1949,7 +2014,8 @@ class TasksMixin:
             has_priority, has_deadline, has_due_at, has_is_regulation,
             has_recurrence_type, has_recurrence_interval, has_checklist,
             has_estimate, has_planned_start, has_origin, has_reminder,
-            has_production_brief, has_project, has_watchers, has_section
+            has_production_brief, has_project, has_watchers, has_section,
+            has_attachments
         ]):
             raise ValueError("NOTHING_TO_UPDATE")
 
@@ -2204,6 +2270,14 @@ class TasksMixin:
                 changed_fields.append("watchers")
             if section_changed:
                 changed_fields.append("section")
+            removed_attachments = self._remove_task_initial_attachments_tx(
+                cursor, task_id, remove_attachment_ids_norm
+            )
+            added_attachments_count = self._insert_task_initial_attachments_tx(
+                cursor, task_id, new_attachments_list, requester_id
+            )
+            if removed_attachments or added_attachments_count:
+                changed_fields.append("attachments")
 
             if not changed_fields:
                 return {
@@ -2380,7 +2454,10 @@ class TasksMixin:
                 "project_id": project_id_new,
                 "key": project_key_new,
                 "watcher_ids": list(watcher_ids_new),
-                "section_id": section_id_new
+                "section_id": section_id_new,
+                # Строки уже удалены; объекты в бакете маршрут убирает после коммита.
+                "removed_attachments": removed_attachments,
+                "added_attachments_count": added_attachments_count
             }
 
     def _serialize_task_report(self, row):

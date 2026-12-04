@@ -5655,6 +5655,9 @@ const AllAssigneesSummary = ({ people = [] }) => {
 
 const TaskFileDropzone = React.memo(({
   files = [],
+  // Файлы, уже прикреплённые к задаче (правка): показываем над новыми, крестик их убирает.
+  existingFiles = null,
+  onRemoveExisting = null,
   disabled = false,
   onChange,
   title = 'Вложения',
@@ -5664,6 +5667,8 @@ const TaskFileDropzone = React.memo(({
   const inputRef = useRef(null);
   const [isDraggingFile, setIsDraggingFile] = useState(false);
   const selectedFiles = useMemo(() => filesFromList(files), [files]);
+  const keptFiles = Array.isArray(existingFiles) ? existingFiles : [];
+  const totalCount = selectedFiles.length + keptFiles.length;
 
   const addFiles = useCallback((nextFiles) => {
     const incomingFiles = filesFromList(nextFiles);
@@ -5709,7 +5714,7 @@ const TaskFileDropzone = React.memo(({
   return (
     <div className="tv-file-dropzone-wrap">
       <div
-        className={`tv-file-dropzone ${isDraggingFile ? 'is-dragging' : ''} ${selectedFiles.length ? 'has-files' : ''} ${disabled ? 'is-disabled' : ''}`}
+        className={`tv-file-dropzone ${isDraggingFile ? 'is-dragging' : ''} ${totalCount ? 'has-files' : ''} ${disabled ? 'is-disabled' : ''}`}
         role="button"
         tabIndex={disabled ? -1 : 0}
         aria-disabled={disabled}
@@ -5736,14 +5741,34 @@ const TaskFileDropzone = React.memo(({
           <strong>{prompt}</strong>
           <span>{hint}</span>
         </span>
-        {selectedFiles.length > 0 && (
+        {totalCount > 0 && (
           <span className="tv-file-dropzone-count">
-            {selectedFiles.length} {pluralRu(selectedFiles.length, 'файл', 'файла', 'файлов')}
+            {totalCount} {pluralRu(totalCount, 'файл', 'файла', 'файлов')}
           </span>
         )}
       </div>
-      {selectedFiles.length > 0 && (
+      {totalCount > 0 && (
         <div className="tv-selected-file-list" aria-label={title}>
+          {keptFiles.map((att) => (
+            <div className="tv-selected-file-pill" key={`kept:${att.id}`}>
+              <FileIcon />
+              <span className="tv-selected-file-text">
+                <strong title={att.file_name}>{att.file_name || 'Файл'}</strong>
+                <span>{att.file_size ? `${formatFileSize(att.file_size)} · ` : ''}прикреплён</span>
+              </span>
+              {onRemoveExisting && (
+                <button
+                  type="button"
+                  className="tv-file-remove-btn"
+                  disabled={disabled}
+                  aria-label={`Убрать файл ${att.file_name || ''}`.trim()}
+                  onClick={() => onRemoveExisting(att.id)}
+                >
+                  <CloseIcon />
+                </button>
+              )}
+            </div>
+          ))}
           {selectedFiles.map((file, index) => (
             <div className="tv-selected-file-pill" key={`${fileIdentity(file)}:${index}`}>
               <FileIcon />
@@ -6422,9 +6447,9 @@ const COMPOSER_SECTIONS = [
     id: 'files',
     label: 'Файлы',
     requiresFiles: true,
-    hasValue: (v, files) => filesFromList(files).length > 0,
+    hasValue: (v, files) => filesFromList(files).length + (v.keptAttachments || []).length > 0,
     summary: (v, files) => {
-      const count = filesFromList(files).length;
+      const count = filesFromList(files).length + (v.keptAttachments || []).length;
       return count ? `${count} ${pluralRu(count, 'файл', 'файла', 'файлов')}` : '';
     },
   },
@@ -7192,6 +7217,10 @@ const TaskComposerForm = ({
             <div className="tv-composer-row is-stacked">
               <TaskFileDropzone
                 files={files}
+                existingFiles={Array.isArray(values.keptAttachments) ? values.keptAttachments : null}
+                onRemoveExisting={Array.isArray(values.keptAttachments)
+                  ? (id) => onChange({ keptAttachments: values.keptAttachments.filter((att) => att.id !== id) })
+                  : null}
                 disabled={disabled}
                 onChange={onFilesChange}
                 title="Вложения"
@@ -10167,6 +10196,7 @@ const TasksView = ({
   const [editModal,         setEditModal]         = useState({ open: false, taskId: null, taskSubject: '' });
   const [deleteModal,       setDeleteModal]       = useState({ open: false, taskId: null, taskSubject: '' });
   const [editForm,          setEditForm]          = useState(() => buildEmptyTaskForm());
+  const [editFiles,         setEditFiles]         = useState([]);
   const [drawerTask,        setDrawerTask]        = useState(null);
   /* «Мы на телефоне»: от него зависят и адрес открытой задачи (эффект ниже), и окна. */
   const isMobileShell = useIsMobileShell();
@@ -11140,14 +11170,21 @@ const TasksView = ({
     const productionIds = nextForm.tag === PRODUCTION_TAG
       ? productionPersonIds([...recipients, ...boardAssignees(taskProject)])
       : null;
+    // Файлы постановки (не сдачи и не уточнений) — их в правке можно убрать и
+    // заменить новыми (владелец 04.12.2026).
+    const keptAttachments = (Array.isArray(task.attachments) ? task.attachments : [])
+      .filter((att) => att?.id && !att.message_id && (att.attachment_kind || 'initial') !== 'result');
     setEditForm({
       ...nextForm,
       assignAll: isAllBoardAssigneesSelection(nextForm.assigneeIds, taskProject, { currentUserId, allowedIds: productionIds }),
+      keptAttachments,
     });
+    setEditFiles([]);
     setEditModal({
       open: true,
       taskId: task.id,
       taskSubject: task.subject || '',
+      initialAttachmentIds: keptAttachments.map((att) => att.id),
       // С чем задача пришла в правку: продакшн с прежним составом сервер
       // правит без сверки отдела (маркетолог мог с тех пор сменить отдел).
       initialTag: task.tag || 'task',
@@ -11158,6 +11195,7 @@ const TasksView = ({
   const closeEditModal = useCallback(() => {
     setEditModal({ open: false, taskId: null, taskSubject: '' });
     setEditForm(buildEmptyTaskForm());
+    setEditFiles([]);
   }, []);
 
   const submitEditTask = useCallback(async (e) => {
@@ -11171,13 +11209,27 @@ const TasksView = ({
       return;
     }
 
+    const newFiles = filesFromList(editFiles);
+    const uploadRefusal = taskUploadRefusal(newFiles);
+    if (uploadRefusal) { notify(uploadRefusal, 'error'); return; }
+    const keptIds = new Set((editForm.keptAttachments || []).map((att) => att.id));
+    const removeAttachmentIds = (editModal.initialAttachmentIds || []).filter((id) => !keptIds.has(id));
+
     const key = `${editModal.taskId}:edit`;
     setActionLoadingKey(key);
     try {
       const payload = buildTaskJsonPayload(editForm);
+      if (removeAttachmentIds.length) payload.remove_attachment_ids = removeAttachmentIds;
+      // С новыми файлами — multipart: поля задачи JSON-ом в «payload».
+      let requestBody = payload;
+      if (newFiles.length) {
+        requestBody = new FormData();
+        requestBody.append('payload', JSON.stringify(payload));
+        newFiles.forEach((file) => requestBody.append('files', file));
+      }
       const res = await axios.patch(
         `${apiBaseUrl}/api/tasks/${editModal.taskId}`,
-        payload,
+        requestBody,
         { headers: buildHeaders() }
       );
       notify(res?.data?.message || 'Задача обновлена');
@@ -11189,7 +11241,7 @@ const TasksView = ({
     } finally {
       setActionLoadingKey('');
     }
-  }, [editModal, editForm, editBaseIssues, editIssueNav, apiBaseUrl, buildHeaders, notify, closeEditModal, refreshTasksData]);
+  }, [editModal, editForm, editFiles, editBaseIssues, editIssueNav, apiBaseUrl, buildHeaders, notify, closeEditModal, refreshTasksData]);
 
   /* Наблюдатели из карточки — одним PATCH, только этим полем: остальное в задаче
      не трогаем (правит её тот же постановщик, сервер сверит доступ к доске). */
@@ -12503,6 +12555,8 @@ const TasksView = ({
                   issueFor={editIssueFor}
                   projects={projects}
                   watcherPeople={projectsMeta.candidates}
+                  files={editFiles}
+                  onFilesChange={setEditFiles}
                 />
               </div>
               <div className="tv-modal-footer">

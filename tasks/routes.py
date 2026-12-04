@@ -697,7 +697,8 @@ def build_tasks_blueprint(
                 'production_brief': 'бриф',
                 'project': 'проект',
                 'watchers': 'наблюдатели',
-                'section': 'раздел'
+                'section': 'раздел',
+                'attachments': 'файлы'
             }
             changed_items = []
             for item in (changed_fields or []):
@@ -2164,7 +2165,23 @@ def build_tasks_blueprint(
 
             if request.method == 'PATCH':
                 import task_production
-                data = request.get_json() or {}
+                # С файлами правка приходит multipart: поля задачи — JSON в «payload»,
+                # новые файлы — «files» (владелец 04.12.2026: заменить файл после
+                # постановки было нельзя — правка понимала только JSON).
+                content_type = (request.content_type or '').lower()
+                if 'multipart/form-data' in content_type:
+                    try:
+                        data = json.loads(request.form.get('payload') or '{}')
+                    except ValueError:
+                        return jsonify({"error": "Invalid payload"}), 400
+                    if not isinstance(data, dict):
+                        return jsonify({"error": "Invalid payload"}), 400
+                    new_files = [item for item in request.files.getlist('files') if item and item.filename]
+                else:
+                    data = request.get_json() or {}
+                    new_files = []
+                has_new_files = bool(new_files)
+                has_remove_attachments = bool(data.get('remove_attachment_ids'))
                 has_subject = 'subject' in data
                 has_description = 'description' in data
                 has_tag = 'tag' in data
@@ -2190,7 +2207,8 @@ def build_tasks_blueprint(
                     has_priority, has_deadline, has_due_at, has_is_regulation,
                     has_recurrence_type, has_recurrence_interval, has_checklist,
                     has_estimate, has_planned_start, has_origin, has_reminder,
-                    has_production_brief, has_project, has_watchers, has_section
+                    has_production_brief, has_project, has_watchers, has_section,
+                    has_new_files, has_remove_attachments
                 ]):
                     return jsonify({"error": "No fields to update"}), 400
 
@@ -2236,6 +2254,23 @@ def build_tasks_blueprint(
                     if forbidden:
                         return jsonify({"error": "You cannot assign a task to this user"}), 403
 
+                # Новые файлы — в бакет до записи; правка не прошла — убираем их оттуда.
+                new_attachments = []
+                uploaded_blob_paths = []
+                gcs_bucket = None
+                if has_new_files:
+                    try:
+                        new_attachments, uploaded_blob_paths, gcs_bucket = _upload_task_attachments_to_gcs(
+                            new_files, stage='initial'
+                        )
+                    except ValueError as upload_error:
+                        return jsonify({"error": str(upload_error)}), 400
+                    except RuntimeError as upload_error:
+                        return jsonify({"error": str(upload_error)}), 500
+                    except Exception as upload_error:
+                        logging.error(f"Task edit attachment upload failed: {upload_error}")
+                        return jsonify({"error": "Failed to upload task attachments"}), 500
+
                 try:
                     edit_kwargs = {
                         "task_id": task_id,
@@ -2279,9 +2314,14 @@ def build_tasks_blueprint(
                         edit_kwargs["watcher_ids"] = data.get('watcher_ids') or []
                     if has_section:
                         edit_kwargs["section_id"] = data.get('section_id')
+                    if has_remove_attachments:
+                        edit_kwargs["remove_attachment_ids"] = data.get('remove_attachment_ids')
+                    if new_attachments:
+                        edit_kwargs["new_attachments"] = new_attachments
 
                     result = db.edit_task(**edit_kwargs)
                 except ValueError as value_error:
+                    _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
                     code = str(value_error)
                     production_error = task_production.error_message(code)
                     if production_error:
@@ -2323,16 +2363,27 @@ def build_tasks_blueprint(
                         return jsonify({"error": "Invalid requested_by_id"}), 400
                     if code == 'INVALID_REMINDER':
                         return jsonify({"error": "Напоминание можно поставить максимум за сутки до дедлайна"}), 400
+                    if code == 'INVALID_ATTACHMENT_IDS':
+                        return jsonify({"error": "Invalid remove_attachment_ids"}), 400
                     return jsonify({"error": code}), 400
                 except PermissionError as permission_error:
+                    _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
                     code = str(permission_error)
                     if code == 'ONLY_CREATOR_CAN_EDIT':
                         return jsonify({"error": "Only task creator can edit this task"}), 403
                     if code == 'TASK_FORBIDDEN':
                         return jsonify({"error": "You do not have access to this task"}), 403
                     return jsonify({"error": code}), 403
+                except Exception:
+                    _cleanup_task_uploaded_blobs(gcs_bucket, uploaded_blob_paths)
+                    raise
 
                 telegram_warnings = []
+                # Убранные файлы: строки ушли с коммитом правки — теперь объекты из бакета.
+                removed_attachments = result.pop('removed_attachments', None) or []
+                if removed_attachments:
+                    for storage_warning in _delete_task_attachment_blobs_from_gcs(removed_attachments):
+                        logging.warning("Task %s edit: %s", task_id, storage_warning)
                 # Кого задача видит, исполнителя не касается: правка одних наблюдателей
                 # (задача #401) — не повод писать ему в Telegram.
                 notify_fields = [field for field in (result.get('changed_fields') or []) if field != 'watchers']
