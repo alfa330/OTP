@@ -14,6 +14,8 @@ import {
     CONTACT_STATUSES, FLOW_VERSION, cardFlow, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind, rescheduleLabel,
     TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
     traineeStepReady,
+    attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
+    journalRowNote, markLabel, markOf, withMark,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
@@ -817,6 +819,75 @@ test('trainee step: the birth date is typed as digits and checked only when comp
     assert.equal(birthDateProblem('05.12.2012', today), `Проверьте год: стажёру должно быть от ${TRAINEE_AGE_MIN} до ${TRAINEE_AGE_MAX} лет`);
     assert.match(birthDateProblem('12.03.1930', today), /от 14 до 80 лет/);
     assert.match(birthDateProblem('12.03.2099', today), /от 14 до 80 лет/);
+});
+
+test('group journal: the server says it keeps the journal; without the mark a group opens its settings', () => {
+    assert.equal(journalReady({ meta: { journal: true } }), true);
+    assert.equal(journalReady({ meta: { flow: 3 } }), false);
+    assert.equal(journalReady(null), false);
+});
+
+test('group journal: marks, the day strip and the day the journal opens on', () => {
+    const row = { card_id: 7, markable: true, marks: { '2026-12-02': true, '2026-12-03': false } };
+    assert.equal(markOf(row, '2026-12-02'), true);
+    assert.equal(markOf(row, '2026-12-03'), false);
+    assert.equal(markOf(row, '2026-12-04'), null);
+    assert.equal(markOf(null, '2026-12-04'), null);
+    assert.deepEqual([true, false, null].map(markLabel), ['Был', 'Не был', 'Не отмечено']);
+    assert.deepEqual(journalDayHead('2026-12-07'), { weekday: 'пн', date: '07.12' });
+    assert.deepEqual(journalDayHead('2026-12-06'), { weekday: 'вс', date: '06.12' });
+    assert.deepEqual(journalDayHead(''), { weekday: '', date: '' });
+    const days = [{ day: '2026-12-02' }, { day: '2026-12-03' }, { day: '2026-12-04' }, { day: '2026-12-07' }];
+    assert.equal(journalDefaultDay(days, '2026-12-04'), '2026-12-04');       // сегодня — день обучения
+    assert.equal(journalDefaultDay(days, '2026-12-05'), '2026-12-04');       // выходной — последний прошедший день
+    assert.equal(journalDefaultDay(days, '2026-12-01'), '2026-12-02');       // обучение ещё не началось — первый день
+    assert.equal(journalDefaultDay(days, '2026-12-20'), '2026-12-07');
+    assert.equal(journalDefaultDay([], '2026-12-04'), '');
+    // Отметку ставят стажёру группы за сегодня и прошедшие дни.
+    assert.equal(cellMarkable(row, '2026-12-04', '2026-12-04'), true);
+    assert.equal(cellMarkable(row, '2026-12-05', '2026-12-04'), false);
+    assert.equal(cellMarkable({ ...row, markable: false }, '2026-12-03', '2026-12-04'), false);
+    assert.equal(cellMarkable(row, '', '2026-12-04'), false);
+});
+
+test('group journal: the day summary and the trainee summary', () => {
+    const rows = [
+        { card_id: 1, markable: true, marks: { '2026-12-03': true, '2026-12-04': true } },
+        { card_id: 2, markable: true, marks: { '2026-12-03': false } },
+        { card_id: 3, markable: true, marks: {} },
+        { card_id: 4, markable: false, stage: 'dropped', marks: { '2026-12-03': true } },   // выбыл: в «не отмечено» не входит
+    ];
+    assert.deepEqual(journalDayCounts(rows, '2026-12-03'), { present: 2, absent: 1, unmarked: 1 });
+    assert.deepEqual(journalDayCounts(rows, '2026-12-04'), { present: 1, absent: 0, unmarked: 2 });
+    assert.equal(journalDayLine(rows, '2026-12-03', '2026-12-04'), 'был 2 · не был 1 · не отмечено 1');
+    assert.equal(journalDayLine(rows, '2026-12-04', '2026-12-04'), 'был 1 · не отмечено 2');
+    assert.equal(journalDayLine(rows, '2026-12-05', '2026-12-04'), 'День ещё не наступил');
+    assert.equal(journalDayLine([], '2026-12-04', '2026-12-04'), '');
+    assert.equal(journalDayLine(rows, '', '2026-12-04'), '');
+    assert.equal(attendanceLine(rows[0].marks), '2 из 2');
+    assert.equal(attendanceLine(rows[1].marks), '0 из 1');
+    assert.equal(attendanceLine({}), '');
+    assert.equal(attendanceLine(null), '');
+    assert.deepEqual(['refused', 'dropped', 'on_line', 'hired', 'on_training', 'invited_training'].map((stage) => journalRowNote({ stage })),
+        ['отказ', 'отсев', 'на линии', 'на линии', '', '']);
+    assert.equal(journalRowNote(null), '');
+    // Карточка: «3 из 4 дней».
+    assert.equal(attendanceSummary([{ day: 'a', present: true }, { day: 'b', present: false }]), '1 из 2 дней');
+    assert.equal(attendanceSummary([{ day: 'a', present: true }]), '1 из 1 дня');
+    assert.equal(attendanceSummary([1, 2, 3, 4, 5].map((n) => ({ day: String(n), present: n > 1 }))), '4 из 5 дней');
+    assert.equal(attendanceSummary([]), '');
+    assert.equal(attendanceSummary(undefined), '');
+});
+
+test('group journal: a mark shows at once, before the server answers', () => {
+    const journal = { today: '2026-12-04', rows: [{ card_id: 1, marks: { '2026-12-03': true } }, { card_id: 2, marks: {} }] };
+    const marked = withMark(journal, 2, '2026-12-04', false);
+    assert.deepEqual(marked.rows.map((row) => row.marks), [{ '2026-12-03': true }, { '2026-12-04': false }]);
+    assert.deepEqual(journal.rows[1].marks, {});                              // исходный журнал не тронут
+    assert.deepEqual(withMark(marked, 2, '2026-12-04', true).rows[1].marks, { '2026-12-04': true });
+    assert.deepEqual(withMark(marked, 2, '2026-12-04', null).rows[1].marks, {});
+    assert.deepEqual(withMark(journal, '1', '2026-12-03', null).rows[0].marks, {});   // id строкой — та же строка
+    assert.equal(withMark(null, 1, '2026-12-04', true), null);
 });
 
 test('trainee step: the group opens only after the name and the birth date', () => {

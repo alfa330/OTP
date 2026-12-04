@@ -393,6 +393,54 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('if (withBirth) payload.birth_date = birthDateIso(form.birth) || null;', self.sheet)
         self.assertIn("data['birth_date'] = None", (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
 
+    def test_group_journal_wiring(self):
+        """Владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры приходят
+        он должен у себя отмечать присутсвие». Нажатие на группу открывает журнал (сервер без журнала — настройки, как
+        раньше); отметка — «Был / Не был», повторное нажатие снимает; «Все были»; рекрутеру — группа рабочего стола."""
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        desk = (ROOT / 'src' / 'components' / 'hiring' / 'DeskTab.jsx').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        service = (ROOT / 'hiring' / 'service.py').read_text(encoding='utf-8')
+        self.assertIn('export const journalReady = (boot) => Boolean(boot?.meta?.journal);', self.meta)
+        self.assertIn("'journal': True,", routes_text)
+        self.assertIn('const openGroup = (group) => (journalReady(boot) ? setJournalId(group.id) : setEditing(group));', self.groups)
+        self.assertIn('<GroupCard key={group.id} group={group} showTrainer={lead} onOpen={openGroup} />', self.groups)
+        self.assertIn('onSettings={() => setEditing(journalGroup)} version={version + saves} />', self.groups)
+        # Ручки журнала — те же, что зовёт экран.
+        for call, route in (("api.get(`/groups/${groupId}/journal`)", "@hiring_route('/groups/<int:group_id>/journal')"),
+                            ("api.put(`/groups/${groupId}/attendance`, { card_id: row.card_id, day: current, present: value })",
+                             "@hiring_route('/groups/<int:group_id>/attendance', methods=('PUT',))"),
+                            ("api.put(`/groups/${groupId}/attendance`, { day: current, all: true })",
+                             "@hiring_route('/groups/<int:group_id>/attendance', methods=('PUT',))"),
+                            ("api.post(`/groups/${groupId}/days`, { day: value })",
+                             "@hiring_route('/groups/<int:group_id>/days', methods=('POST',))"),
+                            ("api.delete(`/groups/${groupId}/days/${value}${force ? '?force=1' : ''}`)",
+                             "@hiring_route('/groups/<int:group_id>/days/<day>', methods=('DELETE',))")):
+            self.assertIn(call, journal)
+            self.assertIn(route, routes_text)
+        # Отметка словами, нажатие на выбранную её снимает; завтрашний день и выбывшего не отмечают.
+        self.assertIn('onClick={() => onChange(active ? null : option.mark)}', journal)
+        self.assertIn("{ mark: true, label: 'Был', icon: Check,", journal)
+        self.assertIn("{ mark: false, label: 'Не был', icon: X,", journal)
+        self.assertIn('{cellMarkable(row, current, today) ? (', journal)
+        self.assertIn('{dayOpen && counts.unmarked > 0 && (', journal)
+        # День с отметками убирают только после подтверждения.
+        self.assertIn("if (codeOf(requestError) === 'HIRING_DAY_HAS_MARKS' && !force) setRemoving({ day: value, text: errorOf(requestError, '') });",
+                      journal)
+        self.assertIn('confirmLabel="Убрать" onConfirm={() => removeDay(removing.day, true)} />', journal)
+        # Сколько дней от старта можно добавить — одно число у сервера и календаря.
+        self.assertIn('const DAYS_SPAN = %d;' % rules.GROUP_DAYS_SPAN, journal)
+        # Отметка ничего не рассылает и не пишет в ленту: в сервисе журнала нет ни касаний, ни уведомлений.
+        body = service[service.index('    def _mark(self, cursor, ctx, group, card, day, present, now):'):service.index('    def move(self, ctx, card_id, target, payload):')]
+        self.assertNotIn('add_touch', body)
+        self.assertNotIn('notices.', body)
+        self.assertIn("elif card.get('training_by_journal'):", body)
+        # Рекрутер: «Не пришли на обучение» на рабочем столе и посещаемость в карточке.
+        self.assertIn("{ key: 'absent', label: 'Не пришли на обучение', icon: UserX },", desk)
+        self.assertIn("grouped = {'today': [], 'overdue': [], 'office': [], 'online': [], 'retry': [], 'absent': absent}", routes_text)
+        self.assertIn('{attendanceSummary(data.attendance) && <InfoRow label="Был на обучении">{attendanceSummary(data.attendance)}</InfoRow>}',
+                      self.sheet)
+
     def test_board_and_card_wiring_for_sources(self):
         """Связки интерфейса правки 20.11.2026 (каналы → источники, «Отклики» группами); период — общий (24.11.2026)."""
         # Доска перезагружается по периоду, раскрытым группам и «Показать ещё»; на доске — ответ на последний запрос.

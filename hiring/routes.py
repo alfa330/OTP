@@ -308,6 +308,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                                            for code, label in rules.RESCHEDULE_REASONS],
                     'motivation_labels': rules.MOTIVATION_LABELS,
                     'flow': FLOW_VERSION,
+                    # Журнал группы у тренера: дни обучения и присутствие (портал без этой отметки открывает по
+                    # нажатию на группу её настройки, как раньше).
+                    'journal': True,
                     'no_response_hours': rules.NO_RESPONSE_HOURS,
                 },
                 'integrations': _json(queries.list_integrations(cursor)) if caps['manage'] else [],
@@ -356,6 +359,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 if plan.get('status') in ('paused', 'closed'):
                     plan['overdue'] = False
             tasks = queries.desk_tasks(cursor, recruiter_id or ctx['user_id'], today, today + timedelta(days=1), desk_filters)
+            # Приглашённые на обучение, кого тренер отметил «Не был» в журнале группы и кто так и не пришёл.
+            absent = queries.training_absent_cards(cursor, recruiter_id or ctx['user_id'], desk_filters)
             funnel_counts = queries.stage_counts_for_recruiter(cursor, recruiter_id, month_start, month_end, desk_filters)
             motivation = queries.motivation_list(cursor, month_start, month_end, recruiter_id=recruiter_id)
         funnel = []
@@ -368,8 +373,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                            'from_previous': 100.0 if previous is None and count else rules.through_rate(count, before),
                            'through': rules.through_rate(count, base)})
             previous = count
-        grouped = {'today': [], 'overdue': [], 'office': [], 'online': [], 'retry': []}
+        grouped = {'today': [], 'overdue': [], 'office': [], 'online': [], 'retry': [], 'absent': absent}
+        absent_ids = {card['id'] for card in absent}
         for card in tasks:
+            if card['id'] in absent_ids:
+                continue
             next_at = card.get('next_contact_at')
             if card['stage'] == rules.INVITED_OFFICE and card.get('office_visit_at') and today <= card['office_visit_at'] < today + timedelta(days=1):
                 grouped['office'].append(card)
@@ -492,6 +500,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 'shifts': _json(queries.card_shifts(cursor, card_id)),
                 # Собеседования карточки (в офисе и онлайн) с итогами — по порядку, нынешнее и прошлых кругов.
                 'interviews': _json(queries.card_interviews(cursor, card_id)),
+                # Отметки журнала группы: в какие дни обучения стажёр был и не был.
+                'attendance': [{'day': day.isoformat(), 'present': present} for day, present in queries.card_attendance(cursor, card_id)],
                 'motivation': _json(queries.get_motivation(cursor, card_id)),
                 # Звонки из телефонии Binotel (исход, длительность, запись) — к касаниям по touch_id.
                 'calls': _json(queries.card_calls(cursor, card_id)),
@@ -1001,6 +1011,25 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/groups/<int:group_id>', methods=('PATCH',))
     def hiring_group_edit(group_id, ctx):
         return jsonify({'items': _json(service.edit_group(ctx, group_id, _body()))})
+
+    # Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения… и отмечает присутсвие»): дни
+    # обучения и отметки «Был / Не был». Каждая ручка отдаёт журнал целиком — после правки экран рисует то, что в базе.
+    @hiring_route('/groups/<int:group_id>/journal')
+    def hiring_group_journal(group_id, ctx):
+        return jsonify({'journal': _json(service.group_journal(ctx, group_id))})
+
+    @hiring_route('/groups/<int:group_id>/days', methods=('POST',))
+    def hiring_group_day_add(group_id, ctx):
+        return jsonify({'journal': _json(service.add_group_day(ctx, group_id, _body()))})
+
+    @hiring_route('/groups/<int:group_id>/days/<day>', methods=('DELETE',))
+    def hiring_group_day_remove(group_id, day, ctx):
+        force = request.args.get('force') in ('1', 'true')
+        return jsonify({'journal': _json(service.remove_group_day(ctx, group_id, day, force=force))})
+
+    @hiring_route('/groups/<int:group_id>/attendance', methods=('PUT',))
+    def hiring_group_attendance(group_id, ctx):
+        return jsonify({'journal': _json(service.mark_attendance(ctx, group_id, _body()))})
 
     @hiring_route('/plans')
     def hiring_plans(ctx):

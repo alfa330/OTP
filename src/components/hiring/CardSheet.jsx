@@ -10,7 +10,8 @@ import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondar
 import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
-    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, ageText, birthDateIso, birthDateProblem, canReschedule, cardFlow,
+    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, addDays, ageText, attendanceSummary, birthDateIso, birthDateProblem,
+    canReschedule, cardFlow,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime,
     markGroupFull, maskBirthDate, openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
@@ -1355,6 +1356,8 @@ const CardSheet = ({
                                             <InfoRow label="Итог собеседования"><span className="whitespace-pre-wrap">{card.interview_result}</span></InfoRow>
                                         )}
                                         {card.group_name && <InfoRow label="Группа">{card.group_name}{card.group_start_date ? ` · с ${fullDate(card.group_start_date)}` : ''}</InfoRow>}
+                                        {/* Отметки тренера в журнале группы: в скольких днях обучения стажёр был. */}
+                                        {attendanceSummary(data.attendance) && <InfoRow label="Был на обучении">{attendanceSummary(data.attendance)}</InfoRow>}
                                         {/* Обучение переносили — у кандидата своя дата, группа та же (владелец 24.11.2026). */}
                                         {card.training_date && card.stage === 'invited_training' && (
                                             <InfoRow label="Дата обучения">{fullDate(card.training_date)}</InfoRow>

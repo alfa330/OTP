@@ -2411,6 +2411,153 @@ class HiringService:
                 queries.update_group(cursor, group['id'], now, **fields)
             return self._groups_of(cursor, ctx)
 
+    # ─── Журнал группы: дни обучения и присутствие ───────────────────────────
+    # Владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры приходят он
+    # должен у себя отмечать присутсвие». Журнал ведут тренер группы и руководитель рекрутинга. Первый «Был» — это и
+    # есть выход на обучение: карточку руками переводить не нужно. «Не был» у приглашённого рекрутер видит на рабочем
+    # столе («Не пришли на обучение») и в карточке — без рассылок: ошибочная отметка снимается без следов.
+
+    def _journal_group(self, cursor, ctx, group_id, lock=False):
+        group = queries.get_group(cursor, group_id, lock=lock)
+        if not group:
+            raise HiringError('HIRING_NOT_FOUND', 'Группа не найдена', 404)
+        if not access.can_edit_group(ctx, group):
+            raise _forbidden('Журнал группы ведут её тренер и руководитель рекрутинга')
+        return group
+
+    @staticmethod
+    def _journal(cursor, group, today):
+        """Журнал группы: дни обучения по порядку и стажёры с отметками."""
+        marks = queries.group_attendance(cursor, group['id'])
+        days = rules.group_days(group['start_date'], queries.group_stored_days(cursor, group['id']),
+                                [day for _card_id, day, _present in marks])
+        by_card = {}
+        for card_id, day, present in marks:
+            by_card.setdefault(card_id, {})[day.isoformat()] = present
+        return {
+            'group': {key: group[key] for key in ('id', 'name', 'start_date', 'status')},
+            'today': today,
+            'days': [{'day': day, 'start': day == group['start_date'],
+                      'present': sum(1 for _c, at, present in marks if at == day and present),
+                      'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
+            'rows': [{'card_id': card['id'], 'candidate_no': card['candidate_no'], 'full_name': card['full_name'],
+                      'stage': card['stage'], 'is_closed': bool(card['is_closed']),
+                      # Выбывшему (отказ, отсев) отметки не меняют — его строка в журнале только для истории.
+                      'markable': card['stage'] in rules.SEAT_STAGES,
+                      'marks': by_card.get(card['id'], {})}
+                     for card in queries.group_trainees(cursor, group['id'], rules.SEAT_STAGES)],
+        }
+
+    def group_journal(self, ctx, group_id):
+        with self._cursor() as cursor:
+            return self._journal(cursor, self._journal_group(cursor, ctx, group_id), self._now().date())
+
+    def add_group_day(self, ctx, group_id, payload):
+        """Добавить группе день обучения — после старта, не дальше rules.GROUP_DAYS_SPAN дней от него."""
+        day = _parse_date((payload or {}).get('day'), 'день обучения')
+        now = self._now()
+        with self._cursor() as cursor:
+            group = self._journal_group(cursor, ctx, group_id, lock=True)
+            journal = self._journal(cursor, group, now.date())
+            problem = rules.group_day_problem(day, group['start_date'], [item['day'] for item in journal['days']])
+            if problem:
+                raise HiringError('HIRING_BAD_DAY', problem, 409)
+            queries.add_group_day(cursor, group['id'], day, ctx['user_id'], now)
+            return self._journal(cursor, group, now.date())
+
+    def remove_group_day(self, ctx, group_id, day, force=False):
+        """Убрать день обучения. Старт группы не убирают — его меняют в настройках группы. За день стоят отметки —
+        только с force: они снимаются вместе с днём (и со всеми следствиями снятой отметки)."""
+        day = _parse_date(day, 'день обучения')
+        now = self._now()
+        with self._cursor() as cursor:
+            group = self._journal_group(cursor, ctx, group_id, lock=True)
+            if day == group['start_date']:
+                raise HiringError('HIRING_DAY_IS_START', 'Это старт группы — его меняют в настройках группы', 409)
+            marked = [card_id for card_id, at, _present in queries.group_attendance(cursor, group['id']) if at == day]
+            if marked and not force:
+                raise HiringError('HIRING_DAY_HAS_MARKS', 'За этот день стоят отметки: %d' % len(marked), 409)
+            for card_id in marked:
+                card = queries.get_card(cursor, card_id, lock=True)
+                if card:
+                    self._mark(cursor, ctx, group, card, day, None, now)
+            queries.delete_group_day_attendance(cursor, group['id'], day)
+            queries.delete_group_day(cursor, group['id'], day)
+            return self._journal(cursor, group, now.date())
+
+    def mark_attendance(self, ctx, group_id, payload):
+        """Отметка дня у стажёра: present True — был, False — не был, None — снять отметку. Только за сегодня и
+        прошедшие дни обучения группы. all — «Все были»: «Был» каждому стажёру группы, у кого этот день ещё не отмечен
+        (уже стоящие отметки не трогает). Возвращает журнал."""
+        payload = payload or {}
+        everyone = payload.get('all') is True
+        present = True if everyone else payload.get('present')
+        if present not in (True, False, None):
+            raise HiringError('HIRING_BAD_MARK', 'Отметка — «был», «не был» или пусто')
+        day = _parse_date(payload.get('day'), 'день обучения')
+        now = self._now()
+        with self._cursor() as cursor:
+            group = self._journal_group(cursor, ctx, group_id)
+            journal = self._journal(cursor, group, now.date())
+            if everyone:
+                self._check_mark_day(day, journal, now)
+                for row in journal['rows']:
+                    if not row['markable'] or day.isoformat() in row['marks']:
+                        continue
+                    # Карточки берутся по одной и в порядке журнала: два «Все были» разом не встают в тупик.
+                    card = queries.get_card(cursor, row['card_id'], lock=True)
+                    if card and card.get('group_id') == group['id'] and card['stage'] in rules.SEAT_STAGES:
+                        self._mark(cursor, ctx, group, card, day, True, now)
+                return self._journal(cursor, group, now.date())
+            card = queries.get_card(cursor, _int(payload.get('card_id')) or 0, lock=True)
+            if not card or card.get('group_id') != group['id']:
+                raise HiringError('HIRING_NOT_FOUND', 'Стажёра нет в этой группе', 404)
+            self._check_mark_day(day, journal, now)
+            if card['stage'] not in rules.SEAT_STAGES:
+                raise HiringError('HIRING_ATTENDANCE_CLOSED', 'Стажёр выбыл из группы — его отметки не меняют', 409)
+            self._mark(cursor, ctx, group, card, day, present, now)
+            return self._journal(cursor, group, now.date())
+
+    @staticmethod
+    def _check_mark_day(day, journal, now):
+        if day not in [item['day'] for item in journal['days']]:
+            raise HiringError('HIRING_BAD_DAY', 'Такого дня обучения у группы нет', 409)
+        if day > now.date():
+            raise HiringError('HIRING_DAY_AHEAD', 'Отметить можно сегодняшний или прошедший день', 409)
+
+    def _mark(self, cursor, ctx, group, card, day, present, now):
+        """Записать отметку и её следствие для этапа карточки. Первый «Был» у приглашённого — выход на обучение с этого
+        дня (training_by_journal: переход сделал журнал). Сняли «Был» с первого дня обучения — первым становится
+        следующий день, где стажёр был; такого нет и на обучение его вывел журнал — отметка была ошибкой: карточка
+        снова «Приглашен на обучение», строки об ошибочном выходе в истории не остаётся. Выход, отмеченный кнопкой в
+        карточке, журнал назад не возвращает."""
+        before = queries.get_attendance(cursor, card['id'], day)
+        if before == present:
+            return
+        queries.set_attendance(cursor, group['id'], card['id'], day, present, ctx['user_id'], ctx['name'], now)
+        card_id = card['id']
+        started = card.get('training_started_at')
+        if present:
+            if card['stage'] == rules.INVITED_TRAINING:
+                fields = {'stage': rules.ON_TRAINING, 'substage': None, 'training_started_at': day, 'training_by_journal': True,
+                          'updated_at': now}
+                queries.update_card(cursor, card_id, **fields)
+                queries.add_stage(cursor, card_id, rules.ON_TRAINING, None, ctx['user_id'], ctx['name'], now)
+                self._after_move(cursor, card, rules.ON_TRAINING, fields, ctx, now)
+            elif card['stage'] == rules.ON_TRAINING and (started is None or day < started):
+                queries.update_card(cursor, card_id, training_started_at=day, updated_at=now)
+            return
+        if not before or card['stage'] != rules.ON_TRAINING or started != day:
+            return
+        attended = [at for at, was in queries.card_attendance(cursor, card_id) if was]
+        if attended:
+            queries.update_card(cursor, card_id, training_started_at=min(attended), updated_at=now)
+        elif card.get('training_by_journal'):
+            queries.update_card(cursor, card_id, stage=rules.INVITED_TRAINING, substage=None, training_started_at=None,
+                                training_by_journal=False, updated_at=now)
+            if not queries.drop_last_stage(cursor, card_id, rules.ON_TRAINING):
+                queries.add_stage(cursor, card_id, rules.INVITED_TRAINING, None, ctx['user_id'], ctx['name'], now)
+
     def move(self, ctx, card_id, target, payload):
         """Переход по этапам (ТЗ 4.2) со всеми следствиями."""
         payload = payload or {}
@@ -2468,6 +2615,7 @@ class HiringService:
                 fields['group_id'] = group['id']
                 # Новое приглашение — дата обучения снова по старту группы: прежний перенос к ней не относится.
                 fields['training_date'] = None
+                fields['training_by_journal'] = False
                 # ФИО и дата рождения стажёра — их спрашивает окно перевода до выбора группы (проверены правилом перехода).
                 fields['full_name'], fields['birth_date'] = rules.trainee_fields(payload, now.date())
                 if not card.get('vacancy_id') and group.get('vacancy_id'):

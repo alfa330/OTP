@@ -1127,6 +1127,99 @@ export const traineeProblem = ({ full_name: fullName, birth } = {}, dayIso = tod
     return birthDateProblem(birth, dayIso);
 };
 
+/*
+ * Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры
+ * приходят он должен у себя отмечать присутсвие»). Сервер с журналом говорит о нём отметкой в мете раздела (journal):
+ * без неё нажатие на группу открывает её настройки, как раньше. Журнал — { today, days: [{ day, start }], rows:
+ * [{ card_id, full_name, stage, markable, marks: { 'ГГГГ-ММ-ДД': true | false } }] }; отметка дня у стажёра:
+ * true — был, false — не был, нет ключа — не отмечено.
+ */
+export const journalReady = (boot) => Boolean(boot?.meta?.journal);
+
+export const markLabel = (mark) => (mark === true ? 'Был' : mark === false ? 'Не был' : 'Не отмечено');
+/** Отметка дня из строки журнала: true / false / null. */
+export const markOf = (row, day) => {
+    const value = row?.marks ? row.marks[day] : undefined;
+    return value === true || value === false ? value : null;
+};
+
+const JOURNAL_WEEKDAYS = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+/** Подпись дня на полосе дней: { weekday: 'пн', date: '07.12' }. */
+export const journalDayHead = (iso) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || ''));
+    if (!match) return { weekday: '', date: '' };
+    return { weekday: JOURNAL_WEEKDAYS[new Date(Date.UTC(+match[1], +match[2] - 1, +match[3])).getUTCDay()], date: `${match[3]}.${match[2]}` };
+};
+
+/** День, с которого открывается журнал: сегодня, если это день обучения; иначе последний прошедший; иначе первый. */
+export const journalDefaultDay = (days, today) => {
+    const list = (days || []).map((item) => String(item?.day || '')).filter(Boolean).sort();
+    if (!list.length) return '';
+    if (list.includes(String(today))) return String(today);
+    const past = list.filter((day) => day < String(today));
+    return past.length ? past[past.length - 1] : list[0];
+};
+
+/** Ставится ли отметка: стажёр ещё в группе, день — сегодня или прошедший. */
+export const cellMarkable = (row, day, today) => Boolean(row?.markable) && Boolean(day) && String(day) <= String(today);
+
+/** Итог дня: сколько были, не были и скольким стажёрам группы день ещё не отмечен. */
+export const journalDayCounts = (rows, day) => {
+    const counts = { present: 0, absent: 0, unmarked: 0 };
+    (rows || []).forEach((row) => {
+        const mark = markOf(row, day);
+        if (mark === true) counts.present += 1;
+        else if (mark === false) counts.absent += 1;
+        else if (row?.markable) counts.unmarked += 1;
+    });
+    return counts;
+};
+
+/** Строка итога дня: «был 5 · не был 1 · не отмечено 2» — без нулевых частей; день ещё не наступил — так и сказано. */
+export const journalDayLine = (rows, day, today) => {
+    if (!day) return '';
+    if (String(day) > String(today)) return 'День ещё не наступил';
+    const counts = journalDayCounts(rows, day);
+    const parts = [counts.present && `был ${counts.present}`, counts.absent && `не был ${counts.absent}`,
+        counts.unmarked && `не отмечено ${counts.unmarked}`].filter(Boolean);
+    return parts.join(' · ');
+};
+
+/** «3 из 4» — в скольких отмеченных днях стажёр был; отметок нет — ''. */
+export const attendanceLine = (marks) => {
+    const values = Object.values(marks || {}).filter((value) => value === true || value === false);
+    return values.length ? `${values.filter(Boolean).length} из ${values.length}` : '';
+};
+
+/** Подпись под ФИО в журнале — только у тех, кто уже не учится: вышел на линию или выбыл. */
+export const journalRowNote = (row) => {
+    if (!row) return '';
+    if (row.stage === 'refused') return 'отказ';
+    if (row.stage === 'dropped') return 'отсев';
+    if (row.stage === 'on_line' || row.stage === 'hired') return 'на линии';
+    return '';
+};
+
+/** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
+export const withMark = (journal, cardId, day, mark) => (journal ? {
+    ...journal,
+    rows: (journal.rows || []).map((row) => {
+        if (Number(row.card_id) !== Number(cardId)) return row;
+        const marks = { ...(row.marks || {}) };
+        if (mark === true || mark === false) marks[day] = mark;
+        else delete marks[day];
+        return { ...row, marks };
+    }),
+} : journal);
+
+/** «3 из 4 дней» для карточки по её отметкам [{ day, present }]; отметок нет — ''. */
+export const attendanceSummary = (attendance) => {
+    const rows = (attendance || []).filter((item) => item && (item.present === true || item.present === false));
+    if (!rows.length) return '';
+    const present = rows.filter((item) => item.present).length;
+    return `${present} из ${rows.length} ${plural(rows.length, 'дня', 'дней', 'дней')}`;
+};
+
 /** «48 часов», «72 часа», «1 час» — срок молчания до «Не отвечает звонок/чат» из меты раздела. */
 export const hoursText = (hours) => {
     const n = Math.trunc(Number(hours) || 0);

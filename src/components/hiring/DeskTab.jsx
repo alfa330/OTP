@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Building2, CalendarClock, MessageCircle, Phone, PhoneMissed, Video } from 'lucide-react';
+import { AlertTriangle, Building2, CalendarClock, MessageCircle, Phone, PhoneMissed, UserX, Video } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import { iosCard } from '../ui/ios';
 import {
@@ -30,6 +30,9 @@ const TASK_GROUPS = [
     { key: 'office', label: 'Приглашены в офис сегодня', icon: Building2 },
     // Собеседования онлайн с назначенным на сегодня временем (схема владельца 04.12.2026).
     { key: 'online', label: 'Собеседования онлайн сегодня', icon: Video },
+    // Приглашённые на обучение, кого тренер отметил «Не был» в журнале группы и кто так и не пришёл: связаться,
+    // перенести обучение или оформить отказ.
+    { key: 'absent', label: 'Не пришли на обучение', icon: UserX },
 ];
 
 const EMPTY_FILTERS = { vacancy_id: '', city: '', source_id: '', stage: '' };

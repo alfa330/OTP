@@ -528,6 +528,95 @@ def test_trainer_groups_through_routes(client):
     assert (legacy['capacity'], legacy['seats_free']) == (8, 8)
 
 
+def test_group_journal_through_routes(client):
+    """Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры
+    приходят он должен у себя отмечать присутсвие»): ручки отдают журнал целиком; ведут его тренер группы и руководитель;
+    первый «Был» переводит карточку на обучение; рекрутер видит «не пришедших» на рабочем столе, карточка — посещаемость."""
+    trainer, lead, rec = as_user(TRAINER), as_user(HR_HEAD), as_user(REC1)
+    boot = client.get('/api/hiring', headers=rec).get_json()
+    assert boot['meta']['journal'] is True
+    manual = next(s for s in boot['dictionaries']['sources'] if s['code'] == 'manual')
+    today = rules.now_almaty().date()
+
+    def iso(shift):
+        return (today + timedelta(days=shift)).isoformat()
+
+    with client.world['db']._get_cursor() as cur:
+        group_id = queries.create_group(cur, 'Учится', today + timedelta(days=-1), TRAINER, 367, client.world['vacancy_id'], SUPER,
+                                        rules.now_almaty(), capacity=5)
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES (21, 'Другой Тренер', 'trainer', 'working', 1)")
+    base = '/api/hiring/groups/%s' % group_id
+
+    def invited(phone, name):
+        card = client.post('/api/hiring/cards', json={'phone': phone, 'source_id': manual['id']}, headers=rec).get_json()['card']
+        assert client.post('/api/hiring/cards/%s/take' % card['id'], headers=rec).status_code == 200
+        client.post('/api/hiring/cards/%s/touches' % card['id'], json={'kind': 'call', 'result': 'dial'}, headers=rec)
+        for body in ({'target': 'online_interview'},):
+            assert client.post('/api/hiring/cards/%s/move' % card['id'], json=body, headers=rec).status_code == 200
+        assert client.post('/api/hiring/cards/%s/interview' % card['id'], json={'result': 'Подходит'}, headers=rec).status_code == 200
+        moved = client.post('/api/hiring/cards/%s/move' % card['id'], headers=rec, json={
+            'target': 'invited_training', 'group_id': group_id, 'full_name': name, 'birth_date': '2001-03-12', 'flow': 3})
+        assert moved.status_code == 200, moved.get_json()
+        return card['id']
+
+    asel, baur = invited('8 705 600 00 01', 'Ахметова Асель'), invited('8 705 600 00 02', 'Беков Бауыржан')
+    # Журнал: старт группы — день обучения; чужой тренер, рекрутер и посторонний его не открывают.
+    opened = client.get(base + '/journal', headers=trainer)
+    assert opened.status_code == 200
+    journal = opened.get_json()['journal']
+    assert journal['today'] == iso(0) and journal['group'] == {'id': group_id, 'name': 'Учится', 'start_date': iso(-1), 'status': 'active'}
+    assert [(item['day'], item['start']) for item in journal['days']] == [(iso(-1), True)]
+    assert [(row['card_id'], row['full_name'], row['stage'], row['markable'], row['marks']) for row in journal['rows']] == [
+        (asel, 'Ахметова Асель', 'invited_training', True, {}), (baur, 'Беков Бауыржан', 'invited_training', True, {})]
+    assert client.get(base + '/journal', headers=lead).status_code == 200
+    for stranger in (as_user(21), rec, as_user(STRANGER)):
+        assert client.get(base + '/journal', headers=stranger).status_code == 403
+        assert client.put(base + '/attendance', json={'card_id': asel, 'day': iso(-1), 'present': True}, headers=stranger).status_code == 403
+        assert client.post(base + '/days', json={'day': iso(0)}, headers=stranger).status_code == 403
+        assert client.delete(base + '/days/%s' % iso(0), headers=stranger).status_code == 403
+    assert client.get('/api/hiring/groups/999999/journal', headers=trainer).status_code == 404
+    # Дни обучения.
+    added = client.post(base + '/days', json={'day': iso(0)}, headers=trainer)
+    assert added.status_code == 200 and [item['day'] for item in added.get_json()['journal']['days']] == [iso(-1), iso(0)]
+    again = client.post(base + '/days', json={'day': iso(0)}, headers=trainer)
+    assert again.status_code == 409 and again.get_json()['code'] == 'HIRING_BAD_DAY'
+    assert client.post(base + '/days', json={'day': iso(1)}, headers=lead).status_code == 200
+    assert client.delete(base + '/days/%s' % iso(-1), headers=trainer).get_json()['code'] == 'HIRING_DAY_IS_START'
+    # Отметки: «Был» переводит карточку, «Не был» — нет; завтрашний день не отмечают.
+    marked = client.put(base + '/attendance', json={'card_id': asel, 'day': iso(-1), 'present': True}, headers=trainer)
+    assert marked.status_code == 200
+    assert {row['card_id']: row['marks'] for row in marked.get_json()['journal']['rows']} == {asel: {iso(-1): True}, baur: {}}
+    assert client.put(base + '/attendance', json={'card_id': baur, 'day': iso(-1), 'present': False}, headers=lead).status_code == 200
+    ahead = client.put(base + '/attendance', json={'card_id': baur, 'day': iso(1), 'present': True}, headers=trainer)
+    assert ahead.status_code == 409 and ahead.get_json()['code'] == 'HIRING_DAY_AHEAD'
+    bad = client.put(base + '/attendance', json={'card_id': baur, 'day': iso(0), 'present': 'yes'}, headers=trainer)
+    assert bad.status_code == 400 and bad.get_json()['code'] == 'HIRING_BAD_MARK'
+    card = client.get('/api/hiring/cards/%s' % asel, headers=rec).get_json()
+    assert (card['card']['stage'], card['card']['training_started_at']) == ('on_training', iso(-1))
+    assert card['attendance'] == [{'day': iso(-1), 'present': True}]
+    absent = client.get('/api/hiring/cards/%s' % baur, headers=rec).get_json()
+    assert absent['card']['stage'] == 'invited_training' and absent['attendance'] == [{'day': iso(-1), 'present': False}]
+    # Рабочий стол рекрутера: «не пришедший» — своей группой и больше ни в какой.
+    desk = client.get('/api/hiring/desk', headers=rec).get_json()['tasks']
+    assert [item['id'] for item in desk['absent']] == [baur]
+    assert baur not in [item['id'] for key, items in desk.items() if key != 'absent' for item in items]
+    # «Все были» сегодня: отметку получает тот, у кого день пуст; «Не был» прошлого дня остаётся.
+    everyone = client.put(base + '/attendance', json={'day': iso(0), 'all': True}, headers=trainer)
+    assert everyone.status_code == 200
+    assert {row['card_id']: row['marks'] for row in everyone.get_json()['journal']['rows']} == {
+        asel: {iso(-1): True, iso(0): True}, baur: {iso(-1): False, iso(0): True}}
+    assert client.get('/api/hiring/cards/%s' % baur, headers=rec).get_json()['card']['stage'] == 'on_training'
+    assert client.get('/api/hiring/desk', headers=rec).get_json()['tasks']['absent'] == []
+    # День с отметками убирают только с подтверждением (force).
+    refused = client.delete(base + '/days/%s' % iso(0), headers=trainer)
+    assert refused.status_code == 409 and refused.get_json()['code'] == 'HIRING_DAY_HAS_MARKS'
+    assert refused.get_json()['error'] == 'За этот день стоят отметки: 2'
+    removed = client.delete(base + '/days/%s' % iso(0), query_string={'force': '1'}, headers=trainer)
+    assert removed.status_code == 200 and [item['day'] for item in removed.get_json()['journal']['days']] == [iso(-1), iso(1)]
+    assert client.get('/api/hiring/cards/%s' % baur, headers=rec).get_json()['card']['stage'] == 'invited_training'
+    assert client.delete(base + '/days/%s' % iso(1), headers=trainer).status_code == 200
+
+
 def test_sources_with_color_through_routes(client):
     """Владелец 20.11.2026: каналы слиты с источниками, цвет — у источника. Справочник руководителя с цветом, источник
     карточки — PATCH карточки; ручек каналов больше нет."""

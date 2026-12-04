@@ -2420,6 +2420,182 @@ def test_training_move_records_trainee_name_and_birth_date(world):
     assert caught.value.code == 'HIRING_BAD_BIRTH_DATE'
 
 
+# ─── Журнал группы: дни обучения и присутствие (владелец 04.12.2026) ───
+
+def test_group_journal_days(world):
+    """«Тренер своей группе отмечает дни обучения (каждой группе)»: старт группы — день обучения всегда, остальные дни
+    тренер добавляет и убирает; журнал ведут тренер группы и руководитель рекрутинга."""
+    service = world['service']
+    trainer, lead, rec = ctx_of(world, TRAINER), ctx_of(world, LEAD_GRANT), ctx_of(world, REC1)
+    group_id = world['group_id']
+    start = date(2026, 10, 20)
+    journal = service.group_journal(trainer, group_id)
+    assert [(item['day'], item['start']) for item in journal['days']] == [(start, True)] and journal['rows'] == []
+    assert journal['today'] == date(2026, 10, 15) and journal['group']['name'] == 'Группа 1'
+    service.add_group_day(trainer, group_id, {'day': '2026-10-22'})
+    journal = service.add_group_day(lead, group_id, {'day': '2026-10-21'})
+    assert [item['day'] for item in journal['days']] == [start, date(2026, 10, 21), date(2026, 10, 22)]
+    for payload, text in (({'day': '2026-10-21'}, 'уже есть'), ({'day': '2026-10-19'}, 'раньше старта'),
+                          ({'day': '2027-10-21'}, 'слишком далеко'), ({}, 'Укажите день')):
+        with pytest.raises(HiringError) as caught:
+            service.add_group_day(trainer, group_id, payload)
+        assert caught.value.code == 'HIRING_BAD_DAY' and text in caught.value.message, payload
+    # Рекрутер журнал не ведёт и не открывает.
+    for call in (lambda: service.group_journal(rec, group_id),
+                 lambda: service.add_group_day(rec, group_id, {'day': '2026-10-23'}),
+                 lambda: service.remove_group_day(rec, group_id, '2026-10-21'),
+                 lambda: service.mark_attendance(rec, group_id, {'card_id': 1, 'day': '2026-10-20', 'present': True})):
+        with pytest.raises(HiringError) as caught:
+            call()
+        assert caught.value.code == 'HIRING_FORBIDDEN'
+    with pytest.raises(HiringError) as caught:
+        service.group_journal(trainer, 999999)
+    assert caught.value.code == 'HIRING_NOT_FOUND'
+    # Убрать: добавленный день — да, старт — нет (его меняют в настройках группы).
+    journal = service.remove_group_day(trainer, group_id, '2026-10-22')
+    assert [item['day'] for item in journal['days']] == [start, date(2026, 10, 21)]
+    with pytest.raises(HiringError) as caught:
+        service.remove_group_day(trainer, group_id, '2026-10-20')
+    assert caught.value.code == 'HIRING_DAY_IS_START'
+    # Старт перенесли позже — добавленный день раньше нового старта (без отметок) из журнала уходит.
+    service.edit_group(lead, group_id, {'start_date': '2026-10-22'})
+    assert [item['day'] for item in service.group_journal(trainer, group_id)['days']] == [date(2026, 10, 22)]
+    # Дней не больше rules.GROUP_DAYS_MAX.
+    assert rules.group_day_problem(date(2026, 11, 1), date(2026, 10, 22),
+                                   [date(2026, 10, 22)] * rules.GROUP_DAYS_MAX) == 'В группе уже 60 дней обучения — больше не добавить'
+
+
+def test_group_journal_attendance_moves_the_card(world):
+    """«Когда эти стажеры приходят он должен у себя отмечать присутсвие»: первый «Был» — это и есть выход на обучение
+    (карточку руками не переводят); ошибочную отметку снимают без следов — карточка снова «Приглашен на обучение», и в
+    истории этапов ничего не остаётся; «Не был» ничего не рассылает — рекрутер видит такого кандидата на рабочем столе."""
+    service, clock = world['service'], world['clock']
+    trainer, rec = ctx_of(world, TRAINER), ctx_of(world, REC1)
+    group_id = world['group_id']
+
+    def invited(phone, name):
+        card = ready_for_training(world, REC1, phone)
+        return service.move(rec, card['id'], 'invited_training', trainee(group_id, name))['id']
+
+    def state(card_id):
+        with world['db']._get_cursor() as cur:
+            card = queries.get_card(cur, card_id)
+            return card['stage'], card['training_started_at'], [row['stage'] for row in queries.card_stages(cur, card_id)]
+
+    def marks(journal):
+        return {row['full_name']: row['marks'] for row in journal['rows']}
+
+    def absent_on_desk():
+        with world['db']._get_cursor() as cur:
+            return [card['id'] for card in queries.training_absent_cards(cur, REC1)]
+
+    def traces(card_id):
+        """Что отметки оставили в карточке и у рекрутера: системные касания и уведомления."""
+        with world['db']._get_cursor() as cur:
+            touches = [touch['result'] for touch in queries.card_touches(cur, card_id) if touch['kind'] == rules.TOUCH_SYSTEM]
+            _total, bell = queries.bell(cur, REC1, 100)
+        return touches, [row['kind'] for row in bell if row['card_id'] == card_id]
+
+    asel, baur = invited('8 705 840 00 01', 'Ахметова Асель'), invited('8 705 840 00 02', 'Беков Бауыржан')
+    quiet = {card_id: traces(card_id) for card_id in (asel, baur)}
+    service.add_group_day(trainer, group_id, {'day': '2026-10-21'})
+    service.add_group_day(trainer, group_id, {'day': '2026-10-22'})
+    mark = lambda card_id, day, present: service.mark_attendance(trainer, group_id, {'card_id': card_id, 'day': day, 'present': present})
+    # Наперёд отметку не поставить — ни до старта, ни завтрашним днём; нет такого дня или стажёра — тоже отказ.
+    with pytest.raises(HiringError) as caught:
+        mark(asel, '2026-10-20', True)
+    assert caught.value.code == 'HIRING_DAY_AHEAD'
+    clock.now = datetime(2026, 10, 20, 9, 30)
+    for args, code in (((asel, '2026-10-21', True), 'HIRING_DAY_AHEAD'), ((asel, '2026-10-19', True), 'HIRING_BAD_DAY'),
+                       ((asel, '2026-10-20', 'да'), 'HIRING_BAD_MARK'), ((999999, '2026-10-20', True), 'HIRING_NOT_FOUND')):
+        with pytest.raises(HiringError) as caught:
+            mark(*args)
+        assert caught.value.code == code, args
+    stage, started, history_before = state(asel)
+    assert stage == 'invited_training'
+    # Первый «Был» — карточка сама «Вышел на обучение» с этого дня, в истории — кто отметил.
+    journal = mark(asel, '2026-10-20', True)
+    assert marks(journal) == {'Ахметова Асель': {'2026-10-20': True}, 'Беков Бауыржан': {}}
+    assert [(item['present'], item['absent']) for item in journal['days']] == [(1, 0), (0, 0), (0, 0)]
+    stage, started, history = state(asel)
+    assert (stage, started, history) == ('on_training', date(2026, 10, 20), history_before + ['on_training'])
+    with world['db']._get_cursor() as cur:
+        assert queries.card_stages(cur, asel)[-1]['by_user_id'] == TRAINER
+        assert queries.get_card(cur, asel)['training_by_journal'] is True
+    assert mark(asel, '2026-10-20', True) == journal and state(asel)[2] == history        # повтор ничего не меняет
+    # Ошиблись стажёром: отметку сняли — карточка снова «Приглашен на обучение», в истории этапов нет ни выхода, ни возврата.
+    mark(asel, '2026-10-20', None)
+    assert state(asel) == ('invited_training', None, history_before)
+    with world['db']._get_cursor() as cur:
+        assert queries.get_card(cur, asel)['training_by_journal'] is False
+    mark(asel, '2026-10-20', True)
+    # «Не был» у приглашённого: карточка остаётся приглашённой и встаёт рекрутеру на рабочий стол; ни касаний, ни
+    # уведомлений отметки не оставляют — сколько бы раз их ни переставляли.
+    mark(baur, '2026-10-20', False)
+    mark(baur, '2026-10-20', None)
+    assert absent_on_desk() == []
+    journal = mark(baur, '2026-10-20', False)
+    assert marks(journal)['Беков Бауыржан'] == {'2026-10-20': False} and state(baur)[0] == 'invited_training'
+    assert absent_on_desk() == [baur]
+    assert {card_id: traces(card_id) for card_id in (asel, baur)} == quiet
+    # Обучение перенесли на более поздний день — прежний «Не был» уже не «не пришёл».
+    service.reschedule(rec, baur, {'when': '2026-10-21', 'reason': 'plans'})
+    assert absent_on_desk() == []
+    # Пришёл на второй день — выход на обучение со второго дня.
+    clock.now = datetime(2026, 10, 21, 9, 30)
+    mark(baur, '2026-10-21', True)
+    assert state(baur)[:2] == ('on_training', date(2026, 10, 21)) and absent_on_desk() == []
+    # Сняли «Был» с первого дня, а стажёр был и в другой день — первым днём обучения становится тот.
+    mark(asel, '2026-10-21', True)
+    mark(asel, '2026-10-20', False)
+    assert state(asel)[:2] == ('on_training', date(2026, 10, 21))
+    # Отметка задним числом раньше первого дня — первый день обучения сдвигается на неё.
+    mark(asel, '2026-10-20', True)
+    assert state(asel)[:2] == ('on_training', date(2026, 10, 20))
+    # «Все были»: «Был» получают только те, у кого день не отмечен; стоящие отметки не меняются.
+    third = invited('8 705 840 00 03', 'Валиева Дина')
+    mark(baur, '2026-10-21', False)
+    assert state(baur)[:2] == ('invited_training', None)                # единственный «Был» сняли — журнал вернул карточку
+    journal = service.mark_attendance(trainer, group_id, {'day': '2026-10-21', 'all': True})
+    assert marks(journal) == {'Ахметова Асель': {'2026-10-20': True, '2026-10-21': True},
+                              'Беков Бауыржан': {'2026-10-20': False, '2026-10-21': False},
+                              'Валиева Дина': {'2026-10-21': True}}
+    assert state(third)[:2] == ('on_training', date(2026, 10, 21)) and state(baur)[0] == 'invited_training'
+    with pytest.raises(HiringError) as caught:
+        service.mark_attendance(trainer, group_id, {'day': '2026-10-22', 'all': True})
+    assert caught.value.code == 'HIRING_DAY_AHEAD'
+    # День с отметками убирают только с подтверждением — вместе с отметками и их следствиями.
+    with pytest.raises(HiringError) as caught:
+        service.remove_group_day(trainer, group_id, '2026-10-21')
+    assert caught.value.code == 'HIRING_DAY_HAS_MARKS' and caught.value.message == 'За этот день стоят отметки: 3'
+    journal = service.remove_group_day(trainer, group_id, '2026-10-21', force=True)
+    assert [item['day'] for item in journal['days']] == [date(2026, 10, 20), date(2026, 10, 22)]
+    assert marks(journal) == {'Ахметова Асель': {'2026-10-20': True}, 'Беков Бауыржан': {'2026-10-20': False}, 'Валиева Дина': {}}
+    assert state(asel)[:2] == ('on_training', date(2026, 10, 20))
+    assert state(third)[:2] == ('invited_training', None)               # её единственный «Был» ушёл вместе с днём
+    # Выход на обучение, отмеченный кнопкой в карточке, журнал назад не возвращает: «Не был» в первый день — просто отметка.
+    service.move(trainer, third, 'on_training', {'training_started_at': '2026-10-20'})
+    mark(third, '2026-10-20', True)
+    mark(third, '2026-10-20', False)
+    stage, started, history = state(third)
+    assert (stage, started, history[-1]) == ('on_training', date(2026, 10, 20), 'on_training')
+    # Выбывший: строка остаётся в журнале с отметками, менять их уже нельзя.
+    with world['db']._get_cursor() as cur:
+        reason = next(row['id'] for row in queries.list_reasons(cur) if row['kind'] == 'drop_self')
+    service.move(trainer, asel, 'dropped', {'initiator': 'self', 'reason_id': reason, 'day': 1})
+    journal = service.group_journal(trainer, group_id)
+    assert [(row['full_name'], row['markable'], row['is_closed']) for row in journal['rows']] == [
+        ('Беков Бауыржан', True, False), ('Валиева Дина', True, False), ('Ахметова Асель', False, True)]
+    with pytest.raises(HiringError) as caught:
+        mark(asel, '2026-10-20', False)
+    assert caught.value.code == 'HIRING_ATTENDANCE_CLOSED'
+    # Карточка показывает отметки стажёра по дням; отметки так и не оставили ни касаний, ни уведомлений.
+    with world['db']._get_cursor() as cur:
+        assert queries.card_attendance(cur, baur) == [(date(2026, 10, 20), False)]
+    # (у Бауыржана к прежнему добавился только мой перенос обучения — отметки тут ни при чём)
+    assert traces(baur) == (quiet[baur][0] + ['rescheduled'], quiet[baur][1]) and traces(asel) == quiet[asel]
+
+
 # ─── Цепочка кнопок: собеседование онлайн, «Не пришел», напоминание (схема владельца 04.12.2026) ───
 
 def test_online_interview_time_result_and_reminder(world):

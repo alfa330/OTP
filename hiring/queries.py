@@ -404,6 +404,103 @@ def update_group(cursor, group_id, now, **fields):
             cursor=cursor)
 
 
+# ─── Журнал группы: дни обучения и присутствие (владелец 04.12.2026) ───────────
+
+def group_stored_days(cursor, group_id):
+    """Дни обучения, добавленные группе сверх старта."""
+    cursor.execute("SELECT day FROM hiring_group_days WHERE group_id = %s ORDER BY day", (int(group_id),))
+    return [row[0] for row in cursor.fetchall()]
+
+
+def add_group_day(cursor, group_id, day, by, now):
+    cursor.execute("""
+        INSERT INTO hiring_group_days (group_id, day, created_by, created_at) VALUES (%s, %s, %s, %s)
+        ON CONFLICT (group_id, day) DO NOTHING
+    """, (int(group_id), day, by, now))
+    return cursor.rowcount
+
+
+def delete_group_day(cursor, group_id, day):
+    cursor.execute("DELETE FROM hiring_group_days WHERE group_id = %s AND day = %s", (int(group_id), day))
+    return cursor.rowcount
+
+
+def group_attendance(cursor, group_id):
+    """Отметки журнала группы: [(card_id, day, present)]."""
+    cursor.execute("SELECT card_id, day, present FROM hiring_attendance WHERE group_id = %s ORDER BY day, card_id", (int(group_id),))
+    return [(int(card_id), day, bool(present)) for card_id, day, present in cursor.fetchall()]
+
+
+def get_attendance(cursor, card_id, day):
+    """Отметка дня у стажёра: True — был, False — не был, None — не отмечен."""
+    cursor.execute("SELECT present FROM hiring_attendance WHERE card_id = %s AND day = %s", (int(card_id), day))
+    row = cursor.fetchone()
+    return None if row is None else bool(row[0])
+
+
+def set_attendance(cursor, group_id, card_id, day, present, by, by_name, now):
+    """Поставить отметку дня (present True/False) или снять её (None)."""
+    if present is None:
+        cursor.execute("DELETE FROM hiring_attendance WHERE card_id = %s AND day = %s", (int(card_id), day))
+        return
+    cursor.execute("""
+        INSERT INTO hiring_attendance (card_id, day, group_id, present, marked_by, marked_by_name, marked_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (card_id, day) DO UPDATE SET group_id = EXCLUDED.group_id, present = EXCLUDED.present,
+            marked_by = EXCLUDED.marked_by, marked_by_name = EXCLUDED.marked_by_name, marked_at = EXCLUDED.marked_at
+    """, (int(card_id), day, int(group_id), bool(present), by, by_name, now))
+
+
+def delete_group_day_attendance(cursor, group_id, day):
+    cursor.execute("DELETE FROM hiring_attendance WHERE group_id = %s AND day = %s", (int(group_id), day))
+    return cursor.rowcount
+
+
+def card_attendance(cursor, card_id):
+    """Отметки стажёра по дням: [(day, present)]."""
+    cursor.execute("SELECT day, present FROM hiring_attendance WHERE card_id = %s ORDER BY day", (int(card_id),))
+    return [(day, bool(present)) for day, present in cursor.fetchall()]
+
+
+def drop_last_stage(cursor, card_id, stage):
+    """Убрать последнюю строку истории этапов карточки, если это вход в stage (журнал возвращает ошибочный «Вышел на
+    обучение»). Возвращает, убрана ли строка."""
+    cursor.execute("""
+        DELETE FROM hiring_card_stages
+         WHERE id = (SELECT id FROM hiring_card_stages WHERE card_id = %s ORDER BY id DESC LIMIT 1) AND stage = %s
+    """, (int(card_id), stage))
+    return cursor.rowcount > 0
+
+
+def training_absent_cards(cursor, user_id, filters=None):
+    """Рабочий стол рекрутера: приглашённые на обучение, кого тренер отметил «Не был» в день их обучения или позже и кто
+    так и не пришёл. Обучение перенесли на более поздний день (training_date) — прежние «Не был» не в счёт."""
+    where, params = _filters(filters or {})
+    cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
+         WHERE c.recruiter_id = %s AND NOT c.is_closed AND c.stage = 'invited_training'
+           AND EXISTS (SELECT 1 FROM hiring_attendance a
+                        WHERE a.card_id = c.id AND a.group_id = c.group_id AND NOT a.present
+                          AND a.day >= COALESCE(c.training_date, g.start_date))
+    """ + "".join(" AND " + clause for clause in where) + """
+         ORDER BY COALESCE(c.training_date, g.start_date), c.id
+    """, [int(user_id)] + params)
+    return _all(cursor)
+
+
+def group_trainees(cursor, group_id, seat_stages):
+    """Стажёры журнала группы: кто занимает в ней место (seat_stages) и те, кто отпал, но успел получить отметки, —
+    их строки остаются в журнале. По фамилии."""
+    cursor.execute("""
+        SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
+               c.training_date, c.training_started_at
+          FROM hiring_cards c
+         WHERE c.group_id = %s
+           AND (c.stage = ANY(%s) OR EXISTS (SELECT 1 FROM hiring_attendance a WHERE a.card_id = c.id AND a.group_id = %s))
+         ORDER BY c.is_closed, lower(c.full_name), c.id
+    """, (int(group_id), list(seat_stages), int(group_id)))
+    return _all(cursor)
+
+
 def list_plans(cursor, month_start, recruiter_id=None):
     where = ["p.month = %s"]
     params = [month_start]
@@ -512,7 +609,7 @@ _CARD_COLUMNS = """
     c.group_id, c.training_date, c.training_started_at, c.line_started_at, c.shifts_done, c.hired_at, c.hired_by, c.hired10_at,
     c.close_initiator, c.close_reason_id, c.close_reason_text, c.close_stage, c.close_day, c.close_comment,
     c.is_closed, c.closed_at, c.repeat_of_card_id, c.reactivations, c.comment, c.created_by, c.created_at, c.updated_at,
-    c.online_at, c.interview_id, c.interview_at, c.interview_result, c.birth_date,
+    c.online_at, c.interview_id, c.interview_at, c.interview_result, c.birth_date, c.training_by_journal,
     c.employee_user_id, e.name AS employee_name,
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
@@ -581,7 +678,8 @@ def update_card(cursor, card_id, **fields):
                'line_started_at', 'shifts_done', 'hired_at', 'hired_by', 'close_initiator', 'close_reason_id',
                'close_reason_text', 'close_stage', 'close_day', 'close_comment', 'is_closed', 'closed_at',
                'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at',
-               'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result', 'birth_date')
+               'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result', 'birth_date',
+               'training_by_journal')
     return _update('hiring_cards', card_id, fields, allowed=allowed, cursor=cursor)
 
 

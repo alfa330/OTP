@@ -3,8 +3,10 @@ import { Minus, Plus, RefreshCw } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
 import { IosModal, IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
+import GroupJournal from './GroupJournal';
 import {
-    GROUP_CAPACITY_MAX, codeOf, errorOf, groupNameAfterStart, groupNameFor, groupRequestBody, groupSeats, groupWhen, stepCapacity,
+    GROUP_CAPACITY_MAX, codeOf, errorOf, groupNameAfterStart, groupNameFor, groupRequestBody, groupSeats, groupWhen, journalReady,
+    stepCapacity,
 } from './hiringMeta';
 import { DATE_TRIGGER, Empty, FIELD, Label, Loading, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY } from './hiringUi';
 
@@ -16,6 +18,9 @@ import { DATE_TRIGGER, Empty, FIELD, Label, Loading, TOOLBAR_BTN, TOOLBAR_BTN_PR
  *
  * Места меняются у всех сразу — рекрутеры приглашают, — поэтому список перечитывается при любом изменении карточек
  * в разделе (version), по кнопке «Обновить» и после отказа сервера «меньше занятых мест».
+ *
+ * Нажатие на группу открывает её журнал — дни обучения и присутствие стажёров (GroupJournal, владелец 04.12.2026);
+ * настройки группы — кнопкой в журнале. Сервер без журнала (портал выходит раньше него) — нажатие открывает настройки.
  */
 
 const STATUS_FILTERS = { active: (group) => group.status === 'active', done: (group) => group.status !== 'active' };
@@ -205,7 +210,7 @@ const GroupModal = ({ open, group, onClose, api, toast, boot, lead, users, onSav
     );
 };
 
-const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version }) => {
+const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version, onOpenCard }) => {
     const lead = Boolean(caps.lead);
     const [items, setItems] = useState(null);
     const [loadError, setLoadError] = useState('');
@@ -213,6 +218,9 @@ const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version }) => {
     const [filter, setFilter] = useState('active');
     // null — окно закрыто; {} — новая группа; строка списка — её правка.
     const [editing, setEditing] = useState(null);
+    // Группа, чей журнал открыт (id), и счётчик «настройки сохранены» — журнал перечитывается: старт могли сменить.
+    const [journalId, setJournalId] = useState(null);
+    const [saves, setSaves] = useState(0);
     const [users, setUsers] = useState([]);
 
     const load = useCallback(() => {
@@ -235,8 +243,11 @@ const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version }) => {
     const done = (items || []).filter(STATUS_FILTERS.done).length;
     const view = done ? filter : 'active';
     const shown = (items || []).filter(STATUS_FILTERS[view]).sort(SORTS[view]);
+    const journalGroup = journalId ? (items || []).find((group) => group.id === journalId) || null : null;
+    const openGroup = (group) => (journalReady(boot) ? setJournalId(group.id) : setEditing(group));
     const onSaved = (next, kind) => {
         setItems(next);
+        setSaves((n) => n + 1);
         reloadBoot();
         if (kind === 'status') toast(editing?.status === 'active' ? 'Группа завершена — рекрутеры её больше не выбирают' : 'Группа снова принимает кандидатов', 'success');
         else toast(editing?.id ? 'Группа сохранена' : 'Группа создана', 'success');
@@ -278,10 +289,12 @@ const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version }) => {
             ) : (
                 <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4">
                     {shown.map((group) => (
-                        <GroupCard key={group.id} group={group} showTrainer={lead} onOpen={setEditing} />
+                        <GroupCard key={group.id} group={group} showTrainer={lead} onOpen={openGroup} />
                     ))}
                 </div>
             )}
+            <GroupJournal open={Boolean(journalGroup)} group={journalGroup} onClose={() => setJournalId(null)} api={api} toast={toast}
+                          onOpenCard={onOpenCard} onSettings={() => setEditing(journalGroup)} version={version + saves} />
             <GroupModal open={Boolean(editing)} group={editing} onClose={() => setEditing(null)} api={api} toast={toast} boot={boot}
                         lead={lead} users={users} onSaved={onSaved} onStale={onStale} />
         </div>

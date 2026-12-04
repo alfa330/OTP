@@ -863,6 +863,37 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_cards_online ON hiring_cards (online_at) WHERE online_at IS NOT NULL AND NOT is_closed",
     # Дата рождения стажёра — её спрашивает перевод на обучение вместе с ФИО (владелец 04.12.2026).
     "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS birth_date DATE",
+
+    # ── Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения… и отмечает присутствие») ──
+    # Дни обучения, которые тренер добавил группе сверх старта: старт группы (hiring_groups.start_date) — день
+    # обучения всегда и здесь не хранится.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_group_days (
+        group_id         INTEGER NOT NULL,
+        day              DATE NOT NULL,
+        created_by       INTEGER,
+        created_at       TIMESTAMP NOT NULL,
+        PRIMARY KEY (group_id, day)
+    )
+    """,
+    # Отметка дня у стажёра: был (present) или не был. Нет строки — день не отмечен. Группа — та, в журнале которой
+    # отметку поставили: карточку могут перевести в другую группу, отметки прежней остаются при ней.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_attendance (
+        card_id          INTEGER NOT NULL,
+        day              DATE NOT NULL,
+        group_id         INTEGER NOT NULL,
+        present          BOOLEAN NOT NULL,
+        marked_by        INTEGER,
+        marked_by_name   VARCHAR(200),
+        marked_at        TIMESTAMP NOT NULL,
+        PRIMARY KEY (card_id, day)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_attendance_group ON hiring_attendance (group_id, day)",
+    # «Вышел на обучение» поставила отметка журнала «Был», а не кнопка в карточке: только такой переход журнал вправе
+    # вернуть назад, когда ошибочную отметку сняли.
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS training_by_journal BOOLEAN NOT NULL DEFAULT FALSE",
 ]
 
 
