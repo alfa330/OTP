@@ -246,10 +246,12 @@ def narrow_to_space(department_ids, space_department_ids):
 # Разделы
 # ─────────────────────────────────────────────────────────────────────────────
 
+# no_direct_articles — последним: заглушки тестов отдают строки прежней длины,
+# и zip просто не доходит до нового ключа, не сдвигая остальные.
 _SECTION_KEYS = ('id', 'space_id', 'parent_section_id', 'name', 'slug', 'description',
                  'icon', 'visibility_scope', 'owner_user_id', 'owner_name', 'status',
                  'position', 'department_id', 'department_name', 'section_kind',
-                 'ai_opt_out', 'articles_count', 'rules_count')
+                 'ai_opt_out', 'articles_count', 'rules_count', 'no_direct_articles')
 
 
 def list_sections(cursor, space_id=None, include_archived=False):
@@ -260,7 +262,8 @@ def list_sections(cursor, space_id=None, include_archived=False):
                s.status, s.position, s.department_id, d.name AS department_name,
                s.section_kind, s.ai_opt_out,
                (SELECT count(*) FROM wiki_article_sections a WHERE a.section_id = s.id),
-               (SELECT count(*) FROM wiki_section_access_rules r WHERE r.section_id = s.id)
+               (SELECT count(*) FROM wiki_section_access_rules r WHERE r.section_id = s.id),
+               s.no_direct_articles
           FROM wiki_sections s
           LEFT JOIN users u ON u.id = s.owner_user_id
           LEFT JOIN departments d ON d.id = s.department_id
@@ -378,23 +381,26 @@ def department_branch_taken(cursor, *, space_id, parent_section_id, department_i
 
 def create_section(cursor, *, space_id, parent_section_id, name, slug, description,
                    icon, visibility_scope, owner_user_id, created_by,
-                   department_id=None, ai_opt_out=False):
+                   department_id=None, ai_opt_out=False, no_direct_articles=False):
     cursor.execute(
         """
         INSERT INTO wiki_sections (space_id, parent_section_id, name, slug, description,
                                    icon, visibility_scope, owner_user_id, position,
-                                   department_id, section_kind, ai_opt_out, created_by)
+                                   department_id, section_kind, ai_opt_out,
+                                   no_direct_articles, created_by)
         VALUES (%(space)s, %(parent)s, %(name)s, %(slug)s, %(description)s, %(icon)s,
                 %(scope)s, %(owner)s,
                 COALESCE((SELECT max(position) + 1 FROM wiki_sections
                            WHERE space_id = %(space)s), 0),
-                %(dept)s, %(kind)s, %(ai_off)s, %(created_by)s)
+                %(dept)s, %(kind)s, %(ai_off)s, %(subsections_only)s, %(created_by)s)
         RETURNING id
         """,
         {'space': space_id, 'parent': parent_section_id, 'name': name, 'slug': slug,
          'description': description, 'icon': icon, 'scope': visibility_scope,
          'owner': owner_user_id, 'dept': department_id,
          'kind': section_kind_of(department_id), 'ai_off': bool(ai_opt_out),
+         # Только у ветки отдела: у должности тумблера нет (см. схему).
+         'subsections_only': bool(no_direct_articles and department_id),
          'created_by': created_by},
     )
     return cursor.fetchone()[0]
@@ -402,7 +408,8 @@ def create_section(cursor, *, space_id, parent_section_id, name, slug, descripti
 
 _SECTION_UPDATABLE = ('name', 'slug', 'description', 'icon', 'visibility_scope',
                       'owner_user_id', 'status', 'position', 'parent_section_id',
-                      'department_id', 'section_kind', 'ai_opt_out')
+                      'department_id', 'section_kind', 'ai_opt_out',
+                      'no_direct_articles')
 
 
 def subtree_article_ids(cursor, section_id):

@@ -27,6 +27,16 @@ export function selectableSections(sections, currentId = null) {
     );
 }
 
+/** Можно ли положить статью прямо в этот раздел.
+ *
+ *  Нельзя в ветку отдела с тумблером «Публиковать только в подразделы»
+ *  (просьба владельца 04.12.2026): статьи лежат в её подразделах. Сервер
+ *  откажет так же (wiki/edit.py: subsections_only_names). Вынимать статью из
+ *  такой ветки можно — правило только про то, куда кладут. */
+export function acceptsArticles(section) {
+    return !section?.no_direct_articles;
+}
+
 /** Подпись в списке. Архив помечен словами, а не молчанием. */
 export function sectionOptionLabel(section, prefix = '') {
     const name = prefix ? `${prefix} · ${section.name}` : section.name;
@@ -147,7 +157,7 @@ export function defaultSectionId(sections) {
         return byId.get(s.parent_section_id)?.name === DEFAULT_BRANCH_NAME ? 1 : null;
     };
     const found = list
-        .filter((s) => s.status !== 'archived' && rank(s) !== null)
+        .filter((s) => s.status !== 'archived' && acceptsArticles(s) && rank(s) !== null)
         .sort((a, b) => rank(a) - rank(b)
             || (a.position ?? 0) - (b.position ?? 0) || a.id - b.id);
     return found.length ? found[0].id : null;

@@ -421,6 +421,9 @@ def default_section_id(cursor, space_ids=None):
           JOIN wiki_spaces sp ON sp.id = s.space_id
           LEFT JOIN wiki_sections parent ON parent.id = s.parent_section_id
          WHERE s.status = 'active' AND sp.status = 'active'
+           -- Ветка «только в подразделы» запасным домом не служит: статья
+           -- без раздела иначе получила бы отказ за выбор, которого не делала.
+           AND NOT s.no_direct_articles
            AND (%(spaces)s::int[] IS NULL OR s.space_id = ANY(%(spaces)s::int[]))
            AND (s.slug = %(slug)s OR parent.name = %(branch)s)
          ORDER BY (s.slug = %(slug)s) DESC, (parent.name = %(branch)s) DESC,
@@ -432,6 +435,31 @@ def default_section_id(cursor, space_ids=None):
     )
     row = cursor.fetchone()
     return row[0] if row else None
+
+
+def subsections_only_names(cursor, section_ids):
+    """Разделы из списка, куда статью класть нельзя — только в их подразделы.
+
+    Тумблер «Публиковать только в подразделы» у ветки отдела (см. схему,
+    колонка no_direct_articles). Спрашивают его все двери, которые КЛАДУТ
+    статью в раздел: создание, правка набора разделов, «Добавить в раздел»,
+    перенос, копия, «Перенос» из старой вики, импорт из Яндекс Про и статья из
+    ответа на вопрос оператора. Двери, которые статью ИЗ раздела вынимают, его
+    не спрашивают: разнести по подразделам то, что уже лежит в ветке, обязано
+    быть можно.
+
+    Возвращает НАЗВАНИЯ — отказ должен сказать, какой именно раздел закрыт:
+    разделов в запросе бывает несколько.
+    """
+    wanted = sorted({int(s) for s in (section_ids or ()) if s})
+    if not wanted:
+        return []
+    cursor.execute(
+        'SELECT name FROM wiki_sections '
+        ' WHERE id = ANY(%s) AND no_direct_articles ORDER BY name',
+        (wanted,),
+    )
+    return [row[0] for row in cursor.fetchall()]
 
 
 def set_sections(cursor, article_id, section_ids, space_ids=None):

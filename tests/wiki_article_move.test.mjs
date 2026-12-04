@@ -416,3 +416,43 @@ test('пустой выбор — приглашение выбрать, без 
   assert.match(html, /Выберите…/);
   assert.doesNotMatch(html, /Убрать из раздела/);
 });
+
+// ── Ветка отдела «только в подразделы» ──────────────────────────────────────
+//
+// Тумблер в настройках раздела (владелец 04.12.2026: «сюда публиковать нельзя,
+// а опубликовать в подраздел»). Статью кладут в подразделы ветки, а сама ветка
+// её не принимает; вынуть статью из неё можно — так её и разносят.
+
+const { mayPlaceArticle } = logic;
+
+/* «Супервайзер» (10) играет ветку отдела с тумблером. */
+const BRANCHED = SECTIONS.map((s) => (s.id === 10
+  ? { ...s, department_id: 1, no_direct_articles: true } : s));
+
+test('в ветку «только в подразделы» не переносят и не добавляют', () => {
+  assert.equal(mayPlaceArticle(BRANCHED[0]), false);
+  assert.equal(movePlan(BRANCHED, ONE, 12, 10).ready, false);
+  assert.equal(addPlan(BRANCHED, ONE, 10).ready, false);
+  // Её подразделы принимают статью как прежде.
+  assert.equal(movePlan(BRANCHED, ONE, 12, 13).ready, true);
+});
+
+test('из ветки «только в подразделы» статью забрать можно', () => {
+  const inBranch = { id: 3, title: 'Старый регламент', section_ids: [10] };
+  assert.deepEqual(moveSources(inBranch, BRANCHED, NAMES).map((s) => s.allowed), [true]);
+  assert.equal(movePlan(BRANCHED, inBranch, 10, 13).ready, true);
+});
+
+test('«Добавить в раздел» не предлагается, если свободна одна лишь такая ветка', () => {
+  const everywhereElse = { id: 1, section_ids: [11, 12, 13, 15] };
+  assert.equal(mayAdd(everywhereElse, SECTIONS), true);    // свободен «Супервайзер»
+  assert.equal(mayAdd(everywhereElse, BRANCHED), false);   // а он — только в подразделы
+});
+
+test('в дереве панели такая ветка названа словами и не нажимается', () => {
+  const html = render({ sections: BRANCHED });
+  assert.match(html, /только в подразделы/);
+  assert.match(html, /disabled="" title="Сюда статьи не публикуют — выберите подраздел"/);
+  // Обычные строки не помечены: подпись есть только у исключения.
+  assert.equal(html.match(/только в подразделы/g).length, 1);
+});

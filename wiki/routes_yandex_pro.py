@@ -59,6 +59,7 @@ def register(bp, wiki_route, db, log_ip, session_id_provider, helpers, gcs):
     load_with_permissions = helpers['load_with_permissions']
     forbidden_sections = helpers['forbidden_sections']
     section_forbidden = helpers['section_forbidden']
+    subsections_only = helpers['subsections_only']
     sync_ai_index = helpers['sync_ai_index']
     perimeter = helpers['perimeter']
 
@@ -159,6 +160,9 @@ def register(bp, wiki_route, db, log_ip, session_id_provider, helpers, gcs):
         denied = forbidden_sections(cursor, ctx, targets)
         if denied:
             return section_forbidden(denied, 'создавать статьи в')
+        refusal = subsections_only(cursor, targets)
+        if refusal:
+            return refusal
 
         # Вердикт снимается ДО создания: exclude_id ещё некому быть, а вопрос
         # ровно про то, что уже лежит в приёмнике. Считаем по РАЗОБРАННОМУ

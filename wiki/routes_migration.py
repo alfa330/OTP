@@ -40,6 +40,7 @@ def register(bp, wiki_route, db, log_ip, session_id_provider, helpers):
     load_with_permissions = helpers['load_with_permissions']
     forbidden_sections = helpers['forbidden_sections']
     section_forbidden = helpers['section_forbidden']
+    subsections_only = helpers['subsections_only']
     sync_ai_index = helpers['sync_ai_index']
 
     def _session_id():
@@ -119,6 +120,9 @@ def register(bp, wiki_route, db, log_ip, session_id_provider, helpers):
         denied = forbidden_sections(cursor, ctx, targets)
         if denied:
             return section_forbidden(denied, 'создавать статьи в')
+        refusal = subsections_only(cursor, targets)
+        if refusal:
+            return refusal
 
         slug = _clean(data.get('slug'), 200) or _slugify(title)
         base_slug, suffix = slug, 2

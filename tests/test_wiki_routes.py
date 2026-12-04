@@ -460,12 +460,13 @@ class SectionDepartmentBranchTest(_RouteHarness, unittest.TestCase):
 
         client, cursor = self._admin()
         # SELECT в начале обработчика: имя, отдел пространства, space_id,
-        # родитель, отдел самого раздела, публичность, статус, владелец и
-        # рубильник помощника. Последние четыре читает граница держателя ветки
+        # родитель, отдел самого раздела, публичность, статус, владелец,
+        # рубильник помощника и «публиковать только в подразделы». Публичность,
+        # статус, владельца и рубильник читает граница держателя ветки
         # (routes_structure): он правит название и отдел, но не публичность,
         # архив, владельца и рубильник.
         cursor.fetchone.return_value = ('Оператор', None, 1, 5, None,
-                                        'restricted', 'active', None, False)
+                                        'restricted', 'active', None, False, False)
         response = client.patch('/api/wiki/sections/9', json={'department_id': None})
 
         self.assertEqual(response.status_code, 200)

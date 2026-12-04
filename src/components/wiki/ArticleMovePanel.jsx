@@ -4,10 +4,12 @@ import {
     Loader2, Search, X,
 } from 'lucide-react';
 import { iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
-import { sectionAncestors, sectionPathLabel, sectionTreeRows } from './sectionPicker';
+import {
+    acceptsArticles, sectionAncestors, sectionPathLabel, sectionTreeRows,
+} from './sectionPicker';
 import {
     SEARCH_FROM, addPlan, currentSectionIds, detachPlan, detachSources, keptNote,
-    mayPutArticle, movePlan, moveSources, rightsAreKnown,
+    mayPlaceArticle, mayPutArticle, movePlan, moveSources, rightsAreKnown,
 } from './articleMove';
 
 /* Перенос статьи в другой раздел — панель прямо в строке каталога.
@@ -104,11 +106,12 @@ const toggled = (set, id) => {
     return next;
 };
 
-/* Строка дерева. Три состояния сверх обычного, и все три — ответы на вопрос
-   «почему я не могу это выбрать»: здесь статья лежит сейчас, здесь она уже
-   лежит тоже, сюда её класть не вправе. */
-const TargetRow = ({ section, depth, hasChildren, open, chosen, here, already, allowed,
-                     onToggle, onChoose }) => (
+/* Строка дерева. Четыре состояния сверх обычного, и все четыре — ответы на
+   вопрос «почему я не могу это выбрать»: здесь статья лежит сейчас, здесь она
+   уже лежит тоже, сюда её класть не вправе, сюда не кладут никому — ветка
+   отдела «только в подразделы». */
+const TargetRow = ({ section, depth, hasChildren, open, chosen, here, already, closed,
+                     allowed, onToggle, onChoose }) => (
     <div
         className={`flex items-center rounded-lg transition ${
             chosen ? 'bg-indigo-50 ring-1 ring-indigo-200' : allowed ? 'hover:bg-slate-100' : ''
@@ -133,7 +136,9 @@ const TargetRow = ({ section, depth, hasChildren, open, chosen, here, already, a
             type="button"
             disabled={!allowed}
             onClick={onChoose}
-            title={allowed ? undefined : 'Класть статьи в этот раздел вам нельзя'}
+            title={allowed ? undefined
+                : closed && !here && !already ? 'Сюда статьи не публикуют — выберите подраздел'
+                    : 'Класть статьи в этот раздел вам нельзя'}
             className={`wiki-move-row flex min-w-0 flex-1 items-center gap-1.5 py-1.5 pr-2 text-left ${
                 allowed ? '' : 'cursor-default'
             }`}
@@ -158,6 +163,9 @@ const TargetRow = ({ section, depth, hasChildren, open, chosen, here, already, a
                 )}
                 {already && !here && (
                     <span className="shrink-0 text-[10.5px] text-slate-400">уже там</span>
+                )}
+                {closed && !here && !already && (
+                    <span className="shrink-0 text-[10.5px] text-slate-400">только в подразделы</span>
                 )}
             </span>
             {chosen && <Check size={13} className="shrink-0 text-indigo-600" />}
@@ -260,7 +268,8 @@ export default function ArticleMovePanel({
             chosen: Number(section.id) === Number(toId),
             here,
             already,
-            allowed: !here && !already && mayPutArticle(section, known),
+            closed: !acceptsArticles(section),
+            allowed: !here && !already && mayPlaceArticle(section, known),
             onToggle: () => setExpanded((prev) => toggled(prev, section.id)),
             onChoose: () => choose(section),
         };

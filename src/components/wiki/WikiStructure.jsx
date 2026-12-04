@@ -111,6 +111,15 @@ const AI_CHOICE_HINT = [
     'Не читает — ни помощник, ни оценка звонков этих статей не видят. Людям они открыты как прежде — по правам доступа',
 ];
 
+/* Тумблер ветки отдела (просьба владельца 04.12.2026: «сюда публиковать
+   нельзя, а опубликовать в подраздел»). Пояснение — под «i», а не строкой под
+   тумблером: читают его один раз. Что будет с уже лежащими статьями, сказано
+   прямо — иначе тумблер включали бы в расчёте, что ветка опустеет сама. */
+const SUBSECTIONS_ONLY_HINT = [
+    'Включено — статью нельзя положить в сам раздел отдела, только в один из его подразделов. Раздел остаётся в списке выбора, но не выбирается',
+    'Статьи, которые уже лежат здесь, остаются на месте — их можно перенести в подраздел из каталога',
+];
+
 /* Строка живого раздела. Архивные сюда не попадают — у них своя вкладка,
    поэтому ни ветки «вернуть», ни бейджа «в архиве» здесь нет.
 
@@ -477,6 +486,9 @@ export default function WikiStructure({ base, headers, showToast, structure, rel
             // Шлём всегда, как и публичность: сервер сравнивает с текущим, и
             // держателю ветки, которому блока не показали, отказа не будет.
             ai_opt_out: !!sectionModal.ai_opt_out,
+            // Тумблер есть только у ветки отдела: раздел-должность шлёт false,
+            // и флаг уходит вместе с отделом (сервер снимает его так же).
+            no_direct_articles: !!sectionModal.department_id && !!sectionModal.no_direct_articles,
         };
         setBusy(true);
         const request = sectionModal.id
@@ -717,7 +729,7 @@ export default function WikiStructure({ base, headers, showToast, structure, rel
                                         space_id: space.id, name: '', description: '',
                                         visibility_scope: 'restricted', parent_section_id: '',
                                         department_id: '', public_department_ids: [],
-                                        ai_opt_out: false,
+                                        ai_opt_out: false, no_direct_articles: false,
                                     })}
                                 >
                                     <Plus size={13} /> Раздел
@@ -750,13 +762,14 @@ export default function WikiStructure({ base, headers, showToast, structure, rel
                                             department_id: x.department_id ? String(x.department_id) : '',
                                             public_department_ids: x.public_department_ids || [],
                                             ai_opt_out: !!x.ai_opt_out,
+                                            no_direct_articles: !!x.no_direct_articles,
                                         })}
                                         onAddChild={(x) => setSectionModal({
                                             space_id: x.space_id, name: '', description: '',
                                             visibility_scope: 'restricted',
                                             parent_section_id: String(x.id),
                                             department_id: '', public_department_ids: [],
-                                            ai_opt_out: false,
+                                            ai_opt_out: false, no_direct_articles: false,
                                         })}
                                         onArchive={archiveSection}
                                         onAccess={setAccessSection}
@@ -986,6 +999,29 @@ export default function WikiStructure({ base, headers, showToast, structure, rel
                                         «Оператор». Права там будут действовать только внутри
                                         этого отдела.
                                     </p>
+                                    {/* Только у ветки отдела: раздел-должность — это
+                                        и есть то место, куда кладут статьи. Строка не
+                                        <label>: внутри стоит «i» — тоже кнопка, и
+                                        нажатие по названию открывало бы пояснение
+                                        вместо переключения (тот же разбор, что в
+                                        импорте из Яндекс Про). */}
+                                    <div className={`${iosCard} flex items-center gap-3 px-3.5 py-2.5`}>
+                                        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+                                            <span className="text-[13.5px] font-medium text-slate-900">
+                                                Публиковать только в подразделы
+                                            </span>
+                                            <InfoHint side="left">
+                                                <InfoHintLines lines={SUBSECTIONS_ONLY_HINT} />
+                                            </InfoHint>
+                                        </span>
+                                        <IosToggle
+                                            ariaLabel="Публиковать только в подразделы"
+                                            checked={!!sectionModal.no_direct_articles}
+                                            onChange={(v) => setSectionModal({
+                                                ...sectionModal, no_direct_articles: v,
+                                            })}
+                                        />
+                                    </div>
                                 </>
                             ) : (
                                 <p className="px-1 text-[11.5px] leading-relaxed text-slate-400">

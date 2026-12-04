@@ -2,7 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown, ChevronRight, Plus, X } from 'lucide-react';
 import {
-    selectableSections, sectionAncestors, sectionPathLabel, sectionTreeRows,
+    acceptsArticles, selectableSections, sectionAncestors, sectionPathLabel, sectionTreeRows,
 } from './sectionPicker';
 
 /* Выбор раздела деревом: родитель раскрывается, а не лежит в общем списке.
@@ -27,11 +27,25 @@ import {
  * местах, а не копии: у текста один источник. locked — разделы, из которых
  * человек убирать статью не вправе (сервер спросит can_create и откажет):
  * их плашка без крестика, строка в списке не снимается.
+ *
+ * forArticles — список выбирает, КУДА положить статью. Тогда ветка отдела с
+ * тумблером «Публиковать только в подразделы» остаётся в дереве (под ней её
+ * подразделы, и без неё одноимённые «Оператор» СЗоВ и ОП снова неразличимы),
+ * но не выбирается: нажатие её раскрывает, подпись говорит почему. Статью, уже
+ * лежащую в такой ветке, оттуда снять можно — правило про то, куда кладут.
+ * Выбору раздела для доступа (гостевой) правило не нужно — там prop не ставят.
  */
+
+/* Почему строку не выбрать — словами и вплотную к названию, как «уже там» в
+   панели переноса: бледная строка без объяснения читается как «сломалось». */
+const CLOSED_TITLE = 'Сюда статьи не публикуют — выберите подраздел';
+const ClosedMark = () => (
+    <span className="shrink-0 text-[10.5px] font-normal text-slate-400">только в подразделы</span>
+);
 
 export default function SectionTreeSelect({
     sections = [], spaces = [], value, onChange, disabled = false,
-    multiple = false, locked = null,
+    multiple = false, locked = null, forArticles = false,
 }) {
     const [open, setOpen] = useState(false);
     const [coords, setCoords] = useState(null);
@@ -55,6 +69,10 @@ export default function SectionTreeSelect({
     }, [multiple, value]);
     const isChosen = (id) => chosen.includes(String(id));
     const isLocked = (id) => !!locked && locked.map(String).includes(String(id));
+    const isClosed = (section) => forArticles && !acceptsArticles(section);
+    /* Закрытую ветку выбрать нельзя, а уже выбранную (статья там лежит) —
+       снять можно, поэтому «нельзя нажать» — это закрытая И не выбранная. */
+    const isShut = (section) => isClosed(section) && !isChosen(section.id);
 
     // Ветка выбранного раздела раскрыта всегда: открыв список, человек обязан
     // увидеть, где стоит текущий выбор, а не искать его по свёрнутым узлам.
@@ -146,6 +164,11 @@ export default function SectionTreeSelect({
     };
 
     const choose = (section, hasChildren) => {
+        // Ветка «только в подразделы» не выбирается — нажатие ведёт внутрь.
+        if (isShut(section)) {
+            if (hasChildren) toggle(section.id);
+            return;
+        }
         if (multiple) {
             toggleChosen(section);
             if (hasChildren) setExpanded((prev) => new Set(prev).add(section.id));
@@ -260,18 +283,24 @@ export default function SectionTreeSelect({
                                 <button
                                     key={section.id}
                                     type="button"
+                                    aria-disabled={isShut(section) || undefined}
+                                    title={isShut(section) ? CLOSED_TITLE : undefined}
                                     onClick={() => {
+                                        if (isShut(section)) return;
                                         if (multiple) { toggleChosen(section); return; }
                                         onChange?.(section.id);
                                         setOpen(false);
                                     }}
-                                    className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] transition hover:bg-slate-50 ${
-                                        isChosen(section.id) ? 'text-blue-600' : 'text-slate-700'
+                                    className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12.5px] transition ${
+                                        isShut(section)
+                                            ? 'cursor-default text-slate-400'
+                                            : `hover:bg-slate-50 ${isChosen(section.id) ? 'text-blue-600' : 'text-slate-700'}`
                                     }`}
                                 >
                                     <span className="min-w-0 flex-1 truncate">
                                         {sectionPathLabel(sections, section.id)}
                                     </span>
+                                    {isClosed(section) && <ClosedMark />}
                                     {multiple && isChosen(section.id) && (
                                         <Check size={13} className="shrink-0 text-blue-600" />
                                     )}
@@ -312,16 +341,18 @@ export default function SectionTreeSelect({
                                             <button
                                                 type="button"
                                                 onClick={() => choose(section, hasChildren)}
+                                                aria-disabled={isShut(section) || undefined}
                                                 title={multiple && isChosen(section.id) && isLocked(section.id)
                                                     ? 'Убирать статьи из этого раздела вам нельзя'
-                                                    : undefined}
-                                                className={`min-w-0 flex-1 truncate py-1.5 text-left text-[12.5px] ${
+                                                    : isShut(section) ? CLOSED_TITLE : undefined}
+                                                className={`flex min-w-0 flex-1 items-center gap-1.5 py-1.5 text-left text-[12.5px] ${
                                                     isChosen(section.id)
                                                         ? 'font-medium text-blue-600'
-                                                        : 'text-slate-700'
+                                                        : isShut(section) ? 'text-slate-400' : 'text-slate-700'
                                                 }`}
                                             >
-                                                {section.name}
+                                                <span className="truncate">{section.name}</span>
+                                                {isClosed(section) && <ClosedMark />}
                                             </button>
                                             {multiple && isChosen(section.id) && (
                                                 <Check size={13} className="shrink-0 text-blue-600" />

@@ -53,6 +53,7 @@ def register(bp, wiki_route, db, log_ip, edit_helpers):
     load_with_permissions = edit_helpers['load_with_permissions']
     sync_ai_index = edit_helpers['sync_ai_index']
     perimeter = edit_helpers['perimeter']
+    subsections_only = edit_helpers['subsections_only']
 
     def _refusal(message, status, code):
         return jsonify({'error': message, 'code': code}), status
@@ -147,13 +148,18 @@ def register(bp, wiki_route, db, log_ip, edit_helpers):
         return bool(cursor.fetchone()) and bool(_publishable_sections(cursor, ctx, [section_id]))
 
     def _section_choices(cursor, ctx, readable_sections, space_id):
-        """Разделы пространства вопроса, куда можно выпустить новую статью."""
+        """Разделы пространства вопроса, куда можно выпустить новую статью.
+
+        Ветки «только в подразделы» в список не попадают: их подразделы в нём
+        есть, и подпись родителя говорит, чьи они.
+        """
         cursor.execute(
             """
             SELECT s.id, s.name, parent.name
               FROM wiki_sections s
               LEFT JOIN wiki_sections parent ON parent.id = s.parent_section_id
              WHERE s.id = ANY(%(ids)s) AND s.status = 'active'
+               AND NOT s.no_direct_articles
                AND (%(space)s::int IS NULL OR s.space_id = %(space)s::int)
              ORDER BY parent.name NULLS FIRST, s.position, s.name
             """,
@@ -328,6 +334,11 @@ def register(bp, wiki_route, db, log_ip, edit_helpers):
                 if not _section_allowed(cursor, ctx, section_id):
                     return _refusal('Нет права выпускать статьи в этом разделе', 403,
                                     'WIKI_SECTION_FORBIDDEN')
+                # До вызова модели: черновик, который потом некуда выпустить,
+                # стоил бы денег и ответа «выберите подраздел» уже после него.
+                refusal = subsections_only(cursor, [section_id])
+                if refusal:
+                    return refusal
                 result = ai_knowledge.draft_create(
                     question=item['question'], answer=item['answer'],
                     generate_fn=ai_providers.generate_article)
@@ -432,6 +443,9 @@ def register(bp, wiki_route, db, log_ip, edit_helpers):
             if not _section_allowed(cursor, ctx, section_id):
                 return _refusal('Нет права выпускать статьи в этом разделе', 403,
                                 'WIKI_SECTION_FORBIDDEN')
+            refusal = subsections_only(cursor, [section_id])
+            if refusal:
+                return refusal
 
         cursor.execute('SAVEPOINT wiki_question_publish')
         if article is not None:

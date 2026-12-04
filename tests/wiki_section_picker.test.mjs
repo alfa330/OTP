@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
-    sectionChildren, sectionTreeRows, selectableSections, sectionOptionLabel,
+    acceptsArticles, defaultSectionId, sectionChildren, sectionTreeRows, selectableSections,
+    sectionOptionLabel,
 } from '../src/components/wiki/sectionPicker.js';
 
 /* Фикстура повторяет боевой случай 09.08: структуру завели дважды, вторую копию
@@ -88,4 +89,41 @@ test('архивная ветка в дерево выбора не попада
 test('пустой список разделов не роняет дерево', () => {
     assert.deepEqual(sectionTreeRows([], 1, new Set()), []);
     assert.deepEqual(sectionTreeRows(null, 1, undefined), []);
+});
+
+/* «Публиковать только в подразделы» — тумблер ветки отдела (владелец
+ * 04.12.2026: «сюда публиковать нельзя, а опубликовать в подраздел»). Ветка
+ * остаётся в дереве выбора — без неё одноимённые «Оператор» СЗоВ и ОП снова
+ * неразличимы, — но статью в неё не кладут. */
+const BRANCHES = [
+    { id: 19, space_id: 1, parent_section_id: null, name: 'СЗоВ', status: 'active',
+      department_id: 1, no_direct_articles: true },
+    { id: 4, space_id: 1, parent_section_id: 19, name: 'Оператор', status: 'active' },
+    { id: 28, space_id: 1, parent_section_id: null, name: 'ОП', status: 'active',
+      department_id: 367 },
+];
+
+test('в ветку «только в подразделы» статью не кладут, в её подразделы и в обычную ветку — да', () => {
+    assert.deepEqual(BRANCHES.filter(acceptsArticles).map((s) => s.id), [4, 28]);
+    // Ответ старого сервера поля не знает — значит и запрета нет.
+    assert.equal(acceptsArticles({ id: 1 }), true);
+    assert.equal(acceptsArticles(null), true);
+});
+
+test('ветка «только в подразделы» остаётся в дереве выбора — с подразделами внутри', () => {
+    const rows = sectionTreeRows(BRANCHES, 1, new Set([19]));
+    assert.deepEqual(rows.map((r) => r.section.id), [19, 4, 28]);
+    assert.deepEqual(rows.map((r) => r.depth), [0, 1, 0]);
+});
+
+test('запасной общий раздел — не ветка «только в подразделы» (как у сервера)', () => {
+    const general = [
+        { id: 7, space_id: 1, parent_section_id: null, name: 'Общий отдел', status: 'active' },
+        { id: 8, space_id: 1, parent_section_id: 7, name: 'Общий сотрудник',
+          slug: 'obschiy-sotrudnik', status: 'active', department_id: 5,
+          no_direct_articles: true },
+        { id: 9, space_id: 1, parent_section_id: 7, name: 'Новичок', status: 'active' },
+    ];
+    // Слаг закрыт — берётся следующий по имени родителя «Общий отдел».
+    assert.equal(defaultSectionId(general), 9);
 });

@@ -122,6 +122,24 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
             "code": "WIKI_SECTION_FORBIDDEN",
         }), 403
 
+    def _subsections_only(cursor, section_ids):
+        """Отказ, если статью кладут в ветку «только в подразделы», иначе None.
+
+        Спрашивать только про разделы, КУДА статью кладут, — не про те, откуда
+        её вынимают (см. wiki_edit.subsections_only_names). Звать ДО первой
+        записи: ответ 4xx транзакцию не откатывает.
+        """
+        names = wiki_edit.subsections_only_names(cursor, section_ids)
+        if not names:
+            return None
+        listed = ', '.join('«%s»' % name for name in names)
+        return jsonify({
+            "error": ("В раздел %s публиковать нельзя — выберите его подраздел" % listed
+                      if len(names) == 1 else
+                      "В разделы %s публиковать нельзя — выберите их подразделы" % listed),
+            "code": "WIKI_SECTION_SUBSECTIONS_ONLY",
+        }), 400
+
     def _load_with_permissions(cursor, ctx, article_id):
         """Статья + эффективные права. Возвращает (article, permissions, error)."""
         subjects, sections, visible = _perimeter(cursor, ctx)
@@ -168,6 +186,11 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
                 "error": "Нет права добавлять статьи в этот раздел",
                 "code": "WIKI_SECTION_FORBIDDEN",
             }), 403)
+        # Сюда ведут «Добавить в раздел», копия и перенос — все три КЛАДУТ
+        # статью в раздел, и ветка «только в подразделы» её не принимает.
+        refusal = _subsections_only(cursor, [row[0]])
+        if refusal:
+            return None, refusal
         return {'id': row[0], 'name': row[1], 'department_id': row[2]}, None
 
     def _may_borrow(article, ctx):
@@ -452,6 +475,9 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
         denied = _forbidden_sections(cursor, ctx, targets)
         if denied:
             return _section_forbidden(denied, 'создавать статьи в')
+        refusal = _subsections_only(cursor, targets)
+        if refusal:
+            return refusal
 
         slug = _clean(data.get('slug'), 200) or _slugify(title)
         base_slug, suffix = slug, 2
@@ -647,10 +673,6 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
                 }), 403
             fields['historical'] = bool(data['historical'])
 
-        changed = wiki_edit.update_article(
-            cursor, article_id, fields, editor_id=ctx['user_id'],
-            session_id=_session_id(), comment=_clean(data.get('comment'), 500))
-
         if 'section_ids' in data:
             # Перенос статьи — распоряжение содержимым ДВУХ разделов: того,
             # откуда её забирают, и того, куда кладут. Права не спрашивали
@@ -658,11 +680,27 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
             # ходит (числилось известным дефектом с 19.08.2026). Поэтому
             # проверяем симметричную разность: убрать статью из чужого раздела —
             # то же перемещение, только в другую сторону.
+            #
+            # Обе проверки — ДО записи статьи: ответ 4xx транзакцию не
+            # откатывает, и текст, сохранённый перед отказом по разделам,
+            # оставался бы в базе при ответе «нельзя».
             wanted = {int(s) for s in (data['section_ids'] or []) if _int_or_none(s)}
-            touched = wanted ^ set(article.get('section_ids') or ())
-            denied = _forbidden_sections(cursor, ctx, sorted(touched))
+            current = {int(s) for s in (article.get('section_ids') or ())}
+            denied = _forbidden_sections(cursor, ctx, sorted(wanted ^ current))
             if denied:
                 return _section_forbidden(denied, 'переносить статьи в')
+            # «Только в подразделы» — лишь про НОВЫЕ разделы: статья, которая
+            # уже лежит в такой ветке, сохраняется как прежде, а снять её
+            # оттуда можно всегда.
+            refusal = _subsections_only(cursor, sorted(wanted - current))
+            if refusal:
+                return refusal
+
+        changed = wiki_edit.update_article(
+            cursor, article_id, fields, editor_id=ctx['user_id'],
+            session_id=_session_id(), comment=_clean(data.get('comment'), 500))
+
+        if 'section_ids' in data:
             wiki_edit.set_sections(cursor, article_id, data['section_ids'],
                                    queries.spaces_for_user(cursor, ctx,
                                                            include_guest=False))
@@ -941,6 +979,7 @@ def register(bp, wiki_route, db, log_ip, session_id_provider):
         'load_with_permissions': _load_with_permissions,
         'forbidden_sections': _forbidden_sections,
         'section_forbidden': _section_forbidden,
+        'subsections_only': _subsections_only,
         'sync_ai_index': _sync_ai_index,
         'perimeter': _perimeter,
     }

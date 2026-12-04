@@ -632,6 +632,7 @@ export default function WikiYandexImport({
                                 <IosHint text={SECTION_HINT} label="Куда попадёт статья" />
                             </div>
                             <SectionTreeSelect
+                                forArticles
                                 sections={sections}
                                 spaces={spaces}
                                 value={sectionId}

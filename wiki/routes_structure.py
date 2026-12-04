@@ -818,6 +818,11 @@ def register(bp, wiki_route, db, log_ip):
         parent_section_id = _int_or_none(data.get('parent_section_id'))
         department_id = _int_or_none(data.get('department_id'))
         owner_user_id = _int_or_none(data.get('owner_user_id'))
+        # «Публиковать только в подразделы» — тумблер ВЕТКИ ОТДЕЛА: у должности
+        # его нет. Только настоящим булевым, как и рубильник помощника. Ставить
+        # его вправе и держатель ветки: он ничего не открывает, а лишь
+        # указывает, куда в его же дереве кладут статьи.
+        no_direct_articles = data.get('no_direct_articles') is True and bool(department_id)
 
         # ── Тот, кому выдана ВЕТКА, а не способность ─────────────────────
         if manage is not None:
@@ -878,6 +883,7 @@ def register(bp, wiki_route, db, log_ip):
             owner_user_id=owner_user_id,
             created_by=ctx['user_id'],
             ai_opt_out=ai_opt_out,
+            no_direct_articles=no_direct_articles,
         )
         if scope == 'public' and isinstance(data.get('public_department_ids'), list):
             structure.set_public_departments(cursor, section_id, data['public_department_ids'])
@@ -887,6 +893,8 @@ def register(bp, wiki_route, db, log_ip):
             # Только когда закрыли: «участие в помощнике: включено» в каждой
             # записи о новом разделе было бы шумом про состояние по умолчанию.
             details['ai_opt_out'] = True
+        if no_direct_articles:
+            details['no_direct_articles'] = True
         queries.log_action(cursor, actor_id=ctx['user_id'], action='section.create',
                            entity_type='section', entity_id=section_id,
                            details=details, ip_address=log_ip())
@@ -908,7 +916,7 @@ def register(bp, wiki_route, db, log_ip):
             """
             SELECT s.name, sp.department_id, s.space_id, s.parent_section_id,
                    s.department_id, s.visibility_scope, s.status, s.owner_user_id,
-                   s.ai_opt_out
+                   s.ai_opt_out, s.no_direct_articles
               FROM wiki_sections s JOIN wiki_spaces sp ON sp.id = s.space_id
              WHERE s.id = %s
             """,
@@ -929,6 +937,7 @@ def register(bp, wiki_route, db, log_ip):
         section_status = row[6]
         section_owner_id = row[7]
         section_ai_off = bool(row[8])
+        section_subsections_only = bool(row[9])
 
         # ── Граница того, кому выдана ВЕТКА, а не способность ────────────
         #
@@ -1136,6 +1145,16 @@ def register(bp, wiki_route, db, log_ip):
         if 'department_id' in data:
             fields['department_id'] = new_department_id
             fields['section_kind'] = structure.section_kind_of(new_department_id)
+        # «Публиковать только в подразделы». Правкой считается ОТЛИЧИЕ от
+        # текущего (форма шлёт флаг при каждом сохранении), а раздел, переставший
+        # быть веткой отдела, теряет флаг вместе с отделом: у должности тумблера
+        # в форме нет, и оставшийся флаг запирал бы раздел невидимо — снять его
+        # было бы нечем.
+        subsections_only = (data['no_direct_articles']
+                            if isinstance(data.get('no_direct_articles'), bool)
+                            else section_subsections_only) and bool(new_department_id)
+        if subsections_only != section_subsections_only:
+            fields['no_direct_articles'] = subsections_only
         # Проверяем и при переезде без смены отдела: uq_wiki_section_department
         # висит на (пространство, родитель, отдел), и ветка «ОП» могла уже быть
         # в целевом пространстве. Хватает проверки одного корня переезда —

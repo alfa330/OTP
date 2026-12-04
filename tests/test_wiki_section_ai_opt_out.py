@@ -48,10 +48,12 @@ ANCHOR, BRANCH = 1, 19
 
 
 def section_row(*, parent=None, ai_off=False, scope='restricted', status='active',
-                owner=None, department=None, name='Старая вики'):
+                owner=None, department=None, name='Старая вики', subsections_only=False):
     """Первый SELECT ручки: имя, отдел пространства, space_id, родитель, отдел
-    раздела, публичность, статус, владелец, рубильник помощника."""
-    return (name, None, 11, parent, department, scope, status, owner, ai_off)
+    раздела, публичность, статус, владелец, рубильник помощника, «публиковать
+    только в подразделы»."""
+    return (name, None, 11, parent, department, scope, status, owner, ai_off,
+            subsections_only)
 
 
 class _Stubs:

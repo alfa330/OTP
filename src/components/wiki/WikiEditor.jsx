@@ -1077,6 +1077,7 @@ export default function WikiEditor({
                                 видна везде. */}
                             <SectionTreeSelect
                                 multiple
+                                forArticles
                                 sections={creatableSections}
                                 spaces={spaces}
                                 value={sectionIds}

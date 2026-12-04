@@ -198,6 +198,7 @@ const FIELD_TITLE = {
     cross_department: 'доступ другим отделам', copy_protected: 'защита от копирования',
     parent_section_id: 'родительский раздел',
     department_id: 'отдел', section_kind: 'тип ветки', space_id: 'пространство',
+    no_direct_articles: 'публиковать только в подразделы',
     space_restored: 'пространство восстановлено',
     city: 'город', address: 'адрес', address_note: 'как найти', phone: 'телефон',
     website: 'сайт', commission: 'комиссия', map_url: 'карта', lat: 'широта',

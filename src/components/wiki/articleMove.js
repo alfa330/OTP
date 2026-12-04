@@ -13,6 +13,8 @@
  * остаются. Ровно это и считает сервер (POST /articles/<id>/move).
  */
 
+import { acceptsArticles } from './sectionPicker.js';
+
 /** Сколько разделов в дереве панели включают поиск. */
 export const SEARCH_FROM = 10;
 
@@ -87,6 +89,18 @@ export function mayPutArticle(section, known = true) {
 }
 
 /**
+ * Можно ли положить статью В этот раздел: право плюс сам раздел.
+ *
+ * Отдельно от mayPutArticle, потому что та отвечает и за источник — «вправе ли
+ * забрать статью отсюда». Ветка отдела «только в подразделы» статью не
+ * принимает (сервер ответит WIKI_SECTION_SUBSECTIONS_ONLY), но вынуть статью
+ * из неё обязано быть можно: так её и разносят по подразделам.
+ */
+export function mayPlaceArticle(section, known = true) {
+    return mayPutArticle(section, known) && acceptsArticles(section);
+}
+
+/**
  * Что произойдёт при переносе: откуда, куда и что останется.
  *
  * ready — можно ли спрашивать подтверждение. Не «выбрано ли что-то»: тот же
@@ -119,7 +133,7 @@ export function movePlan(sections, article, fromId, toId) {
         keptHidden: others.length - kept.length,
         ready: !!to
             && mayTake
-            && mayPutArticle(to, known)
+            && mayPlaceArticle(to, known)
             && Number(toId) !== Number(fromId)
             && !current.includes(Number(toId)),
     };
@@ -158,7 +172,7 @@ export function mayAdd(article, sections) {
     const current = currentSectionIds(article);
     return (sections || []).some((s) => s.status !== 'archived'
         && !current.includes(Number(s.id))
-        && mayPutArticle(s, known));
+        && mayPlaceArticle(s, known));
 }
 
 /**
@@ -178,7 +192,7 @@ export function addPlan(sections, article, toId) {
         to,
         kept,
         keptHidden: current.length - kept.length,
-        ready: !!to && mayPutArticle(to, known) && !current.includes(Number(toId)),
+        ready: !!to && mayPlaceArticle(to, known) && !current.includes(Number(toId)),
     };
 }
 
