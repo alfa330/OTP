@@ -2393,6 +2393,23 @@ def test_training_move_records_trainee_name_and_birth_date(world):
         with pytest.raises(HiringError) as caught:
             service.edit_card(me, card['id'], payload)
         assert caught.value.code == code, payload
+    # Карточка, приглашённая на обучение ДО этого правила (имя-ник, даты рождения нет): окно правки шлёт все поля
+    # разом — правка города проходит, старое имя и пустая дата ей не мешают. Вписали дату — стереть её уже нельзя,
+    # сменить имя можно только на полное.
+    old = ready_for_training(world, REC1, '8 705 830 00 03', full_name='Ник')
+    old = service.move(me, old['id'], 'invited_training', trainee(group_id))
+    with world['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_cards SET full_name = 'Ник', birth_date = NULL WHERE id = %s", (old['id'],))
+    edited = service.edit_card(me, old['id'], {'full_name': 'Ник', 'birth_date': None, 'city': 'Астана', 'comment': 'перезвонить'})
+    assert (edited['full_name'], edited['birth_date'], edited['city'], edited['stage']) == ('Ник', None, 'Астана', 'invited_training')
+    with pytest.raises(HiringError) as caught:
+        service.edit_card(me, old['id'], {'full_name': 'Никнейм', 'birth_date': None})
+    assert caught.value.code == 'HIRING_NEED_TRAINEE_NAME'
+    edited = service.edit_card(me, old['id'], {'full_name': ' Ник ', 'birth_date': '2002-05-06'})
+    assert (edited['full_name'], edited['birth_date']) == ('Ник', date(2002, 5, 6))
+    with pytest.raises(HiringError) as caught:
+        service.edit_card(me, old['id'], {'full_name': 'Ник', 'birth_date': None})
+    assert caught.value.code == 'HIRING_BAD_BIRTH_DATE' and 'не стереть' in caught.value.message
     # До обучения дата рождения необязательна: её можно записать заранее и стереть, имя — любым.
     early = take_and_touch(world, REC1, '8 705 830 00 02', full_name='Ранняя')
     assert service.edit_card(me, early['id'], {'birth_date': '2000-01-31'})['birth_date'] == date(2000, 1, 31)
