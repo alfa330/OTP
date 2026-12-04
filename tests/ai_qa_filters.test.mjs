@@ -6,6 +6,7 @@ import {
     EMPTY_FILTERS, NO_GROUP, countActiveFilters, hasActiveFilters, filtersToParams,
     filtersKey, clampScore, activeFilterChips, pullParamsFromFilters, operatorsMatching,
     scaleOnlyDirectionIds, sectionStripMode, periodOnlyFilters,
+    DISPUTED_CONF_MAX, clampConf, disputedConfMax, doubtHighlightMax, filterGridColumns,
 } from '../src/components/call_qa/filters.js';
 
 /**
@@ -265,3 +266,88 @@ test('только период: «Обзору» без модуля и при 
     assert.deepEqual(periodOnlyFilters({ ...EMPTY_FILTERS, operator_id: 42 }), EMPTY_FILTERS);
 });
 
+
+/* ── «Спорные» (IC-351) ────────────────────────────────────────────────────
+ * Владелец 04.12.2026: «переключаешь на спорное, потом можно ввести процент
+ * уверенности, ниже которого будут выходить результаты». Включённые «Спорные» без
+ * числа — порог самой метки «Спорное» (60%), число — свой порог, но не выше 60. */
+test('«Спорные» без числа уходят с порогом метки, число — своим порогом', () => {
+    assert.deepEqual(filtersToParams({ ...EMPTY_FILTERS, disputed: 'yes' }),
+        { disputed: 'yes', conf_max: String(DISPUTED_CONF_MAX) });
+    assert.deepEqual(filtersToParams({ ...EMPTY_FILTERS, disputed: 'yes', conf_max: '45' }),
+        { disputed: 'yes', conf_max: '45' });
+    // Выше порога метки не поднимается: «спорные до 70%» спорили бы с самой меткой.
+    assert.equal(filtersToParams({ ...EMPTY_FILTERS, disputed: 'yes', conf_max: '75' }).conf_max, '60');
+});
+
+test('порог без включённых «Спорных» никуда не уходит и не считается фильтром', () => {
+    const stale = { ...EMPTY_FILTERS, conf_max: '45' };
+    assert.deepEqual(filtersToParams(stale), {});
+    assert.equal(countActiveFilters(stale), 0);
+    assert.equal(filtersKey(stale), filtersKey(EMPTY_FILTERS), 'лишний перезапрос списка');
+    assert.equal(disputedConfMax(stale), null);
+});
+
+test('«Спорные» — один фильтр и один чип, чип снимает и порог', () => {
+    const filters = { ...EMPTY_FILTERS, disputed: 'yes', conf_max: '45', operator_id: 42 };
+    assert.equal(countActiveFilters(filters), 2);
+    const chip = activeFilterChips(filters).find((item) => item.key === 'disputed');
+    assert.equal(chip.name, 'Спорные');
+    assert.equal(chip.label, 'до 45%');
+    assert.deepEqual(chip.next, { ...filters, disputed: '', conf_max: '' });
+    assert.equal(activeFilterChips({ ...EMPTY_FILTERS, disputed: 'yes' })
+        .find((item) => item.key === 'disputed').label, 'до 60%');
+});
+
+test('порог зажимается в 0…60 и целые, пустое поле — порог метки', () => {
+    assert.equal(clampConf(''), '');
+    assert.equal(clampConf('  '), '');
+    assert.equal(clampConf('45'), '45');
+    assert.equal(clampConf('44.6'), '45');
+    assert.equal(clampConf('65'), '60');
+    assert.equal(clampConf('-5'), '0');
+    assert.equal(clampConf('abc'), '');
+    assert.equal(disputedConfMax({ ...EMPTY_FILTERS, disputed: 'yes', conf_max: '' }), 60);
+    assert.equal(disputedConfMax({ ...EMPTY_FILTERS, disputed: 'yes', conf_max: '0' }), 0);
+});
+
+test('карточка подсвечивает до порога «Спорных», без фильтра — до порога метки', () => {
+    assert.equal(doubtHighlightMax(EMPTY_FILTERS), 60);
+    assert.equal(doubtHighlightMax({ ...EMPTY_FILTERS, disputed: 'yes', conf_max: '40' }), 40);
+    const panel = readLf('src/components/call_qa/CriteriaReviewPanel.jsx');
+    assert.ok(panel.includes('Number(c.conf) <= doubtMax / 100'),
+        'жёлтый в карточке обязан считать тем же правилом, что метка «Спорное» (<=, сырое число)');
+    assert.ok(!panel.includes('conf < 60'), 'старый порог «< 60» остался');
+    const view = readLf('src/components/call_qa/CallQaView.jsx');
+    assert.ok(view.includes('doubtMax={doubtHighlightMax(filters)}'), 'карточка не знает порог отбора');
+});
+
+test('порог метки один на фронт и сервер: DISPUTED_CONF_MAX = REVIEW_MODEL_CONF × 100', () => {
+    const config = readLf('call_qa/config.py');
+    const match = /^REVIEW_MODEL_CONF\s*=\s*([0-9.]+)/m.exec(config);
+    assert.ok(match, 'REVIEW_MODEL_CONF не найден в call_qa/config.py');
+    assert.equal(DISPUTED_CONF_MAX, Math.round(Number(match[1]) * 100));
+});
+
+test('«Уверенность ИИ» — только в очереди ревью, и там ровно один ряд из четырёх полей', () => {
+    const view = readLf('src/components/call_qa/CallQaView.jsx');
+    assert.ok(view.includes("showConfidenceFilter={tab === 'queue'}"), 'поле не привязано к очереди');
+    // Очередь: кто (3) + «Уверенность ИИ» — четыре колонки, без одинокого поля во втором ряду.
+    assert.equal(filterGridColumns({ showReviewed: false, showScore: false, showConfidence: true }), 'lg:grid-cols-4');
+    // «Звонки» и «Чаты»: пять полей — по три (3 + 2), как было.
+    assert.equal(filterGridColumns({ showReviewed: true, showScore: true, showConfidence: false }), 'lg:grid-cols-3');
+    // Очередь без нового поля (старый вызов) — прежние три в ряд.
+    assert.equal(filterGridColumns({ showReviewed: false, showScore: false }), 'lg:grid-cols-3');
+    const panel = readLf('src/components/call_qa/QaFilters.jsx');
+    assert.ok(panel.includes("'col-span-full rounded-2xl"), 'блок сделки не во всю ширину четырёх колонок');
+});
+
+test('набранное число ложится на отбор момента срабатывания, а «Все» гасит и ещё не ушедшее', () => {
+    // Задержка 350 мс: за это время человек успевает нажать «Все» или выбрать
+    // сотрудника. Отбор из замыкания вернул бы снятые «Спорные» и откатил выбранное.
+    const panel = readLf('src/components/call_qa/QaFilters.jsx');
+    assert.ok(panel.includes('onChange?.({ ...(filtersRef.current || EMPTY_FILTERS), ...next })'),
+        'задержка набора берёт отбор из замыкания');
+    assert.ok(panel.includes("setDraft((state) => ({ ...state, conf_max: '' }));"),
+        '«Все» не чистит набранный порог — он вернётся через 350 мс');
+});

@@ -5334,7 +5334,7 @@ def _ai_qa_list_filters():
     try:
         raw = {key: request.args.get(key) for key in (
             'direction_id', 'group_id', 'operator_id', 'date_from', 'date_to',
-            'reviewed', 'score_min', 'score_max', 'q')}
+            'reviewed', 'score_min', 'score_max', 'q', 'disputed', 'conf_max')}
         # Маркетинговые оси (ТЗ #317). Списковые значения приходят повторённым
         # параметром (?parks=itaxi&parks=jana) — так их шлёт axios для массива,
         # и так их не надо ни склеивать, ни разбирать по запятой на фронте.

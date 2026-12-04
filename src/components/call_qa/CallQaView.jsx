@@ -35,6 +35,7 @@ import { exclusionAuthor, exclusionLabel } from './exclusionRules';
 import { buildEvalLink, copyText, readEvalLink, syncEvalLink } from './evalLink';
 import {
     EMPTY_FILTERS, filtersToParams, filtersKey, hasActiveFilters, periodOnlyFilters, sectionStripMode,
+    doubtHighlightMax,
 } from './filters';
 
 /* Контейнер раздела «ИИ-оценка» (App.jsx: view === "ai_qa").
@@ -1080,6 +1081,7 @@ export default function CallQaView(props) {
                         : (tab === 'overview' || tab === 'rag') ? undefined : SUBJECT_FAMILY_CALLS}
                     showScoreFilters={tab !== 'queue'}
                     showReviewedFilter={tab !== 'queue'}
+                    showConfidenceFilter={tab === 'queue'}
                     /* Выгрузка — по списку оценённых (та же выборка, что у
                        «Звонков» и «Чатов»); у очереди, «Обзора» и базы разборов
                        своя выборка, и кнопка там обещала бы не то, что на экране. */
@@ -1184,6 +1186,10 @@ export default function CallQaView(props) {
                                         onSimilar={similarAdjud}
                                         canCorrectJournal={canCorrectJournal}
                                         apiBaseUrl={apiBaseUrl}
+                                        /* Жёлтым — критерии под порогом «Спорных»: из
+                                           отбора «до 45%» открыли разговор — видно,
+                                           какой критерий его туда привёл. */
+                                        doubtMax={doubtHighlightMax(filters)}
                                         onInteractionChange={setReviewInteraction} />
                     )}
                     </div>

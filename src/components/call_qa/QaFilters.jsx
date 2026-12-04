@@ -3,7 +3,7 @@ import axios from 'axios';
 import { SlidersHorizontal, X, Search, Bookmark, BookmarkPlus, Download, Trash2, Users2, Tag, Info } from 'lucide-react';
 import {
     iosCard, iosGroupLabel, iosInput, iosBtnPrimary, iosBtnSecondary, IosSegmented, IosMenu,
-    IosModal, IosToggle,
+    IosModal, IosToggle, IosHint,
 } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker, { isoDate } from '../ui/DateRangePicker';
@@ -11,7 +11,8 @@ import { PERIOD_VIEWS, quickPeriods } from '../ui/periodRange';
 import {
     EMPTY_FILTERS, NO_GROUP, countActiveFilters, activeFilterChips, operatorsMatching,
     clampScore, reasonsAllowed, filtersToParams, countMarketingFilters, clearMarketing,
-    MARKETING_CHIP_KEYS, NONE_BUCKET, scaleOnlyDirectionIds,
+    MARKETING_CHIP_KEYS, NONE_BUCKET, scaleOnlyDirectionIds, clampConf, DISPUTED_CONF_MAX,
+    filterGridColumns,
 } from './filters';
 
 /* Панель фильтров раздела «ИИ-оценка»: период, направление, группа, сотрудник,
@@ -77,6 +78,16 @@ const REVIEWED_OPTIONS = [
     { value: 'yes', label: 'С оценкой' },
 ];
 
+/* «Спорные» (IC-351, владелец 04.12.2026: «переключаешь на спорное, потом можно
+   ввести процент уверенности, ниже которого будут выходить результаты»). */
+const DISPUTED_OPTIONS = [
+    { value: '', label: 'Все' },
+    { value: 'yes', label: 'Спорные' },
+];
+const CONFIDENCE_HINT = 'ИИ пишет у каждого критерия, насколько он уверен в оценке. '
+    + '«Все» — без этого отбора. «Спорные» — разговоры, где хотя бы в одном критерии '
+    + `уверенность ИИ не выше указанной: ${DISPUTED_CONF_MAX}% — как у метки «Спорное», меньше — строже.`;
+
 /* Маркетинговые переключатели (ТЗ #317). Значения — те же, что понимает
    сервер (call_qa/marketing/filters.py: STAGE_MODES, HANDLER_MODES). */
 const STAGE_MODE_OPTIONS = [
@@ -125,6 +136,9 @@ export default function QaFilters(props) {
         // проверена человеком, и фильтр «с оценкой» вернул бы там пусто всегда.
         showScoreFilters = true,
         showReviewedFilter = true,
+        /* «Уверенность ИИ» («Спорные», IC-351) — только в очереди ревью: её просили
+           там, и метка «Спорное», с которой поле совпадает при 60%, есть только там. */
+        showConfidenceFilter = false,
         canExport = false,
         showToast,
         /* «База разборов»: из отбора к правилам каталога относятся только оси
@@ -162,10 +176,16 @@ export default function QaFilters(props) {
        задержка не срабатывала бы никогда. */
     const [draft, setDraft] = useState({
         q: filters?.q || '', score_min: filters?.score_min || '', score_max: filters?.score_max || '',
-        deal_id: filters?.deal_id || '',
+        deal_id: filters?.deal_id || '', conf_max: filters?.conf_max || '',
     });
-    const draftSignature = JSON.stringify([draft.q, draft.score_min, draft.score_max, draft.deal_id]);
+    const draftSignature = JSON.stringify([draft.q, draft.score_min, draft.score_max, draft.deal_id,
+                                           draft.conf_max]);
     const optionsRequest = useRef({ id: 0, controller: null });
+    /* Отбор на момент срабатывания задержки, а не на момент набора: за 350 мс человек
+       успевает выбрать сотрудника или нажать «Все» у «Спорных», и отбор из замыкания
+       вернул бы снятое и откатил выбранное. */
+    const filtersRef = useRef(filters);
+    filtersRef.current = filters;
 
     /* Сброс отбора при смене отдела делает НЕ панель, а владелец состояния
        (CallQaView, changeDepartment). Пока это жило здесь, эффект срабатывал и
@@ -313,11 +333,13 @@ export default function QaFilters(props) {
     useEffect(() => {
         const current = filters || EMPTY_FILTERS;
         const next = { q: draft.q.trim(), score_min: draft.score_min, score_max: draft.score_max,
-                       deal_id: draft.deal_id.replace(/\D/g, '') };
+                       deal_id: draft.deal_id.replace(/\D/g, ''), conf_max: draft.conf_max };
         if (next.q === (current.q || '') && next.score_min === (current.score_min || '')
             && next.score_max === (current.score_max || '')
-            && next.deal_id === (current.deal_id || '')) return undefined;
-        const timer = window.setTimeout(() => onChange?.({ ...current, ...next }), 350);
+            && next.deal_id === (current.deal_id || '')
+            && next.conf_max === (current.conf_max || '')) return undefined;
+        const timer = window.setTimeout(
+            () => onChange?.({ ...(filtersRef.current || EMPTY_FILTERS), ...next }), 350);
         return () => window.clearTimeout(timer);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [draftSignature]);
@@ -325,12 +347,13 @@ export default function QaFilters(props) {
     /* Внешний сброс («сбросить», крестик на чипе, смена отдела) обязан очистить
        и черновик — иначе поле осталось бы заполненным и через 350 мс вернуло бы
        только что снятый фильтр обратно. */
-    const externalSignature = `${filters?.q || ''} ${filters?.score_min || ''} ${filters?.score_max || ''} ${filters?.deal_id || ''}`;
+    const externalSignature = `${filters?.q || ''} ${filters?.score_min || ''} ${filters?.score_max || ''} ${filters?.deal_id || ''} ${filters?.conf_max || ''}`;
     useEffect(() => {
         setDraft((state) => {
             const next = { q: filters?.q || '', score_min: filters?.score_min || '',
-                           score_max: filters?.score_max || '', deal_id: filters?.deal_id || '' };
-            const changed = ['q', 'score_min', 'score_max', 'deal_id']
+                           score_max: filters?.score_max || '', deal_id: filters?.deal_id || '',
+                           conf_max: filters?.conf_max || '' };
+            const changed = ['q', 'score_min', 'score_max', 'deal_id', 'conf_max']
                 .some((key) => String(state[key]).trim() !== String(next[key]));
             return changed ? next : state;
         });
@@ -546,13 +569,16 @@ export default function QaFilters(props) {
                 раскрытии и видны, даже когда панель свёрнута — иначе снаружи
                 торчит только число, и человек не помнит, что именно отобрано. */}
             {chipsRow}
-            {/* Три колонки, а не четыре: фильтров пять, и в ряду по четыре
-                «Балл ИИ» повисал один во втором ряду, а панель выглядела
-                оборванной. По три ряды складываются осмысленно — «кого смотрим»
-                и «какие оценки», — а на вкладке «Очередь ревью», где последних
-                двух нет, выходит ровно один полный ряд. */}
+            {/* Три колонки, а не четыре: у «Звонков» и «Чатов» фильтров пять, и в
+                ряду по четыре «Балл ИИ» повисал один во втором ряду, а панель
+                выглядела оборванной. По три ряды складываются осмысленно — «кого
+                смотрим» и «какие оценки». В «Очереди ревью» полей четыре (кто +
+                «Уверенность ИИ») — там четыре колонки и ровно один полный ряд
+                (filterGridColumns). */}
             {open && (
-                <section className={`${iosCard} mt-3 grid grid-cols-1 gap-3 p-3.5 sm:grid-cols-2 lg:grid-cols-3`}>
+                <section className={`${iosCard} mt-3 grid grid-cols-1 gap-3 p-3.5 sm:grid-cols-2 ${filterGridColumns({
+                    showReviewed: showReviewedFilter, showScore: showScoreFilters,
+                    showConfidence: showConfidenceFilter })}`}>
                     <label className="block space-y-1.5">
                         <span className={iosGroupLabel}>Направление</span>
                         <CustomSelect
@@ -599,6 +625,56 @@ export default function QaFilters(props) {
                             ariaLabel="Сотрудник"
                         />
                     </label>
+                    {showConfidenceFilter && (
+                        /* НЕ <label> — внутри сегменты (см. «Оценку человека» ниже).
+                           Сегменты не растянуты: поле порога появляется справа на
+                           свободном месте и ничего в ряду не сдвигает. */
+                        <div className="block space-y-1.5">
+                            {/* Подпись строкой текста, как у соседних <label>: та же высота
+                                строки, и подписи ряда стоят на одной линии. Во flex-строке
+                                значком «i» она была ниже на 6 px, и всё поле съезжало вверх.
+                                Без whitespace-nowrap: его наследует пузырёк подсказки, и текст
+                                уходил одной строкой за край окна. */}
+                            <div>
+                                <span className={iosGroupLabel}>Уверенность ИИ</span>
+                                <span className="ml-1 inline-flex align-middle">
+                                    <IosHint label="Что отбирают «Спорные»" text={CONFIDENCE_HINT} />
+                                </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <IosSegmented
+                                    value={value.disputed === 'yes' ? 'yes' : ''}
+                                    options={DISPUTED_OPTIONS}
+                                    onChange={(next) => {
+                                        if (next === 'yes') { set({ disputed: 'yes' }); return; }
+                                        // Набранное, но ещё не ушедшее число — тоже: иначе
+                                        // через 350 мс оно легло бы в отбор снова.
+                                        setDraft((state) => ({ ...state, conf_max: '' }));
+                                        set({ disputed: '', conf_max: '' });
+                                    }}
+                                    ariaLabel="Уверенность ИИ"
+                                />
+                                {value.disputed === 'yes' && (
+                                    /* Плитка в высоту сегментов, приём «Балла ИИ»: поле
+                                       прозрачное, кольцо фокуса — на всей плитке. Пустое
+                                       поле — порог метки, его и показывает плейсхолдер. */
+                                    <div className="flex items-center gap-1 rounded-[10px] bg-slate-100 px-2.5 py-2 text-[12.5px] text-slate-500 transition focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/70">
+                                        до
+                                        <input
+                                            type="text" inputMode="numeric" maxLength={2}
+                                            className="w-[1.6rem] border-0 bg-transparent p-0 text-center text-[12.5px] font-medium tabular-nums text-slate-900 placeholder-slate-400 focus:outline-none focus:ring-0"
+                                            placeholder={String(DISPUTED_CONF_MAX)}
+                                            aria-label="Уверенность ИИ не выше, процентов"
+                                            value={draft.conf_max}
+                                            onChange={(event) => setDraft((state) => ({
+                                                ...state, conf_max: clampConf(event.target.value) }))}
+                                        />
+                                        %
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+                    )}
                     {showReviewedFilter && (
                         /* НЕ <label>: IosSegmented — это tablist из кнопок, а
                            <label> без htmlFor делает своим управляемым элементом
@@ -816,10 +892,12 @@ function MarketingFilters({ value, set, marketing, groups, operators, draft, set
             renderValue={(values) => pickedLabel(values, props.options)} {...props} />
     );
 
+    /* Во всю ширину сетки при любом числе её колонок: в очереди ревью их четыре
+       (filterGridColumns), и col-span-3 оставлял бы справа пустую колонку. */
     return (
         <section className={standalone
             ? `${iosCard} p-3.5`
-            : 'sm:col-span-2 lg:col-span-3 rounded-2xl bg-slate-50/80 p-3.5 ring-1 ring-slate-200/60'}>
+            : 'col-span-full rounded-2xl bg-slate-50/80 p-3.5 ring-1 ring-slate-200/60'}>
             <header className="mb-3 flex items-center gap-1.5 px-1">
                 <Tag size={13} className="text-slate-400" aria-hidden="true" />
                 <h3 className="text-[13px] font-semibold text-slate-700">Сделка в amoCRM</h3>

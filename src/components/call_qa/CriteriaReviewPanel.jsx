@@ -14,6 +14,7 @@ import {
     COMMENT_REQUIRED, NEGATIVE, VERDICT_LABEL, ERROR, DEFICIENCY,
 } from './humanReview';
 import { CHAT_SUBJECTS } from './subjects';
+import { DISPUTED_CONF_MAX } from './filters';
 
 /* Оценка по критериям в карточке ИИ-оценки — одна на ИИ и человека.
  *
@@ -237,7 +238,7 @@ function KnowledgeDetails({
 const CriterionReview = memo(function CriterionReview({
     c, index, value, comment, extra, onPick, onComment, onExtra, onRevert,
     locked, kbEnabled, kbLocked, highlight, journalVerdict, journalComment, transcriptText, onRefine,
-    onSimilar, ragLive, inKnowledge = false,
+    onSimilar, ragLive, inKnowledge = false, doubtMax = DISPUTED_CONF_MAX,
 }) {
     const [reasonOpen, setReasonOpen] = useState(false);
     const [commentOpen, setCommentOpen] = useState(false);
@@ -272,6 +273,10 @@ const CriterionReview = memo(function CriterionReview({
     const evidence = String(c.evidence || '').trim();
     const hasReasoning = aiVerdict != null && Boolean(reasonText || evidence);
     const conf = c.conf != null ? Math.round(Number(c.conf) * 100) : null;
+    // Жёлтым — уверенность не выше порога: правило метки «Спорное» (review_queue.is_disputed,
+    // conf <= порог / 100) на том же числе, а не на округлённом. Было «< 60», и критерий
+    // ровно с 60% делал разговор «Спорным» в очереди, а в карточке жёлтым не горел.
+    const doubtful = c.conf != null && Number(c.conf) <= doubtMax / 100;
     const critError = value === ERROR;
     // Недочёт критического критерия снимает баллы с итога, а не обнуляет его.
     // На кнопке число не помещается (у такого критерия их четыре), поэтому оно в
@@ -320,7 +325,7 @@ const CriterionReview = memo(function CriterionReview({
                         <span className="inline-flex items-center gap-1" title="Оценку поставил ИИ; в процентах — его уверенность">
                             <Sparkles size={11} className="text-blue-400" />ИИ
                             {conf != null && (
-                                <span className={`tabular-nums ${conf < 60 ? 'font-medium text-amber-600' : ''}`}>· {conf}%</span>
+                                <span className={`tabular-nums ${doubtful ? 'font-medium text-amber-600' : ''}`}>· {conf}%</span>
                             )}
                         </span>
                         {hasReasoning && (
@@ -470,7 +475,7 @@ function SettingRow({ label, hint, checked, onChange, disabled }) {
 
 export default function CriteriaReviewPanel({
     call, transcriptText = '', canCorrectJournal = false, onSave, onSkip, onRefine, onInteractionChange,
-    onSimilar,
+    onSimilar, doubtMax = DISPUTED_CONF_MAX,
 }) {
     const criteria = useMemo(() => call?.criteria || [], [call]);
     const journal = call?.human_review || null;
@@ -802,7 +807,7 @@ export default function CriteriaReviewPanel({
                                      journalVerdict={journalByOther ? c.human : null}
                                      journalComment={journalByOther ? c.human_comment : null}
                                      transcriptText={transcriptText} onRefine={onRefine}
-                                     onSimilar={onSimilar} ragLive={ragLive} />
+                                     onSimilar={onSimilar} ragLive={ragLive} doubtMax={doubtMax} />
                 ))}
             </div>
 

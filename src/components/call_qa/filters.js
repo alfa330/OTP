@@ -24,6 +24,12 @@ export const EMPTY_FILTERS = {
     reviewed: '',      // '' | 'yes' | 'no' — есть ли оценка человека
     score_min: '',
     score_max: '',
+    /* «Спорные» (IC-351): '' — все, 'yes' — только разговоры, где ИИ не уверен хотя бы
+       в одном критерии; conf_max — порог его уверенности в процентах, '' — порог метки
+       «Спорное» (DISPUTED_CONF_MAX). Два ключа, а не один: стёртое поле порога иначе
+       выключало бы сам фильтр посреди набора числа. */
+    disputed: '',
+    conf_max: '',
     q: '',
     /* Маркетинговые оси (ТЗ #317, ФТ-05…ФТ-10). Зеркало call_qa/marketing/filters.py.
        Списки — массивами кодов/значений; «Не определено» — код NONE_BUCKET. */
@@ -41,6 +47,11 @@ export const EMPTY_FILTERS = {
     handler_mode: '',   // '' (говорил) | 'crm' — ответственный в amoCRM
     deal_id: '',
 };
+
+/* Порог метки «Спорное» в процентах — round(call_qa.config.REVIEW_MODEL_CONF * 100),
+   тест сверяет. Выше него фильтр «Спорные» не поднимается: «спорные до 70%» показали
+   бы разговоры без метки «Спорное» (review_queue.disputed_ceiling_pct на сервере). */
+export const DISPUTED_CONF_MAX = 60;
 
 /* «Не определено» / «Причина не указана» — отдельная корзина, не пустой фильтр:
    у 60% сделок парк пуст, и без корзины самая большая группа лидов исчезала бы
@@ -106,6 +117,7 @@ export const countActiveFilters = (filters) => {
     if (isSet(f.operator_id)) count += 1;
     if (isSet(f.reviewed)) count += 1;
     if (isSet(f.score_min) || isSet(f.score_max)) count += 1;
+    if (f.disputed === 'yes') count += 1;
     if (isSet(f.q)) count += 1;
     /* Маркетинг: канал с кампаниями — ОДИН фильтр (кампания — второй уровень
        канала), «кто обрабатывал» с группами — один, этап с режимом — один. */
@@ -137,6 +149,11 @@ export const filtersToParams = (filters) => {
     if (isSet(f.reviewed)) params.reviewed = f.reviewed;
     if (isSet(f.score_min)) params.score_min = f.score_min;
     if (isSet(f.score_max)) params.score_max = f.score_max;
+    // Порог уходит всегда вместе с «Спорными» и только с ними — как его читает сервер.
+    if (f.disputed === 'yes') {
+        params.disputed = 'yes';
+        params.conf_max = String(disputedConfMax(f));
+    }
     if (isSet(f.q)) params.q = String(f.q).trim();
     /* Списки уходят МАССИВАМИ: axios сериализует их повторённым параметром, и
        сервер читает getlist. Склеивать через запятую нельзя — имена этапов и
@@ -173,6 +190,35 @@ export const clampScore = (value) => {
     if (!Number.isFinite(parsed)) return '';
     return String(Math.max(0, Math.min(100, parsed)));
 };
+
+/** Порог «Спорных»: пустое поле — порог метки, иначе целое 0…DISPUTED_CONF_MAX. */
+export const clampConf = (value) => {
+    const text = String(value ?? '').trim();
+    if (!text) return '';
+    const parsed = Math.round(Number(text));
+    if (!Number.isFinite(parsed)) return '';
+    return String(Math.max(0, Math.min(DISPUTED_CONF_MAX, parsed)));
+};
+
+/** Действующий порог «Спорных» в процентах; null — фильтр выключен. */
+export const disputedConfMax = (filters) => {
+    const f = filters || EMPTY_FILTERS;
+    if (f.disputed !== 'yes') return null;
+    const value = clampConf(f.conf_max);
+    return value === '' ? DISPUTED_CONF_MAX : Number(value);
+};
+
+/** До какого процента уверенности карточка разговора подсвечивает критерий: порог
+    «Спорных», если фильтр включён, иначе порог метки «Спорное». */
+export const doubtHighlightMax = (filters) => disputedConfMax(filters) ?? DISPUTED_CONF_MAX;
+
+/* Колонки сетки панели. Четвёртое поле в три колонки повисало бы одно во втором
+   ряду, поэтому ровно четыре поля (очередь ревью: кто + «Уверенность ИИ») — в четыре
+   колонки, остальное — по три: пять полей «Звонков» складываются рядами 3 + 2. */
+export const filterGridColumns = ({ showReviewed = true, showScore = true, showConfidence = false } = {}) => (
+    3 + (showReviewed ? 1 : 0) + (showScore ? 1 : 0) + (showConfidence ? 1 : 0) === 4
+        ? 'lg:grid-cols-4' : 'lg:grid-cols-3'
+);
 
 const shortDate = (iso) => {
     const parts = String(iso || '').split('-');
@@ -229,6 +275,9 @@ export const activeFilterChips = (filters, options = {}) => {
             ? `${f.score_min}—${f.score_max}`
             : (isSet(f.score_min) ? `от ${f.score_min}` : `до ${f.score_max}`);
         add('score', 'Балл ИИ', label, patch({ score_min: '', score_max: '' }));
+    }
+    if (f.disputed === 'yes') {
+        add('disputed', 'Спорные', `до ${disputedConfMax(f)}%`, patch({ disputed: '', conf_max: '' }));
     }
     if (isSet(f.q)) {
         add('q', 'Поиск', f.q, patch({ q: '' }));

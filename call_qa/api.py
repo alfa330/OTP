@@ -550,6 +550,22 @@ _SUBJECT_CALL_END_PARTY = (
 _SUBJECT_AI_SCORE = (r"(CASE WHEN rc.payload->>'ai_score' ~ '^-?[0-9]+(\.[0-9]+)?$'"
                      r" THEN (rc.payload->>'ai_score')::numeric END)")
 
+# «Спорные» (IC-351) — правило метки «Спорное» строки очереди (review_queue.is_disputed,
+# при пороге метки — review_reasons → lowconf): хотя бы один критерий, оценённый по
+# тексту разговора, с уверенностью ИИ не выше порога. Порог в процентах сравнивается
+# умножением в numeric, а не делением: 0.55 * 100 и 55 равны точно, а у Python
+# 0.55 <= 55 / 100 даёт то же самое, потому что обе стороны — одно и то же число.
+# Отбор в SQL, а не в Python поверх выборки очереди: итоги дня («проверено X из Y»)
+# считает отдельный запрос с этим же WHERE, и фильтр в одном Python развёл бы их
+# со строками дня. CASE, а не AND: порядок условий в WHERE Postgres не обещает.
+_DISPUTED_SQL = """ AND EXISTS (
+        SELECT 1
+          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(rc.payload->'criteria') = 'array'
+                                         THEN rc.payload->'criteria' ELSE '[]'::jsonb END) crit
+         WHERE crit->>'source' = 'transcript'
+           AND (CASE WHEN jsonb_typeof(crit->'conf') = 'number'
+                     THEN (crit->>'conf')::numeric END) * 100 <= %s)"""
+
 # Колонки group_id у сотрудника нет — есть история членств
 # (group_operator_memberships), и «группа» всегда означает «на какую дату».
 #
@@ -642,6 +658,22 @@ def normalise_list_filters(raw: dict | None) -> dict:
     if out.get('score_min') is not None and out.get('score_max') is not None \
             and out['score_min'] > out['score_max']:
         out['score_min'], out['score_max'] = out['score_max'], out['score_min']
+    # «Спорные» (IC-351): disputed=yes — только разговоры, где ИИ не уверен хотя бы
+    # в одном критерии, conf_max — порог его уверенности в процентах. Без числа —
+    # порог самой метки «Спорное», выше него не поднимается (disputed_ceiling_pct).
+    # Порог без disputed=yes ничего не отбирает: панель шлёт его только вместе.
+    disputed = str(raw.get('disputed') or '').strip().lower()
+    if disputed not in ('', 'yes', 'all', 'any'):
+        raise ValueError("disputed: допустимы yes или пусто")
+    ceiling = review_queue.disputed_ceiling_pct()
+    conf_max = None
+    if raw.get('conf_max') not in (None, ''):
+        try:
+            conf_max = int(float(raw.get('conf_max')))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"conf_max: ожидается число от 0 до {ceiling}")
+    if disputed == 'yes':
+        out['conf_max'] = ceiling if conf_max is None else max(0, min(ceiling, conf_max))
     query = str(raw.get('q') or '').strip()
     if query:
         out['q'] = query[:120]
@@ -723,6 +755,10 @@ def _list_filters_predicate(cur, filters, allowed_direction_ids=None, department
     if filters.get('score_max') is not None:
         sql += f" AND {_SUBJECT_AI_SCORE} <= %s"
         params.append(int(filters['score_max']))
+
+    if filters.get('conf_max') is not None:
+        sql += _DISPUTED_SQL
+        params.append(int(filters['conf_max']))
 
     query = filters.get('q')
     if query:

@@ -400,7 +400,7 @@ function ChatMeta({ call }) {
 }
 
 export default function CallReviewCard({ call, onSave, onSkip, onRefine, onSimilar, onInteractionChange,
-                                         canCorrectJournal = false, apiBaseUrl = '' }) {
+                                         canCorrectJournal = false, apiBaseUrl = '', doubtMax }) {
     const audioRef = useRef(null);
 
     const seekAudio = useCallback((startMs) => {
@@ -563,7 +563,7 @@ export default function CallReviewCard({ call, onSave, onSkip, onRefine, onSimil
                 <CriteriaReviewPanel call={call} transcriptText={transcriptText}
                                      canCorrectJournal={canCorrectJournal}
                                      onSave={onSave} onSkip={onSkip} onRefine={onRefine}
-                                     onSimilar={onSimilar}
+                                     onSimilar={onSimilar} doubtMax={doubtMax}
                                      onInteractionChange={onInteractionChange} />
             </div>
         </div>

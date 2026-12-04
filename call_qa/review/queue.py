@@ -41,6 +41,30 @@ def review_reasons(criteria, asr_mean_conf=None, media_stats=None, subject_kind=
     return [r for r in REASON_PRIORITY if r in reasons]
 
 
+def disputed_ceiling_pct() -> int:
+    """Порог метки «Спорное» в процентах. Выше него фильтр «Спорные» не поднимается:
+    «спорные до 70 %» показали бы разговоры без метки «Спорное», и фильтр спорил бы
+    с собственной меткой."""
+    return int(round(config.REVIEW_MODEL_CONF * 100))
+
+
+def is_disputed(criteria, max_pct: int) -> bool:
+    """Есть ли критерий, оценённый по тексту разговора, с уверенностью ИИ не выше max_pct %.
+
+    Правило метки «Спорное» (review_reasons → lowconf), только порог на выбор: при
+    max_pct = disputed_ceiling_pct() это ровно та метка. Фильтр «Спорные» (IC-351)
+    отбирает тем же условием в SQL (api._DISPUTED_SQL), тест сверяет их на одних
+    и тех же карточках."""
+    limit = max_pct / 100
+    for cr in criteria or []:
+        if cr.get("source") != "transcript":
+            continue
+        conf = cr.get("conf")
+        if conf is not None and conf <= limit:
+            return True
+    return False
+
+
 def needs_review(result, direction: dict, asr_mean_conf: float | None) -> bool:
     """В ревью уходит звонок, если: плохое распознавание, есть Pending (нужна проверка
     данных/человек), низкая уверенность ИИ, или спорный критический критерий."""
