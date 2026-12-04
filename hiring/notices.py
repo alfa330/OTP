@@ -6,6 +6,7 @@
     новый отклик в пуле                     рекрутеры (все активные выдачи)
     повторный отклик по закреплённой        закреплённый рекрутер
     наступила дата следующего контакта      закреплённый рекрутер
+    пришло время собеседования онлайн            закреплённый рекрутер
     карточка возвращена в пул по сроку      рекрутер и руководитель рекрутинга
     выход на линию                          руководитель отдела, куда был найм
     начисление мотивации (7 смен)           рекрутер
@@ -30,6 +31,7 @@ from . import queries, rules
 KIND_NEW_RESPONSE = 'new_response'
 KIND_REPEAT = 'repeat_response'
 KIND_NEXT_CONTACT = 'next_contact'
+KIND_ONLINE = 'online_interview'
 KIND_RETURNED = 'returned_to_pool'
 KIND_ON_LINE = 'on_line'
 KIND_MOTIVATION = 'motivation'
@@ -91,6 +93,16 @@ def next_contact(cursor, card, now):
                                      'Пора связаться: %s' % card_title(card),
                                      'Дата следующего контакта наступила', card['id'], now, tone='warning',
                                      dedupe_key='next:%s:%s' % (card['id'], card['next_contact_at'].isoformat(timespec='minutes')))
+
+
+def online_due(cursor, card, now):
+    """Время собеседования онлайн пришло — закреплённому рекрутеру (схема владельца 04.12.2026: «В момент когда время
+    приходит, ответственному рекрутеру приходит уведомление о начале»). Одно на назначенное время."""
+    moment = card['online_at']
+    return queries.push_notification(cursor, [card['recruiter_id']], KIND_ONLINE,
+                                     'Собеседование онлайн: %s' % card_title(card),
+                                     'Начало в %s' % moment.strftime('%H:%M'), card['id'], now, tone='warning',
+                                     dedupe_key='online:%s:%s' % (card['id'], moment.isoformat(timespec='minutes')))
 
 
 def returned_to_pool(cursor, card, recruiter_id, now):

@@ -177,6 +177,26 @@ def take_and_touch(world, user_id, phone, **extra):
     return card
 
 
+def interview_online(world, user_id, card_id, when=None, result='Подходит, приглашаем на обучение'):
+    """Собеседование онлайн с итогом (схема владельца 04.12.2026) — после него карточку можно приглашать на обучение."""
+    service, me = world['service'], ctx_of(world, user_id)
+    service.move(me, card_id, 'online_interview', {'online_at': when} if when else {})
+    return service.interview_result(me, card_id, {'result': result})
+
+
+def ready_for_training(world, user_id, phone, **extra):
+    """Кандидат прошёл собеседование онлайн, итог записан — осталось пригласить в группу."""
+    card = take_and_touch(world, user_id, phone, **extra)
+    return interview_online(world, user_id, card['id'])
+
+
+def to_training(world, user_id, card_id, group_id=None):
+    """Из «В работе» со связью до группы: собеседование онлайн, итог, «Приглашен на обучение»."""
+    interview_online(world, user_id, card_id)
+    return world['service'].move(ctx_of(world, user_id), card_id, 'invited_training',
+                                 {'group_id': group_id or world['group_id']})
+
+
 # ─── Схема и справочники ───────────────────────────────────────────────────────
 
 def test_seed_and_context(world):
@@ -315,9 +335,18 @@ def test_touches_set_substage_and_suggest_refusal(world):
     # WhatsApp): «Написать в WhatsApp» статус не снимает, снимает только ответ кандидата.
     card = service.touch(me, card['id'], {'kind': 'whatsapp'})
     assert card['substage'] == 'no_answer' and card['no_answer_streak'] == 3
+    # «Дозвон» рукой рекрутера (кнопка цепочки, схема 04.12.2026) — дозвонились мимо портала: серия недозвонов
+    # сбрасывается, отметка — строкой ленты, звонком в отчётах она не считается.
     card = service.set_substage(me, card['id'], 'dial')
+    assert card['substage'] == 'dial' and card['no_answer_streak'] == 0
+    with world['db']._get_cursor() as cur:
+        mark = queries.card_touches(cur, card['id'])[-1]
+        assert (mark['kind'], mark['result'], mark['body'], mark['author_id']) == ('system', 'mark_dial', 'Отмечено: Дозвон', REC1)
+    assert service.set_substage(me, card['id'], 'dial')['substage'] == 'dial'       # тот же статус — без второй строки
+    with world['db']._get_cursor() as cur:
+        assert [t['result'] for t in queries.card_touches(cur, card['id'])].count('mark_dial') == 1
     card = service.touch(me, card['id'], {'kind': 'whatsapp'})
-    assert card['substage'] == 'whatsapp' and card['no_answer_streak'] == 3
+    assert card['substage'] == 'whatsapp' and card['no_answer_streak'] == 0
     card = service.touch(me, card['id'], {'kind': 'call', 'result': 'dial', 'next_contact_at': '2026-10-16T10:00'})
     assert card['substage'] == 'dial' and card['no_answer_streak'] == 0
     assert card['next_contact_at'] == datetime(2026, 10, 16, 10, 0)
@@ -329,9 +358,17 @@ def test_touches_set_substage_and_suggest_refusal(world):
     with pytest.raises(HiringError):
         service.touch(me, card['id'], {'kind': 'comment', 'body': '  '})
     card = service.set_substage(me, card['id'], 'no_answer')
-    assert card['substage'] == 'no_answer'
+    assert card['substage'] == 'no_answer' and card['no_answer_streak'] == 1
+    card = service.set_substage(me, card['id'], 'whatsapp')
+    assert card['substage'] == 'whatsapp' and card['no_answer_streak'] == 0
+    with world['db']._get_cursor() as cur:
+        assert [t['result'] for t in queries.card_touches(cur, card['id'])][-2:] == ['mark_no_answer', 'mark_whatsapp']
     with pytest.raises(HiringError):
         service.set_substage(me, card['id'], 'came')
+    # Чужой рекрутер статус не ставит; у завершённой карточки его не меняют.
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(ctx_of(world, REC2), card['id'], 'dial')
+    assert caught.value.code == 'HIRING_NOT_FOUND'
 
 
 # ─── Переходы (ТЗ 4.2) и мотивация (ТЗ 7.2) ────────────────────────────────────
@@ -341,10 +378,20 @@ def test_full_path_to_hired(world):
     me, trainer, head, lead = ctx_of(world, REC1), ctx_of(world, TRAINER), ctx_of(world, OP_HEAD), ctx_of(world, LEAD_GRANT)
     _outcome, card = add_response(world, REC1, '8 705 555 66 77', full_name='Асель')
     card = service.take(me, card['id'])
+    # Схема владельца 04.12.2026: дальше «В работе» — только после «Дозвона» или «Переписки в WhatsApp».
+    for target, payload in (('invited_office', {'office_visit_at': '2026-10-16T10:00'}), ('online_interview', {})):
+        with pytest.raises(HiringError) as caught:
+            service.move(me, card['id'], target, payload)
+        assert caught.value.code == 'HIRING_NO_CONTACT' and caught.value.status == 409
+    card = service.touch(me, card['id'], {'kind': 'call', 'result': 'no_answer'})
     with pytest.raises(HiringError) as caught:
         service.move(me, card['id'], 'invited_office', {'office_visit_at': '2026-10-16T10:00'})
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'           # «Недозвон / не ответил» ждёт ответа кандидата
     service.touch(me, card['id'], {'kind': 'call', 'result': 'dial'})
+    # Прямого пути из «В работе» в группу в схеме нет: сначала собеседование — в офисе или онлайн.
+    with pytest.raises(HiringError) as caught:
+        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    assert caught.value.code == 'HIRING_BAD_TRANSITION'
     with pytest.raises(HiringError) as caught:
         service.move(me, card['id'], 'invited_office', {})
     assert caught.value.code == 'HIRING_NEED_OFFICE_DATE'
@@ -353,9 +400,50 @@ def test_full_path_to_hired(world):
     with pytest.raises(HiringError) as caught:
         service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
     assert caught.value.code == 'HIRING_NOT_CAME'
+    with pytest.raises(HiringError) as caught:
+        service.interview_result(me, card['id'], {'result': 'Хороший кандидат'})
+    assert caught.value.code == 'HIRING_NOT_CAME'              # итог — после «Пришел»
+    # «Пришел» отмечен на следующий день после визита: собеседование засчитано днём визита и закреплённому рекрутеру.
+    clock.now = datetime(2026, 10, 17, 9, 30)
     card = service.set_substage(me, card['id'], 'came')
+    assert card['substage'] == 'came' and card['interview_at'] == datetime(2026, 10, 16, 10, 0) and card['interview_result'] is None
+    with world['db']._get_cursor() as cur:
+        interviews = queries.card_interviews(cur, card['id'])
+        assert [(i['kind'], i['held_at'], i['planned_at'], i['recruiter_id'], i['result']) for i in interviews] == [
+            ('office', datetime(2026, 10, 16, 10, 0), datetime(2026, 10, 16, 10, 0), REC1, None)]
+        assert interviews[0]['id'] == card['interview_id']
+        assert queries.card_touches(cur, card['id'])[-1]['result'] == 'came'
+    # «Пришел» → «Написать итог» → «Приглашен на обучение»: без итога в группу не пригласить.
+    with pytest.raises(HiringError) as caught:
+        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    assert caught.value.code == 'HIRING_NEED_RESULT'
+    with pytest.raises(HiringError) as caught:
+        service.interview_result(me, card['id'], {'result': '   '})
+    assert caught.value.code == 'HIRING_NEED_RESULT'
+    with pytest.raises(HiringError) as caught:
+        service.interview_result(ctx_of(world, TRAINER), card['id'], {'result': 'Тренер итог не пишет'})
+    assert caught.value.code == 'HIRING_FORBIDDEN'
+    # Пришедшего в «Не отвечает звонок/чат» не отправить и визит ему не перенести — собеседование уже состоялось.
+    with pytest.raises(HiringError) as caught:
+        service.move(me, card['id'], 'no_response', {})
+    assert caught.value.code == 'HIRING_ALREADY_CAME'
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(me, card['id'], {'when': '2026-10-20T10:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_ALREADY_HELD'
+    card = service.interview_result(me, card['id'], {'result': 'Грамотная речь, готова к сменам'})
+    assert card['interview_result'] == 'Грамотная речь, готова к сменам' and card['substage'] == 'came'
+    card = service.interview_result(me, card['id'], {'result': 'Грамотная речь, готова к сменам 2/2'})    # итог можно поправить
+    with world['db']._get_cursor() as cur:
+        interviews = queries.card_interviews(cur, card['id'])
+        assert len(interviews) == 1 and interviews[0]['result'] == 'Грамотная речь, готова к сменам 2/2'
+        assert interviews[0]['result_at'] == clock.now
+        feed = [t for t in queries.card_touches(cur, card['id']) if t['result'] == 'interview_result']
+        assert [t['body'] for t in feed] == ['Итог собеседования: Грамотная речь, готова к сменам',
+                                             'Итог собеседования: Грамотная речь, готова к сменам 2/2']
+    clock.now = NOW
     card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
     assert card['stage'] == 'invited_training' and card['group_id'] == world['group_id']
+    assert card['interview_result'] == 'Грамотная речь, готова к сменам 2/2'      # итог остаётся в карточке
     assert service.visible(trainer, card)
     with pytest.raises(HiringError) as caught:
         service.move(ctx_of(world, REC2), card['id'], 'on_training', {})
@@ -470,7 +558,7 @@ def _to_line(world, phone, line_day='2026-10-25'):
     """Кандидат на линии, его учётка сотрудника с тем же телефоном — смены считаются из её статусов."""
     service = world['service']
     card = take_and_touch(world, REC1, phone)
-    service.move(ctx_of(world, REC1), card['id'], 'invited_training', {'group_id': world['group_id']})
+    to_training(world, REC1, card['id'])
     service.move(ctx_of(world, TRAINER), card['id'], 'on_training', {})
     card = service.move(ctx_of(world, REC1), card['id'], 'on_line', {'line_started_at': line_day})
     employee_id = 700 + card['id']
@@ -549,7 +637,7 @@ def test_line_start_with_ready_statuses_hires_in_the_same_move(world):
     дней» — тем же действием, без ожидания джобы."""
     service, clock = world['service'], world['clock']
     card = take_and_touch(world, REC1, '8 705 903 00 03')
-    service.move(ctx_of(world, REC1), card['id'], 'invited_training', {'group_id': world['group_id']})
+    to_training(world, REC1, card['id'])
     service.move(ctx_of(world, TRAINER), card['id'], 'on_training', {})
     with world['db']._get_cursor() as cur:
         cur.execute("INSERT INTO users (id, name, role, status, department_id, phone) VALUES (903, 'Сотрудник', 'operator', 'working', 367, %s)",
@@ -613,7 +701,7 @@ def test_drop_on_line_cancels_motivation(world):
     service = world['service']
     me, trainer, head = ctx_of(world, REC1), ctx_of(world, TRAINER), ctx_of(world, OP_HEAD)
     card = take_and_touch(world, REC1, '8 705 777 88 99')
-    card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    card = to_training(world, REC1, card['id'])
     card = service.move(trainer, card['id'], 'on_training', {'training_started_at': '2026-10-20'})
     with world['db']._get_cursor() as cur:
         drop_we = queries.reason_by_name(cur, 'drop_we', 'Пропуски обучения')
@@ -648,7 +736,7 @@ def _add_trainer(world, user_id=NEW_TRAINER):
 
 
 def _invite(world, user_id, phone, group_id):
-    card = take_and_touch(world, user_id, phone)
+    card = ready_for_training(world, user_id, phone)
     return world['service'].move(ctx_of(world, user_id), card['id'], 'invited_training', {'group_id': group_id})
 
 
@@ -699,14 +787,14 @@ def test_trainer_runs_own_groups_with_capacity(world):
     assert newbie['trainer_group_ids'] == [group_id] and service.visible(newbie, first) and service.visible(newbie, second)
     assert (_group(world, group_id)['seats_taken'], _group(world, group_id)['seats_free']) == (2, 0)
     # Полная группа третьего не принимает — ни от рекрутера, ни от руководителя.
-    third = take_and_touch(world, REC1, '8 705 600 00 03')
+    third = ready_for_training(world, REC1, '8 705 600 00 03')
     for who in (REC1, LEAD_GRANT):
         with pytest.raises(HiringError) as caught:
             service.move(ctx_of(world, who), third['id'], 'invited_training', {'group_id': group_id})
         assert caught.value.code == 'HIRING_GROUP_FULL' and caught.value.status == 409
         assert '«Группа 19.10»' in caught.value.message and '2 из 2' in caught.value.message
     with world['db']._get_cursor() as cur:
-        assert queries.get_card(cur, third['id'])['stage'] == 'in_work'
+        assert queries.get_card(cur, third['id'])['stage'] == 'online_interview'
     # Вместимость не меньше занятых мест; расширили — третий проходит.
     with pytest.raises(HiringError) as caught:
         service.edit_group(newbie, group_id, {'capacity': 1})
@@ -732,7 +820,7 @@ def test_trainer_runs_own_groups_with_capacity(world):
     assert caught.value.code == 'HIRING_BAD_GROUP'
     service.edit_group(newbie, group_id, {'status': 'done'})
     assert group_id not in [g['id'] for g in service.groups(ctx_of(world, REC1), pick=True)]
-    fourth = take_and_touch(world, REC2, '8 705 600 00 04')
+    fourth = ready_for_training(world, REC2, '8 705 600 00 04')
     with pytest.raises(HiringError) as caught:
         service.move(ctx_of(world, REC2), fourth['id'], 'invited_training', {'group_id': group_id})
     assert caught.value.code == 'HIRING_BAD_GROUP'
@@ -759,7 +847,7 @@ def test_last_seat_goes_to_one_of_two_recruiters(world):
     groups = service.create_group(ctx_of(world, LEAD_GRANT), {'name': 'Одно место', 'start_date': '2026-10-21', 'capacity': 1,
                                                               'trainer_id': TRAINER})
     group_id = next(g['id'] for g in groups if g['name'] == 'Одно место')
-    cards = {REC1: take_and_touch(world, REC1, '8 705 700 00 01'), REC2: take_and_touch(world, REC2, '8 705 700 00 02')}
+    cards = {REC1: ready_for_training(world, REC1, '8 705 700 00 01'), REC2: ready_for_training(world, REC2, '8 705 700 00 02')}
     results = {}
 
     def invite(user_id):
@@ -1048,12 +1136,20 @@ def _stage(world, card_id):
     return card['stage'], card['substage'], card['recruiter_id']
 
 
-def test_silent_candidates_go_to_no_response_after_72_hours(world):
-    """«Те, кто в работе, не отвечают ни на звонок, ни на ватсап в течение 72 часов, уходят в «Не отвечает звонок/чат»»:
-    72 часа с первой попытки связаться (решение владельца «с первой попытки»). Не связывались, дозвонились, кандидат
-    ответил после попытки — карточка остаётся «В работе»; ответ после новой попытки снова запускает 72 часа."""
+def test_silent_candidates_go_to_no_response_after_48_hours(world):
+    """«Те, кто в работе, не отвечают ни на звонок, ни на ватсап… уходят в «Не отвечает звонок/чат»»: срок — 48 часов с
+    первой попытки связаться (схема владельца 04.12.2026: «После 48 часов переходит на не ответивших»; до этого 72;
+    «с первой попытки» — его же решение 20.11.2026). Не связывались, дозвонились, кандидат ответил после попытки —
+    карточка остаётся «В работе»; ответ после новой попытки снова запускает срок. Отметка «Недозвон / не ответил» рукой
+    рекрутера — такая же попытка, «Дозвон» рукой — такой же ответ."""
     service, clock = world['service'], world['clock']
+    assert rules.NO_RESPONSE_HOURS == 48
+    H = rules.NO_RESPONSE_HOURS
     me = ctx_of(world, REC1)
+    marked = _taken(world, REC1, '+77055558908')            # «Недозвон / не ответил» кнопкой: звонили мимо портала
+    marked_back = _taken(world, REC1, '+77055558909')       # недозвон, потом «Дозвон» кнопкой — ответил
+    service.set_substage(me, marked['id'], 'no_answer')
+    service.touch(me, marked_back['id'], {'kind': 'call', 'result': 'no_answer'})
     called = _taken(world, REC1, '+77055558901')            # звонок без ответа
     written = _taken(world, REC1, '+77055558902')           # наше сообщение в WhatsApp без ответа
     untouched = _taken(world, REC1, '+77055558903')         # с ним не связывались
@@ -1075,13 +1171,15 @@ def test_silent_candidates_go_to_no_response_after_72_hours(world):
     with world['db']._get_cursor() as cur:
         assert not [t for t in queries.card_touches(cur, answered['id']) if t['kind'] == 'repeat_response']
     assert add_response(world, REC2, '+77055558907')[0] == 'repeat'
-    clock.now = NOW + timedelta(hours=71, minutes=59)
+    assert service.set_substage(me, marked_back['id'], 'dial')['substage'] == 'dial'
+    clock.now = NOW + timedelta(hours=H - 1, minutes=59)
     assert service.archive_silent() == 0
-    clock.now = NOW + timedelta(hours=72)
-    assert service.archive_silent() == 2
+    clock.now = NOW + timedelta(hours=H)
+    assert service.archive_silent() == 3
     assert _stage(world, called['id']) == ('no_response', None, REC1)
     assert _stage(world, written['id']) == ('no_response', None, REC1)
-    for card in (untouched, reached, answered, reapplied):
+    assert _stage(world, marked['id']) == ('no_response', None, REC1)
+    for card in (untouched, reached, answered, reapplied, marked_back):
         assert _stage(world, card['id'])[0] == 'in_work'
     assert _stage(world, invited['id'])[0] == 'invited_office'
     assert service.archive_silent() == 0                     # повторный прогон ничего не трогает
@@ -1091,20 +1189,20 @@ def test_silent_candidates_go_to_no_response_after_72_hours(world):
         desk = [card['id'] for card in queries.cards_of_recruiter_open(cur, REC1)]
     assert (stages[-1]['stage'], stages[-1]['by_user_name']) == ('no_response', 'Система')
     assert touches[-1]['kind'] == 'system' and touches[-1]['result'] == 'no_response'
-    assert 'Не отвечает звонок/чат' in touches[-1]['body']
+    assert touches[-1]['body'] == 'Не отвечает на звонки и WhatsApp 48 часов — в «Не отвечает звонок/чат»'
     assert called['id'] in desk                              # за рекрутером, хоть и в архиве
-    # Тот, кто ответил, молчит после нашей новой попытки — 72 часа от неё.
+    # Тот, кто ответил, молчит после нашей новой попытки — срок от неё.
     clock.now = NOW + timedelta(hours=80)
     service.touch(me, answered['id'], {'kind': 'whatsapp'})
-    clock.now = NOW + timedelta(hours=151, minutes=59)
+    clock.now = NOW + timedelta(hours=80 + H - 1, minutes=59)
     assert service.archive_silent() == 0
-    clock.now = NOW + timedelta(hours=152)
+    clock.now = NOW + timedelta(hours=80 + H)
     assert service.archive_silent() == 1 and _stage(world, answered['id'])[0] == 'no_response'
     # Архив — не «В работе»: ни задач на сегодня, ни возврата в пул через месяц без касаний.
     clock.now = NOW + timedelta(days=40)
-    # Без касаний месяц в пул уходят «не связывались», «дозвонились», «откликнулся снова» и «приглашён в офис» —
-    # архив остаётся.
-    assert service.auto_return() == 4
+    # Без касаний месяц в пул уходят «не связывались», «дозвонились» (звонком и отметкой), «откликнулся снова» и
+    # «приглашён в офис» — архив остаётся.
+    assert service.auto_return() == 5
     assert _stage(world, called['id'])[0] == 'no_response'
 
 
@@ -1529,7 +1627,7 @@ def test_dashboard_cohort_and_click_through(world):
     service = world['service']
     me, trainer, head = ctx_of(world, REC1), ctx_of(world, TRAINER), ctx_of(world, OP_HEAD)
     hired = take_and_touch(world, REC1, '8 705 100 00 01', source_id=world['sources']['hh']['id'])
-    service.move(me, hired['id'], 'invited_training', {'group_id': world['group_id']})
+    to_training(world, REC1, hired['id'])            # собеседование онлайн с итогом и приглашение в группу
     service.move(trainer, hired['id'], 'on_training', {})
     service.move(me, hired['id'], 'on_line', {'line_started_at': '2026-10-20'})
     world['clock'].now = datetime(2026, 11, 2, 12, 0)
@@ -1555,8 +1653,15 @@ def test_dashboard_cohort_and_click_through(world):
         data = reports.dashboard(cur, filters, with_ids=True)
         assert data['cohort_size'] == 2
         counts = {row['stage']: row['count'] for row in data['funnel']}
-        assert counts == {'in_work': 2, 'dialed': 2, 'invited_office': 0, 'invited_training': 1, 'on_training': 1, 'on_line': 1,
-                          'hired': 1, 'hired_10': 0}
+        assert counts == {'in_work': 2, 'dialed': 2, 'invited_office': 0, 'online_interview': 1, 'invited_training': 1,
+                          'on_training': 1, 'on_line': 1, 'hired': 1, 'hired_10': 0}
+        # Два пути после дозвона (схема 04.12.2026): офис и онлайн считаются от дозвона, обучение — от прошедших любой.
+        rates = {row['stage']: row['from_previous'] for row in data['funnel']}
+        assert (rates['invited_office'], rates['online_interview'], rates['invited_training']) == (0.0, 50.0, 100.0)
+        # «Провели собеседований» у рекрутера — карточки его когорты с состоявшимся собеседованием (офис или онлайн).
+        by_rec = {row['id']: row for row in data['by_recruiter']}
+        assert by_rec[REC1]['interviews']['count'] == 1 and by_rec[REC2]['interviews']['count'] == 0
+        assert data['ids'][by_rec[REC1]['interviews']['key']] == [hired['id']]
         assert [row['through'] for row in data['funnel']][:2] == [100.0, 100.0]
         assert [row['through'] for row in data['funnel']][-2:] == [50.0, 0.0]
         assert [row['label'] for row in data['funnel']][-2:] == ['Отработал 7 дней', 'Отработал 10 дней']
@@ -2092,6 +2197,12 @@ def test_board_invited_by_day(world):
         started = queries.create_group(cur, 'Группа идёт', date(2026, 10, 12), TRAINER, 367, world['vacancy_id'], SUPER, NOW)
     upcoming = _invite(world, REC1, '8 705 800 00 06', world['group_id'])['id']         # старт 20.10
     running = _invite(world, REC1, '8 705 800 00 07', started)['id']
+    # «Собеседование онлайн» (схема 04.12.2026) — так же по дням своего времени; без времени — группой без даты.
+    online_late = service.move(me, take_and_touch(world, REC1, '8 705 800 00 08')['id'], 'online_interview',
+                               {'online_at': '2026-10-17T15:00'})['id']
+    online_early = service.move(me, take_and_touch(world, REC1, '8 705 800 00 09')['id'], 'online_interview',
+                                {'online_at': '2026-10-17T11:00'})['id']
+    online_untimed = service.move(me, take_and_touch(world, REC1, '8 705 800 00 10')['id'], 'online_interview', {})['id']
     lead = {'lead': True}
 
     def day(number):
@@ -2100,12 +2211,15 @@ def test_board_invited_by_day(world):
     with world['db']._get_cursor() as cur:
         days = queries.board_days(cur, lead, LEAD_GRANT, {})
         assert days == {'invited_office': {day(15): 2, day(16): 1, day(14): 1, day(1): 1},
+                        'online_interview': {day(17): 2, None: 1},
                         'invited_training': {day(20): 1, day(12): 1}}
         # Без раскрытых дней (старая страница во время выкладки) — карточки всем дням; в офисе — по времени визита.
         columns, counts, _by_source = queries.board(cur, lead, LEAD_GRANT, {})
         assert [c['id'] for c in columns['invited_office']] == [astana, yesterday, early, late, tomorrow]
         assert {c['id'] for c in columns['invited_training']} == {upcoming, running}
-        assert counts['invited_office'] == 5 and counts['invited_training'] == 2
+        assert counts['invited_office'] == 5 and counts['invited_training'] == 2 and counts['online_interview'] == 3
+        # Онлайн — по времени собеседования внутри дня; без времени — в конце.
+        assert [c['id'] for c in columns['online_interview']] == [online_early, online_late, online_untimed]
         assert all('board_day' not in c for c in columns['invited_office'])
         # День каждой карточки по rules.board_day — тот же, что посчитала база.
         for stage in rules.DATED_STAGES:
@@ -2116,7 +2230,11 @@ def test_board_invited_by_day(world):
         assert [c['id'] for c in columns['invited_office']] == [early, late] and columns['invited_training'] == []
         assert counts['invited_office'] == 5 and counts['invited_training'] == 2
         columns, _counts, _by_source = queries.board(cur, lead, LEAD_GRANT, {}, days_open={})
-        assert columns['invited_office'] == [] and columns['invited_training'] == []
+        assert columns['invited_office'] == [] and columns['invited_training'] == [] and columns['online_interview'] == []
+        columns, _counts, _by_source = queries.board(cur, lead, LEAD_GRANT, {}, days_open={'online_interview': ([day(17)], False)})
+        assert [c['id'] for c in columns['online_interview']] == [online_early, online_late] and columns['invited_office'] == []
+        columns, _counts, _by_source = queries.board(cur, lead, LEAD_GRANT, {}, days_open={'online_interview': ([], True)})
+        assert [c['id'] for c in columns['online_interview']] == [online_untimed]
         columns, _counts, _by_source = queries.board(cur, lead, LEAD_GRANT, {},
                                                      days_open={'invited_training': ([day(12), day(20)], False)})
         assert {c['id'] for c in columns['invited_training']} == {upcoming, running} and columns['invited_office'] == []
@@ -2131,12 +2249,13 @@ def test_board_invited_by_day(world):
 
         # Отборы доски режут и числа дней; рекрутер видит дни своих карточек, чужой рекрутер — ни одного.
         assert queries.board_days(cur, lead, LEAD_GRANT, {'city': 'Астана'}) == {'invited_office': {day(1): 1},
-                                                                                'invited_training': {}}
+                                                                                'online_interview': {}, 'invited_training': {}}
         assert sum(queries.board_days(cur, {'recruiter': True}, REC1, {})['invited_office'].values()) == 5
-        assert queries.board_days(cur, {'recruiter': True}, REC2, {}) == {'invited_office': {}, 'invited_training': {}}
+        assert queries.board_days(cur, {'recruiter': True}, REC2, {}) == {'invited_office': {}, 'online_interview': {},
+                                                                          'invited_training': {}}
         # Период по дате отклика — общий на все колонки (владелец 24.11.2026) — режет и числа дней (отклики пришли 15.10).
-        assert queries.board_days(cur, lead, LEAD_GRANT, {'to': datetime(2026, 10, 15)}) == {'invited_office': {},
-                                                                                             'invited_training': {}}
+        assert queries.board_days(cur, lead, LEAD_GRANT, {'to': datetime(2026, 10, 15)}) == {
+            'invited_office': {}, 'online_interview': {}, 'invited_training': {}}
         assert sum(queries.board_days(cur, lead, LEAD_GRANT, {'from': datetime(2026, 10, 15)})['invited_office'].values()) == 5
 
         # Визит без даты (старые данные) — своя группа, раскрывается своим признаком.
@@ -2188,6 +2307,12 @@ def test_reschedule_office_visit_and_training_with_a_reason(world):
     same = service.edit_card(me, card['id'], {'office_visit_at': '2026-10-20T09:00', 'city': 'Шымкент'})
     assert (same['substage'], same['city'], same['office_visit_at']) == ('came', 'Шымкент', datetime(2026, 10, 20, 9, 0))
 
+    # «Пришел» отмечен — собеседование состоялось: переносить визит уже нечего.
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(me, card['id'], {'when': '2026-10-22T09:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_ALREADY_HELD' and caught.value.status == 409
+    service.interview_result(me, card['id'], {'result': 'Подходит'})
+
     # Обучение: своя дата кандидата, группа и место те же; доска — по новому дню; «Вышел на обучение» по умолчанию — она.
     card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})      # группа стартует 20.10
     assert card['training_date'] is None
@@ -2225,10 +2350,165 @@ def test_reschedule_office_visit_and_training_with_a_reason(world):
 
     # Возврат в пул снимает и группу, и свою дату обучения: новое приглашение начнётся со старта новой группы.
     again = take_and_touch(world, REC1, '8 705 810 00 02')
-    again = service.move(me, again['id'], 'invited_training', {'group_id': world['group_id']})
+    again = to_training(world, REC1, again['id'])
     assert service.reschedule(me, again['id'], {'when': '2026-10-24', 'reason': 'plans'})['training_date'] == date(2026, 10, 24)
     released = service.reassign(lead, again['id'], None, 'Кандидат передумал, вернём в пул')
     assert (released['stage'], released['group_id'], released['training_date']) == ('responses', None, None)
+
+
+# ─── Цепочка кнопок: собеседование онлайн, «Не пришел», напоминание (схема владельца 04.12.2026) ───
+
+def test_online_interview_time_result_and_reminder(world):
+    """«Собеседование онлайн» — второй путь после дозвона: время можно указать сразу или позже; в назначенное время
+    закреплённому рекрутеру приходит колокол — один на время, перенесли — напомнит к новому; итог отмечает
+    собеседование проведённым и открывает приглашение на обучение; после итога время уже не переносят."""
+    service, clock = world['service'], world['clock']
+    me, lead = ctx_of(world, REC1), ctx_of(world, LEAD_GRANT)
+    card = take_and_touch(world, REC1, '8 705 820 00 01', full_name='Онлайн')
+    card = service.move(me, card['id'], 'online_interview', {})                 # время — позже
+    assert (card['stage'], card['substage'], card['online_at']) == ('online_interview', 'expected', None)
+    assert service.notify_online_due() == 0
+    # Назначить время — без причины; сменить назначенное — перенос с причиной, как у визита.
+    card = service.reschedule(me, card['id'], {'when': '2026-10-15T15:00'})
+    assert card['online_at'] == datetime(2026, 10, 15, 15, 0)
+    with world['db']._get_cursor() as cur:
+        touch = queries.card_touches(cur, card['id'])[-1]
+    assert touch['body'] == 'Собеседование онлайн назначено: 15.10 15:00' and touch['meta']['reason'] is None
+    for payload, code in (({'when': '2026-10-15T16:00'}, 'HIRING_NEED_RESCHEDULE_REASON'),
+                          ({'reason': 'plans'}, 'HIRING_NEED_ONLINE_TIME'),
+                          ({'when': '2026-10-15T15:00', 'reason': 'plans'}, 'HIRING_SAME_DATE')):
+        with pytest.raises(HiringError) as caught:
+            service.reschedule(me, card['id'], payload)
+        assert caught.value.code == code, payload
+    card = service.reschedule(me, card['id'], {'when': '2026-10-15T16:00', 'reason': 'plans'})
+    with world['db']._get_cursor() as cur:
+        assert queries.card_touches(cur, card['id'])[-1]['body'] == \
+            'Собеседование онлайн перенесено: 15.10 15:00 → 15.10 16:00 · Поменялись планы'
+    # Напоминание — в назначенное время и один раз.
+    clock.now = datetime(2026, 10, 15, 15, 59)
+    assert service.notify_online_due() == 0
+    clock.now = datetime(2026, 10, 15, 16, 0)
+    assert service.notify_online_due() == 1 and service.notify_online_due() == 0
+    with world['db']._get_cursor() as cur:
+        _total, rows = queries.bell(cur, REC1, 20)
+        bell = [row for row in rows if row['kind'] == notices.KIND_ONLINE]
+    assert [(row['title'], row['body'], row['card_id']) for row in bell] == [
+        ('Собеседование онлайн: №%s · Онлайн' % card['candidate_no'], 'Начало в 16:00', card['id'])]
+    # Перенесли — напомнит к новому времени.
+    card = service.reschedule(me, card['id'], {'when': '2026-10-15T18:30', 'reason': 'force_majeure'})
+    clock.now = datetime(2026, 10, 15, 18, 31)
+    assert service.notify_online_due() == 1
+    # Без итога — в группу нельзя; итог отмечает собеседование проведённым — в назначенное время, оно уже прошло.
+    with pytest.raises(HiringError) as caught:
+        service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    assert caught.value.code == 'HIRING_NEED_RESULT' and 'онлайн' in caught.value.message
+    clock.now = datetime(2026, 10, 15, 19, 10)
+    card = service.interview_result(me, card['id'], {'result': 'Уверенно прошла, берём'})
+    assert (card['substage'], card['interview_result'], card['interview_at']) == (
+        'done', 'Уверенно прошла, берём', datetime(2026, 10, 15, 18, 30))
+    with world['db']._get_cursor() as cur:
+        interviews = queries.card_interviews(cur, card['id'])
+        assert [(i['kind'], i['held_at'], i['recruiter_id'], i['result']) for i in interviews] == [
+            ('online', datetime(2026, 10, 15, 18, 30), REC1, 'Уверенно прошла, берём')]
+        assert queries.card_touches(cur, card['id'])[-1]['body'] == 'Итог собеседования онлайн: Уверенно прошла, берём'
+        # Состоявшееся собеседование строк истории этапов не прибавляет: по ним отчёт считает «Отработано».
+        assert [row['stage'] for row in queries.card_stages(cur, card['id'])] == ['responses', 'in_work', 'online_interview']
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(me, card['id'], {'when': '2026-10-16T10:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_ALREADY_HELD'
+    assert service.notify_online_due() == 0                                     # проведённое не напоминает
+    card = service.move(me, card['id'], 'invited_training', {'group_id': world['group_id']})
+    assert card['stage'] == 'invited_training' and card['interview_result'] == 'Уверенно прошла, берём'
+
+    # Время сразу при переводе. Провели раньше назначенного — засчитано моментом итога; итог записал руководитель —
+    # собеседование засчитано закреплённому рекрутеру.
+    clock.now = NOW
+    early = take_and_touch(world, REC1, '8 705 820 00 02')
+    early = service.move(me, early['id'], 'online_interview', {'online_at': '2026-10-16T12:00'})
+    assert early['online_at'] == datetime(2026, 10, 16, 12, 0)
+    early = service.interview_result(lead, early['id'], {'result': 'Провели раньше'})
+    assert early['interview_at'] == NOW
+    with world['db']._get_cursor() as cur:
+        row = queries.card_interviews(cur, early['id'])[0]
+    assert (row['recruiter_id'], row['by_user_name'], row['planned_at']) == (REC1, 'Выданный Руководитель', datetime(2026, 10, 16, 12, 0))
+    # «Отказ» — с этого этапа тоже, до итога и после него.
+    with world['db']._get_cursor() as cur:
+        reason = queries.reason_by_name(cur, 'refusal_ours', 'Языковой барьер')
+    for with_result in (False, True):
+        gone = take_and_touch(world, REC1, '8 705 820 00 1%d' % with_result)
+        service.move(me, gone['id'], 'online_interview', {})
+        if with_result:
+            service.interview_result(me, gone['id'], {'result': 'Не подходит'})
+        closed = service.move(me, gone['id'], 'refused', {'initiator': 'ours', 'reason_id': reason['id']})
+        assert closed['stage'] == 'refused' and closed['is_closed']
+        with pytest.raises(HiringError) as caught:                              # у завершённой итог не пишут
+            service.interview_result(me, gone['id'], {'result': 'Задним числом'})
+        assert caught.value.code == 'HIRING_CLOSED'
+    # Давно прошедшее время (портал стоял) — о нём уже не напоминаем; недавнее — напоминаем. Чужой рекрутер и тренер
+    # время не назначают.
+    stale = service.move(me, take_and_touch(world, REC1, '8 705 820 00 05')['id'], 'online_interview',
+                         {'online_at': (NOW - timedelta(hours=7)).isoformat()})
+    recent = service.move(me, take_and_touch(world, REC1, '8 705 820 00 06')['id'], 'online_interview',
+                          {'online_at': (NOW - timedelta(minutes=30)).isoformat()})
+    assert service.notify_online_due() == 1
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT id FROM hiring_cards WHERE online_notified IS NOT NULL AND id = ANY(%s)", ([stale['id'], recent['id']],))
+        assert [row[0] for row in cur.fetchall()] == [recent['id']]
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(ctx_of(world, REC2), stale['id'], {'when': '2026-10-16T10:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_NOT_FOUND'
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(ctx_of(world, TRAINER), stale['id'], {'when': '2026-10-16T10:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_FORBIDDEN'
+    # Возврат в пул снимает назначенное время: новый рекрутер начнёт сначала.
+    released = service.reassign(lead, stale['id'], None, 'другому рекрутеру')
+    assert (released['stage'], released['online_at'], released['interview_result']) == ('responses', None, None)
+
+
+def test_office_no_show_goes_to_no_response_until_activity(world):
+    """«Не пришел» (схема владельца 04.12.2026: «Переходит в последнюю колонку не ответивших до момента активности»):
+    из «Приглашен в офис» — в «Не отвечает звонок/чат», карточка остаётся за рекрутером; активность кандидата
+    возвращает её «В работу». «Пришел», поставленный по ошибке, снимается — собеседование из счёта уходит."""
+    service, clock = world['service'], world['clock']
+    me = ctx_of(world, REC1)
+    card = take_and_touch(world, REC1, '8 705 830 00 01')
+    with pytest.raises(HiringError) as caught:                                  # из «В работе» туда уводит только сторож
+        service.move(me, card['id'], 'no_response', {})
+    assert caught.value.code == 'HIRING_BAD_TRANSITION'
+    card = service.move(me, card['id'], 'invited_office', {'office_visit_at': '2026-10-16T10:00'})
+    with pytest.raises(HiringError) as caught:
+        service.move(ctx_of(world, REC2), card['id'], 'no_response', {})
+    assert caught.value.code == 'HIRING_NOT_FOUND'
+    with pytest.raises(HiringError) as caught:
+        service.move(ctx_of(world, TRAINER), card['id'], 'no_response', {})
+    assert caught.value.code == 'HIRING_FORBIDDEN'
+    clock.now = datetime(2026, 10, 16, 12, 0)
+    card = service.move(me, card['id'], 'no_response', {})
+    assert (card['stage'], card['substage'], card['recruiter_id'], card['is_closed']) == ('no_response', None, REC1, False)
+    with world['db']._get_cursor() as cur:
+        touch = queries.card_touches(cur, card['id'])[-1]
+        stages = queries.card_stages(cur, card['id'])
+        assert queries.card_interviews(cur, card['id']) == []                   # собеседования не было
+    assert (touch['kind'], touch['result'], touch['author_id']) == ('system', 'no_show', REC1)
+    assert touch['body'] == 'Не пришёл в офис 16.10 10:00 — в «Не отвечает звонок/чат»'
+    assert (stages[-1]['stage'], stages[-1]['by_user_id']) == ('no_response', REC1)
+    # Активность кандидата — дозвонились: снова «В работе» у того же рекрутера, можно приглашать заново.
+    card = service.touch(me, card['id'], {'kind': 'call', 'result': 'dial'})
+    assert (card['stage'], card['substage'], card['recruiter_id']) == ('in_work', 'dial', REC1)
+    card = service.move(me, card['id'], 'invited_office', {'office_visit_at': '2026-10-18T10:00'})
+    # «Пришел» по ошибке: отметку снимают — собеседования нет, «Не пришел» снова доступен.
+    clock.now = datetime(2026, 10, 18, 10, 5)
+    card = service.set_substage(me, card['id'], 'came')
+    assert card['interview_at'] == datetime(2026, 10, 18, 10, 0) and card['interview_id']
+    card = service.set_substage(me, card['id'], 'expected')
+    assert (card['substage'], card['interview_id'], card['interview_at'], card['interview_result']) == ('expected', None, None, None)
+    with world['db']._get_cursor() as cur:
+        assert queries.card_interviews(cur, card['id']) == []
+        assert [t['result'] for t in queries.card_touches(cur, card['id'])][-2:] == ['came', 'came_undone']
+    card = service.move(me, card['id'], 'no_response', {})
+    assert card['stage'] == 'no_response'
+    # Из архива — отказ с причиной или снова в работу руками, как у молчащих.
+    assert service.move(me, card['id'], 'in_work', {})['stage'] == 'in_work'
 
 
 # ─── Звонки из телефонии Binotel (владелец 30.10.2026) ────────────────────────
@@ -2574,7 +2854,7 @@ def test_whatsapp_our_message_lets_card_leave_in_work(world):
     card = service.take(me, card['id'])
     with pytest.raises(HiringError) as caught:          # сообщение раньше отклика — не связь по этой карточке
         service.move(me, card['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
     service.wa_events({'events': [wa_event('s1', phone='77055551899', from_me=True, ts=WA_TS + 600, text='Здравствуйте! По вакансии')]})
     card = service.move(me, card['id'], 'invited_office', office)
     assert card['stage'] == 'invited_office'
@@ -2599,7 +2879,7 @@ def test_whatsapp_our_message_lets_card_leave_in_work(world):
     assert service.move(me, answered['id'], 'invited_office', office)['stage'] == 'invited_office'
     with pytest.raises(HiringError) as caught:
         service.move(me, silent['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
     # Сообщение, удалённое у всех, — как не отправленное.
     _outcome, gone = add_response(world, REC1, '8 705 555 10 44')
     service.take(me, gone['id'])
@@ -2607,7 +2887,7 @@ def test_whatsapp_our_message_lets_card_leave_in_work(world):
                                   wa_event('w2', phone='77055551044', from_me=True, ts=WA_TS + 7210, revoke_of='w1')]})
     with pytest.raises(HiringError) as caught:
         service.move(me, gone['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
 
     # Повторная активация: прежняя переписка не в счёт, нужна новая связь.
     with world['db']._get_cursor() as cur:
@@ -2620,7 +2900,7 @@ def test_whatsapp_our_message_lets_card_leave_in_work(world):
     back = service.move(lead, back['id'], 'in_work', {'reactivate': True, 'recruiter_id': REC1})
     with pytest.raises(HiringError) as caught:
         service.move(me, back['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
     service.wa_events({'events': [wa_event('v2', phone='77055551033', from_me=True, ts=WA_TS + 86400 + 600, text='Вы ещё ищете работу?')]})
     assert service.move(me, back['id'], 'invited_office', office)['stage'] == 'invited_office'
     # Отказ — без обязательной связи (владелец 24.11.2026), причина и инициатор обязательны: взял и сразу отказал.
@@ -2676,7 +2956,7 @@ def test_whatsapp_reply_clears_no_answer_and_pool_return_needs_new_contact(world
     service.take(other, back['id'])
     with pytest.raises(HiringError) as caught:
         service.move(other, back['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
     service.wa_events({'events': [wa_event('p2', phone='77055552002', from_me=True, ts=WA_TS + 2 * 86400 + 600,
                                            text='Добрый день! Вы ещё ищете работу?')]})
     assert service.move(other, back['id'], 'invited_office', office)['stage'] == 'invited_office'
@@ -2687,7 +2967,7 @@ def test_whatsapp_reply_clears_no_answer_and_pool_return_needs_new_contact(world
     service.edit_card(me, twin['id'], {'whatsapp': '8 705 555 20 04'})
     with pytest.raises(HiringError) as caught:
         service.move(me, twin['id'], 'invited_office', office)
-    assert caught.value.code == 'HIRING_NO_TOUCH'
+    assert caught.value.code == 'HIRING_NO_CONTACT'
     service.wa_events({'events': [wa_event('t1', phone='77055552004', from_me=True, ts=WA_TS + 2 * 86400 + 900, text='Пишу сюда, как просили')]})
     assert service.move(me, twin['id'], 'invited_office', office)['stage'] == 'invited_office'
 

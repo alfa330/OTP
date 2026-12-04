@@ -228,8 +228,18 @@ def test_boot_rights_and_dictionaries(client):
     lead = client.get('/api/hiring', headers=as_user(HR_HEAD)).get_json()
     assert lead['capabilities']['lead'] and lead['capabilities']['manage']
     assert lead['me']['scope_label'] == 'Руководитель рекрутинга'
-    # Десять этапов ТЗ и архив «Не отвечает звонок/чат» последним (владелец 20.11.2026).
-    assert len(lead['meta']['stages']) == 11 and lead['meta']['shifts_to_hire'] == 7
+    # Десять этапов ТЗ, «Собеседование онлайн» (схема владельца 04.12.2026) и архив «Не отвечает звонок/чат» последним
+    # (владелец 20.11.2026).
+    assert len(lead['meta']['stages']) == 12 and lead['meta']['shifts_to_hire'] == 7
+    assert lead['meta']['stages'][3:6] == [{'code': 'invited_office', 'label': 'Приглашен в офис'},
+                                           {'code': 'online_interview', 'label': 'Собеседование онлайн'},
+                                           {'code': 'invited_training', 'label': 'Приглашен на обучение'}]
+    # Цепочка кнопок — версия 2: портал выходит раньше сервера и по этой отметке включает новые шаги; срок молчания —
+    # тоже из меты (подсказки карточки).
+    assert lead['meta']['flow'] == 2 and lead['meta']['no_response_hours'] == 48
+    assert lead['meta']['targets']['in_work'] == ['invited_office', 'online_interview', 'refused']
+    assert lead['meta']['substages']['online_interview'] == [{'code': 'expected', 'label': 'Ожидается'},
+                                                             {'code': 'done', 'label': 'Проведено'}]
     assert lead['meta']['shifts_for_trainer'] == 10 and 'hired_10' not in {row['code'] for row in lead['meta']['stages']}
     assert lead['meta']['stages'][-1] == {'code': 'no_response', 'label': 'Не отвечает звонок/чат'}
     assert {row['code'] for row in lead['integrations']} == {'hh', 'olx', 'webhook', 'whatsapp'}
@@ -311,8 +321,26 @@ def test_card_flow_through_routes(client):
     assert hired.status_code == 409 and hired.get_json()['code'] == 'HIRING_HIRED_AUTO'
 
     full = client.get('/api/hiring/cards/%s' % card['id'], headers=as_user(REC1)).get_json()
-    assert full['card']['targets'] == ['invited_training', 'refused'] and 'owner' in full['actor']
+    assert full['card']['targets'] == ['invited_training', 'refused', 'no_response'] and 'owner' in full['actor']
     assert full['touches'] and full['assignments'][0]['reason'] == 'take' and full['motivation'] is None
+    assert full['interviews'] == []
+    # Цепочка по схеме 04.12.2026: «Пришел» → «Написать итог» → «Приглашен на обучение».
+    interview_url = '/api/hiring/cards/%s/interview' % card['id']
+    early = client.post(interview_url, json={'result': 'Рано'}, headers=as_user(REC1))
+    assert early.status_code == 409 and early.get_json()['code'] == 'HIRING_NOT_CAME'
+    came = client.put('/api/hiring/cards/%s/substage' % card['id'], json={'substage': 'came'}, headers=as_user(REC1)).get_json()['card']
+    assert came['substage'] == 'came' and came['interview_at'] and came['interview_result'] is None
+    no_result = client.post('/api/hiring/cards/%s/move' % card['id'], json={'target': 'invited_training', 'group_id': 1}, headers=as_user(REC1))
+    assert no_result.status_code == 409 and no_result.get_json()['code'] == 'HIRING_NEED_RESULT'
+    empty = client.post(interview_url, json={'result': ' '}, headers=as_user(REC1))
+    assert empty.status_code == 400 and empty.get_json()['code'] == 'HIRING_NEED_RESULT'
+    assert client.post(interview_url, json={'result': 'Чужой'}, headers=as_user(REC2)).status_code == 404
+    written = client.post(interview_url, json={'result': 'Готова выйти с понедельника'}, headers=as_user(REC1))
+    assert written.status_code == 200 and written.get_json()['card']['interview_result'] == 'Готова выйти с понедельника'
+    full = client.get('/api/hiring/cards/%s' % card['id'], headers=as_user(REC1)).get_json()
+    assert [(row['kind'], row['result'], row['recruiter_id']) for row in full['interviews']] == [
+        ('office', 'Готова выйти с понедельника', REC1)]
+    assert [touch['result'] for touch in full['touches']][-2:] == ['came', 'interview_result']
     desk = client.get('/api/hiring/desk', query_string={'month': '2026-10'}, headers=as_user(REC1)).get_json()
     assert desk['recruiter_id'] == REC1 and desk['funnel'][0]['stage'] == 'in_work' and desk['motivation']['counted'] == 0
     # Поиск по имени в том же регистре: на тестовом кластере с --locale=C ILIKE не сводит
@@ -344,7 +372,7 @@ def test_upload_reports_and_settings(client):
     # Загрузка выше пишет карточку текущим временем — месяц отчёта тот же, иначе с ноября тест красный.
     month = rules.month_of(rules.now_almaty())
     dashboard = client.get('/api/hiring/reports/dashboard', query_string={'month': month}, headers=lead).get_json()
-    assert dashboard['filters']['month'] == month and len(dashboard['funnel']) == 8 and dashboard['losses']['refused']['count'] == 0
+    assert dashboard['filters']['month'] == month and len(dashboard['funnel']) == 9 and dashboard['losses']['refused']['count'] == 0
     assert dashboard['funnel'][-1]['stage'] == 'hired_10'   # «Отработал 10 дней» — за «7 днями» (SZOV-10)
     export = client.get('/api/hiring/reports/dashboard/export', query_string={'month': month}, headers=lead)
     assert export.status_code == 200 and export.data[:2] == b'PK' and 'filename*=UTF-8' in export.headers['Content-Disposition']
@@ -639,8 +667,16 @@ def test_board_invited_days_through_routes(client):
     with client.world['db']._get_cursor() as cur:
         groups = [queries.create_group(cur, 'Группа %d' % shift, today + timedelta(days=shift), TRAINER, 367,
                                        client.world['vacancy_id'], SUPER, rules.now_almaty()) for shift in (-7, 1)]
-    started = move(worked('8 705 500 00 05'), {'target': 'invited_training', 'group_id': groups[0]})
-    upcoming = move(worked('8 705 500 00 06'), {'target': 'invited_training', 'group_id': groups[1]})
+    def trained(phone, group_id):
+        """До группы — через собеседование онлайн с итогом (схема владельца 04.12.2026)."""
+        card_id = move(worked(phone), {'target': 'online_interview'})
+        assert client.post('/api/hiring/cards/%s/interview' % card_id, json={'result': 'Подходит'}, headers=rec).status_code == 200
+        return move(card_id, {'target': 'invited_training', 'group_id': group_id})
+
+    started = trained('8 705 500 00 05', groups[0])
+    upcoming = trained('8 705 500 00 06', groups[1])
+    online = move(worked('8 705 500 00 07'), {'target': 'online_interview', 'online_at': '%sT14:00' % iso(1)})
+    untimed = move(worked('8 705 500 00 08'), {'target': 'online_interview'})
 
     def board(**query):
         data = client.get('/api/hiring/board', query_string=query, headers=rec).get_json()
@@ -653,6 +689,9 @@ def test_board_invited_days_through_routes(client):
     assert data['today'] == today.isoformat()
     assert days_of(columns['invited_office']) == [(iso(0), 2, [sooner, later]), (iso(2), 1, [ahead]), (iso(-3), 1, [past])]
     assert days_of(columns['invited_training']) == [(iso(1), 1, [upcoming]), (iso(-7), 1, [started])]
+    # «Собеседование онлайн» — третья колонка по дням: по своему времени, без времени — группой без даты в конце.
+    assert days_of(columns['online_interview']) == [(iso(1), 1, [online]), (None, 1, [untimed])]
+    assert [column['stage'] for column in data['columns']][3:6] == ['invited_office', 'online_interview', 'invited_training']
     assert columns['invited_office']['total'] == 4 and 'groups' not in columns['invited_office']
     assert all('days' not in columns[stage] for stage in ('responses', 'in_work', 'refused', 'hired_10'))
     assert all(set(g) == {'day', 'total', 'card_ids'} for g in columns['invited_office']['days'])
@@ -666,6 +705,17 @@ def test_board_invited_days_through_routes(client):
     assert [c['id'] for c in columns['invited_office']['cards']] == [past] and columns['invited_training']['cards'] == []
     _data, columns = board(office_open='-', training_open='%s,none' % iso(1))
     assert columns['invited_office']['cards'] == [] and [c['id'] for c in columns['invited_training']['cards']] == [upcoming]
+    assert columns['online_interview']['cards'] == [] and columns['online_interview']['total'] == 2
+    _data, columns = board(office_open='-', online_open='none')
+    assert [c['id'] for c in columns['online_interview']['cards']] == [untimed]
+    _data, columns = board(online_open=iso(1))
+    assert [c['id'] for c in columns['online_interview']['cards']] == [online]
+    # Время назначают и позже приглашения — без причины; на рабочем столе онлайн сегодняшнего дня — своей группой.
+    set_time = client.post('/api/hiring/cards/%s/reschedule' % untimed, json={'when': '%sT16:30' % iso(0)}, headers=rec)
+    assert set_time.status_code == 200 and set_time.get_json()['card']['online_at'] == '%sT16:30:00' % iso(0)
+    desk = client.get('/api/hiring/desk', headers=rec).get_json()
+    assert [c['id'] for c in desk['tasks']['online']] == [untimed]
+    assert {c['id'] for c in desk['tasks']['office']} == {sooner, later}
 
 
 def test_reschedule_through_routes(client):

@@ -7,6 +7,13 @@
 кто и при каком условии. Справочники причин (6.2, 6.3) и источников (5.1, 5.2) — отсюда
 же, одним списком с кодами; в базе они живут строками и правятся руководителем, а здесь —
 первичное наполнение.
+
+Цепочка кнопок карточки — схема владельца 04.12.2026 («в карточках построить правильную последовательность нажиманий
+кнопок»): «В работе» → «Дозвон / Переписка в WhatsApp» либо «Недозвон / Не ответил» (через 48 часов — в «Не отвечает
+звонок/чат», при активности кандидата — обратно в работу); после дозвона или переписки — «Приглашен в офис» либо
+«Собеседование онлайн»; в офисе, пока ждём, — «Пришел / Перенести визит / Не пришел» («Не пришел» — с подтверждением в «Не
+отвечает звонок/чат»); после «Пришел» и после собеседования онлайн — «Написать итог», и только потом «Приглашен на
+обучение» с выбором группы. «Отказ» — на каждом шаге.
 """
 
 import random
@@ -25,12 +32,20 @@ REFUSED, ON_TRAINING, ON_LINE, DROPPED, HIRED = 'refused', 'on_training', 'on_li
 # 72 часов, уходили в «Не отвечает звонок/чат». Это отдельный список, как архив»): последняя колонка доски, свёрнута
 # и серая, пока её не раскрыли. Карточка остаётся за рекрутером и открытой; ответ кандидата возвращает её «В работу».
 NO_RESPONSE = 'no_response'
+# «Собеседование онлайн» — второй путь после дозвона или переписки, рядом с «Приглашен в офис». В схеме владельца
+# 04.12.2026 он подписан «Обучение онлайн»: «Сразу с возможностью указать время обучения. В случае того если время будет
+# указано позднее то эта карточка просто ожидает проведения онлайн обучения. В момент когда время приходит,
+# ответственному рекрутеру приходит уведомление о начале»; в тот же день владелец уточнил: это онлайн-собеседование
+# вместо визита в офис, этап называется «Собеседование онлайн». Дальше, как после визита, — «Написать итог» и
+# «Приглашен на обучение».
+ONLINE_INTERVIEW = 'online_interview'
 
 STAGES = (
     (CONTACTS, 'Контакты'),
     (RESPONSES, 'Отклики'),
     (IN_WORK, 'В работе'),
     (INVITED_OFFICE, 'Приглашен в офис'),
+    (ONLINE_INTERVIEW, 'Собеседование онлайн'),
     (INVITED_TRAINING, 'Приглашен на обучение'),
     (REFUSED, 'Отказ'),
     (ON_TRAINING, 'Вышел на обучение'),
@@ -55,17 +70,18 @@ BOARD_COLUMNS = tuple(item for code, label in STAGES
 # «Приглашен в офис» и «Приглашен на обучение» на доске поделены по дням (владелец 24.11.2026: «разбивку по датам
 # приглашения начиная от сегодня, чтобы можно было, как в откликах, раскрыть и посмотреть людей, которые приглашены к этому
 # дню»; «прошлые дни должны уходить вниз»). День в офисе — дата визита, на обучении — своя дата кандидата, если обучение
-# переносили (training_date), иначе старт группы.
-DATED_STAGES = (INVITED_OFFICE, INVITED_TRAINING)
+# переносили (training_date), иначе старт группы. «Собеседование онлайн» (04.12.2026) — так же по дням его времени; карточки,
+# которым время ещё не назначили, — группой без даты.
+DATED_STAGES = (INVITED_OFFICE, ONLINE_INTERVIEW, INVITED_TRAINING)
 
 
 def board_day(card):
-    """День карточки в колонке доски (DATED_STAGES): дата визита в офис или дата обучения (перенесённая — своя, иначе
-    старт группы); без даты и на других этапах — None. То же правило, что выражение queries._BOARD_DAY, по которому база
-    считает карточки дня."""
+    """День карточки в колонке доски (DATED_STAGES): дата визита в офис, собеседования онлайн или дата обучения (перенесённая
+    — своя, иначе старт группы); без даты и на других этапах — None. То же правило, что выражение queries._BOARD_DAY, по
+    которому база считает карточки дня."""
     stage = card.get('stage')
-    if stage == INVITED_OFFICE:
-        moment = card.get('office_visit_at')
+    if stage in (INVITED_OFFICE, ONLINE_INTERVIEW):
+        moment = card.get('office_visit_at' if stage == INVITED_OFFICE else 'online_at')
         return moment.date() if isinstance(moment, datetime) else moment
     if stage == INVITED_TRAINING:
         return card.get('training_date') or card.get('group_start_date')
@@ -89,12 +105,16 @@ TOUCH_RESCHEDULED = 'rescheduled'
 
 
 def reschedule_text(stage, before, after, reason, comment=None):
-    """Строка ленты о переносе: «Визит перенесён: 25.11 10:00 → 27.11 14:00 · Поменялись планы», комментарий — ниже."""
-    office = stage == INVITED_OFFICE
-    fmt = '%d.%m %H:%M' if office else '%d.%m'
-    text = '%s: %s → %s · %s' % ('Визит перенесён' if office else 'Обучение перенесено',
-                                 before.strftime(fmt) if before else '—', after.strftime(fmt) if after else '—',
-                                 RESCHEDULE_LABELS.get(reason, reason))
+    """Строка ленты о переносе: «Визит перенесён: 25.11 10:00 → 27.11 14:00 · Поменялись планы», комментарий — ниже.
+    Собеседованию онлайн время назначают и позже приглашения (reason None): «Собеседование онлайн назначено: 05.12 15:00»."""
+    timed = stage in (INVITED_OFFICE, ONLINE_INTERVIEW)
+    fmt = '%d.%m %H:%M' if timed else '%d.%m'
+    if stage == ONLINE_INTERVIEW and not reason:
+        text = 'Собеседование онлайн назначено: %s' % (after.strftime(fmt) if after else '—')
+    else:
+        title = {INVITED_OFFICE: 'Визит перенесён', ONLINE_INTERVIEW: 'Собеседование онлайн перенесено'}.get(stage, 'Обучение перенесено')
+        text = '%s: %s → %s · %s' % (title, before.strftime(fmt) if before else '—', after.strftime(fmt) if after else '—',
+                                     RESCHEDULE_LABELS.get(reason, reason))
     return text + ('\n' + comment if comment else '')
 
 
@@ -110,10 +130,20 @@ POOL_STAGES = (CONTACTS, RESPONSES)
 FINAL_STAGES = (REFUSED, DROPPED, HIRED)
 # Карточка «в работе» у рекрутера — закреплена и ещё не на обучении: по этим этапам
 # считается срок без касаний (ТЗ 7.1) и задачи на сегодня.
-ASSIGNED_STAGES = (IN_WORK, INVITED_OFFICE, INVITED_TRAINING)
-# Сколько кандидат может молчать с первой попытки связаться (звонок без ответа или наше сообщение в WhatsApp),
-# прежде чем карточка уйдёт из «В работе» в «Не отвечает звонок/чат» (решение владельца 20.11.2026: «с первой попытки»).
-NO_RESPONSE_HOURS = 72
+ASSIGNED_STAGES = (IN_WORK, INVITED_OFFICE, ONLINE_INTERVIEW, INVITED_TRAINING)
+# Сколько кандидат может молчать с первой попытки связаться (звонок без ответа, наше сообщение в WhatsApp или отметка
+# «Недозвон / не ответил»), прежде чем карточка уйдёт из «В работе» в «Не отвечает звонок/чат» (решение владельца
+# 20.11.2026: «с первой попытки»). Срок — 48 часов (схема владельца 04.12.2026: «После 48 часов переходит на не
+# ответивших и при какой то активности/ответе обратно возвращается работу»); до этого было 72.
+NO_RESPONSE_HOURS = 48
+
+
+def hours_text(hours):
+    """«48 часов», «72 часа», «1 час» — срок словами для подсказок и ленты."""
+    hours = int(hours)
+    tail, tens = hours % 10, hours % 100
+    word = 'час' if tail == 1 and tens != 11 else 'часа' if tail in (2, 3, 4) and tens not in (12, 13, 14) else 'часов'
+    return '%d %s' % (hours, word)
 # Кандидат с закрытой карточкой (отказ, отсев, «Отработал 7 дней») пишет на номер WhatsApp найма снова: новая карточка
 # «повторно» — только если он написал через 72 часа после закрытия и позже (владелец 23.11.2026: «чтобы не было повтора,
 # если даже будет — только в том случае, если кандидат обратно напишет через 72 ч»). Раньше — сообщение остаётся в чате
@@ -129,8 +159,26 @@ def wa_repeat_allowed(closed_at, message_at):
 # В пул руководитель возвращает и карточку из «Не отвечает»: её закрепление то же, что «В работе».
 RELEASABLE_STAGES = ASSIGNED_STAGES + (NO_RESPONSE,)
 # Этапы, по которым строится воронка дашборда (ТЗ 8.1, блок 2), в порядке ТЗ; «Отработал 10 дней» — за 7 днями.
-FUNNEL_STAGES = (IN_WORK, 'dialed', INVITED_OFFICE, INVITED_TRAINING, ON_TRAINING, ON_LINE, HIRED, HIRED_10)
+FUNNEL_STAGES = (IN_WORK, 'dialed', INVITED_OFFICE, ONLINE_INTERVIEW, INVITED_TRAINING, ON_TRAINING, ON_LINE, HIRED, HIRED_10)
 FUNNEL_LABELS = dict(STAGES, dialed='Дозвон (хотя бы один успешный)', **{HIRED_10: HIRED_10_LABEL})
+# «Приглашен в офис» и «Собеседование онлайн» — два пути из одной точки (схема 04.12.2026), а не шаги друг за другом: конверсия
+# онлайн-собеседования считается от дозвона, как и у офиса, а «Приглашен на обучение» — от прошедших любой из двух путей.
+# Строка воронки → этапы, от которых считается её конверсия «от предыдущего» (достиг хотя бы одного); нет в словаре —
+# от строки выше.
+FUNNEL_PREVIOUS = {ONLINE_INTERVIEW: ('dialed',), INVITED_TRAINING: (INVITED_OFFICE, ONLINE_INTERVIEW)}
+# Ключ числа «достиг офиса или собеседования онлайн» в счётчиках воронки рекрутера (queries.stage_counts_for_recruiter).
+FUNNEL_INVITED_ANY = 'invited_any'
+
+
+def funnel_previous_count(stage, previous, counts):
+    """Число, от которого считается конверсия строки воронки «от предыдущего»: у «Собеседования онлайн» — дозвон, у
+    «Приглашен на обучение» — прошедшие офис или онлайн (counts[FUNNEL_INVITED_ANY]); у остальных — строка выше."""
+    bases = FUNNEL_PREVIOUS.get(stage)
+    if not bases:
+        return previous
+    if len(bases) == 1:
+        return counts.get(bases[0], 0)
+    return counts.get(FUNNEL_INVITED_ANY, 0)
 
 KIND_CONTACT, KIND_RESPONSE = 'contact', 'response'
 KIND_LABELS = {KIND_CONTACT: 'Контакт', KIND_RESPONSE: 'Отклик'}
@@ -147,10 +195,34 @@ def pool_stage_for(kind):
 SUBSTAGES = {
     IN_WORK: (('dial', 'Дозвон'), ('no_answer', 'Недозвон / не ответил'), ('whatsapp', 'Переписка в WhatsApp')),
     INVITED_OFFICE: (('expected', 'Ожидается'), ('came', 'Пришел'), ('no_show', 'Не пришел')),
+    # Собеседование онлайн: ждёт своего времени (или его назначения), «Проведено» — когда записан итог.
+    ONLINE_INTERVIEW: (('expected', 'Ожидается'), ('done', 'Проведено')),
     REFUSED: (('ours', 'Наш отказ'), ('candidate', 'Отказ кандидата')),
     DROPPED: (('self', 'Сам'), ('we', 'Мы')),
 }
 SUBSTAGE_LABELS = {stage: dict(items) for stage, items in SUBSTAGES.items()}
+# Связь с кандидатом есть (схема 04.12.2026: «Дозвон / Переписка в ватсапе») — только из этих подстатусов «В работе»
+# карточка идёт дальше: в офис или на собеседование онлайн. «Недозвон / не ответил» ждёт ответа кандидата.
+CONTACT_SUBSTAGES = ('dial', 'whatsapp')
+# Отметка статуса связи рукой рекрутера (кнопки «Дозвон», «Переписка в WhatsApp», «Недозвон / не ответил» в карточке) —
+# системная строка ленты с таким исходом: кандидату звонили или писали мимо портала. «Недозвон» — попытка связаться, с
+# неё идут 48 часов до «Не отвечает звонок/чат»; «Дозвон» и «Переписка» — ответ кандидата (queries.silent_cards).
+TOUCH_MARK_PREFIX = 'mark_'
+TOUCH_MARKS = {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer'}
+# Собеседование — в офисе и онлайн — события ленты: кандидат пришёл, итог записан, не пришёл.
+TOUCH_CAME, TOUCH_CAME_UNDONE, TOUCH_NO_SHOW, TOUCH_RESULT = 'came', 'came_undone', 'no_show', 'interview_result'
+INTERVIEW_OFFICE, INTERVIEW_ONLINE = 'office', 'online'
+INTERVIEW_LABELS = {INTERVIEW_OFFICE: 'Собеседование в офисе', INTERVIEW_ONLINE: 'Собеседование онлайн'}
+INTERVIEW_RESULT_MAX = 4000
+
+
+def interview_moment(planned_at, now):
+    """Когда прошло собеседование (в офисе или онлайн), если его отметили сейчас: в назначенное время, если оно уже
+    наступило, — отметку часто ставят позже самой встречи, а отчёт за день считает встречи этого дня; раньше
+    назначенного или без него — сейчас."""
+    if isinstance(planned_at, datetime) and planned_at <= now:
+        return planned_at
+    return now
 
 
 def substage_allowed(stage, substage):
@@ -197,7 +269,7 @@ SEAT_STAGES = (INVITED_TRAINING, ON_TRAINING, ON_LINE, HIRED)
 GROUP_CAPACITY_MAX = 500
 # Этапы, на которых тренер карточку своей группы не видит: до приглашения на обучение она — работа рекрутера.
 # Повторная активация и возврат в пул оставляют у карточки старую группу, а в пуле — телефон (разбор 18.11.2026).
-TRAINER_HIDDEN_STAGES = POOL_STAGES + (IN_WORK, INVITED_OFFICE, NO_RESPONSE)
+TRAINER_HIDDEN_STAGES = POOL_STAGES + (IN_WORK, INVITED_OFFICE, ONLINE_INTERVIEW, NO_RESPONSE)
 
 
 def parse_capacity(value):
@@ -226,10 +298,10 @@ def seats_free(capacity, taken):
 TOUCH_CALL, TOUCH_WHATSAPP, TOUCH_COMMENT, TOUCH_REPEAT, TOUCH_SYSTEM = (
     'call', 'whatsapp', 'comment', 'repeat_response', 'system')
 TOUCH_KINDS = (TOUCH_CALL, TOUCH_WHATSAPP, TOUCH_COMMENT, TOUCH_REPEAT, TOUCH_SYSTEM)
-# Касания, которые делает сам рекрутер: ими считается «есть хотя бы одно касание» (ТЗ 4.2)
-# и срок без касаний (ТЗ 7.1). Повторный отклик приходит сам, системные записи — тем более.
-# Для перехода из «В работе» связью считается и наше сообщение с номера WhatsApp найма — переписку
-# портал видит сам (владелец 09.11.2026, service.move → queries.wa_our_message).
+# Касания, которые делает сам рекрутер: по ним считается срок без касаний (ТЗ 7.1). Повторный отклик приходит сам,
+# системные записи — тем более. Дальше «В работе» карточку пускает не касание, а статус связи — «Дозвон» или «Переписка
+# в WhatsApp» (CONTACT_SUBSTAGES, схема 04.12.2026); наше сообщение с номера WhatsApp найма портал видит сам и считает
+# перепиской, пока рекрутер не отметил «Недозвон / не ответил» (владелец 09.11.2026, service.move → queries.wa_our_message).
 HUMAN_TOUCHES = (TOUCH_CALL, TOUCH_WHATSAPP, TOUCH_COMMENT)
 CALL_RESULTS = (('dial', 'Дозвон'), ('no_answer', 'Недозвон'))
 CALL_RESULT_CODES = tuple(code for code, _ in CALL_RESULTS)
@@ -243,20 +315,35 @@ TOUCH_LABELS = {TOUCH_CALL: 'Звонок', TOUCH_WHATSAPP: 'WhatsApp', TOUCH_CO
 # dept_head (руководитель отдела, куда был найм).
 # needs — что обязано прийти с переходом: office (дата визита), group (группа на обучение),
 # refusal (инициатор и причина), drop (инициатор, причина, день), line (дата выхода).
+# contact — связь с кандидатом установлена: подстатус «Дозвон» или «Переписка в WhatsApp» (CONTACT_SUBSTAGES);
+# result — записан итог собеседования, в офисе или онлайн (карточка: interview_result).
 # «Вышел на линию» → «Отработал 7 дней» здесь нет: его делает сама система на седьмой смене из статусов
 # (shift_credits, HiringService._credit_shifts), руками не переводят (23.11.2026).
+#
+# Цепочка — схема владельца 04.12.2026: из «В работе» после дозвона или переписки — в офис или на собеседование онлайн; на
+# обучение (в группу) — только после «Пришел» и итога либо после итога собеседования онлайн. Прямого пути «В работе» →
+# «Приглашен на обучение» в схеме нет. «Отказ» — с каждого этапа до обучения (владелец: «Отказ должен быть доступной
+# кнопкой на каждом этапе воронки, поскольку кандидат может не подойти в любой момент»); на обучении и на линии
+# карточку закрывает «Отсев» — тот же выход со своим списком причин и днём.
 
 TRANSITIONS = {
     (CONTACTS, IN_WORK): {'who': ('recruiter', 'lead'), 'take': True},
     (RESPONSES, IN_WORK): {'who': ('recruiter', 'lead'), 'take': True},
-    (IN_WORK, INVITED_OFFICE): {'who': ('owner', 'lead'), 'needs_touch': True, 'needs': ('office',)},
-    (IN_WORK, INVITED_TRAINING): {'who': ('owner', 'lead'), 'needs_touch': True, 'needs': ('group',)},
+    (IN_WORK, INVITED_OFFICE): {'who': ('owner', 'lead'), 'contact': True, 'needs': ('office',)},
+    # Время собеседования онлайн можно указать сразу или позже — обязательным оно не бывает.
+    (IN_WORK, ONLINE_INTERVIEW): {'who': ('owner', 'lead'), 'contact': True},
     # Отказ — без обязательной связи (владелец 24.11.2026: «убрать надобность обязательного обращения в ватсап или по
     # звонку перед отказом (причины и т.д. обязательны)»; HR-6: кандидат отказался или не подошёл по звонку не с линии, а
     # статус меняли только после сообщения в WhatsApp). Инициатор и причина по-прежнему обязательны.
     (IN_WORK, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
-    (INVITED_OFFICE, INVITED_TRAINING): {'who': ('owner', 'lead'), 'substage_in': ('came',), 'needs': ('group',)},
+    (INVITED_OFFICE, INVITED_TRAINING): {'who': ('owner', 'lead'), 'substage_in': ('came',), 'result': True, 'needs': ('group',)},
     (INVITED_OFFICE, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
+    # «Не пришел» — в «Не отвечает звонок/чат» до активности кандидата (схема 04.12.2026: «Переходит в последнюю колонку
+    # не ответивших до момента активности (с подтверждением)»; подтверждение спрашивает интерфейс). Пришедшего туда не
+    # отправить: у него собеседование уже состоялось.
+    (INVITED_OFFICE, NO_RESPONSE): {'who': ('owner', 'lead'), 'substage_not': ('came',)},
+    (ONLINE_INTERVIEW, INVITED_TRAINING): {'who': ('owner', 'lead'), 'result': True, 'needs': ('group',)},
+    (ONLINE_INTERVIEW, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
     (INVITED_TRAINING, ON_TRAINING): {'who': ('trainer', 'owner', 'lead')},
     (INVITED_TRAINING, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
     (ON_TRAINING, ON_LINE): {'who': ('trainer', 'owner', 'lead'), 'needs': ('line',)},
@@ -265,7 +352,8 @@ TRANSITIONS = {
     (REFUSED, IN_WORK): {'who': ('lead',), 'reactivate': True},
     (DROPPED, IN_WORK): {'who': ('lead',), 'reactivate': True},
     # Из «Не отвечает звонок/чат» уходят сами (ответ кандидата) или руками закреплённого рекрутера: снова в работу —
-    # 72 часа считаются заново, — или в «Отказ». Туда карточку переводит только сторож (HiringService.archive_silent).
+    # срок молчания считается заново, — или в «Отказ». Туда карточку переводит сторож (HiringService.archive_silent) и
+    # рекрутер кнопкой «Не пришел» из «Приглашен в офис».
     (NO_RESPONSE, IN_WORK): {'who': ('owner', 'lead')},
     (NO_RESPONSE, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
 }
@@ -311,7 +399,7 @@ def actor_kinds(ctx_caps, card, ctx_user_id, trainer_group_ids=()):
     return kinds
 
 
-def check_transition(card, target, kinds, *, has_touch, payload):
+def check_transition(card, target, kinds, *, payload):
     """Проверить переход карточки в target. Возвращает описание перехода или бросает
     TransitionError. payload — что пришло с переходом (office_visit_at, group_id, refusal…)."""
     source = card.get('stage')
@@ -323,10 +411,15 @@ def check_transition(card, target, kinds, *, has_touch, payload):
         raise TransitionError('HIRING_FORBIDDEN', _who_message(rule['who']))
     if rule.get('take') and card.get('recruiter_id'):
         raise TransitionError('HIRING_ALREADY_TAKEN', 'Уже в работе')
-    if rule.get('needs_touch') and not has_touch:
-        raise TransitionError('HIRING_NO_TOUCH', 'Сначала свяжитесь с кандидатом: звонок, сообщение с номера WhatsApp найма или комментарий')
+    if rule.get('contact') and card.get('substage') not in CONTACT_SUBSTAGES:
+        raise TransitionError('HIRING_NO_CONTACT', 'Сначала отметьте связь с кандидатом: «Дозвон» или «Переписка в WhatsApp»')
     if rule.get('substage_in') and card.get('substage') not in rule['substage_in']:
-        raise TransitionError('HIRING_NOT_CAME', 'Переход только при отметке «Пришел»; не пришёл — назначьте новую дату или оформите отказ')
+        raise TransitionError('HIRING_NOT_CAME', 'Переход только при отметке «Пришел»; не пришёл — нажмите «Не пришел» или оформите отказ')
+    if rule.get('substage_not') and card.get('substage') in rule['substage_not']:
+        raise TransitionError('HIRING_ALREADY_CAME', 'Кандидат отмечен «Пришел» — запишите итог собеседования или оформите отказ')
+    if rule.get('result') and not str(card.get('interview_result') or '').strip():
+        raise TransitionError('HIRING_NEED_RESULT', 'Сначала запишите итог: %s' % (
+            'собеседования онлайн' if source == ONLINE_INTERVIEW else 'собеседования'))
     for need in rule.get('needs', ()):
         _check_need(need, payload)
     return rule
@@ -441,6 +534,9 @@ SEED_REASONS = {
 }
 # Причины, которые интерфейс подставляет сам (ТЗ 4.2): не пришёл в офис / на обучение,
 # три недозвона подряд.
+# Отказ после состоявшегося собеседования: по этой причине восстановлены собеседования до 04.12.2026
+# (schema._backfill_interviews) — с неё кандидат в офисе был.
+REASON_FAILED_INTERVIEW = 'Не прошел собеседование в офисе'
 REASON_NO_SHOW_OFFICE = 'Не пришел в офис'
 REASON_NO_SHOW_TRAINING = 'Не пришел на обучение'
 REASON_NO_CONTACT = 'Не выходит на связь'

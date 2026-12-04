@@ -19,9 +19,10 @@ Blueprint собирается фабрикой и получает зависи
     POST   /cards/<id>/take                  «Взять в работу»
     POST   /cards/<id>/touches               касание: звонок (исход можно не указывать — ждём телефонию), WhatsApp, комментарий
     PATCH  /cards/<id>/touches/<touch_id>    дописать касание: комментарий, следующий контакт, исход звонка без телефонии
-    PUT    /cards/<id>/substage              подстатус «В работе» / «Приглашен в офис»
+    PUT    /cards/<id>/substage              подстатус: статус связи «В работе» (дозвон, переписка, недозвон), «Пришел» в офисе
+    POST   /cards/<id>/interview             итог собеседования — в офисе или онлайн
     POST   /cards/<id>/move                  переход по этапам
-    POST   /cards/<id>/reschedule            перенос даты визита в офис или обучения — с причиной
+    POST   /cards/<id>/reschedule            перенос даты визита в офис или обучения — с причиной; время собеседования онлайн
     POST   /cards/<id>/reassign              переназначить / вернуть в пул (руководитель)
     PUT    /cards/<id>/motivation            выплачено / отменено (руководитель рекрутинга)
     POST   /upload                           файл базы контактов (multipart: file, source_id)
@@ -164,7 +165,12 @@ def _days_arg(value, limit=100):
 
 # Параметры доски для дней колонок: раскрытые дни и дни, где нажали «Показать ещё».
 DAY_ARGS = ((rules.INVITED_OFFICE, 'office_open', 'office_expand'),
+            (rules.ONLINE_INTERVIEW, 'online_open', 'online_expand'),
             (rules.INVITED_TRAINING, 'training_open', 'training_expand'))
+# Версия цепочки кнопок карточки, которую ведёт сервер: 2 — схема владельца 04.12.2026 (статус связи, «Собеседование онлайн»,
+# «Пришел» → итог → обучение, «Не пришел» → «Не отвечает звонок/чат»). Портал выходит раньше сервера и без этой отметки
+# в мете раздела рисует прежние кнопки.
+FLOW_VERSION = 2
 
 
 def public_card(card, ctx):
@@ -292,6 +298,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     'reschedule_reasons': [{'code': code, 'label': label, 'needs_comment': code in rules.RESCHEDULE_NEEDS_COMMENT}
                                            for code, label in rules.RESCHEDULE_REASONS],
                     'motivation_labels': rules.MOTIVATION_LABELS,
+                    'flow': FLOW_VERSION,
+                    'no_response_hours': rules.NO_RESPONSE_HOURS,
                 },
                 'integrations': _json(queries.list_integrations(cursor)) if caps['manage'] else [],
                 'server_time': rules.now_almaty().isoformat(timespec='seconds'),
@@ -346,15 +354,18 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         base = funnel_counts.get(rules.IN_WORK, 0)
         for stage in rules.FUNNEL_STAGES:
             count = int(funnel_counts.get(stage, 0))
+            before = rules.funnel_previous_count(stage, previous, funnel_counts)
             funnel.append({'stage': stage, 'label': rules.FUNNEL_LABELS[stage], 'count': count,
-                           'from_previous': 100.0 if previous is None and count else rules.through_rate(count, previous),
+                           'from_previous': 100.0 if previous is None and count else rules.through_rate(count, before),
                            'through': rules.through_rate(count, base)})
             previous = count
-        grouped = {'today': [], 'overdue': [], 'office': [], 'retry': []}
+        grouped = {'today': [], 'overdue': [], 'office': [], 'online': [], 'retry': []}
         for card in tasks:
             next_at = card.get('next_contact_at')
             if card['stage'] == rules.INVITED_OFFICE and card.get('office_visit_at') and today <= card['office_visit_at'] < today + timedelta(days=1):
                 grouped['office'].append(card)
+            elif card['stage'] == rules.ONLINE_INTERVIEW and card.get('online_at') and today <= card['online_at'] < today + timedelta(days=1):
+                grouped['online'].append(card)
             elif next_at and next_at < today:
                 grouped['overdue'].append(card)
             elif next_at and today <= next_at < today + timedelta(days=1):
@@ -470,6 +481,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 'stages': _json(queries.card_stages(cursor, card_id)),
                 'assignments': _json(queries.card_assignments(cursor, card_id)),
                 'shifts': _json(queries.card_shifts(cursor, card_id)),
+                # Собеседования карточки (в офисе и онлайн) с итогами — по порядку, нынешнее и прошлых кругов.
+                'interviews': _json(queries.card_interviews(cursor, card_id)),
                 'motivation': _json(queries.get_motivation(cursor, card_id)),
                 # Звонки из телефонии Binotel (исход, длительность, запись) — к касаниям по touch_id.
                 'calls': _json(queries.card_calls(cursor, card_id)),
@@ -521,6 +534,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     def hiring_substage(card_id, ctx):
         substage = _body().get('substage') or None
         return jsonify({'card': public_card(service.set_substage(ctx, card_id, substage), ctx)})
+
+    @hiring_route('/cards/<int:card_id>/interview', methods=('POST',))
+    def hiring_interview(card_id, ctx):
+        # «Написать итог» собеседования — в офисе или онлайн (схема владельца 04.12.2026) — без него на обучение
+        # не пригласить.
+        return jsonify({'card': public_card(service.interview_result(ctx, card_id, _body()), ctx)})
 
     @hiring_route('/cards/<int:card_id>/move', methods=('POST',))
     def hiring_move(card_id, ctx):

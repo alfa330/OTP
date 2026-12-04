@@ -9,7 +9,11 @@
   а не только находится в ней сейчас; «Дозвон» — хотя бы один звонок с результатом «дозвон»;
   «Отработал 10 дней» — тоже строка истории (категория тренера, SZOV-10): такой кандидат есть и в «7 днях»;
   «Недозвон / не ответил» — кто из когорты СЕЙЧАС в этом подстатусе «В работе» (как и потери);
-* конверсия этапа = достигли ÷ достигли предыдущего; сквозная = достигли ÷ взято в работу;
+* конверсия этапа = достигли ÷ достигли предыдущего; сквозная = достигли ÷ взято в работу; «Приглашен в офис» и
+  «Собеседование онлайн» — два пути после дозвона (схема владельца 04.12.2026): оба считаются от дозвона, «Приглашен на
+  обучение» — от прошедших любой из них (rules.FUNNEL_PREVIOUS);
+* «Провели собеседований» в отчёте по рекрутерам — карточки когорты с состоявшимся собеседованием, в офисе или
+  онлайн (hiring_interviews), засчитанным этому рекрутеру;
 * кандидаты — в головах; план месяца — в FTE: каждый «Отработал 7 дней» закрывает 1 FTE.
 
 Фильтры (месяц, рекрутеры, источники, «дата этапа») действуют на все блоки разом: когорта
@@ -28,7 +32,8 @@ from . import queries, rules
 # Этап «дата этапа» для дополнительного фильтра (ТЗ 8.1): поступление — по received_at,
 # остальные — по входу в колонку.
 STAGE_DATE_OPTIONS = (
-    ('received', 'Поступление'), (rules.IN_WORK, 'Взятие в работу'), (rules.INVITED_TRAINING, 'Приглашен на обучение'),
+    ('received', 'Поступление'), (rules.IN_WORK, 'Взятие в работу'), (rules.INVITED_OFFICE, 'Приглашен в офис'),
+    (rules.ONLINE_INTERVIEW, 'Собеседование онлайн'), (rules.INVITED_TRAINING, 'Приглашен на обучение'),
     (rules.ON_TRAINING, 'Вышел на обучение'), (rules.ON_LINE, 'Вышел на линию'), (rules.HIRED, 'Отработал 7 дней'),
     (rules.HIRED_10, rules.HIRED_10_LABEL), (rules.REFUSED, 'Отказ'), (rules.DROPPED, 'Отсев'),
 )
@@ -173,10 +178,25 @@ def _reached(cursor, ids):
     for card_id, moment in cursor.fetchall():
         reached[int(card_id)]['dialed'] = moment
     for card_id, stages in reached.items():
-        moments = [stages[s] for s in (rules.INVITED_OFFICE, rules.INVITED_TRAINING) if s in stages]
+        moments = [stages[s] for s in (rules.INVITED_OFFICE, rules.ONLINE_INTERVIEW, rules.INVITED_TRAINING) if s in stages]
         if moments:
             stages['invited'] = min(moments)
+        # Прошёл офис или собеседование онлайн — от них считается конверсия «Приглашен на обучение».
+        met = [stages[s] for s in (rules.INVITED_OFFICE, rules.ONLINE_INTERVIEW) if s in stages]
+        if met:
+            stages[rules.FUNNEL_INVITED_ANY] = min(met)
     return reached
+
+
+def _interviewed(cursor, ids):
+    """{card_id: рекрутеры, которым засчитано собеседование по этой карточке — в офисе или онлайн}."""
+    held = defaultdict(set)
+    if not ids:
+        return held
+    cursor.execute("SELECT card_id, recruiter_id FROM hiring_interviews WHERE card_id = ANY(%s)", (ids,))
+    for card_id, recruiter_id in cursor.fetchall():
+        held[int(card_id)].add(int(recruiter_id) if recruiter_id else None)
+    return held
 
 
 def _extra_counts(cursor, ids):
@@ -204,9 +224,10 @@ def _extra_counts(cursor, ids):
 class Aggregator:
     """Считает блоки по когорте и запоминает, из каких карточек сложилась каждая цифра."""
 
-    def __init__(self, cards, reached):
+    def __init__(self, cards, reached, interviewed=None):
         self.cards = cards
         self.reached = reached
+        self.interviewed = interviewed or {}
         self.ids = {}
 
     def _remember(self, key, ids):
@@ -221,14 +242,17 @@ class Aggregator:
         rows = []
         base = None
         previous = None
+        counts = {rules.FUNNEL_INVITED_ANY: sum(1 for card in cards if self.hit(card, rules.FUNNEL_INVITED_ANY))}
         for stage in rules.FUNNEL_STAGES:
             ids = [card['id'] for card in cards if self.hit(card, stage)]
             count = self._remember('%s:%s' % (prefix, stage), ids)
+            counts[stage] = count
             if base is None:
                 base = count
+            before = rules.funnel_previous_count(stage, previous, counts)
             rows.append({
                 'stage': stage, 'label': rules.FUNNEL_LABELS[stage], 'count': count,
-                'from_previous': 100.0 if previous is None and count else rules.through_rate(count, previous),
+                'from_previous': 100.0 if previous is None and count else rules.through_rate(count, before),
                 'through': rules.through_rate(count, base), 'key': '%s:%s' % (prefix, stage),
             })
             previous = count
@@ -301,7 +325,8 @@ def dashboard(cursor, filters, *, with_ids=False):
     cards = _cohort(cursor, filters)
     ids = [card['id'] for card in cards]
     reached = _reached(cursor, ids)
-    agg = Aggregator(cards, reached)
+    interviewed = _interviewed(cursor, ids)
+    agg = Aggregator(cards, reached, interviewed)
     touches, returned = _extra_counts(cursor, ids)
 
     cursor.execute("SELECT COUNT(*) FROM hiring_cards c WHERE c.received_at >= %s AND c.received_at < %s"
@@ -319,7 +344,8 @@ def dashboard(cursor, filters, *, with_ids=False):
     # в этом статусе (дозвонились, пригласили или закрыли карточку — уже не здесь).
     no_answer_ids = [card['id'] for card in cards if card['stage'] == rules.IN_WORK and card.get('substage') == 'no_answer']
     agg._remember('total:no_answer', no_answer_ids)
-    # «Не отвечает звонок/чат» (владелец 20.11.2026): кто из когорты сейчас в архиве молчащих — 72 часа без ответа.
+    # «Не отвечает звонок/чат» (владелец 20.11.2026): кто из когорты сейчас в архиве молчащих — без ответа дольше
+    # rules.NO_RESPONSE_HOURS или не пришёл в офис.
     no_response_ids = [card['id'] for card in cards if card['stage'] == rules.NO_RESPONSE]
     agg._remember('total:no_response', no_response_ids)
 
@@ -347,8 +373,8 @@ def dashboard(cursor, filters, *, with_ids=False):
         {'key': 'total:no_answer', 'label': rules.SUBSTAGE_LABELS[rules.IN_WORK]['no_answer'], 'value': len(no_answer_ids),
          'hint': 'из взятых в работу — кто сейчас в этом статусе: не ответил ни на звонок, ни на сообщение в WhatsApp'},
         {'key': 'total:no_response', 'label': rules.STAGE_LABELS[rules.NO_RESPONSE], 'value': len(no_response_ids),
-         'hint': 'из взятых в работу — кто сейчас в этом списке: %d часа без ответа с первой попытки связаться'
-                 % rules.NO_RESPONSE_HOURS},
+         'hint': 'из взятых в работу — кто сейчас в этом списке: %s без ответа с первой попытки связаться или не '
+                 'пришёл в офис' % rules.hours_text(rules.NO_RESPONSE_HOURS)},
         {'key': 'total:on_training', 'label': 'Вышли на обучение', 'value': counts[rules.ON_TRAINING]},
         {'key': 'total:on_line', 'label': 'Вышли на линию', 'value': counts[rules.ON_LINE]},
         {'key': 'total:hired', 'label': 'Отработали 7 дней', 'value': counts[rules.HIRED]},
@@ -366,6 +392,13 @@ def dashboard(cursor, filters, *, with_ids=False):
                 'returned': sum(returned.get(card['id'], 0) for card in members)}
 
     by_recruiter = agg.group_rows(cards, 'recruiter_id', 'recruiter_name', 'rec', extra=recruiter_extra)
+    # «Провели собеседований» — карточки когорты рекрутера с собеседованием (офис или онлайн), засчитанным ему (или без
+    # рекрутера у встречи — встречи до 04.12.2026 у карточек, вернувшихся в пул).
+    for row in by_recruiter:
+        key = 'rec:%s:interviews' % row['id']
+        held = [card['id'] for card in cards if card.get('recruiter_id') == row['id']
+                and (row['id'] in interviewed.get(card['id'], ()) or None in interviewed.get(card['id'], ()))]
+        row['interviews'] = {'count': agg._remember(key, held), 'key': key}
     by_source = agg.group_rows(cards, 'source_id', 'source_name', 'src')
     batches = [card for card in cards if card.get('batch_id')]
     by_batch = agg.group_rows(batches, 'batch_id', 'batch_file', 'batch')
@@ -489,11 +522,13 @@ def export_dashboard(data, title):
             loss_rows.append(['', '%s · %s' % (row['initiator_label'], row['reason']), row['count'], ''])
     sheet('Потери', ['Вид', 'Инициатор · причина', 'Кол-во', 'Доля от взятых, %'], loss_rows, widths=(14, 60, 10, 18))
     stage_headers = [rules.FUNNEL_LABELS[s] for s in rules.FUNNEL_STAGES]
-    sheet('Рекрутеры', ['Рекрутер', 'Взято'] + stage_headers + ['Сквозная, %', 'Отказы', 'Отсев', 'Мотивация', 'Касаний', 'Возвращено в пул'],
+    sheet('Рекрутеры', ['Рекрутер', 'Взято'] + stage_headers + ['Провели собеседований', 'Сквозная, %', 'Отказы', 'Отсев',
+                                                                 'Мотивация', 'Касаний', 'Возвращено в пул'],
           [[row['label'], row['taken']] + [row['stages'][s]['count'] for s in rules.FUNNEL_STAGES]
-           + [row['through'] if row['through'] is not None else '—', row[rules.REFUSED]['count'], row[rules.DROPPED]['count'],
+           + [(row.get('interviews') or {}).get('count', 0),
+              row['through'] if row['through'] is not None else '—', row[rules.REFUSED]['count'], row[rules.DROPPED]['count'],
               row['motivation']['count'], row.get('touches', 0), row.get('returned', 0)] for row in data['by_recruiter']],
-          widths=(28, 8) + (14,) * len(stage_headers) + (12, 10, 10, 12, 10, 16))
+          widths=(28, 8) + (14,) * len(stage_headers) + (14, 12, 10, 10, 12, 10, 16))
     sheet('Источники', ['Источник', 'Взято'] + stage_headers + ['Сквозная, %', 'Отказы', 'Отсев'],
           [[row['label'], row['taken']] + [row['stages'][s]['count'] for s in rules.FUNNEL_STAGES]
            + [row['through'] if row['through'] is not None else '—', row[rules.REFUSED]['count'], row[rules.DROPPED]['count']]

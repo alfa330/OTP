@@ -512,6 +512,7 @@ _CARD_COLUMNS = """
     c.group_id, c.training_date, c.training_started_at, c.line_started_at, c.shifts_done, c.hired_at, c.hired_by, c.hired10_at,
     c.close_initiator, c.close_reason_id, c.close_reason_text, c.close_stage, c.close_day, c.close_comment,
     c.is_closed, c.closed_at, c.repeat_of_card_id, c.reactivations, c.comment, c.created_by, c.created_at, c.updated_at,
+    c.online_at, c.interview_id, c.interview_at, c.interview_result,
     c.employee_user_id, e.name AS employee_name,
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
@@ -579,8 +580,56 @@ def update_card(cursor, card_id, **fields):
                'last_touch_at', 'no_answer_streak', 'office_visit_at', 'group_id', 'training_date', 'training_started_at',
                'line_started_at', 'shifts_done', 'hired_at', 'hired_by', 'close_initiator', 'close_reason_id',
                'close_reason_text', 'close_stage', 'close_day', 'close_comment', 'is_closed', 'closed_at',
-               'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at')
+               'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at',
+               'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result')
     return _update('hiring_cards', card_id, fields, allowed=allowed, cursor=cursor)
+
+
+# ─── Собеседования в офисе и онлайн (схема владельца 04.12.2026) ───────────────
+# Строка — одна состоявшаяся встреча: когда прошла (held_at), за кем засчитана (recruiter_id), итог. Карточка держит
+# ссылку на встречу нынешнего этапа (interview_id); встречи прошлых кругов остаются строками.
+
+def insert_interview(cursor, card_id, kind, planned_at, held_at, recruiter_id, by, by_name, now, result=None,
+                     source='manual'):
+    cursor.execute("""
+        INSERT INTO hiring_interviews (card_id, kind, planned_at, held_at, recruiter_id, by_user_id, by_user_name, result,
+                                       result_at, result_by, source, created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (int(card_id), kind, planned_at, held_at, recruiter_id, by, by_name, result, now if result else None,
+          by if result else None, source, now))
+    return int(cursor.fetchone()[0])
+
+
+def update_interview(cursor, interview_id, result, by, now):
+    cursor.execute("UPDATE hiring_interviews SET result = %s, result_at = %s, result_by = %s WHERE id = %s",
+                   (result, now, by, int(interview_id)))
+
+
+def delete_interview(cursor, interview_id):
+    cursor.execute("DELETE FROM hiring_interviews WHERE id = %s", (int(interview_id),))
+
+
+def card_interviews(cursor, card_id):
+    """Встречи карточки по порядку — для вкладки «История» и строки итога."""
+    cursor.execute("""
+        SELECT i.id, i.kind, i.planned_at, i.held_at, i.recruiter_id, u.name AS recruiter_name, i.by_user_name, i.result,
+               i.result_at
+          FROM hiring_interviews i LEFT JOIN users u ON u.id = i.recruiter_id
+         WHERE i.card_id = %s ORDER BY i.id
+    """, (int(card_id),))
+    return _all(cursor)
+
+
+def due_online(cursor, now, not_before):
+    """Собеседование онлайн, время которого пришло (не раньше not_before — о давно прошедшем не напоминаем), а рекрутер о
+    нём ещё не предупреждён; уже проведённое (итог записан) — не в счёт."""
+    cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
+         WHERE c.stage = 'online_interview' AND NOT c.is_closed AND c.recruiter_id IS NOT NULL
+           AND c.interview_id IS NULL AND c.online_at IS NOT NULL AND c.online_at <= %s AND c.online_at >= %s
+           AND (c.online_notified IS NULL OR c.online_notified < c.online_at)
+         ORDER BY c.online_at LIMIT 200
+    """, (now, not_before))
+    return _all(cursor)
 
 
 def card_set_phone(cursor, card_id, phone, now):
@@ -2037,7 +2086,10 @@ def _board_where(caps, user_id, filters):
 # День карточки на доске (rules.board_day): визит в офис — его дата, обучение — перенесённая дата кандидата или старт
 # группы, другие этапы — NULL.
 _BOARD_DAY = ("CASE c.stage WHEN 'invited_office' THEN c.office_visit_at::date "
+              "WHEN 'online_interview' THEN c.online_at::date "
               "WHEN 'invited_training' THEN COALESCE(c.training_date, g.start_date) END")
+# Время встречи карточки: внутри дня «Приглашен в офис» и «Собеседование онлайн» карточки идут по нему.
+_BOARD_MEETING = "CASE c.stage WHEN 'invited_office' THEN c.office_visit_at WHEN 'online_interview' THEN c.online_at END"
 
 
 def board(cursor, caps, user_id, filters, per_column=60, expand_sources=(), expanded_limit=1000,
@@ -2072,7 +2124,7 @@ def board(cursor, caps, user_id, filters, per_column=60, expand_sources=(), expa
         SELECT * FROM (
             SELECT """ + _CARD_COLUMNS + """, """ + _BOARD_DAY + """ AS board_day,
                    ROW_NUMBER() OVER (PARTITION BY c.stage, CASE WHEN c.stage = 'responses' THEN c.source_id END, """
-                   + _BOARD_DAY + """ ORDER BY CASE WHEN c.stage = 'invited_office' THEN c.office_visit_at END,
+                   + _BOARD_DAY + " ORDER BY " + _BOARD_MEETING + """,
                        CASE WHEN c.stage IN ('contacts', 'responses') THEN c.received_at ELSE c.updated_at END DESC, c.id DESC) AS rn
             """ + _CARD_FROM + " WHERE " + base_where + """
         ) ranked
@@ -2080,7 +2132,7 @@ def board(cursor, caps, user_id, filters, per_column=60, expand_sources=(), expa
                           ELSE %s END
            AND (stage <> 'responses' OR %s OR source_id = ANY(%s::int[]) OR (source_id IS NULL AND %s))
            """ + " ".join(day_opened) + """
-         ORDER BY stage, CASE WHEN stage = 'invited_office' THEN office_visit_at END,
+         ORDER BY stage, CASE stage WHEN 'invited_office' THEN office_visit_at WHEN 'online_interview' THEN online_at END,
                   CASE WHEN stage IN ('contacts', 'responses') THEN received_at ELSE updated_at END DESC, id DESC
     """, base_params + [_ids(expand_sources), int(expanded_limit)] + day_limit_params + [int(per_column),
                         responses_open is None, _ids((responses_open or ((), False))[0]),
@@ -2137,14 +2189,16 @@ def desk_tasks(cursor, user_id, today_start, today_end, filters=None):
     filters — отборы рабочего стола (вакансия, город, источник, этап)."""
     where, params = _filters(filters or {})
     cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
-         WHERE c.recruiter_id = %s AND NOT c.is_closed AND c.stage IN ('in_work', 'invited_office', 'invited_training')
+         WHERE c.recruiter_id = %s AND NOT c.is_closed
+           AND c.stage IN ('in_work', 'invited_office', 'online_interview', 'invited_training')
            AND ((c.next_contact_at >= %s AND c.next_contact_at < %s)
                 OR c.next_contact_at < %s
                 OR (c.stage = 'invited_office' AND c.office_visit_at >= %s AND c.office_visit_at < %s)
+                OR (c.stage = 'online_interview' AND c.online_at >= %s AND c.online_at < %s)
                 OR (c.stage = 'in_work' AND c.substage = 'no_answer' AND c.next_contact_at IS NULL))
     """ + "".join(" AND " + clause for clause in where) + """
-         ORDER BY COALESCE(c.next_contact_at, c.office_visit_at, c.updated_at), c.id
-    """, [int(user_id), today_start, today_end, today_start, today_start, today_end] + params)
+         ORDER BY COALESCE(c.next_contact_at, c.office_visit_at, c.online_at, c.updated_at), c.id
+    """, [int(user_id), today_start, today_end, today_start, today_start, today_end, today_start, today_end] + params)
     return _all(cursor)
 
 
@@ -2167,6 +2221,13 @@ def stage_counts_for_recruiter(cursor, user_id, period_start, period_end, filter
          GROUP BY s.stage
     """, cohort_params)
     reached = {stage: int(count) for stage, count in cursor.fetchall()}
+    # Прошли офис или собеседование онлайн — от них считается конверсия «Приглашен на обучение» (rules.FUNNEL_PREVIOUS).
+    cursor.execute("""
+        WITH cohort AS (""" + cohort_sql + """)
+        SELECT COUNT(DISTINCT s.card_id) FROM hiring_card_stages s JOIN cohort ON cohort.id = s.card_id
+         WHERE s.stage IN ('invited_office', 'online_interview')
+    """, cohort_params)
+    reached[rules.FUNNEL_INVITED_ANY] = int(cursor.fetchone()[0])
     cursor.execute("""
         WITH cohort AS (""" + cohort_sql + """)
         SELECT COUNT(DISTINCT t.card_id) FROM hiring_touches t
@@ -2180,7 +2241,7 @@ def stage_counts_for_recruiter(cursor, user_id, period_start, period_end, filter
 def idle_cards(cursor, deadline):
     """Закреплённые карточки без касаний дольше срока (ТЗ 7.1)."""
     cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
-         WHERE c.recruiter_id IS NOT NULL AND NOT c.is_closed AND c.stage IN ('in_work', 'invited_office')
+         WHERE c.recruiter_id IS NOT NULL AND NOT c.is_closed AND c.stage IN ('in_work', 'invited_office', 'online_interview')
            AND COALESCE(c.last_touch_at, c.taken_at) < %s
          ORDER BY c.id
     """, (deadline,))
@@ -2206,7 +2267,8 @@ def silent_cards(cursor, deadline, card_id=None):
             SELECT w.id, w.round_at, GREATEST(
                 (SELECT MAX(t.at) FROM hiring_touches t
                   WHERE t.card_id = w.id AND t.at >= w.round_at
-                    AND ((t.kind = 'call' AND t.result = 'dial') OR t.kind = 'repeat_response')),
+                    AND ((t.kind = 'call' AND t.result = 'dial') OR t.kind = 'repeat_response'
+                         OR (t.kind = 'system' AND t.result IN ('mark_dial', 'mark_whatsapp')))),
                 (SELECT MAX(m.sent_at) FROM hiring_wa_messages m JOIN hiring_wa_chats ch ON ch.key = m.chat_key
                   WHERE (ch.card_id = w.id OR ch.key = w.phone OR ch.key = w.whatsapp)
                     AND NOT m.from_me AND m.sent_at >= w.round_at)) AS last_answer
@@ -2216,7 +2278,8 @@ def silent_cards(cursor, deadline, card_id=None):
          WHERE (SELECT MIN(t.at) FROM hiring_touches t
                  WHERE t.card_id = a.id AND t.at >= a.round_at
                    AND (a.last_answer IS NULL OR t.at > a.last_answer)
-                   AND ((t.kind = 'call' AND t.result = 'no_answer') OR t.kind = 'whatsapp')) <= %(deadline)s
+                   AND ((t.kind = 'call' AND t.result = 'no_answer') OR t.kind = 'whatsapp'
+                        OR (t.kind = 'system' AND t.result = 'mark_no_answer'))) <= %(deadline)s
          ORDER BY a.id
     """, {'card': int(card_id) if card_id else None, 'deadline': deadline})
     return [int(row[0]) for row in cursor.fetchall()]
@@ -2239,7 +2302,7 @@ def overdue_cards_by_recruiter(cursor, today_start):
     cursor.execute("""
         SELECT c.recruiter_id, COUNT(*) FROM hiring_cards c
          WHERE c.recruiter_id IS NOT NULL AND NOT c.is_closed AND c.next_contact_at < %s
-           AND c.stage IN ('in_work', 'invited_office', 'invited_training')
+           AND c.stage IN ('in_work', 'invited_office', 'online_interview', 'invited_training')
          GROUP BY c.recruiter_id
     """, (today_start,))
     return {int(recruiter_id): int(count) for recruiter_id, count in cursor.fetchall()}
@@ -2250,7 +2313,7 @@ def cards_of_recruiter_open(cursor, recruiter_id):
     кандидата вернул бы её «В работу» человеку без выдачи."""
     cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
          WHERE c.recruiter_id = %s AND NOT c.is_closed
-           AND c.stage IN ('in_work', 'invited_office', 'invited_training', 'no_response')
+           AND c.stage IN ('in_work', 'invited_office', 'online_interview', 'invited_training', 'no_response')
          ORDER BY c.id
     """, (int(recruiter_id),))
     return _all(cursor)

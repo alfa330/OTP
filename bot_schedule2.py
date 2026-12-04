@@ -56243,7 +56243,8 @@ def _hiring_section_open_for(user_id):
 
 
 def _hiring_job(name):
-    """Задача планировщика раздела «Воронка найма» по имени: olx, hh (сторож моста hh.kz), next_contacts, auto_return, overdue."""
+    """Задача планировщика раздела «Воронка найма» по имени: olx, hh (сторож моста hh.kz), next_contacts, online_due,
+    auto_return, overdue."""
     service = _HIRING.get('service')
     if service is None:
         logging.warning("Воронка найма: задача %s пропущена — раздел не подключён", name)
@@ -56258,6 +56259,8 @@ def _hiring_job(name):
             return alert
         if name == 'next_contacts':
             return service.notify_next_contacts()
+        if name == 'online_due':
+            return service.notify_online_due()
         if name == 'auto_return':
             return service.auto_return()
         if name == 'overdue':
@@ -63391,6 +63394,9 @@ if __name__ == '__main__':
         # Мост hh.kz на шлюзе замолчал или потерял вход в кабинет — тревога руководителям.
         ('hh', CronTrigger(minute='4,9,14,19,24,29,34,39,44,49,54,59', timezone=ZoneInfo('Asia/Almaty'))),
         ('next_contacts', CronTrigger(minute='1,11,21,31,41,51', timezone=ZoneInfo('Asia/Almaty'))),
+        # Собеседование онлайн: в назначенное время — колокол закреплённому рекрутеру (схема владельца 04.12.2026); раз в
+        # минуту — один короткий запрос по индексу времени.
+        ('online_due', CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty'))),
         ('auto_return', CronTrigger(hour=3, minute=20, timezone=ZoneInfo('Asia/Almaty'))),
         ('overdue', CronTrigger(hour=9, minute=5, timezone=ZoneInfo('Asia/Almaty'))),
         # Добор звонков линий рекрутеров из истории Binotel — вебхук мог не дойти (перезапуск).
@@ -63399,7 +63405,8 @@ if __name__ == '__main__':
         ('shifts_sync', CronTrigger(minute='12,42', timezone=ZoneInfo('Asia/Almaty'))),
         # Номер WhatsApp найма: сервис на шлюзе замолчал или телефон давно не в сети — тревога.
         ('wa_watchdog', CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty'))),
-        # «Не отвечает звонок/чат»: 72 часа с первой попытки связаться без ответа — из «В работе» в архив молчащих.
+        # «Не отвечает звонок/чат»: 48 часов (hiring/rules.NO_RESPONSE_HOURS) с первой попытки связаться без ответа —
+        # из «В работе» в архив молчащих.
         ('no_response', CronTrigger(minute='3,13,23,33,43,53', timezone=ZoneInfo('Asia/Almaty'))),
         # HR-процесс: незакрытые FTE прошлого месяца — в задачу следующего (ФТ-7); идемпотентно, поэтому каждую
         # ночь, а не раз в месяц: пропущенный запуск догонится следующей ночью.
