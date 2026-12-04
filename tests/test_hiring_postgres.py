@@ -2360,6 +2360,49 @@ def test_reschedule_office_visit_and_training_with_a_reason(world):
     assert (released['stage'], released['group_id'], released['training_date']) == ('responses', None, None)
 
 
+# ─── Стажёр: ФИО и дата рождения при переводе на обучение (владелец 04.12.2026) ───
+
+def test_training_move_records_trainee_name_and_birth_date(world):
+    """«В момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего выбирается группа»:
+    перевод без них отказывает раньше группы, с ними — пишет ФИО и дату в карточку. У стажёра их можно исправить, но не
+    стереть; до обучения дата рождения необязательна."""
+    service = world['service']
+    me = ctx_of(world, REC1)
+    group_id = world['group_id']
+    card = ready_for_training(world, REC1, '8 705 830 00 01', full_name='Асель')
+    for payload, code in (({'group_id': group_id}, 'HIRING_NEED_TRAINEE_NAME'),
+                          ({'group_id': group_id, 'full_name': 'Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_TRAINEE_NAME'),
+                          ({'group_id': group_id, 'full_name': 'Ахметова Асель'}, 'HIRING_NEED_BIRTH_DATE'),
+                          ({'group_id': group_id, 'full_name': 'Ахметова Асель', 'birth_date': '2020-01-01'}, 'HIRING_BAD_BIRTH_DATE'),
+                          ({'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_GROUP')):
+        with pytest.raises(HiringError) as caught:
+            service.move(me, card['id'], 'invited_training', payload)
+        assert caught.value.code == code and caught.value.status == 409, payload
+    with world['db']._get_cursor() as cur:
+        untouched = queries.get_card(cur, card['id'])
+    assert (untouched['stage'], untouched['full_name'], untouched['birth_date']) == ('online_interview', 'Асель', None)
+    moved = service.move(me, card['id'], 'invited_training', trainee(group_id, '  Ахметова   Асель Сериковна ', '2001-03-12'))
+    assert (moved['stage'], moved['full_name'], moved['birth_date']) == (
+        'invited_training', 'Ахметова Асель Сериковна', date(2001, 3, 12))
+    # Правка: ФИО и дату стажёра исправляют; стереть дату или урезать ФИО до ника — нельзя.
+    fixed = service.edit_card(me, card['id'], {'birth_date': '1999-07-15', 'full_name': 'Ахметова Асель'})
+    assert (fixed['birth_date'], fixed['full_name']) == (date(1999, 7, 15), 'Ахметова Асель')
+    for payload, code in (({'birth_date': None}, 'HIRING_BAD_BIRTH_DATE'), ({'birth_date': ''}, 'HIRING_BAD_BIRTH_DATE'),
+                          ({'birth_date': 'вчера'}, 'HIRING_BAD_BIRTH_DATE'), ({'birth_date': '2020-01-01'}, 'HIRING_BAD_BIRTH_DATE'),
+                          ({'full_name': 'Асель'}, 'HIRING_NEED_TRAINEE_NAME')):
+        with pytest.raises(HiringError) as caught:
+            service.edit_card(me, card['id'], payload)
+        assert caught.value.code == code, payload
+    # До обучения дата рождения необязательна: её можно записать заранее и стереть, имя — любым.
+    early = take_and_touch(world, REC1, '8 705 830 00 02', full_name='Ранняя')
+    assert service.edit_card(me, early['id'], {'birth_date': '2000-01-31'})['birth_date'] == date(2000, 1, 31)
+    assert service.edit_card(me, early['id'], {'birth_date': None})['birth_date'] is None
+    assert service.edit_card(me, early['id'], {'full_name': 'Ник'})['full_name'] == 'Ник'
+    with pytest.raises(HiringError) as caught:
+        service.edit_card(me, early['id'], {'birth_date': '2020-01-01'})
+    assert caught.value.code == 'HIRING_BAD_BIRTH_DATE'
+
+
 # ─── Цепочка кнопок: собеседование онлайн, «Не пришел», напоминание (схема владельца 04.12.2026) ───
 
 def test_online_interview_time_result_and_reminder(world):

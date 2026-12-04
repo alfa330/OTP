@@ -2436,7 +2436,7 @@ class HiringService:
                                           self._wa_contact_since(cursor, card), whatsapp.AUTO_REPLY_GAP):
                     checked = dict(card, substage='whatsapp')
             try:
-                rule = rules.check_transition(checked, target, kinds, payload=payload)
+                rule = rules.check_transition(checked, target, kinds, payload=payload, today=now.date())
             except rules.TransitionError as exc:
                 raise HiringError(exc.code, exc.message, 403 if exc.code == 'HIRING_FORBIDDEN' else 409)
             fields = {'stage': target, 'substage': None, 'updated_at': now}

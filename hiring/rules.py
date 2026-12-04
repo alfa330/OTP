@@ -402,9 +402,10 @@ def actor_kinds(ctx_caps, card, ctx_user_id, trainer_group_ids=()):
     return kinds
 
 
-def check_transition(card, target, kinds, *, payload):
+def check_transition(card, target, kinds, *, payload, today=None):
     """Проверить переход карточки в target. Возвращает описание перехода или бросает
-    TransitionError. payload — что пришло с переходом (office_visit_at, group_id, refusal…)."""
+    TransitionError. payload — что пришло с переходом (office_visit_at, group_id, refusal…); today — день, на который
+    считается возраст стажёра (по умолчанию сегодня в Алматы)."""
     source = card.get('stage')
     rule = TRANSITIONS.get((source, target))
     if rule is None:
@@ -424,7 +425,7 @@ def check_transition(card, target, kinds, *, payload):
         raise TransitionError('HIRING_NEED_RESULT', 'Сначала запишите итог %s' % (
             'собеседования онлайн' if source == ONLINE_INTERVIEW else 'собеседования'))
     for need in rule.get('needs', ()):
-        _check_need(need, payload)
+        _check_need(need, payload, today)
     return rule
 
 
@@ -438,12 +439,12 @@ def _who_message(who):
     return 'Этот переход делает ' + ' или '.join(_WHO_LABELS[w] for w in who)
 
 
-def _check_need(need, payload):
+def _check_need(need, payload, today=None):
     payload = payload or {}
     if need == 'office' and not payload.get('office_visit_at'):
         raise TransitionError('HIRING_NEED_OFFICE_DATE', 'Укажите дату и время собеседования в офисе')
     if need == 'trainee':
-        trainee_fields(payload, now_almaty().date())
+        trainee_fields(payload, today or now_almaty().date())
     if need == 'group' and not payload.get('group_id'):
         raise TransitionError('HIRING_NEED_GROUP', 'Укажите группу на обучение')
     if need == 'refusal':
