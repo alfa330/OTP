@@ -142,7 +142,7 @@ test('opening copies styles and theme before exposing the window, and returning 
         const view = h.render();
         assert.equal(view.pipWindow, h.target);
         assert.equal(view.opening, false);
-        assert.equal(h.target.document.title, 'Вложения — Чаты ОП');
+        assert.equal(h.target.document.title, 'Вложения — Архивные чаты');
         assert.equal(h.target.document.head.children[0].href, 'https://example.invalid/assets/app.css');
         assert.equal(h.target.document.documentElement.getAttribute('data-otp-theme'), 'dark');
         assert.equal(h.target.document.body.className, 'font-sans');

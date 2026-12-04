@@ -521,3 +521,16 @@ test('чистка текста: NEL, BOM и одиночная половинк
     assert.equal(cleanText('Чаты 😀', 40), 'Чаты 😀');
     assert.equal(cleanText(`А${String.fromCharCode(0xa0, 0xa0)}Б`, 40), 'А Б');
 });
+
+test('переименованный раздел остаётся в своей папке: старый ключ читается под новым именем', () => {
+    const layout = normalizeLayout({
+        v: 1,
+        blocks: [['Задачи', 'folder:fa1'], ['Чаты ОП']],
+        folders: { fa1: { name: 'Чаты', items: ['Чаты ОП', 'Вики'] } },
+    });
+    assert.deepEqual(layout.folders.fa1.items, ['Архивные чаты', 'Вики']);
+    // Второй старый ключ — дубль нового и отбрасывается, как любой дубль.
+    assert.deepEqual(layout.blocks, [['Задачи', 'folder:fa1']]);
+    assert.deepEqual(normalizeLayout({ v: 1, blocks: [['Чаты ОП', 'Задачи']], folders: {} }).blocks,
+        [['Архивные чаты', 'Задачи']]);
+});

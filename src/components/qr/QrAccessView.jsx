@@ -875,7 +875,7 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '' 
                 open={sheetOpen}
                 onClose={closeSheet}
                 title={granted ? 'Доступ открыт' : (failure ? 'Код не принят' : 'Открыть доступ?')}
-                subtitle={granted || failure ? '' : (chatCandidate ? 'Чаты ОП' : 'Подтверждение по QR')}
+                subtitle={granted || failure ? '' : (chatCandidate ? 'Архивные чаты' : 'Подтверждение по QR')}
                 maxWidth="max-w-sm"
                 footer={granted ? (
                     <button type="button" onClick={scanAgain} className={`${iosBtnPrimary} w-full`}>
@@ -976,7 +976,7 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '' 
                                     : <ShieldCheck size={17} className="mt-0.5 shrink-0 text-blue-600" />}
                                 <p className="text-[13px] leading-relaxed text-slate-600">
                                     {chatCandidate
-                                        ? 'Откроется обработка чатов в разделе «Чаты ОП»: сотрудник сможет '
+                                        ? 'Откроется обработка чатов в разделе «Архивные чаты»: сотрудник сможет '
                                             + 'отвечать клиентам из портала.'
                                         : 'Откроются «Обращения», «Вики» и «Посылки», а в оценках — полный номер '
                                             + 'и записи разговоров.'}

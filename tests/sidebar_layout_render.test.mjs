@@ -88,7 +88,7 @@ const menu = (activeCode = null) => [
     h(React.Fragment, { key: 'f' }, item('Вики'), item('Задачи', { badge: 3 })),
     item('Курсы', { active: true }),
     h('hr', { key: 'hr2', className: 'border-t border-white-700 my-2 opacity-40' }),
-    item('Чаты ОП', { badge: 12, tone: 'orange' }),
+    item('Архивные чаты', { badge: 12, tone: 'orange' }),
 ];
 
 const quiet = (fn) => {
@@ -121,7 +121,7 @@ const saveFor = (userId, layout, closed = null) => {
 
 test('без личной раскладки меню целиком и в стандартном порядке', () => {
     const html = render(101);
-    assert.deepEqual(rowsOf(html), ['Отметки', 'Учет сотрудников', '—', 'Вики', 'Задачи', 'Курсы', '—', 'Чаты ОП']);
+    assert.deepEqual(rowsOf(html), ['Отметки', 'Учет сотрудников', '—', 'Вики', 'Задачи', 'Курсы', '—', 'Архивные чаты']);
     // Строка остаётся той же строкой меню: своя кнопка, подпись и счётчик.
     assert.match(html, /<li[^>]*data-sb-key="Задачи"[^>]*><button class="w-full text-left hover:bg-blue-700 ">/);
     assert.ok(!html.includes('sb-edit-overlay'), 'вне правки ручек нет');
@@ -129,18 +129,18 @@ test('без личной раскладки меню целиком и в ст�
 
 test('обёртка фильтра отдела раскрывается: спрятанный пункт не рисуется', () => {
     const html = render(102, 'отдел');
-    assert.deepEqual(rowsOf(html), ['Отметки', '—', 'Вики', 'Задачи', 'Курсы', '—', 'Чаты ОП']);
+    assert.deepEqual(rowsOf(html), ['Отметки', '—', 'Вики', 'Задачи', 'Курсы', '—', 'Архивные чаты']);
 });
 
 test('с раскладкой — порядок человека, папка и отступ её разделов', () => {
     saveFor(103, {
         v: 1,
-        blocks: [['Чаты ОП', 'folder:fa1'], ['Учет сотрудников', 'Отметки', 'Курсы']],
+        blocks: [['Архивные чаты', 'folder:fa1'], ['Учет сотрудников', 'Отметки', 'Курсы']],
         folders: { fa1: { name: 'Каждый день', items: ['Вики', 'Задачи'] } },
     });
     const html = render(103);
     assert.deepEqual(rowsOf(html), [
-        'Чаты ОП', 'folder:fa1', '  Вики', '  Задачи', '—', 'Учет сотрудников', 'Отметки', 'Курсы',
+        'Архивные чаты', 'folder:fa1', '  Вики', '  Задачи', '—', 'Учет сотрудников', 'Отметки', 'Курсы',
     ]);
     assert.match(html, /data-sb-kind="folder"[^>]*data-sb-open="1"/);
     assert.match(html, /<span class="sb-folder-name">Каждый день<\/span>/);
@@ -153,7 +153,7 @@ test('свёрнутая папка несёт сумму счётчиков и 
     saveFor(104, {
         v: 1,
         blocks: [['folder:fb2', 'Отметки', 'Учет сотрудников', 'Вики']],
-        folders: { fb2: { name: 'Работа', items: ['Задачи', 'Чаты ОП', 'Курсы'] } },
+        folders: { fb2: { name: 'Работа', items: ['Задачи', 'Архивные чаты', 'Курсы'] } },
     }, { fb2: true });
     const html = render(104);
     const folderRow = /<li[^>]*data-sb-kind="folder"[\s\S]*?<\/li>/.exec(html)[0];

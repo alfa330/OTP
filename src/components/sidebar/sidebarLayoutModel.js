@@ -72,6 +72,16 @@ export const isItemKey = (key) => (
     && cleanText(key, KEY_MAX) === key
 );
 
+/* Раздел переименовали — ключ в сохранённых раскладках прежний. Читаем его под
+   новым именем, иначе раздел выпал бы из своей папки и встал на место по
+   умолчанию; следующее сохранение запишет уже новый ключ. */
+export const RENAMED_KEYS = Object.freeze({
+    'Чаты ОП': 'Архивные чаты', // владелец 04.12.2026: «чаты оп переименуй как архивные чаты»
+});
+const currentKey = (key) => (
+    typeof key === 'string' && Object.prototype.hasOwnProperty.call(RENAMED_KEYS, key) ? RENAMED_KEYS[key] : key
+);
+
 export const emptyLayout = () => ({ v: LAYOUT_VERSION, blocks: [], folders: {} });
 
 export const cloneLayout = (layout) => ({
@@ -97,8 +107,9 @@ export const normalizeLayout = (raw) => {
     for (const rawBlock of raw.blocks.slice(0, MAX_BLOCKS)) {
         if (!Array.isArray(rawBlock)) continue;
         const block = [];
-        for (const entry of rawBlock) {
+        for (const rawEntry of rawBlock) {
             if (total >= MAX_ENTRIES) break;
+            const entry = currentKey(rawEntry);
             if (isFolderRef(entry)) {
                 const id = folderIdOf(entry);
                 const folder = Object.prototype.hasOwnProperty.call(rawFolders, id) ? rawFolders[id] : null;
@@ -106,8 +117,9 @@ export const normalizeLayout = (raw) => {
                 if (Object.keys(folders).length >= MAX_FOLDERS) continue;
                 const items = [];
                 total += 1;
-                for (const key of Array.isArray(folder.items) ? folder.items : []) {
+                for (const rawKey of Array.isArray(folder.items) ? folder.items : []) {
                     if (total >= MAX_ENTRIES) break;
+                    const key = currentKey(rawKey);
                     if (!isItemKey(key) || seen.has(key)) continue;
                     seen.add(key);
                     items.push(key);

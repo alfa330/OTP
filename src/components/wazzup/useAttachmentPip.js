@@ -89,7 +89,7 @@ export default function useAttachmentPip({ onReturn, onClosed } = {}) {
                 closeWindow(target);
                 return null;
             }
-            target.document.title = 'Вложения — Чаты ОП';
+            target.document.title = 'Вложения — Архивные чаты';
             session = { window: target, themeObserver: null, stopStyles: mirrorDocumentStyles(target), onPageHide: null };
             mirrorDocumentChrome(target);
             Object.assign(target.document.body.style, { margin: '0', height: '100vh', overflow: 'hidden' });

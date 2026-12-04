@@ -434,7 +434,7 @@ const API_BASE_URL = import.meta.env?.VITE_API_BASE_URL || 'https://api.icorehub
 if (CHATS_EMBED) {
     axios.interceptors.request.use((config) => {
         if (!isEmbedApiAllowed(config?.url, API_BASE_URL)) {
-            throw new axios.CanceledError('В окне CRM открыты только «Чаты ОП»');
+            throw new axios.CanceledError('В окне CRM открыты только «Архивные чаты»');
         }
         return config;
     });
@@ -56823,7 +56823,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             </span>
                         )}
                         <span className="sidebar-text inline-flex items-center gap-2">
-                            <span>Чаты ОП</span>
+                            <span>Архивные чаты</span>
                             {wazzupWaitingCount > 0 && (
                                 <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-orange-500 text-white text-[10px] font-semibold leading-none">
                                     {waitingBadgeLabel(wazzupWaitingCount)}
@@ -59845,7 +59845,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             </Suspense>
                         ) : (
                             <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[14px] text-slate-600">
-                                <p>Этой учётке «Чаты ОП» не открыты.</p>
+                                <p>Этой учётке «Архивные чаты» не открыты.</p>
                                 <button type="button" onClick={handleLogout}
                                     className="rounded-xl px-3 py-2 text-[13px] font-medium text-slate-500 transition hover:bg-slate-100">
                                     Выйти из учётки

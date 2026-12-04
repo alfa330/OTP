@@ -291,7 +291,7 @@ class NameSuggestionTests(unittest.TestCase):
 
 
 class SectionRenameTests(unittest.TestCase):
-    """Раздел называется «Чаты ОП» — и в сайдбаре, и в шапке самого раздела."""
+    """Раздел называется «Архивные чаты» (до 04.12.2026 — «Чаты ОП») — и в сайдбаре, и в шапке самого раздела."""
 
     def test_sidebar_item_renamed_in_every_branch(self):
         app = APP_PATH.read_text(encoding="utf-8-sig")
@@ -300,14 +300,16 @@ class SectionRenameTests(unittest.TestCase):
         # С 18.10.2026 подпись (со счётчиком ждущих) рисует один помощник.
         helper = app[app.index("const renderWazzupChatsSidebarInner = "):
                      app.index("const renderEventsSidebarItemInner = ")]
-        self.assertEqual(helper.count("<span>Чаты ОП</span>"), 1)
+        self.assertEqual(helper.count("<span>Архивные чаты</span>"), 1)
         self.assertEqual(app.count("{renderWazzupChatsSidebarInner()}"), 3)
         self.assertEqual(app.count("handleSidebarViewNavigation(e, 'wazzup_chats')"), 3)
         self.assertNotIn("Чаты Верификаторов", app)
+        self.assertNotIn("<span>Чаты ОП</span>", app)
 
     def test_view_header_renamed(self):
         view = VIEW_PATH.read_text(encoding="utf-8-sig")
-        self.assertIn(">Чаты ОП</h2>", view)
+        self.assertIn(">Архивные чаты</h2>", view)
+        self.assertNotIn(">Чаты ОП</h2>", view)
         self.assertNotIn("Чаты Верификаторов", view)
 
 

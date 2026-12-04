@@ -29,7 +29,7 @@ export default function ShiftStartScreen({ onStartIntent }) {
                 <div className="grid h-[72px] w-[72px] place-items-center rounded-[22px] bg-gradient-to-b from-blue-500 to-blue-600 text-white shadow-[0_10px_28px_rgba(37,99,235,0.32)]">
                     <MessagesSquare size={32} strokeWidth={1.8} />
                 </div>
-                <h2 className="mt-5 text-[22px] font-semibold tracking-tight text-slate-900">Чаты ОП</h2>
+                <h2 className="mt-5 text-[22px] font-semibold tracking-tight text-slate-900">Архивные чаты</h2>
                 <p className="mt-1.5 text-[14px] text-slate-500">
                     {note || 'Смена не начата'}
                 </p>

@@ -1992,7 +1992,7 @@ function ChatsWorkspace(props) {
                       ...(themed ? chatThemeStyle(chatTheme.applied) : {}) }}>
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3 sm:pl-11 sm:pr-6">
                 <div>
-                    <h2 className="text-lg font-semibold tracking-tight text-slate-900">Чаты ОП</h2>
+                    <h2 className="text-lg font-semibold tracking-tight text-slate-900">Архивные чаты</h2>
                     {!operator && (
                         <p className="text-xs text-slate-500">
                             {showArchive ? 'Архив переписки Chat2Desk — только просмотр'

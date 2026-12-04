@@ -383,7 +383,7 @@ export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = 
                          <span className="text-[12px] text-slate-500">
                              {repliesStatuses(snapshot)
                                  ? `онлайн — ответил клиенту за ${snapshot?.presence_minutes ?? 15} мин, счётчики — переписка за день`
-                                 : 'статусы — смена в «Чатах ОП», счётчики — переписка за день'}
+                                 : 'статусы — смена в «Архивных чатах», счётчики — переписка за день'}
                          </span>
                      )}>
                 <VerifiersTable snapshot={snapshot} firstTarget={firstTarget} innerTarget={innerTarget}
