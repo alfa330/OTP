@@ -6,6 +6,7 @@ import {
 import CustomSelect from '../ui/CustomSelect';
 import useStableCallback from '../wiki/useStableCallback';
 import { TEZ_STATUS_STYLE } from '../monitoring/tezWallboardShared';
+import ResetListButton from './ResetListButton';
 import {
     OFFERS_MAX, OFFER_DESCRIPTION_MAX, OFFER_TITLE_MAX, WA_PARAM_MAX, WA_SUBSTITUTIONS, WA_TEMPLATES_MAX,
     formatFileSize, liveStatusMeta, mediaFileProblem, offersSnapshot, previewTemplate, serializeOffers,
@@ -67,8 +68,9 @@ export const LiveStatusChip = ({ status }) => {
  * Цвет: зелёный — цель (вышли на линию), янтарный — просрочки постобработки,
  * красный — отказы АТС; прочие числа нейтральны.
  */
-/* activation — «Активация водителей» (26.11.2026): успешка — добрал поездки, ещё переводы на Sapar. */
-export const TezOperatorRow = ({ row, activation = false }) => {
+/* activation — «Активация водителей» (26.11.2026): успешка — добрал поездки, ещё переводы на Sapar.
+   onReset — «Сбросить список» (04.12.2026): кнопка с числом водителей на руках (row.in_hand), только когда они есть. */
+export const TezOperatorRow = ({ row, activation = false, onReset = null, resetBusy = false, resetDisabled = false }) => {
     const progress = row.issued ? Math.min(100, Math.round((row.done / row.issued) * 100)) : 0;
     const answered = pct(row.answered, row.attempts);
     const hasAuto = row.auto_attempts !== undefined && row.auto_attempts !== null;
@@ -145,6 +147,9 @@ export const TezOperatorRow = ({ row, activation = false }) => {
                     </IosBadge>
                 )}
             </div>
+            {onReset && row.in_hand > 0 && (
+                <ResetListButton count={row.in_hand} busy={resetBusy} disabled={resetDisabled} onClick={() => onReset(row)} />
+            )}
         </div>
     );
 };

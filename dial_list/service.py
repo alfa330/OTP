@@ -3286,20 +3286,23 @@ class DialListService:
 
     # Строки оператора в базе отдела, который он покидает: выданы, звонок по ним не идёт. Как у строки без обработки
     # (release_idle_rows): без звонков — удаляется (будто не выдавали), со звонками — закрывается без результата.
+    # База месяца (второй и третий параметры) — только у «Сбросить список» удалённого КЦ (_dial_base); NULL — все.
     _OPERATOR_ROWS_SQL = """
         SELECT a.id, a.portion_id,
                EXISTS (SELECT 1 FROM dial_list_attempts tt WHERE tt.assignment_id = a.id) AS tried
         FROM dial_list_assignments a
         JOIN dial_list_leads l ON l.id = a.lead_id
         WHERE a.operator_id = %s AND a.state = 'issued' AND l.department_id = %s
+          AND (%s::date IS NULL OR l.period = %s::date)
           AND NOT EXISTS (SELECT 1 FROM dial_list_attempts t WHERE t.assignment_id = a.id AND t.state IN %s)
         FOR UPDATE OF a SKIP LOCKED
     """
 
-    def _release_operator_rows(self, cur, user_id, department_id):
-        """Водители, выданные оператору в обзвоне отдела department_id, — снова в общем списке (смена режима).
-        Возвращает, сколько строк вернули."""
-        cur.execute(self._OPERATOR_ROWS_SQL, (int(user_id), int(department_id), IN_FLIGHT_STATES))
+    def _release_operator_rows(self, cur, user_id, department_id, period=None):
+        """Водители, выданные оператору в обзвоне отдела department_id, — снова в общем списке (смена режима,
+        «Сбросить список»). period — только водители этой базы месяца; None — всех баз. Возвращает, сколько строк
+        вернули."""
+        cur.execute(self._OPERATOR_ROWS_SQL, (int(user_id), int(department_id), period, period, IN_FLIGHT_STATES))
         rows = cur.fetchall()
         if not rows:
             return 0
@@ -3382,6 +3385,92 @@ class DialListService:
                      ", ".join(str(u) for u in changed), len(skipped), released, changed_by)
         return {"mode": mode, "changed": len(changed), "skipped": skipped, "released_rows": released,
                 "line_modes": self.line_modes_block(department_id)}
+
+    # ------------------------------------------------------------ «Сбросить список» (04.12.2026)
+    # Владелец, 04.12.2026: «я подключил им декабрь, но список всё ещё ноябрьский… надо добавить возможность сбросить
+    # операторам их текущий список». Текущий список — водители отдела, выданные оператору и ещё не обработанные, — те,
+    # что телефон показывает (_dial_base): у автообзвона (Тез, «Активация») это строки всех баз — выданное до смены
+    # месяца с экрана само не уходит; у удалённого КЦ — только обзваниваемой базы: строки прежних телефон и так не
+    # показывает, а их историю сброс не трогает. Выданное до отметки файлов «в работу» тоже идёт мимо отметок —
+    # сброс и это возвращает в общий список.
+    _LISTS_HELD_SQL = """
+        SELECT a.operator_id, COALESCE(u.name, ''), COUNT(*)
+        FROM dial_list_assignments a
+        JOIN dial_list_leads l ON l.id = a.lead_id
+        LEFT JOIN users u ON u.id = a.operator_id
+        WHERE a.state = 'issued' AND l.department_id = %s AND (%s::date IS NULL OR l.period = %s::date)
+        GROUP BY a.operator_id, u.name
+        ORDER BY COUNT(*) DESC, u.name
+    """
+
+    def operator_lists(self, department_id):
+        """У кого из операторов сколько водителей отдела на руках сейчас (_LISTS_HELD_SQL): {operators:
+        [{operator_id, operator_name, in_hand}], in_hand — всего}. Для «Сбросить список» во вкладке «Операторы»."""
+        base = self._dial_base(self.department_settings(department_id))
+        with self.db._get_cursor() as cur:
+            cur.execute(self._LISTS_HELD_SQL, (int(department_id), base, base))
+            rows = cur.fetchall()
+        operators = [{"operator_id": int(r[0]), "operator_name": r[1] or "", "in_hand": int(r[2])} for r in rows]
+        return {"department_id": int(department_id), "operators": operators,
+                "in_hand": sum(o["in_hand"] for o in operators)}
+
+    def reset_operator_lists(self, department_id, user_ids=None, all_operators=False, changed_by=None):
+        """«Сбросить список»: водители отдела department_id, выданные операторам (текущий список — _LISTS_HELD_SQL), —
+        снова в общем списке, как при смене режима линии (_release_operator_rows): не звонили — строка удаляется (будто
+        не выдавали), звонили — закрывается без результата; строка, звонок по которой идёт, остаётся у оператора — её
+        закроет звонок. Пачка, где обрабатывать больше нечего, закрывается: следующее «Ещё» или автоцикл дают новую — по
+        тому, что обзванивается сейчас (месяц, файлы «в работу»). Свои сроки оператора (перезвон, дожим) не трогаем:
+        они живут в строке водителя, а не в выдаче.
+
+        user_ids — кому; all_operators — всем, у кого водители отдела на руках. Каждый оператор — своей транзакцией
+        под его замком (_lock_operator: тот же, что у «Ещё», автоцикла и «Позвонить»). Возвращает {released_rows,
+        kept_rows, operators: [{user_id, name, released, kept}]}: kept — остались у оператора (идёт звонок)."""
+        department_id = int(department_id)
+        base = self._dial_base(self.department_settings(department_id))
+        if all_operators:
+            with self.db._get_cursor() as cur:
+                cur.execute(self._LISTS_HELD_SQL, (department_id, base, base))
+                wanted = [int(r[0]) for r in cur.fetchall()]
+        else:
+            wanted = []
+            for raw in user_ids or []:
+                if isinstance(raw, bool):
+                    raise DialListError("user_ids: числа")
+                try:
+                    uid = int(raw)
+                except (TypeError, ValueError):
+                    raise DialListError("user_ids: числа")
+                if uid not in wanted:
+                    wanted.append(uid)
+            if not wanted:
+                raise DialListError("Укажите, кому сбросить список")
+        result = []
+        for uid in wanted:
+            with self.db._get_cursor() as cur:
+                self._lock_operator(cur, uid)
+                released = self._release_operator_rows(cur, uid, department_id, period=base)
+                cur.execute("""
+                    SELECT COUNT(*) FROM dial_list_assignments a
+                    JOIN dial_list_leads l ON l.id = a.lead_id
+                    WHERE a.operator_id = %s AND a.state = 'issued' AND l.department_id = %s
+                      AND (%s::date IS NULL OR l.period = %s::date)
+                """, (uid, department_id, base, base))
+                kept = int(cur.fetchone()[0])
+            result.append({"user_id": uid, "released": released, "kept": kept})
+        if result:
+            with self.db._get_cursor() as cur:
+                cur.execute("SELECT id, COALESCE(name, '') FROM users WHERE id = ANY(%s)", ([r["user_id"] for r in result],))
+                names = {int(r[0]): r[1] for r in cur.fetchall()}
+            for item in result:
+                item["name"] = names.get(item["user_id"], "")
+        released_rows = sum(r["released"] for r in result)
+        kept_rows = sum(r["kept"] for r in result)
+        log.info("dial_list: отдел %s — руководитель %s сбросил списки%s: строк вернули в общий список %d, осталось у "
+                 "звонка %d (%s)", department_id, changed_by, " всем" if all_operators else "", released_rows,
+                 kept_rows, ", ".join(f"{r['user_id']}: {r['released']}" + (f"+{r['kept']}" if r["kept"] else "")
+                                      for r in result) or "сбрасывать нечего")
+        return {"department_id": department_id, "released_rows": released_rows, "kept_rows": kept_rows,
+                "operators": result}
 
     # ------------------------------------------------------------ настройки
     def department_settings(self, department_id):

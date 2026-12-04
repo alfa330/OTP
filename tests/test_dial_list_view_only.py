@@ -181,6 +181,7 @@ class ViewOnlyRoutesTests(_WithViewers):
             ('put', f'/api/dial_list/departments/{LINE_DEPARTMENT}/leads/pin', {"operator_id": None, "lead_ids": []}),
             ('post', f'/api/dial_list/departments/{LINE_DEPARTMENT}/script/ai', {"mode": "generate"}),
             ('post', f'/api/dial_list/departments/{LINE_DEPARTMENT}/repair/cut-calls', {"apply": True}),
+            ('post', f'/api/dial_list/departments/{LINE_DEPARTMENT}/operators/lists/reset', {"all": True}),
         ]
         for method, url, payload in writes:
             response = getattr(client, method)(url, json=payload)

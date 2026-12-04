@@ -1063,6 +1063,30 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         return jsonify({"status": "success", **svc.release_line(
             department_id, user_id, changed_by=requester_id, seat_anyone=_seats_anyone())}), 200
 
+    @bp.route('/api/dial_list/departments/<int:department_id>/operators/lists', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_lists(department_id):
+        """У кого из операторов сколько водителей отдела на руках сейчас — для «Сбросить список» (04.12.2026)."""
+        _manager(department_id)
+        return jsonify({"status": "success", **svc.operator_lists(department_id)}), 200
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/operators/lists/reset', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def operator_lists_reset(department_id):
+        """«Сбросить список» (владелец, 04.12.2026: «надо добавить возможность сбросить операторам их текущий список»):
+        {user_ids: [..]} или {all: true} — водители отдела, выданные операторам, снова в общем списке; строка, звонок по
+        которой идёт, остаётся у оператора."""
+        requester_id, _scope = _manager(department_id)
+        payload = request.get_json(silent=True) or {}
+        user_ids = payload.get('user_ids')
+        if user_ids is not None and not isinstance(user_ids, list):
+            raise DialListError("user_ids: список")
+        return jsonify({"status": "success", **svc.reset_operator_lists(
+            department_id, user_ids=user_ids, all_operators=payload.get('all') is True,
+            changed_by=requester_id)}), 200
+
     def _activation_upload(department_id, requester_id, file_name, file_ext, raw_bytes, period):
         """База «Активации водителей» (26.11.2026, activation.parse_activation_file): выгрузка «Новички по
         поездкам с ЭДО» — ID водителя, ФИО, телефон, ИИН, диспетчерская, поездки и провайдер ЭДО. Водители, у

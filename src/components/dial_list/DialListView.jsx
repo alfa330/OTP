@@ -13,6 +13,8 @@ import DialListCallsExport from './DialListCallsExport';
 import { ACTIVATION_CALLS_TITLE } from './callsExport';
 import DialListInformerPanel from './DialListInformerPanel';
 import { focusSubtitleNote, focusWaitingText } from './batchFocus';
+import { heldSummary, resetAllConfirm, resetOneConfirm, resetResultText, withHeldLists } from './operatorLists';
+import ResetListButton from './ResetListButton';
 import { monthLabel } from './dialListPeriods';
 import { sameSectionTitle } from './linePicker';
 import TezAutodialAnalytics from './TezAutodialAnalytics';
@@ -124,8 +126,9 @@ const initials = (name) => String(name || '')
 // отдела другое (sameSectionTitle): иначе в одной строке дважды стояло бы «Удаленный КЦ».
 const SECTION_TITLE = 'Удаленный КЦ';
 
-/* Строка оператора: имя, полоса «обработано из выданных», цифры справа. */
-const OperatorRow = ({ row, showDepartment }) => {
+/* Строка оператора: имя, полоса «обработано из выданных», цифры справа. onReset — «Сбросить список» (04.12.2026):
+   кнопка с числом водителей на руках (row.in_hand), только когда они есть. */
+const OperatorRow = ({ row, showDepartment, onReset = null, resetBusy = false, resetDisabled = false }) => {
     const progress = row.issued ? Math.min(100, Math.round((row.done / row.issued) * 100)) : 0;
     const answered = pct(row.answered, row.attempts);
     // Конверсия (SZOV-3, п. 3) — успешки ÷ засчитанные дозвоны: короткие и повторные звонки не в счёт.
@@ -177,6 +180,9 @@ const OperatorRow = ({ row, showDepartment }) => {
                     </IosBadge>
                 )}
             </div>
+            {onReset && row.in_hand > 0 && (
+                <ResetListButton count={row.in_hand} busy={resetBusy} disabled={resetDisabled} onClick={() => onReset(row)} />
+            )}
         </div>
     );
 };
@@ -347,6 +353,51 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     // это автообзвон.
     const autoDial = !!dept.settings?.auto_dial;
     const isToday = date === todayIso();
+
+    // «Сбросить список» (владелец, 04.12.2026: «я подключил им декабрь, но список всё ещё ноябрьский… надо добавить
+    // возможность сбросить операторам их текущий список»): у кого сколько водителей на руках сейчас — только за
+    // сегодня и с правом правки; сброс — одному (кнопка у строки) или всем (в шапке вкладки).
+    const canReset = canEdit && isToday && !reportsOnly && !!departmentId;
+    const [held, setHeld] = useState(null);
+    const [resetBusy, setResetBusy] = useState(null); // null | 'all' | id оператора
+    const heldSeq = useRef(0);
+    const loadHeld = useCallback(async () => {
+        const my = ++heldSeq.current;
+        if (!canReset) { setHeld(null); return; }
+        try {
+            const resp = await fetch(`${apiBaseUrl}/api/dial_list/departments/${departmentId}/operators/lists`, { credentials: 'include', headers: authHeaders() });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
+            if (my === heldSeq.current) setHeld(data);
+        } catch {
+            // Не прочитали — сводка как была, без кнопок сброса: ошибка здесь не повод прятать сводку.
+            if (my === heldSeq.current) setHeld(null);
+        }
+    }, [apiBaseUrl, authHeaders, canReset, departmentId]);
+    useEffect(() => { loadHeld(); }, [loadHeld]);
+    const refreshOperators = () => { loadOverview(); loadHeld(); };
+    const viewRows = useMemo(() => withHeldLists(sortedRows, held, { today: canReset }), [sortedRows, held, canReset]);
+    const heldNow = heldSummary(held);
+    const resetLists = async (target) => {
+        if (resetBusy || !departmentId) return;
+        const all = target === 'all';
+        if (!window.confirm(all ? resetAllConfirm(held) : resetOneConfirm(target))) return;
+        setResetBusy(all ? 'all' : String(target.operator_id));
+        try {
+            const resp = await fetch(`${apiBaseUrl}/api/dial_list/departments/${departmentId}/operators/lists/reset`, {
+                method: 'POST', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify(all ? { all: true } : { user_ids: [target.operator_id] }),
+            });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data?.error || `HTTP ${resp.status}`);
+            showToast?.(resetResultText(data, { all }), 'success');
+        } catch (e) {
+            showToast?.(e.message || 'Не удалось сбросить список', 'error');
+        } finally {
+            setResetBusy(null);
+            refreshOperators();
+        }
+    };
 
     const focusNote = focusSubtitleNote(dept.summary);
     const counts = selected
@@ -520,13 +571,25 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             <div className="flex items-center justify-between gap-3 px-1">
                                 <div className={iosGroupLabel}>По операторам</div>
                                 <div className="flex items-center gap-2">
+                                    {canReset && heldNow.drivers > 0 && (
+                                        <button
+                                            type="button"
+                                            onClick={() => resetLists('all')}
+                                            disabled={!!resetBusy}
+                                            className={`${iosBtnSecondary} py-1.5`}
+                                            title={`На руках у операторов ${heldNow.drivers} — сбросить списки всем`}
+                                        >
+                                            <FaIcon className={resetBusy === 'all' ? 'fas fa-spinner fa-spin' : 'fas fa-rotate-left'} />
+                                            <span className="hidden sm:inline">Сбросить списки</span>
+                                        </button>
+                                    )}
                                     <IosDatePicker
                                         value={date}
                                         max={todayIso()}
                                         onChange={(iso) => setDate(iso || todayIso())}
                                         placeholder="Дата"
                                     />
-                                    <button type="button" onClick={loadOverview} disabled={loading} className={`${iosBtnSecondary} py-1.5`}>
+                                    <button type="button" onClick={refreshOperators} disabled={loading} className={`${iosBtnSecondary} py-1.5`}>
                                         <FaIcon className={loading ? 'fas fa-spinner fa-spin' : 'fas fa-rotate'} />
                                     </button>
                                 </div>
@@ -534,7 +597,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             <div className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
                                 {loading && rows.length === 0 ? (
                                     <div className="px-4 py-6 text-center text-[13px] text-slate-500"><FaIcon className="fas fa-spinner fa-spin" /> Загрузка…</div>
-                                ) : sortedRows.length === 0 ? (
+                                ) : viewRows.length === 0 ? (
                                     <div className="px-4 py-8 text-center">
                                         <div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-slate-100 text-slate-400">
                                             <FaIcon className="fas fa-phone-slash" style={{ width: 18, height: 18 }} />
@@ -557,10 +620,16 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                                         : 'Операторы получают порции сами, нажимая «Ещё» в телефоне.'}
                                         </div>
                                     </div>
-                                ) : sortedRows.map((r) => (tez
-                                    ? <TezOperatorRow key={r.operator_id} row={r} activation={activation} />
-                                    : <OperatorRow key={r.operator_id} row={r} showDepartment={false} />
-                                ))}
+                                ) : viewRows.map((r) => {
+                                    const reset = {
+                                        onReset: canReset ? resetLists : null,
+                                        resetBusy: resetBusy === String(r.operator_id),
+                                        resetDisabled: !!resetBusy,
+                                    };
+                                    return tez
+                                        ? <TezOperatorRow key={r.operator_id} row={r} activation={activation} {...reset} />
+                                        : <OperatorRow key={r.operator_id} row={r} showDepartment={false} {...reset} />;
+                                })}
                             </div>
                         </section>
                     )}
