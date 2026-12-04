@@ -18,6 +18,7 @@ bot_schedule2 сам подключает этот модуль, обратны�
     GET  /settings/departments/<id>/people        сотрудники отдела и их отметки (без пар)
     PUT  /settings/departments/<id>               включить отдел в игру или выключить (супер-админ)
     PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
+    PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, до жеребьёвки)
 
 Пожелание не правится: отдельной ручки для этого нет (02.12.2026: «само
 пожелание потом не меняется»).
@@ -151,7 +152,25 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
     @santa_route('/settings/departments/<int:department_id>/people', need='settings')
     def secret_santa_department_people(ctx, season, today, now, department_id):
         with db._get_cursor() as cursor:
-            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id))
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                     today=today))
+
+    # Кому кто попадётся — задаёт глава СЗоВ до дня жеребьёвки (владелец 04.12.2026).
+    # receiver_id: число — подопечный, null — «Случайно». Ответ — учёт отдела заново.
+    @santa_route('/settings/departments/<int:department_id>/presets/<int:giver_id>', methods=('PUT',),
+                 need='settings')
+    def secret_santa_set_preset(ctx, season, today, now, department_id, giver_id):
+        data = _payload()
+        if 'receiver_id' not in data:
+            return _bad('Укажите, кому выпадет имя', 'SANTA_PRESET_INVALID', 400)
+        receiver_id = data.get('receiver_id')
+        if receiver_id is not None and (isinstance(receiver_id, bool) or not isinstance(receiver_id, int)):
+            return _bad('Укажите, кому выпадет имя', 'SANTA_PRESET_INVALID', 400)
+        with db._get_cursor() as cursor:
+            service.set_preset(cursor, ctx, season=season, today=today, department_id=department_id,
+                               giver_id=giver_id, receiver_id=receiver_id)
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                     today=today))
 
     # Подписанные условия сотрудника — контроль игры: супер-админ и глава группы (03.12.2026).
     @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/agreement', need='settings')

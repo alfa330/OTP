@@ -13,6 +13,12 @@
                   «для руководителей нужно подключить админ панель именно с их
                   группой… видеть какой участник кому попался» — СЗоВ, ОП, Тез КЦ).
                   Участникам пары не показываются: для них игра тайная.
+    задаёт пары   глава СЗоВ — до дня жеребьёвки выбирает, кому кто попадётся;
+                  для участника это обычная жеребьёвка (владелец 04.12.2026:
+                  «функционал сделать для руководителя СзоВ»). То же — владелец
+                  портала в тех же отделах («добавь и мне такую возможность»).
+                  Больше заданных пар не видит никто — ни участники, ни остальные
+                  супер-админы.
 
 Наборы разделов «только это» (удалённый КЦ, отделы-проекты, АХО…) раздел не
 прячут: у него свой круг, и выбранный отдел по решению владельца играет весь.
@@ -20,7 +26,7 @@
 section_open_for в routes.py этими же функциями).
 
 Контекст (ctx) — словарь queries.load_context: role, status, department_id,
-department_enabled, headed_department_ids, headed_enabled_ids.
+department_enabled, headed_department_ids, headed_enabled_ids, preset_department_ids.
 """
 
 from parcels.access import normalize_role
@@ -66,6 +72,32 @@ def can_schedule(ctx, department_id):
     if department_id is None:
         return False
     return can_manage(ctx) or int(department_id) in scheduled_department_ids(ctx)
+
+
+# Отделы, где задают пары. Отдел — по коду в «Отделах», глава — по
+# head_user_id, без имён и номеров учёток в коде (как ICORE_PHONE_HEAD_DEPARTMENT_CODES
+# в bot_schedule2.py).
+PRESET_DEPARTMENT_CODES = ('szov',)
+
+# Кроме главы — владелец портала, в тех же отделах (владелец 04.12.2026: «добавь
+# и мне такую возможность»). Учётка — по id, как SECTION_ALLOWED_USER_IDS в
+# payments/access.py.
+PRESET_USER_IDS = (448,)
+
+
+def can_preset(ctx, department_id):
+    """Задавать, кому кто попадётся, в отделе department_id (он в игре и из
+    PRESET_DEPARTMENT_CODES — ctx['preset_department_ids']): его глава и
+    владелец портала, если ему открыт учёт отдела. Остальные супер-админы — нет:
+    функционал сделан для руководителя СЗоВ."""
+    if not ctx or department_id is None:
+        return False
+    department_id = int(department_id)
+    if department_id not in (ctx.get('preset_department_ids') or []):
+        return False
+    if department_id in scheduled_department_ids(ctx):
+        return True
+    return int(ctx.get('user_id') or 0) in PRESET_USER_IDS and can_schedule(ctx, department_id)
 
 
 def can_open_section(ctx):

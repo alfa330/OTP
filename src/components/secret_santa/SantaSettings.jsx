@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, Minus, ShieldCheck } from 'lucide-react';
+import { AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, Minus, Pin, ShieldCheck } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
+import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
 import { IosSegmented, IosToggle } from '../ui/ios';
 import SantaAgreement from './SantaAgreement';
@@ -31,6 +32,14 @@ import {
  *
  * Окно шире, чем было (владелец 03.12.2026: «увеличь модальное окно, чтобы место
  * для информации хватало»): у ведущих игру в учёте пять колонок.
+ *
+ * Главе СЗоВ (и владельцу портала — «добавь и мне такую возможность») колонка
+ * «Дарит подарок» до дня жеребьёвки — выбор, кому кто попадётся (владелец
+ * 04.12.2026: «выбранные сотрудники типо случайно будут
+ * попадаться друг другу… а пустые поля уже реально будут по случайности»):
+ * в каждой строке вступившего — список коллег, по умолчанию «Случайно».
+ * Сохраняется сразу; сервер не пропустит пару, после которой кому-то не
+ * останется имени, и объяснит у строки, кто остался бы без пары.
  */
 
 function Counts({ department }) {
@@ -82,16 +91,100 @@ const FILTERS = {
     no_santa: (person) => person.joined && !person.has_santa,
 };
 
-/* Кто кого вытянул и кто Санта — ячейка учёта супер-админа. */
-function PairCell({ person, gone }) {
+/* Кто кого вытянул и кто Санта — ячейка учёта супер-админа. pinned — пара
+   задана заранее (видят только те, кто задаёт пары). */
+function PairCell({ person, gone, pinned = false }) {
     if (!person) return <span className="santa-person-none">—</span>;
     return (
         <span className="min-w-0">
-            <span className="santa-person-link">{person.name}</span>
+            <span className="santa-person-link">
+                {pinned && <Pin size={12} strokeWidth={2.4} className="santa-pin" aria-label="Пара задана заранее" />}
+                {person.name}
+            </span>
             {gone && <span className="santa-person-warn">{gone}</span>}
         </span>
     );
 }
+
+/* Заданная главой пара, которая ещё не вытянута: имя бледнее и с булавкой. */
+function PlannedCell({ name, note, title }) {
+    return (
+        <span className="min-w-0">
+            <span className="santa-preset-planned" title={title}>
+                <Pin size={12} strokeWidth={2.4} className="santa-pin" aria-hidden="true" />
+                {name}
+            </span>
+            {note && <span className="santa-person-warn">{note}</span>}
+        </span>
+    );
+}
+
+// Значение «Случайно» в списке. Пустое значение у CustomSelect совпало бы с
+// «ничего не выбрано» — а нужно, чтобы без пары в кнопке стояла бледная
+// подсказка «Случайно», как в пустом поле.
+const RANDOM = 'random';
+
+/* Кому выпадет имя у сотрудника — выбор главы СЗоВ до дня жеребьёвки. */
+function PresetPicker({ person, people, busy, error, onPick }) {
+    const options = useMemo(() => {
+        // Имя, заданное в другой строке, второй раз не задать (сервер так же
+        // откажет): видно, но погашено.
+        const taken = new Set();
+        people.forEach((p) => {
+            if (p.id === person.id) return;
+            if (p.preset) taken.add(p.preset.id);
+            if (p.receiver) taken.add(p.receiver.id);
+        });
+        const list = [{ value: RANDOM, label: 'Случайно' }];
+        people.forEach((p) => {
+            if (!p.joined || p.id === person.id) return;
+            const busyName = taken.has(p.id);
+            list.push({ value: String(p.id), label: p.name, disabled: busyName, meta: busyName ? 'занято' : '' });
+        });
+        return list;
+    }, [people, person.id]);
+    const off = person.preset && person.preset.state === 'off' ? person.preset.note : '';
+    return (
+        <span className="santa-preset min-w-0">
+            <CustomSelect variant="ios" value={person.preset ? String(person.preset.id) : null}
+                          onChange={(value) => onPick(person, value === RANDOM ? null : Number(value))}
+                          options={options} placeholder="Случайно" searchable={options.length > 8}
+                          searchPlaceholder="Найти коллегу" disabled={busy}
+                          ariaLabel={`${person.name}: кому дарит подарок`} />
+            {off && <span className="santa-person-warn">{off}</span>}
+            {error && <span className="santa-field-error" role="alert">{error}</span>}
+        </span>
+    );
+}
+
+/* «Дарит подарок» у главы СЗоВ: вытянутое — как у всех (с булавкой, если
+   выпало заданное); до дня жеребьёвки у вступившего — выбор; потом — заданное. */
+function GiverCell({ person, people, mode, busy, error, onPick }) {
+    const preset = person.preset;
+    if (person.receiver) {
+        return (
+            <PairCell person={person.receiver} pinned={preset?.id === person.receiver.id}
+                      gone={!person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
+        );
+    }
+    if (!person.joined) return <span className="santa-person-none" title="Не вступил(а) в игру">—</span>;
+    if (mode === 'open') {
+        return <PresetPicker person={person} people={people} busy={busy} error={error} onPick={onPick} />;
+    }
+    if (preset) {
+        return (
+            <PlannedCell name={preset.name} note={preset.state === 'off' ? preset.note : ''}
+                         title="Задано заранее — выпадет, когда сотрудник вытянет конверт" />
+        );
+    }
+    return <span className="santa-person-none">—</span>;
+}
+
+const PRESET_HINT = {
+    open: 'Выберите, чьё имя вытянет сотрудник: в его конверте окажется этот коллега — для него это обычная жеребьёвка. «Случайно» — имя выпадет случайно из тех, кого вы никому не задали. Менять можно до дня жеребьёвки. Участники заданных пар не видят.',
+    not_yet: 'Когда назначены сроки и сумма подарка, здесь можно выбрать, кому кто попадётся, — до дня жеребьёвки.',
+    closed: 'Жеребьёвка началась — заданные пары больше не меняются. Булавка — пара задана заранее.',
+};
 
 function DepartmentPeople({ api, departmentId, version }) {
     const [data, setData] = useState(null);
@@ -99,6 +192,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     const [filter, setFilter] = useState('all');
     const [signed, setSigned] = useState(null);       // подписанные условия, открытые ведущим игру
     const [signedError, setSignedError] = useState('');
+    const [presetBusy, setPresetBusy] = useState(null);       // id строки, чья пара сохраняется
+    const [presetErrors, setPresetErrors] = useState({});     // id строки → почему пара не сохранилась
 
     useEffect(() => {
         let alive = true;
@@ -108,6 +203,23 @@ function DepartmentPeople({ api, departmentId, version }) {
             .catch((requestError) => { if (alive) setError(errorText(requestError, 'Список не загрузился — попробуйте ещё раз')); });
         return () => { alive = false; };
     }, [api, departmentId, version]);
+
+    // Выбор в строке сохраняется сразу; ответ — учёт заново (у соседних строк
+    // могли измениться «занято» и пояснения).
+    const pickPreset = async (person, receiverId) => {
+        if ((person.preset?.id ?? null) === receiverId) return;
+        setPresetBusy(person.id);
+        setPresetErrors((prev) => ({ ...prev, [person.id]: '' }));
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/presets/${person.id}`,
+                { receiver_id: receiverId });
+            setData(payload);
+        } catch (requestError) {
+            setPresetErrors((prev) => ({ ...prev, [person.id]: errorText(requestError, 'Не сохранилось — попробуйте ещё раз') }));
+        } finally {
+            setPresetBusy(null);
+        }
+    };
 
     const openSigned = async (person) => {
         setSignedError('');
@@ -124,6 +236,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     if (!data.people.length) return <div className="santa-people-empty">В отделе нет работающих сотрудников</div>;
 
     const details = Boolean(data.details);
+    // Заданные пары — у главы СЗоВ и владельца портала (блок presets сервер шлёт лишь им).
+    const presets = details && data.presets ? data.presets : null;
     const people = data.people.filter(FILTERS[filter]);
     const count = (key) => data.people.filter(FILTERS[key]).length;
     const options = [
@@ -133,7 +247,7 @@ function DepartmentPeople({ api, departmentId, version }) {
     ];
     if (details) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
     return (
-        <div className={`santa-people ${details ? 'is-full' : ''}`}>
+        <div className={`santa-people ${details ? 'is-full' : ''} ${presets ? 'has-presets' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать" options={options} />
                 <span className="santa-muted text-[12px] tabular-nums">
@@ -148,11 +262,14 @@ function DepartmentPeople({ api, departmentId, version }) {
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
             {details ? (
-                <div className="santa-people-head" aria-hidden="true">
+                <div className="santa-people-head" aria-hidden={presets ? undefined : 'true'}>
                     <span>Сотрудник</span>
                     <span>Вступил</span>
                     <span>Пожелание</span>
-                    <span>Дарит подарок</span>
+                    <span>
+                        Дарит подарок
+                        {presets && <InfoHint side="left" className="ml-1 align-middle" text={PRESET_HINT[presets.mode] || PRESET_HINT.open} />}
+                    </span>
                     <span>Его Санта</span>
                 </div>
             ) : (
@@ -186,10 +303,20 @@ function DepartmentPeople({ api, departmentId, version }) {
                                     ) : <Mark state={false} no="Ещё не вступил в игру" />}
                                 </span>
                                 <span className="santa-person-wish" title={person.wish || ''}>{person.wish || '—'}</span>
-                                <PairCell person={person.receiver}
-                                          gone={person.receiver && !person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
-                                <PairCell person={person.santa}
-                                          gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
+                                {presets ? (
+                                    <GiverCell person={person} people={data.people} mode={presets.mode}
+                                               busy={presetBusy === person.id} error={presetErrors[person.id] || ''}
+                                               onPick={pickPreset} />
+                                ) : (
+                                    <PairCell person={person.receiver}
+                                              gone={person.receiver && !person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
+                                )}
+                                {presets && !person.santa && person.preset_santa ? (
+                                    <PlannedCell name={person.preset_santa.name} title="Задано заранее — выпадет, когда коллега вытянет конверт" />
+                                ) : (
+                                    <PairCell person={person.santa} pinned={Boolean(presets) && person.preset_santa?.id === person.santa?.id}
+                                              gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
+                                )}
                             </li>
                         );
                     }

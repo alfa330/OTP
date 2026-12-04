@@ -15,7 +15,11 @@
     срока вступить нельзя; тянут и выпадают только вступившие и только с дня
     жеребьёвки; в этот день — строка колокола и сообщение бота (одно на отдел);
   * отделы включает только супер-админ, сроки ставит глава своего отдела,
-    пар не видит никто;
+    пары видят глава группы и супер-админ, участникам — никто;
+  * пары, заданные главой СЗоВ (04.12.2026): только он, только после сроков и
+    суммы и до дня жеребьёвки, только среди вступивших; заданное выпадает,
+    остальные тянут мимо заданных имён, цепочка замыкается при любом порядке
+    и составе; для участника — обычная жеребьёвка;
   * раздел подключён: схема, Blueprint, флаг профиля, пункт меню, колокол,
     фоновое задание и гарды.
 
@@ -450,8 +454,10 @@ class FakeStore:
         self.wishes = {}           # (season, user) -> text
         self.agreements = {}       # (season, user) -> подпись (JSON)
         self.schedules = {}        # (season, department) -> даты и отметка рассылки
-        self.departments = {5: {'name': 'Отдел 5', 'active': True, 'head': None},
-                            6: {'name': 'Отдел 6', 'active': True, 'head': None}}
+        self.departments = {5: {'name': 'Отдел 5', 'active': True, 'head': None, 'code': 'dept5'},
+                            6: {'name': 'Отдел 6', 'active': True, 'head': None, 'code': 'dept6'}}
+        self.presets = []          # [season, department, giver, receiver, порядок задания]
+        self.preset_tick = 0
         self.enabled = set()       # (season, department)
         self.locks = []
 
@@ -637,7 +643,32 @@ class FakeStore:
                 'department_name': self.departments.get(dept, {}).get('name'),
                 'department_enabled': dept is not None and (season, dept) in self.enabled,
                 'headed_department_ids': headed,
-                'headed_enabled_ids': [d for d in headed if (season, d) in self.enabled]}
+                'headed_enabled_ids': [d for d in headed if (season, d) in self.enabled],
+                'preset_department_ids': [d for d, dep in sorted(self.departments.items())
+                                          if dep['active'] and (season, d) in self.enabled
+                                          and (dep.get('code') or '').strip().lower() in access.PRESET_DEPARTMENT_CODES]}
+
+    def load_presets(self, cursor, season, department_id):
+        return [(g, r) for s, d, g, r, _t in sorted(self.presets, key=lambda row: (row[4], row[2]))
+                if s == season and d == department_id]
+
+    def save_preset(self, cursor, season, department_id, giver_id, receiver_id, actor_id):
+        """Как upsert в SQL: заменённая пара становится самой поздней; ограничения таблицы — проверкой."""
+        assert giver_id != receiver_id, 'CHECK not_self'
+        rest = [row for row in self.presets if not (row[0] == season and row[1] == department_id and row[2] == giver_id)]
+        assert not any(row[0] == season and row[1] == department_id and row[3] == receiver_id for row in rest), \
+            'UNIQUE (season, department, receiver)'
+        self.preset_tick += 1
+        self.presets = rest + [[season, department_id, giver_id, receiver_id, self.preset_tick]]
+
+    def delete_preset(self, cursor, season, department_id, giver_id):
+        before = len(self.presets)
+        self.presets = [row for row in self.presets
+                        if not (row[0] == season and row[1] == department_id and row[2] == giver_id)]
+        return before - len(self.presets)
+
+    def user_names(self, cursor, user_ids):
+        return {uid: self.users[uid]['name'] for uid in user_ids if uid in self.users}
 
     def draw_reminder_state(self, cursor, season, user_id):
         user = self.users.get(user_id)
@@ -673,7 +704,8 @@ class FakeStore:
                 'lock_department', 'delete_pairs_of_givers', 'delete_foreign_pair', 'insert_pair',
                 'department_info', 'department_enabled', 'set_department_enabled', 'settings_overview',
                 'department_people', 'member_agreement', 'load_context', 'draw_reminder_state',
-                'claim_draw_announcements', 'draw_announcement_recipients')
+                'claim_draw_announcements', 'draw_announcement_recipients',
+                'load_presets', 'save_preset', 'delete_preset', 'user_names')
 
     @contextmanager
     def patched(self):
@@ -682,10 +714,12 @@ class FakeStore:
             yield self
 
     def snapshot(self):
-        return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled))
+        return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
+                              self.presets))
 
     def restore(self, state):
-        self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled = state
+        (self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
+         self.presets) = state
 
 
 class StoreTestCase(unittest.TestCase):
@@ -1229,6 +1263,373 @@ class AnnounceTests(StoreTestCase):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Пары, заданные главой СЗоВ (владелец 04.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _inputs(members, pairs=()):
+    return service.draw_inputs(members, list(pairs))
+
+
+def _random_presets(members, rng, tries):
+    """Пары, как их набирал бы глава: случайные дарящий → подопечный, а
+    set_preset пропускает только те, что сразу сработают."""
+    presets = []
+    candidates, left, received = _inputs(members)
+    ids = sorted(members)
+    for _ in range(tries):
+        giver, receiver = rng.choice(ids), rng.choice(ids)
+        if giver in dict(presets) or receiver in dict(presets).values():
+            continue
+        trial = presets + [(giver, receiver)]
+        if rules.effective_presets(trial, candidates=candidates, givers_left=left, received=received).get(giver) \
+                == receiver:
+            presets = trial
+    return presets
+
+
+class PresetRulesTests(unittest.TestCase):
+    def _play(self, members, order, rng, presets, pairs=None):
+        pairs = list(pairs or [])
+        for giver in order:
+            candidates, left, received = _inputs(members, pairs)
+            receiver = rules.draw_for(giver, giver_key=members[giver]['key'], candidates=candidates,
+                                      givers_left=left, received=received, presets=presets, rng=rng)
+            if receiver is None:
+                return None
+            self.assertNotEqual(receiver, giver)
+            self.assertNotEqual(members[receiver]['key'], members[giver]['key'])
+            self.assertNotIn(receiver, [r for _g, r in pairs])
+            pairs.append((giver, receiver))
+        return pairs
+
+    def test_window_after_dates_and_sum_until_draw_day(self):
+        """«После установки сроков и сумму, до дня жеребьёвки»."""
+        self.assertEqual(rules.presets_window(None, TODAY), rules.PRESETS_NOT_YET)
+        self.assertEqual(rules.presets_window(dict(SCHEDULE), TODAY), rules.PRESETS_NOT_YET)    # без суммы
+        with_limit = dict(SCHEDULE, gift_limit=10000)
+        self.assertEqual(rules.presets_window(with_limit, TODAY), rules.PRESETS_OPEN)
+        self.assertEqual(rules.presets_window(with_limit, date(2026, 12, 12)), rules.PRESETS_OPEN)   # приём закрыт
+        self.assertEqual(rules.presets_window(with_limit, date(2026, 12, 14)), rules.PRESETS_OPEN)
+        self.assertEqual(rules.presets_window(with_limit, DRAW_DAY), rules.PRESETS_CLOSED)
+        self.assertEqual(rules.presets_window(with_limit, GIFT_DAY), rules.PRESETS_CLOSED)
+
+    def test_completion_gap(self):
+        from collections import Counter
+        self.assertIsNone(rules.completion_gap(Counter(), Counter()))
+        self.assertIsNone(rules.completion_gap(Counter(['a', 'b']), Counter(['a', 'b'])))
+        self.assertEqual(rules.completion_gap(Counter(['a']), Counter(['a'])), 'a')        # только своё имя
+        self.assertEqual(rules.completion_gap(Counter(['a', 'b']), Counter(['c'])), '')     # имён меньше
+        self.assertIsNone(rules.completion_gap(Counter(['a', 'a', 'b']), Counter(['a', 'b', 'c'])))
+        self.assertEqual(rules.completion_gap(Counter(['a', 'a']), Counter(['a', 'b'])), 'a')  # вторая учётка
+
+    def test_presets_that_leave_room_all_work(self):
+        members = _members(4)
+        candidates, left, received = _inputs(members)
+        fixed = rules.effective_presets([(1, 2), (2, 1)], candidates=candidates, givers_left=left, received=received)
+        self.assertEqual(fixed, {1: 2, 2: 1})                       # 3 и 4 дарят друг другу
+
+    def test_dead_end_preset_yields_to_the_earlier_one(self):
+        """Вступили трое, заданы 1 → 2 и 2 → 1: третьему осталось бы своё имя."""
+        members = _members(3)
+        candidates, left, received = _inputs(members)
+        self.assertEqual(rules.effective_presets([(1, 2), (2, 1)], candidates=candidates, givers_left=left,
+                                                 received=received), {1: 2})
+        self.assertEqual(rules.effective_presets([(2, 1), (1, 2)], candidates=candidates, givers_left=left,
+                                                 received=received), {2: 1})
+        self.assertEqual(rules.preset_gap({1: 2, 2: 1}, candidates=candidates, givers_left=left,
+                                          received=received), 'k3')
+
+    def test_impossible_presets_are_ignored(self):
+        members = _members(8, dup=[(1, 4)])                        # 4 — вторая учётка 1
+        members[5]['joined'] = False
+        pairs = [(3, 2)]                                           # 3 уже вытянул 2
+        candidates, left, received = _inputs(members, pairs)
+        presets = [(1, 1), (1, 4), (1, 5), (3, 1), (9, 1), (1, 2), (2, 3), (6, 3), (7, 8)]
+        fixed = rules.effective_presets(presets, candidates=candidates, givers_left=left, received=received)
+        # сам себе, вторая учётка, не вступил, уже тянул, нет в отделе, имя уже вытянуто, имя уже задано — мимо
+        self.assertEqual(fixed, {2: 3, 7: 8})
+
+    def test_preset_giver_always_gets_the_preset(self):
+        members = _members(6)
+        for seed in range(200):
+            rng = random.Random(seed)
+            candidates, left, received = _inputs(members)
+            self.assertEqual(rules.draw_for(3, giver_key='k3', candidates=candidates, givers_left=left,
+                                            received=received, presets=[(3, 5), (5, 3)], rng=rng), 5)
+
+    def test_random_givers_never_take_names_given_to_others(self):
+        members = _members(6)
+        for seed in range(300):
+            rng = random.Random(seed)
+            candidates, left, received = _inputs(members)
+            receiver = rules.draw_for(1, giver_key='k1', candidates=candidates, givers_left=left,
+                                      received=received, presets=[(3, 5), (5, 3), (6, 2)], rng=rng)
+            self.assertIn(receiver, (4, 6))
+
+    def test_chain_closes_with_presets_for_any_arrival_order(self):
+        """Тысячи отделов: глава задаёт случайные пары (часть — все), люди
+        приходят в случайном порядке — цепочка замыкается, каждая заданная пара
+        выпадает, остальные тянут мимо заданных имён."""
+        for n in range(2, 11):
+            for seed in range(250):
+                rng = random.Random(seed * 131 + n)
+                members = _members(n, dup=[(1, 2)] if n >= 5 and seed % 3 == 0 else ())
+                presets = _random_presets(members, rng, tries=rng.randint(0, 2 * n))
+                order = list(members)
+                rng.shuffle(order)
+                pairs = self._play(members, order, rng, presets)
+                self.assertIsNotNone(pairs, 'тупик: n=%d seed=%d presets=%s' % (n, seed, presets))
+                self.assertEqual(sorted(r for _g, r in pairs), sorted(members))
+                drawn = dict(pairs)
+                for giver, receiver in presets:
+                    self.assertEqual(drawn[giver], receiver, 'n=%d seed=%d' % (n, seed))
+
+    def test_late_joiner_after_presets_still_closes_the_chain(self):
+        """Глава задал 1 ↔ 2, пока вступили двое; потом вступил третий — поздняя
+        пара уступает, цепочка замыкается при любом порядке."""
+        for seed in range(200):
+            rng = random.Random(seed)
+            members = _members(3)
+            presets = [(1, 2), (2, 1)]
+            order = [1, 2, 3]
+            rng.shuffle(order)
+            pairs = self._play(members, order, rng, presets)
+            self.assertIsNotNone(pairs, seed)
+            self.assertIn((1, 2), pairs)
+            self.assertEqual(sorted(r for _g, r in pairs), [1, 2, 3])
+
+    def test_redraw_after_departed_receiver_with_presets(self):
+        """Подопечный ушёл — дарящий тянет другое имя мимо заданных другим."""
+        for seed in range(200):
+            rng = random.Random(seed)
+            members = _members(5)
+            presets = [(2, 3), (3, 2)]
+            pairs = [(1, 9)]                                       # 9 ушёл
+            pairs = self._play(members, [4, 5, 2], rng, presets, pairs)
+            self.assertIsNotNone(pairs, seed)
+            pairs = [p for p in pairs if p[0] != 1]
+            pairs = self._play(members, [3, 1], rng, presets, pairs)
+            self.assertIsNotNone(pairs, 'тупик replace: seed=%d' % seed)
+            self.assertIn((2, 3), pairs)
+            self.assertIn((3, 2), pairs)
+
+
+class PresetAccessTests(unittest.TestCase):
+    """Отдел 5 — СЗоВ в игре (preset_department_ids), отдел 6 — другой отдел в игре."""
+
+    def _ctx(self, presets=(5,), **kwargs):
+        context = ctx(**kwargs)
+        context['preset_department_ids'] = list(presets)
+        return context
+
+    def test_only_head_of_szov_presets(self):
+        """«Функционал сделать для руководителя СзоВ»."""
+        head = dict(role='sv', headed=(5, 6), headed_enabled=(5, 6))
+        self.assertTrue(access.can_preset(self._ctx(**head), 5))
+        self.assertTrue(access.can_preset(self._ctx(**dict(head, role='operator')), 5))  # глава по «Отделам», не по роли
+        self.assertFalse(access.can_preset(self._ctx(**head), 6))                     # его же отдел, но не СЗоВ
+        self.assertFalse(access.can_preset(self._ctx(**head), None))
+        self.assertFalse(access.can_preset(self._ctx(presets=(), **head), 5))          # СЗоВ не в игре
+        self.assertFalse(access.can_preset(self._ctx(role='sv', headed=(6,), headed_enabled=(6,)), 5))  # глава ОП
+        self.assertFalse(access.can_preset(self._ctx(role='super_admin'), 5))         # другой супер-админ — нет
+        self.assertFalse(access.can_preset(self._ctx(), 5))                           # участник СЗоВ
+        self.assertFalse(access.can_preset(None, 5))
+
+    def test_portal_owner_too(self):
+        """«Добавь и мне такую возможность» — владельцу портала, в тех же отделах."""
+        owner = access.PRESET_USER_IDS[0]
+        self.assertTrue(access.can_preset(self._ctx(user_id=owner, role='super_admin', department_id=None), 5))
+        self.assertFalse(access.can_preset(self._ctx(user_id=owner, role='super_admin'), 6))   # не СЗоВ
+        self.assertFalse(access.can_preset(self._ctx(presets=(), user_id=owner, role='super_admin'), 5))
+        # Без учёта отдела (не супер-админ и не глава) задавать негде — учёт ему закрыт.
+        self.assertFalse(access.can_preset(self._ctx(user_id=owner, role='operator', department_id=6), 5))
+
+
+class PresetServiceTests(StoreTestCase):
+    """Отдел 5 — СЗоВ, его глава 40 играет в нём; глава 41 — отдела 6 (ОП);
+    50 — супер-админ. Сроки с суммой: письма до 10.12, жеребьёвка с 15.12."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.departments[5]['code'] = 'szov'
+        self.store.departments[6]['code'] = 'op'
+        self.store.add(40, role='sv')
+        self.store.departments[5]['head'] = 40
+        self.store.add(41, department_id=6, role='sv')
+        self.store.departments[6]['head'] = 41
+        self.store.enabled.add((SEASON, 6))
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+
+    def preset(self, giver, receiver, who=40, today=TODAY, department_id=5):
+        return service.set_preset(None, self.me(who), season=SEASON, today=today, department_id=department_id,
+                                  giver_id=giver, receiver_id=receiver)
+
+    def people(self, who=40, today=TODAY):
+        return service.department_people(None, self.me(who), season=SEASON, department_id=5, today=today)
+
+    def refused(self, code, *args, status=409, **kwargs):
+        before = self.store.snapshot()
+        with self.assertRaises(service.SantaError) as error:
+            self.preset(*args, **kwargs)
+        self.assertEqual((error.exception.code, error.exception.status), (code, status))
+        self.assertEqual(self.store.snapshot(), before)
+        return error.exception.message
+
+    def test_rights_only_szov_head_and_portal_owner(self):
+        self.join_all(1, 2, 3)
+        for who in (50, 41, 1):                                    # супер-админ, глава ОП, участник
+            self.refused('SANTA_PRESET_FORBIDDEN', 1, 2, who=who, status=403)
+        self.preset(1, 2)
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(1, 2)])
+        # Владелец портала — в тех же отделах: видит пару главы и задаёт свою.
+        owner = access.PRESET_USER_IDS[0]
+        self.store.add(owner, department_id=None, role='super_admin')
+        rows = {p['id']: p for p in self.people(who=owner)['people']}
+        self.assertEqual(rows[1]['preset']['id'], 2)
+        self.preset(2, 3, who=owner)
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(1, 2), (2, 3)])
+        self.assertNotIn('presets', service.department_people(None, self.me(owner), season=SEASON,
+                                                              department_id=6, today=TODAY))      # не СЗоВ
+        self.refused('SANTA_PRESET_FORBIDDEN', 9, 41, who=owner, status=403, department_id=6)
+
+    def test_window_after_dates_and_sum_until_draw_day(self):
+        self.join_all(1, 2, 3)
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = None
+        self.assertIn('сроки и сумму', self.refused('SANTA_PRESET_NOT_YET', 1, 2))
+        self.store.schedules.clear()
+        self.refused('SANTA_PRESET_NOT_YET', 1, 2)
+        self.store.schedule()
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        self.preset(1, 2)                                          # приём писем идёт
+        self.preset(2, 3, today=date(2026, 12, 12))                # приём закрыт, жеребьёвки ещё нет
+        self.preset(3, 1, today=date(2026, 12, 14))                # накануне жеребьёвки
+        self.assertIn('Жеребьёвка уже началась', self.refused('SANTA_PRESET_CLOSED', 3, None, today=DRAW_DAY))
+        self.refused('SANTA_PRESET_CLOSED', 1, 3, today=GIFT_DAY)
+
+    def test_only_joined_and_not_self_or_second_account(self):
+        self.join_all(1, 2)
+        self.refused('SANTA_PRESET_NOT_JOINED', 3, 1)              # дарящий не вступил
+        self.refused('SANTA_PRESET_NOT_JOINED', 1, 3)              # подопечный не вступил
+        self.refused('SANTA_PRESET_NOT_JOINED', 1, 41)             # чужой отдел
+        self.refused('SANTA_PRESET_SELF', 1, 1, status=400)
+        self.store.add(7, name='Сотрудник 1')                      # вторая учётка того же человека
+        self.store.join(7)
+        self.refused('SANTA_PRESET_SAME_PERSON', 1, 7, status=400)
+
+    def test_name_is_given_once_and_dead_end_is_explained(self):
+        self.join_all(1, 2, 3)
+        self.preset(1, 2)
+        message = self.refused('SANTA_PRESET_TAKEN', 3, 2)
+        self.assertIn('«Сотрудник 1»', message)
+        # 2 → 1 при троих: Сотруднику 3 осталось бы только своё имя.
+        message = self.refused('SANTA_PRESET_DEAD_END', 2, 1)
+        self.assertIn('Сотрудник 3 останется без пары', message)
+        self.assertIn('«Случайно»', message)
+        self.store.join(4)
+        self.preset(2, 1)                                          # с четвёртым — складывается
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(1, 2), (2, 1)])
+
+    def test_change_and_back_to_random(self):
+        self.join_all(1, 2, 3, 4)
+        self.preset(1, 2)
+        self.preset(3, 4)
+        self.preset(1, 3)                                          # поменял — 2 свободен, пара стала поздней
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(3, 4), (1, 3)])
+        self.preset(2, 1)
+        self.preset(1, None)                                       # «Случайно»
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(3, 4), (2, 1)])
+        self.preset(4, None)                                       # «Случайно» без пары — ничего
+        self.assertEqual(self.store.locks, [5] * 6)                # под замком отдела, как жеребьёвка
+
+    def test_draw_gives_preset_names_and_random_for_the_rest(self):
+        members = [1, 2, 3, 4, 40]
+        self.join_all(*members)
+        self.preset(1, 2)
+        self.preset(2, 1)
+        self.preset(40, 3)
+        for seed in range(60):
+            self.store.pairs = []
+            order = list(members)
+            random.Random(seed).shuffle(order)
+            for uid in order:
+                self.assertTrue(self.draw(uid, seed=seed * 10 + uid)['drawn'])
+            drawn = {g: r for _s, _d, g, r in self.store.pairs}
+            self.assertEqual((drawn[1], drawn[2], drawn[40]), (2, 1, 3), seed)
+            self.assertEqual(sorted(drawn.values()), sorted(members))
+            self.assertEqual({drawn[3], drawn[4]}, {4, 40})        # «пустые поля» — мимо заданных имён
+
+    def test_participant_sees_an_ordinary_draw(self):
+        """Для дарящего заданная пара — обычная жеребьёвка: ни в экране до, ни
+        в ответе после нет следа, что имя выбрал глава."""
+        self.join_all(1, 2, 3, 4)
+        self.preset(1, 2)
+        before = self.screen(1, today=DRAW_DAY)
+        self.assertEqual(before['draw'], {'available': True, 'reason': None})
+        self.assertEqual(before, self.screen(3, today=DRAW_DAY) | {'me': before['me'], 'wish': before['wish']})
+        self.draw(1)
+        self.draw(3, seed=1)
+        mine, other = self.screen(1, today=DRAW_DAY), self.screen(3, today=DRAW_DAY)
+        self.assertEqual(mine['pair']['receiver']['id'], 2)
+        self.assertEqual(set(mine), set(other))
+        self.assertEqual(set(mine['pair']), set(other['pair']))
+        self.assertEqual(set(mine['pair']['receiver']), set(other['pair']['receiver']))
+        for screen in (before, mine):
+            self.assertNotIn('preset', json.dumps(screen, ensure_ascii=False, default=str))
+
+    def test_people_view_only_for_szov_head(self):
+        self.join_all(1, 2, 3, 40)
+        self.preset(1, 2)
+        data = self.people()
+        self.assertEqual(data['presets'], {'mode': 'open', 'count': 1})
+        rows = {p['id']: p for p in data['people']}
+        self.assertEqual(rows[1]['preset'], {'id': 2, 'name': 'Сотрудник 2', 'state': 'works', 'note': None})
+        self.assertEqual(rows[2]['preset_santa'], {'id': 1, 'name': 'Сотрудник 1'})
+        self.assertIsNone(rows[3]['preset'])
+        self.assertIsNone(rows[1]['preset_santa'])
+        self.assertEqual(self.people(today=DRAW_DAY)['presets']['mode'], 'closed')
+        # Супер-админ пары видит, а заданные — нет.
+        full = self.people(who=50)
+        self.assertTrue(full['details'])
+        self.assertNotIn('presets', full)
+        self.assertNotIn('preset', json.dumps(full, ensure_ascii=False))
+
+    def test_people_view_explains_what_will_not_happen(self):
+        self.join_all(1, 2, 3)
+        self.preset(1, 2)
+        self.preset(2, 3)
+        self.preset(3, 1)                                          # все трое — по кругу
+        rows = {p['id']: p for p in self.people()['people']}
+        self.assertEqual({uid: rows[uid]['preset']['state'] for uid in (1, 2, 3)},
+                         {1: 'works', 2: 'works', 3: 'works'})
+        self.store.join(4)                                         # вступил после: ему осталось бы своё имя
+        rows = {p['id']: p for p in self.people()['people']}
+        self.assertEqual((rows[1]['preset']['state'], rows[2]['preset']['state']), ('works', 'works'))
+        self.assertEqual(rows[3]['preset']['state'], 'off')        # уступает поздняя пара
+        self.assertIn('Сотрудник 4 останется без пары', rows[3]['preset']['note'])
+        self.assertIn('выпадет случайно', rows[3]['preset']['note'])
+        self.assertIsNone(rows[1]['preset_santa'])
+        self.store.users[2]['status'] = 'fired'                    # подопечный ушёл
+        rows = {p['id']: p for p in self.people()['people']}
+        self.assertEqual(rows[1]['preset'], {'id': 2, 'name': 'Сотрудник 2', 'state': 'off',
+                                             'note': 'Коллега больше не в игре — имя выпадет случайно'})
+        self.store.users[2]['status'] = 'working'
+        self.draw(1)
+        rows = {p['id']: p for p in self.people(today=DRAW_DAY)['people']}
+        self.assertEqual(rows[1]['preset']['state'], 'done')
+        self.assertEqual(rows[2]['preset_santa'], {'id': 1, 'name': 'Сотрудник 1'})
+
+    def test_availability_skips_names_given_to_others(self):
+        self.join_all(1, 2, 3)
+        self.preset(1, 2)
+        self.assertEqual(self.screen(3, today=DRAW_DAY)['draw'], {'available': True, 'reason': None})
+        for seed in range(20):
+            self.store.pairs = []
+            self.draw(3, seed=seed)
+            self.assertEqual(self.store.own_pair(None, SEASON, 3)['receiver_id'], 1)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Ручки
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -1424,6 +1825,53 @@ class RouteTests(unittest.TestCase):
         self.assertIn('Тайный Санта', response.get_json()['error'])
 
 
+@unittest.skipIf(Flask is None, 'нет Flask')
+class PresetRouteTests(unittest.TestCase):
+    """Стенд RouteTests (его setUp), отдел 5 — СЗоВ, смотрит его глава 40."""
+
+    def setUp(self):
+        RouteTests.setUp(self)
+        self.addCleanup(RouteTests.tearDown, self)
+        self.store.departments[5]['code'] = 'szov'
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        for uid in (1, 2, 3):
+            self.store.join(uid)
+        self.viewer = 40
+
+    def put(self, giver, body):
+        return self.client.put('/api/secret_santa/settings/departments/5/presets/%d' % giver, json=body)
+
+    def test_head_sets_and_clears(self):
+        data = self.put(1, {'receiver_id': 2}).get_json()
+        self.assertEqual(data['presets'], {'mode': 'open', 'count': 1})
+        self.assertEqual({p['id']: p for p in data['people']}[1]['preset']['id'], 2)
+        cleared = self.put(1, {'receiver_id': None})
+        self.assertEqual(cleared.status_code, 200)
+        self.assertEqual(cleared.get_json()['presets']['count'], 0)
+        people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
+        self.assertEqual(people['presets']['mode'], 'open')
+
+    def test_bad_body_and_rights(self):
+        for body in ({}, {'receiver_id': '2'}, {'receiver_id': True}, {'receiver_id': 2.5}):
+            response = self.put(1, body)
+            self.assertEqual((response.status_code, response.get_json()['code']), (400, 'SANTA_PRESET_INVALID'))
+        for viewer, code in ((50, 'SANTA_PRESET_FORBIDDEN'), (1, 'SANTA_SETTINGS_FORBIDDEN')):
+            self.viewer = viewer
+            response = self.put(1, {'receiver_id': 2})
+            self.assertEqual((response.status_code, response.get_json()['code']), (403, code))
+        self.assertEqual(self.store.presets, [])
+
+    def test_refusal_writes_nothing(self):
+        self.assertEqual(self.put(1, {'receiver_id': 2}).status_code, 200)
+        before = copy.deepcopy(self.store.presets)
+        response = self.put(2, {'receiver_id': 1})                 # третьему осталось бы своё имя
+        self.assertEqual((response.status_code, response.get_json()['code']), (409, 'SANTA_PRESET_DEAD_END'))
+        self.assertEqual(self.store.presets, before)
+        self.now = datetime(2026, 12, 15, 9, 0)
+        closed = self.put(3, {'receiver_id': None})
+        self.assertEqual((closed.status_code, closed.get_json()['code']), (409, 'SANTA_PRESET_CLOSED'))
+
+
 class ProfileFlagTests(unittest.TestCase):
     def test_flag_follows_access_rule(self):
         store = FakeStore()
@@ -1469,7 +1917,7 @@ class WiringTests(unittest.TestCase):
         schema.init_secret_santa_schema(Cursor())
         tables = [i for i, sql in enumerate(executed) if 'CREATE TABLE' in sql]
         indexes = [i for i, sql in enumerate(executed) if 'CREATE INDEX' in sql]
-        self.assertEqual(len(tables), 5)
+        self.assertEqual(len(tables), 6)
         self.assertLess(max(tables), min(indexes))
         # Каждый старт повторяет DDL — всё идемпотентно.
         self.assertTrue(all('IF NOT EXISTS' in sql or 'CREATE OR REPLACE' in sql for sql in executed))

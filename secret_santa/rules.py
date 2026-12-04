@@ -1,11 +1,12 @@
 """Правила «Тайного Санты». Чистая логика: ни базы, ни Flask, ни часов.
 
-Здесь пять вещей:
+Здесь шесть вещей:
   * сезон игры по дате;
   * сроки отдела и стадия игры по ним (владелец 02.12.2026);
   * пожелание — чистка и проверка текста (зеркало — santaModel.js, тест сверяет);
   * подпись под условиями участия — штрихи пёрышком;
-  * выбор подопечного — кого вытянет рандомайзер.
+  * выбор подопечного — кого вытянет рандомайзер;
+  * пары, заданные руководителем до дня жеребьёвки (владелец 04.12.2026).
 
 Ход игры (02.12.2026). Глава отдела выставляет три даты: до какого дня
 принимаются письма, с какого дня тянут подопечных и когда дарят подарки. До
@@ -113,6 +114,23 @@ def phase_of(schedule, today):
 def can_join(schedule, today):
     """Принимаются ли ещё письма: дат нет или срок не прошёл."""
     return phase_of(schedule, today) in (PHASE_UNSCHEDULED, PHASE_REGISTRATION)
+
+
+# Когда глава может задавать пары (владелец 04.12.2026: «после установки сроков
+# и сумму, до дня жеребьёвки»): сроки и сумма уже назначены, день жеребьёвки
+# ещё не настал. В сам день жеребьёвки пары уже не меняются — люди тянут.
+PRESETS_NOT_YET = 'not_yet'
+PRESETS_OPEN = 'open'
+PRESETS_CLOSED = 'closed'
+
+
+def presets_window(schedule, today):
+    """not_yet — нет сроков или суммы; open — можно задавать; closed — день жеребьёвки настал."""
+    if not schedule or schedule.get('gift_limit') is None:
+        return PRESETS_NOT_YET
+    if today >= schedule['draw_from']:
+        return PRESETS_CLOSED
+    return PRESETS_OPEN
 
 
 def format_day(day):
@@ -413,3 +431,91 @@ def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, r
 
     good = [uid for uid in allowed if not leaves_dead_end(uid)]
     return rng.choice(good or allowed)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Пары, заданные руководителем (владелец 04.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# «После установки сроков и суммы, до дня жеребьёвки у руководителя была
+# возможность выбирать, кто кому должен попадаться… выбранные сотрудники типа
+# случайно будут попадаться друг другу… а пустые поля уже реально будут по
+# случайности». Глава задаёт дарящему подопечного; в день жеребьёвки дарящий
+# тянет конверт как обычно, и в нём оказывается заданное имя. Кому ничего не
+# задано, тянут по-настоящему случайно — из имён, которых глава никому не задал.
+#
+# Заданная пара не должна заводить жеребьёвку в тупик. Пример: вступили А, Б и В,
+# глава задал А → Б и Б → А — тогда В остаётся тянуть одно своё имя. Поэтому
+# пара работает, только пока остальные могут разойтись по оставшимся именам
+# (то же условие Холла, что в choose_receiver). Пары проверяются в порядке
+# задания: если после поздней пары разойтись уже нельзя (например, после неё
+# вступил ещё человек), уступает она — её дарящий тянет случайно.
+
+
+def completion_gap(waiting, free):
+    """Разойдутся ли ждущие по свободным именам.
+
+    waiting, free — Counter ключей ФИО: кто ещё будет тянуть случайно и чьи имена
+    для них свободны. None — разойдутся; '' — имён меньше, чем ждущих; иначе —
+    ключ ФИО группы, которой не хватит чужих имён (обычно это один человек,
+    которому осталось бы вытянуть только себя).
+    """
+    total = sum(free.values())
+    if sum(waiting.values()) > total:
+        return ''
+    for key in sorted(set(waiting) | set(free)):
+        if waiting[key] and waiting[key] + free[key] > total:
+            return key
+    return None
+
+
+def preset_gap(fixed, *, candidates, givers_left, received):
+    """completion_gap для тех, кто тянет случайно, если заданные пары — fixed
+    ({дарящий: подопечный}): их дарящие не ждут, их подопечные не свободны."""
+    reserved = set(fixed.values())
+    waiting = Counter(key for uid, key in givers_left.items() if uid not in fixed)
+    free = Counter(key for uid, key in candidates.items() if uid not in received and uid not in reserved)
+    return completion_gap(waiting, free)
+
+
+def effective_presets(presets, *, candidates, givers_left, received):
+    """Какие из заданных главой пар сработают сейчас: {дарящий: подопечный}.
+
+    presets     — [(дарящий, подопечный)] в порядке задания, раньше заданные первыми;
+    candidates, givers_left, received — как у choose_receiver (service.draw_inputs).
+
+    Пара работает, пока оба вступили и в игре, дарящий ещё не тянул, подопечного
+    ещё никто не вытянул и тянущим случайно с ней остаётся куда разойтись. При
+    постоянном составе ответ от жеребьёвки к жеребьёвке не меняется: заданные
+    дарящие получают своих, а случайные выборы правило против тупика ведёт так,
+    что разойтись по-прежнему можно.
+    """
+    fixed = {}
+    for giver, receiver in presets:
+        if giver in fixed or receiver in fixed.values():
+            continue
+        if giver not in givers_left or receiver not in candidates or receiver in received:
+            continue
+        if giver == receiver or givers_left[giver] == candidates[receiver]:
+            continue
+        trial = dict(fixed)
+        trial[giver] = receiver
+        if preset_gap(trial, candidates=candidates, givers_left=givers_left, received=received) is None:
+            fixed = trial
+    return fixed
+
+
+def draw_for(giver_id, *, giver_key, candidates, givers_left, received, presets, rng):
+    """Кого вытянет giver_id с учётом заданных главой пар, или None — некого.
+
+    Задана рабочая пара — её подопечный, без случайности. Иначе — случайно,
+    как choose_receiver, но мимо имён, заданных другим, и с правилом против
+    тупика только среди тех, кому ничего не задано.
+    """
+    fixed = effective_presets(presets, candidates=candidates, givers_left=givers_left, received=received)
+    if giver_id in fixed:
+        return fixed[giver_id]
+    return choose_receiver(
+        giver_id=giver_id, giver_key=giver_key, candidates=candidates,
+        givers_left={uid: key for uid, key in givers_left.items() if uid not in fixed},
+        received=set(received) | set(fixed.values()), rng=rng)

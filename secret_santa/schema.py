@@ -30,6 +30,13 @@
   когда принял условия и подпись пёрышком (JSON штрихов, rules.validate_signature).
   Вступил в игру = есть соглашение И пожелание: обе строки пишутся одной
   транзакцией (service.join).
+
+* **Пара, заданная главой, — по строке на дарящего в отделе**
+  (secret_santa_presets, владелец 04.12.2026): кому этот человек вытянет
+  подарок. Не пара: пару пишет только жеребьёвка, когда человек тянет конверт.
+  UNIQUE подопечного — одно имя не задать двоим. Порядок задания (set_at) —
+  старшинство: если состав изменился и все пары разом уже не сложатся,
+  уступает поздняя (rules.effective_presets).
 """
 
 _NOW = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')"
@@ -97,6 +104,20 @@ _STATEMENTS = [
         accepted_at    TIMESTAMP NOT NULL DEFAULT %s,
         signature      TEXT NOT NULL CHECK (char_length(signature) BETWEEN 2 AND 60000),
         PRIMARY KEY (season, user_id)
+    )
+    """ % _NOW,
+
+    """
+    CREATE TABLE IF NOT EXISTS secret_santa_presets (
+        season         SMALLINT NOT NULL,
+        department_id  INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+        giver_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        receiver_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        set_by         INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        set_at         TIMESTAMP NOT NULL DEFAULT %s,
+        PRIMARY KEY (season, department_id, giver_id),
+        CONSTRAINT secret_santa_presets_one_santa UNIQUE (season, department_id, receiver_id),
+        CONSTRAINT secret_santa_presets_not_self CHECK (giver_id <> receiver_id)
     )
     """ % _NOW,
 
@@ -221,6 +242,6 @@ def schema_is_ready(cursor):
     так что есть она — есть и остальные. Имя без схемы — по search_path: в
     бою это public, а тест на настоящем Postgres живёт в своей схеме.
     """
-    cursor.execute("SELECT to_regclass('secret_santa_agreements') IS NOT NULL")
+    cursor.execute("SELECT to_regclass('secret_santa_presets') IS NOT NULL")
     row = cursor.fetchone()
     return bool(row and row[0])

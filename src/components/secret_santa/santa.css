@@ -1131,6 +1131,31 @@ html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !imp
 .santa-person-warn { display: block; color: #b45309; font-size: 11.5px; font-weight: 600; }
 .santa-person-none { color: #b6c2d2; }
 
+/* Пары, заданные главой СЗоВ (04.12.2026): выбор прямо в строке учёта, у
+   заданного — булавка; ещё не вытянутое — бледнее. */
+.santa-preset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+/* Колонке выбора — место под имя и пометку «занято» в списке (список шириной с кнопку). */
+.santa-people.is-full.has-presets .santa-people-head,
+.santa-people.is-full.has-presets .santa-person {
+    grid-template-columns: minmax(150px, 1.1fr) 116px minmax(170px, 1.4fr) minmax(200px, 1.3fr) minmax(140px, 1fr);
+}
+/* Сумма минимумов колонок с отступами — 840 px: уже — прокрутка вбок, как у учёта. */
+.santa-people.is-full.has-presets .santa-people-head,
+.santa-people.is-full.has-presets .santa-people-list { min-width: 840px; }
+.santa-pin { display: inline-block; margin-right: 4px; vertical-align: -1px; color: #94a3b8; }
+.santa-preset-planned { display: block; color: #64748b; font-size: 13px; font-weight: 500; }
+/* Список портала в светлой карточке раздела: тёмная тема перекрасила бы кнопку. */
+html[data-otp-theme="dark"] .santa-root .santa-preset button[aria-haspopup="listbox"] {
+    background: #ffffff !important;
+    color: #334155 !important;
+}
+html[data-otp-theme="dark"] .santa-root .santa-preset button[aria-haspopup="listbox"] {
+    --tw-ring-color: rgba(226, 232, 240, 0.7) !important;
+}
+html[data-otp-theme="dark"] .santa-root .santa-preset button[aria-haspopup="listbox"][aria-expanded="true"] {
+    --tw-ring-color: rgba(59, 130, 246, 0.6) !important;
+}
+
 /* Сумма подарка в тексте участника. */
 .santa-limit { font-weight: 600; color: #8f1d2e; white-space: nowrap; }
 

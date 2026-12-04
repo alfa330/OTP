@@ -1,4 +1,5 @@
-"""«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки и учёт.
+"""«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки, учёт
+и пары, заданные главой СЗоВ.
 
 Каждая функция работает одним курсором, который ей дают ручки (routes.py).
 Ошибки для человека — SantaError: ручка ловит её СНАРУЖИ `with
@@ -82,15 +83,21 @@ def draw_inputs(members, pairs):
     return candidates, givers_left, received
 
 
-def _availability(members, pairs, giver_id):
-    """Можно ли тянуть сейчас и почему нет: None, 'alone' или 'no_one_left'."""
+def _availability(members, pairs, giver_id, presets=()):
+    """Можно ли тянуть сейчас и почему нет: None, 'alone' или 'no_one_left'.
+
+    Имена, заданные главой другим дарящим, свободными не считаются — как и при
+    самой жеребьёвке (rules.draw_for)."""
     others = [uid for uid, m in members.items() if m['joined'] and uid != giver_id]
     if not others:
         return 'alone'
-    candidates, _left, received = draw_inputs(members, pairs)
+    candidates, givers_left, received = draw_inputs(members, pairs)
+    fixed = rules.effective_presets(presets, candidates=candidates, givers_left=givers_left, received=received)
+    if giver_id in fixed:
+        return None
     giver_key = members[giver_id]['key'] if giver_id in members else None
     allowed = rules.allowed_receivers(giver_id=giver_id, giver_key=giver_key,
-                                      candidates=candidates, received=received)
+                                      candidates=candidates, received=set(received) | set(fixed.values()))
     return None if allowed else 'no_one_left'
 
 
@@ -186,7 +193,7 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
 
     members = queries.load_members(cursor, season, department_id)
     pairs = [pair for pair in queries.load_pairs(cursor, season, department_id) if pair[0] != me]
-    reason = _availability(members, pairs, me)
+    reason = _availability(members, pairs, me, queries.load_presets(cursor, season, department_id))
     payload['draw'] = {'available': reason is None, 'reason': reason}
     return payload
 
@@ -223,6 +230,9 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
     больше не играет, и человек просит другое имя. Под замком отдела:
     прочитать состав и пары, убрать пары ушедших из игры дарящих, выбрать и
     записать — одной транзакцией.
+
+    Если глава задал человеку подопечного (владелец 04.12.2026), выпадает он;
+    для человека это та же жеребьёвка — ответ ручки и экран ничем не отличаются.
     """
     if not access.plays(ctx):
         raise SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
@@ -257,9 +267,9 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
         pairs = [(g, r) for g, r in pairs if g != me]
 
     candidates, givers_left, received = draw_inputs(members, pairs)
-    receiver_id = rules.choose_receiver(
-        giver_id=me, giver_key=members[me]['key'], candidates=candidates,
-        givers_left=givers_left, received=received, rng=rng or system_rng())
+    receiver_id = rules.draw_for(
+        me, giver_key=members[me]['key'], candidates=candidates, givers_left=givers_left, received=received,
+        presets=queries.load_presets(cursor, season, department_id), rng=rng or system_rng())
     if receiver_id is None:
         others = [uid for uid, m in members.items() if m['joined'] and uid != me]
         if not others:
@@ -325,7 +335,7 @@ def set_schedule(cursor, ctx, *, season, today, department_id, raw):
     queries.save_schedule(cursor, season, department_id, days, ctx['user_id'])
 
 
-def department_people(cursor, ctx, *, season, department_id):
+def department_people(cursor, ctx, *, season, department_id, today=None):
     """Учёт сотрудников отдела (владелец 24.11.2026: «учёт всех сотрудников по
     каждому отделу»): каждый работающий сотрудник и его отметки. Супер-админу —
     любой отдел, главе — свой.
@@ -334,6 +344,10 @@ def department_people(cursor, ctx, *, season, department_id):
     (владелец 03.12.2026: «игру нужно контролировать», «у руководителей будет
     админ панель своей группы… видеть какой участник кому попался») —
     access.can_see_pairs. Участникам учёт закрыт.
+
+    Главе СЗоВ и владельцу портала — ещё заданные пары (владелец 04.12.2026,
+    access.can_preset): у каждого — кого ему задали и выпадет ли это имя, и
+    блок presets с тем, можно ли их сейчас менять. Больше их не видит никто.
     """
     if not access.can_schedule(ctx, department_id):
         raise SantaError('Учёт отдела видят его руководитель и супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
@@ -341,7 +355,7 @@ def department_people(cursor, ctx, *, season, department_id):
     details = access.can_see_pairs(ctx, department_id)
     people = queries.department_people(cursor, season, department_id, details=details)
     joined = [p for p in people if p['joined']]
-    return {
+    payload = {
         'season': season,
         'department': {'id': department['id'], 'name': department['name']},
         'details': details,
@@ -353,6 +367,149 @@ def department_people(cursor, ctx, *, season, department_id):
             'with_santa': sum(1 for p in joined if p['has_santa']),
         },
     }
+    if access.can_preset(ctx, department_id):
+        payload['presets'] = _preset_view(cursor, season, department_id, today or queries.today_almaty(), people)
+    return payload
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Пары, заданные главой СЗоВ (владелец 04.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+PRESET_WORKS = 'works'      # выпадет, когда дарящий потянет конверт
+PRESET_DONE = 'done'        # дарящий уже вытянул именно это имя
+PRESET_OFF = 'off'          # не выпадет — дарящий вытянет случайное имя (или уже вытянул другое)
+
+_PRESET_NO_LONGER = 'Коллега больше не в игре — имя выпадет случайно'
+_PRESET_TAKEN = 'Это имя уже вытянули — выпадет случайное'
+
+
+def _stuck_name(members, fixed, candidates, givers_left, received):
+    """Кто остался бы без пары при заданных fixed — имя для объяснения, или ''."""
+    key = rules.preset_gap(fixed, candidates=candidates, givers_left=givers_left, received=received)
+    if not key:
+        return ''
+    stuck = sorted((members[uid]['name'] or '', uid) for uid, k in givers_left.items()
+                   if k == key and uid not in fixed and uid in members)
+    return stuck[0][0] if stuck else ''
+
+
+def _dead_end_text(name, *, now=True):
+    """«Так не сложится: Иванов Иван останется без пары» — ему досталось бы
+    только своё имя (или имя своей второй учётки)."""
+    head = 'Так не сложится' if now else 'Сейчас не сложится'
+    return '%s: %s останется без пары' % (head, name) if name else '%s: кому-то не хватит имени' % head
+
+
+def preset_states(members, pairs, presets):
+    """Что будет с каждой заданной парой: {дарящий: (состояние, пояснение)}.
+
+    Пояснение — только у тех, что не выпадут и при этом дарящий ещё не тянул:
+    глава видит, почему его выбор не сработает (коллега ушёл, имя уже вытянули,
+    после неё кому-то не останется пары)."""
+    candidates, givers_left, received = draw_inputs(members, pairs)
+    fixed = rules.effective_presets(presets, candidates=candidates, givers_left=givers_left, received=received)
+    settled = {giver: receiver for giver, receiver in pairs if giver in members and receiver in members}
+    states = {}
+    for giver, receiver in presets:
+        if fixed.get(giver) == receiver:
+            states[giver] = (PRESET_WORKS, None)
+        elif settled.get(giver) == receiver:
+            states[giver] = (PRESET_DONE, None)
+        elif giver not in givers_left:
+            states[giver] = (PRESET_OFF, None)          # уже вытянул другое имя или сам не в игре
+        elif receiver not in candidates:
+            states[giver] = (PRESET_OFF, _PRESET_NO_LONGER)
+        elif receiver in received:
+            states[giver] = (PRESET_OFF, _PRESET_TAKEN)
+        else:
+            trial = dict(fixed)
+            trial[giver] = receiver
+            name = _stuck_name(members, trial, candidates, givers_left, received)
+            states[giver] = (PRESET_OFF, _dead_end_text(name, now=False) + ' — имя выпадет случайно')
+    return states
+
+
+def _preset_view(cursor, season, department_id, today, people):
+    """Заданные пары в учёте главы: у дарящего — кого ему задали (preset), у
+    подопечного — кто его Санта по заданию (preset_santa). Возвращает блок
+    presets ответа: mode — можно ли их сейчас менять (rules.presets_window)."""
+    schedule = queries.get_schedule(cursor, season, department_id)
+    presets = queries.load_presets(cursor, season, department_id)
+    names = {person['id']: person['name'] for person in people}
+    missing = {uid for pair in presets for uid in pair if uid not in names}
+    if missing:
+        names.update(queries.user_names(cursor, missing))
+    states = preset_states(queries.load_members(cursor, season, department_id),
+                           queries.load_pairs(cursor, season, department_id), presets)
+    by_giver, by_receiver = {}, {}
+    for giver, receiver in presets:
+        state, note = states[giver]
+        by_giver[giver] = {'id': receiver, 'name': names.get(receiver, ''), 'state': state, 'note': note}
+        if state in (PRESET_WORKS, PRESET_DONE):
+            by_receiver[receiver] = {'id': giver, 'name': names.get(giver, '')}
+    for person in people:
+        person['preset'] = by_giver.get(person['id'])
+        person['preset_santa'] = by_receiver.get(person['id'])
+    return {'mode': rules.presets_window(schedule, today), 'count': len(presets)}
+
+
+def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_id):
+    """Задать дарящему подопечного (receiver_id) или вернуть «Случайно» (None).
+
+    Только глава СЗоВ и владелец портала (access.can_preset), только после
+    сроков и суммы и до дня жеребьёвки, только среди вступивших в игру. Под тем же замком отдела, что и жеребьёвка: пара не
+    меняется посреди чужого вытягивания, и две вкладки главы не зададут одно имя
+    двоим. Пару, после которой кому-то не останется имени, не записываем —
+    объясняем, кто остался бы без пары.
+    """
+    if not access.can_preset(ctx, department_id):
+        raise SantaError('Задавать, кому кто попадётся, может только руководитель СЗоВ',
+                         'SANTA_PRESET_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    window = rules.presets_window(queries.get_schedule(cursor, season, department_id), today)
+    if window == rules.PRESETS_NOT_YET:
+        raise SantaError('Сначала назначьте сроки и сумму подарка — потом можно задавать пары',
+                         'SANTA_PRESET_NOT_YET')
+    if window == rules.PRESETS_CLOSED:
+        raise SantaError('Жеребьёвка уже началась — заданные пары больше не меняются', 'SANTA_PRESET_CLOSED')
+
+    queries.lock_department(cursor, department_id)
+    members = queries.load_members(cursor, season, department_id)
+    giver = members.get(giver_id)
+    if not giver or not giver['joined']:
+        raise SantaError('Сотрудник не вступил в игру — пару ему не задать', 'SANTA_PRESET_NOT_JOINED')
+    presets = [(g, r) for g, r in queries.load_presets(cursor, season, department_id) if g != giver_id]
+    if receiver_id is None:
+        queries.delete_preset(cursor, season, department_id, giver_id)
+        return
+    receiver = members.get(receiver_id)
+    if receiver_id == giver_id:
+        raise SantaError('Себе подарок не дарят — выберите другого коллегу', 'SANTA_PRESET_SELF', 400)
+    if not receiver or not receiver['joined']:
+        raise SantaError('Этот коллега не вступил в игру — его имя не выпадет', 'SANTA_PRESET_NOT_JOINED')
+    if receiver['key'] == giver['key']:
+        raise SantaError('Это то же ФИО — похоже, вторая учётка того же человека', 'SANTA_PRESET_SAME_PERSON', 400)
+    other = next((g for g, r in presets if r == receiver_id), None)
+    if other is not None:
+        raise SantaError('Это имя уже задано в строке «%s» — сначала поставьте там «Случайно»'
+                         % (members[other]['name'] if other in members else 'другого сотрудника'),
+                         'SANTA_PRESET_TAKEN')
+
+    pairs = queries.load_pairs(cursor, season, department_id)
+    candidates, givers_left, received = draw_inputs(members, pairs)
+    if giver_id not in givers_left:
+        raise SantaError('Сотрудник уже вытянул имя — пару ему не поменять', 'SANTA_PRESET_DRAWN')
+    if receiver_id in received:
+        raise SantaError('Это имя уже вытянули', 'SANTA_PRESET_TAKEN')
+    trial = presets + [(giver_id, receiver_id)]
+    fixed = rules.effective_presets(trial, candidates=candidates, givers_left=givers_left, received=received)
+    if fixed.get(giver_id) != receiver_id:
+        with_new = dict(fixed)
+        with_new[giver_id] = receiver_id
+        name = _stuck_name(members, with_new, candidates, givers_left, received)
+        raise SantaError(_dead_end_text(name) + '. Оставьте «Случайно» ещё кому-нибудь', 'SANTA_PRESET_DEAD_END')
+    queries.save_preset(cursor, season, department_id, giver_id, receiver_id, ctx['user_id'])
 
 
 def member_agreement(cursor, ctx, *, season, department_id, user_id):

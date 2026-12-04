@@ -10,7 +10,7 @@
 import json
 from datetime import date, datetime, timedelta
 
-from . import rules
+from . import access, rules
 
 # Пространство ключей pg_advisory_xact_lock(int, int): 'SANT' в ASCII. Второй
 # ключ — отдел; сезон в ключ не входит — играет всегда текущий.
@@ -63,7 +63,10 @@ SELECT u.name, u.role, u.status, u.department_id, d.name, d.is_active,
                   WHERE h.head_user_id = u.id AND h.is_active), '{}'),
        COALESCE((SELECT array_agg(h.id ORDER BY h.id) FROM departments h
                   JOIN secret_santa_departments s ON s.department_id = h.id AND s.season = %(season)s
-                  WHERE h.head_user_id = u.id AND h.is_active), '{}')
+                  WHERE h.head_user_id = u.id AND h.is_active), '{}'),
+       COALESCE((SELECT array_agg(p.id ORDER BY p.id) FROM departments p
+                  JOIN secret_santa_departments s ON s.department_id = p.id AND s.season = %(season)s
+                  WHERE p.is_active AND lower(btrim(COALESCE(p.code, ''))) = ANY(%(preset_codes)s)), '{}')
   FROM users u
   LEFT JOIN departments d ON d.id = u.department_id
  WHERE u.id = %(user_id)s
@@ -72,14 +75,17 @@ SELECT u.name, u.role, u.status, u.department_id, d.name, d.is_active,
 
 def load_context(cursor, user_id, season):
     """Профиль, участие отдела и возглавляемые отделы одним запросом; None — учётки нет."""
-    cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season)})
+    cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season),
+                                  'preset_codes': list(access.PRESET_DEPARTMENT_CODES)})
     row = cursor.fetchone()
     if not row:
         return None
-    name, role, status, department_id, department_name, department_active, enabled, headed, headed_enabled = row
+    (name, role, status, department_id, department_name, department_active, enabled, headed, headed_enabled,
+     preset_departments) = row
     # Отдел выключен в «Отделах» — он не играет, даже если остался в настройках
     # игры: людей в нём уже не ведут.
     enabled = bool(enabled) and department_id is not None and department_active is not False
+    headed_enabled = [int(x) for x in (headed_enabled or [])]
     return {
         'user_id': int(user_id),
         'name': name,
@@ -91,7 +97,10 @@ def load_context(cursor, user_id, season):
         'headed_department_ids': [int(x) for x in (headed or [])],
         # Отделы, которые человек возглавляет и которые в игре: в них он
         # выставляет сроки и видит учёт сотрудников.
-        'headed_enabled_ids': [int(x) for x in (headed_enabled or [])],
+        'headed_enabled_ids': headed_enabled,
+        # Отделы в игре, где задают пары (access.PRESET_DEPARTMENT_CODES — СЗоВ):
+        # их глава и владелец портала (access.can_preset).
+        'preset_department_ids': [int(x) for x in (preset_departments or [])],
     }
 
 
@@ -246,6 +255,53 @@ def insert_pair(cursor, season, department_id, giver_id, receiver_id):
         (int(season), int(department_id), int(giver_id), int(receiver_id)))
     row = cursor.fetchone()
     return _iso(row[0]) if row else None
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Пары, заданные главой (владелец 04.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def load_presets(cursor, season, department_id):
+    """Заданные главой пары отдела: [(дарящий, подопечный)] в порядке задания —
+    раньше заданная важнее (rules.effective_presets)."""
+    cursor.execute(
+        "SELECT giver_id, receiver_id FROM secret_santa_presets "
+        "WHERE season = %s AND department_id = %s ORDER BY set_at, giver_id",
+        (int(season), int(department_id)))
+    return [(int(giver), int(receiver)) for giver, receiver in cursor.fetchall()]
+
+
+def save_preset(cursor, season, department_id, giver_id, receiver_id, actor_id):
+    """Задать дарящему подопечного (или заменить заданного). Время задания
+    обновляется: поменянная пара становится самой поздней."""
+    cursor.execute(
+        """
+        INSERT INTO secret_santa_presets (season, department_id, giver_id, receiver_id, set_by)
+        VALUES (%(season)s, %(department_id)s, %(giver)s, %(receiver)s, %(actor)s)
+        ON CONFLICT (season, department_id, giver_id) DO UPDATE
+           SET receiver_id = EXCLUDED.receiver_id,
+               set_by = EXCLUDED.set_by,
+               set_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+        """,
+        {'season': int(season), 'department_id': int(department_id), 'giver': int(giver_id),
+         'receiver': int(receiver_id), 'actor': actor_id})
+
+
+def delete_preset(cursor, season, department_id, giver_id):
+    """Вернуть дарящему «Случайно»."""
+    cursor.execute(
+        "DELETE FROM secret_santa_presets WHERE season = %s AND department_id = %s AND giver_id = %s",
+        (int(season), int(department_id), int(giver_id)))
+    return cursor.rowcount
+
+
+def user_names(cursor, user_ids):
+    """{id: ФИО} — для заданных пар с человеком, которого уже нет в учёте отдела."""
+    ids = sorted({int(x) for x in user_ids})
+    if not ids:
+        return {}
+    cursor.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (ids,))
+    return {int(uid): name or '' for uid, name in cursor.fetchall()}
 
 
 def own_pair(cursor, season, giver_id):

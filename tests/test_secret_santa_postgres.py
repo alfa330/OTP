@@ -24,7 +24,7 @@ from datetime import date
 
 import pytest
 
-from secret_santa import notify, queries, rules, schema, service
+from secret_santa import access, notify, queries, rules, schema, service
 
 PORT = os.environ.get('SANTA_TEST_PORT')
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SANTA_TEST_PORT)')
@@ -492,3 +492,65 @@ def test_gift_limit_migration_on_old_table(db):
             service.set_schedule(cur, _ctx(db, 4), season=SEASON, today=TODAY, department_id=5,
                                  raw={k: v.isoformat() for k, v in DAYS.items()})
     assert error.value.code == 'SANTA_LIMIT_REQUIRED'
+
+
+def _preset(db, giver, receiver, today=TODAY, who=4):
+    with db._get_cursor() as cur:
+        service.set_preset(cur, _ctx(db, who), season=SEASON, today=today, department_id=5,
+                           giver_id=giver, receiver_id=receiver)
+
+
+def test_presets_on_real_sql(db):
+    """Пары главы СЗоВ (04.12.2026): код отдела в контексте, порядок задания,
+    ограничения таблицы, жеребьёвка отдаёт заданное, учёт главы показывает."""
+    import psycopg2
+    head = _ctx(db, 4)
+    assert head['preset_department_ids'] == [5] and access.can_preset(head, 5)
+    assert not access.can_preset(_ctx(db, 9), 5)                  # супер-админ — нет
+    with db._get_cursor() as cur:                              # владелец портала — да
+        cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')",
+                    (access.PRESET_USER_IDS[0],))
+    assert access.can_preset(_ctx(db, access.PRESET_USER_IDS[0]), 5)
+    _schedule(db, gift_limit=10000)
+    _join(db, 1, 2, 3, 4)
+    _preset(db, 1, 2)
+    _preset(db, 3, 4)
+    _preset(db, 1, 3)                                          # поменял — стала поздней
+    with db._get_cursor() as cur:
+        assert queries.load_presets(cur, SEASON, 5) == [(3, 4), (1, 3)]
+        assert queries.user_names(cur, [1, 6]) == {1: 'Арманова Айгерим', 6: 'Уволенный Сотрудник'}
+    for args in ((SEASON, 5, 2, 4), (SEASON, 5, 2, 2)):        # одно имя двоим / сам себе — держит таблица
+        with pytest.raises(psycopg2.IntegrityError):
+            with db._get_cursor() as cur:
+                queries.save_preset(cur, *args, 4)
+    with pytest.raises(service.SantaError) as error:           # 4 → 1: Бекова Дана осталась бы без пары
+        _preset(db, 4, 1)
+    assert error.value.code == 'SANTA_PRESET_DEAD_END' and 'Бекова Дана останется без пары' in error.value.message
+    _preset(db, 1, None)
+    _preset(db, 1, 2)
+    with db._get_cursor() as cur:
+        assert queries.load_presets(cur, SEASON, 5) == [(3, 4), (1, 2)]
+    with pytest.raises(service.SantaError) as error:
+        _preset(db, 2, 3, today=DRAW_DAY)
+    assert error.value.code == 'SANTA_PRESET_CLOSED'
+    for seed, uid in enumerate((2, 4, 1, 3)):
+        assert _draw(db, uid, seed)['drawn']
+    with db._get_cursor() as cur:
+        pairs = dict(queries.load_pairs(cur, SEASON, 5))
+        view = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=DRAW_DAY)
+        admin = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5, today=DRAW_DAY)
+    assert (pairs[1], pairs[3]) == (2, 4) and sorted(pairs.values()) == [1, 2, 3, 4]
+    rows = {p['id']: p for p in view['people']}
+    assert view['presets'] == {'mode': 'closed', 'count': 2}
+    assert rows[1]['preset']['state'] == 'done' and rows[4]['preset_santa']['id'] == 3
+    assert 'presets' not in admin and 'preset' not in json.dumps(admin, ensure_ascii=False)
+
+
+def test_presets_table_appears_on_live_base(db):
+    """Живая база до 04.12.2026 — без таблицы пар главы: раздел честно «не
+    готов», пока старт её не создаст."""
+    with db._get_cursor() as cur:
+        cur.execute('DROP TABLE secret_santa_presets')
+        assert not schema.schema_is_ready(cur)
+        schema.init_secret_santa_schema(cur)
+        assert schema.schema_is_ready(cur)
