@@ -2108,7 +2108,10 @@ class HiringService:
             fields = {'updated_at': now}
             if 'full_name' in payload:
                 fields['full_name'] = _text(payload.get('full_name'), 200) or ''
-                if card['stage'] in rules.TRAINEE_STAGES:
+                # ФИО стажёра меняют только на полное — фамилия и имя. Имя, с которым карточку пригласили на обучение до
+                # этого правила, остаётся как есть, пока его не трогают: окно правки присылает все поля разом, и чужая
+                # правка (город, комментарий) не должна упираться в старое имя.
+                if card['stage'] in rules.TRAINEE_STAGES and fields['full_name'].split() != str(card.get('full_name') or '').split():
                     fields['full_name'] = rules.trainee_name(fields['full_name'])
                     if not fields['full_name']:
                         raise HiringError('HIRING_NEED_TRAINEE_NAME', 'У стажёра ФИО — фамилия и имя')
@@ -2129,12 +2132,14 @@ class HiringService:
             if 'comment' in payload:
                 fields['comment'] = _text(payload.get('comment'), 4000)
             if 'birth_date' in payload:
-                # Дата рождения: у приглашённого на обучение и дальше она обязательна (её спросил перевод) — исправить
-                # можно, стереть нельзя.
+                # Дата рождения: её спрашивает перевод на обучение. У стажёра вписанную дату можно исправить, но не
+                # стереть; у карточки, приглашённой до этого правила, даты нет — её правят как раньше, с пустой датой.
                 birth_date = rules.parse_birth_date(payload.get('birth_date'))
                 if birth_date is None and payload.get('birth_date') not in (None, ''):
                     raise HiringError('HIRING_BAD_BIRTH_DATE', 'Не разобрать дату рождения')
-                if birth_date is not None or card['stage'] in rules.TRAINEE_STAGES:
+                if birth_date is None and card.get('birth_date') and card['stage'] in rules.TRAINEE_STAGES:
+                    raise HiringError('HIRING_BAD_BIRTH_DATE', 'Дату рождения стажёра можно исправить, но не стереть')
+                if birth_date is not None:
                     problem = rules.birth_date_problem(birth_date, now.date())
                     if problem:
                         raise HiringError('HIRING_BAD_BIRTH_DATE', problem)
