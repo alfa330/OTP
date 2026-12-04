@@ -227,7 +227,24 @@ test('описание дописали после сборки — в заяв�
   assert.match(text, /Заявка Пересобрать Изменить/, 'полей нет — пересборка в шапке блока');
 });
 
-test('тело заявки: её поля, файлы и журнал — без скрытых полей формы задачи', () => {
+test('заявка в IT: капсула «Наблюдатели», выбранные — строкой на виду', () => {
+  const watcherPeople = [{ id: 55, name: 'Наблюдатель Н.' }, { id: 517, name: 'Лугинин С.' }];
+  const base = { projectId: '4', assignAll: true, assigneeIds: ['517', '2'] };
+  // Звать некого (окно без списка) — капсулы нет.
+  assert.doesNotMatch(textOf(render(emptyForm(base), { helpdesk })), /Наблюдатели/);
+  const closed = textOf(render(emptyForm(base), { helpdesk, watcherPeople }));
+  assert.match(closed, /\+ Наблюдатели/);
+  assert.doesNotMatch(closed, /Кому показать заявку/);
+  const html = render(emptyForm({ ...base, watcherIds: ['55'] }), { helpdesk, watcherPeople });
+  const text = textOf(html);
+  assert.match(text, /× Наблюдатели 1/);
+  assert.match(html, /aria-label="Наблюдатели"/);
+  assert.match(text, /Наблюдатель Н\./);
+  // Капсула наблюдателей — перед «Файлами», как у обычной задачи.
+  assert.ok(text.indexOf('Наблюдатели') < text.indexOf('+ Файлы'));
+});
+
+test('тело заявки: её поля, файлы, наблюдатели и журнал — без скрытых полей формы задачи', () => {
   const sent = [];
   const body = { append: (key, value) => sent.push([key, value]) };
   const file = { name: 'Снимок.png', size: 10 };
@@ -239,8 +256,9 @@ test('тело заявки: её поля, файлы и журнал — бе�
     // Заполнено до выбора доски — заявка этого не несёт.
     dueAt: '2026-12-01T18:00',
     isBacklog: true,
-    watcherIds: ['55'],
     tag: 'production',
+    // Наблюдатели у заявки свои (капсула «Наблюдатели», владелец 04.12.2026) — уходят.
+    watcherIds: ['55'],
     subject: 'старый заголовок задачи',
     ticket,
   }), [file]);
@@ -252,7 +270,8 @@ test('тело заявки: её поля, файлы и журнал — бе�
   assert.equal(get('is_backlog'), '0');
   assert.equal(get('project_id'), '4');
   assert.equal(get('assignee_ids'), '517,2');
-  assert.equal(sent.some(([name]) => name === 'due_at' || name === 'watcher_ids' || name === 'production_brief'), false);
+  assert.equal(sent.some(([name]) => name === 'due_at' || name === 'production_brief'), false);
+  assert.equal(get('watcher_ids'), '55');
   assert.deepEqual(sent.filter(([name]) => name === 'files').map(([, value]) => value), [file]);
   const log = JSON.parse(get('it_ticket'));
   assert.deepEqual([log.profile, log.category, log.priority], ['szov', 'Телефония и Oktell', 'high']);

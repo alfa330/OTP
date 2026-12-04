@@ -5173,9 +5173,10 @@ const appendTaskFormData = (body, values) => {
 const filesFromList = (files) => Array.from(files || []).filter(Boolean);
 
 /* Заявка в IT (доска IT Helpdesk, 27.11.2026) — тело POST /api/tasks. Форма для
-   неё собирается с нуля, а не из формы окна: срок, тип, чек-лист, бэклог и
-   наблюдатели, заданные до выбора доски, — скрытые поля, заявка их не несёт.
-   it_ticket — тема, отдел, срочность ИИ и поля для журнала заявок. */
+   неё собирается с нуля, а не из формы окна: срок, тип, чек-лист и бэклог,
+   заданные до выбора доски, — скрытые поля, заявка их не несёт. Наблюдатели —
+   несёт (владелец 04.12.2026): у заявки своя капсула «Наблюдатели», выбранные
+   на виду. it_ticket — тема, отдел, срочность ИИ и поля для журнала заявок. */
 const fillTicketTaskBody = (body, form, files = []) => {
   const ticket = form?.ticket || emptyHelpdeskTicket();
   appendTaskFormData(body, buildEmptyTaskForm({
@@ -5185,6 +5186,7 @@ const fillTicketTaskBody = (body, form, files = []) => {
     assigneeIds: Array.isArray(form?.assigneeIds) ? form.assigneeIds : [],
     projectId: form?.projectId || '',
     sectionId: form?.sectionId || '',
+    watcherIds: Array.isArray(form?.watcherIds) ? form.watcherIds : [],
   }));
   body.append('it_ticket', JSON.stringify(ticketLogPayload(ticket)));
   filesFromList(files).forEach((file) => body.append('files', file));
@@ -6875,6 +6877,32 @@ const TaskComposerForm = ({
     </>
   );
 
+  /* Наблюдатели — одна строка у задачи и у заявки в IT (владелец 04.12.2026:
+     «в айти хелпдеск проекте нельзя сейчас этого сделать»). */
+  const watchersRow = (noun) => (
+    <div className="tv-composer-row">
+      <span className="tv-composer-row-label">
+        Наблюдатели
+        <InfoHint
+          side="left"
+          text={`Видят ${noun}, даже если их нет в составе доски, но не работают с ней. Позвать можно любого, у кого открыт раздел «Задачи».`}
+        />
+      </span>
+      <div className="tv-composer-row-body">
+        <AssigneeField
+          value={watcherIds}
+          options={watcherOptions}
+          people={watcherPeople}
+          onChange={(next) => onChange({ watcherIds: next })}
+          disabled={disabled}
+          ariaLabel="Наблюдатели"
+          placeholder={`Кому показать ${noun}`}
+          maxSelected={TASK_MAX_WATCHERS}
+        />
+      </div>
+    </div>
+  );
+
   if (helpdeskMode && values.ticket) {
     return (
       <div className="tv-composer is-helpdesk">
@@ -6912,6 +6940,11 @@ const TaskComposerForm = ({
                 />
               </div>
             </div>
+          ) : undefined}
+          watcherCount={watcherIds.length}
+          onClearWatchers={() => onChange({ watcherIds: [] })}
+          renderWatchers={supportsWatchers ? () => (
+            <div className="tv-composer-details">{watchersRow('заявку')}</div>
           ) : undefined}
           issueFor={issueFor}
           onOpenSettings={helpdesk.onOpenSettings}
@@ -7189,29 +7222,7 @@ const TaskComposerForm = ({
             </div>
           )}
 
-          {supportsWatchers && isOpen('watchers') && (
-            <div className="tv-composer-row">
-              <span className="tv-composer-row-label">
-                Наблюдатели
-                <InfoHint
-                  side="left"
-                  text="Видят задачу, даже если их нет в составе доски, но не работают с ней. Позвать можно любого, у кого открыт раздел «Задачи»."
-                />
-              </span>
-              <div className="tv-composer-row-body">
-                <AssigneeField
-                  value={watcherIds}
-                  options={watcherOptions}
-                  people={watcherPeople}
-                  onChange={(next) => onChange({ watcherIds: next })}
-                  disabled={disabled}
-                  ariaLabel="Наблюдатели"
-                  placeholder="Кому показать задачу"
-                  maxSelected={TASK_MAX_WATCHERS}
-                />
-              </div>
-            </div>
-          )}
+          {supportsWatchers && isOpen('watchers') && watchersRow('задачу')}
 
           {supportsFiles && isOpen('files') && (
             <div className="tv-composer-row is-stacked">

@@ -178,9 +178,11 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
 /* Капсулы внизу формы. С категорией (IC-4, владелец 01.12: «моменты касательно выбора РМ
    и т.д в нижней части где стоят +»): РМ, поля категории и телефон рядом с темой и
    файлами; «Срочность» не выбирают — приоритет считает система (ТЗ §3). Без справочника
-   категорий на сервере — прежние капсулы. */
-const SECTION_IDS = ['topic', 'priority', 'files'];
-const REQUEST_SECTION_IDS = ['workplace', 'details', 'phone', 'topic', 'files'];
+   категорий на сервере — прежние капсулы. «Наблюдатели» (владелец 04.12.2026: «в айти
+   хелпдеск проекте нельзя сейчас этого сделать») — как у обычной задачи, перед файлами;
+   капсулы нет, когда звать некого (окно не передало renderWatchers). */
+const SECTION_IDS = ['topic', 'priority', 'watchers', 'files'];
+const REQUEST_SECTION_IDS = ['workplace', 'details', 'phone', 'topic', 'watchers', 'files'];
 const WORKPLACE_FIELD = { key: 'workplace', label: 'Рабочее место / кабинет', type: 'workplace', options: [] };
 
 const HelpdeskTicketForm = ({
@@ -198,6 +200,10 @@ const HelpdeskTicketForm = ({
   onAddFiles,
   onClearFiles,
   renderFiles,
+  // Наблюдатели заявки: строку выбора рисует окно (то же поле, что у задачи).
+  watcherCount = 0,
+  onClearWatchers,
+  renderWatchers,
   issueFor = () => '',
   onOpenSettings,
   settingsVersion = 0,
@@ -362,6 +368,12 @@ const HelpdeskTicketForm = ({
       summary: priorityOptions.find((option) => option.value === ticket.priority)?.label || '',
       clear: () => onChange({ priority: 'normal' }),
     },
+    watchers: {
+      label: 'Наблюдатели',
+      hasValue: watcherCount > 0,
+      summary: watcherCount > 0 ? String(watcherCount) : '',
+      clear: () => onClearWatchers?.(),
+    },
     files: {
       label: 'Файлы',
       hasValue: files.length > 0,
@@ -369,14 +381,15 @@ const HelpdeskTicketForm = ({
       clear: () => onClearFiles?.(),
     },
   }), [ticket.category, ticket.subcategory, ticket.priority, ticket.phone, details.workplace, filledCategoryFields,
-    shownCategoryFields.length, priorityOptions, files.length, onChange, onClearFiles]);
+    shownCategoryFields.length, priorityOptions, watcherCount, onClearWatchers, files.length, onChange, onClearFiles]);
   // Пустое обязательное раскрывает свою капсулу: подвал «Не хватает» листает к полю.
   const sectionIssue = (id) => (id === 'workplace' ? Boolean(issueFor('request-workplace'))
     : id === 'details' ? shownCategoryFields.some((field) => issueFor(`request-field-${field.key}`)) : false);
   const isOpen = (id) => openIds.has(id) || sectionMeta[id].hasValue || sectionIssue(id);
-  const sectionIds = ticket.typesOn
+  const sectionIds = (ticket.typesOn
     ? REQUEST_SECTION_IDS.filter((id) => id !== 'details' || categoryFields.length > 0)
-    : SECTION_IDS;
+    : SECTION_IDS
+  ).filter((id) => id !== 'watchers' || typeof renderWatchers === 'function');
   const workplaceRequired = (ticket.requestFields || []).some((field) => field.key === 'workplace' && field.required);
   // С категорией срочность не выбирают (ТЗ §3): её ставит сервер, а срочность от ИИ панель не раскрывает.
   const showPriority = !ticket.typesOn && isOpen('priority');
@@ -813,6 +826,7 @@ const HelpdeskTicketForm = ({
         </section>
       )}
 
+      {sectionIds.includes('watchers') && isOpen('watchers') && renderWatchers()}
       {isOpen('files') && renderFiles?.()}
     </>
   );
