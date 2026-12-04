@@ -483,6 +483,154 @@ class BreaksMixin:
                 return {'start': start + day_shift, 'end': end + day_shift}
         return None
 
+    def _normalize_break_time_rules(self, value):
+        """
+        «Перерывы в точное время» направления (04.12.2026): сменам, которые
+        начинаются в окне [shiftStartFromMinutes, shiftStartToMinutes] (минуты от
+        полуночи, обе границы включительно; окно через полночь — 23:00–01:00),
+        перерывы ставятся ровно в заданное время. breaks — [{"startMinutes",
+        "endMinutes"}] от полуночи; перерыв через полночь — с концом больше 1440
+        (23:50–00:10 → 1430–1450). None — правил нет.
+        """
+        if value is None or value == '':
+            return []
+        if not isinstance(value, list):
+            raise ValueError("timeRules must be a list")
+        if len(value) > 24:
+            raise ValueError("Перерывов в точное время — не больше 24 правил на направление")
+
+        def _clock(item, keys, label):
+            raw = None
+            for key in keys:
+                if item.get(key) is not None:
+                    raw = item.get(key)
+                    break
+            try:
+                minutes = int(round(float(raw)))
+            except Exception:
+                raise ValueError(f"В правиле точного времени не указано {label}")
+            return minutes
+
+        normalized = []
+        for rule in value:
+            if not isinstance(rule, dict):
+                raise ValueError("Each time rule must be an object")
+            start_from = _clock(rule, ('shiftStartFromMinutes', 'shift_start_from_minutes'), 'начало окна смены')
+            start_to = _clock(rule, ('shiftStartToMinutes', 'shift_start_to_minutes'), 'конец окна смены')
+            if not (0 <= start_from < 1440 and 0 <= start_to < 1440):
+                raise ValueError("Окно начала смены — время суток от 00:00 до 23:59")
+            raw_breaks = rule.get('breaks')
+            if not isinstance(raw_breaks, list) or not raw_breaks:
+                raise ValueError("В правиле точного времени нужен хотя бы один перерыв")
+            if len(raw_breaks) > 12:
+                raise ValueError("В правиле точного времени — не больше 12 перерывов")
+            breaks = []
+            for item in raw_breaks:
+                if not isinstance(item, dict):
+                    raise ValueError("Each time rule break must be an object")
+                start = _clock(item, ('startMinutes', 'start'), 'начало перерыва')
+                end = _clock(item, ('endMinutes', 'end'), 'конец перерыва')
+                if not 0 <= start < 1440:
+                    raise ValueError("Начало перерыва — время суток от 00:00 до 23:59")
+                if end <= start or end - start > 240:
+                    raise ValueError("Перерыв в точное время — от 1 минуты до 4 часов, конец позже начала")
+                breaks.append({'startMinutes': start, 'endMinutes': end})
+            breaks.sort(key=lambda item: (item['startMinutes'], item['endMinutes']))
+            for prev, cur in zip(breaks, breaks[1:]):
+                if cur['startMinutes'] < prev['endMinutes']:
+                    raise ValueError("Перерывы одного правила точного времени пересекаются")
+            # Через полночь перерыв может зайти на первый перерыв правила (23:50–00:20 и 00:10).
+            if len(breaks) > 1 and breaks[-1]['endMinutes'] > 1440 + breaks[0]['startMinutes']:
+                raise ValueError("Перерывы одного правила точного времени пересекаются")
+            normalized.append({
+                'shiftStartFromMinutes': start_from,
+                'shiftStartToMinutes': start_to,
+                'breaks': breaks,
+            })
+
+        def _window_minutes(rule):
+            lo, hi = rule['shiftStartFromMinutes'], rule['shiftStartToMinutes']
+            return [(lo, hi + 1)] if lo <= hi else [(lo, 1440), (0, hi + 1)]
+
+        for index, rule in enumerate(normalized):
+            for other in normalized[index + 1:]:
+                for a_start, a_end in _window_minutes(rule):
+                    for b_start, b_end in _window_minutes(other):
+                        if a_start < b_end and b_start < a_end:
+                            raise ValueError("Окна начала смены у правил точного времени пересекаются")
+        normalized.sort(key=lambda item: (item['shiftStartFromMinutes'], item['shiftStartToMinutes']))
+        return normalized
+
+    def _break_time_rules_payload(self, value):
+        """Сохранённые правила точного времени: битое молча отбрасывается, не роняя чтение."""
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except Exception:
+                return []
+        if not isinstance(value, list):
+            return []
+        result = []
+        for rule in value:
+            try:
+                result.extend(self._normalize_break_time_rules([rule]))
+            except ValueError:
+                continue
+        result.sort(key=lambda item: (item['shiftStartFromMinutes'], item['shiftStartToMinutes']))
+        return result
+
+    def _break_time_rule_for_shift(self, seg_start, time_rules):
+        """Правило точного времени, в окно которого попадает начало смены, или None."""
+        try:
+            start = int(seg_start) % 1440
+        except Exception:
+            return None
+        for rule in (time_rules or []):
+            try:
+                low = int(rule['shiftStartFromMinutes'])
+                high = int(rule['shiftStartToMinutes'])
+            except Exception:
+                continue
+            inside = (low <= start <= high) if low <= high else (start >= low or start <= high)
+            if inside:
+                return rule
+        return None
+
+    def _time_rule_breaks_for_segment(self, seg_start, seg_end, time_rules):
+        """
+        Перерывы в точное время для смены. None — смена не попала ни в одно правило
+        (перерывы по остальным настройкам направления); иначе — перерывы правила на
+        шкале смены (у ночной — со сдвигом на сутки), только те, что смена покрывает
+        целиком: у половинки ночи остаются её перерывы, чужих она не получает.
+        """
+        if not time_rules:
+            return None
+        try:
+            seg_start = int(seg_start)
+            seg_end = int(seg_end)
+        except Exception:
+            return None
+        if seg_end <= seg_start:
+            return None
+        rule = self._break_time_rule_for_shift(seg_start, time_rules)
+        if rule is None:
+            return None
+        placed = []
+        for item in (rule.get('breaks') or []):
+            try:
+                start = int(item['startMinutes'])
+                end = int(item['endMinutes'])
+            except Exception:
+                continue
+            if end <= start:
+                continue
+            for day_shift in (0, 1440):
+                if seg_start <= start + day_shift and end + day_shift <= seg_end:
+                    placed.append({'start': start + day_shift, 'end': end + day_shift})
+                    break
+        placed.sort(key=lambda item: (item['start'], item['end']))
+        return placed
+
     def get_work_schedule_break_rules(self, department_id=None):
         """
         Возвращает правила автоперерывов по направлениям.
@@ -498,13 +646,17 @@ class BreaksMixin:
             ],
             "crossOperatorGapMinutes": 10,
             "allowOverlap": false,
-            "fixedBreak": null
+            "fixedBreak": null,
+            "timeRules": []
           }
         ]
         Направление попадает в ответ, если у него есть правила, задан
-        промежуток между перерывами разных операторов или стоит галочка
-        «Разрешить пересечение» (allowOverlap). fixedBreak — «время перерыва»
-        ({"startMinutes", "endMinutes"}), бывает только вместе с allowOverlap.
+        промежуток между перерывами разных операторов, стоит галочка
+        «Разрешить пересечение» (allowOverlap) или есть перерывы в точное время.
+        fixedBreak — «время перерыва» ({"startMinutes", "endMinutes"}), бывает
+        только вместе с allowOverlap. timeRules — «перерывы в точное время»
+        ([{"shiftStartFromMinutes", "shiftStartToMinutes", "breaks"}]), от галочки
+        не зависят.
         """
         with self._get_cursor() as cursor:
             cursor.execute("""
@@ -520,7 +672,7 @@ class BreaksMixin:
 
             cursor.execute("""
                 SELECT direction_name, cross_operator_gap_minutes, allow_break_overlap,
-                       fixed_break_start_minutes, fixed_break_end_minutes
+                       fixed_break_start_minutes, fixed_break_end_minutes, break_time_rules_json
                 FROM work_schedule_break_direction_settings
                 WHERE (%(dept)s IS NULL OR LOWER(TRIM(direction_name)) IN (
                     SELECT LOWER(TRIM(d.name)) FROM directions d
@@ -539,7 +691,7 @@ class BreaksMixin:
                 direction_label,
                 {
                     "direction": direction_label, "rules": [], "crossOperatorGapMinutes": 0,
-                    "allowOverlap": False, "fixedBreak": None
+                    "allowOverlap": False, "fixedBreak": None, "timeRules": []
                 }
             )
             item["rules"].append({
@@ -548,27 +700,30 @@ class BreaksMixin:
                 "breakDurations": self._normalize_break_durations_list(break_durations_json)
             })
 
-        for direction_name, cross_operator_gap_minutes, allow_break_overlap, fixed_start, fixed_end in gap_rows:
+        for direction_name, cross_operator_gap_minutes, allow_break_overlap, fixed_start, fixed_end, \
+                time_rules_json in gap_rows:
             direction_label = str(direction_name or '').strip()
             if not direction_label:
                 continue
             gap_minutes = max(0, int(cross_operator_gap_minutes or 0))
             allow_overlap = bool(allow_break_overlap)
             fixed_break = self._fixed_break_payload(fixed_start, fixed_end) if allow_overlap else None
+            time_rules = self._break_time_rules_payload(time_rules_json)
             item = by_direction.get(direction_label)
             if item is None:
-                if gap_minutes <= 0 and not allow_overlap:
+                if gap_minutes <= 0 and not allow_overlap and not time_rules:
                     continue
                 item = by_direction.setdefault(
                     direction_label,
                     {
                         "direction": direction_label, "rules": [], "crossOperatorGapMinutes": 0,
-                        "allowOverlap": False, "fixedBreak": None
+                        "allowOverlap": False, "fixedBreak": None, "timeRules": []
                     }
                 )
             item["crossOperatorGapMinutes"] = gap_minutes
             item["allowOverlap"] = allow_overlap
             item["fixedBreak"] = fixed_break
+            item["timeRules"] = time_rules
 
         result = list(by_direction.values())
         result.sort(key=lambda x: str(x.get('direction') or '').lower())
@@ -657,19 +812,44 @@ class BreaksMixin:
                 result[key] = {'start': payload['startMinutes'], 'end': payload['endMinutes']}
         return result
 
+    def get_work_schedule_break_time_rules_map(self):
+        """
+        «Перерывы в точное время» направлений: normalized direction key -> список
+        правил ([{"shiftStartFromMinutes", "shiftStartToMinutes", "breaks"}]).
+        Направления без правил в map не попадают.
+        """
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                SELECT direction_name, break_time_rules_json
+                FROM work_schedule_break_direction_settings
+                WHERE jsonb_array_length(break_time_rules_json) > 0
+            """)
+            rows = cursor.fetchall() or []
+
+        result = {}
+        for direction_name, time_rules_json in rows:
+            key = self._normalize_direction_key(direction_name)
+            time_rules = self._break_time_rules_payload(time_rules_json)
+            if key and time_rules:
+                result[key] = time_rules
+        return result
+
     def _get_break_overlap_settings_tx(self, cursor, direction_name):
         """
-        Галочка «Разрешить пересечение» и «время перерыва» направления одним
-        запросом: {'allow_overlap': bool, 'fixed_break': {'start', 'end'} | None}.
-        Время перерыва без галочки не действует.
+        Настройки направления для раскладки одним запросом: галочка «Разрешить
+        пересечение», «время перерыва» и «перерывы в точное время» —
+        {'allow_overlap': bool, 'fixed_break': {'start', 'end'} | None,
+        'time_rules': [...]}. Время перерыва без галочки не действует, перерывы
+        в точное время от неё не зависят.
         """
-        settings = {'allow_overlap': False, 'fixed_break': None}
+        settings = {'allow_overlap': False, 'fixed_break': None, 'time_rules': []}
         direction_label = str(direction_name or '').strip()
         if not direction_label:
             return settings
         cursor.execute(
             """
-            SELECT allow_break_overlap, fixed_break_start_minutes, fixed_break_end_minutes
+            SELECT allow_break_overlap, fixed_break_start_minutes, fixed_break_end_minutes,
+                   break_time_rules_json
             FROM work_schedule_break_direction_settings
             WHERE LOWER(TRIM(direction_name)) = LOWER(TRIM(%s))
             LIMIT 1
@@ -677,7 +857,10 @@ class BreaksMixin:
             (direction_label,)
         )
         row = cursor.fetchone()
-        if not row or not row[0]:
+        if not row:
+            return settings
+        settings['time_rules'] = self._break_time_rules_payload(row[3] if len(row) > 3 else None)
+        if not row[0]:
             return settings
         settings['allow_overlap'] = True
         payload = self._fixed_break_payload(row[1], row[2])
@@ -743,6 +926,8 @@ class BreaksMixin:
         мешают, и спрятанное в окне число не должно влиять на раскладку.
         fixedBreak («время перерыва», {"startMinutes", "endMinutes"} или null)
         необязателен так же и хранится только вместе с allowOverlap.
+        timeRules («перерывы в точное время», список правил) необязателен так же:
+        без ключа правила остаются прежними, [] — убрать. От галочки не зависят.
         """
         if not isinstance(direction_rules, list):
             raise ValueError("direction_rules must be a list")
@@ -779,13 +964,22 @@ class BreaksMixin:
                     fixed_sent = True
                     fixed_break = self._normalize_break_fixed_interval(item.get(fixed_key))
                     break
+            time_rules_sent = False
+            time_rules = []
+            for time_rules_key in ('timeRules', 'time_rules'):
+                if time_rules_key in item:
+                    time_rules_sent = True
+                    time_rules = self._normalize_break_time_rules(item.get(time_rules_key))
+                    break
             normalized_payload.append({
                 'direction': direction,
                 'rules': rules,
                 'crossOperatorGapMinutes': self._normalize_break_cross_operator_gap(cross_gap_raw),
                 'allowOverlap': self._normalize_break_allow_overlap(allow_overlap_raw),
                 'fixedSent': fixed_sent,
-                'fixedBreak': fixed_break
+                'fixedBreak': fixed_break,
+                'timeRulesSent': time_rules_sent,
+                'timeRules': time_rules
             })
 
         with self._get_cursor() as cursor:
@@ -794,11 +988,15 @@ class BreaksMixin:
                 cross_gap_minutes = item['crossOperatorGapMinutes']
                 allow_overlap = item['allowOverlap']
                 fixed_break = item['fixedBreak']
-                if cross_gap_minutes is not None or allow_overlap is not None or item['fixedSent']:
+                time_rules = item['timeRules']
+                if (
+                    cross_gap_minutes is not None or allow_overlap is not None
+                    or item['fixedSent'] or item['timeRulesSent']
+                ):
                     # Чего не прислали — остаётся как было.
                     cursor.execute("""
                         SELECT cross_operator_gap_minutes, allow_break_overlap,
-                               fixed_break_start_minutes, fixed_break_end_minutes
+                               fixed_break_start_minutes, fixed_break_end_minutes, break_time_rules_json
                         FROM work_schedule_break_direction_settings
                         WHERE LOWER(TRIM(direction_name)) = LOWER(TRIM(%s))
                         LIMIT 1
@@ -814,6 +1012,8 @@ class BreaksMixin:
                             {'start': current_fixed['startMinutes'], 'end': current_fixed['endMinutes']}
                             if current_fixed else None
                         )
+                    if not item['timeRulesSent']:
+                        time_rules = self._break_time_rules_payload(current[4]) if current else []
                     if allow_overlap:
                         cross_gap_minutes = 0
                     else:
@@ -823,7 +1023,7 @@ class BreaksMixin:
                         DELETE FROM work_schedule_break_direction_settings
                         WHERE LOWER(TRIM(direction_name)) = LOWER(TRIM(%s))
                     """, (direction,))
-                    if cross_gap_minutes > 0 or allow_overlap:
+                    if cross_gap_minutes > 0 or allow_overlap or time_rules:
                         cursor.execute("""
                             INSERT INTO work_schedule_break_direction_settings (
                                 direction_name,
@@ -831,15 +1031,17 @@ class BreaksMixin:
                                 allow_break_overlap,
                                 fixed_break_start_minutes,
                                 fixed_break_end_minutes,
+                                break_time_rules_json,
                                 updated_at
                             )
-                            VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
+                            VALUES (%s, %s, %s, %s, %s, %s::jsonb, CURRENT_TIMESTAMP)
                         """, (
                             direction,
                             int(cross_gap_minutes),
                             bool(allow_overlap),
                             fixed_break['start'] if fixed_break else None,
                             fixed_break['end'] if fixed_break else None,
+                            json.dumps(time_rules or [], ensure_ascii=False),
                         ))
                 cursor.execute("""
                     DELETE FROM work_schedule_break_rules
@@ -991,18 +1193,23 @@ class BreaksMixin:
         return normalized
 
     def _compute_auto_shift_breaks_minutes(self, start_min, end_min, direction_name=None, direction_rules=None,
-                                           fixed_break=None):
+                                           fixed_break=None, time_rules=None):
         """
         Серверная автогенерация перерывов (зеркалит фронтенд-базовую логику по длительности смены).
         Возвращает список интервалов в минутах от начала дня; для ночных смен end_min может быть > 1440.
         fixed_break — «время перерыва» направления: смена, покрывающая его целиком,
         получает ровно этот перерыв вместо перерывов по правилам.
+        time_rules — «перерывы в точное время» направления: смена, чьё начало попало
+        в окно правила, получает ровно его перерывы вместо всего остального.
         """
         start_min = int(start_min)
         end_min = int(end_min)
         dur = end_min - start_min
         if dur <= 0:
             return []
+        time_rule_breaks = self._time_rule_breaks_for_segment(start_min, end_min, time_rules)
+        if time_rule_breaks is not None:
+            return time_rule_breaks
         fixed_here = self._fixed_break_for_segment(start_min, end_min, fixed_break)
         if fixed_here is not None:
             return [fixed_here]
@@ -1718,7 +1925,8 @@ class BreaksMixin:
         planning_from_minutes=None,
         extra_occupied=None,
         allow_overlap=None,
-        keep_positions=False
+        keep_positions=False,
+        exact_positions=False
     ):
         """
         Раскладывает перерывы смены равномерно, сверяясь с перерывами коллег направления.
@@ -1739,6 +1947,10 @@ class BreaksMixin:
         или уже разложены клиентом). У направления с галочкой они остаются где
         стоят, если помещаются в смену и не наезжают на свои же; иначе — обычная
         раскладка. Без галочки ничего не меняет: там двигают правила пересечения.
+        exact_positions — смена попала в правило «перерывы в точное время»: её
+        перерывы (по правилу или поправленные руками в окне смены) остаются где
+        стоят при любой галочке, если помещаются в смену и не наезжают на свои же.
+        Коллеги их не сдвигают — наоборот, раскладываются вокруг них.
         Без этих аргументов поведение прежнее.
         """
         seg_start, seg_end = self._schedule_interval_minutes(start_time, end_time)
@@ -1757,6 +1969,20 @@ class BreaksMixin:
 
         if not isinstance(breaks, list) or not breaks:
             return protected
+
+        if exact_positions:
+            # Время задал руководитель (правилом направления или руками в окне смены):
+            # равномерность и коллеги его не двигают. Соседей не читаем вовсе.
+            exact = sorted(
+                (
+                    {'start': int(b.get('start', 0)), 'end': int(b.get('end', 0))}
+                    for b in breaks
+                    if isinstance(b, dict) and int(b.get('end', 0)) > int(b.get('start', 0))
+                ),
+                key=lambda item: (int(item['start']), int(item['end']))
+            )
+            if exact and self._breaks_fit_as_placed(exact, protected, seg_start, seg_end):
+                return sorted(protected + exact, key=lambda item: (int(item['start']), int(item['end'])))
 
         if allow_overlap is None:
             allow_overlap = self._break_overlap_allowed_for_direction_tx(
@@ -2069,6 +2295,9 @@ class BreaksMixin:
             def _fixed_break_for_direction(direction_name):
                 return _overlap_settings_for_direction(direction_name)['fixed_break']
 
+            def _time_rules_for_direction(direction_name):
+                return _overlap_settings_for_direction(direction_name)['time_rules']
+
             def _sort_key(row):
                 _, operator_id, shift_date, start_time_value, end_time_value, direction_name = row
                 start_min, end_min = self._schedule_interval_minutes(start_time_value, end_time_value)
@@ -2134,7 +2363,8 @@ class BreaksMixin:
                     recalc_now=recalc_now,
                     recalc_direction_keys=recalc_direction_keys,
                     overlap_allowed_for_direction=_overlap_allowed_for_direction,
-                    fixed_break_for_direction=_fixed_break_for_direction
+                    fixed_break_for_direction=_fixed_break_for_direction,
+                    time_rules_for_direction=_time_rules_for_direction
                 )
                 score = self._break_layout_score(planned_by_shift, shift_meta)
                 if best_snapshot is None or score < best_snapshot[0]:
@@ -2197,12 +2427,14 @@ class BreaksMixin:
 
         existing_start_min, existing_end_min = self._schedule_interval_minutes(existing_start_value, existing_end_value)
         existing_duration = max(0, existing_end_min - existing_start_min)
+        overlap_settings = self._get_break_overlap_settings_tx(cursor, direction_name)
         existing_auto_breaks = self._compute_auto_shift_breaks_minutes(
             existing_start_min,
             existing_end_min,
             direction_name=direction_name,
             direction_rules=direction_rules,
-            fixed_break=self._get_break_overlap_settings_tx(cursor, direction_name)['fixed_break']
+            fixed_break=overlap_settings['fixed_break'],
+            time_rules=overlap_settings['time_rules']
         )
         if existing_breaks != existing_auto_breaks:
             return incoming_breaks_norm

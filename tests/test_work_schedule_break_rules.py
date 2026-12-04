@@ -734,6 +734,7 @@ class WorkScheduleBreakRuleTests(unittest.TestCase):
             "_ws_pick_break_durations_for_shift",
             "_ws_place_break_durations_centered",
             "_ws_fixed_break_for_segment",
+            "_ws_time_rule_breaks_for_segment",
             "_ws_compute_breaks_for_shift_minutes",
             "_ws_parse_date_str",
             "_ws_date_str",
@@ -741,6 +742,7 @@ class WorkScheduleBreakRuleTests(unittest.TestCase):
             "_ws_cross_operator_gap_for_direction",
             "_ws_break_overlap_allowed",
             "_ws_fixed_break_for_direction",
+            "_ws_time_rules_for_direction",
             "_ws_build_occupied_intervals_for_date",
             "_ws_break_layout_spacing",
             "_ws_break_start_bounds_for_index",
@@ -1409,20 +1411,24 @@ class _FakeBreakSettingsCursor:
         sql = " ".join(str(query).split())
         if sql.startswith(
             "SELECT cross_operator_gap_minutes, allow_break_overlap, fixed_break_start_minutes, "
-            "fixed_break_end_minutes FROM work_schedule_break_direction_settings"
+            "fixed_break_end_minutes, break_time_rules_json FROM work_schedule_break_direction_settings"
         ):
             self.settings_selects += 1
             row = self.settings.get(str(params[0]).strip().lower())
             self._row = (
-                (row["gap"], row["allow"], row.get("fixed_start"), row.get("fixed_end")) if row else None
+                (row["gap"], row["allow"], row.get("fixed_start"), row.get("fixed_end"), row.get("time_rules", []))
+                if row else None
             )
         elif sql.startswith("DELETE FROM work_schedule_break_direction_settings"):
             self.settings.pop(str(params[0]).strip().lower(), None)
         elif sql.startswith("INSERT INTO work_schedule_break_direction_settings"):
-            direction, gap, allow, fixed_start, fixed_end = params
+            direction, gap, allow, fixed_start, fixed_end, time_rules_json = params
             row = {"gap": gap, "allow": allow}
             if fixed_start is not None or fixed_end is not None:
                 row.update({"fixed_start": fixed_start, "fixed_end": fixed_end})
+            time_rules = json.loads(time_rules_json)
+            if time_rules:
+                row["time_rules"] = time_rules
             self.settings[str(direction).strip().lower()] = row
         elif sql.startswith("DELETE FROM work_schedule_break_rules"):
             pass
@@ -1458,6 +1464,8 @@ def _make_break_settings_dummy(cursor):
         "_normalize_break_allow_overlap",
         "_normalize_break_fixed_interval",
         "_fixed_break_payload",
+        "_normalize_break_time_rules",
+        "_break_time_rules_payload",
     )
     namespace = {"json": json}
     for function_name in method_names:
@@ -1609,6 +1617,7 @@ class BreakOverlapAllowedTests(unittest.TestCase):
             "_ws_pick_break_durations_for_shift",
             "_ws_place_break_durations_centered",
             "_ws_fixed_break_for_segment",
+            "_ws_time_rule_breaks_for_segment",
             "_ws_compute_breaks_for_shift_minutes",
             "_ws_parse_date_str",
             "_ws_date_str",
@@ -1616,6 +1625,7 @@ class BreakOverlapAllowedTests(unittest.TestCase):
             "_ws_cross_operator_gap_for_direction",
             "_ws_break_overlap_allowed",
             "_ws_fixed_break_for_direction",
+            "_ws_time_rules_for_direction",
             "_ws_build_occupied_intervals_for_date",
             "_ws_break_layout_spacing",
             "_ws_break_start_bounds_for_index",
@@ -1778,11 +1788,11 @@ class BreakOverlapAllowedTests(unittest.TestCase):
         cursor = _FakeRulesReadCursor([
             [("Основа", 330, 390, [15])],
             [
-                ("Основа", 10, False, None, None),
-                ("Чат", 0, True, None, None),
-                ("Регионы", 0, True, 780, 840),
+                ("Основа", 10, False, None, None, []),
+                ("Чат", 0, True, None, None, []),
+                ("Регионы", 0, True, 780, 840, []),
                 # Время без галочки не действует и наружу не отдаётся.
-                ("Пустое", 0, False, 780, 840),
+                ("Пустое", 0, False, 780, 840, []),
             ],
         ])
         dummy = _make_break_settings_dummy(cursor)
@@ -1795,12 +1805,17 @@ class BreakOverlapAllowedTests(unittest.TestCase):
                     "crossOperatorGapMinutes": 10,
                     "allowOverlap": False,
                     "fixedBreak": None,
+                    "timeRules": [],
                 },
                 {
                     "direction": "Регионы", "rules": [], "crossOperatorGapMinutes": 0,
                     "allowOverlap": True, "fixedBreak": {"startMinutes": 780, "endMinutes": 840},
+                    "timeRules": [],
                 },
-                {"direction": "Чат", "rules": [], "crossOperatorGapMinutes": 0, "allowOverlap": True, "fixedBreak": None},
+                {
+                    "direction": "Чат", "rules": [], "crossOperatorGapMinutes": 0, "allowOverlap": True,
+                    "fixedBreak": None, "timeRules": [],
+                },
             ],
         )
 
@@ -1846,6 +1861,8 @@ class BreakOverlapAllowedTests(unittest.TestCase):
             "_pick_break_durations_for_shift",
             "_place_break_durations_centered_minutes",
             "_fixed_break_for_segment",
+            "_time_rule_breaks_for_segment",
+            "_break_time_rule_for_shift",
             "_compute_auto_shift_breaks_minutes",
         )
         namespace = {"math": math}
@@ -1900,6 +1917,7 @@ class BreakOverlapAllowedTests(unittest.TestCase):
             "_ws_pick_break_durations_for_shift",
             "_ws_place_break_durations_centered",
             "_ws_fixed_break_for_segment",
+            "_ws_time_rule_breaks_for_segment",
             "_ws_compute_breaks_for_shift_minutes",
             "_ws_parse_date_str",
             "_ws_date_str",
@@ -1907,6 +1925,7 @@ class BreakOverlapAllowedTests(unittest.TestCase):
             "_ws_cross_operator_gap_for_direction",
             "_ws_break_overlap_allowed",
             "_ws_fixed_break_for_direction",
+            "_ws_time_rules_for_direction",
             "_ws_build_occupied_intervals_for_date",
             "_ws_break_layout_spacing",
             "_ws_break_start_bounds_for_index",
@@ -1963,6 +1982,8 @@ class BreakOverlapAllowedTests(unittest.TestCase):
         for function_name in (
             "_plan_recalc_pass",
             "_fixed_break_for_segment",
+            "_time_rule_breaks_for_segment",
+            "_break_time_rule_for_shift",
             "_pick_break_durations_for_shift",
             "_normalize_direction_key",
         ):
@@ -2024,7 +2045,8 @@ class BreakOverlapAllowedTests(unittest.TestCase):
         replace_source = _function_source(
             DATABASE_PATH, "_resolve_breaks_for_day_replacement_tx", class_name="Database"
         )
-        self.assertIn("fixed_break=self._get_break_overlap_settings_tx(cursor, direction_name)['fixed_break']", replace_source)
+        self.assertIn("overlap_settings = self._get_break_overlap_settings_tx(cursor, direction_name)", replace_source)
+        self.assertIn("fixed_break=overlap_settings['fixed_break']", replace_source)
 
         entries_source = _function_source(BOT_PATH, "_ws_compute_breaks_for_entries")
         self.assertIn("_ws_fixed_break_for_segment(", entries_source)

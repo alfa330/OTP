@@ -15220,8 +15220,46 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return null;
             }
 
+            // «Перерывы в точное время» направления (04.12.2026) едут с правилами так же:
+            // поле timeRules [{ shiftStartFromMinutes, shiftStartToMinutes, breaks: [{ startMinutes,
+            // endMinutes }] }]. Смена, чьё начало попало в окно правила (границы включительно,
+            // окно может идти через полночь), получает ровно его перерывы — те, что покрывает
+            // целиком, у ночной со сдвигом на сутки. null — правила для смены нет.
+            // Зеркало сервера и импорта.
+            function plannerTimeRuleBreaksForSegment(segStart, segEnd, timeRules) {
+            if (!Array.isArray(timeRules) || timeRules.length === 0) return null;
+            const startMin = Number(segStart);
+            const endMin = Number(segEnd);
+            if (!Number.isFinite(startMin) || !Number.isFinite(endMin) || endMin <= startMin) return null;
+            const startOfDay = ((startMin % 1440) + 1440) % 1440;
+            const rule = timeRules.find(item => {
+                const low = Number(item?.shiftStartFromMinutes);
+                const high = Number(item?.shiftStartToMinutes);
+                if (!Number.isFinite(low) || !Number.isFinite(high)) return false;
+                return low <= high
+                    ? (startOfDay >= low && startOfDay <= high)
+                    : (startOfDay >= low || startOfDay <= high);
+            });
+            if (!rule) return null;
+            const placed = [];
+            (Array.isArray(rule.breaks) ? rule.breaks : []).forEach(item => {
+                const start = Number(item?.startMinutes);
+                const end = Number(item?.endMinutes);
+                if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
+                for (const dayShift of [0, 1440]) {
+                    if (startMin <= start + dayShift && end + dayShift <= endMin) {
+                        placed.push({ start: start + dayShift, end: end + dayShift });
+                        break;
+                    }
+                }
+            });
+            return placed.sort((a, b) => (a.start - b.start) || (a.end - b.end));
+            }
+
             function computeBreaksForShiftMinutes(startMin, endMin, directionValue = null, breakRuleRanges = null) {
             const dur = endMin - startMin;
+            const timeRuleBreaks = plannerTimeRuleBreaksForSegment(startMin, endMin, breakRuleRanges?.timeRules);
+            if (timeRuleBreaks) return timeRuleBreaks;
             const fixedHere = plannerFixedBreakForSegment(startMin, endMin, breakRuleRanges?.fixedBreak);
             if (fixedHere) return [fixedHere];
             const breakDurations = plannerPickBreakDurationsForShift(dur, directionValue, breakRuleRanges);
@@ -15234,6 +15272,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const boundary = breakFreezeBoundaryMinutes(dateStr, startMin);
             const planningFrom = boundary + BREAK_PLANNING_BUFFER_MIN;
             const { frozen, upcoming, used } = splitBreaksByFreezeBoundary(dayBreaks, planningFrom, startMin, endMin);
+            const timeRuleBreaks = plannerTimeRuleBreaksForSegment(startMin, endMin, breakRuleRanges?.timeRules);
+            if (timeRuleBreaks) {
+                // Перерывы в точное время — ровно они, и в уже наступившей части дня; не
+                // ставится только тот, чьё место занял прошедший перерыв (зеркало сервера).
+                const timeWindowStart = (planningFrom <= startMin && used.length === 0)
+                    ? startMin
+                    : Math.min(Math.max(startMin, planningFrom), endMin);
+                return {
+                    frozen,
+                    planningFrom: timeWindowStart,
+                    breaks: timeRuleBreaks.filter(item => breakTotalOverlapMinutes(item, frozen) <= 0)
+                };
+            }
             const fixedHere = plannerFixedBreakForSegment(startMin, endMin, breakRuleRanges?.fixedBreak);
             if (fixedHere) {
                 // Время перерыва направления — ровно оно, и в уже наступившей части дня;
@@ -16911,6 +16962,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const rawSegEnd = seg.__endMin ?? (timeToMinutes(seg.end) + (timeToMinutes(seg.end) <= timeToMinutes(seg.start) ? 1440 : 0));
                 const segStart = Math.max(0, rawSegStart);
                 const segEnd = Math.max(segStart, Math.min(2880, rawSegEnd));
+                // Смена попала в «перерывы в точное время»: её перерывы не двигает никто.
+                const timeRuleHere = plannerTimeRuleBreaksForSegment(rawSegStart, rawSegEnd, breakRuleRanges?.timeRules);
                 const protectedBreaks = (frozenMap[segIndex] || [])
                     .map(b => ({ start: Number(b?.start), end: Number(b?.end) }))
                     .filter(b => Number.isFinite(b.start) && Number.isFinite(b.end) && b.end > b.start && b.start >= segStart && b.end <= segEnd)
@@ -16951,8 +17004,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
                 // Граница — начало смены: время перерыва направления ставится и в уже
                 // наступившую часть дня; ручные перерывы из прошлого сюда не доходят.
-                if (keepPlacedHere && breaksFitAsPlaced(preparedBreaks, ownIntervals, segStart, segEnd)) {
-                    // Коллеги не мешают, а ручное время (обед с 13 до 14) равномерностью не перетираем.
+                if ((keepPlacedHere || timeRuleHere) && breaksFitAsPlaced(preparedBreaks, ownIntervals, segStart, segEnd)) {
+                    // Коллеги не мешают, а ручное время (обед с 13 до 14) равномерностью не перетираем;
+                    // перерывы в точное время не двигаются и без галочки — коллеги встают вокруг них.
                     const kept = preparedBreaks.map(b => ({ start: b.start, end: b.end }));
                     kept.forEach(item => ownIntervals.push({ ...item }));
                     seg.breaks = protectedBreaks.concat(kept).sort((a, b) => (a.start - b.start) || (a.end - b.end));
@@ -17689,6 +17743,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // и { направление: { start: '13:00', end: '14:00' } } в окне.
             const [plannerBreakFixedByDirection, setPlannerBreakFixedByDirection] = useState({});
             const [plannerBreakFixedDraftByDirection, setPlannerBreakFixedDraftByDirection] = useState({});
+            // «Перерывы в точное время»: { направление: [правило в минутах] } с сервера и
+            // { направление: [{ fromTime, toTime, breaks: [{ start: '23:00', end: '23:15' }] }] } в окне.
+            const [plannerBreakTimeRulesByDirection, setPlannerBreakTimeRulesByDirection] = useState({});
+            const [plannerBreakTimeRulesDraftByDirection, setPlannerBreakTimeRulesDraftByDirection] = useState({});
             const [plannerSystemDirections, setPlannerSystemDirections] = useState([]);
             const [plannerSystemDirectionItems, setPlannerSystemDirectionItems] = useState([]);
             const [showPlannerTopActionsMenu, setShowPlannerTopActionsMenu] = useState(false);
@@ -18802,6 +18860,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             setPlannerBreakCrossGapByDirection(normalizePlannerBreakCrossGapPayload(breakRulesPayload));
                             setPlannerBreakOverlapByDirection(normalizePlannerBreakOverlapPayload(breakRulesPayload));
                             setPlannerBreakFixedByDirection(normalizePlannerBreakFixedPayload(breakRulesPayload));
+                            setPlannerBreakTimeRulesByDirection(normalizePlannerBreakTimeRulesPayload(breakRulesPayload));
                         }
 
                         const directionsPayload = await directionsResp.json().catch(() => ({}));
@@ -19061,6 +19120,110 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
                 return { startMinutes: start, endMinutes: end };
             };
+            // «Перерывы в точное время» с сервера: { направление: [{ shiftStartFromMinutes,
+            // shiftStartToMinutes, breaks: [{ startMinutes, endMinutes }] }] }, битое отбрасывается.
+            const normalizePlannerBreakTimeRules = (value) => (Array.isArray(value) ? value : [])
+                .map(rule => {
+                    const from = Number(rule?.shiftStartFromMinutes ?? rule?.shift_start_from_minutes);
+                    const to = Number(rule?.shiftStartToMinutes ?? rule?.shift_start_to_minutes);
+                    if (!Number.isFinite(from) || !Number.isFinite(to)) return null;
+                    const breaks = (Array.isArray(rule?.breaks) ? rule.breaks : [])
+                        .map(item => ({
+                            startMinutes: Number(item?.startMinutes ?? item?.start),
+                            endMinutes: Number(item?.endMinutes ?? item?.end)
+                        }))
+                        .filter(item => Number.isFinite(item.startMinutes) && Number.isFinite(item.endMinutes)
+                            && item.endMinutes > item.startMinutes)
+                        .sort((a, b) => a.startMinutes - b.startMinutes);
+                    return breaks.length > 0 ? { shiftStartFromMinutes: from, shiftStartToMinutes: to, breaks } : null;
+                })
+                .filter(Boolean);
+            const normalizePlannerBreakTimeRulesPayload = (payload) => {
+                const map = {};
+                plannerBreakRulesPayloadList(payload).forEach(item => {
+                    if (!item || typeof item !== 'object') return;
+                    const direction = String(item.direction ?? item.direction_name ?? '').trim();
+                    if (!direction) return;
+                    const timeRules = normalizePlannerBreakTimeRules(item.timeRules ?? item.time_rules);
+                    if (timeRules.length > 0) map[direction] = timeRules;
+                });
+                return map;
+            };
+            const buildPlannerBreakTimeRulesDraftMap = (timeRulesByDirection, directionsList) => {
+                const byKey = new Map();
+                Object.entries(timeRulesByDirection || {}).forEach(([directionName, timeRules]) => {
+                    const key = plannerNormalizeDirectionKey(directionName);
+                    if (key) byKey.set(key, timeRules);
+                });
+                const map = {};
+                (Array.isArray(directionsList) ? directionsList : []).forEach(directionName => {
+                    const direction = String(directionName || '').trim();
+                    if (!direction) return;
+                    map[direction] = (byKey.get(plannerNormalizeDirectionKey(direction)) || []).map(rule => ({
+                        fromTime: plannerBreakRuleMinutesToText(rule.shiftStartFromMinutes),
+                        toTime: plannerBreakRuleMinutesToText(rule.shiftStartToMinutes),
+                        breaks: rule.breaks.map(item => ({
+                            start: plannerBreakRuleMinutesToText(item.startMinutes % 1440),
+                            end: plannerBreakRuleMinutesToText(item.endMinutes % 1440)
+                        }))
+                    }));
+                });
+                return map;
+            };
+            // Время суток из поля: 00:00–23:59 (а «24:00» — это 00:00 следующих суток).
+            const plannerBreakClockFromText = (text) => {
+                const minutes = plannerBreakRuleParseTextToMinutes(text);
+                return minutes === null ? null : minutes % 1440;
+            };
+            // Черновик направления → правила для сервера. Пустая строка перерыва (оба поля
+            // пусты) пропускается; правило без единого перерыва и пересечения — ошибка.
+            const parsePlannerBreakTimeRulesDraft = (draftRules, directionName) => {
+                const rules = (Array.isArray(draftRules) ? draftRules : []).map((row, rowIndex) => {
+                    const label = `«Перерывы в точное время» у "${directionName}", правило ${rowIndex + 1}`;
+                    const from = plannerBreakClockFromText(row?.fromTime);
+                    const to = plannerBreakClockFromText(row?.toTime);
+                    if (from === null || to === null) {
+                        throw new Error(`${label}: укажите, с какого и до какого времени начинаются смены, например 20:00 и 22:00`);
+                    }
+                    const breaks = (Array.isArray(row?.breaks) ? row.breaks : [])
+                        .filter(item => String(item?.start ?? '').trim() || String(item?.end ?? '').trim())
+                        .map(item => {
+                            const start = plannerBreakClockFromText(item?.start);
+                            const endClock = plannerBreakClockFromText(item?.end);
+                            if (start === null || endClock === null) {
+                                throw new Error(`${label}: у перерыва нужны начало и конец, например 23:00 и 23:15`);
+                            }
+                            // Конец раньше начала — перерыв через полночь (23:50–00:10).
+                            const end = endClock > start ? endClock : endClock + 1440;
+                            if (end - start > 240) {
+                                throw new Error(`${label}: перерыв ${item.start}–${item.end} длиннее 4 часов — проверьте начало и конец`);
+                            }
+                            return { startMinutes: start, endMinutes: end };
+                        })
+                        .sort((a, b) => a.startMinutes - b.startMinutes);
+                    if (breaks.length === 0) {
+                        throw new Error(`${label}: добавьте хотя бы один перерыв`);
+                    }
+                    const crossing = breaks.length > 1
+                        && breaks[breaks.length - 1].endMinutes > 1440 + breaks[0].startMinutes;
+                    if (crossing || breaks.some((item, i) => i > 0 && item.startMinutes < breaks[i - 1].endMinutes)) {
+                        throw new Error(`${label}: перерывы пересекаются`);
+                    }
+                    return { shiftStartFromMinutes: from, shiftStartToMinutes: to, breaks };
+                });
+                const windowParts = (rule) => (rule.shiftStartFromMinutes <= rule.shiftStartToMinutes
+                    ? [[rule.shiftStartFromMinutes, rule.shiftStartToMinutes + 1]]
+                    : [[rule.shiftStartFromMinutes, 1440], [0, rule.shiftStartToMinutes + 1]]);
+                rules.forEach((rule, i) => rules.slice(i + 1).forEach(other => {
+                    const clash = windowParts(rule).some(([aStart, aEnd]) => windowParts(other)
+                        .some(([bStart, bEnd]) => aStart < bEnd && bStart < aEnd));
+                    if (clash) {
+                        const text = (item) => `${plannerBreakRuleMinutesToText(item.shiftStartFromMinutes)}–${plannerBreakRuleMinutesToText(item.shiftStartToMinutes)}`;
+                        throw new Error(`«Перерывы в точное время» у "${directionName}": окна начала смен ${text(rule)} и ${text(other)} пересекаются — смена должна попадать только в одно правило`);
+                    }
+                }));
+                return rules;
+            };
             const buildPlannerBreakOverlapDraftMap = (overlapByDirection, directionsList) => {
                 // По ключу, а не по написанию: в окне направление может стоять в
                 // написании карточек, а в настройке — в своём.
@@ -19203,23 +19366,31 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const key = plannerNormalizeDirectionKey(directionValue);
                 return Boolean(key) && plannerBreakOverlapLookup.has(key);
             };
-            // Правила перерывов направления вместе с «временем перерыва»: у массива
-            // правил поле fixedBreak — так его видят все места автогенерации разом
-            // (computeBreaksForShiftMinutes, planBreaksForShiftWithFrozen, раскладка).
+            // Правила перерывов направления вместе с «временем перерыва» и «перерывами в
+            // точное время»: у массива правил поля fixedBreak и timeRules — так их видят
+            // все места автогенерации разом (computeBreaksForShiftMinutes,
+            // planBreaksForShiftWithFrozen, раскладка).
             const plannerBreakRuleBundleLookup = useMemo(() => {
                 const map = new Map();
+                const bundleFor = (key) => {
+                    if (!map.has(key)) map.set(key, (plannerBreakRulesLookup.get(key) || []).slice());
+                    return map.get(key);
+                };
                 Object.entries(plannerBreakFixedByDirection || {}).forEach(([directionName, fixed]) => {
                     const key = plannerNormalizeDirectionKey(directionName);
                     if (!key || !plannerBreakOverlapLookup.has(key)) return;
                     const start = Number(fixed?.start);
                     const end = Number(fixed?.end);
                     if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return;
-                    const bundle = (plannerBreakRulesLookup.get(key) || []).slice();
-                    bundle.fixedBreak = { start, end };
-                    map.set(key, bundle);
+                    bundleFor(key).fixedBreak = { start, end };
+                });
+                Object.entries(plannerBreakTimeRulesByDirection || {}).forEach(([directionName, timeRules]) => {
+                    const key = plannerNormalizeDirectionKey(directionName);
+                    if (!key || !Array.isArray(timeRules) || timeRules.length === 0) return;
+                    bundleFor(key).timeRules = timeRules;
                 });
                 return map;
-            }, [plannerBreakFixedByDirection, plannerBreakRulesLookup, plannerBreakOverlapLookup]);
+            }, [plannerBreakFixedByDirection, plannerBreakTimeRulesByDirection, plannerBreakRulesLookup, plannerBreakOverlapLookup]);
             const getPlannerBreakRuleRangesForDirection = (directionValue) => {
                 const key = plannerNormalizeDirectionKey(directionValue);
                 if (!key) return [];
@@ -19242,19 +19413,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     if (!key) return;
                     if (!map.has(key)) map.set(key, directionName);
                 });
-                // Направление может иметь только промежуток между операторами или галочку
-                // «Разрешить пересечение», без правил по длительности — его тоже нужно
-                // показать и не потерять при сохранении.
+                // Направление может иметь только промежуток между операторами, галочку
+                // «Разрешить пересечение» или перерывы в точное время, без правил по
+                // длительности — его тоже нужно показать и не потерять при сохранении.
                 [
                     ...Object.keys(plannerBreakCrossGapByDirection || {}),
-                    ...Object.keys(plannerBreakOverlapByDirection || {})
+                    ...Object.keys(plannerBreakOverlapByDirection || {}),
+                    ...Object.keys(plannerBreakTimeRulesByDirection || {})
                 ].forEach(directionName => {
                     const key = plannerNormalizeDirectionKey(directionName);
                     if (!key) return;
                     if (!map.has(key)) map.set(key, directionName);
                 });
                 return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
-            }, [uniqueDirections, plannerSystemDirections, plannerBreakRulesByDirection, plannerBreakCrossGapByDirection, plannerBreakOverlapByDirection]);
+            }, [uniqueDirections, plannerSystemDirections, plannerBreakRulesByDirection, plannerBreakCrossGapByDirection, plannerBreakOverlapByDirection, plannerBreakTimeRulesByDirection]);
             const breakDirectionGroupMembership = useMemo(() => {
                 const map = new Map();
                 (breakDirectionGroups || []).forEach((group, groupIndex) => {
@@ -21398,16 +21570,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     const normalizedGaps = normalizePlannerBreakCrossGapPayload(payload);
                     const normalizedOverlap = normalizePlannerBreakOverlapPayload(payload);
                     const normalizedFixed = normalizePlannerBreakFixedPayload(payload);
+                    const normalizedTimeRules = normalizePlannerBreakTimeRulesPayload(payload);
                     setPlannerBreakRulesByDirection(normalized);
                     setPlannerBreakCrossGapByDirection(normalizedGaps);
                     setPlannerBreakOverlapByDirection(normalizedOverlap);
                     setPlannerBreakFixedByDirection(normalizedFixed);
+                    setPlannerBreakTimeRulesByDirection(normalizedTimeRules);
                     if (showBreakRulesSettingsModal) {
                         const mergedDirections = Array.from(new Set([
                             ...plannerBreakRuleDirections,
                             ...Object.keys(normalized || {}),
                             ...Object.keys(normalizedGaps || {}),
-                            ...Object.keys(normalizedOverlap || {})
+                            ...Object.keys(normalizedOverlap || {}),
+                            ...Object.keys(normalizedTimeRules || {})
                         ])).sort((a, b) => a.localeCompare(b));
                         setPlannerBreakRulesDraftByDirection(
                             buildPlannerBreakRulesDraftMap(normalized, mergedDirections)
@@ -21420,6 +21595,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         );
                         setPlannerBreakFixedDraftByDirection(
                             buildPlannerBreakFixedDraftMap(normalizedFixed, mergedDirections)
+                        );
+                        setPlannerBreakTimeRulesDraftByDirection(
+                            buildPlannerBreakTimeRulesDraftMap(normalizedTimeRules, mergedDirections)
                         );
                     }
                     return payload;
@@ -21521,6 +21699,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 setPlannerBreakFixedDraftByDirection(
                     buildPlannerBreakFixedDraftMap(plannerBreakFixedByDirection, plannerBreakRuleDirections)
                 );
+                setPlannerBreakTimeRulesDraftByDirection(
+                    buildPlannerBreakTimeRulesDraftMap(plannerBreakTimeRulesByDirection, plannerBreakRuleDirections)
+                );
                 if (Object.keys(plannerBreakRulesByDirection || {}).length === 0 && !plannerBreakRulesLoading) {
                     try {
                         const payload = await loadPlannerBreakRulesFromServer();
@@ -21528,11 +21709,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         const normalizedGaps = normalizePlannerBreakCrossGapPayload(payload || {});
                         const normalizedOverlap = normalizePlannerBreakOverlapPayload(payload || {});
                         const normalizedFixed = normalizePlannerBreakFixedPayload(payload || {});
+                        const normalizedTimeRules = normalizePlannerBreakTimeRulesPayload(payload || {});
                         const mergedDirections = Array.from(new Set([
                             ...plannerBreakRuleDirections,
                             ...Object.keys(normalized || {}),
                             ...Object.keys(normalizedGaps || {}),
-                            ...Object.keys(normalizedOverlap || {})
+                            ...Object.keys(normalizedOverlap || {}),
+                            ...Object.keys(normalizedTimeRules || {})
                         ])).sort((a, b) => a.localeCompare(b));
                         setPlannerBreakRulesDraftByDirection(
                             buildPlannerBreakRulesDraftMap(normalized, mergedDirections)
@@ -21545,6 +21728,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         );
                         setPlannerBreakFixedDraftByDirection(
                             buildPlannerBreakFixedDraftMap(normalizedFixed, mergedDirections)
+                        );
+                        setPlannerBreakTimeRulesDraftByDirection(
+                            buildPlannerBreakTimeRulesDraftMap(normalizedTimeRules, mergedDirections)
                         );
                     } catch (_) { /* error already set in state */ }
                 }
@@ -21642,10 +21828,61 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }));
             };
 
+            // «Перерывы в точное время»: черновик направления — список правил
+            // { fromTime, toTime, breaks: [{ start, end }] } текстом, как в полях.
+            const upsertPlannerBreakTimeRulesDraft = (directionName, updater) => {
+                const direction = String(directionName || '').trim();
+                if (!direction) return;
+                setPlannerBreakTimeRulesDraftByDirection(prev => {
+                    const current = Array.isArray((prev || {})[direction]) ? (prev || {})[direction] : [];
+                    const next = updater(current);
+                    return { ...(prev || {}), [direction]: Array.isArray(next) ? next : current };
+                });
+            };
+            const addPlannerBreakTimeRule = (directionName) => {
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => [
+                    ...rules,
+                    { fromTime: '', toTime: '', breaks: [{ start: '', end: '' }] }
+                ]);
+            };
+            const removePlannerBreakTimeRule = (directionName, ruleIndex) => {
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => rules.filter((_, idx) => idx !== ruleIndex));
+            };
+            const updatePlannerBreakTimeRuleField = (directionName, ruleIndex, field, rawValue) => {
+                if (field !== 'fromTime' && field !== 'toTime') return;
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => rules.map((rule, idx) => (
+                    idx === ruleIndex ? { ...rule, [field]: String(rawValue ?? '') } : rule
+                )));
+            };
+            const addPlannerBreakTimeRuleBreak = (directionName, ruleIndex) => {
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => rules.map((rule, idx) => (
+                    idx === ruleIndex ? { ...rule, breaks: [...(rule.breaks || []), { start: '', end: '' }] } : rule
+                )));
+            };
+            const updatePlannerBreakTimeRuleBreak = (directionName, ruleIndex, breakIndex, field, rawValue) => {
+                if (field !== 'start' && field !== 'end') return;
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => rules.map((rule, idx) => (
+                    idx === ruleIndex
+                        ? {
+                            ...rule,
+                            breaks: (rule.breaks || []).map((item, i) => (
+                                i === breakIndex ? { ...item, [field]: String(rawValue ?? '') } : item
+                            ))
+                        }
+                        : rule
+                )));
+            };
+            const removePlannerBreakTimeRuleBreak = (directionName, ruleIndex, breakIndex) => {
+                upsertPlannerBreakTimeRulesDraft(directionName, (rules) => rules.map((rule, idx) => (
+                    idx === ruleIndex ? { ...rule, breaks: (rule.breaks || []).filter((_, i) => i !== breakIndex) } : rule
+                )));
+            };
+
             const savePlannerBreakRulesToServer = async () => {
                 let parsedRulesByDirection = {};
                 let parsedCrossGapByDirection = {};
                 const parsedFixedByDirection = {};
+                const parsedTimeRulesByDirection = {};
                 let supervisorBreakItems = [];
                 const isOverlapDraftOn = (directionName) => Boolean(plannerBreakOverlapDraftByDirection?.[directionName]);
                 try {
@@ -21669,6 +21906,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             directionName
                         );
                     });
+                    // Перерывы в точное время от галочки не зависят — у каждого направления.
+                    plannerBreakRuleDirections.forEach(directionName => {
+                        parsedTimeRulesByDirection[directionName] = parsePlannerBreakTimeRulesDraft(
+                            plannerBreakTimeRulesDraftByDirection?.[directionName],
+                            directionName
+                        );
+                    });
                 } catch (error) {
                     setPlannerBreakRulesError(error?.message || 'Проверьте корректность введенных правил');
                     return;
@@ -21681,7 +21925,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         ? 0
                         : normalizePlannerBreakCrossGapValue(parsedCrossGapByDirection[directionName]),
                     allowOverlap: isOverlapDraftOn(directionName),
-                    fixedBreak: isOverlapDraftOn(directionName) ? (parsedFixedByDirection[directionName] || null) : null
+                    fixedBreak: isOverlapDraftOn(directionName) ? (parsedFixedByDirection[directionName] || null) : null,
+                    timeRules: parsedTimeRulesByDirection[directionName] || []
                 }));
                 setPlannerBreakRulesSaving(true);
                 setPlannerBreakRulesError('');
@@ -21702,10 +21947,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     const normalizedGaps = normalizePlannerBreakCrossGapPayload(payload);
                     const normalizedOverlap = normalizePlannerBreakOverlapPayload(payload);
                     const normalizedFixed = normalizePlannerBreakFixedPayload(payload);
+                    const normalizedTimeRules = normalizePlannerBreakTimeRulesPayload(payload);
                     setPlannerBreakRulesByDirection(normalized);
                     setPlannerBreakCrossGapByDirection(normalizedGaps);
                     setPlannerBreakOverlapByDirection(normalizedOverlap);
                     setPlannerBreakFixedByDirection(normalizedFixed);
+                    setPlannerBreakTimeRulesByDirection(normalizedTimeRules);
                     setPlannerBreakRulesDraftByDirection(
                         buildPlannerBreakRulesDraftMap(normalized, plannerBreakRuleDirections)
                     );
@@ -21717,6 +21964,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     );
                     setPlannerBreakFixedDraftByDirection(
                         buildPlannerBreakFixedDraftMap(normalizedFixed, plannerBreakRuleDirections)
+                    );
+                    setPlannerBreakTimeRulesDraftByDirection(
+                        buildPlannerBreakTimeRulesDraftMap(normalizedTimeRules, plannerBreakRuleDirections)
                     );
                     if (supervisorBreakItems.length > 0) {
                         const svResponse = await fetch(`${API_BASE_URL}/api/work_schedules/supervisor_hours_settings`, {
@@ -41326,6 +41576,26 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     start: String(plannerBreakFixedDraftByDirection?.[directionName]?.start ?? ''),
                                     end: String(plannerBreakFixedDraftByDirection?.[directionName]?.end ?? '')
                                 };
+                                const timeRulesDraft = Array.isArray(plannerBreakTimeRulesDraftByDirection?.[directionName])
+                                    ? plannerBreakTimeRulesDraftByDirection[directionName]
+                                    : [];
+                                // Поле времени суток: на выходе из поля «2000» и «20» становятся «20:00».
+                                const renderTimeRuleInput = (value, placeholder, onValue, ariaLabel, compact = false) => (
+                                    <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={value}
+                                        placeholder={placeholder}
+                                        onChange={(e) => onValue(e.target.value)}
+                                        onBlur={(e) => {
+                                            const parsed = plannerBreakClockFromText(e.target.value);
+                                            if (parsed === null) return;
+                                            onValue(plannerBreakRuleMinutesToText(parsed));
+                                        }}
+                                        className={`${compact ? 'w-14 py-1' : 'w-16 py-1.5'} px-1.5 text-sm text-center tabular-nums rounded-lg border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-amber-300`}
+                                        aria-label={ariaLabel}
+                                    />
+                                );
                                 return (
                                     <div key={`planner-break-rules-${directionName}`} className="rounded-xl border border-slate-200 bg-white p-3">
                                         <div className="flex items-center justify-between gap-3 mb-2">
@@ -41521,6 +41791,100 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 ))}
                                             </div>
                                         )}
+
+                                        <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50">
+                                            <div className="flex items-center justify-between gap-3 px-2.5 py-2">
+                                                <div className="flex min-w-0 items-center gap-1.5 text-[12px] font-medium text-slate-700">
+                                                    Перерывы в точное время
+                                                    <InfoHint
+                                                        side="left"
+                                                        text="Сменам, которые начинаются в указанный промежуток, перерывы ставятся ровно в заданное время — например, ночной смене с 20:00: 23:00–23:15, 02:00–02:30, 05:00–05:15. Автоматика их не двигает, перерывы коллег встают вокруг; если таких смен несколько, перерывы у них совпадут. Правила по длительности и «Время перерыва» к таким сменам не применяются. Перерыв, поправленный руками в окне смены, остаётся где поставили. Уже стоящие смены получат эти перерывы после «Пересчитать перерывы»."
+                                                    />
+                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => addPlannerBreakTimeRule(directionName)}
+                                                    className="shrink-0 px-2 py-1 text-xs font-medium rounded-lg border border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                                                >
+                                                    <FaIcon className="fas fa-plus mr-1"></FaIcon>
+                                                    Добавить
+                                                </button>
+                                            </div>
+                                            {timeRulesDraft.map((rule, ruleIndex) => (
+                                                <div
+                                                    key={`planner-break-time-rule-${directionName}-${ruleIndex}`}
+                                                    className="space-y-2 border-t border-slate-200 px-2.5 py-2"
+                                                >
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                        <span className="text-[12px] text-slate-600">Смены с началом с</span>
+                                                        {renderTimeRuleInput(
+                                                            String(rule?.fromTime ?? ''),
+                                                            '20:00',
+                                                            (value) => updatePlannerBreakTimeRuleField(directionName, ruleIndex, 'fromTime', value),
+                                                            `Начало смен с, правило ${ruleIndex + 1} направления ${directionName}`
+                                                        )}
+                                                        <span className="text-[12px] text-slate-600">до</span>
+                                                        {renderTimeRuleInput(
+                                                            String(rule?.toTime ?? ''),
+                                                            '22:00',
+                                                            (value) => updatePlannerBreakTimeRuleField(directionName, ruleIndex, 'toTime', value),
+                                                            `Начало смен до, правило ${ruleIndex + 1} направления ${directionName}`
+                                                        )}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => removePlannerBreakTimeRule(directionName, ruleIndex)}
+                                                            className="ml-auto grid h-8 w-8 shrink-0 place-items-center rounded-lg text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                                                            title="Удалить правило"
+                                                            aria-label={`Удалить правило ${ruleIndex + 1} перерывов в точное время направления ${directionName}`}
+                                                        >
+                                                            <FaIcon className="fas fa-trash-alt text-xs"></FaIcon>
+                                                        </button>
+                                                    </div>
+                                                    <div className="flex flex-wrap items-center gap-1.5">
+                                                        <span className="text-[12px] text-slate-600">Перерывы</span>
+                                                        {(Array.isArray(rule?.breaks) ? rule.breaks : []).map((item, breakIndex) => (
+                                                            <span
+                                                                key={`planner-break-time-rule-${directionName}-${ruleIndex}-${breakIndex}`}
+                                                                className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 py-0.5 pl-1 pr-0.5"
+                                                            >
+                                                                {renderTimeRuleInput(
+                                                                    String(item?.start ?? ''),
+                                                                    '23:00',
+                                                                    (value) => updatePlannerBreakTimeRuleBreak(directionName, ruleIndex, breakIndex, 'start', value),
+                                                                    `Начало перерыва ${breakIndex + 1}, правило ${ruleIndex + 1} направления ${directionName}`,
+                                                                    true
+                                                                )}
+                                                                <span className="text-[11px] text-slate-500">–</span>
+                                                                {renderTimeRuleInput(
+                                                                    String(item?.end ?? ''),
+                                                                    '23:15',
+                                                                    (value) => updatePlannerBreakTimeRuleBreak(directionName, ruleIndex, breakIndex, 'end', value),
+                                                                    `Конец перерыва ${breakIndex + 1}, правило ${ruleIndex + 1} направления ${directionName}`,
+                                                                    true
+                                                                )}
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => removePlannerBreakTimeRuleBreak(directionName, ruleIndex, breakIndex)}
+                                                                    className="grid h-6 w-6 place-items-center rounded-md text-amber-700 hover:text-rose-700"
+                                                                    title="Убрать перерыв"
+                                                                    aria-label={`Убрать перерыв ${breakIndex + 1}, правило ${ruleIndex + 1} направления ${directionName}`}
+                                                                >
+                                                                    <FaIcon className="fas fa-times text-[10px]"></FaIcon>
+                                                                </button>
+                                                            </span>
+                                                        ))}
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => addPlannerBreakTimeRuleBreak(directionName, ruleIndex)}
+                                                            className="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs text-slate-700 hover:bg-slate-100"
+                                                        >
+                                                            <FaIcon className="fas fa-plus mr-1 text-[10px]"></FaIcon>
+                                                            Перерыв
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </div>
                                     </div>
                                 );
                             })}

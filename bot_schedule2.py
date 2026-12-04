@@ -40871,11 +40871,67 @@ def _ws_fixed_break_for_segment(seg_start, seg_end, fixed_break):
     return None
 
 
+def _ws_time_rule_breaks_for_segment(seg_start, seg_end, time_rules):
+    """
+    «Перерывы в точное время» для смены (зеркало сервера): None — начало смены не
+    попало ни в одно окно правил; иначе — перерывы правила на шкале смены (у ночной —
+    со сдвигом на сутки), только те, что смена покрывает целиком.
+    """
+    if not time_rules:
+        return None
+    try:
+        seg_start = int(seg_start)
+        seg_end = int(seg_end)
+    except Exception:
+        return None
+    if seg_end <= seg_start:
+        return None
+    start_of_day = seg_start % 1440
+    rule = None
+    for candidate in time_rules:
+        try:
+            low = int(candidate['shiftStartFromMinutes'])
+            high = int(candidate['shiftStartToMinutes'])
+        except Exception:
+            continue
+        inside = (low <= start_of_day <= high) if low <= high else (start_of_day >= low or start_of_day <= high)
+        if inside:
+            rule = candidate
+            break
+    if rule is None:
+        return None
+    placed = []
+    for item in (rule.get('breaks') or []):
+        try:
+            start = int(item['startMinutes'])
+            end = int(item['endMinutes'])
+        except Exception:
+            continue
+        if end <= start:
+            continue
+        for day_shift in (0, 1440):
+            if seg_start <= start + day_shift and end + day_shift <= seg_end:
+                placed.append({'start': start + day_shift, 'end': end + day_shift})
+                break
+    placed.sort(key=lambda item: (item['start'], item['end']))
+    return placed
+
+
+def _ws_time_rules_for_direction(direction_value, break_time_rules_map=None):
+    """«Перерывы в точное время» направления; от галочки «Разрешить пересечение» не зависят."""
+    if not break_time_rules_map:
+        return None
+    return break_time_rules_map.get(_ws_normalize_direction_key(direction_value))
+
+
 def _ws_compute_breaks_for_shift_minutes(start_min, end_min, direction_value=None, break_rules_map=None,
-                                         fixed_break=None):
+                                         fixed_break=None, time_rules=None):
     dur = int(end_min) - int(start_min)
     if dur <= 0:
         return []
+    time_rule_breaks = _ws_time_rule_breaks_for_segment(start_min, end_min, time_rules)
+    if time_rule_breaks is not None:
+        return time_rule_breaks
     fixed_here = _ws_fixed_break_for_segment(start_min, end_min, fixed_break)
     if fixed_here is not None:
         return [fixed_here]
@@ -41520,7 +41576,7 @@ def _ws_find_best_break_start(desired_start, length, lower_bound, upper_bound, n
 def _ws_adjust_breaks_for_operator_on_date(op, date_str, all_operators, get_direction_scope_key, break_rules_map=None,
                                            break_gaps_map=None, frozen_breaks_by_index=None,
                                            planning_from_minutes=None, break_overlap_directions=None,
-                                           break_fixed_map=None):
+                                           break_fixed_map=None, break_time_rules_map=None):
     """
     Раскладка перерывов равномерно по смене, со сверкой с коллегами направления:
     пересечение допустимо в пределах правил, одновременно на перерыве не больше двух.
@@ -41530,12 +41586,15 @@ def _ws_adjust_breaks_for_operator_on_date(op, date_str, all_operators, get_dire
     которой нельзя ставить новый перерыв. break_overlap_directions — направления
     с галочкой «Разрешить пересечение», break_fixed_map — их «время перерыва»:
     у такого направления перерывы не двигаются, если помещаются в смену.
+    break_time_rules_map — «перерывы в точное время»: смена, попавшая в правило,
+    перерывов не двигает при любой галочке (зеркало сервера).
     Без этих аргументов поведение прежнее.
     """
     segs = (op or {}).get('shifts', {}).get(date_str) or []
     if not segs:
         return
     fixed_break = _ws_fixed_break_for_direction(op.get('direction'), break_fixed_map, break_overlap_directions)
+    time_rules = _ws_time_rules_for_direction(op.get('direction'), break_time_rules_map)
     neighbors = _ws_build_occupied_intervals_for_date(
         all_operators=all_operators,
         date_str=date_str,
@@ -41563,6 +41622,7 @@ def _ws_adjust_breaks_for_operator_on_date(op, date_str, all_operators, get_dire
             if p_end > p_start and p_start >= seg_start and p_end <= seg_end:
                 protected.append({'start': p_start, 'end': p_end})
 
+        time_rule_here = _ws_time_rule_breaks_for_segment(raw_seg_start, raw_seg_end, time_rules)
         if not isinstance(seg.get('breaks'), list):
             seg['breaks'] = []
         if len(seg['breaks']) == 0 and not protected:
@@ -41571,7 +41631,8 @@ def _ws_adjust_breaks_for_operator_on_date(op, date_str, all_operators, get_dire
                 raw_seg_end,
                 op.get('direction'),
                 break_rules_map=break_rules_map,
-                fixed_break=fixed_break
+                fixed_break=fixed_break,
+                time_rules=time_rules
             )
 
         prepared_breaks = []
@@ -41597,8 +41658,11 @@ def _ws_adjust_breaks_for_operator_on_date(op, date_str, all_operators, get_dire
             win_start = max(win_start, protected_end)
         win_start = min(win_start, seg_end)
 
-        if fixed_break is not None and _ws_breaks_fit_as_placed(prepared_breaks, own_intervals, seg_start, seg_end):
-            # Время перерыва направления равномерностью не двигаем (зеркало сервера).
+        if (fixed_break is not None or time_rule_here is not None) and _ws_breaks_fit_as_placed(
+            prepared_breaks, own_intervals, seg_start, seg_end
+        ):
+            # Время перерыва направления и перерывы в точное время равномерностью
+            # не двигаем (зеркало сервера).
             kept = [{'start': int(b['start']), 'end': int(b['end'])} for b in prepared_breaks]
             own_intervals.extend(dict(item) for item in kept)
             seg['breaks'] = sorted(protected + kept, key=lambda item: (int(item['start']), int(item['end'])))
@@ -41709,7 +41773,8 @@ def _ws_break_layout_score(groups, break_overlap_directions=None):
 
 def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_map,
                                     break_direction_groups=None, break_gaps_map=None,
-                                    break_overlap_directions=None, break_fixed_map=None):
+                                    break_overlap_directions=None, break_fixed_map=None,
+                                    break_time_rules_map=None):
     """
     Вычисляет перерывы для списка entries (оператор + дата + смены).
     Мутирует entries in-place: каждый shift получает поле 'breaks'.
@@ -41731,6 +41796,8 @@ def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_ma
         (минимальный промежуток между перерывами разных операторов направления)
     break_overlap_directions: результат db.get_work_schedule_break_overlap_directions()
         (направления с галочкой «Разрешить пересечение»)
+    break_time_rules_map: результат db.get_work_schedule_break_time_rules_map()
+        («перерывы в точное время» по направлениям)
     """
     sim_operators = _ws_clone_ops_for_break_simulation(sim_source_operators)
     sim_op_by_id = {int(op.get('id')): op for op in sim_operators if op.get('id') is not None}
@@ -41840,12 +41907,25 @@ def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_ma
                 direction_value=sim_op.get('direction'),
                 break_rules_map=break_rules_map
             )
-            fixed_here = _ws_fixed_break_for_segment(
+            time_rule_breaks = _ws_time_rule_breaks_for_segment(
+                smin,
+                emin,
+                _ws_time_rules_for_direction(sim_op.get('direction'), break_time_rules_map)
+            )
+            fixed_here = None if time_rule_breaks is not None else _ws_fixed_break_for_segment(
                 smin,
                 emin,
                 _ws_fixed_break_for_direction(sim_op.get('direction'), break_fixed_map, break_overlap_directions)
             )
-            if fixed_here is not None:
+            if time_rule_breaks is not None:
+                # Перерывы в точное время — ровно они, и в уже наступившей части дня; не
+                # ставится только тот, чьё место занял прошедший перерыв (зеркало сервера).
+                window_start = smin if seg_planning_from <= smin and not used else min(max(smin, seg_planning_from), emin)
+                seg_breaks = [
+                    dict(item) for item in time_rule_breaks
+                    if _ws_break_total_overlap_minutes(item, frozen) <= 0
+                ]
+            elif fixed_here is not None:
                 # Время перерыва направления — ровно оно, и в уже наступившей части дня;
                 # не ставится, только если его место занял прошедший перерыв (зеркало сервера).
                 window_start = smin if seg_planning_from <= smin and not used else min(max(smin, seg_planning_from), emin)
@@ -41864,7 +41944,7 @@ def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_ma
                         _ws_remaining_break_durations_after_used(full_durations, used)
                     )
                 )
-            if fixed_here is None:
+            if fixed_here is None and time_rule_breaks is None:
                 seg_breaks = _ws_seed_break_positions_from_existing(seg_breaks, upcoming)
             frozen_by_index[len(prepared_shifts)] = frozen
             if planning_from_minutes is None or window_start > planning_from_minutes:
@@ -41889,7 +41969,8 @@ def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_ma
                 frozen_breaks_by_index=frozen_by_index,
                 planning_from_minutes=planning_from_minutes,
                 break_overlap_directions=break_overlap_directions,
-                break_fixed_map=break_fixed_map
+                break_fixed_map=break_fixed_map,
+                break_time_rules_map=break_time_rules_map
             )
         replan_jobs.append((entry, sim_op, date_str, frozen_by_index, planning_from_minutes))
 
@@ -41944,7 +42025,8 @@ def _ws_compute_breaks_for_entries(entries, sim_source_operators, break_rules_ma
                 frozen_breaks_by_index=frozen_map,
                 planning_from_minutes=plan_from,
                 break_overlap_directions=break_overlap_directions,
-                break_fixed_map=break_fixed_map
+                break_fixed_map=break_fixed_map,
+                break_time_rules_map=break_time_rules_map
             )
         score = _ws_break_layout_score(_layout_groups(), break_overlap_directions)
         if score < best_score:
@@ -44375,6 +44457,7 @@ def import_work_schedules_excel():
         break_gaps_map = db.get_work_schedule_break_cross_operator_gaps_map() or {}
         break_overlap_directions = db.get_work_schedule_break_overlap_directions() or set()
         break_fixed_map = db.get_work_schedule_break_fixed_map() or {}
+        break_time_rules_map = db.get_work_schedule_break_time_rules_map() or {}
         _ws_compute_breaks_for_entries(
             parsed_entries,
             sim_source_operators,
@@ -44382,7 +44465,8 @@ def import_work_schedules_excel():
             break_direction_groups=break_direction_groups,
             break_gaps_map=break_gaps_map,
             break_overlap_directions=break_overlap_directions,
-            break_fixed_map=break_fixed_map
+            break_fixed_map=break_fixed_map,
+            break_time_rules_map=break_time_rules_map
         )
 
         result = db.import_work_schedule_excel_entries(parsed_entries, actor_id=requester_id)

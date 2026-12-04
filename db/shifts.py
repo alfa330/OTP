@@ -922,6 +922,10 @@ class ShiftsMixin:
         # с 13 до 14): смена, покрывающая это время, получает ровно этот перерыв.
         overlap_settings = self._get_break_overlap_settings_tx(cursor, direction_name)
         fixed_break = overlap_settings['fixed_break']
+        # «Перерывы в точное время» (04.12.2026): смена, чьё начало попало в окно
+        # правила, получает ровно его перерывы; их не двигают ни равномерность, ни
+        # коллеги, а «время перерыва» и правила по длительности её не касаются.
+        time_rules = overlap_settings['time_rules']
 
         # Снимок перерывов дня снимаем ДО любых удалений: перерывы уезжают из базы
         # каскадом вместе со строкой смены, а прошедшие переписывать нельзя.
@@ -943,7 +947,16 @@ class ShiftsMixin:
         # Время перерыва направления ставится всегда, когда смена его покрывает, — и в
         # уже наступившую часть дня: это обычное время направления, а не догадка. Не
         # ставится, только если его место уже занимает прошедший перерыв.
-        fixed_here = self._fixed_break_for_segment(new_start_min, new_end_min, fixed_break)
+        # То же у перерывов в точное время: каждый ставится, если его место свободно.
+        time_rule_breaks = self._time_rule_breaks_for_segment(new_start_min, new_end_min, time_rules)
+        time_rule_placeable = [
+            dict(item) for item in (time_rule_breaks or [])
+            if self._break_total_overlap_minutes(item, frozen_breaks) <= 0
+        ]
+        fixed_here = (
+            None if time_rule_breaks is not None
+            else self._fixed_break_for_segment(new_start_min, new_end_min, fixed_break)
+        )
         fixed_placeable = (
             fixed_here is not None
             and self._break_total_overlap_minutes(fixed_here, frozen_breaks) <= 0
@@ -989,7 +1002,8 @@ class ShiftsMixin:
                 previous_end_min,
                 direction_name=direction_name,
                 direction_rules=direction_rules,
-                fixed_break=fixed_break
+                fixed_break=fixed_break,
+                time_rules=time_rules
             )
             previous_shift_breaks_were_auto = (previous_shift_breaks == previous_auto_breaks)
 
@@ -999,6 +1013,9 @@ class ShiftsMixin:
             отсиженное, разложенная только по остатку смены. Перерывы, которые уже
             стоят в графике и ещё не начались, остаются на своих местах.
             """
+            if time_rule_breaks is not None:
+                # Перерывы в точное время: ровно они; чьё место занято прошедшим — нет.
+                return [dict(item) for item in time_rule_placeable]
             if fixed_here is not None:
                 # Время перерыва направления: ровно оно; место занято прошедшим — ничего.
                 return [dict(fixed_here)] if fixed_placeable else []
@@ -1057,6 +1074,7 @@ class ShiftsMixin:
                     item for item in incoming_breaks_norm
                     if int(item['start']) >= planning_from_min
                     or (fixed_placeable and item == fixed_here)
+                    or item in time_rule_placeable
                 ]
                 breaks_are_placed = True
 
@@ -1079,7 +1097,9 @@ class ShiftsMixin:
             extra_occupied=extra_occupied,
             allow_overlap=overlap_settings['allow_overlap'],
             # С заданным временем перерыва раскладка равномерностью его не двигает.
-            keep_positions=breaks_are_placed or fixed_break is not None
+            keep_positions=breaks_are_placed or fixed_break is not None,
+            # Перерывы в точное время не двигает никто — при любой галочке.
+            exact_positions=time_rule_breaks is not None
         )
         # Смене СВ перерывы ставит только РОП руками (задача #352): автоматика и
         # правила направлений тут не работают (у СВ направления нет — сработал бы

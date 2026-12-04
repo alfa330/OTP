@@ -2599,6 +2599,24 @@ class SchemaMixin:
                     END IF;
                 END $$;
             """)
+            # «Перерывы в точное время» направления (04.12.2026): сменам, которые
+            # начинаются в заданном окне (ночные — с 20:00 до 22:00), перерывы ставятся
+            # ровно в указанные часы. Список правил JSON-ом; [] — правил нет. Тот же
+            # приём: ALTER только без колонки.
+            cursor.execute("""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM information_schema.columns
+                         WHERE table_schema = current_schema()
+                           AND table_name = 'work_schedule_break_direction_settings'
+                           AND column_name = 'break_time_rules_json'
+                    ) THEN
+                        ALTER TABLE work_schedule_break_direction_settings
+                            ADD COLUMN break_time_rules_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+                    END IF;
+                END $$;
+            """)
             # Задача #352. Перерыв супервайзера, который РОП вычитает из его часов по
             # Clockster (supervisor_hours.py). На человека, а не на направление: у СВ
             # направления нет, а значение у разных СВ разное. Нет строки или NULL —
