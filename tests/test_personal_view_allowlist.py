@@ -49,7 +49,7 @@ SOURCES_PY = ROOT / 'notifications' / 'sources.py'
 
 # Источники колокола раздела «Задачи»: сами задачи и (01.12.2026) заявки на доски
 # с решениями по ним — кому раздел закрыт, тому все три молчат.
-TASK_SOURCES = ('tasks', 'task_board_requests', 'task_board_access')
+TASK_SOURCES = ('tasks', 'it_tickets', 'task_board_requests', 'task_board_access')
 # Только id: ФИО в публичный репозиторий не кладём.
 ANALYST_ID = 540
 

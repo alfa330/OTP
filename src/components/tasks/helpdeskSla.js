@@ -23,6 +23,18 @@ export const SLA_PAUSE_REASONS = Object.freeze([
   { value: 'approval', label: 'Ждём согласования' },
 ]);
 export const pauseReasonLabel = (value) => SLA_PAUSE_REASONS.find((item) => item.value === value)?.label || 'Ожидание';
+/** Уровни ТЗ от самого срочного — для «Изменить уровень» в блоке SLA. */
+export const SLA_LEVELS = Object.freeze(['Disaster', 'High', 'Medium', 'Low']);
+/** Пауза готова: причина выбрана, у «ждём пользователя» — и вопрос заявителю написан (ТЗ §9). */
+export const slaPauseReady = (reason, comment) => (
+  Boolean(reason) && (reason !== 'user' || Boolean(String(comment || '').trim()))
+);
+/** Сервер умеет «Изменить уровень» — отдаёт историю уровня (поле level_from, пусть и пустое). */
+export const slaSupportsRelevel = (sla) => Boolean(sla) && Object.prototype.hasOwnProperty.call(sla, 'level_from');
+/** Смена уровня готова: другой уровень и комментарий для заявителя (ТЗ §9: «с комментарием IT»). */
+export const slaRelevelReady = (current, next, note) => (
+  SLA_LEVELS.includes(next) && next !== current && Boolean(String(note || '').trim())
+);
 
 const STAGES = [
   ['response', 'Реакция', 'response_due', 'taken_at', 0],

@@ -903,13 +903,18 @@ class ItTicketsMixin:
         with self._get_cursor() as cursor:
             return self._it_helpdesk_executors_tx(cursor)
 
-    def it_ticket_sla_action(self, task_id, action, actor_id, actor_role, reason=None, comment=None):
-        """Действия IT по SLA заявки (ТЗ §4, §7): пауза «Ожидание» с причиной, снятие паузы,
-        «Работа восстановлена». Могут исполнители задачи и доски ITH, руководитель IT, суперадмин.
+    def it_ticket_sla_action(self, task_id, action, actor_id, actor_role, reason=None, comment=None, level=None):
+        """Действия IT по SLA заявки (ТЗ §4, §7, §9): пауза «Ожидание» с причиной, снятие паузы,
+        «Работа восстановлена», смена уровня с комментарием заявителю. Могут исполнители задачи и
+        доски ITH, руководитель IT, суперадмин.
+
+        «Ждём пользователя» — с вопросом: он уходит заявителю запросом информации задачи, а его ответ
+        снимает паузу (it_tickets/notices.py). Смена уровня — невыполненные сроки от создания заявки,
+        срочность задачи — по уровню, заявителю — уведомление с комментарием.
 
         Возвращает строку SLA (dict с datetime); ValueError — понятный отказ, PermissionError — чужой.
         """
-        from it_tickets import sla
+        from it_tickets import notices, sla, workflow
 
         task_id, actor_id = int(task_id), int(actor_id)
         with self._get_cursor() as cursor:
@@ -937,12 +942,60 @@ class ItTicketsMixin:
             if action == 'pause':
                 if status not in ('assigned', 'in_progress', 'returned'):
                     raise ValueError('На паузу ставят открытую заявку')
-                return sla.pause_tx(cursor, task_id, reason, comment, actor_id)
+                if reason == 'user' and not str(comment or '').strip():
+                    raise ValueError('Напишите, что нужно от заявителя — он получит вопрос в задаче')
+                row = sla.pause_tx(cursor, task_id, reason, comment, actor_id)
+                if reason == 'user':
+                    notices.on_waiting_tx(cursor, task_id, actor_id=actor_id, comment=row['pause_comment'],
+                                          paused_at=row['paused_at'], now=row['paused_at'])
+                return row
             if action == 'resume':
                 return sla.resume_tx(cursor, task_id, actor_id)
             if action == 'restored':
                 return sla.restored_tx(cursor, task_id, actor_id)
+            if action == 'relevel':
+                level = str(level or '').strip()
+                if level not in workflow.SLA:
+                    raise ValueError('Выберите уровень')
+                note = ' '.join(str(comment or '').split())[:500]
+                if not note:
+                    raise ValueError('Напишите заявителю, почему меняете уровень')
+                if status not in ('assigned', 'in_progress', 'returned'):
+                    raise ValueError('Уровень меняют у открытой заявки')
+                cursor.execute("SELECT level FROM it_ticket_sla WHERE task_id = %s", (task_id,))
+                current = cursor.fetchone()
+                if not current:
+                    raise ValueError('У задачи нет SLA')
+                if current[0] == level:
+                    raise ValueError(f'Уровень уже {level}')
+                now = sla.local_now()
+                cursor.execute("""
+                    UPDATE tasks SET it_level = %s, priority = %s, updated_at = %s WHERE id = %s
+                """, (level, workflow.TASK_PRIORITY[level], now, task_id))
+                row = sla.relevel_tx(cursor, task_id, level, actor_id, note=note, now=now)
+                notices.on_relevel_tx(cursor, task_id, current[0], level, actor_id=actor_id, note=note, now=now)
+                return row
             raise ValueError('Неизвестное действие')
+
+    def it_ticket_sla_watch(self, now=None):
+        """Задание worker раз в минуту: 75 % срока, просрочка, обновления по Disaster/High (ТЗ §9)."""
+        from it_tickets import notices, sla
+
+        with self._get_cursor() as cursor:
+            return notices.watch_tx(cursor, now or sla.local_now())
+
+    def it_ticket_telegram_batch(self, limit=20):
+        """Очередь Telegram уведомлений по заявкам в IT — пачка на отправку (it_tickets/notices.py)."""
+        from it_tickets import notices, sla
+
+        with self._get_cursor() as cursor:
+            return notices.telegram_batch_tx(cursor, sla.local_now(), limit)
+
+    def it_ticket_telegram_mark(self, notice_id, state):
+        from it_tickets import notices, sla
+
+        with self._get_cursor() as cursor:
+            notices.telegram_mark_tx(cursor, notice_id, state, sla.local_now())
 
     def get_user_phone(self, user_id):
         """Телефон из профиля — «Контактный телефон» заявки по умолчанию (ТЗ §6)."""

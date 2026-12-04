@@ -1131,6 +1131,8 @@ class RealtimeTriggersPinnedTest(unittest.TestCase):
     BELL_TRIGGER_TABLES = ('events', 'four_you_images', 'lms_notifications',
                            'surveys', 'survey_assignments', 'wiki_ack_assignments',
                            'tasks', 'task_assignees', 'task_action_reads',
+                           # «Заявки в IT» (IC-4, ТЗ §9): новая строка колокола и её прочтение.
+                           'it_ticket_notices',
                            # Заявки на участие в доске «Задач» (01.12.2026):
                            # руководителю доски — заявка, заявителю — решение.
                            'task_project_join_requests',

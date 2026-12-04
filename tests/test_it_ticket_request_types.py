@@ -400,11 +400,13 @@ class TaskLevelStorageTests(unittest.TestCase):
         self.assertIn('"it_level": row[{}]'.format(columns.index('t.it_level')), listing)
         # SLA заявки (ТЗ §4) — следом, из LEFT JOIN it_ticket_sla; номер каждого поля — его столбец.
         self.assertIn('LEFT JOIN it_ticket_sla sla ON sla.task_id = t.id', listing)
+        # И последняя смена уровня (ТЗ §8: категория с историей изменений; ТЗ §9: комментарий IT).
         for field in ('level', 'opened_at', 'response_due', 'restore_due', 'solve_due', 'taken_at', 'restored_at',
-                      'resolved_at', 'paused_at', 'pause_reason', 'pause_comment', 'paused_minutes'):
+                      'resolved_at', 'paused_at', 'pause_reason', 'pause_comment', 'paused_minutes',
+                      'level_from', 'level_changed_at', 'level_note'):
             index = columns.index('sla.' + field)
             self.assertTrue(re.search(r'"%s": [^\n]*row\[%d\]' % (field, index), listing), (field, index))
-        self.assertEqual(columns[-1], 'sla.paused_minutes', 'новые поля — в конце, прежние номера не сдвигаются')
+        self.assertEqual(columns[-1], 'sla.level_note', 'новые поля — в конце, прежние номера не сдвигаются')
 
     def test_sla_follows_every_status_path(self):
         # SLA заявки (ТЗ §4) живёт в той же транзакции, что задача: создание, смена статуса,

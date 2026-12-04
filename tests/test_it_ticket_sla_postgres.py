@@ -241,7 +241,11 @@ def test_sla_actions_only_for_it(cur):
     assert DB.it_ticket_sla_action(TASK, 'pause', ENGINEER, 'operator', reason='approval')['pause_reason'] == 'approval'
     assert DB.it_ticket_sla_action(TASK, 'resume', BOARD_EXECUTOR, 'operator')['paused_at'] is None
     assert DB.it_ticket_sla_action(TASK, 'restored', IT_HEAD, 'admin')['restored_at'] is not None
-    assert DB.it_ticket_sla_action(TASK, 'pause', OUTSIDER, 'super_admin', reason='user')['paused_at'] is not None
+    # «Ждём пользователя» — только с вопросом заявителю (ТЗ §9); сам путь вопроса — в
+    # tests/test_it_ticket_notices_postgres.py, здесь у задачи нет полей заявителя.
+    with pytest.raises(ValueError, match='от заявителя'):
+        DB.it_ticket_sla_action(TASK, 'pause', OUTSIDER, 'super_admin', reason='user', comment='  ')
+    assert DB.it_ticket_sla_action(TASK, 'pause', OUTSIDER, 'super_admin', reason='supplier')['paused_at'] is not None
     with pytest.raises(ValueError, match='причину'):
         DB.it_ticket_sla_action(TASK, 'pause', ENGINEER, 'operator', reason='weather')
     with pytest.raises(ValueError, match='Неизвестное'):

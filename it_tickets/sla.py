@@ -9,7 +9,8 @@ Medium и Low — в часы IT 9:00–21:00 (it_tickets/workflow.py). Стро
   • «Реакция» засчитывается переходом в «В работе», «Решить» — переходом в «Решено»
     (у нашей доски — «На проверке», status completed);
   • «Ожидание» — пауза с обязательной причиной: таймер стоит, после паузы невыполненные
-    сроки сдвигаются на её длину (у Medium и Low — в рабочих минутах);
+    сроки сдвигаются на её длину (у Medium и Low — в рабочих минутах); «ждём пользователя» —
+    вопросом заявителю в задаче, и его ответ снимает паузу сам (it_tickets/notices.py);
   • «Не решено» (возврат из «На проверке» или «Принято») — «Решить полностью» заново от
     момента возврата;
   • смена уровня (срочность в правке задачи) — невыполненные сроки заново от создания.
@@ -217,11 +218,29 @@ def restored_tx(cursor, task_id, actor_id, now=None):
     return row
 
 
-def relevel_tx(cursor, task_id, level, actor_id=None):
-    """Уровень сменили (срочность в правке): невыполненные сроки — заново от создания заявки."""
+def resume_on_answer_tx(cursor, task_id, actor_id, now=None):
+    """Заявитель ответил на вопрос IT — «Ожидание: ждём пользователя» кончилось, таймер идёт.
+
+    Пауза по другой причине (поставщик, согласование) ответом заявителя не снимается.
+    Задача без SLA или не на паузе — None.
+    """
+    row = _load_tx(cursor, task_id)
+    if not row or not row['paused_at'] or row['pause_reason'] != 'user':
+        return None
+    pause = _unpause(row, now or local_now())
+    _save_tx(cursor, task_id, row)
+    _event_tx(cursor, task_id, 'resume', actor_id, 'user', f'ответ заявителя · {int(round(pause))} мин')
+    return row
+
+
+def relevel_tx(cursor, task_id, level, actor_id=None, note=None, now=None):
+    """Уровень сменили (срочность в правке или «Изменить уровень» в блоке SLA): невыполненные
+    сроки — заново от создания заявки. Прежний уровень, когда и почему сменили — в строке SLA
+    (карточка показывает историю, ТЗ §8), note — комментарий IT для заявителя (ТЗ §9)."""
     row = _load_tx(cursor, task_id)
     if not row or level not in w.SLA or level == row['level']:
         return row
+    previous = row['level']
     row['level'] = level
     opened, shift = row['opened_at'], int(row['paused_minutes'] or 0)
     if not row['taken_at']:
@@ -234,5 +253,11 @@ def relevel_tx(cursor, task_id, level, actor_id=None):
     if not row['resolved_at']:
         row['solve_due'] = w.add_minutes(opened, budget_minutes(level, 2) + shift, level)
     _save_tx(cursor, task_id, row)
-    _event_tx(cursor, task_id, 'relevel', actor_id, comment=level)
+    note = (note or '').strip()[:500] or None
+    cursor.execute("""
+        UPDATE it_ticket_sla
+           SET level_from = %s, level_changed_at = %s, level_note = %s, level_changed_by = %s
+         WHERE task_id = %s
+    """, (previous, now or local_now(), note, actor_id, task_id))
+    _event_tx(cursor, task_id, 'relevel', actor_id, comment=f'{level} · {note}' if note else level)
     return row
