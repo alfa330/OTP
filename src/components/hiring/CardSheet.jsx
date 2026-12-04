@@ -808,7 +808,23 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
     // Поле итога открыто, пока итога нет после «Пришел», и по кнопкам «Написать итог» и «Изменить».
     const editorOpen = flow.step === 'write_result' || writing;
     useEffect(() => { setWriting(false); setText(''); }, [card.id, card.stage, card.substage]);
+    // Курсор в поле итога — когда поле открыли сами: кнопкой («Написать итог», «Изменить») или отметкой «Пришел» в
+    // открытой карточке. Карточка, открытая уже с ожидающим итогом, клавиатуру телефона сама не поднимает.
+    const fieldRef = useRef(null);
+    const shown = useRef({ id: card.id, step: flow.step });
+    useEffect(() => {
+        const before = shown.current;
+        shown.current = { id: card.id, step: flow.step };
+        if (before.id === card.id && before.step !== flow.step && flow.step === 'write_result') fieldRef.current?.focus();
+    }, [card.id, flow.step]);
     const openEditor = () => { setText(result); setWriting(true); };
+    // Нажатый статус связи выделяется сразу, не дожидаясь ответа сервера; не записался — выделение возвращается.
+    const [picked, setPicked] = useState(null);
+    useEffect(() => { setPicked(null); }, [card.id, card.stage, card.substage]);
+    const pickStatus = async (value) => {
+        setPicked(value);
+        if (!(await onStatus(value))) setPicked(null);
+    };
     const save = async () => {
         if (!text.trim() || saving) return;
         setSaving(true);
@@ -842,7 +858,7 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
                     <Label hint="Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.">
                         Связь с кандидатом
                     </Label>
-                    <StatusChoice value={card.substage || ''} options={flow.statuses} onChange={onStatus} />
+                    <StatusChoice value={picked ?? (card.substage || '')} options={flow.statuses} onChange={pickStatus} />
                 </div>
             )}
             {flow.step === 'result' ? (
@@ -859,7 +875,7 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
                 <div className={`text-[13px] leading-snug ${quietLine ? 'text-slate-500' : 'font-medium text-slate-900'}`}>{headline}</div>
             ) : null}
             {canWrite && (
-                <textarea className={`${FIELD} min-h-[76px]`} value={text} maxLength={RESULT_MAX} autoFocus
+                <textarea ref={fieldRef} className={`${FIELD} min-h-[76px]`} value={text} maxLength={RESULT_MAX} autoFocus={writing}
                           aria-label="Итог собеседования" placeholder="Как прошло собеседование, что решили"
                           onChange={(event) => setText(event.target.value)} />
             )}
@@ -1055,8 +1071,10 @@ const CardSheet = ({
         try {
             await api.put(`/cards/${card.id}/substage`, { substage });
             changed();
+            return true;
         } catch (requestError) {
             toast(errorOf(requestError, 'Подстатус не изменён'), 'error');
+            return false;
         }
     };
     // Цепочка кнопок (схема владельца 04.12.2026): шаг карточки, если сервер её ведёт (meta.flow); иначе — прежние кнопки.

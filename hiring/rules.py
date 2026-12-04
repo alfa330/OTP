@@ -418,7 +418,7 @@ def check_transition(card, target, kinds, *, payload):
     if rule.get('substage_not') and card.get('substage') in rule['substage_not']:
         raise TransitionError('HIRING_ALREADY_CAME', 'Кандидат отмечен «Пришел» — запишите итог собеседования или оформите отказ')
     if rule.get('result') and not str(card.get('interview_result') or '').strip():
-        raise TransitionError('HIRING_NEED_RESULT', 'Сначала запишите итог: %s' % (
+        raise TransitionError('HIRING_NEED_RESULT', 'Сначала запишите итог %s' % (
             'собеседования онлайн' if source == ONLINE_INTERVIEW else 'собеседования'))
     for need in rule.get('needs', ()):
         _check_need(need, payload)
