@@ -310,12 +310,15 @@ def stale_minutes(cursor, environ=None):
 # Ссылки на вложения
 # ─────────────────────────────────────────────────────────────────────────────
 
-def media_key(secret):
-    """Ключ подписи ссылок — свой, производный от общего секрета сервера (JWT_SECRET)."""
+def media_key(secret, salt=_MEDIA_KEY_SALT):
+    """Ключ подписи ссылок — свой, производный от общего секрета сервера (JWT_SECRET).
+
+    salt — у каждого раздела своя: ссылка одного раздела не открывает файл через ручку
+    другого (экран «Чаты Syntony», syntony_inbox/, подписывает своей)."""
     if not secret:
         return None
     raw = secret.encode('utf-8') if isinstance(secret, str) else bytes(secret)
-    return hmac.new(raw, _MEDIA_KEY_SALT, hashlib.sha256).digest()
+    return hmac.new(raw, salt, hashlib.sha256).digest()
 
 
 def media_signature(key, message_id, user_id, expires):
@@ -323,7 +326,7 @@ def media_signature(key, message_id, user_id, expires):
     return hmac.new(key, payload, hashlib.sha256).hexdigest()[:40]
 
 
-def media_url_builder(key, user_id, now_ts=None):
+def media_url_builder(key, user_id, now_ts=None, path=MEDIA_PATH):
     """message_id → подписанный адрес ручки вложения (без адреса API: его ставит фронт)."""
     if not key or not user_id:
         return None
@@ -335,7 +338,7 @@ def media_url_builder(key, user_id, now_ts=None):
             return None
         query = urlencode({'u': int(user_id), 'e': expires,
                            's': media_signature(key, message_id, user_id, expires)})
-        return '%s%s?%s' % (MEDIA_PATH, quote(str(message_id), safe=''), query)
+        return '%s%s?%s' % (path, quote(str(message_id), safe=''), query)
 
     return build
 

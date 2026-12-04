@@ -1,19 +1,32 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, Loader2, RotateCw, Users } from 'lucide-react';
+import { BarChart3, ExternalLink, Loader2, RotateCw, Users } from 'lucide-react';
 import lazyWithRetry from '../../utils/lazyWithRetry';
+import { IosModal } from '../ui/ios';
 import SyntonyAccessSheet from './SyntonyAccessSheet';
 import SyntonyWindow from './SyntonyWindow';
-import { SECTIONS } from './syntonyRules';
+import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS } from './syntonyRules';
+import { sinceText, statusTone } from './inboxRules';
 import './syntony.css';
 
 /* «Аналитика» (IC-3) — свой код, грузится при первом открытии: оператору окна он не нужен. */
 const SyntonyOpAnalytics = lazyWithRetry(() => import('./SyntonyOpAnalytics'));
 // Аналитика — только у «Чатов Syntony»: она про чаты отдела продаж (владелец 02.12.2026).
 const ANALYTICS_SECTION = 'syntony_chats';
+/* «Чаты Syntony» — свой экран iCORE (IC-358, владелец 04.12.2026: «свой экран + ответ окном
+   Syntony»): список, вкладки, переписка и перевод — наши, ответ — окном Syntony этого чата,
+   листом поверх экрана. Пока пилот — только учёткам с флагом syntony_inbox из профиля
+   (владелец: «мне и Сабыр Азане»), остальным — прежнее окно. «Заявки Syntony» — всегда окно. */
+const NATIVE_SECTION = 'syntony_chats';
+const SyntonyInbox = lazyWithRetry(() => import('./SyntonyInbox.jsx'));
 
 /*
- * Разделы «Чаты Syntony» и «Заявки Syntony» — окна Syntony во всю высоту страницы
- * (ТЗ Syntony от 09.11.2026, задача 3).
+ * Разделы «Чаты Syntony» и «Заявки Syntony».
+ *
+ * «Чаты Syntony» с 04.12.2026 — свой экран iCORE (SyntonyInbox, IC-358): вкладки и счётчики как у
+ * оператора Syntony, переписка, «Уведомления», перевод черновика; ответ — окном Syntony этого чата
+ * листом поверх экрана (windowSheet ниже), там же — по кнопке статуса — Syntony целиком.
+ * «Заявки Syntony» — по-прежнему окно Syntony во всю высоту страницы (ТЗ Syntony от 09.11.2026,
+ * задача 3); всё, что ниже сказано про окно в разделе, — про него.
  *
  * ОДИН ХОЗЯИН НА ОБА РАЗДЕЛА, И ОКНА НЕ ЗАКРЫВАЮТСЯ ПРИ УХОДЕ В ДРУГОЙ РАЗДЕЛ. Открытое
  * окно остаётся в дереве спрятанным (display: none), пока человек ходит по порталу:
@@ -43,6 +56,33 @@ const barButton = 'inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px
 // Выбранное — мягкой голубой заливкой, как отметки на сайте, а не чёрным.
 const barSelected = 'bg-blue-50 text-blue-700 ring-1 ring-blue-200';
 
+/* Мой статус в Syntony — в строке раздела, как у оператора в самой Syntony. Менять его можно
+   только в Syntony (ключ iCORE статусы читает, но не ставит), поэтому нажатие открывает окно
+   Syntony целиком — там переключатель статуса. Пока статуса не знаем — просто «Окно Syntony». */
+const StatusChip = ({ me, nowIso, onClick }) => {
+    const status = me?.status || null;
+    const label = status ? status.label : (me?.linked ? 'Не в сети' : 'Окно Syntony');
+    return (
+        <button type="button" onClick={onClick} data-testid="syntony-status-chip"
+            title="Открыть окно Syntony: статус, чаты, заявки"
+            className={`${barButton} text-slate-600 hover:bg-slate-100`}>
+            {status || me?.linked
+                ? <span className={`h-2 w-2 shrink-0 rounded-full ${statusTone(status?.key)}`} aria-hidden="true" />
+                : <ExternalLink size={14} aria-hidden="true" />}
+            <span className="hidden sm:inline">{label}</span>
+            {status?.since && nowIso && (
+                <span className="hidden font-medium tabular-nums text-slate-400 lg:inline">{sinceText(status.since, nowIso)}</span>
+            )}
+        </button>
+    );
+};
+
+const inboxFallback = (
+    <div className="flex h-full min-h-[240px] items-center justify-center gap-2 text-sm text-slate-500">
+        <Loader2 size={15} className="animate-spin" aria-hidden="true" /> Загрузка чатов…
+    </div>
+);
+
 const analyticsFallback = (
     <div className="flex h-full min-h-[240px] items-center justify-center gap-2 text-sm text-slate-500">
         <Loader2 size={15} className="animate-spin" aria-hidden="true" /> Загрузка аналитики…
@@ -52,8 +92,13 @@ const analyticsFallback = (
 const SyntonySection = ({
     sectionKey, hidden, apiBaseUrl, withAccessTokenHeader, showToast, canManage, canWindow = true,
     analyticsAllowed = false, analyticsOpen = false, onAnalytics, onAccess, registerReload,
+    userId = null, onOpenWindow, canInbox = false,
 }) => {
     const section = SECTIONS[sectionKey];
+    const native = sectionKey === NATIVE_SECTION && canInbox;
+    const [me, setMe] = useState(null);
+    const [meAt, setMeAt] = useState(null);
+    const rememberMe = useCallback((value, at) => { setMe(value); setMeAt(at); }, []);
     const windowRef = useRef(null);
     useEffect(() => {
         if (!canWindow) return undefined;
@@ -83,7 +128,12 @@ const SyntonySection = ({
             <header className="syntony-bar flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200/70 bg-white px-4 sm:pl-8">
                 <h1 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">{section.title}</h1>
                 <div className="flex shrink-0 items-center gap-1">
-                    {canWindow && !showAnalytics && phase === 'ready' && (
+                    {canWindow && native && !showAnalytics && (
+                        <StatusChip me={me} nowIso={meAt}
+                            onClick={() => onOpenWindow?.({ phones: [], title: 'Окно Syntony',
+                                subtitle: 'Статус, чаты и заявки — как в самой Syntony' })} />
+                    )}
+                    {canWindow && !native && !showAnalytics && phase === 'ready' && (
                         <button type="button" onClick={() => windowRef.current?.reload()}
                             title="Запросить новую ссылку и открыть окно заново" aria-label="Открыть заново"
                             className={`${barButton} text-slate-500 hover:bg-slate-100 hover:text-slate-700`}>
@@ -119,7 +169,24 @@ const SyntonySection = ({
             {/* Доска заявок уже 768 px не помещается (ТЗ): на узком экране область
                 прокручивается вбок, а окно остаётся нужной ширины. Под аналитикой окно
                 прячется, но живёт: фрейм не перезагружается. */}
-            {canWindow && (
+            {canWindow && native && (
+                <div className="relative min-h-0 flex-1 overflow-hidden" style={showAnalytics ? { display: 'none' } : undefined}>
+                    <div className="absolute inset-0">
+                        <Suspense fallback={inboxFallback}>
+                            <SyntonyInbox
+                                apiBaseUrl={apiBaseUrl}
+                                withAccessTokenHeader={withAccessTokenHeader}
+                                showToast={showToast}
+                                active={!hidden && !showAnalytics}
+                                userId={userId}
+                                onMe={rememberMe}
+                                onOpenWindow={onOpenWindow}
+                            />
+                        </Suspense>
+                    </div>
+                </div>
+            )}
+            {canWindow && !native && (
                 <div className={`relative min-h-0 flex-1 ${section.minWidth ? 'overflow-x-auto overflow-y-hidden' : 'overflow-hidden'}`}
                     style={showAnalytics ? { display: 'none' } : undefined}>
                     <div className="absolute inset-y-0 left-0 w-full" style={section.minWidth ? { minWidth: section.minWidth } : undefined}>
@@ -155,7 +222,7 @@ const SyntonySection = ({
 
 const SyntonyView = ({
     active = null, apiBaseUrl, withAccessTokenHeader, showToast, canManage = false, currentUserId = null,
-    canWindow = true, canAnalytics = false,
+    canWindow = true, canAnalytics = false, canInbox = false,
 }) => {
     // Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
     const allowed = useCallback((key) => Boolean(SECTIONS[key]) && (canWindow || key === ANALYTICS_SECTION),
@@ -171,6 +238,13 @@ const SyntonyView = ({
     const [accessOpen, setAccessOpen] = useState(false);
     // Аналитика открыта поверх окна — до второго нажатия, и после ухода в другой раздел тоже.
     const [analyticsOpen, setAnalyticsOpen] = useState(false);
+    /* Окно Syntony листом поверх «Чатов Syntony»: чат водителя (по номеру) — ответить, взять,
+       завершить; без номера — «Чаты» Syntony целиком (там же статус). Каждое открытие — новая
+       одноразовая ссылка: лист закрыли — окна нет. */
+    const [windowSheet, setWindowSheet] = useState(null);
+    const openWindow = useCallback((sheet) => {
+        setWindowSheet({ ...sheet, key: `${Date.now()}` });
+    }, []);
     const reloaders = useRef({});
     const registerReload = useCallback((key, reload) => {
         reloaders.current[key] = reload;
@@ -203,8 +277,35 @@ const SyntonyView = ({
                     onAnalytics={() => setAnalyticsOpen((open) => !open)}
                     onAccess={() => setAccessOpen(true)}
                     registerReload={registerReload}
+                    userId={currentUserId}
+                    onOpenWindow={openWindow}
+                    canInbox={canInbox}
                 />
             ))}
+            {canWindow && canInbox && (
+                <IosModal
+                    open={Boolean(windowSheet)}
+                    onClose={() => setWindowSheet(null)}
+                    title={windowSheet?.title || 'Окно Syntony'}
+                    subtitle={windowSheet?.subtitle || null}
+                    maxWidth="max-w-5xl"
+                    /* Тело — фрейм во всю площадь, без полей, как у переписки водителя в «Чатах ОП».
+                       thin-scroll — как у всех окон портала (страж test_thin_scroll). */
+                    bodyClassName="thin-scroll min-h-0 flex-1 overflow-hidden bg-white sm:h-[min(820px,84vh)] sm:flex-none"
+                >
+                    {windowSheet && (
+                        <SyntonyWindow
+                            key={windowSheet.key}
+                            apiBaseUrl={apiBaseUrl}
+                            withAccessTokenHeader={withAccessTokenHeader}
+                            scope={windowSheet.phones?.length ? SCOPE_PHONE : SCOPE_INBOX}
+                            phones={windowSheet.phones?.length ? windowSheet.phones : null}
+                            manager={canManage}
+                            title={windowSheet.title ? `${windowSheet.title} в Syntony` : 'Окно Syntony'}
+                        />
+                    )}
+                </IosModal>
+            )}
             {canManage && (
                 <SyntonyAccessSheet
                     open={accessOpen}

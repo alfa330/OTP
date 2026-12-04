@@ -127,6 +127,17 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_syntony_chat_messages_conversation "
     "ON syntony_chat_messages (conversation_id, created_at)",
 
+    # Экран «Чаты Syntony» (syntony_inbox/, IC-358, 04.12.2026): вкладки считаются по открытым
+    # диалогам с сообщением за сутки и по закрытым сегодня — несколько тысяч строк из десятков
+    # тысяч (в сети 26 тыс. «active»: Syntony сама их не закрывает), и спрашивает их каждый, у
+    # кого экран открыт, раз в 15 секунд. last_message_at меняется с каждым сообщением диалога,
+    # то есть индекс снимает с этих обновлений HOT, — при ~16 тыс. сообщений в сутки это доли
+    # записи в секунду, а без индекса каждый опрос читал бы таблицу целиком.
+    "CREATE INDEX IF NOT EXISTS idx_syntony_chat_conversations_last_message "
+    "ON syntony_chat_conversations (last_message_at)",
+    "CREATE INDEX IF NOT EXISTS idx_syntony_chat_conversations_closed "
+    "ON syntony_chat_conversations (closed_at) WHERE status = 'closed'",
+
     # Статусы операторов сети (метод /operator-statuses, statuses.py): интервал «оператор был в
     # статусе с … по …», ended_at IS NULL — статус сейчас. Строка переписывается, пока интервал
     # открыт, потом закрывается один раз. partner_user_ids — id оператора в iCORE (то, что мы

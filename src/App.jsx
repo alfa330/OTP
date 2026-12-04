@@ -60320,7 +60320,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         {isSyntonyView && canAccessSyntonySection && syntonyLocked && (
                             <SensitiveSectionGate
                                 sectionTitle={view === 'syntony_leads' ? 'Заявки Syntony' : 'Чаты Syntony'}
-                                description="В окне переписка с водителями и заявки таксопарков. Раздел открывается после подтверждения доступа старшим."
+                                description="Здесь переписка с водителями и заявки таксопарков. Раздел открывается после подтверждения доступа старшим."
                                 checking={syntonyChecking}
                                 onRequestQr={requestSensitiveQrAccess}
                             />
@@ -60337,6 +60337,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     currentUserId={user?.id}
                                     canWindow={syntonyWindowReady}
                                     canAnalytics={canAccessSyntonyOpAnalytics}
+                                    canInbox={user?.syntony_inbox === true}
                                 />
                             </Suspense>
                         )}

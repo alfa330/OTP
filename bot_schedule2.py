@@ -1247,6 +1247,9 @@ def _get_user_payload(user):
     # canAccessSyntonyForUser); само окно — только людям из списка (syntony_window: кнопка
     # «Переписка в Syntony» в карточке водителя «Чатов ОП»). Границу держат ручки syntony_window.
     syntony_access, syntony_window_open = _syntony_flags_for(user_id)
+    # «Чаты Syntony» своим экраном (IC-358) — пока пилот: только учёткам syntony_inbox.rules
+    # (владелец 04.12.2026: «мне и Сабыр Азане»), остальным раздел — прежнее окно Syntony.
+    syntony_inbox = bool(syntony_access) and _syntony_inbox_enabled_for(user_id)
 
     # Открыт ли раздел «Карточка клиента» (#335): руководителю отдела, которому раздел выдан,
     # и сотруднику, которому телефон открывает карточку (он видит свои запросы и ответы по
@@ -1290,6 +1293,7 @@ def _get_user_payload(user):
         "hr_office_features": hr_office_features,
         "syntony_access": syntony_access,
         "syntony_window": syntony_window_open,
+        "syntony_inbox": syntony_inbox,
         "client_cards_access": client_cards_access,
         "mail_access": mail_access,
         "fixed_assets_access": fixed_assets_access,
@@ -57236,6 +57240,24 @@ try:
 except Exception:
     logging.exception("Окно Syntony: Blueprint НЕ подключён")
 
+# ── «Чаты Syntony» своим экраном (IC-358, 04.12.2026) ──
+# Вкладки как у оператора Syntony, переписка, «Уведомления» и перевод черновика — из своей базы
+# (syntony_chat_*); ответ уходит окном Syntony этого чата. Круг и QR — те же, что у окна.
+try:
+    from syntony_inbox.routes import build_syntony_inbox_blueprint  # noqa: E402
+
+    app.register_blueprint(build_syntony_inbox_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        sensitive_access_granted=_sensitive_access_granted_for_user,
+        media_secret=JWT_SECRET,
+    ))
+    logging.info("Чаты Syntony: Blueprint подключён на /api/syntony/inbox")
+except Exception:
+    logging.exception("Чаты Syntony: Blueprint НЕ подключён")
+
 # ── Чаты Syntony: вебхуки чатов сети (документ Syntony «API истории чатов и вебхуки чатов») ──
 # Syntony шлёт каждое новое сообщение и каждую смену статуса доставки на
 # https://api.icorehub.kz/api/syntony/chats/webhook; подпись — HMAC секретом из окружения
@@ -57291,6 +57313,18 @@ if ROLE_RUNS_BOT:
                          vertex_budget_guard.limit_usd())
     except Exception:
         logging.exception("Vertex AI: сторож дневного лимита НЕ запущен")
+
+
+def _syntony_inbox_enabled_for(user_id):
+    """Новый экран «Чатов Syntony» (IC-358) этой учётке — пилот syntony_inbox.rules.enabled_for."""
+    if user_id is None:
+        return False
+    try:
+        from syntony_inbox import rules as syntony_inbox_rules
+        return bool(syntony_inbox_rules.enabled_for(user_id))
+    except Exception:
+        logging.exception("Чаты Syntony: не удалось определить пилот для пользователя %s", user_id)
+        return False
 
 
 def _syntony_flags_for(user_id):
