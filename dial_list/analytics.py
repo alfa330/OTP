@@ -531,7 +531,8 @@ _ACTIVATION_GROUP_OUTCOMES_SQL = """
 
 def activation_groups(cur, department_id, period, groups):
     """Блок «итоги по целям» к дашборду «Активации»: {outcome_groups: [{key, name, total, items: [{id, name, color,
-    count, subtypes: [{name, count}]}]}]} — по неглавным вкладкам отдела в их порядке; вкладок нет — []."""
+    count, subtypes: [{name, count}]}]}]} — по неглавным вкладкам отдела в их порядке; вкладок нет — []. Выключенная
+    вкладка (05.12.2026) — только если по ней в месяце есть итоги: история остаётся, пустая карточка — нет."""
     extra = [g for g in (groups or [])[1:]]
     if not extra:
         return {"outcome_groups": []}
@@ -550,6 +551,8 @@ def activation_groups(cur, department_id, period, groups):
     result = []
     for g in extra:
         group = by_group[g["key"]]
+        if g.get("enabled", True) is False and not group["total"]:
+            continue
         result.append({"key": group["key"], "name": group["name"], "total": group["total"],
                        "items": list(group["items"].values())})
     return {"outcome_groups": result}

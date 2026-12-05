@@ -63,10 +63,11 @@ export const OUTCOME_GROUPS_MAX = 6;
 export const OUTCOME_GROUP_NAME_MAX = 32;
 const GROUP_KEY_RE = /^[a-z][a-z0-9_]{0,31}$/;
 
-/** Вкладки из ответа сервера → копия для редактора; старый сервер (ключа нет) — null: вкладок он не знает. */
+/** Вкладки из ответа сервера → копия для редактора; старый сервер (ключа нет) — null: вкладок он не знает.
+    enabled — вкладка видна операторам (05.12.2026); у сервера без этого ключа — все видны. */
 export const toEditableGroups = (list) => (Array.isArray(list)
     ? list.filter((g) => g && typeof g.key === 'string').map((g) => ({
-        key: g.key, name: String(g.name ?? ''), required: g.required !== false,
+        key: g.key, name: String(g.name ?? ''), required: g.required !== false, enabled: g.enabled !== false,
     }))
     : null);
 
@@ -75,10 +76,57 @@ export const serializeGroups = (groups) => (Array.isArray(groups) ? groups : [])
     key: g.key,
     name: String(g.name ?? '').trim().slice(0, OUTCOME_GROUP_NAME_MAX),
     required: g.required !== false,
+    enabled: g.enabled !== false,
 }));
 
-/** Ключ главной вкладки или '' — вкладок нет. */
+/** Ключ главной (основной) вкладки или '' — вкладок нет. */
 export const mainGroupKey = (groups) => (Array.isArray(groups) && groups.length ? groups[0].key : '');
+
+/* Вкладку можно выключить и любую сделать основной (владелец 05.12.2026: «в настройках причин добавь возможность
+   обозначить не не обязательным другие типо итогов а просто их выключить что бы у операторов не отображалось и так же
+   сделать любую ветку итогов основной»). Состояние неосновной вкладки — одно из трёх; основная всегда включена и
+   обязательна: её итог ведёт обзвон. Основная — первая по порядку (так её понимают сервер и iCORE Phone), поэтому
+   «сделать основной» ставит вкладку первой. */
+export const GROUP_REQUIRED = 'required';
+export const GROUP_OPTIONAL = 'optional';
+export const GROUP_OFF = 'off';
+export const GROUP_STATE_OPTIONS = [
+    { value: GROUP_REQUIRED, label: 'Обязательная' },
+    { value: GROUP_OPTIONAL, label: 'Необязательная' },
+    { value: GROUP_OFF, label: 'Выключена' },
+];
+export const GROUP_STATE_HINT = '«Обязательная» — без итога на этой вкладке оператор не сохранит звонок. '
+    + '«Необязательная» — вкладка есть, итог на ней можно не ставить. «Выключена» — операторы вкладку не видят; '
+    + 'поставленные раньше итоги остаются в журнале и выгрузках.';
+export const MAIN_GROUP_TEXT = 'Основная: её итог ведёт обзвон — дата и «перезвонить» только здесь';
+
+/** Состояние вкладки: GROUP_REQUIRED | GROUP_OPTIONAL | GROUP_OFF. */
+export const groupState = (group) => {
+    if (group?.enabled === false) return GROUP_OFF;
+    return group?.required === false ? GROUP_OPTIONAL : GROUP_REQUIRED;
+};
+
+/** Вкладка с новым состоянием: выключенная — ещё и необязательная (включают снова явным выбором). */
+export const withGroupState = (group, state) => (state === GROUP_OFF
+    ? { ...group, enabled: false, required: false }
+    : { ...group, enabled: true, required: state !== GROUP_OPTIONAL });
+
+/** Сделать вкладку key основной: она — первой, включённая и обязательная; остальные — в прежнем порядке. */
+export const makeMainGroup = (groups, key) => {
+    const list = Array.isArray(groups) ? groups : [];
+    const chosen = list.find((g) => g.key === key);
+    if (!chosen || list[0]?.key === key) return list;
+    return [{ ...chosen, enabled: true, required: true }, ...list.filter((g) => g.key !== key)];
+};
+
+/** Подпись вкладки в переключателе редактора: выключенная — с пометкой. */
+export const groupTabLabel = (group) => {
+    const name = String(group?.name ?? '').trim() || 'Без названия';
+    return group?.enabled === false ? `${name} · выкл.` : name;
+};
+
+/** Знает ли сервер выключение вкладок (ключ enabled в ответе): до его выкладки — прежний переключатель «обязательна». */
+export const groupsKnowEnabled = (list) => Array.isArray(list) && list.some((g) => g && typeof g === 'object' && 'enabled' in g);
 
 /** Вкладка итога: своя, а нет или такой вкладки уже нет — главная. */
 export const outcomeGroupOf = (outcome, groups) => {
@@ -199,8 +247,10 @@ const validateGroups = (payload, groups) => {
         if (!String(g.name ?? '').trim()) return 'У вкладки итогов должно быть название';
     }
     const main = mainGroupKey(groups);
+    if (groups.length && groups[0].enabled === false) return 'Основную вкладку выключить нельзя — сначала сделайте основной другую';
     for (const g of groups) {
-        if ((g.required !== false || g.key === main)
+        // Выключенной вкладке итог не нужен: операторы её не видят (05.12.2026).
+        if ((g.key === main || (g.required !== false && g.enabled !== false))
             && !payload.some((o) => o.is_active !== false && (o.group ?? main) === g.key)) {
             return `На вкладке «${String(g.name).trim()}» нет ни одного включённого итога`;
         }

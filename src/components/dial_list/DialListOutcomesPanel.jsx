@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import FaIcon from '../common/FaIcon';
 import { iosCard, iosInput, iosGroupLabel, iosBtnSecondary, iosBtnGhost, IosBadge, IosHint, IosSegmented, IosToggle } from '../ui/ios';
 import {
-    DUE_KIND_OPTIONS, OUTCOME_GROUPS_MAX, OUTCOME_GROUP_NAME_MAX, SUBTYPES_MAX, SUBTYPE_NAME_MAX, applyIdMap, isNewId,
-    mainGroupKey, newGroupKey, normalizeDueKind, outcomeGroupOf, outcomeLabel, outcomeSubtypeName, outcomesSnapshot,
+    DUE_KIND_OPTIONS, GROUP_STATE_HINT, GROUP_STATE_OPTIONS, MAIN_GROUP_TEXT, OUTCOME_GROUPS_MAX, OUTCOME_GROUP_NAME_MAX,
+    SUBTYPES_MAX, SUBTYPE_NAME_MAX, applyIdMap, groupState, groupTabLabel, groupsKnowEnabled, isNewId, mainGroupKey,
+    makeMainGroup, newGroupKey, normalizeDueKind, outcomeGroupOf, outcomeLabel, outcomeSubtypeName, outcomesSnapshot,
     rowKey, savedIdMap, serializeGroups, serializeOutcomes, serverHasSubtypes, subtypesOpen, subtypesToggleLabel,
-    toEditable, toEditableGroups, validateOutcomes,
+    toEditable, toEditableGroups, validateOutcomes, withGroupState,
 } from './outcomeFormat';
 
 /*
@@ -278,6 +279,8 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
     useEffect(() => { expandedByDepartment.set(String(departmentId), expanded); }, [departmentId, expanded]);
     // Старый сервер (раскатка/откат по частям) типы не хранит — не предлагаем их.
     const [typesSupported, setTypesSupported] = useState(true);
+    // Сервер знает выключение вкладок (05.12.2026): до его выкладки — прежний переключатель «обязательна».
+    const [tabStatesSupported, setTabStatesSupported] = useState(false);
     // Вкладки итогов отдела (рабочая копия): null — сервер их не знает, [] — у отдела их нет.
     const [groups, setGroups] = useState(null);
     // Открытая вкладка — ключ.
@@ -313,6 +316,7 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
             const tabs = toEditableGroups(data.groups);
             versionRef.current = data.version ?? null;
             setTypesSupported(serverHasSubtypes(data.outcomes));
+            setTabStatesSupported(groupsKnowEnabled(data.groups));
             setItems(list);
             setGroups(tabs);
             setTab((cur) => ((tabs || []).some((g) => g.key === cur) ? cur : mainGroupKey(tabs)));
@@ -461,7 +465,16 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
     const patchGroup = (key, changes) => setGroups((list) => list.map((g) => (g.key === key ? { ...g, ...changes } : g)));
     const addGroup = () => {
         const key = newGroupKey(groups);
-        setGroups((list) => [...list, { key, name: 'Новая вкладка', required: false }]);
+        setGroups((list) => [...list, { key, name: 'Новая вкладка', required: false, enabled: true }]);
+        setTab(key);
+    };
+    // Основная — первая: «Сделать основной» ставит вкладку первой; её итог начинает вести обзвон (05.12.2026).
+    const makeMain = (key) => {
+        const target = groups.find((g) => g.key === key);
+        const current = groups.find((g) => g.key === mainKey);
+        if (!target || !current) return;
+        if (!window.confirm(`Сделать вкладку «${String(target.name).trim() || 'Без названия'}» основной? Её итог будет вести обзвон: дата, «перезвонить», вкладки отработанных у операторов. «${String(current.name).trim() || 'Без названия'}» станет обычной вкладкой — её можно оставить или выключить.`)) return;
+        setGroups((list) => makeMainGroup(list, key));
         setTab(key);
     };
     const groupRemovable = (key) => key !== mainKey
@@ -523,7 +536,7 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
                                     <IosSegmented
                                         value={openTab.key}
                                         options={groups.map((g) => ({
-                                            value: g.key, label: String(g.name).trim() || 'Без названия', count: activeIn(g.key),
+                                            value: g.key, label: groupTabLabel(g), count: activeIn(g.key),
                                         }))}
                                         onChange={setTab}
                                         ariaLabel="Вкладки итогов"
@@ -550,7 +563,19 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
                                     className="w-52 rounded-xl border-0 bg-white px-3 py-1.5 text-[13px] text-slate-900 placeholder-slate-400 ring-1 ring-slate-200 transition focus:outline-none focus:ring-2 focus:ring-blue-500/70 disabled:opacity-60"
                                 />
                                 {openTab.key === mainKey ? (
-                                    <span className="text-[12px] text-slate-500">Главная: её итог ведёт обзвон — дата и «перезвонить» только здесь</span>
+                                    <span className="text-[12px] text-slate-500">{MAIN_GROUP_TEXT}</span>
+                                ) : tabStatesSupported ? (
+                                    /* Три состояния вкладки (05.12.2026): обязательная, необязательная, выключена. */
+                                    <div className="flex items-center gap-1.5">
+                                        <IosSegmented
+                                            value={groupState(openTab)}
+                                            options={GROUP_STATE_OPTIONS}
+                                            onChange={(v) => { if (canEdit) setGroups((list) => list.map((g) => (g.key === openTab.key ? withGroupState(g, v) : g))); }}
+                                            size="xs"
+                                            ariaLabel="Вкладка у операторов"
+                                        />
+                                        <IosHint text={GROUP_STATE_HINT} />
+                                    </div>
                                 ) : (
                                     <label
                                         className="flex items-center gap-2 text-[12px] text-slate-600"
@@ -563,6 +588,16 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
                                         />
                                         обязательна
                                     </label>
+                                )}
+                                {canEdit && openTab.key !== mainKey && (
+                                    <button
+                                        type="button"
+                                        onClick={() => makeMain(openTab.key)}
+                                        className={`${iosBtnGhost} px-2 py-1 text-[12.5px]`}
+                                        title="Итог этой вкладки будет вести обзвон"
+                                    >
+                                        <FaIcon className="fas fa-star" style={{ width: 11, height: 11 }} /> Сделать основной
+                                    </button>
                                 )}
                                 {canEdit && groupRemovable(openTab.key) && (
                                     <button
@@ -723,8 +758,8 @@ const DialListOutcomesPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit 
                 {tabsOn && (
                     <>
                         {' '}Вкладки — цели звонка: в iCORE Phone оператор переключает их и выбирает итог на каждой; без итога
-                        на обязательной вкладке звонок не сохранится. Телефон старше 3.22.67 вкладок не показывает — в нём
-                        только итоги главной.
+                        на обязательной вкладке звонок не сохранится, выключенную вкладку операторы не видят. Телефон
+                        старше 3.22.67 вкладок не показывает — в нём только итоги основной.
                     </>
                 )}
             </div>

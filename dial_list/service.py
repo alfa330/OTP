@@ -1574,8 +1574,9 @@ def phone_shows_driver_id(value):
 
 
 def clean_outcome_groups(raw):
-    """Вкладки итогов отдела из базы или редактора → [{key, name, required}] по порядку; мусор — пропуск (из базы) —
-    поэтому редактор проверяет строже, в save_outcomes. None, не список — []."""
+    """Вкладки итогов отдела из базы или редактора → [{key, name, required, enabled}] по порядку; мусор — пропуск (из
+    базы) — поэтому редактор проверяет строже, в save_outcomes. None, не список — []. enabled (05.12.2026) — вкладку
+    видят операторы; выключенную телефон не получает, и она не обязательна. Основная (первая) всегда включена."""
     if isinstance(raw, str):
         try:
             raw = json.loads(raw)
@@ -1592,8 +1593,25 @@ def clean_outcome_groups(raw):
         if not OUTCOME_GROUP_KEY_RE.match(key) or key in seen or not name:
             continue
         seen.add(key)
-        groups.append({"key": key, "name": name, "required": item.get("required", True) is not False})
-    return groups[:OUTCOME_GROUPS_MAX]
+        groups.append({"key": key, "name": name, "required": item.get("required", True) is not False,
+                       "enabled": item.get("enabled", True) is not False})
+    groups = groups[:OUTCOME_GROUPS_MAX]
+    if groups:
+        groups[0]["enabled"] = True
+    return groups
+
+
+def enabled_outcome_groups(groups):
+    """Вкладки, которые видят операторы (выключенные — нет; владелец 05.12.2026: «просто их выключить что бы у
+    операторов не отображалось»)."""
+    return [g for g in (groups or []) if g.get("enabled", True) is not False]
+
+
+def outcome_group_required(group, groups):
+    """Нужен ли итог на вкладке: на основной — всегда, на остальных — если она обязательна и включена."""
+    if group.get("key") == main_outcome_group(groups):
+        return True
+    return bool(group.get("required")) and group.get("enabled", True) is not False
 
 
 def main_outcome_group(groups):
@@ -5128,8 +5146,9 @@ class DialListService:
 
     @staticmethod
     def _clean_groups_input(raw):
-        """Вкладки итогов из редактора — строго: список [{key, name, required}], ключи — латиница, без повторов.
-        [] — вкладок у отдела больше нет."""
+        """Вкладки итогов из редактора — строго: список [{key, name, required, enabled}], ключи — латиница, без
+        повторов. [] — вкладок у отдела больше нет. Основную (первую) выключить нельзя (05.12.2026): её итог ведёт
+        обзвон — сначала основной делают другую (ставят первой)."""
         if not isinstance(raw, list):
             raise DialListError("groups: ожидается список вкладок {key, name, required}")
         if len(raw) > OUTCOME_GROUPS_MAX:
@@ -5147,7 +5166,10 @@ class DialListService:
             name = " ".join(str(item.get("name") or "").split())[:OUTCOME_GROUP_NAME_MAX]
             if not name:
                 raise DialListError("У вкладки итогов должно быть название")
-            cleaned.append({"key": key, "name": name, "required": item.get("required", True) is not False})
+            cleaned.append({"key": key, "name": name, "required": item.get("required", True) is not False,
+                            "enabled": item.get("enabled", True) is not False})
+        if cleaned and not cleaned[0]["enabled"]:
+            raise DialListError("Основную вкладку выключить нельзя — сначала сделайте основной другую")
         return cleaned
 
     @staticmethod
@@ -5177,7 +5199,8 @@ class DialListService:
             if c["group"] not in keys:
                 raise DialListError(f"Итог «{c['name']}»: такой вкладки итогов у отдела нет")
         for g in groups:
-            if (g["required"] or g["key"] == main) and not any(
+            # Выключенной вкладке итог не нужен: операторы её не видят (05.12.2026).
+            if outcome_group_required(g, groups) and not any(
                     c["is_active"] and c["group"] == g["key"] for c in cleaned):
                 raise DialListError(f"На вкладке «{g['name']}» нет ни одного включённого итога")
 
@@ -5407,8 +5430,9 @@ class DialListService:
                 if cur.fetchone():
                     raise DialListError(f"Выберите тип итога «{row[1]}» на вкладке «{names[group]}»", 400)
             picked[group] = (group, extra_id, subtype_id)
+        # Выключенная вкладка не обязательна (05.12.2026); её итог от телефона со старым списком — принимается.
         for g in groups:
-            if g["key"] != main and g["required"] and g["key"] not in picked:
+            if g["key"] != main and outcome_group_required(g, groups) and g["key"] not in picked:
                 raise DialListError(f"Выберите итог на вкладке «{g['name']}»", 400)
         return list(picked.values())
 
@@ -7418,8 +7442,11 @@ class DialListService:
         ring_timeout_sec = (self._ring_timeout_sec(self._line_department(ctx),
                                                    lead_in=DIRECT_RING_LEAD_IN_SEC if direct else RING_LEAD_IN_SEC)
                             if phone_has_ring_timer(phone_version) else 0)
-        # Вкладки итогов (27.11.2026, «Активация водителей»): у отдела они есть и телефон их рисует.
-        outcome_groups = (ctx.get("settings") or {}).get("outcome_groups") or []
+        # Вкладки итогов (27.11.2026, «Активация водителей»): у отдела они есть и телефон их рисует. Выключенные
+        # (05.12.2026) телефону не отдаём — ни вкладку, ни её итоги.
+        all_outcome_groups = (ctx.get("settings") or {}).get("outcome_groups") or []
+        outcome_groups = enabled_outcome_groups(all_outcome_groups)
+        hidden_groups = {g["key"] for g in all_outcome_groups} - {g["key"] for g in outcome_groups}
         outcome_tabs = bool(outcome_groups) and phone_shows_outcome_groups(phone_version)
         state = {
             "enabled": True,
@@ -7459,7 +7486,8 @@ class DialListService:
                               **({"due_kind": o.get("due_kind") or ""} if tez else {}),
                               **({"group": o.get("group") or ""} if outcome_tabs else {}))
                          for o in outcomes
-                         if outcome_tabs or not outcome_groups or o.get("group") == main_outcome_group(outcome_groups)],
+                         if (outcome_tabs and o.get("group") not in hidden_groups) or not outcome_groups
+                         or o.get("group") == main_outcome_group(outcome_groups)],
             "pending_outcome": pending_outcome,
             "script_version": script_version,
         }

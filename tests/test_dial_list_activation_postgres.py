@@ -1076,9 +1076,9 @@ def _tabs_talk(env, driver_id=D1, trips=34, phone='77001110001'):
 def test_activation_gets_three_required_tabs_and_new_phone_sees_them(env):
     env.enroll()
     groups = env.svc.department_settings(ACT)["outcome_groups"]
-    assert groups == [{"key": 'trips', "name": 'Поездки', "required": True},
-                      {"key": 'provider', "name": 'Провайдер ЭДО', "required": True},
-                      {"key": 'promo', "name": 'Акции', "required": True}]
+    assert groups == [{"key": 'trips', "name": 'Поездки', "required": True, "enabled": True},
+                      {"key": 'provider', "name": 'Провайдер ЭДО', "required": True, "enabled": True},
+                      {"key": 'promo', "name": 'Акции', "required": True, "enabled": True}]
     by_group = {}
     for o in env.svc.outcomes(ACT):
         by_group.setdefault(o["group"], []).append(o["name"])
@@ -1093,7 +1093,8 @@ def test_activation_gets_three_required_tabs_and_new_phone_sees_them(env):
     assert [o["name"] for o in old["outcomes"]] == by_group['trips']
     assert 'group' not in old["outcomes"][0] and 'outcome_groups' not in old
     new = env.svc.get_state(OPERATOR, phone_version=TABS_PHONE)
-    assert new["outcome_groups"] == groups
+    # Телефону — вкладки без enabled: выключенных он не получает вовсе (05.12.2026).
+    assert new["outcome_groups"] == [{k: g[k] for k in ("key", "name", "required")} for g in groups]
     assert [(o["group"], o["name"]) for o in new["outcomes"]][:6] == [
         ('trips', 'Будет ездить'), ('trips', 'Перезвонить'), ('trips', 'Отказ'), ('trips', 'Неверный номер'),
         ('trips', 'Работает в другом парке'), ('provider', 'Перейдёт на Sapar')]
@@ -1181,6 +1182,51 @@ def test_old_phone_saves_only_the_main_outcome_and_optional_tab_may_stay_empty(e
                        group_outcomes=[{"outcome_id": _outcome_id(env, 'Уже на Sapar', 'provider')}]) is None
 
 
+def test_tab_switched_off_is_hidden_from_the_phone_and_any_tab_can_be_made_main(env):
+    """Владелец 05.12.2026: «в настройках причин добавь возможность обозначить не не обязательным другие типо итогов а
+    просто их выключить что бы у операторов не отображалось и так же сделать любую ветку итогов основной».
+    Выключенная вкладка: телефон не получает ни её, ни её итогов, итог на ней не нужен; итог с неё от телефона со
+    старым списком принимается, в аналитике она — только с итогами. Основную выключить нельзя. Основная — первая:
+    «Провайдер ЭДО» первой — её итог ведёт обзвон (главный итог попытки, вкладки отработанных), телефон получает её."""
+    env.enroll()
+    rows, version = env.svc.outcomes(ACT, with_version=True)
+    keep = [{"id": o["id"], "name": o["name"], "is_active": o["is_active"]} for o in rows]
+    assert env.refused(env.svc.save_outcomes, ACT, keep, version=version, groups=[
+        {"key": 'trips', "name": 'Поездки', "enabled": False}, {"key": 'provider', "name": 'Провайдер ЭДО'},
+        {"key": 'promo', "name": 'Акции'}])[:2] == (
+        'Основную вкладку выключить нельзя — сначала сделайте основной другую', 400)
+    env.svc.save_outcomes(ACT, keep, version=version, groups=[
+        {"key": 'provider', "name": 'Провайдер ЭДО'}, {"key": 'trips', "name": 'Поездки', "enabled": False},
+        {"key": 'promo', "name": 'Акции', "required": True, "enabled": False}])
+    assert [(g["key"], g["enabled"]) for g in env.svc.department_settings(ACT)["outcome_groups"]] == [
+        ('provider', True), ('trips', False), ('promo', False)]
+
+    attempt, _lead = _tabs_talk(env)
+    att = attempt["attempt_id"]
+    state = env.svc.get_state(OPERATOR, phone_version=TABS_PHONE)
+    assert state["outcome_groups"] == [{"key": 'provider', "name": 'Провайдер ЭДО', "required": True}]
+    assert {o["group"] for o in state["outcomes"]} == {'provider'}
+    old = env.svc.get_state(OPERATOR, phone_version='3.22.66')
+    assert [o["name"] for o in old["outcomes"]] == [
+        'Перейдёт на Sapar', 'Уже на Sapar', 'Подумает', 'Отказался переходить', 'Не обсуждали']
+
+    refused_switch = _outcome_id(env, 'Отказался переходить', 'provider')
+    refusal = _outcome_id(env, 'Отказ', 'trips')
+    told = _outcome_id(env, 'Рассказали', 'promo')
+    # Главный итог — теперь с «Провайдера ЭДО»; выключенные вкладки итога не требуют.
+    assert env.refused(env.svc.set_attempt_outcome, OPERATOR, att, refusal, group_outcomes=[])[:2] == (
+        'Выберите итог на вкладке «Провайдер ЭДО»', 400)
+    assert env.refused(env.svc.set_attempt_outcome, OPERATOR, att, refused_switch, group_outcomes=[]) is None
+    assert env.one("SELECT outcome_id::text FROM dial_list_attempts WHERE id = %s", (att,)) == (refused_switch,)
+    # Телефон со старым списком прислал итог выключенной вкладки — не отказ: он верный, просто вкладку убрали.
+    assert env.refused(env.svc.set_attempt_outcome, OPERATOR, att, refused_switch,
+                       group_outcomes=[{"outcome_id": told}]) is None
+    tabs = env.svc.analytics(ACT)["outcome_groups"]
+    assert [(t["key"], t["total"]) for t in tabs] == [('promo', 1)]
+    worked = {t["name"]: t["count"] for t in env.svc.operator_worked(OPERATOR)["tabs"]}
+    assert worked['Отказался переходить'] == 1 and 'Отказ' not in worked
+
+
 def test_editor_moves_outcomes_between_tabs_and_guards_each_tab(env):
     env.enroll()
     rows, version = env.svc.outcomes(ACT, with_version=True)
@@ -1212,7 +1258,7 @@ def test_editor_moves_outcomes_between_tabs_and_guards_each_tab(env):
     optional = [dict(g, required=g["key"] != 'promo') for g in groups]
     assert put(no_promo, optional) is None
     assert env.svc.department_settings(ACT)["outcome_groups"][2] == {"key": 'promo', "name": 'Акции',
-                                                                     "required": False}
+                                                                     "required": False, "enabled": True}
     # Вкладки — тоже содержимое справочника: их правка меняет версию (открытый редактор получит 409). Итоги уходят
     # целиком, как их шлёт сайт: меняется только название вкладки.
     rows, version = env.svc.outcomes(ACT, with_version=True)

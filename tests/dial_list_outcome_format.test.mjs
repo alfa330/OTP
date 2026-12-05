@@ -43,6 +43,16 @@ import {
     outcomeGroupOf,
     serializeGroups,
     toEditableGroups,
+    GROUP_OFF,
+    GROUP_OPTIONAL,
+    GROUP_REQUIRED,
+    GROUP_STATE_HINT,
+    GROUP_STATE_OPTIONS,
+    groupState,
+    groupTabLabel,
+    groupsKnowEnabled,
+    makeMainGroup,
+    withGroupState,
 } from '../src/components/dial_list/outcomeFormat.js';
 
 const REFUSAL = { id: 'o-1', name: 'Отказ', color: '#FF3B30' };
@@ -420,7 +430,9 @@ test('вкладки: из ответа сервера, старый серве�
     assert.equal(toEditableGroups(undefined), null);
     assert.deepEqual(toEditableGroups([]), []);
     assert.deepEqual(toEditableGroups([{ key: 'trips', name: 'Поездки' }, { key: 'promo', name: 'Акции', required: false }, 'x']),
-        [{ key: 'trips', name: 'Поездки', required: true }, { key: 'promo', name: 'Акции', required: false }]);
+        [{ key: 'trips', name: 'Поездки', required: true, enabled: true },
+            { key: 'promo', name: 'Акции', required: false, enabled: true }]);
+    assert.equal(toEditableGroups([{ key: 'promo', name: 'Акции', enabled: false }])[0].enabled, false);
     assert.equal(mainGroupKey(TABS), 'trips');
     assert.equal(mainGroupKey([]), '');
     assert.equal(newGroupKey(TABS), 'tab2');
@@ -430,7 +442,68 @@ test('вкладки: из ответа сервера, старый серве�
     assert.equal(outcomeGroupOf({}, TABS), 'trips');
     assert.equal(outcomeGroupOf({ group: 'gone' }, TABS), 'trips');
     assert.deepEqual(serializeGroups([{ key: 'promo', name: '  Акции  ', required: false }]),
-        [{ key: 'promo', name: 'Акции', required: false }]);
+        [{ key: 'promo', name: 'Акции', required: false, enabled: true }]);
+    assert.deepEqual(serializeGroups([{ key: 'promo', name: 'Акции', required: false, enabled: false }]),
+        [{ key: 'promo', name: 'Акции', required: false, enabled: false }]);
+});
+
+/* Владелец 05.12.2026: «в настройках причин добавь возможность обозначить не не обязательным другие типо итогов а просто
+   их выключить что бы у операторов не отображалось и так же сделать любую ветку итогов основной». */
+test('вкладки: три состояния, выключение, «сделать основной», подписи и знание сервера', () => {
+    assert.deepEqual(GROUP_STATE_OPTIONS.map((o) => [o.value, o.label]),
+        [[GROUP_REQUIRED, 'Обязательная'], [GROUP_OPTIONAL, 'Необязательная'], [GROUP_OFF, 'Выключена']]);
+    // Подсказка «i» называет ровно варианты сегмента.
+    for (const option of GROUP_STATE_OPTIONS) assert.ok(GROUP_STATE_HINT.includes(`«${option.label}»`), option.label);
+    assert.equal(groupState({ required: true }), GROUP_REQUIRED);
+    assert.equal(groupState({ required: false }), GROUP_OPTIONAL);
+    assert.equal(groupState({ required: true, enabled: false }), GROUP_OFF);
+    assert.deepEqual(withGroupState({ key: 'promo', required: true, enabled: true }, GROUP_OFF),
+        { key: 'promo', required: false, enabled: false });
+    assert.deepEqual(withGroupState({ key: 'promo', required: false, enabled: false }, GROUP_REQUIRED),
+        { key: 'promo', required: true, enabled: true });
+    assert.deepEqual(withGroupState({ key: 'promo', required: true, enabled: true }, GROUP_OPTIONAL),
+        { key: 'promo', required: false, enabled: true });
+    // Основная — первая: «сделать основной» ставит вкладку первой, включённой и обязательной; прочие — в своём порядке.
+    const off = TABS.map((g) => (g.key === 'provider' ? { ...g, enabled: false, required: false } : g));
+    assert.deepEqual(makeMainGroup(off, 'provider').map((g) => [g.key, g.required, g.enabled !== false]),
+        [['provider', true, true], ['trips', true, true], ['promo', true, true]]);
+    assert.equal(makeMainGroup(TABS, 'trips'), TABS);
+    assert.equal(makeMainGroup(TABS, 'gone'), TABS);
+    assert.equal(mainGroupKey(makeMainGroup(TABS, 'promo')), 'promo');
+    assert.equal(groupTabLabel({ name: 'Акции', enabled: false }), 'Акции · выкл.');
+    assert.equal(groupTabLabel({ name: ' ', enabled: true }), 'Без названия');
+    // До выкладки сервера ключа enabled в ответе нет — редактор показывает прежний переключатель «обязательна».
+    assert.equal(groupsKnowEnabled([{ key: 'trips', name: 'Поездки', required: true }]), false);
+    assert.equal(groupsKnowEnabled([{ key: 'trips', name: 'Поездки', required: true, enabled: true }]), true);
+    assert.equal(groupsKnowEnabled(null), false);
+});
+
+test('вкладки: выключенной итог не нужен, основную выключить нельзя', () => {
+    const payload = (items, groups = TABS) => serializeOutcomes(toEditable(items), { dueKinds: true, groups });
+    const noPromo = TAB_OUTCOMES.map((o) => (o.group === 'promo' ? { ...o, is_active: false } : o));
+    const promoOff = TABS.map((g) => (g.key === 'promo' ? { ...g, required: true, enabled: false } : g));
+    assert.equal(validateOutcomes(payload(noPromo, promoOff), promoOff), '');
+    const mainOff = TABS.map((g) => (g.key === 'trips' ? { ...g, enabled: false } : g));
+    assert.equal(validateOutcomes(payload(TAB_OUTCOMES, mainOff), mainOff),
+        'Основную вкладку выключить нельзя — сначала сделайте основной другую');
+    // Новая основная без включённых итогов — отказ, как у любой основной.
+    const noProvider = TAB_OUTCOMES.map((o) => (o.group === 'provider' ? { ...o, is_active: false } : o));
+    const providerMain = makeMainGroup(TABS, 'provider');
+    assert.equal(validateOutcomes(payload(noProvider, providerMain), providerMain),
+        'На вкладке «Провайдер ЭДО» нет ни одного включённого итога');
+});
+
+test('вкладки: проводка редактора — сегменты состояний только у знающего сервера, «Сделать основной»', () => {
+    const panel = readFileSync(new URL('../src/components/dial_list/DialListOutcomesPanel.jsx', import.meta.url), 'utf8')
+        .split('\r\n').join('\n');
+    assert.match(panel, /setTabStatesSupported\(groupsKnowEnabled\(data\.groups\)\);/);
+    assert.match(panel, /\) : tabStatesSupported \? \(/);
+    assert.match(panel, /options=\{GROUP_STATE_OPTIONS\}/);
+    assert.match(panel, /<IosHint text=\{GROUP_STATE_HINT\} \/>/);
+    assert.match(panel, /withGroupState\(g, v\)/);
+    assert.match(panel, /setGroups\(\(list\) => makeMainGroup\(list, key\)\);/);
+    assert.match(panel, /Сделать основной/);
+    assert.match(panel, /label: groupTabLabel\(g\)/);
 });
 
 test('вкладки: группа у каждого итога в запросе; без вкладок — ключа нет, запрос прежний', () => {
