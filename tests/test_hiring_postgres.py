@@ -1210,6 +1210,51 @@ def test_silent_candidates_go_to_no_response_after_48_hours(world):
     assert _stage(world, called['id'])[0] == 'no_response'
 
 
+def test_thinking_mark_stays_until_the_candidate_decides(world):
+    """«Думает» (владелец 05.12.2026: «когда карточка в работе надо добавить кнопку Думает что бы фиксировать тех кто ещё не
+    принял решения»): отметка рекрутера строкой ленты; наше сообщение и звонок, где кандидат ответил, её не снимают,
+    недозвон — снимает. Отметка — ответ кандидата: срок молчания с неё считается заново, а наша новая попытка без ответа —
+    как у всех, 48 часов до «Не отвечает звонок/чат». Решил — приглашают прямо из «Думает». Сколько таких — плитка
+    «Отчётов»."""
+    service, clock = world['service'], world['clock']
+    H = rules.NO_RESPONSE_HOURS
+    me = ctx_of(world, REC1)
+    card = _taken(world, REC1, '+77055558931')
+    service.touch(me, card['id'], {'kind': 'call', 'result': 'no_answer'})
+    clock.now = NOW + timedelta(hours=1)
+    card = service.set_substage(me, card['id'], 'thinking')
+    assert card['substage'] == 'thinking' and card['no_answer_streak'] == 0
+    with world['db']._get_cursor() as cur:
+        mark = queries.card_touches(cur, card['id'])[-1]
+        assert (mark['kind'], mark['result'], mark['body'], mark['author_id']) == ('system', 'mark_thinking', 'Отмечено: Думает', REC1)
+        filters = reports.parse_filters({'month': '2026-10'})
+        tiles = {tile['key']: tile for tile in reports.dashboard(cur, filters)['totals']}
+        assert tiles['total:thinking']['label'] == 'Думает' and tiles['total:thinking']['value'] == 1
+        assert reports.card_ids_for(cur, filters, 'total:thinking') == [card['id']]
+        labels = [tile['label'] for tile in reports.dashboard(cur, filters)['totals']]
+        assert labels[labels.index('Недозвон / не ответил') + 1] == 'Думает'
+    # Отметка после недозвона — ответ: срок молчания с недозвона не идёт.
+    clock.now = NOW + timedelta(hours=H + 1)
+    assert service.archive_silent() == 0 and _stage(world, card['id'])[:2] == ('in_work', 'thinking')
+    assert service.touch(me, card['id'], {'kind': 'call', 'result': 'dial'})['substage'] == 'thinking'
+    clock.now = NOW + timedelta(hours=H + 2)
+    assert service.touch(me, card['id'], {'kind': 'whatsapp'})['substage'] == 'thinking'
+    # Наше сообщение без ответа 48 часов — кандидат молчит, как и у всех.
+    clock.now = NOW + timedelta(hours=2 * H + 2) - timedelta(minutes=1)
+    assert service.archive_silent() == 0
+    clock.now = NOW + timedelta(hours=2 * H + 2)
+    assert service.archive_silent() == 1 and _stage(world, card['id'])[0] == 'no_response'
+    clock.now = NOW
+    # Недозвон снимает «Думает»; кандидат решил — приглашают сразу из «Думает».
+    other = _taken(world, REC1, '+77055558932')
+    service.set_substage(me, other['id'], 'thinking')
+    other = service.touch(me, other['id'], {'kind': 'call', 'result': 'no_answer'})
+    assert (other['substage'], other['no_answer_streak']) == ('no_answer', 1)
+    service.set_substage(me, other['id'], 'thinking')
+    moved = service.move(me, other['id'], 'invited_office', {'office_visit_at': (NOW + timedelta(days=1)).isoformat()})
+    assert (moved['stage'], moved['substage']) == ('invited_office', 'expected')
+
+
 def test_no_response_card_comes_back_when_candidate_answers(world):
     """Из «Не отвечает звонок/чат» карточка возвращается «В работу» к тому же рекрутеру сама — кандидат написал в
     WhatsApp, дозвонились, повторный отклик — или руками закреплённого рекрутера; тогда 72 часа считаются заново.

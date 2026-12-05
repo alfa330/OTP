@@ -40,9 +40,10 @@ export const FUNNEL_STAGES = ['in_work', 'dialed', 'invited_office', 'online_int
 export const FUNNEL_LABELS = { ...STAGE_LABELS, dialed: 'Дозвон' };
 
 /* «Недозвон / не ответил» — кандидат не ответил ни на звонок, ни на сообщение в WhatsApp (владелец
-   09.11.2026). Исход самого звонка в ленте — TOUCH_RESULT_LABELS: там «Недозвон» без WhatsApp. */
+   09.11.2026). Исход самого звонка в ленте — TOUCH_RESULT_LABELS: там «Недозвон» без WhatsApp. «Думает» — кандидат на
+   связи, но ещё не решил (владелец 05.12.2026). */
 export const SUBSTAGE_LABELS = {
-    dial: 'Дозвон', no_answer: 'Недозвон / не ответил', whatsapp: 'Переписка в WhatsApp',
+    dial: 'Дозвон', no_answer: 'Недозвон / не ответил', whatsapp: 'Переписка в WhatsApp', thinking: 'Думает',
     expected: 'Ожидается', came: 'Пришел', no_show: 'Не пришел', done: 'Проведено',
     ours: 'Наш отказ', candidate: 'Отказ кандидата', self: 'Сам', we: 'Мы',
 };
@@ -171,7 +172,7 @@ export const sourceRequestBody = (form, existing = null) => {
 /* Цвет только со смыслом: завершения (отказ, отсев — красный; найм закрыт — зелёный),
    просрочка — янтарный. Рабочие этапы не красятся. */
 export const STAGE_TONES = { refused: 'red', dropped: 'red', hired: 'green', hired_10: 'green', no_response: 'gray' };
-export const SUBSTAGE_TONES = { no_answer: 'amber', no_show: 'red', came: 'green', dial: 'green', done: 'green' };
+export const SUBSTAGE_TONES = { no_answer: 'amber', no_show: 'red', came: 'green', dial: 'green', done: 'green', thinking: 'blue' };
 
 export const TOUCH_LABELS = {
     call: 'Звонок', whatsapp: 'WhatsApp', comment: 'Комментарий', repeat_response: 'Повторный отклик', system: 'Система',
@@ -945,7 +946,7 @@ export const SYSTEM_TOUCH_LABELS = {
     // Стажёрская учётка карточки: создана, вход закрыт или открыт снова, новый пароль, переведена в операторскую.
     account: 'Учётка',
     // Цепочка кнопок (схема владельца 04.12.2026): отметки статуса связи, «Пришел», итог, «Не пришел».
-    mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи',
+    mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи', mark_thinking: 'Статус связи',
     came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
 };
 
@@ -966,14 +967,24 @@ const FLOW_CHAIN = 2;
 const FLOW_TRAINEE = 3;
 export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_CHAIN;
 export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;
-export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];
+// «Думает» (владелец 05.12.2026) — тоже связь: кандидат на связи, но ещё не решил; решит — приглашают сразу.
+export const CONTACT_SUBSTAGES = ['dial', 'whatsapp', 'thinking'];
 export const CONTACT_STATUSES = [
     { value: 'dial', label: 'Дозвон' },
     { value: 'whatsapp', label: 'Переписка в WhatsApp' },
+    { value: 'thinking', label: 'Думает' },
     { value: 'no_answer', label: 'Недозвон / не ответил' },
 ];
 
-export const cardFlow = (card, { ownerOrLead = false, can = () => false } = {}) => {
+/** Кнопки статуса связи, которые знает сервер (meta.substages.in_work): портал выходит раньше сервера, и «Думает» до
+ *  его выкладки сервер не принял бы. Без меты — прежние три. */
+export const contactStatuses = (meta) => {
+    const known = meta?.substages?.in_work;
+    const codes = Array.isArray(known) ? known.map((item) => item?.code) : ['dial', 'whatsapp', 'no_answer'];
+    return CONTACT_STATUSES.filter((status) => codes.includes(status.value));
+};
+
+export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuses = CONTACT_STATUSES } = {}) => {
     const empty = { step: null, actions: [], closing: null };
     if (!card || card.is_closed && !can('in_work')) return empty;
     const stage = card.stage;
@@ -987,7 +998,7 @@ export const cardFlow = (card, { ownerOrLead = false, can = () => false } = {}) 
         const contact = CONTACT_SUBSTAGES.includes(card.substage);
         return {
             step: ownerOrLead ? (contact ? 'contact' : card.substage === 'no_answer' ? 'no_answer' : 'status') : null,
-            statuses: ownerOrLead ? CONTACT_STATUSES : [],
+            statuses: ownerOrLead ? statuses : [],
             // Два пути схемы равноправны — обе кнопки одного веса.
             actions: contact ? moves('invited_office', 'online_interview').map((action) => ({ ...action, primary: true })) : [],
             closing: closingOf('refused'),

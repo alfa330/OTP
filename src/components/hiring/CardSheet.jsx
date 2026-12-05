@@ -12,7 +12,7 @@ import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
-    birthDateProblem, canReschedule, cardFlow, credentialsText,
+    birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime,
     markGroupFull, maskBirthDate, openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
@@ -861,7 +861,7 @@ const CredentialsDialog = ({ issued, onClose, toast }) => {
     );
 };
 
-/* Статус связи — три кнопки одним контролом, как «Причина» в окне переноса: на широком экране строкой, на телефоне —
+/* Статус связи — кнопки одним контролом, как «Причина» в окне переноса: на широком экране строкой, на телефоне —
    столбиком (подписи длинные). Выбранный — белым, без цвета: цвет статуса несёт плашка в шапке карточки. */
 const StatusChoice = ({ value, options, onChange, disabled }) => (
     <div role="radiogroup" aria-label="Связь с кандидатом" className="grid grid-cols-1 gap-[3px] rounded-[10px] bg-slate-100 p-[3px] sm:flex">
@@ -947,7 +947,9 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
         <section className="space-y-2.5 rounded-2xl bg-slate-50 px-4 py-3 ring-1 ring-slate-200/60">
             {(flow.statuses || []).length > 0 && (
                 <div>
-                    <Label hint="Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.">
+                    <Label hint={`Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.${
+                        flow.statuses.some((status) => status.value === 'thinking')
+                            ? ' «Думает» — кандидат на связи, но ещё не решил: решит — пригласите его отсюда же. Наши сообщения эту отметку не снимают.' : ''}`}>
                         Связь с кандидатом
                     </Label>
                     <StatusChoice value={picked ?? (card.substage || '')} options={flow.statuses} onChange={pickStatus} />
@@ -1170,7 +1172,8 @@ const CardSheet = ({
         }
     };
     // Цепочка кнопок (схема владельца 04.12.2026): шаг карточки, если сервер её ведёт (meta.flow); иначе — прежние кнопки.
-    const flow = card && flowReady(boot) ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo }) : null;
+    const flow = card && flowReady(boot)
+        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, statuses: contactStatuses(boot.meta) }) : null;
     const flowAct = (act) => {
         if (act === 'came') return setSubstage('came');
         if (act === 'undo_came') return setSubstage('expected');

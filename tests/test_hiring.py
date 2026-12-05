@@ -78,8 +78,10 @@ class StageTests(unittest.TestCase):
         self.assertEqual(rules.interview_moment(dt(2026, 12, 4, 15, 0), now), now)
         self.assertEqual(rules.interview_moment(dt(2026, 12, 5, 10, 0), now), now)
         self.assertEqual(rules.interview_moment(None, now), now)
-        self.assertEqual(rules.CONTACT_SUBSTAGES, ('dial', 'whatsapp'))
-        self.assertEqual(rules.TOUCH_MARKS, {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer'})
+        self.assertEqual(rules.CONTACT_SUBSTAGES, ('dial', 'whatsapp', 'thinking'))
+        self.assertEqual(rules.TOUCH_MARKS, {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer',
+                                             'thinking': 'mark_thinking'})
+        self.assertEqual(rules.ANSWER_MARKS, ('mark_dial', 'mark_whatsapp', 'mark_thinking'))
         self.assertEqual(rules.INTERVIEW_LABELS, {'office': 'Собеседование в офисе', 'online': 'Собеседование онлайн'})
 
     def test_ten_days_is_a_category_next_to_seven(self):
@@ -123,8 +125,24 @@ class StageTests(unittest.TestCase):
             self.assertEqual(credits(stage, None, 15), [], stage)                # только линия и «7 дней»
         self.assertEqual((rules.SHIFTS_TO_HIRE, rules.SHIFTS_FOR_TRAINER), (7, 10))
 
+    def test_thinking_stays_until_the_candidate_decides(self):
+        # «Думает» (владелец 05.12.2026): кандидат на связи, но не решил. Наше сообщение и звонок, где он ответил, отметку
+        # не снимают; недозвон — снимает: дальше, как у всех, срок молчания.
+        self.assertEqual(rules.SUBSTAGE_LABELS['in_work']['thinking'], 'Думает')
+        self.assertEqual(rules.call_substage('thinking', True), 'thinking')
+        self.assertEqual(rules.call_substage('thinking', False), 'no_answer')
+        for current in (None, 'dial', 'whatsapp', 'no_answer'):
+            self.assertEqual(rules.call_substage(current, True), 'dial', current)
+            self.assertEqual(rules.call_substage(current, False), 'no_answer', current)
+        self.assertEqual([rules.our_message_substage(s) for s in (None, 'dial', 'whatsapp', 'no_answer', 'thinking')],
+                         ['whatsapp', 'whatsapp', 'whatsapp', 'no_answer', 'thinking'])
+        # Решил — приглашают прямо из «Думает», как после дозвона.
+        card = {'stage': 'in_work', 'substage': 'thinking', 'recruiter_id': 7}
+        rules.check_transition(card, 'invited_office', {'owner'}, payload={'office_visit_at': '2026-12-07T10:00'})
+        rules.check_transition(card, 'online_interview', {'owner'}, payload={})
+
     def test_substages_of_tz_4_1(self):
-        self.assertEqual([c for c, _ in rules.SUBSTAGES['in_work']], ['dial', 'no_answer', 'whatsapp'])
+        self.assertEqual([c for c, _ in rules.SUBSTAGES['in_work']], ['dial', 'no_answer', 'whatsapp', 'thinking'])
         self.assertEqual([c for c, _ in rules.SUBSTAGES['invited_office']], ['expected', 'came', 'no_show'])
         self.assertEqual(rules.SUBSTAGES['online_interview'], (('expected', 'Ожидается'), ('done', 'Проведено')))
         self.assertEqual([c for c, _ in rules.SUBSTAGES['refused']], ['ours', 'candidate'])
@@ -558,8 +576,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         с подтверждением."""
         from hiring import routes
         self.assertIn('export const FLOW_VERSION = %d;' % routes.FLOW_VERSION, self.meta)
-        self.assertIn('const flow = card && flowReady(boot) ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo }) : null;',
-                      self.sheet)
+        self.assertIn('const flow = card && flowReady(boot)\n        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, '
+                      'statuses: contactStatuses(boot.meta) }) : null;', self.sheet)
         self.assertIn('{flow && (\n                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}',
                       self.sheet)
         self.assertIn('{!flow && (targets.length > 0 || reschedulable) && (', self.sheet)
@@ -581,10 +599,12 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;",
                       self.sheet)
         # Коды те же, что у сервера: этапы, статусы связи, срок молчания — из меты.
-        self.assertIn("export const CONTACT_SUBSTAGES = ['dial', 'whatsapp'];", self.meta)
+        self.assertIn("export const CONTACT_SUBSTAGES = ['dial', 'whatsapp', 'thinking'];", self.meta)
         self.assertEqual(tuple(re.findall(r"\{ value: '(\w+)', label:", self.meta[self.meta.index('export const CONTACT_STATUSES'):][:400])),
-                         ('dial', 'whatsapp', 'no_answer'))
-        self.assertEqual(set(rules.CONTACT_SUBSTAGES), {'dial', 'whatsapp'})
+                         ('dial', 'whatsapp', 'thinking', 'no_answer'))
+        self.assertEqual(set(rules.CONTACT_SUBSTAGES), {'dial', 'whatsapp', 'thinking'})
+        # «Думает» — только когда сервер его знает: кнопки статуса связи сверяются с метой раздела.
+        self.assertIn('statuses: contactStatuses(boot.meta)', self.sheet)
         self.assertIn("flowHeadline(card, flow, { noResponseHours: meta?.no_response_hours })", self.sheet)
         # Рабочий стол: собеседования онлайн сегодняшнего дня — своей группой задач.
         desk = (ROOT / 'src' / 'components' / 'hiring' / 'DeskTab.jsx').read_text(encoding='utf-8')

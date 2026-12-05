@@ -344,6 +344,10 @@ def dashboard(cursor, filters, *, with_ids=False):
     # в этом статусе (дозвонились, пригласили или закрыли карточку — уже не здесь).
     no_answer_ids = [card['id'] for card in cards if card['stage'] == rules.IN_WORK and card.get('substage') == 'no_answer']
     agg._remember('total:no_answer', no_answer_ids)
+    # «Думает» (владелец 05.12.2026: «фиксировать тех кто ещё не принял решения») — так же: кто из когорты сейчас в работе
+    # с этой отметкой.
+    thinking_ids = [card['id'] for card in cards if card['stage'] == rules.IN_WORK and card.get('substage') == rules.THINKING]
+    agg._remember('total:thinking', thinking_ids)
     # «Не отвечает звонок/чат» (владелец 20.11.2026): кто из когорты сейчас в архиве молчащих — без ответа дольше
     # rules.NO_RESPONSE_HOURS или не пришёл в офис.
     no_response_ids = [card['id'] for card in cards if card['stage'] == rules.NO_RESPONSE]
@@ -372,6 +376,8 @@ def dashboard(cursor, filters, *, with_ids=False):
         {'key': 'total:in_work', 'label': 'Взято в работу', 'value': counts[rules.IN_WORK]},
         {'key': 'total:no_answer', 'label': rules.SUBSTAGE_LABELS[rules.IN_WORK]['no_answer'], 'value': len(no_answer_ids),
          'hint': 'из взятых в работу — кто сейчас в этом статусе: не ответил ни на звонок, ни на сообщение в WhatsApp'},
+        {'key': 'total:thinking', 'label': rules.SUBSTAGE_LABELS[rules.IN_WORK][rules.THINKING], 'value': len(thinking_ids),
+         'hint': 'из взятых в работу — кто сейчас в этом статусе: на связи, но ещё не решил'},
         {'key': 'total:no_response', 'label': rules.STAGE_LABELS[rules.NO_RESPONSE], 'value': len(no_response_ids),
          'hint': 'из взятых в работу — кто сейчас в этом списке: %s без ответа с первой попытки связаться или не '
                  'пришёл в офис' % rules.hours_text(rules.NO_RESPONSE_HOURS)},

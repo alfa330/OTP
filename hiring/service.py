@@ -1954,12 +1954,13 @@ class HiringService:
                 fields['next_contact_notified'] = None
             if card['stage'] == rules.IN_WORK:
                 if kind == rules.TOUCH_CALL and result:
-                    fields['substage'] = 'dial' if result == 'dial' else 'no_answer'
+                    fields['substage'] = rules.call_substage(card.get('substage'), result == 'dial')
                     fields['no_answer_streak'] = 0 if result == 'dial' else int(card['no_answer_streak'] or 0) + 1
-                elif kind == rules.TOUCH_WHATSAPP and card.get('substage') != 'no_answer':
+                elif kind == rules.TOUCH_WHATSAPP:
                     # Наше сообщение — ещё не ответ (владелец 09.11.2026: «Недозвон / не ответил» — не ответил ни
-                    # на звонок, ни на WhatsApp): статус снимает ответ кандидата (_wa_candidate_answered).
-                    fields['substage'] = 'whatsapp'
+                    # на звонок, ни на WhatsApp): статус снимает ответ кандидата (_wa_candidate_answered). «Думает»
+                    # остаётся: решение за кандидатом.
+                    fields['substage'] = rules.our_message_substage(card.get('substage'))
             queries.update_card(cursor, card_id, **fields)
             if card['stage'] == rules.NO_RESPONSE and kind == rules.TOUCH_CALL and result == 'dial':
                 self._back_to_work(cursor, card, 'dial', 'Дозвонились', now)
@@ -1995,7 +1996,7 @@ class HiringService:
                     raise HiringError('HIRING_TOUCH_FROM_PBX', 'Исход этого звонка пришёл из телефонии — его не переписать', 409)
                 fields['result'] = result
                 if card['stage'] == rules.IN_WORK and not card['is_closed']:
-                    card_fields['substage'] = 'dial' if result == 'dial' else 'no_answer'
+                    card_fields['substage'] = rules.call_substage(card.get('substage'), result == 'dial')
                     card_fields['no_answer_streak'] = 0 if result == 'dial' else int(card['no_answer_streak'] or 0) + 1
             if fields:
                 queries.update_touch(cursor, touch_id, **fields)
@@ -2008,8 +2009,9 @@ class HiringService:
         """Подстатус рукой рекрутера — кнопки цепочки карточки (схема владельца 04.12.2026).
 
         «В работе»: «Дозвон», «Переписка в WhatsApp», «Недозвон / не ответил» — кандидату звонили или писали мимо
-        портала (со звонка с линии и из окна «Чаты» статус ставится сам). Отметка — строка ленты: «Недозвон» — попытка
-        связаться, с неё идёт срок до «Не отвечает звонок/чат»; «Дозвон» и «Переписка» — ответ кандидата.
+        портала (со звонка с линии и из окна «Чаты» статус ставится сам); «Думает» — кандидат на связи, но не решил
+        (владелец 05.12.2026). Отметка — строка ленты: «Недозвон» — попытка связаться, с неё идёт срок до «Не отвечает
+        звонок/чат»; остальные — ответ кандидата.
         «Приглашен в офис»: «Пришел» — собеседование состоялось (строка hiring_interviews, по ней отчёты считают
         проведённые собеседования); любой другой подстатус снимает «Пришел», поставленный по ошибке."""
         now = self._now()
@@ -3034,7 +3036,7 @@ class HiringService:
             # Ручная отметка с исходом уже решила подстатус; отметка «ждём телефонию» (без исхода) — нет.
             if card['stage'] == rules.IN_WORK and (not manual or not manual.get('result')):
                 talked = calls.talked(call)
-                fields['substage'] = 'dial' if talked else 'no_answer'
+                fields['substage'] = rules.call_substage(card.get('substage'), talked)
                 fields['no_answer_streak'] = 0 if talked else int(card['no_answer_streak'] or 0) + 1
         queries.update_card(cursor, card['id'], **fields)
         if card['stage'] == rules.NO_RESPONSE and not card['is_closed'] and calls.talked(call):
@@ -3996,9 +3998,9 @@ class HiringService:
             if not card.get('last_touch_at') or card['last_touch_at'] < at:
                 fields['last_touch_at'] = at
             # Как у касания «Написать в WhatsApp»: наше сообщение — переписка, но «не ответил» снимает только ответ
-            # кандидата (владелец 09.11.2026).
-            if card['stage'] == rules.IN_WORK and not card['is_closed'] and card.get('substage') != 'no_answer':
-                fields['substage'] = 'whatsapp'
+            # кандидата (владелец 09.11.2026), а «Думает» — его решение.
+            if card['stage'] == rules.IN_WORK and not card['is_closed']:
+                fields['substage'] = rules.our_message_substage(card.get('substage'))
             queries.update_card(cursor, card['id'], **fields)
         return 'sent'
 

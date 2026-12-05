@@ -2357,7 +2357,8 @@ def idle_cards(cursor, deadline):
 def silent_cards(cursor, deadline, card_id=None):
     """«В работе», а кандидат молчит (владелец 20.11.2026: «не отвечает ни на звонок, ни на ватсап в течение 72 часов»):
     первая попытка связаться — звонок без ответа или наше сообщение в WhatsApp (касание) — после последнего ответа
-    кандидата была не позже deadline. Ответ — дозвон, его сообщение в WhatsApp, повторный отклик. Всё считается в
+    кандидата была не позже deadline. Ответ — дозвон, его сообщение в WhatsApp, повторный отклик, отметка рекрутера
+    «Дозвон», «Переписка в WhatsApp» или «Думает» (rules.ANSWER_MARKS). Всё считается в
     нынешнем круге работы: с последнего входа в «В работе» (взятие, возврат из «Не отвечает»). С кандидатом не
     связывались — он не «молчит», карточка остаётся (решение владельца «с первой попытки»). Отдаёт id карточек."""
     cursor.execute("""
@@ -2374,7 +2375,7 @@ def silent_cards(cursor, deadline, card_id=None):
                 (SELECT MAX(t.at) FROM hiring_touches t
                   WHERE t.card_id = w.id AND t.at >= w.round_at
                     AND ((t.kind = 'call' AND t.result = 'dial') OR t.kind = 'repeat_response'
-                         OR (t.kind = 'system' AND t.result IN ('mark_dial', 'mark_whatsapp')))),
+                         OR (t.kind = 'system' AND t.result = ANY(%(answer_marks)s)))),
                 (SELECT MAX(m.sent_at) FROM hiring_wa_messages m JOIN hiring_wa_chats ch ON ch.key = m.chat_key
                   WHERE (ch.card_id = w.id OR ch.key = w.phone OR ch.key = w.whatsapp)
                     AND NOT m.from_me AND m.sent_at >= w.round_at)) AS last_answer
@@ -2387,7 +2388,7 @@ def silent_cards(cursor, deadline, card_id=None):
                    AND ((t.kind = 'call' AND t.result = 'no_answer') OR t.kind = 'whatsapp'
                         OR (t.kind = 'system' AND t.result = 'mark_no_answer'))) <= %(deadline)s
          ORDER BY a.id
-    """, {'card': int(card_id) if card_id else None, 'deadline': deadline})
+    """, {'card': int(card_id) if card_id else None, 'deadline': deadline, 'answer_marks': list(rules.ANSWER_MARKS)})
     return [int(row[0]) for row in cursor.fetchall()]
 
 

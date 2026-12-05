@@ -11,7 +11,8 @@ import {
     sourceRequestBody, sourceTone, splitDateTime, stepCapacity, toggleInList, withExpanded, ARCHIVE_STAGE, columnCollapsed,
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
-    CONTACT_STATUSES, FLOW_VERSION, cardFlow, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind, rescheduleLabel,
+    CONTACT_STATUSES, FLOW_VERSION, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
+    rescheduleLabel,
     TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
@@ -914,15 +915,25 @@ test('trainee step: the group opens only after the name and the birth date', () 
 });
 
 test('card flow: in work — contact status first, the two ways only after a dial or a chat', () => {
-    assert.deepEqual(CONTACT_STATUSES.map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
+    assert.deepEqual(CONTACT_STATUSES.map((item) => item.value), ['dial', 'whatsapp', 'thinking', 'no_answer']);
     assert.deepEqual(flowOf({ stage: 'in_work' }), { step: 'status', buttons: [], closing: 'refused', primary: [] });
     assert.deepEqual(flowOf({ stage: 'in_work', substage: 'no_answer' }), { step: 'no_answer', buttons: [], closing: 'refused', primary: [] });
-    for (const substage of ['dial', 'whatsapp']) {
+    // «Думает» (владелец 05.12.2026) — тоже связь: решит кандидат — его приглашают сразу.
+    for (const substage of ['dial', 'whatsapp', 'thinking']) {
         assert.deepEqual(flowOf({ stage: 'in_work', substage }),
             { step: 'contact', buttons: ['Пригласить в офис', 'Собеседование онлайн'], closing: 'refused',
               primary: ['Пригласить в офис', 'Собеседование онлайн'] });       // два пути схемы равноправны
     }
-    assert.equal(cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true }).statuses.length, 3);
+    assert.equal(cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true }).statuses.length, 4);
+    assert.deepEqual(SUBSTAGE_LABELS.thinking, 'Думает');
+    // Кнопка «Думает» — только когда сервер её знает: портал выходит раньше сервера.
+    const known = (codes) => ({ substages: { in_work: codes.map((code) => ({ code, label: code })) } });
+    assert.deepEqual(contactStatuses(known(['dial', 'no_answer', 'whatsapp'])).map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
+    assert.deepEqual(contactStatuses(known(['dial', 'no_answer', 'whatsapp', 'thinking'])).map((item) => item.value),
+        ['dial', 'whatsapp', 'thinking', 'no_answer']);
+    assert.deepEqual(contactStatuses(undefined).map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
+    const older = cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true, statuses: contactStatuses(known(['dial', 'no_answer', 'whatsapp'])) });
+    assert.equal(older.statuses.length, 3);
     // Тренер читает чужую карточку: ни статуса, ни кнопок.
     const reader = cardFlow({ stage: 'in_work', substage: 'dial' }, { ownerOrLead: false, can: () => false });
     assert.deepEqual([reader.step, reader.statuses, reader.actions, reader.closing], [null, [], [], null]);
