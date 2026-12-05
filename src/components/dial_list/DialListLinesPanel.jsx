@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import FaIcon from '../common/FaIcon';
-import { iosCard, iosGroupLabel, iosBtnPrimary, iosBtnSecondary, iosBtnGhost, IosBadge, IosHint, IosSegmented } from '../ui/ios';
+import {
+    iosCard, iosGroupLabel, iosBtnPrimary, iosBtnSecondary, iosBtnGhost, iosInput, IosBadge, IosHint, IosSegmented,
+} from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine } from './linePicker';
 import {
     MODE_HOST, allModeOptions, lineModeOptions, lineModeValue, modeCounts, modeCountsText, modeRequest, modeResultToast,
 } from './lineModes';
+import { ALL_DEPARTMENTS, departmentOptions, filterActive, filterLines, shownOperatorIds } from './linesFilter';
 
 /*
  * Линии Binotel отдела: какие внутренние номера есть у компании, кто из них
@@ -24,6 +27,10 @@ import {
  * «Удалённый КЦ / Активация», а над списком — «всем сразу». Сотрудник и линия при этом не меняются. В разделе
  * «Активация водителей» (hosted) — те же линии, но только с режимом: сажают и снимают в «Удаленном КЦ».
  * Логика подписей — lineModes.js.
+ *
+ * Поиск и фильтр по отделам (владелец 05.12.2026): поиск — по номеру линии, ФИО, логину, Binotel и отделу; фильтр —
+ * отдел сотрудника на линии или «Свободные линии». Пока они включены, «Всем» в режиме линий становится «Показанным»
+ * и переключает только операторов показанных линий. Правила — linesFilter.js.
  */
 
 const readError = async (resp) => {
@@ -49,6 +56,10 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
     const [busyLine, setBusyLine] = useState(null);
     // Режим линий: какая строка переключается (номер линии) или 'all' — все сразу.
     const [modeBusy, setModeBusy] = useState(null);
+    // Поиск и отдел (05.12.2026): живут до смены отдела раздела.
+    const [query, setQuery] = useState('');
+    const [department, setDepartment] = useState(ALL_DEPARTMENTS);
+    useEffect(() => { setQuery(''); setDepartment(ALL_DEPARTMENTS); }, [departmentId]);
 
     const toast = useCallback((msg, kind = 'success') => {
         if (typeof showToast === 'function') showToast(msg, kind);
@@ -117,6 +128,14 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         const modes = data?.line_modes;
         const option = lineModeOptions(modes).find((o) => o.value === value);
         const name = option?.label || modes?.host?.name || 'Удаленный КЦ';
+        // Включены поиск или отдел — только показанные: их операторов сервер переключит поимённо, в том числе из
+        // других обзвонов (их видно в строках).
+        if (narrowed) {
+            if (!shownIds.length) return;
+            if (!window.confirm(`Перевести показанные линии (${shownIds.length}) в режим «${name}»? Переключатся операторы этих линий, в том числе из других обзвонов. Кто сейчас в разговоре или не поставил итог, останется в прежнем режиме.`)) return;
+            switchMode({ ...modeRequest(value), user_ids: shownIds }, 'all');
+            return;
+        }
         // Во вкладке обзвона «все в обзвон» забирает только тех, кто на своей линии, а «на свои линии» — только его
         // операторов (обзвоны, 05.12.2026): чужой обзвон отсюда не трогаем.
         const scope = modes?.hosted
@@ -157,6 +176,16 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
     const seatEdit = canEdit && !hosted;
     const modeOptions = lineModeOptions(lineModes);
     const counts = modeCounts(lines, lineModes);
+    // Поиск и фильтр по отделам: отдел, которого после обновления не стало, — снова «Все отделы». ownDepartment —
+    // отдел-хозяин линий: свой сотрудник у сервера до 05.12.2026 приходит без отдела.
+    const ownDepartment = hosted ? (lineModes?.host?.name || '') : departmentName;
+    const deptOptions = useMemo(() => departmentOptions(lines, ownDepartment), [lines, ownDepartment]);
+    const deptValue = deptOptions.some((o) => o.value === department) ? department : ALL_DEPARTMENTS;
+    const filters = { query, department: deptValue, ownDepartment };
+    const narrowed = filterActive(filters);
+    const shown = narrowed ? filterLines(lines, filters) : lines;
+    const shownIds = shownOperatorIds(shown);
+    const bulkCount = narrowed ? shownIds.length : counts.taken;
 
     return (
         <div className="space-y-4">
@@ -188,9 +217,9 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                                 </div>
                             )}
                         </div>
-                        {canEdit && counts.taken > 0 && (
+                        {canEdit && bulkCount > 0 && (
                             <div className="flex flex-wrap items-center gap-2">
-                                <span className="text-[12.5px] text-slate-500">Всем:</span>
+                                <span className="text-[12.5px] text-slate-500">{narrowed ? `Показанным (${bulkCount}):` : 'Всем:'}</span>
                                 {allModeOptions(lineModes).map((o) => (
                                     <button
                                         key={o.value}
@@ -220,6 +249,45 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                         </button>
                     </div>
                 </div>
+                {lines.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 px-1">
+                        <div className="relative">
+                            <FaIcon className="fas fa-search pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" style={{ width: 13, height: 13 }} />
+                            <input
+                                type="text"
+                                value={query}
+                                onChange={(e) => setQuery(e.target.value)}
+                                placeholder="ФИО, логин, номер линии…"
+                                aria-label="Поиск по линиям"
+                                className={`${iosInput} w-64 max-w-full py-2 pl-9 text-[13.5px]`}
+                            />
+                        </div>
+                        {deptOptions.length > 2 && (
+                            <CustomSelect
+                                className="w-64 max-w-full"
+                                variant="ios"
+                                value={deptValue}
+                                onChange={(v) => setDepartment(String(v))}
+                                options={deptOptions}
+                                ariaLabel="Отдел"
+                                searchable={deptOptions.length > 8}
+                                searchPlaceholder="Поиск отдела"
+                            />
+                        )}
+                        {narrowed && (
+                            <>
+                                <span className="text-[12px] text-slate-500 tabular-nums">показано {shown.length} из {lines.length}</span>
+                                <button
+                                    type="button"
+                                    onClick={() => { setQuery(''); setDepartment(ALL_DEPARTMENTS); }}
+                                    className={`${iosBtnGhost} py-1 text-[12.5px]`}
+                                >
+                                    Сбросить
+                                </button>
+                            </>
+                        )}
+                    </div>
+                )}
                 <div className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
                     {error ? (
                         <div className="px-4 py-5 text-[13px] text-rose-600">{error}</div>
@@ -227,7 +295,9 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                         <div className="px-4 py-6 text-center text-[13px] text-slate-500"><FaIcon className="fas fa-spinner fa-spin" /> Загрузка…</div>
                     ) : lines.length === 0 ? (
                         <div className="px-4 py-6 text-center text-[13px] text-slate-500">Binotel не вернул ни одной линии</div>
-                    ) : lines.map((line) => {
+                    ) : shown.length === 0 ? (
+                        <div className="px-4 py-6 text-center text-[13px] text-slate-500">Ничего не нашлось — измените поиск или отдел</div>
+                    ) : shown.map((line) => {
                         const isPicking = picking === line.internal_number;
                         const busy = busyLine === line.internal_number;
                         // С линии звонит автоинформатор: строка серая, «Назначить» нет (см. isRobotLine).

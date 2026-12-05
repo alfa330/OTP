@@ -601,9 +601,12 @@ class CountsAsLineDepartmentEmployeeTests(unittest.TestCase):
         cursor = _Cursor([('FROM users u', {'all': rows})])
         svc = dial_service.DialListService(_Db(cursor=cursor))
         users = svc.department_users(LINE_DEPARTMENT)
+        # home_department — отдел у всех (фильтр по отделам во вкладке «Линии», 05.12.2026); department_name — как
+        # раньше, только у «гостя» (подпись к имени).
         self.assertEqual(users[0], {"id": 10, "name": "Своев Сава", "login": "sava", "role": "operator",
                                     "sip_number": "", "status": "working", "dial_list_enabled": None,
-                                    "guest": False, "department_name": ""})
+                                    "guest": False, "department_name": "", "home_department": "Удаленный КЦ"})
+        self.assertEqual(users[1]["home_department"], "СЗоВ")
         self.assertEqual((users[1]["guest"], users[1]["department_name"], users[1]["sip_number"],
                           users[1]["dial_list_enabled"]), (True, "СЗоВ", "906", True))
         # Первым (с 26.11.2026) читаются настройки отдела — не «Активация» ли это без своих линий; список — следом.
@@ -625,14 +628,16 @@ class CountsAsLineDepartmentEmployeeTests(unittest.TestCase):
     def test_lines_show_the_seated_person_and_his_department(self):
         svc, _db, _log = _service(users=[
             {"id": 77, "name": "Гостев Глеб", "login": "gleb", "sip_number": "906", "guest": True,
-             "department_name": "СЗоВ"},
-            {"id": 10, "name": "Своев Сава", "login": "sava", "sip_number": "905"},
+             "department_name": "СЗоВ", "home_department": "СЗоВ"},
+            {"id": 10, "name": "Своев Сава", "login": "sava", "sip_number": "905", "home_department": "Удаленный КЦ"},
         ])
         lines = {l["internal_number"]: l for l in svc.list_lines(LINE_DEPARTMENT)}
         self.assertEqual(lines["906"]["icore_user"], {"id": 77, "name": "Гостев Глеб", "login": "gleb",
-                                                      "guest": True, "department_name": "СЗоВ"})
+                                                      "guest": True, "department_name": "СЗоВ",
+                                                      "home_department": "СЗоВ"})
         self.assertEqual(lines["905"]["icore_user"], {"id": 10, "name": "Своев Сава", "login": "sava",
-                                                      "guest": False, "department_name": ""})
+                                                      "guest": False, "department_name": "",
+                                                      "home_department": "Удаленный КЦ"})
         self.assertNotIn("pw90", str(lines))
         self.assertNotIn("lg90", str(lines))
 

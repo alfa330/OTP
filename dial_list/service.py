@@ -3249,7 +3249,8 @@ class DialListService:
         """Операторы раздела у отдела: его сотрудники (все роли: тест ведёт и сам
         владелец) и сотрудники других отделов, посаженные на его линии. У каждого —
         линия (sip_number) и персональное включение обзвона (None — как у отдела).
-        guest — человек из другого отдела, тогда department_name — его отдел."""
+        guest — человек из другого отдела, тогда department_name — его отдел. home_department — отдел человека у
+        всех (поиск и фильтр по отделам во вкладке «Линии», 05.12.2026)."""
         # «Работает ли человек» в iCORE — это users.status ('working' / 'fired' / …),
         # а не is_active: тот у большинства живых сотрудников FALSE (так пропал из
         # списка первый же тест-оператор). Список уволенных — тот же, что у панели SIP.
@@ -3284,7 +3285,8 @@ class DialListService:
             users = [{"id": r[0], "name": r[1] or "", "login": r[2], "role": r[3],
                       "sip_number": (r[4] or "").strip(), "status": r[5],
                       "dial_list_enabled": None if r[6] is None else bool(r[6]),
-                      "guest": bool(r[7]), "department_name": (r[8] or "") if r[7] else ""}
+                      "guest": bool(r[7]), "department_name": (r[8] or "") if r[7] else "",
+                      "home_department": r[8] or ""}
                      for r in cur.fetchall()]
             # Ставка оператора (users.rate) — только у отдела автообзвона Тез (15.10.2026): сайт
             # показывает её рядом с личным включением режима — это и есть «операторы под
@@ -3356,9 +3358,11 @@ class DialListService:
                                      "email": rec.get("email") or "",
                                      "presence": rec.get("presenceState") or ""} if linked else None,
                 # guest — сотрудник другого отдела; его отдел идёт подписью к имени.
+                # home_department — отдел человека у всех (фильтр по отделам во вкладке «Линии», 05.12.2026).
                 "icore_user": {"id": holder["id"], "name": holder["name"], "login": holder["login"],
                                "guest": bool(holder.get("guest")),
-                               "department_name": holder.get("department_name") or ""} if holder else None,
+                               "department_name": holder.get("department_name") or "",
+                               "home_department": holder.get("home_department") or ""} if holder else None,
             })
         lines.sort(key=lambda x: (len(x["internal_number"]), x["internal_number"]))
         return lines
