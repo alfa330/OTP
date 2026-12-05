@@ -899,8 +899,12 @@ export const rescheduleKind = (card) => {
     const stage = card?.stage;
     if (stage === 'invited_office') return { stage, timed: true, first: false, current: String(card.office_visit_at || '') };
     if (stage === 'online_interview') return { stage, timed: true, first: !card.online_at, current: String(card.online_at || '') };
-    return { stage: 'invited_training', timed: false, first: false, current: trainingDay(card) };
+    // group — нынешняя группа кандидата: обучение переносят и в другую группу.
+    return { stage: 'invited_training', timed: false, first: false, current: trainingDay(card), group: String(card?.group_id || '') };
 };
+
+/** Сервер переносит обучение и в другую группу (владелец 05.12.2026): без этой отметки окно переносит только дату. */
+export const rescheduleGroupReady = (boot) => Boolean(boot?.meta?.reschedule_group);
 
 /** Подпись действия переноса на карточке и в окне: «Перенести визит», «Назначить время», «Перенести собеседование»… */
 export const rescheduleLabel = (card) => {
@@ -925,20 +929,71 @@ export const rescheduleProblem = (form, kind, reasons = [], current = '') => {
         }
     }
     const chosen = what.timed ? joinDateTime(form.date, form.time) : form.date;
-    if (what.current && chosen === String(what.current).slice(0, chosen.length)) return 'Это та же дата — выберите новую';
+    // Обучение в другую группу — перенос и в тот же день (с 11:00 на 15:00): сверяется пара «группа и дата».
+    const withGroup = what.stage === 'invited_training' && Boolean(form.group_id);
+    if (withGroup && what.group && String(form.group_id) !== String(what.group)) return '';
+    if (what.current && chosen === String(what.current).slice(0, chosen.length)) {
+        return withGroup ? 'Это та же группа и дата — выберите другую' : 'Это та же дата — выберите новую';
+    }
     return '';
 };
 
-/** Тело POST /cards/<id>/reschedule: визиту и собеседованию онлайн — дата со временем, обучению — дата; назначению
- *  времени (first) причина не нужна. */
+/** Тело POST /cards/<id>/reschedule: визиту и собеседованию онлайн — дата со временем, обучению — дата (и группа, если
+ *  её выбирали); назначению времени (first) причина не нужна. */
 export const rescheduleBody = (form, kind) => {
     const what = typeof kind === 'object' && kind ? kind : { timed: Boolean(kind), first: false };
-    return {
+    const body = {
         when: what.timed ? joinDateTime(form.date, form.time) : form.date,
         reason: what.first ? null : form.reason,
         comment: String(form.comment || '').trim() || null,
     };
+    if (what.stage === 'invited_training' && form.group_id) body.group_id = Number(form.group_id);
+    return body;
 };
+
+/*
+ * Выбор группы на обучение — при приглашении и при переносе (владелец 05.12.2026: «открыть доступные группы и
+ * самостоятельно выбрать нужную дату, время и направление»). Группы — по дням старта: предстоящие дни по порядку, внутри
+ * дня — по времени из названия («ОАК 11:00» раньше «ОАК 15:00»), начавшиеся — последней секцией «Уже идут». Направление
+ * — вакансия группы, без неё — отдел.
+ */
+export const groupDirection = (group) => String(group?.vacancy_name || group?.department_name || '');
+
+/** Время из названия группы — «ОАК 15:00» → «15:00»; времени нет — ''. Только с двоеточием: «Группа 18.11» — это дата. */
+export const groupTimeInName = (name) => {
+    const match = /(?:^|\D)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/.exec(String(name || ''));
+    return match ? `${match[1].padStart(2, '0')}:${match[2]}` : '';
+};
+
+const byGroupTime = (a, b) => (groupTimeInName(a?.name) || '99:99').localeCompare(groupTimeInName(b?.name) || '99:99')
+    || String(a?.name || '').localeCompare(String(b?.name || ''), 'ru') || Number(a?.id) - Number(b?.id);
+
+/** Секции списка групп: [{ key, title, started, groups }] — дни старта от сегодняшнего, затем «Уже идут». */
+export const groupPickSections = (groups, today = todayIso()) => {
+    const days = new Map();
+    const started = [];
+    (groups || []).forEach((group) => {
+        const day = String(group?.start_date || '').slice(0, 10);
+        if (DAY_RE.test(day) && day < String(today).slice(0, 10)) {
+            started.push(group);
+            return;
+        }
+        const key = DAY_RE.test(day) ? day : 'none';
+        days.set(key, [...(days.get(key) || []), group]);
+    });
+    const sections = [...days.entries()]
+        .sort(([a], [b]) => (a === 'none') - (b === 'none') || a.localeCompare(b))
+        .map(([key, items]) => ({ key, title: key === 'none' ? 'Без даты' : dayLabel(key, today), started: false, groups: [...items].sort(byGroupTime) }));
+    if (started.length) {
+        sections.push({ key: 'started', title: 'Уже идут', started: true,
+            groups: [...started].sort((a, b) => String(b.start_date).localeCompare(String(a.start_date)) || byGroupTime(a, b)) });
+    }
+    return sections;
+};
+
+/** Группа другого направления, чем вакансия кандидата: в списке это видно сразу — перенос «не туда» заметен. */
+export const otherDirection = (group, card) => Boolean(card?.vacancy_id && group?.vacancy_id
+    && String(group.vacancy_id) !== String(card.vacancy_id));
 
 /* Системные строки ленты со своим названием (остальные подписаны «Система»). */
 export const SYSTEM_TOUCH_LABELS = {
@@ -1204,9 +1259,12 @@ export const attendanceLine = (marks) => {
     return values.length ? `${values.filter(Boolean).length} из ${values.length}` : '';
 };
 
-/** Подпись под ФИО в журнале — только у тех, кто уже не учится: вышел на линию или выбыл. */
+/** Подпись под ФИО в журнале — только у тех, кто уже не учится здесь: перенесён в другую группу, вышел на линию или
+ *  выбыл. */
 export const journalRowNote = (row) => {
     if (!row) return '';
+    // Перенос в другую группу (владелец 05.12.2026): строка остаётся в журнале прежней группы ради её отметок.
+    if (row.moved_to) return `перенос в «${row.moved_to}»`;
     if (row.stage === 'refused') return 'отказ';
     if (row.stage === 'dropped') return 'отсев';
     if (row.stage === 'on_line' || row.stage === 'hired') return 'на линии';

@@ -496,16 +496,19 @@ def training_absent_cards(cursor, user_id, filters=None):
 
 
 def group_trainees(cursor, group_id, seat_stages):
-    """Стажёры журнала группы: кто занимает в ней место (seat_stages) и те, кто отпал, но успел получить отметки, —
-    их строки остаются в журнале. По фамилии."""
+    """Стажёры журнала группы: кто занимает в ней место (seat_stages), и те, у кого в ней остались отметки, — отпавшие и
+    перенесённые в другую группу (владелец 05.12.2026): их строки остаются в журнале. group_id и group_name — нынешняя
+    группа карточки. По фамилии."""
     cursor.execute("""
         SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
-               c.training_date, c.training_started_at
+               c.training_date, c.training_started_at, c.group_id, g.name AS group_name
           FROM hiring_cards c
-         WHERE c.group_id = %s
-           AND (c.stage = ANY(%s) OR EXISTS (SELECT 1 FROM hiring_attendance a WHERE a.card_id = c.id AND a.group_id = %s))
+          LEFT JOIN hiring_groups g ON g.id = c.group_id
+         WHERE c.group_id IS NOT NULL
+           AND c.id IN (SELECT seat.id FROM hiring_cards seat WHERE seat.group_id = %(group)s AND seat.stage = ANY(%(seats)s)
+                        UNION SELECT a.card_id FROM hiring_attendance a WHERE a.group_id = %(group)s)
          ORDER BY c.is_closed, lower(c.full_name), c.id
-    """, (int(group_id), list(seat_stages), int(group_id)))
+    """, {'group': int(group_id), 'seats': list(seat_stages)})
     return _all(cursor)
 
 

@@ -13,8 +13,9 @@ import {
     MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
-    codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupSeats, groupWhen, hhResumeSummary, joinDateTime, longTime,
-    markGroupFull, maskBirthDate, openICorePhoneCall, reasonKindFor, rescheduleBody, rescheduleKind, rescheduleLabel, rescheduleProblem,
+    codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
+    joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, reasonKindFor, rescheduleBody,
+    rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
 } from './hiringMeta';
 import {
@@ -109,14 +110,22 @@ const SourcePicker = ({ card, sources, canEdit, onChange }) => {
     );
 };
 
-/* Выбор группы на обучение (владелец 18.11.2026): рекрутер сразу видит, сколько ещё кандидатов войдёт в каждую
-   группу, — справа у строки; полная группа погашена, в неё не пригласить. Сначала предстоящие (ближний старт сверху),
-   начавшиеся — ниже, с подписью «идёт с …». Радиогруппа как положено: одна остановка Tab, стрелки и Home/End
-   переводят выбор, пропуская полные. На телефоне список целиком — без своей прокрутки внутри экрана. */
-const GroupPicker = ({ groups, value, onChange, locked = false }) => {
-    const rows = useMemo(() => groups.map((group) => ({ group, seats: groupSeats(group) })), [groups]);
-    const enabled = rows.filter((row) => !row.seats.full).map((row) => String(row.group.id));
-    const current = enabled.includes(String(value)) ? String(value) : enabled[0];
+/* Выбор группы на обучение — при приглашении и при переносе (владелец 18.11.2026: сколько ещё кандидатов войдёт в группу —
+   справа у строки, полная погашена; 05.12.2026: «открыть доступные группы и самостоятельно выбрать нужную дату, время и
+   направление», «окно выбора группы надо сделать по больше»). Группы — по дням старта (groupPickSections): в строке
+   название (в нём время), направление и тренер. currentId — группа, где кандидат сейчас (перенос): «сейчас здесь», её
+   можно выбрать всегда. Группа другого направления, чем вакансия кандидата, подписана — перенос «не туда» заметен.
+   Радиогруппа как положено: одна остановка Tab, стрелки и Home/End переводят выбор, пропуская полные. Своей прокрутки у
+   списка нет — прокручивается окно. */
+const GroupPicker = ({ groups, value, onChange, locked = false, currentId = '', card = null }) => {
+    const sections = useMemo(() => groupPickSections(groups), [groups]);
+    const rows = useMemo(() => sections.flatMap((section) => section.groups.map((group) => {
+        const here = Boolean(currentId) && String(group.id) === String(currentId);
+        const seats = groupSeats(group);
+        return { group, seats, here, disabled: !here && seats.full, started: section.started };
+    })), [sections, currentId]);
+    const enabled = rows.filter((row) => !row.disabled).map((row) => String(row.group.id));
+    const focusable = enabled.includes(String(value)) ? String(value) : enabled[0];
     const listRef = React.useRef(null);
     const pick = (id) => {
         onChange(id);
@@ -125,41 +134,98 @@ const GroupPicker = ({ groups, value, onChange, locked = false }) => {
     };
     const onKeyDown = (event) => {
         if (!enabled.length) return;
-        const at = Math.max(0, enabled.indexOf(current));
+        const at = Math.max(0, enabled.indexOf(focusable));
         const next = { ArrowDown: at + 1, ArrowRight: at + 1, ArrowUp: at - 1, ArrowLeft: at - 1, Home: 0, End: enabled.length - 1 }[event.key];
         if (next === undefined) return;
         event.preventDefault();
         pick(enabled[(next + enabled.length) % enabled.length]);
     };
+    const rowOf = new Map(rows.map((row) => [String(row.group.id), row]));
     return (
         <div ref={listRef} role="radiogroup" aria-label="Группа на обучение" aria-disabled={locked || undefined} onKeyDown={onKeyDown}
-             className={`thin-scroll overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60 sm:max-h-[272px] sm:overflow-y-auto ${locked ? 'opacity-55' : ''}`}>
-            <ul className="divide-y divide-slate-200/60">
-                {rows.map(({ group, seats }) => {
-                    const selected = String(group.id) === String(value);
-                    return (
-                        <li key={group.id}>
-                            <button type="button" role="radio" aria-checked={selected} disabled={seats.full || locked} data-group-id={group.id}
-                                    tabIndex={String(group.id) === current ? 0 : -1} onClick={() => onChange(String(group.id))}
-                                    className={`flex w-full items-center gap-3 px-3.5 py-2.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/70 ${selected ? 'bg-blue-50' : 'hover:bg-white'} disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:bg-transparent`}>
-                                <span className="min-w-0 grow basis-0">
-                                    <span className={`block truncate text-[13.5px] font-medium ${selected ? 'text-blue-700' : 'text-slate-900'}`}>{group.name}</span>
-                                    <span className="block truncate text-[12px] text-slate-500">
-                                        {[groupWhen(group), group.trainer_name].filter(Boolean).join(' · ')}
-                                    </span>
-                                </span>
-                                <span className={`shrink-0 text-[12.5px] font-medium tabular-nums ${seats.full ? 'text-amber-700' : selected ? 'text-blue-700' : 'text-slate-600'}`}>
-                                    {seats.label}
-                                </span>
-                                <Check size={16} strokeWidth={2.5} className={`shrink-0 text-blue-600 ${selected ? '' : 'invisible'}`} />
-                            </button>
-                        </li>
-                    );
-                })}
-            </ul>
+             className={`overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60 ${locked ? 'opacity-55' : ''}`}>
+            {sections.map((section, index) => (
+                <div key={section.key} role="presentation" className={index ? 'border-t border-slate-200/70' : ''}>
+                    <div className="px-4 pb-1 pt-2.5 text-[12px] font-semibold text-slate-500">{section.title}</div>
+                    <ul className="divide-y divide-slate-200/60">
+                        {section.groups.map((group) => {
+                            const { seats, here, disabled, started } = rowOf.get(String(group.id));
+                            const selected = String(group.id) === String(value);
+                            // Пометка «другое направление» — сразу за направлением: на телефоне строка переносится, а не режется.
+                            const elsewhere = otherDirection(group, card);
+                            const direction = groupDirection(group);
+                            const rest = [group.trainer_name, started ? `идёт с ${longTime(group.start_date)}` : ''].filter(Boolean).join(' · ');
+                            return (
+                                <li key={group.id}>
+                                    <button type="button" role="radio" aria-checked={selected} disabled={disabled || locked} data-group-id={group.id}
+                                            tabIndex={String(group.id) === focusable ? 0 : -1} onClick={() => onChange(String(group.id))}
+                                            className={`flex w-full items-center gap-3 px-4 py-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/70 ${selected ? 'bg-blue-50' : 'hover:bg-white'} disabled:cursor-not-allowed disabled:opacity-55 disabled:hover:bg-transparent`}>
+                                        <span className="min-w-0 grow basis-0">
+                                            <span className={`block truncate text-[14px] font-medium ${selected ? 'text-blue-700' : 'text-slate-900'}`}>{group.name}</span>
+                                            <span className="block break-words text-[12.5px] leading-snug text-slate-500">
+                                                {direction}
+                                                {elsewhere && <span className="text-amber-700">{direction ? ' · ' : ''}другое направление</span>}
+                                                {rest && `${direction || elsewhere ? ' · ' : ''}${rest}`}
+                                            </span>
+                                        </span>
+                                        <span className={`shrink-0 text-[12.5px] font-medium tabular-nums ${here ? 'text-slate-500' : seats.full ? 'text-amber-700' : selected ? 'text-blue-700' : 'text-slate-600'}`}>
+                                            {here ? 'сейчас здесь' : seats.label}
+                                        </span>
+                                        <Check size={16} strokeWidth={2.5} className={`shrink-0 text-blue-600 ${selected ? '' : 'invisible'}`} />
+                                    </button>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                </div>
+            ))}
         </div>
     );
 };
+
+// Окна с выбором группы — шире обычных: строке группы нужно место под направление, тренера и места.
+const GROUP_MODAL_WIDTH = 'max-w-2xl';
+
+/* Группы с местами для окна — свежие при каждом открытии: места занимают и другие рекрутеры, а справочник из первого ответа
+   раздела мог устареть. groups: null — ещё грузятся. Не загрузились — справочник из первого ответа с честной пометкой
+   (stale) и «Повторить», а не молча старые места. */
+const usePickGroups = (api, boot, active) => {
+    const [groups, setGroups] = useState(null);
+    const [stale, setStale] = useState(false);
+    const reload = useCallback(() => api.get('/groups', { pick: 1 })
+        .then(({ data }) => { setGroups(data.items || []); setStale(false); })
+        .catch(() => {
+            setStale(true);
+            setGroups((prev) => prev || (boot.dictionaries?.groups || []).filter((g) => g.status === 'active'));
+        }), [api, boot]);
+    useEffect(() => {
+        if (!active) return;
+        setGroups(null);
+        setStale(false);
+        reload();
+    }, [active, reload]);
+    // Последнее место заняли, пока окно было открыто: группа гаснет сразу, даже если перечитать места не выйдет.
+    const markFull = useCallback((groupId) => setGroups((prev) => markGroupFull(prev, groupId)), []);
+    return { groups, stale, reload, markFull };
+};
+
+/* Список групп окна с его состояниями: грузится, групп нет, места не обновились. */
+const GroupChoice = ({ picker, value, onChange, locked = false, currentId = '', card = null }) => (
+    <>
+        {picker.groups === null ? <Loading text="Смотрим свободные места…" />
+            : picker.groups.length === 0 ? (
+                <div className="rounded-2xl bg-slate-50 px-4 py-3 text-[13px] text-slate-600 ring-1 ring-slate-200/60">
+                    Групп на обучение нет — их заводит тренер во вкладке «Группы»
+                </div>
+            ) : <GroupPicker groups={picker.groups} value={value} onChange={onChange} locked={locked} currentId={currentId} card={card} />}
+        {picker.stale && (
+            <div className="mt-1.5 flex items-center gap-2 text-[12px] text-amber-700">
+                Места не обновились — показаны на момент открытия раздела
+                <button type="button" onClick={picker.reload} className="font-medium text-blue-600 hover:underline">Повторить</button>
+            </div>
+        )}
+    </>
+);
 
 /* Переход с его обязательными полями (ТЗ 4.1, 4.2). */
 const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone }) => {
@@ -167,23 +233,7 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     const [saving, setSaving] = useState(false);
     // Из «Не отвечает звонок/чат» — просто снова в работу у того же рекрутера, без повторной активации.
     const backToWork = target === 'in_work' && card?.stage === ARCHIVE_STAGE;
-    // Группы с местами — свежие при каждом открытии: места занимают и другие рекрутеры, а справочник из
-    // первого ответа раздела мог устареть. null — ещё грузятся. Не загрузились — показываем справочник из
-    // первого ответа с честной пометкой и «Повторить», а не молча старые места.
-    const [pickGroups, setPickGroups] = useState(null);
-    const [pickStale, setPickStale] = useState(false);
-    const loadGroups = useCallback(() => api.get('/groups', { pick: 1 })
-        .then(({ data }) => { setPickGroups(data.items || []); setPickStale(false); })
-        .catch(() => {
-            setPickStale(true);
-            setPickGroups((prev) => prev || (boot.dictionaries?.groups || []).filter((g) => g.status === 'active'));
-        }), [api, boot]);
-    useEffect(() => {
-        if (!open || target !== 'invited_training') return;
-        setPickGroups(null);
-        setPickStale(false);
-        loadGroups();
-    }, [open, target, loadGroups]);
+    const picker = usePickGroups(api, boot, open && target === 'invited_training');
     useEffect(() => {
         if (!open) return;
         const initial = { office_date: '', office_time: '10:00', online_date: '', online_time: '10:00', group_id: '', initiator: '',
@@ -243,9 +293,9 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
             // Последнее место заняли, пока окно было открыто: группа гаснет сразу (даже если перечитать не выйдет),
             // выбор снимается, места перечитываются.
             if (codeOf(error) === 'HIRING_GROUP_FULL') {
-                setPickGroups((prev) => markGroupFull(prev, payload.group_id));
+                picker.markFull(payload.group_id);
                 setForm((f) => ({ ...f, group_id: '' }));
-                loadGroups();
+                picker.reload();
             }
         } finally {
             setSaving(false);
@@ -262,8 +312,11 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
             : 'Повторная активация: закрепление сохраняется или назначается заново',
     }[target];
     const recruiters = boot.dictionaries?.recruiters || [];
+    // Перевод на обучение — окно шире: список групп по дням с направлением и местами (владелец 05.12.2026: «окно выбора
+    // группы надо сделать по больше»).
+    const wide = target === 'invited_training';
     return (
-        <IosModal open={open} onClose={onClose} title={title} subtitle={subtitle}
+        <IosModal open={open} onClose={onClose} title={title} subtitle={subtitle} maxWidth={wide ? GROUP_MODAL_WIDTH : undefined}
                   footer={(
                       <div className="flex justify-end gap-2">
                           <button type="button" className={iosBtnSecondary} onClick={onClose}>Отмена</button>
@@ -303,24 +356,13 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                 )}
                 {target === 'invited_training' && (
                     <div>
-                        <Label required hint="Группа задаёт дату старта и тренера, который отметит выход на обучение. Справа — сколько ещё кандидатов в неё войдёт; полную выбрать нельзя.">
+                        <Label required hint="Группа задаёт день, время и направление обучения и тренера, который отметит выход на обучение. Справа — сколько ещё кандидатов в неё войдёт; полную выбрать нельзя.">
                             Группа на обучение
                         </Label>
-                        {pickGroups === null ? <Loading text="Смотрим свободные места…" />
-                            : pickGroups.length === 0 ? (
-                                <div className="rounded-2xl bg-slate-50 px-4 py-3 text-[13px] text-slate-600 ring-1 ring-slate-200/60">
-                                    Групп на обучение нет — их заводит тренер во вкладке «Группы»
-                                </div>
-                            ) : <GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} />}
-                        {Boolean(traineeIssue) && pickGroups !== null && pickGroups.length > 0 && (
-                            <div className="mt-1.5 text-[12px] text-slate-500">Группа выбирается после ФИО и даты рождения</div>
+                        {Boolean(traineeIssue) && picker.groups !== null && picker.groups.length > 0 && (
+                            <div className="mb-1.5 text-[12px] text-slate-500">Группа выбирается после ФИО и даты рождения</div>
                         )}
-                        {pickStale && (
-                            <div className="mt-1.5 flex items-center gap-2 text-[12px] text-amber-700">
-                                Места не обновились — показаны на момент открытия раздела
-                                <button type="button" onClick={loadGroups} className="font-medium text-blue-600 hover:underline">Повторить</button>
-                            </div>
-                        )}
+                        <GroupChoice picker={picker} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} card={card} />
                     </div>
                 )}
                 {(target === 'on_training' || target === 'on_line') && (
@@ -547,36 +589,56 @@ const RESCHEDULE_FIELD = { invited_office: 'Новые дата и время в
 
 /* Перенос даты приглашения (владелец 24.11.2026: «менять дату приглашения с указанием причины в категориях — форс-мажор,
    поменялись планы, учёба, другое с комментом»; HR-6: «кандидат перенёс обучение — просто изменить дату в карточке, без
-   нового приглашения»). Визиту — новые дата и время, обучению — новая дата: группа и место в ней остаются. Прежняя дата,
-   новая и причина ложатся строкой в ленту карточки. */
+   нового приглашения»). Визиту — новые дата и время. Обучению — группа и дата (владелец 05.12.2026: «при переносе
+   кандидата хотелось бы иметь возможность открыть доступные группы и самостоятельно выбрать нужную дату, время и
+   направление, в которое мы его перезаписываем»): другая группа — кандидат переходит в неё со старта группы (дату можно
+   поправить), своя группа — меняется только его дата. Сервер без переноса в группу (портал выходит раньше сервера) —
+   только дата, как раньше. Прежняя дата, новая и причина ложатся строкой в ленту карточки. */
 const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => {
     // Что переносят: визит в офис, собеседование онлайн (ему время назначают и после приглашения — без причины) или обучение.
     const kind = rescheduleKind(card);
     const office = kind.timed;
     const { current } = kind;
-    const [form, setForm] = useState({ date: '', time: '10:00', reason: '', comment: '' });
+    const withGroups = kind.stage === 'invited_training' && rescheduleGroupReady(boot);
+    const picker = usePickGroups(api, boot, open && withGroups);
+    const [form, setForm] = useState({ date: '', time: '10:00', reason: '', comment: '', group_id: '' });
     const [saving, setSaving] = useState(false);
     useEffect(() => {
         if (!open) return;
         const was = splitDateTime(current);
-        setForm({ date: was.date, time: was.time && was.time !== '00:00' ? was.time : '10:00', reason: '', comment: '' });
-    }, [open, current]);
+        setForm({ date: was.date, time: was.time && was.time !== '00:00' ? was.time : '10:00', reason: '', comment: '',
+                  group_id: withGroups ? kind.group : '' });
+    }, [open, current, withGroups, kind.group]);
     const reasons = boot.meta?.reschedule_reasons || [];
     const needsComment = Boolean(reasons.find((reason) => reason.code === form.reason)?.needs_comment);
     const set = (key) => (value) => setForm((prev) => ({ ...prev, [key]: value?.target ? value.target.value : value }));
+    const groupOf = (id) => (picker.groups || []).find((group) => String(group.id) === String(id));
+    // Выбрали группу — дата становится её стартом; вернулись к своей — прежней датой кандидата.
+    const pickGroup = (id) => setForm((prev) => ({
+        ...prev, group_id: String(id),
+        date: String(id) === kind.group ? String(current).slice(0, 10) : String(groupOf(id)?.start_date || prev.date).slice(0, 10),
+    }));
+    const moving = withGroups && Boolean(form.group_id) && form.group_id !== kind.group;
     const submit = async () => {
         const problem = rescheduleProblem(form, kind, reasons);
         if (problem) return toast(problem, 'error');
         setSaving(true);
+        const body = rescheduleBody(form, kind);
         try {
-            const body = rescheduleBody(form, kind);
             await api.post(`/cards/${card.id}/reschedule`, body);
             toast(kind.first ? `Собеседование онлайн — ${longTime(body.when)}`
-                : `${RESCHEDULED_TEXT[kind.stage]} ${longTime(body.when)}`, 'success');
+                : moving ? `Обучение перенесено: «${groupOf(form.group_id)?.name || 'новая группа'}», ${longTime(body.when)}`
+                    : `${RESCHEDULED_TEXT[kind.stage]} ${longTime(body.when)}`, 'success');
             onDone();
             onClose();
         } catch (error) {
             toast(errorOf(error, 'Дата не перенесена'), 'error');
+            // Последнее место в выбранной группе заняли, пока окно было открыто: она гаснет, выбор — снова своя группа.
+            if (codeOf(error) === 'HIRING_GROUP_FULL') {
+                picker.markFull(body.group_id);
+                pickGroup(kind.group);
+                picker.reload();
+            }
         } finally {
             setSaving(false);
         }
@@ -585,6 +647,7 @@ const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => 
     return (
         <IosModal open={open} onClose={onClose} title={kind.first ? 'Время собеседования онлайн' : rescheduleLabel(card)}
                   subtitle={current ? `Сейчас: ${longTime(current)}${office ? '' : card?.group_name ? ` · ${card.group_name}` : ''}` : ''}
+                  maxWidth={withGroups ? GROUP_MODAL_WIDTH : undefined}
                   footer={(
                       <div className="flex justify-end gap-2">
                           <button type="button" className={iosBtnSecondary} onClick={onClose}>Отмена</button>
@@ -592,10 +655,20 @@ const RescheduleDialog = ({ open, onClose, api, toast, card, boot, onDone }) => 
                       </div>
                   )}>
             <div className="space-y-3">
+                {withGroups && (
+                    <div>
+                        <Label required hint="Группа задаёт день, время и направление обучения. Кандидат переходит в выбранную группу — его увидит в журнале её тренер. Справа — сколько ещё кандидатов в неё войдёт; полную выбрать нельзя.">
+                            Группа
+                        </Label>
+                        <GroupChoice picker={picker} value={form.group_id} onChange={pickGroup} currentId={kind.group} card={card} />
+                    </div>
+                )}
                 <div>
                     <Label required hint={kind.first ? 'В назначенное время придёт уведомление.'
-                        : office ? undefined : 'Кандидат остаётся в своей группе — меняется только его дата.'}>
-                        {RESCHEDULE_FIELD[kind.first ? 'first' : kind.stage]}
+                        : office ? undefined
+                            : withGroups ? 'По умолчанию — старт выбранной группы. Другую дату ставят, если кандидат придёт позже старта.'
+                                : 'Кандидат остаётся в своей группе — меняется только его дата.'}>
+                        {withGroups ? 'Дата обучения' : RESCHEDULE_FIELD[kind.first ? 'first' : kind.stage]}
                     </Label>
                     {office ? <DateTimeField date={form.date} time={form.time} onDate={set('date')} onTime={set('time')} />
                         : <IosDatePicker value={form.date} onChange={set('date')} triggerClassName={DATE_TRIGGER} ariaLabel="Дата обучения" />}

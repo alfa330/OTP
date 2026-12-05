@@ -2405,6 +2405,76 @@ def test_reschedule_office_visit_and_training_with_a_reason(world):
     assert (released['stage'], released['group_id'], released['training_date']) == ('responses', None, None)
 
 
+def test_reschedule_training_into_another_group(world):
+    """Владелец 05.12.2026: «кандидат был записан на обучение в ОАК на 11:00, но не смог подойти… попросил перенести
+    обучение на 7-е число к 15:00. При переносе кандидата хотелось бы иметь возможность открыть доступные группы и
+    самостоятельно выбрать нужную дату, время и направление». Перенос в другую группу — и в тот же день: карточка переходит
+    в неё со старта группы (или со своей даты), если там есть место; закрытую или полную группу не выбрать; строка ленты
+    называет обе группы. Отметки прежней группы остаются в её журнале строкой «перенос в …», а «Не был» оттуда больше не
+    держит кандидата на рабочем столе рекрутера."""
+    service, clock = world['service'], world['clock']
+    me, trainer = ctx_of(world, REC1), ctx_of(world, TRAINER)
+    first = world['group_id']                                         # «Группа 1», старт 20.10
+    with world['db']._get_cursor() as cur:
+        late = queries.create_group(cur, 'ОАК 15:00', date(2026, 10, 20), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+        later = queries.create_group(cur, 'ОАК 11:00', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+        full = queries.create_group(cur, 'Полная', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=1)
+        closed = queries.create_group(cur, 'Закрытая', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+        queries.update_group(cur, closed, NOW, status='done')
+    service.move(me, ready_for_training(world, REC1, '8 705 811 00 09')['id'], 'invited_training', trainee(full, 'Беков Бауыржан'))
+    card = to_training(world, REC1, take_and_touch(world, REC1, '8 705 811 00 01')['id'])
+    assert (card['group_id'], card['training_date']) == (first, None)
+    # Тренер «Группы 1» отметил «Не был» в день старта — кандидат на рабочем столе рекрутера.
+    clock.now = datetime(2026, 10, 20, 12, 0)
+    service.mark_attendance(trainer, first, {'card_id': card['id'], 'day': '2026-10-20', 'present': False})
+    with world['db']._get_cursor() as cur:
+        assert [row['id'] for row in queries.training_absent_cards(cur, REC1)] == [card['id']]
+
+    # Закрытую и полную группу не выбрать; своя группа и та же дата — не перенос.
+    for payload, code in (({'group_id': closed, 'reason': 'plans'}, 'HIRING_BAD_GROUP'),
+                          ({'group_id': full, 'reason': 'plans'}, 'HIRING_GROUP_FULL'),
+                          ({'group_id': first, 'when': '2026-10-20', 'reason': 'plans'}, 'HIRING_SAME_DATE'),
+                          ({'group_id': later}, 'HIRING_NEED_RESCHEDULE_REASON')):
+        with pytest.raises(HiringError) as caught:
+            service.reschedule(me, card['id'], payload)
+        assert caught.value.code == code, payload
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(me, card['id'], {'group_id': first, 'when': '2026-10-20', 'reason': 'plans'})
+    assert caught.value.message == 'Это та же группа и дата — выберите другую'
+
+    # В тот же день, но к 15:00 — другая группа: дата — её старт.
+    card = service.reschedule(me, card['id'], {'group_id': late, 'reason': 'plans', 'comment': 'Не успевает к 11'})
+    assert (card['group_id'], card['group_name'], card['training_date'], card['stage']) == (late, 'ОАК 15:00', None, 'invited_training')
+    with world['db']._get_cursor() as cur:
+        touch = queries.card_touches(cur, card['id'])[-1]
+        assert touch['body'] == 'Обучение перенесено: 20.10, «Группа 1» → 20.10, «ОАК 15:00» · Поменялись планы\nНе успевает к 11'
+        assert (touch['meta']['group_from'], touch['meta']['group_to']) == (first, late)
+        # «Не был» прежней группы рекрутера больше не тревожит.
+        assert queries.training_absent_cards(cur, REC1) == []
+    # Журнал прежней группы: строка с её отметкой остаётся — без права отметки и с подписью, куда перенесли.
+    rows = {row['card_id']: row for row in service.group_journal(trainer, first)['rows']}
+    assert (rows[card['id']]['markable'], rows[card['id']]['moved_to'], rows[card['id']]['marks']) == (False, 'ОАК 15:00', {'2026-10-20': False})
+    with pytest.raises(HiringError) as caught:
+        service.mark_attendance(trainer, first, {'card_id': card['id'], 'day': '2026-10-20', 'present': True})
+    assert caught.value.code == 'HIRING_NOT_FOUND'
+    # В журнале новой группы — обычная строка; «Был» в тот же день — выход на обучение, отметка уходит в новую группу.
+    rows = {row['card_id']: row for row in service.group_journal(trainer, late)['rows']}
+    assert (rows[card['id']]['markable'], rows[card['id']]['moved_to'], rows[card['id']]['marks']) == (True, None, {})
+    clock.now = NOW
+
+    # Другая группа со своей датой — дата кандидата; места считаются по новой группе.
+    other = to_training(world, REC1, take_and_touch(world, REC1, '8 705 811 00 02')['id'])
+    other = service.reschedule(me, other['id'], {'group_id': later, 'when': '2026-10-23', 'reason': 'study'})
+    assert (other['group_id'], other['training_date']) == (later, date(2026, 10, 23))
+    with world['db']._get_cursor() as cur:
+        assert queries.card_touches(cur, other['id'])[-1]['body'] == 'Обучение перенесено: 20.10, «Группа 1» → 23.10, «ОАК 11:00» · Учёба'
+        seats = {group['id']: group['seats_taken'] for group in queries.list_groups(cur, active_only=True)}
+    assert (seats[first], seats[later], seats[late]) == (0, 1, 1)
+    # Без группы в запросе (страница до выкладки) — как раньше: только дата в своей группе.
+    other = service.reschedule(me, other['id'], {'when': '2026-10-24', 'reason': 'plans'})
+    assert (other['group_id'], other['training_date']) == (later, date(2026, 10, 24))
+
+
 # ─── Стажёр: ФИО и дата рождения при переводе на обучение (владелец 04.12.2026) ───
 
 def test_training_move_records_trainee_name_and_birth_date(world):

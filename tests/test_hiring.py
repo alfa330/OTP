@@ -264,6 +264,10 @@ class StageTests(unittest.TestCase):
                          'Визит перенесён: 25.11 10:00 → 27.11 14:30 · Поменялись планы')
         self.assertEqual(rules.reschedule_text('invited_training', date(2026, 11, 23), date(2026, 11, 25), 'other', 'Сессия'),
                          'Обучение перенесено: 23.11 → 25.11 · Другое\nСессия')
+        # В другую группу (владелец 05.12.2026) — и в тот же день: видно, из какой группы в какую.
+        self.assertEqual(rules.reschedule_text('invited_training', date(2026, 12, 7), date(2026, 12, 7), 'plans',
+                                               groups=('ОАК 11:00', 'ОАК 15:00')),
+                         'Обучение перенесено: 07.12, «ОАК 11:00» → 07.12, «ОАК 15:00» · Поменялись планы')
         self.assertEqual(rules.reschedule_text('invited_office', None, datetime(2026, 11, 27, 9, 0), 'study'),
                          'Визит перенесён: — → 27.11 09:00 · Учёба')
         # Собеседованию онлайн время назначают и позже приглашения — это не перенос, причины нет.
@@ -374,17 +378,40 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
 
     def test_recruiter_sees_free_seats_when_inviting(self):
         self.assertIn("api.get('/groups', { pick: 1 })", self.sheet)
-        self.assertIn("if (!open || target !== 'invited_training') return;", self.sheet)
-        self.assertIn("<GroupPicker groups={pickGroups} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} />",
+        self.assertIn("const picker = usePickGroups(api, boot, open && target === 'invited_training');", self.sheet)
+        self.assertIn("<GroupChoice picker={picker} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} card={card} />",
                       self.sheet)
-        self.assertIn('disabled={seats.full || locked}', self.sheet)
+        # Полная группа погашена; своя группа при переносе («сейчас здесь») выбирается всегда.
+        self.assertIn('return { group, seats, here, disabled: !here && seats.full, started: section.started };', self.sheet)
+        self.assertIn('disabled={disabled || locked}', self.sheet)
         self.assertIn("if (codeOf(error) === 'HIRING_GROUP_FULL') {", self.sheet)
-        self.assertIn('setPickGroups((prev) => markGroupFull(prev, payload.group_id));', self.sheet)
+        self.assertIn('picker.markFull(payload.group_id);', self.sheet)
         self.assertIn("setForm((f) => ({ ...f, group_id: '' }));", self.sheet)
-        # Места не загрузились — честная пометка и «Повторить»; на телефоне список без своей прокрутки.
-        self.assertIn('{pickStale && (', self.sheet)
-        self.assertIn('sm:max-h-[272px] sm:overflow-y-auto', self.sheet)
+        # Места не загрузились — честная пометка и «Повторить». Окно с группами шире обычного, своей прокрутки у списка нет
+        # (владелец 05.12.2026: «окно выбора группы надо сделать по больше»).
+        self.assertIn('{picker.stale && (', self.sheet)
+        self.assertIn("const GROUP_MODAL_WIDTH = 'max-w-2xl';", self.sheet)
+        self.assertIn('maxWidth={wide ? GROUP_MODAL_WIDTH : undefined}', self.sheet)
+        self.assertNotIn('sm:max-h-[272px]', self.sheet)
         self.assertNotIn("boot.dictionaries?.groups || []).filter((g) => g.status === 'active');\n    const kind", self.sheet)
+
+    def test_reschedule_training_into_another_group_wiring(self):
+        """Владелец 05.12.2026: «при переносе кандидата хотелось бы иметь возможность открыть доступные группы и
+        самостоятельно выбрать нужную дату, время и направление, в которое мы его перезаписываем». Окно переноса обучения —
+        тот же список групп (своя — «сейчас здесь»), дата — старт выбранной группы; сервер без переноса в группу — окно
+        прежнее."""
+        from hiring import routes
+        self.assertIn("'reschedule_group': True,", (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
+        self.assertTrue(hasattr(routes, 'build_hiring_blueprint'))
+        self.assertIn('export const rescheduleGroupReady = (boot) => Boolean(boot?.meta?.reschedule_group);', self.meta)
+        self.assertIn("const withGroups = kind.stage === 'invited_training' && rescheduleGroupReady(boot);", self.sheet)
+        self.assertIn('const picker = usePickGroups(api, boot, open && withGroups);', self.sheet)
+        self.assertIn('<GroupChoice picker={picker} value={form.group_id} onChange={pickGroup} currentId={kind.group} card={card} />',
+                      self.sheet)
+        self.assertIn('maxWidth={withGroups ? GROUP_MODAL_WIDTH : undefined}', self.sheet)
+        self.assertIn("if (what.stage === 'invited_training' && form.group_id) body.group_id = Number(form.group_id);", self.meta)
+        # Группа «не того» направления подписана в списке.
+        self.assertIn('другое направление', self.sheet)
 
     def test_trainee_name_and_birth_date_before_the_group_wiring(self):
         """Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего

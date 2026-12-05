@@ -2183,8 +2183,11 @@ class HiringService:
         """Перенести дату приглашения (владелец 24.11.2026: «в колонках Приглашен в офис и Приглашен в обучение возможность
         менять дату приглашения с указанием причины в категориях — форс-мажор, поменялись планы, учёба, другое с
         комментом»). when — новые дата и время визита или новая дата обучения; reason — код rules.RESCHEDULE_REASONS,
-        у «Другое» обязателен comment. Визит: подстатус снова «Ожидается». Обучение: своя дата кандидата (training_date),
-        группа и место в ней остаются. Прежняя дата, новая и причина — строкой в ленте карточки."""
+        у «Другое» обязателен comment. Визит: подстатус снова «Ожидается». Обучение: group_id — другая группа (владелец
+        05.12.2026: «при переносе кандидата хотелось бы иметь возможность открыть доступные группы и самостоятельно выбрать
+        нужную дату, время и направление, в которое мы его перезаписываем»): карточка переходит в неё, если там есть место,
+        дата — старт новой группы (или своя, если пришла when); без другой группы — своя дата кандидата (training_date) в
+        прежней группе. Прежняя дата, новая (с группами, если группа сменилась) и причина — строкой в ленте карточки."""
         payload = payload or {}
         now = self._now()
         reason = str(payload.get('reason') or '')
@@ -2208,6 +2211,7 @@ class HiringService:
                 # Собеседование уже отмечено состоявшимся («Пришел», итог собеседования онлайн) — переносить нечего.
                 # Дату обучения у приглашённого в группу переносят как раньше: его собеседование осталось позади.
                 raise HiringError('HIRING_ALREADY_HELD', 'Собеседование уже состоялось — перенести его нельзя', 409)
+            group = None
             if card['stage'] == rules.INVITED_OFFICE:
                 before = card.get('office_visit_at')
                 after = _parse_moment(payload.get('when'), 'дату визита')
@@ -2223,19 +2227,34 @@ class HiringService:
                 fields = {'online_at': after, 'online_notified': None, 'substage': 'expected'}
             else:
                 before = card.get('training_date') or card.get('group_start_date')
-                after = _parse_date(payload.get('when'), 'дату обучения')
+                group_id = _int(payload.get('group_id'))
+                group = (self._training_group(cursor, group_id, card_id)
+                         if group_id and group_id != _int(card.get('group_id')) else None)
+                start = group['start_date'] if group else card.get('group_start_date')
+                # В другую группу без своей даты — со старта новой группы.
+                after = _parse_date(payload.get('when'), 'дату обучения') or (start if group else None)
                 if not after:
                     raise HiringError('HIRING_NEED_TRAINING_DATE', 'Укажите новую дату обучения')
-                # Вернули на старт группы — снова «как у группы» (NULL), а не своя дата, равная ему: сдвинет тренер старт —
+                # Дата на старте группы — снова «как у группы» (NULL), а не своя дата, равная ему: сдвинет тренер старт —
                 # кандидат поедет вместе с группой (разбор 24.11.2026).
-                fields = {'training_date': None if after == card.get('group_start_date') else after}
-            if after == before:
-                raise HiringError('HIRING_SAME_DATE', 'Это та же дата — выберите новую', 409)
+                fields = {'training_date': None if after == start else after}
+                if group:
+                    fields['group_id'] = group['id']
+                    # Как при приглашении: вакансию группа ставит только карточке без вакансии.
+                    if not card.get('vacancy_id') and group.get('vacancy_id'):
+                        fields['vacancy_id'] = group['vacancy_id']
+            if after == before and not group:
+                raise HiringError('HIRING_SAME_DATE', 'Это та же группа и дата — выберите другую' if card['stage'] == rules.INVITED_TRAINING
+                                  else 'Это та же дата — выберите новую', 409)
+            moved_groups = (card.get('group_name'), group['name']) if group else None
             queries.update_card(cursor, card_id, updated_at=now, **fields)
+            meta = {'stage': card['stage'], 'from': before.isoformat() if before else None,
+                    'to': after.isoformat(), 'reason': reason or None, 'comment': comment}
+            if group:
+                meta.update(group_from=card.get('group_id'), group_to=group['id'])
             queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RESCHEDULED,
-                              rules.reschedule_text(card['stage'], before, after, reason or None, comment), ctx['user_id'], ctx['name'], now,
-                              meta={'stage': card['stage'], 'from': before.isoformat() if before else None,
-                                    'to': after.isoformat(), 'reason': reason or None, 'comment': comment})
+                              rules.reschedule_text(card['stage'], before, after, reason or None, comment, groups=moved_groups),
+                              ctx['user_id'], ctx['name'], now, meta=meta)
             return queries.get_card(cursor, card_id)
 
     @staticmethod
@@ -2455,8 +2474,10 @@ class HiringService:
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
             'rows': [{'card_id': card['id'], 'candidate_no': card['candidate_no'], 'full_name': card['full_name'],
                       'stage': card['stage'], 'is_closed': bool(card['is_closed']),
-                      # Выбывшему (отказ, отсев) отметки не меняют — его строка в журнале только для истории.
-                      'markable': card['stage'] in rules.SEAT_STAGES,
+                      # Выбывшему (отказ, отсев) и перенесённому в другую группу отметки здесь не меняют — его строка в
+                      # журнале только для истории; moved_to — куда перенесли.
+                      'markable': card['stage'] in rules.SEAT_STAGES and card['group_id'] == group['id'],
+                      'moved_to': card['group_name'] if card['group_id'] != group['id'] else None,
                       'marks': by_card.get(card['id'], {})}
                      for card in queries.group_trainees(cursor, group['id'], rules.SEAT_STAGES)],
         }
@@ -2571,6 +2592,21 @@ class HiringService:
             if not queries.drop_last_stage(cursor, card_id, rules.ON_TRAINING):
                 queries.add_stage(cursor, card_id, rules.INVITED_TRAINING, None, ctx['user_id'], ctx['name'], now)
 
+    @staticmethod
+    def _training_group(cursor, group_id, card_id):
+        """Группа на обучение для приглашения или переноса в неё. Строка группы — под блокировкой: два рекрутера, занимающие
+        последнее место, идут по очереди, и второй видит его уже занятым (владелец 18.11.2026: полная группа не принимает).
+        Место самой карточки не считается."""
+        group = queries.get_group(cursor, group_id or 0, lock=True)
+        if not group or group['status'] != 'active':
+            raise HiringError('HIRING_BAD_GROUP', 'Такой группы на обучение нет')
+        if group.get('capacity') is not None:
+            taken = queries.group_seats_taken(cursor, group['id'], exclude_card_id=card_id)
+            if taken >= int(group['capacity']):
+                raise HiringError('HIRING_GROUP_FULL', 'В группе «%s» мест нет — занято %d из %d. Выберите другую группу' % (
+                    group['name'], taken, int(group['capacity'])), 409)
+        return group
+
     def move(self, ctx, card_id, target, payload):
         """Переход по этапам (ТЗ 4.2) со всеми следствиями."""
         payload = payload or {}
@@ -2615,16 +2651,7 @@ class HiringService:
                     fields['online_at'] = _parse_moment(payload.get('online_at'), 'время собеседования онлайн')
                     fields['online_notified'] = None
             elif target == rules.INVITED_TRAINING:
-                # Строка группы — под блокировкой: два рекрутера, приглашающих на последнее место, идут по
-                # очереди, и второй видит место уже занятым (владелец 18.11.2026: полная группа не принимает).
-                group = queries.get_group(cursor, _int(payload.get('group_id')) or 0, lock=True)
-                if not group or group['status'] != 'active':
-                    raise HiringError('HIRING_BAD_GROUP', 'Такой группы на обучение нет')
-                if group.get('capacity') is not None:
-                    taken = queries.group_seats_taken(cursor, group['id'], exclude_card_id=card_id)
-                    if taken >= int(group['capacity']):
-                        raise HiringError('HIRING_GROUP_FULL', 'В группе «%s» мест нет — занято %d из %d. Выберите другую группу' % (
-                            group['name'], taken, int(group['capacity'])), 409)
+                group = self._training_group(cursor, _int(payload.get('group_id')), card_id)
                 fields['group_id'] = group['id']
                 # Новое приглашение — дата обучения снова по старту группы: прежний перенос к ней не относится.
                 fields['training_date'] = None

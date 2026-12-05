@@ -10,7 +10,8 @@ import {
     matchesQuery, monthLabel, openICorePhoneCall, percent, plural, prettyPhone, reasonKindFor, shiftMonth, shortTime, sourceChoices,
     sourceRequestBody, sourceTone, splitDateTime, stepCapacity, toggleInList, withExpanded, ARCHIVE_STAGE, columnCollapsed,
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
-    SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleProblem, trainingDay,
+    SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleGroupReady, rescheduleProblem, trainingDay,
+    groupDirection, groupPickSections, groupTimeInName, otherDirection,
     CONTACT_STATUSES, FLOW_VERSION, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
     rescheduleLabel,
     TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
@@ -413,6 +414,53 @@ test('reschedule: who may, what the form needs, what goes to the server', () => 
     assert.deepEqual(rescheduleBody({ date: '2026-11-27', time: '14:00', reason: 'other', comment: ' Сессия ' }, false),
         { when: '2026-11-27', reason: 'other', comment: 'Сессия' });
     assert.equal(SYSTEM_TOUCH_LABELS.rescheduled, 'Перенос даты');
+});
+
+test('training moves into another group: a pair of group and date, the group days sorted by time', () => {
+    // Владелец 05.12.2026: «открыть доступные группы и самостоятельно выбрать нужную дату, время и направление».
+    const card = { stage: 'invited_training', group_id: 14, group_start_date: '2026-12-07', vacancy_id: 3 };
+    const kind = rescheduleKind(card);
+    assert.deepEqual(kind, { stage: 'invited_training', timed: false, first: false, current: '2026-12-07', group: '14' });
+    const reasons = [{ code: 'plans', needs_comment: false }];
+    // Другая группа в тот же день (с 11:00 на 15:00) — это перенос; своя группа и та же дата — нет.
+    assert.equal(rescheduleProblem({ group_id: '13', date: '2026-12-07', reason: 'plans' }, kind, reasons), '');
+    assert.equal(rescheduleProblem({ group_id: '14', date: '2026-12-07', reason: 'plans' }, kind, reasons),
+        'Это та же группа и дата — выберите другую');
+    assert.equal(rescheduleProblem({ group_id: '14', date: '2026-12-08', reason: 'plans' }, kind, reasons), '');
+    assert.equal(rescheduleProblem({ group_id: '13', date: '2026-12-07', reason: '' }, kind, reasons), 'Укажите причину переноса');
+    assert.deepEqual(rescheduleBody({ group_id: '13', date: '2026-12-07', reason: 'plans', comment: '' }, kind),
+        { when: '2026-12-07', reason: 'plans', comment: null, group_id: 13 });
+    // Без выбора группы (сервер старый) — прежнее тело.
+    assert.deepEqual(rescheduleBody({ date: '2026-12-08', reason: 'plans' }, kind), { when: '2026-12-08', reason: 'plans', comment: null });
+    assert.equal(rescheduleGroupReady({ meta: { reschedule_group: true } }), true);
+    assert.equal(rescheduleGroupReady({ meta: {} }), false);
+    // Список: дни старта от сегодняшнего, внутри дня — по времени из названия, начавшиеся — в конце «Уже идут».
+    assert.deepEqual(['ОАК 15:00', 'Группа ОАК 9:30', 'СЗоК 11:00', 'Группа 18.11', 'Тест 25:00', ''].map(groupTimeInName),
+        ['15:00', '09:30', '11:00', '', '', '']);
+    const groups = [
+        { id: 13, name: 'ОАК 15:00', start_date: '2026-12-07', vacancy_id: 3, vacancy_name: 'Отдел активации клиентов' },
+        { id: 18, name: 'ОАК 15:00', start_date: '2026-12-14', vacancy_id: 3 },
+        { id: 15, name: 'СЗоК 11:00', start_date: '2026-12-07', vacancy_id: 4, vacancy_name: 'Оператор тех. поддержки' },
+        { id: 14, name: 'ОАК 11:00', start_date: '2026-12-07', vacancy_id: 3 },
+        { id: 9, name: 'ОАК 15:00', start_date: '2026-11-30' },
+        { id: 8, name: 'ОАК 11:00', start_date: '2026-12-02' },
+    ];
+    const sections = groupPickSections(groups, '2026-12-05');
+    assert.deepEqual(sections.map((section) => [section.key, section.title, section.started, section.groups.map((group) => group.id)]), [
+        ['2026-12-07', 'Пн, 7 декабря', false, [14, 15, 13]],
+        ['2026-12-14', 'Пн, 14 декабря', false, [18]],
+        ['started', 'Уже идут', true, [8, 9]],
+    ]);
+    assert.equal(groupPickSections(groups, '2026-12-07')[0].title, 'Сегодня, 7 декабря');
+    assert.deepEqual(groupPickSections([], '2026-12-05'), []);
+    assert.equal(groupDirection(groups[0]), 'Отдел активации клиентов');
+    assert.equal(groupDirection({ department_name: 'СЗоВ' }), 'СЗоВ');
+    assert.equal(groupDirection({}), '');
+    assert.equal(otherDirection(groups[2], card), true);                // СЗоК для кандидата ОАК
+    assert.equal(otherDirection(groups[0], card), false);
+    assert.equal(otherDirection(groups[2], { vacancy_id: null }), false);  // вакансии нет — сверять не с чем
+    // Журнал прежней группы: перенесённый остаётся строкой с подписью, куда перенесли.
+    assert.equal(journalRowNote({ stage: 'invited_training', moved_to: 'ОАК 15:00' }), 'перенос в «ОАК 15:00»');
 });
 
 test('source window body: new source has a kind, existing one sends only name and color', () => {

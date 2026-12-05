@@ -22,7 +22,8 @@ Blueprint собирается фабрикой и получает зависи
     PUT    /cards/<id>/substage              подстатус: статус связи «В работе» (дозвон, переписка, недозвон), «Пришел» в офисе
     POST   /cards/<id>/interview             итог собеседования — в офисе или онлайн
     POST   /cards/<id>/move                  переход по этапам
-    POST   /cards/<id>/reschedule            перенос даты визита в офис или обучения — с причиной; время собеседования онлайн
+    POST   /cards/<id>/reschedule            перенос даты визита в офис или обучения (и в другую группу) — с причиной; время
+                                             собеседования онлайн
     POST   /cards/<id>/reassign              переназначить / вернуть в пул (руководитель)
     PUT    /cards/<id>/motivation            выплачено / отменено (руководитель рекрутинга)
     POST   /upload                           файл базы контактов (multipart: file, source_id)
@@ -313,6 +314,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     'journal': True,
                     # Сервер заводит стажёрские учётки при переводе на обучение.
                     'accounts': service.has_accounts(),
+                    # «Перенести обучение» переводит и в другую группу (владелец 05.12.2026): портал без этой отметки
+                    # переносит только дату в прежней группе, как раньше.
+                    'reschedule_group': True,
                     'no_response_hours': rules.NO_RESPONSE_HOURS,
                 },
                 'integrations': _json(queries.list_integrations(cursor)) if caps['manage'] else [],

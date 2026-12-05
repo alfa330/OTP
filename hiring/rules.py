@@ -105,17 +105,21 @@ RESCHEDULE_NEEDS_COMMENT = ('other',)
 TOUCH_RESCHEDULED = 'rescheduled'
 
 
-def reschedule_text(stage, before, after, reason, comment=None):
+def reschedule_text(stage, before, after, reason, comment=None, groups=None):
     """Строка ленты о переносе: «Визит перенесён: 25.11 10:00 → 27.11 14:00 · Поменялись планы», комментарий — ниже.
-    Собеседованию онлайн время назначают и позже приглашения (reason None): «Собеседование онлайн назначено: 05.12 15:00»."""
+    Собеседованию онлайн время назначают и позже приглашения (reason None): «Собеседование онлайн назначено: 05.12 15:00».
+    Обучение в другую группу (groups — прежнее и новое названия): «Обучение перенесено: 07.12, «ОАК 11:00» → 09.12,
+    «ОАК 15:00» · Поменялись планы»."""
     timed = stage in (INVITED_OFFICE, ONLINE_INTERVIEW)
     fmt = '%d.%m %H:%M' if timed else '%d.%m'
     if stage == ONLINE_INTERVIEW and not reason:
         text = 'Собеседование онлайн назначено: %s' % (after.strftime(fmt) if after else '—')
     else:
         title = {INVITED_OFFICE: 'Визит перенесён', ONLINE_INTERVIEW: 'Собеседование онлайн перенесено'}.get(stage, 'Обучение перенесено')
-        text = '%s: %s → %s · %s' % (title, before.strftime(fmt) if before else '—', after.strftime(fmt) if after else '—',
-                                     RESCHEDULE_LABELS.get(reason, reason))
+        was, now = before.strftime(fmt) if before else '—', after.strftime(fmt) if after else '—'
+        if groups:
+            was, now = '%s, «%s»' % (was, groups[0] or '—'), '%s, «%s»' % (now, groups[1] or '—')
+        text = '%s: %s → %s · %s' % (title, was, now, RESCHEDULE_LABELS.get(reason, reason))
     return text + ('\n' + comment if comment else '')
 
 
