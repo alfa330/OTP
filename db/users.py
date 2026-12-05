@@ -1636,35 +1636,11 @@ class UsersMixin:
                     """, (user_id, changed_by, str(old_specialty), None))
 
             # При смене ставки фиксируем помесячную ставку (work_hours.rate):
-            #  - прошлые месяцы без явной ставки «замораживаем» на прежнем значении,
-            #    чтобы перенос (carry-forward) не переписал историю задним числом;
-            #  - текущий месяц якорим на новой ставке — перенос распространит её на
-            #    последующие месяцы до очередного изменения.
-            # norm_hours при этом не трогаем.
+            # прошлые месяцы без своей ставки замораживаем на прежнем значении,
+            # текущий — по Алматы, не по UTC базы — якорим на новом
+            # (_anchor_rate_change_by_month_tx). norm_hours при этом не трогаем.
             if updated and field == 'rate':
-                try:
-                    new_rate = float(value)
-                except (TypeError, ValueError):
-                    new_rate = None
-                if new_rate is not None:
-                    try:
-                        old_rate = float(old_value) if old_value is not None else None
-                    except (TypeError, ValueError):
-                        old_rate = None
-                    if old_rate is not None:
-                        cursor.execute("""
-                            UPDATE work_hours
-                            SET rate = %s
-                            WHERE operator_id = %s
-                              AND rate IS NULL
-                              AND month < TO_CHAR(CURRENT_DATE, 'YYYY-MM')
-                        """, (old_rate, user_id))
-                    cursor.execute("""
-                        INSERT INTO work_hours (operator_id, month, rate)
-                        VALUES (%s, TO_CHAR(CURRENT_DATE, 'YYYY-MM'), %s)
-                        ON CONFLICT (operator_id, month)
-                        DO UPDATE SET rate = EXCLUDED.rate
-                    """, (user_id, new_rate))
+                self._anchor_rate_change_by_month_tx(cursor, user_id, old_value, value)
 
             return updated
 

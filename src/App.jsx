@@ -101,6 +101,8 @@ import { colleaguesForPhoneDay, describeColleaguesPhoneDay, describeMyShiftsPhon
 import { buildMyShiftsTrackLayout, describeMyShiftsTrack, formatTrackDuration, formatTrackTime } from './components/schedule/myShiftsTrackLayout';
 import { defaultSwapIntervalForDate } from './components/schedule/swapDefaultInterval';
 import { replaceMonthRows, trackMonthRequest } from './components/schedule/trainingMonthRows';
+import { mergeRateByMonth, rateDayOfRange, rateForDay } from './components/schedule/monthRate';
+import { withRateByMonth } from './components/modals/rateByMonth';
 import TrainingNewsLine from './components/schedule/TrainingNewsLine';
 import ImportPastDaysConfirm from './components/schedule/ImportPastDaysConfirm';
 import { isImportPastDaysConfirmResponse } from './components/schedule/importPastDays';
@@ -17468,6 +17470,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     return clonePlannerOperator({
                         ...base,
                         direction_id: (base?.direction_id ?? existing?.direction_id ?? null),
+                        rateByMonth: mergeRateByMonth(base?.rateByMonth, existing?.rateByMonth),
                         shifts: existing.shifts,
                         daysOff: existing.daysOff,
                         scheduleStatusPeriods: existing.scheduleStatusPeriods ?? base.scheduleStatusPeriods,
@@ -18347,6 +18350,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         return clonePlannerOperator({
                             ...op,
                             ...serverOp,
+                            rateByMonth: mergeRateByMonth(op?.rateByMonth, serverOp?.rateByMonth),
                             shifts: mergedShifts,
                             daysOff: mergedDaysOff,
                             scheduleStatusPeriods: mergedPeriods,
@@ -19711,6 +19715,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             }, [currentDate]);
 
             const visibleRange = useMemo(() => (viewMode === 'day' ? dayRange : viewMode === 'week' ? weekRange : monthRange), [viewMode, dayRange, weekRange, monthRange]);
+            // Ставка в строке — открытого месяца, а не сегодняшняя из карточки
+            // (IC-359): ноябрь, открытый в декабре, подписан ноябрьской ставкой.
+            // Неделя на стыке месяцев — месяцем своей середины (monthRate.js).
+            const plannerRateDay = rateDayOfRange(visibleRange);
             /* Сколько смен стоит на каждый день периода — по тем же отфильтрованным
                людям, что и строки сетки. Смена относится к дню своего начала: ночная
                20:00 — 02:00 считается один раз, как и в ячейках недели и месяца. */
@@ -20623,6 +20631,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     return clonePlannerOperator({
                         ...op,
                         ...operatorSnapshot,
+                        // Снимок несёт ставки только своего периода — уже известные месяцы не теряем.
+                        rateByMonth: mergeRateByMonth(op?.rateByMonth, operatorSnapshot?.rateByMonth),
                         shifts: operatorSnapshot.shifts || {},
                         daysOff: operatorSnapshot.daysOff || [],
                         scheduleStatusPeriods: operatorSnapshot.scheduleStatusPeriods || [],
@@ -31635,10 +31645,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                                     <span>{myScheduleData?.direction || user?.direction}</span>
                                                                 </>
                                                             )}
-                                                            {(myScheduleData?.rate ?? null) !== null && (
+                                                            {(rateForDay(myScheduleData, plannerRateDay) ?? null) !== null && (
                                                                 <>
                                                                     <span className="text-slate-300">·</span>
-                                                                    <span>ставка {myScheduleData?.rate}</span>
+                                                                    <span>ставка {rateForDay(myScheduleData, plannerRateDay)}</span>
                                                                 </>
                                                             )}
                                                         </div>
@@ -34164,7 +34174,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 key={op.id}
                                 name={op.name || '—'}
                                 direction={op.direction}
-                                rate={op.rate}
+                                rate={rateForDay(op, wsDayDate)}
                                 caption={caption}
                                 tone={tone}
                                 marker={markers || null}
@@ -34181,7 +34191,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             key={op.id}
                             name={op.name || '—'}
                             direction={op.direction}
-                            rate={op.rate}
+                            rate={rateForDay(op, plannerRateDay)}
                             caption={summary.shifts > 0 ? formatPlannerPhoneHours(summary.workMin) : '—'}
                             tone={summary.shifts > 0 ? 'shift' : 'none'}
                             note={summary.shifts > 0
@@ -36287,9 +36297,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     <div className="font-medium">{op.name || '—'}</div>
                                     <div className="flex items-center justify-between mt-1">
                                         <div className="text-xs text-slate-500">{plannerRowDirectionLabel(op) || '—'}</div>
-                                        {op.rate !== undefined && op.rate !== null && (
-                                            <div className="text-xs font-bold text-slate-700">{op.rate}</div>
-                                        )}
+                                        {(() => {
+                                            const rowRate = rateForDay(op, plannerRateDay);
+                                            return rowRate !== undefined && rowRate !== null ? (
+                                                <div className="text-xs font-bold text-slate-700">{rowRate}</div>
+                                            ) : null;
+                                        })()}
                                     </div>
                                 </div>
                                 <div className="flex-1" style={{ overflow: 'visible' }}>
@@ -37198,10 +37211,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         </span>
                                         {(() => {
                                             const op = operators.find(o => o.id === modalState.opId);
-                                            if (op?.rate) {
+                                            // Ставка месяца того дня, что открыт в окне (IC-359).
+                                            const dayRate = rateForDay(op, modalState.date || plannerRateDay);
+                                            if (dayRate) {
                                                 return (
                                                     <span className="px-2 py-0.5 bg-blue-100 text-blue-700 text-xs font-medium rounded">
-                                                        Ставка: {op.rate}
+                                                        Ставка: {dayRate}
                                                     </span>
                                                 );
                                             }
@@ -54021,7 +54036,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     }
                 });
                 if (response.data.status !== 'success') throw new Error(response.data.error || 'history');
-                return Array.isArray(response.data.history) ? response.data.history : [];
+                // Ставка по месяцам (IC-359) едет свойством того же массива:
+                // его ждут и окно истории, и вкладка карточки со своим кэшем.
+                return withRateByMonth(
+                    Array.isArray(response.data.history) ? response.data.history : [],
+                    response.data.rate_by_month
+                );
             }, [API_BASE_URL, user?.id]);
 
             const fetchUserHistory = async (userId) => {

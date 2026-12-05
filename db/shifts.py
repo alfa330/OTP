@@ -1285,6 +1285,7 @@ class ShiftsMixin:
                     'technicalIssueTimelineDays': {},
                     'offlineActivityTimelineDays': {}
                 }
+            self._apply_schedule_month_rates_tx(cursor, result_map.values(), start_date_obj, end_date_obj)
 
             shifts_query = """
                 SELECT ws.id, ws.operator_id, ws.shift_date, ws.start_time, ws.end_time, ws.shift_type
@@ -1460,6 +1461,7 @@ class ShiftsMixin:
                 'technicalIssueTimelineDays': {},
                 'offlineActivityTimelineDays': {}
             }
+            self._apply_schedule_month_rates_tx(cursor, [result], start_date_obj, end_date_obj)
 
             shifts_query = """
                 SELECT ws.id, ws.shift_date, ws.start_time, ws.end_time, ws.shift_type

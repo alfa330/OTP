@@ -2,6 +2,8 @@ import React from 'react';
 import FaIcon from '../common/FaIcon';
 import { buildCardSections } from './employeesPhoneList';
 import { historyFieldLabel } from '../modals/historyFieldLabels';
+import RateByMonthStrip from '../modals/RateByMonthStrip';
+import { rateByMonthOf } from '../modals/rateByMonth';
 import { runPageTransition, usesViewTransitions } from './pageTransition';
 import './employee-card-page.css';
 
@@ -284,6 +286,7 @@ function HistoryList({ employeeId, load, cache, valueOf, refreshKey }) {
     return (
         <HistoryState state={state} retry={retry}>
             <div ref={rootRef} className="ecp-hist">
+                <RateByMonthStrip items={rateByMonthOf(state.items)} />
                 {state.items.length > 0 && (
                     <label className="ecp-search">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" aria-hidden="true">

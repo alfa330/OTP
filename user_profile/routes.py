@@ -403,7 +403,16 @@ def build_user_profile_blueprint(
                 return jsonify({"error": "Unauthorized to view this user's history"}), 403
 
             history = db.get_user_history(user_id)
-            return jsonify({"status": "success", "history": history}), 200
+            # Ставка по месяцам — та, что видит «Учёт часов» каждого месяца
+            # (задача IC-359: «ставки по месяцам видны в истории»). Только у тех,
+            # у кого ставка что-то значит; сбой этой части историю не роняет.
+            rate_by_month = []
+            if _normalize_user_role(target_user[3]) in ('operator', 'trainee', 'sv'):
+                try:
+                    rate_by_month = db.get_user_rate_by_month(user_id)
+                except Exception:
+                    logging.error("rate_by_month failed for user %s", user_id, exc_info=True)
+            return jsonify({"status": "success", "history": history, "rate_by_month": rate_by_month}), 200
         except Exception as e:
             logging.error(f"Error fetching user history: {e}")
             return jsonify({"error": f"Internal server error"}), 500

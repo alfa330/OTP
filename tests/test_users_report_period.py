@@ -212,9 +212,13 @@ class UsersReportPeriodQueryTests(unittest.TestCase):
 
         self.assertNotIn("date '2026-07-01'", sql)
         self.assertNotIn("date '2026-07-31'", sql)
+        self.assertNotIn("'2026-07'", sql)
         self.assertEqual(
             params,
             [
+                # Ставка расчётного месяца (IC-359): плейсхолдер стоит в SELECT,
+                # раньше фильтров WHERE, — его месяц идёт первым.
+                '2026-07',
                 [1],
                 [126],
                 date(2026, 7, 31),

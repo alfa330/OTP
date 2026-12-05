@@ -1752,6 +1752,164 @@ class WorkHoursMixin:
             "chat_transfer_count": int(chat_transfer_count or 0),
         }
 
+    # ── Помесячная ставка (work_hours.rate) ───────────────────────────────
+    # Ставка месяца — последняя записанная в work_hours.rate не позже этого
+    # месяца, а если таких нет — ставка из карточки (users.rate). Так читают
+    # «Учёт часов», заморозка месяца и норма; помощники ниже отдают то же самое
+    # остальным экранам, чтобы прошлый месяц нигде не показывал ставку,
+    # поставленную позже (задача IC-359, 05.12.2026).
+
+    def _rate_month_now(self, now=None):
+        """Текущий месяц 'YYYY-MM' по времени портала (Asia/Almaty).
+
+        Не CURRENT_DATE базы: сессия пула — в UTC, и с 00:00 до 05:00 первого
+        числа по Алматы там ещё вчерашнее число прошлого месяца. Оператор меняет
+        ставку сам именно 1-го, окно открывается в полночь — и с июня 2026 года
+        каждая такая ночная смена ставки записывалась в прошлый месяц."""
+        current = now or self._almaty_now()
+        return current.strftime('%Y-%m')
+
+    @staticmethod
+    def _months_of_range(start, end, limit=36):
+        """Месяцы 'YYYY-MM' периода start..end включительно, по возрастанию.
+
+        Дальше limit месяцев не раскладываем (период «за всё время» не должен
+        превращаться в сотни месяцев): остаются последние, ближние к end."""
+        if not start or not end or end < start:
+            return []
+        start_index = start.year * 12 + start.month - 1
+        end_index = end.year * 12 + end.month - 1
+        start_index = max(start_index, end_index - max(int(limit), 1) + 1)
+        return [f"{index // 12:04d}-{index % 12 + 1:02d}" for index in range(start_index, end_index + 1)]
+
+    @staticmethod
+    def _range_display_month(start, end):
+        """Месяц, ставкой которого подписан период целиком: месяц его середины.
+
+        Неделя на стыке месяцев попадает в месяц своего четверга, то есть в тот,
+        где у неё больше дней; месяц, запрошенный с запасом в день по краям (так
+        грузят «Графики работы»), — в сам этот месяц."""
+        if not start or not end or end < start:
+            return None
+        middle = start + timedelta(days=(end - start).days // 2)
+        return middle.strftime('%Y-%m')
+
+    def _operator_month_rates_tx(self, cursor, operator_ids, months):
+        """{(operator_id, 'YYYY-MM'): ставка месяца или None} одним запросом.
+
+        Та же лестница, что у «Учёта часов»: work_hours.rate не позже месяца,
+        иначе users.rate. None — ставки нет нигде (карточка без ставки)."""
+        ids = sorted({int(value) for value in (operator_ids or []) if value is not None})
+        month_list = sorted({str(value) for value in (months or []) if value})
+        if not ids or not month_list:
+            return {}
+        cursor.execute("""
+            SELECT u.id, m.month,
+                   COALESCE(
+                       (SELECT wr.rate FROM work_hours wr
+                        WHERE wr.operator_id = u.id AND wr.rate IS NOT NULL AND wr.month <= m.month
+                        ORDER BY wr.month DESC LIMIT 1),
+                       u.rate
+                   ) AS rate
+            FROM users u
+            CROSS JOIN UNNEST(%s::text[]) AS m(month)
+            WHERE u.id = ANY(%s)
+        """, (month_list, ids))
+        out = {}
+        for operator_id, month, rate in cursor.fetchall() or []:
+            out[(int(operator_id), str(month))] = float(rate) if rate is not None else None
+        return out
+
+    def _apply_schedule_month_rates_tx(self, cursor, rows, start_date=None, end_date=None):
+        """«Графики работы»: ставка строки — ставка открытого месяца, а не сегодняшняя.
+
+        rate — ставка месяца середины периода (им подписана строка сетки и столбец
+        выгрузки Excel), rateByMonth — по каждому месяцу периода: окно дня и
+        телефон берут месяц своего дня. Без дат периода — текущий месяц. Строка без
+        ставки ни в одном месяце оставляет прежнее значение (карточка или 1.0)."""
+        rows = [row for row in (rows or []) if row.get('id') is not None]
+        if not rows:
+            return
+        if start_date and end_date and end_date >= start_date:
+            months = self._months_of_range(start_date, end_date)
+            display_month = self._range_display_month(start_date, end_date)
+        else:
+            display_month = self._rate_month_now()
+            months = [display_month]
+        if display_month not in months:
+            months.append(display_month)
+        rates = self._operator_month_rates_tx(cursor, [row['id'] for row in rows], months)
+        for row in rows:
+            by_month = {}
+            for month in months:
+                value = rates.get((int(row['id']), month))
+                if value:
+                    by_month[month] = value
+            row['rateByMonth'] = by_month
+            if by_month.get(display_month):
+                row['rate'] = by_month[display_month]
+
+    def _anchor_rate_change_by_month_tx(self, cursor, user_id, old_value, new_value, month=None):
+        """Смена ставки в карточке → помесячная ставка work_hours.rate.
+
+        - прошлые месяцы без своей ставки «замораживаются» на прежнем значении,
+          чтобы перенос (carry-forward) не переписал историю задним числом;
+        - текущий месяц якорится на новой ставке — перенос распространит её на
+          следующие месяцы до очередного изменения.
+        norm_hours не трогаем. month — текущий месяц по Алматы (см. _rate_month_now):
+        смена 1-го числа в 00:30 относится к новому месяцу, а не к прошлому."""
+        try:
+            new_rate = float(new_value)
+        except (TypeError, ValueError):
+            return
+        try:
+            old_rate = float(old_value) if old_value is not None else None
+        except (TypeError, ValueError):
+            old_rate = None
+        current_month = month or self._rate_month_now()
+        if old_rate is not None:
+            cursor.execute("""
+                UPDATE work_hours
+                SET rate = %s
+                WHERE operator_id = %s
+                  AND rate IS NULL
+                  AND month < %s
+            """, (old_rate, user_id, current_month))
+        cursor.execute("""
+            INSERT INTO work_hours (operator_id, month, rate)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (operator_id, month)
+            DO UPDATE SET rate = EXCLUDED.rate
+        """, (user_id, current_month, new_rate))
+
+    def get_user_rate_by_month(self, user_id, months_back=12, now=None):
+        """Ставка сотрудника по месяцам для «Истории»: [{month, rate}], новые сверху.
+
+        Месяцы — те, за которые у человека есть строка учёта часов (work_hours),
+        плюс текущий, не дальше months_back назад. Ставка — та, что видит «Учёт
+        часов» этого месяца. Месяц без строки не показываем: за него нет ни часов,
+        ни нормы, и подпись ставкой ничего бы не значила."""
+        depth = max(int(months_back or 12), 1)
+        current = self._rate_month_now(now)
+        year, mon = map(int, current.split('-'))
+        total = year * 12 + (mon - 1) - (depth - 1)
+        oldest = f"{total // 12:04d}-{total % 12 + 1:02d}"
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                SELECT DISTINCT month FROM work_hours
+                WHERE operator_id = %s AND month >= %s AND month <= %s
+            """, (int(user_id), oldest, current))
+            months = {str(row[0]) for row in cursor.fetchall() or []}
+            months.add(current)
+            rates = self._operator_month_rates_tx(cursor, [int(user_id)], months)
+        out = []
+        for month in sorted(months, reverse=True):
+            rate = rates.get((int(user_id), month))
+            if rate is None:
+                continue
+            out.append({"month": month, "rate": rate})
+        return out
+
     def _is_month_closed(self, month, today=None):
         """Окно правок: месяц открыт (правится, считается на лету) до 10-го числа
         СЛЕДУЮЩЕГО месяца включительно; с 11-го — закрыт и подлежит заморозке в снимок.

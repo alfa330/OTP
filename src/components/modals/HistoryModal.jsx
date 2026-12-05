@@ -4,6 +4,8 @@ import useScreenBackGesture from '../common/useScreenBackGesture';
 import FaIcon from '../common/FaIcon';
 import './history-mobile.css';
 import { historyFieldLabel } from './historyFieldLabels';
+import RateByMonthStrip from './RateByMonthStrip';
+import { rateByMonthOf } from './rateByMonth';
 
 const HistoryModal = ({ isOpen, onClose, history = [], subjectName = "" }) => {
     const isMobileShell = useIsMobileShell();
@@ -99,6 +101,7 @@ if (isMobileShell) {
         </div>
 
         <div className="hist-m-body">
+            <RateByMonthStrip items={rateByMonthOf(history)} className="mb-3" />
             {history.length > 0 && (
             <div className="hist-m-search">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.2} aria-hidden="true">
@@ -202,6 +205,8 @@ return (
                 </button>
             </div>
             </div>
+
+            <RateByMonthStrip items={rateByMonthOf(history)} className="mt-4" />
 
             {/* Content */}
             <div className="mt-4 max-h-[60vh] overflow-auto rounded-lg border border-gray-200 bg-white">

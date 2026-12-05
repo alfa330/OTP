@@ -1149,6 +1149,19 @@ class ReportsMixin:
                     query_params.append(normalized_supervisor_ids)
                 if period_start and period_end:
                     query_params.extend([period_end, period_start, period_end])
+                # Расчётный месяц — ставка ЭТОГО месяца (как в «Учёте часов»), а не
+                # сегодняшняя из карточки: отчёт за ноябрь, снятый в декабре после
+                # смены ставки, иначе показывал бы декабрьскую (IC-359). Плейсхолдер
+                # стоит в SELECT, раньше фильтров WHERE, — его значение идёт первым.
+                rate_select_sql = "u.rate"
+                if period_start and period_end:
+                    rate_select_sql = """COALESCE(
+                            (SELECT wr.rate FROM work_hours wr
+                             WHERE wr.operator_id = u.id AND wr.rate IS NOT NULL AND wr.month <= %s
+                             ORDER BY wr.month DESC LIMIT 1),
+                            u.rate
+                        )"""
+                    query_params.insert(0, period_start.strftime('%Y-%m'))
 
                 users_report_query = f"""
                     SELECT
@@ -1159,7 +1172,7 @@ class ReportsMixin:
                         COALESCE(d.name, 'N/A') as direction,
                         COALESCE(s.name, 'N/A') as supervisor,
                         u.status,
-                        u.rate,
+                        {rate_select_sql} AS rate,
                         u.hire_date,
                         u.phone,
                         u.email,

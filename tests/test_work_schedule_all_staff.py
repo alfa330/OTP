@@ -201,6 +201,11 @@ class _RowsStub:
     def _status_range_covers_today(self, *args):
         return False
 
+    def _apply_schedule_month_rates_tx(self, *args, **kwargs):
+        # Ставка открытого месяца (IC-359) — свой тест на настоящем Postgres:
+        # tests/test_rate_by_month_postgres.py. Здесь — состав строк.
+        return None
+
     def __getattr__(self, name):
         # _sync_user_statuses…, _attach_* — к строкам и их SQL отношения не имеют.
         if name.startswith('_attach_') or name.startswith('_sync_'):
