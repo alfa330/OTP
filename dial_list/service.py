@@ -1081,6 +1081,16 @@ TEZ_LEAD_STAGES = {
 }
 # Этапы журнала «Активации водителей» (26.11.2026): те же, что у Тез, цель — добрал поездки.
 ACTIVATION_LEAD_STAGES = dict(TEZ_LEAD_STAGES, signed="Добрал поездки", followup="Обещал ездить — дожать")
+
+
+def activation_stages(check):
+    """Этапы журнала обзвона «Обзвона СЗоК» по его проверке (05.12.2026): цель — «Добрал поездки» или «Перешёл на
+    <целевого провайдера>»."""
+    if check is not None and check.provider:
+        return dict(ACTIVATION_LEAD_STAGES, signed=f"Перешёл на {check.target}", followup="Обещал перейти — дожать")
+    return ACTIVATION_LEAD_STAGES
+
+
 # Супервайзер отдела с этим кодом работает в разделе со своим отделом (руководитель Тез, 15.10.2026),
 # если отдел подключён. Не DIAL_LIST_FULL_ACCESS_SUPERVISOR_DEPARTMENT_CODES: тем — весь раздел.
 DIAL_LIST_OWN_SUPERVISOR_CODES = frozenset({"tez"})
@@ -2315,8 +2325,10 @@ class DialListService:
         self._idle_sweep_lock = threading.Lock()
 
     # ------------------------------------------------------------ доступ и отделы
+    # Отдел, который сам обзвон («Активация» СЗоВ, реестр dial_list_campaigns), — с названием обзвона; архивный — не в
+    # списке. Хвост строки — проверка обзвона и его владелец (_department_row).
     _DEPARTMENTS_SQL = """
-        SELECT d.id, d.name, COALESCE(d.code, ''),
+        SELECT d.id, COALESCE(cg.name, d.name), COALESCE(d.code, ''),
                COALESCE(dc.provider, 'asterisk'),
                (s.department_id IS NOT NULL) AS configured,
                COALESCE(s.enabled, FALSE),
@@ -2327,13 +2339,36 @@ class DialListService:
                  WHERE l.department_id = d.id AND l.status IN ('new', 'in_progress')
                    AND l.signed_at IS NULL AND l.sign_status <> 'processing') AS leads_open,
                COALESCE(s.profile, 'remote_cc') AS profile,
-               s.host_department_id
+               s.host_department_id,
+               s.check_kind, s.target_provider, s.trips_goal, cg.owner_department_id
         FROM departments d
         LEFT JOIN sip_department_config dc ON dc.department_id = d.id
         LEFT JOIN dial_list_department_settings s ON s.department_id = d.id
-        WHERE COALESCE(d.is_active, TRUE)
+        LEFT JOIN dial_list_campaigns cg ON cg.id = d.id
+        WHERE COALESCE(d.is_active, TRUE) AND cg.archived_at IS NULL
           AND {where}
         ORDER BY d.name
+    """
+    # Обзвоны без строки в departments (05.12.2026, реестр dial_list_campaigns): те же колонки, что у _DEPARTMENTS_SQL.
+    # Линии и телефония — отдела линий (host_department_id): своих у обзвона нет, как у «Активации» СЗоВ.
+    _CAMPAIGN_UNITS_SQL = """
+        SELECT c.id, c.name, '', 'asterisk',
+               (s.department_id IS NOT NULL) AS configured,
+               COALESCE(s.enabled, FALSE),
+               COALESCE(s.portion_size, %s),
+               (SELECT COUNT(*) FROM dial_list_leads l
+                 WHERE l.department_id = c.id AND """ + month_base.in_month_base_sql("l") + """) AS leads_total,
+               (SELECT COUNT(*) FROM dial_list_leads l
+                 WHERE l.department_id = c.id AND l.status IN ('new', 'in_progress')
+                   AND l.signed_at IS NULL AND l.sign_status <> 'processing') AS leads_open,
+               COALESCE(s.profile, 'remote_cc') AS profile,
+               s.host_department_id,
+               s.check_kind, s.target_provider, s.trips_goal, c.owner_department_id
+        FROM dial_list_campaigns c
+        LEFT JOIN dial_list_department_settings s ON s.department_id = c.id
+        WHERE c.archived_at IS NULL AND NOT EXISTS (SELECT 1 FROM departments dx WHERE dx.id = c.id)
+          AND {where}
+        ORDER BY c.created_at, c.id
     """
 
     @staticmethod
@@ -2346,6 +2381,12 @@ class DialListService:
             "profile": (r[9] if len(r) > 9 else None) or PROFILE_REMOTE_CC,
             # Режим линий (26.11.2026): отдел работает на линиях этого отдела (своих линий нет); None — свои.
             "host_department_id": (int(r[10]) if len(r) > 10 and r[10] is not None else None),
+            # Обзвон (05.12.2026): проверка и чей он. owner_department_id — у обзвонов реестра (и у «Активации» СЗоВ,
+            # которая сама отдел); у остальных отделов None.
+            "check_kind": activation.clean_check_kind(r[11] if len(r) > 11 else None),
+            "target_provider": activation.clean_target_provider(r[12] if len(r) > 12 else None),
+            "trips_goal": activation.clean_goal(r[13] if len(r) > 13 else None),
+            "owner_department_id": (int(r[14]) if len(r) > 14 and r[14] is not None else None),
         }
 
     def list_departments(self, department_ids=None, profile=None):
@@ -2364,9 +2405,209 @@ class DialListService:
         if profile is not None:
             where += " AND COALESCE(s.profile, 'remote_cc') = %s"
             params.append(str(profile))
+        # Обзвоны без строки в departments (05.12.2026): по своему id — и обзвоны отделов из department_ids (зона
+        # руководителя отдела — и его обзвоны).
+        cwhere, cparams = "TRUE", [DEFAULT_PORTION_SIZE]
+        if department_ids is not None:
+            ids = [int(x) for x in department_ids]
+            cwhere += " AND (c.id = ANY(%s) OR c.owner_department_id = ANY(%s))"
+            cparams += [ids, ids]
+        if profile is not None:
+            cwhere += " AND COALESCE(s.profile, 'remote_cc') = %s"
+            cparams.append(str(profile))
         with self.db._get_cursor() as cur:
             cur.execute(self._DEPARTMENTS_SQL.format(where=where), params)
-            return [self._department_row(r) for r in cur.fetchall()]
+            rows = [self._department_row(r) for r in cur.fetchall()]
+            cur.execute(self._CAMPAIGN_UNITS_SQL.format(where=cwhere), cparams)
+            rows += [self._department_row(r) for r in cur.fetchall()]
+        return rows
+
+    # ------------------------------------------------------------ обзвоны (05.12.2026)
+    # Владелец 05.12.2026: «должна быть возможность создавать новые обзвоны и выбрать цель без создания нового отдела
+    # вообще… легко туда подключать операторов»; «быстро создавать новые обзвоны с изменением деталей проверки». Обзвон —
+    # «отдел» раздела без строки в departments (реестр dial_list_campaigns): его id — department_id всех таблиц раздела,
+    # профиль 'activation' (движок автообзвона), линии — удалённого КЦ (host_department_id), проверка — в настройках
+    # (check_kind, trips_goal, target_provider; activation.CheckSpec). Операторов подключают режимом линии.
+    CAMPAIGN_NAME_MAX = 120
+    _CAMPAIGN_TEMPLATE_SQL = """
+        SELECT host_department_id, binotel_company, caller_id_for_employee, portion_size, max_attempts,
+               retry_after_hours, auto_dial, call_interval_sec, wrapup_sec, retry_schedule_min, callback_own_minutes,
+               followup_after_min, repeat_share_pct, outcome_groups
+        FROM dial_list_department_settings WHERE department_id = %s AND profile = %s
+    """
+
+    @classmethod
+    def _clean_campaign_name(cls, value):
+        name = " ".join(str(value or "").split())
+        if not name or len(name) > cls.CAMPAIGN_NAME_MAX:
+            raise DialListError(f"Название обзвона: от 1 до {cls.CAMPAIGN_NAME_MAX} символов")
+        return name
+
+    def campaign_owner(self, unit_id):
+        """Отдел-владелец обзвона (реестр); не обзвон — None."""
+        with self.db._get_cursor() as cur:
+            cur.execute("SELECT owner_department_id FROM dial_list_campaigns WHERE id = %s", (int(unit_id),))
+            row = cur.fetchone()
+        return int(row[0]) if row else None
+
+    def create_campaign(self, owner_department_id, name, check_kind=None, trips_goal=None, target_provider=None,
+                        template_id=None, created_by=None):
+        """Новый обзвон отдела owner_department_id: название, проверка (check_kind 'trips' + trips_goal или 'provider' +
+        target_provider). Настройки обзвона (линии и номер линии, порция, расписание повторов, автообзвон, доля
+        повторов, вкладки итогов) и итоги с типами — как у обзвона-образца template_id; не задан — первый действующий
+        обзвон отдела («Активация»), нет и его — стартовые значения «Активации» на линиях удалённого КЦ. Режим обзвона
+        выключен: операторов подключают режимом линии. Возвращает строку обзвона (как list_departments)."""
+        name = self._clean_campaign_name(name)
+        kind = str(check_kind or activation.CHECK_TRIPS).strip().lower()
+        if kind not in activation.CHECK_KINDS:
+            raise DialListError("Проверка обзвона: trips (поездки) или provider (провайдер ЭДО)")
+        goal = activation.TRIPS_GOAL_DEFAULT
+        if trips_goal is not None:
+            try:
+                goal = int(trips_goal)
+            except (TypeError, ValueError):
+                raise DialListError("Цель по поездкам: целое число")
+            if not activation.TRIPS_GOAL_MIN <= goal <= activation.TRIPS_GOAL_MAX:
+                raise DialListError(f"Цель по поездкам: от {activation.TRIPS_GOAL_MIN} до {activation.TRIPS_GOAL_MAX}")
+        target = activation.clean_target_provider(target_provider)
+        owner = int(owner_department_id)
+        with self.db._get_cursor() as cur:
+            cur.execute("SELECT 1 FROM departments WHERE id = %s", (owner,))
+            if not cur.fetchone():
+                raise DialListError("Отдел не найден", 404)
+            # Заводит отдел, у которого обзвоны раздела уже есть (СЗоВ — «Активация»): иначе обзвон чужого отдела
+            # появился бы в «Обзвоне СЗоК».
+            cur.execute("SELECT 1 FROM dial_list_campaigns WHERE owner_department_id = %s LIMIT 1", (owner,))
+            if not cur.fetchone():
+                raise DialListError("У отдела нет обзвонов раздела «Обзвон СЗоК»", 409)
+            if template_id is None:
+                cur.execute("""
+                    SELECT c.id FROM dial_list_campaigns c
+                    JOIN dial_list_department_settings s ON s.department_id = c.id
+                    WHERE c.owner_department_id = %s AND c.archived_at IS NULL AND s.profile = %s
+                    ORDER BY c.created_at, c.id LIMIT 1
+                """, (owner, PROFILE_ACTIVATION))
+                row = cur.fetchone()
+                template_id = int(row[0]) if row else None
+            template = None
+            if template_id is not None:
+                cur.execute(self._CAMPAIGN_TEMPLATE_SQL, (int(template_id), PROFILE_ACTIVATION))
+                template = cur.fetchone()
+                if not template:
+                    raise DialListError("Обзвон-образец не найден", 404)
+            host = template[0] if template and template[0] is not None else None
+            if host is None:
+                found = self._default_activation_host(cur)
+                if not found:
+                    raise DialListError("Нет линий удалённого КЦ на Binotel, на которых работать обзвону", 409)
+                host = found[0]
+            cur.execute("""
+                SELECT 1 FROM dial_list_campaigns
+                WHERE owner_department_id = %s AND archived_at IS NULL AND lower(name) = lower(%s)
+            """, (owner, name))
+            if cur.fetchone():
+                raise DialListError("Обзвон с таким названием уже есть", 409)
+            cur.execute("SELECT nextval('dial_list_campaign_ids')")
+            unit = int(cur.fetchone()[0])
+            cur.execute("""
+                INSERT INTO dial_list_campaigns (id, owner_department_id, name, created_by) VALUES (%s, %s, %s, %s)
+            """, (unit, owner, name, created_by))
+            if template:
+                (_host, company, caller_id, portion_size, max_attempts, retry_after_hours, auto_dial, call_interval,
+                 wrapup, retry_schedule, callback_own, followup_after, repeat_share, groups) = template
+            else:
+                cur.execute("SELECT binotel_company, caller_id_for_employee FROM dial_list_department_settings "
+                            "WHERE department_id = %s", (int(host),))
+                hs = cur.fetchone() or (None, None)
+                company, caller_id = hs[0], hs[1]
+                portion_size, max_attempts, retry_after_hours = (DEFAULT_PORTION_SIZE, DEFAULT_MAX_ATTEMPTS,
+                                                                 ACTIVATION_DEFAULT_SETTINGS["retry_after_hours"])
+                auto_dial, call_interval, wrapup = ACTIVATION_DEFAULT_SETTINGS["auto_dial"], 10, 60
+                retry_schedule = list(ACTIVATION_DEFAULT_SETTINGS["retry_schedule_min"])
+                callback_own, followup_after, repeat_share, groups = 120, 60, None, None
+            if isinstance(retry_schedule, str):
+                retry_schedule = json.loads(retry_schedule or "[]")
+            if isinstance(groups, str):
+                groups = json.loads(groups or "null")
+            cur.execute("""
+                INSERT INTO dial_list_department_settings (
+                    department_id, enabled, updated_by, profile, host_department_id, binotel_company,
+                    caller_id_for_employee, portion_size, max_attempts, retry_after_hours, auto_dial, call_interval_sec,
+                    wrapup_sec, retry_schedule_min, callback_own_minutes, followup_after_min, repeat_share_pct,
+                    outcome_groups, trips_goal, check_kind, target_provider)
+                VALUES (%s, FALSE, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s::jsonb, %s, %s,
+                        %s)
+            """, (unit, created_by, PROFILE_ACTIVATION, int(host), company or DEFAULT_BINOTEL_COMPANY, caller_id or "",
+                  portion_size, max_attempts, retry_after_hours, bool(auto_dial),
+                  call_interval if call_interval is not None else 10, wrapup if wrapup is not None else 60,
+                  json.dumps(retry_schedule or []), callback_own if callback_own is not None else 120,
+                  followup_after if followup_after is not None else 60, repeat_share,
+                  json.dumps(groups, ensure_ascii=False) if groups else None, goal, kind, target))
+            if template:
+                self._copy_outcomes(cur, int(template_id), unit)
+            else:
+                self._seed_outcomes(cur, unit, profile=PROFILE_ACTIVATION)
+        log.info("dial_list: отдел %s — заведён обзвон %s «%s» (проверка %s, цель %s, провайдер %s, образец %s, "
+                 "пользователь %s)", owner, unit, name, kind, goal, target, template_id, created_by)
+        return next(r for r in self.list_departments([unit]) if r["department_id"] == unit)
+
+    def _copy_outcomes(self, cur, source_id, target_id):
+        """Итоги обзвона-образца (действующие, с вкладками, датами и «в счёт попыток») и их типы — новому обзвону."""
+        cur.execute("""
+            SELECT id, name, color, position, requeue, due_kind, requeue_counts, group_key FROM dial_list_outcomes
+            WHERE department_id = %s AND is_active ORDER BY position, created_at
+        """, (int(source_id),))
+        for outcome_id, name, color, position, requeue, due_kind, requeue_counts, group_key in cur.fetchall():
+            cur.execute("""
+                INSERT INTO dial_list_outcomes (department_id, name, color, position, requeue, due_kind, requeue_counts,
+                                                group_key)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+            """, (int(target_id), name, color, position, requeue, due_kind, requeue_counts, group_key))
+            new_id = cur.fetchone()[0]
+            cur.execute("""
+                INSERT INTO dial_list_outcome_subtypes (outcome_id, department_id, name, position)
+                SELECT %s, %s, name, position FROM dial_list_outcome_subtypes
+                WHERE outcome_id = %s AND is_active ORDER BY position, created_at
+            """, (new_id, int(target_id), outcome_id))
+
+    def update_campaign(self, unit_id, name=None, archived=None, changed_by=None):
+        """Переименовать обзвон или убрать его в архив (archived=True; False — вернуть). Обзвон с операторами в его
+        режиме в архив не уходит — их сначала переключают (иначе они остались бы в обзвоне, которого нет в разделе)."""
+        unit_id = int(unit_id)
+        with self.db._get_cursor() as cur:
+            cur.execute("SELECT owner_department_id, name, archived_at FROM dial_list_campaigns WHERE id = %s FOR UPDATE",
+                        (unit_id,))
+            row = cur.fetchone()
+            if not row:
+                raise DialListError("Обзвон не найден", 404)
+            owner = int(row[0])
+            if name is not None:
+                clean = self._clean_campaign_name(name)
+                cur.execute("""
+                    SELECT 1 FROM dial_list_campaigns
+                    WHERE owner_department_id = %s AND archived_at IS NULL AND lower(name) = lower(%s) AND id <> %s
+                """, (owner, clean, unit_id))
+                if cur.fetchone():
+                    raise DialListError("Обзвон с таким названием уже есть", 409)
+                cur.execute("UPDATE dial_list_campaigns SET name = %s WHERE id = %s", (clean, unit_id))
+            if archived is True and row[2] is None:
+                cur.execute("SELECT COUNT(*) FROM dial_list_operator_modes WHERE department_id = %s", (unit_id,))
+                if int(cur.fetchone()[0]):
+                    raise DialListError("В обзвоне работают операторы: переключите их во вкладке «Линии», потом в архив",
+                                        409)
+                cur.execute("UPDATE dial_list_campaigns SET archived_at = CURRENT_TIMESTAMP WHERE id = %s", (unit_id,))
+            elif archived is False and row[2] is not None:
+                cur.execute("UPDATE dial_list_campaigns SET archived_at = NULL WHERE id = %s", (unit_id,))
+        log.info("dial_list: обзвон %s — %s%s (пользователь %s)", unit_id,
+                 f"название «{name}»" if name is not None else "",
+                 {True: ", в архив", False: ", из архива"}.get(archived, ""), changed_by)
+        return {"department_id": unit_id, "archived": bool(archived) if archived is not None else row[2] is not None,
+                "units": self.list_departments([owner], profile=PROFILE_ACTIVATION)}
+
+    def _unit_has_leads(self, department_id):
+        with self.db._get_cursor() as cur:
+            cur.execute("SELECT EXISTS (SELECT 1 FROM dial_list_leads WHERE department_id = %s)", (int(department_id),))
+            return bool(cur.fetchone()[0])
 
     # Отдел подключён к удалённому КЦ, но не обзвонил ни одного водителя: ни базы, ни выдач.
     _NO_DIAL_DATA_SQL = ("NOT EXISTS (SELECT 1 FROM dial_list_leads l2 WHERE l2.department_id = d.id) "
@@ -2511,6 +2752,13 @@ class DialListService:
                     cur.execute("SELECT 1 FROM dial_list_outcomes WHERE department_id = %s LIMIT 1", (department_id,))
                     if not cur.fetchone():
                         self._seed_outcomes(cur, department_id, profile=PROFILE_ACTIVATION)
+                if host is not None:
+                    # Обзвоны (05.12.2026): отдел на чужих линиях — первый обзвон своего отдела («Активация»); новые
+                    # обзвоны отдел заводит в разделе (create_campaign), без новых отделов.
+                    cur.execute("""
+                        INSERT INTO dial_list_campaigns (id, owner_department_id, name, created_by)
+                        VALUES (%s, %s, 'Активация', %s) ON CONFLICT (id) DO NOTHING
+                    """, (department_id, department_id, changed_by))
             else:
                 cur.execute("""
                     INSERT INTO dial_list_department_settings (department_id, enabled, updated_by)
@@ -3237,44 +3485,76 @@ class DialListService:
     MODE_HOST = "host"
     MODE_BUSY = "Идёт звонок или не поставлен итог прошлого разговора — переключите после"
 
+    # Обзвоны на линиях отдела (05.12.2026): их может быть несколько — «Активация», «Провайдер» и новые. Архивный обзвон
+    # в режимах не участвует (в архив он уходит только без операторов — update_campaign).
+    _HOST_UNITS_SQL = """
+        SELECT s.department_id, COALESCE(c.name, d.name, '')
+        FROM dial_list_department_settings s
+        LEFT JOIN dial_list_campaigns c ON c.id = s.department_id
+        LEFT JOIN departments d ON d.id = s.department_id
+        WHERE s.host_department_id = %s AND s.profile = %s AND c.archived_at IS NULL
+        ORDER BY c.created_at NULLS FIRST, s.department_id
+    """
+
+    def _host_units(self, cur, host_id):
+        """Обзвоны на линиях отдела host_id: [(id, название)] по порядку заведения."""
+        cur.execute(self._HOST_UNITS_SQL, (int(host_id), PROFILE_ACTIVATION))
+        return [(int(r[0]), r[1] or "") for r in cur.fetchall()]
+
     def line_mode_context(self, department_id):
-        """(отдел линий, отдел «Активации») для вкладки «Линии» отдела department_id — им может быть и тот, и
-        другой; None — у отдела режима линий нет."""
+        """(отдел линий, обзвон) для вкладки «Линии» отдела department_id: у обзвона — он сам, у отдела линий — его
+        первый обзвон (все — line_modes_block['units']); None — у отдела режима линий нет."""
         settings = self.department_settings(department_id)
         host = settings.get("host_department_id")
         if host is not None and is_activation(settings):
             return int(host), int(department_id)
         with self.db._get_cursor() as cur:
-            cur.execute("""
-                SELECT department_id FROM dial_list_department_settings
-                WHERE host_department_id = %s AND profile = %s ORDER BY department_id LIMIT 1
-            """, (int(department_id), PROFILE_ACTIVATION))
-            row = cur.fetchone()
-        return (int(department_id), int(row[0])) if row else None
+            units = self._host_units(cur, department_id)
+        return (int(department_id), units[0][0]) if units else None
 
-    def line_modes(self, host_id, container_id):
-        """{id сотрудника: 'activation'} — кто на линиях отдела host_id сейчас работает в «Активации»."""
+    def line_modes(self, host_id, container_id=None):
+        """{id сотрудника: 'activation'} — кто на линиях отдела host_id сейчас работает в обзвоне container_id
+        (None — в любом обзвоне этих линий)."""
         with self.db._get_cursor() as cur:
             cur.execute("""
                 SELECT user_id FROM dial_list_operator_modes
-                WHERE department_id = %s AND host_department_id = %s
-            """, (int(container_id), int(host_id)))
+                WHERE host_department_id = %s AND (%s::int IS NULL OR department_id = %s::int)
+            """, (int(host_id), container_id, container_id))
             return {int(r[0]): self.MODE_ACTIVATION for r in cur.fetchall()}
 
+    def _unit_modes(self, cur, host_id, units):
+        """{id сотрудника: id обзвона} — кто на линиях отдела host_id в каком из обзвонов units."""
+        cur.execute("SELECT user_id, department_id FROM dial_list_operator_modes WHERE host_department_id = %s",
+                    (int(host_id),))
+        known = {int(u) for u in units}
+        return {int(r[0]): int(r[1]) for r in cur.fetchall() if int(r[1]) in known}
+
     def line_modes_block(self, department_id):
-        """Блок режима для ответа вкладки «Линии»: отдел линий, отдел «Активации», чья это вкладка (hosted —
-        отдела «Активации»: линии сажают и снимают в удалённом КЦ) и режим каждого. None — режима линий нет."""
+        """Блок режима для ответа вкладки «Линии»: отдел линий, обзвон вкладки (container; у отдела линий — первый),
+        чья это вкладка (hosted — обзвона: линии сажают и снимают в удалённом КЦ), режим каждого (modes: 'activation' —
+        в обзвоне вкладки, у отдела линий — в любом), все обзвоны этих линий (units) и кто в каком (unit_modes, 05.12.2026).
+        None — режима линий нет."""
         context = self.line_mode_context(department_id)
         if not context:
             return None
         host, container = context
+        hosted = int(department_id) == container
         with self.db._get_cursor() as cur:
-            cur.execute("SELECT id, name FROM departments WHERE id = ANY(%s)", ([host, container],))
-            names = {int(r[0]): r[1] or "" for r in cur.fetchall()}
-        return {"host": {"id": host, "name": names.get(host, "")},
+            units = self._host_units(cur, host)
+            cur.execute("SELECT name FROM departments WHERE id = %s", (host,))
+            row = cur.fetchone()
+            unit_modes = self._unit_modes(cur, host, [u for u, _n in units])
+        names = dict(units)
+        if hosted and container not in names:
+            # Обзвон вкладки в архиве — его операторов не показываем, а сама вкладка работает.
+            names[container] = ""
+        modes = {str(uid): self.MODE_ACTIVATION for uid, unit in unit_modes.items() if not hosted or unit == container}
+        return {"host": {"id": host, "name": (row[0] if row else "") or ""},
                 "container": {"id": container, "name": names.get(container, "")},
-                "hosted": int(department_id) == container,
-                "modes": {str(k): v for k, v in self.line_modes(host, container).items()}}
+                "hosted": hosted,
+                "modes": modes,
+                "units": [{"id": unit, "name": name} for unit, name in units],
+                "unit_modes": {str(uid): unit for uid, unit in unit_modes.items()}}
 
     def clear_operator_mode(self, user_id):
         """Снять режим оператора (посадка на линию, снятие с неё). Пока у него звонок или не поставлен итог
@@ -3354,12 +3634,14 @@ class DialListService:
         """, (sorted({str(r[1]) for r in rows}),))
         return released
 
-    def set_line_modes(self, department_id, mode, user_ids=None, all_lines=False, changed_by=None):
-        """Переключить режим операторам линий (вкладка «Линии» удалённого КЦ или «Активации»): mode 'activation' —
-        работать в обзвоне «Активации», 'host' — в обзвоне своей линии. user_ids — кому; all_lines — всем, кто сидит
-        на линиях. Занятого звонком или итогом не переключаем (skipped с причиной). Выданные ему строки прежнего
-        обзвона, по которым звонок не идёт, возвращаются в общий список. Возвращает {mode, changed, skipped,
-        released_rows, line_modes}."""
+    def set_line_modes(self, department_id, mode, user_ids=None, all_lines=False, changed_by=None, unit_id=None):
+        """Переключить режим операторам линий (вкладка «Линии» удалённого КЦ или обзвона): mode 'activation' — работать
+        в обзвоне unit_id (из вкладки обзвона — в нём, у отдела линий с одним обзвоном — в нём), 'host' — в обзвоне своей
+        линии. user_ids — кому; all_lines — всем, кто сидит на линиях (из вкладки обзвона «все в обзвон» — только тем, кто
+        на своей линии: операторов другого обзвона не забираем; «все на линию» — только операторам этого обзвона).
+        Занятого звонком или итогом не переключаем (skipped с причиной). Выданные ему строки прежнего обзвона, по
+        которым звонок не идёт, возвращаются в общий список. Возвращает {mode, unit_id, changed, skipped, released_rows,
+        line_modes}."""
         mode = str(mode or "").strip().lower()
         if mode == PROFILE_REMOTE_CC:
             mode = self.MODE_HOST
@@ -3367,9 +3649,26 @@ class DialListService:
             raise DialListError("mode: activation или host")
         context = self.line_mode_context(department_id)
         if not context:
-            raise DialListError("У отдела нет режима линий: подключите «Активацию водителей» на линиях удалённого КЦ",
+            raise DialListError("У отдела нет режима линий: заведите обзвон раздела «Обзвон СЗоК» на линиях удалённого КЦ",
                                 409)
         host, container = context
+        hosted = int(department_id) == container
+        with self.db._get_cursor() as cur:
+            units = dict(self._host_units(cur, host))
+            current = self._unit_modes(cur, host, list(units))
+        target = None
+        if mode == self.MODE_ACTIVATION:
+            if unit_id is not None:
+                try:
+                    target = int(unit_id)
+                except (TypeError, ValueError):
+                    raise DialListError("unit_id: число")
+            elif hosted or len(units) == 1:
+                target = container
+            else:
+                raise DialListError("Выберите обзвон, в который переключить линии")
+            if target not in units:
+                raise DialListError("Такого обзвона на этих линиях нет", 404)
         operators = {int(u["id"]): u for u in self.department_users(host) if u.get("sip_number")}
         if all_lines:
             wanted = list(operators)
@@ -3386,34 +3685,37 @@ class DialListService:
                     wanted.append(uid)
             if not wanted:
                 raise DialListError("Укажите, кому переключить режим")
-        current = self.line_modes(host, container)
-        to_activation = mode == self.MODE_ACTIVATION
         changed, skipped, released = [], [], 0
         for uid in wanted:
-            if (uid in current) == to_activation:
+            now = current.get(uid)
+            if target is not None:
+                if now == target or (all_lines and hosted and now is not None):
+                    continue
+            elif now is None or (hosted and now != container):
                 continue
             with self.db._get_cursor() as cur:
                 self._lock_operator(cur, uid)
                 if self._operator_busy(cur, uid):
                     skipped.append({"user_id": uid, "name": operators[uid].get("name") or "", "reason": self.MODE_BUSY})
                     continue
-                if to_activation:
+                if target is not None:
                     cur.execute("""
                         INSERT INTO dial_list_operator_modes (user_id, department_id, host_department_id, set_by, set_at)
                         VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
                         ON CONFLICT (user_id) DO UPDATE SET department_id = EXCLUDED.department_id,
                             host_department_id = EXCLUDED.host_department_id, set_by = EXCLUDED.set_by,
                             set_at = EXCLUDED.set_at
-                    """, (uid, container, host, changed_by))
+                    """, (uid, target, host, changed_by))
                 else:
                     cur.execute("DELETE FROM dial_list_operator_modes WHERE user_id = %s", (uid,))
-                released += self._release_operator_rows(cur, uid, host if to_activation else container)
+                # Водители прежнего обзвона (своей линии или другого обзвона), по которым звонок не идёт, — в общий список.
+                released += self._release_operator_rows(cur, uid, now if now is not None else host)
             changed.append(uid)
         if changed or skipped:
-            log.info("dial_list: режим линий отдела %s → %s: переключено %d (%s), занятых пропущено %d, строк вернули "
-                     "в общий список %d, руководитель %s", host, mode, len(changed),
-                     ", ".join(str(u) for u in changed), len(skipped), released, changed_by)
-        return {"mode": mode, "changed": len(changed), "skipped": skipped, "released_rows": released,
+            log.info("dial_list: режим линий отдела %s → %s%s: переключено %d (%s), занятых пропущено %d, строк вернули "
+                     "в общий список %d, руководитель %s", host, mode, f" (обзвон {target})" if target else "",
+                     len(changed), ", ".join(str(u) for u in changed), len(skipped), released, changed_by)
+        return {"mode": mode, "unit_id": target, "changed": len(changed), "skipped": skipped, "released_rows": released,
                 "line_modes": self.line_modes_block(department_id)}
 
     # ------------------------------------------------------------ «Сбросить список» (04.12.2026)
@@ -3512,7 +3814,8 @@ class DialListService:
                        caller_id_for_employee, updated_at, binotel_company, active_period,
                        profile, auto_dial, call_interval_sec, wrapup_sec, retry_schedule_min,
                        callback_own_minutes, followup_after_min, wa_license_id, wa_templates,
-                       repeat_share_pct, trips_goal, host_department_id, outcome_groups
+                       repeat_share_pct, trips_goal, host_department_id, outcome_groups,
+                       check_kind, target_provider
                 FROM dial_list_department_settings WHERE department_id = %s
             """, (int(department_id),))
             row = cur.fetchone()
@@ -3562,6 +3865,9 @@ class DialListService:
         settings["host_department_id"] = int(host) if host is not None else None
         # Вкладки итогов (27.11.2026): [{key, name, required}] по порядку; [] — справочник один.
         settings["outcome_groups"] = clean_outcome_groups(row[20] if row and len(row) > 20 else None)
+        # Проверка обзвона (05.12.2026, activation.CheckSpec): что считается целью водителя — у профиля activation.
+        settings["check_kind"] = activation.clean_check_kind(row[21] if row and len(row) > 21 else None)
+        settings["target_provider"] = activation.clean_target_provider(row[22] if row and len(row) > 22 else None)
         return settings
 
     def save_department_settings(self, department_id, payload, changed_by=None):
@@ -3643,6 +3949,25 @@ class DialListService:
         # Цель «Активации водителей»: сколько поездок — «добрал». Ключа нет — как было.
         trips_goal = _int("trips_goal", current.get("trips_goal", activation.TRIPS_GOAL_DEFAULT),
                           activation.TRIPS_GOAL_MIN, activation.TRIPS_GOAL_MAX)
+        # Проверка обзвона (05.12.2026, activation.CheckSpec): вид и целевой провайдер — только у профиля activation и
+        # только пока в обзвоне нет водителей: у загруженных они поменяли бы смысл «цели» (кто добрал, кому успешка).
+        # Ключа нет — как было.
+        check_kind = current.get("check_kind") or activation.CHECK_TRIPS
+        target_provider = current.get("target_provider") or activation.TARGET_PROVIDER_DEFAULT
+        wanted_kind = check_kind
+        if payload.get("check_kind") is not None:
+            wanted_kind = str(payload["check_kind"]).strip().lower()
+            if wanted_kind not in activation.CHECK_KINDS:
+                raise DialListError("Проверка обзвона: trips (поездки) или provider (провайдер ЭДО)")
+        wanted_target = target_provider
+        if payload.get("target_provider") is not None:
+            wanted_target = activation.clean_target_provider(payload["target_provider"])
+        if (wanted_kind, wanted_target.lower()) != (check_kind, target_provider.lower()):
+            if profile != PROFILE_ACTIVATION:
+                raise DialListError("Проверку выбирают только у обзвонов раздела «Обзвон СЗоК»")
+            if self._unit_has_leads(department_id):
+                raise DialListError("Проверку обзвона меняют, пока в нём нет водителей: заведите новый обзвон", 409)
+        check_kind, target_provider = wanted_kind, wanted_target
         # wa_license_id: null — WhatsApp выключен; ключа нет — как было.
         wa_license_id = current.get("wa_license_id")
         if "wa_license_id" in payload:
@@ -3661,10 +3986,11 @@ class DialListService:
                     department_id, enabled, portion_size, max_attempts, retry_after_hours,
                     caller_id_for_employee, binotel_company, active_period, updated_by, updated_at,
                     profile, auto_dial, call_interval_sec, wrapup_sec, retry_schedule_min,
-                    callback_own_minutes, followup_after_min, wa_license_id, repeat_share_pct, trips_goal)
+                    callback_own_minutes, followup_after_min, wa_license_id, repeat_share_pct, trips_goal,
+                    check_kind, target_provider)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s,
                         (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
-                        %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
+                        %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (department_id) DO UPDATE SET
                     enabled = EXCLUDED.enabled,
                     portion_size = EXCLUDED.portion_size,
@@ -3684,17 +4010,20 @@ class DialListService:
                     followup_after_min = EXCLUDED.followup_after_min,
                     wa_license_id = EXCLUDED.wa_license_id,
                     repeat_share_pct = EXCLUDED.repeat_share_pct,
-                    trips_goal = EXCLUDED.trips_goal
+                    trips_goal = EXCLUDED.trips_goal,
+                    check_kind = EXCLUDED.check_kind,
+                    target_provider = EXCLUDED.target_provider
             """, (int(department_id), enabled, portion_size, max_attempts, retry_after_hours,
                   caller_id, company, active_period, changed_by,
                   profile, auto_dial, call_interval_sec, wrapup_sec, json.dumps(retry_schedule),
-                  callback_own_minutes, followup_after_min, wa_license_id, repeat_share, trips_goal))
+                  callback_own_minutes, followup_after_min, wa_license_id, repeat_share, trips_goal,
+                  check_kind, target_provider))
             # Цель «Активации» снижена (разбор 27.11): у кого по последней проверке CRM поездок уже не меньше новой
             # цели — проверка «давно»: проверка перед пачкой и перед звонком спросит CRM сразу и закроет добравших
             # обычным путём (момент — последний заказ, успешка — по правилу), фоновый прогон — следом. Иначе они
             # оставались в обзвоне до часового перепроса, и им звонили с «Добрал 34 поездки» в строке. Число из
             # файла (проверки не было) и так спросится первым.
-            goal_lowered = (profile == PROFILE_ACTIVATION
+            goal_lowered = (profile == PROFILE_ACTIVATION and check_kind == activation.CHECK_TRIPS
                             and trips_goal < activation.clean_goal(current.get("trips_goal")))
             if goal_lowered:
                 cur.execute("""
@@ -4095,8 +4424,8 @@ class DialListService:
             trip_checked_at = CASE WHEN {changed} THEN NULL ELSE l.trip_checked_at END,
             trip_error = CASE WHEN {changed} THEN '' ELSE l.trip_error END,
             sapar_at = CASE WHEN NOT {changed} AND l.sapar_at IS NULL AND l.edm_source IN ('', 'file')
-                                 AND l.edm_provider <> '' AND lower(l.edm_provider) <> '{sapar}'
-                                 AND lower(v.provider) = '{sapar}'
+                                 AND l.edm_provider <> '' AND lower(l.edm_provider) <> lower(v.target)
+                                 AND lower(v.provider) = lower(v.target)
                             THEN v.now ELSE l.sapar_at END,
             edm_provider = CASE WHEN {changed} THEN v.provider
                                 WHEN l.edm_source IN ('', 'file') AND v.provider <> '' THEN v.provider
@@ -4111,9 +4440,9 @@ class DialListService:
             account_registered_at = CASE WHEN {changed} THEN v.registered
                                          ELSE COALESCE(v.registered, l.account_registered_at) END,
             fleet_park_id = CASE WHEN l.driver_id <> v.driver_id THEN '' ELSE l.fleet_park_id END
-        FROM (VALUES %s) AS v(department_id, period, phone, driver_id, park, trips, provider, registered, now)
+        FROM (VALUES %s) AS v(department_id, period, phone, driver_id, park, trips, provider, registered, now, target)
         WHERE l.department_id = v.department_id AND l.period = v.period AND l.phone_norm = v.phone
-    """.replace("{changed}", _ACTIVATION_DRIVER_CHANGED_SQL).replace("{sapar}", activation.SAPAR.lower())
+    """.replace("{changed}", _ACTIVATION_DRIVER_CHANGED_SQL)
 
     def import_leads(self, department_id, uploaded_by, file_name, rows, period=None, require_iin=True,
                      keep_iin=False, extras=None):
@@ -4227,11 +4556,14 @@ class DialListService:
             if extras and (values or attach):
                 now = _utcnow()
                 loaded = {v[1] for v in values} | {a[0] for a in attach}
+                # Переход провайдера по файлу — к целевому провайдеру обзвона (05.12.2026; до обзвонов — Sapar).
+                target = self.department_settings(department_id).get("target_provider") or activation.SAPAR
                 execute_values(cur, self._ACTIVATION_EXTRAS_SQL, [
                     (department_id, period, phone, x["driver_id"], x.get("park_name") or "", x.get("trips_total"),
-                     x.get("edm_provider") or "", x.get("registered_at"), now)
+                     x.get("edm_provider") or "", x.get("registered_at"), now, target)
                     for phone, x in extras.items() if phone in loaded and x.get("driver_id")],
-                    template="(%s::integer, %s::date, %s, %s, %s, %s::integer, %s, %s::timestamptz, %s::timestamptz)",
+                    template="(%s::integer, %s::date, %s, %s, %s, %s::integer, %s, %s::timestamptz, %s::timestamptz, "
+                             "%s)",
                     page_size=1000)
             cur.execute("""
                 UPDATE dial_list_lead_batches
@@ -4473,12 +4805,16 @@ class DialListService:
                        COUNT(*) FILTER (WHERE driver_id = '')
                 FROM dial_list_leads
                 WHERE department_id = %s AND period = %s
-            """, (activation.SAPAR, int(department_id), period))
+            """, (activation.clean_target_provider(settings.get("target_provider")), int(department_id), period))
             r = cur.fetchone() or (0,) * 10
         check = self.activation_checker.state()
         last = check.get("last_run") or {}
+        spec = activation.check_spec(settings)
         return {
             "profile": PROFILE_ACTIVATION,
+            # Проверка обзвона (05.12.2026): on_sapar — у целевого провайдера обзвона сейчас (до обзвонов — Sapar).
+            "check_kind": spec.kind,
+            "target_provider": spec.target,
             "trips_goal": settings.get("trips_goal", activation.TRIPS_GOAL_DEFAULT),
             "reached": int(r[0] or 0),
             "reached_at_upload": int(r[1] or 0),
@@ -5490,7 +5826,7 @@ class DialListService:
         ORDER BY page.rn
     """
 
-    def _journal_row(self, r, max_attempts, tez=False, goal=None):
+    def _journal_row(self, r, max_attempts, tez=False, goal=None, check=None):
         """Строка журнала. tez — отдел на движке автообзвона (этапы со сроками); goal — цель по поездкам отдела
         «Активации водителей» (тогда в строке блок activation); None — отдел другого профиля."""
         stage = r[29]
@@ -5561,21 +5897,26 @@ class DialListService:
         if goal is not None:
             # «Активация водителей» (26.11.2026): цель — поездки (signed_at), вторая цель — провайдер Sapar.
             # TEZ APP у отдела нет — его метки не нужны.
-            row["stage_label"] = ACTIVATION_LEAD_STAGES.get(stage, row["stage_label"])
+            row["stage_label"] = activation_stages(check).get(stage, row["stage_label"])
             row.pop("trip", None)
             row["profile_url"] = activation.fleet_url(r[58], r[66])
             row["activation"] = self._activation_block(r[58], goal, r[64], r[57], r[65], r[43], r[66], r[67],
                                                        r[68], r[69], r[70], r[71], r[72], r[73], r[74], r[75],
-                                                       r[76])
+                                                       r[76], check=check)
         return row
 
     @staticmethod
     def _activation_block(driver_id, goal, trips_total, trips_checked_at, trips_error, reached_at, park_id,
                           park_name, provider, provider_source, provider_checked_at, provider_error, sapar_at,
-                          sapar_attempt_id, sapar_operator_id, sapar_operator_name, sapar_resolved_at):
+                          sapar_attempt_id, sapar_operator_id, sapar_operator_name, sapar_resolved_at, check=None):
         """Водитель «Активации водителей» для журнала и карточки руководителя: поездки, провайдер ЭДО, парк и
         успешка за Sapar. ID водителя и ссылка в кабинет Fleet — руководителю (телефону — нет)."""
+        check = check if check is not None else activation.CheckSpec(activation.CHECK_TRIPS, goal)
         return {
+            # Проверка обзвона (05.12.2026): что у этого обзвона цель и какой провайдер целевой.
+            "check_kind": check.kind,
+            "target_provider": check.target,
+            "on_target": activation.is_target_provider(provider, check.target),
             "driver_id": driver_id or "",
             "trips_goal": int(goal),
             "trips_total": int(trips_total) if trips_total is not None else None,
@@ -5687,6 +6028,7 @@ class DialListService:
         # «Активация водителей» (26.11.2026) — те же этапы движка автообзвона, цель — добрал поездки.
         tez = is_autodial(settings)
         goal = settings.get("trips_goal") if is_activation(settings) else None
+        check = activation.check_spec(settings) if goal is not None else None
         stages = TEZ_LEAD_STAGES if tez else LEAD_STAGES
         stage = str(stage or "").strip()
         if stage:
@@ -5729,7 +6071,7 @@ class DialListService:
             summary = (rows[0][-1] if rows else None) or []
             page = [r for r in rows if r[0] is not None]
             total = int(page[0][self._JOURNAL_COLUMN_COUNT]) if page else 0
-            items = [self._journal_row(r, settings["max_attempts"], tez=tez, goal=goal) for r in page]
+            items = [self._journal_row(r, settings["max_attempts"], tez=tez, goal=goal, check=check) for r in page]
             by_stage = {k: 0 for k in stages}
             outcome_counts = {}
             # (итог, тип) → водители; тип None — итог без типа («Без типа»).
@@ -5804,13 +6146,14 @@ class DialListService:
         sql = self._JOURNAL_SQL.format(scope="l.id = %(lead_id)s", filters="TRUE", order="created_at")
         tez = is_autodial(settings)
         goal = settings.get("trips_goal") if is_activation(settings) else None
+        check = activation.check_spec(settings) if goal is not None else None
         groups = settings.get("outcome_groups") or []
         with self.db._get_cursor() as cur:
             cur.execute(sql, params)
             row = cur.fetchone()
             if not row:
                 raise DialListError("Водитель не найден в журнале", 404)
-            lead = self._journal_row(row, settings["max_attempts"], tez=tez, goal=goal)
+            lead = self._journal_row(row, settings["max_attempts"], tez=tez, goal=goal, check=check)
             # r[32:36] — автообзвон Тез (15.10.2026): срок итога, автоцикл, статус телефона,
             # просрочка постобработки.
             cur.execute("""
@@ -6674,7 +7017,12 @@ class DialListService:
         В транзакции вызывающего — той, что читает и сами вкладки или счётчики."""
         host = ctx.get("mode_host_department_id")
         if host is not None:
-            return [int(host)]
+            # В обзвоне (05.12.2026: обзвонов на линиях может быть несколько) — линия и остальные обзвоны этих линий.
+            cur.execute("""
+                SELECT department_id FROM dial_list_department_settings
+                WHERE host_department_id = %s AND profile = %s AND department_id <> %s
+            """, (int(host), PROFILE_ACTIVATION, int(ctx["department_id"])))
+            return sorted([int(host)] + [int(r[0]) for r in cur.fetchall()])
         cur.execute("""
             SELECT department_id FROM dial_list_department_settings
             WHERE host_department_id = %s AND profile = %s
@@ -6802,7 +7150,7 @@ class DialListService:
         return None if is_autodial(settings) else settings.get("_period")
 
     def _portion_items(self, cur, portion_id, today=None, tez=False, with_phone=False, period=None, goal=None,
-                       driver_id_in_label=True):
+                       driver_id_in_label=True, check=None):
         # Новые колонки — только в конец (строки читаются по номерам): r[18] — почему плечо
         # последней попытки положил сам телефон, r[19:22] — _LAST_COMMENT_COLUMNS, r[22] — текст
         # отказа АТС у последней попытки (наружу — только его вид, last_error_kind); у Тез —
@@ -6876,7 +7224,8 @@ class DialListService:
                 # ID водителя — отдельным полем, старому телефону ещё и в конце строки (driver_id_in_label).
                 items[-1]["driver"] = activation.driver_block(r[34], goal, r[35], r[36], r[37], city=r[31] or "",
                                                               park=(r[38] if len(r) > 38 else "") or "",
-                                                              driver_id=r[30], id_in_label=driver_id_in_label)
+                                                              driver_id=r[30], id_in_label=driver_id_in_label,
+                                                              check=check)
         # Дополнительные номера водителей (#469, п. 5) — туда же, где виден основной.
         if with_phone:
             self._attach_extra_phones(cur, items)
@@ -6912,7 +7261,7 @@ class DialListService:
                                    city=city, registered_at=registered_at, account_checked_at=account_checked_at),
         }
 
-    def _tez_lead_fields(self, cur, lead_id, operator_id, goal=None, driver_id_in_label=True):
+    def _tez_lead_fields(self, cur, lead_id, operator_id, goal=None, driver_id_in_label=True, check=None):
         """То же для одного водителя (идущий звонок), в транзакции вызывающего. goal — цель «Активации водителей»:
         строка водителя — поездки и провайдер; driver_id_in_label — ID водителя ещё и в конце строки (старый
         телефон, phone_shows_driver_id)."""
@@ -6930,7 +7279,7 @@ class DialListService:
         if goal is not None:
             block["driver"] = activation.driver_block(r[11], goal, r[12], r[13], r[14], city=r[8] or "",
                                                       park=(r[15] if len(r) > 15 else "") or "",
-                                                      driver_id=r[7], id_in_label=driver_id_in_label)
+                                                      driver_id=r[7], id_in_label=driver_id_in_label, check=check)
         return block
 
     def _active_attempt(self, cur, user_id, include_ended=False):
@@ -7014,6 +7363,8 @@ class DialListService:
         # телефону не уходит (goal — её цель по поездкам, для строки водителя).
         tez = is_autodial(settings)
         goal = settings.get("trips_goal") if is_activation(settings) else None
+        # Проверка обзвона (05.12.2026): строка водителя — поездки или провайдер, как у обзвона.
+        check = activation.check_spec(settings) if goal is not None else None
         direct = dials_direct(tez, phone_version, qr_granted) if goal is None else False
         # ID водителя «Активации»: телефон 3.22.67+ показывает его сам (driver.driver_id), старому — в конце строки.
         id_in_label = not phone_shows_driver_id(phone_version)
@@ -7024,7 +7375,7 @@ class DialListService:
             portion = self._last_portion(cur, user_id, ctx["department_id"])
             base = self._dial_base(settings)
             items = (self._portion_items(cur, portion["id"], today, tez=tez, with_phone=direct and tez,
-                                         period=base, goal=goal, driver_id_in_label=id_in_label)
+                                         period=base, goal=goal, driver_id_in_label=id_in_label, check=check)
                      if portion else [])
             if portion and base and not items:
                 # Пачка целиком из прошлой базы месяца (_dial_base) — на экране её нет: оператор
@@ -7037,7 +7388,7 @@ class DialListService:
                 # Автообзвон Тез: что известно о водителе звонка и зачем звоним по сроку.
                 if tez and active.get("lead_id"):
                     active.update(self._tez_lead_fields(cur, active["lead_id"], user_id, goal=goal,
-                                                        driver_id_in_label=id_in_label))
+                                                        driver_id_in_label=id_in_label, check=check))
                     if direct:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
                         self._attach_extra_phones(cur, [active])
@@ -10097,6 +10448,9 @@ class DialListService:
                                                                  settings.get("outcome_groups") or []))
                     data["profile"] = PROFILE_ACTIVATION
                     data["trips_goal"] = settings.get("trips_goal", activation.TRIPS_GOAL_DEFAULT)
+                    # Проверка обзвона (05.12.2026): подписи дашборда — поездки или провайдер ЭДО.
+                    data["check_kind"] = settings.get("check_kind") or activation.CHECK_TRIPS
+                    data["target_provider"] = settings.get("target_provider") or activation.SAPAR
             data.update({"department_id": department_id, "period": period.isoformat(),
                          "period_label": period_label(period), "active_period": settings["period"],
                          "is_active_period": period == settings["_period"]})
@@ -10576,7 +10930,8 @@ class DialListService:
                 stream, written = activation_export.build_calls_workbook(
                     activation_export.iter_calls(cur, department_id, day_from, day_to, settings["outcome_groups"]),
                     groups=settings["outcome_groups"], department=department, day_from=day_from, day_to=day_to,
-                    generated_by=generated_by, text_warning_patch=text_warning_patch)
+                    generated_by=generated_by, text_warning_patch=text_warning_patch,
+                    check=activation.check_spec(settings))
             return (stream, written) if written else (None, 0)
         group_ids = group_names = None
         if groups is not None:
@@ -10620,7 +10975,7 @@ class DialListService:
         stream, written = activation_export.build_base_workbook(
             (activation_export.driver_from_raw(raw, extras.get(str(raw["id"])), groups) for raw in raws),
             groups=groups, department=department, period=period, goal=settings["trips_goal"],
-            generated_by=generated_by, text_warning_patch=text_warning_patch)
+            generated_by=generated_by, text_warning_patch=text_warning_patch, check=activation.check_spec(settings))
         return (stream, written, period) if written else (None, 0, period)
 
     # Звонки из телефона по людям и дням — для «Звонков» «Учёта часов» (HOURS_CALLS_DEPARTMENT_CODES).
@@ -11854,23 +12209,32 @@ class DialListService:
         if what not in ("", "trips", "provider"):
             raise DialListError("what: trips, provider или пусто")
         with self.db._get_cursor() as cur:
-            cur.execute("SELECT driver_id, signed_at FROM dial_list_leads WHERE id = %s", (str(lead_id),))
+            cur.execute("""
+                SELECT l.driver_id, l.signed_at, s.check_kind FROM dial_list_leads l
+                LEFT JOIN dial_list_department_settings s ON s.department_id = l.department_id
+                WHERE l.id = %s
+            """, (str(lead_id),))
             row = cur.fetchone()
         if not row:
             raise DialListError("Водитель не найден в журнале", 404)
         if not row[0]:
             raise DialListError("У водителя нет ID водителя — поездки и провайдера не проверить. Загрузите его "
                                 "заново в файле с колонкой «ID водителя»", 409)
+        # Проверка обзвона (05.12.2026): у «поездок» спрашиваем поездки, у «провайдера» — провайдера.
+        kind = activation.clean_check_kind(row[2] if len(row) > 2 else None)
+        if what == "provider" and kind == activation.CHECK_TRIPS:
+            raise DialListError("У этого обзвона проверка — поездки: провайдера он не спрашивает", 409)
+        if what == "trips" and kind == activation.CHECK_PROVIDER:
+            raise DialListError("У этого обзвона проверка — провайдер ЭДО: поездки он не спрашивает", 409)
         if row[1] is None:
             checker = self.activation_checker
             if not checker.configured():
                 raise DialListError("Проверка поездок не настроена на сервере (CRM)", 503)
-            if what == "provider" and not checker.fleet_configured():
+            if kind == activation.CHECK_PROVIDER and not checker.fleet_configured():
                 raise DialListError("Кабинет Fleet не подключён: сессию кладут в разделе «Провайдер ЭДО»", 503)
             summary = checker.check_now([str(lead_id)], budget_sec=ACTIVATION_MANAGER_BUDGET_SEC,
-                                        trips_fresh_minutes=0 if what in ("", "trips") else None,
-                                        provider_fresh_hours=(0 if what in ("", "provider")
-                                                              and checker.fleet_configured() else None),
+                                        trips_fresh_minutes=0 if kind == activation.CHECK_TRIPS else None,
+                                        provider_fresh_hours=0 if kind == activation.CHECK_PROVIDER else None,
                                         per_driver=True)
             stopped = summary.get("stopped") or ""
             if summary.get("reached"):

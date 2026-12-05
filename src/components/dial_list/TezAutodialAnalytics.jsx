@@ -96,7 +96,33 @@ export const activationWords = (goal) => ({
     offersHelp: 'Сколько раз оператор отметил оффер в окне итога, сколько из этих водителей пообещали начать ездить и сколько добрали поездки.',
 });
 
-const wordsOf = (data) => (data?.profile === 'activation' ? activationWords(data?.trips_goal ?? 50) : TEZ_WORDS);
+/* Обзвон «провайдер» (05.12.2026): цель — водитель перешёл на провайдера ЭДО target (кабинет Fleet). */
+export const providerWords = (target = 'Sapar') => ({
+    goalTitle: 'Провайдер ЭДО',
+    goal: `Перешли на ${target}`,
+    goalShort: 'Перешли',
+    successRow: 'Перешли после разговора — успешки',
+    selfRow: 'Перешли сами, без разговора',
+    uploadRow: `Уже на ${target} при первой проверке`,
+    promisedRow: 'Обещали перейти и не перешли',
+    agreementHelp: 'Водители с итогом с датой — когда обещали перейти.',
+    successHint: `Успешка — водитель перешёл на ${target} (карточка Fleet) после разговора с оператором не короче 10 секунд; засчитывается тому, кто говорил с ним последним до перехода. Перешёл без такого разговора или был у ${target} уже при первой проверке — успешки нет.`,
+    byDayHint: `Звонки, разговоры и согласия — по дню звонка; перешли на ${target} — по дню, когда это увидела проверка. Всё — по водителям базы выбранного месяца.`,
+    remainingHelp: `Ещё в обзвоне: новые и те, кому уже звонили, — пока не перешли на ${target}.`,
+    processed: 'Обзвон закончен',
+    processedHelp: `Водители, по которым обзвон закончен: перешли на ${target}, дозвонились без перезвона, кончились попытки или руководитель исключил.`,
+    offersHelp: `Сколько раз оператор отметил оффер в окне итога, сколько из этих водителей пообещали перейти и сколько перешли на ${target}.`,
+});
+
+const wordsOf = (data) => {
+    if (data?.profile !== 'activation') return TEZ_WORDS;
+    if (data?.check_kind === 'provider') return providerWords(data?.target_provider || 'Sapar');
+    return activationWords(data?.trips_goal ?? 50);
+};
+/* Успешки за Sapar отдельной целью были у «Активации» до обзвонов (до 05.12.2026): карточку и столбец показываем,
+   только если в месяце они есть. */
+const hasSaparHistory = (data) => Boolean(Number(data?.sapar?.switched) || Number(data?.sapar?.successes)
+    || Object.values(data?.sapar_by_operator || {}).some((n) => Number(n) > 0));
 
 const Notice = ({ children }) => (
     <div className="flex items-start gap-2 rounded-xl bg-amber-50 px-3.5 py-2.5 text-[12.5px] text-amber-800 ring-1 ring-amber-100">
@@ -359,6 +385,7 @@ const GroupOutcomesCard = ({ group }) => {
 export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
     const words = wordsOf(data);
     const activation = data?.profile === 'activation';
+    const saparShown = activation && data?.check_kind !== 'provider' && hasSaparHistory(data);
     const saparByOperator = data?.sapar_by_operator || {};
     const t = data?.totals || {};
     const rates = data?.rates || {};
@@ -421,7 +448,7 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
                 <OutcomesCard items={byOutcome} onOpen={onOpenJournal} />
             </div>
 
-            {activation && data?.sapar && <SaparCard sapar={data.sapar} />}
+            {saparShown && data?.sapar && <SaparCard sapar={data.sapar} />}
 
             {activation && Array.isArray(data?.outcome_groups) && data.outcome_groups.length > 0 && (
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 [&>*]:min-w-0">
@@ -448,7 +475,7 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
                         <Th right>Согласия</Th>
                         <Th right>Перезвоны</Th>
                         <Th right>{words.goalShort}</Th>
-                        {activation && <Th right>Sapar</Th>}
+                        {saparShown && <Th right>Sapar</Th>}
                         <Th right>Конверсия</Th>
                         <Th right>Просрочки</Th>
                         <Th right>Постобработка</Th>
@@ -469,7 +496,7 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
                         <Td right>{num(o.agreements)}</Td>
                         <Td right>{num(o.callbacks)}</Td>
                         <Td right><span className="font-semibold text-slate-900">{num(o.successes)}</span></Td>
-                        {activation && <Td right>{num(saparByOperator[String(o.operator_id)] || 0)}</Td>}
+                        {saparShown && <Td right>{num(saparByOperator[String(o.operator_id)] || 0)}</Td>}
                         <Td right>
                             {o.talked ? <Bar done={o.successes} total={o.talked} tone="emerald" /> : <span className="text-slate-400">—</span>}
                         </Td>
@@ -626,7 +653,7 @@ const TezAutodialAnalytics = ({
             )}
 
             {dial && data && !ready && !loading && (
-                <Notice>Сервер ещё не считает аналитику {activationSection ? 'активации водителей' : 'автообзвона Тез'} — показатели появятся после его обновления.</Notice>
+                <Notice>Сервер ещё не считает аналитику {activationSection ? 'этого обзвона' : 'автообзвона Тез'} — показатели появятся после его обновления.</Notice>
             )}
 
             {dial && ready && (

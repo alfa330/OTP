@@ -769,6 +769,47 @@ DDL = [
         END IF;
     END $$
     """,
+    # Обзвоны (владелец 05.12.2026: «должна быть возможность создавать новые обзвоны и выбрать цель без создания нового
+    # отдела вообще… легко туда подключать операторов»; «быстро создавать новые обзвоны с изменением деталей проверки»).
+    # Обзвон — «отдел» раздела без строки в departments: его id стоит в department_id всех таблиц раздела, как у отдела,
+    # и движок (база, выдачи, итоги, журнал, режим линий, проверки) работает с ним без правок (campaigns.py). Реестр:
+    #   id                  id обзвона: у новых — из dial_list_campaign_ids (с 1 000 000, мимо id отделов); у обзвона,
+    #                       который был отделом («Активация» СЗоВ), — id того отдела: данные остаются, где были
+    #   owner_department_id чей обзвон: по нему зона руководителя
+    #   name                название в переключателе раздела
+    #   archived_at         архивный обзвон в переключателе не показывается; данные остаются
+    # Проверка обзвона — в его настройках:
+    #   check_kind          'trips' — добрал trips_goal поездок (CRM); 'provider' — перешёл на target_provider (Fleet)
+    #   target_provider     целевой провайдер ЭДО обзвона 'provider' — как его пишет Fleet; по умолчанию Sapar
+    # Внешних ключей на departments у таблиц, куда пишет обзвон, больше нет (снимаются один раз; на готовой схеме guard
+    # их не трогает): строки в departments у обзвона нет. Ключи линий (dial_list_line_members) и отчётов удалённого КЦ —
+    # всегда отделов — остаются. FK реестра на departments нет намеренно, как у dial_list_operator_modes.
+    "CREATE SEQUENCE IF NOT EXISTS dial_list_campaign_ids START WITH 1000000",
+    """
+    CREATE TABLE IF NOT EXISTS dial_list_campaigns (
+        id INTEGER PRIMARY KEY,
+        owner_department_id INTEGER NOT NULL,
+        name VARCHAR(120) NOT NULL,
+        created_by INTEGER,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        archived_at TIMESTAMP WITH TIME ZONE
+    )
+    """,
+    "ALTER TABLE dial_list_department_settings ADD COLUMN IF NOT EXISTS check_kind VARCHAR(16) NOT NULL DEFAULT 'trips'",
+    "ALTER TABLE dial_list_department_settings ADD COLUMN IF NOT EXISTS target_provider VARCHAR(64) NOT NULL DEFAULT 'Sapar'",
+    *[f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_department_id_fkey" for table in (
+        "dial_list_department_settings", "dial_list_lead_batches", "dial_list_leads", "dial_list_outcomes",
+        "dial_list_scripts", "dial_list_script_questions", "dial_list_portions", "dial_list_lead_events",
+        "dial_list_outcome_subtypes", "dial_list_offers", "dial_list_wa_messages", "dial_list_routed_calls",
+        "dial_list_wa_media")],
+    # «Активация» СЗоВ (отдел на линиях удалённого КЦ, 26.11.2026) — первый обзвон; название — как в разделе.
+    """
+    INSERT INTO dial_list_campaigns (id, owner_department_id, name)
+    SELECT s.department_id, s.department_id, 'Активация'
+    FROM dial_list_department_settings s
+    WHERE s.profile = 'activation' AND s.host_department_id IS NOT NULL
+    ON CONFLICT (id) DO NOTHING
+    """,
     # Один лид — максимум в одной ОТКРЫТОЙ выдаче: два оператора не должны
     # звонить одному водителю одновременно.
     """

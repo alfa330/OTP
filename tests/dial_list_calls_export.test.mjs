@@ -15,8 +15,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    ACTIVATION_CALLS_TITLE, EXPORT_MAX_DAYS, baseExportFileName, baseExportQuery, exportFileName, exportPresets, isoDay,
-    maxDaysLabel, rangeDays,
+    ACTIVATION_CALLS_TITLE, EXPORT_MAX_DAYS, activationCallsTitle, baseExportFileName, baseExportQuery, exportFileName,
+    exportPresets, isoDay, maxDaysLabel, rangeDays,
 } from '../src/components/dial_list/callsExport.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').split('\r\n').join('\n');
@@ -92,7 +92,7 @@ test('кнопка — в шапке раздела и ходит в ручку 
     // (30.11.2026, своя книга и своё имя файла); «Воронка ОП Tez» кнопки не получает (там успешка — другая).
     const header = view.slice(view.indexOf('{/* Шапка */}'), view.indexOf('<IosSegmented'));
     assert.match(header, /\{selected && \(!tez \|\| activation\) && \(\s*<DialListCallsExport[\s\S]*?departmentId=\{selected\.department_id\}/);
-    assert.match(header, /fileTitle=\{activation \? ACTIVATION_CALLS_TITLE : undefined\}/);
+    assert.match(header, /fileTitle=\{activation \? activationCallsTitle\(selected\.department_name\) : undefined\}/);
     assert.equal((view.match(/<DialListCallsExport\b/g) || []).length, 1);
     const button = read('../src/components/dial_list/DialListCallsExport.jsx');
     assert.match(button, /\/api\/dial_list\/departments\/\$\{departmentId\}\/calls\/export\?/);
@@ -118,6 +118,12 @@ test('«Активация»: имена файлов и запрос месяц
     assert.equal(baseExportFileName('2026-11-01'), 'Активация — водители базы Ноябрь 2026.xlsx');
     assert.equal(baseExportFileName('2026-01'), 'Активация — водители базы Январь 2026.xlsx');
     assert.equal(baseExportFileName(''), 'Активация — водители базы.xlsx');
+    // «Обзвон СЗоК» (05.12.2026): имя начинается с названия обзвона; запрещённые в именах файлов знаки — пробелом.
+    assert.equal(exportFileName('2026-12-01', '2026-12-05', activationCallsTitle('Провайдер')),
+        'Провайдер — детализация звонков 01.12.2026 — 05.12.2026.xlsx');
+    assert.equal(activationCallsTitle('  '), ACTIVATION_CALLS_TITLE);
+    assert.equal(baseExportFileName('2026-12', 'Провайдер'), 'Провайдер — водители базы Декабрь 2026.xlsx');
+    assert.equal(baseExportFileName('2026-12', 'Sapar / Payda: «тест»?'), 'Sapar Payda «тест» — водители базы Декабрь 2026.xlsx');
     assert.equal(baseExportQuery('2026-11-01'), '?period=2026-11');
     assert.equal(baseExportQuery('2026-11'), '?period=2026-11');
     assert.equal(baseExportQuery(''), '');
@@ -135,7 +141,10 @@ test('«Активация»: кнопка базы — во вкладке «Б
     const button = read('../src/components/dial_list/DialListBaseExport.jsx');
     assert.match(button, /\/api\/dial_list\/departments\/\$\{departmentId\}\/leads\/export\$\{baseExportQuery\(period\)\}/);
     assert.match(button, /const EMPTY_CODE = 'DIAL_LIST_BASE_EXPORT_EMPTY';/);
-    assert.match(button, /link\.download = baseExportFileName\(period\);/);
+    assert.match(button, /link\.download = baseExportFileName\(period, name\);/);
+    assert.match(panel, /period=\{shownPeriod\}\s*name=\{campaignName\}/);
+    assert.match(read('../src/components/dial_list/DialListView.jsx'),
+        /<DialListLeadsPanel[\s\S]*?campaignName=\{activation \? selected\.department_name : ''\}/);
     assert.match(button, /'Выгрузить в Excel'/);
     const server = read('../dial_list/routes.py');
     assert.match(server, /"code": "DIAL_LIST_BASE_EXPORT_EMPTY"/);

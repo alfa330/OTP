@@ -256,12 +256,13 @@ const initials = (name) => {
     return parts.length ? parts.slice(0, 2).map((p) => p[0].toUpperCase()).join('') : '•';
 };
 
-/** Кому засчитано «добрал поездки» («Активация водителей»): оператор / «добрал сам» / ждём конца звонка. */
-const activationSuccessText = (sign) => {
+/** Кому засчитана цель обзвона «Обзвона СЗоК»: оператор / «добрал (перешёл) сам» / ждём конца звонка. block — блок
+    activation строки: у обзвона «провайдер» (05.12.2026) цель — переход на провайдера ЭДО. */
+const activationSuccessText = (sign, block = null) => {
     if (!sign) return '';
     if (sign.success) return `успешка · ${sign.success.operator?.name || 'оператор'}`;
     if (!sign.resolved) return 'ждём конца звонка';
-    return 'добрал сам, без разговора';
+    return block?.check_kind === 'provider' ? 'перешёл сам, без разговора' : 'добрал сам, без разговора';
 };
 
 /** Что стоит за этапом строки — одна короткая фраза под ним. tez — автообзвон Тез (и «Активация водителей»:
@@ -295,7 +296,7 @@ const stageDetail = (lead, tez = false, activation = false) => {
         case 'sign_wait':
             return 'водитель подписал, ждём Яндекс';
         case 'signed':
-            if (activation) return activationSuccessText(lead.sign);
+            if (activation) return activationSuccessText(lead.sign, lead.activation);
             return tez ? tezSuccessText(lead.sign) : successText(lead.sign);
         default:
             return '';
@@ -315,9 +316,10 @@ const successText = (sign) => {
 const detailWithSign = (lead, tez = false, activation = false) => {
     const detail = stageDetail(lead, tez, activation);
     if (activation) {
-        // «Активация водителей»: поездки (пока не добрал — это и есть этап) и провайдер ЭДО.
+        // Обзвон «Обзвона СЗоК» (05.12.2026): его проверка — поездки (пока не добрал — это и есть этап) или провайдер ЭДО.
         const block = lead.activation;
-        return [detail, lead.stage !== 'signed' ? tripsLabel(block) : '', providerLabel(block)].filter(Boolean).join(' · ');
+        if (block?.check_kind === 'provider') return [detail, providerLabel(block)].filter(Boolean).join(' · ');
+        return [detail, lead.stage !== 'signed' ? tripsLabel(block) : ''].filter(Boolean).join(' · ');
     }
     if (tez) return [detail, lead.stage !== 'signed' ? tripLabel(lead.trip) : ''].filter(Boolean).join(' · ');
     // У подписавшего и у ждущего Яндекс состояние документов уже названо этапом —
@@ -1117,6 +1119,9 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
     const block = lead.activation || {};
     const sign = lead.sign || {};
     const reached = lead.stage === 'signed';
+    // Проверка обзвона (05.12.2026): у «поездок» — поездки, у «провайдера» — провайдер ЭДО; другая не спрашивается.
+    const byProvider = block.check_kind === 'provider';
+    const target = block.target_provider || 'Sapar';
     const progress = tripsProgress(block);
     const left = tripsLeft(block);
     const tripsSub = [
@@ -1129,17 +1134,19 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
     return (
         <section className="space-y-1.5">
             <div className="flex items-center gap-1.5">
-                <span className={iosGroupLabel}>Поездки и ЭДО</span>
-                <IosHint text={`Поездки — завершённые поездки водителя за всё время, по CRM: сервер спрашивает раз в час и перед звонком. Добрал ${block.trips_goal ?? 50} — уходит из обзвона, успешка оператору, который последним поговорил с ним не меньше 10 секунд до этого. Провайдер ЭДО — из карточки водителя в кабинете Fleet: после разговора, раз в сутки и перед звонком, если ему больше 6 часов. Перешёл на Sapar — отдельная успешка, водитель остаётся в обзвоне, пока не доберёт поездки. «Обновить» спрашивает сразу.`} />
+                <span className={iosGroupLabel}>{byProvider ? 'Провайдер ЭДО' : 'Поездки'}</span>
+                <IosHint text={byProvider
+                    ? `Провайдер ЭДО — из карточки водителя в кабинете Fleet: после разговора, раз в сутки и перед звонком, если ему больше 6 часов. Перешёл на ${target} — уходит из обзвона, успешка оператору, который последним поговорил с ним не меньше 10 секунд до перехода. «Обновить» спрашивает сразу.`
+                    : `Поездки — завершённые поездки водителя за всё время, по CRM: сервер спрашивает раз в час и перед звонком. Добрал ${block.trips_goal ?? 50} — уходит из обзвона, успешка оператору, который последним поговорил с ним не меньше 10 секунд до этого. «Обновить» спрашивает сразу.`} />
             </div>
             <div className={`${iosCard} overflow-hidden`}>
                 <div className="ml-4 divide-y divide-slate-100">
                     {reached ? (
-                        <InfoRow label="Успешка" sub={block.reached_at ? `добрал ${fmtWhen(block.reached_at)}` : ''}>
+                        <InfoRow label="Успешка" sub={block.reached_at ? `${byProvider ? 'перешёл' : 'добрал'} ${fmtWhen(block.reached_at)}` : ''}>
                             {sign.success ? sign.success.operator?.name || 'Оператор'
-                                : <span className="text-slate-500">{activationSuccessText(sign)}</span>}
+                                : <span className="text-slate-500">{activationSuccessText(sign, block)}</span>}
                         </InfoRow>
-                    ) : (
+                    ) : !byProvider && (
                         <div className="py-2.5 pr-4">
                             <div className="flex items-start justify-between gap-4">
                                 <div className="shrink-0 text-[13.5px] text-slate-500">Поездки</div>
@@ -1163,6 +1170,7 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
                             )}
                         </div>
                     )}
+                    {byProvider && (
                     <div className="py-2.5 pr-4">
                         <div className="flex items-start justify-between gap-4">
                             <div className="shrink-0 text-[13.5px] text-slate-500">Провайдер ЭДО</div>
@@ -1175,7 +1183,7 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
                                 {block.provider_error && <div className="text-[12px] text-rose-600">{block.provider_error}</div>}
                             </div>
                         </div>
-                        {canCheck && !block.on_sapar && (
+                        {canCheck && !reached && !(block.on_target ?? block.on_sapar) && (
                             <div className="mt-1.5 text-right">
                                 <RefreshLink onClick={() => onCheck('provider')} busy={checking === 'provider'} disabled={Boolean(checking)}>
                                     Обновить провайдера
@@ -1183,6 +1191,7 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
                             </div>
                         )}
                     </div>
+                    )}
                     {sapar && <InfoRow label="Sapar" sub={block.sapar?.at ? fmtWhen(block.sapar.at) : ''}>{sapar}</InfoRow>}
                     {block.park_name && <InfoRow label="Диспетчерская">{block.park_name}</InfoRow>}
                     {block.driver_id && (

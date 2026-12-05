@@ -183,19 +183,22 @@ class ActivationChecker:
           AND l.period = COALESCE(s.active_period, %(current)s)
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL
 
+    # Проверка обзвона (05.12.2026, activation.CheckSpec): поездки спрашиваем только у обзвонов «поездки», провайдера —
+    # только у обзвонов «провайдер» (у «Активации» на телефоне — поездки, у «Провайдера» — провайдер).
     _TRIPS_DUE_SQL = """
         SELECT l.id, l.driver_id, l.account_registered_at
         FROM dial_list_leads l
         JOIN dial_list_department_settings s ON s.department_id = l.department_id
         WHERE """ + _BASE_WHERE_SQL + """
+          AND s.check_kind = '""" + activation.CHECK_TRIPS + """'
           AND (l.trip_checked_at IS NULL OR l.trip_checked_at < %(due_before)s)
         ORDER BY l.trip_checked_at ASC NULLS FIRST, l.created_at ASC
         LIMIT %(limit)s
     """
 
     # Очередь провайдера: 0 — говорили после последней проверки (не раньше PROVIDER_AFTER_TALK_MIN назад),
-    # 1 — карточкой ещё не проверяли (известно только из файла), 2 — проверяли давно. Кто уже на Sapar — мимо;
-    # не узнали по самому водителю (нет в CRM, нет в парке) — не чаще раза в сутки.
+    # 1 — карточкой ещё не проверяли (известно только из файла), 2 — проверяли давно. Кто уже у целевого провайдера
+    # обзвона — мимо; не узнали по самому водителю (нет в CRM, нет в парке) — не чаще раза в сутки.
     _PROVIDER_DUE_SQL = """
         SELECT l.id, l.driver_id, l.fleet_park_id, p.prio
         FROM dial_list_leads l
@@ -214,8 +217,9 @@ class ActivationChecker:
             WHEN l.edm_checked_at IS NULL OR l.edm_checked_at < %(recheck_before)s THEN 2
             END AS prio) p
         WHERE """ + _BASE_WHERE_SQL + """
+          AND s.check_kind = '""" + activation.CHECK_PROVIDER + """'
           AND p.prio IS NOT NULL
-          AND lower(l.edm_provider) <> lower(%(sapar)s)
+          AND lower(l.edm_provider) <> lower(s.target_provider)
           AND NOT (l.edm_error <> '' AND l.edm_checked_at IS NOT NULL AND l.edm_checked_at > %(error_before)s)
         ORDER BY p.prio, l.edm_checked_at ASC NULLS FIRST, l.created_at ASC
         LIMIT %(limit)s
@@ -312,7 +316,9 @@ class ActivationChecker:
         if left > 0 and not summary["stopped"]:
             self._run_providers(now, summary, time.monotonic(), left)
         summary["successes"] = self._resolve_pending(now)
-        summary["sapar_successes"] = self.resolve_sapar_successes(now)
+        # Отдельной успешки «перевёл на Sapar» больше нет (владелец 05.12.2026: у «Активации» — «только поездки», Sapar
+        # засчитывает обзвон «Провайдер» своей целью). Прежние решения в базе остаются как были.
+        summary["sapar_successes"] = 0
         summary["elapsed_sec"] = round(time.monotonic() - started, 1)
         if summary["trips_checked"] or summary["provider_checked"] or summary["stopped"]:
             log.info("dial_list: проверка активации (%s): поездки %d (добрали %d, ошибок %d), провайдер %d (на Sapar "
@@ -389,30 +395,41 @@ class ActivationChecker:
             cur.execute(self._PROVIDER_DUE_SQL, params)
             due = cur.fetchall()
         errors_in_row = 0
-        for lead_id, driver_id, park_id, _prio in due:
-            if time.monotonic() - started > budget_sec:
-                summary["provider_stopped"] = "budget"
-                return
-            result = self._provider_one(str(lead_id), str(driver_id), park_id or "", now)
-            if result == "fleet_down":
-                summary["provider_errors"] += 1
-                summary["provider_stopped"] = "fleet_unavailable"
-                return
-            if result == "error":
-                summary["provider_errors"] += 1
-                errors_in_row += 1
-                if errors_in_row >= PROVIDER_MAX_ERRORS_IN_ROW:
-                    summary["provider_stopped"] = "errors"
+        reached = []
+        try:
+            for lead_id, driver_id, park_id, _prio in due:
+                if time.monotonic() - started > budget_sec:
+                    summary["provider_stopped"] = "budget"
                     return
-                continue
-            errors_in_row = 0
-            summary["provider_checked"] += 1
-            if result == "sapar":
-                summary["sapar"] += 1
+                result = self._provider_one(str(lead_id), str(driver_id), park_id or "", now)
+                if result == "fleet_down":
+                    summary["provider_errors"] += 1
+                    summary["provider_stopped"] = "fleet_unavailable"
+                    return
+                if result == "error":
+                    summary["provider_errors"] += 1
+                    errors_in_row += 1
+                    if errors_in_row >= PROVIDER_MAX_ERRORS_IN_ROW:
+                        summary["provider_stopped"] = "errors"
+                        return
+                    continue
+                errors_in_row = 0
+                summary["provider_checked"] += 1
+                if result in ("sapar", "reached"):
+                    summary["sapar"] += 1
+                if result == "reached":
+                    reached.append(str(lead_id))
+        finally:
+            # Обзвон «провайдер» (05.12.2026): дошедшие до цели — из выданных списков, как добравшие поездки; успешки
+            # решит _resolve_pending в конце прогона.
+            if reached:
+                summary["reached"] += len(reached)
+                summary["closed_rows"] += self._outcomes().close_signed_rows(reached)
 
     def _provider_one(self, lead_id, driver_id, park_id, now, crm_timeout=None):
         """Провайдер одного водителя: парк (из CRM, если его нет) и карточка Fleet. Пишет итог в лид.
-        Возвращает 'sapar' (перешёл на Sapar этой проверкой), 'ok', 'error' (по водителю) или 'fleet_down'."""
+        Возвращает 'reached' (водитель обзвона «провайдер» достиг цели этой проверкой), 'sapar' (перешёл к целевому
+        провайдеру этой проверкой), 'ok', 'error' (по водителю) или 'fleet_down'."""
         if not park_id:
             try:
                 info = self.crm.driver(driver_id, timeout=crm_timeout)
@@ -439,14 +456,17 @@ class ActivationChecker:
             # В этом парке водителя нет — ушёл в другой: парк спросим у CRM заново в следующий раз.
             self._write_provider_error(lead_id, "В парке водителя нет — парк уточним заново", now, drop_park=True)
             return "error"
-        switched = self._write_provider(lead_id, name, now)
-        return "sapar" if switched else "ok"
+        switched, reached = self._write_provider(lead_id, name, now)
+        return "reached" if reached else "sapar" if switched else "ok"
 
     # ------------------------------------------------------------ проверка «сейчас»
+    # Хвост строки — проверка обзвона водителя (05.12.2026): что у него спрашивать — поездки или провайдера.
     _NOW_SQL = """
         SELECT l.id, l.driver_id, l.account_registered_at, l.trip_checked_at, l.trip_error,
-               l.fleet_park_id, l.edm_source, l.edm_checked_at, l.edm_provider
+               l.fleet_park_id, l.edm_source, l.edm_checked_at, l.edm_provider,
+               COALESCE(s.check_kind, '""" + activation.CHECK_TRIPS + """'), s.target_provider
         FROM dial_list_leads l
+        LEFT JOIN dial_list_department_settings s ON s.department_id = l.department_id
         WHERE l.id = ANY(%s::uuid[]) AND l.driver_id <> '' AND l.signed_at IS NULL
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """
     """
@@ -475,12 +495,17 @@ class ActivationChecker:
             cur.execute(self._NOW_SQL, (ids,))
             rows = cur.fetchall()
         trip_rows, provider_rows = [], []
-        for (lead_id, driver_id, registered_at, trip_checked_at, trip_error, park_id, edm_source, edm_checked_at,
-             edm_provider) in rows:
-            if trips_fresh_minutes is not None and _is_due(trip_checked_at, trip_error, now,
-                                                           timedelta(minutes=trips_fresh_minutes)):
+        for row in rows:
+            (lead_id, driver_id, registered_at, trip_checked_at, trip_error, park_id, edm_source, edm_checked_at,
+             edm_provider) = row[:9]
+            kind = activation.clean_check_kind(row[9] if len(row) > 9 else None)
+            target = activation.clean_target_provider(row[10] if len(row) > 10 else None)
+            # Обзвон «поездки» — только поездки, «провайдер» — только провайдер (05.12.2026).
+            if (kind == activation.CHECK_TRIPS and trips_fresh_minutes is not None
+                    and _is_due(trip_checked_at, trip_error, now, timedelta(minutes=trips_fresh_minutes))):
                 trip_rows.append((str(lead_id), str(driver_id), registered_at))
-            if (provider_fresh_hours is not None and not activation.is_sapar(edm_provider)
+            if (kind == activation.CHECK_PROVIDER and provider_fresh_hours is not None
+                    and not activation.is_target_provider(edm_provider, target)
                     and (edm_source not in (activation.EDM_FROM_CARD, activation.EDM_NONE)
                          or _is_due(edm_checked_at, "", now, timedelta(hours=provider_fresh_hours)))):
                 provider_rows.append((str(lead_id), str(driver_id), park_id or ""))
@@ -547,14 +572,15 @@ class ActivationChecker:
                         summary["stopped"] = summary["stopped"] or "fleet_unavailable"
                     continue
                 summary["checked"] += 1
-                if outcome == "sapar":
+                if outcome in ("sapar", "reached"):
                     summary["sapar"].append(lead_id)
+                if outcome == "reached":
+                    # Обзвон «провайдер»: цель — как у добравших поездки (строку звонка закроет вызывающий).
+                    summary["reached"].append(lead_id)
         if summary["stopped"] in ("budget", "unavailable"):
             self._now_backoff_until = time.monotonic() + NOW_BACKOFF_SEC
         if summary["reached"]:
             summary["successes"] = self._outcomes().resolve_successes(now, lead_ids=summary["reached"])
-        if summary["sapar"]:
-            summary["sapar_successes"] = self.resolve_sapar_successes(now, lead_ids=summary["sapar"])
         summary["elapsed_sec"] = round(time.monotonic() - started, 1)
         return summary
 
@@ -601,22 +627,26 @@ class ActivationChecker:
         if not values:
             return []
         with self.db._get_cursor() as cur:
-            rows = execute_values(cur, """
-                UPDATE dial_list_leads l
-                SET trips_total = v.trips,
-                    trip_checked_at = v.now,
-                    trip_error = '',
-                    signed_at = CASE WHEN v.trips >= s.trips_goal THEN v.last_order END,
-                    signed_detected_at = CASE WHEN v.trips >= s.trips_goal THEN v.now END,
-                    sign_status = CASE WHEN v.trips >= s.trips_goal THEN '""" + activation.GOAL_STATUS + """'
-                                       ELSE l.sign_status END,
-                    updated_at = CASE WHEN v.trips >= s.trips_goal THEN CURRENT_TIMESTAMP ELSE l.updated_at END
-                FROM (VALUES %s) AS v(id, trips, last_order, now), dial_list_department_settings s
-                WHERE l.id = v.id AND s.department_id = l.department_id AND l.signed_at IS NULL
-                RETURNING l.id, l.signed_at IS NOT NULL
-            """, values, template="(%s::uuid, %s::integer, %s::timestamptz, %s::timestamptz)",
-                page_size=WRITE_CHUNK, fetch=True)
+            rows = execute_values(cur, self._WRITE_TRIPS_SQL, values,
+                                  template="(%s::uuid, %s::integer, %s::timestamptz, %s::timestamptz)",
+                                  page_size=WRITE_CHUNK, fetch=True)
         return [str(r[0]) for r in (rows or []) if r[1]]
+
+    # Цель — только у обзвона «поездки» (05.12.2026): у «провайдера» поездки — справка, водитель не уходит.
+    _WRITE_TRIPS_SQL = """
+        UPDATE dial_list_leads l
+        SET trips_total = v.trips,
+            trip_checked_at = v.now,
+            trip_error = '',
+            signed_at = CASE WHEN {reached} THEN v.last_order END,
+            signed_detected_at = CASE WHEN {reached} THEN v.now END,
+            sign_status = CASE WHEN {reached} THEN '{goal_status}' ELSE l.sign_status END,
+            updated_at = CASE WHEN {reached} THEN CURRENT_TIMESTAMP ELSE l.updated_at END
+        FROM (VALUES %s) AS v(id, trips, last_order, now), dial_list_department_settings s
+        WHERE l.id = v.id AND s.department_id = l.department_id AND l.signed_at IS NULL
+        RETURNING l.id, l.signed_at IS NOT NULL
+    """.replace("{reached}", "(s.check_kind = '" + activation.CHECK_TRIPS + "' AND v.trips >= s.trips_goal)").replace(
+        "{goal_status}", activation.GOAL_STATUS)
 
     def _write_trip_error(self, lead_ids, error):
         """Сбой CRM по водителям: ошибку — в лиды, время проверки не двигаем (снова «пора»)."""
@@ -639,26 +669,41 @@ class ActivationChecker:
             """, (info.get("park_id") or "", info.get("park_id") or "", _moment(info.get("created_date")),
                   str(lead_id)))
 
+    # Провайдер из карточки → лид. Переход к целевому провайдеру обзвона (раньше был известен другой провайдер или что
+    # его нет) — sapar_at (имя колонки — с тех пор, как целью был только Sapar). У обзвона «провайдер» (05.12.2026)
+    # целевой провайдер — цель: водитель уходит из обзвона (signed_at, sign_status 'provider'). Переход видели — момент
+    # этой проверки, успешка — по правилу цели (последний разговор от 10 с до него); не видели (первая проверка
+    # карточкой застала целевого провайдера) — момент загрузки водителя: разговоров раньше него нет, успешки нет.
+    # Значения SET считаются по прежней строке (до UPDATE). В SQL — {seen}: «был другой провайдер или «нет»».
+    _WRITE_PROVIDER_SQL = """
+        UPDATE dial_list_leads l
+        SET edm_provider = %(name)s, edm_source = %(source)s, edm_checked_at = %(now)s, edm_error = '',
+            sapar_at = CASE WHEN l.sapar_at IS NULL AND {target} AND {seen} THEN %(now)s ELSE l.sapar_at END,
+            signed_at = CASE WHEN {goal} THEN (CASE WHEN {seen} THEN %(now)s ELSE l.created_at END)
+                             ELSE l.signed_at END,
+            signed_detected_at = CASE WHEN {goal} THEN %(now)s ELSE l.signed_detected_at END,
+            sign_status = CASE WHEN {goal} THEN '{goal_status}' ELSE l.sign_status END,
+            updated_at = CASE WHEN {goal} THEN CURRENT_TIMESTAMP ELSE l.updated_at END
+        FROM dial_list_department_settings s
+        WHERE l.id = %(id)s AND s.department_id = l.department_id
+        RETURNING l.sapar_at = %(now)s, l.signed_at IS NOT NULL AND l.sign_status = '{goal_status}'
+                  AND l.signed_detected_at = %(now)s
+    """.replace("{goal}", "(s.check_kind = '" + activation.CHECK_PROVIDER + "' AND l.signed_at IS NULL AND {target})") \
+        .replace("{target}", "lower(%(name)s) = lower(s.target_provider)") \
+        .replace("{seen}", "(l.edm_source = %(none)s OR (l.edm_provider <> '' "
+                           "AND lower(l.edm_provider) <> lower(s.target_provider)))") \
+        .replace("{goal_status}", activation.PROVIDER_GOAL_STATUS)
+
     def _write_provider(self, lead_id, name, now):
-        """Провайдер из карточки → лид. Был известен другой провайдер (или что его нет), а теперь Sapar —
-        sapar_at. Возвращает True, если переход на Sapar увидела эта запись."""
+        """Провайдер из карточки → лид (_WRITE_PROVIDER_SQL). Возвращает (переход к целевому провайдеру увидела эта
+        запись, водитель обзвона «провайдер» достиг цели этой записью)."""
         name = activation.clean_provider(name)
         source = activation.EDM_FROM_CARD if name else activation.EDM_NONE
         with self.db._get_cursor() as cur:
-            cur.execute("""
-                UPDATE dial_list_leads l
-                SET edm_provider = %(name)s, edm_source = %(source)s, edm_checked_at = %(now)s, edm_error = '',
-                    sapar_at = CASE
-                        WHEN l.sapar_at IS NULL AND lower(%(name)s) = lower(%(sapar)s)
-                             AND (l.edm_source = %(none)s
-                                  OR (l.edm_provider <> '' AND lower(l.edm_provider) <> lower(%(sapar)s)))
-                        THEN %(now)s ELSE l.sapar_at END
-                WHERE l.id = %(id)s
-                RETURNING l.sapar_at = %(now)s
-            """, {"name": name, "source": source, "now": now, "sapar": activation.SAPAR, "none": activation.EDM_NONE,
-                  "id": str(lead_id)})
+            cur.execute(self._WRITE_PROVIDER_SQL, {"name": name, "source": source, "now": now,
+                                                   "none": activation.EDM_NONE, "id": str(lead_id)})
             row = cur.fetchone()
-        return bool(row and row[0])
+        return bool(row and row[0]), bool(row and row[1])
 
     def _write_provider_error(self, lead_id, error, now, advance=True, drop_park=False):
         """Провайдера не узнали. advance — по водителю (нет в CRM, нет в парке): ошибка и отметка времени — в лид,

@@ -69,8 +69,13 @@ export const exportFileName = (from, to, title = 'Детализация зво�
 };
 
 /* «Активация водителей» (владелец 30.11.2026: «нету выгрузки в excel» — «обе»): детализация звонков своей книгой и
-   водители базы месяца. Двойники имён — activation_export.calls_filename и base_filename. */
-export const ACTIVATION_CALLS_TITLE = 'Активация — детализация звонков';
+   водители базы месяца. Двойники имён — activation_export.calls_filename и base_filename.
+   «Обзвон СЗоК» (05.12.2026): имя начинается с названия обзвона — «Провайдер — детализация звонков …»; названия нет —
+   «Активация», как было. Знаки, запрещённые в именах файлов Windows, — пробелом. */
+const exportTitle = (name) => String(name || '').replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim()
+    || 'Активация';
+export const activationCallsTitle = (name) => `${exportTitle(name)} — детализация звонков`;
+export const ACTIVATION_CALLS_TITLE = activationCallsTitle();
 const MONTHS_RU = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь',
     'Ноябрь', 'Декабрь'];
 
@@ -80,9 +85,9 @@ export const baseExportQuery = (period) => {
     return /^\d{4}-\d{2}$/.test(month) ? `?period=${month}` : '';
 };
 
-/** «Активация — водители базы Ноябрь 2026.xlsx» по месяцу базы ('2026-11' или '2026-11-01'). */
-export const baseExportFileName = (period) => {
+/** «Активация — водители базы Ноябрь 2026.xlsx» по месяцу базы ('2026-11' или '2026-11-01'); name — обзвон. */
+export const baseExportFileName = (period, name) => {
     const [y, m] = String(period || '').split('-').map(Number);
     const month = y && m >= 1 && m <= 12 ? ` ${MONTHS_RU[m - 1]} ${y}` : '';
-    return `Активация — водители базы${month}.xlsx`;
+    return `${exportTitle(name)} — водители базы${month}.xlsx`;
 };

@@ -347,7 +347,12 @@ def iter_calls(cursor, department_id, day_from, day_to, group_ids=None, chunk=FE
 
 
 def department_name(cursor, department_id):
-    cursor.execute("SELECT name FROM departments WHERE id = %s", (int(department_id),))
+    """Название отдела — или обзвона «Обзвона СЗоК» (реестр dial_list_campaigns, 05.12.2026: у обзвона строки в
+    departments нет, а у «Активации» СЗоВ название в разделе — её)."""
+    cursor.execute("""
+        SELECT COALESCE((SELECT c.name FROM dial_list_campaigns c WHERE c.id = %s),
+                        (SELECT d.name FROM departments d WHERE d.id = %s))
+    """, (int(department_id), int(department_id)))
     row = cursor.fetchone()
     return (row[0] or "") if row else ""
 

@@ -58793,7 +58793,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     onClick={(e) => handleSidebarViewNavigation(e, 'driver_activation')}
                                                     className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'driver_activation' ? 'bg-blue-700' : ''}`}
                                                 >
-                                                    <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Активация водителей</span>
+                                                    <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Обзвон СЗоК</span>
                                                 </button>
                                             </li>
                                             )}
@@ -59328,7 +59328,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                             onClick={(e) => handleSidebarViewNavigation(e, 'driver_activation')}
                                                             className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'driver_activation' ? 'bg-blue-700' : ''}`}
                                                         >
-                                                            <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Активация водителей</span>
+                                                            <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Обзвон СЗоК</span>
                                                         </button>
                                                     </li>
                                                 </SidebarDeptScope>
@@ -59435,7 +59435,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     onClick={(e) => handleSidebarViewNavigation(e, 'driver_activation')}
                                                     className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'driver_activation' ? 'bg-blue-700' : ''}`}
                                                 >
-                                                    <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Активация водителей</span>
+                                                    <FaIcon className="fas fa-car"></FaIcon> <span className="sidebar-text">Обзвон СЗоК</span>
                                                 </button>
                                             </li>
                                             )}
