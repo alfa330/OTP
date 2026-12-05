@@ -150,7 +150,11 @@ export const activationUploadSummary = (data, periodText = '') => {
     const parts = [`новых ${data?.rows_new ?? 0}`];
     if (data?.rows_duplicate) parts.push(`повторов ${data.rows_duplicate}`);
     if (data?.rows_goal_reached) {
-        parts.push(`уже добрали цель (${data.trips_goal ?? TRIPS_GOAL_DEFAULT}) — не загружены: ${data.rows_goal_reached}`);
+        // Обзвон «провайдер» (05.12.2026): не загружены те, кто уже у целевого провайдера по файлу.
+        const reached = data.check_kind === 'provider'
+            ? `уже на ${String(data.target_provider || '').trim() || 'Sapar'}`
+            : `уже добрали цель (${data.trips_goal ?? TRIPS_GOAL_DEFAULT})`;
+        parts.push(`${reached} — не загружены: ${data.rows_goal_reached}`);
     }
     if (data?.rows_bad_id) {
         const where = rowsText(data.bad_id_rows, data.rows_bad_id);

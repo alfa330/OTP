@@ -3,7 +3,9 @@ import FaIcon from '../common/FaIcon';
 import { iosCard, iosGroupLabel, iosBtnPrimary, iosBtnSecondary, iosBtnGhost, IosBadge, IosHint, IosSegmented } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine } from './linePicker';
-import { MODE_ACTIVATION, MODE_HOST, lineModeOptions, modeCounts, modeResultToast } from './lineModes';
+import {
+    MODE_HOST, allModeOptions, lineModeOptions, lineModeValue, modeCounts, modeCountsText, modeRequest, modeResultToast,
+} from './lineModes';
 
 /*
  * Линии Binotel отдела: какие внутренние номера есть у компании, кто из них
@@ -111,11 +113,17 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         }
     };
 
-    const switchAll = (mode) => {
+    const switchAll = (value) => {
         const modes = data?.line_modes;
-        const name = mode === MODE_ACTIVATION ? 'Активация водителей' : (modes?.host?.name || 'Удаленный КЦ');
-        if (!window.confirm(`Перевести все занятые линии в режим «${name}»? Кто сейчас в разговоре или не поставил итог, останется в прежнем режиме.`)) return;
-        switchMode({ mode, all: true }, 'all');
+        const option = lineModeOptions(modes).find((o) => o.value === value);
+        const name = option?.label || modes?.host?.name || 'Удаленный КЦ';
+        // Во вкладке обзвона «все в обзвон» забирает только тех, кто на своей линии, а «на свои линии» — только его
+        // операторов (обзвоны, 05.12.2026): чужой обзвон отсюда не трогаем.
+        const scope = modes?.hosted
+            ? (value === MODE_HOST ? 'Операторы этого обзвона вернутся на свои линии.' : 'Переключатся те, кто сейчас на своей линии; операторы других обзвонов останутся там.')
+            : 'Переключатся все занятые линии.';
+        if (!window.confirm(`Перевести линии в режим «${name}»? ${scope} Кто сейчас в разговоре или не поставил итог, останется в прежнем режиме.`)) return;
+        switchMode({ ...modeRequest(value), all: true }, 'all');
     };
 
     const release = async (line) => {
@@ -148,7 +156,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
     const hosted = Boolean(lineModes?.hosted);
     const seatEdit = canEdit && !hosted;
     const modeOptions = lineModeOptions(lineModes);
-    const counts = modeCounts(lines);
+    const counts = modeCounts(lines, lineModes);
 
     return (
         <div className="space-y-4">
@@ -169,12 +177,11 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                 <section className="space-y-1.5">
                     <div className="flex items-center gap-1.5 px-1">
                         <span className={iosGroupLabel}>Режим линий</span>
-                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, «Активация водителей» — обзвон новичков до цели по поездкам и перевод на Sapar. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. Кто сейчас в разговоре или не поставил итог, переключается после этого. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
+                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, остальные — обзвоны раздела «Обзвон СЗоК» со своей базой и проверкой. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. Кто сейчас в разговоре или не поставил итог, переключается после этого. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
                     </div>
                     <div className={`${iosCard} flex flex-wrap items-center justify-between gap-3 px-4 py-3`}>
                         <div className="text-[13px] text-slate-600">
-                            В «Активации» — <span className="font-semibold tabular-nums text-slate-900">{counts.activation}</span>
-                            {' '}из <span className="tabular-nums">{counts.taken}</span> занятых линий
+                            <span className="tabular-nums">{modeCountsText(counts, lineModes)}</span>
                             {hosted && (
                                 <div className="text-[12px] text-slate-500">
                                     Это линии отдела «{lineModes.host?.name || 'Удаленный КЦ'}»: сажают на них и снимают в его разделе.
@@ -184,7 +191,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                         {canEdit && counts.taken > 0 && (
                             <div className="flex flex-wrap items-center gap-2">
                                 <span className="text-[12.5px] text-slate-500">Всем:</span>
-                                {modeOptions.map((o) => (
+                                {allModeOptions(lineModes).map((o) => (
                                     <button
                                         key={o.value}
                                         type="button"
@@ -269,18 +276,32 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                                             )}
                                         </div>
                                     </div>
-                                    {lineModes && line.icore_user && (
+                                    {lineModes && line.icore_user && (modeOptions.length <= 3 ? (
                                         <IosSegmented
-                                            value={line.mode || MODE_HOST}
-                                            onChange={(mode) => {
-                                                if (!canEdit || modeBusy !== null || mode === (line.mode || MODE_HOST)) return;
-                                                switchMode({ mode, user_ids: [line.icore_user.id] }, line.internal_number);
+                                            value={lineModeValue(line, lineModes)}
+                                            onChange={(value) => {
+                                                if (!canEdit || modeBusy !== null || value === lineModeValue(line, lineModes)) return;
+                                                switchMode({ ...modeRequest(value), user_ids: [line.icore_user.id] }, line.internal_number);
                                             }}
                                             options={modeOptions}
                                             size="xs"
                                             ariaLabel={`Режим линии ${line.internal_number}`}
                                         />
-                                    )}
+                                    ) : (
+                                        /* Обзвонов много — списком: сегменты не помещаются в строку линии. */
+                                        <CustomSelect
+                                            className="w-48"
+                                            variant="ios"
+                                            value={lineModeValue(line, lineModes)}
+                                            disabled={!canEdit || modeBusy !== null}
+                                            onChange={(value) => {
+                                                if (value === lineModeValue(line, lineModes)) return;
+                                                switchMode({ ...modeRequest(value), user_ids: [line.icore_user.id] }, line.internal_number);
+                                            }}
+                                            options={modeOptions}
+                                            ariaLabel={`Режим линии ${line.internal_number}`}
+                                        />
+                                    ))}
                                     {seatEdit && !isPicking && (
                                         line.icore_user ? (
                                             /* Сотрудника другого отдела снимает тот же, кто вправе его сажать. */

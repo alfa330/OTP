@@ -20,7 +20,8 @@ const failureText = (status, data) => {
     return status ? 'Сервер не собрал файл — попробуйте ещё раз' : 'Нет связи с сервером — попробуйте ещё раз';
 };
 
-const DialListBaseExport = ({ apiBaseUrl, authHeaders, departmentId, period = '' }) => {
+// name — обзвон «Обзвона СЗоК» (05.12.2026): им начинается имя файла («Провайдер — водители базы …»).
+const DialListBaseExport = ({ apiBaseUrl, authHeaders, departmentId, period = '', name = '' }) => {
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState(null); // { kind: 'empty' | 'error', text }
     const mounted = useRef(true);
@@ -47,7 +48,7 @@ const DialListBaseExport = ({ apiBaseUrl, authHeaders, departmentId, period = ''
             const url = URL.createObjectURL(blob);
             const link = document.createElement('a');
             link.href = url;
-            link.download = baseExportFileName(period);
+            link.download = baseExportFileName(period, name);
             document.body.appendChild(link);
             link.click();
             link.remove();

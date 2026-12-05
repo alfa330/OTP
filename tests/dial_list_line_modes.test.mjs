@@ -1,47 +1,89 @@
-// Режим линий (владелец 26.11.2026): переключатель «Удалённый КЦ / Активация» у линий удалённого КЦ —
-// подписи вариантов, счёт линий и текст итога переключения.
+// Режим линий (владелец 26.11.2026): переключатель режима у линий удалённого КЦ — подписи вариантов, значение линии,
+// тело запроса, кнопки «Всем», счёт линий и текст итога переключения. С 05.12.2026 обзвонов на линиях несколько
+// (владелец: «быстро создавать новые обзвоны… легко туда подключать операторов»).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
-    MODE_ACTIVATION, MODE_HOST, lineModeOptions, modeCounts, modeResultToast,
+    MODE_ACTIVATION, MODE_HOST, allModeOptions, lineModeOptions, lineModeValue, lineUnits, modeCounts, modeCountsText,
+    modeRequest, modeResultToast,
 } from '../src/components/dial_list/lineModes.js';
 
-const MODES = { host: { id: 1954, name: 'Удаленный КЦ' }, container: { id: 1, name: 'СЗоВ' }, hosted: false };
+const HOST = { id: 1954, name: 'Удаленный КЦ' };
+const UNITS = [{ id: 1, name: 'Активация' }, { id: 1000000, name: 'Провайдер' }];
+const AT_HOST = { host: HOST, container: { id: 1, name: 'Активация' }, hosted: false, units: UNITS };
+const IN_PROVIDER = { host: HOST, container: { id: 1000000, name: 'Провайдер' }, hosted: true, units: UNITS };
+// Сервер до обзвонов: один обзвон — тот, что в container, units нет.
+const OLD = { host: HOST, container: { id: 1, name: 'СЗоВ' }, hosted: false };
 
-test('варианты: отдел линий по имени и «Активация»', () => {
-    assert.deepEqual(lineModeOptions(MODES), [
+test('варианты: своя линия по имени отдела и каждый обзвон; старый сервер — один обзвон вкладки', () => {
+    assert.deepEqual(lineModeOptions(AT_HOST), [
         { value: MODE_HOST, label: 'Удаленный КЦ' },
-        { value: MODE_ACTIVATION, label: 'Активация' },
+        { value: 'unit:1', label: 'Активация' },
+        { value: 'unit:1000000', label: 'Провайдер' },
     ]);
+    assert.deepEqual(lineModeOptions(OLD).map((o) => o.label), ['Удаленный КЦ', 'СЗоВ']);
     assert.equal(lineModeOptions(null)[0].label, 'Удаленный КЦ');
+    assert.deepEqual(lineUnits(null), []);
 });
 
-test('счёт: только занятые линии, из них в «Активации»', () => {
+test('значение линии и тело запроса', () => {
+    assert.equal(lineModeValue({ mode: 'activation', mode_unit: 1000000 }, AT_HOST), 'unit:1000000');
+    assert.equal(lineModeValue({ mode: 'other', mode_unit: 1 }, IN_PROVIDER), 'unit:1');
+    assert.equal(lineModeValue({ mode: 'host', mode_unit: null }, AT_HOST), MODE_HOST);
+    // Старый сервер: 'activation' — обзвон вкладки.
+    assert.equal(lineModeValue({ mode: 'activation' }, OLD), 'unit:1');
+    assert.deepEqual(modeRequest('unit:1000000'), { mode: MODE_ACTIVATION, unit_id: 1000000 });
+    assert.deepEqual(modeRequest(MODE_HOST), { mode: MODE_HOST });
+    assert.deepEqual(modeRequest(undefined), { mode: MODE_HOST });
+});
+
+test('«Всем»: у отдела линий — все варианты, во вкладке обзвона — свой обзвон и свои линии', () => {
+    assert.equal(allModeOptions(AT_HOST).length, 3);
+    assert.deepEqual(allModeOptions(IN_PROVIDER).map((o) => o.value), [MODE_HOST, 'unit:1000000']);
+});
+
+test('счёт: только занятые линии, по обзвонам', () => {
     const lines = [
-        { internal_number: '901', icore_user: { id: 1 }, mode: MODE_ACTIVATION },
-        { internal_number: '902', icore_user: { id: 2 }, mode: MODE_HOST },
-        { internal_number: '903', icore_user: null, mode: null },
+        { internal_number: '901', icore_user: { id: 1 }, mode: 'activation', mode_unit: 1 },
+        { internal_number: '902', icore_user: { id: 2 }, mode: 'activation', mode_unit: 1000000 },
+        { internal_number: '903', icore_user: { id: 3 }, mode: 'host', mode_unit: null },
+        { internal_number: '904', icore_user: null, mode: null },
     ];
-    assert.deepEqual(modeCounts(lines), { taken: 2, activation: 1 });
-    assert.deepEqual(modeCounts(undefined), { taken: 0, activation: 0 });
+    const counts = modeCounts(lines, AT_HOST);
+    assert.deepEqual(counts, { taken: 3, activation: 2, byUnit: { 1: 1, 1000000: 1 } });
+    assert.equal(modeCountsText(counts, AT_HOST), 'В обзвонах: «Активация» 1 · «Провайдер» 1 — из 3 занятых линий');
+    assert.equal(modeCountsText(counts, IN_PROVIDER), 'В этом обзвоне — 1 из 3 занятых линий');
+    assert.deepEqual(modeCounts(undefined), { taken: 0, activation: 0, byUnit: {} });
 });
 
-test('итог переключения словами', () => {
-    assert.deepEqual(modeResultToast({ mode: MODE_ACTIVATION, changed: 1, skipped: [], released_rows: 0 }, MODES),
-        { text: 'Линия переведена в режим «Активация водителей»', kind: 'success' });
-    assert.deepEqual(modeResultToast({ mode: MODE_HOST, changed: 3, skipped: [], released_rows: 2 }, MODES),
+test('итог переключения словами: куда — по имени обзвона', () => {
+    assert.deepEqual(modeResultToast({ mode: MODE_ACTIVATION, unit_id: 1000000, changed: 1, skipped: [], released_rows: 0 },
+        AT_HOST), { text: 'Линия переведена в режим «Провайдер»', kind: 'success' });
+    assert.deepEqual(modeResultToast({ mode: MODE_HOST, changed: 3, skipped: [], released_rows: 2 }, AT_HOST),
         { text: 'Линий переведено: 3 в режим «Удаленный КЦ». Водителей вернули в общий список: 2', kind: 'success' });
-    const busy = modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [{ user_id: 7, name: 'Айгерим' }] }, MODES);
+    const busy = modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [{ user_id: 7, name: 'Айгерим' }] }, AT_HOST);
     assert.equal(busy.kind, 'error');
     assert.match(busy.text, /^Не переключены \(идёт звонок или не поставлен итог\): Айгерим/);
-    assert.equal(modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [] }, MODES).text, 'Уже в режиме «Удаленный КЦ»');
+    assert.equal(modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [] }, AT_HOST).text, 'Уже в режиме «Удаленный КЦ»');
+    // Старый сервер без unit_id — обзвон вкладки.
+    assert.equal(modeResultToast({ mode: MODE_ACTIVATION, changed: 1, skipped: [] }, OLD).text,
+        'Линия переведена в режим «СЗоВ»');
 });
 
 test('часть переключили, часть пропустили — тост зелёный и называет пропущенных (разбор 27.11)', () => {
     const skipped = ['Айгерим', 'Бекзат', 'Вера', 'Гульназ'].map((name, i) => ({ user_id: i + 1, name }));
-    const toast = modeResultToast({ mode: MODE_ACTIVATION, changed: 2, skipped }, MODES);
+    const toast = modeResultToast({ mode: MODE_ACTIVATION, unit_id: 1, changed: 2, skipped }, AT_HOST);
     assert.equal(toast.kind, 'success');
-    assert.equal(toast.text, 'Линий переведено: 2 в режим «Активация водителей». '
+    assert.equal(toast.text, 'Линий переведено: 2 в режим «Активация». '
         + 'Не переключены (идёт звонок или не поставлен итог): Айгерим, Бекзат, Вера…');
+});
+
+test('проводка: панель линий шлёт тело modeRequest и показывает значение lineModeValue', () => {
+    const panel = readFileSync(new URL('../src/components/dial_list/DialListLinesPanel.jsx', import.meta.url), 'utf8');
+    assert.match(panel, /switchMode\(\{ \.\.\.modeRequest\(value\), user_ids: \[line\.icore_user\.id\] \}, line\.internal_number\)/);
+    assert.match(panel, /switchMode\(\{ \.\.\.modeRequest\(value\), all: true \}, 'all'\)/);
+    assert.match(panel, /value=\{lineModeValue\(line, lineModes\)\}/);
+    assert.match(panel, /allModeOptions\(lineModes\)\.map/);
 });

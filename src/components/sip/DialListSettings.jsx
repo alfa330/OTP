@@ -9,6 +9,9 @@ import { citiesSummary } from '../dial_list/signReport';
 import { REPEAT_SHARE_MAX, repeatShareHint, repeatShareValue } from '../dial_list/repeatShare';
 import DialListBaseExport from '../dial_list/DialListBaseExport';
 import {
+    CHECK_HINT, CHECK_OPTIONS, CHECK_PROVIDER, CHECK_TRIPS, TARGET_PROVIDER_MAX, checkOf, goalTitle, isProviderCheck,
+} from '../dial_list/campaigns';
+import {
     batchProgress, batchRowState, focusErrorText, focusHint, focusStateText, focusWaitingText, goalLabel,
     summaryMatchesScope, toggledFocus, uploadFocusNote, withFocusDraft,
 } from '../dial_list/batchFocus';
@@ -358,7 +361,10 @@ export const TezAutodialRows = ({ form, setForm, canEdit, numberInput, activatio
 /** Панель настроек отдела: режим, порция, повторы, обзваниваемый месяц, номер для линии оператора.
     profile='tez' — вместо режима отдела автообзвон, постобработка, расписание недозвонов,
     перезвоны и дожим (TezAutodialRows выше). */
-export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, settings, periods = [], onSaved, canEdit = true, showToast, profile = PROFILE_REMOTE_CC }) => {
+/* campaign — строка обзвона «Обзвона СЗоК» (05.12.2026): название, проверка, «В архив»; onCampaignArchived — после
+   архива (раздел переключается на другой обзвон). */
+export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, settings, periods = [], onSaved, canEdit = true, showToast, profile = PROFILE_REMOTE_CC,
+    campaign = null, onCampaignArchived }) => {
     // Движок автообзвона — Тез и «Активация водителей» (26.11.2026); у активации ещё «Цель по поездкам».
     const isTez = isAutodialProfile(profile);
     const isActivation = normalizeProfile(profile) === PROFILE_ACTIVATION;
@@ -380,9 +386,17 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
             caller_id_for_employee: settings.caller_id_for_employee || '',
             active_period: settings.active_period || '',
             ...(isTez ? tezSettingsForm(settings) : {}),
-            ...(isActivation ? { trips_goal: String(settings.trips_goal ?? TRIPS_GOAL_DEFAULT) } : {}),
+            ...(isActivation ? {
+                trips_goal: String(settings.trips_goal ?? TRIPS_GOAL_DEFAULT),
+                check_kind: checkOf(settings).kind,
+                target_provider: checkOf(settings).target,
+                campaign_name: campaign?.department_name || '',
+            } : {}),
         });
-    }, [settings, isTez, isActivation]);
+    }, [settings, isTez, isActivation, campaign?.department_name]);
+    const [archiving, setArchiving] = useState(false);
+    // Проверку меняют, пока в обзвоне нет водителей (сервер скажет так же — 409).
+    const checkLocked = Number(campaign?.leads_total || 0) > 0;
 
     const save = async () => {
         if (!form) return;
@@ -397,6 +411,14 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
             const goalProblem = validateTripsGoal(form.trips_goal);
             if (goalProblem) { toast(goalProblem, 'error'); return; }
             tezPayload.trips_goal = Number(String(form.trips_goal).trim());
+            // Проверка обзвона (05.12.2026): вид и целевой провайдер.
+            tezPayload.check_kind = form.check_kind;
+            if (form.check_kind === CHECK_PROVIDER) {
+                const target = String(form.target_provider || '').trim();
+                if (!target) { toast('Укажите провайдера ЭДО, на которого переводим', 'error'); return; }
+                tezPayload.target_provider = target;
+            }
+            if (campaign && !String(form.campaign_name || '').trim()) { toast('Назовите обзвон', 'error'); return; }
             // Доля повторов в пачке (30.11.2026): поле только у «Активации»; пустое — прежнее значение отдела.
             tezPayload.repeat_share_pct = repeatShareValue(form.repeat_share_pct, settings?.repeat_share_pct ?? REPEAT_SHARE_MAX);
         }
@@ -418,12 +440,39 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
                 body: JSON.stringify(payload),
             });
             if (!resp.ok) throw new Error(await readError(resp));
+            const newName = String(form.campaign_name || '').trim().replace(/\s+/g, ' ');
+            if (campaign && isActivation && newName && newName !== campaign.department_name) {
+                const renamed = await fetch(`${apiBaseUrl}/api/dial_list/campaigns/${departmentId}`, {
+                    method: 'PUT', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }),
+                    body: JSON.stringify({ name: newName }),
+                });
+                if (!renamed.ok) throw new Error(await readError(renamed));
+            }
             toast(isTez ? 'Настройки автообзвона сохранены. Телефоны подхватят их при следующем обновлении списка' : 'Настройки обзвона сохранены', 'success');
             onSaved?.();
         } catch (e) {
             toast(e.message || 'Не удалось сохранить', 'error');
         } finally {
             setSaving(false);
+        }
+    };
+
+    const archive = async () => {
+        if (!campaign || archiving) return;
+        if (!window.confirm(`Убрать обзвон «${campaign.department_name || ''}» в архив? Его не будет в разделе и на линиях; база и история звонков останутся. Операторов этого обзвона сначала переключите во вкладке «Линии».`)) return;
+        setArchiving(true);
+        try {
+            const resp = await fetch(`${apiBaseUrl}/api/dial_list/campaigns/${departmentId}`, {
+                method: 'PUT', credentials: 'include', headers: authHeaders({ 'Content-Type': 'application/json' }),
+                body: JSON.stringify({ archived: true }),
+            });
+            if (!resp.ok) throw new Error(await readError(resp));
+            toast(`Обзвон «${campaign.department_name || ''}» в архиве`, 'success');
+            onCampaignArchived?.();
+        } catch (e) {
+            toast(e.message || 'Не удалось убрать обзвон в архив', 'error');
+        } finally {
+            setArchiving(false);
         }
     };
 
@@ -447,15 +496,63 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
         <div className="space-y-4">
             {isActivation && (
                 <section className="space-y-1.5">
-                    <div className={iosGroupLabel}>Цель</div>
+                    <div className={iosGroupLabel}>Обзвон и проверка</div>
                     <div className={`${iosCard} divide-y divide-slate-100`}>
+                        {campaign && (
+                            <Row label="Название" hint="Так обзвон назван в переключателе раздела">
+                                <input
+                                    value={form.campaign_name}
+                                    onChange={(e) => setForm((f) => ({ ...f, campaign_name: e.target.value }))}
+                                    maxLength={120}
+                                    disabled={!canEdit}
+                                    className={`${iosInput} w-56`}
+                                />
+                            </Row>
+                        )}
                         <Row
-                            label="Цель по поездкам"
-                            hint={`Добрал — уходит из обзвона. Сейчас: ${settings?.trips_goal ?? TRIPS_GOAL_DEFAULT}`}
-                            info="Сколько завершённых поездок за всё время должен сделать водитель. Добрал — он уходит из обзвона, а оператору, который последним поговорил с ним не меньше 10 секунд, засчитывается успешка. Водители, у которых в файле уже столько поездок, не загружаются. Если цель поднять, уже добравшие в обзвон не вернутся; если опустить — следующая проверка уберёт тех, кто до неё дотянул."
+                            label="Проверка"
+                            hint={checkLocked ? 'В обзвоне уже есть водители — проверку не меняют: заведите новый обзвон' : 'Что считается целью водителя'}
+                            info={CHECK_HINT}
                         >
-                            {numberInput('trips_goal', TRIPS_GOAL_MIN, TRIPS_GOAL_MAX)}
+                            <IosSegmented
+                                value={form.check_kind}
+                                options={CHECK_OPTIONS.map(({ value, label }) => ({ value, label }))}
+                                onChange={(v) => { if (canEdit && !checkLocked) setForm((f) => ({ ...f, check_kind: v })); }}
+                                size="xs"
+                                ariaLabel="Проверка обзвона"
+                            />
                         </Row>
+                        {form.check_kind === CHECK_TRIPS ? (
+                            <Row
+                                label="Цель по поездкам"
+                                hint={`Добрал — уходит из обзвона. Сейчас: ${settings?.trips_goal ?? TRIPS_GOAL_DEFAULT}`}
+                                info="Сколько завершённых поездок за всё время должен сделать водитель. Добрал — он уходит из обзвона, а оператору, который последним поговорил с ним не меньше 10 секунд, засчитывается успешка. Водители, у которых в файле уже столько поездок, не загружаются. Если цель поднять, уже добравшие в обзвон не вернутся; если опустить — следующая проверка уберёт тех, кто до неё дотянул."
+                            >
+                                {numberInput('trips_goal', TRIPS_GOAL_MIN, TRIPS_GOAL_MAX)}
+                            </Row>
+                        ) : (
+                            <Row
+                                label="Провайдер ЭДО"
+                                hint={checkLocked ? 'В обзвоне уже есть водители — провайдера не меняют' : 'На кого переводим — как в кабинете Fleet'}
+                                info="Перешёл на этого провайдера — водитель уходит из обзвона, а оператору, который последним поговорил с ним не меньше 10 секунд до перехода, засчитывается успешка. Кто уже у этого провайдера по файлу, не загружается."
+                            >
+                                <input
+                                    value={form.target_provider}
+                                    onChange={(e) => setForm((f) => ({ ...f, target_provider: e.target.value }))}
+                                    maxLength={TARGET_PROVIDER_MAX}
+                                    disabled={!canEdit || checkLocked}
+                                    className={`${iosInput} w-40`}
+                                />
+                            </Row>
+                        )}
+                        {campaign && canEdit && (
+                            <Row label="Архив" hint="База и история звонков останутся, в разделе обзвона не будет">
+                                <button type="button" onClick={archive} disabled={archiving} className={iosBtnSecondary}>
+                                    {archiving ? <FaIcon className="fas fa-spinner fa-spin" /> : <FaIcon className="fas fa-box-archive" />}
+                                    В архив
+                                </button>
+                            </Row>
+                        )}
                     </div>
                 </section>
             )}
@@ -571,6 +668,22 @@ const activationLeadTiles = (summary) => {
     const has = (key) => summary && Object.prototype.hasOwnProperty.call(summary, key);
     const dash = (key) => (has(key) ? summary[key] : '—');
     const goal = summary?.trips_goal ?? TRIPS_GOAL_DEFAULT;
+    // Обзвон «провайдер» (05.12.2026): цель — переход на целевого провайдера, поездки не спрашиваются.
+    if (isProviderCheck(summary)) {
+        const { target } = checkOf(summary);
+        return [
+            { label: 'Всего', value: summary?.total ?? 0, tone: 'text-slate-900',
+                info: 'Водители базы выбранного месяца.' },
+            { label: goalTitle(summary), value: dash('reached'), tone: 'text-emerald-600',
+                info: `Проверка карточкой Fleet нашла у водителя провайдера ${target}. Такой водитель уходит из обзвона; успешка — оператору, который последним поговорил с ним не меньше 10 секунд до перехода. Кто был у ${target} уже при первой проверке, — без успешки.` },
+            { label: 'В обзвоне', value: (Number(status.new) || 0) + (Number(status.in_progress) || 0), tone: 'text-slate-900',
+                info: `Ещё не перешли на ${target} и не закрыты: новые и те, кому уже звонили.` },
+            { label: 'Проверено карточкой', value: dash('provider_checked'), tone: 'text-blue-600',
+                info: 'Водители, чей провайдер уже спрошен в кабинете Fleet; у остальных — из файла базы.' },
+            { label: 'Перезвоны и дожим', value: (Number(summary?.callbacks) || 0) + (Number(summary?.followups) || 0),
+                tone: 'text-slate-900', info: 'Водители, которым оператор назначил перезвон или «дожать» (обещали перейти).' },
+        ];
+    }
     return [
         { label: 'Всего', value: summary?.total ?? 0, tone: 'text-slate-900',
             info: 'Водители базы выбранного месяца.' },
@@ -578,10 +691,6 @@ const activationLeadTiles = (summary) => {
             info: `Водители базы, у которых по CRM завершённых поездок уже не меньше цели (${goal}). Такой водитель уходит из обзвона; успешка — оператору, который последним поговорил с ним не меньше 10 секунд до этого.` },
         { label: 'В обзвоне', value: (Number(status.new) || 0) + (Number(status.in_progress) || 0), tone: 'text-slate-900',
             info: 'Ещё не добрали поездки и не закрыты: новые и те, кому уже звонили.' },
-        { label: 'На Sapar сейчас', value: dash('on_sapar'), tone: 'text-blue-600',
-            info: 'Водители базы с провайдером ЭДО Sapar — по последнему, что известно: карточка Fleet или файл базы.' },
-        { label: 'Перевели на Sapar', value: dash('sapar_switched'), tone: 'text-blue-600',
-            info: 'Проверка увидела переход на Sapar у водителя, у которого раньше был другой провайдер или не было никакого. Оператору засчитывается, если его последний разговор с водителем от 10 секунд был до перехода.' },
         { label: 'Перезвоны и дожим', value: (Number(summary?.callbacks) || 0) + (Number(summary?.followups) || 0),
             tone: 'text-slate-900', info: 'Водители, которым оператор назначил перезвон или «дожать» (обещали начать ездить).' },
     ];
@@ -725,7 +834,7 @@ const BatchRow = ({ batch, isTez, goalText = '', mark, paused, busy, onToggle })
     );
 };
 
-export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summary, period = '', onPeriodChange, onChanged, onSummary, canEdit = true, showToast, profile = PROFILE_REMOTE_CC }) => {
+export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summary, period = '', onPeriodChange, onChanged, onSummary, canEdit = true, showToast, profile = PROFILE_REMOTE_CC, campaignName = '' }) => {
     // Движок автообзвона — Тез и «Активация водителей» (26.11.2026): у активации свой файл, плитки и проверки.
     const isTez = isAutodialProfile(profile);
     const isActivation = normalizeProfile(profile) === PROFILE_ACTIVATION;
@@ -908,6 +1017,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                             authHeaders={authHeaders}
                             departmentId={departmentId}
                             period={shownPeriod}
+                            name={campaignName}
                         />
                     )}
                     <CustomSelect
@@ -986,7 +1096,9 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                             <span className="inline-block align-middle">
                                 <IosHint
                                     align="right"
-                                    text={`ID водителя обязателен: по нему сервер узнаёт в CRM поездки водителя, а в кабинете Fleet — его провайдера ЭДО. Читаются все листы файла с такими колонками; водители, у которых в файле уже ${summary?.trips_goal ?? TRIPS_GOAL_DEFAULT} поездок и больше (цель из «Настроек»), не загружаются. ИИН, «Диспетчерская» и «Дата регистрации» необязательны: город берётся из скобок «Диспетчерской». Поездки и провайдер из файла видны, пока сервер их не проверит. Внутри месяца повторные номера и ID не дублируются; в базе другого месяца тот же водитель допускается.`}
+                                    text={isProviderCheck(summary)
+                                        ? `ID водителя обязателен: по нему сервер находит в кабинете Fleet его провайдера ЭДО. Читаются все листы файла с такими колонками; водители, у которых в файле уже провайдер ${checkOf(summary).target}, не загружаются. ИИН, «Диспетчерская» и «Дата регистрации» необязательны: город берётся из скобок «Диспетчерской». Провайдер из файла виден, пока сервер его не проверит. Внутри месяца повторные номера и ID не дублируются; в базе другого месяца тот же водитель допускается.`
+                                        : `ID водителя обязателен: по нему сервер узнаёт в CRM поездки водителя. Читаются все листы файла с такими колонками; водители, у которых в файле уже ${summary?.trips_goal ?? TRIPS_GOAL_DEFAULT} поездок и больше (цель из «Настроек»), не загружаются. ИИН, «Диспетчерская» и «Дата регистрации» необязательны: город берётся из скобок «Диспетчерской». Поездки из файла видны, пока сервер их не проверит. Внутри месяца повторные номера и ID не дублируются; в базе другого месяца тот же водитель допускается.`}
                                 />
                             </span>
                         </div>

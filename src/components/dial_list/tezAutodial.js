@@ -34,7 +34,8 @@ export const PROFILE_ACTIVATION = 'activation';
 
 // Владелец 03.11.2026: раздел переименован, когда в него переехали успешки ОП из «Учёта часов».
 export const TEZ_SECTION_TITLE = 'Воронка ОП Tez';
-export const ACTIVATION_SECTION_TITLE = 'Активация водителей';
+// Владелец 05.12.2026: «а сам раздел переименовать на Обзвон СЗоК» — в нём обзвоны с разными проверками.
+export const ACTIVATION_SECTION_TITLE = 'Обзвон СЗоК';
 
 const KNOWN_PROFILES = [PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILE_ACTIVATION];
 

@@ -240,6 +240,32 @@ class DriverRowTests(unittest.TestCase):
         self.assertIn('Ноябрь 2026', text)
         self.assertIn('Цель по поездкам', text)
 
+    def test_provider_campaign_titles_name_the_switch_not_trips(self):
+        """Обзвон «провайдер» (05.12.2026): главная успешка — переход на целевого провайдера; у «поездок» — как было."""
+        from dial_list import activation as A
+        check = A.CheckSpec('provider', 50, 'Sapar')
+        drivers = [AE.driver_from_raw(raw(), EXTRAS, GROUPS)]
+        stream, _ = AE.build_base_workbook(iter(drivers), groups=GROUPS, department='Провайдер', period=date(2026, 12, 1),
+                                           goal=50, check=check)
+        head, _rows_ = _rows(stream, 'Водители')
+        self.assertIn('Перешёл на Sapar', head)
+        self.assertIn('Успешка за переход на Sapar', head)
+        self.assertNotIn('Успешка за поездки', head)
+        self.assertNotIn('Добрал цель', head)
+        _head, ctx = _rows(stream, 'Контекст')
+        text = ' '.join(str(v) for r in ctx for v in r.values() if v is not None)
+        self.assertIn('Провайдер ЭДО · Sapar', text)
+        self.assertNotIn('Цель по поездкам', text)
+        calls_stream, _ = AE.build_calls_workbook(iter([call()]), groups=GROUPS, department='Провайдер',
+                                                  day_from=date(2026, 12, 1), day_to=date(2026, 12, 5), check=check)
+        calls_head, _ = _rows(calls_stream, 'Звонки')
+        self.assertIn('Успешка за переход на Sapar', calls_head)
+        # «Поездки» — подписи прежние.
+        trips_stream, _ = AE.build_calls_workbook(iter([call()]), groups=GROUPS, department='Активация',
+                                                  day_from=date(2026, 12, 1), day_to=date(2026, 12, 5),
+                                                  check=A.CheckSpec('trips', 50, 'Sapar'))
+        self.assertIn('Успешка за поездки', _rows(trips_stream, 'Звонки')[0])
+
     def test_file_names(self):
         self.assertEqual(AE.base_filename(date(2026, 11, 1)), 'Активация — водители базы Ноябрь 2026.xlsx')
         self.assertEqual(AE.calls_filename(date(2026, 11, 1), date(2026, 11, 30)),

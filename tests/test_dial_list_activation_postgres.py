@@ -337,7 +337,10 @@ def test_upload_keeps_driver_fields_and_skips_drivers_who_already_did_the_goal(e
 
 # ── проверки и успешки ───────────────────────────────────────────────────────
 
-def test_run_finds_goal_and_sapar_switch_and_credits_the_last_talk(env):
+def test_run_finds_goal_and_credits_the_last_talk_without_provider_checks(env):
+    """Обзвон «поездки» (владелец 05.12.2026: у «Активации» — «только поездки», Sapar засчитывает обзвон «Провайдер»):
+    цель — добрал поездки, кабинет Fleet не спрашивается, отдельной успешки за Sapar нет, в строке телефона — поездки.
+    Провайдер и его цель — test_dial_list_campaigns_postgres.py."""
     env.enroll(portion_size=5)
     env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот'),
                 _row(D2, '77001110002', 10, 'Sapar'),
@@ -348,43 +351,38 @@ def test_run_finds_goal_and_sapar_switch_and_credits_the_last_talk(env):
     assert env.crm.asked[0][0] == 'orders' and env.crm.asked[0][1] == sorted([D1, D2, D3])
     by_name = {i["lead_id"]: i for i in items}
     l1, l2, l3 = env.lead(D1), env.lead(D2), env.lead(D3)
-    assert by_name[l1]["driver"]["label"] == f'34 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы) · ID: {D1}'
-    # Разговоры с первым и третьим (перед звонком — свежие поездки из карточки CRM).
-    # Провайдер из файла карточкой ещё не проверяли — перед звонком его спрашивают заодно.
+    assert by_name[l1]["driver"]["label"] == f'34 из 50 поездок · Парк: Jana (Алматы) · ID: {D1}'
+    # Разговоры с первым и третьим (перед звонком — свежие поездки из карточки CRM, провайдера не спрашиваем).
     env.crm.cards = {D1: {'park_id': PARK, 'total': 34, 'created_date': None},
                      D3: {'park_id': PARK, 'total': 20, 'created_date': None}}
-    env.fleet.providers = {D1: ('Бумажный документооборот', True), D3: ('Payda', True)}
+    env.fleet.providers = {D1: ('Sapar', True), D3: ('Payda', True)}
     env.talk(by_name[l1]["assignment_id"])
     env.talk(by_name[l3]["assignment_id"])
-    assert sorted(d for _p, d in env.fleet.asked) == [D1, D3]
-    assert env.one("SELECT edm_source, fleet_park_id FROM dial_list_leads WHERE id = %s", (l1,)) == ('card', PARK)
-    # Прогон: третий добрал 50; первый перешёл на Sapar (говорили после проверки — спрошен первым); кто на Sapar
-    # по файлу — карточкой не спрашиваем.
+    assert env.fleet.asked == []
+    # Прогон: третий добрал 50; провайдер — только из файла.
     env.crm.counts = {D1: 40, D2: 11, D3: 50}
-    env.fleet.providers = {D1: ('Sapar', True), D3: ('Payda', True)}
-    env.fleet.asked.clear()
     summary = env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=61))
-    assert (summary["trips_checked"], summary["reached"], summary["sapar"], summary["stopped"]) == (3, 1, 1, '')
-    assert summary["successes"] == 1 and summary["sapar_successes"] == 1
-    assert {d for _p, d in env.fleet.asked} == {D1}, 'добравший ушёл из обзвона, на Sapar — не спрашиваем'
+    assert (summary["trips_checked"], summary["reached"], summary["sapar"], summary["stopped"]) == (3, 1, 0, '')
+    assert summary["successes"] == 1 and summary["sapar_successes"] == 0
+    assert env.fleet.asked == []
     assert env.one("SELECT signed_at IS NOT NULL, sign_status, success_operator_id FROM dial_list_leads "
                    "WHERE id = %s", (l3,)) == (True, 'trips', OPERATOR)
-    assert env.one("SELECT sapar_at IS NOT NULL, sapar_operator_id, signed_at FROM dial_list_leads WHERE id = %s",
-                   (l1,)) == (True, OPERATOR, None)
-    # Строка добравшего снята со списка оператора, перешедший на Sapar остаётся в обзвоне.
+    assert env.one("SELECT sapar_at, sapar_operator_id, signed_at, edm_source FROM dial_list_leads WHERE id = %s",
+                   (l1,)) == (None, None, None, 'file')
+    # Строка добравшего снята со списка оператора, остальные — в обзвоне.
     assert env.one("SELECT state FROM dial_list_assignments WHERE lead_id = %s", (l3,))[0] == 'done'
     assert env.one("SELECT status FROM dial_list_leads WHERE id = %s", (l1,))[0] != 'excluded'
-    # Сводка и аналитика.
+    # Сводка и аналитика: на Sapar — только по файлу (D2), переходов и успешек за Sapar нет.
     s = env.svc.leads_summary(ACT)
-    assert (s["profile"], s["reached"], s["on_sapar"], s["sapar_switched"], s["sapar_successes"],
-            s["trips_goal"]) == ('activation', 1, 2, 1, 1, 50)
+    assert (s["profile"], s["check_kind"], s["reached"], s["on_sapar"], s["sapar_switched"], s["sapar_successes"],
+            s["trips_goal"]) == ('activation', 'trips', 1, 1, 0, 0, 50)
     a = env.svc.analytics(ACT)
     assert (a["profile"], a["totals"]["went_online"], a["totals"]["successes"], a["sapar"]["switched"],
-            a["sapar"]["successes"], a["sapar_by_operator"]) == ('activation', 1, 1, 1, 1, {str(OPERATOR): 1})
+            a["sapar"]["successes"]) == ('activation', 1, 1, 0, 0)
     day = datetime.now(dial_service.PERIOD_TZ).date()
     row = next(r for r in env.svc.overview([ACT], day, tez=True, activation_dept=True)
                if r["operator_id"] == OPERATOR)
-    assert row["sapar_successes"] == 1
+    assert (row["successes"], row["sapar_successes"]) == (1, 0)
 
 
 def test_lease_keeps_a_second_process_out(env):
@@ -414,7 +412,7 @@ def test_phone_gets_tez_mode_driver_line_and_no_number(env):
     item = state["portion"]["items"][0]
     # ID водителя (владелец 27.11.2026): телефону до 3.22.67 — последним в строке, отдельным полем — всем.
     assert (item["driver"]["label"], item["driver"]["city"], item["driver"]["driver_id"]) == (
-        f'34 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы) · ID: {D1}', 'Алматы', D1)
+        f'34 из 50 поездок · Парк: Jana (Алматы) · ID: {D1}', 'Алматы', D1)
     assert '77001110001' not in json.dumps(state, ensure_ascii=False)
     # Звонок — через АТС, номер телефону не уходит. Поездки, проверенные при выдаче, свежее 15 минут — не
     # переспрашиваются; час назад — перед звонком освежаются карточкой CRM.
@@ -423,13 +421,13 @@ def test_phone_gets_tez_mode_driver_line_and_no_number(env):
     call = env.svc.start_call(OPERATOR, item["assignment_id"], operator_status='outbound', phone_version='3.22.66')
     assert 'dial' not in call and env.binotel.originated == [('911', '77001110001')]
     active = env.svc.get_state(OPERATOR, phone_version='3.22.66')["active_attempt"]
-    assert active["driver"]["label"] == f'35 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы) · ID: {D1}'
+    assert active["driver"]["label"] == f'35 из 50 поездок · Парк: Jana (Алматы) · ID: {D1}'
     # Телефон 3.22.67+ показывает ID сам: в строке его нет, поле — то же.
     new_phone = env.svc.get_state(OPERATOR, phone_version='3.22.67')
     assert (new_phone["active_attempt"]["driver"]["label"], new_phone["active_attempt"]["driver"]["driver_id"]) == (
-        '35 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы)', D1)
+        '35 из 50 поездок · Парк: Jana (Алматы)', D1)
     assert [(i["driver"]["label"], i["driver"]["driver_id"]) for i in new_phone["portion"]["items"]] == [
-        ('35 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы)', D1)]
+        ('35 из 50 поездок · Парк: Jana (Алматы)', D1)]
     # Блок dial_list для /api/operator/sip_settings: телефон в режиме автообзвона, номера спрятаны.
     env.svc.dial_operator = lambda uid, *a, **k: {"department_id": ACT, "department_provider": 'binotel'}
     block = env.svc.phone_settings(OPERATOR, member=None)
@@ -464,6 +462,7 @@ def test_journal_card_and_refresh_buttons(env):
             block["driver_id"], block["park_name"], block["sapar"]) == (
         '34 из 50 поездок', True, 'ЭДО: Бумажный', 'file', D1, 'Jana (Алматы)', None)
     assert row["stage_label"] == 'В очереди'
+    assert (block["check_kind"], block["target_provider"]) == ('trips', 'Sapar')
     # «Обновить поездки» — карточка CRM (заодно парк), провайдер не трогается.
     env.crm.cards = {D1: {'park_id': PARK, 'total': 41, 'created_date': '2026-11-06 12:32:35'}}
     card = env.svc.check_lead_activation(lead_id, 'trips')
@@ -471,11 +470,9 @@ def test_journal_card_and_refresh_buttons(env):
             card["activation"]["provider_source"]) == ('41 из 50 поездок', False, 'file')
     assert card["activation"]["fleet_url"].endswith(f'park_id={PARK}')
     assert env.fleet.asked == []
-    # «Обновить провайдера» — карточка Fleet: перешёл на Sapar, разговора не было — успешки нет.
-    env.fleet.providers = {D1: ('Sapar', True)}
-    card = env.svc.check_lead_activation(lead_id, 'provider')
-    assert (card["activation"]["provider_label"], card["activation"]["on_sapar"]) == ('ЭДО: Sapar', True)
-    assert card["activation"]["sapar"]["resolved"] is True and card["activation"]["sapar"]["success"] is None
+    # «Обновить провайдера» — у обзвона «поездки» провайдера не спрашивают (05.12.2026: у «Активации» — только поездки).
+    assert env.refused(env.svc.check_lead_activation, lead_id, 'provider')[1] == 409
+    assert env.fleet.asked == []
     # Добрал — кнопкой: этап «Добрал поездки», строка в журнале с подписью активации.
     env.crm.cards = {D1: {'park_id': PARK, 'total': 50, 'created_date': None}}
     card = env.svc.check_lead_activation(lead_id, '')
@@ -541,13 +538,15 @@ def test_sapar_switch_counts_only_from_a_known_provider_or_from_none(env):
     env.upload([_row(D1, '77001110001', 10, 'Не найден'), _row(D2, '77001110002', 10, 'Бумажный документооборот')])
     l1, l2 = env.lead(D1), env.lead(D2)
     checker, now = env.svc.activation_checker, _now()
-    # Провайдер не был известен — Sapar в карточке не переход.
+    # Провайдер не был известен — Sapar в карточке не переход. (переход, цель): у обзвона «поездки» цели по
+    # провайдеру нет (05.12.2026) — переход только записывается.
     assert env.one("SELECT edm_provider FROM dial_list_leads WHERE id = %s", (l1,)) == ('',)
-    assert checker._write_provider(l1, 'Sapar', now) is False
+    assert checker._write_provider(l1, 'Sapar', now) == (False, False)
     # Карточка сказала «ЭДО нет», потом Sapar — переход.
-    assert checker._write_provider(l2, '', now) is False
+    assert checker._write_provider(l2, '', now) == (False, False)
     assert env.one("SELECT edm_source FROM dial_list_leads WHERE id = %s", (l2,)) == ('none',)
-    assert checker._write_provider(l2, 'Sapar', now + timedelta(minutes=1)) is True
+    assert checker._write_provider(l2, 'Sapar', now + timedelta(minutes=1)) == (True, False)
+    assert env.one("SELECT signed_at FROM dial_list_leads WHERE id = %s", (l2,)) == (None,)
 
 
 def test_reupload_with_sapar_counts_as_the_switch(env):
@@ -582,7 +581,7 @@ def test_new_driver_on_the_same_phone_starts_with_his_own_fields(env):
     assert env.one("SELECT driver_id, trips_total, trip_checked_at, edm_provider, edm_source, fleet_park_id, sapar_at "
                    "FROM dial_list_leads WHERE id = %s", (lead,)) == (D4, 5, None, 'Sapar', 'file', '', None)
     # Карточка нового водителя — Sapar: он и по файлу на Sapar, перехода нет.
-    assert env.svc.activation_checker._write_provider(lead, 'Sapar', _now()) is False
+    assert env.svc.activation_checker._write_provider(lead, 'Sapar', _now()) == (False, False)
     # Тот же водитель повторно — проверенные поля не трогаются (CRM главнее файла).
     env.q("UPDATE dial_list_leads SET trips_total = 41, trip_checked_at = now() WHERE id = %s", (lead,))
     env.upload([_row(D4, '77001110001', 6, 'Sapar')])
@@ -615,8 +614,9 @@ def test_lowered_goal_sends_drivers_above_it_to_recheck(env, monkeypatch):
 
 def test_fleet_failure_before_a_call_does_not_hide_the_driver_for_a_day(env):
     """Разбор 27.11: сбой кабинета перед звонком в лид не пишется — после разговора провайдера спросят следующим
-    прогоном (раньше ошибка вместе со временем загрузки файла выключала водителя на сутки)."""
-    env.enroll()
+    прогоном (раньше ошибка вместе со временем загрузки файла выключала водителя на сутки). С 05.12.2026 провайдера
+    спрашивают у обзвона «провайдер» — переход на Sapar там цель и успешка последнему говорившему."""
+    env.enroll(check_kind='provider')
     env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот')])
     env.crm.counts = {D1: 34}
     item = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"][0]
@@ -627,7 +627,10 @@ def test_fleet_failure_before_a_call_does_not_hide_the_driver_for_a_day(env):
     env.fleet.down = None
     env.fleet.providers = {D1: ('Sapar', True)}
     summary = env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=61))
-    assert (summary["provider_checked"], summary["sapar"], summary["sapar_successes"]) == (1, 1, 1)
+    assert (summary["provider_checked"], summary["sapar"], summary["reached"], summary["successes"],
+            summary["sapar_successes"]) == (1, 1, 1, 1, 0)
+    assert env.one("SELECT sign_status, success_operator_id FROM dial_list_leads WHERE driver_id = %s", (D1,)) == (
+        'provider', OPERATOR)
     # Ошибка по самому водителю (нет в парке) — в лид, и прогон не спросит его снова раньше суток.
     env.upload([_row(D2, '77001110002', 3, 'Бумажный документооборот')])
     env.q("UPDATE dial_list_leads SET fleet_park_id = %s WHERE driver_id = %s", (PARK, D2))
@@ -798,8 +801,8 @@ def test_switching_a_line_moves_the_operator_between_bases_without_touching_the_
     state = svc.issue_next_portion(RCC_OWN, phone_version=GUARDED)
     assert (state["profile"], state["goal"]) == ('tez', 'activation')
     assert sorted(i["driver"]["label"] for i in state["portion"]["items"]) == [
-        f'12 из 50 поездок · ЭДО: Payda · Парк: Jana (Алматы) · ID: {D2}',
-        f'34 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы) · ID: {D1}']
+        f'12 из 50 поездок · Парк: Jana (Алматы) · ID: {D2}',
+        f'34 из 50 поездок · Парк: Jana (Алматы) · ID: {D1}']
     block = svc.phone_settings(RCC_OWN, member=None)
     assert (block["enabled"], block["profile"], block["goal"], block["auto"], block["no_active"]) == (
         True, 'tez', 'activation', True, False)
@@ -1459,7 +1462,7 @@ def test_activation_exports_calls_with_three_tabs_and_drivers_of_the_base(env):
     # Другой месяц — пусто; не «Активация» — отказ словами.
     assert env.svc.activation_base_export(ACT, datetime(2026, 1, 1).date())[:2] == (None, 0)
     assert env.refused(env.svc.activation_base_export, RCC)[:2] == (
-        'Выгрузка водителей базы есть только в разделе «Активация водителей»', 409)
+        'Выгрузка водителей базы есть только в разделе «Обзвон СЗоК»', 409)
 
 
 # ── перезвоны только, когда необработанных не осталось (владелец 30.11.2026) ──────────────────────────────────────

@@ -984,8 +984,18 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             line["informer"] = str(line.get("internal_number") or "") in robot
             if modes is not None:
                 holder = line.get("icore_user") or {}
-                line["mode"] = (modes["modes"].get(str(holder["id"]), "host") if holder.get("id") is not None
-                                else None)
+                if holder.get("id") is None:
+                    line["mode"], line["mode_unit"] = None, None
+                    continue
+                # Обзвоны (05.12.2026): mode_unit — в каком обзвоне оператор (None — на своей линии). mode — как раньше:
+                # 'activation' — в обзвоне этой вкладки (у отдела линий — в любом), 'host' — на своей линии, 'other' — во
+                # вкладке обзвона: оператор в другом обзвоне.
+                unit = (modes.get("unit_modes") or {}).get(str(holder["id"]))
+                line["mode_unit"] = unit
+                if str(holder["id"]) in modes["modes"]:
+                    line["mode"] = "activation"
+                else:
+                    line["mode"] = "other" if unit is not None else "host"
         return jsonify({
             "status": "success",
             "sip_server": svc.department_sip_server(lines_department),
@@ -1028,7 +1038,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         if user_ids is not None and not isinstance(user_ids, list):
             raise DialListError("user_ids: список")
         result = svc.set_line_modes(department_id, payload.get('mode'), user_ids=user_ids,
-                                    all_lines=payload.get('all') is True, changed_by=requester_id)
+                                    all_lines=payload.get('all') is True, changed_by=requester_id,
+                                    unit_id=payload.get('unit_id'))
         return jsonify({"status": "success", **result}), 200
 
     @bp.route('/api/dial_list/departments/<int:department_id>/lines/assign', methods=['POST', 'OPTIONS'])
@@ -1063,6 +1074,45 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         return jsonify({"status": "success", **svc.release_line(
             department_id, user_id, changed_by=requester_id, seat_anyone=_seats_anyone())}), 200
 
+    # ── обзвоны (05.12.2026): «должна быть возможность быстро создавать новые обзвоны с изменением деталей проверки» ──
+    @bp.route('/api/dial_list/campaigns', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def campaign_create():
+        """«Новый обзвон»: {owner_department_id, name, check_kind: 'trips' | 'provider', trips_goal, target_provider,
+        template_id} — образец (настройки и итоги) должен быть в зоне того же руководителя."""
+        payload = request.get_json(silent=True) or {}
+        try:
+            owner = int(payload.get('owner_department_id'))
+        except (TypeError, ValueError):
+            raise DialListError("owner_department_id: число")
+        requester_id, _scope = _manager(owner)
+        template = payload.get('template_id')
+        if template is not None:
+            try:
+                template = int(template)
+            except (TypeError, ValueError):
+                raise DialListError("template_id: число")
+            _manager(template)
+        campaign = svc.create_campaign(owner, payload.get('name'), check_kind=payload.get('check_kind'),
+                                       trips_goal=payload.get('trips_goal'),
+                                       target_provider=payload.get('target_provider'), template_id=template,
+                                       created_by=requester_id)
+        return jsonify({"status": "success", "campaign": campaign}), 200
+
+    @bp.route('/api/dial_list/campaigns/<int:campaign_id>', methods=['PUT', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def campaign_update(campaign_id):
+        """Переименовать обзвон {name} или убрать в архив {archived: true} (false — вернуть)."""
+        requester_id, _scope = _manager(campaign_id)
+        payload = request.get_json(silent=True) or {}
+        archived = payload.get('archived')
+        if archived is not None and not isinstance(archived, bool):
+            raise DialListError("archived: true или false")
+        return jsonify({"status": "success", **svc.update_campaign(
+            campaign_id, name=payload.get('name'), archived=archived, changed_by=requester_id)}), 200
+
     @bp.route('/api/dial_list/departments/<int:department_id>/operators/lists', methods=['GET', 'OPTIONS'])
     @require_api_key
     @_guard
@@ -1091,10 +1141,13 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         """База «Активации водителей» (26.11.2026, activation.parse_activation_file): выгрузка «Новички по
         поездкам с ЭДО» — ID водителя, ФИО, телефон, ИИН, диспетчерская, поездки и провайдер ЭДО. Водители, у
         которых в файле уже цель по поездкам, не грузятся. Свежую базу CRM проверяет сразу (свой поток)."""
-        from .activation import parse_activation_file
-        goal = svc.department_settings(department_id).get("trips_goal")
+        from .activation import check_spec, parse_activation_file
+        unit_settings = svc.department_settings(department_id)
+        goal = unit_settings.get("trips_goal")
+        # Проверка обзвона (05.12.2026): у «провайдера» по файлу не грузятся те, кто уже у целевого провайдера.
+        spec = check_spec(unit_settings)
         try:
-            rows, extras, file_counts = parse_activation_file(raw_bytes, file_ext, goal=goal)
+            rows, extras, file_counts = parse_activation_file(raw_bytes, file_ext, goal=goal, check=spec)
         except ValueError as exc:
             raise DialListError(str(exc))
         counts = {"rows_total": 0, "rows_new": 0, "rows_duplicate": 0, "rows_invalid": 0, "rows_bad_iin": 0,
@@ -1108,7 +1161,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                                 + file_counts["rows_bad_id"] + file_counts["duplicate_ids"])
         counts["rows_duplicate"] = int(counts.get("rows_duplicate") or 0) + file_counts["duplicate_ids"]
         counts.update({"rows_goal_reached": file_counts["rows_goal_reached"], "rows_bad_id": file_counts["rows_bad_id"],
-                       "bad_id_rows": file_counts["bad_id_rows"], "trips_goal": goal, "sheets": file_counts["sheets"]})
+                       "bad_id_rows": file_counts["bad_id_rows"], "trips_goal": goal, "sheets": file_counts["sheets"],
+                       "check_kind": spec.kind, "target_provider": spec.target})
         check = ""
         if counts.get("rows_new") or counts.get("rows_duplicate"):
             svc.request_activation_check("загрузка базы")

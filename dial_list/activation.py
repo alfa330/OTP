@@ -29,7 +29,9 @@ from common.leads_file import FIO_HEADERS, IIN_HEADERS, PHONE_HEADERS, CITY_HEAD
 from . import signing
 
 PROFILE_ACTIVATION = "activation"
-SECTION_TITLE = "Активация водителей"
+# Раздел обзвонов СЗоВ (владелец 05.12.2026: «а сам раздел переименовать на Обзвон СЗоК»): в нём обзвоны с разными
+# проверками — «Активация» (поездки), «Провайдер» (переход на Sapar) и новые, которые заводит руководитель.
+SECTION_TITLE = "Обзвон СЗоК"
 # sign_status лида, добравшего поездки: не статус Sapar, а пометка, откуда signed_at (как 'online' у Тез).
 GOAL_STATUS = "trips"
 TRIPS_GOAL_DEFAULT = 50
@@ -81,6 +83,64 @@ _PARK_HEADERS = _header_set(PARK_HEADERS)
 _TRIPS_HEADERS = _header_set(TRIPS_HEADERS)
 _PROVIDER_HEADERS = _header_set(PROVIDER_HEADERS)
 _REGISTERED_HEADERS = _header_set(REGISTERED_HEADERS)
+
+
+# ── проверка обзвона ─────────────────────────────────────────────────────────────────────────────────
+# Владелец 05.12.2026: «должна быть возможность быстро создавать новые обзвоны с изменением деталей проверки… у
+# Активации кол-во поездок, у провайдера какой у него провайдер». Проверка — в настройках обзвона (check_kind):
+#   'trips'    — цель: водитель добрал trips_goal поездок (CRM): signed_at, sign_status GOAL_STATUS; телефону — поездки;
+#   'provider' — цель: провайдер ЭДО водителя стал target_provider (карточка Fleet): signed_at, sign_status
+#                PROVIDER_GOAL_STATUS; телефону — провайдер. Кто уже у целевого провайдера по файлу — не грузится.
+# Одна цель на обзвон (владелец 05.12.2026: у «Активации» — «только поездки», Sapar засчитывает «Провайдер»).
+CHECK_TRIPS = "trips"
+CHECK_PROVIDER = "provider"
+CHECK_KINDS = (CHECK_TRIPS, CHECK_PROVIDER)
+CHECK_KIND_LABELS = {CHECK_TRIPS: "Поездки", CHECK_PROVIDER: "Провайдер ЭДО"}
+PROVIDER_GOAL_STATUS = "provider"
+TARGET_PROVIDER_DEFAULT = SAPAR
+TARGET_PROVIDER_MAX = 64
+
+
+class CheckSpec(tuple):
+    """Проверка обзвона: (kind, goal, target) — вид, цель по поездкам, целевой провайдер."""
+    __slots__ = ()
+
+    def __new__(cls, kind=CHECK_TRIPS, goal=TRIPS_GOAL_DEFAULT, target=TARGET_PROVIDER_DEFAULT):
+        return tuple.__new__(cls, (clean_check_kind(kind), clean_goal(goal), clean_target_provider(target)))
+
+    kind = property(lambda self: self[0])
+    goal = property(lambda self: self[1])
+    target = property(lambda self: self[2])
+    provider = property(lambda self: self[0] == CHECK_PROVIDER)
+
+    def __repr__(self):
+        return f"CheckSpec({self.kind!r}, {self.goal}, {self.target!r})"
+
+
+def clean_check_kind(value, default=CHECK_TRIPS):
+    """Вид проверки из настроек или запроса → 'trips' | 'provider'; незнакомое — default."""
+    text = str(value or "").strip().lower()
+    return text if text in CHECK_KINDS else default
+
+
+def clean_target_provider(value):
+    """Целевой провайдер ЭДО → имя без лишних пробелов (≤ TARGET_PROVIDER_MAX); пусто — Sapar."""
+    text = " ".join(str(value or "").split())[:TARGET_PROVIDER_MAX]
+    if text.lower() == SAPAR.lower():
+        return SAPAR
+    return text or TARGET_PROVIDER_DEFAULT
+
+
+def check_spec(settings):
+    """Проверка обзвона из настроек отдела (department_settings)."""
+    settings = settings or {}
+    return CheckSpec(settings.get("check_kind"), settings.get("trips_goal"), settings.get("target_provider"))
+
+
+def is_target_provider(name, target):
+    """Провайдер водителя — целевой (без учёта регистра и пробелов); пустое имя — нет."""
+    name = " ".join(str(name or "").split()).lower()
+    return bool(name) and name == " ".join(str(target or "").split()).lower()
 
 
 def clean_goal(value, default=TRIPS_GOAL_DEFAULT):
@@ -190,17 +250,21 @@ def _columns(header):
     return found
 
 
-def parse_activation_file(raw_bytes, file_ext, goal=TRIPS_GOAL_DEFAULT, max_rows=None):
+def parse_activation_file(raw_bytes, file_ext, goal=TRIPS_GOAL_DEFAULT, max_rows=None, check=None):
     """Файл базы активации → (строки, счёт).
 
     Строки — для DialListService.import_leads: (row_number, ФИО, сырой телефон, phone_norm, ИИН как в файле,
     город) и dict extras по phone_norm: driver_id, park_name, trips_total (из файла), edm_provider, registered_at.
-    Счёт — rows_goal_reached (в файле уже goal поездок и больше: не грузим), rows_bad_id (нет ID водителя или он
+    Счёт — rows_goal_reached (цель уже достигнута по файлу: не грузим), rows_bad_id (нет ID водителя или он
     не 32 hex), duplicate_ids (тот же ID ещё раз — повтор), sheets (сколько листов прочитано).
+
+    check — проверка обзвона (CheckSpec): у 'trips' «цель по файлу» — goal поездок и больше, у 'provider' — в файле уже
+    целевой провайдер (поездки тогда не важны). Не передана — поездки и goal, как было.
 
     Нет листа с колонками «ID водителя» и «Телефон» — ValueError с понятным текстом."""
     limit = int(max_rows) if max_rows is not None else MAX_LEAD_ROWS
-    goal = clean_goal(goal)
+    check = check if isinstance(check, CheckSpec) else CheckSpec(CHECK_TRIPS, goal)
+    goal = check.goal
     sheets = _sheets(raw_bytes, file_ext)
     rows, extras = [], {}
     counts = {"rows_goal_reached": 0, "rows_bad_id": 0, "bad_id_rows": [], "duplicate_ids": 0, "sheets": 0}
@@ -236,7 +300,10 @@ def parse_activation_file(raw_bytes, file_ext, goal=TRIPS_GOAL_DEFAULT, max_rows
                     counts["bad_id_rows"].append(row_label)
                 continue
             trips = clean_trips(cell(raw, "trips"))
-            if trips is not None and trips >= goal:
+            provider = clean_provider(cell(raw, "provider")) if "provider" in cols else ""
+            reached = (is_target_provider(provider, check.target) if check.provider
+                       else trips is not None and trips >= goal)
+            if reached:
                 counts["rows_goal_reached"] += 1
                 continue
             if driver_id in seen_ids:
@@ -257,7 +324,7 @@ def parse_activation_file(raw_bytes, file_ext, goal=TRIPS_GOAL_DEFAULT, max_rows
                     "driver_id": driver_id,
                     "park_name": park,
                     "trips_total": trips,
-                    "edm_provider": clean_provider(cell(raw, "provider")) if "provider" in cols else "",
+                    "edm_provider": provider,
                     "registered_at": _moment(cell(raw, "registered")),
                 }
     if not saw_id_column:
@@ -312,13 +379,20 @@ def provider_label(provider, source):
     return f"ЭДО: {name}" if name else "ЭДО: не знаем"
 
 
-def driver_label(trips_total, goal, reached_at, provider, source, park="", driver_id=""):
-    """Строка водителя в телефоне (driver.label): «34 из 50 поездок · ЭДО: Бумажный · Парк: Jana (Алматы)».
+def driver_label(trips_total, goal, reached_at, provider, source, park="", driver_id="", check=None):
+    """Строка водителя в телефоне (driver.label) — проверка своего обзвона (владелец 05.12.2026: «у Активации кол-во
+    поездок, у провайдера какой у него провайдер»): «34 из 50 поездок · Парк: Jana (Алматы)» или «ЭДО: Бумажный · Парк:
+    Jana (Алматы)». check не передан — обе, как было до обзвонов: «34 из 50 поездок · ЭДО: Бумажный · Парк: …».
     Парк — «Диспетчерская» из файла (владелец 27.11.2026: «срочно надо добавить парк водителя в отображаемой
     информации у операторов»); в конце строки: телефон показывает label как есть, длинную строку режет с хвоста.
     driver_id — ID водителя последним («… · ID: 0f1e…», владелец 27.11.2026: «так же в отображение и id водителя»):
     только телефону, который не показывает его отдельным полем (driver_block, id_in_label)."""
-    label = f"{trips_label(trips_total, goal, reached_at)} · {provider_label(provider, source)}"
+    if check is None:
+        label = f"{trips_label(trips_total, goal, reached_at)} · {provider_label(provider, source)}"
+    elif check.provider:
+        label = provider_label(provider, source)
+    else:
+        label = trips_label(trips_total, check.goal, reached_at)
     park = " ".join(str(park or "").split())
     if park:
         label = f"{label} · Парк: {park}"
@@ -327,14 +401,14 @@ def driver_label(trips_total, goal, reached_at, provider, source, park="", drive
 
 
 def driver_block(trips_total, goal, reached_at, provider, source, city="", park="", driver_id="",
-                 id_in_label=True):
+                 id_in_label=True, check=None):
     """Блок driver для телефона (тот же, что у Тез: label, profile_url, city, registered, registration_label).
     Ссылки в админку нет: кабинета Fleet у операторов нет. Номера нет. driver_id — ID водителя (32 hex): телефон
     3.22.67+ показывает его отдельной строкой с копированием (id_in_label=False — в label его тогда нет), старый —
-    в конце label."""
+    в конце label. check — проверка обзвона (driver_label)."""
     driver_id = clean_account_id(driver_id)
     return {"label": driver_label(trips_total, goal, reached_at, provider, source, park=park,
-                                  driver_id=driver_id if id_in_label else ""),
+                                  driver_id=driver_id if id_in_label else "", check=check),
             "profile_url": "",
             "city": (city or "").strip(),
             "registered": None,

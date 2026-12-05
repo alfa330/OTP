@@ -70,7 +70,10 @@ export const LiveStatusChip = ({ status }) => {
  */
 /* activation — «Активация водителей» (26.11.2026): успешка — добрал поездки, ещё переводы на Sapar.
    onReset — «Сбросить список» (04.12.2026): кнопка с числом водителей на руках (row.in_hand), только когда они есть. */
-export const TezOperatorRow = ({ row, activation = false, onReset = null, resetBusy = false, resetDisabled = false }) => {
+/* goalWord — слово успешки обзвона «Обзвона СЗоК» (05.12.2026): «добрали» (поездки) или «перешли» (провайдер ЭДО). */
+export const TezOperatorRow = ({ row, activation = false, onReset = null, resetBusy = false, resetDisabled = false,
+    goalWord = undefined }) => {
+    const reachedWord = goalWord || (activation ? 'добрали' : 'вышли');
     const progress = row.issued ? Math.min(100, Math.round((row.done / row.issued) * 100)) : 0;
     const answered = pct(row.answered, row.attempts);
     const hasAuto = row.auto_attempts !== undefined && row.auto_attempts !== null;
@@ -82,7 +85,7 @@ export const TezOperatorRow = ({ row, activation = false, onReset = null, resetB
         `${row.attempts} звон.${hasAuto && auto ? ` (авто ${auto})` : ''}`,
         `дозв. ${row.answered}`,
         row.agreements ? `согл. ${row.agreements}` : '',
-        row.successes ? `${activation ? 'добрали' : 'вышли'} ${row.successes}` : '',
+        row.successes ? `${reachedWord} ${row.successes}` : '',
         activation && row.sapar_successes ? `Sapar ${row.sapar_successes}` : '',
         row.wrapup_expired ? `просрочки ${row.wrapup_expired}` : '',
     ].filter(Boolean).join(' · ');
@@ -124,10 +127,12 @@ export const TezOperatorRow = ({ row, activation = false, onReset = null, resetB
                     <IosBadge
                         tone="green"
                         title={activation
-                            ? 'Добрали цель по поездкам в этот день после разговора с оператором — успешки'
+                            ? (reachedWord === 'перешли'
+                                ? 'Перешли на провайдера ЭДО обзвона в этот день после разговора с оператором — успешки'
+                                : 'Добрали цель по поездкам в этот день после разговора с оператором — успешки')
                             : 'Вышли на линию в этот день после разговора с оператором — успешки'}
                     >
-                        {activation ? 'добрали' : 'вышли'} {row.successes}
+                        {reachedWord} {row.successes}
                     </IosBadge>
                 )}
                 {activation && row.sapar_successes > 0 && (

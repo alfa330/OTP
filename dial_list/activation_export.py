@@ -36,8 +36,9 @@ FETCH_CHUNK = calls_export.FETCH_CHUNK
 # Предохранитель выгрузки базы: база месяца «Активации» — полторы-две тысячи водителей.
 BASE_EXPORT_MAX_ROWS = 50000
 
-SECTION_TITLE = "Активация водителей"
-NOT_ACTIVATION = "Выгрузка водителей базы есть только в разделе «Активация водителей»"
+# Шапка книги — раздел; обзвон (05.12.2026: «Активация», «Провайдер»…) — строкой «Обзвон» ниже.
+SECTION_TITLE = "Обзвон СЗоК"
+NOT_ACTIVATION = "Выгрузка водителей базы есть только в разделе «Обзвон СЗоК»"
 BASE_EMPTY = "В базе этого месяца водителей нет"
 
 MODE_AUTO = "автообзвон"
@@ -172,6 +173,46 @@ CALLS_SQL = """
 """
 
 CALLS_TEXT_COLUMNS = ("line", "driver_id", "iin")
+
+
+# ── проверка обзвона (05.12.2026) ─────────────────────────────────────────────────────────────────────
+# Обзвон «провайдер» (activation.CheckSpec): главная успешка — переход на целевого провайдера, а не поездки. Подписи
+# колонок и строк листа «Контекст» про цель — по проверке; у обзвона «поездки» всё как было.
+
+def check_titles(check):
+    """{подпись «поездочной» колонки или строки: (новая подпись, новое пояснение | None)} для обзвона «провайдер»;
+    у «поездок» (и без проверки) — пусто."""
+    if check is None or not getattr(check, "provider", False):
+        return {}
+    target = check.target
+    return {
+        "Успешка за поездки": (f"Успешка за переход на {target}",
+                               f"«да» — водитель перешёл на провайдера ЭДО {target}, и успешка засчитана за этот звонок: "
+                               f"это последний разговор с ним не короче {DIAL_MIN_SEC} с до перехода."),
+        "Добрал цель": (f"Перешёл на {target}", f"Когда проверка карточкой Fleet увидела у водителя провайдера {target}."),
+        "Цель по поездкам": ("Проверка", f"Провайдер ЭДО · {target}"),
+        "Успешки": ("Успешки", f"Оператор, которому засчитана успешка: последний разговор от {DIAL_MIN_SEC} с до того, "
+                               f"как водитель перешёл на {target}."),
+    }
+
+
+def retitle_columns(columns, check):
+    """Колонки с подписями проверки обзвона (check_titles)."""
+    titles = check_titles(check)
+    return [(key, titles[title][0] if title in titles else title, width) for key, title, width in columns]
+
+
+def retitle_context(lines, check):
+    """Строки листа «Контекст» с подписями и пояснениями проверки обзвона (check_titles)."""
+    titles = check_titles(check)
+    out = []
+    for label, text in lines:
+        if label in titles:
+            new_label, new_text = titles[label]
+            out.append((new_label, text if new_text is None else new_text))
+        else:
+            out.append((label, text))
+    return out
 
 
 def calls_columns(groups):
@@ -367,7 +408,7 @@ def _calls_context(department, day_from, day_to, generated_at, generated_by, wri
     return [
         (f"{SECTION_TITLE} — детализация звонков", None),
         ("", None),
-        ("Отдел", department or "—"),
+        ("Обзвон", department or "—"),
         ("Период", calls_export.period_label(day_from, day_to)),
         ("Собрано", generated_at.strftime("%d.%m.%Y %H:%M") + " (Алматы)"),
         ("Собрал", generated_by or "—"),
@@ -398,11 +439,12 @@ def _calls_context(department, day_from, day_to, generated_at, generated_by, wri
 
 
 def build_calls_workbook(calls, *, groups, department, day_from, day_to, generated_by="", generated_at=None,
-                         text_warning_patch=None):
-    """calls — итерируемое звонков (call_from_row; можно генератор). → (BytesIO, звонков)."""
+                         text_warning_patch=None, check=None):
+    """calls — итерируемое звонков (call_from_row; можно генератор). → (BytesIO, звонков). check — проверка обзвона
+    (подписи цели, check_titles)."""
     generated_at = generated_at or datetime.now(service.PERIOD_TZ)
     groups = list(groups or [])
-    columns = calls_columns(groups)
+    columns = retitle_columns(calls_columns(groups), check)
     workbook = Workbook(write_only=True)
     # Порядок создания = порядок листов: «Звонки» — sheet1.xml (по нему гасится уголок).
     calls_sheet = workbook.create_sheet(SHEET_CALLS)
@@ -431,7 +473,8 @@ def build_calls_workbook(calls, *, groups, department, day_from, day_to, generat
     if len(totals) > 1:
         operators_sheet.append(_operator_cells(operators_sheet, overall, total_row=True))
 
-    _context(context_sheet, _calls_context(department, day_from, day_to, generated_at, generated_by, written, groups))
+    _context(context_sheet, retitle_context(
+        _calls_context(department, day_from, day_to, generated_at, generated_by, written, groups), check))
     stream = BytesIO()
     workbook.save(stream)
     stream.seek(0)
@@ -589,7 +632,7 @@ def _base_context(department, period, goal, generated_at, generated_by, written,
     return [
         (f"{SECTION_TITLE} — водители базы", None),
         ("", None),
-        ("Отдел", department or "—"),
+        ("Обзвон", department or "—"),
         ("Месяц базы", month_label(period)),
         ("Цель по поездкам", goal),
         ("Собрано", generated_at.strftime("%d.%m.%Y %H:%M") + " (Алматы)"),
@@ -618,11 +661,12 @@ def _base_context(department, period, goal, generated_at, generated_by, written,
 
 
 def build_base_workbook(drivers, *, groups, department, period, goal, generated_by="", generated_at=None,
-                        text_warning_patch=None):
-    """drivers — итерируемое водителей (driver_from_raw). → (BytesIO, водителей)."""
+                        text_warning_patch=None, check=None):
+    """drivers — итерируемое водителей (driver_from_raw). → (BytesIO, водителей). check — проверка обзвона (подписи цели,
+    check_titles)."""
     generated_at = generated_at or datetime.now(service.PERIOD_TZ)
     groups = list(groups or [])
-    columns = driver_columns(groups)
+    columns = retitle_columns(driver_columns(groups), check)
     workbook = Workbook(write_only=True)
     drivers_sheet = workbook.create_sheet(SHEET_DRIVERS)
     context_sheet = workbook.create_sheet(SHEET_CONTEXT)
@@ -633,7 +677,8 @@ def build_base_workbook(drivers, *, groups, department, period, goal, generated_
         written += 1
     if written:
         drivers_sheet.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{written + 1}"
-    _context(context_sheet, _base_context(department, period, goal, generated_at, generated_by, written, groups))
+    _context(context_sheet, retitle_context(
+        _base_context(department, period, goal, generated_at, generated_by, written, groups), check))
     stream = BytesIO()
     workbook.save(stream)
     stream.seek(0)

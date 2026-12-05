@@ -10,11 +10,13 @@ import DialListAnalytics from './DialListAnalytics';
 import DialListOutcomesPanel from './DialListOutcomesPanel';
 import DialListScriptPanel from './DialListScriptPanel';
 import DialListCallsExport from './DialListCallsExport';
-import { ACTIVATION_CALLS_TITLE } from './callsExport';
+import { activationCallsTitle } from './callsExport';
 import DialListInformerPanel from './DialListInformerPanel';
 import { focusSubtitleNote, focusWaitingText } from './batchFocus';
 import { heldSummary, resetAllConfirm, resetOneConfirm, resetResultText, withHeldLists } from './operatorLists';
 import ResetListButton from './ResetListButton';
+import { CampaignSwitcher, NewCampaignModal } from './DialListCampaigns';
+import { campaignHint, campaignOwnerId, checkSummary, goalVerb } from './campaigns';
 import { monthLabel } from './dialListPeriods';
 import { sameSectionTitle } from './linePicker';
 import TezAutodialAnalytics from './TezAutodialAnalytics';
@@ -206,6 +208,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     const [enrolling, setEnrolling] = useState(false);
     const [departmentId, setDepartmentId] = useState('');
     const [tab, setTab] = useState('operators');
+    // «Новый обзвон» (05.12.2026, «Обзвон СЗоК»): окно открыто.
+    const [creatingCampaign, setCreatingCampaign] = useState(false);
     // Месяц базы, который смотрим во вкладках «База водителей» и «Журнал»
     // ('' — обзваниваемый месяц отдела). Сбрасывается при смене отдела.
     const [period, setPeriod] = useState('');
@@ -408,6 +412,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
         : tez || enabled
             ? counts
             : 'Режим выключен: операторы вкладку «Обзвон» не видят';
+    // Обзвон «Обзвона СЗоК» (05.12.2026): его проверка — первой в подписи.
+    if (activation && selected) subtitle = `${checkSummary(dept.settings || selected)} · ${subtitle}`;
     if (reportsOnly) subtitle = `Отчёты по вашей группе: ${reportGroupNames}`;
 
     return (
@@ -426,7 +432,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 {!reportsOnly && (
                                     <IosHint
                                         text={activation
-                                            ? 'Обзвон новичков, которые ещё не сделали нужное число поездок. В статусе «Активный» телефон оператора звонит сам, подряд; в «Исходе» оператор звонит сам из своих списков. У каждого водителя — поездки за всё время (CRM) и провайдер ЭДО (кабинет Fleet). Добрал цель по поездкам — уходит из обзвона, это успешка; перешёл на Sapar — отдельная успешка, но водитель остаётся в обзвоне, пока не доберёт поездки. Номер водителя телефону не передаётся: звонок через Binotel.'
+                                            ? campaignHint(dept.settings || selected)
                                             : tez
                                             ? 'В статусе «Активный» телефон оператора звонит сам, подряд: после итога и паузы — следующему водителю пачки, а кому пора перезвонить — первым. В статусе «Исход» оператор звонит сам из своих списков. Номер водителя телефону не передаётся: звонок инициирует сервер через Binotel. Цель — водитель вышел на линию (заказ в TEZ APP).'
                                             : 'Оператор видит в iCORE Phone только ФИО и кнопку «Позвонить». Звонок инициирует сервер через Binotel API, номер водителя телефону не передаётся. Исход каждого звонка подтверждает Binotel, а не телефон.'}
@@ -450,7 +456,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 {monthLabel(dept.settings.period)}
                             </IosBadge>
                         )}
-                        {departments && departments.length > 1 && (
+                        {/* «Обзвон СЗоК» (05.12.2026): обзвоны — переключателем под шапкой, а не списком отделов. */}
+                        {departments && departments.length > 1 && !activation && (
                             <CustomSelect
                                 className="w-56"
                                 variant="ios"
@@ -463,7 +470,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 }))}
                             />
                         )}
-                        {departments && departments.length === 1 && !sameSectionTitle(selected?.department_name, sectionTitle) && (
+                        {departments && departments.length === 1 && !activation && !sameSectionTitle(selected?.department_name, sectionTitle) && (
                             <span className="rounded-xl bg-slate-100 px-3 py-2 text-[13px] font-medium text-slate-700">{selected?.department_name}</span>
                         )}
                         {/* Детализация звонков отдела за период — с любой вкладки. «Удаленный КЦ» (её просили для
@@ -476,11 +483,41 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 authHeaders={authHeaders}
                                 departmentId={selected.department_id}
                                 showToast={showToast}
-                                fileTitle={activation ? ACTIVATION_CALLS_TITLE : undefined}
+                                fileTitle={activation ? activationCallsTitle(selected.department_name) : undefined}
                             />
                         )}
                     </div>
                 </div>
+
+                {/* Обзвоны «Обзвона СЗоК» (владелец 05.12.2026: «сверху сделать селектор типа… быстро создавать новые
+                    обзвоны»): переключатель и «Обзвон» — новый, со своей базой, проверкой и операторами. */}
+                {activation && !reportsOnly && (
+                    <CampaignSwitcher
+                        units={departments || []}
+                        value={departmentId}
+                        onChange={(id) => setDepartmentId(String(id))}
+                        canCreate={canEdit && !!selected}
+                        onCreate={() => setCreatingCampaign(true)}
+                    />
+                )}
+                {activation && (
+                    <NewCampaignModal
+                        open={creatingCampaign}
+                        onClose={() => setCreatingCampaign(false)}
+                        units={departments || []}
+                        current={selected || null}
+                        ownerId={campaignOwnerId(selected)}
+                        apiBaseUrl={apiBaseUrl}
+                        authHeaders={authHeaders}
+                        showToast={showToast}
+                        onCreated={async (campaign) => {
+                            setCreatingCampaign(false);
+                            showToast?.(`Обзвон «${campaign?.department_name || ''}» заведён: загрузите базу и переключите операторов во вкладке «Линии»`, 'success');
+                            await loadDepartments(campaign?.department_id);
+                            setTab('leads');
+                        }}
+                    />
+                )}
 
                 {/* Подключение отдела: только админу и только пока есть кандидаты
                     (отделы на Binotel, которых в разделе ещё нет). */}
@@ -627,7 +664,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                         resetDisabled: !!resetBusy,
                                     };
                                     return tez
-                                        ? <TezOperatorRow key={r.operator_id} row={r} activation={activation} {...reset} />
+                                        ? <TezOperatorRow key={r.operator_id} row={r} activation={activation}
+                                            goalWord={activation ? goalVerb(dept.settings || selected) : undefined} {...reset} />
                                         : <OperatorRow key={r.operator_id} row={r} showDepartment={false} {...reset} />;
                                 })}
                             </div>
@@ -703,6 +741,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             canEdit={canEdit}
                             showToast={showToast}
                             profile={sectionProfile}
+                            campaignName={activation ? selected.department_name : ''}
                         />
                     )}
 
@@ -774,6 +813,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                         canEdit={canEdit}
                                         showToast={showToast}
                                         profile={sectionProfile}
+                                        campaign={activation ? selected : null}
+                                        onCampaignArchived={async () => { setDepartmentId(''); await loadDepartments(); setTab('operators'); }}
                                     />
                                     {/* key: итоги сохраняются сами (20.11.2026) — при смене отдела панель
                                         досохраняет правки своего отдела и рождается заново для нового,

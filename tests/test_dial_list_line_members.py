@@ -1096,7 +1096,8 @@ class SectionNameTests(unittest.TestCase):
         # должна повторять его в той же строке шапки (само правило исполняется в
         # tests/dial_list_line_picker.test.mjs).
         self.assertIn("import { sameSectionTitle } from './linePicker';", view)
-        self.assertIn('departments.length === 1 && !sameSectionTitle(selected?.department_name, sectionTitle) && (',
+        # У «Обзвона СЗоК» (05.12.2026) вместо плашки отдела — переключатель обзвонов (CampaignSwitcher).
+        self.assertIn('departments.length === 1 && !activation && !sameSectionTitle(selected?.department_name, sectionTitle) && (',
                       view)
 
     def test_pointers_to_the_section_use_the_new_name(self):
