@@ -19,6 +19,13 @@ dial_list_leads.pinned_operator_id — за кем закреплён водит
     данных не нужна, а вернётся на линию — закрепление снова в силе;
   * «Позвонить ещё раз» водителю, закреплённому за другим, — отказ (recall_lead).
 
+Тез КЦ (владелец, 05.12.2026: «Контакты операторов, после распределения по операторам не должны дублироваться
+больше никому. Даже если позже останется контакт не обработанный, это нужно, чтобы не было путаницы по успешкам.
+(до увольнения)»; «Распределение другому оператору надо отключить. Именно в тез КЦ»): водителя закрепляет сама
+выдача — кому выдали, за тем он и закреплён (service.DialListService._pin_issued_tez). Пул и «Позвонить ещё раз»
+— по тем же правилам выше. Одно отличие: оператор Тез держит своих водителей до увольнения — посадка на линию
+другого отдела закрепление не снимает (TEZ_PROFILE в active_members_sql).
+
 Условия — без параметров (кроме pool_sql: плейсхолдер вызывающего), без «%» и фигурных скобок: вставляются в
 строки, которые потом проходят через str.format (_POOL_SQL — «{lock}»), и в запросы с именованными параметрами.
 """
@@ -26,6 +33,9 @@ from dial_list import batch_focus
 
 # Статусы «не работает» — те же, что у панели SIP и списка операторов отдела (database._SIP_INACTIVE_STATUSES).
 INACTIVE_STATUSES = ("fired", "dismissal")
+
+# Профиль отдела, где водителя закрепляет выдача (dial_list_department_settings.profile).
+TEZ_PROFILE = "tez"
 
 # Сколько водителей за один запрос закрепления (ручка руководителя).
 PIN_BATCH_MAX = 1000
@@ -39,13 +49,18 @@ def active_members_sql():
     Не коррелирован со строкой водителя — Postgres строит из него хэш один раз на запрос (сотрудников — сотни). Тот
     же смысл подзапросом EXISTS на каждого водителя планировщик оценивал как подзапрос на каждую из ~30 тыс. строк
     базы месяца: оценка пула переходила порог JIT, и компиляция добавляла пулу 100–200 мс (замер на боевых данных
-    18.11.2026: 24 мс без закреплённых против 70–480 мс с 350 закреплёнными)."""
+    18.11.2026: 24 мс без закреплённых против 70–480 мс с 350 закреплёнными).
+
+    Сотрудник отдела Тез КЦ (TEZ_PROFILE) — в паре со своим отделом и тогда, когда сидит на линии другого отдела:
+    у Тез водитель за оператором до увольнения (владелец, 05.12.2026)."""
     statuses = ", ".join(f"'{s}'" for s in INACTIVE_STATUSES)
     return (
         f"SELECT pin_u.id, pin_u.department_id FROM users pin_u"
         f" WHERE pin_u.department_id IS NOT NULL AND LOWER(COALESCE(pin_u.status, '')) NOT IN ({statuses})"
-        f" AND NOT EXISTS (SELECT 1 FROM dial_list_line_members pin_o WHERE pin_o.user_id = pin_u.id"
+        f" AND (NOT EXISTS (SELECT 1 FROM dial_list_line_members pin_o WHERE pin_o.user_id = pin_u.id"
         f" AND pin_o.released_at IS NULL AND pin_o.department_id <> pin_u.department_id)"
+        f" OR pin_u.department_id IN (SELECT pin_s.department_id FROM dial_list_department_settings pin_s"
+        f" WHERE pin_s.profile = '{TEZ_PROFILE}'))"
         f" UNION ALL SELECT pin_m.user_id, pin_m.department_id FROM dial_list_line_members pin_m"
         f" JOIN users pin_mu ON pin_mu.id = pin_m.user_id"
         f" WHERE pin_m.released_at IS NULL AND LOWER(COALESCE(pin_mu.status, '')) NOT IN ({statuses})"

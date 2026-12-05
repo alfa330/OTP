@@ -63,8 +63,12 @@ class PinSqlTests(unittest.TestCase):
         members = pins.active_members_sql()
         self.assertEqual(members.count("NOT IN ('fired', 'dismissal')"), 2)
         self.assertIn('SELECT pin_u.id, pin_u.department_id FROM users pin_u', members)
-        self.assertIn('AND NOT EXISTS (SELECT 1 FROM dial_list_line_members pin_o WHERE pin_o.user_id = pin_u.id AND '
-                      'pin_o.released_at IS NULL AND pin_o.department_id <> pin_u.department_id)', members)
+        # Сотрудник Тез КЦ держит своих водителей до увольнения — и сидя на линии другого отдела (05.12.2026).
+        self.assertIn('AND (NOT EXISTS (SELECT 1 FROM dial_list_line_members pin_o WHERE pin_o.user_id = pin_u.id AND '
+                      'pin_o.released_at IS NULL AND pin_o.department_id <> pin_u.department_id)'
+                      " OR pin_u.department_id IN (SELECT pin_s.department_id FROM dial_list_department_settings pin_s"
+                      " WHERE pin_s.profile = 'tez'))", members)
+        self.assertEqual(pins.TEZ_PROFILE, dial_service.PROFILE_TEZ)
         self.assertIn('UNION ALL SELECT pin_m.user_id, pin_m.department_id FROM dial_list_line_members pin_m', members)
         self.assertIn('WHERE pin_m.released_at IS NULL AND', members)
         member = S._ACTIVE_MEMBER_SQL
@@ -92,9 +96,24 @@ class PinSqlTests(unittest.TestCase):
         self.assertNotIn('pinned_operator_id = %s', S._POOL_DEPARTMENT_COUNT_SQL)
 
     def test_every_caller_passes_the_operator_twice(self):
-        for name in ('get_state', 'issue_next_portion', '_precheck_signatures', '_precheck_trips'):
+        # Второй — оператор порядка «свои первыми» (_pool_order_operator): у Тез КЦ его нет (05.12.2026).
+        for name in ('get_state', 'issue_next_portion', '_precheck_signatures', '_precheck_trips', '_pool_part',
+                     '_precheck_activation'):
             src = inspect.getsource(getattr(S, name))
-            self.assertIn('ctx["user_id"], ctx["user_id"]', src, name)
+            self.assertIn('ctx["user_id"], self._pool_order_operator(ctx)', src, name)
+            self.assertNotIn('ctx["user_id"], ctx["user_id"]', src, name)
+        for name in ('_claim_with_repeat_share', '_precheck_candidates'):
+            src = inspect.getsource(getattr(S, name))
+            self.assertNotIn('ctx["user_id"])', src.replace('self._pool_order_operator(ctx))', ''), name)
+        order = S._pool_order_operator
+        self.assertEqual(order({"user_id": 7, "settings": {"profile": "remote_cc"}}), 7)
+        self.assertEqual(order({"user_id": 7, "settings": {"profile": "activation"}}), 7)
+        self.assertIsNone(order({"user_id": 7, "settings": {"profile": "tez"}}))
+        # Ключ порядка без оператора: закреплённый не встаёт первым.
+        row_pinned = ('a', 7, 1, None, 1)
+        row_free = ('b', None, 0, None, 2)
+        self.assertLess(dial_service.pool_order_key(row_pinned, 7), dial_service.pool_order_key(row_free, 7))
+        self.assertGreater(dial_service.pool_order_key(row_pinned, None), dial_service.pool_order_key(row_free, None))
         summary = inspect.getsource(S.leads_summary)
         self.assertIn('cur.execute(self._POOL_DEPARTMENT_COUNT_SQL, (\n'
                       '                    department_id, active, settings["retry_after_hours"], settings["max_attempts"]))',
