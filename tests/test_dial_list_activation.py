@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dial_list import activation  # noqa: E402
 from dial_list import activation_check  # noqa: E402
 from dial_list import service as dial_service  # noqa: E402
-from dial_list.activation_sources import CrmSource, FleetSource, SourceError  # noqa: E402
+from dial_list.activation_sources import CrmSource, FleetSource, ParkDenied, SourceError  # noqa: E402
 
 HEADER = ['Диспетчерская', 'ID водителя', 'ФИО', 'Телефон', 'Водительское удостоверение', 'ИИН', 'Тип профиля',
           'Дата регистрации', 'Условия работы', 'Лимит', 'Статус СМЗ', 'Статус работы', 'Завершено поездок',
@@ -276,6 +276,19 @@ class FleetSourceTests(unittest.TestCase):
         with self.assertRaises(SourceError):
             fleet.provider(ID4, ID1)
         self.assertEqual(len(card.asked), 1, 'после протухшей сессии кабинет не спрашиваем до конца паузы')
+
+    def test_park_the_cabinet_denies_is_the_drivers_answer_not_an_outage(self):
+        """05.12.2026: 403 access_denied (FleetAccessDenied) — учётке нет хода в парк этого водителя: ParkDenied (не
+        SourceError «кабинет лежит»), и паузы кабинета нет — следующий водитель спрашивается сразу."""
+        from fleet_edm.client import FleetAccessDenied
+        card = _Card({ID1: FleetAccessDenied('Кабинет отказал (403): нет прав'), ID2: {'edm_provider': 'Sapar'}})
+        fleet = FleetSource(db=None, make_client=lambda: card)
+        with self.assertRaises(ParkDenied) as caught:
+            fleet.provider(ID4, ID1)
+        self.assertNotIsInstance(caught.exception, SourceError)
+        self.assertIn('(403)', str(caught.exception))
+        self.assertEqual(fleet.provider(ID4, ID2), ('Sapar', True))
+        self.assertEqual(len(card.asked), 2)
 
 
 class CheckRulesTests(unittest.TestCase):

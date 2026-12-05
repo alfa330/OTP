@@ -23,7 +23,7 @@ from dial_list import activation  # noqa: E402
 from dial_list import schema as dial_schema  # noqa: E402
 from dial_list import service as dial_service  # noqa: E402
 from dial_list.activation_check import ActivationChecker  # noqa: E402
-from dial_list.activation_sources import SourceError  # noqa: E402
+from dial_list.activation_sources import ParkDenied, SourceError  # noqa: E402
 from dial_list.sign_check import SignChecker  # noqa: E402
 
 PORT = os.environ.get('DIAL_LIST_TEST_PORT')
@@ -132,8 +132,8 @@ class _Crm:
 
 
 class _Fleet:
-    """Кабинет Fleet без сети: providers — ID → (имя, есть ли карточка в парке); down — исключение вместо ответа
-    (кабинет лежит)."""
+    """Кабинет Fleet без сети: providers — ID → (имя, есть ли карточка в парке) или исключение про этого водителя
+    (ParkDenied); down — исключение вместо ответа (кабинет лежит)."""
 
     last_error = ''
 
@@ -147,7 +147,10 @@ class _Fleet:
         self.asked.append((park_id, driver_id))
         if self.down:
             raise self.down
-        return self.providers.get(driver_id, ('', False))
+        answer = self.providers.get(driver_id, ('', False))
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
 
 
 def _sync(fn):
@@ -639,6 +642,36 @@ def test_fleet_failure_before_a_call_does_not_hide_the_driver_for_a_day(env):
     env.fleet.asked.clear()
     env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=63))
     assert D2 not in {d for _p, d in env.fleet.asked}
+
+
+def test_park_the_cabinet_denies_is_one_drivers_error_and_the_run_goes_on(env):
+    """05.12.2026: кабинет не пускает учётку в парк одного водителя (403 access_denied) — это ошибка этого водителя
+    (в лид; сутки его не спрашиваем; парк — заново у CRM), а не «кабинет лежит»: прогон идёт к остальным. До правки
+    такой водитель стоял первым в очереди и с 04.12 останавливал на себе каждый плановый прогон провайдера
+    («ошибок 1, fleet_unavailable») — у обзвона «провайдер» это встало бы для всей базы."""
+    env.enroll(check_kind='provider')
+    env.upload([_row(D1, '77001110001', 3, 'Бумажный документооборот'),
+                _row(D2, '77001110002', 3, 'Бумажный документооборот')])
+    env.q("UPDATE dial_list_leads SET fleet_park_id = %s WHERE driver_id IN (%s, %s)", (PARK, D1, D2))
+    env.fleet.providers = {D1: ParkDenied('Кабинет Fleet не пускает учётку в парк водителя (403)'),
+                           D2: ('Sapar', True)}
+    summary = env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=1))
+    assert summary["provider_stopped"] != "fleet_unavailable"
+    assert (summary["provider_errors"], summary["provider_checked"], summary["sapar"]) == (1, 1, 1)
+    assert env.one("SELECT edm_error LIKE %s, fleet_park_id, edm_checked_at IS NOT NULL FROM dial_list_leads "
+                   "WHERE driver_id = %s", ('%(403)%', D1)) == (True, '', True)
+    assert env.one("SELECT edm_provider FROM dial_list_leads WHERE driver_id = %s", (D2,)) == ('Sapar',)
+    env.fleet.asked.clear()
+    env.crm.asked.clear()
+    env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=2))
+    assert D1 not in {d for _p, d in env.fleet.asked}
+    assert ('driver', D1) not in env.crm.asked
+    # Через сутки — снова, и парк спрашиваем у CRM (водитель мог перейти туда, куда учётке есть ход).
+    env.crm.cards = {D1: {'park_id': PARK, 'total': 3, 'created_date': None}}
+    env.fleet.providers = {D1: ('Sapar', True)}
+    env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(hours=25))
+    assert ('driver', D1) in env.crm.asked
+    assert env.one("SELECT edm_provider, edm_error FROM dial_list_leads WHERE driver_id = %s", (D1,)) == ('Sapar', '')
 
 
 def test_refresh_button_takes_the_driver_who_did_the_goal_off_the_list(env):

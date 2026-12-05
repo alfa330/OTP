@@ -39,7 +39,7 @@ from psycopg2.extras import execute_values
 
 from test_numbers import keys as test_keys
 from . import activation, signing
-from .activation_sources import CrmSource, FleetSource, SourceError
+from .activation_sources import CrmSource, FleetSource, ParkDenied, SourceError
 from .sign_check import ANSWERED_SQL, IN_FLIGHT_MAX_AGE_MINUTES, IN_FLIGHT_STATES, SignChecker
 
 log = logging.getLogger(__name__)
@@ -446,6 +446,12 @@ class ActivationChecker:
                 return "error"
         try:
             name, found = self.fleet.provider(park_id, driver_id)
+        except ParkDenied as exc:
+            # Ответ про этого водителя, а не сбой кабинета (05.12.2026): ошибка и время — в лид, прогон идёт
+            # дальше, водителя спросим не раньше чем через сутки, а парк — заново у CRM (мог перейти туда, куда
+            # учётке есть ход).
+            self._write_provider_error(lead_id, str(exc), now, drop_park=True)
+            return "error"
         except SourceError as exc:
             self._write_provider_error(lead_id, str(exc), now, advance=False)
             return "fleet_down"

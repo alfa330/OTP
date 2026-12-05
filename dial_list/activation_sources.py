@@ -35,6 +35,14 @@ class SourceError(Exception):
     """Источник не ответил по делу: связь, 5xx, незнакомый ответ. Текст — для журнала и руководителя."""
 
 
+class ParkDenied(Exception):
+    """Кабинет ответил по делу, но про одного водителя: учётке нет хода в его парк (403 access_denied —
+    fleet_edm.client.FleetAccessDenied; тот же ответ на устаревший или пустой парк). Это не сбой кабинета:
+    переспрашивать раньше суток бесполезно, права сами не появятся, а остальным водителям прогона ждать незачем.
+    05.12.2026: такой водитель с 04.12 стоял первым в очереди и останавливал на себе каждый плановый прогон
+    провайдера («ошибок 1, fleet_unavailable»), пока точечные проверки после звонков проходили."""
+
+
 class CrmSource:
     """CRM yataxi. config — {'url', 'token'} (по умолчанию parcels.drivers.get_config()); session — подмена."""
 
@@ -196,12 +204,15 @@ class FleetSource:
     def provider(self, park_id, driver_id):
         """Провайдер водителя по карточке: (имя, есть ли карточка). ('', True) — карточка есть, провайдера нет
         (сотрудник парка или ЭДО не подключено); ('', False) — в этом парке водителя нет (404)."""
-        from fleet_edm.client import FleetClient, FleetError, FleetSessionExpired
+        from fleet_edm.client import FleetAccessDenied, FleetClient, FleetError, FleetSessionExpired
         client = self._get_client()
         try:
             profile = client.driver_card(str(park_id), str(driver_id))
         except FleetSessionExpired as exc:
             self._fail(f"Сессия кабинета Fleet протухла: {str(exc)[:160]}")
+        except FleetAccessDenied as exc:
+            raise ParkDenied("Кабинет Fleet не пускает учётку в парк водителя (403) — провайдера не узнать; "
+                             "парк уточним у CRM заново") from exc
         except FleetError as exc:
             raise SourceError(f"Кабинет Fleet не ответил: {str(exc)[:160]}")
         if profile is None:
