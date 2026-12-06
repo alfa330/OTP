@@ -29,10 +29,15 @@ PBX_CALLS_RETENTION_DAYS убираются: это кэш живого сост
 коннектора становится expired, чтобы телефон не зазвонил через полчаса после нажатия.
 Телефоны клиентов лежат десятью цифрами, как в касаниях; ФИО — нигде: имя оператора
 подставляется при чтении из справочника «Касаний» (cdr_operators).
+`pbx_queue_members` — состав очередей станции по последнему отчёту сторожа очередей
+(коннектор 2.1, cdr_bridge/queue_guard.py): кто в какой очереди, как вписан, есть ли номер на
+станции. Переписывается целиком каждым отчётом. `pbx_queue_log` — что сторож убрал, что не смог
+и почему, кто убрал по кнопке; хранится PBX_QUEUE_LOG_RETENTION_DAYS.
 """
 
 PBX_CALLS_RETENTION_DAYS = 3
 PBX_COMMANDS_RETENTION_DAYS = 30
+PBX_QUEUE_LOG_RETENTION_DAYS = 180
 # Команда, которую коннектор не забрал за это время, протухает: нажали «позвонить», коннектор
 # лежал — через полчаса телефон звонить не должен.
 COMMAND_TTL_SECONDS = 60
@@ -107,6 +112,42 @@ CREATE TABLE IF NOT EXISTS pbx_commands (
 );
 CREATE INDEX IF NOT EXISTS idx_pbx_commands_open ON pbx_commands(created_at)
     WHERE status IN ('queued', 'sent', 'accepted');
+
+-- ── СОСТАВ ОЧЕРЕДЕЙ (сторож очередей) ─────────────────────────────────────
+-- Строка = участник очереди станции. Время звонка — местное станции без пояса.
+CREATE TABLE IF NOT EXISTS pbx_queue_members (
+    queue          VARCHAR(32)  NOT NULL,
+    interface      VARCHAR(120) NOT NULL,             -- Local/6764@from-queue/n
+    ext            VARCHAR(8)   NOT NULL DEFAULT '',
+    name           VARCHAR(80)  NOT NULL DEFAULT '',  -- имя участника на станции
+    membership     VARCHAR(12)  NOT NULL DEFAULT '',  -- dynamic | static | realtime
+    status         SMALLINT,                          -- состояние устройства Asterisk
+    paused         BOOLEAN      NOT NULL DEFAULT FALSE,
+    paused_reason  VARCHAR(60)  NOT NULL DEFAULT '',
+    calls_taken    INTEGER      NOT NULL DEFAULT 0,
+    last_call_at   TIMESTAMP,
+    in_call        BOOLEAN      NOT NULL DEFAULT FALSE,
+    on_station     BOOLEAN,                           -- номер есть на станции; NULL — не проверить
+    first_seen_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    seen_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (queue, interface)
+);
+
+-- ── ЖУРНАЛ СТОРОЖА ОЧЕРЕДЕЙ ────────────────────────────────────────────────
+CREATE TABLE IF NOT EXISTS pbx_queue_log (
+    id            BIGSERIAL PRIMARY KEY,
+    at            TIMESTAMP    NOT NULL,              -- когда случилось, местное время станции
+    action        VARCHAR(16)  NOT NULL,              -- removed | failed | static | found | blocked | manual
+    queue         VARCHAR(32)  NOT NULL DEFAULT '',
+    interface     VARCHAR(120) NOT NULL DEFAULT '',
+    ext           VARCHAR(8)   NOT NULL DEFAULT '',
+    name          VARCHAR(80)  NOT NULL DEFAULT '',
+    membership    VARCHAR(12)  NOT NULL DEFAULT '',
+    message       TEXT         NOT NULL DEFAULT '',
+    requested_by  INTEGER,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_pbx_queue_log_at ON pbx_queue_log(at);
 """
 
 # Таблицы могли быть созданы первой версией (22.10.2026, коннектор 1.0.0): CREATE TABLE IF NOT
@@ -120,6 +161,17 @@ PBX_SCHEMA_MIGRATIONS = (
     "ALTER TABLE pbx_calls ADD COLUMN IF NOT EXISTS peer_ext VARCHAR(8) NOT NULL DEFAULT ''",
     # Живой канал команд коннектора (POST /api/pbx/agent/stream): когда он последний раз был жив.
     "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS stream_at TIMESTAMPTZ",
+    # Сторож очередей (коннектор 2.1): когда пришёл состав, параметры очередей (стратегия), что
+    # не прочиталось, сколько номеров в справочнике станции; режим, который выбрал человек
+    # (NULL — по умолчанию: убирать), и кто его выбрал.
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queues_at TIMESTAMPTZ",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queue_params JSONB",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queues_error TEXT",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queues_directory INTEGER",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queues_directory_error TEXT",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queue_guard_mode VARCHAR(12)",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queue_guard_mode_by INTEGER",
+    "ALTER TABLE pbx_connector_state ADD COLUMN IF NOT EXISTS queue_guard_mode_at TIMESTAMPTZ",
 )
 
 
@@ -138,6 +190,19 @@ def schema_is_ready(cursor):
         SELECT to_regclass('public.pbx_calls') IS NOT NULL
            AND EXISTS (SELECT 1 FROM information_schema.columns
                         WHERE table_name = 'pbx_calls' AND column_name = 'rev')
+    """)
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def queues_ready(cursor):
+    """Есть ли таблицы сторожа очередей. Отдельно от schema_is_ready: без них живые звонки
+    работают, а пачка коннектора не должна падать из-за отчёта о составе очередей."""
+    cursor.execute("""
+        SELECT to_regclass('public.pbx_queue_members') IS NOT NULL
+           AND to_regclass('public.pbx_queue_log') IS NOT NULL
+           AND EXISTS (SELECT 1 FROM information_schema.columns
+                        WHERE table_name = 'pbx_connector_state' AND column_name = 'queue_guard_mode')
     """)
     row = cursor.fetchone()
     return bool(row and row[0])

@@ -19,13 +19,23 @@
     POST /api/pbx/hangup               {linkedid} → {command_id}
     POST /api/pbx/spy                  {linkedid, mode: listen|whisper|barge} → {command_id}
     GET  /api/pbx/commands/<id>        {status, message, linkedid}
+    GET  /api/pbx/queues               состав очередей станции и журнал сторожа очередей
+    POST /api/pbx/queues/remove        {queue, interface} → {command_id}: убрать участника из очереди
+    POST /api/pbx/queues/mode          {mode: auto|report|off} — режим сторожа очередей
 
 Что закреплено в ручках, а не в SQL: тело от коннектора режется и нормализуется до записи
 (queries.clean_call); команда ставится в очередь только после проверки прав и формы набора
 (dial_string) — коннектор исполняет её как есть, вторая проверка у него только на форму.
+
+Сторож очередей (коннектор 2.1): отчёт о составе очередей (`queues`) и события сторожа
+(`queue_events`) приходят той же пачкой; ответ на пачку называет режим (`queue_guard`). Отчёт
+пишется под своим SAVEPOINT: что бы в нём ни было, живые звонки пачки сохраняются. Режим выбирает
+глобальный админ на экране «Очереди»; переменная окружения PBX_QUEUE_GUARD (auto|report|off),
+если задана, сильнее — аварийный выключатель для девопса.
 """
 
 import logging
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -44,6 +54,8 @@ log = logging.getLogger(__name__)
 MAX_EVENTS = 2000
 MAX_RESULTS = 200
 MAX_LINES = 200
+MAX_QUEUE_EVENTS = 200
+QUEUE_LOG_LIMIT = 150
 CONNECTOR_SILENT_SECONDS = realtime.CONNECTOR_SILENT_SECONDS
 # Законченные звонки держатся на экране столько секунд: человек видит «только что
 # закончился» и чем кончилось, потом строка уходит сама.
@@ -63,6 +75,24 @@ STREAM_MAX_SECONDS = 600
 
 _ALMATY = timezone(timedelta(hours=5))
 _schema_ready = {'ok': False}
+_queues_schema_ready = {'ok': False}
+
+
+def _queues_ready(cursor):
+    if not _queues_schema_ready['ok']:
+        _queues_schema_ready['ok'] = schema.queues_ready(cursor)
+    return _queues_schema_ready['ok']
+
+
+def env_queue_guard_mode():
+    """Аварийный выключатель девопса: PBX_QUEUE_GUARD=auto|report|off сильнее выбора на экране."""
+    value = (os.getenv('PBX_QUEUE_GUARD') or '').strip().lower()
+    return value if value in queries.QUEUE_GUARD_MODES else None
+
+
+def effective_queue_guard_mode(cursor):
+    """Режим, который получает коннектор: выключатель окружения, иначе выбранный на экране."""
+    return env_queue_guard_mode() or queries.queue_guard_mode(cursor)[0]
 
 
 def _stream_response(generate, release):
@@ -192,6 +222,12 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         lines = payload.get('lines')
         if lines is not None and (not isinstance(lines, dict) or len(lines) > MAX_LINES):
             raise ValueError('Поле lines — словарь не больше %d линий' % MAX_LINES)
+        queues_report = payload.get('queues')
+        if queues_report is not None and not isinstance(queues_report, dict):
+            raise ValueError('Поле queues — объект')
+        queue_events = payload.get('queue_events') or []
+        if not isinstance(queue_events, list) or len(queue_events) > MAX_QUEUE_EVENTS:
+            raise ValueError('Поле queue_events — список не длиннее %d' % MAX_QUEUE_EVENTS)
         ami = payload.get('ami') if isinstance(payload.get('ami'), dict) else {}
         snapshot = bool(payload.get('snapshot'))
         # У коннектора есть живой канал команд — в ответе на пачку команды ему не нужны:
@@ -221,6 +257,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                                        str(result.get('linkedid') or '')[:64] or None)
             if lines is not None:
                 queries.save_lines(cursor, _clean_lines(lines))
+            guard_mode = _save_queue_report(cursor, queues_report, queue_events)
             commands = [] if has_stream else queries.claim_commands(cursor)
             # Тычки уходят при коммите — вместе с тем, о чём сообщают.
             realtime.notify(cursor, 'conn', seen=time.time(), ami=bool(ami.get('connected')),
@@ -233,7 +270,35 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                     log.info('АТС: убрано %d старых строк', removed)
         if closed:
             log.info('АТС: по снимку закрыто %d звонков без события отбоя', closed)
-        return jsonify({'status': 'ok', 'stored': len(changed), 'commands': commands})
+        reply = {'status': 'ok', 'stored': len(changed), 'commands': commands}
+        if guard_mode:
+            reply['queue_guard'] = guard_mode
+        return jsonify(reply)
+
+    def _save_queue_report(cursor, report, events):
+        """Отчёт сторожа очередей под своим SAVEPOINT → режим сторожа для ответа (None — таблиц
+        сторожа нет или отчёт не записался: коннектор тогда остаётся «только сообщать»)."""
+        if not _queues_ready(cursor):
+            return None
+        cursor.execute('SAVEPOINT pbx_queues')
+        try:
+            if report is not None:
+                queries.save_queue_report(cursor, report)
+            if events:
+                stored = queries.add_queue_events(cursor, events)
+                removed = [e for e in events if isinstance(e, dict) and e.get('action') == 'removed']
+                if removed:
+                    log.warning('АТС: сторож очередей убрал %d участников: %s', len(removed), ', '.join(
+                        '%s из %s' % (e.get('ext') or e.get('interface'), e.get('queue')) for e in removed[:20]))
+                elif stored:
+                    log.info('АТС: сторож очередей — событий %d', stored)
+            mode = effective_queue_guard_mode(cursor)
+        except Exception:  # noqa: BLE001
+            cursor.execute('ROLLBACK TO SAVEPOINT pbx_queues')
+            log.exception('АТС: отчёт сторожа очередей не записался — живые звонки пачки сохранены')
+            return None
+        cursor.execute('RELEASE SAVEPOINT pbx_queues')
+        return mode
 
     @agent_route('/agent/stream')
     def agent_stream(payload):
@@ -328,6 +393,9 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
             'me': access.capabilities(ctx, my_ext),
             'lines': _line_options(state.get('lines'), known),
             'now': _local_now(),
+            # Экран «Очереди» есть на этом сервере: фронт выкладывается пушем раньше бэкенда и без
+            # этого флага кнопку не рисует (старый сервер ответил бы на /queues ошибкой).
+            'queues_screen': True,
         })
 
     @pbx_route('/stream')
@@ -364,7 +432,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
             cursor_seq, calls, _ = live_hub.snapshot()
             connector = live_hub.connector_view()
             yield realtime.sse('state', {'connector': connector, 'calls': views(visible(calls)),
-                                         'me': me, 'lines': lines, 'now': _local_now()})
+                                         'me': me, 'lines': lines, 'now': _local_now(), 'queues_screen': True})
             last_write = time.monotonic()
             deadline = time.monotonic() + STREAM_MAX_SECONDS
             while time.monotonic() < deadline:
@@ -390,7 +458,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                     _seq, calls, _ = live_hub.snapshot()
                     yield realtime.sse('state', {'connector': live_hub.connector_view(),
                                                  'calls': views(visible(calls)), 'me': me,
-                                                 'lines': lines, 'now': _local_now()})
+                                                 'lines': lines, 'now': _local_now(), 'queues_screen': True})
                     last_write = time.monotonic()
                     connector = live_hub.connector_view()
                     continue
@@ -513,6 +581,90 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         return jsonify({'id': item['id'], 'kind': item['kind'], 'status': item['status'],
                         'message': item['message'], 'linkedid': item['linkedid']})
 
+    # ── очереди станции (сторож очередей) ────────────────────────────────────
+
+    def _queues_closed():
+        return jsonify({"error": "Состав очередей ещё не развернулся на сервере",
+                        "code": "PBX_QUEUES_SCHEMA_MISSING"}), 503
+
+    @pbx_route('/queues')
+    def queues(ctx, my_ext):
+        with db._get_cursor() as cursor:
+            if not _queues_ready(cursor):
+                return _queues_closed()
+            state = queries.connector_state(cursor)
+            queue_state = queries.queue_state(cursor)
+            members = queries.queue_members(cursor)
+            log_rows = queries.queue_log(cursor, limit=QUEUE_LOG_LIMIT)
+            chosen, chosen_by, chosen_at = queries.queue_guard_mode(cursor)
+            resolve = _resolver(cursor)
+            names = _user_names(cursor, {row['requested_by'] for row in log_rows} | {chosen_by})
+        env_mode = env_queue_guard_mode()
+        today = cdr_queries.today_almaty().isoformat()
+        member_views = [_queue_member_view(member, resolve, today) for member in members]
+        return jsonify({
+            'connector': _connector_view(state),
+            'guard': {
+                'mode': env_mode or chosen, 'chosen': chosen, 'env': env_mode,
+                'chosen_by': names.get(chosen_by) or None, 'chosen_at': chosen_at,
+                'reported_at': queue_state['at'], 'error': queue_state['error'],
+                'directory': queue_state['directory'], 'directory_error': queue_state['directory_error'],
+            },
+            'queues': _queue_views(queue_state['params'], member_views),
+            'members': member_views,
+            'log': [_queue_log_view(row, resolve, names) for row in log_rows],
+            'me': access.queue_capabilities(ctx),
+            'now': _local_now(),
+        })
+
+    @pbx_route('/queues/remove', methods=('POST',))
+    def queue_remove(ctx, my_ext):
+        if not access.can_manage_queues(ctx):
+            return jsonify({"error": "Убирать участников из очередей могут глобальные админы и глава отдела продаж"}), 403
+        body = request.get_json(silent=True) or {}
+        queue = str(body.get('queue') or '').strip()
+        interface = str(body.get('interface') or '').strip()
+        if not queue or not interface:
+            raise ValueError('Не названы очередь и участник')
+        with db._get_cursor() as cursor:
+            if not _queues_ready(cursor):
+                return _queues_closed()
+            if not queries.queue_member(cursor, queue, interface):
+                return jsonify({"error": "Такого участника в очереди уже нет — обновите состав"}), 409
+            if not _connector_alive(queries.connector_state(cursor)):
+                return jsonify({"error": "Коннектор станции не на связи — убрать сейчас нельзя",
+                                "code": "PBX_CONNECTOR_DOWN"}), 503
+            command_id = queries.enqueue_command(cursor, 'queue_remove', {
+                'queue': queue, 'interface': interface, 'by': ctx['user_id'],
+            }, requested_by=ctx['user_id'])
+            realtime.notify(cursor, 'cmd')
+        log.info('АТС: пользователь %s убирает %s из очереди %s (команда %d)', ctx['user_id'], interface,
+                 queue, command_id)
+        return jsonify({'status': 'queued', 'command_id': command_id})
+
+    @pbx_route('/queues/mode', methods=('POST',))
+    def queue_guard_mode(ctx, my_ext):
+        if not access.can_set_queue_guard(ctx):
+            return jsonify({"error": "Режим сторожа очередей меняют только глобальные админы"}), 403
+        body = request.get_json(silent=True) or {}
+        mode = str(body.get('mode') or '').strip().lower()
+        if mode not in queries.QUEUE_GUARD_MODES:
+            raise ValueError('Режим сторожа: auto, report или off')
+        with db._get_cursor() as cursor:
+            if not _queues_ready(cursor):
+                return _queues_closed()
+            queries.set_queue_guard_mode(cursor, mode, ctx['user_id'])
+        log.warning('АТС: пользователь %s поставил режим сторожа очередей %s', ctx['user_id'], mode)
+        return jsonify({'status': 'ok', 'mode': env_queue_guard_mode() or mode, 'chosen': mode,
+                        'env': env_queue_guard_mode()})
+
+    def _user_names(cursor, user_ids):
+        ids = sorted({int(x) for x in user_ids if x})
+        if not ids:
+            return {}
+        cursor.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (ids,))
+        return {int(row[0]): row[1] for row in cursor.fetchall()}
+
     return bp
 
 
@@ -579,6 +731,57 @@ def _call_view(call, resolve, known, my_ext):
     out['park'] = lines_mod.park_of_queue(queue) if queue else ''
     out['line_number'] = number
     out['mine'] = access.is_own_call(call, my_ext)
+    return out
+
+
+# Состояния устройства Asterisk, при которых телефона на номере нет (cdr_bridge/queue_guard.py):
+# неизвестно, нет такого, не зарегистрирован.
+_NOT_LIVE_STATES = (0, 4, 5)
+
+
+def _queue_member_view(member, resolve, when):
+    """Участник очереди для экрана: подпись очереди, оператор по справочнику «Касаний», есть ли
+    телефон на номере и есть ли сам номер на станции."""
+    out = dict(member)
+    ext = member.get('ext') or ''
+    operator, direction = resolve(ext, when) if ext else ('', '')
+    out['operator'] = operator
+    out['direction'] = direction if direction != 'нет в справочнике' else ''
+    out['label'] = lines_mod.park_of_queue(member.get('queue'))
+    status = member.get('status')
+    out['phone_online'] = None if status is None else status not in _NOT_LIVE_STATES
+    out['missing'] = member.get('on_station') is False
+    return out
+
+
+def _queue_views(params, members):
+    """Очереди станции: подпись, стратегия, сколько ждёт, сколько участников и кто из них живой."""
+    by_queue = {}
+    for member in members:
+        by_queue.setdefault(member['queue'], []).append(member)
+    out = []
+    for queue in sorted(set(params or {}) | set(by_queue), key=lambda q: (len(q), q)):
+        info = (params or {}).get(queue) or {}
+        rows = by_queue.get(queue, [])
+        out.append({
+            'queue': queue,
+            'label': lines_mod.park_of_queue(queue),
+            'strategy': info.get('strategy') or '',
+            'waiting': int(info.get('calls') or 0),
+            'members': len(rows),
+            'missing': sum(1 for m in rows if m['missing']),
+            'online': sum(1 for m in rows if m['phone_online'] and not m['paused']),
+            'paused': sum(1 for m in rows if m['paused']),
+        })
+    return out
+
+
+def _queue_log_view(row, resolve, names):
+    out = dict(row)
+    ext = row.get('ext') or ''
+    out['operator'] = resolve(ext, row.get('at'))[0] if ext else ''
+    out['label'] = lines_mod.park_of_queue(row.get('queue')) if row.get('queue') else ''
+    out['by'] = names.get(row.get('requested_by')) or None
     return out
 
 

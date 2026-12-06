@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {
-    Ear, Headphones, Loader2, MessageSquareText, Phone, PhoneForwarded, PhoneIncoming, PhoneOff,
+    Ear, Headphones, ListOrdered, Loader2, MessageSquareText, Phone, PhoneForwarded, PhoneIncoming, PhoneOff,
     PhoneOutgoing, Users,
 } from 'lucide-react';
 
@@ -13,6 +13,7 @@ import {
     reconcileLiveCalls, sortCalls, STATE_LABEL, stateTone, visibleCalls, wallSeconds,
 } from './liveMeta';
 import { runSseStream } from '../common/sseClient';
+import QueuesDialog from './QueuesDialog';
 
 /* Панель «Сейчас на линии» раздела «Касания» — живые звонки станции от коннектора АТС
  * (cdr_bridge/pbx_connector.py) и три действия: позвонить клиенту со своего телефона, положить
@@ -94,7 +95,7 @@ export function usePbxLive(apiBaseUrl, headers, enabled, showToast) {
             if (payload.now) anchor(payload.now);
             if (event === 'state') {
                 setData({ connector: payload.connector, calls: payload.calls || [], me: payload.me,
-                          lines: payload.lines || [], now: payload.now });
+                          lines: payload.lines || [], now: payload.now, queues_screen: Boolean(payload.queues_screen) });
             } else if (event === 'calls') {
                 setData((prev) => (prev ? { ...prev, calls: mergeLiveCalls(prev.calls, payload.calls) } : prev));
             } else if (event === 'connector') {
@@ -227,6 +228,8 @@ export function usePbxLive(apiBaseUrl, headers, enabled, showToast) {
         data, closed, calls, nowIso, lastPrefix,
         me: data?.me || null, lines: data?.lines || [], connector: data?.connector || null,
         dialog, setDialog, startCall, submitCall, hangup, spy,
+        // Окну «Очереди станции» — те же адрес и заголовки входа.
+        api: { apiBaseUrl, headers, showToast: (...args) => toastRef.current?.(...args) },
     };
 }
 
@@ -374,6 +377,7 @@ function CallRow({ call, pbx }) {
 
 export default function LivePanel({ pbx }) {
     const { data, closed, calls, connector, me } = pbx;
+    const [queuesOpen, setQueuesOpen] = useState(false);
     if (closed || !data) return null;
     const status = connectorStatus(connector);
     const activeCount = calls.filter((call) => call.state !== 'ended').length;
@@ -386,8 +390,16 @@ export default function LivePanel({ pbx }) {
                 <span className="text-[12.5px] text-slate-500">
                     {status.online ? (activeCount ? `${activeCount}` : 'тихо') : status.label}
                 </span>
+                {/* Флаг ставит сервер, у которого экран есть: фронт уходит в прод пушем раньше бэкенда. */}
+                {data.queues_screen ? (
+                    <button type="button" className={`${iosBtnGhost} ml-auto`} onClick={() => setQueuesOpen(true)}
+                            title="Кто стоит в очередях станции и что сделал сторож очередей">
+                        <ListOrdered size={14} /> Очереди
+                    </button>
+                ) : null}
                 {me?.can_call ? (
-                    <button type="button" className={`${iosBtnGhost} ml-auto`} onClick={() => pbx.startCall()}
+                    <button type="button" className={`${iosBtnGhost} ${data.queues_screen ? '' : 'ml-auto'}`}
+                            onClick={() => pbx.startCall()}
                             title="Позвонить клиенту с вашего телефона">
                         <Phone size={14} /> Позвонить
                     </button>
@@ -402,6 +414,9 @@ export default function LivePanel({ pbx }) {
                 </ul>
             ) : null}
             <CallDialog pbx={pbx} />
+            {queuesOpen ? (
+                <QueuesDialog open={queuesOpen} onClose={() => setQueuesOpen(false)} {...pbx.api} />
+            ) : null}
         </section>
     );
 }

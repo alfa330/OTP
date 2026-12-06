@@ -12,6 +12,10 @@
     подключиться к разговору   руководители и СВ отдела продаж, глобальные админы. Поимённым
                                допускам (маркетинг) — нет: раздел им выдан для разбора звонков,
                                а слушать живой разговор оператора — другое решение, его не было.
+    очереди станции            смотреть состав и журнал сторожа — весь периметр раздела;
+                               убрать участника из очереди — глобальный админ и глава отдела
+                               продаж (это меняет, кому станция раздаёт звонки); режим сторожа
+                               («убирать сам / только сообщать / выключен») — только глобальный админ.
 """
 
 from cdr import access as cdr_access
@@ -53,10 +57,32 @@ def can_hangup(ctx, call, my_ext):
     return can_open_section(ctx) and (is_own_call(call, my_ext) or can_spy(ctx))
 
 
+def can_manage_queues(ctx):
+    """Убрать участника из очереди станции: глобальный админ или глава отдела продаж."""
+    if not can_open_section(ctx):
+        return False
+    if cdr_access.is_global_admin(ctx):
+        return True
+    return cdr_access.belongs_to_sales(ctx) and cdr_access.is_department_head(ctx)
+
+
+def can_set_queue_guard(ctx):
+    """Режим сторожа очередей — решение для всей станции: только глобальный админ."""
+    return can_open_section(ctx) and cdr_access.is_global_admin(ctx)
+
+
 def capabilities(ctx, my_ext):
     """Сводка для фронта: кнопки рисуются по ней, а не по роли."""
     return {
         'ext': my_ext or '',
         'can_call': can_call(ctx, my_ext),
         'can_spy': can_spy(ctx),
+    }
+
+
+def queue_capabilities(ctx):
+    """Сводка для экрана «Очереди» (в поток «Сейчас на линии» не входит)."""
+    return {
+        'can_manage_queues': can_manage_queues(ctx),
+        'can_set_queue_guard': can_set_queue_guard(ctx),
     }

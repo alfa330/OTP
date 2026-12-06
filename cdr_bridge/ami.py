@@ -10,13 +10,14 @@
 
 Протокол (Asterisk Call Manager/5.0.4 на станции): строки `Ключ: значение`, сообщение кончается
 пустой строкой; ответ на действие несёт тот же `ActionID`. У списковых действий
-(`CoreShowChannels`) ответ `Response: Success` + события с `EventList: start … Complete`;
-здесь нужен только CoreShowChannels при старте — чтобы знать о звонках, начавшихся до нас.
+(`CoreShowChannels`, `QueueStatus`) ответ `Response: Success` + события с `EventList: start …
+Complete`: CoreShowChannels — при старте, чтобы знать о звонках, начавшихся до нас; QueueStatus —
+раз в минуту у сторожа очередей (cdr_bridge/queue_guard.py).
 
 Безопасность: учётка в окружении контейнера, в журнал не пишется; события приходят только
 нужных классов (`Events: call,agent,dialing,originate`, см. cdr/pbx_calls.py). Что именно
-коннектору можно делать на станции (Originate, Hangup), решает портал — этот модуль лишь
-транспорт.
+коннектору можно делать на станции (Originate, Hangup, QueueRemove), решает портал и правила
+сторожа — этот модуль лишь транспорт.
 """
 
 import logging
@@ -322,3 +323,13 @@ def spy_action(supervisor_ext, target_channel_prefix, mode, action_id):
 def hangup_action(channel, action_id):
     """Положить трубку конкретному каналу (по точному имени, не по шаблону)."""
     return {'Action': 'Hangup', 'ActionID': action_id, 'Channel': channel, 'Cause': 16}
+
+
+def queue_remove_action(queue, interface, action_id=None):
+    """Убрать участника из очереди (право `agent` на запись у учётки AMI). Убирается только
+    динамический участник; статичного (из настроек очереди FreePBX) станция не уберёт и ответит
+    ошибкой. ActionID не задан — его выдаст Ami.action."""
+    fields = {'Action': 'QueueRemove', 'Queue': queue, 'Interface': interface}
+    if action_id:
+        fields['ActionID'] = action_id
+    return fields

@@ -39,9 +39,20 @@
     {id, kind: 'originate', ext, dial, caller_name}   позвонить: телефон ext → набор dial
     {id, kind: 'spy', ext, target_channel, mode}      ext слушает/подсказывает/входит в разговор
     {id, kind: 'hangup', channel}                     положить трубку каналу
+    {id, kind: 'queue_remove', queue, interface, by}  убрать участника из очереди (кнопка портала)
 Итог уходит порталу ближайшей пачкой (`results`): accepted — станция приняла (телефон звонит),
-done — телефон ответил, failed — отказ с текстом. Кому что можно, решает портал по своим
-правам; коннектор исполняет только подписанное им и только эти три вида.
+done — телефон ответил или участник убран, failed — отказ с текстом. Кому что можно, решает
+портал по своим правам; коннектор исполняет только подписанное им и только эти четыре вида.
+
+Сторож очередей (2.1.0)
+-----------------------
+Раз в минуту коннектор спрашивает у станции состав очередей (QueueStatus) и сверяет номера
+участников со справочником станции (`asterisk.users`) и живым планом набора (ExtensionState).
+Номер, которого на станции нет ни там, ни там, три проверки подряд, убирается из очереди
+(QueueRemove) — правила и предохранители в cdr_bridge/queue_guard.py. Убирает только в режиме
+`auto`, который называет портал в ответе на пачку (`queue_guard`); пока портал его не назвал
+(старый портал, связи нет) — только сообщает. Состав очередей и события сторожа уходят порталу
+той же пачкой (`queues`, `queue_events`): экран «Очереди» в «Касаниях» показывает, кто где стоит.
 
 Чему коннектор НЕ верит
 -----------------------
@@ -62,7 +73,9 @@ done — телефон ответил, failed — отказ с текстом.
     PBX_SNAPSHOT_SECONDS        полный снимок (60)
     PBX_RECORDING_LOOKUP        1 — спрашивать у станции имя файла записи при ответе (Getvar)
     PBX_STREAM                  0 — не держать канал команд (только запасной частый опрос)
-    CDR_PBXDB_HOST/_PORT/_USER/_PASSWORD   база станции для линий (необязательно)
+    PBX_QUEUE_GUARD             0 — сторож очередей выключен на этой машине (ни проверок, ни уборки)
+    CDR_PBXDB_HOST/_PORT/_USER/_PASSWORD   база станции для линий и справочника номеров
+                                (без неё сторож ничего не убирает: справочника нет — приговора нет)
     PBX_HEARTBEAT_FILE          файл пульса для проверки живости контейнера
 """
 
@@ -82,10 +95,10 @@ from datetime import datetime, timedelta
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr import pbx_calls  # noqa: E402
-from cdr_bridge import ami as ami_mod  # noqa: E402
+from cdr_bridge import ami as ami_mod, queue_guard  # noqa: E402
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'pbx/2.0.0'
+VERSION = 'pbx/2.1.0'
 log = logging.getLogger('cdr_bridge.pbx_connector')
 
 PORTAL_TIMEOUT = (10, 30)
@@ -110,6 +123,14 @@ SNAPSHOT_ENDED_SECONDS = 60
 MAX_SNAPSHOT_CALLS = 2000
 # Сверка со станцией (CoreShowChannels): каналы, чей отбой потерялся, закрываются.
 RECONCILE_SECONDS = 300
+# Сторож очередей: справочник номеров станции перечитывается раз в 5 минут, а пока есть
+# подозреваемый — на каждой проверке (старше 30 с — заново): приговор только по свежему.
+# Состав очередей уходит порталу при изменении и раз в 5 минут.
+DIRECTORY_REFRESH_SECONDS = 300.0
+DIRECTORY_FRESH_SECONDS = 30.0
+QUEUES_REPORT_SECONDS = 300.0
+QUEUE_STATUS_TIMEOUT = 20
+MAX_QUEUE_EVENTS = 200
 
 _DIAL_RE = re.compile(r'^\d{4}\*7\d{10}$')
 _EXT_RE = pbx_calls.EXT_RE
@@ -154,6 +175,7 @@ def load_config():
         'snapshot_seconds': max(10.0, number('PBX_SNAPSHOT_SECONDS', SNAPSHOT_SECONDS)),
         'recording_lookup': value('PBX_RECORDING_LOOKUP', '1') not in ('0', 'no', 'false', ''),
         'stream': value('PBX_STREAM', '1') not in ('0', 'no', 'false', ''),
+        'queue_guard': value('PBX_QUEUE_GUARD', '1') not in ('0', 'no', 'false', ''),
         'pbxdb_host': value('CDR_PBXDB_HOST') or value('FREEPBX_MYSQL_HOST'),
         'pbxdb_port': int(number('CDR_PBXDB_PORT', 0) or number('FREEPBX_MYSQL_PORT', 3306)),
         'pbxdb_user': value('CDR_PBXDB_USER') or value('FREEPBX_MYSQL_USER'),
@@ -222,6 +244,37 @@ def read_outbound_lines(config):
     return parse_outbound_lines(rows), ''
 
 
+def read_station_extensions(config):
+    """Номера станции (`asterisk.users` — внутренние номера, заведённые в FreePBX) → (set, '').
+    Нет настроек базы или ответа — (None, ошибка): без справочника сторож очередей ничего не
+    убирает, а только показывает состав."""
+    if not config.get('pbxdb_host') or not config.get('pbxdb_user'):
+        return None, 'база станции не настроена (CDR_PBXDB_*)'
+    try:
+        import pymysql
+    except ImportError:
+        return None, 'pymysql не установлен'
+    try:
+        connection = pymysql.connect(
+            host=config['pbxdb_host'], port=int(config['pbxdb_port'] or 3306),
+            user=config['pbxdb_user'], password=config['pbxdb_password'], database='asterisk',
+            connect_timeout=8, read_timeout=15, write_timeout=15, autocommit=True, charset='utf8mb4')
+    except Exception as exc:  # noqa: BLE001
+        return None, 'база станции: %s' % exc
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT extension FROM asterisk.users LIMIT 20000")
+            rows = cursor.fetchall()
+    except Exception as exc:  # noqa: BLE001
+        return None, 'база станции: %s' % exc
+    finally:
+        try:
+            connection.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return {str(row[0]).strip() for row in rows if row and str(row[0] or '').strip()}, ''
+
+
 # ── разбор SSE канала команд ─────────────────────────────────────────────────
 
 class SseParser:
@@ -260,7 +313,8 @@ class SseParser:
 
 class Connector:
     def __init__(self, config, session=None, stream_session=None, ami_factory=None,
-                 clock=time.time, lines_reader=read_outbound_lines):
+                 clock=time.time, lines_reader=read_outbound_lines,
+                 directory_reader=read_station_extensions):
         self.config = config
         self.portal = config['portal']
         # Две сессии: отправка и канал команд работают из разных потоков, а requests.Session
@@ -271,6 +325,19 @@ class Connector:
         self.clock = clock
         self.ami_factory = ami_factory or self._build_ami
         self.lines_reader = lines_reader
+        self.directory_reader = directory_reader
+        # Сторож очередей. Режим называет портал; пока не назвал — только сообщать.
+        self.guard = queue_guard.Guard()
+        self.guard_mode = queue_guard.MODE_REPORT
+        self.last_queue_check = 0.0
+        self.queue_members = {}        # (очередь, интерфейс) → участник по последнему QueueStatus
+        self.queue_events = deque()    # события сторожа, ещё не принятые порталом
+        self.queues_pending = None     # состав очередей, ещё не отправленный
+        self.queues_signature = None
+        self.queues_sent_at = None
+        self.directory = None
+        self.directory_at = None
+        self.directory_error = ''
         self.lock = threading.RLock()
         self.tracker = pbx_calls.CallTracker()
         self.ami = None
@@ -564,6 +631,8 @@ class Connector:
                 for call in events:
                     self.pending.pop(call['linkedid'], None)
             results = list(self.results)
+            queue_events = list(self.queue_events)[:MAX_QUEUE_EVENTS]
+            queues = self.queues_pending
             report = self._ami_report()
             ami_ok, _error, stream = report
         payload = dict(self._hello())
@@ -577,6 +646,10 @@ class Connector:
         })
         if self.lines and not self.lines_sent:
             payload['lines'] = self.lines
+        if queues is not None:
+            payload['queues'] = queues
+        if queue_events:
+            payload['queue_events'] = queue_events
         try:
             reply = self._post('sync', payload)
         except Exception as exc:  # noqa: BLE001
@@ -591,6 +664,11 @@ class Connector:
         with self.lock:
             for _ in range(len(results)):
                 self.results.popleft()
+            for _ in range(len(queue_events)):
+                self.queue_events.popleft()
+            if queues is not None and self.queues_pending is queues:
+                # Новее за время запроса не пришло — отправленное снимаем; пришло — уйдёт следом.
+                self.queues_pending = None
         self.portal_failures = 0
         self.last_post = self.clock()
         self.reported = report
@@ -599,6 +677,12 @@ class Connector:
             self.snapshot_due = False
         if payload.get('lines'):
             self.lines_sent = True
+        # Режим сторожа называет портал. Старый портал о стороже не знает и молчит — тогда
+        # только сообщать: убирать с чужой станции без явного разрешения нельзя.
+        mode = queue_guard.normalize_mode((reply or {}).get('queue_guard'))
+        if mode != self.guard_mode:
+            log.info('сторож очередей: режим %s → %s', self.guard_mode, mode)
+            self.guard_mode = mode
         self._heartbeat()
         for command in (reply or {}).get('commands') or []:
             self.execute(command)
@@ -627,7 +711,7 @@ class Connector:
         snapshot = self.authoritative and (
             self.snapshot_due or now - self.last_snapshot >= self.config['snapshot_seconds'])
         with self.lock:
-            have = bool(self.pending or self.results)
+            have = bool(self.pending or self.results or self.queue_events or self.queues_pending is not None)
         lines = bool(self.lines and not self.lines_sent)
         changed = self._ami_report() != self.reported
         return (snapshot or have or lines or changed
@@ -655,7 +739,7 @@ class Connector:
                     log.warning('портал недоступен (%s), повтор через %d с', exc, pause)
                 return float(pause)
         with self.lock:
-            if self.pending or self.results:
+            if self.pending or self.results or self.queue_events or self.queues_pending is not None:
                 return COALESCE_SECONDS
         until_beat = self.last_post + self.uplink_interval() - self.clock()
         if not self.authoritative:
@@ -756,15 +840,19 @@ class Connector:
         try:
             if self.ami is None or not self.ami.connected:
                 raise ami_mod.AmiError('нет соединения со станцией')
+            status = 'accepted'
             if kind == 'originate':
                 message = self._originate(command)
             elif kind == 'spy':
                 message = self._spy(command)
             elif kind == 'hangup':
                 message = self._hangup(command)
+            elif kind == 'queue_remove':
+                # Итог известен сразу: станция либо убрала участника, либо отказала.
+                message, status = self._queue_remove_command(command), 'done'
             else:
                 raise ValueError('неизвестная команда %r' % kind)
-            result = {'command_id': command_id, 'status': 'accepted', 'message': message}
+            result = {'command_id': command_id, 'status': status, 'message': message}
         except (ami_mod.AmiError, ValueError) as exc:
             result = {'command_id': command_id, 'status': 'failed', 'message': str(exc)[:300]}
             log.warning('команда %s (%s) не исполнена: %s', command_id, kind, exc)
@@ -833,6 +921,156 @@ class Connector:
             raise ami_mod.AmiError(reply.get('Message') or 'станция отказала')
         return 'отбой отправлен'
 
+    def _queue_remove_command(self, command):
+        """Кнопка портала «убрать из очереди». Только участник, которого коннектор сам видел в
+        последнем составе очереди: произвольный интерфейс с портала на станцию не уходит."""
+        queue = str(command.get('queue') or '').strip()
+        interface = str(command.get('interface') or '').strip()
+        with self.lock:
+            member = self.queue_members.get((queue, interface))
+        if member is None:
+            raise ValueError('в очереди %s такого участника уже нет — состав мог измениться' % (queue or '?'))
+        reply = self.ami.action(ami_mod.queue_remove_action(queue, interface, self._action_id(command)))
+        if reply.get('Response') != 'Success':
+            raise ami_mod.AmiError(reply.get('Message') or 'станция отказала')
+        by = command.get('by')
+        moment = self._now_local()
+        with self.lock:
+            self.queue_members.pop((queue, interface), None)
+            event = queue_guard.event(queue_guard.ACTION_MANUAL, member, 'убран по кнопке на портале', at=moment)
+            if by is not None:
+                event['by'] = by
+            self.queue_events.append(event)
+            # Состав пересмотреть сразу: экран должен увидеть, что участника нет. Память сторожа
+            # (счёт «подряд») трогает только поток обслуживания — пропавший участник выпадет из
+            # неё сам на следующей проверке.
+            self.last_queue_check = 0.0
+        self.main_wake.set()
+        self.uplink_wake.set()
+        log.info('сторож очередей: по кнопке портала убран %s из очереди %s', interface, queue)
+        return 'убран из очереди %s' % queue
+
+    # ── сторож очередей ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _now_local():
+        return datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
+
+    def _station_directory(self, now, force=False):
+        """Справочник номеров станции: кэш на DIRECTORY_REFRESH_SECONDS, force — перечитать."""
+        if (not force and self.directory_at is not None
+                and now - self.directory_at < DIRECTORY_REFRESH_SECONDS):
+            return self.directory
+        directory, error = self.directory_reader(self.config)
+        self.directory_at = now
+        if error:
+            if error != self.directory_error:
+                log.warning('сторож очередей: справочник номеров станции не прочитан: %s', error)
+            self.directory_error = error
+            self.directory = None
+            return None
+        self.directory_error = ''
+        self.directory = set(directory or ())
+        return self.directory
+
+    def _hint_missing(self, ext, context):
+        try:
+            reply = self.ami.action({'Action': 'ExtensionState', 'Exten': ext, 'Context': context}, timeout=5)
+        except ami_mod.AmiError as exc:
+            log.warning('сторож очередей: ExtensionState %s@%s: %s', ext, context, exc)
+            return None
+        return queue_guard.hint_missing(reply)
+
+    def _queue_status(self):
+        """Состав очередей станции: (участники, параметры) или None, если список не дошёл целиком."""
+        try:
+            reply = self.ami.action({'Action': 'QueueStatus'}, timeout=QUEUE_STATUS_TIMEOUT)
+        except ami_mod.AmiError as exc:
+            return None, 'QueueStatus: %s' % exc
+        if reply.get('Response') != 'Success' or not reply.get('_complete'):
+            return None, 'QueueStatus: %s' % (reply.get('Message') or 'список не дошёл целиком')
+        return queue_guard.parse_queue_status(reply.get('_items')), ''
+
+    def check_queues(self, now):
+        """Одна проверка сторожа: состав очередей → мёртвые участники → уборка (режим auto) или
+        сообщение; состав — порталу при изменении и раз в QUEUES_REPORT_SECONDS."""
+        mode = self.guard_mode
+        status, error = self._queue_status()
+        moment = self._now_local()
+        if status is None:
+            log.warning('сторож очередей: %s', error)
+            with self.lock:
+                self.queues_pending = {'at': moment, 'error': error[:300], 'mode': mode}
+            self.uplink_wake.set()
+            return None
+        members, params = status
+        queue_names = set(params)
+        directory = self._station_directory(now)
+        found = queue_guard.suspects(members, directory, queue_names)
+        if found and self.directory_at is not None and now - self.directory_at > DIRECTORY_FRESH_SECONDS:
+            # Приговор — только по свежему справочнику: номер могли завести минуту назад.
+            directory = self._station_directory(now, force=True)
+            found = queue_guard.suspects(members, directory, queue_names)
+        hints = {ext: self._hint_missing(ext, context) for ext, context in found.items()}
+        verdict = self.guard.review(members, directory, hints, queue_names)
+        events = []
+        if verdict['blocked'] and (found or directory is not None):
+            if self.guard.should_notice(queue_guard.ACTION_BLOCKED, '', '', now):
+                events.append(queue_guard.event(queue_guard.ACTION_BLOCKED, message=verdict['blocked'], at=moment))
+                log.warning('сторож очередей: %s', verdict['blocked'])
+        removed = set()
+        for member in verdict['dead']:
+            key = (member['queue'], member['interface'])
+            what = 'номера %s нет на станции' % member['ext']
+            if mode != queue_guard.MODE_AUTO:
+                if self.guard.should_notice(queue_guard.ACTION_FOUND, *key, now):
+                    events.append(queue_guard.event(queue_guard.ACTION_FOUND, member,
+                                                    what + ' — режим «только сообщать»: убрать можно кнопкой '
+                                                    'на экране «Очереди»', at=moment))
+                continue
+            if member['membership'] != 'dynamic':
+                if self.guard.should_notice(queue_guard.ACTION_STATIC, *key, now):
+                    events.append(queue_guard.event(
+                        queue_guard.ACTION_STATIC, member,
+                        what + ', но он вписан в настройки очереди — убрать в FreePBX (Queues → участники)',
+                        at=moment))
+                continue
+            try:
+                reply = self.ami.action(ami_mod.queue_remove_action(*key))
+            except ami_mod.AmiError as exc:
+                reply = {'Response': 'Error', 'Message': str(exc)}
+            if reply.get('Response') == 'Success':
+                removed.add(key)
+                self.guard.forget(member)
+                events.append(queue_guard.event(queue_guard.ACTION_REMOVED, member, what + ' — убран из очереди',
+                                                at=moment))
+                log.warning('сторож очередей: убран %s из очереди %s — %s', member['interface'], member['queue'], what)
+            elif self.guard.should_notice(queue_guard.ACTION_FAILED, *key, now):
+                events.append(queue_guard.event(queue_guard.ACTION_FAILED, member,
+                                                '%s — станция не убрала: %s' % (what, reply.get('Message') or 'отказ'),
+                                                at=moment))
+        alive = [m for m in members if (m['queue'], m['interface']) not in removed]
+        signature = queue_guard.snapshot_signature(
+            [dict(m, on_station=(None if directory is None else m['ext'] in directory)) for m in alive], params)
+        with self.lock:
+            self.queue_members = {(m['queue'], m['interface']): m for m in alive}
+            self.queue_events.extend(events)
+            stale = self.queues_sent_at is None or now - self.queues_sent_at >= QUEUES_REPORT_SECONDS
+            if signature != self.queues_signature or stale:
+                self.queues_signature = signature
+                self.queues_sent_at = now
+                self.queues_pending = {
+                    'at': moment, 'mode': mode, 'error': '',
+                    'members': queue_guard.snapshot_members(alive, directory),
+                    'params': params,
+                    'directory': (len(directory) if directory is not None else None),
+                    'directory_error': self.directory_error or '',
+                }
+            send = bool(events or self.queues_pending is not None)
+        if send:
+            self.uplink_wake.set()
+        return verdict
+
     # ── линии и обслуживание ─────────────────────────────────────────────────
 
     def refresh_lines(self, now):
@@ -860,6 +1098,13 @@ class Connector:
             if self.authoritative and moment - self.last_reconcile >= RECONCILE_SECONDS:
                 self.last_reconcile = moment
                 self.reconcile()
+            if (self.config.get('queue_guard', True) and self.guard_mode != queue_guard.MODE_OFF
+                    and moment - self.last_queue_check >= queue_guard.CHECK_SECONDS):
+                self.last_queue_check = moment
+                try:
+                    self.check_queues(moment)
+                except Exception:  # noqa: BLE001
+                    log.exception('сторож очередей упал')
             if self.ami.idle_seconds(moment) > ami_mod.KEEPALIVE_SECONDS:
                 try:
                     self.ami.ping()

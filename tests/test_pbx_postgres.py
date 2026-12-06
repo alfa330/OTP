@@ -56,6 +56,7 @@ def dbname():
         schema.init_pbx_schema(cursor)
         schema.init_pbx_schema(cursor)          # идемпотентно
         assert schema.schema_is_ready(cursor)
+        assert schema.queues_ready(cursor)
     conn.close()
     yield name
     admin.cursor().execute('DROP DATABASE %s WITH (FORCE)' % name)
@@ -66,7 +67,7 @@ def dbname():
 def conn(dbname):
     connection = _connect(dbname)
     with connection, connection.cursor() as cursor:
-        cursor.execute('TRUNCATE pbx_calls, pbx_commands, pbx_connector_state')
+        cursor.execute('TRUNCATE pbx_calls, pbx_commands, pbx_connector_state, pbx_queue_members, pbx_queue_log')
     yield connection
     connection.close()
 
@@ -242,3 +243,80 @@ def test_partial_call_from_the_channel_list_does_not_erase_what_is_known(conn):
                                                   hangup_side='client')]) == ['1.100']
         row = queries.call_by_linkedid(cursor, '1.100')
         assert (row['state'], row['ended_at'], row['hangup_side']) == ('ended', '2026-10-22T12:06:00', 'client')
+
+
+# ── сторож очередей ──────────────────────────────────────────────────────────
+
+def queue_member(queue, ext, **over):
+    base = {'queue': queue, 'interface': 'Local/%s@from-queue/n' % ext, 'ext': ext, 'name': ext,
+            'membership': 'dynamic', 'status': 1, 'paused': False, 'paused_reason': '', 'calls_taken': 3,
+            'last_call': 1796000000, 'in_call': False, 'on_station': True}
+    base.update(over)
+    return base
+
+
+def test_queue_report_replaces_the_composition_and_keeps_first_seen(conn):
+    report = {'at': '2026-12-06T16:00:00', 'members': [queue_member('3010', '6764', on_station=False, status=4),
+                                                      queue_member('3010', '6739'), queue_member('3001', '6764')],
+              'params': {'3010': {'strategy': 'leastrecent', 'calls': 2}}, 'directory': 419, 'directory_error': ''}
+    with conn, conn.cursor() as cursor:
+        assert queries.save_queue_report(cursor, report) == 3
+    with conn, conn.cursor() as cursor:
+        cursor.execute("SELECT first_seen_at FROM pbx_queue_members WHERE queue = '3010' AND ext = '6739'")
+        first_seen = cursor.fetchone()[0]
+    # Следующий отчёт: 6764 убран из обеих очередей, 6739 остался, пришёл новый 6741.
+    with conn, conn.cursor() as cursor:
+        assert queries.save_queue_report(cursor, {'members': [queue_member('3010', '6739', paused=True),
+                                                              queue_member('3010', '6741')],
+                                                  'params': {}, 'directory': 420}) == 2
+        members = queries.queue_members(cursor)
+        assert [(m['queue'], m['ext']) for m in members] == [('3010', '6739'), ('3010', '6741')]
+        assert members[0]['paused'] is True
+        assert members[0]['last_call_at'] == '2026-11-30T05:53:20', 'LastCall — секунды эпохи → местное время станции'
+        cursor.execute("SELECT first_seen_at FROM pbx_queue_members WHERE queue = '3010' AND ext = '6739'")
+        assert cursor.fetchone()[0] == first_seen, 'впервые замечен — не переписывается'
+        state = queries.queue_state(cursor)
+        assert state['directory'] == 420 and state['error'] is None and state['at']
+
+
+def test_failed_queue_check_keeps_the_last_composition(conn):
+    with conn, conn.cursor() as cursor:
+        queries.save_queue_report(cursor, {'members': [queue_member('3010', '6739')], 'params': {}})
+        queries.save_queue_report(cursor, {'at': '2026-12-06T16:01:00', 'error': 'QueueStatus: AMI не ответил'})
+        assert [m['ext'] for m in queries.queue_members(cursor)] == ['6739']
+        assert queries.queue_state(cursor)['error'] == 'QueueStatus: AMI не ответил'
+        # Удачный отчёт снимает ошибку.
+        queries.save_queue_report(cursor, {'members': [queue_member('3010', '6739')], 'params': {}})
+        assert queries.queue_state(cursor)['error'] is None
+
+
+def test_queue_report_rejects_garbage_rows_but_keeps_the_rest(conn):
+    with conn, conn.cursor() as cursor:
+        stored = queries.save_queue_report(cursor, {'members': [
+            queue_member('3010', '6739'), {'queue': '30 10; DROP', 'interface': 'x'}, 'мусор',
+            queue_member('3010', '6740', interface='Local/6740@from-queue/n\r\nAction: Originate'),
+        ], 'params': {'3010': 'не объект'}})
+        assert stored == 1
+        assert [m['ext'] for m in queries.queue_members(cursor)] == ['6739']
+
+
+def test_queue_events_and_guard_mode(conn):
+    with conn, conn.cursor() as cursor:
+        assert queries.queue_guard_mode(cursor)[0] == 'auto', 'по умолчанию — убирать'
+        assert queries.add_queue_events(cursor, [
+            {'action': 'removed', 'queue': '3010', 'interface': 'Local/6764@from-queue/n', 'ext': '6764',
+             'name': 'Uchebnyi Operator', 'membership': 'dynamic', 'message': 'номера 6764 нет на станции — убран',
+             'at': '2026-12-07T09:01:00'},
+            {'action': 'manual', 'queue': '3010', 'interface': 'Local/6772@from-queue/n', 'ext': '6772', 'by': 1,
+             'at': '2026-12-07T09:05:00'},
+            {'action': 'выдуманное', 'queue': '3010'},
+        ]) == 2
+        rows = queries.queue_log(cursor, days=36500)
+        assert [(r['action'], r['ext'], r['requested_by']) for r in rows] == [('manual', '6772', 1),
+                                                                             ('removed', '6764', None)]
+        queries.set_queue_guard_mode(cursor, 'report', 1)
+        mode, by, at = queries.queue_guard_mode(cursor)
+        assert (mode, by) == ('report', 1) and at
+        with pytest.raises(ValueError):
+            queries.set_queue_guard_mode(cursor, 'remove-everything', 1)
+        assert queries.queue_member(cursor, '3010', 'Local/6764@from-queue/n') is False
