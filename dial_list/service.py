@@ -4828,11 +4828,15 @@ class DialListService:
                                           AND signed_at IS NULL),
                        COUNT(*) FILTER (WHERE due_kind = 'online' AND status IN ('new', 'in_progress')
                                           AND signed_at IS NULL),
-                       COUNT(*) FILTER (WHERE driver_id = '')
+                       COUNT(*) FILTER (WHERE driver_id = ''),
+                       COUNT(*) FILTER (WHERE status IN ('new', 'in_progress') AND signed_at IS NULL
+                                          AND edm_source NOT IN ('card', 'none') AND edm_error = ''),
+                       COUNT(*) FILTER (WHERE status IN ('new', 'in_progress') AND signed_at IS NULL
+                                          AND edm_source NOT IN ('card', 'none') AND edm_error <> '')
                 FROM dial_list_leads
                 WHERE department_id = %s AND period = %s
             """, (activation.clean_target_provider(settings.get("target_provider")), int(department_id), period))
-            r = cur.fetchone() or (0,) * 10
+            r = cur.fetchone() or (0,) * 12
         check = self.activation_checker.state()
         last = check.get("last_run") or {}
         spec = activation.check_spec(settings)
@@ -4852,6 +4856,11 @@ class DialListService:
             "callbacks": int(r[7] or 0),
             "followups": int(r[8] or 0),
             "without_driver_id": int(r[9] or 0),
+            # Обзвон «провайдер» (06.12.2026): водителя выдают, только когда карточка Fleet показала провайдера
+            # (_PROVIDER_CHECKED_SQL). provider_waiting — ещё не проверены, provider_unknown — проверить не вышло
+            # (нет доступа к парку, CRM его не знает): ждут повтора через сутки. У «поездок» — нули: не ждёт никто.
+            "provider_waiting": int(r[10] or 0) if spec.provider else 0,
+            "provider_unknown": int(r[11] or 0) if spec.provider else 0,
             "activation_check": {
                 "configured": check.get("configured", False), "fleet_configured": check.get("fleet_configured", False),
                 "fleet_error": check.get("fleet_error") or "", "running": check.get("running", False),
@@ -6912,6 +6921,14 @@ class DialListService:
     # _POOL_READY_SQL — те же условия без месяца и без отметок файлов: «водителя можно выдать прямо
     # сейчас». Параметры — retry_after_hours, max_attempts. По нему же сводка базы считает, сколько
     # можно выдать из каждого файла (_BATCH_PROGRESS_SQL) — одни правила для выдачи и для экрана.
+    # Обзвон «провайдер» (владелец 06.12.2026: «когда проверка стоит на провайдера и у водителя уже нужный провайдер
+    # он все равно попадает в список… Им уже не нужно звонить»): водителя выдают, только когда карточка Fleet показала
+    # его провайдера (edm_source card | none) — целевой там уже снят целью (signed_at). Провайдер из файла не в счёт:
+    # 05.12 у 752 из 1417 водителей базы файл писал не Sapar, а карточка — Sapar. Отделы с этой проверкой — список
+    # одним подзапросом без связи со строкой (хэш один раз): подзапрос на строку в горячем пуле включал JIT.
+    _PROVIDER_CHECKED_SQL = """(l.edm_source IN ('card', 'none')
+               OR l.department_id NOT IN (SELECT ps.department_id FROM dial_list_department_settings ps
+                                          WHERE ps.profile = 'activation' AND ps.check_kind = 'provider'))"""
     _POOL_READY_SQL = """
               l.status IN ('new', 'in_progress')
           AND l.signed_at IS NULL
@@ -6921,7 +6938,8 @@ class DialListService:
           AND (l.last_attempt_at IS NULL
                OR l.last_attempt_at < CURRENT_TIMESTAMP - make_interval(hours => %s))
           AND (l.next_call_at IS NULL OR l.next_call_at <= CURRENT_TIMESTAMP)
-          AND l.attempts_total < %s"""
+          AND l.attempts_total < %s
+          AND """ + _PROVIDER_CHECKED_SQL
     _POOL_SQL = """
         SELECT l.id
         FROM dial_list_leads l
@@ -6999,6 +7017,7 @@ class DialListService:
           AND l.last_attempt_at < CURRENT_TIMESTAMP - make_interval(mins => %(gap)s)
           AND (l.last_attempt_at >= CURRENT_TIMESTAMP - make_interval(hours => %(retry_hours)s)
                OR l.next_call_at > CURRENT_TIMESTAMP)
+          AND """ + _PROVIDER_CHECKED_SQL + """
           AND """ + pins.pool_sql("l", "%(operator)s") + """
         ORDER BY l.next_call_at ASC NULLS LAST, l.last_attempt_at ASC, l.created_at ASC
         LIMIT %(limit)s {lock}

@@ -406,6 +406,13 @@ class ActivationChecker:
                     summary["provider_errors"] += 1
                     summary["provider_stopped"] = "fleet_unavailable"
                     return
+                if result == "unknown":
+                    # Ответ источника про этого водителя (06.12.2026): в «ошибки подряд» не идёт — источник работает.
+                    # 05.12 водители из парков без доступа шли в файле подряд, и прогон вставал на пятом из них
+                    # четыре часа подряд, пока новая база ждала проверки.
+                    summary["provider_errors"] += 1
+                    errors_in_row = 0
+                    continue
                 if result == "error":
                     summary["provider_errors"] += 1
                     errors_in_row += 1
@@ -429,7 +436,9 @@ class ActivationChecker:
     def _provider_one(self, lead_id, driver_id, park_id, now, crm_timeout=None):
         """Провайдер одного водителя: парк (из CRM, если его нет) и карточка Fleet. Пишет итог в лид.
         Возвращает 'reached' (водитель обзвона «провайдер» достиг цели этой проверкой), 'sapar' (перешёл к целевому
-        провайдеру этой проверкой), 'ok', 'error' (по водителю) или 'fleet_down'."""
+        провайдеру этой проверкой), 'ok', 'unknown' (источник ответил, но провайдера этого водителя не узнать: CRM его
+        не знает, нет парка, в парке нет, учётке нет хода в парк — ошибка в лид, спросим через сутки), 'error' (сбой
+        источника по этому водителю) или 'fleet_down'."""
         if not park_id:
             try:
                 info = self.crm.driver(driver_id, timeout=crm_timeout)
@@ -438,12 +447,12 @@ class ActivationChecker:
                 return "error"
             if info is None:
                 self._write_provider_error(lead_id, "CRM не знает этого водителя", now)
-                return "error"
+                return "unknown"
             self._write_driver_info(lead_id, info, now)
             park_id = info.get("park_id") or ""
             if not park_id:
                 self._write_provider_error(lead_id, "CRM не знает парк водителя", now)
-                return "error"
+                return "unknown"
         try:
             name, found = self.fleet.provider(park_id, driver_id)
         except ParkDenied as exc:
@@ -451,7 +460,7 @@ class ActivationChecker:
             # дальше, водителя спросим не раньше чем через сутки, а парк — заново у CRM (мог перейти туда, куда
             # учётке есть ход).
             self._write_provider_error(lead_id, str(exc), now, drop_park=True)
-            return "error"
+            return "unknown"
         except SourceError as exc:
             self._write_provider_error(lead_id, str(exc), now, advance=False)
             return "fleet_down"
@@ -461,7 +470,7 @@ class ActivationChecker:
         if not found:
             # В этом парке водителя нет — ушёл в другой: парк спросим у CRM заново в следующий раз.
             self._write_provider_error(lead_id, "В парке водителя нет — парк уточним заново", now, drop_park=True)
-            return "error"
+            return "unknown"
         switched, reached = self._write_provider(lead_id, name, now)
         return "reached" if reached else "sapar" if switched else "ok"
 
@@ -572,7 +581,7 @@ class ActivationChecker:
                 summary["reached"].extend(reached)
             else:
                 lead_id, outcome = result
-                if isinstance(outcome, Exception) or outcome in ("error", "fleet_down"):
+                if isinstance(outcome, Exception) or outcome in ("error", "unknown", "fleet_down"):
                     summary["errors"] += 1
                     if outcome == "fleet_down":
                         summary["stopped"] = summary["stopped"] or "fleet_unavailable"
@@ -680,7 +689,10 @@ class ActivationChecker:
     # целевой провайдер — цель: водитель уходит из обзвона (signed_at, sign_status 'provider'). Переход видели — момент
     # этой проверки, успешка — по правилу цели (последний разговор от 10 с до него); не видели (первая проверка
     # карточкой застала целевого провайдера) — момент загрузки водителя: разговоров раньше него нет, успешки нет.
-    # Значения SET считаются по прежней строке (до UPDATE). В SQL — {seen}: «был другой провайдер или «нет»».
+    # Значения SET считаются по прежней строке (до UPDATE). В SQL — {seen}: «карточка показывала другого провайдера
+    # или что его нет». Провайдер из файла переходом не считается (06.12.2026): выгрузка бывает старой — 05.12 у 752
+    # водителей базы «Провайдера» файл писал не Sapar, а первая же карточка — Sapar; кому успели позвонить до
+    # карточки, тем засчитывалась успешка за переход, которого после звонка, может, и не было.
     _WRITE_PROVIDER_SQL = """
         UPDATE dial_list_leads l
         SET edm_provider = %(name)s, edm_source = %(source)s, edm_checked_at = %(now)s, edm_error = '',
@@ -696,7 +708,7 @@ class ActivationChecker:
                   AND l.signed_detected_at = %(now)s
     """.replace("{goal}", "(s.check_kind = '" + activation.CHECK_PROVIDER + "' AND l.signed_at IS NULL AND {target})") \
         .replace("{target}", "lower(%(name)s) = lower(s.target_provider)") \
-        .replace("{seen}", "(l.edm_source = %(none)s OR (l.edm_provider <> '' "
+        .replace("{seen}", "(l.edm_source = %(none)s OR (l.edm_source = %(card)s AND l.edm_provider <> '' "
                            "AND lower(l.edm_provider) <> lower(s.target_provider)))") \
         .replace("{goal_status}", activation.PROVIDER_GOAL_STATUS)
 
@@ -707,7 +719,8 @@ class ActivationChecker:
         source = activation.EDM_FROM_CARD if name else activation.EDM_NONE
         with self.db._get_cursor() as cur:
             cur.execute(self._WRITE_PROVIDER_SQL, {"name": name, "source": source, "now": now,
-                                                   "none": activation.EDM_NONE, "id": str(lead_id)})
+                                                   "none": activation.EDM_NONE, "card": activation.EDM_FROM_CARD,
+                                                   "id": str(lead_id)})
             row = cur.fetchone()
         return bool(row and row[0]), bool(row and row[1])
 

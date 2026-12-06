@@ -710,15 +710,20 @@ def test_lowered_goal_sends_drivers_above_it_to_recheck(env, monkeypatch):
 def test_fleet_failure_before_a_call_does_not_hide_the_driver_for_a_day(env):
     """Разбор 27.11: сбой кабинета перед звонком в лид не пишется — после разговора провайдера спросят следующим
     прогоном (раньше ошибка вместе со временем загрузки файла выключала водителя на сутки). С 05.12.2026 провайдера
-    спрашивают у обзвона «провайдер» — переход на Sapar там цель и успешка последнему говорившему."""
+    спрашивают у обзвона «провайдер» — переход на Sapar там цель и успешка последнему говорившему. С 06.12.2026 его
+    водителя выдают после карточки (_PROVIDER_CHECKED_SQL); перед звонком карточку спрашивают снова, если она старше
+    ACTIVATION_CALL_PROVIDER_FRESH_HOURS."""
     env.enroll(check_kind='provider')
     env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот')])
     env.crm.counts = {D1: 34}
-    item = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"][0]
     env.crm.cards = {D1: {'park_id': PARK, 'total': 34, 'created_date': None}}
+    env.fleet.providers = {D1: ('Бумажный документооборот', True)}
+    env.svc.activation_checker.run(reason='тест')
+    env.q("UPDATE dial_list_leads SET edm_checked_at = edm_checked_at - interval '7 hours' WHERE driver_id = %s", (D1,))
+    item = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"][0]
     env.fleet.down = SourceError('Кабинет Fleet не ответил: 502')
     env.talk(item["assignment_id"])
-    assert env.one("SELECT edm_error, edm_source FROM dial_list_leads WHERE driver_id = %s", (D1,)) == ('', 'file')
+    assert env.one("SELECT edm_error, edm_source FROM dial_list_leads WHERE driver_id = %s", (D1,)) == ('', 'card')
     env.fleet.down = None
     env.fleet.providers = {D1: ('Sapar', True)}
     summary = env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(minutes=61))
@@ -764,6 +769,57 @@ def test_park_the_cabinet_denies_is_one_drivers_error_and_the_run_goes_on(env):
     env.svc.activation_checker.run(reason='тест', now=_now() + timedelta(hours=25))
     assert ('driver', D1) in env.crm.asked
     assert env.one("SELECT edm_provider, edm_error FROM dial_list_leads WHERE driver_id = %s", (D1,)) == ('Sapar', '')
+
+
+def test_provider_drivers_go_out_only_after_the_card_and_a_file_provider_is_not_a_switch(env):
+    """Владелец 06.12.2026: «Почему в разделе провайдер эдо… у водителя уже нужный провайдер он все равно попадает в
+    список? Им уже не нужно звонить». 05.12 у 752 из 1417 водителей базы файл писал не Sapar, а первая карточка Fleet —
+    Sapar; первых водителей выдали до карточек, и кому успели позвонить — засчитали успешку за «переход». Теперь: без
+    карточки обзвон «провайдер» водителя не выдаёт; провайдер из файла переходом не считается; ответы источника про
+    одного водителя (нет доступа к парку, нет в парке) прогон не останавливают, сколько бы их ни шло подряд."""
+    env.enroll(check_kind='provider')
+    env.upload([_row(D1, '77001110001', 3, 'Бумажный документооборот'),
+                _row(D2, '77001110002', 3, 'Бумажный документооборот')])
+    env.q("UPDATE dial_list_leads SET fleet_park_id = %s", (PARK,))
+    assert env.refused(env.svc.issue_next_portion, OPERATOR, phone_version=GUARDED)[:2] == (
+        'Список пуст: водителей для обзвона сейчас нет', 404)
+    summary = env.svc.leads_summary(ACT)
+    assert (summary["provider_waiting"], summary["provider_unknown"]) == (2, 0)
+    # Карточка: D1 — Payda, D2 — учётке нет хода в его парк: D2 не выдают (провайдера не узнать), D1 — выдают.
+    env.fleet.providers = {D1: ('Payda', True), D2: ParkDenied('Кабинет Fleet не пускает учётку в парк водителя (403)')}
+    env.svc.activation_checker.run(reason='тест')
+    summary = env.svc.leads_summary(ACT)
+    assert (summary["provider_waiting"], summary["provider_unknown"], summary["provider_checked"]) == (0, 1, 1)
+    items = env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"]
+    assert [i["driver"]["driver_id"] for i in items] == [D1]
+
+    # Провайдер из файла переходом не считается: карточка сразу показала цель — цель без успешки, даже после разговора.
+    # Карточка показывала другого — переход: успешка последнему говорившему (правило цели).
+    checker = env.svc.activation_checker
+    lead1 = env.lead(D1)
+    env.q("UPDATE dial_list_leads SET edm_source = 'file', edm_provider = 'Бумажный документооборот' WHERE id = %s",
+          (lead1,))
+    assert checker._write_provider(lead1, 'Sapar', _now()) == (False, True)
+    assert env.one("SELECT sapar_at IS NULL, signed_at <= created_at FROM dial_list_leads WHERE id = %s",
+                   (lead1,)) == (True, True)
+    env.q("UPDATE dial_list_leads SET signed_at = NULL, sign_status = '', signed_detected_at = NULL, "
+          "edm_source = 'card', edm_provider = 'Payda' WHERE id = %s", (lead1,))
+    assert checker._write_provider(lead1, 'Sapar', _now()) == (True, True)
+    assert env.one("SELECT sapar_at IS NOT NULL, signed_at > created_at FROM dial_list_leads WHERE id = %s",
+                   (lead1,)) == (True, True)
+
+    # Шесть «нет доступа к парку» подряд, седьмой — обычный (загружен позже: очередь — по времени загрузки).
+    denied = ['%032x' % n for n in range(11, 17)]
+    env.upload([_row(d, '7700222%04d' % n, 3, 'Бумажный документооборот', iin=_iin('9501014%04d' % n))
+                for n, d in enumerate(denied)])
+    env.upload([_row(D3, '77001110003', 3, 'Бумажный документооборот')])
+    env.q("UPDATE dial_list_leads SET fleet_park_id = %s WHERE driver_id = ANY(%s)", (PARK, denied + [D3]))
+    env.fleet.providers = dict({d: ParkDenied('Кабинет Fleet не пускает учётку в парк водителя (403)') for d in denied},
+                               **{D3: ('Payda', True)})
+    summary = checker.run(reason='тест', now=_now() + timedelta(minutes=1))
+    assert summary["provider_stopped"] == ''
+    assert (summary["provider_errors"], summary["provider_checked"]) == (6, 1)
+    assert env.one("SELECT edm_source FROM dial_list_leads WHERE driver_id = %s", (D3,)) == ('card',)
 
 
 def test_refresh_button_takes_the_driver_who_did_the_goal_off_the_list(env):

@@ -115,8 +115,12 @@ def test_operators_move_between_campaigns_on_the_same_lines(hosted):
     # В обзвоне «другая сторона» — линия и остальные обзвоны этих линий: их водителей телефон не показывает.
     with env.db._get_cursor() as cur:
         assert svc._other_mode_departments(cur, svc.operator_context(RCC_OWN)) == sorted([RCC, SZOV])
-    # Переход в другой обзвон — водители прежнего, которым не звонили, снова в его общем списке.
+    # Переход в другой обзвон — водители прежнего, которым не звонили, снова в его общем списке. Водителей
+    # «провайдера» выдают после карточки Fleet (06.12.2026).
     env.crm.counts = {D3: 5, D4: 6}
+    env.q("UPDATE dial_list_leads SET fleet_park_id = %s WHERE department_id = %s", (act.PARK, unit))
+    env.fleet.providers = {D3: ('Payda', True), D4: ('Payda', True)}
+    svc.activation_checker.run(reason='тест')
     items = svc.issue_next_portion(RCC_OWN, phone_version=GUARDED)["portion"]["items"]
     assert len(items) == 2
     res = svc.set_line_modes(RCC, 'activation', user_ids=[RCC_OWN], unit_id=SZOV, changed_by=1)
@@ -137,21 +141,31 @@ def test_provider_campaign_goal_and_success_trips_campaign_without_sapar(hosted)
                         act._row(D3, '77001110003', 12, '')])
     env.q("UPDATE dial_list_leads SET fleet_park_id = %s WHERE department_id = %s", (act.PARK, unit))
     svc.set_line_modes(RCC, 'activation', user_ids=[RCC_OWN], unit_id=unit, changed_by=1)
+    # Без карточки Fleet водителя не выдают (владелец 06.12.2026: «у водителя уже нужный провайдер он все равно
+    # попадает в список… Им уже не нужно звонить»): провайдер из файла бывает старым.
+    assert env.refused(svc.issue_next_portion, RCC_OWN, phone_version=GUARDED)[:2] == (
+        'Список пуст: водителей для обзвона сейчас нет', 404)
+    assert svc.leads_summary(unit)["provider_waiting"] == 2
+    # Карточка: D1 — «Бумажный», D3 — уже на Sapar (цель при первой проверке: перехода не видели, успешки нет, и
+    # оператору его не выдают).
+    env.fleet.providers = {D1: ('Бумажный документооборот', True), D3: ('Sapar', True)}
+    first = svc.activation_checker.run(reason='тест')
+    assert (first["provider_checked"], first["reached"]) == (2, 1)
+    assert svc.leads_summary(unit)["provider_waiting"] == 0
     state = svc.issue_next_portion(RCC_OWN, phone_version=GUARDED)
     labels = {i["driver"]["driver_id"]: i["driver"]["label"] for i in state["portion"]["items"]}
+    assert list(labels) == [D1]
     assert labels[D1].startswith('ЭДО: Бумажный · Парк: Jana (Алматы)')
-    assert labels[D3].startswith('ЭДО: не знаем')
-    item = next(i for i in state["portion"]["items"] if i["driver"]["driver_id"] == D1)
-    # Перед звонком провайдер спрошен карточкой — ещё «Бумажный».
-    env.fleet.providers = {D1: ('Бумажный документооборот', True)}
+    item = state["portion"]["items"][0]
+    env.fleet.asked.clear()
     act._talk_with_outcome(env, RCC_OWN, item["assignment_id"], unit, 'Отказ')
-    assert env.fleet.asked == [(act.PARK, D1)]
-    # Через 16 минут после разговора — снова карточка (очередь «говорили после проверки»): D1 перешёл; D3 — уже на
-    # Sapar при первой проверке (перехода не видели).
-    env.fleet.providers = {D1: ('Sapar', True), D3: ('Sapar', True)}
+    # Перед звонком карточку не спрашивали снова: она свежая.
+    assert env.fleet.asked == []
+    # Через 16 минут после разговора — снова карточка (очередь «говорили после проверки»): D1 перешёл.
+    env.fleet.providers = {D1: ('Sapar', True)}
     later = dial_service._utcnow() + timedelta(minutes=16)
     summary = svc.activation_checker.run(reason='тест', now=later)
-    assert summary["reached"] == 2
+    assert summary["reached"] == 1
     l1, l3 = _lead(env, unit, D1), _lead(env, unit, D3)
     rows = {r[0]: r[1:] for r in env.q(
         "SELECT id::text, sign_status, signed_at IS NOT NULL, success_operator_id, signed_at <= created_at "

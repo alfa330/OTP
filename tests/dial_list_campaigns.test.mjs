@@ -102,4 +102,7 @@ test('проводка: раздел «Обзвон СЗоК», переключ
     assert.match(settings, /body: JSON\.stringify\(\{ archived: true \}\)/);
     assert.match(settings, /tezPayload\.check_kind = form\.check_kind;/);
     assert.match(settings, /const checkLocked = Number\(campaign\?\.leads_total \|\| 0\) > 0;/);
+    // Обзвон «провайдер» (06.12.2026): без карточки Fleet водителя не выдают — плитки «ждут проверки» и «не проверить».
+    assert.match(settings, /label: 'Ждут проверки ЭДО', value: dash\('provider_waiting'\)/);
+    assert.match(settings, /label: 'Не проверить ЭДО', value: dash\('provider_unknown'\)/);
 });
