@@ -102,6 +102,8 @@ import { buildMyShiftsTrackLayout, describeMyShiftsTrack, formatTrackDuration, f
 import { defaultSwapIntervalForDate } from './components/schedule/swapDefaultInterval';
 import { replaceMonthRows, trackMonthRequest } from './components/schedule/trainingMonthRows';
 import TrainingNewsLine from './components/schedule/TrainingNewsLine';
+import ImportPastDaysConfirm from './components/schedule/ImportPastDaysConfirm';
+import { isImportPastDaysConfirmResponse } from './components/schedule/importPastDays';
 import {
     NEWS_TRAINING_REASON, buildNewsComment, newsForSegment, normalizeNewsWindows, planTrainingSaves
 } from './components/schedule/trainingNews';
@@ -17652,6 +17654,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [plannerFineActionLoading, setPlannerFineActionLoading] = useState(false);
             const [excelTransferState, setExcelTransferState] = useState({ importing: false, exporting: false });
             const [excelImportReport, setExcelImportReport] = useState(null);
+            /* Файл, задевающий прошедшие дни, ждёт подтверждения: { file, payload } — payload
+               ответа 409 сервера (период прошедших дней). См. components/schedule/importPastDays.js. */
+            const [excelPastDaysConfirm, setExcelPastDaysConfirm] = useState(null);
+            // Загрузка уже идёт — второй файл и повторное «Принять» не отправляем.
+            const excelImportInFlightRef = useRef(false);
             const [breakRecalculateState, setBreakRecalculateState] = useState({ loading: false });
             const [showPlannerStatusAnomalyModal, setShowPlannerStatusAnomalyModal] = useState(false);
             const [showPlannerStatusGroupingModal, setShowPlannerStatusGroupingModal] = useState(false);
@@ -23689,15 +23696,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
             };
 
-            const handlePlannerExcelImportFileChange = async (event) => {
-                const file = event?.target?.files?.[0];
-                if (!file) return;
+            /* confirmPastDays — человек прочитал окно «Импорт затронет прошедшие дни» и нажал
+               «Принять». Без него сервер на файл с прошедшими днями отвечает 409 и ничего не
+               пишет (05.12.2026 ноябрьские даты в шапке декабрьского файла переписали 07–13.11). */
+            const runPlannerExcelImport = async (file, { confirmPastDays = false } = {}) => {
+                if (!file || excelImportInFlightRef.current) return;
+                excelImportInFlightRef.current = true;
                 setExcelImportReport(null);
                 setExcelTransferState(prev => ({ ...prev, importing: true }));
                 try {
                     const formData = new FormData();
                     formData.append('file', file);
                     formData.append('break_direction_groups', JSON.stringify(breakDirectionGroups || []));
+                    if (confirmPastDays) formData.append('confirm_past_days', '1');
 
                     const response = await fetch(`${API_BASE_URL}/api/work_schedules/import_excel`, {
                         method: 'POST',
@@ -23706,6 +23717,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         body: formData
                     });
                     const payload = await response.json().catch(() => ({}));
+                    if (!confirmPastDays && isImportPastDaysConfirmResponse(response.status, payload)) {
+                        setExcelPastDaysConfirm({ file, payload });
+                        return;
+                    }
                     if (!response.ok) {
                         const details = Array.isArray(payload?.invalid_cells) && payload.invalid_cells.length
                             ? `\nНекорректных ячеек: ${payload.invalid_cells_total || payload.invalid_cells.length}`
@@ -23748,9 +23763,26 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         createdAt: Date.now()
                     });
                 } finally {
-                    if (event?.target) event.target.value = '';
+                    excelImportInFlightRef.current = false;
                     setExcelTransferState(prev => ({ ...prev, importing: false }));
                 }
+            };
+
+            const handlePlannerExcelImportFileChange = async (event) => {
+                const file = event?.target?.files?.[0];
+                // Сразу сбрасываем выбор: тот же файл можно выбрать снова (после «Отмена» — исправленным).
+                if (event?.target) event.target.value = '';
+                if (!file) return;
+                await runPlannerExcelImport(file);
+            };
+
+            const cancelPlannerExcelPastDaysImport = () => setExcelPastDaysConfirm(null);
+
+            const acceptPlannerExcelPastDaysImport = () => {
+                const pending = excelPastDaysConfirm;
+                if (!pending?.file) return;
+                setExcelPastDaysConfirm(null);
+                runPlannerExcelImport(pending.file, { confirmPastDays: true });
             };
 
             const saveSegmentToMultipleTargets = async ({ targets, start, end, shiftType = PLANNER_SHIFT_TYPE_REGULAR, breaks = null }) => {
@@ -39534,6 +39566,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         </div>
                     );
                 })()}
+
+                <ImportPastDaysConfirm
+                    open={!!excelPastDaysConfirm && !isOperatorSelfSchedules}
+                    payload={excelPastDaysConfirm?.payload || null}
+                    fileName={excelPastDaysConfirm?.file?.name || ''}
+                    onCancel={cancelPlannerExcelPastDaysImport}
+                    onAccept={acceptPlannerExcelPastDaysImport}
+                />
 
                 <SimpleModal open={!!excelImportReport && !isOperatorSelfSchedules} onClose={() => setExcelImportReport(null)}>
                     {excelImportReport && (() => {

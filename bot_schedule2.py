@@ -26804,6 +26804,16 @@ def _normalize_schedule_excel_name_key(value):
     return re.sub(r'\s+', ' ', str(value or '').strip()).replace('ё', 'е').replace('Ё', 'Е').lower()
 
 
+# Ответ импорта графика, которому нужно подтверждение: файл задевает прошедшие дни
+# (src/components/schedule/importPastDays.js ждёт ровно этот код).
+SCHEDULE_IMPORT_PAST_DAYS_CONFIRM_CODE = 'IMPORT_PAST_DAYS_CONFIRM_REQUIRED'
+
+
+def _schedule_import_today():
+    """«Сегодня» для импорта графика — по Алматы: граница прошедших дней."""
+    return datetime.now(ZoneInfo('Asia/Almaty')).date()
+
+
 def _parse_schedule_excel_header_date(cell):
     value = cell.value
     if value is None:
@@ -44265,6 +44275,9 @@ def import_work_schedules_excel():
     Импорт графика из Excel-матрицы:
     - Row 1: ФИО, Ставка, даты...
     - Cells: "9*18", "10*16/30", "9*13,14*18" или "Выходной"
+    - confirm_past_days=1 (форма) — разрешение писать прошедшие дни; без него файл, где есть
+      непустые клетки раньше сегодняшнего дня (Алматы), получает 409 с code
+      IMPORT_PAST_DAYS_CONFIRM_REQUIRED и period прошедших дней, а график не меняется
     """
     try:
         requester_id = getattr(g, 'user_id', None) or request.headers.get('X-User-Id')
@@ -44438,6 +44451,30 @@ def import_work_schedules_excel():
                     "blacklist_skipped_total": 0
                 }
             }), 200
+
+        # Прошедшие дни — только с подтверждением. 05.12.2026 файл графика на 07–13.12 с
+        # ноябрьскими датами в шапке молча переписал 07–13.11 у 70 операторов «Основы» и
+        # пересчитал по чужим сменам их часы, опоздания и штрафы. Без confirm_past_days ничего
+        # не пишем и отвечаем, какие прошедшие дни заденет файл: окно подтверждения называет
+        # период, и ошибку месяца видно до записи. Сегодняшний день прошедшим не считается.
+        today_key = _schedule_import_today().strftime('%Y-%m-%d')
+        past_entries = [entry for entry in parsed_entries if entry['date'] < today_key]
+        confirm_past_days = str(request.form.get('confirm_past_days') or '').strip().lower() in (
+            '1', 'true', 'yes', 'on')
+        if past_entries and not confirm_past_days:
+            past_dates = sorted({entry['date'] for entry in past_entries})
+            return jsonify({
+                "error": "Файл затрагивает прошедшие дни — нужно подтверждение",
+                "code": SCHEDULE_IMPORT_PAST_DAYS_CONFIRM_CODE,
+                "past_days": {
+                    "start_date": past_dates[0],
+                    "end_date": past_dates[-1],
+                    "days": len(past_dates),
+                    "employees": len({entry['operator_id'] for entry in past_entries}),
+                    "cells": len(past_entries),
+                },
+                "file_period": {"start_date": import_start, "end_date": import_end},
+            }), 409
 
         break_direction_groups = []
         try:
