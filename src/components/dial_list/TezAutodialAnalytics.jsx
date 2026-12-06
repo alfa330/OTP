@@ -61,6 +61,7 @@ const SUCCESS_HINT = 'Успешка — водитель вышел на лин
 /* Слова дашборда по профилю (26.11.2026): у «Активации водителей» цель — добрал N поездок (CRM), а не выход на
    линию в TEZ APP; числа сервер считает теми же правилами (signed_at, успешка — последний разговор от 10 с). */
 const TEZ_WORDS = {
+    promisedStage: 'Обещали выйти',
     goalTitle: 'Выход на линию',
     goal: 'Вышли на линию',
     goalShort: 'Вышли',
@@ -78,6 +79,7 @@ const TEZ_WORDS = {
 };
 
 export const activationWords = (goal) => ({
+    promisedStage: 'Обещали ездить',
     goalTitle: 'Поездки',
     goal: reachedGoalLabel(goal),
     goalShort: 'Добрали',
@@ -98,6 +100,8 @@ export const activationWords = (goal) => ({
 
 /* Обзвон «провайдер» (05.12.2026): цель — водитель перешёл на провайдера ЭДО target (кабинет Fleet). */
 export const providerWords = (target = 'Sapar') => ({
+    // Этап журнала «обещал» — словами провайдера (06.12.2026).
+    promisedStage: 'Обещали перейти',
     goalTitle: 'Провайдер ЭДО',
     goal: `Перешли на ${target}`,
     goalShort: 'Перешли',
@@ -164,7 +168,7 @@ const GoalCard = ({ totals, onOpen, words = TEZ_WORDS }) => {
         <section className="space-y-1.5">
             <div className="flex items-center gap-1.5">
                 <span className={iosGroupLabel}>{words.goalTitle}</span>
-                <IosHint text={`${words.successHint} Нажмите на строку успешек — откроется журнал с этими водителями. Кого дожать и кому перезвонить сейчас — этапы «${words === TEZ_WORDS ? 'Обещали выйти' : 'Обещали ездить'}» и «Перезвон назначен» в журнале.`} />
+                <IosHint text={`${words.successHint} Нажмите на строку успешек — откроется журнал с этими водителями. Кого дожать и кому перезвонить сейчас — этапы «${words.promisedStage || 'Обещали выйти'}» и «Перезвон назначен» в журнале.`} />
             </div>
             <div className={`${iosCard} px-4 py-2`}>
                 <ul className="divide-y divide-slate-100">

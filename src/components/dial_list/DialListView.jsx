@@ -760,6 +760,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             showToast={showToast}
                             preset={journalPreset}
                             profile={sectionProfile}
+                            check={activation ? selected : null}
                         />
                     )}
 

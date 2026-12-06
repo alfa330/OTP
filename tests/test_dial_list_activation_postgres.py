@@ -530,6 +530,50 @@ def test_szov_dials_directly_only_when_qr_confirmed_and_never_shows_the_number(e
     assert env.binotel.originated[-1] == ('911', '77001110004')
 
 
+def test_szov_direct_call_answered_is_a_talk_even_when_the_phone_says_no_talk(env):
+    """06.12.2026: телефон обзвонов СЗоВ на прямом звонке шлёт «answered» (ответил водитель), а в ended —
+    talk_detected=false, leg_sec 0 и без SIP-кода. Сервер писал FALSE поверх ответа и закрывал звонок FAILED: итог
+    оператора не засчитывался, водитель возвращался в список недозвоном, успешка за переход не начислялась — 171
+    разговор за день (ANSWER выходил, только если вебхук Binotel успевал раньше телефона). Ответ водителя — разговор:
+    ANSWER, длительность — от ответа до конца звонка; итог «не возвращать» закрывает водителя. Автоответчик — нет."""
+    qr_phone = '3.22.66'
+    svc = env.svc
+    env.enroll(portion_size=5)
+    env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот'), _row(D2, '77001110002', 10, 'Payda')])
+    env.crm.counts = {D1: 34, D2: 10}
+    items = {i["lead_id"]: i["assignment_id"] for i in
+             svc.issue_next_portion(OPERATOR, phone_version=qr_phone)["portion"]["items"]}
+    call = svc.start_call(OPERATOR, items[env.lead(D1)], operator_status='outbound', phone_version=qr_phone,
+                          qr_granted=True)
+    attempt = call["attempt_id"]
+    assert call["direct"] is True
+    svc.phone_event(OPERATOR, attempt, 'answered', phone_version=qr_phone)
+    env.q("UPDATE dial_list_attempts SET leg_answered_at = leg_answered_at - interval '45 seconds' WHERE id = %s",
+          (attempt,))
+    res = svc.phone_event(OPERATOR, attempt, 'ended', phone_version=qr_phone, by_operator=True, leg_sec=0,
+                          talk_detected=False)
+    assert (res["final"], res["cancelled"], res["outcome_required"]) == (True, False, True)
+    assert env.one("SELECT state, disposition, talk_detected, billsec BETWEEN 44 AND 47 FROM dial_list_attempts "
+                   "WHERE id = %s", (attempt,)) == ('finished', 'ANSWER', True, True)
+    refusal = _outcome_id(env, 'Отказ', 'trips')
+    svc.set_attempt_outcome(OPERATOR, attempt, refusal)
+    assert env.one("SELECT status, answered_at IS NOT NULL FROM dial_list_leads WHERE id = %s",
+                   (env.lead(D1),)) == ('done', True)
+    # Автоответчик после «ответа» (сообщение сети, auto_hangup announcement) — не разговор, как и было.
+    other = svc.start_call(OPERATOR, items[env.lead(D2)], operator_status='outbound', phone_version=qr_phone,
+                           qr_granted=True)
+    svc.phone_event(OPERATOR, other["attempt_id"], 'answered', phone_version=qr_phone)
+    svc.phone_event(OPERATOR, other["attempt_id"], 'ended', phone_version=qr_phone, leg_sec=0, talk_detected=False,
+                    auto_hangup='announcement')
+    assert env.one("SELECT disposition <> 'ANSWER', talk_detected FROM dial_list_attempts WHERE id = %s",
+                   (other["attempt_id"],)) == (True, False)
+    # Разговор, исправленный починкой данных (final_source 'repair'), итога у оператора не требует: звонок позади.
+    env.q("UPDATE dial_list_attempts SET outcome_id = NULL WHERE id = %s", (attempt,))
+    assert svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)["pending_outcome"]["attempt_id"] == attempt
+    env.q("UPDATE dial_list_attempts SET final_source = %s WHERE id = %s", (dial_service.REPAIRED_FINAL_SOURCE, attempt))
+    assert svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)["pending_outcome"] is None
+
+
 def test_driver_who_did_the_goal_before_the_call_is_not_called(env):
     env.enroll()
     env.upload([_row(D1, '77001110001', 48, 'Sapar')])

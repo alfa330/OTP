@@ -22,7 +22,8 @@ import {
     normalizeProfile, registrationLabel, tezStageLabel, tezSuccessText, tripLabel,
 } from './tezAutodial';
 import {
-    ACTIVATION_STAGES, activationStageLabel, providerLabel, providerSourceText, providerTone, saparText, tripsLabel,
+    activationGoalFilterName, activationStageLabel, activationStages, providerLabel, providerSourceText, providerTone,
+    saparText, tripsLabel,
     tripsLeft, tripsProgress,
 } from './driverActivation';
 
@@ -1497,8 +1498,10 @@ const LeadSheet = ({
 
 const DialListJournal = ({
     apiBaseUrl, authHeaders, departmentId, batches = [], periods = [], activePeriod = '',
-    period = '', onPeriodChange, canEdit = true, showToast, onChanged, preset = null, profile = '',
+    period = '', onPeriodChange, canEdit = true, showToast, onChanged, preset = null, profile = '', check = null,
 }) => {
+    // check — проверка обзвона «Обзвона СЗоК» ({check_kind, target_provider}, 06.12.2026): этапы и отбор цели — её
+    // словами («Перешли на Sapar» у «провайдера», «Добрали поездки» у поездок).
     // Движок автообзвона — Тез и «Активация водителей» (26.11.2026): свои этапы и сроки; у активации — поездки и ЭДО.
     const tez = isAutodialProfile(profile);
     const activation = normalizeProfile(profile) === PROFILE_ACTIVATION;
@@ -1840,7 +1843,7 @@ const DialListJournal = ({
         },
         sign && {
             // У Тез отбор приходит только из «Аналитики» (успешки): документов там нет.
-            key: 'sign', name: activation ? 'Добрали поездки' : tez ? 'Вышли на линию' : 'Документы',
+            key: 'sign', name: activation ? activationGoalFilterName(check) : tez ? 'Вышли на линию' : 'Документы',
             label: (tez ? TEZ_SIGN_CHIP[sign] : SIGN_FILTER_OPTIONS.find((o) => o.value === sign)?.label) || sign,
             clear: () => setSign(''),
         },
@@ -1968,7 +1971,7 @@ const DialListJournal = ({
                 </div>
             )}
 
-            <StageStrip value={stage} onChange={setStage} counts={byStage} stages={activation ? ACTIVATION_STAGES : tez ? TEZ_STAGES : STAGES} />
+            <StageStrip value={stage} onChange={setStage} counts={byStage} stages={activation ? activationStages(check) : tez ? TEZ_STAGES : STAGES} />
             <OutcomeStrip
                 outcomes={byOutcome}
                 value={outcomeId}

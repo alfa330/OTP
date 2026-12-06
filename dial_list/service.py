@@ -351,6 +351,10 @@ BINOTEL_NOT_CONFIGURED = "подключение к Binotel не настрое�
 # события ended). Сообщение сети сильнее гудков: это всегда недозвон.
 AUTO_HANGUP_RING_TIMEOUT = "ring_timeout"
 AUTO_HANGUP_ANNOUNCEMENT = "announcement"
+# Попытка, исход которой исправлен починкой данных (final_source, 06.12.2026: разговоры прямых звонков СЗоВ, записанные
+# FAILED): разговор засчитан, но итога по ней оператор не должен — звонок давно позади, следующие уже сделаны
+# (_pending_outcome).
+REPAIRED_FINAL_SOURCE = "repair"
 AUTO_HANGUPS = (AUTO_HANGUP_RING_TIMEOUT, AUTO_HANGUP_ANNOUNCEMENT)
 # Финальный ANSWER от Binotel у попытки `t` — разговор: не сообщение сети и, если телефон
 # разговора не услышал (talk_detected FALSE), не короче секунды. У попыток телефонов до
@@ -5362,6 +5366,7 @@ class DialListService:
             JOIN dial_list_assignments a ON a.id = t.assignment_id
             JOIN dial_list_leads l ON l.id = a.lead_id
             WHERE t.operator_id = %s AND NOT t.cancelled AND """ + ATTEMPT_TALK_SQL + """
+              AND t.final_source <> '""" + REPAIRED_FINAL_SOURCE + """'
               AND ((t.outcome_id IS NULL AND t.leg_answered_at IS NOT NULL
                     AND ((t.ring_timeout_at IS NULL AND t.state IN ('ended', 'finished')
                           AND ((t.talk_detected IS TRUE
@@ -9245,7 +9250,7 @@ class DialListService:
             # поздней отмены не бывает у разговора, который телефон слышал, при любом их порядке.
             cur.execute("""
                 SELECT state, general_call_id, assignment_id, cancelled, disposition, ring_timeout_at,
-                       talk_detected, auto_hangup, direct
+                       talk_detected, auto_hangup, direct, leg_answered_at
                 FROM dial_list_attempts
                 WHERE id = %s AND operator_id = %s FOR UPDATE
             """, (attempt_id, ctx["user_id"]))
@@ -9257,6 +9262,14 @@ class DialListService:
             stored_talk = row[6] if len(row) > 6 else None
             stored_auto = (row[7] if len(row) > 7 else "") or ""
             direct = bool(row[8]) if len(row) > 8 else False
+            # Прямой звонок (06.12.2026): событие «answered» — ответ самого водителя, разговор был. Телефон
+            # обзвонов СЗоВ в ended шлёт talk_detected=false и после ответа (это флаг распознавания речи, у
+            # прямого звонка он не считается) — и сервер писал FALSE поверх ответа и закрывал звонок FAILED: итог
+            # оператора не засчитывался, водитель возвращался в список недозвоном (06.12 — 171 разговор; ANSWER
+            # выходил, только если вебхук Binotel успевал раньше телефона). Ответ отменяет лишь автоответчик.
+            if (direct and ended and talk is False and len(row) > 9 and row[9] is not None
+                    and AUTO_HANGUP_ANNOUNCEMENT not in (auto, stored_auto)):
+                talk = True
             # Binotel уже закрыл попытку ответом — раньше, чем телефон сообщил конец плеча.
             closed_answered = state == "finished" and map_disposition(row[4]) == "answered"
             if suspected is not None or decided_by:
@@ -9360,6 +9373,8 @@ class DialListService:
         return result
 
     def _finish_direct(self, ctx, attempt_id, assignment_id, talk, leg_sec, sip_code):
+        # Длительность разговора без leg_sec от телефона (06.12.2026: телефон обзвонов СЗоВ шлёт 0) — от ответа
+        # водителя до конца звонка по часам сервера (leg_answered_at, phone_ended_at).
         """Конец прямого звонка Тез: исход — то, что видел телефон (вебхук Binotel потом только
         допишет generalCallID и уточнит длительность). sip_code 0 без разговора — звонок не начался
         (статус телефона, звук, линия): попытка failed и не в счёт ни строке, ни водителю. Иначе —
@@ -9370,6 +9385,14 @@ class DialListService:
         with self.db._get_cursor() as cur:
             cur.execute("UPDATE dial_list_attempts SET sip_code = %s WHERE id = %s",
                         (code if 0 <= code <= 32767 else None, attempt_id))
+            if talk and _to_int(leg_sec, 0) <= 0:
+                cur.execute("""
+                    SELECT GREATEST(0, ROUND(EXTRACT(EPOCH FROM (phone_ended_at - leg_answered_at))))::int
+                    FROM dial_list_attempts WHERE id = %s
+                      AND phone_ended_at IS NOT NULL AND leg_answered_at IS NOT NULL
+                """, (attempt_id,))
+                measured = cur.fetchone()
+                leg_sec = min(int(measured[0] or 0), 24 * 3600) if measured else 0
         if code == 0 and not talk:
             self._fail_attempt(attempt_id, assignment_id, None, "Телефон не начал звонок", 0,
                                ctx["settings"]["max_attempts"], count_for_lead=False)

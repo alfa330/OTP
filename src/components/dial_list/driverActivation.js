@@ -31,7 +31,39 @@ export const ACTIVATION_STAGE_ROW_LABEL = {
     signed: 'Добрал поездки',
 };
 
-export const activationStageLabel = (lead) => ACTIVATION_STAGE_ROW_LABEL[lead?.stage] || lead?.stage_label || '';
+/* Обзвон с проверкой «провайдер» (владелец 06.12.2026: «почему в провайдере ЭДО исключены водители добравшие
+   поездки?… Или это просто название не то»): цель — переход на целевого провайдера, и этапы журнала — его словами;
+   «Добрали поездки» там были водители, уже перешедшие на Sapar. check — {check_kind, target_provider} обзвона (строка
+   отдела раздела или блок activation строки журнала); нет — поездки, как было. Без campaigns.js: тот импортирует
+   этот модуль. */
+const providerTarget = (check) => (check?.check_kind === 'provider'
+    ? (String(check?.target_provider || '').trim() || 'Sapar') : '');
+
+export const activationStages = (check) => {
+    const target = providerTarget(check);
+    if (!target) return ACTIVATION_STAGES;
+    return TEZ_STAGES.map((s) => {
+        if (s.value === 'signed') return { ...s, label: `Перешли на ${target}` };
+        if (s.value === 'followup') return { ...s, label: 'Обещали перейти' };
+        return s;
+    });
+};
+
+export const activationStageRowLabels = (check) => {
+    const target = providerTarget(check);
+    if (!target) return ACTIVATION_STAGE_ROW_LABEL;
+    return { ...TEZ_STAGE_ROW_LABEL, followup: 'Обещал перейти', signed: `Перешёл на ${target}` };
+};
+
+/** Подпись этапа строки журнала: по проверке её обзвона (блок activation строки), иначе — по поездкам. */
+export const activationStageLabel = (lead) => activationStageRowLabels(lead?.activation)[lead?.stage]
+    || lead?.stage_label || '';
+
+/** Название отбора «цель» в журнале (чип над списком): «Добрали поездки» или «Перешли на Sapar». */
+export const activationGoalFilterName = (check) => {
+    const target = providerTarget(check);
+    return target ? `Перешли на ${target}` : 'Добрали поездки';
+};
 
 /** «поездка / поездки / поездок» для числа n. */
 export const tripsWord = (n) => {

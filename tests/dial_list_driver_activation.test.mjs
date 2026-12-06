@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-    ACTIVATION_STAGES, activationStageLabel, activationUploadSummary, checkWarning, providerLabel, providerShort,
+    ACTIVATION_STAGES, activationGoalFilterName, activationStageLabel, activationStages, activationUploadSummary,
+    checkWarning, providerLabel, providerShort,
     providerTone, reachedGoalLabel, saparText, tripsLabel, tripsLeft, tripsProgress, tripsWord, validateTripsGoal,
 } from '../src/components/dial_list/driverActivation.js';
 import { isAutodialProfile, normalizeProfile } from '../src/components/dial_list/tezAutodial.js';
@@ -61,6 +62,31 @@ test('этапы журнала — как у Тез, цель «Добрали 
     assert.equal(activationStageLabel({ stage: 'signed' }), 'Добрал поездки');
     assert.equal(activationStageLabel({ stage: 'followup' }), 'Обещал ездить');
     assert.equal(activationStageLabel({ stage: 'queue' }), 'В очереди');
+});
+
+/* Владелец 06.12.2026: «почему в провайдере ЭДО исключены водители добравшие поездки?… Или это просто название не
+   то»: у обзвона с проверкой «провайдер» этапы журнала — словами провайдера, а не поездок. */
+test('этапы журнала у обзвона «провайдер» — его словами; у поездок — как было', () => {
+    const provider = { check_kind: 'provider', target_provider: 'Sapar' };
+    const stages = activationStages(provider);
+    assert.equal(stages.find((s) => s.value === 'signed').label, 'Перешли на Sapar');
+    assert.equal(stages.find((s) => s.value === 'followup').label, 'Обещали перейти');
+    assert.deepEqual(stages.map((s) => s.value), ACTIVATION_STAGES.map((s) => s.value));
+    assert.equal(activationStages(null), ACTIVATION_STAGES);
+    assert.equal(activationStages({ check_kind: 'trips' }), ACTIVATION_STAGES);
+    assert.equal(activationStages({ check_kind: 'provider', target_provider: ' Payda ' })
+        .find((s) => s.value === 'signed').label, 'Перешли на Payda');
+    // Подпись строки — по блоку activation самой строки.
+    assert.equal(activationStageLabel({ stage: 'signed', activation: provider }), 'Перешёл на Sapar');
+    assert.equal(activationStageLabel({ stage: 'followup', activation: provider }), 'Обещал перейти');
+    assert.equal(activationStageLabel({ stage: 'signed', activation: { check_kind: 'trips' } }), 'Добрал поездки');
+    assert.equal(activationGoalFilterName(provider), 'Перешли на Sapar');
+    assert.equal(activationGoalFilterName(null), 'Добрали поездки');
+    const view = readFileSync(new URL('../src/components/dial_list/DialListView.jsx', import.meta.url), 'utf8');
+    assert.match(view, /<DialListJournal[\s\S]*?check=\{activation \? selected : null\}/);
+    const journal = readFileSync(new URL('../src/components/dial_list/DialListJournal.jsx', import.meta.url), 'utf8');
+    assert.match(journal, /stages=\{activation \? activationStages\(check\) : tez \? TEZ_STAGES : STAGES\}/);
+    assert.match(journal, /name: activation \? activationGoalFilterName\(check\) :/);
 });
 
 test('итог загрузки и пределы цели', () => {
