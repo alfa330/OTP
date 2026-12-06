@@ -619,11 +619,14 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     def operator_auto_next():
         """Автоцикл Тез: кому звонить следующим ({status} — статус оператора в телефоне). Ответ —
         состояние, как у GET, и next {assignment_id, lead_id, full_name, kind} либо next: null с
-        reason wait | empty и retry_after_sec — когда спросить снова."""
+        reason wait | empty и retry_after_sec — когда спросить снова. Флаг QR сессии (_qr_extra) — как у GET:
+        обзвоны СЗоВ звонят напрямую по QR (06.12.2026), и без флага это состояние перед каждым автозвонком
+        говорило телефону «прямого звонка нет» (кнопка QR мигала, телефон ждал плечо от АТС)."""
         user_id, _ = _operator_data()
         payload = request.get_json(silent=True) or {}
         return jsonify({"status": "success", **svc.auto_next(user_id, status=payload.get('status'),
-                                                             phone_version=_phone_version())}), 200
+                                                             phone_version=_phone_version(),
+                                                             **_qr_extra(user_id))}), 200
 
     @bp.route('/api/operator/dial_list/route_call', methods=['POST', 'OPTIONS'])
     @require_api_key

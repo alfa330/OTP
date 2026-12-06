@@ -12395,8 +12395,9 @@ class DialListService:
             return last_at + timedelta(minutes=ACTIVE_ATTEMPT_WINDOW_MINUTES)
         return last_at + timedelta(seconds=AUTO_RETRY_GAP_SEC)
 
-    def auto_next(self, user_id, status=None, phone_version=None):
-        """Автоцикл Тез (POST …/auto/next): кому звонить следующим. Под замком оператора, без сети:
+    def auto_next(self, user_id, status=None, phone_version=None, qr_granted=None):
+        """Автоцикл Тез (POST …/auto/next): кому звонить следующим. qr_granted — флаг QR сессии телефона, как у
+        get_state: обзвонам СЗоВ по QR состояние ответа — с прямым звонком (06.12.2026). Под замком оператора, без сети:
           1. свой срок (перезвон, дожим), который уже наступил, — строкой в последней выдаче;
           2. строка открытой выдачи: сначала без попыток вовсе (не по a.attempts — отмена до ответа
              откатывает счётчик, и такая строка выглядела бы новой, а цикл звонил бы тому же
@@ -12480,11 +12481,11 @@ class DialListService:
                             need_portion = True
         if need_portion:
             try:
-                self.issue_next_portion(ctx["user_id"], phone_version=phone_version)
+                self.issue_next_portion(ctx["user_id"], phone_version=phone_version, **qr_state_kw(qr_granted))
             except DialListError as exc:
                 if exc.status == 404:
                     return {"next": None, "reason": "empty", "retry_after_sec": AUTO_EMPTY_RETRY_SEC,
-                            **self.get_state(ctx["user_id"], phone_version=phone_version)}
+                            **self.get_state(ctx["user_id"], phone_version=phone_version, **qr_state_kw(qr_granted))}
                 raise
             with self.db._get_cursor() as cur:
                 portion = self._open_portion(cur, ctx["user_id"], ctx["department_id"])
@@ -12496,7 +12497,7 @@ class DialListService:
                             break
             if chosen is None:
                 wait_sec = AUTO_WAIT_MIN_SEC
-        state = self.get_state(ctx["user_id"], phone_version=phone_version)
+        state = self.get_state(ctx["user_id"], phone_version=phone_version, **qr_state_kw(qr_granted))
         if chosen is None:
             return {"next": None, "reason": "wait", "retry_after_sec": int(wait_sec or AUTO_WAIT_MIN_SEC), **state}
         item = next((i for i in ((state.get("portion") or {}).get("items") or []) if i["assignment_id"] == chosen),

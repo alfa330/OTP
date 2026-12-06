@@ -574,6 +574,24 @@ def test_szov_direct_call_answered_is_a_talk_even_when_the_phone_says_no_talk(en
     assert svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)["pending_outcome"] is None
 
 
+def test_szov_autodial_next_keeps_the_qr_direct_state(env):
+    """06.12.2026: «кому звонить следующим» (auto/next) отдаёт телефону состояние с флагом QR сессии, как GET. Без него
+    телефон обзвона СЗоВ с подтверждённым QR перед каждым автозвонком видел «прямого звонка нет» и в журнале писал
+    «прямой звонок по QR: не предлагается»: кнопка QR мигала, телефон ждал плечо от АТС."""
+    env.enroll(portion_size=5)
+    env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот')])
+    env.crm.counts = {D1: 34}
+    res = env.svc.auto_next(OPERATOR, status='active', phone_version='3.22.66', qr_granted=True)
+    assert res["next"]["lead_id"] == env.lead(D1)
+    assert res["qr_direct"] == {"granted": True} and res["direct_dial"] is True and "line_guard" not in res
+    assert '77001110001' not in json.dumps(res, ensure_ascii=False, default=str)
+    res = env.svc.auto_next(OPERATOR, status='active', phone_version='3.22.66', qr_granted=False)
+    assert res["qr_direct"] == {"granted": False} and res["direct_dial"] is False and "line_guard" in res
+    # Роль без QR — как раньше: ни блока QR, ни прямого звонка.
+    res = env.svc.auto_next(OPERATOR, status='active', phone_version='3.22.66')
+    assert "qr_direct" not in res and res["direct_dial"] is False
+
+
 def test_driver_who_did_the_goal_before_the_call_is_not_called(env):
     env.enroll()
     env.upload([_row(D1, '77001110001', 48, 'Sapar')])

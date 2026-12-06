@@ -332,6 +332,25 @@ class OperatorRoutesTests(unittest.TestCase):
         client.post('/api/operator/dial_list/items/asg-1/call', json={})
         self.assertEqual((asked, flags(svc)), ([], [{}, {}]))
 
+    def test_auto_next_passes_the_qr_flag_to_szov_but_not_to_tez(self):
+        """06.12.2026: обзвоны СЗоВ звонят напрямую по QR — состояние в ответе «кому звонить следующим» тоже с флагом
+        сессии, как у GET: без него телефон перед каждым автозвонком видел «прямого звонка нет». Тез флаг не спрашивает."""
+        class _AutoSvc(_Svc):
+            def operator_profile(self, user_id):
+                return {7: 'tez', 9: 'activation'}.get(int(user_id))
+
+            def auto_next(self, user_id, status=None, phone_version=None, **extra):
+                self.calls.append(('auto_next', user_id, extra))
+                return {"next": None, "reason": "wait", "retry_after_sec": 30, "portion": None}
+
+        for user_id, value, expected in ((9, True, {"qr_granted": True}), (9, False, {"qr_granted": False}),
+                                         (9, None, {}), (7, True, {})):
+            svc = _AutoSvc()
+            client = _client(svc, user_id=user_id, qr_granted=lambda uid, value=value: value)
+            resp = client.post('/api/operator/dial_list/auto/next', json={"status": "active"})
+            self.assertEqual(resp.status_code, 200, (user_id, value))
+            self.assertEqual([c[2] for c in svc.calls if c[0] == 'auto_next'], [expected], (user_id, value))
+
     def test_qr_granted_helper_is_defined_before_the_blueprint_is_built(self):
         """Флаг сессии для удалённого КЦ — функция монолита выше блюпринта (иначе NameError и раздел обзвона не
         подключился бы вовсе); роль без QR (тот же список, что у замка Тез) и сбой — None: через АТС, кнопки нет."""
