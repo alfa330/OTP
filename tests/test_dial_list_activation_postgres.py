@@ -438,6 +438,98 @@ def test_phone_gets_tez_mode_driver_line_and_no_number(env):
                                                                                       True)
 
 
+def test_szov_dials_directly_only_when_qr_confirmed_and_never_shows_the_number(env, monkeypatch):
+    """Владелец 06.12.2026: Binotel с утра отбивал все звонки через АТС кодом 105 (метод «соединить линию оператора с
+    номером»), а прямые звонки Тез шли; для обзвонов СЗоВ — «Прямой только после QR». Как у удалённого КЦ: сессия
+    телефона подтверждена сканом QR и телефон 3.22.66+ — «Позвонить» отдаёт номер только для набора (ни в строках
+    пачки, ни у идущего звонка, ни для показа), исход — по событиям телефона, вебхук дописывает generalCallID. Роль без
+    QR, сессия без QR, старый телефон и выключенный рубильник — через АТС, как раньше."""
+    from werkzeug.datastructures import ImmutableMultiDict
+    qr_phone = '3.22.66'
+    svc = env.svc
+    env.enroll(portion_size=5)
+    env.upload([_row(D1, '77001110001', 34, 'Бумажный документооборот'), _row(D2, '77001110002', 10, 'Sapar'),
+                _row(D3, '77001110003', 20, 'Payda'), _row(D4, '77001110004', 12, 'Payda')])
+    env.crm.counts = {D1: 34, D2: 10, D3: 20, D4: 12}
+
+    def no_numbers(payload):
+        return '7700111000' not in json.dumps(payload, ensure_ascii=False, default=str)
+
+    def no_answer_via_ats(call):
+        """Звонок через АТС, водитель не взял трубку: плечо у оператора, финал NOANSWER от Binotel."""
+        svc.phone_event(OPERATOR, call["attempt_id"], 'ringing', phone_version=qr_phone)
+        svc.phone_event(OPERATOR, call["attempt_id"], 'answered', phone_version=qr_phone)
+        svc.phone_event(OPERATOR, call["attempt_id"], 'ended', by_operator=False, leg_sec=25, talk_detected=False,
+                        phone_version=qr_phone)
+        env.binotel.live[call["general_call_id"]] = {"disposition": 'NOANSWER', "billsec": 0, "waitsec": 25}
+        env.poll_now()
+        svc.get_state(OPERATOR, phone_version=qr_phone)
+        assert env.one("SELECT state, disposition, direct FROM dial_list_attempts WHERE id = %s",
+                       (call["attempt_id"],)) == ('finished', 'NOANSWER', False)
+
+    # Роль без QR (СВ, админ — qr_granted None): ни кнопки QR, ни прямого звонка.
+    state = svc.issue_next_portion(OPERATOR, phone_version=qr_phone)
+    assert "qr_direct" not in state and state["direct_dial"] is False and no_numbers(state)
+    rows = {i["lead_id"]: i["assignment_id"] for i in state["portion"]["items"]}
+    a1, a2, a3, a4 = (rows[env.lead(d)] for d in (D1, D2, D3, D4))
+    # Сессия без QR: кнопка QR (granted false), звонок через АТС, номеров нет.
+    state = svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=False)
+    assert state["qr_direct"] == {"granted": False} and state["direct_dial"] is False
+    assert "line_guard" in state and no_numbers(state)
+    first = svc.start_call(OPERATOR, a1, operator_status='outbound', phone_version=qr_phone, qr_granted=False)
+    assert first["general_call_id"] and "dial" not in first and no_numbers(first)
+    assert env.binotel.originated == [('911', '77001110001')]
+    no_answer_via_ats(first)
+
+    # QR подтверждён: прямой звонок, номер — только для набора; защиты линии нет (плеча от АТС не будет).
+    state = svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)
+    assert state["qr_direct"] == {"granted": True} and state["direct_dial"] is True
+    assert (state["profile"], state["goal"]) == ('tez', 'activation')
+    assert "line_guard" not in state and no_numbers(state)
+    assert state["ring_timeout_sec"] == svc._ring_timeout_sec(ACT, lead_in=dial_service.DIRECT_RING_LEAD_IN_SEC)
+    direct = svc.start_call(OPERATOR, a2, operator_status='outbound', phone_version=qr_phone, qr_granted=True)
+    assert (direct["direct"], direct["dial"], direct["general_call_id"]) == (True, {"number": '77001110002'}, None)
+    assert "phone" not in direct and env.binotel.originated == [('911', '77001110001')]
+    attempt = direct["attempt_id"]
+    active = svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)["active_attempt"]
+    assert active["attempt_id"] == attempt and "phone" not in active and no_numbers(active)
+    assert active["driver"]["label"].startswith('10 из 50 поездок')
+    # Исход — по событиям телефона: ответ водителя и разговор 30 с; итог нужен, как после звонка через АТС.
+    svc.phone_event(OPERATOR, attempt, 'answered', phone_version=qr_phone)
+    res = svc.phone_event(OPERATOR, attempt, 'ended', phone_version=qr_phone, by_operator=True, leg_sec=30,
+                          talk_detected=True, sip_code=200)
+    assert (res["final"], res["cancelled"], res["outcome_required"]) == (True, False, True)
+    assert env.one("SELECT state, disposition, billsec, direct, sip_code, internal_number FROM dial_list_attempts "
+                   "WHERE id = %s", (attempt,)) == ('finished', 'ANSWER', 30, True, 200, '911')
+    # Вебхук кабинета удалённого КЦ о прямом звонке: попытку находит по линии, номеру и времени (запись разговора).
+    start = int(env.one("SELECT extract(epoch FROM requested_at) FROM dial_list_attempts WHERE id = %s", (attempt,))[0])
+    form = ImmutableMultiDict({
+        'requestType': 'apiCallCompleted', 'callDetails[generalCallID]': '701600001',
+        'callDetails[internalNumber]': '911', 'callDetails[externalNumber]': '77001110002',
+        'callDetails[startTime]': str(start + 3), 'callDetails[disposition]': 'ANSWER',
+        'callDetails[billsec]': '31', 'callDetails[waitsec]': '7'})
+    assert svc.handle_webhook(form, '194.88.218.116')["matched"] is True
+    assert env.one("SELECT general_call_id, billsec FROM dial_list_attempts WHERE id = %s",
+                   (attempt,)) == ('701600001', 31)
+    svc.set_attempt_outcome(OPERATOR, attempt, env.talked_outcome())
+    assert env.one("SELECT answered_at IS NOT NULL FROM dial_list_leads WHERE id = %s", (env.lead(D2),))[0] is True
+
+    # Старый телефон и с QR — через АТС: блока QR нет, прямого звонка нет.
+    old = svc.get_state(OPERATOR, phone_version='3.22.65', qr_granted=True)
+    assert "qr_direct" not in old and old["direct_dial"] is False and "line_guard" in old
+    legacy = svc.start_call(OPERATOR, a3, operator_status='outbound', phone_version='3.22.65', qr_granted=True)
+    assert legacy["general_call_id"] and "dial" not in legacy
+    assert env.binotel.originated[-1] == ('911', '77001110003')
+    no_answer_via_ats(legacy)
+    # Рубильник прямого звонка удалённого КЦ выключен — и обзвоны СЗоВ через АТС, кнопки QR нет.
+    monkeypatch.setenv(dial_service.REMOTE_DIRECT_QR_ENV, '0')
+    off = svc.get_state(OPERATOR, phone_version=qr_phone, qr_granted=True)
+    assert "qr_direct" not in off and off["direct_dial"] is False and "line_guard" in off
+    switched = svc.start_call(OPERATOR, a4, operator_status='outbound', phone_version=qr_phone, qr_granted=True)
+    assert switched["general_call_id"] and "dial" not in switched
+    assert env.binotel.originated[-1] == ('911', '77001110004')
+
+
 def test_driver_who_did_the_goal_before_the_call_is_not_called(env):
     env.enroll()
     env.upload([_row(D1, '77001110001', 48, 'Sapar')])
