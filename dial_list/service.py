@@ -275,6 +275,9 @@ DIRECT_DIAL_MIN_VERSION = (3, 22, 46)
 # Phone 3.22.66 и новее: прежний прямой звонок телефон включал только у Тез и начинал лишь в статусе с
 # исходящими, а QR по кнопке не показывал. Рубильник — DIAL_REMOTE_DIRECT_QR=0: все звонки удалённого КЦ
 # снова через АТС, кнопки QR в телефоне нет (читается на каждый запрос).
+# Обзвоны СЗоВ на линиях удалённого КЦ — «Активация», «Провайдер» (владелец 06.12.2026, когда Binotel с утра отбивал
+# все звонки через АТС кодом 105, а прямые звонки Тез шли): так же, по QR и тем же рубильником. Телефон работает у них
+# в профиле tez (автоцикл, только в статусе с исходящими), номера на экране прячет hide_numbers.
 REMOTE_DIRECT_MIN_VERSION = (3, 22, 66)
 REMOTE_DIRECT_QR_ENV = "DIAL_REMOTE_DIRECT_QR"
 # Вкладки итогов в окне итога (27.11.2026, «Активация водителей»): телефон с этой версии рисует вкладки и шлёт итоги
@@ -1632,8 +1635,9 @@ def remote_direct_offered(tez, phone_version):
 
 
 def dials_direct(tez, phone_version, qr_granted=None):
-    """Звонит ли телефон водителю сам (прямой звонок) вместо звонка через АТС. Автообзвон Тез — телефон
-    3.22.46+ (06.11.2026). Удалённый КЦ — только сессия телефона, подтверждённая сканом QR руководителя
+    """Звонит ли телефон водителю сам (прямой звонок) вместо звонка через АТС. tez — отдел профиля tez (is_tez, не
+    is_autodial): автообзвон Тез — телефон 3.22.46+ (06.11.2026). Удалённый КЦ и обзвоны СЗоВ на его линиях
+    («Активация», «Провайдер» — с 06.12.2026) — только сессия телефона, подтверждённая сканом QR руководителя
     (qr_granted True), на телефоне 3.22.66+ и при включённом рубильнике (24.11.2026); иначе — как всегда, через
     АТС: номер водителя в телефон не попадает. qr_granted: True — подтверждена; False — не подтверждена, но
     роль QR показывает (телефону кнопка QR); None — роль без QR или неизвестно (кнопки нет)."""
@@ -7377,9 +7381,9 @@ class DialListService:
         Выпущенному 3.22.33 (заголовка нет) — ещё и active_attempt в прежнем смысле, с
         кончившимся плечом (_active_attempt). Автообзвону Тез с телефоном 3.22.46+ — прямой
         звонок (direct_dial): номер водителя в строках пачки и у идущего звонка (phone).
-        Удалённому КЦ с телефоном 3.22.66+ — блок qr_direct {granted}, если роль показывает QR (qr_granted не
-        None): True — сессия телефона подтверждена сканом QR, тогда и direct_dial (номер придёт только в ответе на
-        «Позвонить», dials_direct); False — не подтверждена, телефон рисует кнопку QR."""
+        Удалённому КЦ и обзвонам СЗоВ на его линиях (06.12.2026) с телефоном 3.22.66+ — блок qr_direct {granted}, если
+        роль показывает QR (qr_granted не None): True — сессия телефона подтверждена сканом QR, тогда и direct_dial
+        (номер придёт только в ответе на «Позвонить», dials_direct); False — не подтверждена, телефон рисует кнопку QR."""
         ctx = self.operator_context(user_id)
         self.reconcile(ctx)
         # Строки без обработки 8 ч — в общий список (24.11.2026); не чаще раза в IDLE_ROW_SWEEP_SEC на отдел.
@@ -7387,13 +7391,15 @@ class DialListService:
         settings = ctx["settings"]
         today = _today()
         guarded = phone_guards_speech(phone_version)
-        # Движок автообзвона — Тез и «Активация водителей» (26.11.2026); у активации звонок через АТС: номер водителя
-        # телефону не уходит (goal — её цель по поездкам, для строки водителя).
+        # Движок автообзвона — Тез и «Активация водителей» (26.11.2026); goal — цель обзвона СЗоВ по поездкам, для строки
+        # водителя. Прямой звонок (dials_direct): Тез — по версии телефона, с номером на экране (own_number); удалённый
+        # КЦ и обзвоны СЗоВ на его линиях (06.12.2026) — только по QR, номер — лишь для набора, на экран не идёт.
         tez = is_autodial(settings)
         goal = settings.get("trips_goal") if is_activation(settings) else None
         # Проверка обзвона (05.12.2026): строка водителя — поездки или провайдер, как у обзвона.
         check = activation.check_spec(settings) if goal is not None else None
-        direct = dials_direct(tez, phone_version, qr_granted) if goal is None else False
+        direct = dials_direct(is_tez(settings), phone_version, qr_granted)
+        own_number = direct and is_tez(settings)
         # ID водителя «Активации»: телефон 3.22.67+ показывает его сам (driver.driver_id), старому — в конце строки.
         id_in_label = not phone_shows_driver_id(phone_version)
         with self.db._get_cursor() as cur:
@@ -7402,7 +7408,7 @@ class DialListService:
             # Тез: прямому звонку удалённого КЦ номер нужен лишь для набора, на экран он не идёт.
             portion = self._last_portion(cur, user_id, ctx["department_id"])
             base = self._dial_base(settings)
-            items = (self._portion_items(cur, portion["id"], today, tez=tez, with_phone=direct and tez,
+            items = (self._portion_items(cur, portion["id"], today, tez=tez, with_phone=own_number,
                                          period=base, goal=goal, driver_id_in_label=id_in_label, check=check)
                      if portion else [])
             if portion and base and not items:
@@ -7417,7 +7423,7 @@ class DialListService:
                 if tez and active.get("lead_id"):
                     active.update(self._tez_lead_fields(cur, active["lead_id"], user_id, goal=goal,
                                                         driver_id_in_label=id_in_label, check=check))
-                    if direct:
+                    if own_number:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
                         self._attach_extra_phones(cur, [active])
             offers = self._offer_rows(cur, ctx["department_id"], active_only=True) if tez else []
@@ -7507,6 +7513,11 @@ class DialListService:
             # Прямой звонок (06.11.2026): «Позвонить» отдаст номер, телефон наберёт его сам — плечо от
             # АТС не ждать. Старому телефону ключа нет: он звонит через АТС, как раньше.
             state["direct_dial"] = direct
+            if goal is not None and qr_granted is not None and remote_direct_offered(False, phone_version):
+                # Обзвоны СЗоВ на линиях удалённого КЦ (владелец 06.12.2026, Binotel с утра отбивал звонки через АТС
+                # кодом 105): прямой звонок — как у удалённого КЦ, только после скана QR; до него — кнопка QR
+                # (granted false) и звонки через АТС. Роль без QR (qr_granted None) — ни кнопки, ни прямого звонка.
+                state["qr_direct"] = {"granted": bool(qr_granted)}
         elif qr_granted is not None and remote_direct_offered(tez, phone_version):
             # Удалённый КЦ, прямой звонок по QR (24.11.2026): granted — сессию телефона подтвердил руководитель,
             # звонки прямые (direct_dial); нет — звонки через АТС, как всегда, а телефон рисует кнопку QR.
@@ -8900,9 +8911,10 @@ class DialListService:
         Прямой звонок (06.11.2026): у автообзвона Тез телефон 3.22.46+ (phone_version) набирает номер
         сам — Binotel не просим, попытка помечена direct, в ответе dial.number (номер для набора) и
         phone (для показа). Исход такой попытки — по событиям телефона (phone_event, sip_code).
-        Удалённый КЦ (24.11.2026) звонит так же, только когда сессия телефона подтверждена сканом QR
+        Удалённый КЦ (24.11.2026) и обзвоны СЗоВ на его линиях — «Активация», «Провайдер» (06.12.2026: Binotel с утра
+        отбивал звонки через АТС кодом 105) — звонят так же, только когда сессия телефона подтверждена сканом QR
         (qr_granted) и телефон 3.22.66+ (dials_direct); номер — только dial.number, для набора: phone для
-        показа ему не отдаём. Иначе — через АТС, как всегда.
+        показа им не отдаём. Иначе — через АТС, как всегда.
 
         Подписавшему (и «на проверке у Яндекса» — водитель уже подписал) не звоним
         (владелец, 11.10.2026): строка снимается со списка, оператору — 409. Проверка
@@ -8917,11 +8929,13 @@ class DialListService:
         ctx = self.operator_context(user_id)
         settings = ctx["settings"]
         assignment_id = str(assignment_id)
-        # Движок автообзвона — Тез и «Активация водителей» (26.11.2026): статусы телефона и автоцикл. Прямой звонок с
-        # номером — только Тез и удалённый КЦ по QR; активации — через АТС, номер телефону не уходит.
+        # Движок автообзвона — Тез и «Активация водителей» (26.11.2026): статусы телефона и автоцикл. Прямой звонок
+        # (dials_direct): Тез — с номером для показа; удалённый КЦ и обзвоны СЗоВ на его линиях (владелец 06.12.2026) —
+        # только по QR, номер — лишь для набора. Иначе — через АТС, номер телефону не уходит.
         tez = is_autodial(settings)
         activation_dept = is_activation(settings)
-        direct = False if activation_dept else dials_direct(tez, phone_version, qr_granted)
+        own_number = is_tez(settings)
+        direct = dials_direct(own_number, phone_version, qr_granted)
         operator_status = clean_operator_status(operator_status)
         if tez and operator_status is not None and operator_status not in OPERATOR_CALL_STATUSES:
             raise DialListError(CALL_STATUS_REFUSED, 409, kind=CALL_ERROR_STATUS)
@@ -9005,9 +9019,10 @@ class DialListService:
 
         if direct:
             # Прямой звонок: номер — телефону, он набирает сам со своей линии. АТС не ждём ничего. Номер для
-            # показа (phone) — только Тез: удалённый КЦ по QR получает номер лишь для набора (dial.number).
+            # показа (phone) — только Тез: удалённый КЦ и обзвоны СЗоВ по QR получают номер лишь для набора (dial.number).
             log.info("dial_list: оператор %s → строка %s: прямой звонок%s, попытка %s", ctx["user_id"],
-                     assignment_id, "" if tez else " (удалённый КЦ, сессия подтверждена QR)", attempt_id)
+                     assignment_id, "" if own_number else (" (обзвон СЗоВ, сессия подтверждена QR)" if activation_dept
+                                                          else " (удалённый КЦ, сессия подтверждена QR)"), attempt_id)
             direct_reply = {
                 "attempt_id": attempt_id,
                 "assignment_id": assignment_id,
@@ -9019,7 +9034,7 @@ class DialListService:
                 "dial": {"number": phone_norm},
                 **last_comment,
             }
-            if tez:
+            if own_number:
                 direct_reply["phone"] = phone_display(phone_norm)
             return direct_reply
 
