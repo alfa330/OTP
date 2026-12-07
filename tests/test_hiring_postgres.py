@@ -2194,6 +2194,27 @@ def test_board_responses_by_source_and_period(world):
                                                     {'source_id': sources['target']['id'], 'from': datetime(2026, 10, 15)})
         assert counts == {'in_work': 1} and by_source == {}
 
+        # Переключатель у дат (владелец 07.12.2026): «по отклику» режет и взятые по дню поступления. 10.10–12.10 — отклики
+        # те же, а сентябрьский отклик, взятый 11.10, уже не в периоде (откликнулся 1.09); до 2.10 — оба сентябрьских взятых
+        # и контакт снова в нём; с 15.10 у «Таргета» — никого (taken2 откликнулся 2.09, хоть и взят 15.10).
+        received = rules.PERIOD_BY_RECEIVED
+        columns, counts, by_source = queries.board(cur, lead_caps, LEAD_GRANT, {
+            'from': datetime(2026, 10, 10), 'to': datetime(2026, 10, 13), 'period_by': received})
+        assert counts == {'responses': 3} and columns['in_work'] == []
+        assert by_source == {sources['target']['id']: 2, sources['whatsapp']['id']: 1}
+        assert [c['id'] for c in columns['responses']] == [t2, w1, t1]
+        _columns, counts, _by_source = queries.board(cur, lead_caps, LEAD_GRANT, {'to': datetime(2026, 10, 2), 'period_by': received})
+        assert counts == {'responses': 1, 'in_work': 2, 'contacts': 1}
+        _columns, counts, by_source = queries.board(cur, lead_caps, LEAD_GRANT, {
+            'source_id': sources['target']['id'], 'from': datetime(2026, 10, 15), 'period_by': received})
+        assert counts == {} and by_source == {}
+        # «По взятию» названо прямо или не названо вовсе — одно и то же; без дат основа ничего не режет.
+        _columns, counts, _by_source = queries.board(cur, lead_caps, LEAD_GRANT, {
+            'from': datetime(2026, 10, 10), 'to': datetime(2026, 10, 13), 'period_by': rules.PERIOD_BY_TAKEN})
+        assert counts == {'responses': 3, 'in_work': 1}
+        _columns, counts, _by_source = queries.board(cur, lead_caps, LEAD_GRANT, {'period_by': received})
+        assert counts == {'responses': 5, 'in_work': 2, 'contacts': 1}
+
         # Порция — на источник: по две карточки, «Показать ещё» у «Таргета» отдаёт его целиком.
         columns, counts, by_source = queries.board(cur, lead_caps, LEAD_GRANT, {}, per_column=2)
         assert [c['id'] for c in columns['responses']] == [t3, t2, w1, h1] and counts['responses'] == 5

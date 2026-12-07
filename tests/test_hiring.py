@@ -253,6 +253,15 @@ class StageTests(unittest.TestCase):
         self.assertEqual(rules.board_day({'stage': 'invited_training', 'group_start_date': date(2026, 11, 25),
                                           'training_date': date(2026, 11, 27)}), date(2026, 11, 27))
 
+    def test_period_basis_switch(self):
+        """Владелец 07.12.2026: «Переключатель у дат» — колонки после «Откликов» по дню взятия (как с 26.11.2026) или по дню
+        отклика. Незнакомое и пустое — по дню взятия: старая страница параметра не шлёт, и доска не меняется."""
+        self.assertEqual(rules.PERIOD_BASES, ('taken', 'received'))
+        self.assertEqual(rules.period_basis('received'), rules.PERIOD_BY_RECEIVED)
+        self.assertEqual(rules.period_basis(' Received '), rules.PERIOD_BY_RECEIVED)
+        for junk in (None, '', 'taken', 'мусор', 1, 'received_at'):
+            self.assertEqual(rules.period_basis(junk), rules.PERIOD_BY_TAKEN, junk)
+
     def test_reschedule_reasons_and_feed_line(self):
         """Владелец 24.11.2026: причины переноса — «форс-мажор, поменялись планы, учёба, другое с комментом»; строка ленты
         говорит, с какой даты на какую и почему."""
@@ -529,9 +538,20 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
     def test_board_and_card_wiring_for_sources(self):
         """Связки интерфейса правки 20.11.2026 (каналы → источники, «Отклики» группами); период — общий (24.11.2026)."""
         # Доска перезагружается по периоду, раскрытым группам и «Показать ещё»; на доске — ответ на последний запрос.
-        self.assertIn("mine: scope === 'mine', query: debounced, filters, period, expanded, open: openGroups, openDays, expandedDays,",
+        self.assertIn("mine: scope === 'mine', query: debounced, filters, period, periodBy, expanded, open: openGroups, openDays, "
+                      "expandedDays,", self.board)
+        self.assertIn('}, [api, scope, debounced, filters, period, periodBy, expanded, openGroups, openDays, expandedDays, toast]);',
                       self.board)
-        self.assertIn('}, [api, scope, debounced, filters, period, expanded, openGroups, openDays, expandedDays, toast]);', self.board)
+        # Переключатель у дат (владелец 07.12.2026): виден только с выбранным периодом и у сервера, который назвал основу
+        # (фронт выкладывается раньше бэкенда); выбор помнит браузер; дата на карточке — по основе, что применил сервер.
+        self.assertIn('setServedBy(data.period_by || null);', self.board)
+        self.assertIn('const showPeriodBy = Boolean(servedBy) && Boolean(period.from || period.to);', self.board)
+        self.assertIn('<IosSegmented value={periodBy} onChange={choosePeriodBy} options={PERIOD_BASE_OPTIONS}', self.board)
+        self.assertIn('<IosHint text={PERIOD_BY_HINT} label="Что это" />', self.board)
+        self.assertIn('saveStored(PERIOD_BY_KEY, next);', self.board)
+        self.assertIn('periodBy={servedBy || PERIOD_BY_TAKEN}', self.board)
+        self.assertIn('boardCardDay(card, periodBy)', self.board)
+        self.assertIn('onDragEnd={onDragEnd} periodBy={periodBy} {...extra} />', self.board)
         self.assertIn('if (seq !== requestSeq.current) return;\n                setColumns(data.columns);', self.board)
         # Группы свёрнуты по умолчанию: раскрытые — список в браузере, карточки группы — по номерам из колонки.
         self.assertIn("const [openGroups, setOpenGroups] = useState(() => readList(OPEN_GROUPS_KEY).map(String));", self.board)

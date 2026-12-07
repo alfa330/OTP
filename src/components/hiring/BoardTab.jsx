@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { CalendarClock, ChevronRight, ChevronsLeft, ChevronsRight, Phone, Plus, RefreshCw, Repeat, Search, X } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker from '../ui/DateRangePicker';
-import { IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
+import { IosHint, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
 import { quickPeriods } from '../ui/periodRange';
 import {
-    ARCHIVE_STAGE, DATED_STAGES, POOL_STAGES, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf,
-    columnCollapsed, dayKey, dayLabel, daysSince, errorOf, groupCards, groupKey, initials, isPastDay, meetingLine, openDaysFrom,
-    openICorePhoneCall, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
+    ARCHIVE_STAGE, DATED_STAGES, PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_TAKEN, POOL_STAGES, STAGE_TONES, SUBSTAGE_LABELS,
+    SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince, errorOf, groupCards,
+    groupKey, initials, isPastDay, meetingLine, openDaysFrom, openICorePhoneCall, periodBasisFrom, rescheduleLabel, shortTime,
+    sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
 } from './hiringMeta';
 import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loading, Pill, SourcePill, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY } from './hiringUi';
 
@@ -32,7 +33,9 @@ import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loadin
  * Период — общий для всех колонок, в панели рядом с «Фильтрами» (владелец 24.11.2026: «сделать пикер периода общим на
  * все столбцы и переместить наверх к фильтрам»; до этого он был только в шапке «Откликов»): «Контакты» и «Отклики» — по
  * дню отклика, взятые в работу — по дню взятия (владелец 26.11.2026: «день принятия в работу корректно засчитывался»).
- * На карточке взятого — тоже день взятия, а не поступления.
+ * На карточке взятого — тоже день взятия, а не поступления. Рядом с выбранным периодом — переключатель «По взятию /
+ * По отклику» (владелец 07.12.2026: «Переключатель у дат»): по отклику все колонки показывают, где сейчас кандидаты,
+ * откликнувшиеся в эти дни, и на карточке — день отклика. Выбор помнит браузер.
  *
  * «Приглашен в офис» и «Приглашен на обучение» поделены по дням (владелец 24.11.2026: «разбивку по датам приглашения
  * начиная от сегодня… как в откликах раскрыть и посмотреть людей, которые приглашены к этому дню»; «прошлые дни должны
@@ -55,6 +58,8 @@ const OPEN_GROUPS_KEY = 'hiring.board.openSources';
 const OPEN_DAYS_KEY = 'hiring.board.openDays';
 // Раскрытый архив «Не отвечает звонок/чат»: по умолчанию свёрнут — в прежних списках свёрнутых его нет.
 const ARCHIVE_OPEN_KEY = 'hiring.board.openArchive';
+// Чем период отбирает колонки после «Откликов»: 'taken' (по дню взятия) или 'received' (по дню отклика).
+const PERIOD_BY_KEY = 'hiring.board.periodBy';
 // Быстрые периоды — как у остальных разделов сайта: «Сегодня», «Неделя», «Месяц», «Весь период»; виды — дни и месяцы.
 const PERIOD_PRESETS = quickPeriods();
 const PERIOD_VIEWS = ['days', 'months'];
@@ -90,6 +95,14 @@ const readOpenDays = () => {
     }
 };
 
+const readPeriodBy = () => {
+    try {
+        return periodBasisFrom(JSON.parse(window.localStorage.getItem(PERIOD_BY_KEY) || 'null'));
+    } catch (error) {
+        return PERIOD_BY_TAKEN;
+    }
+};
+
 const saveStored = (key, value) => {
     try {
         window.localStorage.setItem(key, JSON.stringify(value));
@@ -100,10 +113,11 @@ const saveStored = (key, value) => {
 
 /* showSource — плашка источника на карточке; в группах «Откликов» её нет: источник уже в шапке группы. inGroup — карточка
    под липкой шапкой группы; visit — встреча внутри дня («визит 10:00», «онлайн 15:00»), когда сам день уже в шапке;
-   reschedulable — значок переноса даты (карточка откроется сразу с окном переноса). */
+   reschedulable — значок переноса даты (карточка откроется сразу с окном переноса); periodBy — чем сервер отобрал период
+   (у взятых на карточке тот же день: взятия или отклика). */
 const CardTile = ({
     card, canTake, canCall, reschedulable = false, onOpen, onTake, onCall, onReschedule, draggable, onDragStart, onDragEnd,
-    showSource = true, inGroup = false, visit = '',
+    showSource = true, inGroup = false, visit = '', periodBy = PERIOD_BY_TAKEN,
 }) => {
     const moveDateLabel = rescheduleLabel(card);
     const idle = card.last_touch_at || card.taken_at;
@@ -163,7 +177,7 @@ const CardTile = ({
                     <span className="truncate">
                         {visit || (card.next_contact_at && !card.is_closed ? `контакт ${shortTime(card.next_contact_at)}`
                             : idleDays !== null && idleDays >= 7 ? `без касаний ${idleDays} дн`
-                                : card.candidate_no ? boardCardDay(card) : '')}
+                                : card.candidate_no ? boardCardDay(card, periodBy) : '')}
                     </span>
                 )}
             </div>
@@ -235,6 +249,7 @@ const BoardGroup = ({ label, dot = '', muted = false, total, open, cards, expand
 const Column = ({
     column, caps, dropState, collapsed, onToggle, onOpen, onTake, onCall, canDrag, canCall, onDragStart, onDragEnd, onDrop,
     canMoveDate = () => false, onReschedule, openGroups = [], onToggleGroup, onExpandGroup, today, openDays = [], onToggleDay, onExpandDay,
+    periodBy = PERIOD_BY_TAKEN,
 }) => {
     const [over, setOver] = useState(false);
     const grouped = Array.isArray(column.groups);
@@ -265,7 +280,7 @@ const Column = ({
     const tile = (card, extra = {}) => (
         <CardTile key={card.id} card={card} canTake={caps.take} canCall={canCall(card)} reschedulable={canMoveDate(card)} onOpen={onOpen}
                   onTake={onTake} onCall={onCall} onReschedule={onReschedule} draggable={canDrag(card)} onDragStart={onDragStart}
-                  onDragEnd={onDragEnd} {...extra} />
+                  onDragEnd={onDragEnd} periodBy={periodBy} {...extra} />
     );
     // Дни колонки идут в порядке сервера: сегодня и дальше, ниже прошедшие — перед первым из них подпись «Прошедшие дни».
     const dayGroup = (group, index) => {
@@ -417,6 +432,10 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
     // Период — на все колонки (пул — по дню отклика, взятые — по дню взятия). «Отклики»: раскрытые группы источников (по умолчанию свёрнуты все —
     // решение владельца 20.11.2026) и группы, где нажали «Показать ещё».
     const [period, setPeriod] = useState({ from: '', to: '' });
+    // Переключатель у дат (владелец 07.12.2026): periodBy — выбор человека (помнит браузер), servedBy — чем сервер отобрал
+    // последний ответ. Нет servedBy — сервер ещё старый (фронт выкладывается раньше бэкенда): переключателя не показываем.
+    const [periodBy, setPeriodBy] = useState(readPeriodBy);
+    const [servedBy, setServedBy] = useState(null);
     const [openGroups, setOpenGroups] = useState(() => readList(OPEN_GROUPS_KEY).map(String));
     const [expanded, setExpanded] = useState([]);
     // «Приглашен в офис / на обучение»: раскрытые дни ({этап: [дни]}, свёрнуты все, пока не раскрыли), дни с «Показать ещё»
@@ -441,16 +460,17 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
         requestSeq.current = seq;
         setLoading(true);
         return api.get('/board', boardQuery({
-            mine: scope === 'mine', query: debounced, filters, period, expanded, open: openGroups, openDays, expandedDays,
+            mine: scope === 'mine', query: debounced, filters, period, periodBy, expanded, open: openGroups, openDays, expandedDays,
         }))
             .then(({ data }) => {
                 if (seq !== requestSeq.current) return;
                 setColumns(data.columns);
                 if (data.today) setToday(data.today);
+                setServedBy(data.period_by || null);
             })
             .catch((error) => { if (seq === requestSeq.current) toast(errorOf(error, 'Не удалось загрузить доску'), 'error'); })
             .finally(() => { if (seq === requestSeq.current) setLoading(false); });
-    }, [api, scope, debounced, filters, period, expanded, openGroups, openDays, expandedDays, toast]);
+    }, [api, scope, debounced, filters, period, periodBy, expanded, openGroups, openDays, expandedDays, toast]);
 
     useEffect(() => { load(); }, [load, version]);
 
@@ -552,8 +572,15 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
         return next;
     });
     const expandDay = (stage, group) => setExpandedDays((prev) => ({ ...prev, [stage]: withExpandedDay(prev[stage], group) }));
+    const choosePeriodBy = (value) => {
+        const next = periodBasisFrom(value);
+        saveStored(PERIOD_BY_KEY, next);
+        setPeriodBy(next);
+    };
 
     const activeFilters = Object.values(filters).filter(Boolean).length;
+    // Переключатель у дат — только когда период выбран (без дат отбирать нечем) и сервер его понимает.
+    const showPeriodBy = Boolean(servedBy) && Boolean(period.from || period.to);
     return (
         <div className="space-y-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -575,6 +602,14 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
                 <IosDateRangePicker portal from={period.from} to={period.to} max={todayIso()} presets={PERIOD_PRESETS} views={PERIOD_VIEWS}
                                     triggerClassName={periodTrigger(Boolean(period.from || period.to))}
                                     onChange={({ from, to }) => setPeriod({ from: from || '', to: to || '' })} />
+                {showPeriodBy && (
+                    /* Чем даты отбирают колонки после «Откликов» (владелец 07.12.2026: «Переключатель у дат»). */
+                    <span className="inline-flex shrink-0 items-center gap-1">
+                        <IosSegmented value={periodBy} onChange={choosePeriodBy} options={PERIOD_BASE_OPTIONS}
+                                      ariaLabel="Чем отбирать колонки по датам" />
+                        <IosHint text={PERIOD_BY_HINT} label="Что это" />
+                    </span>
+                )}
                 <div className="ml-auto flex items-center gap-2">
                     <button type="button" className={TOOLBAR_BTN} onClick={load} disabled={loading} aria-label="Обновить" title="Обновить">
                         <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
@@ -603,7 +638,7 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
                             <Column key={column.stage} column={column} caps={caps} dropState={dropStateOf(column.stage)}
                                     collapsed={columnCollapsed(column.stage, collapsed, openedArchive)} onToggle={() => toggleCollapsed(column.stage)}
                                     onOpen={onOpenCard} onTake={take} onCall={call} canDrag={canDrag} canCall={canCall}
-                                    canMoveDate={canMoveDate} onReschedule={reschedule}
+                                    canMoveDate={canMoveDate} onReschedule={reschedule} periodBy={servedBy || PERIOD_BY_TAKEN}
                                     onDragStart={onDragStart} onDragEnd={onDragEnd} onDrop={onDrop}
                                     {...(column.stage === 'responses' ? {
                                         openGroups, onToggleGroup: toggleGroup, onExpandGroup: expandGroup,

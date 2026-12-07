@@ -119,16 +119,36 @@ export const withExpandedDay = (list, group) => {
 };
 
 /*
+ * Чем период доски отбирает колонки после «Откликов» — выбор у дат (владелец 07.12.2026: «Переключатель у дат»): по дню
+ * взятия в работу (как с 26.11.2026, сервер так и делает без выбора) или по дню отклика. Те же коды, что
+ * rules.PERIOD_BASES на сервере. «Контакты» и «Отклики» — всегда по дню поступления.
+ */
+export const PERIOD_BY_TAKEN = 'taken';
+export const PERIOD_BY_RECEIVED = 'received';
+export const PERIOD_BASE_OPTIONS = [
+    { value: PERIOD_BY_TAKEN, label: 'По взятию' },
+    { value: PERIOD_BY_RECEIVED, label: 'По отклику' },
+];
+export const PERIOD_BY_HINT = 'Как даты отбирают колонки после «Откликов». «По взятию» — кого взяли в работу в эти дни: '
+    + 'вчерашний отклик, взятый сегодня, — в «Сегодня». «По отклику» — где сейчас кандидаты, откликнувшиеся в эти дни. '
+    + '«Контакты» и «Отклики» всегда — по дню отклика.';
+
+/** Основа периода, как её запомнил браузер: чужое и пустое — «по взятию», как без выбора. */
+export const periodBasisFrom = (value) => (value === PERIOD_BY_RECEIVED ? PERIOD_BY_RECEIVED : PERIOD_BY_TAKEN);
+
+/*
  * Запрос доски. Период — общий для всех колонок (владелец 24.11.2026: «сделать пикер периода общим на все столбцы»; до
- * этого он был только у «Откликов»): from / to по дате отклика, «по» — включительно. open — раскрытые группы «Откликов»
- * (группы свёрнуты по умолчанию — решение владельца 20.11.2026): карточки сервер отдаёт только им, '-' — ни одной; без
- * open сервер отдал бы карточки всем. expand — источники, где нажали «Показать ещё». Так же дни колонок «Приглашен в
- * офис / на обучение»: openDays и expandedDays — {этап: [дни]} → office_open, training_open (с openDays уходят оба,
- * '-' — ни одного дня) и office_expand, training_expand. Пустые отборы не отправляются.
+ * этого он был только у «Откликов»): from / to, «по» — включительно; periodBy — чем он режет колонки после «Откликов»
+ * (уходит, только когда период выбран и выбрано «по отклику»: «по взятию» сервер делает и сам). open — раскрытые группы
+ * «Откликов» (группы свёрнуты по умолчанию — решение владельца 20.11.2026): карточки сервер отдаёт только им, '-' — ни
+ * одной; без open сервер отдал бы карточки всем. expand — источники, где нажали «Показать ещё». Так же дни колонок
+ * «Приглашен в офис / на обучение»: openDays и expandedDays — {этап: [дни]} → office_open, training_open (с openDays
+ * уходят оба, '-' — ни одного дня) и office_expand, training_expand. Пустые отборы не отправляются.
  */
 export const boardQuery = ({
-    mine = false, query = '', filters = {}, period = {}, expanded = [], open, openDays, expandedDays,
+    mine = false, query = '', filters = {}, period = {}, periodBy = PERIOD_BY_TAKEN, expanded = [], open, openDays, expandedDays,
 } = {}) => {
+    const dated = Boolean(period?.from || period?.to);
     const params = {
         mine: mine ? '1' : undefined,
         q: String(query || '').trim() || undefined,
@@ -138,6 +158,7 @@ export const boardQuery = ({
         recruiter_id: filters.recruiter_id || undefined,
         from: period?.from || undefined,
         to: period?.to || undefined,
+        period_by: dated && periodBy === PERIOD_BY_RECEIVED ? PERIOD_BY_RECEIVED : undefined,
         open: Array.isArray(open) ? (open.filter((key) => GROUP_KEY_RE.test(String(key))).join(',') || '-') : undefined,
         expand: (expanded || []).filter((key) => /^\d+$/.test(String(key))).join(',') || undefined,
     };
@@ -774,9 +795,11 @@ export const shortTime = (iso) => {
 };
 
 /** Дата на карточке доски: в «Контактах» и «Откликах» — когда поступила, у взятых — когда взяли в работу (владелец
- *  26.11.2026: «дата обработки почему то ставится днем создания карточки»). Тот же день режет период доски. */
-export const boardCardDay = (card) => shortTime(
-    POOL_STAGES.includes(card?.stage) ? card?.received_at : (card?.taken_at || card?.received_at),
+ *  26.11.2026: «дата обработки почему то ставится днем создания карточки»). Тот же день режет период доски; выбрано у дат
+ *  «по отклику» (periodBy received, 07.12.2026) — и у взятых день отклика, по нему тогда режет период. */
+export const boardCardDay = (card, periodBy = PERIOD_BY_TAKEN) => shortTime(
+    POOL_STAGES.includes(card?.stage) || periodBy === PERIOD_BY_RECEIVED
+        ? card?.received_at : (card?.taken_at || card?.received_at),
 );
 
 /** «30 октября, 14:00». */

@@ -436,6 +436,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 filters['to'] = datetime.fromisoformat(str(args.get('to'))[:10]) + timedelta(days=1)
             except ValueError:
                 pass
+        # Чем период режет колонки после «Откликов» — выбор у дат (владелец 07.12.2026): по дню взятия (по умолчанию) или
+        # по дню отклика.
+        filters['period_by'] = rules.period_basis(args.get('period_by'))
         return filters
 
     @hiring_route('/board')
@@ -470,7 +473,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 column['days'] = day_groups(rows, by_day.get(code, {}), today)
             payload.append(column)
         # День сервера (Алматы): по нему расставлены дни колонок, по нему же экран подписывает «Сегодня» и «Завтра».
-        return jsonify({'columns': payload, 'today': today.isoformat()})
+        # period_by — чем период отобрал колонки после «Откликов»: по нему страница узнаёт, что сервер умеет переключатель
+        # у дат (фронт выкладывается пушем раньше бэкенда — у старого сервера переключателя не показываем).
+        return jsonify({'columns': payload, 'today': today.isoformat(), 'period_by': filters['period_by']})
 
     @hiring_route('/cards')
     def hiring_cards(ctx):

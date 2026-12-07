@@ -24,6 +24,7 @@ import {
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
+    PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_RECEIVED, PERIOD_BY_TAKEN, periodBasisFrom,
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
     hhRatingNeedsWords, hhRatingChoices, hhVacancyFeedback, hhReasonGroups,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
@@ -170,6 +171,28 @@ test('board card date: received for the pool, the day of taking for cards in wor
     assert.equal(boardCardDay({ ...card, stage: 'refused' }), '26.11 11:46');
     assert.equal(boardCardDay({ received_at: '2026-11-20T09:15:00', stage: 'in_work' }), '20.11 09:15');   // взятия не было
     assert.equal(boardCardDay(null), '');
+    // Переключатель у дат «По отклику» (владелец 07.12.2026): период режет по дню отклика — и на карточке взятого он же.
+    assert.equal(boardCardDay({ ...card, stage: 'in_work' }, PERIOD_BY_RECEIVED), '20.11 09:15');
+    assert.equal(boardCardDay({ ...card, stage: 'refused' }, PERIOD_BY_RECEIVED), '20.11 09:15');
+    assert.equal(boardCardDay({ ...card, stage: 'responses' }, PERIOD_BY_RECEIVED), '20.11 09:15');
+    assert.equal(boardCardDay({ ...card, stage: 'in_work' }, PERIOD_BY_TAKEN), '26.11 11:46');
+    assert.equal(boardCardDay({ ...card, stage: 'in_work' }, 'мусор'), '26.11 11:46');
+});
+
+test('period basis switch: remembered value, request only with dates and only for «по отклику»', () => {
+    // Владелец 07.12.2026 выбрал «Переключатель у дат»: по взятию (как с 26.11) или по отклику.
+    assert.deepEqual(PERIOD_BASE_OPTIONS.map((option) => option.value), [PERIOD_BY_TAKEN, PERIOD_BY_RECEIVED]);
+    assert.equal(periodBasisFrom('received'), PERIOD_BY_RECEIVED);
+    for (const junk of [null, undefined, '', 'taken', 'RECEIVED', 1, {}]) assert.equal(periodBasisFrom(junk), PERIOD_BY_TAKEN);
+    const dates = { from: '2026-12-05', to: '2026-12-06' };
+    assert.deepEqual(boardQuery({ period: dates, periodBy: PERIOD_BY_RECEIVED }), { ...dates, period_by: 'received' });
+    // «По взятию» сервер делает и без параметра — его не шлём; без дат основа ничего не значит — тоже не шлём.
+    assert.deepEqual(boardQuery({ period: dates, periodBy: PERIOD_BY_TAKEN }), dates);
+    assert.deepEqual(boardQuery({ periodBy: PERIOD_BY_RECEIVED }), {});
+    assert.deepEqual(boardQuery({ period: { from: '', to: '2026-12-06' }, periodBy: PERIOD_BY_RECEIVED }),
+        { to: '2026-12-06', period_by: 'received' });
+    // Подсказка под «i» называет оба варианта переключателя словами самих сегментов.
+    for (const option of PERIOD_BASE_OPTIONS) assert.ok(PERIOD_BY_HINT.includes(`«${option.label}»`), option.label);
 });
 
 test('hh.kz resume in the card: money, spans, periods and a one-line summary', () => {

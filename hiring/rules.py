@@ -131,6 +131,21 @@ def day_order(days, today):
     past = sorted((day for day in days if day is not None and day < today), reverse=True)
     return ahead + past + ([None] if None in days else [])
 
+
+# Чем период доски отбирает колонки после «Откликов» — выбор у дат (владелец 07.12.2026: «Переключатель у дат»). По дню
+# взятия в работу — как с 26.11.2026 («чтобы день принятия в работу корректно засчитывался»: отклик вчерашний, взятый
+# сегодня, — в «сегодня»); по дню отклика — где сейчас кандидаты, откликнувшиеся в эти дни (на 5–6.12 «В работе» по дню
+# взятия было пусто: отклики выходных взяли в понедельник). «Контакты» и «Отклики» — всегда по дню поступления.
+PERIOD_BY_TAKEN, PERIOD_BY_RECEIVED = 'taken', 'received'
+PERIOD_BASES = (PERIOD_BY_TAKEN, PERIOD_BY_RECEIVED)
+
+
+def period_basis(value):
+    """Основа периода доски из запроса: пустое и незнакомое — по дню взятия, как было до переключателя."""
+    value = str(value or '').strip().lower()
+    return value if value in PERIOD_BASES else PERIOD_BY_TAKEN
+
+
 POOL_STAGES = (CONTACTS, RESPONSES)
 FINAL_STAGES = (REFUSED, DROPPED, HIRED)
 # Карточка «в работе» у рекрутера — закреплена и ещё не на обучении: по этим этапам

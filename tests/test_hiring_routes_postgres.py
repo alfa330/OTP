@@ -776,6 +776,26 @@ def test_board_responses_groups_and_period_through_routes(client):
     assert board(**{'from': '2026-12-01'})['responses']['groups'] == []
     # Прежний период только «Откликов» (responses_from / responses_to) ручка больше не читает — страница шлёт общий.
     assert board(responses_from='2026-11-19')['responses']['total'] == 4
+
+    # Переключатель у дат (владелец 07.12.2026): period_by=received — взятые тоже по дню отклика. 1.11–1.11: «по взятию»
+    # «В работе» пусто (взят 2.11), «по отклику» — отклик 1.11 там; 2.11 — наоборот. Ответ называет основу, по которой
+    # отобран (страница по нему узнаёт, что сервер умеет переключатель); незнакомое и пустое — «по взятию».
+    def raw(**query):
+        return client.get('/api/hiring/board', query_string=query, headers=rec).get_json()
+
+    def in_work(payload):
+        return next(c for c in payload['columns'] if c['stage'] == 'in_work')
+
+    taken_day = raw(**{'from': '2026-11-01', 'to': '2026-11-01'})
+    assert taken_day['period_by'] == 'taken' and in_work(taken_day)['total'] == 0
+    received_day = raw(**{'from': '2026-11-01', 'to': '2026-11-01', 'period_by': 'received'})
+    assert received_day['period_by'] == 'received' and [c['id'] for c in in_work(received_day)['cards']] == [old]
+    assert in_work(raw(**{'from': '2026-11-02', 'to': '2026-11-02'}))['total'] == 1
+    assert in_work(raw(**{'from': '2026-11-02', 'to': '2026-11-02', 'period_by': 'received'}))['total'] == 0
+    for junk in ('RECEIVED ', 'мусор', ''):
+        assert raw(**{'from': '2026-11-02', 'to': '2026-11-02', 'period_by': junk})['period_by'] == (
+            'received' if junk.strip().lower() == 'received' else 'taken')
+    assert raw()['period_by'] == 'taken'
     # expand принимает только числа (в пределах int4) и не ломает ответ.
     assert board(expand='%s,abc,99999999999' % by_code['target']['id'])['responses']['total'] == 4
 
