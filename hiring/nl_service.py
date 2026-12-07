@@ -14,13 +14,19 @@ import logging
 import uuid
 from datetime import timedelta
 
-from . import access, nl_queries as q, nonlinear as nl, queries
+from . import access, hh_base, nl_queries as q, nonlinear as nl, queries, rules
 from .nonlinear import NlError
 
 log = logging.getLogger(__name__)
 
 # Уволенные, которых предлагать в «ФИО заменяемого», — ушедшие за этот срок.
 FIRED_WINDOW = timedelta(days=400)
+
+
+def hh_parse(value):
+    """Момент из доклада моста (ISO с поясом) → наивное время Алматы, как в базе; мусор — None."""
+    from .hh import parse_moment
+    return parse_moment(value) if isinstance(value, str) else None
 
 
 def _forbidden(message='Вкладка «Нелинейные вакансии» вам не открыта'):
@@ -140,7 +146,10 @@ class NonlinearService:
             'leave_text': nl.leave_text(vacancy) if vacancy.get('kind') == nl.KIND_REPLACEMENT else None,
             'hh_url': nl.hh_vacancy_url(vacancy.get('hh_vacancy_id')),
             'hh_vacancy_id': str(vacancy['hh_vacancy_id']) if vacancy.get('hh_vacancy_id') else None,
+            'hh_backlog': self.backlog_view(vacancy),
         })
+        for key in q.BACKLOG_FIELDS:
+            view.pop(key, None)
         return view
 
     def list(self, ctx, filters):
@@ -214,7 +223,9 @@ class NonlinearService:
             vacancy_id = q.insert_vacancy(cursor, fields)
             self._event(cursor, ctx, vacancy_id, None, 'created', 'Вакансия заведена', now)
             if hh_id:
-                self._link_hh(cursor, ctx, row, {'id': vacancy_id, 'hh_vacancy_id': None}, hh_id, now)
+                self._link_hh(cursor, ctx, row, q.get_vacancy(cursor, vacancy_id), hh_id, now)
+        if hh_id:
+            self._kick_bridge()
         return self.get(ctx, vacancy_id)
 
     def update(self, ctx, vacancy_id, payload):
@@ -239,11 +250,15 @@ class NonlinearService:
                 labels = [key for key in changed if key != 'updated_at']
                 self._event(cursor, ctx, vacancy_id, None, 'edited', 'Вакансия изменена', now, {'fields': labels})
             current = vacancy.get('hh_vacancy_id')
-            if hh_given and (int(current) if current else None) != hh_id:
+            relinked = hh_given and (int(current) if current else None) != hh_id
+            if relinked:
                 if current:
                     self._unlink_hh(cursor, ctx, row, vacancy, now)
                 if hh_id:
-                    self._link_hh(cursor, ctx, row, vacancy, hh_id, now)
+                    # Дата открытия могла смениться этой же правкой: счёт прежних — от нынешней.
+                    self._link_hh(cursor, ctx, row, q.get_vacancy(cursor, vacancy_id), hh_id, now)
+        if relinked and hh_id:
+            self._kick_bridge()
         return self.get(ctx, vacancy_id)
 
     def set_status(self, ctx, vacancy_id, action, payload=None):
@@ -304,6 +319,97 @@ class NonlinearService:
                                                  'hh_linked_at': now, 'updated_at': now})
         self._event(cursor, ctx, vacancy['id'], None, 'hh_link', 'Закреплена за вакансией hh «%s»' % (item.get('name') or hh_id),
                     now, {'hh_vacancy_id': str(hh_id)})
+        self._request_backlog(cursor, ctx, vacancy, hh_id, now)
+
+    # ─── Прежние отклики вакансии hh: счёт, подтверждение, дочитывание ───────
+
+    def _request_backlog(self, cursor, ctx, vacancy, hh_id, now):
+        """Задание мосту: сколько откликов вакансии hh пришло со дня открытия и ещё не перенесено (владелец 07.12.2026:
+        «выходило подтверждение с кол-вом предыдущих откликов до подключения что бы можно было только после
+        подтверждения получить предыдущие»). Прежнее решение по этой вакансии сбрасывается: связь новая — и вопрос
+        новый."""
+        since = nl.hh_floor(vacancy)
+        task_id = queries.hh_task_add(cursor, 'count', 'backlog', now, priority=hh_base.PRIORITY['backlog'],
+                                      hh_vacancy_id=hh_id, by=(ctx or {}).get('user_id'),
+                                      params={'since': since.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')})
+        q.update_vacancy(cursor, vacancy['id'], dict({key: None for key in q.BACKLOG_FIELDS},
+                                                     hh_backlog_task_id=task_id, hh_backlog_since=since))
+
+    def _kick_bridge(self):
+        kick = getattr(self._owner, '_hh_kick', None)
+        if kick:
+            kick()
+
+    def backlog_done(self, cursor, task, result, now):
+        """Мост посчитал прежние отклики: число — вакансии, которая ждёт именно это задание."""
+        count = result.get('count')
+        vacancy = q.vacancy_by_backlog_task(cursor, task['id'])
+        queries.hh_task_finish(cursor, task['id'], now, 'ok')
+        if not vacancy:
+            return 'count'
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            q.update_vacancy(cursor, vacancy['id'], {'hh_backlog_error': 'Мост прислал непонятный ответ'})
+            return 'count'
+        q.update_vacancy(cursor, vacancy['id'], {'hh_backlog_count': min(count, 100000), 'hh_backlog_at': now,
+                                                 'hh_backlog_error': None})
+        return 'count'
+
+    @staticmethod
+    def backlog_failed(cursor, task, error):
+        vacancy = q.vacancy_by_backlog_task(cursor, task['id'])
+        if vacancy:
+            q.update_vacancy(cursor, vacancy['id'], {'hh_backlog_error': str(error or 'мост не посчитал')[:300]})
+
+    def backlog_action(self, ctx, vacancy_id, action):
+        """«Перенести» — портал просит мост дочитать прежние отклики (backfill); «Не переносить» — вопрос снят;
+        «Пересчитать» — новое задание счёта (мост не ответил, сменили дату открытия)."""
+        self._require(ctx)
+        now = self._now()
+        with self._cursor() as cursor:
+            vacancy = q.get_vacancy(cursor, vacancy_id, lock=True)
+            if not vacancy:
+                raise _not_found()
+            if not vacancy.get('hh_vacancy_id'):
+                raise NlError('Вакансия не закреплена за вакансией hh', 'HIRING_NL_NO_HH', 409)
+            if action == 'recount':
+                self._request_backlog(cursor, ctx, vacancy, int(vacancy['hh_vacancy_id']), now)
+                self._event(cursor, ctx, vacancy_id, None, 'hh_backlog', 'Прежние отклики hh — пересчитать', now)
+            elif action in ('import', 'skip'):
+                if vacancy.get('hh_backlog_count') is None:
+                    raise NlError('Мост ещё не посчитал прежние отклики', 'HIRING_NL_BACKLOG_PENDING', 409)
+                if vacancy.get('hh_backfill_at') or vacancy.get('hh_backfill_skipped_at'):
+                    raise NlError('Решение уже принято — обновите страницу', 'HIRING_NL_STALE', 409)
+                count = int(vacancy['hh_backlog_count'])
+                if action == 'import':
+                    q.update_vacancy(cursor, vacancy_id, {'hh_backfill_at': now, 'hh_backfill_by': ctx['user_id']})
+                    body = 'Прежние отклики hh (%d) — перенести' % count
+                else:
+                    q.update_vacancy(cursor, vacancy_id, {'hh_backfill_skipped_at': now})
+                    body = 'Прежние отклики hh (%d) — не переносить' % count
+                self._event(cursor, ctx, vacancy_id, None, 'hh_backlog', body, now, {'action': action, 'count': count})
+            else:
+                raise NlError('Неизвестное действие')
+        if action == 'recount':
+            self._kick_bridge()
+        return self.get(ctx, vacancy_id)
+
+    @staticmethod
+    def backlog_view(vacancy):
+        """Что показать о прежних откликах вакансии hh: state — counting / failed / ready / empty / importing / imported /
+        skipped; None — вакансия не закреплена."""
+        if not vacancy.get('hh_vacancy_id') or not vacancy.get('hh_backlog_task_id'):
+            return None
+        count = vacancy.get('hh_backlog_count')
+        if vacancy.get('hh_backfill_at'):
+            state = 'imported' if vacancy.get('hh_backfill_done_at') else 'importing'
+        elif vacancy.get('hh_backfill_skipped_at'):
+            state = 'skipped'
+        elif count is None:
+            state = 'failed' if vacancy.get('hh_backlog_error') else 'counting'
+        else:
+            state = 'ready' if count > 0 else 'empty'
+        return {'state': state, 'count': count, 'since': vacancy.get('hh_backlog_since'),
+                'error': vacancy.get('hh_backlog_error') if state == 'failed' else None}
 
     def _unlink_hh(self, cursor, ctx, row, vacancy, now):
         """Снять связь: вакансия hh больше не отслеживается — иначе её отклики пошли бы в общий пул массового найма.
@@ -313,8 +419,9 @@ class NonlinearService:
         rule['on'] = False
         rule.pop('since', None)
         self._save_hh_rule(cursor, row, hh_id, rule, now)
-        q.update_vacancy(cursor, vacancy['id'], {'hh_vacancy_id': None, 'hh_vacancy_name': None, 'hh_linked_at': None,
-                                                 'updated_at': now})
+        q.update_vacancy(cursor, vacancy['id'], dict({key: None for key in q.BACKLOG_FIELDS},
+                                                     hh_vacancy_id=None, hh_vacancy_name=None, hh_linked_at=None,
+                                                     updated_at=now))
         self._event(cursor, ctx, vacancy['id'], None, 'hh_unlink',
                     'Связь с вакансией hh «%s» снята' % (vacancy.get('hh_vacancy_name') or hh_id), now,
                     {'hh_vacancy_id': str(hh_id)})
@@ -340,14 +447,29 @@ class NonlinearService:
 
     @staticmethod
     def backfill(links):
-        """Мосту: с какого момента дочитать отклики закреплённых вакансий hh — со дня открытия вакансии (владелец
-        07.12.2026: «И прежние, со дня открытия»). Мост hh/1.10.0 делает это один раз на момент."""
+        """Мосту: с какого момента дочитать отклики закреплённых вакансий hh — только подтверждённых «Перенести» и с того
+        момента, с которого их считали (владелец 07.12.2026: «И прежние, со дня открытия»; «только после подтверждения
+        получить предыдущие»). Мост hh/1.10.0 делает это один раз на момент."""
         out = {}
         for key, vacancy in (links or {}).items():
-            floor = nl.hh_floor(vacancy)
-            if floor is not None:
-                out[str(key)] = floor
+            if vacancy.get('hh_backfill_at') and vacancy.get('hh_backlog_since'):
+                out[str(key)] = vacancy['hh_backlog_since']
         return out
+
+    @staticmethod
+    def backfill_report(cursor, links, reported, now):
+        """Доклад моста: какие вакансии он уже дочитал (backfilled: вакансия → момент). Совпал с тем, что просили, —
+        «перенесено»: подсказка «переносим» на странице вакансии гаснет."""
+        if not isinstance(reported, dict):
+            return 0
+        done = 0
+        for key, vacancy in (links or {}).items():
+            if not vacancy.get('hh_backfill_at') or vacancy.get('hh_backfill_done_at') or not vacancy.get('hh_backlog_since'):
+                continue
+            moment = hh_parse(reported.get(key))
+            if moment is not None and moment == vacancy['hh_backlog_since']:
+                done += 1 if q.mark_backfill_done(cursor, vacancy['id'], now) else 0
+        return done
 
     def intake_hh(self, cursor, vacancy, item, now):
         """Отклик закреплённой вакансии hh → резюме в ней. Тот же телефон уже есть в вакансии — повторный отклик (резюме

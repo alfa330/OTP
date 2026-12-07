@@ -538,6 +538,8 @@ class HiringService:
             # Вакансии, чьи отклики мост уже приносил: мост hh/1.8.0 при первом взгляде на такую вакансию догоняет
             # пропущенное, а впервые увиденную чужую не высыпает (cdr_bridge/hh_bridge.py, «Первый взгляд на вакансию»).
             carried = queries.hh_carried_vacancy_ids(cursor)
+            # Мост hh/1.10.0 сообщает, какие закреплённые вакансии он дочитал: подсказка «переносим» гаснет.
+            self.nonlinear.backfill_report(cursor, nl_links, payload.get('backfilled'), now)
         taken = {key: value for key, value in counts.items() if key != 'known'}
         if taken:
             log.info('Воронка найма: мост hh принёс откликов %s', taken)
@@ -594,10 +596,14 @@ class HiringService:
         открытия»); выключенная в «Интеграциях» вакансия и выключенные автоотклики действуют, как у остальных. Телефон
         не обязателен и телефон сотрудника не помеха — на нелинейную вакансию бывает перевод."""
         candidate_id = None
-        floor = nl.hh_floor(vacancy)
+        floor = vacancy.get('hh_backlog_since') or nl.hh_floor(vacancy)
+        # Пришедшие до закрепления — только после подтверждения «Перенести» (владелец 07.12.2026: «только после
+        # подтверждения получить предыдущие»); мост приносит их лишь по просьбе дочитать, а это — страховка.
+        before_link = (not vacancy.get('hh_backfill_at') and vacancy.get('hh_linked_at')
+                       and item['responded_at'] < vacancy['hh_linked_at'])
         if not rule['on']:
             outcome = 'vacancy_off'
-        elif floor is not None and item['responded_at'] < floor:
+        elif (floor is not None and item['responded_at'] < floor) or before_link:
             outcome = 'before_since'
         elif item.get('auto_response') and not rule['auto_responses']:
             outcome = 'auto_off'
@@ -1037,6 +1043,10 @@ class HiringService:
 
     @staticmethod
     def _hh_task_payload(task):
+        if task['kind'] == 'count':
+            # Счёт прежних откликов вакансии hh («Нелинейные вакансии», мост hh/1.10.0): с какого момента — в params.
+            return {'id': str(task['id']), 'kind': 'count', 'vacancy_id': str(task['hh_vacancy_id']),
+                    'since': (task.get('params') or {}).get('since')}
         if task['kind'] == 'search':
             params = task.get('params') or {}
             # photos — портал принимает фото кандидатов (мост с hh/1.5 приносит превью из выдачи).
@@ -1123,9 +1133,13 @@ class HiringService:
                 if task['kind'] == 'search':
                     queries.hh_search_finished(cursor, task['hh_vacancy_id'], now, total=None, found=None, new=None,
                                                error=error)
+                if task['kind'] == 'count':
+                    self.nonlinear.backlog_failed(cursor, task, error)
             else:
                 queries.hh_task_later(cursor, task_id, now + (timedelta(minutes=15) if trouble else timedelta(minutes=2)), error)
             return 'failed'
+        if task['kind'] == 'count':
+            return self.nonlinear.backlog_done(cursor, task, result, now)
         if task['kind'] == 'search':
             return self._hh_search_done(cursor, task, result, now)
         return self._hh_resume_done(cursor, task, result, now)

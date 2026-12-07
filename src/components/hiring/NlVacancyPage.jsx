@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-    BadgeCheck, Briefcase, ChevronLeft, Download, ExternalLink, FileText, Handshake, Inbox, Link2, MoreHorizontal, Pencil, Phone,
-    Plus, UserCheck, Users,
+    BadgeCheck, Briefcase, ChevronLeft, Download, ExternalLink, FileText, Handshake, Inbox, Link2, Loader2, MoreHorizontal, Pencil,
+    Phone, Plus, UserCheck, Users,
 } from 'lucide-react';
 import { IosHint, IosMenu } from '../ui/ios';
 import useIsMobileShell from '../common/useIsMobileShell';
@@ -19,7 +19,7 @@ import { NlPath, copyText } from './nlUi';
 import { HOVER_REVEAL } from './hiringUi';
 import {
     FUNNEL_LABELS, actionLabel, awaitsDecision, candidateLine, candidateState, deadline, errorText, menuActions, percentText,
-    reachedStage, rowButtons, safeHref, statusTone, vacancyLink,
+    plural, reachedStage, rowButtons, safeHref, statusTone, vacancyLink,
 } from './nonlinearMeta';
 
 /*
@@ -43,6 +43,52 @@ const ROW_BTN_MAIN = `${ROW_BTN} bg-blue-50 text-blue-700 hover:bg-blue-100`;
 const ROW_BTN_SOFT = `${ROW_BTN} bg-slate-100 text-slate-700 hover:bg-slate-200`;
 const RATIO_HINT = 'Как в отчёте: плановое кол-во дней ÷ кол-во дней в работе. Больше 100 % — закрываете быстрее плана.';
 const day = (value) => (value ? String(value).slice(0, 10).split('-').reverse().join('.') : '');
+const BTN_SOFT = 'inline-flex h-9 shrink-0 items-center justify-center rounded-full bg-slate-100 px-4 text-[13.5px] font-semibold text-slate-700 transition hover:bg-slate-200 disabled:opacity-50';
+const BTN_MAIN = 'inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-blue-600 px-4 text-[13.5px] font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50';
+
+/* Прежние отклики вакансии hh — только по подтверждению (владелец 07.12.2026: «выходило подтверждение с кол-вом
+   предыдущих откликов до подключения что бы можно было только после подтверждения получить предыдущие»): мост
+   считает их сам, потом здесь — число и «Перенести». Пусто, перенесено или «не переносить» — строки нет. */
+const BacklogLine = ({ backlog, busy, onAction }) => {
+    if (!backlog || ['empty', 'imported', 'skipped'].includes(backlog.state)) return null;
+    const count = Number(backlog.count) || 0;
+    const words = `${count} ${plural(count, 'отклик', 'отклика', 'откликов')}`;
+    if (backlog.state === 'counting' || backlog.state === 'importing') {
+        return (
+            <div className={`${SURFACE} flex items-center gap-3 px-4 py-3`}>
+                <Loader2 size={18} className="shrink-0 animate-spin text-slate-400" />
+                <span className="text-[14px] text-slate-600">
+                    {backlog.state === 'counting' ? 'Считаем отклики, пришедшие на hh до закрепления…'
+                        : `Переносим ${words} с hh — появятся здесь в течение нескольких минут`}
+                </span>
+            </div>
+        );
+    }
+    const failed = backlog.state === 'failed';
+    return (
+        <div className={`${SURFACE} flex flex-wrap items-center gap-3 px-4 py-3`}>
+            <IconCircle icon={Inbox} tone={failed ? 'slate' : 'blue'} size={34} soft />
+            <span className="min-w-0 flex-1">
+                <span className="block text-[14.5px] font-semibold text-slate-900">
+                    {failed ? 'Мосту hh не удалось посчитать прежние отклики' : `До закрепления на hh пришло ${words}`}
+                </span>
+                {!failed && backlog.since && (
+                    <span className="block text-[12.5px] text-slate-500">С {day(backlog.since)} — со дня открытия вакансии</span>
+                )}
+            </span>
+            {failed ? (
+                <button type="button" className={BTN_SOFT} disabled={busy} onClick={() => onAction('recount')}>Посчитать снова</button>
+            ) : (
+                <>
+                    <button type="button" className={BTN_SOFT} disabled={busy} onClick={() => onAction('skip')}>Не переносить</button>
+                    <button type="button" className={BTN_MAIN} disabled={busy} onClick={() => onAction('import')}>
+                        {busy && <Loader2 size={15} className="animate-spin" />} Перенести {count}
+                    </button>
+                </>
+            )}
+        </div>
+    );
+};
 
 const CandidateRow = ({ candidate, phone, today, onOpen, onStep }) => {
     const state = candidateState(candidate, day);
@@ -130,13 +176,29 @@ export default function NlVacancyPage({ api, toast, meta, people, vacancyId, tod
         .then(({ data }) => { setPage(data); setLoadError(''); })
         .catch((error) => setLoadError(errorText(error, 'Вакансия не открылась'))), [api, vacancyId]);
     useEffect(() => { load(); }, [load]);
-    /* Новые отклики hh доезжают сами: раз в минуту, пока вкладка на экране. */
+    /* Новые отклики hh доезжают сами: раз в минуту, пока вкладка на экране; пока мост считает или переносит прежние
+       отклики — чаще, чтобы число и перенесённые появились без обновления страницы. */
+    const backlogState = page?.vacancy?.hh_backlog?.state;
+    const busyBacklog = backlogState === 'counting' || backlogState === 'importing';
     useEffect(() => {
         const timer = setInterval(() => {
             if (typeof document === 'undefined' || document.visibilityState !== 'hidden') load();
-        }, 60000);
+        }, busyBacklog ? 8000 : 60000);
         return () => clearInterval(timer);
-    }, [load]);
+    }, [load, busyBacklog]);
+    const [backlogBusy, setBacklogBusy] = useState(false);
+    const backlogAction = async (action) => {
+        setBacklogBusy(true);
+        try {
+            const { data } = await api.post(`/nl/vacancies/${vacancyId}/hh-backlog`, { action });
+            // Что дальше, говорит строка над плитками («Переносим…») — тост повторял бы её.
+            setPage(data);
+        } catch (error) {
+            toast(errorText(error, 'Не получилось — обновите страницу'), 'error');
+        } finally {
+            setBacklogBusy(false);
+        }
+    };
 
     const openCandidate = useCallback((id) => {
         setOpenId(id);
@@ -277,6 +339,8 @@ export default function NlVacancyPage({ api, toast, meta, people, vacancyId, tod
                     </div>
                 </div>
             </header>
+
+            <BacklogLine backlog={vacancy.hh_backlog} busy={backlogBusy} onAction={backlogAction} />
 
             <StatTiles ariaLabel="Воронка вакансии" value={stage} onChange={(key) => setStage(key || '')} items={tiles} />
 

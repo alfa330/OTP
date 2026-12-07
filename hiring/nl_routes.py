@@ -10,6 +10,8 @@
     GET    /nl/vacancies/<id>                  вакансия: поля, статистика, резюме, история
     PATCH  /nl/vacancies/<id>                  правка (и смена / снятие вакансии hh)
     POST   /nl/vacancies/<id>/status           {action: pause|resume|close|reopen, closed_at, comment}
+    POST   /nl/vacancies/<id>/hh-backlog       прежние отклики вакансии hh: {action: import|skip|recount} — перенести
+                                               (только после подтверждения), не переносить, посчитать заново
     GET    /nl/vacancies/<id>/export           одна вакансия — xlsx: строка статистики, кандидаты, описание
     POST   /nl/vacancies/<id>/candidates       резюме вручную (JSON или multipart: payload + file)
     GET    /nl/candidates/<id>                 резюме целиком (письмо и резюме hh, история); гасит «новое»
@@ -107,6 +109,11 @@ def register(route, *, service, to_json, xlsx):
     def hiring_nl_status(ctx, vacancy_id):
         body = request.get_json(silent=True) or {}
         return jsonify(to_json(nonlinear().set_status(ctx, vacancy_id, body.get('action'), body)))
+
+    @route('/nl/vacancies/<int:vacancy_id>/hh-backlog', methods=('POST',), nonlinear=True)
+    def hiring_nl_backlog(ctx, vacancy_id):
+        body = request.get_json(silent=True) or {}
+        return jsonify(to_json(nonlinear().backlog_action(ctx, vacancy_id, str(body.get('action') or ''))))
 
     @route('/nl/vacancies/<int:vacancy_id>/export', nonlinear=True)
     def hiring_nl_vacancy_export(ctx, vacancy_id):

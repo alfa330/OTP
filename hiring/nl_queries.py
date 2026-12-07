@@ -16,6 +16,10 @@ VACANCY_FIELDS = (
 )
 VACANCY_WRITABLE = VACANCY_FIELDS + ('status', 'closed_at', 'close_comment', 'hh_vacancy_id', 'hh_vacancy_name',
                                      'hh_linked_at', 'updated_at')
+# Прежние отклики вакансии hh: счёт мостом и решение «перенести / не переносить» — пишут свои операции.
+BACKLOG_FIELDS = ('hh_backlog_task_id', 'hh_backlog_since', 'hh_backlog_count', 'hh_backlog_at', 'hh_backlog_error',
+                  'hh_backfill_at', 'hh_backfill_by', 'hh_backfill_skipped_at', 'hh_backfill_done_at')
+VACANCY_WRITABLE = VACANCY_WRITABLE + BACKLOG_FIELDS
 CANDIDATE_WRITABLE = (
     'full_name', 'phone', 'phone_key', 'email', 'city', 'source', 'source_note', 'resume_url', 'file_path', 'file_name',
     'file_type', 'file_size', 'received_at', 'stage', 'phone_at', 'hr_at', 'recommended_at', 'offer_at', 'offer_answer',
@@ -304,11 +308,27 @@ def vacancy_by_hh(cursor, hh_vacancy_id, lock=False):
 
 
 def hh_links(cursor):
-    """Закреплённые вакансии hh: {номер вакансии hh (строкой): вакансия} — приём откликов моста и «Интеграции»."""
+    """Закреплённые вакансии hh: {номер вакансии hh (строкой): вакансия} — приём откликов моста, «Интеграции» и просьба
+    мосту дочитать прежние (только подтверждённые)."""
     cursor.execute("""
-        SELECT id, title, status, opened_at, hh_vacancy_id FROM hiring_nl_vacancies WHERE hh_vacancy_id IS NOT NULL
+        SELECT id, title, status, opened_at, hh_vacancy_id, hh_linked_at, hh_backlog_since, hh_backfill_at,
+               hh_backfill_done_at
+          FROM hiring_nl_vacancies WHERE hh_vacancy_id IS NOT NULL
     """)
     return {str(row['hh_vacancy_id']): row for row in _all(cursor)}
+
+
+def vacancy_by_backlog_task(cursor, task_id):
+    """Вакансия, ждущая этот счёт прежних откликов (под замком). Связь сменили — задание уже ничьё."""
+    cursor.execute("SELECT id, hh_vacancy_id, hh_backlog_since FROM hiring_nl_vacancies WHERE hh_backlog_task_id = %s "
+                   "FOR UPDATE", (int(task_id),))
+    return _one(cursor)
+
+
+def mark_backfill_done(cursor, vacancy_id, now):
+    cursor.execute("UPDATE hiring_nl_vacancies SET hh_backfill_done_at = %s WHERE id = %s AND hh_backfill_done_at IS NULL",
+                   (now, int(vacancy_id)))
+    return cursor.rowcount == 1
 
 
 # ─── Кандидаты ───────────────────────────────────────────────────────────────

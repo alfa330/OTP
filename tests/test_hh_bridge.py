@@ -931,6 +931,9 @@ class HhBridgeTests(unittest.TestCase):
         folders = {params.get('collection') for params in self.calls('/shards/employer/vacancyresponses/candidates_list')}
         self.assertEqual(folders, {None, 'phone_interview'})                  # отказов — нет
         self.assertEqual(bridge.state['backfilled'], {OPERATOR: '2026-11-19T19:00:00+00:00'})       # 20.11 00:00 Алматы
+        # Портал узнаёт, что дочитано: подсказка «переносим» на странице вакансии гаснет.
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['backfilled'], {OPERATOR: '2026-11-19T19:00:00+00:00'})
         # Дочитано — повторно не листает, пока счётчики не сдвинулись.
         listed = len(self.calls('/shards/employer/vacancyresponses/candidates_list'))
         bridge.cycle()
@@ -945,6 +948,24 @@ class HhBridgeTests(unittest.TestCase):
         restarted.cycle()                                                     # узнал новый момент
         restarted.cycle()
         self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['5000000302'])
+
+    def test_count_task_counts_earlier_unsent_responses_without_opening_resumes(self):
+        """До подтверждения переноса портал спрашивает число (владелец 07.12.2026: «подтверждение с кол-вом предыдущих
+        откликов до подключения»): мост считает по той же выдаче, что дочитывание, — с момента, ещё не отданные, папки
+        этапов тоже; резюме не открывает."""
+        self.at(2026, 12, 7, 12, 0)
+        self.rows[:] = [response(5000000501, '2026-11-21T10:00:00+03:00'), response(5000000502, '2026-11-19T10:00:00+03:00')]
+        self.folders['phone_interview'] = [response(5000000503, '2026-11-22T10:00:00+03:00')]
+        bridge = self.bridge()
+        task = {'id': '77', 'kind': 'count', 'vacancy_id': OPERATOR, 'since': '2026-11-20T00:00:00+05:00'}
+        result = bridge.run_task(task)
+        self.assertEqual((result['id'], result['ok'], result['kind'], result['count']), ('77', True, 'count', 2))
+        self.assertEqual([path for path, _params in self.http.calls if path.startswith('/resume/')], [])
+        # Уже отданное порталу не считается.
+        bridge._seen.add('5000000501')
+        self.assertEqual(bridge.run_task(task)['count'], 1)
+        # Задание без вакансии или момента — отказ, мост живёт дальше.
+        self.assertFalse(bridge.run_task({'id': '78', 'kind': 'count', 'vacancy_id': 'x'})['ok'])
 
     def test_backfill_of_a_vacancy_seen_first_keeps_first_sight_cutoff_for_later(self):
         """Вакансию закрепили, когда мост видит её впервые: дочитанное отдаётся целиком, а отсечка первого взгляда

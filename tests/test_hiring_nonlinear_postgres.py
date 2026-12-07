@@ -286,61 +286,124 @@ def test_resume_file_upload_download_and_remove(nlw):
 
 # ─── hh.kz ───────────────────────────────────────────────────────────────────
 
-def test_hh_link_routes_responses_into_vacancy_with_backfill(nlw):
+def bridge_tasks(service, done=None):
+    """Длинный опрос моста без ожидания: отдать результаты и забрать задания."""
+    payload = {'wait': 0}
+    if done is not None:
+        payload.update({'done': done, 'take': False})
+    return service.hh_agent_tasks(payload, sleep=lambda _s: None)
+
+
+def test_hh_link_counts_previous_and_brings_them_only_after_confirmation(nlw):
+    """Закрепили за вакансией hh: её новые отклики — в вакансию, а прежние (со дня открытия) — только после подтверждения
+    с их числом (владелец 07.12.2026: «выходило подтверждение с кол-вом предыдущих откликов до подключения что бы можно
+    было только после подтверждения получить предыдущие»)."""
     svc, service = nlw['nl'], nlw['service']
     hr = ctx(nlw, HR_HEAD)
     page = svc.create(hr, vacancy_body(hh_vacancy_id=HH_LAWYER))
     vacancy = page['vacancy']
     assert vacancy['hh_vacancy_id'] == HH_LAWYER and vacancy['hh_url'] == 'https://hh.kz/vacancy/501'
+    assert vacancy['hh_backlog'] == {'state': 'counting', 'count': None, 'since': datetime(2026, 11, 20), 'error': None}
     with nlw['db']._get_cursor() as cur:
         rule = queries.get_integration(cur, 'hh')['settings']['vacancies'][HH_LAWYER]
-    # Была выключена — включена с этой минуты (обычный опрос моста), прежние — по просьбе backfill.
+    # Была выключена — включена с этой минуты: обычный опрос моста несёт только новые.
     assert rule['on'] is True and rule['since'] == NOW.isoformat(timespec='seconds')
-    # Вторая вакансия за ту же вакансию hh — нельзя.
+    # Вторая вакансия за ту же вакансию hh — нельзя; невидимую мосту — нельзя.
     with pytest.raises(NlError) as error:
         svc.create(hr, vacancy_body(title='Второй юрист', hh_vacancy_id=HH_LAWYER))
     assert error.value.status == 409
     with pytest.raises(NlError):
-        svc.create(hr, vacancy_body(title='Чужая', hh_vacancy_id='777'))       # мост её не видит
+        svc.create(hr, vacancy_body(title='Чужая', hh_vacancy_id='777'))
+    with pytest.raises(NlError) as error:
+        svc.backlog_action(hr, vacancy['id'], 'import')              # мост ещё не посчитал
+    assert error.value.code == 'HIRING_NL_BACKLOG_PENDING'
 
+    # Мост забирает задание счёта и отвечает числом.
+    tasks = [task for task in bridge_tasks(service)['tasks'] if task['kind'] == 'count']
+    assert [(task['vacancy_id'], task['since']) for task in tasks] == [(HH_LAWYER, '2026-11-20T00:00:00+05:00')]
+    assert bridge_tasks(service, done=[{'id': tasks[0]['id'], 'ok': True, 'kind': 'count', 'count': 3}])['accepted'] == [tasks[0]['id']]
+    backlog = svc.get(hr, vacancy['id'])['vacancy']['hh_backlog']
+    assert (backlog['state'], backlog['count']) == ('ready', 3)
+
+    # До подтверждения: мосту не говорим дочитать; пришедший до закрепления (страховка) не принимается, новый — да.
     reply = service.hh_agent_push(hh_payload(
-        hh_item(9001, '+7 (701) 111-22-33'),                                          # новый — в вакансию
-        hh_item(9002, '+7 701 111 22 33', at='2026-12-02T09:00:00+03:00'),            # тот же телефон — повтор
-        hh_item(9003, '+7 (701) 111-22-44', at='2026-11-19T10:00:00+03:00'),          # до дня открытия 20.11
-        hh_item(9004, '+7 777 999 88 77', at='2026-11-20T08:00:00+03:00'),            # сотрудник — не помеха
+        hh_item(9001, '+7 (701) 111-22-33', at='2026-12-07T10:30:00+03:00'),        # после закрепления — в вакансию
+        hh_item(9002, '+7 (701) 111-22-55', at='2026-12-01T10:00:00+03:00'),        # до закрепления — без подтверждения нет
         hh_item(9005, '+7 (701) 555-00-01', vacancy=HH_SMM, vacancy_name='SMM-менеджер'),  # не закреплена — в пул
     ))
-    assert [row['outcome'] for row in reply['results']] == ['nl_created', 'nl_repeat', 'before_since', 'nl_created', 'created']
+    assert [row['outcome'] for row in reply['results']] == ['nl_created', 'before_since', 'created']
+    assert reply['settings']['backfill'] == {} and HH_LAWYER not in reply['settings']['off']
+
+    # «Перенести» — мосту дочитать с того момента, с которого считали.
+    backlog = svc.backlog_action(hr, vacancy['id'], 'import')['vacancy']['hh_backlog']
+    assert backlog['state'] == 'importing'
+    with pytest.raises(NlError):
+        svc.backlog_action(hr, vacancy['id'], 'skip')                 # решение уже принято
+    reply = service.hh_agent_push(dict(hh_payload(
+        hh_item(9101, '+7 (701) 111-22-66', at='2026-12-01T10:00:00+03:00'),        # прежний — в вакансию
+        hh_item(9102, '+7 701 111 22 66', at='2026-12-02T09:00:00+03:00'),          # тот же телефон — повтор
+        hh_item(9103, '+7 (701) 111-22-44', at='2026-11-19T10:00:00+03:00'),        # до дня открытия 20.11 — нет
+        hh_item(9104, '+7 777 999 88 77', at='2026-11-20T08:00:00+03:00'),          # сотрудник — не помеха (перевод)
+    ), backfilled={HH_LAWYER: '2026-11-19T19:00:00+00:00'}))
+    assert [row['outcome'] for row in reply['results']] == ['nl_created', 'nl_repeat', 'before_since', 'nl_created']
     assert reply['settings']['backfill'] == {HH_LAWYER: '2026-11-20T00:00:00+05:00'}
-    assert HH_LAWYER not in reply['settings']['off']
+    assert svc.get(hr, vacancy['id'])['vacancy']['hh_backlog']['state'] == 'imported'
 
     page = svc.get(hr, vacancy['id'])
-    assert len(page['candidates']) == 2 and page['vacancy']['numbers']['unseen'] == 2
-    first = next(row for row in page['candidates'] if row['hh_topic_id'] == 9001)
+    assert len(page['candidates']) == 3 and page['vacancy']['numbers']['unseen'] == 3
+    first = next(row for row in page['candidates'] if row['hh_topic_id'] == 9101)
     assert first['source'] == nl.SOURCE_HH and first['full_name'] == 'Откликов Отклик'
     assert first['resume_url'].startswith('https://hh.kz/resume/') and first['received_at'] == datetime(2026, 12, 1, 12, 0)
     full = svc.candidate(hr, first['id'])
     assert full['hh'][0]['letter'] == 'Здравствуйте!' and full['hh'][0]['resume']['title'] == 'Юрист'
     assert {event['kind'] for event in full['history']} == {'received', 'repeat'}
-    assert svc.get(hr, vacancy['id'])['vacancy']['numbers']['unseen'] == 1       # открыли — «новое» погасло
+    assert svc.get(hr, vacancy['id'])['vacancy']['numbers']['unseen'] == 2       # открыли — «новое» погасло
     with nlw['db']._get_cursor() as cur:
-        cur.execute("SELECT outcome, nl_candidate_id, letter IS NOT NULL FROM hiring_hh_topics ORDER BY topic_id")
+        cur.execute("SELECT topic_id, outcome, nl_candidate_id, letter IS NOT NULL FROM hiring_hh_topics "
+                    "WHERE topic_id IN (9002, 9101, 9102, 9103) ORDER BY topic_id")
         topics = cur.fetchall()
         cur.execute("SELECT COUNT(*) FROM hiring_cards")
         cards = cur.fetchone()[0]
-    assert topics[0] == ('nl_created', first['id'], True) and topics[1][:2] == ('nl_repeat', first['id'])
-    assert topics[2] == ('before_since', None, False) and cards == 1
+    assert topics == [(9002, 'before_since', None, False), (9101, 'nl_created', first['id'], True),
+                      (9102, 'nl_repeat', first['id'], True), (9103, 'before_since', None, False)]
+    assert cards == 1
     # Источник отклика hh не меняется руками.
     with pytest.raises(NlError):
         svc.update_candidate(hr, first['id'], {'source': 'linkedin'})
 
-    # Снять связь — вакансия hh выключается (иначе её отклики пошли бы в общий пул).
-    svc.update(hr, vacancy['id'], {'hh_vacancy_id': None})
+    # Снять связь — вакансия hh выключается (иначе её отклики пошли бы в общий пул), вопрос о прежних — тоже.
+    page = svc.update(hr, vacancy['id'], {'hh_vacancy_id': None})
+    assert page['vacancy']['hh_backlog'] is None
     with nlw['db']._get_cursor() as cur:
         rule = queries.get_integration(cur, 'hh')['settings']['vacancies'][HH_LAWYER]
         assert nl_queries.hh_links(cur) == {}
     assert rule == {'on': False}
     assert service.hh_agent_push(hh_payload())['settings']['backfill'] == {}
+
+
+def test_hh_backlog_skip_and_failed_count_recount(nlw):
+    """«Не переносить» — мосту дочитывать не говорим; мост не смог посчитать — «Посчитать снова» даёт новое задание."""
+    svc, service = nlw['nl'], nlw['service']
+    hr = ctx(nlw, HR_HEAD)
+    vacancy_id = svc.create(hr, vacancy_body(hh_vacancy_id=HH_LAWYER))['vacancy']['id']
+    task = next(task for task in bridge_tasks(service)['tasks'] if task['kind'] == 'count')
+    bridge_tasks(service, done=[{'id': task['id'], 'ok': True, 'kind': 'count', 'count': 0}])
+    assert svc.get(hr, vacancy_id)['vacancy']['hh_backlog']['state'] == 'empty'     # нечего переносить — без вопроса
+    svc.backlog_action(hr, vacancy_id, 'recount')
+    for attempt in range(3):                                        # прежний мост: «неизвестное задание» трижды
+        nlw['clock'].now = NOW + timedelta(minutes=5 * (attempt + 1))
+        task = next(task for task in bridge_tasks(service)['tasks'] if task['kind'] == 'count')
+        bridge_tasks(service, done=[{'id': task['id'], 'ok': False, 'error': 'неизвестное задание: count'}])
+    backlog = svc.get(hr, vacancy_id)['vacancy']['hh_backlog']
+    assert backlog['state'] == 'failed' and 'неизвестное задание' in backlog['error']
+    svc.backlog_action(hr, vacancy_id, 'recount')
+    assert svc.get(hr, vacancy_id)['vacancy']['hh_backlog']['state'] == 'counting'
+    task = next(task for task in bridge_tasks(service)['tasks'] if task['kind'] == 'count')
+    bridge_tasks(service, done=[{'id': task['id'], 'ok': True, 'kind': 'count', 'count': 4}])
+    page = svc.backlog_action(hr, vacancy_id, 'skip')
+    assert (page['vacancy']['hh_backlog']['state'], page['vacancy']['hh_backlog']['count']) == ('skipped', 4)
+    assert service.hh_agent_push(hh_payload())['settings']['backfill'] == {}
+    assert [event['body'] for event in page['events']][0] == 'Прежние отклики hh (4) — не переносить'
 
 
 def test_relink_switches_both_hh_vacancies(nlw):

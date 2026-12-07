@@ -949,6 +949,20 @@ _STATEMENTS = [
     )
     """,
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_hiring_nl_vacancies_hh ON hiring_nl_vacancies (hh_vacancy_id) WHERE hh_vacancy_id IS NOT NULL",
+    # Прежние отклики закреплённой вакансии hh — только по подтверждению (владелец 07.12.2026: «выходило подтверждение с
+    # кол-вом предыдущих откликов до подключения что бы можно было только после подтверждения получить предыдущие»):
+    # задание мосту «посчитать» (hh_backlog_task_id) с момента hh_backlog_since → число (hh_backlog_count) или ошибка;
+    # «Перенести» — hh_backfill_at (тогда портал просит мост дочитать), «Не переносить» — hh_backfill_skipped_at; мост
+    # сообщил, что дочитал, — hh_backfill_done_at.
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backlog_task_id BIGINT",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backlog_since TIMESTAMP",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backlog_count INTEGER",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backlog_at TIMESTAMP",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backlog_error TEXT",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backfill_at TIMESTAMP",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backfill_by INTEGER",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backfill_skipped_at TIMESTAMP",
+    "ALTER TABLE hiring_nl_vacancies ADD COLUMN IF NOT EXISTS hh_backfill_done_at TIMESTAMP",
     "CREATE INDEX IF NOT EXISTS idx_hiring_nl_vacancies_status ON hiring_nl_vacancies (status, opened_at DESC)",
     # Резюме вакансии: вручную или откликом hh (hh_topic_id — тема hh, её резюме и письмо — в hiring_hh_topics). Шаг пути —
     # stage, а «дошёл до шага» — отметкой времени шага (phone_at … start_date): статистика файла считается по отметкам,

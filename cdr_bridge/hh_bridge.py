@@ -111,11 +111,14 @@ hh (код страницы «Отклики», 07.12). Мост отдаёт п
 Прежние отклики закреплённой вакансии (hh/1.10.0)
 --------------------------------------------------
 Владелец 07.12.2026: «Нелинейные вакансии» воронки найма закрепляются за вакансией hh, и её отклики, пришедшие до
-закрепления, тоже нужны — «И прежние, со дня открытия». Портал называет такие вакансии в ответе (settings.backfill:
-вакансия → с какого момента). Мост один раз на этот момент проходит её «Отклики» и непустые папки этапов (отказов — нет)
-до названного момента, мимо общей отсечки и отсечки первого взгляда, и отдаёт порталу всё, чего тот ещё не видел; что
-дочитано — помнит в состоянии (backfilled), повторно не листает. Портал назвал момент раньше — мост дочитывает заново
-до него. Резюме таких откликов открываются, как у новых: на hh они станут «Просмотрен» (об этом владельцу сказано).
+закрепления, тоже нужны — «И прежние, со дня открытия», но только после подтверждения: «выходило подтверждение с кол-вом
+предыдущих откликов до подключения». Поэтому сначала портал даёт заданием count (как задания «Базы hh»): мост считает
+по той же выдаче, сколько откликов с названного момента ещё не перенесено, — резюме не открывает. Подтвердили — портал
+называет вакансию в ответе (settings.backfill: вакансия → с какого момента). Мост один раз на этот момент проходит её
+«Отклики» и непустые папки этапов (отказов — нет) до названного момента, мимо общей отсечки и отсечки первого взгляда,
+и отдаёт порталу всё, чего тот ещё не видел; что дочитано — помнит в состоянии (backfilled) и сообщает порталу в каждом
+докладе, повторно не листает. Портал назвал момент раньше — мост дочитывает заново до него. Резюме таких откликов
+открываются, как у новых: на hh они станут «Просмотрен» (об этом владельцу сказано).
 
 Что мост НЕ делает
 ------------------
@@ -1216,9 +1219,11 @@ class HhBridge:
 
     def _payload(self, items, with_catalog):
         session, detail = (SESSION_OK, None) if self.trouble is None else self.trouble
+        # backfilled — какие вакансии мост уже дочитал и с какого момента (hh/1.10.0): портал по нему пишет «перенесено».
         return {'version': '%s/%s' % (VERSION, platform.python_version()), 'agent_id': self.agent_id,
                 'session': session, 'detail': detail, 'pause_sec': self._trouble_pause(), 'account': self.account,
-                'vacancies': self.vacancies if with_catalog else None, 'items': items}
+                'vacancies': self.vacancies if with_catalog else None, 'items': items,
+                'backfilled': dict(self.state.get('backfilled') or {})}
 
     def _apply_reply(self, reply):
         settings = reply.get('settings') if isinstance(reply.get('settings'), dict) else {}
@@ -1569,6 +1574,8 @@ class HhBridge:
                 return dict(self._run_search(task), id=task_id, ok=True)
             if task.get('kind') == 'resume':
                 return dict(self._run_resume(task), id=task_id, ok=True)
+            if task.get('kind') == 'count':
+                return dict(self._run_count(task), id=task_id, ok=True)
             return {'id': task_id, 'ok': False, 'error': 'неизвестное задание: %s' % str(task.get('kind'))[:40]}
         except SiteTrouble as exc:
             if exc.kind != SITE_ERROR:
@@ -1578,6 +1585,24 @@ class HhBridge:
         except Exception:  # noqa: BLE001 — hh поменял страницу: задание не выполнено, мост живёт дальше
             log.exception('задание %s (%s) упало', task_id, task.get('kind'))
             return {'id': task_id, 'ok': False, 'error': 'разбор страницы hh упал'}
+
+    def _run_count(self, task):
+        """Сколько откликов вакансии пришло с момента since и ещё не отдано порталу (hh/1.10.0, владелец 07.12.2026:
+        «выходило подтверждение с кол-вом предыдущих откликов до подключения»): та же выдача, что у дочитывания, —
+        «Отклики» и непустые папки этапов, отказы — нет; резюме не открываются, на hh ничего не меняется."""
+        vacancy_id = str(task.get('vacancy_id') or '')
+        since = parse_moment(task.get('since'))
+        if not vacancy_id.isdigit() or since is None:
+            raise ValueError('задание счёта без вакансии или момента')
+        vacancy = next((item for item in self.vacancies or [] if item['id'] == vacancy_id), None) or {'id': vacancy_id, 'name': ''}
+        mark = self.site.counts(vacancy_id)
+        count = 0
+        for collection in [None] + [state.lower() for state in grown_states(None, mark)]:
+            fresh, _delivered = self._scan(vacancy, collection, floor=since)
+            count += len(fresh)
+        log.info('вакансия %s — прежних откликов с %s, ещё не перенесённых: %d', vacancy_id,
+                 since.astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'), count)
+        return {'kind': 'count', 'vacancy_id': vacancy_id, 'count': count}
 
     def _run_search(self, task):
         raw = task.get('params') if isinstance(task.get('params'), dict) else {}
