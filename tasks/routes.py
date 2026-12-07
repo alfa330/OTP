@@ -276,6 +276,8 @@ TASK_PROJECT_ERROR_STATUSES = {
     'PROJECT_SETTINGS_ADMIN_ONLY': 403,
     'PROJECT_MEMBERS_FORBIDDEN': 403,
     'JOIN_REQUEST_FORBIDDEN': 403,
+    # Личную доску (IC-8) не настраивают и на неё не просятся.
+    'PERSONAL_BOARD_LOCKED': 403,
     'PROJECT_NOT_FOUND': 404,
     'JOIN_REQUEST_NOT_FOUND': 404,
     # Состояние успело смениться (решили в соседней вкладке, человека уже
@@ -1277,6 +1279,8 @@ def build_tasks_blueprint(
             return jsonify({
                 "status": "success",
                 "projects": projects,
+                # Своя личная доска (IC-8): заводится при первом входе в раздел.
+                "personal_board_id": payload.get('personal_board_id'),
                 "unassigned_count": int(payload.get('unassigned_count') or 0),
                 "can_manage": bool(payload.get('can_manage')),
                 # Ведёт ли человек состав хоть одной доски: админ — всех, глава
@@ -2447,6 +2451,8 @@ def build_tasks_blueprint(
                 code = str(permission_error)
                 if code == 'ONLY_SUPER_ADMIN':
                     return jsonify({"error": "Only super_admin can delete tasks"}), 403
+                if code == 'PERSONAL_TASK_READ_ONLY':
+                    return jsonify({"error": task_projects.error_message(code), "code": code}), 403
                 if code == 'TASK_FORBIDDEN':
                     return jsonify({"error": "You do not have access to this task"}), 403
                 return jsonify({"error": code}), 403

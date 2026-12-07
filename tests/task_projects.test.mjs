@@ -7,6 +7,10 @@ import {
   buildProjectOptions,
   creatableProjects,
   hasProjectBoards,
+  isOwnPersonalBoard,
+  isPersonalBoard,
+  requiresProjectChoice,
+  sortPersonalBoards,
   boardLeadLabel,
   isLeadOnlyProject,
   joinRequestState,
@@ -18,6 +22,9 @@ import {
   normalizeProjectValue,
   TASK_SECTION_ALL,
   TASK_SECTION_NONE,
+  TASK_SECTION_PERSONAL,
+  isPersonalSectionView,
+  normalizeSectionValue,
   buildSectionOptions,
   resolveSectionFilter,
   sectionQueryParams,
@@ -297,4 +304,77 @@ test('ключ доски: занятый — сразу, шаблон — по�
   // Тот же шаблон, что CHECK на task_projects.code.
   for (const ok of ['HR', 'HRD', 'IC', 'SZOV2', 'A123456789']) assert.ok(PROJECT_CODE_RE.test(ok), ok);
   for (const bad of ['H', 'hr', '1HR', 'HR-1', 'A1234567890', '']) assert.ok(!PROJECT_CODE_RE.test(bad), bad);
+});
+
+/* ─── Личные доски (задача IC-8; владелец 07.12.2026: «реализуем именно личные доски,
+   адаптируй под здешний наш формат») ─── */
+const OWN_PERSONAL = {
+  id: 90, code: 'P40', name: 'Личная доска · Личнов Лев', board_type: 'personal', access: 'owner',
+  is_own_personal: true, owner_user_id: 40, owner_name: 'Личнов Лев', can_create: true, task_count: 0,
+};
+const ZAREMA_PERSONAL = {
+  id: 91, code: 'P41', name: 'Личная доска · Звонкова Зарема', board_type: 'personal', access: 'personal',
+  is_own_personal: false, owner_user_id: 41, owner_name: 'Звонкова Зарема', can_create: false, task_count: 3,
+};
+const SAMAT_PERSONAL = {
+  id: 92, code: 'P42', name: 'Личная доска · Сменов Самат', board_type: 'personal', access: 'personal',
+  is_own_personal: false, owner_user_id: 42, owner_name: 'Сменов Самат', can_create: false, task_count: 1,
+};
+const HR_BOARD = { id: 1, code: 'HR', name: 'HR отдел', board_type: 'project', can_create: true, task_count: 4 };
+const ACC_BOARD = { id: 2, code: 'ACC', name: 'Бухгалтерия', board_type: 'project', can_create: true, task_count: 0 };
+
+test('личная доска: своя — «Личная доска», чужая — с именем владельца, служебного ключа нет', () => {
+  assert.equal(isPersonalBoard(OWN_PERSONAL), true);
+  assert.equal(isPersonalBoard(HR_BOARD), false);
+  assert.equal(isOwnPersonalBoard(OWN_PERSONAL), true);
+  assert.equal(isOwnPersonalBoard(ZAREMA_PERSONAL), false);
+  assert.equal(projectLabel(OWN_PERSONAL), 'Личная доска');
+  assert.equal(projectLabel(ZAREMA_PERSONAL), 'Личная доска · Звонкова Зарема');
+  // Без имени владельца — название из базы, а не пустая подпись.
+  assert.equal(projectLabel({ ...ZAREMA_PERSONAL, owner_name: '' }), 'Личная доска · Звонкова Зарема');
+  assert.equal(projectLabel(HR_BOARD), 'HR · HR отдел');
+});
+
+test('переключатель проектов — как на проде: личных досок в нём нет', () => {
+  const options = buildProjectOptions([HR_BOARD, SAMAT_PERSONAL, ZAREMA_PERSONAL, OWN_PERSONAL, ACC_BOARD]);
+  assert.deepEqual(options.map((option) => option.label), ['Все проекты', 'ACC · Бухгалтерия', 'HR · HR отдел']);
+  assert.equal(options.some((option) => option.groupLabel), false);
+  assert.deepEqual(sortPersonalBoards([SAMAT_PERSONAL, OWN_PERSONAL, ZAREMA_PERSONAL]).map((p) => p.id), [90, 91, 92]);
+  // Сохранённый выбор личной доски (стенд, старая вкладка) на входе не держится.
+  assert.equal(resolveInitialProject([HR_BOARD, OWN_PERSONAL], null, '90'), TASK_PROJECT_ALL);
+});
+
+test('форма: своя личная доска — первой среди досок; чужая личная — не для постановки', () => {
+  assert.deepEqual(creatableProjects([HR_BOARD, ZAREMA_PERSONAL, ACC_BOARD, OWN_PERSONAL]).map((p) => p.code),
+    ['P40', 'ACC', 'HR']);
+  // Подставляется открытая доска — и своя личная тоже.
+  assert.equal(resolveComposerProject([HR_BOARD, OWN_PERSONAL], { boardValue: '90' }), '90');
+  assert.equal(resolveComposerProject([HR_BOARD, ZAREMA_PERSONAL], { boardValue: '91' }), '');
+});
+
+test('проект обязателен, только когда есть доска, кроме личной', () => {
+  assert.equal(requiresProjectChoice([OWN_PERSONAL]), false);
+  assert.equal(requiresProjectChoice([OWN_PERSONAL, ZAREMA_PERSONAL]), false);
+  assert.equal(requiresProjectChoice([OWN_PERSONAL, HR_BOARD]), true);
+  assert.equal(requiresProjectChoice([OWN_PERSONAL, { ...HR_BOARD, can_create: false }]), false);
+  assert.equal(requiresProjectChoice([]), false);
+});
+
+test('у кого из досок только своя личная, тому переключатель проектов не нужен', () => {
+  assert.equal(hasProjectBoards([OWN_PERSONAL]), false);
+  assert.equal(hasProjectBoards([OWN_PERSONAL, HR_BOARD]), true);
+});
+
+test('«Личные доски» под доской проекта: значение фильтра, ссылка и запрос', () => {
+  assert.equal(normalizeSectionValue('personal'), TASK_SECTION_PERSONAL);
+  assert.equal(isPersonalSectionView('personal'), true);
+  assert.equal(isPersonalSectionView(TASK_SECTION_ALL), false);
+  assert.deepEqual(sectionQueryParams(TASK_SECTION_PERSONAL), { section_id: 'personal' });
+  // Есть только у доски, где сервер их открыл смотрящему; иначе — обычная доска.
+  assert.equal(resolveSectionFilter({ ...HR_WITH_SECTIONS, can_view_personal: true }, 'personal'), TASK_SECTION_PERSONAL);
+  assert.equal(resolveSectionFilter({ ...HR_WITH_SECTIONS, can_view_personal: false }, 'personal'), TASK_SECTION_ALL);
+  assert.equal(resolveSectionFilter(HR_WITH_SECTIONS, 'personal'), TASK_SECTION_ALL);
+  // В списке разделов «Личных досок» нет: это отдельный переключатель «Доска | Личные доски».
+  assert.equal(buildSectionOptions({ ...HR_WITH_SECTIONS, can_view_personal: true }, TASK_SECTION_PERSONAL)
+    .some((option) => option.value === TASK_SECTION_PERSONAL), false);
 });

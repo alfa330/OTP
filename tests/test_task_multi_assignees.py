@@ -457,7 +457,9 @@ class FrontendContractTests(unittest.TestCase):
 
     def test_label_switches_to_plural_only_with_two_or_more(self):
         # «Все исполнители доски» (24.11.2026) — тоже несколько человек.
-        self.assertIn("{isAll || assigneeIds.length > 1 ? 'Исполнители' : 'Исполнитель'}", self.VIEW)
+        # На личной доске (IC-8) исполнитель один — её владелец.
+        self.assertIn("{!personalBoard && (isAll || assigneeIds.length > 1) ? 'Исполнители' : 'Исполнитель'}",
+                      self.VIEW)
 
     def test_card_shows_a_stack_and_the_picker_is_shared(self):
         self.assertIn("<AssigneeStack people={assigneePeople} />", self.VIEW)

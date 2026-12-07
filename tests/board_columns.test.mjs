@@ -339,3 +339,13 @@ test('суперадмин-исполнитель закрывает сданн�
   const firedRequester = taskIn('completed', { requested_by: { id: BOSS, is_fired: true }, assignees: [{ id: STRANGER }] });
   assert.deepEqual(resolveBoardDrop(firedRequester, 'done', superAdmin()), { type: 'move', column: 'done' });
 });
+
+test('чужую личную задачу (IC-8) не переносят — она только для просмотра', () => {
+  const personal = taskIn('assigned', { viewer_is_observer: true, project: { id: 9, board_type: 'personal' } });
+  const decision = resolveBoardDrop(personal, 'progress', as(BOSS, { isSuperAdmin: true }));
+  assert.equal(decision.type, 'blocked');
+  assert.match(decision.reason, /личная задача сотрудника/);
+  // Задача коллеги — прежние слова.
+  const colleague = resolveBoardDrop(taskIn('assigned', { viewer_is_observer: true }), 'progress', as(BOSS));
+  assert.match(colleague.reason, /задача коллеги/);
+});

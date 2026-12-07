@@ -158,3 +158,8 @@ test('уход из «Задач» снимает все метки ссылки
   const strips = app.match(/TASKS_LINK_QUERY_PARAMS\.forEach\(\(name\) => url\.searchParams\.delete\(name\)\)/g) || [];
   assert.equal(strips.length, 2);
 });
+
+test('«Личная доска» в выборе над доской (IC-8) живёт в ссылке, как остальные', () => {
+  assert.equal(boardScopeFromLink('personal'), 'personal');
+  assert.equal(boardScopeToLink('personal'), 'personal');
+});

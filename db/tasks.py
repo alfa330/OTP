@@ -8,7 +8,9 @@ import task_search
 from db.core import (  # noqa: F401
     _TASK_EMPLOYEE_SQL,
     _TASK_OPEN_ASSIGNEE_SQL,
+    _TASK_PERSONAL_LEAD_SQL,
     _TASK_PROJECT_LEAD_SQL,
+    _TASK_PROJECT_PEOPLE_PERSONAL_SQL,
     _TASK_RECIPIENT_ROLES_SQL,
     _TASK_SECTION_PEOPLE_SQL,
     _UNSET,
@@ -171,7 +173,8 @@ class TasksMixin:
         return False
 
     @staticmethod
-    def _task_viewer_is_observer(requester_role, requester_id, creator_id, requested_by_id, assignees):
+    def _task_viewer_is_observer(requester_role, requester_id, creator_id, requested_by_id, assignees,
+                                 personal_board=False):
         """Задачу человек только смотрит: она пришла к нему не как к участнику.
 
         Так бывает у СВ, когда задачу поставил коллега-СВ (задача #298), и у
@@ -180,27 +183,35 @@ class TasksMixin:
         чек-лист, перенос на доске. Участник задачи (постановщик, поручитель,
         любой исполнитель) наблюдателем не бывает, админ раздела — тоже: в том,
         что ему видно, он действует по своей роли (_task_actor_tx).
+
+        Чужая личная задача (IC-8, владелец 07.12.2026: «только руководители выше, но
+        никак не редактировать») — на просмотр всем, кто не в задаче, и админу и
+        суперадмину тоже (personal_board — задача на личной доске).
         """
+        requester_id = int(requester_id)
+        is_participant = (requester_id in (int(creator_id or 0), int(requested_by_id or 0))
+                          or any(int((person or {}).get('id') or 0) == requester_id for person in (assignees or [])))
+        if personal_board:
+            return not is_participant
         if role_has_min(normalize_role_value(requester_role), 'admin'):
             return False
-        requester_id = int(requester_id)
-        if requester_id in (int(creator_id or 0), int(requested_by_id or 0)):
-            return False
-        return not any(int((person or {}).get('id') or 0) == requester_id for person in (assignees or []))
+        return not is_participant
 
     def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by):
         """Задачу можно ЧИТАТЬ, хотя участником её человек не является.
 
-        Четыре пути, все только на чтение: СВ-коллега постановщика (задача #298) —
+        Пять путей, все только на чтение: СВ-коллега постановщика (задача #298) —
         только у задач вне проектов; исполнитель доски задачи с уровнем member
         (любой роли; участнику доски чужие её задачи не видны — владелец 01.12.2026);
         руководитель доски — глава её отдела (01.12.2026); наблюдатель (задача #401;
-        с 01.12.2026 — и не из состава доски). Тот же набор, что в охвате списка
-        (_task_scope_filters), — иначе карточка открывалась бы, а её отчёты и
-        файлы отвечали бы 403. Один запрос на все пути.
+        с 01.12.2026 — и не из состава доски); руководитель владельца личной доски
+        (IC-8, 07.12.2026). Тот же набор, что в охвате списка (_task_scope_filters), —
+        иначе карточка открывалась бы, а её отчёты и файлы отвечали бы 403. Один
+        запрос на все пути.
         """
-        clauses = [self._TASK_PROJECT_MEMBER_SQL, _TASK_PROJECT_LEAD_SQL, self._TASK_WATCHER_SQL]
-        params = [int(task_id), int(requester_id), int(requester_id), int(requester_id)]
+        clauses = [self._TASK_PROJECT_MEMBER_SQL, _TASK_PROJECT_LEAD_SQL, self._TASK_WATCHER_SQL,
+                   _TASK_PERSONAL_LEAD_SQL]
+        params = [int(task_id), int(requester_id), int(requester_id), int(requester_id), int(requester_id)]
         if normalize_role_value(requester_role) == 'sv' and created_by is not None:
             clauses.insert(0, f"(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL})")
             params.insert(1, int(requester_id))
@@ -223,12 +234,50 @@ class TasksMixin:
         иначе глава СЗоВ с поимённым полным доступом (TASKS_FULL_ACCESS_USER_IDS,
         01.10.2026), руководитель доски СЗоВ, больше не могла бы принять или вернуть
         задачу своей доски. Остальным чужая задача доски — только на просмотр.
+        Чужая личная задача (IC-8) — только на просмотр всем, кто в ней не участвует,
+        и суперадмину тоже (_task_personal_bystander_tx).
         """
-        if self._task_visible_for_requester(requester_role, requester_id, created_by, assignees, requested_by):
+        requester_id = int(requester_id)
+        is_participant = (
+            (created_by is not None and int(created_by) == requester_id)
+            or (requested_by is not None and int(requested_by) == requester_id)
+            or any(person_id == requester_id for person_id, _role, _sv in self._task_assignee_tuples(assignees))
+        )
+        if is_participant:
             return True
+        # Чужая личная задача (IC-8, 07.12.2026: «руководители выше — но никак не
+        # редактировать») — только на просмотр, и суперадмину тоже. Спрашиваем базу,
+        # только когда иначе действовать было бы можно.
+        if self._task_visible_for_requester(requester_role, requester_id, created_by, assignees, requested_by):
+            return not self._task_personal_bystander_tx(cursor, requester_id, task_id)
         if not role_has_min(normalize_role_value(requester_role), 'admin'):
             return False
-        return self._task_observable_tx(cursor, requester_role, requester_id, task_id, created_by)
+        return (self._task_observable_tx(cursor, requester_role, requester_id, task_id, created_by)
+                and not self._task_personal_bystander_tx(cursor, requester_id, task_id))
+
+    def _task_personal_bystander_tx(self, cursor, requester_id, task_id):
+        """Задача — на чужой личной доске, и человек в ней не участвует (IC-8).
+
+        Такую задачу руководители и суперадмин только смотрят. Участник — постановщик,
+        поручитель, исполнитель: его в задачу позвал сам владелец доски.
+        """
+        requester_id = int(requester_id)
+        cursor.execute("""
+            SELECT EXISTS (
+                SELECT 1
+                  FROM tasks t
+                  JOIN task_projects pb ON pb.id = t.project_id AND pb.board_type = 'personal'
+                 WHERE t.id = %s
+                   AND pb.owner_user_id IS DISTINCT FROM %s
+                   AND t.created_by IS DISTINCT FROM %s
+                   AND t.requested_by_id IS DISTINCT FROM %s
+                   AND t.assigned_to IS DISTINCT FROM %s
+                   AND NOT EXISTS (SELECT 1 FROM task_assignees pb_ta
+                                    WHERE pb_ta.task_id = t.id AND pb_ta.user_id = %s)
+            )
+        """, (int(task_id), requester_id, requester_id, requester_id, requester_id, requester_id))
+        row = cursor.fetchone()
+        return bool(row and row[0])
 
     def _task_review_authority(self, created_by, assigned_to, requested_by):
         # assigned_to в расчёте не участвует и оставлен только ради единой формы
@@ -496,9 +545,13 @@ class TasksMixin:
         они в составе. Есть такая — задача без проекта не ставится (PROJECT_REQUIRED):
         форма требует проект по тому же правилу, а сервер закрывает старые
         вкладки, CLI и любой клиент мимо формы (владелец 30.11.2026).
+
+        Личная доска (IC-8) в счёт не идёт: она есть у каждого, а поручить с неё
+        можно только себе, — с ней правило отняло бы «без проекта» у всех, кому
+        больше не на что ставить задачи другим.
         """
         if self._task_projects_admin(requester_role):
-            cursor.execute("SELECT 1 FROM task_projects WHERE NOT is_archived LIMIT 1")
+            cursor.execute("SELECT 1 FROM task_projects WHERE NOT is_archived AND board_type <> 'personal' LIMIT 1")
         else:
             cursor.execute("""
                 SELECT 1
@@ -511,9 +564,13 @@ class TasksMixin:
         return cursor.fetchone() is not None
 
     def _require_task_project_tx(self, cursor, project_id, requester_id, requester_role):
-        """Поставить задачу в проект можно, если проект жив и у человека есть доступ к доске."""
+        """Поставить задачу в проект можно, если проект жив и у человека есть доступ к доске.
+
+        На личную доску (IC-8) ставит только её владелец — и админ раздела тоже нет:
+        чужая задача на ней была бы задачей, которую владелец себе не ставил.
+        """
         cursor.execute("""
-            SELECT p.is_archived, pm.access_level
+            SELECT p.is_archived, pm.access_level, p.board_type, p.owner_user_id
               FROM task_projects p
               LEFT JOIN task_project_members pm
                      ON pm.project_id = p.id AND pm.user_id = %s
@@ -524,6 +581,10 @@ class TasksMixin:
             raise ValueError("PROJECT_NOT_FOUND")
         if row[0]:
             raise ValueError("PROJECT_ARCHIVED")
+        if row[2] == task_projects.BOARD_PERSONAL:
+            if row[3] is None or int(row[3]) != int(requester_id):
+                raise ValueError("PROJECT_FORBIDDEN")
+            return
         if row[1] is None and not self._task_projects_admin(requester_role):
             raise ValueError("PROJECT_FORBIDDEN")
 
@@ -645,6 +706,69 @@ class TasksMixin:
         if any(int(person_id) not in allowed for person_id in watcher_ids):
             raise ValueError("WATCHER_NO_TASKS_ACCESS")
 
+    # ── Личная доска (задача IC-8, ТЗ §05; правила — task_projects.py) ──────────
+
+    def _task_personal_board_owner_tx(self, cursor, project_id):
+        """Владелец личной доски: None — доска не личная, 0 — личная, но без владельца."""
+        if project_id is None:
+            return None
+        cursor.execute(
+            "SELECT owner_user_id FROM task_projects WHERE id = %s AND board_type = 'personal'",
+            (int(project_id),),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return int(row[0] or 0)
+
+    def _ensure_personal_board_tx(self, cursor, user_id):
+        """Личная доска сотрудника: есть — её id, нет — заводится. None — завести не вышло.
+
+        Зовётся при каждом открытии раздела (get_task_projects), поэтому сначала
+        одно чтение по уникальному индексу владельца. Ключ P448 раздаётся под той
+        же блокировкой, что ключи остальных досок: P448 мог оказаться ключом
+        обычной доски или прежним ключом задач (task_key_aliases) — тогда P448A.
+        """
+        user_id = int(user_id)
+        lookup = "SELECT id FROM task_projects WHERE board_type = 'personal' AND owner_user_id = %s"
+        cursor.execute(lookup, (user_id,))
+        row = cursor.fetchone()
+        if row:
+            return int(row[0])
+        cursor.execute("SELECT name FROM users WHERE id = %s", (user_id,))
+        user_row = cursor.fetchone()
+        if not user_row:
+            return None
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext('tasks:project_code'))")
+        cursor.execute(lookup, (user_id,))
+        row = cursor.fetchone()
+        if row:
+            return int(row[0])
+        base_code = task_projects.personal_board_code(user_id)
+        for suffix in ('', 'A', 'B', 'C', 'D', 'E'):
+            code = (base_code + suffix)[:task_projects.CODE_MAX_LENGTH]
+            cursor.execute("""
+                SELECT EXISTS (SELECT 1 FROM task_projects WHERE code = %s)
+                    OR EXISTS (SELECT 1 FROM task_key_aliases WHERE code = %s)
+            """, (code, code))
+            if cursor.fetchone()[0]:
+                continue
+            cursor.execute("""
+                INSERT INTO task_projects (code, name, board_type, owner_user_id, created_by)
+                VALUES (%s, %s, 'personal', %s, %s)
+                ON CONFLICT DO NOTHING
+                RETURNING id
+            """, (code, task_projects.personal_board_name(user_row[0]), user_id, user_id))
+            created = cursor.fetchone()
+            if created:
+                return int(created[0])
+            cursor.execute(lookup, (user_id,))
+            row = cursor.fetchone()
+            if row:
+                return int(row[0])
+        logging.warning("Личная доска для пользователя %s не заведена: ключи %s* заняты", user_id, base_code)
+        return None
+
     def _task_project_assignable_ids_tx(self, cursor, project_id):
         """Исполнители доски — кому ставят её задачи (владелец 26.11.2026).
 
@@ -658,9 +782,14 @@ class TasksMixin:
         есть, а исполнителей нет: поручать её задачи некому, участники ими не
         становятся (окно «Проекты» такую доску не сохраняет, но исполнителя могли
         уволить).
+
+        У личной доски (IC-8) исполнитель один — её владелец.
         """
         if project_id is None:
             return None
+        owner = self._task_personal_board_owner_tx(cursor, project_id)
+        if owner is not None:
+            return {owner} if owner else set()
         cursor.execute("""
             SELECT pm.user_id, pm.is_executor
               FROM task_project_members pm
@@ -698,7 +827,10 @@ class TasksMixin:
             return
         executors = self._task_project_assignable_ids_tx(cursor, project_id)
         if executors is not None and any(person_id not in executors for person_id in checked):
-            raise ValueError("ASSIGNEE_NOT_PROJECT_EXECUTOR")
+            # Отказ личной доски — своими словами: «исполнители доски» у неё не заводятся.
+            raise ValueError("PERSONAL_BOARD_SELF_ONLY"
+                             if self._task_personal_board_owner_tx(cursor, project_id) is not None
+                             else "ASSIGNEE_NOT_PROJECT_EXECUTOR")
         if len(ids) > self.TASK_MAX_ASSIGNEES and any(person_id not in (executors or ()) for person_id in added):
             raise ValueError("TOO_MANY_ASSIGNEES")
 
@@ -789,6 +921,11 @@ class TasksMixin:
         Остальные доски (не архивные) — списком joinable: на них человек может
         попросить доступ, с его последней живой заявкой. candidates — все, кому
         открыт раздел: из них ставят на доску и зовут наблюдателей.
+
+        Личная доска (IC-8): своя — всегда (заводится здесь же, при первом входе в
+        раздел), уровень 'owner'. Чужая — уровнем 'personal' и только когда на ней
+        есть задачи, видные смотрящему (суперадмину, руководителю владельца): пустых
+        чужих досок в переключателе нет. Ни настраивать, ни проситься на неё нельзя.
         """
         requester_id = int(requester_id)
         role = normalize_role_value(requester_role)
@@ -800,6 +937,7 @@ class TasksMixin:
         where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
         with self._get_cursor() as cursor:
+            own_personal_id = self._ensure_personal_board_tx(cursor, requester_id)
             cursor.execute(f"""
                 SELECT t.project_id, t.section_id, COUNT(*)::INT
                 FROM tasks t
@@ -814,18 +952,26 @@ class TasksMixin:
 
             cursor.execute(f"""
                 SELECT p.id, p.code, p.name, p.department_id, d.name, p.is_archived,
-                       me.access_level, task_lead.id, task_lead.name
+                       me.access_level, task_lead.id, task_lead.name,
+                       p.board_type, p.owner_user_id, board_owner.name
                   FROM task_projects p
                   LEFT JOIN departments d ON d.id = p.department_id
                   LEFT JOIN task_project_members me
                          ON me.project_id = p.id AND me.user_id = %s
                   LEFT JOIN users task_lead ON task_lead.id = {task_projects.PROJECT_LEAD_SQL}
+                  LEFT JOIN users board_owner ON board_owner.id = p.owner_user_id
                  ORDER BY p.name ASC, p.id ASC
             """, (requester_id,))
             project_rows = []
             joinable_rows = []
             for row in cursor.fetchall():
                 is_lead = row[7] is not None and int(row[7]) == requester_id
+                if row[9] == task_projects.BOARD_PERSONAL:
+                    if row[10] is not None and int(row[10]) == requester_id:
+                        project_rows.append((row, 'owner', False))
+                    elif counts.get(row[0], 0) > 0:
+                        project_rows.append((row, 'personal', False))
+                    continue
                 if is_admin:
                     access = 'admin'
                 elif row[6] is not None:
@@ -838,6 +984,31 @@ class TasksMixin:
                         joinable_rows.append(row)
                     continue
                 project_rows.append((row, access, is_lead))
+
+            # Фильтр «Личные доски» под доской проекта (IC-8, 07.12.2026): люди проекта —
+            # состав и руководитель доски, — чьи личные доски смотрящему видны по иерархии
+            # (глава их отдела, «Руководитель» из карточки) или он суперадмин. Сам смотрящий
+            # не в счёт: своя доска — пункт «Я». Есть такие люди — есть и фильтр, а их
+            # список — выбор над доской в «Личных досках» (владелец 07.12.2026: «должен быть
+            # выбор людей, все и я»).
+            cursor.execute(f"""
+                SELECT p.id, pp.id, pp.name, ppd.name
+                  FROM task_projects p
+                  JOIN users pp
+                    ON pp.id <> %s
+                   AND COALESCE(pp.status, 'working') <> 'fired'
+                   AND (EXISTS (SELECT 1 FROM task_project_members ppm
+                                 WHERE ppm.project_id = p.id AND ppm.user_id = pp.id)
+                        OR pp.id = {task_projects.PROJECT_LEAD_SQL})
+                  LEFT JOIN departments ppd ON ppd.id = pp.department_id
+                 WHERE p.board_type <> 'personal'
+                   AND (%s OR (ppd.is_active AND ppd.head_user_id = %s) OR pp.supervisor_id = %s)
+                 ORDER BY p.id, ppd.name NULLS LAST, pp.name, pp.id
+            """, (requester_id, role_has_min(role, 'super_admin'), requester_id, requester_id))
+            personal_people = defaultdict(list)
+            for project_key, person_id, person_name, person_department in cursor.fetchall():
+                personal_people[int(project_key)].append(
+                    {"id": person_id, "name": person_name, "department": person_department})
 
             sections_by_project = defaultdict(list)
             project_ids = [row[0] for row, _access, _is_lead in project_rows]
@@ -892,7 +1063,8 @@ class TasksMixin:
 
             # Ждущие заявки на участие — тем, кто их решает: админу раздела по всем
             # доскам, руководителю — по своим (decide_task_project_join).
-            managed_ids = [row[0] for row, _access, is_lead in project_rows if is_admin or is_lead]
+            managed_ids = [row[0] for row, access, is_lead in project_rows
+                           if (is_admin or is_lead) and access not in ('owner', 'personal')]
             pending_by_project = defaultdict(list)
             if managed_ids:
                 cursor.execute("""
@@ -960,7 +1132,9 @@ class TasksMixin:
 
         projects = []
         for row, access, is_lead in project_rows:
-            can_manage_members = is_admin or is_lead
+            is_personal = row[9] == task_projects.BOARD_PERSONAL
+            # Личную доску (IC-8) не ведут: ни состава, ни настроек, ни заявок.
+            can_manage_members = (is_admin or is_lead) and not is_personal
             project = {
                 "id": row[0],
                 "code": row[1],
@@ -971,9 +1145,21 @@ class TasksMixin:
                 # admin — настраивает и ставит задачи в любой проект; member и
                 # board — уровень в составе; lead — руководитель доски не в её
                 # составе: ведёт состав и видит все задачи, но задачи туда не ставит.
+                # owner — своя личная доска (ставит туда себе), personal — чужая
+                # личная: только смотреть (IC-8).
                 "access": access,
-                "can_create": access in ('admin', task_projects.ACCESS_MEMBER, task_projects.ACCESS_BOARD)
+                "can_create": access in ('admin', 'owner', task_projects.ACCESS_MEMBER,
+                                         task_projects.ACCESS_BOARD)
                               and not row[5],
+                # Вид доски (IC-8): 'project' или 'personal'; у личной — чья она.
+                "board_type": row[9] or task_projects.BOARD_PROJECT,
+                "owner_user_id": row[10] if is_personal else None,
+                "owner_name": row[11] if is_personal else None,
+                "is_own_personal": access == 'owner',
+                # Под этой доской есть фильтр «Личные доски» её людей (IC-8, 07.12.2026) —
+                # и выбор, чьи именно: люди проекта, видные смотрящему по иерархии.
+                "can_view_personal": not is_personal and bool(personal_people.get(row[0])),
+                "personal_people": [] if is_personal else personal_people.get(row[0], []),
                 "task_count": counts.get(row[0], 0),
                 "members": members_by_project.get(row[0], []),
                 "sections": sections_by_project.get(row[0], []),
@@ -989,6 +1175,8 @@ class TasksMixin:
             projects.append(project)
         return {
             "projects": projects,
+            # Своя личная доска (IC-8) — id; None, если завести её не вышло.
+            "personal_board_id": own_personal_id,
             "unassigned_count": counts.get(None, 0),
             "can_manage": is_admin,
             # Есть ли что вести в окне «Доски»: админ — всё, глава — свои доски.
@@ -1109,7 +1297,7 @@ class TasksMixin:
         project_id = int(project_id)
         with self._get_cursor() as cursor:
             cursor.execute(f"""
-                SELECT p.id, p.code, {task_projects.PROJECT_LEAD_SQL}
+                SELECT p.id, p.code, {task_projects.PROJECT_LEAD_SQL}, p.board_type
                   FROM task_projects p
                  WHERE p.id = %s
                  FOR UPDATE OF p
@@ -1117,6 +1305,9 @@ class TasksMixin:
             row = cursor.fetchone()
             if not row:
                 raise ValueError("PROJECT_NOT_FOUND")
+            if row[3] == task_projects.BOARD_PERSONAL:
+                # Личная доска (IC-8) своя у каждого: ни ключа, ни состава, ни архива.
+                raise PermissionError("PERSONAL_BOARD_LOCKED")
             if not is_admin:
                 if row[2] is None or int(row[2]) != int(requester_id):
                     # Состав чужой доски — «его меняет руководитель доски»; настройки —
@@ -1174,13 +1365,16 @@ class TasksMixin:
             cursor.execute(f"""
                 SELECT p.is_archived, {task_projects.PROJECT_LEAD_SQL},
                        EXISTS (SELECT 1 FROM task_project_members pm
-                                WHERE pm.project_id = p.id AND pm.user_id = %s)
+                                WHERE pm.project_id = p.id AND pm.user_id = %s),
+                       p.board_type
                   FROM task_projects p
                  WHERE p.id = %s
             """, (requester_id, project_id))
             row = cursor.fetchone()
             if not row:
                 raise ValueError("PROJECT_NOT_FOUND")
+            if row[3] == task_projects.BOARD_PERSONAL:
+                raise ValueError("PERSONAL_BOARD_LOCKED")
             if row[0]:
                 raise ValueError("PROJECT_ARCHIVED")
             if row[2]:
@@ -3189,6 +3383,9 @@ class TasksMixin:
 
             if not self._task_visible_for_requester(role, requester_id, created_by, assignee_scope):
                 raise PermissionError("TASK_FORBIDDEN")
+            # Чужую личную задачу (IC-8) суперадмин только смотрит — не удаляет.
+            if self._task_personal_bystander_tx(cursor, requester_id, task_id):
+                raise PermissionError("PERSONAL_TASK_READ_ONLY")
 
             cursor.execute("""
                 SELECT
@@ -3785,12 +3982,14 @@ class TasksMixin:
             participant_params = [requester_id, requester_id, requester_id, requester_id]
             # Доска проекта (задача #401): все её задачи видят исполнители и руководитель
             # доски — глава её отдела; участник доски — только свои (01.12.2026);
-            # наблюдатель — свою задачу (с 01.12.2026 и не из состава доски).
+            # наблюдатель — свою задачу (с 01.12.2026 и не из состава доски); личную
+            # доску сотрудника — его руководители (IC-8, 07.12.2026).
             # Тоже только на просмотр.
             project_sql = (
                 f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"
+                f" OR {_TASK_PERSONAL_LEAD_SQL}"
             )
-            project_params = [requester_id, requester_id, requester_id]
+            project_params = [requester_id, requester_id, requester_id, requester_id]
             if role == 'sv':
                 # СВ видит и задачи, поставленные коллегами-СВ своего отдела, — на
                 # просмотр (задача #298). Действия над чужой задачей по-прежнему
@@ -3818,13 +4017,25 @@ class TasksMixin:
 
         # Проект — туда же, в базовый охват, по той же причине: сводка и бэклог
         # шапки доски обязаны считаться по выбранной доске.
-        if project_filter == 'none':
+        # «Личные доски» под доской проекта (IC-8, 07.12.2026) — вместо задач самой доски
+        # личные задачи людей проекта; чьи из них видны, решает охват выше (иерархия).
+        personal_view = section_filter == 'personal'
+        if personal_view:
+            if project_filter in (None, 'none'):
+                # Без проекта «людей проекта» нет — пусто, а не все личные доски разом.
+                conditions.append("FALSE")
+            else:
+                conditions.append(_TASK_PROJECT_PEOPLE_PERSONAL_SQL)
+                params.extend([project_filter, project_filter])
+        elif project_filter == 'none':
             conditions.append("t.project_id IS NULL")
         elif project_filter is not None:
             conditions.append("t.project_id = %s")
             params.append(project_filter)
         # Раздел доски — тем же базовым охватом: счётчики шапки — по разделу.
-        if section_filter == 'none':
+        if personal_view:
+            pass
+        elif section_filter == 'none':
             conditions.append("t.section_id IS NULL")
         elif section_filter is not None:
             conditions.append("t.section_id = %s")
@@ -4159,7 +4370,8 @@ class TasksMixin:
                     sla.level, sla.opened_at, sla.response_due, sla.restore_due, sla.solve_due,
                     sla.taken_at, sla.restored_at, sla.resolved_at, sla.paused_at, sla.pause_reason,
                     sla.pause_comment, sla.paused_minutes,
-                    sla.level_from, sla.level_changed_at, sla.level_note
+                    sla.level_from, sla.level_changed_at, sla.level_note,
+                    project.board_type, project.owner_user_id
                 FROM tasks t
                 LEFT JOIN users assignee ON assignee.id = t.assigned_to
                 LEFT JOIN users creator ON creator.id = t.created_by
@@ -4405,7 +4617,8 @@ class TasksMixin:
                 "assignees": assignee_map.get(task_id, []),
                 # Задача коллеги-СВ: видна, но только на просмотр (задача #298).
                 "viewer_is_observer": self._task_viewer_is_observer(
-                    role, requester_id, row[26], row[36], assignee_map.get(task_id, [])
+                    role, requester_id, row[26], row[36], assignee_map.get(task_id, []),
+                    personal_board=row[70] == task_projects.BOARD_PERSONAL,
                 ),
                 "creator": {
                     "id": row[26],
@@ -4475,7 +4688,11 @@ class TasksMixin:
                 "project": ({
                     "id": row[44],
                     "code": row[46],
-                    "name": row[47]
+                    "name": row[47],
+                    # Личная доска (IC-8): карточка пишет «Личная доска» владельцу
+                    # и «Личная доска · Имя» остальным.
+                    "board_type": row[70] or task_projects.BOARD_PROJECT,
+                    "owner_user_id": row[71] if row[70] == task_projects.BOARD_PERSONAL else None,
                 } if row[44] else None),
                 "project_number": row[45] if row[44] else None,
                 "key": task_projects.format_task_key(row[46], row[45]) if row[44] else None,

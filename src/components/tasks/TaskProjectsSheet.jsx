@@ -18,6 +18,7 @@ import {
   boardMembersIssue,
   joinRequestState,
   joinRowNote,
+  isPersonalBoard,
   joinableBoards,
   manageableProjects,
   orderBoardMembers,
@@ -795,9 +796,12 @@ const TaskProjectsSheet = ({
   }, [open, canManageAll, apiBaseUrl, buildHeaders]);
 
   /* Доски, которые человек ведёт. Админу — все: старый сервер (сайт выезжает
-     раньше) can_manage_members у досок не присылает, и без этого список был бы пуст. */
+     раньше) can_manage_members у досок не присылает, и без этого список был бы пуст.
+     Личных досок (IC-8) здесь нет: состава и настроек у них не бывает. */
   const sortedProjects = useMemo(
-    () => (canManageAll ? (Array.isArray(projects) ? projects : []) : manageableProjects(projects))
+    () => (canManageAll
+      ? (Array.isArray(projects) ? projects : []).filter((project) => !isPersonalBoard(project))
+      : manageableProjects(projects))
       .slice()
       .sort((left, right) => Number(left.is_archived) - Number(right.is_archived)
         || String(left.code || '').localeCompare(String(right.code || ''), 'en')),

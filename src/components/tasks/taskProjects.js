@@ -43,8 +43,27 @@ export const projectQueryParams = (projectId) => {
    По названию кириллица встала бы впереди латиницы, и список читался бы вразнобой. */
 const byCode = (left, right) => String(left?.code || '').localeCompare(String(right?.code || ''), 'en');
 
-/** Подпись проекта в списках: ключ впереди — по нему проект и узнают. */
+/* ─── Личная доска (задача IC-8, ТЗ §05; владелец 07.12.2026: «реализуем именно
+   личные доски, адаптируй под здешний наш формат») ───
+   Своя доска у каждого: задачи туда ставит только владелец и только себе, состава и
+   настроек у неё нет. Свою сервер присылает всегда (access 'owner'), чужую — суперадмину
+   и руководителю владельца (глава его отдела, «Руководитель» из карточки), когда на ней
+   есть задачи (access 'personal', только смотреть). Правила — task_projects.py. */
+
+/** Личная доска: задачи на ней ставятся только её владельцу. */
+export const isPersonalBoard = (project) => project?.board_type === 'personal';
+
+/** Своя личная доска смотрящего. */
+export const isOwnPersonalBoard = (project) => isPersonalBoard(project) && Boolean(project?.is_own_personal);
+
+/** Подпись проекта в списках: ключ впереди — по нему проект и узнают. Личная доска —
+    без служебного ключа P448: своя — «Личная доска», чужая — с именем владельца. */
 export const projectLabel = (project) => {
+  if (isPersonalBoard(project)) {
+    if (project?.is_own_personal) return 'Личная доска';
+    const owner = String(project?.owner_name || '').trim();
+    return owner ? `Личная доска · ${owner}` : String(project?.name || 'Личная доска');
+  }
   const code = String(project?.code || '').trim();
   const name = String(project?.name || '').trim();
   if (code && name) return `${code} · ${name}`;
@@ -58,9 +77,12 @@ export const projectLabel = (project) => {
 export const isLeadOnlyProject = (project) => project?.access === 'lead';
 
 /* Архивная доска остаётся в переключателе, пока на ней есть задачи: их надо
-   где-то смотреть. Пустую архивную не показываем — это пункт в никуда. */
-const isListedProject = (project, selected) => String(project?.id) === selected
-  || !project?.is_archived || Number(project?.task_count || 0) > 0;
+   где-то смотреть. Пустую архивную не показываем — это пункт в никуда. Личных досок
+   (IC-8) в переключателе нет (владелец 07.12.2026: «по доскам сделать как сейчас на
+   проде»): своя открывается пунктом «Личная доска» над доской, чужие — «Личными
+   досками» проекта. */
+const isListedProject = (project, selected) => !isPersonalBoard(project) && (String(project?.id) === selected
+  || !project?.is_archived || Number(project?.task_count || 0) > 0);
 
 /**
  * Варианты переключателя: «Все проекты» сверху, «Без проекта» внизу и только
@@ -103,9 +125,10 @@ export const mergeSelectedProject = (projects, previous, selectedValue) => {
     : list;
 };
 
-/** Переключатель нужен, только когда есть хотя бы один проект — иначе это пустая кнопка. */
+/** Переключатель нужен, только когда есть хотя бы один проект — иначе это пустая кнопка.
+    Личная доска (IC-8) в счёт не идёт: в переключателе её нет. */
 export const hasProjectBoards = (projects) => (Array.isArray(projects) ? projects : [])
-  .some((project) => !project?.is_archived);
+  .some((project) => !project?.is_archived && !isPersonalBoard(project));
 
 /**
  * Какая доска на входе: сохранённый выбор → доска своего отдела с сервера → все.
@@ -129,11 +152,30 @@ export const resolveInitialProject = (projects, defaultProjectId, storedValue, u
   return available.has(fallback) ? fallback : TASK_PROJECT_ALL;
 };
 
-/** Проекты, куда человек вправе поставить задачу: доступ к доске и не архив. */
-export const creatableProjects = (projects) => (Array.isArray(projects) ? projects : [])
-  .filter((project) => project?.can_create)
+/** Личные доски по порядку показа: своя — первой, чужие — по имени владельца. */
+export const sortPersonalBoards = (projects) => (Array.isArray(projects) ? projects : [])
   .slice()
-  .sort(byCode);
+  .sort((left, right) => Number(Boolean(right?.is_own_personal)) - Number(Boolean(left?.is_own_personal))
+    || projectLabel(left).localeCompare(projectLabel(right), 'ru'));
+
+/** Проекты, куда человек вправе поставить задачу: доступ к доске и не архив.
+    Своя личная доска — первой: туда ставят задачи себе. */
+export const creatableProjects = (projects) => {
+  const list = (Array.isArray(projects) ? projects : []).filter((project) => project?.can_create);
+  return [
+    ...sortPersonalBoards(list.filter(isPersonalBoard)),
+    ...list.filter((project) => !isPersonalBoard(project)).sort(byCode),
+  ];
+};
+
+/**
+ * Обязателен ли проект в форме: есть доска, куда можно ставить задачи, кроме
+ * личной. Личная доска есть у каждого, а поручить с неё можно только себе — с ней
+ * правило отняло бы «без проекта» у всех, кому больше не на что ставить задачи
+ * другим. Сервер держит то же правило (_task_creator_has_boards_tx).
+ */
+export const requiresProjectChoice = (projects) => creatableProjects(projects)
+  .some((project) => !isPersonalBoard(project));
 
 /**
  * Проект, который форма подставит сама: открытая доска → последний, куда
@@ -333,16 +375,25 @@ export const assigneesAfterProjectChange = (values, project, {
 
 export const TASK_SECTION_ALL = 'all';
 export const TASK_SECTION_NONE = 'none';
+/* «Личные доски» людей открытого проекта (IC-8, владелец 07.12.2026: «суперадмин
+   выбирает проект и хочет по данному проекту увидеть фильтр личные доски»). Не раздел,
+   а другой взгляд на тот же проект — но фильтр тот же: section_id, ссылка tasks_section.
+   Есть, только когда сервер присылает у доски can_view_personal: среди её людей есть
+   те, чьи личные доски смотрящему видны по иерархии. */
+export const TASK_SECTION_PERSONAL = 'personal';
 
 export const sectionsOf = (project) => (Array.isArray(project?.sections) ? project.sections : []);
 
 export const normalizeSectionValue = (value) => {
   const raw = String(value ?? '').trim();
   if (!raw) return TASK_SECTION_ALL;
-  if (raw === TASK_SECTION_ALL || raw === TASK_SECTION_NONE) return raw;
+  if (raw === TASK_SECTION_ALL || raw === TASK_SECTION_NONE || raw === TASK_SECTION_PERSONAL) return raw;
   const parsed = Number(raw);
   return Number.isInteger(parsed) && parsed > 0 ? String(parsed) : TASK_SECTION_ALL;
 };
+
+/** Открыты «Личные доски» людей проекта, а не задачи самой доски. */
+export const isPersonalSectionView = (value) => normalizeSectionValue(value) === TASK_SECTION_PERSONAL;
 
 /** «Все разделы» — отсутствие фильтра; «Без раздела» и раздел — section_id. */
 export const sectionQueryParams = (sectionId) => {
@@ -366,9 +417,11 @@ export const buildSectionOptions = (project, selectedValue = TASK_SECTION_ALL) =
   return options;
 };
 
-/** Выбранный раздел ещё есть на доске? Удалили — фильтр возвращается на «Все». */
+/** Выбранный раздел ещё есть на доске? Удалили — фильтр возвращается на «Все».
+    «Личные доски» — только у доски, где они смотрящему открыты. */
 export const resolveSectionFilter = (project, value) => {
   const normalized = normalizeSectionValue(value);
+  if (normalized === TASK_SECTION_PERSONAL) return project?.can_view_personal ? normalized : TASK_SECTION_ALL;
   if (normalized === TASK_SECTION_ALL || normalized === TASK_SECTION_NONE) return normalized;
   return sectionsOf(project).some((section) => String(section.id) === normalized) ? normalized : TASK_SECTION_ALL;
 };

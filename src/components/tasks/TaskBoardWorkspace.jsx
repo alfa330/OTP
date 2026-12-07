@@ -7,7 +7,7 @@ import FullscreenSheet from '../common/FullscreenSheet';
 import InfoHint from '../common/InfoHint';
 import useIsMobileShell from '../common/useIsMobileShell';
 import { ACTION_NEED_META } from './taskActionNeeds';
-import { BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, normalizeBoardChunk, scopeQueryParams } from './boardQuery';
+import { BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, normalizeBoardChunk, resolveScopeTarget, scopeQueryParams } from './boardQuery';
 import { BOARD_SEARCH_PAGE, OPEN_WINDOW_SELECTOR, SEARCH_TIER_PARTIAL, foundLabel, searchTierOf } from './taskSearch';
 import useTaskBoardSearch from './useTaskBoardSearch';
 import { BOARD_COLUMNS, BOARD_COLUMN_STATE, columnOfTask, mergeBoardRows, overrideFromServer, resolveBoardDrop, sendBoardMove, transientColumnsKnown, visibleBoardColumns } from './boardColumns';
@@ -1426,8 +1426,9 @@ const BoardCard = ({
       </div>
 
       {/* Совещание суперадминов разбирает «Новую»: балл ставят прямо на карточке,
-          и с первым баллом она уходит в бэклог — в очередь уже оценённых. */}
-      {canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && (
+          и с первым баллом она уходит в бэклог — в очередь уже оценённых. Чужую личную
+          задачу (IC-8) суперадмин только смотрит — балла у неё нет. */}
+      {canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer && (
         <div className="tb-card-score mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
           <span className="text-[11px] font-medium text-slate-400">Балл</span>
           <PriorityScoreControl
@@ -2003,8 +2004,8 @@ const TaskBoardWorkspace = ({
   people = [],
   /* Отдел выбран на уровне раздела и уходит в каждый запрос доски: колонки,
      страницу, окно статуса и выгрузку. */
-  projectId = null,
-  sectionId = null,
+  projectId: pickedProjectId = null,
+  sectionId: pickedSectionId = null,
   loadTasks,
   reloadToken = 0,
   taskPatches = null,
@@ -2033,12 +2034,45 @@ const TaskBoardWorkspace = ({
      сообщить о смене: раздел пишет выбор в адрес (taskBoardLink.js). */
   initialScope = 'my',
   onScopeChange = null,
+  /* Открыты чужие личные доски (IC-8): чужая личная доска или «Личные доски» людей
+     проекта. «Мои» и «На мне» там всегда пусты — открываются целиком, а выбор охвата
+     прячется. */
+  peopleBoardsView = false,
+  /* Своя личная доска (IC-8) — пункт «Личная доска» в выборе над доской; null — её нет. */
+  personalBoardId = null,
+  /* «Личные доски» людей проекта — кого из них выбрать: люди проекта, видные смотрящему
+     по иерархии (с сервера, у доски personal_people). */
+  personalPeople = [],
   notify,
 }) => {
-  const [scope, setScope] = useState(() => String(initialScope || 'my'));
+  const [pickedScope, setScope] = useState(() => String(initialScope || 'my'));
   useEffect(() => {
-    if (typeof onScopeChange === 'function') onScopeChange(scope);
-  }, [scope, onScopeChange]);
+    if (typeof onScopeChange === 'function') onScopeChange(pickedScope);
+  }, [pickedScope, onScopeChange]);
+  /* В «Личных досках» людей проекта выбор свой (владелец 07.12.2026: «в личных досках —
+     все и сотрудников в этом проекте»): «Все» и люди проекта. «Моей доски» и «Задач на мне»
+     там нет; выбор обычной доски при этом не трогаем — вернулся на неё, он на месте. */
+  const [personalPick, setPersonalPick] = useState('all');
+  const personalPeopleList = Array.isArray(personalPeople) ? personalPeople : [];
+  const personalOptions = useMemo(() => [
+    { value: 'all', label: 'Все' },
+    ...personalPeopleList.map((person) => ({
+      value: `person:${person.id}`,
+      label: person.name,
+      groupLabel: person.department || 'Без отдела',
+    })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  ], [personalPeople]);
+  // Выбранного человека в этом проекте нет (сменили проект) — снова «Все».
+  const personalValue = personalOptions.some((option) => option.value === personalPick) ? personalPick : 'all';
+  /* Что открыть: «Личная доска» — своя личная доска вместо проекта и раздела из шапки
+     (владелец 07.12.2026: «по фильтрам пусть остаётся как сейчас, но добавить личная доска»). */
+  const { scope, projectId, sectionId } = resolveScopeTarget({
+    scope: peopleBoardsView ? personalValue : pickedScope,
+    projectId: pickedProjectId,
+    sectionId: pickedSectionId,
+    personalBoardId,
+  });
   const isMobileShell = useIsMobileShell();
   const [boardSort, setBoardSort] = useState('freshness');
   const [isExporting, setIsExporting] = useState(false);
@@ -2176,11 +2210,11 @@ const TaskBoardWorkspace = ({
 
   // Повторный выбор того же значения — не работа: ничего не сбрасываем и не грузим.
   const changeScope = useCallback((next) => {
-    if (next === scope) return;
+    if (next === pickedScope) return;
     setScope(next);
     setPage(1);
     resetColumns();
-  }, [scope, resetColumns]);
+  }, [pickedScope, resetColumns]);
 
   // Смена порядка меняет всю выдачу, а не только видимое — начинаем сначала.
   const changeBoardSort = useCallback((next) => {
@@ -2290,6 +2324,7 @@ const TaskBoardWorkspace = ({
 
   const adminScopeOptions = useMemo(() => [
     { value: 'my', label: 'Моя доска' },
+    ...(personalBoardId ? [{ value: 'personal', label: 'Личная доска' }] : []),
     { value: 'assigned', label: 'Задачи на мне' },
     { value: 'all', label: 'Все доски' },
     ...boardPeople.map((person) => ({
@@ -2297,7 +2332,7 @@ const TaskBoardWorkspace = ({
       label: person.name,
       groupLabel: person.department || 'Без отдела',
     })),
-  ], [boardPeople]);
+  ], [boardPeople, personalBoardId]);
 
   // На чьей доске мы стоим: для персональной доски — выбранный сотрудник, иначе сам пользователь.
   // Это лицо в карточках не повторяем — вместо него показываем второго участника задачи.
@@ -2335,8 +2370,9 @@ const TaskBoardWorkspace = ({
     [currentUserId, isAdmin, isSupervisor, isSuperAdmin, onMoveTask]
   );
 
+  // Чужую личную задачу (IC-8) админ только смотрит — план и сроки в ней не двигает.
   const canPlan = useCallback(
-    (task) => isAdmin || Number(task?.creator?.id || 0) === currentUserId,
+    (task) => !task?.viewer_is_observer && (isAdmin || Number(task?.creator?.id || 0) === currentUserId),
     [isAdmin, currentUserId]
   );
 
@@ -2605,11 +2641,11 @@ const TaskBoardWorkspace = ({
      одна кнопка снимает сужение целиком: доску, проект и раздел. Снять только
      доску мало: при выбранном проекте человек снова видел бы пустоту. */
   const isNarrowProject = String(projectId ?? 'all') !== 'all' || String(sectionId ?? 'all') !== 'all';
-  const canWidenSearch = scope !== 'all' || (isNarrowProject && typeof onWidenSearch === 'function');
+  const canWidenSearch = pickedScope !== 'all' || (isNarrowProject && typeof onWidenSearch === 'function');
   const widenSearch = useCallback(() => {
-    if (scope !== 'all') changeScope('all');
+    if (pickedScope !== 'all') changeScope('all');
     if (isNarrowProject && typeof onWidenSearch === 'function') onWidenSearch();
-  }, [scope, changeScope, isNarrowProject, onWidenSearch]);
+  }, [pickedScope, changeScope, isNarrowProject, onWidenSearch]);
 
   /* Доска после полной загрузки ждёт и первую непустую колонку, и ответ по
      временной: без него колонка возврата вставала бы позже и сдвигала соседей.
@@ -2627,6 +2663,7 @@ const TaskBoardWorkspace = ({
 
   const scopeOptions = [
     { value: 'my', label: 'Мои' },
+    ...(personalBoardId ? [{ value: 'personal', label: 'Личная доска' }] : []),
     { value: 'assigned', label: 'На мне' },
     { value: 'all', label: 'Все' },
   ];
@@ -2644,19 +2681,34 @@ const TaskBoardWorkspace = ({
           подсказка про перетаскивание невидима, но держит своё место. */}
       <div className={`tb-toolbar flex flex-wrap items-center justify-between gap-2${isSearching ? ' is-searching' : ''}`}>
         <div className="tb-toolbar-main flex flex-1 flex-wrap items-center gap-2">
-          {isAdmin ? (
+          {peopleBoardsView ? (
+            <CustomSelect
+              className="tb-scope-select w-full sm:w-[240px]"
+              variant="ios"
+              ariaLabel="Чьи личные задачи"
+              value={personalValue}
+              options={personalOptions}
+              onChange={(next) => {
+                setPersonalPick(String(next || 'all'));
+                setPage(1);
+                resetColumns();
+              }}
+              searchable={personalOptions.length > 8}
+              searchPlaceholder="Найти сотрудника…"
+            />
+          ) : isAdmin ? (
             <CustomSelect
               className="tb-scope-select w-full sm:w-[240px]"
               variant="ios"
               ariaLabel="Выбор доски сотрудника"
-              value={scope}
+              value={pickedScope}
               options={adminScopeOptions}
               onChange={changeScope}
               searchable={adminScopeOptions.length > 8}
               searchPlaceholder="Найти сотрудника…"
             />
           ) : (
-            <SegmentedControl className="tb-scope-select" value={scope} options={scopeOptions} onChange={changeScope} />
+            <SegmentedControl className="tb-scope-select" value={pickedScope} options={scopeOptions} onChange={changeScope} />
           )}
           {mode === 'board' && (
             <CustomSelect
@@ -2680,7 +2732,8 @@ const TaskBoardWorkspace = ({
           />
         </div>
         <div className="tb-toolbar-side flex items-center gap-3">
-          {mode === 'board' && (
+          {/* На чужих личных досках (IC-8) карточки не переносят — подсказки нет. */}
+          {mode === 'board' && !peopleBoardsView && (
             <span
               className={`tb-drag-hint text-[11.5px] text-slate-400${isSearching ? ' invisible' : ''}`}
               aria-hidden={isSearching || undefined}

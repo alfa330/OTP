@@ -365,6 +365,14 @@ html[data-otp-theme="dark"] .tb-face-ring {
     --tw-ring-color: #1e2127 !important;
 }
 
+/* «Доска | Личные доски» над доской проекта (задача IC-8): выбранный сегмент —
+   цвета карточки, а не белый, как и у остальных сегментов раздела. */
+html[data-otp-theme="dark"] .tv-board-view-seg > button.is-active {
+    background: #2a2f37;
+    color: var(--ink);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+}
+
 /* ── Раздел «4 You» ──
    Лента карточек и так живёт на тёмных градиентах — темнить нечего, кроме
    подложки сцены под ними. */

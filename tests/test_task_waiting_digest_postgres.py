@@ -40,7 +40,8 @@ ME, BOSS, OTHER = 10, 20, 30
 
 BASE_DDL = f'''
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code varchar(16) NOT NULL);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code varchar(16) NOT NULL,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE tasks (
         id integer PRIMARY KEY,
         subject varchar(255) NOT NULL,

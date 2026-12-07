@@ -50,7 +50,8 @@ BASE_DDL = f'''
     CREATE TABLE departments (id integer PRIMARY KEY, code text, is_active boolean NOT NULL DEFAULT TRUE,
                               head_user_id integer);
     CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, is_archived boolean NOT NULL DEFAULT FALSE,
-                                department_id integer);
+                                department_id integer,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        is_executor boolean NOT NULL DEFAULT FALSE);
     CREATE TABLE tasks (id integer PRIMARY KEY, subject text, status text NOT NULL DEFAULT 'assigned',

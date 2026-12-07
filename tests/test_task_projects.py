@@ -92,6 +92,7 @@ NAMES = [
     "_task_assignee_tuples",
     "_task_visible_for_requester",
     "_task_actor_tx",
+    "_task_personal_bystander_tx",
     "_normalize_task_section_id",
     "_normalize_task_section_filter",
     "_require_task_section_tx",
@@ -106,7 +107,8 @@ def _build_database():
     namespace = {"task_projects": task_projects, "Optional": Optional, "List": List}
     for source in _module_members(
         ["normalize_role_value", "role_has_min", "ROLE_ALIASES", "ROLE_HIERARCHY", "_UNSET",
-         "TASK_MANAGER_PRIVATE_DEPARTMENT_CODES", "_TASK_MANAGER_PRIVATE_SQL", "_TASK_PROJECT_LEAD_SQL"]
+         "TASK_MANAGER_PRIVATE_DEPARTMENT_CODES", "_TASK_MANAGER_PRIVATE_SQL", "_TASK_PROJECT_LEAD_SQL",
+         "_TASK_PERSONAL_LEAD_SQL"]
     ).values():
         exec(source, namespace)
     body = _database_members(NAMES)
@@ -329,6 +331,17 @@ class _RowCursor:
         return self.row
 
 
+class _RowsCursor(_RowCursor):
+    """Курсор со строкой на каждый запрос по очереди (последняя — для всех следующих)."""
+
+    def __init__(self, *rows):
+        super().__init__(rows[0] if rows else None)
+        self.rows = list(rows)
+
+    def fetchone(self):
+        return self.rows.pop(0) if len(self.rows) > 1 else (self.rows[0] if self.rows else None)
+
+
 class ProjectAccessExecutionTests(unittest.TestCase):
     """Права на постановку в проект и правило «только смотрит» — исполнением, не строками."""
 
@@ -336,6 +349,10 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         self.db = FakeDatabase()
 
     def _require(self, row, role="hr_manager"):
+        # Строка доски: (архив, уровень в составе[, вид доски, владелец]) — без вида это
+        # обычная доска-проект.
+        if row is not None and len(row) == 2:
+            row = row + ("project", None)
         cursor = _RowCursor(row)
         self.db._require_task_project_tx(cursor, 10, VIEWER, role)
         return cursor
@@ -360,6 +377,16 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         cursor = self._require((False, "board"))
         # Сверяется доступ именно смотрящего к именно этому проекту.
         self.assertEqual(cursor.queries[0][1], (VIEWER, 10))
+
+    def test_personal_board_takes_tasks_only_from_its_owner(self):
+        """Личная доска (IC-8): ставит туда только владелец — и админ раздела тоже нет."""
+        self._require((False, None, "personal", VIEWER))
+        self._require((False, None, "personal", VIEWER), role="sv")
+        for role in ("hr_manager", "admin", "super_admin"):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "PROJECT_FORBIDDEN"):
+                self._require((False, None, "personal", OWNER), role=role)
+        with self.assertRaisesRegex(ValueError, "PROJECT_FORBIDDEN"):
+            self._require((False, None, "personal", None), role="admin")
 
     def test_section_belongs_to_the_task_board(self):
         """Раздел — только со своей доски: разделы у каждой доски свои."""
@@ -388,8 +415,10 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         self.assertTrue(self.db._task_observable_tx(cursor, "sv", VIEWER, 77, OWNER))
         sql, params = cursor.queries[0]
         self.assertIn("(t.project_id IS NULL AND EXISTS (SELECT 1 FROM users task_sv_creator", sql)
-        # Коллега-СВ, исполнитель доски, руководитель доски, наблюдатель — по id смотрящего.
-        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER))
+        # Коллега-СВ, исполнитель доски, руководитель доски, наблюдатель, руководитель
+        # владельца личной доски (IC-8) — по id смотрящего.
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER))
+        self.assertIn("task_pb.board_type = 'personal'", sql)
         cursor = _RowCursor((False,))
         self.assertFalse(self.db._task_observable_tx(cursor, "hr_manager", VIEWER, 77, OWNER))
         sql, params = cursor.queries[0]
@@ -397,7 +426,7 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         self.assertNotIn("task_sv_creator", sql)
         self.assertIn("task_pm_me.is_executor", sql)
         self.assertIn("SELECT task_lead_d.head_user_id FROM departments task_lead_d", sql)
-        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER))
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER))
 
     def test_only_super_admin_sees_every_task_as_a_participant(self):
         """Владелец 01.12.2026: «…кроме суперадминов». Админ раздела больше не проходит
@@ -412,16 +441,24 @@ class ProjectAccessExecutionTests(unittest.TestCase):
 
     def test_admin_acts_in_what_he_sees_others_only_look(self):
         people = [(ASSIGNEE, "operator", None)]
-        # Суперадмину и участнику задачи база не нужна вовсе.
+        # Участнику задачи база не нужна вовсе.
+        cursor = _RowCursor((False,))
+        self.assertTrue(self.db._task_actor_tx(cursor, "sv", OWNER, 77, OWNER, people))
+        self.assertTrue(self.db._task_actor_tx(cursor, "super_admin", ASSIGNEE, 77, OWNER, people))
+        self.assertEqual(cursor.queries, [])
+        # Суперадмин действует в любой задаче, кроме чужой личной (IC-8): её он только смотрит.
         cursor = _RowCursor((False,))
         self.assertTrue(self.db._task_actor_tx(cursor, "super_admin", VIEWER, 77, OWNER, people))
-        self.assertTrue(self.db._task_actor_tx(cursor, "sv", OWNER, 77, OWNER, people))
-        self.assertEqual(cursor.queries, [])
+        self.assertIn("pb.board_type = 'personal'", cursor.queries[0][0])
+        self.assertEqual(cursor.queries[0][1], (77, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER))
+        self.assertFalse(self.db._task_actor_tx(_RowCursor((True,)), "super_admin", VIEWER, 77, OWNER, people))
         # Админ раздела: доска, где он исполнитель или руководитель, или наблюдение —
         # и он действует по своей роли (у главы СЗоВ из поимённого списка — как с 01.10.2026).
-        cursor = _RowCursor((True,))
+        cursor = _RowsCursor((True,), (False,))
         self.assertTrue(self.db._task_actor_tx(cursor, "admin", VIEWER, 77, OWNER, people))
-        self.assertEqual(cursor.queries[0][1], (77, VIEWER, VIEWER, VIEWER))
+        self.assertEqual(cursor.queries[0][1], (77, VIEWER, VIEWER, VIEWER, VIEWER))
+        # …но не в чужой личной задаче, даже если она ему видна.
+        self.assertFalse(self.db._task_actor_tx(_RowsCursor((True,), (True,)), "admin", VIEWER, 77, OWNER, people))
         cursor = _RowCursor((False,))
         self.assertFalse(self.db._task_actor_tx(cursor, "admin", VIEWER, 77, OWNER, people))
         # Остальным чужая задача доски — только на просмотр: в базу даже не спрашиваем.
@@ -458,7 +495,8 @@ class ProjectSqlContractTests(unittest.TestCase):
         self.assertIn(
             'f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"', block
         )
-        self.assertIn("project_params = [requester_id, requester_id, requester_id]", block)
+        self.assertIn(' OR {_TASK_PERSONAL_LEAD_SQL}"', block)
+        self.assertIn("project_params = [requester_id, requester_id, requester_id, requester_id]", block)
         self.assertIn("(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL}) OR {project_sql}", block)
         self.assertIn('conditions.append(f"({participant_sql} OR {project_sql})")', block)
         # Без условий охвата — только суперадмин; админ идёт тем же охватом, что остальные.
@@ -594,8 +632,8 @@ class ProjectSqlContractTests(unittest.TestCase):
             r"if is_admin:\s+access = 'admin'\s+elif row\[6\] is not None:\s+access = row\[6\]\s+"
             r"elif is_lead:\s+access = 'lead'\s+else:",
         )
-        # Руководитель не в составе задачи туда не ставит.
-        self.assertIn("access in ('admin', task_projects.ACCESS_MEMBER, task_projects.ACCESS_BOARD)", source)
+        # Руководитель не в составе задачи туда не ставит; свою личную доску (IC-8) — ставит.
+        self.assertIn("access in ('admin', 'owner', task_projects.ACCESS_MEMBER,", source)
 
     def test_moving_a_task_drops_its_section_and_foreign_ids_are_refused(self):
         edit = _method_source("edit_task")
@@ -796,7 +834,9 @@ class ProjectRequiredTests(unittest.TestCase):
     def test_section_admin_needs_a_project_while_any_live_board_exists(self):
         cursor = _RowCursor((1,))
         self.assertTrue(self.db._task_creator_has_boards_tx(cursor, VIEWER, "admin"))
-        self.assertEqual(cursor.queries[0][0], "SELECT 1 FROM task_projects WHERE NOT is_archived LIMIT 1")
+        # Личная доска (IC-8) в счёт не идёт: она есть у каждого, а поручить с неё можно только себе.
+        self.assertEqual(cursor.queries[0][0],
+                         "SELECT 1 FROM task_projects WHERE NOT is_archived AND board_type <> 'personal' LIMIT 1")
         self.assertFalse(self.db._task_creator_has_boards_tx(_RowCursor(None), VIEWER, "super_admin"))
 
     def test_create_refuses_a_task_without_project_and_says_why(self):

@@ -103,7 +103,8 @@ PORT = os.environ.get('TASK_PROJECTS_TEST_PORT')
 
 DDL = '''
     CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);
-    CREATE TABLE task_projects (id INTEGER PRIMARY KEY, code VARCHAR(10) NOT NULL, name TEXT);
+    CREATE TABLE task_projects (id INTEGER PRIMARY KEY, code VARCHAR(10) NOT NULL, name TEXT,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE tasks (
         id INTEGER PRIMARY KEY, subject TEXT NOT NULL, description TEXT, assigned_to INTEGER,
         created_by INTEGER, requested_by_id INTEGER, requested_by_name TEXT,

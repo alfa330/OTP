@@ -121,8 +121,15 @@ export const sendBoardMove = async (onMoveTask, task, column) => {
 export const resolveBoardDrop = (task, toColumn, ctx) => {
   const from = columnOfTask(task);
   if (from === toColumn) return { type: 'noop' };
-  // Задача коллеги-СВ открыта только на просмотр (задача #298).
-  if (task?.viewer_is_observer) return { type: 'blocked', reason: 'Это задача коллеги — её можно только посмотреть' };
+  // Задача коллеги-СВ открыта только на просмотр (задача #298), чужая личная — тоже (IC-8).
+  if (task?.viewer_is_observer) {
+    return {
+      type: 'blocked',
+      reason: task?.project?.board_type === 'personal'
+        ? 'Это личная задача сотрудника — её можно только посмотреть'
+        : 'Это задача коллеги — её можно только посмотреть',
+    };
+  }
 
   /* Карточку уволенного суперадмин переносит в любую колонку одним шагом (владелец,
      17.11.2026): двигать её по циклу некому — в работу берёт и сдаёт исполнитель,

@@ -289,7 +289,7 @@ class TaskColleagueObserverTests(unittest.TestCase):
         self.assertIn("if (task?.viewer_is_observer) return false;", self.view)
         self.assertIn("if (task?.viewer_is_observer) return [];", self.view)
         self.assertEqual(self.view.count("|| !!task?.viewer_is_observer}"), 2)
-        self.assertIn("if (task?.viewer_is_observer) return { type: 'blocked'", self.board_columns)
+        self.assertIn("if (task?.viewer_is_observer) {\n    return {\n      type: 'blocked',", self.board_columns)
         self.assertIn("draggable={!task?.viewer_is_observer}", self.board)
         self.assertIn("onDragStart={entry.task?.viewer_is_observer ? undefined :", self.board)
         self.assertIn("{!task?.viewer_is_observer && (", self.board)

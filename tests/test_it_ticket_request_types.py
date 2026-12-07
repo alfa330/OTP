@@ -406,7 +406,12 @@ class TaskLevelStorageTests(unittest.TestCase):
                       'level_from', 'level_changed_at', 'level_note'):
             index = columns.index('sla.' + field)
             self.assertTrue(re.search(r'"%s": [^\n]*row\[%d\]' % (field, index), listing), (field, index))
-        self.assertEqual(columns[-1], 'sla.level_note', 'новые поля — в конце, прежние номера не сдвигаются')
+        # Новые поля — в конце, прежние номера не сдвигаются: за SLA с историей уровня —
+        # вид и владелец доски задачи (личная доска, IC-8).
+        self.assertEqual(columns[columns.index('sla.level_note') + 1], 'project.board_type')
+        self.assertIn('"board_type": row[{}]'.format(columns.index('project.board_type')), listing)
+        self.assertIn('"owner_user_id": row[{}]'.format(columns.index('project.owner_user_id')), listing)
+        self.assertEqual(columns[-1], 'project.owner_user_id', 'новые поля — в конце, прежние номера не сдвигаются')
 
     def test_sla_follows_every_status_path(self):
         # SLA заявки (ТЗ §4) живёт в той же транзакции, что задача: создание, смена статуса,

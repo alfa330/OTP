@@ -36,7 +36,8 @@ ITH, BE, OLD_ITH = 10, 11, 12
 
 BASE_DDL = f'''
     CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, name text NOT NULL,
-                                is_archived boolean NOT NULL DEFAULT FALSE);
+                                is_archived boolean NOT NULL DEFAULT FALSE,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        access_level text NOT NULL DEFAULT 'member',
                                        is_executor boolean NOT NULL DEFAULT FALSE,

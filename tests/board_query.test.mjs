@@ -5,8 +5,7 @@ import {
   BOARD_COLUMN_QUERY,
   boardQueryParams,
   normalizeBoardChunk,
-  scopeQueryParams,
-} from '../src/components/tasks/boardQuery.js';
+  scopeQueryParams, resolveScopeTarget } from '../src/components/tasks/boardQuery.js';
 
 const columnParams = (column, extra = {}) =>
   boardQueryParams({ scope: 'all', mode: 'board', column, limit: 20, offset: 0, ...extra });
@@ -90,4 +89,15 @@ test('размер порции — закрытый список, чужое з
   assert.equal(normalizeBoardChunk(500), 20);
   assert.equal(normalizeBoardChunk('чепуха'), 20);
   assert.equal(normalizeBoardChunk(null), 20);
+});
+
+test('«Личная доска» (IC-8) открывает свою личную доску вместо проекта и раздела из шапки', () => {
+  assert.deepEqual(resolveScopeTarget({ scope: 'personal', projectId: '7', sectionId: '3', personalBoardId: 90 }),
+    { scope: 'all', projectId: '90', sectionId: 'all' });
+  // Своей доски ещё нет (старый сервер) — как «Моя доска».
+  assert.deepEqual(resolveScopeTarget({ scope: 'personal', projectId: '7', sectionId: '3', personalBoardId: null }),
+    { scope: 'my', projectId: '7', sectionId: '3' });
+  // Остальное — как выбрано.
+  assert.deepEqual(resolveScopeTarget({ scope: 'person:5', projectId: '7', sectionId: 'personal', personalBoardId: 90 }),
+    { scope: 'person:5', projectId: '7', sectionId: 'personal' });
 });

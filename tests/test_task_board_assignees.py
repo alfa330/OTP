@@ -36,6 +36,7 @@ NAMES = [
     "TASK_MAX_ASSIGNEES",
     "TASK_MAX_ASSIGNEES_PROJECT",
     "_normalize_task_assignees",
+    "_task_personal_board_owner_tx",
     "_task_project_assignable_ids_tx",
     "_require_task_project_assignees_tx",
     "_task_projects_admin",
@@ -110,8 +111,10 @@ class _ExecutorCursor:
     participants_by_project: {доска: {участник, ...}} — в составе, но не исполнители."""
 
     def __init__(self, executors_by_project=None, task_projects_by_id=None, access=None, crews=None,
-                 archived=(), participants_by_project=None):
+                 archived=(), participants_by_project=None, personal_owners=None):
         self.executors_by_project = executors_by_project or {}
+        # Личные доски (IC-8): {доска: владелец}.
+        self.personal_owners = personal_owners or {}
         self.participants_by_project = participants_by_project or {}
         self.task_projects_by_id = task_projects_by_id or {}
         self.access = access or {}            # (project_id, user_id) -> 'member' | 'board'
@@ -123,7 +126,10 @@ class _ExecutorCursor:
     def execute(self, query, params=None):
         sql = " ".join(query.split())
         self.queries.append((sql, params))
-        if sql.startswith("SELECT pm.user_id, pm.is_executor FROM task_project_members pm"):
+        if sql.startswith("SELECT owner_user_id FROM task_projects WHERE id = %s AND board_type = 'personal'"):
+            owner = self.personal_owners.get(params[0])
+            self._rows = [(owner,)] if params[0] in self.personal_owners else []
+        elif sql.startswith("SELECT pm.user_id, pm.is_executor FROM task_project_members pm"):
             executors = self.executors_by_project.get(params[0], set())
             participants = self.participants_by_project.get(params[0], set())
             self._rows = sorted([(person_id, True) for person_id in executors]
@@ -131,11 +137,14 @@ class _ExecutorCursor:
         elif sql.startswith("SELECT project_id FROM tasks"):
             project_id = self.task_projects_by_id.get(params[0])
             self._rows = [(project_id,)] if params[0] in self.task_projects_by_id else []
-        elif sql.startswith("SELECT p.is_archived, pm.access_level FROM task_projects p"):
+        elif sql.startswith("SELECT p.is_archived, pm.access_level, p.board_type, p.owner_user_id"
+                            " FROM task_projects p"):
             user_id, project_id = params
             known = (set(self.executors_by_project) | set(self.participants_by_project)
-                     | {pid for pid in self.task_projects_by_id.values() if pid})
-            self._rows = ([(project_id in self.archived, self.access.get((project_id, user_id)))]
+                     | {pid for pid in self.task_projects_by_id.values() if pid} | set(self.personal_owners))
+            personal = project_id in self.personal_owners
+            self._rows = ([(project_id in self.archived, self.access.get((project_id, user_id)),
+                            'personal' if personal else 'project', self.personal_owners.get(project_id))]
                           if project_id in known else [])
         elif sql.startswith("SELECT user_id FROM task_assignees WHERE task_id"):
             self._rows = [(person_id,) for person_id in self.crews.get(params[0], [])]
@@ -249,7 +258,8 @@ class AssigneeRuleTests(unittest.TestCase):
         # Без людей — None («как раньше»), люди без исполнителей — пустое множество.
         self.assertIsNone(self.db._task_project_assignable_ids_tx(self.cursor, 30))
         self.assertEqual(self.db._task_project_assignable_ids_tx(self.cursor, 35), set())
-        sql, params = self.cursor.queries[0]
+        # Сначала — личная ли доска (IC-8), затем состав.
+        sql, params = next(query for query in self.cursor.queries if query[0].startswith("SELECT pm.user_id"))
         self.assertIn("COALESCE(u.status, 'working') <> 'fired'", sql)
         self.assertIn("pm.is_executor", sql)
         self.assertEqual(params, (10,))
@@ -553,7 +563,7 @@ class WiringTests(unittest.TestCase):
         self.assertIn("Конкретные люди", block)
         self.assertIn("<AllAssigneesSummary people={allPeople} />", block)
         # Без привязки строка прежняя: сегменты и «i» к ним — только у доски с исполнителями.
-        self.assertIn("{offersAll && (", block)
+        self.assertIn("{offersAll && !personalBoard && (", block)
         self.assertIn("<InfoHint side=\"left\" text={assigneeHint} />", block)
 
     def test_edit_opens_on_everyone_and_auto_board_filters_people(self):

@@ -42,7 +42,8 @@ BASE_DDL = '''
                                              user_id integer NOT NULL, status text NOT NULL DEFAULT 'pending',
                                              decided_at timestamp, decided_by integer);
     CREATE TABLE tasks (id integer PRIMARY KEY, project_id integer);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, is_archived boolean NOT NULL DEFAULT FALSE);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, is_archived boolean NOT NULL DEFAULT FALSE,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL, position integer NOT NULL,
                                  PRIMARY KEY (task_id, user_id));
     CREATE TABLE task_watchers (task_id integer NOT NULL, user_id integer NOT NULL,
@@ -66,7 +67,8 @@ BASE_DDL = '''
 
 NAMES = ['TASK_MAX_ASSIGNEES', '_task_project_assignable_ids_tx', '_require_task_project_assignees_tx',
          '_replace_task_project_members_tx', '_task_projects_admin', '_require_task_project_tx',
-         '_task_assignee_ids_tx', 'get_task_extra_assignable_ids', '_task_section_people_ids_tx']
+         '_task_assignee_ids_tx', 'get_task_extra_assignable_ids', '_task_section_people_ids_tx',
+         '_task_personal_board_owner_tx']
 
 
 def _build_database():

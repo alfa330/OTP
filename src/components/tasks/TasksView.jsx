@@ -85,7 +85,9 @@ import { stripTechnicalQueryParams } from '../../utils/urlHygiene';
 import { buildShortTaskLink } from '../../utils/taskLink';
 import {
   TASK_PROJECT_ALL,
+  TASK_PROJECT_NONE,
   TASK_SECTION_ALL,
+  TASK_SECTION_PERSONAL,
   allBoardAssigneeIds,
   assigneesAfterProjectChange,
   boardAssignees,
@@ -98,6 +100,8 @@ import {
   hasBoardPeople,
   hasProjectBoards,
   isAllBoardAssigneesSelection,
+  isPersonalBoard,
+  isPersonalSectionView,
   keepAssigneesForProject,
   mergeSelectedProject,
   normalizeSectionValue,
@@ -106,6 +110,7 @@ import {
   projectLabel,
   projectQueryParams,
   projectStorageKey,
+  requiresProjectChoice,
   resolveComposerProject,
   resolveInitialProject,
   resolveSectionFilter,
@@ -250,6 +255,22 @@ styleTag.textContent = `
   .tv-section-select { width: 220px; }
   .tv-project-select, .tv-project-select *, .tv-section-select, .tv-section-select * {
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif;
+  }
+  /* «Проектная | Личные» (IC-8) — сегменты в высоту кнопок проекта и раздела. */
+  .tv-board-view { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+  .tv-board-view-seg {
+    display: inline-flex; padding: 3px; border-radius: 12px; background: var(--ios-fill, rgba(118, 118, 128, 0.12));
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  }
+  .tv-board-view-seg > button {
+    border: 0; background: transparent; border-radius: 9px; padding: 0 14px; min-height: 32px;
+    font-size: 13px; font-weight: 600; color: var(--ink-2, #475569); cursor: pointer; white-space: nowrap;
+    transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .tv-board-view-seg > button:hover:not(.is-active) { color: var(--ink, #0f172a); }
+  .tv-board-view-seg > button.is-active {
+    background: #fff; color: var(--ink, #0f172a);
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.12), 0 3px 1px rgba(0, 0, 0, 0.04);
   }
   /* Ключ задачи проекта (HR-125): имя задачи, а не её состояние — серым, без рамки. */
   .tv-task-key {
@@ -6490,9 +6511,17 @@ const TaskComposerForm = ({
     const list = creatableProjects(projects);
     const current = findProject(projects, values.projectId);
     if (current && !list.some((project) => String(project.id) === String(current.id))) list.push(current);
-    return list.map((project) => ({ value: String(project.id), label: projectLabel(project) }));
+    const options = list.map((project) => ({ value: String(project.id), label: projectLabel(project) }));
+    /* Кому, кроме личной доски, ставить задачи не на что, проект не обязателен:
+       «Без проекта» — вариантом списка, к нему можно вернуться (IC-8). */
+    return options.length && !requiresProjectChoice(projects)
+      ? [{ value: '', label: 'Без проекта' }, ...options]
+      : options;
   }, [projects, values.projectId]);
   const selectedProject = findProject(projects, values.projectId);
+  /* Личная доска (IC-8): исполнитель — только её владелец, выбора людей нет. */
+  const personalBoard = isPersonalBoard(selectedProject);
+  const personalOwnerId = personalBoard ? String(selectedProject?.owner_user_id || '') : '';
   /* Наблюдатель (владелец 01.12.2026) — любой, у кого открыт раздел «Задачи»:
      видит задачу, даже если его нет в составе доски. Исполнители задачи и сам
      постановщик видят её по своей роли — их в списке нет. */
@@ -6658,6 +6687,15 @@ const TaskComposerForm = ({
   }, [values.assignAll, selectedProject, offersAll, everyoneIds, canAssignSelf, isSelfAssigned,
     assigneeIds, isProduction, marketingIds, me, onChange]);
 
+  /* Личная доска (IC-8): исполнитель — её владелец, и только он; «Все» не бывает.
+     Ушли с личной доски — остаётся владелец, если он исполнитель и новой доски. */
+  useEffect(() => {
+    if (!personalBoard || !personalOwnerId) return;
+    if (values.assignAll || assigneeIds.length !== 1 || String(assigneeIds[0]) !== personalOwnerId) {
+      onChange({ assigneeIds: [personalOwnerId], assignAll: false });
+    }
+  }, [personalBoard, personalOwnerId, assigneeIds, values.assignAll, onChange]);
+
   /* Кого выбирали поштучно до «Все»: вернулись к «Конкретным людям» — они на
      месте, а не пустое поле. */
   const manualPicksRef = useRef([]);
@@ -6788,14 +6826,26 @@ const TaskComposerForm = ({
 
       {/* Исполнители. У доски с людьми — только её исполнители (26.11.2026): всем
           разом («Все») или поштучно. Без привязки строка прежняя. */}
-      <div className={`tv-composer-assignee${offersAll ? ' has-scope' : ''}`}>
-        <label htmlFor={isAll ? undefined : assigneeSelectId}>
-          {isAll || assigneeIds.length > 1 ? 'Исполнители' : 'Исполнитель'}
+      <div className={`tv-composer-assignee${offersAll && !personalBoard ? ' has-scope' : ''}`}>
+        <label htmlFor={isAll || personalBoard ? undefined : assigneeSelectId}>
+          {!personalBoard && (isAll || assigneeIds.length > 1) ? 'Исполнители' : 'Исполнитель'}
         </label>
         <div className="tv-composer-assignee-body">
+          {/* Личная доска (IC-8): исполнитель — её владелец, выбирать некого. */}
+          {personalBoard && (
+            <div className="tv-composer-assignee-line">
+              <AllAssigneesSummary
+                people={[{ id: personalOwnerId, name: selectedProject?.owner_name || 'Владелец доски' }]}
+              />
+              <InfoHint
+                side="left"
+                text="На личной доске исполнитель — только её владелец. Чтобы поручить задачу другому, выберите другую доску."
+              />
+            </div>
+          )}
           {/* «i» — у выбора, а не у подписи: подпись шире не становится, и поле
               стоит в одной колонке с «Проектом» и «Разделом». */}
-          {offersAll && (
+          {offersAll && !personalBoard && (
             <div className="tv-composer-assignee-scope">
               <div className="tv-composer-segmented" role="group" aria-label="Кому поручить задачу">
                 <button
@@ -6821,6 +6871,7 @@ const TaskComposerForm = ({
               <InfoHint side="left" text={assigneeHint} />
             </div>
           )}
+          {!personalBoard && (
           <div className="tv-composer-assignee-line">
             {isAll ? (
               <AllAssigneesSummary people={allPeople} />
@@ -6872,6 +6923,7 @@ const TaskComposerForm = ({
               </button>
             )}
           </div>
+          )}
         </div>
       </div>
     </>
@@ -7641,9 +7693,10 @@ const TaskClarificationsBlock = ({
   const requestedById = Number(task?.requested_by?.id || 0);
   const isAssignee = assigneeIdSet.has(currentUserId);
   // Те же права, что проверяет API: дополняет и отвечает сторона постановки.
-  const isOwnerSide = currentUserId === creatorId
+  // Тот, кто задачу только смотрит (и чужую личную, IC-8), уточнений не пишет.
+  const isOwnerSide = !task?.viewer_is_observer && (currentUserId === creatorId
     || (requestedById > 0 && currentUserId === requestedById)
-    || isAdminLikeRole(currentUserRole);
+    || isAdminLikeRole(currentUserRole));
   const answerAuthorityId = requestedById || creatorId;
   const openRequest = task?.info_request || null;
   const canAddNote = typeof onSubmitMessage === 'function' && isOwnerSide;
@@ -7856,13 +7909,16 @@ const TaskDrawer = React.memo(({
   const creatorId       = Number(task?.creator?.id || 0);
   const reports         = Array.isArray(task.reports) ? task.reports : [];
   const priorityScore   = priorityScoreOf(task);
-  const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin';
+  // Чужую личную задачу (IC-8) суперадмин только смотрит — балл ей не ставят.
+  const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin'
+    && !task?.viewer_is_observer;
   // Задача, поставленная самому себе без указания источника, — своя инициатива.
   const originLabel     = (creatorId && assigneeIdSet.has(creatorId) && !task?.requested_by)
     ? 'Своя инициатива'
     : 'Постановщик';
   // Отчёт пишут участники задачи — та же проверка, что и на API.
-  const canWriteReport  = typeof onSubmitReport === 'function' && (
+  // Чужую личную задачу (IC-8) админы и суперадмин только смотрят — отчётов в неё не пишут.
+  const canWriteReport  = typeof onSubmitReport === 'function' && !task?.viewer_is_observer && (
     assigneeIdSet.has(currentUserId) || creatorId === currentUserId || isAdminLikeRole(currentUserRole)
   );
   // Лист «⋯» с действиями над задачей — только на телефоне.
@@ -8153,7 +8209,15 @@ const TaskDrawer = React.memo(({
 
           <div className="tv-info-grid">
             {task?.project?.name && (
-              <div className="tv-info-item"><label>Проект</label><span>{task.project.name}</span></div>
+              <div className="tv-info-item">
+                <label>Проект</label>
+                {/* Личная доска (IC-8): своя — словами, чужая — с именем владельца. */}
+                <span>
+                  {isPersonalBoard(task.project) && Number(task.project.owner_user_id) === Number(currentUserId)
+                    ? 'Личная доска'
+                    : task.project.name}
+                </span>
+              </div>
             )}
             {task?.section?.name && (
               <div className="tv-info-item"><label>Раздел</label><span>{task.section.name}</span></div>
@@ -10293,12 +10357,19 @@ const TasksView = ({
     () => buildSectionOptions(currentProject, effectiveSectionFilter),
     [currentProject, effectiveSectionFilter]
   );
-  const showSectionSwitcher = sectionsOf(currentProject).length > 0;
+  /* «Личные доски» людей открытого проекта (IC-8, владелец 07.12.2026): тот же фильтр,
+     что разделы, но разделов у личных задач нет — их переключатель прячется. */
+  const isPeoplePersonalView = isPersonalSectionView(effectiveSectionFilter);
+  const showSectionSwitcher = sectionsOf(currentProject).length > 0 && !isPeoplePersonalView;
+  const showPersonalViewSwitch = Boolean(currentProject?.can_view_personal);
 
   const changeProjectFilter = useCallback((next) => {
     const value = String(next || TASK_PROJECT_ALL);
     setProjectFilter((prev) => (prev === value ? prev : value));
-    setSectionFilter(TASK_SECTION_ALL);
+    /* Смотрели «Личные доски» — с другим проектом остаёмся в них (если у него они есть,
+       иначе фильтр сам вернётся на доску); раздел — свой у каждой доски, он сбрасывается. */
+    setSectionFilter((prev) => (prev === TASK_SECTION_PERSONAL && value !== TASK_PROJECT_ALL
+      && value !== TASK_PROJECT_NONE ? prev : TASK_SECTION_ALL));
     setAllTasksPage(1);
     writeStoredValue(projectStorageKey(user?.id), value);
   }, [user?.id]);
@@ -10313,10 +10384,12 @@ const TasksView = ({
      бэк-офиса, хотя переключатель ему её не выбирает: там сужение прятало бы
      чужие поручения, а здесь это просто подсказка, куда поставить. */
   const composerDefaultProject = useMemo(() => resolveComposerProject(projects, {
-    boardValue: projectFilter,
+    // Открыта «Личная доска» (IC-8) — новая задача встанет на неё.
+    boardValue: boardScope === 'personal' && projectsMeta.personalBoardId
+      ? String(projectsMeta.personalBoardId) : projectFilter,
     lastUsed: readStoredValue(composerProjectStorageKey(user?.id)),
     defaultProjectId: projectsMeta.departmentProjectId,
-  }), [projects, projectFilter, projectsMeta.departmentProjectId, user?.id]);
+  }), [projects, projectFilter, boardScope, projectsMeta.personalBoardId, projectsMeta.departmentProjectId, user?.id]);
   // Открыт раздел этой же доски — новая задача встанет в него.
   const composerDefaultSection = (
     composerDefaultProject && composerDefaultProject === String(projectFilter ?? '')
@@ -10395,6 +10468,8 @@ const TasksView = ({
         departmentProjectId: res?.data?.department_project_id ?? null,
         candidates: Array.isArray(res?.data?.candidates) ? res.data.candidates : [],
         joinable: Array.isArray(res?.data?.joinable) ? res.data.joinable : [],
+        // Своя личная доска (IC-8) — пункт «Личная доска» в выборе над доской.
+        personalBoardId: res?.data?.personal_board_id ?? null,
       };
     } catch (e) {
       list = [];
@@ -11027,18 +11102,19 @@ const TasksView = ({
       : []
   ), [recipients, projects]);
   /* Проект обязателен, когда выбирать есть из чего: задача без доски у
-     человека с досками — это задача, которую никто из отдела не увидит. */
-  const composerProjects = useMemo(() => creatableProjects(projects), [projects]);
+     человека с досками — это задача, которую никто из отдела не увидит. Личная
+     доска (IC-8) сама проект обязательным не делает — нужна доска, кроме неё. */
+  const composerNeedsProject = useMemo(() => requiresProjectChoice(projects), [projects]);
   /* Заявка в IT (владелец 27.11.2026): доска IT Helpdesk в форме — это заявка.
      Своих пунктов «чего не хватает» у неё два: описание и обязательные поля,
      подобранные ИИ; срок, тип и бриф у заявки не задаются. */
   const createIsHelpdesk = isHelpdeskProject(findProject(projects, form.projectId));
   const createBaseIssues = useMemo(() => (createIsHelpdesk ? ticketIssues(form.ticket, filesFromList(selectedFiles)) : [
-    ...(composerProjects.length && !form.projectId
+    ...(composerNeedsProject && !form.projectId
       ? [{ key: 'project', text: 'Выберите проект — задача попадёт на его доску' }]
       : []),
     ...formIssues(form),
-  ]), [createIsHelpdesk, composerProjects, formIssues, form, selectedFiles]);
+  ]), [createIsHelpdesk, composerNeedsProject, formIssues, form, selectedFiles]);
   const editBaseIssues = useMemo(() => formIssues(editForm, editModal), [formIssues, editForm, editModal]);
   /* Срок в прошлом сверяется с часами на каждой отрисовке и ещё раз при
      сохранении, а не запоминается вместе с формой: форму со сроком «сегодня,
@@ -11996,6 +12072,33 @@ const TasksView = ({
               footerAction={projectFooterAction}
             />
           )}
+          {/* «Личные доски» людей проекта (IC-8): у руководителей по иерархии и суперадмина. */}
+          {showPersonalViewSwitch && (
+            <div className="tv-board-view">
+              <div className="tv-board-view-seg" role="group" aria-label="Задачи проекта или личные доски его людей">
+                <button
+                  type="button"
+                  className={isPeoplePersonalView ? '' : 'is-active'}
+                  aria-pressed={!isPeoplePersonalView}
+                  onClick={() => changeSectionFilter(TASK_SECTION_ALL)}
+                >
+                  Проектная
+                </button>
+                <button
+                  type="button"
+                  className={isPeoplePersonalView ? 'is-active' : ''}
+                  aria-pressed={isPeoplePersonalView}
+                  onClick={() => changeSectionFilter(TASK_SECTION_PERSONAL)}
+                >
+                  Личные
+                </button>
+              </div>
+              <InfoHint
+                side="left"
+                text="«Проектная» — задачи проекта. «Личные» — личные задачи людей проекта: его состава и руководителя доски. Видны только тем, кто выше по иерархии: главе отдела, «Руководителю» из карточки сотрудника и суперадмину. Чужие личные задачи можно только смотреть."
+              />
+            </div>
+          )}
           {/* Разделы открытой доски — только у досок, где они заведены. */}
           {showSectionSwitcher && (
             <CustomSelect
@@ -12167,6 +12270,9 @@ const TasksView = ({
             people={boardPeople}
             initialScope={boardScope}
             onScopeChange={setBoardScope}
+            peopleBoardsView={isPeoplePersonalView}
+            personalBoardId={projectsMeta.personalBoardId}
+            personalPeople={isPeoplePersonalView ? (currentProject?.personal_people || []) : []}
             projectId={projectFilter}
             sectionId={effectiveSectionFilter}
             loadTasks={loadBoardTasks}

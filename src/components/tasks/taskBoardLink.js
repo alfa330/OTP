@@ -44,10 +44,14 @@ export const linksToTask = (searchParams) => TASK_LINK_PARAMS.some((name) => Boo
 
 export const BOARD_SCOPE_MY = 'my';
 export const BOARD_SCOPE_ALL = 'all';
+/* «Личная доска» в выборе над доской (задача IC-8; владелец 07.12.2026: «по фильтрам пусть
+   остаётся как сейчас, но просто добавить личная доска»): своя личная доска — вместо
+   выбранного проекта и раздела (boardQuery.js, resolveScopeTarget). */
+export const BOARD_SCOPE_PERSONAL = 'personal';
 /** С чего открывается доска, когда в ссылке выбора нет: у суперадмина — «Все доски»,
     у остальных — «Моя доска» (владелец 01.12.2026). */
 export const defaultBoardScope = (isSuperAdmin = false) => (isSuperAdmin ? BOARD_SCOPE_ALL : BOARD_SCOPE_MY);
-const SHARED_SCOPES = new Set([BOARD_SCOPE_MY, 'assigned', BOARD_SCOPE_ALL]);
+const SHARED_SCOPES = new Set([BOARD_SCOPE_MY, 'assigned', BOARD_SCOPE_ALL, BOARD_SCOPE_PERSONAL]);
 const PERSON_PREFIX = 'person:';
 
 /**
@@ -73,7 +77,7 @@ export const readTasksLink = (search) => {
 };
 
 /**
- * Доска из ссылки → выбор доски: 'my' | 'assigned' | 'all' | 'person:N'.
+ * Доска из ссылки → выбор доски: 'my' | 'assigned' | 'all' | 'personal' | 'person:N'.
  * Без метки (и с непонятной) — умолчание по роли (defaultBoardScope). Номер
  * сотрудника — только тому, кто вправе выбирать чужие доски; ссылка на собственную
  * доску (тот же номер) — это «Моя доска», и её же откроет чужой номер тому, кто

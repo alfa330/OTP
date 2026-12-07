@@ -38,7 +38,7 @@ BASE_DDL = '''
         id INTEGER PRIMARY KEY,
         code VARCHAR(10) NOT NULL UNIQUE,
         next_number INTEGER NOT NULL DEFAULT 1 CHECK (next_number >= 1)
-    );
+    , board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE tasks (
         id INTEGER PRIMARY KEY,
         status TEXT NOT NULL DEFAULT 'assigned',

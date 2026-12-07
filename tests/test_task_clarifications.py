@@ -139,6 +139,7 @@ def _build_database():
         "_serialize_task_message",
         "_task_visible_for_requester",
         "_task_actor_tx",
+        "_task_personal_bystander_tx",
         "_task_assignee_tuples",
         "_task_assignee_scope_tx",
         "TASK_MESSAGE_KINDS",

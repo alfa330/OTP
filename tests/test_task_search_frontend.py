@@ -45,7 +45,8 @@ class BoardScopeTests(unittest.TestCase):
     def test_widen_lifts_board_project_and_section(self):
         self.assertIn('onWidenSearch={() => changeProjectFilter(TASK_PROJECT_ALL)}', VIEW)
         widen = WORKSPACE[WORKSPACE.index('const widenSearch = useCallback('):]
-        self.assertIn("if (scope !== 'all') changeScope('all');", widen[:300])
+        # Снимается и «Личная доска» (IC-8): сравниваем выбор человека, а не открытую доску.
+        self.assertIn("if (pickedScope !== 'all') changeScope('all');", widen[:300])
         self.assertIn('onWidenSearch();', widen[:300])
         self.assertEqual(BOARD.count('Искать везде'), 3)  # пустая выдача, частичная и комментарий
 

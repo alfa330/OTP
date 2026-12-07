@@ -62,7 +62,8 @@ class SelectionRuleTests(unittest.TestCase):
 
 SCHEMA_DDL = '''
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE tasks (
         id integer PRIMARY KEY, subject text, status text NOT NULL, priority text DEFAULT 'normal',
         is_backlog boolean NOT NULL DEFAULT FALSE, backlog_rank double precision,

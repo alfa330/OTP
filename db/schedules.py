@@ -3626,7 +3626,11 @@ class SchedulesMixin:
 
     @staticmethod
     def _normalize_task_section_filter(value):
-        """'' / None / 'all' → без фильтра, 'none' → задачи без раздела, иначе id."""
+        """'' / None / 'all' → без фильтра, 'none' → задачи без раздела, иначе id.
+
+        'personal' — не раздел, а «Личные доски» людей выбранного проекта (IC-8,
+        владелец 07.12.2026): тот же фильтр под доской проекта, что и разделы.
+        """
         if value is None:
             return None
         raw = str(value).strip().lower()
@@ -3634,6 +3638,8 @@ class SchedulesMixin:
             return None
         if raw in ('none', 'null'):
             return 'none'
+        if raw == 'personal':
+            return 'personal'
         try:
             section_id = int(raw)
         except Exception:

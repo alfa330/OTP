@@ -9,6 +9,7 @@
 // Расширение в пути обязательно: этот модуль гоняется тестами через node --test,
 // а там ESM не достраивает '.js' сам, в отличие от сборки Vite.
 import { projectQueryParams, sectionQueryParams } from './taskProjects.js';
+import { BOARD_SCOPE_PERSONAL } from './taskBoardLink.js';
 
 /** Колонка доски = свой срез статусов. Порядок ключей совпадает с BOARD_COLUMNS. */
 export const BOARD_COLUMN_QUERY = {
@@ -50,6 +51,17 @@ export const scopeQueryParams = (scope, projectId = null, sectionId = null) => {
     };
   }
   return params;
+};
+
+/**
+ * Что на самом деле открыть: «Личная доска» в выборе над доской (IC-8) — это своя
+ * личная доска вместо выбранного проекта и раздела, все её задачи. Своей доски ещё нет
+ * (старый сервер её не прислал) — как «Моя доска».
+ */
+export const resolveScopeTarget = ({ scope, projectId = null, sectionId = null, personalBoardId = null }) => {
+  if (scope !== BOARD_SCOPE_PERSONAL) return { scope, projectId, sectionId };
+  if (!personalBoardId) return { scope: 'my', projectId, sectionId };
+  return { scope: 'all', projectId: String(personalBoardId), sectionId: 'all' };
 };
 
 export const boardQueryParams = ({

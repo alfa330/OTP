@@ -257,7 +257,13 @@ class WorkspaceFrontendTests(unittest.TestCase):
     def test_admin_can_open_a_named_employee_board(self):
         self.assertIn("import CustomSelect from '../ui/CustomSelect';", self.src)
         self.assertIn("people = [],", self.src)
-        self.assertIn("{isAdmin ? (", self.src)
+        self.assertIn(") : isAdmin ? (", self.src)
+        # «Личная доска» (IC-8) — пунктом того же выбора, у всех, у кого она есть.
+        self.assertIn("...(personalBoardId ? [{ value: 'personal', label: 'Личная доска' }] : []),", self.src)
+        # В «Личных досках» проекта выбор свой: «Все» и сотрудники проекта (07.12.2026).
+        self.assertIn('ariaLabel="Чьи личные задачи"', self.src)
+        self.assertIn("{ value: 'all', label: 'Все' },", self.src)
+        self.assertNotIn("label: 'Я'", self.src)
         self.assertIn("value: `person:${person.id}`", self.src)
         # Выборку доски делает сервер, клиент её не фильтрует.
         self.assertIn("person_scope: 'any',", _read(BOARD_QUERY_PATH))
@@ -623,7 +629,7 @@ class TaskComposerTests(unittest.TestCase):
         self.assertIn('className="tv-composer-title"', block)
         self.assertIn('className="tv-composer-description"', block)
         # У доски со своими исполнителями (24.11.2026) у строки есть ещё и has-scope.
-        self.assertIn("className={`tv-composer-assignee${offersAll ? ' has-scope' : ''}`}", block)
+        self.assertIn("className={`tv-composer-assignee${offersAll && !personalBoard ? ' has-scope' : ''}`}", block)
         for gated in ("isOpen('priority')", "isOpen('tag')", "isOpen('deadline')",
                       "isOpen('estimate')", "isOpen('origin')", "isOpen('checklist')",
                       "isOpen('recurrence')"):
@@ -1463,7 +1469,8 @@ class BoardPaginationTests(unittest.TestCase):
         src = _read(WORKSPACE_PATH)
         # Повторный клик по уже выбранному значению обнулял колонки, а ключ
         # перезагрузки не менялся — доска оставалась в вечном скелетоне.
-        self.assertIn("if (next === scope) return;", src)
+        # Сравнивается выбор человека: «Личная доска» (IC-8) открывает другую доску, чем выбрана.
+        self.assertIn("if (next === pickedScope) return;", src)
         self.assertIn("if (next === boardSort) return;", src)
         self.assertIn("if (normalized === chunkSize) return;", src)
         # Любой сброс всё равно обязан привести к загрузке.
@@ -2337,7 +2344,8 @@ class PriorityScoreTests(unittest.TestCase):
     def test_only_super_admin_sees_controls(self):
         self.assertIn("canScore={normalizeRole(currentUserRole) === 'super_admin'}", self.view)
         self.assertIn(
-            "const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin';",
+            "const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin'\n"
+            "    && !task?.viewer_is_observer;",
             self.view,
         )
         self.assertIn("onSetPriorityScore={setTaskPriorityScore}", self.view)
@@ -2431,8 +2439,9 @@ class PriorityScoreTests(unittest.TestCase):
         self.assertIn("return Array.isArray(res?.data?.items) ? res.data.items : [];", self.view)
 
     def test_new_column_cards_carry_score_for_super_admins(self):
+        # Чужую личную задачу (IC-8) суперадмин только смотрит — балла на ней нет.
         self.assertIn(
-            "{canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && (",
+            "{canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer && (",
             self.board,
         )
         self.assertIn('titleSuffix=" — задача уйдёт в бэклог"', self.board)

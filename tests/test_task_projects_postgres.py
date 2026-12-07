@@ -50,7 +50,8 @@ BASE_DDL = '''
                         requested_by_id integer, project_id integer, project_number integer,
                         section_id integer);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL);
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        access_level text NOT NULL, added_by integer,
                                        is_executor boolean NOT NULL DEFAULT FALSE,
@@ -101,7 +102,8 @@ def _build_database():
     namespace = {'Optional': Optional, 'List': List, 'task_projects': task_projects}
     wanted = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
               'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_ROLES', 'TASK_PERSONAL_SCOPE_ROLES',
-              'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL'}
+              'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
+              '_TASK_PERSONAL_LEAD_SQL'}
     for node in module.body:
         names = ([node.name] if isinstance(node, ast.FunctionDef)
                  else [t.id for t in getattr(node, 'targets', []) if isinstance(t, ast.Name)])

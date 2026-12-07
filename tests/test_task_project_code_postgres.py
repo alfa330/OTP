@@ -44,7 +44,7 @@ BASE_DDL = '''
         is_archived BOOLEAN NOT NULL DEFAULT FALSE,
         created_by INTEGER,
         updated_at TIMESTAMP NOT NULL DEFAULT now()
-    );
+    , board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE tasks (id INTEGER PRIMARY KEY, subject TEXT,
                         project_id INTEGER REFERENCES task_projects(id), project_number INTEGER);
     CREATE TABLE task_key_aliases (

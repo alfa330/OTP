@@ -59,7 +59,8 @@ BASE_DDL = f'''
                                  position integer NOT NULL DEFAULT 0);
     -- Доски без отдела: руководителя доски (главу её отдела) здесь не проверяем —
     -- это tests/test_task_projects_postgres.py.
-    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer);
+    CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, department_id integer,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        access_level text NOT NULL, added_by integer,
                                        is_executor boolean NOT NULL DEFAULT FALSE,
@@ -133,6 +134,7 @@ MODULE_NAMES = {
     'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
     'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_ROLES', 'TASK_PERSONAL_SCOPE_ROLES',
     'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
+    '_TASK_PERSONAL_LEAD_SQL',
 }
 
 

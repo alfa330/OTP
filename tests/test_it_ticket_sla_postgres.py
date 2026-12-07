@@ -45,7 +45,8 @@ BASE_DDL = f'''
                         reminder_sent_at timestamp);
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL);
     CREATE TABLE task_projects (id integer PRIMARY KEY, code text NOT NULL, is_archived boolean NOT NULL DEFAULT FALSE,
-                                department_id integer);
+                                department_id integer,
+                                board_type text NOT NULL DEFAULT 'project', owner_user_id integer);
     CREATE TABLE task_project_members (project_id integer NOT NULL, user_id integer NOT NULL,
                                        is_executor boolean NOT NULL DEFAULT FALSE);
     CREATE TABLE departments (id integer PRIMARY KEY, code text, is_active boolean NOT NULL DEFAULT TRUE,

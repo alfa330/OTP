@@ -3848,6 +3848,23 @@ class SchemaMixin:
                     updated_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
                 );
             """)
+            # Личная доска (задача IC-8, ТЗ §05): своя у каждого, заводится при первом
+            # входе в раздел (Database._ensure_personal_board_tx), задачи на ней — только
+            # самому владельцу (task_projects.py). Вид доски — CHECK тем же списком, что
+            # task_projects.BOARD_TYPES. Владелец — без внешнего ключа: ссылка на users
+            # взяла бы на живой базе блокировку всей таблицы пользователей; уволенных не
+            # удаляют, а запись без владельца доска переживёт.
+            cursor.execute("""
+                ALTER TABLE task_projects
+                ADD COLUMN IF NOT EXISTS board_type VARCHAR(16) NOT NULL DEFAULT 'project'
+                    CHECK (board_type IN ('project', 'personal'));
+            """)
+            cursor.execute("ALTER TABLE task_projects ADD COLUMN IF NOT EXISTS owner_user_id INTEGER;")
+            # Одна личная доска на человека — и поиск своей по владельцу на каждом входе.
+            cursor.execute("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_task_projects_personal_owner
+                ON task_projects(owner_user_id) WHERE board_type = 'personal';
+            """)
             # Состав доски, уровень видимости: member — видит все задачи доски;
             # board — «видит только свои»: ставит задачи в проект, а видит свои и
             # те, где он наблюдатель. Права на действия ни один уровень не даёт.

@@ -979,6 +979,40 @@ _TASK_PROJECT_LEAD_SQL = (
     " WHERE p.id = t.project_id AND " + task_projects.PROJECT_LEAD_SQL + " = %s)"
 )
 
+# «t — задача с личной доски подчинённого смотрящего» (IC-8, ТЗ §05–§06: руководитель
+# видит личные доски подчинённых). Руководитель в здешнем формате — тот же, что в
+# правиле маркетинга (_TASK_MANAGER_PRIVATE_SQL): глава отдела владельца доски (отдел
+# активен) и «Руководитель» из его карточки (users.supervisor_id). Свою доску смотрящий
+# видит и так — участником. Только чтение, как у руководителя доски: действовать решают
+# участие в задаче и роль (_task_actor_tx). Один плейсхолдер — id смотрящего.
+_TASK_PERSONAL_LEAD_SQL = (
+    "EXISTS (SELECT 1 FROM task_projects task_pb"
+    " JOIN users task_pb_owner ON task_pb_owner.id = task_pb.owner_user_id"
+    " JOIN users task_pb_viewer ON task_pb_viewer.id = %s"
+    " LEFT JOIN departments task_pb_dept ON task_pb_dept.id = task_pb_owner.department_id"
+    " WHERE task_pb.id = t.project_id AND task_pb.board_type = 'personal'"
+    " AND task_pb_owner.id <> task_pb_viewer.id"
+    " AND ((task_pb_dept.is_active AND task_pb_dept.head_user_id = task_pb_viewer.id)"
+    " OR task_pb_owner.supervisor_id = task_pb_viewer.id))"
+)
+
+# «t — задача с личной доски человека выбранного проекта»: фильтр «Личные доски» под
+# доской проекта (владелец 07.12.2026: «суперадмин выбирает проект и хочет по данному
+# проекту увидеть фильтр личные доски»). Люди проекта — его состав (исполнители и
+# участники, кроме уволенных) и руководитель доски. Кому из них чья доска видна, решает
+# охват (руководители по иерархии и суперадмин) — фрагмент только сужает до проекта.
+# Плейсхолдеры: id проекта дважды; задача — t.
+_TASK_PROJECT_PEOPLE_PERSONAL_SQL = (
+    "EXISTS (SELECT 1 FROM task_projects task_ppb"
+    " WHERE task_ppb.id = t.project_id AND task_ppb.board_type = 'personal'"
+    " AND (EXISTS (SELECT 1 FROM task_project_members task_ppm"
+    " JOIN users task_ppu ON task_ppu.id = task_ppm.user_id"
+    " WHERE task_ppm.project_id = %s AND task_ppm.user_id = task_ppb.owner_user_id"
+    " AND COALESCE(task_ppu.status, 'working') <> 'fired')"
+    " OR task_ppb.owner_user_id = (SELECT " + task_projects.PROJECT_LEAD_SQL
+    + " FROM task_projects p WHERE p.id = %s)))"
+)
+
 # Типы задачи («Тип» в форме). Один список на CHECK, создание, правку и фильтр
 # списка: до «Продакшна» он был переписан литералом в четырёх местах, и новый
 # тип пришлось бы не забыть ни в одном. Продакшн — задача #354, бриф к нему
