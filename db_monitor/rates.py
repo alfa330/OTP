@@ -78,6 +78,19 @@ def statement_deltas(prev, cur, prev_at, reset_changed=False):
     return out
 
 
+def covered_seconds(prev_at, cur_at, prev_reset, cur_reset):
+    """Сколько секунд интервала описывают приросты запросов.
+
+    Обычно — весь интервал. Если между снимками сбросили всю статистику (stats_reset сменился и попал в
+    интервал), приросты — только вызовы после сброса, и делить их на всю минуту значило бы нарисовать провал
+    нагрузки там, где его не было (стенд 07.12.2026: сброс в 13:46:41 — 1087 вызовов за 20 с, а на минуту
+    вышло бы 18 в секунду вместо 54). Тогда — секунды от сброса до снимка."""
+    seconds = (cur_at - prev_at).total_seconds()
+    if cur_reset is not None and cur_reset != prev_reset and prev_at < cur_reset <= cur_at:
+        return min(seconds, max(1.0, (cur_at - cur_reset).total_seconds()))
+    return seconds
+
+
 def totals(deltas):
     """Сумма приростов по всем записям — запросы базы за интервал."""
     acc = [0] * WIDTH
@@ -144,6 +157,10 @@ _COMMENT_LINE = re.compile(r'--[^\n]*')
 _COMMENT_BLOCK = re.compile(r'/\*.*?\*/', re.S)
 _TABLE = re.compile(r'\b(?:from|join|update|into)\s+(?:only\s+)?("?[a-z_][a-z0-9_$]*"?(?:\s*\.\s*"?[a-z_][a-z0-9_$]*"?)?)',
                     re.I)
+# Имена CTE (WITH variants AS (…), q AS (…)) — не таблицы: «variants · q · wiki_ai_chunks» в подписи вместо
+# «wiki_ai_chunks» (стенд 07.12.2026).
+_CTE = re.compile(r'(?:\bwith\s+(?:recursive\s+)?|,\s*)("?[a-z_][a-z0-9_$]*"?)\s*(?:\([^()]*\)\s*)?as\s+'
+                  r'(?:not\s+)?(?:materialized\s+)?\(', re.I)
 _NOT_TABLES = {'select', 'lateral', 'unnest', 'generate_series', 'jsonb_array_elements', 'jsonb_each',
                'json_array_elements', 'jsonb_to_recordset', 'json_to_recordset', 'values', 'with', 'set'}
 
@@ -164,10 +181,13 @@ def tables_in_query(text, limit=3):
     if not text:
         return []
     found = []
-    for match in _TABLE.finditer(_COMMENT_BLOCK.sub(' ', _COMMENT_LINE.sub(' ', text))):
+    clean = _COMMENT_BLOCK.sub(' ', _COMMENT_LINE.sub(' ', text))
+    ctes = {match.group(1).replace('"', '').lower() for match in _CTE.finditer(clean)}
+    for match in _TABLE.finditer(clean):
         name = match.group(1).replace('"', '').replace(' ', '')
         bare = name.split('.')[-1].lower()
-        if bare in _NOT_TABLES or bare.startswith('pg_') or name.lower().startswith(('pg_catalog.', 'information_schema.')):
+        if (bare in _NOT_TABLES or bare in ctes or bare.startswith('pg_')
+                or name.lower().startswith(('pg_catalog.', 'information_schema.'))):
             continue
         if bare not in found:
             found.append(bare)

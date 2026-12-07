@@ -76,6 +76,17 @@ def test_without_stats_since_reset_is_taken_from_statements_info():
     assert rates.statement_deltas(prev, {KEY_C: stat(2, 0.25)}, T0) == {}, 'новая запись без сброса — без базы'
 
 
+def test_minute_with_full_reset_is_measured_from_the_reset():
+    prev_reset = T0 - timedelta(hours=4)
+    reset = T0 + timedelta(seconds=40)
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=60), prev_reset, reset) == 20.0
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=60), prev_reset, prev_reset) == 60.0
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=60), None, None) == 60.0
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=60), prev_reset, T0 + timedelta(seconds=60)) == 1.0
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=0.4), prev_reset, T0 + timedelta(seconds=0.3)) == 0.4
+    assert rates.covered_seconds(T0, T0 + timedelta(seconds=60), prev_reset, T0 - timedelta(seconds=5)) == 60.0,         'сброс до прошлого снимка — уже учтён прошлым интервалом'
+
+
 def test_totals_sum_every_entry():
     assert rates.totals({KEY_A: (3, 1.5, 3, 0, 9, 0), KEY_B: (7, 2.5, 70, 1, 1, 2)}) == (10, 4.0, 73, 1, 10, 2)
     assert rates.totals({}) == (0, 0, 0, 0, 0, 0)
@@ -133,6 +144,12 @@ def test_tables_are_read_from_from_join_update_into():
     assert rates.tables_in_query('SELECT 1 FROM a JOIN b ON TRUE JOIN c ON TRUE JOIN d ON TRUE') == ['a', 'b', 'c']
     assert rates.tables_in_query(None) == [] and rates.tables_in_query('') == []
     assert rates.tables_in_query('/* FROM secret */ SELECT now()') == []
+    cte = '''WITH variants AS (SELECT DISTINCT translate(v, $1, $2) AS txt FROM unnest(ARRAY[$3]::text[]) AS v),
+             q AS (SELECT v.txt FROM variants v), RECURSIVE_LIKE AS MATERIALIZED (SELECT 1)
+             SELECT c.id FROM wiki_ai_chunks c JOIN q ON TRUE JOIN recursive_like ON TRUE'''
+    assert rates.tables_in_query(cte) == ['wiki_ai_chunks'], 'имена CTE — не таблицы'
+    recursive = 'WITH RECURSIVE t(n) AS (SELECT 1 UNION SELECT n + 1 FROM t) SELECT * FROM t JOIN users u ON TRUE'
+    assert rates.tables_in_query(recursive) == ['users']
 
 
 def test_preview_is_one_line_without_comments():
@@ -369,6 +386,7 @@ def fake_sampler(monkeypatch):
         for key, value in entries.items():
             state['added'][key] = value
             out[key] = 1000 + key[1]
+            state['known'][key] = (out[key], bool(value[1]))
         return out
 
     monkeypatch.setattr(store, 'add_queries', add_queries)
@@ -399,6 +417,18 @@ def test_first_tick_sets_baseline_second_counts_the_minute(fake_sampler):
     assert second['q_calls'] == 69 and second['q_exec_ms'] == 39.0 and second['q_seconds'] == 60.0
     assert 'db_size_bytes' not in second, 'размер — раз в 10 минут'
     assert s['sampler']._window.start == T0 and s['sampler']._window.items[KEY_B] == [9, 9.0, 0, 0, 0, 0]
+    assert s['texts_asked'] == [[KEY_A, KEY_B]], 'тексты новых запросов — сразу, в минуту, когда их увидели'
+
+
+def test_full_reset_between_ticks_counts_seconds_after_it(fake_sampler):
+    s = fake_sampler
+    old = T0 - timedelta(hours=3)
+    reset = T0 + timedelta(seconds=45)
+    s['snapshots'] = [_snap(T0, {KEY_A: stat(900, since=old)}, reset=old),
+                      _snap(T0 + timedelta(seconds=60), {KEY_A: stat(30, 3.0, since=reset)}, reset=reset)]
+    s['sampler'].tick()
+    sample = s['sampler'].tick()
+    assert sample['q_calls'] == 30 and sample['q_seconds'] == 15.0, '30 вызовов за 15 с после сброса, а не за минуту'
 
 
 def test_failed_write_keeps_baseline_so_next_minute_counts_both(fake_sampler):
@@ -435,8 +465,8 @@ def test_window_is_flushed_with_texts_only_for_new_queries(fake_sampler):
     assert bucket_at == T0
     assert [ref for ref, _ in rows] == [501, 1222], 'верх по времени (A) и по вызовам (B), C — в «прочих»'
     assert rest == (5, 5.0, 0, 0, 0, 0)
-    assert s['texts_asked'] == [[KEY_B]], 'текст спрашивается только у нового запроса'
-    assert s['added'] == {KEY_B: ('otp', 'SELECT 222 FROM t')}
+    assert s['texts_asked'] == [[KEY_B, KEY_C]], 'текст спрашивается один раз — в минуту, когда запрос появился'
+    assert s['added'] == {KEY_B: ('otp', 'SELECT 222 FROM t'), KEY_C: ('otp', 'SELECT 333 FROM t')}
     assert s['sampler']._window.start == T0 + timedelta(minutes=10)
 
 

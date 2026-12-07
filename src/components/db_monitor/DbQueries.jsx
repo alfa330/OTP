@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { IosSegmented } from '../ui/ios';
-import { Group, SearchField, SEARCH_WIDTH, useDebounced } from '../fixed_assets/fixedAssetsUi';
+import { Group, Pager, SearchField, SEARCH_WIDTH, useDebounced } from '../fixed_assets/fixedAssetsUi';
 import { Notice, QueryRow } from './dbUi';
 import { PERIOD_WORD, compact, errorText, num, percent, seconds } from './dbMonitorMeta';
 
@@ -10,6 +10,8 @@ import { PERIOD_WORD, compact, errorText, num, percent, seconds } from './dbMoni
  * запросов периода, вместе с теми, что ниже верха (сборщик хранит их одной суммой), поэтому последней
  * строкой — «остальные». Поиск — по тексту запроса: имя таблицы находит всё, что её читает и пишет.
  */
+/* По 20 на страницу: сотня строк лентой — та самая стена текста; страница — один взгляд. */
+const PAGE = 20;
 const SORTS = [
     { value: 'time', label: 'По времени' },
     { value: 'calls', label: 'По вызовам' },
@@ -25,6 +27,7 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
+    const [page, setPage] = useState(1);
     const asked = useRef(0);
 
     const load = useCallback(() => {
@@ -35,6 +38,7 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
             .then(({ data: body }) => {
                 if (asked.current !== ticket) return;
                 setData(body);
+                setPage(1);
                 setError('');
             })
             .catch((requestError) => {
@@ -47,6 +51,8 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
 
     const summary = data?.summary || {};
     const items = data?.items || [];
+    const pages = Math.max(1, Math.ceil(items.length / PAGE));
+    const shown = items.slice((page - 1) * PAGE, page * PAGE);
     const word = PERIOD_WORD[data?.period?.code] || '';
     return (
         <div className="space-y-4">
@@ -71,12 +77,10 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
                                 ? `${word[0]?.toUpperCase() || ''}${word.slice(1)} — ${compact(summary.calls)} запросов, ${seconds((summary.exec_ms || 0) / 1000)} работы`
                                 : `${word[0]?.toUpperCase() || ''}${word.slice(1)} запросов ещё нет — разрез пишется раз в 10 минут`}
                         </span>
-                        {data.matched > items.length && (
-                            <span className="text-[12.5px] tabular-nums text-slate-400">показано {num(items.length)} из {num(data.matched)}</span>
-                        )}
+
                     </div>
                     <Group className="overflow-hidden">
-                        {items.map((item) => (
+                        {shown.map((item) => (
                             <QueryRow key={item.ref} item={item} onOpen={onOpenQuery} metric={sort === 'calls' ? 'calls' : 'time'} />
                         ))}
                         {!items.length && (
@@ -84,7 +88,7 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
                                 {query ? 'Ничего не нашлось — попробуйте другое слово' : 'Запросов за период нет'}
                             </div>
                         )}
-                        {data.other && (
+                        {data.other && page >= pages && (
                             <div className="grid items-center gap-3 px-4 py-3" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
                                 <span className="min-w-0">
                                     <span className="block text-[13px] text-slate-600">Остальные запросы</span>
@@ -99,6 +103,8 @@ export default function DbQueries({ api, period, visible, onOpenQuery }) {
                             </div>
                         )}
                     </Group>
+                    <Pager page={page} pageSize={PAGE} total={items.length} onPage={setPage}
+                           unit={data.matched > items.length ? `${num(items.length)} из ${num(data.matched)}` : `${num(items.length)} запросов`} />
                 </div>
             )}
             {!data && !error && <div className="py-16 text-center text-[13.5px] text-slate-500">Загружаем запросы…</div>}

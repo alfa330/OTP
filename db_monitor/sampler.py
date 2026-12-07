@@ -70,6 +70,7 @@ class Sampler:
         self._source_retry_at = 0.0
         self._prev = None            # (снято_в, обнуление, снимок) — база отсчёта приростов
         self._window = None          # rates.Window — недописанное окно
+        self._texted = set()         # ключи, чей текст уже сохранён или спрошен в этом процессе
         self._size_due = 0.0
         self._prune_due = 0.0
         self._error_logged_at = None
@@ -113,16 +114,19 @@ class Sampler:
             if now >= self._size_due:
                 sample['db_size_bytes'] = collect.database_size(cursor)
             taken = self._statements(cursor)
-            deltas = seconds = prev_at = None
+            deltas = interval = prev_at = None
+            texted = set()
             if taken is not None:
                 at = taken[0]
                 if self._prev is not None:
                     prev_at, prev_reset, prev_snapshot = self._prev
-                    seconds = (taken[0] - prev_at).total_seconds()
+                    interval = (taken[0] - prev_at).total_seconds()
                     deltas = rates.statement_deltas(prev_snapshot, taken[2], prev_at,
                                                     reset_changed=taken[1] != prev_reset)
                     calls, exec_ms, rows = rates.totals(deltas)[:3]
-                    sample.update(q_seconds=seconds, q_calls=calls, q_exec_ms=exec_ms, q_rows=rows)
+                    sample.update(q_seconds=rates.covered_seconds(prev_at, taken[0], prev_reset, taken[1]),
+                                  q_calls=calls, q_exec_ms=exec_ms, q_rows=rows)
+                    texted = self._save_texts(cursor, deltas)
             sample['sampled_at'] = at
             store.insert_sample(cursor, sample)
         # Дальше — только после коммита снимка: упади запись, база отсчёта и окно остались бы прежними, и
@@ -130,7 +134,8 @@ class Sampler:
         if 'db_size_bytes' in sample:
             self._size_due = now + SIZE_EVERY_SEC
         self._prev = None if taken is None else taken
-        ready = self._advance_window(deltas, seconds, prev_at, at) if deltas is not None else None
+        self._texted.update(texted)
+        ready = self._advance_window(deltas, interval, prev_at, at) if deltas is not None else None
         if ready:
             self._flush(ready)
         if now >= self._prune_due:
@@ -160,6 +165,32 @@ class Sampler:
             self._source_retry_at = now + SOURCE_RETRY_SEC
             self._prev = None
         return taken
+
+    def _save_texts(self, cursor, deltas):
+        """Текст нового запроса — сразу, как сборщик его увидел: сейчас запись в pg_stat_statements точно есть.
+
+        К записи окна (до 10 минут спустя) статистику могли сбросить — на проде её сбрасывают каждые 3–5 часов, и
+        редкий тяжёлый запрос, вызванный до сброса, оставался в окне без текста (стенд 07.12.2026: 8 из 135).
+        Каждый ключ спрашивается один раз за жизнь процесса; известные базе — без чтения файла текстов. Возвращает
+        ключи, которые больше спрашивать не нужно (учитываются после коммита снимка)."""
+        keys = [key for key in deltas if key not in self._texted]
+        if not keys or not self._source:
+            return set()
+        known = store.known_queries(cursor, keys)
+        want = [key for key in keys if not known.get(key, (None, False))[1]]
+        if want:
+            cursor.execute('SAVEPOINT db_monitor_texts')
+            try:
+                texts = collect.statement_texts(cursor, self._source, want)
+                found = {key: value for key, value in texts.items() if value[1]}
+                if found:
+                    store.add_queries(cursor, found)
+                cursor.execute('RELEASE SAVEPOINT db_monitor_texts')
+            except Exception:
+                cursor.execute('ROLLBACK TO SAVEPOINT db_monitor_texts')
+                log.warning('База данных (раздел): тексты новых запросов не сохранены — спрошу при записи окна')
+                return {key for key in keys if key not in want}
+        return set(keys)
 
     def _advance_window(self, deltas, seconds, prev_at, at):
         """Прирост минуты — в окно по середине интервала. Окно сменилось — прежнее отдаётся на запись.

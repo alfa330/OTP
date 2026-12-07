@@ -58,7 +58,7 @@ export default function DbQueryCard({ open, refId, api, period, onClose }) {
                             </button>
                         ) : null}>Текст запроса</GroupTitle>
                         <pre className="max-h-[260px] overflow-auto whitespace-pre-wrap break-words rounded-2xl bg-slate-50 p-3.5 font-mono text-[12px] leading-relaxed text-slate-800 ring-1 ring-slate-200/70">
-                            {query.text || 'Текст скрыт — запрос выполняет другая учётка'}
+                            {query.text || 'Текст не сохранился: статистику запросов на сервере сбросили раньше, чем сборщик его записал'}
                         </pre>
                     </section>
 
@@ -75,9 +75,9 @@ export default function DbQueryCard({ open, refId, api, period, onClose }) {
 
                     <div className="grid gap-5" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 300px), 1fr))' }}>
                         <TimeChart title="Вызовов" data={data.series} series={[{ key: 'calls', name: 'вызовов' }]}
-                                   format={num} period={data.period?.code} step={data.period?.step || 600} />
-                        <TimeChart title="Среднее время" data={data.series} series={[{ key: 'mean_ms', name: 'в среднем' }]}
-                                   format={duration} period={data.period?.code} step={data.period?.step || 600} area={false} />
+                                   format={num} period={data.period?.code} step={data.period?.step || 600} integer />
+                        <TimeChart title="Среднее время, мс" data={data.series} series={[{ key: 'mean_ms', name: 'в среднем' }]}
+                                   format={duration} tickFormat={rate} period={data.period?.code} step={data.period?.step || 600} area={false} />
                     </div>
 
                     {current && (

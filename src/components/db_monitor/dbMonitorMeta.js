@@ -76,6 +76,11 @@ export const rate = (value) => {
 
 export const percent = (share, digits = 1) => {
     if (share === null || share === undefined) return '—';
+    /* Ненулевая доля, которая округлилась бы в «0 %», — «< 0,1 %»: четыре вызова из 47 тысяч — не ноль. */
+    const smallest = 10 ** -digits;
+    if (share > 0 && share * 100 < smallest / 2) {
+        return `< ${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: digits }).format(smallest)} %`;
+    }
     return `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: digits }).format(share * 100)} %`;
 };
 

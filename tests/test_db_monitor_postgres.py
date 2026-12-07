@@ -170,6 +170,29 @@ def test_statistics_reset_between_ticks_counts_only_after_reset(db):
     keys = _demo_key(db)
     assert sampler_._window.items[keys[0]][0] == 4, 'вызовы до сброса потеряны, после — посчитаны, без минуса'
     assert sample['q_calls'] >= 4 and sample['q_exec_ms'] >= 0
+    interval = (sampler_._prev[0] - sampler_._window.start).total_seconds()
+    assert 0 < sample['q_seconds'] <= max(1.0, interval), 'скорость — по секундам после сброса'
+
+
+def test_text_survives_statistics_reset_before_window_is_written(db):
+    """Тяжёлый редкий запрос, вызванный до сброса статистики, не остаётся в окне без текста: текст сохраняется
+    в минуту, когда сборщик увидел запрос, а не через 10 минут при записи окна."""
+    if not _statements_ready(db):
+        pytest.skip('pg_stat_statements не загружена (shared_preload_libraries)')
+    sampler_ = sampler.Sampler(db, top_by_time=50, top_by_calls=50)
+    sampler_.tick()
+    _run_demo(db, 7)
+    sampler_.tick()
+    _run_demo(db, 0, extra='SELECT pg_stat_statements_reset()')
+    assert _demo_key(db) == [], 'запрос ушёл из статистики'
+    sampler_._flush(sampler_._window)
+    with db._get_cursor() as cursor:
+        cursor.execute("""
+            SELECT q.query, s.calls FROM db_monitor_queries q JOIN db_monitor_query_stats s ON s.query_ref = q.id
+            WHERE q.query LIKE 'SELECT status, amount FROM demo_orders WHERE id = $1%%'
+        """)
+        rows = cursor.fetchall()
+    assert len(rows) == 1 and rows[0][1] == 7 and 'demo_orders' in rows[0][0]
 
 
 # ── ряды: обнуления и паузы ─────────────────────────────────────────────────────────────────────────────
@@ -347,7 +370,7 @@ def test_routes_answer_from_real_database(db):
     app = Flask(__name__)
     app.register_blueprint(routes.build_db_monitor_blueprint(
         db=db, require_api_key=lambda f: f, preflight=lambda: ('', 204),
-        resolve_requester=lambda: (2, (2, 'Руслан', 'ruslan', 'super_admin'), None),
+        resolve_requester=lambda: (2, (2, 'Суперадмин', 'admin', 'super_admin'), None),
         is_super_admin=lambda requester_id, requester: requester[3] == 'super_admin'))
     client = app.test_client()
 

@@ -67,11 +67,14 @@ const Legend = ({ series }) => (
  *  format  — число для подсказки и таблицы; tickFormat — для оси (короче);
  *  period, step — подписи оси и подсказки; limit — { value, label } линией без подписи на поле;
  *  extra(point) — дополнительные строки подсказки (пик минуты у «запросов в секунду»);
- *  zero — ось от нуля (по умолчанию); размер базы — без: рост на гигабайты от нуля не виден.
+ *  zero — ось от нуля (по умолчанию); размер базы — без: рост на гигабайты от нуля не виден;
+ *  integer — деления оси только целые (соединения: «1, 1, 1, 0» у дробных делений);
+ *  connect — соединять точки через пустые шаги (размер базы меряется раз в 10 минут);
+ *  axis — показывать ось значений (у размера базы — нет: деления сливаются в одно «5,1 ГБ»).
  */
 export const TimeChart = ({
     title, help = null, data = [], series, format, tickFormat = null, period, step, limit = null, extra = null,
-    area = null, value = null, zero = true,
+    area = null, value = null, zero = true, integer = false, connect = false, axis = true,
 }) => {
     const [table, setTable] = useState(false);
     const painted = useMemo(() => series.map((item, index) => ({ ...item, color: item.color || PALETTE[index] })), [series]);
@@ -138,17 +141,18 @@ export const TimeChart = ({
                                    tickFormatter={axisTick(period)} tick={tick} tickLine={false}
                                    axisLine={{ stroke: GRID }} minTickGap={36} />
                             <YAxis tickFormatter={tickFormat || format} tick={tick} tickLine={false} axisLine={false}
-                                   width={52} allowDecimals domain={zero ? [0, 'auto'] : ['auto', 'auto']} />
+                                   width={axis ? 52 : 0} hide={!axis} allowDecimals={!integer}
+                                   domain={zero ? [0, 'auto'] : ['auto', 'auto']} />
                             {showLimit && <ReferenceLine y={limit.value} stroke={LIMIT} strokeWidth={1} ifOverflow="extendDomain" />}
                             <Tooltip cursor={{ stroke: '#cbd5e1', strokeWidth: 1 }} isAnimationActive={false}
                                      content={<Tip series={painted} format={format} step={step} extra={extra} />} />
                             {painted.map((item) => (filled ? (
                                 <Area key={item.key} type="linear" dataKey={item.key} name={item.name} stroke={item.color}
-                                      strokeWidth={2} fill={item.color} fillOpacity={0.1} connectNulls={false}
+                                      strokeWidth={2} fill={item.color} fillOpacity={0.1} connectNulls={connect}
                                       dot={false} activeDot={{ r: 4, strokeWidth: 2, stroke: '#fff' }} isAnimationActive={false} />
                             ) : (
                                 <Line key={item.key} type="linear" dataKey={item.key} name={item.name} stroke={item.color}
-                                      strokeWidth={2} connectNulls={false} dot={false}
+                                      strokeWidth={2} connectNulls={connect} dot={false}
                                       activeDot={{ r: 4, strokeWidth: 2, stroke: '#fff' }} isAnimationActive={false} />
                             )))}
                         </Chart>

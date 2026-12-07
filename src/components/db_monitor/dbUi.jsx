@@ -80,11 +80,11 @@ export const QueryRow = ({ item, onOpen, metric = 'time' }) => {
                 style={{ gridTemplateColumns: 'minmax(0, 1fr) auto auto' }}>
             <span className="min-w-0">
                 <span className={`block truncate font-mono text-[12.5px] ${hidden ? 'italic text-slate-400' : 'text-slate-800'}`}>
-                    {hidden ? 'Текст запроса скрыт' : item.preview}
+                    {hidden ? 'Текст не сохранился' : item.preview}
                 </span>
-                <span className="mt-0.5 block truncate text-[12px] text-slate-500">
-                    {(item.tables || []).length ? item.tables.join(' · ') : (item.toplevel === false ? 'внутри функции' : 'без таблиц')}
-                    {item.toplevel === false && (item.tables || []).length ? ' · внутри функции' : ''}
+                <span className="mt-0.5 block min-h-[18px] truncate text-[12px] text-slate-500">
+                    {hidden ? '' : (item.tables || []).length ? item.tables.join(' · ') : (item.toplevel === false ? 'внутри функции' : 'без таблиц')}
+                    {!hidden && item.toplevel === false && (item.tables || []).length ? ' · внутри функции' : ''}
                 </span>
             </span>
             <span className="hidden text-right sm:block">

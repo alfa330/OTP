@@ -78,6 +78,9 @@ export default function DbOverview({ api, period, visible, onOpenQuery, onShowQu
     const longWarn = now.longest_query_s !== null && now.longest_query_s !== undefined && now.longest_query_s >= LONG_QUERY_WARN_S;
     const collectedFrom = collector.first_sample_at && data.period?.start && collector.first_sample_at > data.period.start
         ? collector.first_sample_at : null;
+    const sizes = series.map((point) => point.db_size_bytes).filter((value) => value !== null && value !== undefined);
+    const sizeChange = sizes.length > 1
+        ? `${sizes[sizes.length - 1] - sizes[0] >= 0 ? '+' : ''}${bytes(sizes[sizes.length - 1] - sizes[0])} ${word}` : null;
 
     return (
         <div className={`space-y-6 transition-opacity ${loading ? 'opacity-70' : ''}`}>
@@ -95,7 +98,7 @@ export default function DbOverview({ api, period, visible, onOpenQuery, onShowQu
                       sub={collector.statements
                           ? `в среднем ${rate(totals.qps_avg)}, пик ${rate(totals.qps_peak)}`
                           : 'статистика запросов на базе выключена'} />
-                <Tile icon={Timer} tone="violet" label="Среднее время запроса" help={HELP.avg}
+                <Tile icon={Timer} tone="violet" label="Время запроса" help={HELP.avg}
                       value={duration(now.avg_ms)} sub={`${word} ${duration(totals.avg_ms)}`} />
                 <Tile icon={Plug} tone="green" label="Соединения портала" help={HELP.conn}
                       value={num(now.conn_app)} unit={roleLimit ? `из ${num(roleLimit)}` : null}
@@ -107,7 +110,7 @@ export default function DbOverview({ api, period, visible, onOpenQuery, onShowQu
                 <Tile icon={Database} tone="blue" label="Размер базы" help={HELP.size}
                       value={bytes(now.db_size_bytes)}
                       sub={sizeGrowth !== null ? `${sizeGrowth >= 0 ? '+' : ''}${bytes(sizeGrowth)} за сутки` : null} />
-                <Tile icon={Hourglass} tone="slate" label="Долгий запрос сейчас" help={HELP.long}
+                <Tile icon={Hourglass} tone="slate" label="Долгий запрос" help={HELP.long}
                       value={now.longest_query_s ? seconds(now.longest_query_s) : 'нет'}
                       alert={longWarn ? { tone: 'amber', word: 'долго' } : null}
                       sub={totals.longest_query_s ? `${word} до ${seconds(totals.longest_query_s)}` : null} />
@@ -133,24 +136,27 @@ export default function DbOverview({ api, period, visible, onOpenQuery, onShowQu
             <Block title="Соединения" help={HELP.conns}>
                 <div style={CHART_GRID}>
                     <TimeChart title="Соединения портала" data={series} series={[{ key: 'conn_app_max', name: 'соединений, наибольшее' }]}
-                               format={num} period={data.period?.code} step={step} area={false}
+                               format={num} period={data.period?.code} step={step} area={false} integer
                                limit={roleLimit ? { value: roleLimit, label: `предел учётки, ${num(roleLimit)}` } : null} />
                     <TimeChart title="Заняты" data={series}
                                series={[{ key: 'conn_active', name: 'выполняют запрос' },
                                         { key: 'conn_idle_tx_max', name: 'транзакция открыта' },
                                         { key: 'conn_waiting_max', name: 'ждут блокировку' }]}
-                               format={(value) => rate(value)} tickFormat={num} period={data.period?.code} step={step} />
+                               format={(value) => rate(value)} tickFormat={num} period={data.period?.code} step={step} integer />
                 </div>
             </Block>
 
             <Block title="Диск" help={HELP.disk}>
                 <div style={CHART_GRID}>
-                    <TimeChart title="Чтение с диска" data={series} series={[{ key: 'read_bps', name: 'в секунду' }]}
+                    <TimeChart title="Чтение с диска в секунду" data={series} series={[{ key: 'read_bps', name: 'в секунду' }]}
                                format={(value) => `${bytes(value)}/с`} tickFormat={bytes} period={data.period?.code} step={step}
                                value={totals.cache_hit !== null && totals.cache_hit !== undefined ? `из кэша ${hitPercent(totals.cache_hit)}` : null} />
-                    <TimeChart title="Размер базы" data={series.filter((point) => point.db_size_bytes)}
-                               series={[{ key: 'db_size_bytes', name: 'размер' }]} format={bytes} period={data.period?.code}
-                               step={step} area={false} zero={false} />
+                    {/* Размер меняется на мегабайты при 5 ГБ: деления оси были бы все «5,1 ГБ». Видна форма линии,
+                        прирост за период — числом в заголовке, точное значение — в подсказке. Замер раз в 10 минут —
+                        точки соединяются через пустые шаги. */}
+                    <TimeChart title="Размер базы" data={series} series={[{ key: 'db_size_bytes', name: 'размер' }]}
+                               format={bytes} period={data.period?.code} step={step} area={false} zero={false}
+                               connect axis={false} value={sizeChange} />
                 </div>
             </Block>
 
