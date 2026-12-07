@@ -625,8 +625,13 @@ _CARD_COLUMNS = """
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
     g.start_date AS group_start_date, g.trainer_id AS trainer_id, tr.name AS trainer_name, b.file_name AS batch_file,
-    s.color AS source_color
+    s.color AS source_color,
+    (SELECT ht.auto_response FROM hiring_hh_topics ht
+      WHERE ht.card_id = c.id AND ht.outcome = 'created' AND ht.auto_response IS NOT NULL
+      ORDER BY ht.topic_id LIMIT 1) AS hh_auto_response
 """
+# hh_auto_response — тег автоотклика hh у отклика, из которого заведена карточка (владелец 07.12.2026: «интеграция
+# передавала признак Автоотклик»): hh откликнулся за соискателя сам. Повторный отклик-автоотклик карточку не помечает.
 _CARD_FROM = """
     FROM hiring_cards c
     LEFT JOIN hiring_vacancies v ON v.id = c.vacancy_id
@@ -1217,22 +1222,24 @@ def hh_claim_topic(cursor, item, now):
 
 def hh_finish_topic(cursor, topic_id, outcome, card_id, item=None):
     """Исход темы. Резюме и письмо отклика — только когда тема стала карточкой или повторным откликом в ней:
-    у отклика мимо воронки персональным данным здесь делать нечего."""
-    item = item if card_id and item else {}
+    у отклика мимо воронки персональным данным здесь делать нечего. Тег автоотклика hh — у любой темы: это не личные
+    данные, а по нему видно, сколько автооткликов не перенесено."""
+    auto_response = (item or {}).get('auto_response')
+    item = dict(item if card_id and item else {}, auto_response=auto_response)
     cursor.execute("""
         UPDATE hiring_hh_topics
            SET outcome = %s, card_id = %s, vacancy_name = %s, resume_url = %s, letter = %s, resume = %s::jsonb,
-               resume_hash = %s
+               resume_hash = %s, auto_response = %s
          WHERE topic_id = %s
     """, (outcome, card_id, item.get('vacancy_name'), item.get('resume_url'), item.get('letter'),
           json.dumps(item['resume'], ensure_ascii=False) if item.get('resume') else None, item.get('resume_hash'),
-          int(topic_id)))
+          item.get('auto_response'), int(topic_id)))
 
 
 def hh_card_responses(cursor, card_id):
     """Отклики hh карточки с резюме или письмом — новые сверху (вкладка «Резюме»)."""
     cursor.execute("""
-        SELECT topic_id, hh_vacancy_id, vacancy_name, responded_at, resume_url, letter, resume
+        SELECT topic_id, hh_vacancy_id, vacancy_name, responded_at, resume_url, letter, resume, auto_response
           FROM hiring_hh_topics
          WHERE card_id = %s AND (letter IS NOT NULL OR resume IS NOT NULL)
          ORDER BY responded_at DESC NULLS LAST, topic_id DESC
@@ -1240,7 +1247,8 @@ def hh_card_responses(cursor, card_id):
     """, (int(card_id),))
     return [{'topic_id': str(row[0]), 'vacancy_id': str(row[1]), 'vacancy_name': row[2], 'responded_at': row[3],
              'resume_url': row[4], 'letter': row[5],
-             'resume': json.loads(row[6]) if isinstance(row[6], str) else row[6]} for row in cursor.fetchall()]
+             'resume': json.loads(row[6]) if isinstance(row[6], str) else row[6], 'auto_response': row[7]}
+            for row in cursor.fetchall()]
 
 
 def hh_save_report(cursor, now, *, state, error, report, received, ok):

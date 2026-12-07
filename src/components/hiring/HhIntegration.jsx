@@ -1,9 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import CustomSelect from '../ui/CustomSelect';
-import { IosHint, IosToggle } from '../ui/ios';
+import { IosHint, IosSegmented, IosToggle } from '../ui/ios';
 import {
-    HH_LINK_ICORE, INTEGRATION_STATE_LABELS, errorOf, hhHiddenNote, hhIcoreOptions, hhIcoreValue, hhSettingsBody,
-    hhVacancyMeta, shortTime,
+    HH_AUTO_RESPONSE_OPTIONS, HH_AUTO_RESPONSES_HINT, HH_LINK_ICORE, INTEGRATION_STATE_LABELS, errorOf, hhHiddenNote,
+    hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, shortTime,
 } from './hiringMeta';
 import { Pill } from './hiringUi';
 
@@ -14,7 +14,9 @@ import { Pill } from './hiringUi';
  * «Настроек → Интеграции»: состояние моста, чей вход, с какого момента отклики переносятся, и какие вакансии hh
  * отслеживать (владелец 23.11.2026: «Добавь в настройки возможность выбрать какие вакансии отслеживать») — тумблер у
  * каждой, у отслеживаемой — с какой вакансией iCORE заводить карточки. Правка сохраняется сразу, как тумблеры соседних
- * справочников; новые вакансии hh отслеживаются сами.
+ * справочников; новые вакансии hh отслеживаются сами. У отслеживаемой — ещё «Автоотклики: Переносить / Не переносить»
+ * (владелец 07.12.2026: «добавить возможность выключить получение авто откликов в настройках вакансии»); выбор виден,
+ * только если сервер его уже знает (auto_responses в строке вакансии): фронт выкладывается раньше бэкенда.
  */
 
 const HOW_IT_WORKS = 'Мост на шлюзе смотрит отклики вакансий в кабинете работодателя hh.kz под входом администратора, '
@@ -91,6 +93,18 @@ export const HhIntegration = ({ row, api, toast, vacancies, onItems }) => {
                                         <div className={`min-w-0 flex-1 transition-opacity ${v.on ? '' : 'opacity-50'}`}>
                                             <div className="truncate text-[13px] text-slate-800" title={v.name}>{v.name}</div>
                                             <div className="text-[11.5px] tabular-nums text-slate-500">{hhVacancyMeta(v)}</div>
+                                            {v.on && typeof v.auto_responses === 'boolean' && (
+                                                <div className="mt-1 flex items-center gap-1.5 text-[11.5px] text-slate-500">
+                                                    Автоотклики
+                                                    <IosSegmented size="xs" value={v.auto_responses ? 'on' : 'off'} options={HH_AUTO_RESPONSE_OPTIONS}
+                                                                  ariaLabel={`Автоотклики «${v.name}»`}
+                                                                  onChange={(value) => {
+                                                                      if (pending[v.id] || (value === 'on') === v.auto_responses) return;
+                                                                      save(v, { on: true, vacancy_id: v.vacancy_id || null, auto_responses: value === 'on' });
+                                                                  }} />
+                                                    <IosHint text={HH_AUTO_RESPONSES_HINT} label="Что такое автоотклик" />
+                                                </div>
+                                            )}
                                         </div>
                                         {v.on && (
                                             <div className="order-last w-full sm:order-none sm:w-56">

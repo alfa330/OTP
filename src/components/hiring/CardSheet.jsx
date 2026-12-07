@@ -14,6 +14,7 @@ import {
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
+    HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
     joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
@@ -1391,6 +1392,10 @@ const CardSheet = ({
                             {/* Источник завершённой карточки — разрез отчёта: его правит только руководитель (сервер — так же). */}
                             <SourcePicker card={card} sources={boot.dictionaries?.sources || []} canEdit={isOwnerOrLead && (!card.is_closed || Boolean(caps.lead))}
                                           onChange={setSource} />
+                            {/* Автоотклик hh (владелец 07.12.2026): откликнулся hh за кандидата — он может об этом не знать. */}
+                            {hhAutoResponseLabel(card.hh_auto_response) && (
+                                <Pill tone="amber" title={HH_AUTO_RESPONSE_HINTS[card.hh_auto_response]}>{hhAutoResponseLabel(card.hh_auto_response)}</Pill>
+                            )}
                             {card.repeat_of_card_id && <Pill tone="blue"><Repeat size={11} /> повторное обращение</Pill>}
                             {card.no_answer_suggest && <Pill tone="amber">3 недозвона подряд — предложить «Отказ: не выходит на связь»</Pill>}
                             <div className="ml-auto flex flex-wrap items-center gap-2">

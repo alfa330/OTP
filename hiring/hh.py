@@ -19,7 +19,8 @@ API hh.ru отдаёт отклики работодателю только с �
                 "responded_at": "2026-11-23T12:30:00+03:00", "last_name": "…", "first_name": "…",
                 "middle_name": "…", "phone": "+7 (701) 234-56-78", "city": "Алматы", "resume_hash": "…",
                 "resume": {"title": "…", "experience": [...], "education": [...], …}   (с hh/1.3.0, без контактов),
-                "letter": "сопроводительное письмо или null"}]}
+                "letter": "сопроводительное письмо или null",
+                "auto_response": "AUTO_RESPONSE" | "AUTO_RESPONSE_HH_PRO" | null   (с hh/1.9.0, см. AUTO_RESPONSES)}]}
 
 Портал отвечает исходом по каждой теме, настройками (с какого момента отклики переносятся и какие вакансии
 выключены — их мост не читает вовсе) и паузой до следующего опроса (next_poll_sec). Настройки руководителя
@@ -55,7 +56,12 @@ SESSION_TEXTS = {
 }
 SESSIONS = (SESSION_OK,) + tuple(SESSION_TEXTS)
 # Исходы темы: created/repeat/employee — как у _intake_one; остальные — почему отклик не перенесён.
-OUTCOMES = ('created', 'repeat', 'employee', 'known', 'vacancy_off', 'before_since', 'no_phone', 'invalid')
+OUTCOMES = ('created', 'repeat', 'employee', 'known', 'vacancy_off', 'before_since', 'auto_off', 'no_phone', 'invalid')
+# Автоотклик (владелец 07.12.2026: «Надо сделать так что бы интеграция передавала признак Автоотклик»): hh откликается
+# сам за соискателя, который включил автоотклики; в кабинете работодателя такой отклик помечен тегом — мост hh/1.9.0
+# приносит его полем auto_response. AUTO_RESPONSE — «Автоотклик», AUTO_RESPONSE_HH_PRO — автоотклик подписчика hh PRO
+# (кабинет пишет «Хочет работать у вас»). Те же коды и подписи — HH_AUTO_RESPONSE_LABELS в hiringMeta.js.
+AUTO_RESPONSES = {'AUTO_RESPONSE': 'Автоотклик', 'AUTO_RESPONSE_HH_PRO': 'Автоотклик hh PRO'}
 
 # Номера тем и вакансий hh — 9–10 цифр; больше 18 не влезло бы в BIGINT, и доклад моста падал бы целиком.
 _DIGITS = re.compile(r'^\d{1,18}$')
@@ -120,6 +126,9 @@ def clean_item(raw):
         'resume_hash': resume_hash if _HASH.match(resume_hash) else None,
         'resume': clean_resume(raw.get('resume')),
         'letter': _long_text(raw.get('letter'), LETTER_MAX),
+        # Тег автоотклика — только знакомые коды: чужое и мусор — «не автоотклик», а не ошибка доклада.
+        'auto_response': (raw.get('auto_response') if isinstance(raw.get('auto_response'), str)
+                          and raw.get('auto_response') in AUTO_RESPONSES else None),
     }
 
 
@@ -316,14 +325,16 @@ def since(settings):
 
 def vacancy_rule(settings, vacancy_id):
     """{'on': отслеживать ли, 'vacancy_id': вакансия iCORE или None, 'since': с какого момента её отклики нужны, если
-    её включили позже общей отсечки, иначе None}. Вакансии нет в настройках — отслеживается, без вакансии iCORE."""
+    её включили позже общей отсечки, иначе None, 'auto_responses': переносить ли автоотклики}. Вакансии нет в
+    настройках — отслеживается, без вакансии iCORE, автоотклики переносятся."""
     rule = ((settings or {}).get('vacancies') or {}).get(str(vacancy_id)) or {}
     icore = rule.get('vacancy_id')
     on = rule.get('on') is not False
     own = parse_moment(rule.get('since')) if on else None
     return {'on': on,
             'vacancy_id': icore if isinstance(icore, int) and not isinstance(icore, bool) and icore > 0 else None,
-            'since': own if own and own > since(settings) else None}
+            'since': own if own and own > since(settings) else None,
+            'auto_responses': rule.get('auto_responses') is not False}
 
 
 def vacancy_since(settings, vacancy_id):
@@ -364,8 +375,16 @@ def off_ids(settings):
                   if isinstance(rule, dict) and rule.get('on') is False)
 
 
+def auto_off_ids(settings):
+    """Вакансии hh, чьи автоотклики руководитель не переносит (владелец 07.12.2026: «добавить возможность выключить
+    получение авто откликов в настройках вакансии»): мост hh/1.9.0 не открывает их резюме, карточка не заводится."""
+    return sorted(key for key, rule in ((settings or {}).get('vacancies') or {}).items()
+                  if isinstance(rule, dict) and rule.get('auto_responses') is False)
+
+
 def clean_vacancy_settings(raw, known_icore_ids):
-    """Правка руководителя: {id вакансии hh: {on, vacancy_id}} → чистый словарь. ValueError — с текстом для человека."""
+    """Правка руководителя: {id вакансии hh: {on, vacancy_id, auto_responses}} → чистый словарь (auto_responses
+    хранится, только когда автоотклики не переносятся). ValueError — с текстом для человека."""
     if not isinstance(raw, dict):
         raise ValueError('Нужен список вакансий hh')
     out = {}
@@ -386,6 +405,8 @@ def clean_vacancy_settings(raw, known_icore_ids):
         entry = {'on': rule.get('on') is not False}
         if icore:
             entry['vacancy_id'] = icore
+        if rule.get('auto_responses') is False:
+            entry['auto_responses'] = False
         out[vacancy_id] = entry
     return out
 
@@ -400,7 +421,7 @@ def view(row, now):
     vacancies = []
     for item in report.get('vacancies') or []:
         rule = vacancy_rule(settings, item.get('id'))
-        vacancies.append(dict(item, on=rule['on'], vacancy_id=rule['vacancy_id'],
+        vacancies.append(dict(item, on=rule['on'], vacancy_id=rule['vacancy_id'], auto_responses=rule['auto_responses'],
                               tracked_since=rule['since'].isoformat(timespec='minutes') if rule['since'] else None))
     return {
         'since': since(settings).isoformat(timespec='minutes'),

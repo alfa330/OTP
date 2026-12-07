@@ -268,6 +268,8 @@ class FakePortal:
         self.since_by_vacancy = {}
         # Вакансии, чьи отклики портал уже получал (портал с hh/1.8.0); None — прежний портал, поля нет.
         self.carried = None
+        # Вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0); None — прежний портал, поля нет.
+        self.auto_off = None
         self.next_poll = 180
         # Задания поиска по базе резюме (hh/1.4.0): обработчик задаёт тест; missing_tasks — портал старой версии.
         self.tasks_handler = None
@@ -283,6 +285,8 @@ class FakePortal:
         settings = {'since': self.since, 'off': list(self.off), 'since_by_vacancy': dict(self.since_by_vacancy)}
         if self.carried is not None:
             settings['carried'] = list(self.carried)
+        if self.auto_off is not None:
+            settings['auto_off'] = list(self.auto_off)
         return {'results': [{'topic_id': item['topic_id'], 'outcome': 'created'} for item in payload['items']],
                 'settings': settings, 'next_poll_sec': self.next_poll}
 
@@ -364,7 +368,7 @@ class HhBridgeTests(unittest.TestCase):
         self.assertEqual(items[0], {'topic_id': '5000000003', 'vacancy_id': OPERATOR, 'vacancy_name': 'Оператор call-центра',
                                     'responded_at': '2026-11-23T10:20:00.5+03:00', 'last_name': 'Фамилия5000000003',
                                     'first_name': 'Имя5000000003', 'middle_name': '', 'phone': '+7 (701) 555-00-03',
-                                    'city': 'Алматы', 'resume_hash': '%038x' % 5000000003})
+                                    'city': 'Алматы', 'resume_hash': '%038x' % 5000000003, 'auto_response': None})
         # Отклик без резюме в выдаче (скрытое, удалённое) — уходит без телефона: портал отметит «без телефона».
         lonely = hh_bridge.items_from_page({'contactCenterCandidates': {'candidates': [self.rows[0][0]]}}, {'id': OPERATOR})
         self.assertIsNone(lonely[0]['phone'])
@@ -652,6 +656,54 @@ class HhBridgeTests(unittest.TestCase):
         self.fingerprint = counts(31, 23)
         bridge.cycle()
         self.assertEqual(len([1 for path, _params in self.http.calls if path.startswith('/resume/')]), 2)
+
+    def test_auto_response_tag_in_both_listings(self):
+        """Владелец 07.12.2026: «Надо сделать так что бы интеграция передавала признак Автоотклик». hh помечает автоотклик
+        тегом кандидата в выдаче (tags[].type, как рисует его сам кабинет): AUTO_RESPONSE, у подписчика hh PRO —
+        AUTO_RESPONSE_HH_PRO (он уточняет обычный). Прочие теги и мусор — не автоотклик; в обоих видах выдачи."""
+        auto, auto_resume = response(5000000021, '2026-11-23T10:40:00+03:00')
+        auto['tags'] = [{'type': 'AWAITING_REPLY', 'data': {'durationMs': 1}}, {'type': 'AUTO_RESPONSE'}]
+        pro, pro_resume = response(5000000022, '2026-11-23T10:41:00+03:00')
+        pro['tags'] = [{'type': 'AUTO_RESPONSE'}, {'type': 'AUTO_RESPONSE_HH_PRO'}]
+        plain, plain_resume = response(5000000023, '2026-11-23T10:42:00+03:00')
+        plain['tags'] = [{'type': 'AWAITING_REPLY'}, 'AUTO_RESPONSE', None, {'type': None}]
+        odd, odd_resume = response(5000000024, '2026-11-23T10:43:00+03:00')
+        odd['tags'] = {'type': 'AUTO_RESPONSE'}
+        vacancy = {'id': OPERATOR, 'name': 'Оператор call-центра'}
+        rows = ((auto, auto_resume), (pro, pro_resume), (plain, plain_resume), (odd, odd_resume),
+                response(5000000025, '2026-11-23T10:44:00+03:00'))
+        for listing in (page, page_entities):
+            items = hh_bridge.items_from_page(listing(*rows), vacancy)
+            self.assertEqual([(i['topic_id'], i['auto_response']) for i in items], [
+                ('5000000021', 'AUTO_RESPONSE'), ('5000000022', 'AUTO_RESPONSE_HH_PRO'), ('5000000023', None),
+                ('5000000024', None), ('5000000025', None)], listing.__name__)
+
+    def test_auto_responses_off_go_to_portal_without_opening_the_resume(self):
+        """Владелец 07.12.2026: «добавить возможность выключить получение авто откликов в настройках вакансии». Портал
+        называет вакансии, чьи автоотклики не переносит (settings.auto_off): мост отдаёт такой отклик с тегом (исход
+        ставит портал), но страницу резюме не открывает — на hh отклик остаётся непросмотренным. Обычный отклик той же
+        вакансии и автоотклик вакансии без запрета — с резюме, как прежде."""
+        self.listing = page_entities
+        self.rows[0][0]['tags'] = [{'type': 'AUTO_RESPONSE'}]                 # 5000000003 — автоотклик
+        self.portal.auto_off = [OPERATOR]
+        bridge = self.bridge()
+        bridge.cycle()
+        items = {i['topic_id']: i for i in self.portal.payloads[1]['items']}
+        self.assertEqual(sorted(items), ['5000000002', '5000000003'])
+        self.assertEqual((items['5000000003']['auto_response'], 'resume' in items['5000000003']), ('AUTO_RESPONSE', False))
+        self.assertEqual((items['5000000002']['auto_response'], items['5000000002']['resume']['title']), (None, 'Оператор call-центра'))
+        self.assertEqual([path for path, _params in self.http.calls if path.startswith('/resume/')], ['/resume/%038x' % 5000000002])
+        # Запрет сняли — новый автоотклик снова с резюме.
+        self.portal.auto_off = []
+        bridge.cycle()                                                      # портал называет пустой список
+        candidate, resume = response(5000000006, '2026-11-23T11:30:00+03:00')
+        candidate['tags'] = [{'type': 'AUTO_RESPONSE_HH_PRO'}]
+        self.rows.insert(0, (candidate, resume))
+        self.fingerprint = counts(33, 26)
+        bridge.cycle()
+        last = self.portal.payloads[-1]['items']
+        self.assertEqual([(i['topic_id'], i['auto_response'], bool(i.get('resume'))) for i in last],
+                         [('5000000006', 'AUTO_RESPONSE_HH_PRO', True)])
 
     def test_resume_page_failure_still_sends_the_response(self):
         """Страница резюме не открылась (hh ответил 500) — отклик всё равно уходит: карточка важнее. Вход слетел на

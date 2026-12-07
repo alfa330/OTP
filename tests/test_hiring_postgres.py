@@ -1490,7 +1490,7 @@ def test_hh_bridge_intake(world):
         'created', 'repeat', 'vacancy_off', 'before_since', 'no_phone', 'employee', 'invalid']
     # carried — вакансии, чьи отклики мост уже приносил (с любым исходом): мост hh/1.8.0 догоняет их пропущенное.
     assert reply['settings'] == {'since': '2026-11-23T12:08:00+05:00', 'off': [HH_MARKETER], 'since_by_vacancy': {},
-                                 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER])}
+                                 'auto_off': [], 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER])}
     assert 120 <= reply['next_poll_sec'] <= 300               # днём — случайно, 2–5 минут
     with world['db']._get_cursor() as cur:
         card = queries.open_card_by_phone(cur, '+77015550001')
@@ -1526,6 +1526,62 @@ def test_hh_bridge_intake(world):
         assert row['cursor']['account']['manager'] == 'Руслан Тестов'
     with pytest.raises(HiringError):
         hh_push(world, [hh_item(100 + n, '+7 701 555 10 %02d' % n) for n in range(101)])
+
+
+def test_hh_auto_response_flag_and_vacancy_switch(world):
+    """Владелец 07.12.2026: «интеграция передавала признак Автоотклик» — тег hh у отклика доходит до карточки (доска и
+    карточка отдают его полем hh_auto_response); повторный автоотклик открытую карточку не помечает; мусор в теге — не
+    автоотклик. «Выключить получение авто откликов в настройках вакансии»: автоотклик такой вакансии — исход auto_off,
+    карточки и повторного отклика нет, тег у темы остаётся; обычные отклики той же вакансии идут, как прежде; мост узнаёт
+    вакансию из ответа (settings.auto_off). Включили снова — автоотклики снова в воронке."""
+    world['clock'].now = HH_NOW
+    service = world['service']
+    reply = hh_push(world, [hh_item(31, '+7 701 555 03 31', auto_response='AUTO_RESPONSE'),
+                            hh_item(32, '+7 701 555 03 32', auto_response='AUTO_RESPONSE_HH_PRO'),
+                            hh_item(33, '+7 701 555 03 33'),
+                            hh_item(34, '+7 701 555 03 34', auto_response='AWAITING_REPLY'),
+                            hh_item(35, '+7 701 555 03 33', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['created', 'created', 'created', 'created', 'repeat']
+    assert reply['settings']['auto_off'] == []
+    phones = ('+77015550331', '+77015550332', '+77015550333', '+77015550334')
+    with world['db']._get_cursor() as cur:
+        cards = {phone: queries.open_card_by_phone(cur, phone) for phone in phones}
+        assert [cards[phone]['hh_auto_response'] for phone in phones] == ['AUTO_RESPONSE', 'AUTO_RESPONSE_HH_PRO', None, None]
+        cur.execute("SELECT topic_id, outcome, auto_response FROM hiring_hh_topics WHERE topic_id BETWEEN 31 AND 35 ORDER BY topic_id")
+        assert cur.fetchall() == [(31, 'created', 'AUTO_RESPONSE'), (32, 'created', 'AUTO_RESPONSE_HH_PRO'), (33, 'created', None),
+                                  (34, 'created', None), (35, 'repeat', 'AUTO_RESPONSE')]
+        # Доска и список отдают признак той же карточке; взятая в работу его не теряет.
+        columns, _counts, _by_source = queries.board(cur, {'lead': True}, LEAD_GRANT, {})
+        flags = {card['id']: card['hh_auto_response'] for card in columns['responses']}
+        assert {phone: flags[cards[phone]['id']] for phone in phones} == dict(zip(phones, ['AUTO_RESPONSE', 'AUTO_RESPONSE_HH_PRO',
+                                                                                          None, None]))
+    service.take(ctx_of(world, REC1), cards['+77015550331']['id'])
+    with world['db']._get_cursor() as cur:
+        assert queries.get_card(cur, cards['+77015550331']['id'])['hh_auto_response'] == 'AUTO_RESPONSE'
+        touches_before = len(queries.card_touches(cur, cards['+77015550331']['id']))
+    # Руководитель выключил автоотклики оператора: тумблер отслеживания и связь с вакансией iCORE на месте.
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': False}})
+    reply = hh_push(world, [hh_item(36, '+7 701 555 03 36', auto_response='AUTO_RESPONSE'),
+                            hh_item(37, '+7 701 555 03 37'),
+                            hh_item(38, '+7 701 555 03 31', auto_response='AUTO_RESPONSE_HH_PRO'),
+                            hh_item(39, '+7 701 555 03 39', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['auto_off', 'created', 'auto_off', 'created']
+    assert reply['settings']['auto_off'] == [HH_OPERATOR]
+    with world['db']._get_cursor() as cur:
+        assert queries.open_card_by_phone(cur, '+77015550336') is None
+        assert queries.open_card_by_phone(cur, '+77015550337')['vacancy_id'] == world['vacancy_id']
+        assert queries.open_card_by_phone(cur, '+77015550339')['hh_auto_response'] == 'AUTO_RESPONSE'   # у другой вакансии — как было
+        assert len(queries.card_touches(cur, cards['+77015550331']['id'])) == touches_before             # без «повторного отклика»
+        cur.execute("SELECT topic_id, card_id, auto_response, letter, resume FROM hiring_hh_topics WHERE topic_id IN (36, 38) ORDER BY 1")
+        assert cur.fetchall() == [(36, None, 'AUTO_RESPONSE', None, None), (38, None, 'AUTO_RESPONSE_HH_PRO', None, None)]
+        row = queries.get_integration(cur, 'hh')
+        assert row['settings']['vacancies'][HH_OPERATOR] == {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': False}
+        view = hh.view(row, world['clock'].now)
+    assert [(v['id'], v['auto_responses']) for v in view['vacancies']] == [(HH_OPERATOR, False), (HH_MARKETER, True)]
+    # Включили снова — автоотклики оператора опять заводят карточки.
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']}})
+    reply = hh_push(world, [hh_item(40, '+7 701 555 03 40', auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['created'] and reply['settings']['auto_off'] == []
 
 
 def test_hh_resume_and_letter_reach_the_card(world):

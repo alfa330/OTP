@@ -25,6 +25,7 @@ import {
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
     boardCardDay, hhBaseCanReject, hhUpdatedLabel, hhBaseTags, hhBaseLastJob,
     PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_RECEIVED, PERIOD_BY_TAKEN, periodBasisFrom,
+    HH_AUTO_RESPONSE_HINTS, HH_AUTO_RESPONSE_LABELS, HH_AUTO_RESPONSE_OPTIONS, HH_AUTO_RESPONSES_HINT, hhAutoResponseLabel,
     hhRatingIssue, hhRatingBody, hhRatingReasons, hhRatingLine, hhPercent, hhRelevanceTone, hhStatsChartRows, hhLearnWait,
     hhRatingNeedsWords, hhRatingChoices, hhVacancyFeedback, hhReasonGroups,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
@@ -177,6 +178,17 @@ test('board card date: received for the pool, the day of taking for cards in wor
     assert.equal(boardCardDay({ ...card, stage: 'responses' }, PERIOD_BY_RECEIVED), '20.11 09:15');
     assert.equal(boardCardDay({ ...card, stage: 'in_work' }, PERIOD_BY_TAKEN), '26.11 11:46');
     assert.equal(boardCardDay({ ...card, stage: 'in_work' }, 'мусор'), '26.11 11:46');
+});
+
+test('hh auto response: label and hint for both hh tags, nothing for other codes', () => {
+    // Владелец 07.12.2026: «интеграция передавала признак Автоотклик» — коды те же, что hh.AUTO_RESPONSES на сервере.
+    assert.deepEqual(HH_AUTO_RESPONSE_LABELS, { AUTO_RESPONSE: 'Автоотклик', AUTO_RESPONSE_HH_PRO: 'Автоотклик hh PRO' });
+    assert.deepEqual(Object.keys(HH_AUTO_RESPONSE_HINTS).sort(), Object.keys(HH_AUTO_RESPONSE_LABELS).sort());
+    assert.equal(hhAutoResponseLabel('AUTO_RESPONSE'), 'Автоотклик');
+    assert.equal(hhAutoResponseLabel('AUTO_RESPONSE_HH_PRO'), 'Автоотклик hh PRO');
+    for (const junk of [null, undefined, '', 'AWAITING_REPLY', 'toString', '__proto__', 'constructor']) {
+        assert.equal(hhAutoResponseLabel(junk), '', String(junk));
+    }
 });
 
 test('period basis switch: remembered value, request only with dates and only for «по отклику»', () => {
@@ -621,6 +633,19 @@ test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked o
         vacancies: { 7: { on: false, vacancy_id: null }, 9: { on: true, vacancy_id: null } },
     });
     assert.deepEqual(hhSettingsBody(null, null, null), { vacancies: {} });
+    // Автоотклики (владелец 07.12.2026): «не переносить» уходит полем auto_responses: false и сохраняется у вакансии, пока
+    // его не сменили; тумблер «отслеживать» и связь с вакансией iCORE выбор не сбрасывают; «переносить» — без поля.
+    const saved = { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true } };
+    assert.deepEqual(hhSettingsBody(saved, '7', { on: false, vacancy_id: 1 }), {
+        vacancies: { 7: { on: false, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null } },
+    });
+    assert.deepEqual(hhSettingsBody(saved, '7', { on: true, vacancy_id: 1, auto_responses: true }), {
+        vacancies: { 7: { on: true, vacancy_id: 1 }, 8: { on: true, vacancy_id: null } },
+    });
+    assert.deepEqual(hhSettingsBody(saved, '8', { on: true, vacancy_id: null, auto_responses: false }).vacancies,
+        { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null, auto_responses: false } });
+    assert.deepEqual(HH_AUTO_RESPONSE_OPTIONS.map((option) => option.value), ['on', 'off']);
+    for (const option of HH_AUTO_RESPONSE_OPTIONS) assert.ok(HH_AUTO_RESPONSES_HINT.includes(`«${option.label}»`), option.label);
     // Подпись: город и отклики; у включённой позже — с какого момента.
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 153, on: true }), 'Алматы · откликов 153');
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 251, on: true, tracked_since: '2026-11-24T10:15' }),

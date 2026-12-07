@@ -5,10 +5,10 @@ import IosDateRangePicker from '../ui/DateRangePicker';
 import { IosHint, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
 import { quickPeriods } from '../ui/periodRange';
 import {
-    ARCHIVE_STAGE, DATED_STAGES, PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_TAKEN, POOL_STAGES, STAGE_TONES, SUBSTAGE_LABELS,
-    SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince, errorOf, groupCards,
-    groupKey, initials, isPastDay, meetingLine, openDaysFrom, openICorePhoneCall, periodBasisFrom, rescheduleLabel, shortTime,
-    sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
+    ARCHIVE_STAGE, DATED_STAGES, HH_AUTO_RESPONSE_HINTS, PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_TAKEN, POOL_STAGES, STAGE_TONES,
+    SUBSTAGE_LABELS, SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince,
+    errorOf, groupCards, groupKey, hhAutoResponseLabel, initials, isPastDay, meetingLine, openDaysFrom, openICorePhoneCall,
+    periodBasisFrom, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
 } from './hiringMeta';
 import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loading, Pill, SourcePill, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY } from './hiringUi';
 
@@ -155,6 +155,10 @@ const CardTile = ({
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1.5 empty:hidden">
                 {showSource && card.source_name && <SourcePill name={card.source_name} color={card.source_color} />}
+                {/* Автоотклик hh (владелец 07.12.2026): откликнулся hh за кандидата — он может об этом не знать. */}
+                {hhAutoResponseLabel(card.hh_auto_response) && (
+                    <Pill tone="amber" title={HH_AUTO_RESPONSE_HINTS[card.hh_auto_response]}>{hhAutoResponseLabel(card.hh_auto_response)}</Pill>
+                )}
                 {card.substage && <Pill tone={SUBSTAGE_TONES[card.substage]}>{SUBSTAGE_LABELS[card.substage]}</Pill>}
                 {card.repeat_of_card_id && <Pill tone="blue" title="Повторное обращение"><Repeat size={11} /> повторно</Pill>}
                 {card.no_answer_suggest && <Pill tone="amber">3 недозвона</Pill>}

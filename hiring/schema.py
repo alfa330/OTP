@@ -567,6 +567,9 @@ _STATEMENTS = [
     # у прежних откликов — из ссылки на резюме, один раз.
     "ALTER TABLE hiring_hh_topics ADD COLUMN IF NOT EXISTS resume_hash VARCHAR(64)",
     "CREATE INDEX IF NOT EXISTS idx_hiring_hh_topics_hash ON hiring_hh_topics (resume_hash) WHERE resume_hash IS NOT NULL",
+    # Автоотклик (владелец 07.12.2026): тег hh у отклика — hh откликнулся за соискателя сам (hh.AUTO_RESPONSES). У темы,
+    # ставшей карточкой или повторным откликом в ней; карточка показывает его по теме, из которой она заведена.
+    "ALTER TABLE hiring_hh_topics ADD COLUMN IF NOT EXISTS auto_response VARCHAR(32)",
     """
     UPDATE hiring_hh_topics SET resume_hash = substring(resume_url from '/resume/([0-9a-f]{16,64})')
      WHERE resume_hash IS NULL AND resume_url ~ '/resume/[0-9a-f]{16,64}'

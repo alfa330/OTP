@@ -537,6 +537,8 @@ class HiringService:
         return {'results': results,
                 'settings': {'since': since.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds'),
                              'off': hh.off_ids(settings),
+                             # Вакансии, чьи автоотклики не переносятся: мост hh/1.9.0 не открывает их резюме.
+                             'auto_off': hh.auto_off_ids(settings),
                              'since_by_vacancy': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
                                                   for key, moment in hh.since_by_vacancy(settings).items()},
                              'carried': carried},
@@ -553,6 +555,10 @@ class HiringService:
             outcome = 'vacancy_off'
         elif item['responded_at'] < (rule['since'] or since):
             outcome = 'before_since'
+        elif item.get('auto_response') and not rule['auto_responses']:
+            # Автоотклик вакансии, где руководитель их не переносит (владелец 07.12.2026: «добавить возможность выключить
+            # получение авто откликов в настройках вакансии»): карточки нет, ни новой, ни повторного отклика.
+            outcome = 'auto_off'
         elif not phone:
             outcome = 'no_phone'
         else:

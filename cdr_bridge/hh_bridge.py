@@ -96,6 +96,18 @@ hh не показывает отданные отклики, которые р�
 запоминается у вакансии (cutoffs в состоянии) и только сдвигается вперёд: не отданное при первом взгляде не всплывает и
 позже. Что не перенесено, мост пишет в журнал предупреждением.
 
+Автоотклик (hh/1.9.0)
+--------------------
+Владелец 07.12.2026: «Надо сделать так что бы интеграция передавала признак Автоотклик» — рекрутеры звонили кандидату,
+а тот говорил, что не откликался. hh откликается сам за соискателя, который включил у себя автоотклики, если вакансия
+их принимает (у «Оператора call-центра» принимает: vacancyFull.autoResponse.acceptAutoResponse). В кабинете работодателя
+такой отклик помечен тегом: в выдаче откликов у кандидата tags[].type — AUTO_RESPONSE («Автоотклик») или
+AUTO_RESPONSE_HH_PRO (автоотклик подписчика hh PRO, кабинет пишет «Хочет работать у вас»); так их рисует сам интерфейс
+hh (код страницы «Отклики», 07.12). Мост отдаёт порталу этот тег полем auto_response, прочие теги (AWAITING_REPLY и
+др.) не берёт. Владелец там же: «добавить возможность выключить получение авто откликов в настройках вакансии» — портал
+называет такие вакансии (settings.auto_off); их автоотклики мост отдаёт без резюме (страницу не открывает — на hh
+отклик остаётся непросмотренным), а портал карточку из них не заводит.
+
 Что мост НЕ делает
 ------------------
 Ничего не меняет в hh: только GET тех же адресов, что открывает страница рекрутера; кроме отметки «Просмотрен» у нового
@@ -158,7 +170,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.8.1'
+VERSION = 'hh/1.9.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -499,6 +511,17 @@ def _scalar(value):
     return str(value).strip() or None
 
 
+# Теги автоотклика у кандидата в выдаче (см. «Автоотклик»): подписка hh PRO — первой, она уточняет обычный автоотклик.
+AUTO_RESPONSE_TAGS = ('AUTO_RESPONSE_HH_PRO', 'AUTO_RESPONSE')
+
+
+def auto_response_of(candidate):
+    """Тег автоотклика кандидата выдачи (tags[].type) или None: hh откликнулся за соискателя."""
+    tags = candidate.get('tags') if isinstance(candidate, dict) else None
+    types = {str(tag.get('type')) for tag in tags if isinstance(tag, dict)} if isinstance(tags, list) else set()
+    return next((tag for tag in AUTO_RESPONSE_TAGS if tag in types), None)
+
+
 def items_from_page(payload, vacancy):
     """Страница выдачи откликов → отклики для портала. Только отклики кандидатов (не наши приглашения). Выдача — в
     одном из двух видов (см. «Два вида выдачи откликов»): резюме находится по номеру темы (прежний вид) или по номеру
@@ -551,6 +574,7 @@ def items_from_page(payload, vacancy):
             'phone': phone_text(phone),
             'city': area.get('trl') or None,
             'resume_hash': attributes.get('hash'),
+            'auto_response': auto_response_of(candidate),
         })
     return items
 
@@ -1047,6 +1071,7 @@ class HhBridge:
         self.since = None
         self.vacancy_since = {}        # вакансии, включённые позже общей отсечки: id → с какого момента
         self.off = set()
+        self.auto_off = set()          # вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0)
         self.portal_carried = set()    # вакансии, чьи отклики портал от моста уже получал (портал с hh/1.8.0)
         self.account = None
         self.vacancies = None
@@ -1202,6 +1227,14 @@ class HhBridge:
         carried = settings.get('carried')
         if isinstance(carried, list):
             self.portal_carried = {str(x) for x in carried}
+        # Вакансии, чьи автоотклики руководитель не переносит (портал с hh/1.9.0, владелец 07.12.2026): их резюме мост
+        # не открывает — на hh такой отклик остаётся непросмотренным; сам отклик уходит порталу, исход ставит он.
+        auto_off = settings.get('auto_off')
+        if isinstance(auto_off, list):
+            auto_off = {str(x) for x in auto_off}
+            if auto_off != self.auto_off:
+                log.info('портал: автоотклики не переносятся у вакансий %s', ', '.join(sorted(auto_off)) or '—')
+            self.auto_off = auto_off
         if 'next_poll_sec' in reply:
             self.interval = _clamp_interval(reply.get('next_poll_sec'), self.interval)
         for row in reply.get('results') or []:
@@ -1349,7 +1382,10 @@ class HhBridge:
                 found = self._first_sight(vacancy, found, delivered, now)
             for item in found:
                 if item['topic_id'] not in queued:
-                    self._attach_resume(item)
+                    # Автоотклик вакансии, где их не переносят, в воронку не пойдёт — его резюме не открываем, чтобы на hh
+                    # отклик остался непросмотренным.
+                    if not (item.get('auto_response') and vacancy['id'] in self.auto_off):
+                        self._attach_resume(item)
                     self.pending.append(item)
                     queued.add(item['topic_id'])
             fingerprints[vacancy['id']] = mark

@@ -133,6 +133,21 @@ export const PERIOD_BY_HINT = 'Как даты отбирают колонки �
     + 'вчерашний отклик, взятый сегодня, — в «Сегодня». «По отклику» — где сейчас кандидаты, откликнувшиеся в эти дни. '
     + '«Контакты» и «Отклики» всегда — по дню отклика.';
 
+/*
+ * Автоотклик hh (владелец 07.12.2026: «Надо сделать так что бы интеграция передавала признак Автоотклик»): hh откликнулся
+ * за соискателя сам — тот включил автоотклики. Коды — hh.AUTO_RESPONSES на сервере; на карточке — плашка с пояснением.
+ */
+export const HH_AUTO_RESPONSE_LABELS = { AUTO_RESPONSE: 'Автоотклик', AUTO_RESPONSE_HH_PRO: 'Автоотклик hh PRO' };
+export const HH_AUTO_RESPONSE_HINTS = {
+    AUTO_RESPONSE: 'Откликнулся hh, а не сам кандидат: у него включены автоотклики, и вакансия подошла к резюме. '
+        + 'Об отклике он может не знать.',
+    AUTO_RESPONSE_HH_PRO: 'Автоотклик подписчика hh PRO: кандидат отметил, что хочет работать в компании, и hh '
+        + 'откликнулся за него. Об отклике он может не знать.',
+};
+/** Подпись плашки автоотклика по коду карточки (hh_auto_response); незнакомый код и пусто — ''. */
+export const hhAutoResponseLabel = (code) => (Object.prototype.hasOwnProperty.call(HH_AUTO_RESPONSE_LABELS, code || '')
+    ? HH_AUTO_RESPONSE_LABELS[code] : '');
+
 /** Основа периода, как её запомнил браузер: чужое и пустое — «по взятию», как без выбора. */
 export const periodBasisFrom = (value) => (value === PERIOD_BY_RECEIVED ? PERIOD_BY_RECEIVED : PERIOD_BY_TAKEN);
 
@@ -284,18 +299,42 @@ export const hhHiddenNote = (view) => {
         + 'Доступ к ним учётке моста даёт тот, кто управляет менеджерами компании на hh.';
 };
 
+/* Правило одной вакансии hh в теле настроек. */
+const hhRuleBody = (rule) => ({
+    on: rule.on !== false,
+    vacancy_id: rule.vacancy_id || null,
+    // Автоотклики не переносятся (владелец 07.12.2026) — только тогда поле и уходит; по умолчанию переносятся.
+    ...(rule.auto_responses === false ? { auto_responses: false } : {}),
+});
+
 /* Тело PUT /integrations/hh/settings: прежние правила (и вакансий, которых мост сейчас не видит) + правка одной.
- * Выключение связь с вакансией iCORE не стирает: включили снова — она на месте. */
+ * Выключение связь с вакансией iCORE не стирает: включили снова — она на месте. Правка называет только то, что меняет:
+ * тумблер «отслеживать» не сбрасывает выбор по автооткликам. */
 export const hhSettingsBody = (savedRules, id, change) => {
     const vacancies = {};
     Object.entries(savedRules || {}).forEach(([key, rule]) => {
-        if (rule && typeof rule === 'object') vacancies[key] = { on: rule.on !== false, vacancy_id: rule.vacancy_id || null };
+        if (rule && typeof rule === 'object') vacancies[key] = hhRuleBody(rule);
     });
     if (id != null && change) {
-        vacancies[String(id)] = { on: change.on !== false, vacancy_id: change.vacancy_id || null };
+        const before = vacancies[String(id)] || {};
+        vacancies[String(id)] = hhRuleBody({
+            ...change,
+            auto_responses: change.auto_responses === undefined ? before.auto_responses : change.auto_responses,
+        });
     }
     return { vacancies };
 };
+
+/* «Автоотклики» у вакансии hh в «Интеграциях» (владелец 07.12.2026: «добавить возможность выключить получение авто
+ * откликов в настройках вакансии»): переносить их в «Отклики» или нет. */
+export const HH_AUTO_RESPONSE_OPTIONS = [
+    { value: 'on', label: 'Переносить' },
+    { value: 'off', label: 'Не переносить' },
+];
+export const HH_AUTO_RESPONSES_HINT = 'Автоотклик — hh откликнулся за кандидата сам: у того включены автоотклики, и '
+    + 'вакансия подошла к резюме. «Переносить» — такие отклики приходят в «Отклики» с плашкой «Автоотклик». «Не '
+    + 'переносить» — карточек из них нет, а на hh они остаются непросмотренными. На самом hh вакансия продолжает '
+    + 'принимать автоотклики.';
 
 /* Резюме отклика hh во вкладке «Резюме» карточки (владелец 23.11.2026: «все резюме и письмо человека который обратился
  * отобразились сразу в карточке»). Подписи кодам hh даёт сервер; здесь — деньги, сроки и сводка одной строкой. */
