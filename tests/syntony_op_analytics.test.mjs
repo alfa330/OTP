@@ -155,7 +155,8 @@ test('аналитика «Чатов Syntony» открыта тому же к�
 
 test('«Чаты Syntony» видит и круг аналитики, «Заявки» — только список доступа', () => {
     assert.match(app, /const canOpenSyntonyChats = canAccessSyntonySection \|\| canAccessSyntonyOpAnalytics;/);
-    assert.match(app, /\{canOpenSyntonyChats && \(\s*<li>\s*<button[\s\S]{0,200}'syntony_chats'\)/);
+    // С 07.12.2026 у пункта есть подменю «ОП / СЗоВ» (два направления своего экрана) — <li> с ref.
+    assert.match(app, /\{canOpenSyntonyChats && \(\s*<li[^>]*>[\s\S]{0,700}'syntony_chats'\)/);
     assert.match(app, /\{canAccessSyntonySection && \(\s*<li>\s*<button[\s\S]{0,200}'syntony_leads'\)/);
     assert.match(app, /\(view === 'syntony_chats' && !canOpenSyntonyChats\)\s*\|\| \(view === 'syntony_leads' && !canAccessSyntonySection\)/);
     assert.match(app, /canWindow=\{syntonyWindowReady\}\s*canAnalytics=\{canAccessSyntonyOpAnalytics\}/);

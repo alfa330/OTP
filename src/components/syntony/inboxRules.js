@@ -169,30 +169,74 @@ export const absolutizeMessages = (messages, apiBaseUrl) => (messages || []).map
     return next;
 });
 
-/* Отметка «уведомления просмотрены» — у каждой учётки своя, в этом браузере. */
-export const seenKey = (userId) => `syntony-inbox-seen:${userId ?? 'anon'}`;
+/*
+ * ОП и чат-менеджеры СЗоВ (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ, чтобы
+ * сейчас отображались только чаты чат менеджеров СЗоВ, у Сабыр Азаны»). Какие направления
+ * человеку открыты, решает сервер (флаг профиля syntony_inbox_directions: СЗоВ — отделу СЗоВ,
+ * ОП — отделу продаж, оба — супер-админу); при двух выбор — подменю пункта сайдбара, и он
+ * помнится в этом браузере у каждой учётки.
+ */
+export const DIRECTIONS = Object.freeze([
+    { key: 'op', label: 'ОП', title: 'Чаты отдела продаж' },
+    { key: 'szov', label: 'СЗоВ', title: 'Чаты чат-менеджеров СЗоВ' },
+]);
 
-export const readSeen = (userId, storage = globalThis.localStorage) => {
+export const directionLabel = (key) => DIRECTIONS.find((item) => item.key === key)?.label || '';
+
+/* Направления из профиля — только знакомые, в порядке DIRECTIONS; нет флага — пусто. */
+export const cleanDirections = (value) => (Array.isArray(value)
+    ? DIRECTIONS.map((item) => item.key).filter((key) => value.includes(key)) : []);
+
+export const pickDirection = (allowed, stored) => (
+    allowed.includes(stored) ? stored : (allowed[0] || ''));
+
+export const directionKey = (userId) => `syntony-inbox-direction:${userId ?? 'anon'}`;
+
+export const readDirection = (userId, storage = globalThis.localStorage) => {
     try {
-        const value = storage?.getItem(seenKey(userId));
+        return storage?.getItem(directionKey(userId)) || '';
+    } catch (error) {
+        return '';
+    }
+};
+
+export const writeDirection = (userId, direction, storage = globalThis.localStorage) => {
+    try {
+        storage?.setItem(directionKey(userId), direction);
+    } catch (error) {
+        // Без хранилища выбор держится до перезагрузки.
+    }
+};
+
+/* Отметка «уведомления просмотрены» — у каждой учётки своя, в этом браузере, и у каждого
+   направления своя: уведомления у ОП и СЗоВ разные. Отметка до разделения — общая, её
+   направление берёт, пока своей нет. */
+export const seenKey = (userId, direction = '') => `syntony-inbox-seen:${userId ?? 'anon'}${direction ? `:${direction}` : ''}`;
+
+export const readSeen = (userId, storage = globalThis.localStorage, direction = '') => {
+    try {
+        const value = storage?.getItem(seenKey(userId, direction))
+            || (direction ? storage?.getItem(seenKey(userId)) : '');
         return value && !Number.isNaN(Date.parse(value)) ? value : '';
     } catch (error) {
         return '';
     }
 };
 
-export const writeSeen = (userId, iso, storage = globalThis.localStorage) => {
+export const writeSeen = (userId, iso, storage = globalThis.localStorage, direction = '') => {
     try {
-        storage?.setItem(seenKey(userId), iso);
+        storage?.setItem(seenKey(userId, direction), iso);
     } catch (error) {
         // Приватный режим без хранилища: счётчик просто не запомнит отметку.
     }
 };
 
-/* Адрес списка: вкладка, фильтры, поиск, отметка «просмотрено»; filters=1 — подписи фильтров. */
-export const listQuery = ({ tab, park, operator, search, seen, withFilters }) => {
+/* Адрес списка: вкладка, направление, фильтры, поиск, отметка «просмотрено»; filters=1 —
+   подписи фильтров. Направление не знаем (сервер ещё до разделения) — его нет в адресе. */
+export const listQuery = ({ tab, direction, park, operator, search, seen, withFilters }) => {
     const params = new URLSearchParams();
     params.set('tab', cleanTab(tab));
+    if (direction) params.set('direction', direction);
     if (park) params.set('park', park);
     if (operator) params.set('operator', operator);
     const query = String(search ?? '').trim();

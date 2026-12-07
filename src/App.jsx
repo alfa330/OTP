@@ -54,6 +54,12 @@ import './components/lms/LmsRichText.css';
 // «поверх всех» браузер даёт только по свежему жесту пользователя.
 import SzovWallboardWidget from './components/monitoring/SzovWallboardWidget';
 import FaIcon from './components/common/FaIcon';
+import SidebarVariantMenu from './components/sidebar/SidebarVariantMenu';
+import {
+    DIRECTIONS as SYNTONY_INBOX_DIRECTIONS, cleanDirections as cleanSyntonyDirections,
+    pickDirection as pickSyntonyDirection, readDirection as readSyntonyDirection,
+    writeDirection as writeSyntonyDirection,
+} from './components/syntony/inboxRules';
 import RegLaurelWreath from './components/contests/RegLaurelWreath';
 import InfoHint, { InfoHintLines } from './components/common/InfoHint';
 import AuthEntranceSplash from './components/common/AuthEntranceSplash';
@@ -49076,6 +49082,28 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 onNavigate?.();
             }, [navigateToView, openAppViewInNewTab]);
 
+            /* «Чаты Syntony» своим экраном: ОП или чат-менеджеры СЗоВ (владелец 07.12.2026: «разделение
+               ОП и чат менеджеров СЗоВ, чтобы сейчас отображались только чаты чат менеджеров СЗоВ, у
+               Сабыр Азаны»). Открытые направления — флаг профиля syntony_inbox_directions (решает
+               сервер: СЗоВ — отделу СЗоВ, ОП — отделу продаж, оба — супер-админу). При двух выбор —
+               подменю пункта сайдбара, как «Аукцион смен → СЗоВ / Тез КЦ», и он помнится в браузере
+               (новая вкладка по Ctrl-клику откроется на нём же). */
+            const syntonyInboxDirectionsKey = user?.syntony_inbox === true
+                ? cleanSyntonyDirections(user?.syntony_inbox_directions).join(',') : '';
+            const syntonyInboxDirections = useMemo(
+                () => (syntonyInboxDirectionsKey ? syntonyInboxDirectionsKey.split(',') : []),
+                [syntonyInboxDirectionsKey]);
+            const [syntonyDirectionChoice, setSyntonyDirectionChoice] = useState('');
+            useEffect(() => { setSyntonyDirectionChoice(readSyntonyDirection(user?.id)); }, [user?.id]);
+            const syntonyInboxDirection = pickSyntonyDirection(syntonyInboxDirections, syntonyDirectionChoice);
+            const sidebarSyntonyRef = useRef(null);
+            const sidebarSyntonyMenuRef = useRef(null);
+            const openSyntonyDirection = useCallback((event, direction) => {
+                writeSyntonyDirection(user?.id, direction);
+                setSyntonyDirectionChoice(direction);
+                handleSidebarViewNavigation(event, 'syntony_chats');
+            }, [user?.id, handleSidebarViewNavigation]);
+
             const inputRef = useRef(null);
 
             useEffect(() => {
@@ -57999,14 +58027,34 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         доступа ведёт супер-админ в самом разделе), и по ролевым ветвям пункты
                                         легко потерять в одной из них. */}
                                     {canOpenSyntonyChats && (
-                                    <li>
+                                    <li className="relative" ref={sidebarSyntonyRef}>
+                                        {/* Два направления своего экрана (ОП и СЗоВ) — пункт открывает их
+                                            подменю; одно (или прежнее окно) — ведёт в раздел сразу. */}
                                         <button
                                             type="button"
-                                            onClick={(e) => handleSidebarViewNavigation(e, 'syntony_chats')}
-                                            className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'syntony_chats' ? 'bg-blue-700' : ''}`}
+                                            onClick={(e) => (syntonyInboxDirections.length > 1
+                                                ? sidebarSyntonyMenuRef.current?.toggle()
+                                                : handleSidebarViewNavigation(e, 'syntony_chats'))}
+                                            aria-haspopup={syntonyInboxDirections.length > 1 ? 'menu' : undefined}
+                                            className={`group relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'syntony_chats' ? 'bg-blue-700' : ''}`}
                                         >
                                             <FaIcon className="fas fa-comment-dots"></FaIcon> <span className="sidebar-text">Чаты Syntony</span>
+                                            {syntonyInboxDirections.length > 1 && (
+                                                <FaIcon className="fas fa-chevron-right ml-auto opacity-0 transform translate-x-2 transition-all duration-300 group-hover:opacity-100 group-hover:translate-x-0 sidebar-text"></FaIcon>
+                                            )}
                                         </button>
+                                        {syntonyInboxDirections.length > 1 && (
+                                            <SidebarVariantMenu
+                                                ref={sidebarSyntonyMenuRef}
+                                                anchorRef={sidebarSyntonyRef}
+                                                label="Чьи чаты Syntony"
+                                                icon="fas fa-users"
+                                                items={SYNTONY_INBOX_DIRECTIONS.filter((item) => syntonyInboxDirections.includes(item.key))}
+                                                current={view === 'syntony_chats' ? syntonyInboxDirection : ''}
+                                                onPick={openSyntonyDirection}
+                                                isMobileShell={isMobileShell}
+                                            />
+                                        )}
                                     </li>
                                     )}
                                     {canAccessSyntonySection && (
@@ -59843,6 +59891,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 user,
                 mobileMenuOpen,
                 isMobileShell,
+                // «Чаты Syntony → ОП / СЗоВ»: отмеченный пункт подменю и переход в выбранное.
+                syntonyInboxDirection,
+                openSyntonyDirection,
                 /* Строка «Удалить фотографию» живёт в этом дереве: без её
                    обработчика и признака занятости меню осталось бы со старым
                    замыканием и не показало бы «Удаляем…». */
@@ -60402,6 +60453,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     canInbox={user?.syntony_inbox === true}
                                     isAdmin={isAdminLikeRoleFn(user?.role)}
                                     userName={user?.name || ''}
+                                    inboxDirection={syntonyInboxDirection}
                                 />
                             </Suspense>
                         )}

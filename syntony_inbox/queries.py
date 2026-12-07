@@ -33,9 +33,17 @@ TAB_SQL = {
 }
 
 
-def _filters(park, operator):
-    """Отбор «Все парки / Все операторы» — общий для счётчиков и списка."""
+def _filters(park, operator, scope=None):
+    """Отбор «Все парки / Все операторы» и направления (rules.channel_scope: номера СЗоВ или
+    все, кроме них) — общий для счётчиков, списка, подписей фильтров и уведомлений."""
     parts, params = [], {}
+    if scope:
+        mode, ids = scope
+        if mode == 'only':
+            parts.append('c.channel_id = ANY(%(scope_channels)s::text[])')
+        else:
+            parts.append("NOT (coalesce(c.channel_id, '') = ANY(%(scope_channels)s::text[]))")
+        params['scope_channels'] = [str(item) for item in ids]
     if park:
         parts.append('c.park_id = %(park)s')
         params['park'] = str(park)
@@ -51,9 +59,9 @@ def _params(since, day_start, me_ids, extra):
     return params
 
 
-def tab_counts(cursor, *, since, day_start, me_ids=(), park=None, operator=None):
+def tab_counts(cursor, *, since, day_start, me_ids=(), park=None, operator=None, scope=None):
     """{вкладка: число} по всем вкладкам чатов — одним проходом по окну."""
-    where, extra = _filters(park, operator)
+    where, extra = _filters(park, operator, scope)
     columns = ',\n'.join('count(*) FILTER (WHERE %s) AS %s' % (TAB_SQL[tab], tab)
                          for tab in rules.CHAT_TABS)
     cursor.execute(
@@ -108,9 +116,9 @@ _SEARCH_SQL = """
 
 
 def list_chats(cursor, tab, *, since, day_start, me_ids=(), park=None, operator=None, search='',
-               limit=rules.LIST_LIMIT):
+               scope=None, limit=rules.LIST_LIMIT):
     """Чаты вкладки → (строки словарями, обрезан ли список). Свежие сверху."""
-    where, extra = _filters(park, operator)
+    where, extra = _filters(park, operator, scope)
     search_sql = ''
     if search:
         digits = rules.search_digits(search)
@@ -133,19 +141,22 @@ def list_chats(cursor, tab, *, since, day_start, me_ids=(), park=None, operator=
 _FILTERS_SQL = """
     SELECT 'park', c.park_id, max(c.park_name), count(*)
       FROM syntony_chat_conversations c
-     WHERE ({a} OR {cl}) AND c.park_id IS NOT NULL
+     WHERE ({a} OR {cl}) AND c.park_id IS NOT NULL{{where}}
      GROUP BY c.park_id
     UNION ALL
     SELECT 'operator', c.assigned_user_id, max(c.assigned_user_name), count(*)
       FROM syntony_chat_conversations c
-     WHERE {a} AND {u} AND c.assigned_user_id IS NOT NULL
+     WHERE {a} AND {u} AND c.assigned_user_id IS NOT NULL{{where}}
      GROUP BY c.assigned_user_id
 """.format(a=_ACTIVE, cl=_CLOSED, u=_USER)
 
 
-def filter_options(cursor, *, since, day_start):
+def filter_options(cursor, *, since, day_start, scope=None):
     """Парки и сотрудники окна для «Все парки» / «Все операторы»: {'parks': [...], 'operators': [...]}."""
-    cursor.execute(_FILTERS_SQL, {'since': since, 'day_start': day_start})
+    where, extra = _filters(None, None, scope)
+    params = {'since': since, 'day_start': day_start}
+    params.update(extra)
+    cursor.execute(_FILTERS_SQL.format(where=where), params)
     parks, operators = [], []
     for kind, value_id, name, count in cursor.fetchall():
         item = {'id': str(value_id), 'name': (name or '').strip() or 'Без названия', 'count': int(count or 0)}
@@ -175,9 +186,9 @@ _ERRORS_SQL = """
 """
 
 
-def notifications(cursor, *, since, park=None, limit=rules.NOTIFICATIONS_LIMIT):
+def notifications(cursor, *, since, park=None, scope=None, limit=rules.NOTIFICATIONS_LIMIT):
     """Уведомления за сутки: ИИ передал чат и ошибки доставки → список (новые сверху), с at_utc."""
-    where, extra = _filters(park, None)
+    where, extra = _filters(park, None, scope)
     params = {'since': since, 'limit': int(limit)}
     params.update(extra)
     cursor.execute(_HANDOFFS_SQL.format(where=where), params)
@@ -315,19 +326,40 @@ def thread_rows(cursor, conversation_id, cap=rules.THREAD_CAP):
 
 
 _MEDIA_SQL = """
-    SELECT m.media, m.delete_scope
+    SELECT m.media, m.delete_scope, c.channel_id
       FROM syntony_chat_messages m
+      LEFT JOIN syntony_chat_conversations c ON c.id = m.conversation_id
      WHERE m.id = %(id)s
 """
 
 
-def media_allowed(cursor, message_id):
-    """Вложение сообщения можно отдать: сообщение есть, не удалено и вложение у него есть."""
+def media_allowed(cursor, message_id, channel_ok=None):
+    """Вложение сообщения можно отдать: сообщение есть, не удалено, вложение у него есть и
+    (channel_ok) чат — открытого человеку направления."""
     cursor.execute(_MEDIA_SQL, {'id': str(message_id)})
     row = cursor.fetchone()
     if not row:
         return False
-    media, delete_scope = row
+    media, delete_scope, channel_id = row
     if str(delete_scope or '').lower() in ('contact', 'everyone', 'unsent'):
         return False
+    if channel_ok is not None and not channel_ok(channel_id):
+        return False
     return isinstance(media, dict) and bool(media)
+
+
+# ── Отдел человека — для направлений (rules.directions_for) ──────────────────
+
+_DEPARTMENT_CODES_SQL = """
+    SELECT DISTINCT lower(d.code)
+      FROM departments d
+     WHERE d.code IS NOT NULL
+       AND (d.id = (SELECT u.department_id FROM users u WHERE u.id = %(uid)s)
+            OR (d.head_user_id = %(uid)s AND COALESCE(d.is_active, TRUE)))
+"""
+
+
+def department_codes(cursor, user_id):
+    """Коды отделов человека: свой и те, которыми он руководит."""
+    cursor.execute(_DEPARTMENT_CODES_SQL, {'uid': int(user_id)})
+    return tuple(sorted(str(row[0]) for row in cursor.fetchall() if row and row[0]))

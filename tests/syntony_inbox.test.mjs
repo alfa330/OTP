@@ -4,9 +4,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 
 import {
-    TABS, TAB_KEYS, absolutizeMessages, chatBanner, cleanTab, dayLabel, deliveryStatus, emptyText, initials,
-    listQuery, listTime, ownerLabel, phoneText, readSeen, replyPhones, seenKey, sinceText, statusTone, tabAlert,
-    threadItems, writeSeen,
+    DIRECTIONS, TABS, TAB_KEYS, absolutizeMessages, chatBanner, cleanDirections, cleanTab, dayLabel, deliveryStatus,
+    directionLabel, emptyText, initials, listQuery, listTime, ownerLabel, phoneText, pickDirection, readDirection,
+    readSeen, replyPhones, seenKey, sinceText, statusTone, tabAlert, threadItems, writeDirection, writeSeen,
 } from '../src/components/syntony/inboxRules.js';
 
 test('вкладки — как у оператора Syntony, плюс «Уведомления», и сервер знает каждую', () => {
@@ -186,4 +186,58 @@ test('лента и окно носят классы «Архивных чато
     }
     const cherry = read('../scripts/chat_cherry_theme_chrome.css');
     assert.ok(cherry.includes("[data-testid='syntony-reply-composer']"), 'кнопка ответа в «Вишнёвом биоме»');
+});
+
+// ОП и чат-менеджеры СЗоВ (владелец 07.12.2026).
+const memoryStorage = () => {
+    const data = new Map();
+    return { getItem: (key) => (data.has(key) ? data.get(key) : null), setItem: (key, value) => data.set(key, String(value)) };
+};
+
+test('направления: только знакомые из профиля, по порядку; выбор — свой или первый открытый', () => {
+    assert.deepEqual(DIRECTIONS.map((item) => item.key), ['op', 'szov']);
+    const rules = fs.readFileSync(new URL('../syntony_inbox/rules.py', import.meta.url), 'utf8');
+    for (const item of DIRECTIONS) assert.match(rules, new RegExp(`DIRECTION_\\w+ = '${item.key}'`), item.key);
+    assert.deepEqual(cleanDirections(['szov', 'op', 'tez']), ['op', 'szov']);
+    assert.deepEqual(cleanDirections(['szov']), ['szov']);
+    assert.deepEqual(cleanDirections(undefined), []);
+    assert.equal(pickDirection(['op', 'szov'], 'szov'), 'szov');
+    assert.equal(pickDirection(['szov'], 'op'), 'szov');
+    assert.equal(pickDirection(['op', 'szov'], ''), 'op');
+    assert.equal(pickDirection([], 'szov'), '', 'сервер до разделения — направления нет');
+    assert.equal(directionLabel('szov'), 'СЗоВ');
+    assert.equal(directionLabel('x'), '');
+    const storage = memoryStorage();
+    assert.equal(readDirection(7, storage), '');
+    writeDirection(7, 'szov', storage);
+    assert.equal(readDirection(7, storage), 'szov');
+    assert.equal(readDirection(8, storage), '');
+});
+
+test('направление — в адресе списка; отметка уведомлений своя у направления, старая общая — пока своей нет', () => {
+    assert.equal(listQuery({ tab: 'ai', direction: 'szov' }), 'tab=ai&direction=szov');
+    assert.equal(listQuery({ tab: 'ai', direction: '' }), 'tab=ai');
+    assert.equal(seenKey(7, 'szov'), 'syntony-inbox-seen:7:szov');
+    assert.equal(seenKey(7), 'syntony-inbox-seen:7');
+    const storage = memoryStorage();
+    writeSeen(7, '2026-12-04T10:00:00.000Z', storage);
+    assert.equal(readSeen(7, storage, 'szov'), '2026-12-04T10:00:00.000Z');
+    writeSeen(7, '2026-12-07T09:00:00.000Z', storage, 'szov');
+    assert.equal(readSeen(7, storage, 'szov'), '2026-12-07T09:00:00.000Z');
+    assert.equal(readSeen(7, storage, 'op'), '2026-12-04T10:00:00.000Z');
+    assert.equal(readSeen(7, storage), '2026-12-04T10:00:00.000Z');
+});
+
+test('сайдбар: «Чаты Syntony» с двумя направлениями — подменю, подпись пункта остаётся в разметке меню', () => {
+    const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+    const at = app.indexOf('<li className="relative" ref={sidebarSyntonyRef}>');
+    assert.ok(at > 0, 'пункт «Чаты Syntony»');
+    const item = app.slice(at, app.indexOf('</li>', at));
+    assert.match(item, /<span className="sidebar-text">Чаты Syntony<\/span>/);
+    assert.match(item, /syntonyInboxDirections\.length > 1/);
+    assert.match(item, /<SidebarVariantMenu/);
+    assert.match(item, /onPick=\{openSyntonyDirection\}/);
+    const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
+    assert.match(view, /direction=\{inboxDirection\}/);
+    assert.match(view, /inboxDirection === 'szov'/, 'у СЗоВ нет «Аналитики» ОП');
 });

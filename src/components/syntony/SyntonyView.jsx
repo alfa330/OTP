@@ -7,7 +7,7 @@ import { useChatWallpaper } from '../wazzup/chatWallpaper';
 import SyntonyAccessSheet from './SyntonyAccessSheet';
 import SyntonyWindow from './SyntonyWindow';
 import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS } from './syntonyRules';
-import { sinceText, statusTone } from './inboxRules';
+import { directionLabel, sinceText, statusTone } from './inboxRules';
 import './syntony.css';
 
 /* «Аналитика» (IC-3) — свой код, грузится при первом открытии: оператору окна он не нужен. */
@@ -100,11 +100,17 @@ const analyticsFallback = (
 
 const SyntonySection = ({
     sectionKey, hidden, apiBaseUrl, withAccessTokenHeader, showToast, canManage, canWindow = true,
-    analyticsAllowed = false, analyticsOpen = false, onAnalytics, onAccess, registerReload,
-    userId = null, onOpenWindow, canInbox = false, isAdmin = false, userName = '',
+    analyticsOpen = false, onAnalytics, onAccess, registerReload,
+    userId = null, onOpenWindow, canInbox = false, isAdmin = false, userName = '', inboxDirection = '',
+    analyticsAllowed: analyticsGranted = false,
 }) => {
     const section = SECTIONS[sectionKey];
     const native = sectionKey === NATIVE_SECTION && canInbox;
+    /* «Аналитика» — показатели менеджеров отдела продаж (IC-3): у чатов СЗоВ своего экрана её нет.
+       Без окна (раздел только ради аналитики) направления нет — аналитика как была. */
+    const analyticsAllowed = analyticsGranted && !(native && canWindow && inboxDirection === 'szov');
+    // Открытый вариант своего экрана — подписью в строке раздела («Чаты Syntony · СЗоВ»).
+    const variant = native && canWindow ? directionLabel(inboxDirection) : '';
     const [me, setMe] = useState(null);
     const [meAt, setMeAt] = useState(null);
     const rememberMe = useCallback((value, at) => { setMe(value); setMeAt(at); }, []);
@@ -165,7 +171,10 @@ const SyntonySection = ({
             {/* Слева на компьютере — запас под кнопку сворачивания сайдбара: она выступает
                 за его край на 16 px и легла бы на название. */}
             <header className="syntony-bar flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200/70 bg-white px-4 sm:pl-8">
-                <h1 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">{section.title}</h1>
+                <h1 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">
+                    {section.title}
+                    {variant && <span className="font-medium text-slate-400"> · {variant}</span>}
+                </h1>
                 <div className="flex shrink-0 items-center gap-1">
                     {canWindow && native && !showAnalytics && (
                         <StatusChip me={me} nowIso={meAt}
@@ -234,6 +243,7 @@ const SyntonySection = ({
                                 onOpenWindow={onOpenWindow}
                                 wallpaper={wallpaperShown ? wallpaper : null}
                                 paneRef={chatPane}
+                                direction={inboxDirection}
                             />
                         </Suspense>
                     </div>
@@ -282,7 +292,7 @@ const SyntonySection = ({
 
 const SyntonyView = ({
     active = null, apiBaseUrl, withAccessTokenHeader, showToast, canManage = false, currentUserId = null,
-    canWindow = true, canAnalytics = false, canInbox = false, isAdmin = false, userName = '',
+    canWindow = true, canAnalytics = false, canInbox = false, isAdmin = false, userName = '', inboxDirection = '',
 }) => {
     // Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
     const allowed = useCallback((key) => Boolean(SECTIONS[key]) && (canWindow || key === ANALYTICS_SECTION),
@@ -342,6 +352,7 @@ const SyntonyView = ({
                     canInbox={canInbox}
                     isAdmin={isAdmin}
                     userName={userName}
+                    inboxDirection={inboxDirection}
                 />
             ))}
             {canWindow && canInbox && (

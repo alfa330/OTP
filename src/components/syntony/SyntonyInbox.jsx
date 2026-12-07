@@ -410,7 +410,7 @@ const ChatPane = ({ chatId, thread, myIds, onBack, onReply, onCopyPhone, copied,
 
 const SyntonyInbox = ({
     apiBaseUrl, withAccessTokenHeader, showToast, active = true, userId = null, onMe, onOpenWindow,
-    wallpaper = null, paneRef = null,
+    wallpaper = null, paneRef = null, direction = '',
 }) => {
     const headersRef = useRef(withAccessTokenHeader);
     useEffect(() => { headersRef.current = withAccessTokenHeader; }, [withAccessTokenHeader]);
@@ -422,7 +422,7 @@ const SyntonyInbox = ({
     const [operator, setOperator] = useState('');
     const [search, setSearch] = useState('');
     const [query, setQuery] = useState('');
-    const [seen, setSeen] = useState(() => readSeen(userId));
+    const [seen, setSeen] = useState(() => readSeen(userId, undefined, direction));
     const [data, setData] = useState(null);
     const [filters, setFilters] = useState(null);
     const [listError, setListError] = useState(null);
@@ -445,7 +445,7 @@ const SyntonyInbox = ({
     const loadList = useCallback(async () => {
         const id = ++listRequest.current;
         try {
-            const qs = listQuery({ tab, park, operator, search: query, seen, withFilters: !filtersLoaded.current });
+            const qs = listQuery({ tab, direction, park, operator, search: query, seen, withFilters: !filtersLoaded.current });
             const { data: payload } = await axios.get(`${apiBaseUrl}/api/syntony/inbox?${qs}`,
                 { headers: requestHeaders(headersRef.current), timeout: 20000 });
             if (id !== listRequest.current) return;
@@ -464,7 +464,30 @@ const SyntonyInbox = ({
         } finally {
             if (id === listRequest.current) setListLoading(false);
         }
-    }, [apiBaseUrl, tab, park, operator, query, seen]);
+    }, [apiBaseUrl, tab, direction, park, operator, query, seen]);
+
+    /* Сменили направление (подменю пункта сайдбара: ОП / СЗоВ) — это другой список: открытый чат,
+       фильтры парков и сотрудников, отметка уведомлений — с нуля. Эффект стоит ДО опроса ниже:
+       иначе свежий запрос опроса ушёл бы раньше сброса и его ответ был бы отброшен. */
+    const shownDirection = useRef(direction);
+    useEffect(() => {
+        if (shownDirection.current === direction) return;
+        shownDirection.current = direction;
+        listRequest.current += 1;
+        threadRequest.current += 1;
+        filtersLoaded.current = false;
+        setSelectedId(null);
+        setSelectedNotice(null);
+        setThread({ id: null, card: null, messages: null, loading: false, error: '', truncated: false });
+        setPark('');
+        setOperator('');
+        setFilters(null);
+        setData(null);
+        setListError(null);
+        setListErrorCode('');
+        setListLoading(true);
+        setSeen(readSeen(userId, undefined, direction));
+    }, [direction, userId]);
 
     // Смена вкладки, фильтра или поиска — сразу; дальше раз в 15 секунд, пока раздел на экране.
     useEffect(() => {
@@ -486,9 +509,9 @@ const SyntonyInbox = ({
     useEffect(() => {
         if (tab !== NOTIFICATIONS_TAB) return;
         const now = new Date().toISOString();
-        writeSeen(userId, now);
+        writeSeen(userId, now, undefined, direction);
         setSeen(now);
-    }, [tab, userId, data?.notifications_total]);
+    }, [tab, userId, direction, data?.notifications_total]);
 
     const loadThread = useCallback(async (conversationId, { quiet = false } = {}) => {
         if (!conversationId) return;
@@ -592,7 +615,8 @@ const SyntonyInbox = ({
 
     /* Ответ ещё за прошлую вкладку — её строки под новой вкладкой не показываем: на долю
        секунды это выглядело бы как чужой список. */
-    const tabPending = Boolean(data) && data.tab !== tab;
+    const tabPending = Boolean(data) && (data.tab !== tab
+        || Boolean(direction && data.direction && data.direction !== direction));
     const chats = tabPending ? [] : (data?.chats || []);
     const notices = tabPending ? [] : (data?.notifications || []);
     const showingNotices = tab === NOTIFICATIONS_TAB;

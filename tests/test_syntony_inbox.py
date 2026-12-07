@@ -171,6 +171,7 @@ class FakeDb:
 class FakeStore:
     def __init__(self):
         self.calls = []
+        self.scopes = []
         self.conversation_row = {
             'id': 'conv-1', 'contact_name': 'Асхат', 'contact_phone': '77010000001',
             'contact_external_id': None, 'park_id': 'p1', 'park_name': 'Ноль такси',
@@ -189,15 +190,18 @@ class FakeStore:
 
     def tab_counts(self, cursor, **kwargs):
         self.calls.append(('counts', kwargs.get('park'), kwargs.get('operator')))
+        self.scopes.append(('counts', kwargs.get('scope')))
         return {tab: index for index, tab in enumerate(rules.CHAT_TABS)}
 
-    def notifications(self, cursor, *, since, park=None):
+    def notifications(self, cursor, *, since, park=None, scope=None):
+        self.scopes.append(('notifications', scope))
         return [rules.notification_from_handoff({
             'id': 'conv-1', 'contact_name': 'Асхат',
             'handoff': {'requestedAt': '2026-12-04T12:00:00Z', 'resolvedAt': None}})]
 
     def list_chats(self, cursor, tab, **kwargs):
         self.calls.append(('list', tab, kwargs.get('search')))
+        self.scopes.append(('list', kwargs.get('scope')))
         return [{
             'id': 'conv-2', 'contact_name': None, 'contact_phone': '77010000002',
             'contact_external_id': None, 'park_id': 'p1', 'park_name': 'iTaxi', 'channel_type': 'whatsapp',
@@ -212,8 +216,9 @@ class FakeStore:
     def my_status(self, cursor, me_ids):
         return {'key': 'available', 'label': 'Онлайн', 'since': '2026-12-04T09:00:00'}
 
-    def filter_options(self, cursor, *, since, day_start):
+    def filter_options(self, cursor, *, since, day_start, scope=None):
         self.calls.append(('filters',))
+        self.scopes.append(('filters', scope))
         return {'parks': [{'id': 'p1', 'name': 'iTaxi', 'count': 1}], 'operators': []}
 
     def conversation(self, cursor, conversation_id):
@@ -229,8 +234,12 @@ class FakeStore:
              at(50), None, 'failed', 'ch1', '131047', 'Re-engagement message'),
         ], False
 
-    def media_allowed(self, cursor, message_id):
-        return message_id == 'm3'
+    def media_allowed(self, cursor, message_id, channel_ok=None):
+        # m3 — вложение в чате conv-1, а он на канале ch1 (ОП).
+        return message_id == 'm3' and (channel_ok is None or channel_ok('ch1'))
+
+    def department_codes(self, cursor, user_id):
+        return DEPARTMENTS.get(user_id, ())
 
 
 PEOPLE = {
@@ -242,7 +251,14 @@ PEOPLE = {
         'granted': False, 'email': '', 'link_state': ''},
     4: {'user_id': 4, 'name': 'Уволен Тест', 'role': 'operator', 'status': 'fired', 'is_head': False,
         'granted': True, 'email': '', 'link_state': ''},
+    5: {'user_id': 5, 'name': 'Супервайзер Тест', 'role': 'supervisor', 'status': 'working', 'is_head': False,
+        'granted': True, 'email': 'sv@example.test', 'link_state': 'linked'},
+    6: {'user_id': 6, 'name': 'Суперадмин Тест', 'role': 'super_admin', 'status': 'working', 'is_head': False,
+        'granted': False, 'email': '', 'link_state': ''},
 }
+# Отделы людей (коды): 5 — СВ СЗоВ, 6 — суперадмин из отдела СЗоВ; у остальных отдел вне ОП и СЗоВ.
+DEPARTMENTS = {5: ('szov',), 6: ('szov',)}
+SZOV_CHANNELS = frozenset({'ch-szov-1', 'ch-szov-2'})
 
 
 @pytest.fixture()
@@ -267,7 +283,8 @@ def app(monkeypatch):
         db=FakeDb(), require_api_key=lambda fn: fn, build_cors_preflight_response=lambda: ('', 204),
         resolve_requester=resolve, sensitive_access_granted=lambda user_id: state['qr'],
         media_secret='test-secret', store=store, now=lambda: NOW,
-        load_history_config=lambda: object(), file_link=file_link, stale_minutes=lambda cursor: None)
+        load_history_config=lambda: object(), file_link=file_link, stale_minutes=lambda cursor: None,
+        szov_channels=lambda: SZOV_CHANNELS)
     flask_app = Flask(__name__)
     flask_app.register_blueprint(bp)
     return flask_app.test_client(), state, store, links
@@ -385,3 +402,68 @@ def test_assist_shares_the_chat_ai_rules_and_gates(app, monkeypatch):
     state['qr'] = False
     response = client.post('/api/syntony/inbox/assist', json=body, headers=DESKTOP)
     assert response.status_code == 403
+
+
+# ── ОП и чат-менеджеры СЗоВ (владелец 07.12.2026) ─────────────────────────────
+
+def test_directions_follow_the_department_and_super_admin_sees_both():
+    assert rules.directions_for('super_admin', ()) == ('op', 'szov')
+    assert rules.directions_for('super_admin', ('szov',)) == ('op', 'szov')
+    assert rules.directions_for('supervisor', ('szov',)) == ('szov',)
+    assert rules.directions_for('operator', ('OP',)) == ('op',)
+    assert rules.directions_for('admin', ('szov', 'op')) == ('op', 'szov')
+    # Отдел вне ОП и СЗоВ (их добавил в список сам супер-админ) — как до разделения, оба.
+    assert rules.directions_for('admin', ('hr',)) == ('op', 'szov')
+    assert rules.directions_for(None, None) == ('op', 'szov')
+    assert rules.clean_direction('szov', ('op', 'szov')) == 'szov'
+    assert rules.clean_direction('op', ('szov',)) == 'szov'
+    assert rules.clean_direction(None, ('op', 'szov')) == 'op'
+    assert rules.direction_of('ch-szov-1', SZOV_CHANNELS) == 'szov'
+    assert rules.direction_of('ch1', SZOV_CHANNELS) == 'op'
+    assert rules.direction_of(None, SZOV_CHANNELS) == 'op'
+    assert rules.channel_scope('szov', SZOV_CHANNELS) == ('only', ['ch-szov-1', 'ch-szov-2'])
+    assert rules.channel_scope('op', SZOV_CHANNELS) == ('except', ['ch-szov-1', 'ch-szov-2'])
+
+
+def test_szov_supervisor_gets_only_szov_chats_whatever_the_address_asks(app):
+    client, state, store, _links = app
+    state['user'] = 5
+    only = ('only', ['ch-szov-1', 'ch-szov-2'])
+    data = client.get('/api/syntony/inbox?tab=ai&filters=1', headers=DESKTOP).json
+    assert data['direction'] == 'szov' and data['directions'] == ['szov']
+    assert dict(store.scopes) == {'counts': only, 'notifications': only, 'list': only, 'filters': only}
+    # Просит ОП — получает всё равно СЗоВ; подписи фильтров — из кэша того же направления.
+    store.scopes.clear()
+    data = client.get('/api/syntony/inbox?direction=op&filters=1', headers=DESKTOP).json
+    assert data['direction'] == 'szov' and data['filters']['parks']
+    assert dict(store.scopes) == {'counts': only, 'notifications': only, 'list': only}
+
+
+def test_szov_supervisor_cannot_open_an_op_chat_or_its_file(app):
+    client, state, store, links = app
+    state['user'] = 5
+    response = client.get('/api/syntony/inbox/conv-1', headers=DESKTOP)
+    assert response.status_code == 404 and response.json['code'] == 'SYNTONY_INBOX_NOT_FOUND'
+    # Подписанная ссылка на вложение того же чата (её выдала бы переписка ОП) — тоже нет.
+    signed = routes.media.media_url_builder(routes.media.media_key('test-secret', salt=routes.MEDIA_SALT), 5,
+                                            path=routes.MEDIA_PATH)('m3')
+    response = client.get(signed)
+    assert response.status_code == 404 and response.json['code'] == 'MEDIA_NOT_FOUND'
+    assert links == []
+    # Чат на номере СЗоВ — открывается.
+    store.conversation_row['channel_id'] = 'ch-szov-2'
+    assert client.get('/api/syntony/inbox/conv-1', headers=DESKTOP).status_code == 200
+
+
+def test_super_admin_chooses_the_direction(app):
+    client, state, store, _links = app
+    state['user'] = 6
+    data = client.get('/api/syntony/inbox', headers=DESKTOP).json
+    assert data['direction'] == 'op' and data['directions'] == ['op', 'szov']
+    assert dict(store.scopes)['list'] == ('except', ['ch-szov-1', 'ch-szov-2'])
+    store.scopes.clear()
+    data = client.get('/api/syntony/inbox?direction=szov', headers=DESKTOP).json
+    assert data['direction'] == 'szov'
+    assert dict(store.scopes)['list'] == ('only', ['ch-szov-1', 'ch-szov-2'])
+    # Чаты обоих направлений ему открыты.
+    assert client.get('/api/syntony/inbox/conv-1', headers=DESKTOP).status_code == 200

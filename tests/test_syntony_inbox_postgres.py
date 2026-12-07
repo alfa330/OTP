@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from syntony_chats import rules as chat_rules, store  # noqa: E402
 from syntony_inbox import queries, rules  # noqa: E402
-from test_szov_chat_syntony_postgres import PORT, api_conversation, api_message, db  # noqa: E402,F401
+from test_szov_chat_syntony_postgres import (  # noqa: E402,F401
+    OP_CHANNEL, PORT, SZOV_CHANNEL, api_conversation, api_message, db)
 
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SYNTONY_CHATS_TEST_PORT)')
 
@@ -176,3 +177,50 @@ def test_me_by_partner_id_then_by_name(db):
         status = queries.my_status(cur, ['u-me'])
         assert status['key'] == 'available' and status['label'] == 'Онлайн'
         assert queries.my_status(cur, []) is None
+
+
+def test_directions_split_the_network_by_szov_numbers(db):
+    """ОП и чат-менеджеры СЗоВ (07.12.2026): отбор направления — номера СЗоВ или все остальные;
+    вместе они дают всю сеть, без пересечений, во всех вкладках, фильтрах и уведомлениях."""
+    _seed(db)
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE syntony_chat_conversations SET channel_id = %s WHERE id IN ('ai-1', 'col-1', 'open-1')",
+                    (OP_CHANNEL,))
+        szov = rules.channel_scope('szov', {SZOV_CHANNEL})
+        op = rules.channel_scope('op', {SZOV_CHANNEL})
+        me = ['u-me']
+        every = queries.tab_counts(cur, since=SINCE, day_start=DAY_START, me_ids=me)
+        only_szov = queries.tab_counts(cur, since=SINCE, day_start=DAY_START, me_ids=me, scope=szov)
+        only_op = queries.tab_counts(cur, since=SINCE, day_start=DAY_START, me_ids=me, scope=op)
+        assert {tab: only_szov[tab] + only_op[tab] for tab in rules.CHAT_TABS} == every
+        assert only_op[rules.TAB_AI] == 1 and only_op[rules.TAB_WAITING] == 1 and only_op[rules.TAB_COLLEAGUES] == 1
+        for tab in rules.CHAT_TABS:
+            rows_szov, _ = queries.list_chats(cur, tab, since=SINCE, day_start=DAY_START, me_ids=me, scope=szov)
+            rows_op, _ = queries.list_chats(cur, tab, since=SINCE, day_start=DAY_START, me_ids=me, scope=op)
+            assert not {row['id'] for row in rows_szov} & {row['id'] for row in rows_op}, tab
+        rows, _ = queries.list_chats(cur, rules.TAB_AI, since=SINCE, day_start=DAY_START, me_ids=me, scope=szov)
+        assert [row['id'] for row in rows] == ['none-1']
+        notices_op = queries.notifications(cur, since=SINCE, scope=op)
+        assert {item['conversation_id'] for item in notices_op} == {'open-1', 'col-1'}
+        notices_szov = queries.notifications(cur, since=SINCE, scope=szov)
+        assert {item['conversation_id'] for item in notices_szov} == {'mine-1', 'ret-1'}
+        options = queries.filter_options(cur, since=SINCE, day_start=DAY_START, scope=op)
+        assert [item['id'] for item in options['operators']] == ['u-2']
+        assert options['operators'][0]['count'] == 1
+        # Номер без канала в базе — не СЗоВ: он у ОП.
+        cur.execute("UPDATE syntony_chat_conversations SET channel_id = NULL WHERE id = 'none-1'")
+        rows, _ = queries.list_chats(cur, rules.TAB_AI, since=SINCE, day_start=DAY_START, me_ids=me, scope=op)
+        assert {row['id'] for row in rows} == {'ai-1', 'none-1'}
+
+
+def test_department_codes_are_own_and_headed(db):
+    with db._get_cursor() as cur:
+        cur.execute("CREATE TABLE departments (id INTEGER PRIMARY KEY, code TEXT, head_user_id INTEGER, is_active BOOLEAN)")
+        cur.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, department_id INTEGER)")
+        cur.execute("""INSERT INTO departments VALUES (1, 'SZOV', NULL, TRUE), (2, 'op', 7, TRUE),
+                                                       (3, 'tez', 7, FALSE), (4, NULL, 8, TRUE)""")
+        cur.execute("INSERT INTO users VALUES (7, 1), (8, 2), (9, NULL)")
+        assert queries.department_codes(cur, 7) == ('op', 'szov')
+        assert queries.department_codes(cur, 8) == ('op',)
+        assert queries.department_codes(cur, 9) == ()
+        assert rules.directions_for('supervisor', queries.department_codes(cur, 8)) == ('op',)

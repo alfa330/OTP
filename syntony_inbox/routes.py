@@ -6,6 +6,11 @@
     POST /assist                черновик: перевод на русский, на казахский, перефраз — тот же
                                 ИИ и те же проверки, что в бывших «Чатах ОП» (wazzup/assist.py)
 
+ЧЬИ ЧАТЫ (владелец 07.12.2026): сеть делится на ОП и чат-менеджеров СЗоВ по номеру чата
+(rules.directions_for, rules.channel_scope). Сотруднику СЗоВ — только чаты номеров СЗоВ, ОП —
+только остальные, супер-админу — оба на выбор (direction в адресе списка). Чужого направления
+ручки не отдают ни списком, ни перепиской, ни вложением.
+
 КТО. Тот же круг, что у окна Syntony (syntony_window/access.py): список «Доступ» (ОП и СЗоВ
 попадают туда сами, autogrant.py) и супер-админы, — и пока идёт пилот, только учётки
 rules.PILOT_USER_IDS (флаг syntony_inbox в профиле; остальным — прежнее окно). Рядовой сотрудник — только в сессии,
@@ -31,7 +36,7 @@ from flask import Blueprint, jsonify, redirect, request
 
 from driver_chats import syntony as media
 from syntony_chats import client as history_client
-from syntony_chats import thread
+from syntony_chats import szov, thread
 from syntony_window import access
 from syntony_window import queries as access_queries
 
@@ -204,15 +209,22 @@ def thread_messages(rows, card, build_media=None):
 def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_response,
                                   resolve_requester, sensitive_access_granted, media_secret,
                                   store=queries, now=None, load_history_config=history_client.load_config,
-                                  file_link=history_client.file_link, stale_minutes=media.stale_minutes):
+                                  file_link=history_client.file_link, stale_minutes=media.stale_minutes,
+                                  szov_channels=szov.channel_ids):
     """Собирает Blueprint. sensitive_access_granted и media_secret — обязательные: забытая
     зависимость роняет сборку на старте, а не открывает экран без QR или вложения без подписи.
-    store, now, load_history_config, file_link, stale_minutes — швы для тестов."""
+    store, now, load_history_config, file_link, stale_minutes, szov_channels — швы для тестов."""
     bp = Blueprint('syntony_inbox', __name__, url_prefix='/api/syntony/inbox')
     clock = now or (lambda: datetime.now(timezone.utc))
     media_key = media.media_key(media_secret, salt=MEDIA_SALT)
     filters_cache = _TtlCache(FILTERS_TTL_SECONDS)
     me_cache = _TtlCache(ME_TTL_SECONDS)
+    # Отдел человека меняется редко — направления помним, как «я в Syntony».
+    directions_cache = _TtlCache(ME_TTL_SECONDS)
+
+    def _directions(cursor, ctx):
+        return directions_cache.get(('directions', ctx['user_id']), lambda: rules.directions_for(
+            ctx.get('role'), store.department_codes(cursor, ctx['user_id'])))
 
     def _refusal(message, code, status):
         return jsonify({"error": message, "code": code}), status
@@ -240,6 +252,8 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             return None, (jsonify({"error": message}), status)
         with db._get_cursor() as cursor:
             ctx = access_queries.load_access_context(cursor, requester_id)
+            if ctx:
+                ctx = dict(ctx, directions=_directions(cursor, ctx))
         refusal = _gate(ctx)
         return (None, refusal) if refusal else (ctx, None)
 
@@ -281,28 +295,32 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
         operator = clean_id(request.args.get('operator'))
         search = rules.clean_search(request.args.get('q'))
         seen = rules.parse_time(request.args.get('seen'))
+        direction = rules.clean_direction(request.args.get('direction'), ctx['directions'])
+        scope = rules.channel_scope(direction, szov_channels())
         with db._get_cursor() as cursor:
             me_ids = _me(cursor, ctx, since)
             counts = store.tab_counts(cursor, since=since, day_start=day_start, me_ids=me_ids,
-                                      park=park, operator=operator)
-            notices = store.notifications(cursor, since=since, park=park)
+                                      park=park, operator=operator, scope=scope)
+            notices = store.notifications(cursor, since=since, park=park, scope=scope)
             chats, truncated = [], False
             if tab != rules.TAB_NOTIFICATIONS:
                 rows, truncated = store.list_chats(
                     cursor, tab, since=since, day_start=day_start, me_ids=me_ids, park=park,
-                    operator=operator, search=search)
+                    operator=operator, search=search, scope=scope)
                 chats = [_chat_item(row) for row in rows]
             status = store.my_status(cursor, me_ids)
             filters = None
             if request.args.get('filters') == '1':
                 filters = filters_cache.get(
-                    ('filters', day_start.isoformat()),
-                    lambda: store.filter_options(cursor, since=since, day_start=day_start))
+                    ('filters', day_start.isoformat(), direction),
+                    lambda: store.filter_options(cursor, since=since, day_start=day_start, scope=scope))
             stale = stale_minutes(cursor)
         counts[rules.TAB_NOTIFICATIONS] = rules.count_after(notices, seen)
         payload = {
             'status': 'success',
             'tab': tab,
+            'direction': direction,
+            'directions': list(ctx['directions']),
             'counts': counts,
             'notifications_total': len(notices),
             'chats': chats,
@@ -324,7 +342,8 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             return _refusal('Чат не найден', 'SYNTONY_INBOX_NOT_FOUND', 404)
         with db._get_cursor() as cursor:
             row = store.conversation(cursor, clean)
-            if not row:
+            # Чат чужого направления — как будто его нет: номер и переписку не отдаём.
+            if not row or rules.direction_of(row.get('channel_id'), szov_channels()) not in ctx['directions']:
                 return _refusal('Чат не найден', 'SYNTONY_INBOX_NOT_FOUND', 404)
             rows, truncated = store.thread_rows(cursor, clean)
         card = _conversation_card(row)
@@ -356,7 +375,13 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
                 ctx = access_queries.load_access_context(cursor, user_id)
                 person_ok = (bool(ctx) and access.is_working(ctx) and access.can_open_section(ctx)
                              and rules.enabled_for(user_id))
-                file_ok = person_ok and store.media_allowed(cursor, message_id)
+                if person_ok:
+                    directions, ids = _directions(cursor, ctx), szov_channels()
+                    file_ok = store.media_allowed(
+                        cursor, message_id,
+                        channel_ok=lambda channel_id: rules.direction_of(channel_id, ids) in directions)
+                else:
+                    file_ok = False
         except Exception:  # noqa: BLE001
             logger.exception('syntony_inbox: вложение — ошибка базы')
             return _media_refusal('Файл сейчас недоступен', 'MEDIA_ERROR', 500)

@@ -58,6 +58,50 @@ SEARCH_MAX_LENGTH = 100
 THREAD_CAP = 3000
 NOTIFICATIONS_LIMIT = 200
 
+# ── Направления: ОП и чат-менеджеры СЗоВ ────────────────────────────────────
+#
+# Владелец 07.12.2026: «нужно сделать разделение ОП и чат менеджеров СЗоВ, чтобы сейчас
+# отображались только чаты чат менеджеров СЗоВ, у Сабыр Азаны». Сеть Syntony одна, а номера в
+# ней — отделов: СЗоВ — номера табло СЗоВ (syntony_chats/szov.channel_ids(), 17 номеров), ОП —
+# все остальные номера сети (номера верификаторов, OLX парков, новые). Чат принадлежит номеру,
+# на который пишет водитель, — по нему и делим, а не по сотруднику: чат, который пока ведёт ИИ,
+# тоже уже чей-то.
+#
+# Кому что видно: сотруднику отдела СЗоВ или ОП (свой отдел или отдел, которым он руководит) —
+# только его чаты; супер-админу — оба, выбор — подменю пункта сайдбара; остальным, кого
+# супер-админ сам добавил в список окна, — оба, как было до разделения.
+DIRECTION_OP = 'op'
+DIRECTION_SZOV = 'szov'
+DIRECTIONS = (DIRECTION_OP, DIRECTION_SZOV)
+DIRECTION_LABELS = {DIRECTION_OP: 'ОП', DIRECTION_SZOV: 'СЗоВ'}
+
+
+def directions_for(role, department_codes=()):
+    """Направления, открытые человеку, в порядке DIRECTIONS (первое — по умолчанию)."""
+    if str(role or '').strip().lower() == 'super_admin':
+        return DIRECTIONS
+    codes = {str(code or '').strip().lower() for code in department_codes or ()}
+    own = tuple(direction for direction in DIRECTIONS if direction in codes)
+    return own or DIRECTIONS
+
+
+def clean_direction(value, allowed):
+    """Направление из запроса, если оно открыто человеку; иначе — первое открытое."""
+    value = str(value or '').strip().lower()
+    allowed = tuple(allowed or DIRECTIONS)
+    return value if value in allowed else allowed[0]
+
+
+def direction_of(channel_id, szov_channels):
+    """Чей чат — по номеру (каналу), на который пишет водитель."""
+    return DIRECTION_SZOV if str(channel_id or '') in szov_channels else DIRECTION_OP
+
+
+def channel_scope(direction, szov_channels):
+    """Отбор чатов направления для SQL: ('only' | 'except', [id каналов СЗоВ])."""
+    ids = sorted(str(item) for item in szov_channels)
+    return ('only', ids) if direction == DIRECTION_SZOV else ('except', ids)
+
 KIND_USER = 'user'
 KIND_AI = 'ai'
 

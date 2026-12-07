@@ -1250,6 +1250,11 @@ def _get_user_payload(user):
     # «Чаты Syntony» своим экраном (IC-358) — пока пилот: только учёткам syntony_inbox.rules
     # (владелец 04.12.2026: «мне и Сабыр Азане»), остальным раздел — прежнее окно Syntony.
     syntony_inbox = bool(syntony_access) and _syntony_inbox_enabled_for(user_id)
+    # Чьи чаты на этом экране (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ»): ['szov'] —
+    # отдел СЗоВ, ['op'] — ОП, оба — супер-админу (выбор — подменю пункта сайдбара). Правило — то же,
+    # что у ручек экрана (syntony_inbox.rules.directions_for): свой отдел и отделы, где он глава.
+    syntony_inbox_directions = (_syntony_inbox_directions_for(role, department_code, headed_department_codes)
+                                if syntony_inbox else [])
 
     # Открыт ли раздел «Карточка клиента» (#335): руководителю отдела, которому раздел выдан,
     # и сотруднику, которому телефон открывает карточку (он видит свои запросы и ответы по
@@ -1294,6 +1299,7 @@ def _get_user_payload(user):
         "syntony_access": syntony_access,
         "syntony_window": syntony_window_open,
         "syntony_inbox": syntony_inbox,
+        "syntony_inbox_directions": syntony_inbox_directions,
         "client_cards_access": client_cards_access,
         "mail_access": mail_access,
         "fixed_assets_access": fixed_assets_access,
@@ -57381,6 +57387,16 @@ def _syntony_inbox_enabled_for(user_id):
     except Exception:
         logging.exception("Чаты Syntony: не удалось определить пилот для пользователя %s", user_id)
         return False
+
+
+def _syntony_inbox_directions_for(role, department_code, headed_codes):
+    """Направления своего экрана «Чатов Syntony» человека — ОП, СЗоВ или оба (rules.directions_for)."""
+    try:
+        from syntony_inbox import rules as syntony_inbox_rules
+        return list(syntony_inbox_rules.directions_for(role, [department_code, *(headed_codes or [])]))
+    except Exception:
+        logging.exception("Чаты Syntony: не удалось определить направления экрана")
+        return []
 
 
 def _syntony_flags_for(user_id):
