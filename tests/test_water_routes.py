@@ -266,12 +266,15 @@ class Store:
         return dict(item, created_at=moment.isoformat(), backfilled_at=NOW.isoformat())
 
     def issues_before(self, cursor, account_id, iin, moment):
-        live = [item for item in self.issues if not item.get('canceled_at') and item['created_at'] <= moment]
-        person = [item for item in live if item['driver_account_id'] == account_id
-                  or (iin and item.get('driver_iin') == iin)]
-        account = [item for item in live if item['driver_account_id'] == account_id]
-        latest = lambda rows: max(rows, key=lambda item: item['created_at']) if rows else None  # noqa: E731
-        return {'person': latest(person), 'account': latest(account)}
+        person = [item for item in self.issues if not item.get('canceled_at')
+                  and (item['driver_account_id'] == account_id or (iin and item.get('driver_iin') == iin))]
+        before = [item for item in person if item['created_at'] <= moment]
+        same_minute = {}
+        for item in sorted(person, key=lambda row: (row['created_at'], row['id'])):
+            if moment <= item['created_at'] < moment + timedelta(minutes=1):
+                same_minute.setdefault(item['kind'], item)
+        return {'person': max(before, key=lambda item: item['created_at']) if before else None,
+                'same_minute': same_minute}
 
     def office_issuers(self, cursor, water_office_id):
         known = {person['id']: person for person in self.people}
@@ -1514,9 +1517,10 @@ def super_admin():
 
 
 class BackfillTests(_Base):
-    """Приветственный блок задним числом (владелец 23.11.2026): «супер-админам
-    добавлять такие блоки задним числом, в случае если офисник забыл нажать
-    кнопку, а водитель уже выполняет заказы»."""
+    """Выдача задним числом (владелец 23.11.2026): «супер-админам добавлять
+    такие блоки задним числом, в случае если офисник забыл нажать кнопку, а
+    водитель уже выполняет заказы». 07.12.2026 — «при любых случаях, но … если
+    до этого был уже приветственный блок, второй раз выдать нельзя»."""
 
     MOMENT = '2026-09-29T12:00'
 
@@ -1535,7 +1539,6 @@ class BackfillTests(_Base):
         body.setdefault('water_office_id', self.office)
         body.setdefault('issued_at', self.MOMENT)
         body.setdefault('issued_by', 425)
-        body.setdefault('fk_confirmed', True)
         return self.client.post('/api/water/backfill', json=body)
 
     def assertNothingWritten(self):
@@ -1557,7 +1560,7 @@ class BackfillTests(_Base):
         self.viewer = manager()
         self.assertFalse(self.client.get('/api/water/ping').get_json()['capabilities']['can_backfill'])
 
-    def test_check_allows_the_welcome_block_to_a_driver_with_orders(self):
+    def test_check_allows_both_kinds_to_a_driver_with_orders(self):
         counter = self.client.post('/api/water/check', json={'link': ACCOUNT}).get_json()
         self.assertEqual(counter['verdict']['kind'], 'activity')
         response = self.client.post('/api/water/backfill/check', json={'link': ACCOUNT})
@@ -1565,11 +1568,13 @@ class BackfillTests(_Base):
         data = response.get_json()
         welcome = data['verdicts']['welcome']
         self.assertTrue(welcome['allowed'], welcome)
-        self.assertEqual((welcome['kind'], welcome['fk']), ('welcome', 'unknown'))
+        self.assertEqual((welcome['kind'], welcome['fk']), ('welcome', None))
         self.assertNotIn('iin', data['driver'])
-        # Блоку за активность без времени выдачи судить не по чему.
-        self.assertTrue(data['verdicts']['activity']['needs_moment'])
-        self.assertFalse(data['verdicts']['activity']['allowed'])
+        # Блок за активность можно внести и до выбора времени: поездки
+        # посчитаются, когда оно будет выбрано.
+        activity = data['verdicts']['activity']
+        self.assertTrue(activity['allowed'], activity)
+        self.assertTrue(activity['needs_moment'])
 
     def test_block_is_written_at_the_moment_on_the_issuer_by_the_super_admin(self):
         response = self.backfill(comment='Забыли нажать «Выдать»')
@@ -1580,13 +1585,28 @@ class BackfillTests(_Base):
                          ('welcome', 1, 0, 'new'))
         self.assertEqual((item['issued_by'], item['issued_by_name']), (425, 'Сотрудник 425'))
         self.assertEqual((item['backfilled_by'], item['backfill_comment']), (1, 'Забыли нажать «Выдать»'))
-        self.assertEqual(item['fk_source'], 'confirmed')
+        # ФК задним числом не проверяется — в журнал только то, что знает CRM.
+        self.assertIsNone(item['fk_source'])
         self.assertEqual(item['stock_after'], 49)
         self.assertEqual(self.store.offices[self.office]['stock'], 49)
         self.assertEqual(response.get_json()['office']['stock'], 49)
         self.assertIn((ACCOUNT, '900101300123'), self.store.locks)
         self.assertEqual(self.store.plan_calls, [(self.office, datetime(2026, 9, 29, 12, 0), 1)])
         self.assertEqual(item['driver_info']['_backfill']['moment'], '2026-09-29 12:00:00')
+
+    def test_welcome_needs_neither_fk_nor_a_program_tariff(self):
+        """«При любых случаях» (07.12.2026): ФК не пройден по CRM, машина не на
+        тарифах программы — приветственный всё равно вносится."""
+        self.crm = crm_driver(total=8, week=8, tariffs=('econom',))
+        self.crm['photo_control'] = {'status': 'rejected', 'checked_at': None}
+        response = self.backfill()
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertIsNone(self.store.issues[0]['fk_source'])
+        # Пройденный по CRM ФК в журнал записывается, как у стойки.
+        self.store.issues.clear()
+        self.crm['photo_control'] = {'status': 'passed', 'checked_at': None}
+        self.assertEqual(self.backfill().status_code, 201)
+        self.assertEqual(self.store.issues[0]['fk_source'], 'passed')
 
     def test_fields_are_required(self):
         for body, code in (({'kind': ''}, 'WATER_KIND_REQUIRED'),
@@ -1632,12 +1652,12 @@ class BackfillTests(_Base):
                          'Внести нельзя: приветственный блок уже выдан 27.09.2026 в офисе «Офис Астана»')
         self.assertEqual(len(self.store.issues), 1)
         self.assertEqual(self.store.shifts, [])
-
-    def test_fk_must_be_confirmed_when_crm_does_not_know_it(self):
-        response = self.backfill(fk_confirmed=None)
-        self.assertEqual(response.status_code, 409)
-        self.assertIn('подтвердите, что водитель прошёл ФК', response.get_json()['error'])
-        self.assertNothingWritten()
+        # Приветственный на другом аккаунте того же человека (ИИН тот же) — тоже.
+        self.store.issues[0]['driver_account_id'] = 'e' * 32
+        self.assertEqual(self.backfill().status_code, 409)
+        # Отменённый — не в счёт: тогда приветственный вносится.
+        self.store.issues[0]['canceled_at'] = NOW
+        self.assertEqual(self.backfill().status_code, 201)
 
     def test_no_water_at_that_moment_is_refused(self):
         self.store.plan_stock = 0
@@ -1677,7 +1697,7 @@ class BackfillTests(_Base):
             'created_at': at, 'orders_today': None})
 
     def test_activity_block_is_written_without_fk(self):
-        response = self.backfill(kind='activity', fk_confirmed=None)
+        response = self.backfill(kind='activity')
         self.assertEqual(response.status_code, 201, response.get_json())
         item = self.store.issues[0]
         self.assertEqual((item['kind'], item['fk_source'], item['created_at']),
@@ -1686,24 +1706,22 @@ class BackfillTests(_Base):
         self.assertEqual((item['orders_counted'], item['orders_basis']), (None, None))
         self.assertEqual(self.store.offices[self.office]['stock'], 49)
 
-    def test_activity_waits_seven_days_from_the_previous_issue_at_the_moment(self):
+    def test_activity_does_not_wait_seven_days_nor_need_a_program_tariff(self):
+        """Прошлая выдача за три дня до момента, машина не на тарифах программы —
+        у стойки отказ, задним числом вносится (07.12.2026)."""
         self._issue('activity', datetime(2026, 9, 26, 10, 0))
+        self.crm = crm_driver(total=8, week=8, tariffs=('econom',))
         response = self.backfill(kind='activity')
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.get_json()['error'],
-                         'Внести нельзя: к этой выдаче с прошлой (26.09.2026) прошло 3 дня из 7')
-        self.assertEqual(len(self.store.issues), 1)
-        self.assertEqual(self.store.shifts, [])
-        # Выдача ПОСЛЕ момента дни не съедает: внесённая встаёт перед ней.
-        self.store.issues[0]['created_at'] = datetime(2026, 9, 30, 10, 0)
-        self.assertEqual(self.backfill(kind='activity').status_code, 201)
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(len(self.store.issues), 2)
 
-    def test_check_with_the_moment_judges_the_activity_block(self):
+    def test_check_with_the_moment_shows_the_trips_and_the_welcome_taken(self):
         self._issue('welcome', datetime(2026, 9, 25, 10, 0))
         response = self.client.post('/api/water/backfill/check',
                                     json={'link': ACCOUNT, 'issued_at': '2026-09-29T12:00'})
         verdicts = response.get_json()['verdicts']
-        self.assertEqual(verdicts['activity']['reasons'], ['К этой выдаче с прошлой (25.09.2026) прошло 4 дня из 7'])
+        self.assertTrue(verdicts['activity']['allowed'], verdicts['activity']['reasons'])
+        self.assertFalse(verdicts['activity']['needs_moment'])
         self.assertEqual(verdicts['activity']['last_issue']['kind'], 'welcome')
         self.assertFalse(verdicts['welcome']['allowed'])
         bad = self.client.post('/api/water/backfill/check', json={'link': ACCOUNT, 'issued_at': 'вчера'})
@@ -1718,23 +1736,16 @@ class BackfillTests(_Base):
     def test_activity_trips_older_than_the_list_are_asked_from_crm_outside_the_transaction(self):
         """Прошлая выдача 19.09 — раньше списка CRM: поездки с неё до 29.09 12:00
         досчитывает CRM за даты, минус заказы дня прошлой до неё (2 по снимку)
-        и дня этой после неё (1 по списку)."""
+        и дня этой после неё (1 по списку). Сколько бы ни вышло — вносится."""
         self._issue('activity', datetime(2026, 9, 19, 12, 0))
         self.store.issues[0]['orders_today'] = 2
         self.activity_card([datetime(2026, 9, 24 + n, 10, 0) for n in range(5)] + [datetime(2026, 9, 29, 15, 0)])
         self.period_count = 3 + 10
         response = self.backfill(kind='activity')
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.get_json()['error'],
-                         'Внести нельзя: менее 20 поездок с прошлой выдачи до этой — было 10')
-        self.assertEqual(self.period_calls, [(ACCOUNT, '2026-09-19', '2026-09-29', 0)])
-        self.assertEqual(len(self.store.issues), 1)
-
-        self.period_count = 3 + 25
-        response = self.backfill(kind='activity')
         self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(self.period_calls, [(ACCOUNT, '2026-09-19', '2026-09-29', 0)])
         item = self.store.issues[-1]
-        self.assertEqual((item['kind'], item['orders_counted'], item['orders_basis']), ('activity', 25, 'since_last'))
+        self.assertEqual((item['kind'], item['orders_counted'], item['orders_basis']), ('activity', 10, 'since_last'))
 
     def test_check_asks_crm_too_and_shows_the_exact_trips(self):
         self._issue('activity', datetime(2026, 9, 19, 12, 0))
@@ -1748,21 +1759,22 @@ class BackfillTests(_Base):
         self.assertEqual((activity['trips'], activity['trips_exact']), (22, True))
         self.assertEqual(self.period_calls[-1][3], 0)
 
-    def test_history_changed_while_crm_answered_is_not_taken(self):
+    def test_history_changed_while_crm_answered_writes_no_stale_number(self):
         """Пока CRM считала поездки, прошлую выдачу отменили: ответ был на другой
-        вопрос — «проверьте ещё раз», а не запись по устаревшему числу."""
+        вопрос. Поездки — справка, запись не встаёт; в журнале «—», а не число
+        по устаревшей прошлой выдаче."""
         self._issue('activity', datetime(2026, 9, 19, 12, 0))
         self.store.issues[0]['orders_today'] = 2
         self.activity_card([datetime(2026, 9, 24, 10, 0), datetime(2026, 9, 29, 15, 0)])
         self.period_count = 3 + 25
         self.period_hook = lambda: self.store.issues[0].update(canceled_at=NOW)
         response = self.backfill(kind='activity')
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.get_json()['code'], 'WATER_VERDICT_CHANGED')
-        self.assertEqual(len(self.store.issues), 1)
-        self.assertEqual(self.store.shifts, [])
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(len(self.period_calls), 1)
+        self.assertEqual((self.store.issues[-1]['orders_counted'], self.store.issues[-1]['orders_basis']),
+                         (None, None))
 
-    def test_crm_failure_leaves_a_lower_bound_not_a_refusal(self):
+    def test_crm_failure_leaves_no_number_not_a_refusal(self):
         self._issue('activity', datetime(2026, 9, 19, 12, 0))
         self.store.issues[0]['orders_today'] = 2
         self.activity_card([datetime(2026, 9, 24, 10, 0), datetime(2026, 9, 29, 15, 0)])
@@ -1771,32 +1783,36 @@ class BackfillTests(_Base):
         self.assertEqual(response.status_code, 201, response.get_json())
         self.assertEqual(self.store.issues[-1]['orders_counted'], None)
 
+    def test_previous_issue_on_another_account_asks_crm_nothing(self):
+        """Прошлая выдача — на другом аккаунте человека: заказов её дня до неё не
+        знаем, и точного числа CRM за целые дни не даст — не спрашиваем."""
+        self._issue('activity', datetime(2026, 9, 19, 12, 0), account='e' * 32)
+        self.activity_card([datetime(2026, 9, 24, 10, 0), datetime(2026, 9, 29, 15, 0)])
+        response = self.backfill(kind='activity')
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(self.period_calls, [])
+        self.assertEqual(self.store.issues[-1]['orders_counted'], None)
+
     def test_the_same_request_twice_does_not_give_two_blocks_in_one_minute(self):
         """Повтор того же запроса (обрыв связи, вторая вкладка): у выдачи задним
         числом секунды всегда :00, и строка той же минуты — это она же (разбор
-        23.11.2026). Второй блок за активность — «прошло 0 дней из 7»."""
+        23.11.2026). Срока «7 дней» задним числом больше нет — держит именно это."""
         self.assertEqual(self.backfill(kind='activity').status_code, 201)
         again = self.backfill(kind='activity')
         self.assertEqual(again.status_code, 409)
+        self.assertEqual(again.get_json()['code'], 'WATER_NOT_ELIGIBLE')
         self.assertEqual(again.get_json()['error'],
-                         'Внести нельзя: к этой выдаче с прошлой (29.09.2026) прошло 0 дней из 7')
-        # И приветственный на ту же минуту после блока на этом же аккаунте — нет.
+                         'Внести нельзя: блок за активность на 29.09.2026 12:00 уже записан в офисе '
+                         '«Офис Астана» — второй на ту же минуту не вносится')
+        self.assertEqual(len(self.store.issues), 1)
+        # Минутой позже — уже другая выдача: «при любых случаях».
+        self.assertEqual(self.backfill(kind='activity', issued_at='2026-09-29T12:01').status_code, 201)
+        # Приветственный на ту же минуту — другой вид, один раз; второй — нет.
+        self.assertEqual(self.backfill(kind='welcome').status_code, 201)
         welcome = self.backfill(kind='welcome')
         self.assertEqual(welcome.status_code, 409)
-        self.assertIn('на этом аккаунте вода уже выдавалась 29.09.2026', welcome.get_json()['error'])
-        self.assertEqual(len(self.store.issues), 1)
-
-    def test_upper_bound_from_crm_refuses_a_proven_shortage(self):
-        """Прошлая выдача — на другом аккаунте человека: заказов её дня до неё не
-        знаем, и CRM за целые дни даёт «не больше». Меньше порога — отказ."""
-        self._issue('activity', datetime(2026, 9, 19, 12, 0), account='e' * 32)
-        self.activity_card([datetime(2026, 9, 24, 10, 0), datetime(2026, 9, 29, 15, 0)])
-        self.period_count = 1 + 9                       # 1 — заказ дня выдачи после неё (по списку)
-        response = self.backfill(kind='activity')
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(response.get_json()['error'],
-                         'Внести нельзя: менее 20 поездок с прошлой выдачи до этой — было не больше 9')
-        self.assertEqual(self.period_calls, [(ACCOUNT, '2026-09-19', '2026-09-29', 0)])
+        self.assertIn('приветственный блок уже выдан 29.09.2026', welcome.get_json()['error'])
+        self.assertEqual(len(self.store.issues), 3)
 
     def test_backfilled_issue_older_than_a_recount_is_not_canceled(self):
         """Разбор 23.11.2026: выдачу задним числом раньше пересчёта учла его
@@ -1818,15 +1834,13 @@ class BackfillTests(_Base):
         self.assertEqual(response.status_code, 200, response.get_json())
         self.assertEqual(self.store.offices[self.office]['stock'], 50)
 
-    def test_welcome_after_an_issue_on_the_same_account_is_refused(self):
+    def test_welcome_after_an_issue_on_the_same_account_is_fine(self):
+        """До 07.12.2026 приветственный после выдачи на этом же аккаунте не
+        вносился; «при любых случаях» — вносится."""
         self._issue('activity', datetime(2026, 9, 20, 10, 0))
         response = self.backfill()
-        self.assertEqual(response.status_code, 409)
-        self.assertIn('на этом аккаунте вода уже выдавалась 20.09.2026', response.get_json()['error'])
-        # Та же выдача на другом аккаунте человека (новый парк) — не помеха.
-        self.store.issues[0]['driver_account_id'] = 'e' * 32
-        self.assertEqual(self.backfill().status_code, 201)
-
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(self.store.issues[-1]['kind'], 'welcome')
 
 if __name__ == '__main__':
     unittest.main()

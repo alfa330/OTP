@@ -586,27 +586,30 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
     # ── Выдача задним числом ─────────────────────────────────────────────
     # Владелец 23.11.2026: супер-админ вносит блок задним числом, «если
     # офисник забыл нажать кнопку, а водитель уже выполняет заказы» — сперва
-    # приветственный, в тот же день и за активность («да, сделай»). Условия —
-    # rules.backfill_verdict, вписывание в историю офиса — queries.backfill_plan.
-    def _backfill_verdicts(cursor, found, settings, moment, fk_confirmed=None, period=None, before=None):
+    # приветственный, в тот же день и за активность («да, сделай»). 07.12.2026 —
+    # «при любых случаях»: условий стойки нет, второй приветственный — нет.
+    # Решение — rules.backfill_verdict, вписывание в историю офиса —
+    # queries.backfill_plan.
+    def _backfill_verdicts(cursor, found, settings, moment, period=None, before=None):
         """Решения по обоим видам выдачи и история человека — одним чтением."""
         history = queries.person_history(cursor, found['account_id'], found.get('iin'))
         if before is None:
             before = _backfill_before(cursor, found, moment)
         verdicts = {kind: rules.backfill_verdict(
             found, history, settings, kind=kind, moment=moment, prev=before['person'],
-            prev_account=before['account'], fk_confirmed=fk_confirmed, period=period)
+            twin=before['same_minute'].get(kind), period=period)
             for kind in schema.ISSUE_KINDS}
         return verdicts, history
 
     def _backfill_before(cursor, found, moment):
         if not moment:
-            return {'person': None, 'account': None}
+            return {'person': None, 'same_minute': {}}
         return queries.issues_before(cursor, found['account_id'], found.get('iin'), moment)
 
     def _backfill_period(found, request):
         """Заказы за даты из CRM для блока за активность — вне транзакции, как
-        _period у стойки. Отказ CRM — не ошибка ответа: поездки тогда «не меньше»."""
+        _period у стойки. Отказ CRM — не ошибка ответа: поездки тогда «не меньше»,
+        а в журнале — «—»."""
         if not request:
             return None
         try:
@@ -620,8 +623,8 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
     @water_route('/backfill/check', methods=('POST',), need='backfill')
     def water_backfill_check(ctx):
         """ID водителя (и, если выбрано, время выдачи) → карточка CRM и можно ли
-        внести ему приветственный блок и блок за активность. Время нужно блоку за
-        активность: от него считаются дни с прошлой выдачи и поездки."""
+        внести ему приветственный блок и блок за активность. По времени
+        считаются поездки блока за активность (справка) и виден повтор записи."""
         data = _payload()
         raw_moment = data.get('issued_at')
         moment = _moment(raw_moment) if raw_moment not in (None, '') else None
@@ -636,7 +639,7 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
             settings = queries.get_settings(cursor)
             before = _backfill_before(cursor, found, moment)
         period = _backfill_period(found, rules.backfill_period_request(
-            found, settings, moment=moment, prev=before['person']))
+            found, moment=moment, prev=before['person']))
         with db._get_cursor() as cursor:
             verdicts, history = _backfill_verdicts(cursor, found, settings, moment, period=period,
                                                    before=before)
@@ -677,8 +680,6 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
         if requested not in (None, '') and (blocks is None or blocks < 1):
             return _bad('Количество блоков — целое число от одного', 'WATER_BLOCKS_INVALID')
         comment = _clean(data.get('comment'), _MAX_COMMENT)
-        # Отметка «ФК пройден» — только приветственному (как у стойки).
-        fk_confirmed = data.get('fk_confirmed') is True if kind == 'welcome' else None
 
         found, error = _lookup(data.get('link') or data.get('account_id'))
         if error:
@@ -686,17 +687,18 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
         today_count, total_count = rules.orders_at(found, moment)
 
         # Поездки, которые CRM считает только за даты, спрашиваем до
-        # транзакции; под замком прошлая выдача читается заново — успей она
-        # смениться (отмена, соседняя выдача), ответ на прежний запрос не годится.
+        # транзакции; под замком прошлая выдача читается заново. Успей она
+        # смениться (отмена, соседняя выдача) — ответ был на другой вопрос, и
+        # правила его не возьмут: поездки — справка, запись от этого не встаёт,
+        # в журнале тогда «—», а не устаревшее число.
         period = None
         if kind == 'activity':
             with db._get_cursor() as cursor:
                 if not schema.schema_is_ready(cursor):
                     return _not_ready()
-                settings = queries.get_settings(cursor)
                 before = _backfill_before(cursor, found, moment)
             period = _backfill_period(found, rules.backfill_period_request(
-                found, settings, moment=moment, prev=before['person']))
+                found, moment=moment, prev=before['person']))
 
         outbox = []
         try:
@@ -717,16 +719,7 @@ def build_water_blueprint(*, db, require_api_key, build_cors_preflight_response,
                     return _bad('Выдавшим можно указать только сотрудника, который выдаёт воду '
                                 'в этом офисе', 'WATER_ISSUER_UNKNOWN')
                 queries.lock_driver(cursor, found['account_id'], found.get('iin'))
-                before = _backfill_before(cursor, found, moment)
-                if kind == 'activity':
-                    request = rules.backfill_period_request(found, settings, moment=moment,
-                                                            prev=before['person'])
-                    if request and not rules.answers(period, request):
-                        return jsonify({"error": "Условия изменились — проверьте водителя ещё раз",
-                                        "code": "WATER_VERDICT_CHANGED"}), 409
-                verdicts, _history = _backfill_verdicts(cursor, found, settings, moment,
-                                                        fk_confirmed=fk_confirmed, period=period,
-                                                        before=before)
+                verdicts, _history = _backfill_verdicts(cursor, found, settings, moment, period=period)
                 verdict = verdicts[kind]
                 if not verdict['allowed']:
                     return jsonify({

@@ -16,11 +16,10 @@ import {
   accessSession,
   accessSummary,
   BACKFILL_FIELD_ORDER,
+  BACKFILL_KIND_HINTS,
   BACKFILL_KINDS,
-  BACKFILL_NEEDS_MOMENT,
   backfillBasis,
   backfillHeadline,
-  backfillKindHints,
   backfillMoment,
   backfillNote,
   backfillProblems,
@@ -431,7 +430,7 @@ test('closing: stay while saving, ask once with unsaved ticks, then close', () =
 /* Выдача задним числом (владелец 23.11.2026). */
 const FILLED = {
   driver: true, kind: 'welcome', officeId: 2, day: '2026-11-22', time: '12:00', issuerId: 425,
-  needsFk: false, fkChecked: false, now: { day: '2026-11-23', time: '11:05' },
+  now: { day: '2026-11-23', time: '11:05' },
 };
 
 test('backfill: full form has no problems and gives the moment', () => {
@@ -448,11 +447,11 @@ test('backfill: every missing field is named at the field', () => {
   assert.equal(backfillProblems({ ...FILLED, issuerId: null }).issuer, 'Выберите, кто выдал');
   assert.equal(backfillProblems({ ...FILLED, driver: false }).driver,
     'Этому водителю внести нельзя — причины в карточке ниже');
-  assert.equal(backfillProblems({ ...FILLED, needsFk: true }).fk, 'Подтвердите, что водитель прошёл ФК');
-  assert.deepEqual(backfillProblems({ ...FILLED, needsFk: true, fkChecked: true }), {});
+  // ФК задним числом не подтверждают (07.12.2026): такого пункта нет.
+  assert.deepEqual(backfillProblems({ ...FILLED, needsFk: true, fkChecked: false }), {});
   // Порядок полей окна покрывает все пункты.
-  assert.deepEqual([...BACKFILL_FIELD_ORDER].sort(), ['day', 'driver', 'fk', 'issuer', 'kind', 'office', 'time']);
-  // Вид выбирается сразу за водителем — раньше ФК, офиса и времени.
+  assert.deepEqual([...BACKFILL_FIELD_ORDER].sort(), ['day', 'driver', 'issuer', 'kind', 'office', 'time']);
+  // Вид выбирается сразу за водителем — раньше офиса и времени.
   assert.deepEqual(BACKFILL_FIELD_ORDER.slice(0, 2), ['driver', 'kind']);
 });
 
@@ -479,44 +478,41 @@ test('backfill: journal note names when and who', () => {
     () => '23.11.2026 11:05'), 'Внесено задним числом 23.11.2026 11:05 · Суперов Самат');
 });
 
-test('backfill: kinds are the journal words, hints use the program numbers', () => {
+test('backfill: kinds are the journal words, hints say what is (not) checked', () => {
   assert.deepEqual(BACKFILL_KINDS.map((item) => item.value), ['welcome', 'activity']);
   assert.deepEqual(BACKFILL_KINDS.map((item) => item.label), [KIND_LABELS.welcome, KIND_LABELS.activity]);
-  const lines = backfillKindHints({ min_trips: 20, cooldown_days: 7 });
-  assert.equal(lines.length, 2);
-  assert.ok(lines[0].startsWith('Приветственная — '));
-  assert.ok(lines[1].startsWith('За активность — блок за 20 поездок с прошлой выдачи, не чаще раза в 7 дней'));
-  assert.ok(backfillKindHints({ min_trips: 21, cooldown_days: 1 })[1].includes('21 поездка'));
+  // По строке «Вид — смысл» на вариант.
+  assert.equal(BACKFILL_KIND_HINTS.length, 2);
+  assert.ok(BACKFILL_KIND_HINTS[0].startsWith('Приветственная — одна на человека: если она уже была, вторую не внести'));
+  assert.ok(BACKFILL_KIND_HINTS[0].includes('Тариф и ФК не проверяются'));
+  assert.ok(BACKFILL_KIND_HINTS[1].startsWith('За активность — в любом случае: тариф, дни и поездки'));
+  // Чисел программы (20 поездок, 7 дней) в подсказке больше нет: они задним числом не действуют.
+  assert.ok(!BACKFILL_KIND_HINTS.join(' ').match(/\d/));
 });
 
 test('backfill: the verdict plate says what it can prove', () => {
   assert.equal(backfillHeadline(null), '');
-  assert.equal(backfillHeadline({ kind: 'activity', needs_moment: true }), '');
-  assert.ok(BACKFILL_NEEDS_MOMENT.startsWith('Выберите дату и время выдачи'));
+  // Блок за активность вносится и до выбора времени — заголовок сразу.
+  assert.equal(backfillHeadline({ kind: 'activity', allowed: true, needs_moment: true }), 'Можно внести блок за активность');
   assert.equal(backfillHeadline({ kind: 'welcome', allowed: true }), 'Можно внести приветственный блок');
   assert.equal(backfillHeadline({ kind: 'activity', allowed: true }), 'Можно внести блок за активность');
   assert.equal(backfillHeadline({ kind: 'activity', allowed: false }), 'Внести нельзя');
 
-  const exact = { kind: 'activity', allowed: true, trips: 24, trips_exact: true, trips_basis: 'since_last', min_trips: 20 };
+  // Поездки — справка при любом числе: и 3 при пороге 20, без «мало» и оговорок.
+  const exact = { kind: 'activity', allowed: true, trips: 24, trips_exact: true, trips_basis: 'since_last' };
   assert.equal(backfillBasis(exact), '24 поездки с прошлой выдачи до этой');
+  assert.equal(backfillBasis({ ...exact, trips: 3 }), '3 поездки с прошлой выдачи до этой');
+  assert.equal(backfillBasis({ ...exact, trips: 0 }), '0 поездок с прошлой выдачи до этой');
   assert.equal(backfillBasis({ ...exact, trips: 21, trips_basis: 'week' }), '21 поездка за 7 дней до этой выдачи');
   assert.equal(backfillBasis({ ...exact, trips: 25, trips_exact: false }), 'Не меньше 25 поездок с прошлой выдачи до этой');
-  assert.equal(backfillBasis({ ...exact, trips: 12, trips_exact: false }),
-    'Не меньше 12 поездок с прошлой выдачи до этой — точнее CRM не показала');
-  assert.equal(backfillBasis({ ...exact, trips: 1, trips_exact: false }),
-    'Не меньше 1 поездки с прошлой выдачи до этой — точнее CRM не показала');
-  assert.equal(backfillBasis({ ...exact, trips: null, trips_exact: false }),
-    'Сколько было поездок до этой выдачи, CRM не показала');
-  // Счёт CRM за целые дни — «не больше»: обе границы, когда «не меньше» не дотягивает.
-  assert.equal(backfillBasis({ ...exact, trips: 5, trips_exact: false, trips_upper: 30 }),
-    'От 5 до 30 поездок с прошлой выдачи до этой — точнее CRM не показала');
-  assert.equal(backfillBasis({ ...exact, trips: 0, trips_exact: false, trips_upper: 21, trips_basis: 'week' }),
-    'Не больше 21 поездки за 7 дней до этой выдачи — точнее CRM не показала');
-  assert.equal(backfillBasis({ ...exact, trips: null, trips_exact: false, trips_upper: 25 }),
-    'Не больше 25 поездок с прошлой выдачи до этой — точнее CRM не показала');
-  assert.equal(backfillBasis({ ...exact, trips: 25, trips_exact: false, trips_upper: 40 }),
-    'Не меньше 25 поездок с прошлой выдачи до этой');
-  // У приветственного и у отказа строки основания нет.
+  assert.equal(backfillBasis({ ...exact, trips: 1, trips_exact: false }), 'Не меньше 1 поездки с прошлой выдачи до этой');
+  // «Не меньше 0» ничего не говорит — тогда прямо: CRM не показала.
+  for (const trips of [null, 0]) {
+    assert.equal(backfillBasis({ ...exact, trips, trips_exact: false }),
+      'Сколько было поездок до этой выдачи, CRM не показала');
+  }
+  // Без времени выдачи считать не от чего; у приветственного и у отказа строки нет.
+  assert.equal(backfillBasis({ ...exact, trips: null, trips_exact: null, needs_moment: true }), '');
   assert.equal(backfillBasis({ kind: 'welcome', allowed: true, trips: 0, trips_exact: null }), '');
   assert.equal(backfillBasis({ ...exact, allowed: false }), '');
   assert.equal(tripsGenitive(2), '2 поездок');

@@ -477,7 +477,8 @@ export const accessPeopleGroups = (people, office) => {
 /* ── Выдача задним числом (владелец 23.11.2026) ───────────────────────────
    Супер-админ вносит блок, который выдали, но не отметили: «если офисник
    забыл нажать кнопку, а водитель уже выполняет заказы» — приветственный, а
-   с того же дня и за активность («да, сделай»). */
+   с того же дня и за активность («да, сделай»). 07.12.2026 — «при любых
+   случаях»: условий стойки нет, нельзя только второй приветственный. */
 
 export const tripsGenitive = (count) => `${count} ${plural(count, 'поездки', 'поездок', 'поездок')}`;
 
@@ -487,46 +488,31 @@ export const BACKFILL_KINDS = [
     { value: 'activity', label: KIND_LABELS.activity },
 ];
 
-/* «i» у выбора вида — по строке «Вид — смысл» на вариант, числа из условий программы. */
-export const backfillKindHints = (settings) => {
-    const trips = Number(settings?.min_trips ?? 20);
-    const days = Number(settings?.cooldown_days ?? 7);
-    return [
-        `${KIND_LABELS.welcome} — первый блок новому водителю, один на человека; нужен пройденный ФК`,
-        `${KIND_LABELS.activity} — блок за ${tripsWord(trips)} с прошлой выдачи, не чаще раза в ${daysWord(days)}; `
-            + 'дни и поездки считаются на момент выдачи',
-    ];
-};
+/* «i» у выбора вида — по строке «Вид — смысл» на вариант. */
+export const BACKFILL_KIND_HINTS = [
+    `${KIND_LABELS.welcome} — одна на человека: если она уже была, вторую не внести. Тариф и ФК не проверяются`,
+    `${KIND_LABELS.activity} — в любом случае: тариф, дни и поездки с прошлой выдачи не проверяются`,
+];
 
-/* Плашка решения в окне: заголовок и строка основания. Пустой заголовок — плашки
-   нет (вид не выбран) или вместо неё подсказка выбрать время (needs_moment). */
+/* Плашка решения в окне: заголовок и строка основания. Пустой заголовок —
+   плашки нет: вид не выбран. */
 export const backfillHeadline = (verdict) => {
-    if (!verdict || verdict.needs_moment) return '';
+    if (!verdict) return '';
     if (!verdict.allowed) return 'Внести нельзя';
     return verdict.kind === 'activity' ? 'Можно внести блок за активность' : 'Можно внести приветственный блок';
 };
 
-export const BACKFILL_NEEDS_MOMENT = 'Выберите дату и время выдачи — по ним проверятся дни с прошлой выдачи и поездки';
-
-/* Основание блока за активность: поездки до этой выдачи. Точное число — когда
-   CRM отдала все заказы отрезка (списком «7 дней» или счётом за даты), иначе
-   границы: «не меньше» по списку и «не больше» по счёту за целые дни.
-   Пояснение — только когда «не меньше» не дотягивает до порога: иначе экран
-   говорил бы «можно» и «мало» сразу. */
+/* Основание блока за активность — поездки до этой выдачи, справка: внести
+   можно при любом числе. Точное — когда CRM отдала все заказы отрезка
+   (списком «7 дней» или счётом за даты), иначе «не меньше» по списку. Без
+   времени выдачи считать не от чего — строки нет. */
 export const backfillBasis = (verdict) => {
-    if (!verdict || verdict.kind !== 'activity' || !verdict.allowed) return '';
+    if (!verdict || verdict.kind !== 'activity' || !verdict.allowed || verdict.needs_moment) return '';
     const where = verdict.trips_basis === 'since_last' ? 'с прошлой выдачи до этой' : 'за 7 дней до этой выдачи';
     const trips = verdict.trips === null || verdict.trips === undefined ? null : Number(verdict.trips);
-    const upper = verdict.trips_upper === null || verdict.trips_upper === undefined ? null : Number(verdict.trips_upper);
-    if (verdict.trips_exact && trips !== null) return `${tripsWord(trips)} ${where}`;
-    const short = Number(verdict.min_trips) > 0 && (trips ?? 0) < Number(verdict.min_trips);
-    const unsure = ' — точнее CRM не показала';
-    if (short && upper !== null) {
-        return trips ? `От ${trips} до ${tripsGenitive(upper)} ${where}${unsure}`
-            : `Не больше ${tripsGenitive(upper)} ${where}${unsure}`;
-    }
-    if (trips === null) return 'Сколько было поездок до этой выдачи, CRM не показала';
-    return `Не меньше ${tripsGenitive(trips)} ${where}${short ? unsure : ''}`;
+    if (trips !== null && verdict.trips_exact) return `${tripsWord(trips)} ${where}`;
+    if (!trips) return 'Сколько было поездок до этой выдачи, CRM не показала';
+    return `Не меньше ${tripsGenitive(trips)} ${where}`;
 };
 
 /* Момент выдачи для сервера: «ГГГГ-ММ-ДДTЧЧ:ММ», местное время. */
@@ -543,12 +529,11 @@ export const localNow = (now = new Date()) => ({
 /* Чего не хватает в окне — по полю, словами «что сделать». Пустой объект —
    можно отправлять. driver: null — ещё не найден, false — найден, но внести
    ему нельзя (причины видны в карточке под полем), true — можно. */
-export const backfillProblems = ({ driver, kind, officeId, day, time, issuerId, needsFk, fkChecked, now }) => {
+export const backfillProblems = ({ driver, kind, officeId, day, time, issuerId, now }) => {
     const problems = {};
     if (driver === null || driver === undefined) problems.driver = 'Вставьте ссылку на водителя или его ID';
     else if (driver === false) problems.driver = 'Этому водителю внести нельзя — причины в карточке ниже';
     if (!kind) problems.kind = 'Выберите вид выдачи';
-    if (needsFk && !fkChecked) problems.fk = 'Подтвердите, что водитель прошёл ФК';
     if (!officeId) problems.office = 'Выберите офис';
     if (!day) problems.day = 'Выберите дату';
     if (!time) problems.time = 'Укажите время';
@@ -560,7 +545,7 @@ export const backfillProblems = ({ driver, kind, officeId, day, time, issuerId, 
 };
 
 /* Порядок полей в окне — к первому незаполненному окно и подводит. */
-export const BACKFILL_FIELD_ORDER = ['driver', 'kind', 'fk', 'office', 'day', 'time', 'issuer'];
+export const BACKFILL_FIELD_ORDER = ['driver', 'kind', 'office', 'day', 'time', 'issuer'];
 
 /* Кто выдаёт воду в офисе — из состояния «Доступа по офисам» (GET /access),
    по имени. */

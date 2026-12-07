@@ -350,35 +350,38 @@ def person_history(cursor, account_id, iin=None, limit=20):
 
 
 def issues_before(cursor, account_id, iin, moment):
-    """Последняя живая выдача человека к моменту — и последняя на этом аккаунте.
+    """Выдачи человека у момента выдачи задним числом (момент — до минуты).
 
-    Для выдачи задним числом: от первой считаются дни и поездки блока за
-    активность, вторая говорит, что аккаунт к тому моменту уже получал воду
-    (приветственный тогда не вносится). Отдельным запросом, а не из
+    `person` — последняя живая выдача к моменту включительно: от неё
+    считаются поездки блока за активность. Отдельным запросом, а не из
     person_history: у той окно последних 20 выдач, а момент может быть старше.
 
-    Момент включительно (разбор 23.11.2026): у выдач задним числом секунды
-    всегда :00, и повтор того же запроса (обрыв связи, вторая вкладка) иначе
-    не увидел бы только что внесённую строку той же минуты — у водителя
-    оказалось бы два блока за активность в одну минуту. Выдача той же минуты —
-    не «следующая», а та же самая: «прошло 0 дней из 7».
-    Возвращает {'person': строка|None, 'account': строка|None}.
+    `same_minute` — живые выдачи ему в ту же минуту, первая каждого вида:
+    {вид: строка}. У выдач задним числом секунды всегда :00, и повтор того же
+    запроса (обрыв связи, вторая вкладка) находит здесь свою же строку —
+    второго блока он не даёт (разбор 23.11.2026, rules.backfill_verdict).
     """
     params = {'account': str(account_id or ''), 'iin': str(iin or ''), 'moment': moment}
-    found = {}
-    for key, who in (('person', "(driver_account_id = %(account)s "
-                                "OR (%(iin)s <> '' AND driver_iin = %(iin)s))"),
-                     ('account', 'driver_account_id = %(account)s')):
-        cursor.execute(
-            """
-            SELECT %s FROM water_issues
-             WHERE %s AND canceled_at IS NULL AND created_at <= %%(moment)s
-             ORDER BY created_at DESC, id DESC
-             LIMIT 1
-            """ % (_HISTORY_SELECT, who), params)
-        row = cursor.fetchone()
-        found[key] = _history_row(row) if row else None
-    return found
+    who = "(driver_account_id = %(account)s OR (%(iin)s <> '' AND driver_iin = %(iin)s))"
+    cursor.execute(
+        """
+        SELECT %s FROM water_issues
+         WHERE %s AND canceled_at IS NULL AND created_at <= %%(moment)s
+         ORDER BY created_at DESC, id DESC
+         LIMIT 1
+        """ % (_HISTORY_SELECT, who), params)
+    row = cursor.fetchone()
+    cursor.execute(
+        """
+        SELECT %s FROM water_issues
+         WHERE %s AND canceled_at IS NULL
+           AND created_at >= %%(moment)s AND created_at < %%(moment)s + INTERVAL '1 minute'
+         ORDER BY created_at, id
+        """ % (_HISTORY_SELECT, who), params)
+    same_minute = {}
+    for item in map(_history_row, cursor.fetchall()):
+        same_minute.setdefault(item['kind'], item)
+    return {'person': _history_row(row) if row else None, 'same_minute': same_minute}
 
 
 def create_issue(cursor, office, driver, verdict, *, blocks, actor):

@@ -913,17 +913,24 @@ class BackfillWiringTests(unittest.TestCase):
             self.assertRegex(self.routes, r'''['"]%s['"]''' % code, code)
 
     def test_window_sends_the_fields_the_route_reads(self):
-        for field in ('kind', 'link', 'water_office_id', 'issued_at', 'issued_by', 'fk_confirmed', 'comment',
-                      'blocks'):
+        for field in ('kind', 'link', 'water_office_id', 'issued_at', 'issued_by', 'comment', 'blocks'):
             self.assertRegex(self.window, r'\b%s:' % field, field)
             self.assertIn("data.get('%s')" % field, self.routes.split('def water_backfill(ctx)')[1], field)
+
+    def test_fk_is_neither_asked_nor_read(self):
+        """«При любых случаях» (07.12.2026): ФК задним числом не подтверждают —
+        ни переключателя в окне, ни поля в запросе, ни чтения на сервере."""
+        route = self.routes.split('def water_backfill(ctx)')[1].split('def water_issue_cancel')[0]
+        self.assertNotIn('fk_confirmed', route)
+        for word in ('fk_confirmed', 'fkChecked', 'IosToggle', 'ФК пройден'):
+            self.assertNotIn(word, self.window, word)
 
     def test_kind_is_a_choice_of_segments_without_a_default(self):
         """Вид выдачи — сегментами с «i» (выбор из двух), и не выбран, пока не
         выбрали: молчаливый вид по умолчанию внёс бы не тот блок."""
         self.assertIn("const EMPTY = { link: '', kind: null,", self.window)
         self.assertIn('<IosSegmented value={form.kind} options={BACKFILL_KINDS}', self.window)
-        self.assertIn('<Label text="Вид выдачи" lines={backfillKindHints(settings)} />', self.window)
+        self.assertIn('<Label text="Вид выдачи" lines={BACKFILL_KIND_HINTS} />', self.window)
         self.assertEqual(set(re.findall(r"value: '(\w+)'", _read(META).split('export const BACKFILL_KINDS = [')[1]
                                         .split('];')[0])), set(schema.ISSUE_KINDS))
 

@@ -230,7 +230,7 @@ def client(db, monkeypatch):
 
 def backfill(client, office_id, issued_at='2026-11-22T12:00', **body):
     body = dict({'kind': 'welcome', 'link': ACCOUNT, 'water_office_id': office_id, 'issued_at': issued_at,
-                 'issued_by': ISSUER, 'fk_confirmed': True}, **body)
+                 'issued_by': ISSUER}, **body)
     return client.post('/api/water/backfill', json=body)
 
 
@@ -265,7 +265,8 @@ def test_backfill_shifts_later_rows_and_the_office_stock(db, client):
     stored = rows(db, "SELECT orders_total, orders_counted, orders_basis, fk_source, driver_iin, "
                       "driver_info -> 'orders' -> 'today', backfilled_at FROM water_issues WHERE kind = 'welcome'")
     total, counted, basis, fk, iin, today, entered = stored[0]
-    assert (total, counted, basis, fk, iin, today) == (3, 0, 'new', 'confirmed', IIN, 3)
+    # ФК задним числом не проверяется (07.12.2026): CRM его не знает — пусто.
+    assert (total, counted, basis, fk, iin, today) == (3, 0, 'new', None, IIN, 3)
     assert entered is not None
     with db._get_cursor() as cur:
         history = queries.person_history(cur, ACCOUNT, IIN)
@@ -370,10 +371,11 @@ def driver_issue(db, office_id, kind, at, account=ACCOUNT, iin=IIN, orders_today
         return cur.fetchone()[0]
 
 
-def test_activity_block_counts_days_and_trips_from_the_previous_issue(db, client):
+def test_activity_block_needs_neither_days_nor_trips(db, client):
     """Прошлая выдача человеку — 15.11 12:00, приветственная; блок за активность
-    вносится на 22.11 12:00: семь дней прошло, а поездок с прошлой выдачи до этой
-    по полному списку CRM три — меньше двадцати, отказ."""
+    вносится на 22.11 12:00, хотя поездок с неё по полному списку CRM три, а на
+    следующее утро — ещё один, хотя прошёл день: «при любых случаях»
+    (07.12.2026). Поездки записаны точно — справкой в колонку «Заказы»."""
     office_id = office(db, HISTORY)
     driver_issue(db, office_id, 'welcome', '2026-11-15 12:00')
     card = crm()
@@ -381,80 +383,71 @@ def test_activity_block_counts_days_and_trips_from_the_previous_issue(db, client
     client.driver['card'] = card
     check = client.post('/api/water/backfill/check', json={'link': ACCOUNT, 'issued_at': '2026-11-22T12:00'})
     activity = check.get_json()['verdicts']['activity']
-    assert activity['reasons'] == ['Менее 20 поездок с прошлой выдачи до этой — было 3']
+    assert activity['allowed'] and activity['reasons'] == []
     assert (activity['trips'], activity['trips_exact'], activity['last_issue']['kind']) == (3, True, 'welcome')
-    response = backfill(client, office_id, kind='activity')
-    assert response.status_code == 409
-    assert rows(db, "SELECT count(*) FROM water_issues WHERE kind = 'activity' AND backfilled_at IS NOT NULL") == [(0,)]
-
-    # Порог из настроек — 3 поездки: тот же блок вносится, поездки записаны точно.
-    with db._get_cursor() as cur:
-        cur.execute('UPDATE water_settings SET min_trips = 3 WHERE id = 1')
     response = backfill(client, office_id, kind='activity')
     assert response.status_code == 201, response.get_json()
     assert rows(db, "SELECT kind, orders_counted, orders_basis, fk_source, driver_info -> 'orders' -> 'today' "
                     "FROM water_issues WHERE backfilled_at IS NOT NULL") == [('activity', 3, 'since_last', None, 3)]
-    # Неделя не прошла — второй такой же блок на следующий день не внести.
     again = backfill(client, office_id, kind='activity', issued_at='2026-11-23T08:00')
-    assert again.status_code == 409
-    assert 'к этой выдаче с прошлой (22.11.2026) прошёл 1 день из 7' in again.get_json()['error']
+    assert again.status_code == 201, again.get_json()
+    assert rows(db, "SELECT orders_counted FROM water_issues WHERE backfilled_at IS NOT NULL "
+                    "ORDER BY created_at") == [(3,), (2,)]
 
 
 def test_activity_trips_older_than_the_crm_list_are_counted_by_dates(db, client):
     """Прошлая выдача 10.11 12:00 (в снимке 1 заказ того дня до неё) — раньше
     списка CRM (с 16.11). Поездки с неё до 22.11 12:00 — запрос CRM за 10–22.11
-    минус 1 заказ 10.11 и 0 заказов 22.11 после полудня."""
+    минус 1 заказ 10.11 и 0 заказов 22.11 после полудня. Сколько ни выйдет —
+    вносится, число — в журнал."""
     office_id = office(db, HISTORY)
     # Прошлая выдача — в другом офисе: история этого офиса остаётся сверяемой.
     elsewhere = office(db, [('recount', '2026-11-01 10:00', 5)], wiki_id=None)
     driver_issue(db, elsewhere, 'activity', '2026-11-10 12:00', orders_today=1)
     client.counts['value'] = 1 + 5
     response = backfill(client, office_id, kind='activity')
-    assert response.status_code == 409
-    assert response.get_json()['error'] == 'Внести нельзя: менее 20 поездок с прошлой выдачи до этой — было 5'
-    assert client.counts['calls'] == [(ACCOUNT, '2026-11-10', '2026-11-22')]
-
-    client.counts['value'] = 1 + 24
-    response = backfill(client, office_id, kind='activity')
     assert response.status_code == 201, response.get_json()
+    assert client.counts['calls'] == [(ACCOUNT, '2026-11-10', '2026-11-22')]
     assert rows(db, "SELECT orders_counted, orders_basis FROM water_issues WHERE backfilled_at IS NOT NULL") == [
-        (24, 'since_last')]
+        (5, 'since_last')]
     assert replay(db, office_id) == ([], 35, 35)
 
 
 def test_the_same_request_twice_gives_one_block(db, client):
     """Разбор 23.11.2026: повтор того же запроса на ту же минуту (обрыв связи,
-    вторая вкладка) — второй блок за активность не вносится, приветственный на
-    этот аккаунт после него — тоже."""
+    вторая вкладка) — второй блок за активность не вносится. Приветственный в
+    ту же минуту — другой вид: один раз."""
     office_id = office(db, HISTORY)
     card = crm()
     card['orders']['first_order_at'] = '2026-11-22 10:03:05'
     client.driver['card'] = card
-    with db._get_cursor() as cur:
-        cur.execute('UPDATE water_settings SET min_trips = 3 WHERE id = 1')
     assert backfill(client, office_id, kind='activity').status_code == 201
     again = backfill(client, office_id, kind='activity')
     assert again.status_code == 409
-    assert 'к этой выдаче с прошлой (22.11.2026) прошло 0 дней из 7' in again.get_json()['error']
+    assert again.get_json()['error'] == ('Внести нельзя: блок за активность на 22.11.2026 12:00 уже записан '
+                                         'в офисе «Офис Астана» — второй на ту же минуту не вносится')
+    assert backfill(client, office_id).status_code == 201
     welcome = backfill(client, office_id)
     assert welcome.status_code == 409
-    assert 'на этом аккаунте вода уже выдавалась 22.11.2026' in welcome.get_json()['error']
-    assert rows(db, 'SELECT count(*) FROM water_issues WHERE backfilled_at IS NOT NULL') == [(1,)]
-    assert replay(db, office_id) == ([], 35, 35)
+    assert 'приветственный блок уже выдан 22.11.2026' in welcome.get_json()['error']
+    assert rows(db, 'SELECT kind FROM water_issues WHERE backfilled_at IS NOT NULL ORDER BY id') == [
+        ('activity',), ('welcome',)]
+    assert replay(db, office_id) == ([], 34, 34)
 
 
-def test_upper_bound_by_dates_refuses_a_proven_shortage(db, client):
+def test_previous_issue_on_another_account_asks_crm_nothing(db, client):
     """Прошлая выдача — на другом аккаунте человека (по ИИН): её дня до неё не
-    знаем, CRM считает целые дни 10–22.11 — «не больше». Меньше порога — отказ."""
+    знаем, и точного числа CRM за целые дни не даст — запроса нет, блок
+    вносится, в колонке «Заказы» — «—»."""
     office_id = office(db, HISTORY)
     elsewhere = office(db, [('recount', '2026-11-01 10:00', 5)], wiki_id=None)
     driver_issue(db, elsewhere, 'activity', '2026-11-10 12:00', account='o' * 32, orders_today=4)
-    client.counts['value'] = 7
     response = backfill(client, office_id, kind='activity')
-    assert response.status_code == 409
-    assert response.get_json()['error'] == 'Внести нельзя: менее 20 поездок с прошлой выдачи до этой — было не больше 7'
-    assert client.counts['calls'] == [(ACCOUNT, '2026-11-10', '2026-11-22')]
-    assert replay(db, office_id) == ([], 36, 36)
+    assert response.status_code == 201, response.get_json()
+    assert client.counts['calls'] == []
+    assert rows(db, "SELECT orders_counted, orders_basis FROM water_issues WHERE backfilled_at IS NOT NULL") == [
+        (None, None)]
+    assert replay(db, office_id) == ([], 35, 35)
 
 
 def test_backfilled_issue_before_a_recount_is_not_canceled(db, client):
@@ -473,22 +466,40 @@ def test_backfilled_issue_before_a_recount_is_not_canceled(db, client):
     assert replay(db, office_id) == ([], 35, 35)
 
 
-def test_welcome_is_refused_after_an_issue_on_the_same_account_only(db, client):
-    office_id = office(db, HISTORY)
-    earlier = driver_issue(db, office_id, 'activity', '2026-11-10 12:00', account='o' * 32)
-    # На другом аккаунте того же человека (по ИИН) — новый парк: не помеха.
+def test_issues_before_finds_the_previous_issue_and_the_same_minute(db):
+    """Прошлая выдача человека — к моменту включительно, по аккаунту или ИИН;
+    «та же минута» — живые выдачи ему с 12:00:00 до 12:00:59, первая каждого
+    вида. Чужие, отменённые и следующая минута — мимо."""
+    office_id = office(db, [('recount', '2026-11-01 10:00', 10)])
+    older = driver_issue(db, office_id, 'activity', '2026-11-20 09:00', account='o' * 32)   # по ИИН
+    at_noon = driver_issue(db, office_id, 'activity', '2026-11-22 12:00:00')
+    driver_issue(db, office_id, 'activity', '2026-11-22 12:00:40', account='o' * 32)
+    # Отменённые — раньше живых в своём порядке: попади они в выборку, нашлись бы они.
+    canceled = [driver_issue(db, office_id, 'activity', '2026-11-22 12:00:00'),
+                driver_issue(db, office_id, 'welcome', '2026-11-22 12:00:20')]
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE water_issues SET canceled_at = '2026-11-22 13:00' WHERE id = ANY(%s)", (canceled,))
+    welcome = driver_issue(db, office_id, 'welcome', '2026-11-22 12:00:59')
+    driver_issue(db, office_id, 'activity', '2026-11-22 12:01:00')
+    driver_issue(db, office_id, 'activity', '2026-11-22 12:00:10', account='x' * 32, iin='900101300999')
     with db._get_cursor() as cur:
         found = queries.issues_before(cur, ACCOUNT, IIN, MOMENT)
-    assert found['person']['id'] == earlier and found['account'] is None
-    assert backfill(client, office_id).status_code == 201
+        earlier = queries.issues_before(cur, ACCOUNT, IIN, datetime(2026, 11, 21, 12, 0))
+    assert found['person']['id'] == at_noon
+    assert {kind: item['id'] for kind, item in found['same_minute'].items()} == {
+        'activity': at_noon, 'welcome': welcome}
+    assert earlier['person']['id'] == older and earlier['same_minute'] == {}
 
-    other_office = office(db, [('recount', '2026-11-01 10:00', 5)], wiki_id=None)
-    with db._get_cursor() as cur:
-        cur.execute("DELETE FROM water_issues WHERE backfilled_at IS NOT NULL")
-    driver_issue(db, other_office, 'activity', '2026-11-12 12:00')
+
+def test_welcome_after_an_issue_on_the_same_account_is_fine(db, client):
+    """До 07.12.2026 приветственный после выдачи на этом же аккаунте не
+    вносился; «при любых случаях» — вносится."""
+    office_id = office(db, HISTORY)
+    elsewhere = office(db, [('recount', '2026-11-01 10:00', 5)], wiki_id=None)
+    driver_issue(db, elsewhere, 'activity', '2026-11-12 12:00')
     response = backfill(client, office_id)
-    assert response.status_code == 409
-    assert 'на этом аккаунте вода уже выдавалась 12.11.2026' in response.get_json()['error']
+    assert response.status_code == 201, response.get_json()
+    assert replay(db, office_id) == ([], 35, 35)
 
 
 def test_rules_and_sql_agree_on_the_snapshot(db):

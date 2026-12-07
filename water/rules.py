@@ -296,15 +296,30 @@ def evaluate(driver, history, settings, *, today, stock=None, fk_confirmed=None,
     return verdict
 
 
+def _welcome_taken(welcome):
+    """Приветственный блок — один на человека: и у стойки, и задним числом
+    (владелец 07.12.2026: «если до этого был уже приветственный блок, второй
+    раз выдать нельзя»). Текст отказа или None. Второй копии этого условия
+    быть не должно."""
+    if not welcome:
+        return None
+    return 'Приветственный блок уже выдан %s%s' % (
+        ru_date(welcome.get('created_at')),
+        (' в офисе «%s»' % welcome['office_name']) if welcome.get('office_name') else '')
+
+
+def _fk_status(driver):
+    """Статус ФК в карточке CRM: 'passed', другой статус или '' — не знает."""
+    return str((driver.get('photo_control') or {}).get('status') or '').strip().lower()
+
+
 def _check_welcome(driver, welcome, verdict, reasons, fk_confirmed):
-    """Условия приветственного блока, кроме «ни одного заказа»: блок один на
-    человека, ФК пройден. Общие для выдачи у стойки и выдачи задним числом —
-    второй копии этих условий быть не должно."""
-    if welcome:
-        reasons.append('Приветственный блок уже выдан %s%s' % (
-            ru_date(welcome.get('created_at')),
-            (' в офисе «%s»' % welcome['office_name']) if welcome.get('office_name') else ''))
-    fk_status = str((driver.get('photo_control') or {}).get('status') or '').strip().lower()
+    """Условия приветственного блока у стойки, кроме «ни одного заказа»: блок
+    один на человека, ФК пройден."""
+    taken = _welcome_taken(welcome)
+    if taken:
+        reasons.append(taken)
+    fk_status = _fk_status(driver)
     if fk_status == 'passed':
         verdict['fk'] = FK_PASSED
     elif fk_status:
@@ -347,12 +362,11 @@ def _covers(listing, since):
 
 
 def _kind_verdict(kind, driver, settings, reasons):
+    """Заготовка вердикта выдачи задним числом. Тариф — справка (`matched_tariffs`),
+    не условие: задним числом вносится «при любых случаях» (07.12.2026)."""
     program = [str(code) for code in (settings.get('tariffs') or [])]
     tariffs = [str(code) for code in (driver.get('tariffs') or [])]
     matched = [code for code in tariffs if code in program]
-    if not matched:
-        reasons.append('Тариф не входит в программу — выдаётся на тарифах: %s'
-                       % _program_label(settings))
     return {
         'kind': kind,
         'allowed': False,
@@ -366,37 +380,36 @@ def _kind_verdict(kind, driver, settings, reasons):
 
 
 def backfill_verdict(driver, history, settings, *, kind='welcome', moment=None, prev=None,
-                     prev_account=None, fk_confirmed=None, period=None):
+                     twin=None, period=None):
     """Выдача задним числом: можно ли её внести.
 
     Владелец 23.11.2026: супер-админ вносит блок задним числом, «если офисник
-    забыл нажать кнопку, а водитель уже выполняет заказы»; в тот же день —
-    «да, сделай» и для блока за активность. Хватало ли воды в офисе на тот
-    момент, проверяет роут по истории офиса — от неё и считается остаток.
+    забыл нажать кнопку, а водитель уже выполняет заказы» — приветственный и
+    за активность. 07.12.2026: «задним числом выдавать воду при любых случаях,
+    но один нюанс: если до этого был уже приветственный блок, второй раз выдать
+    нельзя». Поэтому условий стойки здесь нет — ни тарифа, ни ФК, ни заказов,
+    ни дней и поездок с прошлой выдачи. Остались два запрета:
 
-    ПРИВЕТСТВЕННЫЙ. У стойки такого водителя система считает действующим
-    (заказов больше нуля), и приветственный ему не выдать. Здесь это условие
-    снято — и только оно: заказы водитель делал уже после выдачи. Остальное —
-    как у стойки: тариф программы, один блок на человека, ФК. И выдачи на этом
-    же аккаунте раньше момента быть не должно: тогда аккаунт уже не был новым.
-    Выдача на ДРУГОМ аккаунте того же человека не мешает — в новом парке у
-    водителя новый аккаунт без заказов, и приветственный ему у стойки положен.
+      * приветственный — один на человека (по аккаунту или ИИН), как у стойки;
+        то же держит и уникальный индекс базы;
+      * повтор той же записи: блок за активность этому человеку в ту же минуту
+        уже есть (`twin`). Обрыв связи или вторая вкладка шлют тот же запрос
+        ещё раз (у выдач задним числом секунды всегда :00) — второго блока он
+        не даёт (разбор 23.11.2026; раньше это держал срок «7 дней»).
 
-    ЗА АКТИВНОСТЬ. Те же условия, что у стойки, — на момент выдачи: тариф
-    программы, не меньше `cooldown_days` календарных дней с прошлой выдачи
-    человека до этой и `min_trips` поездок — с прошлой выдачи до этой, а без
-    прошлой — за 7 дней до неё. Поездки — по времени заказов из списка CRM, а
-    чего в списке нет — запросом CRM за даты (backfill_period_request, `period`).
-    Отказ — только доказанный: точное число меньше порога или «не больше N»
-    меньше порога. Где доказать нечем, «нет данных» запретом не считается —
-    экран показывает «не меньше N» (`trips_exact` = False).
+    Хватало ли воды в офисе на тот момент, проверяет роут по истории офиса.
+
+    Поездки блока за активность — справка экрану и колонке «Заказы» журнала,
+    а не условие: с прошлой выдачи человека до этой, без прошлой — за 7 дней
+    до неё; по времени заказов списка CRM, а чего в списке нет — точным счётом
+    CRM за даты, когда он возможен (backfill_period_request, `period`). Не
+    посчитать точно — «не меньше N» (`trips_exact` = False).
 
     history — живые выдачи человека (по аккаунту или ИИН), новые первыми.
-    moment  — когда выдали; None — время ещё не выбрано (предпросмотр): у
-              блока за активность тогда нет ни дней, ни поездок (`needs_moment`).
-    prev    — последняя живая выдача человека до момента (queries.issues_before);
-    prev_account — она же, но только на этом аккаунте.
-    fk_confirmed — как в evaluate: None — предпросмотр, False на записи — отказ.
+    moment  — когда выдали; None — время ещё не выбрано: поездок блока за
+              активность ещё нет (`needs_moment`), внести его уже можно.
+    prev    — последняя живая выдача человека к моменту (queries.issues_before);
+    twin    — живая выдача человеку того же вида в ту же минуту (там же).
     period  — ответ CRM на backfill_period_request (только блоку за активность).
     """
     history = list(history or [])
@@ -404,19 +417,24 @@ def backfill_verdict(driver, history, settings, *, kind='welcome', moment=None, 
     verdict = _kind_verdict(kind, driver, settings, reasons)
     when = moment_of(moment)
     if kind == 'activity':
-        verdict.update(_backfill_activity(driver, settings, when, prev, reasons, period=period))
+        verdict.update(_backfill_activity(driver, when, prev, period=period))
+        if twin:
+            at = moment_of(twin.get('created_at'))
+            reasons.append('Блок за активность на %s уже записан%s — второй на ту же минуту не вносится' % (
+                at.strftime('%d.%m.%Y %H:%M') if at else ru_date(twin.get('created_at')),
+                (' в офисе «%s»' % twin['office_name']) if twin.get('office_name') else ''))
         blocks = int(settings.get('activity_blocks') or 1)
     else:
         welcome = next((item for item in history if item.get('kind') == 'welcome'), None)
-        verdict.update(trips=0, trips_basis=BASIS_NEW, welcome_issue=issue_brief(welcome))
-        _check_welcome(driver, welcome, verdict, reasons, fk_confirmed)
-        if when is not None and not welcome and prev_account:
-            reasons.append('На этом аккаунте вода уже выдавалась %s — приветственный блок может '
-                           'быть только раньше первой выдачи' % ru_date(prev_account.get('created_at')))
+        # ФК не проверяется; в журнал — только то, что знает CRM.
+        verdict.update(trips=0, trips_basis=BASIS_NEW, welcome_issue=issue_brief(welcome),
+                       fk=FK_PASSED if _fk_status(driver) == 'passed' else None)
+        taken = _welcome_taken(welcome)
+        if taken:
+            reasons.append(taken)
         blocks = int(settings.get('welcome_blocks') or 1)
-    ready = when is not None or kind != 'activity'
-    verdict['blocks_max'] = blocks if ready and not reasons else 0
-    verdict['allowed'] = ready and not reasons
+    verdict['blocks_max'] = blocks if not reasons else 0
+    verdict['allowed'] = not reasons
     return verdict
 
 
@@ -430,105 +448,67 @@ def _list_trips(listing, since, frm, when):
     return sum(1 for item in listing['moments'] if frm <= item < when)
 
 
-def backfill_period_request(driver, settings, *, moment, prev):
-    """Запрос CRM «заказы за даты» для поездок блока за активность задним
-    числом — или None, если он ничего не даст.
+def backfill_period_request(driver, *, moment, prev):
+    """Запрос CRM «заказы за даты» — точное число поездок блока за активность
+    задним числом, или None, если точного числа он не даст или список CRM
+    точен и так.
 
-    Блок за активность выдают не чаще раза в `cooldown_days` дней, а список
-    CRM — это последние 7 дней. Поэтому отрезок «с прошлой выдачи до этой»
-    почти никогда не лежит в списке целиком. Его досчитывает CRM за календарные
-    даты, как у стойки (_activity / period_request): со дня прошлой выдачи
-    (без неё — со дня «момент минус 7 суток») по день этой, минус то, что
-    известно на краях: заказы дня прошлой ДО неё (`orders.today` её снимка,
-    только тот же аккаунт) и заказы дня этой ПОСЛЕ неё (по списку — если он
-    доходит до момента).
+    Список CRM — это последние 7 дней, и отрезок «с прошлой выдачи до этой»
+    часто старше него. CRM за даты считает целые дни — со дня прошлой выдачи
+    по день этой, как у стойки (_activity / period_request). Точным число
+    выходит, только когда известны оба края: заказы дня прошлой ДО неё
+    (`orders.today` её снимка, только тот же аккаунт) и заказы дня этой ПОСЛЕ
+    неё (по списку — если он доходит до момента). Без прошлой выдачи «7 суток
+    до момента» по датам не отрезать — запроса нет.
 
-    `bound` — что даст ответ:
-      'exact' — известны оба края: точное число;
-      'upper' — край не известен и не вычтен: целые дни дают «не больше». Это
-                и нужно: «не меньше» нарушения не докажет никогда, а «не больше
-                N» при N меньше порога — доказанный отказ (разбор 23.11.2026).
-
-    Точное число спрашивается и тогда, когда порог уже набран по списку: внос
-    задним числом редок, а в колонке «Заказы» журнала должно стоять число, а
-    не «—». «Не больше» не спрашивается, когда отказать оно не сможет: порог
-    уже набран по списку или правило поездок выключено. Список и так точен —
-    запрос не нужен вовсе.
+    Число — справка для колонки «Заказы» журнала: с 07.12.2026 поездки задним
+    числом ничего не запрещают, и «не больше N» за целые дни, которым раньше
+    доказывался отказ, больше не спрашивается.
     """
     when = moment_of(moment)
-    if when is None:
-        return None
-    need = int(settings.get('min_trips') or 0)
-    listing = _orders_list(driver)
     since = moment_of(prev.get('created_at')) if prev else None
-    if prev and since is None:
+    if when is None or since is None:
         return None
-    frm = since if since is not None else when - timedelta(days=7)
-    if _covers(listing, frm):
+    listing = _orders_list(driver)
+    if _covers(listing, since):
         return None
-    after = (sum(1 for item in listing['moments'] if item >= when and item.date() == when.date())
-             if _covers(listing, when) else None)
-    before = None
-    if since is not None and (prev.get('driver_account_id') or '') == (driver.get('account_id') or ''):
-        before = as_count(prev.get('orders_today'))
-    exact = since is not None and before is not None and after is not None
-    if not exact:
-        lower = _list_trips(listing, since, frm, when)
-        if not need or (lower is not None and lower >= need):
-            return None
-    return {'issue_id': prev.get('id') if prev else None, 'date_from': frm.date().isoformat(),
-            'date_to': when.date().isoformat(), 'subtract': (before or 0) + (after or 0),
-            'bound': 'exact' if exact else 'upper'}
+    if (prev.get('driver_account_id') or '') != (driver.get('account_id') or ''):
+        return None
+    before = as_count(prev.get('orders_today'))
+    if before is None or not _covers(listing, when):
+        return None
+    after = sum(1 for item in listing['moments'] if item >= when and item.date() == when.date())
+    return {'issue_id': prev.get('id'), 'date_from': since.date().isoformat(),
+            'date_to': when.date().isoformat(), 'subtract': before + after}
 
 
-def _backfill_activity(driver, settings, when, prev, reasons, period=None):
-    """Блок за активность на момент `when` — дни и поездки (см. backfill_verdict).
+def _backfill_activity(driver, when, prev, period=None):
+    """Поездки блока за активность к моменту `when` — справка, не условие
+    (см. backfill_verdict).
 
     period — ответ CRM на backfill_period_request (тот же словарь плюс `count`,
     None — CRM не ответила); ответ на другой запрос не годится."""
-    need = int(settings.get('min_trips') or 0)
-    cooldown = int(settings.get('cooldown_days') or 0)
-    state = {'last_issue': issue_brief(prev), 'needs_moment': when is None, 'min_trips': need,
-             'cooldown_days': cooldown, 'trips_exact': None, 'trips_from': None, 'trips_upper': None}
+    state = {'last_issue': issue_brief(prev), 'needs_moment': when is None,
+             'trips_exact': None, 'trips_from': None}
     if when is None:
         return state
     since = moment_of(prev.get('created_at')) if prev else None
-    if since is not None and cooldown:
-        passed = (when.date() - since.date()).days
-        if passed < cooldown:
-            verb = 'прошёл' if plural(passed, 1, 2, 5) == 1 else 'прошло'
-            reasons.append('К этой выдаче с прошлой (%s) %s %s из %d' % (
-                ru_date(since), verb, days_word(max(0, passed)), cooldown))
     frm = since if since is not None else when - timedelta(days=7)
-    where = 'с прошлой выдачи до этой' if since is not None else 'за 7 дней до этой выдачи'
     state['trips_basis'] = BASIS_SINCE_LAST if since is not None else BASIS_WEEK
     listing = _orders_list(driver)
     trips = _list_trips(listing, since, frm, when)
     exact = _covers(listing, frm)
-    upper = None
-    request = None if exact else backfill_period_request(
-        driver, settings, moment=when, prev=prev)
+    request = None if exact else backfill_period_request(driver, moment=when, prev=prev)
     if request and answers(period, request):
         count = as_count(period.get('count'))
         value = count - request['subtract'] if count is not None else None
         # Заказов за даты меньше, чем вычитаем, — данные CRM противоречат друг
         # другу: такое число не берём (как у стойки).
         if value is not None and value >= 0:
-            if request['bound'] == 'exact':
-                trips, exact = value, True
-            else:
-                upper = value
-    state.update(trips=trips, trips_exact=exact, trips_upper=upper)
+            trips, exact = value, True
+    state.update(trips=trips, trips_exact=exact)
     if not exact and listing is not None and listing['start'] is not None:
         state['trips_from'] = listing['start'].isoformat()
-    if not need:
-        return state
-    if exact and trips is not None and trips < need:
-        reasons.append('Менее %d %s %s — было %d' % (
-            need, plural(need, 'поездки', 'поездок', 'поездок'), where, trips))
-    elif upper is not None and upper < need:
-        reasons.append('Менее %d %s %s — было не больше %d' % (
-            need, plural(need, 'поездки', 'поездок', 'поездок'), where, upper))
     return state
 
 
