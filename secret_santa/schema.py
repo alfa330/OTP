@@ -166,7 +166,17 @@ _STATEMENTS = [
                 targets := ARRAY[NEW.giver_id];
             END IF;
         ELSIF TG_TABLE_NAME = 'secret_santa_schedules' THEN
-            targets := ARRAY(SELECT u.id FROM users u WHERE u.department_id = NEW.department_id);
+            -- Состав игры отдела с запасом (точный — queries.roster_sql): глава,
+            -- все, у кого отдел в карточке, и операторы его СВ. Лишний тычок
+            -- колоколу безвреден — он лишь перечитает сводку.
+            targets := ARRAY(
+                SELECT u.id FROM users u WHERE u.department_id = NEW.department_id
+                UNION
+                SELECT d.head_user_id FROM departments d WHERE d.id = NEW.department_id
+                UNION
+                SELECT op.id FROM users op JOIN users sv ON sv.id = op.supervisor_id
+                 WHERE sv.department_id = NEW.department_id
+                   AND lower(sv.role) IN ('sv', 'supervisor'));
         END IF;
         targets := ARRAY(SELECT DISTINCT t FROM unnest(targets) AS t WHERE t IS NOT NULL);
         IF array_length(targets, 1) IS NOT NULL THEN

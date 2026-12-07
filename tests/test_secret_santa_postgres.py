@@ -40,21 +40,25 @@ BASE_DDL = '''
                               head_user_id integer, is_active boolean NOT NULL DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, role text NOT NULL,
                         status text NOT NULL DEFAULT 'working', department_id integer REFERENCES departments(id),
+                        supervisor_id integer,
                         avatar_bucket text, avatar_blob_path text, telegram_id bigint);
     INSERT INTO departments (id, code, name, head_user_id) VALUES
         (5, 'szov', 'СЗоВ', 4), (6, 'op', 'Отдел продаж', NULL), (7, 'old', 'Закрытый', NULL);
     UPDATE departments SET is_active = FALSE WHERE id = 7;
-    INSERT INTO users (id, name, role, status, department_id, telegram_id) VALUES
-        (1, 'Арманова Айгерим', 'operator', 'working', 5, 9001),
-        (2, 'Бекова Дана', 'operator', 'working', 5, 9002),
-        (3, 'Ветров Илья', 'trainee', 'working', 5, NULL),
-        (4, 'Глава Отдела', 'sv', 'working', 5, 9004),
-        (5, 'Не Вступивший', 'operator', 'working', 5, 9005),
-        (6, 'Уволенный Сотрудник', 'operator', 'fired', 5, 9006),
-        (7, 'Отпуск Безсодержания', 'operator', 'bs', 5, NULL),
-        (8, 'Продажник Один', 'operator', 'working', 6, NULL),
-        (9, 'Супер Админ', 'super_admin', 'working', NULL, NULL),
-        (10, 'Закрытый Отдел', 'operator', 'working', 7, NULL);
+    -- Состав игры (07.12.2026): руководитель, СВ отдела, их операторы и стажёры.
+    -- В СЗоВ руководитель 4 — он же СВ, остальные — его группа.
+    INSERT INTO users (id, name, role, status, department_id, supervisor_id, telegram_id) VALUES
+        (1, 'Арманова Айгерим', 'operator', 'working', 5, 4, 9001),
+        (2, 'Бекова Дана', 'operator', 'working', 5, 4, 9002),
+        (3, 'Ветров Илья', 'trainee', 'working', 5, 4, NULL),
+        (4, 'Глава Отдела', 'sv', 'working', 5, NULL, 9004),
+        (5, 'Не Вступивший', 'operator', 'working', 5, 4, 9005),
+        (6, 'Уволенный Сотрудник', 'operator', 'fired', 5, 4, 9006),
+        (7, 'Отпуск Безсодержания', 'operator', 'bs', 5, 4, NULL),
+        (8, 'Продажник Один', 'operator', 'working', 6, 12, NULL),
+        (9, 'Супер Админ', 'super_admin', 'working', NULL, NULL, NULL),
+        (10, 'Закрытый Отдел', 'operator', 'working', 7, NULL, NULL),
+        (12, 'СВ Продаж', 'sv', 'working', 6, NULL, NULL);
 '''
 
 
@@ -359,12 +363,12 @@ def test_cleanup_in_old_department_keeps_fresh_pair_in_new(db):
     _schedule(db, department_id=6)
     with db._get_cursor() as cur:
         cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 6)', (SEASON,))
-        cur.execute("INSERT INTO users (id, name, role, status, department_id) "
-                    "VALUES (11, 'Продажник Два', 'operator', 'working', 6)")
+        cur.execute("INSERT INTO users (id, name, role, status, department_id, supervisor_id) "
+                    "VALUES (11, 'Продажник Два', 'operator', 'working', 6, 12)")
     _join(db, 1, 2, 11)
     with db._get_cursor() as cur:
         queries.insert_pair(cur, SEASON, 5, 1, 2)
-        cur.execute('UPDATE users SET department_id = 6 WHERE id = 1')
+        cur.execute('UPDATE users SET department_id = 6, supervisor_id = 12 WHERE id = 1')   # перевели в группу СВ продаж
     conn = db.connect()
     try:
         old = conn.cursor()
@@ -602,3 +606,131 @@ def test_late_join_table_appears_on_live_base(db):
         assert not schema.schema_is_ready(cur)
         schema.init_secret_santa_schema(cur)
         assert schema.schema_is_ready(cur)
+
+
+
+ROSTER_DDL = '''
+    INSERT INTO departments (id, code, name, head_user_id) VALUES (8, 'tez', 'Тез КЦ', 27);
+    INSERT INTO users (id, name, role, status, department_id, supervisor_id, telegram_id) VALUES
+        (20, 'Тренер Отдела', 'trainer', 'working', 5, NULL, 9020),
+        (21, 'Админ Отдела', 'admin', 'working', 5, NULL, 9021),
+        (22, 'Оператор Без СВ', 'operator', 'working', 5, NULL, 9022),
+        (23, 'СВ В Отпуске Бс', 'sv', 'bs', 5, NULL, NULL),
+        (24, 'Оператор Группы Бс', 'operator', 'working', 5, 23, 9024),
+        (25, 'Оператор Из Продаж', 'operator', 'working', 6, 4, 9025),
+        (26, 'Руководитель Со Стороны', 'admin', 'working', 6, NULL, 9026),
+        (27, 'СВ Теза', 'sv', 'working', 8, NULL, NULL),
+        (28, 'Стажёр Теза', 'trainee', 'working', 8, 27, NULL),
+        (29, 'Супер Админ СЗоВ', 'super_admin', 'working', 5, NULL, NULL),
+        (30, 'Тренер Теза', 'trainer', 'working', 8, NULL, NULL),
+        (31, 'Оператор Теза Без СВ', 'operator', 'working', 8, NULL, NULL);
+'''
+
+
+def _roster_db(db):
+    with db._get_cursor() as cur:
+        cur.execute(ROSTER_DDL)
+        cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 8)', (SEASON,))
+
+
+def test_szov_plays_as_head_supervisors_and_their_team(db):
+    """Владелец 07.12.2026: «в составе людей, так должны быть руководитель
+    отдела, супервайзеры, и операторы данных супервайзеров» (и стажёры) — «убери
+    вот этих лишних из сзов». Тренер, админ и супер-админ СЗоВ, оператор без СВ —
+    не в игре; группа СВ в «Б/С» играет без него; оператор СВ СЗоВ играет здесь,
+    даже если в карточке другой отдел (тот не в игре)."""
+    _roster_db(db)
+    with db._get_cursor() as cur:
+        szov = queries.load_members(cur, SEASON, 5)
+    assert sorted(szov) == [1, 2, 3, 4, 5, 24, 25]
+    for outsider in (20, 21, 22, 23, 29):
+        me = _ctx(db, outsider)
+        assert not access.plays(me) and me['in_roster'] is False, outsider
+    assert _ctx(db, 20)['department_id'] == 5                     # вне игры — отдел из карточки
+    assert not access.can_open_section(_ctx(db, 20)) and not access.can_open_section(_ctx(db, 21))
+    assert access.can_open_section(_ctx(db, 29))                  # супер-админ ведёт игру, но не играет
+    for player in (25, 24, 4, 3):
+        me = _ctx(db, player)
+        assert access.plays(me) and me['department_id'] == 5 and me['in_roster'], player
+    with pytest.raises(service.SantaError) as error:
+        _join(db, 20)
+    assert (error.value.code, error.value.message) == ('SANTA_NOT_IN_GAME', 'Вы не в составе игры этого года')
+    with db._get_cursor() as cur:                                  # глава СЗоВ из другого отдела — в игре СЗоВ
+        cur.execute('UPDATE departments SET head_user_id = 26 WHERE id = 5')
+    assert access.plays(_ctx(db, 26)) and _ctx(db, 26)['department_id'] == 5
+    assert access.plays(_ctx(db, 4))                                # бывший глава — СВ отдела, играет
+    _schedule(db)
+    _join(db, 25, 26)
+    with db._get_cursor() as cur:
+        assert queries.get_agreement(cur, SEASON, 25)['department_id'] == 5
+        overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
+        people = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5)
+        assert [r['user_id'] for r in queries.draw_announcement_recipients(cur, SEASON, [5])] == [25, 26]
+        assert queries.draw_reminder_state(cur, SEASON, 26)['department_name'] == 'СЗоВ'
+    assert sorted(p['id'] for p in people['people']) == [1, 2, 3, 4, 5, 24, 25, 26]
+    assert (overview[5]['people'], overview[5]['composition']) == (8, True)
+
+
+def test_other_departments_play_whole(db):
+    """«оп и тез кц можешь не трогать»: отдел не из ROSTER_DEPARTMENT_CODES
+    играет целиком — по карточке, любой должности; его глава из другого отдела
+    играет там, где числится."""
+    _roster_db(db)
+    with db._get_cursor() as cur:
+        tez = queries.load_members(cur, SEASON, 8)
+        overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
+    assert sorted(tez) == [27, 28, 30, 31]                         # тренер и оператор без СВ — тоже
+    assert (overview[8]['people'], overview[8]['composition']) == (4, False)
+    assert (overview[6]['people'], overview[6]['composition']) == (3, False)   # 8, 12, 26; 25 — в СЗоВ
+    with db._get_cursor() as cur:                                  # глава Теза из продаж — не в Тезе
+        cur.execute('UPDATE departments SET head_user_id = 26 WHERE id = 8')
+        assert 26 not in queries.load_members(cur, SEASON, 8)
+    me = _ctx(db, 26)
+    assert me['department_id'] == 6 and me['in_roster'] and not access.plays(me)   # продажи не в игре
+    assert me['headed_enabled_ids'] == [8] and access.can_open_section(me)          # но сроки Теза ставит
+    with db._get_cursor() as cur:                                  # в карточке СЗоВ, а СВ — из Теза: ни там, ни там
+        cur.execute('UPDATE users SET supervisor_id = 27 WHERE id = 22')
+    assert _ctx(db, 22)['in_roster'] is False
+
+
+def test_one_person_plays_in_one_department(db):
+    """Отдел в игре важнее выключенного, при двух в игре — отдел из карточки;
+    учёт и счётчики не считают человека дважды."""
+    _roster_db(db)
+    assert _ctx(db, 25)['department_id'] == 5                      # продажи не в игре — играет у своего СВ
+    with db._get_cursor() as cur:
+        queries.set_department_enabled(cur, SEASON, 6, True, 9)
+    assert _ctx(db, 25)['department_id'] == 6                      # оба в игре — отдел из карточки
+    with db._get_cursor() as cur:
+        assert 25 not in queries.load_members(cur, SEASON, 5) and 25 in queries.load_members(cur, SEASON, 6)
+        overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
+        cur.execute('UPDATE departments SET head_user_id = 8 WHERE id = 5')          # продажник — глава СЗоВ
+    assert (overview[5]['people'], overview[6]['people']) == (6, 4)
+    assert _ctx(db, 8)['department_id'] == 6 and _ctx(db, 8)['headed_enabled_ids'] == [5]
+    with db._get_cursor() as cur:
+        assert 8 not in queries.load_members(cur, SEASON, 5)
+        queries.set_department_enabled(cur, SEASON, 6, False, 9)
+    assert _ctx(db, 8)['department_id'] == 5                       # продажи выключили — играет в СЗоВ
+
+
+def test_team_change_moves_the_player(db):
+    """Оператора перевели в группу Теза — он играет там; его пара в СЗоВ у
+    дарящего становится «подопечный ушёл». Стал тренером СЗоВ — не в игре."""
+    _roster_db(db)
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 2, 1)
+        cur.execute('UPDATE users SET supervisor_id = 27, department_id = 8 WHERE id = 1')
+    assert _ctx(db, 1)['department_id'] == 8
+    with db._get_cursor() as cur:
+        screen = service.screen(cur, _ctx(db, 2), season=SEASON, today=DRAW_DAY, now=queries.now_almaty())
+        people = {p['id']: p for p in service.department_people(cur, _ctx(db, 4), season=SEASON,
+                                                                department_id=5)['people']}
+    assert screen['pair']['state'] == 'gone'
+    assert 1 not in people and people[2]['pair'] == 'gone'
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET supervisor_id = 4, department_id = 5, role = 'trainer' WHERE id = 1")
+        assert 1 not in queries.load_members(cur, SEASON, 5)
+        cur.execute("UPDATE users SET role = 'operator' WHERE id = 1")                 # обратно оператор — в игре
+        assert 1 in queries.load_members(cur, SEASON, 5)

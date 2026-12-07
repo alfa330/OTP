@@ -439,12 +439,17 @@ def ctx(user_id=10, role='operator', status='working', department_id=5, enabled=
 
 
 class AccessTests(unittest.TestCase):
-    def test_department_in_game_plays_whole(self):
-        """«Могут участвовать все сотрудники отдела вне зависимости от должности»."""
+    def test_plays_follows_the_roster(self):
+        """Кто в игре отдела, решает SQL — queries.roster_sql: отдел играет
+        целиком, СЗоВ — составом (07.12.2026: руководитель, СВ, их операторы и
+        стажёры); проверки на настоящем Postgres в tests/test_secret_santa_postgres.py.
+        Право играть следует готовому ответу в ctx (отдел игры и «в игре»), роль
+        здесь не смотрится."""
         for role in ('operator', 'trainee', 'sv', 'trainer', 'hr_manager', 'accounting_manager', 'admin',
                      'super_admin'):
             self.assertTrue(access.plays(ctx(role=role)), role)
         self.assertTrue(access.plays(ctx(headed=(5,), headed_enabled=(5,))))      # глава тоже играет
+        self.assertFalse(access.plays(ctx(role='trainer', enabled=False)))        # вне состава
 
     def test_not_in_game(self):
         self.assertFalse(access.plays(ctx(enabled=False)))
@@ -686,6 +691,8 @@ class FakeStore:
                 'status': user['status'], 'department_id': dept,
                 'department_name': self.departments.get(dept, {}).get('name'),
                 'department_enabled': dept is not None and (season, dept) in self.enabled,
+                # department_id фейка — уже отдел состава игры (roster_sql в SQL).
+                'in_roster': dept is not None,
                 'headed_department_ids': headed,
                 'headed_enabled_ids': [d for d in headed if (season, d) in self.enabled],
                 'preset_department_ids': [d for d, dep in sorted(self.departments.items())
@@ -876,9 +883,22 @@ class JoinTests(StoreTestCase):
         screen = self.screen(1)
         self.assertFalse(screen['capabilities']['plays'])
         self.assertIsNone(screen['wish'])
+        self.assertTrue(screen['in_roster'])
         with self.assertRaises(service.SantaError) as error:
             self.join(1)
         self.assertEqual(error.exception.code, 'SANTA_NOT_IN_GAME')
+        self.assertEqual(error.exception.message, 'Ваш отдел в этом году не участвует')
+
+    def test_outside_the_roster_is_not_told_his_department_is_out(self):
+        """СЗоВ в игре, а человек не в её составе (тренер, админ, оператор без
+        СВ): «ваш отдел не участвует» ему не говорят."""
+        me = dict(self.me(1), department_enabled=False, in_roster=False)
+        screen = service.screen(None, me, season=SEASON, today=TODAY, now=datetime(2026, 12, 2, 12, 0))
+        self.assertFalse(screen['capabilities']['plays'] or screen['in_roster'])
+        with self.assertRaises(service.SantaError) as error:
+            service.join(None, me, season=SEASON, today=TODAY, wish='Книга', signature_json=SIGNATURE)
+        self.assertEqual(error.exception.code, 'SANTA_NOT_IN_GAME')
+        self.assertEqual(error.exception.message, 'Вы не в составе игры этого года')
 
 
 class DrawTests(StoreTestCase):

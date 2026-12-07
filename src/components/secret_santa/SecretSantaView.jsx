@@ -106,11 +106,16 @@ export default function SecretSantaView({ apiBaseUrl, withAccessTokenHeader, sho
             <div className="mt-8">
                 {!plays && (
                     <SantaCard as="div" seed={7} className="santa-settings-wrap mx-auto mb-8 w-full px-4 pb-4 text-[13.5px] santa-text">
+                        {/* В СЗоВ играет состав (07.12.2026): супер-админ СЗоВ в него не входит, и
+                            «включите отдел — и играйте» ему не обещаем. Сервер до этой правки
+                            in_roster не присылает — тогда как раньше. */}
                         {!screen.capabilities?.can_manage
                             ? 'Вы ставите сроки игры отделу, который возглавляете. Сами вы играете в своём отделе, если его включат в игру.'
-                            : screen.department
-                                ? `Ваш отдел «${screen.department.name}» в игре не участвует — включите его ниже, чтобы играть самому.`
-                                : 'Вы не числитесь в отделе: играют сотрудники отделов, включённых ниже.'}
+                            : !screen.department
+                                ? 'Вы не числитесь в отделе: играют сотрудники отделов, включённых ниже.'
+                                : (screen.in_roster ?? true)
+                                    ? `Ваш отдел «${screen.department.name}» в игре не участвует — включите его ниже, чтобы играть самому.`
+                                    : `Вы ведёте игру: в состав игры отдела «${screen.department.name}» вы не входите.`}
                     </SantaCard>
                 )}
                 <SantaSettings api={api} toast={toast} onChanged={settingsChanged} />

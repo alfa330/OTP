@@ -44,6 +44,15 @@ def _card(person, avatar_url_for):
     return {'id': person['id'], 'name': person.get('name') or '', 'avatar_url': avatar}
 
 
+def _not_in_game(ctx):
+    """Почему человеку нельзя вступить или тянуть: его отдел не в игре — или он
+    не в составе игры (в СЗоВ играют руководитель, СВ, их операторы и стажёры,
+    владелец 07.12.2026; тренер или админ СЗоВ туда не входит)."""
+    if ctx and ctx.get('in_roster'):
+        return SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
+    return SantaError('Вы не в составе игры этого года', 'SANTA_NOT_IN_GAME')
+
+
 def _iso_day(day):
     return day.isoformat() if day else None
 
@@ -187,6 +196,9 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
         'me': {'name': ctx.get('name') or ''},
         'department': ({'id': ctx['department_id'], 'name': ctx.get('department_name') or ''}
                        if ctx.get('department_id') else None),
+        # В игре ли человек хоть в каком-то отделе, пусть и выключенном: в СЗоВ играет
+        # состав (07.12.2026) — супер-админу СЗоВ экран не обещает «включите отдел — и играйте».
+        'in_roster': bool(ctx.get('in_roster')),
         'server_now': now.replace(microsecond=0).isoformat() + '+05:00',
         'today': today.isoformat(),
         'schedule_todo': _schedule_todo(cursor, season, capabilities['scheduled_department_ids']),
@@ -260,7 +272,7 @@ def join(cursor, ctx, *, season, today, wish, signature_json):
     коллега не вытянет в эту секунду последнее свободное имя мимо него.
     """
     if not access.plays(ctx):
-        raise SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
+        raise _not_in_game(ctx)
     department_id = ctx['department_id']
     schedule = queries.get_schedule(cursor, season, department_id)
     me = ctx['user_id']
@@ -295,7 +307,7 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
     для человека это та же жеребьёвка — ответ ручки и экран ничем не отличаются.
     """
     if not access.plays(ctx):
-        raise SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
+        raise _not_in_game(ctx)
     me = ctx['user_id']
     department_id = ctx['department_id']
     if not (queries.get_agreement(cursor, season, me) and queries.get_wish(cursor, season, me)):
@@ -312,7 +324,7 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
     queries.lock_department(cursor, department_id)
     members = queries.load_members(cursor, season, department_id)
     if me not in members:
-        raise SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
+        raise _not_in_game(None)
 
     pairs = queries.load_pairs(cursor, season, department_id)
     queries.delete_pairs_of_givers(cursor, season, department_id, [g for g, _r in pairs if g not in members])
@@ -397,8 +409,8 @@ def set_schedule(cursor, ctx, *, season, today, department_id, raw):
 
 def department_people(cursor, ctx, *, season, department_id, today=None):
     """Учёт сотрудников отдела (владелец 24.11.2026: «учёт всех сотрудников по
-    каждому отделу»): каждый работающий сотрудник и его отметки. Супер-админу —
-    любой отдел, главе — свой.
+    каждому отделу»): кто в игре отдела (в СЗоВ — руководитель, СВ, их операторы и
+    стажёры, 07.12.2026) и отметки каждого. Супер-админу — любой отдел, главе — свой.
 
     И супер-админу, и главе своей группы — с парами, пожеланиями и подписями
     (владелец 03.12.2026: «игру нужно контролировать», «у руководителей будет
@@ -445,7 +457,7 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
 def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened):
     """Открыть сотруднику вступление после срока (opened=True) или закрыть его.
 
-    Только супер-админ, только работающему сотруднику отдела в игре, который
+    Только супер-админ, только тому, кто в игре отдела (queries.roster_sql), который
     ещё не вступил, и только когда приём писем закрыт. Если жеребьёвка уже идёт
     и все коллеги вытянули имена — не открываем: вступив, человек остался бы без
     пары (чужие, уже открытые пары не переписываем). Под замком отдела, как
@@ -459,7 +471,7 @@ def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened)
     queries.lock_department(cursor, department_id)
     person = queries.load_members(cursor, season, department_id).get(user_id)
     if not person:
-        raise SantaError('Сотрудника нет среди работающих в этом отделе', 'SANTA_LATE_NOT_MEMBER', 404)
+        raise SantaError('Сотрудник не в игре этого отдела', 'SANTA_LATE_NOT_MEMBER', 404)
     if person['joined']:
         raise SantaError('Сотрудник уже вступил в игру', 'SANTA_LATE_ALREADY_JOINED')
     if not opened:

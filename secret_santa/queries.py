@@ -8,6 +8,7 @@
 """
 
 import json
+import re
 from datetime import date, datetime, timedelta
 
 from . import access, rules
@@ -52,13 +53,84 @@ def _joined(user_sql):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Состав игры: кто в каком отделе играет
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _text_array(values):
+    """Константы rules.py литералом SQL: строка состава встраивается и в запрос
+    колокола, у которого свои параметры (next_draw_day_sql)."""
+    for value in values:
+        if not re.fullmatch(r'[a-z_]+', value):
+            raise ValueError('not an SQL-safe constant: %r' % (value,))
+    return 'ARRAY[%s]::text[]' % ', '.join("'%s'" % value for value in values)
+
+
+def _roster_code_sql(alias):
+    """Отдел играет составом (rules.ROSTER_DEPARTMENT_CODES — СЗоВ), а не целиком."""
+    return "lower(btrim(COALESCE(%s.code, ''))) = ANY(%s)" % (alias, _text_array(rules.ROSTER_DEPARTMENT_CODES))
+
+
+def roster_sql(season='%(season)s', user=None):
+    """Кто в игре: строка (user_id, department_id, enabled) на человека со
+    статусом из PLAYING_STATUSES, в действующем отделе.
+
+    Отдел играет целиком — каждый, у кого он в карточке. Отдел из
+    rules.ROSTER_DEPARTMENT_CODES (СЗоВ, владелец 07.12.2026) — составом:
+    руководитель, СВ отдела, их операторы и стажёры.
+
+    Человек может попасть в два отдела (глава СЗоВ из другого отдела, оператор
+    другого отдела у СВ СЗоВ) — играет он в одном, иначе одна пара сезона на
+    дарящего (PRIMARY KEY пар) досталась бы любому из них. Порядок выбора: отдел в
+    игре этого сезона, затем отдел из его карточки, затем меньший id. Выключенный
+    отдел считает своими только тех, кого не забрал отдел в игре.
+
+    season — SQL сезона (параметр запроса), user — SQL id человека, чтобы
+    собрать состав одного человека, а не всей компании. СВ оператора берётся
+    независимо от статуса самого СВ: СВ в «Б/С» — его группа всё равно в игре.
+    """
+    def only(column):
+        return ' AND %s = %s' % (column, user) if user else ''
+
+    return """
+    SELECT DISTINCT ON (c.user_id) c.user_id, c.department_id, (s.department_id IS NOT NULL) AS enabled
+      FROM (SELECT wu.id AS user_id, wu.department_id, 0 AS kind
+              FROM users wu
+              JOIN departments wd ON wd.id = wu.department_id
+             WHERE NOT ({whole_code}){whole}
+            UNION ALL
+            SELECT hd.head_user_id, hd.id, 1
+              FROM departments hd
+             WHERE hd.head_user_id IS NOT NULL AND {head_code}{head}
+            UNION ALL
+            SELECT sv.id, sv.department_id, 2
+              FROM users sv
+              JOIN departments sd ON sd.id = sv.department_id
+             WHERE lower(sv.role) = ANY({sv_roles}) AND {sv_code}{sv}
+            UNION ALL
+            SELECT op.id, sv.department_id, 3
+              FROM users op
+              JOIN users sv ON sv.id = op.supervisor_id
+              JOIN departments sd ON sd.id = sv.department_id
+             WHERE lower(op.role) = ANY({team_roles})
+               AND lower(sv.role) = ANY({sv_roles}) AND {sv_code}{op}) c
+      JOIN departments d ON d.id = c.department_id AND d.is_active
+      JOIN users u ON u.id = c.user_id AND u.status = ANY({statuses})
+      LEFT JOIN secret_santa_departments s ON s.season = {season} AND s.department_id = c.department_id
+     ORDER BY c.user_id, (s.department_id IS NOT NULL) DESC, (c.department_id = u.department_id) DESC,
+              c.department_id, c.kind
+    """.format(whole=only('wu.id'), head=only('hd.head_user_id'), sv=only('sv.id'), op=only('op.id'),
+               whole_code=_roster_code_sql('wd'), head_code=_roster_code_sql('hd'), sv_code=_roster_code_sql('sd'),
+               season=season, sv_roles=_text_array(rules.SUPERVISOR_ROLES), team_roles=_text_array(rules.TEAM_ROLES),
+               statuses=_text_array(rules.PLAYING_STATUSES))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Контекст человека
 # ─────────────────────────────────────────────────────────────────────────────
 
 _CONTEXT_SQL = """
-SELECT u.name, u.role, u.status, u.department_id, d.name, d.is_active,
-       EXISTS (SELECT 1 FROM secret_santa_departments s
-                WHERE s.season = %(season)s AND s.department_id = u.department_id),
+SELECT u.name, u.role, u.status, u.department_id, d.name,
+       r.department_id, rd.name, COALESCE(r.enabled, FALSE),
        COALESCE((SELECT array_agg(h.id ORDER BY h.id) FROM departments h
                   WHERE h.head_user_id = u.id AND h.is_active), '{}'),
        COALESCE((SELECT array_agg(h.id ORDER BY h.id) FROM departments h
@@ -69,31 +141,39 @@ SELECT u.name, u.role, u.status, u.department_id, d.name, d.is_active,
                   WHERE p.is_active AND lower(btrim(COALESCE(p.code, ''))) = ANY(%(preset_codes)s)), '{}')
   FROM users u
   LEFT JOIN departments d ON d.id = u.department_id
+  LEFT JOIN (""" + roster_sql(user='%(user_id)s') + """) r ON TRUE
+  LEFT JOIN departments rd ON rd.id = r.department_id
  WHERE u.id = %(user_id)s
 """
 
 
 def load_context(cursor, user_id, season):
-    """Профиль, участие отдела и возглавляемые отделы одним запросом; None — учётки нет."""
+    """Профиль, отдел игры и возглавляемые отделы одним запросом; None — учётки нет.
+
+    department_id — отдел, в составе которого человек играет (roster_sql), а
+    если он ни в чьём составе — отдел из карточки: экрану ведущего нужно имя
+    отдела. department_enabled — играет ли человек: он в составе и отдел в игре
+    (выключенный в «Отделах» отдел состава не даёт). in_roster — в составе ли он
+    хоть какого-то отдела: отдел ещё не включили, но включат — он будет играть.
+    """
     cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season),
                                   'preset_codes': list(access.PRESET_DEPARTMENT_CODES)})
     row = cursor.fetchone()
     if not row:
         return None
-    (name, role, status, department_id, department_name, department_active, enabled, headed, headed_enabled,
-     preset_departments) = row
-    # Отдел выключен в «Отделах» — он не играет, даже если остался в настройках
-    # игры: людей в нём уже не ведут.
-    enabled = bool(enabled) and department_id is not None and department_active is not False
+    (name, role, status, own_department_id, own_department_name, roster_department_id, roster_department_name,
+     roster_enabled, headed, headed_enabled, preset_departments) = row
+    in_roster = roster_department_id is not None
     headed_enabled = [int(x) for x in (headed_enabled or [])]
     return {
         'user_id': int(user_id),
         'name': name,
         'role': role,
         'status': status,
-        'department_id': department_id,
-        'department_name': department_name,
-        'department_enabled': enabled,
+        'department_id': roster_department_id if in_roster else own_department_id,
+        'department_name': roster_department_name if in_roster else own_department_name,
+        'department_enabled': in_roster and bool(roster_enabled),
+        'in_roster': in_roster,
         'headed_department_ids': [int(x) for x in (headed or [])],
         # Отделы, которые человек возглавляет и которые в игре: в них он
         # выставляет сроки и видит учёт сотрудников.
@@ -177,24 +257,23 @@ def department_has_pairs(cursor, season, department_id):
 
 _MEMBERS_SQL = """
 SELECT u.id, u.name, u.avatar_bucket, u.avatar_blob_path, """ + _joined('u.id') + """ AS joined
-  FROM users u
- WHERE u.department_id = %(department_id)s
-   AND u.status = ANY(%(statuses)s)
+  FROM (""" + roster_sql() + """) r
+  JOIN users u ON u.id = r.user_id
+ WHERE r.department_id = %(department_id)s
  ORDER BY u.id
 """
 
 
 def load_members(cursor, season, department_id):
-    """Работающие сотрудники отдела: {id: {...}}.
+    """Состав игры отдела (roster_sql): {id: {...}}.
 
     `joined` — вступил ли в игру (принял условия и написал пожелание): только
-    такие имена выпадают и только такие тянут. Остальные — в отделе, но в игре
+    такие имена выпадают и только такие тянут. Остальные — в составе, но в игре
     этого сезона не участвуют.
     """
     cursor.execute(_MEMBERS_SQL, {
         'season': int(season),
         'department_id': int(department_id),
-        'statuses': list(rules.PLAYING_STATUSES),
     })
     members = {}
     for user_id, name, bucket, blob, joined in cursor.fetchall():
@@ -414,16 +493,21 @@ def insert_wish(cursor, season, user_id, text):
 
 
 def load_receiver(cursor, season, receiver_id):
-    """Подопечный для карточки дарящего: имя, фото, пожелание, на месте ли он."""
+    """Подопечный для карточки дарящего: имя, фото, пожелание, на месте ли он.
+
+    department_id — отдел, в составе которого подопечный играет сейчас
+    (roster_sql), или None — он больше ни в чьём составе (уволен, «Б/С»,
+    перевели к СВ другого отдела, стал тренером)."""
     cursor.execute(
         """
-        SELECT u.name, u.status, u.department_id, u.avatar_bucket, u.avatar_blob_path,
+        SELECT u.name, u.status, r.department_id, u.avatar_bucket, u.avatar_blob_path,
                w.wish, w.created_at
           FROM users u
-          LEFT JOIN secret_santa_wishes w ON w.user_id = u.id AND w.season = %s
-         WHERE u.id = %s
+          LEFT JOIN (""" + roster_sql(user='%(user_id)s') + """) r ON TRUE
+          LEFT JOIN secret_santa_wishes w ON w.user_id = u.id AND w.season = %(season)s
+         WHERE u.id = %(user_id)s
         """,
-        (int(season), int(receiver_id)))
+        {'season': int(season), 'user_id': int(receiver_id)})
     row = cursor.fetchone()
     if not row:
         return None
@@ -446,10 +530,8 @@ def load_receiver(cursor, season, receiver_id):
 
 _OVERVIEW_SQL = """
 WITH members AS (
-    SELECT u.id, u.department_id, """ + _joined('u.id') + """ AS joined
-      FROM users u
-     WHERE u.department_id IS NOT NULL
-       AND u.status = ANY(%(statuses)s)
+    SELECT r.user_id AS id, r.department_id, """ + _joined('r.user_id') + """ AS joined
+      FROM (""" + roster_sql() + """) r
 )
 SELECT d.id, d.name, h.name AS head_name,
        EXISTS (SELECT 1 FROM secret_santa_departments s
@@ -458,7 +540,8 @@ SELECT d.id, d.name, h.name AS head_name,
        (SELECT count(*) FROM members m WHERE m.department_id = d.id AND m.joined) AS joined,
        (SELECT count(*) FROM secret_santa_pairs p JOIN members m ON m.id = p.giver_id
          WHERE p.season = %(season)s AND p.department_id = d.id AND m.department_id = d.id) AS drawn,
-       sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name, sc.gift_limit
+       sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name, sc.gift_limit,
+       """ + _roster_code_sql('d') + """ AS composition
   FROM departments d
   LEFT JOIN users h ON h.id = d.head_user_id
   LEFT JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = d.id
@@ -470,14 +553,14 @@ SELECT d.id, d.name, h.name AS head_name,
 
 
 def settings_overview(cursor, season, only_ids=None):
-    """Отделы со счётчиками и сроками: сколько людей, вступили, вытянули.
+    """Отделы со счётчиками и сроками: сколько человек в игре отдела, вступили, вытянули.
 
     only_ids — только эти отделы (главе — его отделы в игре). Пар здесь нет:
-    они — в учёте отдела, и только у супер-админа (department_people).
+    они — в учёте отдела (department_people). composition — отдел играет
+    составом (СЗоВ: руководитель, СВ, их операторы и стажёры), а не целиком.
     """
     cursor.execute(_OVERVIEW_SQL, {
         'season': int(season),
-        'statuses': list(rules.PLAYING_STATUSES),
         'only': [int(x) for x in only_ids] if only_ids is not None else None,
     })
     out = []
@@ -495,41 +578,43 @@ def settings_overview(cursor, season, only_ids=None):
             'joined': int(row[5] or 0),
             'drawn': int(row[6] or 0),
             'schedule': schedule,
+            'composition': bool(row[13]),
         })
     return out
 
 
 _PEOPLE_SQL = """
+WITH roster AS (""" + roster_sql() + """)
 SELECT u.id, u.name, u.status,
        a.accepted_at,
        w.created_at AS wish_at,
        p.drawn_at,
        p.receiver_id IS NOT NULL AND EXISTS (
-           SELECT 1 FROM users r
-            WHERE r.id = p.receiver_id AND r.department_id = u.department_id
-              AND r.status = ANY(%(statuses)s)) AS receiver_in_game,
-       sp.giver_id IS NOT NULL AND g.department_id = u.department_id
-           AND g.status = ANY(%(statuses)s) AS has_santa,
+           SELECT 1 FROM roster rr
+            WHERE rr.user_id = p.receiver_id AND rr.department_id = %(department_id)s) AS receiver_in_game,
+       sp.giver_id IS NOT NULL AND EXISTS (
+           SELECT 1 FROM roster gr
+            WHERE gr.user_id = sp.giver_id AND gr.department_id = %(department_id)s) AS has_santa,
        w.wish,
        p.receiver_id, rp.name AS receiver_name,
        sp.giver_id AS santa_id, g.name AS santa_name, sp.drawn_at AS santa_drawn_at
-  FROM users u
+  FROM roster m
+  JOIN users u ON u.id = m.user_id
   LEFT JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
   LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
   LEFT JOIN secret_santa_pairs p ON p.season = %(season)s AND p.giver_id = u.id
-                                AND p.department_id = u.department_id
+                                AND p.department_id = m.department_id
   LEFT JOIN users rp ON rp.id = p.receiver_id
   LEFT JOIN secret_santa_pairs sp ON sp.season = %(season)s AND sp.receiver_id = u.id
-                                 AND sp.department_id = u.department_id
+                                 AND sp.department_id = m.department_id
   LEFT JOIN users g ON g.id = sp.giver_id
- WHERE u.department_id = %(department_id)s
-   AND u.status = ANY(%(statuses)s)
+ WHERE m.department_id = %(department_id)s
  ORDER BY u.name, u.id
 """
 
 
 def department_people(cursor, season, department_id, details=False):
-    """Сотрудники отдела для учёта: как у каждого идёт игра.
+    """Состав игры отдела для учёта (roster_sql): как у каждого идёт игра.
 
     Всем, кому учёт открыт (глава и супер-админ), — только отметки: вступил ли
     (принял условия и написал пожелание), вытянул ли имя (и не ушёл ли его
@@ -541,7 +626,6 @@ def department_people(cursor, season, department_id, details=False):
     cursor.execute(_PEOPLE_SQL, {
         'season': int(season),
         'department_id': int(department_id),
-        'statuses': list(rules.PLAYING_STATUSES),
     })
     people = []
     for row in cursor.fetchall():
@@ -573,15 +657,16 @@ def department_people(cursor, season, department_id, details=False):
 
 
 def member_agreement(cursor, season, department_id, user_id):
-    """Подписанные условия сотрудника отдела (для ведущих игру группы): когда принял,
-    подпись и пожелание — или None, если он не вступал или он не из отдела."""
+    """Подписанные условия участника отдела (для ведущих игру группы): когда принял,
+    подпись и пожелание — или None, если он не вступал или он не в составе игры отдела."""
     cursor.execute(
         """
         SELECT u.name, a.accepted_at, a.signature, w.wish
           FROM users u
+          JOIN (""" + roster_sql(user='%(user_id)s') + """) r ON r.department_id = %(department_id)s
           JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
           LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
-         WHERE u.id = %(user_id)s AND u.department_id = %(department_id)s
+         WHERE u.id = %(user_id)s
         """,
         {'season': int(season), 'user_id': int(user_id), 'department_id': int(department_id)})
     row = cursor.fetchone()
@@ -632,23 +717,20 @@ def set_department_enabled(cursor, season, department_id, enabled, actor_id):
 _REMINDER_SQL = """
 SELECT sc.draw_from, sc.gift_day, d.name,
        EXISTS (SELECT 1 FROM secret_santa_pairs p
-                WHERE p.season = %(season)s AND p.giver_id = u.id AND p.department_id = u.department_id) AS drawn,
+                WHERE p.season = %(season)s AND p.giver_id = r.user_id AND p.department_id = r.department_id) AS drawn,
        sc.gift_limit
-  FROM users u
-  JOIN departments d ON d.id = u.department_id AND d.is_active
-  JOIN secret_santa_departments s ON s.season = %(season)s AND s.department_id = u.department_id
-  JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = u.department_id
- WHERE u.id = %(user_id)s
-   AND u.status = ANY(%(statuses)s)
-   AND """ + _joined('u.id') + """
+  FROM (""" + roster_sql(user='%(user_id)s') + """) r
+  JOIN departments d ON d.id = r.department_id
+  JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = r.department_id
+ WHERE r.enabled
+   AND """ + _joined('r.user_id') + """
 """
 
 
 def draw_reminder_state(cursor, season, user_id):
     """Для колокола: (день жеребьёвки, день подарков, отдел, уже вытянул) у
     вступившего в игру — или None (не играет, не вступил, дат нет)."""
-    cursor.execute(_REMINDER_SQL, {
-        'season': int(season), 'user_id': int(user_id), 'statuses': list(rules.PLAYING_STATUSES)})
+    cursor.execute(_REMINDER_SQL, {'season': int(season), 'user_id': int(user_id)})
     row = cursor.fetchone()
     if not row:
         return None
@@ -677,23 +759,23 @@ def claim_draw_announcements(cursor, season, today):
 
 
 def draw_announcement_recipients(cursor, season, department_ids):
-    """Кому писать в Telegram: вступившие, ещё не тянувшие, с привязанным ботом."""
+    """Кому писать в Telegram: вступившие из состава игры отделов, ещё не тянувшие, с привязанным ботом."""
     ids = sorted({int(x) for x in department_ids})
     if not ids:
         return []
     cursor.execute(
         """
-        SELECT u.id, u.department_id, u.telegram_id
-          FROM users u
-         WHERE u.department_id = ANY(%(ids)s)
-           AND u.status = ANY(%(statuses)s)
+        SELECT u.id, r.department_id, u.telegram_id
+          FROM (""" + roster_sql() + """) r
+          JOIN users u ON u.id = r.user_id
+         WHERE r.department_id = ANY(%(ids)s)
            AND u.telegram_id IS NOT NULL
            AND """ + _joined('u.id') + """
            AND NOT EXISTS (SELECT 1 FROM secret_santa_pairs p
                             WHERE p.season = %(season)s AND p.giver_id = u.id)
          ORDER BY u.id
         """,
-        {'ids': ids, 'season': int(season), 'statuses': list(rules.PLAYING_STATUSES)})
+        {'ids': ids, 'season': int(season)})
     return [{'user_id': int(r[0]), 'department_id': int(r[1]), 'telegram_id': r[2]} for r in cursor.fetchall()]
 
 
@@ -704,15 +786,14 @@ def next_draw_day_sql():
     %(santa_season)s; одной строкой в общем MIN, без своих запросов."""
     return """
         SELECT MIN(sc.draw_from::timestamp)
-          FROM users u
-          JOIN secret_santa_departments s ON s.season = %(santa_season)s AND s.department_id = u.department_id
-          JOIN secret_santa_schedules sc ON sc.season = %(santa_season)s AND sc.department_id = u.department_id
-         WHERE u.id = %(user_id)s
+          FROM (""" + roster_sql(season='%(santa_season)s', user='%(user_id)s') + """) r
+          JOIN secret_santa_schedules sc ON sc.season = %(santa_season)s AND sc.department_id = r.department_id
+         WHERE r.enabled
            AND sc.draw_from::timestamp > %(now)s
            AND EXISTS (SELECT 1 FROM secret_santa_agreements a
-                        WHERE a.season = %(santa_season)s AND a.user_id = u.id)
+                        WHERE a.season = %(santa_season)s AND a.user_id = r.user_id)
            AND EXISTS (SELECT 1 FROM secret_santa_wishes w
-                        WHERE w.season = %(santa_season)s AND w.user_id = u.id)
+                        WHERE w.season = %(santa_season)s AND w.user_id = r.user_id)
            AND NOT EXISTS (SELECT 1 FROM secret_santa_pairs p
-                            WHERE p.season = %(santa_season)s AND p.giver_id = u.id)"""
+                            WHERE p.season = %(santa_season)s AND p.giver_id = r.user_id)"""
 
