@@ -1175,6 +1175,65 @@ html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !imp
 .santa-person-warn { display: block; color: #b45309; font-size: 11.5px; font-weight: 600; }
 .santa-person-none { color: #b6c2d2; }
 
+/* Правка пожелания (07.12.2026: владелец портала и Руслан). Пожелание — кнопка без
+   рамки: наведение — лёгкий фон и карандаш (на сенсорном экране карандаш виден
+   всегда); правка — под строкой во всю ширину учёта. Текст стоит на той же линии,
+   что и заголовок колонки: поля кнопки съедены отрицательным отступом. */
+.santa-wish-cell { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 1px; min-width: 0; }
+.santa-wish-btn {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 6px;
+    max-width: calc(100% + 12px);
+    margin: -3px -6px;
+    padding: 3px 6px;
+    border-radius: 8px;
+    text-align: left;
+    transition: background-color 0.15s ease;
+}
+.santa-wish-btn > .santa-person-wish { min-width: 0; }
+.santa-wish-btn:hover,
+.santa-wish-btn.is-editing { background: #e9f0fa; }
+.santa-wish-btn:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.santa-wish-pencil { flex-shrink: 0; margin-top: 2px; color: #64748b; opacity: 0; transition: opacity 0.15s ease; }
+.santa-wish-btn:hover .santa-wish-pencil,
+.santa-wish-btn:focus-visible .santa-wish-pencil,
+.santa-wish-btn.is-editing .santa-wish-pencil { opacity: 1; }
+@media (hover: none) {
+    .santa-wish-pencil { opacity: 0.7; }
+}
+.santa-wish-edited { color: #94a3b8; font-size: 11px; line-height: 1.3; cursor: default; }
+/* Учёт ведущих шире телефона и прокручивается вбок (min-width строк), а правка — во
+   всю ВИДИМУЮ ширину: единицы cq меряют сам учёт, а не таблицу внутри него. Контейнер
+   безымянный — запросы раздела (@container santa) он не перехватывает; списки и
+   подсказки в учёте рисуются порталом в body, их fixed-координаты он не трогает. */
+.santa-people.is-full { container-type: inline-size; }
+.santa-wish-edit {
+    grid-column: 1 / -1;
+    justify-self: start;
+    width: min(100%, calc(100cqw - 16px));
+    display: grid;
+    gap: 8px;
+    margin-top: 2px;
+    padding: 10px;
+    border-radius: 12px;
+    background: #ffffff;
+    box-shadow: inset 0 0 0 1px #dfe8f4;
+    animation: santa-rise 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.santa-wish-edit .santa-wish-edit-input {
+    min-height: 84px;
+    resize: vertical;
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 14px;
+    line-height: 1.45;
+}
+.santa-wish-edit-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+@media (prefers-reduced-motion: reduce) {
+    .santa-wish-edit { animation: none; }
+}
+
 /* Пары, заданные главой СЗоВ (04.12.2026): выбор прямо в строке учёта, у
    заданного — булавка; ещё не вытянутое — бледнее. */
 .santa-preset { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }

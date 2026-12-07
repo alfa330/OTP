@@ -492,6 +492,31 @@ def insert_wish(cursor, season, user_id, text):
     return cursor.rowcount == 1
 
 
+def update_wish(cursor, season, user_id, text, actor_id):
+    """Поменять пожелание участника (владелец портала и Руслан, 07.12.2026). Когда
+    оно написано (created_at — от него считается, когда человек вступил), не
+    меняется; кто и когда поменял — updated_by и updated_at. True — поменяно,
+    False — пожелания нет."""
+    cursor.execute(
+        """
+        UPDATE secret_santa_wishes
+           SET wish = %s, updated_by = %s, updated_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+         WHERE season = %s AND user_id = %s
+        """,
+        (text, int(actor_id), int(season), int(user_id)))
+    return cursor.rowcount == 1
+
+
+def in_department_roster(cursor, season, user_id, department_id):
+    """В составе ли игры отдела человек (roster_sql одного человека, а не всего отдела)."""
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM (" + roster_sql(user='%(user_id)s') + ") r "
+        "WHERE r.department_id = %(department_id)s)",
+        {'season': int(season), 'user_id': int(user_id), 'department_id': int(department_id)})
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
 def load_receiver(cursor, season, receiver_id):
     """Подопечный для карточки дарящего: имя, фото, пожелание, на месте ли он.
 
@@ -597,11 +622,13 @@ SELECT u.id, u.name, u.status,
             WHERE gr.user_id = sp.giver_id AND gr.department_id = %(department_id)s) AS has_santa,
        w.wish,
        p.receiver_id, rp.name AS receiver_name,
-       sp.giver_id AS santa_id, g.name AS santa_name, sp.drawn_at AS santa_drawn_at
+       sp.giver_id AS santa_id, g.name AS santa_name, sp.drawn_at AS santa_drawn_at,
+       w.updated_by, w.updated_at AS wish_updated_at, we.name AS wish_editor_name
   FROM roster m
   JOIN users u ON u.id = m.user_id
   LEFT JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
   LEFT JOIN secret_santa_wishes w ON w.season = %(season)s AND w.user_id = u.id
+  LEFT JOIN users we ON we.id = w.updated_by
   LEFT JOIN secret_santa_pairs p ON p.season = %(season)s AND p.giver_id = u.id
                                 AND p.department_id = m.department_id
   LEFT JOIN users rp ON rp.id = p.receiver_id
@@ -621,7 +648,8 @@ def department_people(cursor, season, department_id, details=False):
     подопечный), есть ли у него самого Санта. details — для тех, кто ведёт игру
     группы (супер-админ, глава отдела; владелец 03.12.2026): ещё текст
     пожелания, кого человек вытянул и кто его Санта. Санта засчитывается, только если дарящий ещё в игре — пару
-    ушедшего следующая жеребьёвка всё равно сотрёт.
+    ушедшего следующая жеребьёвка всё равно сотрёт. wish_edited — пожелание
+    поменял не сам участник (владелец портала или Руслан, 07.12.2026): кто и когда.
     """
     cursor.execute(_PEOPLE_SQL, {
         'season': int(season),
@@ -630,7 +658,8 @@ def department_people(cursor, season, department_id, details=False):
     people = []
     for row in cursor.fetchall():
         (user_id, name, status, accepted_at, wish_at, drawn_at, receiver_in_game, has_santa,
-         wish, receiver_id, receiver_name, santa_id, santa_name, santa_drawn_at) = row
+         wish, receiver_id, receiver_name, santa_id, santa_name, santa_drawn_at,
+         wish_editor_id, wish_updated_at, wish_editor_name) = row
         pair = 'none'
         if drawn_at is not None:
             pair = 'active' if receiver_in_game else 'gone'
@@ -652,6 +681,8 @@ def department_people(cursor, season, department_id, details=False):
             person['santa'] = ({'id': int(santa_id), 'name': santa_name or '', 'in_game': bool(has_santa),
                                 'drawn_at': _iso(santa_drawn_at)}
                                if santa_id is not None else None)
+            person['wish_edited'] = ({'by_name': wish_editor_name or '', 'at': _iso(wish_updated_at)}
+                                     if wish is not None and wish_editor_id is not None else None)
         people.append(person)
     return people
 

@@ -1,5 +1,6 @@
 """«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки, учёт,
-пары, заданные главой СЗоВ, и вступление после срока, открытое супер-админом.
+пары, заданные главой СЗоВ, вступление после срока, открытое супер-админом, и
+правка пожелания участника владельцем портала и Русланом.
 
 Каждая функция работает одним курсором, который ей дают ручки (routes.py).
 Ошибки для человека — SantaError: ручка ловит её СНАРУЖИ `with
@@ -451,7 +452,39 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
         # человек вступает сам.
         phase = rules.phase_of(queries.get_schedule(cursor, season, department_id), today or queries.today_almaty())
         payload['late_join'] = {'can_open': phase in (rules.PHASE_WAITING, rules.PHASE_DRAW)}
+    if access.can_edit_wish(ctx, department_id):
+        # Правка пожелания — у владельца портала и Руслана (07.12.2026): экран рисует
+        # её по этому флагу (его шлёт только сервер, который правку умеет).
+        payload['wish_edit'] = True
     return payload
+
+
+def edit_wish(cursor, ctx, *, season, department_id, user_id, wish):
+    """Поменять пожелание участника — владелец портала и Руслан (владелец
+    07.12.2026: «нужно сделать такую возможность, чтобы я и Руслан могли поменять
+    пожелание человека»). В любой день игры: Санта, который уже вытянул этого
+    человека, увидит новое пожелание в карточке подопечного.
+
+    Только у того, кто в игре отдела и уже написал пожелание: за человека без
+    пожелания его не пишут — вступает он сам, подписью и пожеланием. Проверки —
+    как у самого участника (rules.validate_wish). Тот же текст — ничего не пишем:
+    иначе пожелание выглядело бы поменянным, хотя осталось прежним.
+    """
+    if not access.can_edit_wish(ctx, department_id):
+        raise SantaError('Пожелание участника меняют только владелец портала и Руслан',
+                         'SANTA_WISH_EDIT_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    if not queries.in_department_roster(cursor, season, user_id, department_id):
+        raise SantaError('Сотрудник не в игре этого отдела', 'SANTA_WISH_NOT_MEMBER', 404)
+    current = queries.get_wish(cursor, season, user_id)
+    if current is None:
+        raise SantaError('Сотрудник ещё не написал пожелание', 'SANTA_WISH_NOT_FOUND', 404)
+    try:
+        text = rules.validate_wish(wish)
+    except rules.WishError as exc:
+        raise SantaError(exc.message, exc.code, 400) from exc
+    if text != current['text']:
+        queries.update_wish(cursor, season, user_id, text, ctx['user_id'])
 
 
 def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened):

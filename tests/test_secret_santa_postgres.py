@@ -608,6 +608,82 @@ def test_late_join_table_appears_on_live_base(db):
         assert schema.schema_is_ready(cur)
 
 
+def _edit_wish(db, who, user_id, wish):
+    with db._get_cursor() as cur:
+        service.edit_wish(cur, _ctx(db, who), season=SEASON, department_id=5, user_id=user_id, wish=wish)
+
+
+def test_wish_edit_on_real_sql(db):
+    """Пожелание меняют владелец портала и Руслан (07.12.2026): текст новый, когда
+    человек вступил — прежнее, кто поменял — в учёте у всех, кто видит пожелания;
+    Санта видит новое. Без пожелания и не из состава отдела — не трогаем; CHECK
+    длины держит и правку."""
+    import psycopg2
+    owner = access.WISH_EDIT_USER_IDS[0]
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')", (owner,))
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    for uid in (1, 2, 3):
+        assert _draw(db, uid, seed=uid)['drawn']
+    with db._get_cursor() as cur:
+        santa = next(g for g, r in queries.load_pairs(cur, SEASON, 5) if r == 3)
+        before = {p['id']: p for p in queries.department_people(cur, SEASON, 5, details=True)}
+        created = queries.get_wish(cur, SEASON, 3)['created_at']
+        cur.execute("INSERT INTO secret_santa_wishes (season, user_id, wish) VALUES (%s, 3, 'Прошлогоднее')",
+                    (SEASON - 1,))
+    _edit_wish(db, owner, 3, ' Тёплый плед \r\n')
+    _edit_wish(db, owner, 1, 'Пожелание 1')                    # тот же текст — не правка
+    with db._get_cursor() as cur:
+        assert queries.get_wish(cur, SEASON, 3) == {'text': 'Тёплый плед', 'created_at': created}
+        assert queries.get_wish(cur, SEASON - 1, 3)['text'] == 'Прошлогоднее'     # прошлый сезон не задет
+        cur.execute('SELECT user_id, updated_by, updated_at >= created_at FROM secret_santa_wishes '
+                    'WHERE updated_by IS NOT NULL')
+        assert cur.fetchall() == [(3, owner, True)]
+        screen = service.screen(cur, _ctx(db, santa), season=SEASON, today=DRAW_DAY, now=queries.now_almaty())
+        head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=DRAW_DAY)
+        mine = service.department_people(cur, _ctx(db, owner), season=SEASON, department_id=5, today=DRAW_DAY)
+        assert queries.update_wish(cur, SEASON, 5, 'Плед', owner) is False      # строки нет — нечего менять
+    assert screen['pair']['receiver']['wish'] == 'Тёплый плед'
+    rows = {p['id']: p for p in head['people']}
+    assert rows[3]['wish'] == 'Тёплый плед' and rows[3]['wish_edited']['by_name'] == 'Владелец Портала'
+    assert rows[3]['wish_edited']['at'] and rows[3]['joined_at'] == before[3]['joined_at']
+    assert rows[1]['wish_edited'] is None and rows[5]['wish_edited'] is None
+    assert len(head['people']) == len(before)                   # джойн не плодит строки
+    assert mine['wish_edit'] is True and 'wish_edit' not in head
+    # У уволенного и у сотрудника другого отдела пожелания есть, но в учёте отдела 5 их нет.
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO secret_santa_wishes (season, user_id, wish) VALUES (%s, 6, 'Плед'), (%s, 8, 'Плед')",
+                    (SEASON, SEASON))
+    for who, user_id, code in ((owner, 5, 'SANTA_WISH_NOT_FOUND'), (owner, 6, 'SANTA_WISH_NOT_MEMBER'),
+                               (owner, 8, 'SANTA_WISH_NOT_MEMBER'), (owner, 9, 'SANTA_WISH_NOT_MEMBER'),
+                               (4, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (9, 3, 'SANTA_WISH_EDIT_FORBIDDEN'),
+                               (2, 3, 'SANTA_WISH_EDIT_FORBIDDEN')):     # 2 здесь — участница, не Руслан
+        with pytest.raises(service.SantaError) as error:
+            _edit_wish(db, who, user_id, 'Другое')
+        assert error.value.code == code, (who, user_id)
+    with pytest.raises(psycopg2.errors.CheckViolation):
+        with db._get_cursor() as cur:
+            queries.update_wish(cur, SEASON, 3, 'я' * (rules.WISH_MAX_LENGTH + 1), owner)
+    with db._get_cursor() as cur:
+        cur.execute('SELECT user_id, wish FROM secret_santa_wishes WHERE season = %s AND user_id IN (3, 6, 8) '
+                    'ORDER BY user_id', (SEASON,))
+        assert cur.fetchall() == [(3, 'Тёплый плед'), (6, 'Плед'), (8, 'Плед')]
+
+
+def test_wish_editor_column_appears_on_live_base(db):
+    """Живая база до 07.12.2026 — пожелания без updated_by: старт добавляет колонку,
+    прежние пожелания — такие, как их написали сами участники."""
+    _schedule(db)
+    _join(db, 1)
+    with db._get_cursor() as cur:
+        cur.execute('ALTER TABLE secret_santa_wishes DROP COLUMN updated_by')
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                   # повторный старт — без ошибок
+        rows = {p['id']: p for p in queries.department_people(cur, SEASON, 5, details=True)}
+    assert rows[1]['wish'] == 'Пожелание 1' and rows[1]['wish_edited'] is None
+
+
 
 ROSTER_DDL = '''
     INSERT INTO departments (id, code, name, head_user_id) VALUES (8, 'tez', 'Тез КЦ', 27);

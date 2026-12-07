@@ -20,6 +20,9 @@
     суммы и до дня жеребьёвки, только среди вступивших; заданное выпадает,
     остальные тянут мимо заданных имён, цепочка замыкается при любом порядке
     и составе; для участника — обычная жеребьёвка;
+  * пожелание участника (07.12.2026) меняют только владелец портала и Руслан —
+    у того, кто в игре отдела и уже написал его; Санта видит новое, в учёте —
+    «изменено» с тем, кто поменял; сам участник своё по-прежнему не меняет;
   * раздел подключён: схема, Blueprint, флаг профиля, пункт меню, колокол,
     фоновое задание и гарды.
 
@@ -508,6 +511,7 @@ class FakeStore:
         self.preset_tick = 0
         self.enabled = set()       # (season, department)
         self.late = {}             # (season, user) -> вступление после срока: отдел и кто открыл
+        self.wish_edits = {}       # (season, user) -> кто поменял пожелание (updated_by)
         self.locks = []
 
     def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
@@ -566,6 +570,17 @@ class FakeStore:
             return False
         self.wishes[(season, user_id)] = text
         return True
+
+    def update_wish(self, cursor, season, user_id, text, actor_id):
+        """Как UPDATE в SQL: только существующее пожелание, с тем, кто поменял."""
+        if (season, user_id) not in self.wishes:
+            return False
+        self.wishes[(season, user_id)] = text
+        self.wish_edits[(season, user_id)] = actor_id
+        return True
+
+    def in_department_roster(self, cursor, season, user_id, department_id):
+        return user_id in self.load_members(cursor, season, department_id)
 
     def own_pair(self, cursor, season, giver_id):
         for s, d, g, r in self.pairs:
@@ -670,6 +685,10 @@ class FakeStore:
                                       if own is not None else None)
                 person['santa'] = ({'id': santa, 'name': self.users[santa]['name'], 'in_game': has_santa,
                                     'drawn_at': '2026-12-15T10:00:00'} if santa is not None else None)
+                editor = self.wish_edits.get((season, uid))
+                person['wish_edited'] = ({'by_name': self.users.get(editor, {}).get('name', ''),
+                                          'at': '2026-12-07T14:30:00'}
+                                         if editor is not None and person['wish'] is not None else None)
             people.append(person)
         return people
 
@@ -770,7 +789,8 @@ class FakeStore:
                 'department_people', 'member_agreement', 'load_context', 'draw_reminder_state',
                 'claim_draw_announcements', 'draw_announcement_recipients',
                 'load_presets', 'save_preset', 'delete_preset', 'user_names',
-                'get_late_join', 'save_late_join', 'delete_late_join', 'late_join_ids')
+                'get_late_join', 'save_late_join', 'delete_late_join', 'late_join_ids',
+                'update_wish', 'in_department_roster')
 
     @contextmanager
     def patched(self):
@@ -780,11 +800,11 @@ class FakeStore:
 
     def snapshot(self):
         return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-                              self.presets, self.late))
+                              self.presets, self.late, self.wish_edits))
 
     def restore(self, state):
         (self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-         self.presets, self.late) = state
+         self.presets, self.late, self.wish_edits) = state
 
 
 class StoreTestCase(unittest.TestCase):
@@ -1466,6 +1486,107 @@ class LateJoinTests(StoreTestCase):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Правка пожелания (владелец 07.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class WishEditAccessTests(unittest.TestCase):
+    def test_only_owner_and_ruslan_where_wishes_are_open_to_them(self):
+        """«Я и Руслан»: 448 — владелец портала, 2 — Ядигаров Руслан."""
+        self.assertEqual(access.WISH_EDIT_USER_IDS, (448, 2))
+        for uid in access.WISH_EDIT_USER_IDS:
+            self.assertTrue(access.can_edit_wish(ctx(user_id=uid, role='super_admin', department_id=None), 5))
+            self.assertFalse(access.can_edit_wish(ctx(user_id=uid, role='super_admin'), None))
+            # Не супер-админ — правит там, где ему открыт учёт с пожеланиями (свой отдел в игре).
+            self.assertFalse(access.can_edit_wish(ctx(user_id=uid, department_id=6), 5))
+            self.assertTrue(access.can_edit_wish(ctx(user_id=uid, headed=(5,), headed_enabled=(5,)), 5))
+        self.assertFalse(access.can_edit_wish(ctx(user_id=50, role='super_admin'), 5))       # другой супер-админ
+        self.assertFalse(access.can_edit_wish(ctx(role='sv', headed=(5,), headed_enabled=(5,)), 5))  # глава
+        self.assertFalse(access.can_edit_wish(ctx(), 5))                                     # участник
+        self.assertFalse(access.can_edit_wish(None, 5))
+
+
+class WishEditTests(StoreTestCase):
+    """«Нужно сделать такую возможность, чтобы я и Руслан могли поменять пожелание
+    человека». Отдел 5: участники 1, 3, 4, 5 и глава 40; владелец портала и Руслан
+    (WISH_EDIT_USER_IDS) — супер-админы вне отделов, 50 — другой супер-админ."""
+
+    def setUp(self):
+        super().setUp()
+        self.owner, self.ruslan = access.WISH_EDIT_USER_IDS
+        self.store.add(self.owner, department_id=None, role='super_admin', name='Владелец Портала')
+        self.store.add(self.ruslan, department_id=None, role='super_admin', name='Ядигаров Руслан')
+        self.store.add(5)
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.add(40, role='sv')
+        self.store.departments[5]['head'] = 40
+
+    def edit(self, user_id, wish, who=None, department_id=5):
+        return service.edit_wish(None, self.me(self.owner if who is None else who), season=SEASON,
+                                 department_id=department_id, user_id=user_id, wish=wish)
+
+    def people(self, who):
+        return service.department_people(None, self.me(who), season=SEASON, department_id=5, today=DRAW_DAY)
+
+    def refused(self, code, status, *args, **kwargs):
+        before = self.store.snapshot()
+        with self.assertRaises(service.SantaError) as error:
+            self.edit(*args, **kwargs)
+        self.assertEqual((error.exception.code, error.exception.status), (code, status))
+        self.assertEqual(self.store.snapshot(), before)
+
+    def test_owner_and_ruslan_change_it_and_the_santa_sees_the_new_one(self):
+        self.join_all(1, 3, 4)
+        for uid in (1, 3, 4):
+            self.assertEqual(self.draw(uid, seed=uid), {'drawn': True})
+        santa = next(g for _s, _d, g, r in self.store.pairs if r == 3)
+        self.assertEqual(self.screen(santa, today=DRAW_DAY)['pair']['receiver']['wish'], 'Книга')
+        self.edit(3, '  Тёплый плед \r\n')                        # чистится, как у самого участника
+        self.assertEqual(self.store.wishes[(SEASON, 3)], 'Тёплый плед')
+        self.assertEqual(self.screen(santa, today=DRAW_DAY)['pair']['receiver']['wish'], 'Тёплый плед')
+        mine = self.screen(3, today=DRAW_DAY)
+        self.assertEqual((mine['joined'], mine['wish']['text']), (True, 'Тёплый плед'))
+        self.edit(3, 'Настольную игру', who=self.ruslan)
+        self.assertEqual(self.store.wishes[(SEASON, 3)], 'Настольную игру')
+        self.assertEqual(self.store.wish_edits, {(SEASON, 3): self.ruslan})
+
+    def test_others_are_refused(self):
+        self.join_all(1, 3)
+        for who in (50, 40, 1):                                   # другой супер-админ, глава, участник
+            self.refused('SANTA_WISH_EDIT_FORBIDDEN', 403, 3, 'Плед', who=who)
+
+    def test_refusals_write_nothing(self):
+        self.join_all(1, 3)
+        self.store.add(8, status='fired')
+        self.store.add(9, department_id=6)
+        self.join_all(8, 9)
+        self.refused('SANTA_WISH_NOT_FOUND', 404, 4, 'Плед')     # не вступал: за него не пишем
+        for uid in (8, 9, 404):                                   # уволен, из другого отдела, нет учётки
+            self.refused('SANTA_WISH_NOT_MEMBER', 404, uid, 'Плед')
+        self.refused('SANTA_DEPARTMENT_NOT_FOUND', 404, 3, 'Плед', department_id=777)
+        for bad, code in (('   ', 'SANTA_WISH_EMPTY'), ('я' * (rules.WISH_MAX_LENGTH + 1), 'SANTA_WISH_TOO_LONG'),
+                          (['Плед'], 'SANTA_WISH_EMPTY'), (None, 'SANTA_WISH_EMPTY')):
+            self.refused(code, 400, 3, bad)
+
+    def test_same_text_is_not_an_edit(self):
+        self.join_all(3)
+        self.edit(3, ' Книга \n')
+        self.assertEqual(self.store.wish_edits, {})
+        self.assertIsNone({p['id']: p for p in self.people(self.owner)['people']}[3]['wish_edited'])
+
+    def test_people_view_flag_and_edited_mark(self):
+        self.join_all(1, 3)
+        for who in (self.owner, self.ruslan):
+            self.assertIs(self.people(who)['wish_edit'], True)
+        for who in (50, 40):
+            self.assertNotIn('wish_edit', self.people(who))
+        self.edit(3, 'Плед')
+        for who in (self.owner, 50, 40):                         # «изменено» — всем, кто видит пожелания
+            rows = {p['id']: p for p in self.people(who)['people']}
+            self.assertEqual((rows[3]['wish'], rows[3]['wish_edited']['by_name']), ('Плед', 'Владелец Портала'))
+            self.assertIsNone(rows[1]['wish_edited'])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Пары, заданные главой СЗоВ (владелец 04.12.2026)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -2120,6 +2241,50 @@ class LateJoinRouteTests(unittest.TestCase):
         self.assertEqual(self.store.late, {})
 
 
+@unittest.skipIf(Flask is None, 'нет Flask')
+class WishEditRouteTests(unittest.TestCase):
+    """Стенд RouteTests (его setUp): 1 и 3 вступили, пожелание меняет владелец портала.
+    Учётка 2 здесь — рядовой участник: номер Руслана без учёта отдела правки не даёт."""
+
+    def setUp(self):
+        RouteTests.setUp(self)
+        self.addCleanup(RouteTests.tearDown, self)
+        self.owner = access.WISH_EDIT_USER_IDS[0]
+        self.store.add(self.owner, department_id=None, role='super_admin', name='Владелец Портала')
+        for uid in (1, 3):
+            self.store.join(uid)
+        self.viewer = self.owner
+
+    def put(self, user_id, body):
+        return self.client.put('/api/secret_santa/settings/departments/5/people/%d/wish' % user_id, json=body)
+
+    def test_owner_changes_and_gets_the_people_back(self):
+        response = self.put(3, {'wish': ' Плед '})
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertIs(data['wish_edit'], True)
+        row = {p['id']: p for p in data['people']}[3]
+        self.assertEqual((row['wish'], row['wish_edited']['by_name']), ('Плед', 'Владелец Портала'))
+        self.viewer = 3
+        self.assertEqual(self.client.get('/api/secret_santa').get_json()['wish']['text'], 'Плед')
+
+    def test_bad_body_and_rights(self):
+        for body in ({}, {'wish': '  '}, {'wish': 5}, {'wish': ['Плед']}):
+            response = self.put(3, body)
+            self.assertEqual((response.status_code, response.get_json()['code']), (400, 'SANTA_WISH_EMPTY'))
+        for viewer, code in ((50, 'SANTA_WISH_EDIT_FORBIDDEN'), (40, 'SANTA_WISH_EDIT_FORBIDDEN'),
+                             (1, 'SANTA_SETTINGS_FORBIDDEN'), (2, 'SANTA_SETTINGS_FORBIDDEN')):
+            self.viewer = viewer
+            response = self.put(3, {'wish': 'Плед'})
+            self.assertEqual((response.status_code, response.get_json()['code']), (403, code))
+        self.assertEqual((self.store.wishes[(SEASON, 3)], self.store.wish_edits), ('Книга', {}))
+
+    def test_refusal_writes_nothing(self):
+        response = self.put(2, {'wish': 'Плед'})                    # 2 не вступал — пожелания нет
+        self.assertEqual((response.status_code, response.get_json()['code']), (404, 'SANTA_WISH_NOT_FOUND'))
+        self.assertNotIn((SEASON, 2), self.store.wishes)
+
+
 class ProfileFlagTests(unittest.TestCase):
     def test_flag_follows_access_rule(self):
         store = FakeStore()
@@ -2212,6 +2377,17 @@ class WiringTests(unittest.TestCase):
         settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
         self.assertIn("import IosDatePicker from '../ui/DatePicker';", settings)
         self.assertNotIn('type="date"', settings)
+
+    def test_wish_edit_lives_in_the_department_people_by_server_flag(self):
+        """07.12.2026: пожелание меняют владелец портала и Руслан — в учёте отдела; кнопку
+        рисует флаг wish_edit, его шлёт только сервер, который правку умеет (фронт
+        выкладывается раньше бэкенда). У участника правки по-прежнему нет."""
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        self.assertIn("api.put(`/settings/departments/${departmentId}/people/${person.id}/wish`", settings)
+        self.assertIn('const wishEdit = details && data.wish_edit === true;', settings)
+        self.assertIn('{wishEdit && wishEditing === person.id && person.wish && (', settings)
+        game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
+        self.assertNotIn('/wish`', game)
 
     def test_menu_item_once_for_all_roles_and_guards(self):
         app = _read(APP_JSX)

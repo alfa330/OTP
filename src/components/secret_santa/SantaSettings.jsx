@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, LockOpen, Minus, Pin, ShieldCheck, UserPlus, X,
+    AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, LockOpen, Minus, Pencil, Pin, ShieldCheck, UserPlus, X,
 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
@@ -9,7 +9,8 @@ import { IosSegmented, IosToggle } from '../ui/ios';
 import SantaAgreement from './SantaAgreement';
 import { SantaCard } from './SantaDecor';
 import {
-    GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, errorText, formatDay, formatMoney, giftLimitProblem, groupDigits, parseMoney,
+    GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, cleanWish, counterVisible, errorText, formatDay, formatMoney,
+    giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
 } from './santaModel';
 
 /*
@@ -48,6 +49,12 @@ import {
  * открывать доступ участвовать в игре»): «Открыть» в колонке «Вступил». Кнопку
  * рисует блок late_join ответа — его шлёт только сервер, который это умеет
  * (фронт выкладывается пушем раньше бэкенда).
+ *
+ * Пожелание участника меняют владелец портала и Руслан (владелец 07.12.2026: «я и
+ * Руслан могли поменять пожелание человека»): у них пожелание в учёте — кнопка,
+ * правка открывается под строкой во всю ширину учёта. Флаг wish_edit шлёт только
+ * сервер, который правку умеет. Поменял не сам участник — под пожеланием бледное
+ * «изменено», кто и когда — в подсказке; это видят все, кто видит пожелания.
  */
 
 function Counts({ department }) {
@@ -236,6 +243,97 @@ const PRESET_HINT = {
     closed: 'Жеребьёвка началась — заданные пары больше не меняются. Булавка — пара задана заранее.',
 };
 
+const WISH_HINT = 'Нажмите на пожелание, чтобы поменять его — например, если участник попросил. Новое пожелание сразу увидит его Санта. У поменянного — пометка «изменено».';
+
+/* «Изменил(а) Ядигаров Руслан — 7 декабря, 14:30»: время сервера — Алматы, без пояса. */
+function editedTitle(edited) {
+    const at = String(edited?.at || '');
+    const day = formatDay(at.slice(0, 10));
+    const time = /T(\d{2}:\d{2})/.exec(at)?.[1] || '';
+    const when = [day, time].filter(Boolean).join(', ');
+    return `Изменил(а) ${edited?.by_name || 'ведущий игры'}${when ? ` — ${when}` : ''}`;
+}
+
+/* Пожелание в учёте. Владельцу портала и Руслану — кнопка правки (карандаш
+   проявляется при наведении); поменял не сам участник — бледное «изменено». */
+function WishCell({ person, editable, editing, onEdit }) {
+    const edited = person.wish_edited;
+    return (
+        <span className="santa-wish-cell">
+            {editable ? (
+                <button type="button" className={`santa-wish-btn ${editing ? 'is-editing' : ''}`} onClick={() => onEdit(person)}
+                        title={person.wish} aria-expanded={editing} aria-label={`${person.name}: поменять пожелание`}>
+                    <span className="santa-person-wish">{person.wish}</span>
+                    <Pencil size={12} strokeWidth={2.4} className="santa-wish-pencil" aria-hidden="true" />
+                </button>
+            ) : (
+                <span className="santa-person-wish" title={person.wish || ''}>{person.wish || '—'}</span>
+            )}
+            {edited && <span className="santa-wish-edited" title={editedTitle(edited)}>изменено</span>}
+        </span>
+    );
+}
+
+/* Правка пожелания — под строкой сотрудника во всю ширину учёта. Те же правила,
+   что у самого участника: не пусто и не длиннее предела. ⌘/Ctrl+Enter —
+   сохранить, Esc — отмена. */
+function WishEditRow({ person, busy, error, onSave, onCancel }) {
+    const [text, setText] = useState(person.wish || '');
+    const formRef = useRef(null);
+    const areaRef = useRef(null);
+    useEffect(() => {
+        const area = areaRef.current;
+        if (!area) return;
+        area.focus({ preventScroll: true });
+        area.setSelectionRange(area.value.length, area.value.length);
+        // На телефоне учёт прокручен вбок к пожеланию, а правка — во всю видимую ширину
+        // от левого края строки: возвращаем учёт к началу, иначе поле уехало бы влево.
+        const box = formRef.current?.closest('.santa-people');
+        if (box && box.scrollLeft) box.scrollLeft = 0;
+        // Строка внизу прокручиваемого учёта: правка не должна открыться за краем списка.
+        formRef.current?.scrollIntoView?.({ block: 'nearest' });
+    }, []);
+    const problem = wishProblem(text);
+    const unchanged = cleanWish(text) === cleanWish(person.wish || '');
+    const submit = (event) => {
+        event.preventDefault();
+        if (!problem && !unchanged && !busy) onSave(person, text);
+    };
+    return (
+        <form ref={formRef} className="santa-wish-edit" onSubmit={submit}>
+            <textarea ref={areaRef} value={text} rows={3} onChange={(e) => setText(e.target.value)}
+                      className="santa-input santa-wish-edit-input" aria-label={`Пожелание: ${person.name}`}
+                      onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              if (!busy) onCancel();
+                          } else if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                              submit(e);
+                          }
+                      }} />
+            <div className="santa-wish-edit-foot">
+                <span className="min-w-0">
+                    {error ? (
+                        <span className="santa-field-error" role="alert">{error}</span>
+                    ) : (
+                        <span className={`text-[12px] tabular-nums ${problem === 'too_long' ? 'text-red-600' : 'santa-muted'}`}
+                              aria-live="polite">
+                            {counterVisible(text) ? `${wishLength(text)} / ${WISH_MAX_LENGTH}` : ''}
+                        </span>
+                    )}
+                </span>
+                <span className="flex items-center gap-2">
+                    <button type="button" className="santa-btn-secondary santa-btn-sm" onClick={onCancel} disabled={busy}>Отмена</button>
+                    <button type="submit" className="santa-btn santa-btn-sm" disabled={Boolean(problem) || unchanged || busy}>
+                        {busy ? 'Сохраняем…' : 'Сохранить'}
+                    </button>
+                </span>
+            </div>
+        </form>
+    );
+}
+
 function DepartmentPeople({ api, departmentId, version }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
@@ -246,6 +344,9 @@ function DepartmentPeople({ api, departmentId, version }) {
     const [presetErrors, setPresetErrors] = useState({});     // id строки → почему пара не сохранилась
     const [lateBusy, setLateBusy] = useState(null);           // id строки, где открывают/закрывают вступление
     const [lateErrors, setLateErrors] = useState({});         // id строки → почему не вышло
+    const [wishEditing, setWishEditing] = useState(null);     // id строки, где правят пожелание
+    const [wishBusy, setWishBusy] = useState(false);
+    const [wishError, setWishError] = useState('');
 
     useEffect(() => {
         let alive = true;
@@ -289,6 +390,34 @@ function DepartmentPeople({ api, departmentId, version }) {
         }
     };
 
+    const editWish = (person) => {
+        if (wishBusy) return;
+        setWishError('');
+        setWishEditing((current) => (current === person.id ? null : person.id));
+    };
+
+    const closeWish = () => {
+        setWishEditing(null);
+        setWishError('');
+    };
+
+    // Новое пожелание; ответ — учёт заново (у строки появится «изменено»).
+    const saveWish = async (person, text) => {
+        if (wishBusy) return;
+        setWishBusy(true);
+        setWishError('');
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/people/${person.id}/wish`,
+                { wish: text });
+            setData(payload);
+            setWishEditing(null);
+        } catch (requestError) {
+            setWishError(errorText(requestError, 'Не сохранилось — попробуйте ещё раз'));
+        } finally {
+            setWishBusy(false);
+        }
+    };
+
     const openSigned = async (person) => {
         setSignedError('');
         try {
@@ -308,6 +437,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     const presets = details && data.presets ? data.presets : null;
     // Вступление после срока — блок шлёт сервер только супер-админу.
     const late = data.late_join || null;
+    // Правка пожелания — флаг шлёт сервер только владельцу портала и Руслану.
+    const wishEdit = details && data.wish_edit === true;
     const people = data.people.filter(FILTERS[filter]);
     const count = (key) => data.people.filter(FILTERS[key]).length;
     const options = [
@@ -332,13 +463,16 @@ function DepartmentPeople({ api, departmentId, version }) {
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
             {details ? (
-                <div className="santa-people-head" aria-hidden={presets || late?.can_open ? undefined : 'true'}>
+                <div className="santa-people-head" aria-hidden={presets || late?.can_open || wishEdit ? undefined : 'true'}>
                     <span>Сотрудник</span>
                     <span>
                         Вступил
                         {late?.can_open && <InfoHint side="right" className="ml-1 align-middle" text={LATE_HINT} />}
                     </span>
-                    <span>Пожелание</span>
+                    <span>
+                        Пожелание
+                        {wishEdit && <InfoHint side="right" className="ml-1 align-middle" text={WISH_HINT} />}
+                    </span>
                     <span>
                         Дарит подарок
                         {presets && <InfoHint side="left" className="ml-1 align-middle" text={PRESET_HINT[presets.mode] || PRESET_HINT.open} />}
@@ -378,7 +512,8 @@ function DepartmentPeople({ api, departmentId, version }) {
                                                       error={lateErrors[person.id] || ''} onToggle={toggleLate} />
                                     )}
                                 </span>
-                                <span className="santa-person-wish" title={person.wish || ''}>{person.wish || '—'}</span>
+                                <WishCell person={person} editable={wishEdit && Boolean(person.wish)}
+                                          editing={wishEditing === person.id} onEdit={editWish} />
                                 {presets ? (
                                     <GiverCell person={person} people={data.people} mode={presets.mode}
                                                busy={presetBusy === person.id} error={presetErrors[person.id] || ''}
@@ -392,6 +527,10 @@ function DepartmentPeople({ api, departmentId, version }) {
                                 ) : (
                                     <PairCell person={person.santa} pinned={Boolean(presets) && person.preset_santa?.id === person.santa?.id}
                                               gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
+                                )}
+                                {wishEdit && wishEditing === person.id && person.wish && (
+                                    <WishEditRow person={person} busy={wishBusy} error={wishError}
+                                                 onSave={saveWish} onCancel={closeWish} />
                                 )}
                             </li>
                         );

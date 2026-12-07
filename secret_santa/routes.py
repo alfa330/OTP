@@ -20,9 +20,11 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
     PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, до жеребьёвки)
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
+    PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала и Руслан)
 
-Пожелание не правится: отдельной ручки для этого нет (02.12.2026: «само
-пожелание потом не меняется»).
+Участник своё пожелание не правит: ручки для этого у него нет (02.12.2026:
+«само пожелание потом не меняется»). Поменять его могут только владелец портала
+и Руслан — в учёте отдела (07.12.2026).
 """
 
 import logging
@@ -184,6 +186,17 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             service.set_late_join(cursor, ctx, season=season, today=today, department_id=department_id,
                                   user_id=user_id, opened=opened)
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                     today=today))
+
+    # Поменять пожелание участника — владелец портала и Руслан (владелец 07.12.2026). Ответ —
+    # учёт отдела заново.
+    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/wish', methods=('PUT',),
+                 need='settings')
+    def secret_santa_edit_wish(ctx, season, today, now, department_id, user_id):
+        with db._get_cursor() as cursor:
+            service.edit_wish(cursor, ctx, season=season, department_id=department_id, user_id=user_id,
+                              wish=_payload().get('wish'))
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today))
 
