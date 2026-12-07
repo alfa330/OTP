@@ -270,6 +270,8 @@ class FakePortal:
         self.carried = None
         # Вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0); None — прежний портал, поля нет.
         self.auto_off = None
+        # Закреплённые за «Нелинейными вакансиями»: с какого момента дочитать (портал с hh/1.10.0); None — поля нет.
+        self.backfill = None
         self.next_poll = 180
         # Задания поиска по базе резюме (hh/1.4.0): обработчик задаёт тест; missing_tasks — портал старой версии.
         self.tasks_handler = None
@@ -287,6 +289,8 @@ class FakePortal:
             settings['carried'] = list(self.carried)
         if self.auto_off is not None:
             settings['auto_off'] = list(self.auto_off)
+        if self.backfill is not None:
+            settings['backfill'] = dict(self.backfill)
         return {'results': [{'topic_id': item['topic_id'], 'outcome': 'created'} for item in payload['items']],
                 'settings': settings, 'next_poll_sec': self.next_poll}
 
@@ -905,6 +909,59 @@ class HhBridgeTests(unittest.TestCase):
         self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000204', '5000000203'])
         self.assertTrue(any('отклики её мост уже переносил' in line for line in logged.output))
         self.assertEqual(bridge.state['cutoffs'][OPERATOR], '2026-11-27T07:00:00+00:00')          # 27.11 12:00 Алматы
+
+    def test_backfill_brings_earlier_responses_of_a_linked_vacancy_once(self):
+        """«Нелинейная вакансия» закреплена за вакансией hh (владелец 07.12.2026: «И прежние, со дня открытия»): портал
+        просит дочитать её отклики с 20.11 — мост проходит «Отклики» и непустые папки этапов мимо общей отсечки 23.11 и
+        отсечки первого взгляда, один раз; портал назвал момент раньше — дочитывает до него. Отказы не читаются."""
+        self.at(2026, 12, 7, 12, 0)
+        early = response(5000000301, '2026-11-21T10:00:00+03:00')             # до общей отсечки — дочитывается
+        before = response(5000000302, '2026-11-19T10:00:00+03:00')            # до дня открытия — нет
+        moved = response(5000000303, '2026-11-22T10:00:00+03:00')             # рекрутер перевёл в «Телефонное интервью»
+        fresh = response(5000000304, '2026-12-07T08:00:00+03:00')             # свежий — и при обычном опросе
+        self.rows[:] = [fresh, early, before]
+        self.folders['phone_interview'] = [moved]
+        self.portal.backfill = {OPERATOR: '2026-11-20T00:00:00+05:00'}
+        bridge = self.bridge()
+        with self.assertLogs('cdr_bridge.hh_bridge', level='INFO') as logged:
+            bridge.cycle()
+        self.assertEqual(sorted(i['topic_id'] for p in self.portal.payloads for i in p['items']),
+                         ['5000000301', '5000000303', '5000000304'])
+        self.assertTrue(any('дочитаны отклики с 20.11 00:00: новых для портала 3' in line for line in logged.output))
+        folders = {params.get('collection') for params in self.calls('/shards/employer/vacancyresponses/candidates_list')}
+        self.assertEqual(folders, {None, 'phone_interview'})                  # отказов — нет
+        self.assertEqual(bridge.state['backfilled'], {OPERATOR: '2026-11-19T19:00:00+00:00'})       # 20.11 00:00 Алматы
+        # Дочитано — повторно не листает, пока счётчики не сдвинулись.
+        listed = len(self.calls('/shards/employer/vacancyresponses/candidates_list'))
+        bridge.cycle()
+        self.assertEqual(len(self.calls('/shards/employer/vacancyresponses/candidates_list')), listed)
+        self.assertEqual(self.portal.payloads[-1]['items'], [])
+        # После перезапуска — тоже (отметка в состоянии на диске).
+        restarted = self.bridge()
+        restarted.cycle()
+        self.assertEqual(len(self.calls('/shards/employer/vacancyresponses/candidates_list')), listed)
+        # Портал назвал момент раньше (дату открытия поправили) — дочитывается до него, уже отданное не повторяется.
+        self.portal.backfill = {OPERATOR: '2026-11-18T00:00:00+05:00'}
+        restarted.cycle()                                                     # узнал новый момент
+        restarted.cycle()
+        self.assertEqual([i['topic_id'] for i in self.portal.payloads[-1]['items']], ['5000000302'])
+
+    def test_backfill_of_a_vacancy_seen_first_keeps_first_sight_cutoff_for_later(self):
+        """Вакансию закрепили, когда мост видит её впервые: дочитанное отдаётся целиком, а отсечка первого взгляда
+        всё равно записывается — для обычного опроса дальше."""
+        self.at(2026, 12, 7, 12, 0)
+        self.rows[:] = [response(5000000401, '2026-11-25T10:00:00+03:00')]
+        self.folders['phone_interview'] = []
+        self.portal.backfill = {OPERATOR: '2026-11-24T00:00:00+05:00'}
+        bridge = self.bridge()
+        bridge.cycle()
+        self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000401'])
+        self.assertEqual(bridge.state['cutoffs'][OPERATOR], '2026-12-07T01:00:00+00:00')        # 06:00 Алматы
+        self.portal.backfill = {}                                             # связь сняли — просьбы нет
+        self.rows.insert(0, response(5000000402, '2026-11-26T10:00:00+03:00'))
+        self.fingerprint = counts(32, 25)
+        bridge.cycle()
+        self.assertEqual(self.portal.payloads[-1]['items'], [])               # старше отсечки — обычный опрос не берёт
 
     def at(self, *moment):
         """Часы моста стоят на заданной минуте по Алматы."""

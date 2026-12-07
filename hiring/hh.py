@@ -55,8 +55,10 @@ SESSION_TEXTS = {
     'error': 'hh.kz отвечает мосту с ошибкой — новые отклики не приходят',
 }
 SESSIONS = (SESSION_OK,) + tuple(SESSION_TEXTS)
-# Исходы темы: created/repeat/employee — как у _intake_one; остальные — почему отклик не перенесён.
-OUTCOMES = ('created', 'repeat', 'employee', 'known', 'vacancy_off', 'before_since', 'auto_off', 'no_phone', 'invalid')
+# Исходы темы: created/repeat/employee — как у _intake_one; nl_created/nl_repeat — отклик закреплённой вакансии стал
+# резюме нелинейной вакансии (или повтором в ней, hiring/nl_service.intake_hh); остальные — почему отклик не перенесён.
+OUTCOMES = ('created', 'repeat', 'employee', 'nl_created', 'nl_repeat', 'known', 'vacancy_off', 'before_since', 'auto_off',
+            'no_phone', 'invalid')
 # Автоотклик (владелец 07.12.2026: «Надо сделать так что бы интеграция передавала признак Автоотклик»): hh откликается
 # сам за соискателя, который включил автоотклики; в кабинете работодателя такой отклик помечен тегом — мост hh/1.9.0
 # приносит его полем auto_response. AUTO_RESPONSE — «Автоотклик», AUTO_RESPONSE_HH_PRO — автоотклик подписчика hh PRO
@@ -411,18 +413,22 @@ def clean_vacancy_settings(raw, known_icore_ids):
     return out
 
 
-def view(row, now):
-    """Строка интеграции hh для «Настроек»: мост, вход, вакансии с правилами руководителя."""
+def view(row, now, nl_links=None):
+    """Строка интеграции hh для «Настроек»: мост, вход, вакансии с правилами руководителя. nl_links — {номер вакансии
+    hh: нелинейная вакансия}: закреплённая подписана ею (nl_vacancy) — её отклики идут туда, а не в «Отклики»."""
     row = row or {}
     report = row.get('cursor') or {}
     settings = row.get('settings') or {}
     bridge = report.get('bridge') or {}
     seen_at = parse_moment(bridge.get('seen_at'))
+    links = nl_links or {}
     vacancies = []
     for item in report.get('vacancies') or []:
         rule = vacancy_rule(settings, item.get('id'))
+        linked = links.get(str(item.get('id')))
         vacancies.append(dict(item, on=rule['on'], vacancy_id=rule['vacancy_id'], auto_responses=rule['auto_responses'],
-                              tracked_since=rule['since'].isoformat(timespec='minutes') if rule['since'] else None))
+                              tracked_since=rule['since'].isoformat(timespec='minutes') if rule['since'] else None,
+                              nl_vacancy={'id': linked['id'], 'title': linked['title']} if linked else None))
     return {
         'since': since(settings).isoformat(timespec='minutes'),
         'seen_at': seen_at.isoformat(timespec='seconds') if seen_at else None,

@@ -106,7 +106,14 @@ export const HhIntegration = ({ row, api, toast, vacancies, onItems }) => {
                                                 </div>
                                             )}
                                         </div>
-                                        {v.on && (
+                                        {/* Закреплена за нелинейной вакансией — её отклики идут туда, а не в «Отклики»: вакансия
+                                            iCORE у неё не выбирается (владелец 07.12.2026, «Нелинейные вакансии»). */}
+                                        {v.on && v.nl_vacancy && (
+                                            <div className="order-last w-full truncate text-[12.5px] text-slate-500 sm:order-none sm:w-56" title={v.nl_vacancy.title}>
+                                                В «Нелинейные вакансии»: <span className="font-medium text-slate-700">{v.nl_vacancy.title}</span>
+                                            </div>
+                                        )}
+                                        {v.on && !v.nl_vacancy && (
                                             <div className="order-last w-full sm:order-none sm:w-56">
                                                 <CustomSelect variant="ios" value={linked} options={linked ? linkedOptions : options}
                                                               placeholder={HH_LINK_ICORE} ariaLabel={`Вакансия iCORE для «${v.name}»`}

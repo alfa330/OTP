@@ -1489,8 +1489,10 @@ def test_hh_bridge_intake(world):
     assert [r['outcome'] for r in reply['results']] == [
         'created', 'repeat', 'vacancy_off', 'before_since', 'no_phone', 'employee', 'invalid']
     # carried — вакансии, чьи отклики мост уже приносил (с любым исходом): мост hh/1.8.0 догоняет их пропущенное.
+    # backfill — закреплённые за «Нелинейными вакансиями» вакансии hh (здесь их нет): мост hh/1.10.0 дочитывает их отклики.
     assert reply['settings'] == {'since': '2026-11-23T12:08:00+05:00', 'off': [HH_MARKETER], 'since_by_vacancy': {},
-                                 'auto_off': [], 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER])}
+                                 'auto_off': [], 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]),
+                                 'backfill': {}}
     assert 120 <= reply['next_poll_sec'] <= 300               # днём — случайно, 2–5 минут
     with world['db']._get_cursor() as cur:
         card = queries.open_card_by_phone(cur, '+77015550001')

@@ -50,7 +50,9 @@ _ACCESS_CONTEXT_SQL = """
                         SELECT 1 FROM hiring_cards c WHERE c.group_id = g.id AND NOT c.is_closed
                            AND c.stage IN ('invited_training', 'on_training')))),
            ARRAY(SELECT DISTINCT v.department_id FROM hiring_vacancies v
-                  WHERE v.is_active AND v.department_id IS NOT NULL)
+                  WHERE v.is_active AND v.department_id IS NOT NULL),
+           -- Вкладку «Нелинейные вакансии» человеку открыл HRD или суперадмин (hiring_nl_people).
+           EXISTS (SELECT 1 FROM hiring_nl_people n WHERE n.user_id = u.id)
       FROM users u
       LEFT JOIN departments d ON d.id = u.department_id
      WHERE u.id = %(user_id)s
@@ -63,7 +65,8 @@ def load_access_context(cursor, user_id):
     row = cursor.fetchone()
     if not row:
         return None
-    name, role, status, department_id, department_code, headed_ids, headed_codes, grant, groups, vac_depts = row
+    (name, role, status, department_id, department_code, headed_ids, headed_codes, grant, groups, vac_depts,
+     nl_granted) = row
     return {
         'user_id': int(user_id),
         'name': name or '',
@@ -76,6 +79,7 @@ def load_access_context(cursor, user_id):
         'grant': grant,
         'trainer_group_ids': [int(x) for x in (groups or ()) if x],
         'vacancy_department_ids': [int(x) for x in (vac_depts or ()) if x],
+        'nl_granted': bool(nl_granted),
     }
 
 
@@ -1220,18 +1224,18 @@ def hh_claim_topic(cursor, item, now):
     return cursor.rowcount == 1
 
 
-def hh_finish_topic(cursor, topic_id, outcome, card_id, item=None):
-    """Исход темы. Резюме и письмо отклика — только когда тема стала карточкой или повторным откликом в ней:
-    у отклика мимо воронки персональным данным здесь делать нечего. Тег автоотклика hh — у любой темы: это не личные
-    данные, а по нему видно, сколько автооткликов не перенесено."""
+def hh_finish_topic(cursor, topic_id, outcome, card_id, item=None, nl_candidate_id=None):
+    """Исход темы. Резюме и письмо отклика — только когда тема стала карточкой или повторным откликом в ней (или
+    резюме нелинейной вакансии — nl_candidate_id): у отклика мимо воронки персональным данным здесь делать нечего. Тег
+    автоотклика hh — у любой темы: это не личные данные, а по нему видно, сколько автооткликов не перенесено."""
     auto_response = (item or {}).get('auto_response')
-    item = dict(item if card_id and item else {}, auto_response=auto_response)
+    item = dict(item if (card_id or nl_candidate_id) and item else {}, auto_response=auto_response)
     cursor.execute("""
         UPDATE hiring_hh_topics
-           SET outcome = %s, card_id = %s, vacancy_name = %s, resume_url = %s, letter = %s, resume = %s::jsonb,
-               resume_hash = %s, auto_response = %s
+           SET outcome = %s, card_id = %s, nl_candidate_id = %s, vacancy_name = %s, resume_url = %s, letter = %s,
+               resume = %s::jsonb, resume_hash = %s, auto_response = %s
          WHERE topic_id = %s
-    """, (outcome, card_id, item.get('vacancy_name'), item.get('resume_url'), item.get('letter'),
+    """, (outcome, card_id, nl_candidate_id, item.get('vacancy_name'), item.get('resume_url'), item.get('letter'),
           json.dumps(item['resume'], ensure_ascii=False) if item.get('resume') else None, item.get('resume_hash'),
           item.get('auto_response'), int(topic_id)))
 

@@ -18,6 +18,8 @@ from datetime import datetime, timedelta
 import psycopg2
 
 from . import access, accounts, calls, hh, hh_ai, hh_base, notices, queries, rules, upload, wa_chat, wa_media, whatsapp
+from . import nonlinear as nl
+from .nl_service import NonlinearService
 
 log = logging.getLogger(__name__)
 
@@ -122,6 +124,8 @@ class HiringService:
         self._hh_scorer = hh_scorer
         self._hh_learner = hh_learner
         self._hh_learn_lock = threading.Lock()
+        # «Нелинейные вакансии» (hiring/nl_service.py): тот же курсор, часы, бакет и адрес портала.
+        self.nonlinear = NonlinearService(self)
 
     def _dial_list_service(self):
         try:
@@ -493,6 +497,8 @@ class HiringService:
             if not source:
                 raise HiringError('HIRING_HH_NO_SOURCE', 'В справочнике нет источника HeadHunter', 503)
             icore_vacancies = queries.hh_vacancy_ids(cursor)
+            # Вакансии hh, закреплённые за нелинейными вакансиями: их отклики идут туда, а не в общий пул.
+            nl_links = self.nonlinear.hh_links(cursor)
             for raw in raw_items:
                 item = hh.clean_item(raw)
                 if item is None:
@@ -500,7 +506,7 @@ class HiringService:
                     results.append({'topic_id': topic, 'outcome': 'invalid'})
                     counts['invalid'] = counts.get('invalid', 0) + 1
                     continue
-                outcome = self._hh_take(cursor, item, settings, since, source, icore_vacancies, now)
+                outcome = self._hh_take(cursor, item, settings, since, source, icore_vacancies, now, nl_links)
                 results.append({'topic_id': str(item['topic_id']), 'outcome': outcome})
                 counts[outcome] = counts.get(outcome, 0) + 1
             ok = session == hh.SESSION_OK
@@ -520,7 +526,8 @@ class HiringService:
                       'vacancies': vacancies if vacancies is not None else (previous.get('vacancies') or [])}
             error = None if ok else hh.SESSION_TEXTS[session] + (' (%s)' % detail if detail else '')
             queries.hh_save_report(cursor, now, state='ok' if ok else 'error', error=error, report=report,
-                                   received=counts.get('created', 0) + counts.get('repeat', 0), ok=ok)
+                                   received=sum(counts.get(key, 0) for key in ('created', 'repeat', 'nl_created', 'nl_repeat')),
+                                   ok=ok)
             if ok:
                 queries.wa_alerts_read(cursor, now, kind=notices.KIND_HH)
             else:
@@ -541,14 +548,23 @@ class HiringService:
                              'auto_off': hh.auto_off_ids(settings),
                              'since_by_vacancy': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
                                                   for key, moment in hh.since_by_vacancy(settings).items()},
-                             'carried': carried},
+                             'carried': carried,
+                             # Закреплённые за нелинейными вакансиями: с какого момента мосту дочитать их отклики —
+                             # со дня открытия вакансии (владелец 07.12.2026: «И прежние, со дня открытия»). Мост
+                             # hh/1.10.0 проходит их рабочие папки один раз на момент; прежний мост ключ не читает.
+                             'backfill': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
+                                          for key, moment in self.nonlinear.backfill(nl_links).items()}},
                 'next_poll_sec': next_poll}
 
-    def _hh_take(self, cursor, item, settings, since, source, icore_vacancies, now):
-        """Одна тема hh → исход. Тема занимается первой: повтор той же темы — «known», без второй карточки."""
+    def _hh_take(self, cursor, item, settings, since, source, icore_vacancies, now, nl_links=None):
+        """Одна тема hh → исход. Тема занимается первой: повтор той же темы — «known», без второй карточки. Отклик
+        вакансии hh, закреплённой за нелинейной вакансией, становится резюме в ней (_hh_take_nonlinear)."""
         if not queries.hh_claim_topic(cursor, item, now):
             return 'known'
         rule = hh.vacancy_rule(settings, item['vacancy_id'])
+        linked = (nl_links or {}).get(str(item['vacancy_id']))
+        if linked:
+            return self._hh_take_nonlinear(cursor, item, rule, linked, now)
         card_id = None
         phone = rules.normalize_phone(item['phone'])
         if not rule['on']:
@@ -570,6 +586,24 @@ class HiringService:
                 received_at=item['responded_at'])
         # Резюме и письмо — к карточке (вкладка «Резюме»), в том числе к открытой карточке повторного отклика.
         queries.hh_finish_topic(cursor, item['topic_id'], outcome, card_id, item)
+        return outcome
+
+    def _hh_take_nonlinear(self, cursor, item, rule, vacancy, now):
+        """Отклик вакансии hh, закреплённой за нелинейной вакансией: резюме в ней (nl_service.intake_hh). Отсечка — день
+        открытия нелинейной вакансии, а не общая «с какого момента» моста (владелец 07.12.2026: «И прежние, со дня
+        открытия»); выключенная в «Интеграциях» вакансия и выключенные автоотклики действуют, как у остальных. Телефон
+        не обязателен и телефон сотрудника не помеха — на нелинейную вакансию бывает перевод."""
+        candidate_id = None
+        floor = nl.hh_floor(vacancy)
+        if not rule['on']:
+            outcome = 'vacancy_off'
+        elif floor is not None and item['responded_at'] < floor:
+            outcome = 'before_since'
+        elif item.get('auto_response') and not rule['auto_responses']:
+            outcome = 'auto_off'
+        else:
+            outcome, candidate_id = self.nonlinear.intake_hh(cursor, vacancy, item, now)
+        queries.hh_finish_topic(cursor, item['topic_id'], outcome, None, item, nl_candidate_id=candidate_id)
         return outcome
 
     def hh_watchdog(self):

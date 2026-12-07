@@ -897,6 +897,124 @@ _STATEMENTS = [
     # «Вышел на обучение» поставила отметка журнала «Был», а не кнопка в карточке: только такой переход журнал вправе
     # вернуть назад, когда ошибочную отметку сняли.
     "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS training_by_journal BOOLEAN NOT NULL DEFAULT FALSE",
+
+    # ── «Нелинейные вакансии» (владелец 07.12.2026, hiring/nonlinear.py) ──
+    # Кому HRD или суперадмин открыл вкладку («К этому разделу вообще открывает доступ HRD или Суперадмин»). Строка есть —
+    # доступ есть; закрыли — строки нет.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_nl_people (
+        user_id          INTEGER PRIMARY KEY,
+        granted_by       INTEGER,
+        granted_at       TIMESTAMP NOT NULL
+    )
+    """,
+    # Вакансия — строка отчёта рекрутера «Recruitment report.xlsx»: поля, которые вносят руками, описание, портрет и
+    # требования. Числа отчёта (дни в работе, % сроков, сколько дошло до шага, кто принят) считаются из кандидатов, а не
+    # хранятся. hh_vacancy_id — закреплённая вакансия hh.kz: её отклики идут сюда, а не в общий пул (одна вакансия hh —
+    # одной нелинейной).
+    """
+    CREATE TABLE IF NOT EXISTS hiring_nl_vacancies (
+        id                SERIAL PRIMARY KEY,
+        title             VARCHAR(200) NOT NULL,
+        company_id        INTEGER,
+        city              VARCHAR(120),
+        department_id     INTEGER,
+        category          VARCHAR(16),
+        kind              VARCHAR(16) NOT NULL,
+        headcount         INTEGER NOT NULL DEFAULT 1,
+        status            VARCHAR(16) NOT NULL,
+        manager_id        INTEGER,
+        recruiter_id      INTEGER,
+        replaced_user_id  INTEGER,
+        replaced_name     VARCHAR(200),
+        leave_reason      VARCHAR(16),
+        leave_note        VARCHAR(300),
+        left_at           DATE,
+        ceo_approved      BOOLEAN,
+        opened_at         DATE NOT NULL,
+        plan_days         INTEGER NOT NULL,
+        probation_months  SMALLINT NOT NULL DEFAULT 3,
+        description       TEXT,
+        portrait          TEXT,
+        requirements      TEXT,
+        posting_url       TEXT,
+        hh_vacancy_id     BIGINT,
+        hh_vacancy_name   VARCHAR(200),
+        hh_linked_at      TIMESTAMP,
+        closed_at         DATE,
+        close_comment     TEXT,
+        created_by        INTEGER,
+        created_at        TIMESTAMP NOT NULL,
+        updated_at        TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hiring_nl_vacancies_hh ON hiring_nl_vacancies (hh_vacancy_id) WHERE hh_vacancy_id IS NOT NULL",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_nl_vacancies_status ON hiring_nl_vacancies (status, opened_at DESC)",
+    # Резюме вакансии: вручную или откликом hh (hh_topic_id — тема hh, её резюме и письмо — в hiring_hh_topics). Шаг пути —
+    # stage, а «дошёл до шага» — отметкой времени шага (phone_at … start_date): статистика файла считается по отметкам,
+    # отказ шаг не стирает. Файл резюме — в бакете найма (file_path).
+    """
+    CREATE TABLE IF NOT EXISTS hiring_nl_candidates (
+        id                SERIAL PRIMARY KEY,
+        vacancy_id        INTEGER NOT NULL,
+        full_name         VARCHAR(200) NOT NULL DEFAULT '',
+        phone             VARCHAR(40),
+        phone_key         VARCHAR(10),
+        email             VARCHAR(200),
+        city              VARCHAR(120),
+        source            VARCHAR(16) NOT NULL,
+        source_note       VARCHAR(120),
+        resume_url        TEXT,
+        file_path         TEXT,
+        file_name         VARCHAR(255),
+        file_type         VARCHAR(120),
+        file_size         INTEGER,
+        hh_topic_id       BIGINT,
+        received_at       TIMESTAMP NOT NULL,
+        stage             VARCHAR(16) NOT NULL,
+        phone_at          TIMESTAMP,
+        hr_at             TIMESTAMP,
+        recommended_at    TIMESTAMP,
+        offer_at          TIMESTAMP,
+        offer_answer      VARCHAR(12),
+        offer_answer_at   TIMESTAMP,
+        start_date        DATE,
+        probation_end     DATE,
+        probation_result  VARCHAR(12),
+        probation_at      TIMESTAMP,
+        rejected_at       TIMESTAMP,
+        reject_side       VARCHAR(12),
+        reject_reason     VARCHAR(24),
+        reject_note       TEXT,
+        reject_stage      VARCHAR(16),
+        comment           TEXT,
+        seen_at           TIMESTAMP,
+        created_by        INTEGER,
+        created_at        TIMESTAMP NOT NULL,
+        updated_at        TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_nl_candidates_vacancy ON hiring_nl_candidates (vacancy_id, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_nl_candidates_phone ON hiring_nl_candidates (vacancy_id, phone_key) WHERE phone_key IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_hiring_nl_candidates_topic ON hiring_nl_candidates (hh_topic_id) WHERE hh_topic_id IS NOT NULL",
+    # История вакансии и кандидата: кто, когда, что сделал (шаги, отказы, статус вакансии, правки).
+    """
+    CREATE TABLE IF NOT EXISTS hiring_nl_events (
+        id                BIGSERIAL PRIMARY KEY,
+        vacancy_id        INTEGER NOT NULL,
+        candidate_id      INTEGER,
+        kind              VARCHAR(24) NOT NULL,
+        body              TEXT,
+        meta              JSONB NOT NULL DEFAULT '{}'::jsonb,
+        author_id         INTEGER,
+        author_name       VARCHAR(200),
+        at                TIMESTAMP NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_nl_events_vacancy ON hiring_nl_events (vacancy_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_nl_events_candidate ON hiring_nl_events (candidate_id, id) WHERE candidate_id IS NOT NULL",
+    # Тема hh, ставшая резюме нелинейной вакансии: резюме и письмо отклика хранятся у неё, как у карточки.
+    "ALTER TABLE hiring_hh_topics ADD COLUMN IF NOT EXISTS nl_candidate_id INTEGER",
 ]
 
 

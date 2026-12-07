@@ -80,7 +80,8 @@ from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request
 
-from . import access, day_report, hh, hh_base, notices, queries, raw_export, reports, rules, wa_chat, wa_live
+from . import access, day_report, hh, hh_base, nl_routes, notices, queries, raw_export, reports, rules, wa_chat, wa_live
+from .nonlinear import NlError
 from .service import HiringError
 
 log = logging.getLogger(__name__)
@@ -219,7 +220,10 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         except Exception:  # noqa: BLE001
             return None
 
-    def hiring_route(rule, methods=('GET',)):
+    def hiring_route(rule, methods=('GET',), nonlinear=False):
+        """nonlinear — ручка вкладки «Нелинейные вакансии» (и экран раздела): к ней пускают и того, кому вкладку открыли
+        HRD или суперадмин, без других ролей воронки (access.can_nonlinear). К остальным ручкам такого человека не
+        пускают."""
         all_methods = tuple(methods) + ('OPTIONS',)
 
         def decorator(handler):
@@ -238,11 +242,14 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     if not ctx:
                         return jsonify({"error": "Пользователь не найден"}), 404
                     # После пилота заявок раздел открыт и участнику заявок без ролей воронки (вкладка «Заявки»).
-                    if not access.can_open_section(ctx) and not (hr_service is not None and hr_service.opens_section(ctx)):
+                    opened = access.can_open_section(ctx) or (hr_service is not None and hr_service.opens_section(ctx))
+                    if not opened and not (nonlinear and access.can_nonlinear(ctx)):
                         return _bad('Раздел «Воронка найма» вам не открыт', 'HIRING_SECTION_CLOSED', 403)
                     return handler(*args, ctx=ctx, **kwargs)
                 except HiringError as exc:
                     return _bad(exc.message, exc.code, exc.status)
+                except NlError as exc:
+                    return jsonify({"error": exc.message, "code": exc.code, "fields": exc.fields}), exc.status
                 except Exception as exc:  # noqa: BLE001
                     log.exception('hiring: ошибка в %s', rule)
                     return jsonify({"error": "Внутренняя ошибка раздела «Воронка найма»",
@@ -285,7 +292,7 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             log.exception('hiring: права вкладки «Заявки» не посчитаны')
         return caps
 
-    @hiring_route('')
+    @hiring_route('', nonlinear=True)
     def hiring_screen(ctx):
         caps = _with_requests_caps(access.capabilities(ctx), ctx)
         with db._get_cursor() as cursor:
@@ -1193,7 +1200,10 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 row['cabinets_available'] = _olx_cabinet_catalog(cursor)
             elif row['code'] == 'hh':
                 # Мост hh.kz: кто вошёл в кабинет, какие вакансии видит, с какого момента переносит, когда был на связи.
-                row['hh'] = _json(hh.view(queries.get_integration(cursor, 'hh'), rules.now_almaty()))
+                # Вакансия hh, закреплённая за нелинейной вакансией, подписана ею — связь с вакансией iCORE у неё не
+                # выбирается (её отклики идут в нелинейную вакансию).
+                row['hh'] = _json(hh.view(queries.get_integration(cursor, 'hh'), rules.now_almaty(),
+                                          nl_links=service.nonlinear.hh_links(cursor)))
         return rows
 
     @hiring_route('/integrations')
@@ -1513,6 +1523,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     if hr_service is not None:
         from hr_process.routes import register_routes as _register_hr_routes
         _register_hr_routes(hiring_route, hr_service=hr_service)
+
+    # «Нелинейные вакансии» (hiring/nl_routes.py): вакансии с резюме кандидатов, статистика отчёта рекрутера и выгрузки.
+    nl_routes.register(hiring_route, service=service, to_json=_json, xlsx=_xlsx)
 
     return bp
 

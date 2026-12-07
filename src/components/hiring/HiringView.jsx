@@ -8,12 +8,14 @@ import CardSheet from './CardSheet';
 import ChatsTab from './ChatsTab';
 import DeskTab from './DeskTab';
 import GroupsTab from './GroupsTab';
+import NonlinearTab from './NonlinearTab';
 import ReportsTab from './ReportsTab';
 import RequestsTab from './RequestsTab';
 import SettingsTab from './SettingsTab';
 import UploadTab from './UploadTab';
 import { HH_RESUME_PARAM, errorOf, hhResumeFromSearch, hiringTabs } from './hiringMeta';
 import { Loading } from './hiringUi';
+import { NL_RESUME_PARAM, NL_VACANCY_PARAM, idFromSearch } from './nonlinearMeta';
 
 /*
  * Раздел «Воронка найма» (#404): рабочий стол рекрутера и канбан-воронка найма.
@@ -27,6 +29,9 @@ import { Loading } from './hiringUi';
  *                  рекрутеры и руководитель рекрутинга, ответ уходит через сервис на шлюзе;
  *   База hh        поиск по базе резюме hh.kz (владелец 25.11.2026): кандидаты вакансии по баллу ИИ, «Взять в работу»
  *                  (контакты рекрутер открывает на hh сам, карточку заводит мост); поиск настраивает руководитель;
+ *   Нелинейные     нелинейные вакансии (владелец 07.12.2026): вакансии специалистов и руководителей строками, резюме
+ *                  кандидатов с путём по шагам, статистика отчёта рекрутера и выгрузки в Excel; вкладку открывает HRD
+ *                  или суперадмин; ссылки ?view=hiring&nl_vacancy=<id> и &nl_resume=<id>;
  *   Группы         группы на обучение с вместимостью — тренер ведёт свои, руководитель рекрутинга —
  *                  все (владелец 18.11.2026); у тренера это первая вкладка;
  *   Отчёты         дашборд и отчёты: руководителю целиком, рекрутеру — по себе; тренеру их нет —
@@ -55,6 +60,7 @@ const TAB_META = {
     requests: { label: 'Заявки', short: 'Заявки', subtitle: 'Заявки на найм: согласование и план найма' },
     board: { label: 'Воронка', short: 'Воронка', subtitle: 'Канбан-доска: общий пул и карточки по этапам', hint: HOW_IT_WORKS },
     chats: { label: 'Чаты', short: 'Чаты', subtitle: 'Переписка с кандидатами в WhatsApp найма' },
+    nonlinear: { label: 'Нелинейные вакансии', short: 'Нелинейные', subtitle: 'Вакансии специалистов и руководителей: резюме, путь кандидатов, отчёт' },
     base: { label: 'База hh', short: 'База', subtitle: 'Кандидаты из базы резюме hh.kz с баллом ИИ по портрету сотрудника' },
     groups: { label: 'Группы', short: 'Группы', subtitle: 'Группы на обучение: старт, вместимость и свободные места' },
     reports: { label: 'Отчёты', short: 'Отчёты', subtitle: 'Отчёт за день, дашборд воронки, рекрутеры, источники, мотивация' },
@@ -158,8 +164,21 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
 
     const [boot, setBoot] = useState(null);
     const [error, setError] = useState('');
+    // Ссылки «Нелинейных вакансий» (владелец 07.12.2026: «У каждой вакансии и у каждого резюме должна быть ссылка»):
+    // раздел открывается сразу на вакансии или на резюме.
+    const [nlFocus, setNlFocus] = useState(() => {
+        try {
+            const search = window.location.search;
+            const vacancyId = idFromSearch(search, NL_VACANCY_PARAM);
+            const resumeId = idFromSearch(search, NL_RESUME_PARAM);
+            return vacancyId || resumeId ? { vacancyId, resumeId } : null;
+        } catch (locationError) {
+            return null;
+        }
+    });
     // Ссылка на резюме «Базы hh» открывает раздел сразу на этой вкладке, ссылка на заявку — на «Заявках».
-    const [tab, setTab] = useState(() => (resumeFromLocation() ? 'base' : requestFromLocation() ? 'requests' : readStoredTab()));
+    const [tab, setTab] = useState(() => (nlFocus ? 'nonlinear' : resumeFromLocation() ? 'base'
+        : requestFromLocation() ? 'requests' : readStoredTab()));
     const [openCardId, setOpenCardId] = useState(cardFromLocation);
     // Заявка на найм, которую надо открыть: из адреса, из колокола или из месячной задачи.
     const [requestFocus, setRequestFocus] = useState(requestFromLocation);
@@ -210,6 +229,17 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
     const tabs = useMemo(() => hiringTabs(caps), [caps]);
     // Вкладки «База hh» по правам нет — ссылка на резюме ничего не откроет, метку из адреса убрать.
     useEffect(() => { if (boot && !tabs.includes('base')) setOpenResumeId(null); }, [boot, tabs]);
+    // Метки «Нелинейных вакансий» в адресе: открытая вакансия и резюме. Вкладки нет (сервер старый, доступа нет) — убрать.
+    const setNlVacancyParam = useCallback((id) => writeParam(NL_VACANCY_PARAM, id), []);
+    const setNlResumeParam = useCallback((id) => writeParam(NL_RESUME_PARAM, id), []);
+    const nlFocusConsumed = useCallback(() => setNlFocus(null), []);
+    useEffect(() => {
+        if (boot && !tabs.includes('nonlinear')) {
+            setNlFocus(null);
+            writeParam(NL_VACANCY_PARAM, null);
+            writeParam(NL_RESUME_PARAM, null);
+        }
+    }, [boot, tabs]);
     // Сколько чатов ждут ответа — на вкладке «Чаты», раз в 30 секунд (одна лёгкая выборка).
     const [waitingChats, setWaitingChats] = useState(0);
     const chatsTab = tabs.includes('chats');
@@ -231,6 +261,11 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
         setTab(value);
         // Ушли с «Базы hh» — окно резюме закрылось вместе с вкладкой, его метка в адресе не нужна.
         if (value !== 'base') setOpenResumeId(null);
+        // То же у «Нелинейных вакансий»: вкладка снова откроется списком.
+        if (value !== 'nonlinear') {
+            writeParam(NL_VACANCY_PARAM, null);
+            writeParam(NL_RESUME_PARAM, null);
+        }
         try {
             window.localStorage.setItem(TAB_STORAGE_KEY, value);
         } catch (storageError) {
@@ -316,6 +351,10 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
                              onChanged={() => { onChanged(); reloadBoot(); }} />
             )}
             {active === 'board' && <BoardTab {...shared} />}
+            {active === 'nonlinear' && (
+                <NonlinearTab {...shared} focusVacancyId={nlFocus?.vacancyId || null} focusResumeId={nlFocus?.resumeId || null}
+                              onFocusConsumed={nlFocusConsumed} onVacancyOpen={setNlVacancyParam} onResumeOpen={setNlResumeParam} />
+            )}
             {active === 'chats' && <ChatsTab {...shared} onWaiting={setWaitingChats} focus={chatFocus} onFocusConsumed={focusConsumed} />}
             {active === 'base' && <BaseTab {...shared} openId={openResumeId} onOpenId={setOpenResumeId} />}
             {active === 'groups' && <GroupsTab {...shared} />}

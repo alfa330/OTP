@@ -108,6 +108,15 @@ hh (код страницы «Отклики», 07.12). Мост отдаёт п
 называет такие вакансии (settings.auto_off); их автоотклики мост отдаёт без резюме (страницу не открывает — на hh
 отклик остаётся непросмотренным), а портал карточку из них не заводит.
 
+Прежние отклики закреплённой вакансии (hh/1.10.0)
+--------------------------------------------------
+Владелец 07.12.2026: «Нелинейные вакансии» воронки найма закрепляются за вакансией hh, и её отклики, пришедшие до
+закрепления, тоже нужны — «И прежние, со дня открытия». Портал называет такие вакансии в ответе (settings.backfill:
+вакансия → с какого момента). Мост один раз на этот момент проходит её «Отклики» и непустые папки этапов (отказов — нет)
+до названного момента, мимо общей отсечки и отсечки первого взгляда, и отдаёт порталу всё, чего тот ещё не видел; что
+дочитано — помнит в состоянии (backfilled), повторно не листает. Портал назвал момент раньше — мост дочитывает заново
+до него. Резюме таких откликов открываются, как у новых: на hh они станут «Просмотрен» (об этом владельцу сказано).
+
 Что мост НЕ делает
 ------------------
 Ничего не меняет в hh: только GET тех же адресов, что открывает страница рекрутера; кроме отметки «Просмотрен» у нового
@@ -170,7 +179,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.9.0'
+VERSION = 'hh/1.10.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -1073,6 +1082,7 @@ class HhBridge:
         self.off = set()
         self.auto_off = set()          # вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0)
         self.portal_carried = set()    # вакансии, чьи отклики портал от моста уже получал (портал с hh/1.8.0)
+        self.backfill = {}             # вакансия → с какого момента дочитать её прежние отклики (портал с hh/1.10.0)
         self.account = None
         self.vacancies = None
         self.catalog_at = None
@@ -1100,7 +1110,7 @@ class HhBridge:
         """Что уже отдано порталу, отпечатки счётчиков вакансий и очередь, которую портал ещё не подтвердил: очередь
         на диске — иначе перезапуск между чтением выдачи и ответом портала терял бы отклики (счётчики-то уже сошлись)."""
         path = self.config.get('state_file')
-        state = {'seen': [], 'fingerprints': {}, 'photos': [], 'listing': LISTING_VERSION, 'cutoffs': {}}
+        state = {'seen': [], 'fingerprints': {}, 'photos': [], 'listing': LISTING_VERSION, 'cutoffs': {}, 'backfilled': {}}
         if path and os.path.exists(path):
             try:
                 with open(path, encoding='utf-8') as handle:
@@ -1115,6 +1125,9 @@ class HhBridge:
                     state['cutoffs'] = {str(k): str(v) for k, v in cutoffs.items() if parse_moment(v) is not None}
                     carried = loaded.get('carried') if isinstance(loaded.get('carried'), list) else []
                     state['carried'] = list(dict.fromkeys(str(x) for x in carried))
+                    # Дочитанные по просьбе портала вакансии (hh/1.10.0): вакансия → до какого момента дочитана.
+                    backfilled = loaded.get('backfilled') if isinstance(loaded.get('backfilled'), dict) else {}
+                    state['backfilled'] = {str(k): str(v) for k, v in backfilled.items() if parse_moment(v) is not None}
                     for key in ('read_ok_at', 'no_access_at'):
                         if parse_moment(loaded.get(key)) is not None:
                             state[key] = str(loaded[key])
@@ -1145,6 +1158,10 @@ class HhBridge:
             cutoffs = dict(sorted(cutoffs.items(), key=lambda pair: parse_moment(pair[1]))[-CUTOFFS_LIMIT:])
         self.state['cutoffs'] = cutoffs
         self.state['carried'] = (self.state.get('carried') or [])[-CUTOFFS_LIMIT:]
+        backfilled = self.state.get('backfilled') or {}
+        if len(backfilled) > CUTOFFS_LIMIT:
+            backfilled = dict(list(backfilled.items())[-CUTOFFS_LIMIT:])
+        self.state['backfilled'] = backfilled
         self.state['pending'] = self.pending
         self._seen = set(self.state['seen'])
         self._photos = set(self.state['photos'])
@@ -1227,6 +1244,15 @@ class HhBridge:
         carried = settings.get('carried')
         if isinstance(carried, list):
             self.portal_carried = {str(x) for x in carried}
+        # Закреплённые за «Нелинейными вакансиями» вакансии hh (портал с hh/1.10.0): с какого момента дочитать их отклики.
+        backfill = settings.get('backfill')
+        if isinstance(backfill, dict):
+            parsed = {str(key): moment for key, moment in ((key, parse_moment(value)) for key, value in backfill.items())
+                      if moment is not None}
+            for key in sorted(key for key in parsed if parsed[key] != self.backfill.get(key)):
+                log.info('портал: вакансия %s — дочитать отклики с %s', key,
+                         parsed[key].astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'))
+            self.backfill = parsed
         # Вакансии, чьи автоотклики руководитель не переносит (портал с hh/1.9.0, владелец 07.12.2026): их резюме мост
         # не открывает — на hh такой отклик остаётся непросмотренным; сам отклик уходит порталу, исход ставит он.
         auto_off = settings.get('auto_off')
@@ -1284,12 +1310,13 @@ class HhBridge:
                 since = own
         return since
 
-    def _scan(self, vacancy, collection=None):
+    def _scan(self, vacancy, collection=None, floor=None):
         """Свежие отклики вакансии, которых портал ещё не видел, и сколько уже отданных встретилось в выдаче. Выдача
         «по дате»: следующая страница нужна, только если на этой все отклики ещё новее отсечки (с запасом в сутки —
         порядок у hh почти, а не строго, по дате). Отсечка — общая, своя у вакансии, которую включили позже, или
-        отсечка первого взгляда: прежние отклики порталу не нужны."""
-        since = self._vacancy_floor(vacancy['id'])
+        отсечка первого взгляда: прежние отклики порталу не нужны. floor — своя отсечка дочитывания по просьбе портала
+        (hh/1.10.0): вместо всех этих."""
+        since = floor if floor is not None else self._vacancy_floor(vacancy['id'])
         horizon = (since - ORDER_SLACK) if since else None
         fresh, delivered = [], 0
         for page in range(MAX_PAGES):
@@ -1308,6 +1335,14 @@ class HhBridge:
             if len(items) < PAGE_SIZE or reached_old:
                 break
         return fresh, delivered
+
+    def _backfill_due(self, vacancy_id):
+        """Момент, до которого портал просит дочитать отклики вакансии, — если на него она ещё не дочитана; иначе None."""
+        wanted = self.backfill.get(vacancy_id)
+        if wanted is None:
+            return None
+        done = parse_moment((self.state.get('backfilled') or {}).get(vacancy_id))
+        return None if done == wanted else wanted
 
     def _first_sight(self, vacancy, found, delivered, now):
         """Первый взгляд на вакансию — нет отпечатка её счётчиков: новая, вернулась после того, как её не было видно,
@@ -1369,17 +1404,32 @@ class HhBridge:
                     self.catalog_at = None
                 raise
             previous = fingerprints.get(vacancy['id'])
-            if previous == mark:
+            backfill = self._backfill_due(vacancy['id'])
+            if previous == mark and backfill is None:
                 continue
-            # «Отклики» — всегда; этапы, где прибавилось, — тоже: свежий отклик могли успеть перевести туда.
-            collections = [None] + [state.lower() for state in grown_states(previous, mark)]
             found, delivered = [], 0
-            for collection in collections:
-                fresh, hits = self._scan(vacancy, collection)
-                found.extend(fresh)
-                delivered += hits
-            if previous is None:
-                found = self._first_sight(vacancy, found, delivered, now)
+            if backfill is not None:
+                # Дочитать прежние отклики по просьбе портала (hh/1.10.0): «Отклики» и все непустые папки этапов — до
+                # названного момента, мимо общей отсечки и отсечки первого взгляда.
+                for collection in [None] + [state.lower() for state in grown_states(None, mark)]:
+                    fresh, hits = self._scan(vacancy, collection, floor=backfill)
+                    found.extend(fresh)
+                    delivered += hits
+                if previous is None:
+                    # Отсечка первого взгляда — для обычного опроса дальше; дочитанное она не режет.
+                    self._first_sight(vacancy, [], delivered, now)
+                self.state.setdefault('backfilled', {})[vacancy['id']] = backfill.isoformat(timespec='seconds')
+                log.info('вакансия %s «%s» — дочитаны отклики с %s: новых для портала %d', vacancy['id'],
+                         vacancy.get('name'), backfill.astimezone(timezone(timedelta(hours=5))).strftime('%d.%m %H:%M'),
+                         len(found))
+            else:
+                # «Отклики» — всегда; этапы, где прибавилось, — тоже: свежий отклик могли успеть перевести туда.
+                for collection in [None] + [state.lower() for state in grown_states(previous, mark)]:
+                    fresh, hits = self._scan(vacancy, collection)
+                    found.extend(fresh)
+                    delivered += hits
+                if previous is None:
+                    found = self._first_sight(vacancy, found, delivered, now)
             for item in found:
                 if item['topic_id'] not in queued:
                     # Автоотклик вакансии, где их не переносят, в воронку не пойдёт — его резюме не открываем, чтобы на hh

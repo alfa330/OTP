@@ -87,6 +87,22 @@ def can_open_section(ctx):
     return not hr_access.PILOT and bool(_headed_ids(ctx))
 
 
+def is_hrd(ctx):
+    """HRD — глава отдела HR (код hr) — и суперадмин: они открывают вкладку «Нелинейные вакансии» другим (владелец
+    07.12.2026: «К этому разделу вообще открывает доступ HRD или Суперадмин»)."""
+    return is_super_admin(ctx) or HR_DEPARTMENT_CODE in _headed_codes(ctx)
+
+
+def can_nonlinear(ctx):
+    """Вкладка «Нелинейные вакансии»: HRD, суперадмин и те, кому они её открыли (hiring_nl_people). Другие роли
+    воронки — рекрутер, руководитель рекрутинга — её сами по себе не дают."""
+    return is_working(ctx) and (is_hrd(ctx) or bool(ctx.get('nl_granted')))
+
+
+def can_grant_nonlinear(ctx):
+    return is_working(ctx) and is_hrd(ctx)
+
+
 def can_see_pool(ctx):
     return is_recruiter(ctx)
 
@@ -169,6 +185,8 @@ def capabilities(ctx):
         'reports': can_see_reports(ctx),
         'headed_ids': sorted(_headed_ids(ctx)),
         'trainer_group_ids': sorted({int(x) for x in (ctx.get('trainer_group_ids') or ())}),
+        'nonlinear': can_nonlinear(ctx),
+        'nonlinear_grant': can_grant_nonlinear(ctx),
     }
 
 

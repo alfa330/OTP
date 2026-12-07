@@ -1501,14 +1501,20 @@ export const markGroupFull = (groups, groupId) => (groups || []).map((group) => 
  *  кандидатам: рекрутерам и руководителю рекрутинга. */
 export const hiringTabs = (caps = {}) => {
     const trainerOnly = Boolean(caps.groups && !caps.recruiter && !caps.lead);
+    const funnelRoles = caps.recruiter || caps.lead || caps.groups || caps.trainer || caps.dept_head;
+    // Только «Нелинейные вакансии» (владелец 07.12.2026: доступ открывает HRD или суперадмин) — без ролей воронки
+    // человек видит одну эту вкладку (и «Заявки», если они ему открыты).
+    if (caps.nonlinear && !funnelRoles) return [caps.requests && 'requests', 'nonlinear'].filter(Boolean);
     // Только заявки на найм (HR-процесс): глава отдела без вакансии в воронке, согласующий — одна вкладка «Заявки».
-    if (caps.requests && !caps.recruiter && !caps.lead && !caps.groups && !caps.trainer && !caps.dept_head) return ['requests'];
+    if (caps.requests && !funnelRoles) return ['requests'];
     return [
         trainerOnly && 'groups',
         caps.recruiter && 'desk',
         // «Заявки» (ТЗ «HR-процесс»): заявка на найм — начало подбора, поэтому перед воронкой.
         caps.requests && 'requests',
         'board',
+        // «Нелинейные вакансии» — свой подбор рядом с массовой воронкой (вкладку открывает HRD или суперадмин).
+        caps.nonlinear && 'nonlinear',
         (caps.recruiter || caps.lead) && 'chats',
         // «База hh» — поиск по базе резюме hh.kz (владелец 25.11.2026): рекрутеры берут кандидатов, руководитель настраивает.
         (caps.recruiter || caps.lead) && 'base',

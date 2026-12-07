@@ -56383,6 +56383,9 @@ def _hiring_section_open_for(user_id):
             return False
         if hiring_access.can_open_section(ctx):
             return True
+        # Вкладка «Нелинейные вакансии» — тому, кому её открыл HRD или суперадмин, и без других ролей воронки.
+        if hiring_access.can_nonlinear(ctx):
+            return True
         # После пилота заявок на найм — и участнику заявок (согласующий, наблюдатель) без ролей воронки.
         hr_service = _HIRING.get('hr_service')
         return bool(hr_service is not None and hr_service.opens_section(ctx))
