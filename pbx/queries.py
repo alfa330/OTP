@@ -643,6 +643,21 @@ def queue_presence(cursor, max_age_seconds=QUEUE_PRESENCE_MAX_AGE_SECONDS):
     return {str(r[0]) for r in cursor.fetchall()}
 
 
+# Входящие очереди ОП для сторожа («только разрешённым»): куда за столько дней приходили входящие.
+INBOUND_QUEUES_DAYS = 14
+
+
+def inbound_queues(cursor, days=INBOUND_QUEUES_DAYS):
+    """Очереди станции, в которые за `days` дней приходили входящие (касания моста): их сторож и
+    держит «только для разрешённых». Неработающие очереди (7001 и подобные) сюда не попадают."""
+    cursor.execute("""
+        SELECT DISTINCT split_part(queue, ',', 1)
+          FROM cdr_touches
+         WHERE call_day >= %s AND call_type LIKE %s AND queue <> ''
+    """, ((now_almaty() - timedelta(days=int(days))).date(), 'Входящий%'))
+    return sorted(str(row[0]) for row in cursor.fetchall() if row[0] and _QUEUE_RE.match(str(row[0])))
+
+
 def queue_guard_mode(cursor):
     """Режим сторожа: выбранный человеком, иначе по умолчанию. → (режим, кто выбрал, когда)."""
     cursor.execute("""

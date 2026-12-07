@@ -77,6 +77,9 @@ _ALMATY = timezone(timedelta(hours=5))
 # Статусы телефонов для паузы по iCORE (сторож очередей 2.2): считаются не чаще раза в столько секунд.
 ICORE_STATUSES_TTL = 10.0
 _icore_cache = {'at': 0.0, 'value': None}
+# Кому iCORE разрешает входящие очереди и какие очереди входящие (сторож 2.2): раз в минуту.
+QUEUE_ALLOW_TTL = 60.0
+_allow_cache = {'at': 0.0, 'value': None}
 _schema_ready = {'ok': False}
 _queues_schema_ready = {'ok': False}
 
@@ -274,13 +277,41 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                     log.info('АТС: убрано %d старых строк', removed)
         if closed:
             log.info('АТС: по снимку закрыто %d звонков без события отбоя', closed)
+        # После транзакции пачки: список читает «Настройки SIP» своим соединением пула — двух разом не держим.
+        allow = _queue_allow() if guard_mode and guard_mode != 'off' else None
         reply = {'status': 'ok', 'stored': len(changed), 'commands': commands}
         if guard_mode:
             reply['queue_guard'] = guard_mode
         if icore is not None:
             # Пауза по статусу iCORE (коннектор 2.2): номер → [статус телефона, секунд в нём].
             reply['icore'] = {'statuses': icore}
+        if allow is not None:
+            # Входящие очереди — только разрешённым (коннектор 2.2): кому можно и какие очереди входящие.
+            reply['queue_allow'] = allow
         return jsonify(reply)
+
+    def _queue_allow():
+        """{'exts': номера, которым iCORE разрешает входящие очереди, 'queues': входящие очереди ОП} — кэш
+        процесса на QUEUE_ALLOW_TTL. Разрешены: оператор или стажёр, не уволен, отдел на локальной АТС,
+        действующий вход в FOP2 (своё значение или правило группы — только «Основа»; «Настройки SIP»,
+        то же правило, что получает телефон). Сбой чтения — None: коннектор не получает список и никого
+        по нему не убирает."""
+        moment = time.monotonic()
+        if _allow_cache['value'] is not None and moment - _allow_cache['at'] < QUEUE_ALLOW_TTL:
+            return _allow_cache['value']
+        try:
+            operators = db.get_sip_operators()
+            with db._get_cursor() as cursor:
+                queues = queries.inbound_queues(cursor)
+        except Exception:  # noqa: BLE001
+            log.exception('АТС: список разрешённых во входящих очередях не прочитался')
+            return None
+        exts = sorted({str(op.get('sip_number') or '').strip() for op in operators
+                       if op.get('fop2_enabled') and (op.get('department_provider') or 'asterisk') == 'asterisk'
+                       and pbx_calls.EXT_RE.match(str(op.get('sip_number') or '').strip())})
+        value = {'exts': exts, 'queues': queues}
+        _allow_cache.update(at=moment, value=value)
+        return value
 
     def _icore_statuses(cursor):
         """Статусы телефонов для сторожа очередей — из кэша процесса (ICORE_STATUSES_TTL): пачки

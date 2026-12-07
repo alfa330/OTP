@@ -375,3 +375,17 @@ def test_icore_statuses_for_the_queue_guard(icore_conn):
         '6800': ['исход', 1200],       # отдел без провайдера — локальная АТС
     }, 'Binotel, без номера, старше 16 ч, импорт без события телефона и будущее время — не в счёт'
 
+
+def test_inbound_queues_for_the_allow_list(icore_conn):
+    """Входящие очереди ОП для сторожа «только разрешённым»: куда за 14 дней приходили входящие."""
+    from datetime import date, timedelta
+    today = queries.now_almaty().date()
+    with icore_conn, icore_conn.cursor() as cursor:
+        cursor.execute("CREATE TABLE cdr_touches (call_day date, call_type text, queue text)")
+        cursor.execute("""INSERT INTO cdr_touches VALUES
+            (%s, 'Входящий', '3010'), (%s, 'Входящий (не приняли)', '3034,3001'),
+            (%s, 'Входящий (не дошёл до очереди)', '3041'), (%s, 'Исходящий', '3077'),
+            (%s, 'Входящий', ''), (%s, 'Входящий', '7001')""",
+                       (today, today, today - timedelta(days=13), today, today, today - timedelta(days=15)))
+        assert queries.inbound_queues(cursor) == ['3010', '3034', '3041'],             'исходящие, пустая очередь и давние (7001 месяц назад) — не входящие очереди ОП'
+

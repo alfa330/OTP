@@ -110,6 +110,26 @@ class PbxQueueRoutesTests(unittest.TestCase):
             return {ext: list(value) for ext, value in self.icore_map.items()}
         patches.append(mock.patch.object(queries, 'icore_statuses', icore_statuses))
         patches.append(mock.patch.dict(pbx_routes._icore_cache, {'at': 0.0, 'value': None}))
+        # Кому iCORE разрешает входящие очереди: «Настройки SIP» (двойник) и входящие очереди ОП.
+        self.sip_operators = [
+            {'sip_number': '6739', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+            {'sip_number': '6766', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+            {'sip_number': '6781', 'fop2_enabled': False, 'department_provider': 'asterisk'},   # «Поток»
+            {'sip_number': '925', 'fop2_enabled': True, 'department_provider': 'binotel'},     # Тез — не АТС
+            {'sip_number': '', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+            {'sip_number': '6661', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+        ]
+        self.sip_reads = 0
+        self.sip_error = None
+
+        def get_sip_operators():
+            self.sip_reads += 1
+            if self.sip_error:
+                raise self.sip_error
+            return [dict(row) for row in self.sip_operators]
+        self.db.get_sip_operators = get_sip_operators
+        patches.append(mock.patch.object(queries, 'inbound_queues', lambda cursor, days=14: ['3010', '3034']))
+        patches.append(mock.patch.dict(pbx_routes._allow_cache, {'at': 0.0, 'value': None}))
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -168,6 +188,31 @@ class PbxQueueRoutesTests(unittest.TestCase):
         for action in ('paused', 'unpaused'):
             self.assertIsNotNone(queries.clean_queue_event({'action': action, 'interface': 'Local/6752@from-queue/n',
                                                             'ext': '6752', 'message': 'в iCORE «перерыв»'}))
+
+    def test_sync_names_who_may_stand_in_the_inbound_queues(self):
+        """Владелец 07.12.2026: «для всех кроме основы рег в очереди входа полностью должен быть закрыт».
+        Разрешённые — у кого действует вход в FOP2 и номер на локальной АТС."""
+        reply = self.sync({'events': []}).get_json()
+        self.assertEqual(reply['queue_allow'], {'exts': ['6661', '6739', '6766'], 'queues': ['3010', '3034']})
+
+    def test_allow_list_is_read_once_a_minute_and_failure_sends_nothing(self):
+        clock = [500.0]
+        with mock.patch.object(pbx_routes.time, 'monotonic', lambda: clock[0]):
+            self.sync({'events': []})
+            clock[0] += 30
+            self.sync({'events': []})
+            self.assertEqual(self.sip_reads, 1)
+            clock[0] += pbx_routes.QUEUE_ALLOW_TTL
+            self.sip_error = RuntimeError('база недоступна')
+            response = self.sync({'events': [talking_call()]})
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn('queue_allow', response.get_json(), 'сбой — коннектор списка не получает и никого не убирает')
+        self.assertIn('1.100', [c['linkedid'] for c in self.recorder.stored])
+
+    def test_guard_off_sends_no_allow_list(self):
+        with mock.patch.dict(os.environ, {'PBX_QUEUE_GUARD': 'off'}):
+            self.assertNotIn('queue_allow', self.sync({'events': []}).get_json())
+        self.assertEqual(self.sip_reads, 0)
 
     def test_env_switch_beats_the_screen_choice(self):
         with mock.patch.dict(os.environ, {'PBX_QUEUE_GUARD': 'off'}):

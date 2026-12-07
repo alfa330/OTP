@@ -67,6 +67,20 @@ FOP2) или восстановленный после перезапуска, �
 трубку — номер убирается из очередей. Предохранитель — не больше NOANSWER_MAX_PER_HOUR номеров в
 час: больше — похоже на сбой станции или сети, тогда только сообщение.
 
+Входящие очереди — только разрешённым (2.2.0)
+--------------------------------------------
+Владелец 07.12.2026: «для всех кроме основы рег в очереди входа полностью должен быть закрыт» и
+«максимально безопасно от непонятных ситуаций несанкционированной регистрации людей на линии».
+Настройка iCORE этого не обеспечивает: вход в FOP2 из браузера номером идёт мимо телефона
+(02–03.12 SIP 6651 «Eshan Almas», 06.12 Admin_OP), уволенные и удалённые номера висят в очередях
+неделями (6360, 6502, 6525, 6708), новый «Поток» входит, пока FOP2 не выключат руками (6781).
+Портал присылает список: номера, которым iCORE разрешает очереди (оператор или стажёр, не уволен,
+локальная АТС, действующий вход в FOP2 — по умолчанию «Основа», «Настройки SIP»), и входящие
+очереди ОП (куда за 14 дней приходили входящие). Динамический участник входящей очереди ОП с
+номером не из списка две проверки подряд убирается (QueueRemove); статичный — сообщение «правка в
+FreePBX». Предохранители: список старше ALLOW_MAX_AGE или меньше ALLOW_MIN_EXTS номеров — не судим;
+больше ALLOW_MAX_REMOVALS номеров разом — только сообщение (похоже на сбой списка).
+
 Модуль чистый: ни сети, ни базы. Станцию спрашивает коннектор (cdr_bridge/pbx_connector.py).
 """
 
@@ -136,6 +150,12 @@ NOANSWER_RING_MS = 4000
 NOANSWER_LIMIT = 3
 NOANSWER_RESET_SECONDS = 900      # прошлый «не взял» старше — счёт заново
 NOANSWER_MAX_PER_HOUR = 5
+
+# ── входящие очереди — только разрешённым ───────────────────────────────────
+ALLOW_CONFIRM_RUNS = 2            # две проверки подряд (раз в минуту) — человека могли перевести минуту назад
+ALLOW_MIN_EXTS = 3                # список короче — сбой на портале, а не «никому нельзя»
+ALLOW_MAX_REMOVALS = 10           # разных номеров за одну проверку больше — только сообщение
+ALLOW_MAX_AGE = 300               # список от портала старше — портал молчит, не судим
 
 _HINT_RE = re.compile(r'^hint:([^@]+)@(.+)$')
 _QUEUE_NAME_RE = re.compile(r'^[0-9A-Za-z_\-]{1,32}$')
@@ -538,3 +558,59 @@ class NoAnswerWatch:
         self.streak.pop(interface, None)
         if removed:
             self.removals.append(now)
+
+
+# ── входящие очереди — только разрешённым ───────────────────────────────────
+
+def normalize_queue_allow(raw, received_at, now):
+    """Список от портала → {'exts': номера, 'queues': входящие очереди ОП} или None (нет, старый,
+    подозрительно мал — не судим)."""
+    if not isinstance(raw, dict) or received_at is None or now - received_at > ALLOW_MAX_AGE:
+        return None
+    exts = {str(e).strip() for e in (raw.get('exts') or []) if pbx_calls.EXT_RE.match(str(e or '').strip())}
+    queues = {str(q).strip() for q in (raw.get('queues') or []) if _QUEUE_NAME_RE.match(str(q or '').strip())}
+    if len(exts) < ALLOW_MIN_EXTS or not queues:
+        return None
+    return {'exts': exts, 'queues': queues}
+
+
+def unallowed(members, allow, queue_names=()):
+    """Участники входящих очередей ОП с номером не из списка разрешённых. Только вида «агент FreePBX
+    / телефон с номером станции» (removable): внешние номера и чужие схемы сторож не судит; в
+    разговоре — не сейчас."""
+    if not allow:
+        return []
+    out = []
+    for member in members:
+        if member['queue'] not in allow['queues'] or member.get('in_call'):
+            continue
+        if not removable(member, queue_names) or member['ext'] in allow['exts']:
+            continue
+        out.append(member)
+    return out
+
+
+class AllowWatch:
+    """Счёт «не из списка» подряд по участнику (очередь, интерфейс): приговор — на ALLOW_CONFIRM_RUNS."""
+
+    def __init__(self, confirm_runs=ALLOW_CONFIRM_RUNS, max_removals=ALLOW_MAX_REMOVALS):
+        self.confirm_runs = int(confirm_runs)
+        self.max_removals = int(max_removals)
+        self.streak = {}
+
+    def review(self, found):
+        """found — unallowed(...) этой проверки. → {'remove': подтверждённые, 'blocked': причина или ''}."""
+        keys = {(m['queue'], m['interface']) for m in found}
+        self.streak = {key: count for key, count in self.streak.items() if key in keys}
+        for key in keys:
+            self.streak[key] = self.streak.get(key, 0) + 1
+        confirmed = [m for m in found if self.streak[(m['queue'], m['interface'])] >= self.confirm_runs]
+        numbers = sorted({m['ext'] for m in confirmed})
+        if len(numbers) > self.max_removals:
+            self.streak = {}
+            return {'remove': [], 'blocked': 'в входящих очередях %d номеров не из списка iCORE (%s…) — похоже на '
+                                             'сбой списка, ничего не трогаю' % (len(numbers), ', '.join(numbers[:10]))}
+        return {'remove': confirmed, 'blocked': ''}
+
+    def forget(self, member):
+        self.streak.pop((member['queue'], member['interface']), None)

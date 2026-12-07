@@ -657,3 +657,104 @@ def test_report_mode_and_the_hourly_cap_only_tell():
     assert removals(fake_ami) == []
     blocked = [e for e in connector.queue_events if e['action'] == 'blocked']
     assert blocked and 'похоже на сбой станции' in blocked[0]['message']
+
+
+# ── входящие очереди — только разрешённым (2.2.0) ───────────────────────────
+# Владелец 07.12.2026: «для всех кроме основы рег в очереди входа полностью должен быть закрыт».
+
+ALLOWED = {'exts': ['6725', '6739', '6749', '6750', '6766', '6767', '6661'], 'queues': ['3010', '3034', '3040']}
+
+
+def test_allow_list_is_trusted_only_fresh_and_plausible():
+    assert queue_guard.normalize_queue_allow(ALLOWED, 100.0, 110.0) == {
+        'exts': set(ALLOWED['exts']), 'queues': {'3010', '3034', '3040'}}
+    assert queue_guard.normalize_queue_allow(ALLOWED, 100.0, 100.0 + queue_guard.ALLOW_MAX_AGE + 1) is None
+    assert queue_guard.normalize_queue_allow({'exts': ['6725', '6739'], 'queues': ['3010']}, 100.0, 101.0) is None, \
+        'два номера на весь отдел — сбой списка, а не «никому нельзя»'
+    assert queue_guard.normalize_queue_allow({'exts': ALLOWED['exts'], 'queues': []}, 100.0, 101.0) is None
+    assert queue_guard.normalize_queue_allow({'exts': ['x', 'y', 'z', '6725']}, 100.0, 101.0) is None
+    assert queue_guard.normalize_queue_allow(None, 100.0, 101.0) is None
+
+
+def test_unallowed_are_only_strangers_in_inbound_queues():
+    allow = queue_guard.normalize_queue_allow(ALLOWED, 0.0, 0.0)
+    members, _params = queue_guard.parse_queue_status([
+        member('3010', '6739'), member('3010', '6781'), member('3010', '6360', paused=1),
+        member('3034', '6651', in_call=1),                         # в разговоре — не сейчас
+        member('7001', '6144'),                                   # не входящая очередь ОП
+        member('3010', '6661'),                                   # верификатор с включённым FOP2 — разрешён
+        member('3040', '6461', membership='static'),
+        member('3010', '9999', interface='SIP/external-trunk'),   # чужая схема — не судим
+    ])
+    found = queue_guard.unallowed(members, allow, {'3010', '3034', '3040', '7001'})
+    assert sorted((m['queue'], m['ext']) for m in found) == [('3010', '6360'), ('3010', '6781'), ('3040', '6461')]
+    assert queue_guard.unallowed(members, None) == []
+
+
+def test_allow_watch_confirms_on_the_second_check_and_caps_mass_removal():
+    allow = queue_guard.normalize_queue_allow(ALLOWED, 0.0, 0.0)
+    members, _ = queue_guard.parse_queue_status([member('3010', '6781'), member('3034', '6781')])
+    watch = queue_guard.AllowWatch()
+    found = queue_guard.unallowed(members, allow)
+    assert watch.review(found) == {'remove': [], 'blocked': ''}, 'одна проверка — ещё не приговор'
+    assert len(watch.review(found)['remove']) == 2
+    assert watch.review([]) == {'remove': [], 'blocked': ''} and watch.streak == {}, 'пропал — счёт заново'
+    many = queue_guard.parse_queue_status([member('3010', str(6800 + i)) for i in range(queue_guard.ALLOW_MAX_REMOVALS + 1)])[0]
+    found = queue_guard.unallowed(many, allow)
+    watch.review(found)
+    verdict = watch.review(found)
+    assert verdict['remove'] == [] and 'сбой списка' in verdict['blocked']
+
+
+STRANGERS = [params('3010'), member('3010', '6739'), member('3010', '6781', name='Yermukhanova_Amina'),
+             member('3010', '6360', paused=1, name='d.nagashibaeva'),
+             params('3034'), member('3034', '6739'), member('3034', '6781', name='Yermukhanova_Amina'),
+             params('3040'), member('3040', '6461', membership='static', name='Temirlan_Rustemkhan'),
+             params('7001'), member('7001', '6144')]
+
+
+def with_allow(connector, clock, allow=ALLOWED):
+    connector.allow_raw = dict(allow)
+    connector.allow_received_at = clock.now
+
+
+def test_auto_mode_removes_numbers_icore_does_not_allow_from_inbound_queues():
+    connector, session, fake_ami, clock, _reads = guard_connector(STRANGERS, missing_hints=())
+    connector.guard_mode = 'auto'
+    with_allow(connector, clock)
+    run_checks(connector, clock, 1)
+    assert removals(fake_ami) == [], 'первая проверка — ещё не приговор'
+    run_checks(connector, clock, 1)
+    assert sorted(removals(fake_ami)) == [('3010', 'Local/6360@from-queue/n'), ('3010', 'Local/6781@from-queue/n'),
+                                          ('3034', 'Local/6781@from-queue/n')]
+    removed = {e['ext']: e for e in connector.queue_events if e['action'] == 'removed'}
+    assert set(removed) == {'6360', '6781'} and 'разрешает входящие очереди' in removed['6781']['message']
+    assert removed['6781']['name'] == 'Yermukhanova_Amina'
+    static = [e for e in connector.queue_events if e['action'] == 'static']
+    assert [e['ext'] for e in static] == ['6461'] and 'FreePBX' in static[0]['message']
+    members = connector.queues_pending['members']
+    assert {(m['queue'], m['ext']) for m in members} == {('3010', '6739'), ('3034', '6739'), ('3040', '6461'),
+                                                         ('7001', '6144')}, '7001 — не входящая очередь ОП'
+
+
+def test_report_mode_and_a_silent_portal_remove_nobody():
+    connector, _session, fake_ami, clock, _reads = guard_connector(STRANGERS, missing_hints=())
+    with_allow(connector, clock)
+    run_checks(connector, clock, 3)
+    assert removals(fake_ami) == []
+    found = [e for e in connector.queue_events if e['action'] == 'found']
+    assert sorted(e['ext'] for e in found) == ['6360', '6781'], 'по одному сообщению на номер'
+    connector, _session, fake_ami, clock, _reads = guard_connector(STRANGERS, missing_hints=())
+    connector.guard_mode = 'auto'
+    with_allow(connector, clock)
+    clock.now += queue_guard.ALLOW_MAX_AGE
+    run_checks(connector, clock, 3)
+    assert removals(fake_ami) == [], 'список от портала устарел — не судим'
+
+
+def test_portal_reply_brings_the_allow_list():
+    connector, session, _ami, clock, _reads = guard_connector(STRANGERS, missing_hints=())
+    session.replies.append(FakeResponse(body={'status': 'ok', 'commands': [], 'queue_guard': 'auto',
+                                              'queue_allow': ALLOWED}))
+    connector.sync()
+    assert connector.allow_raw == ALLOWED and connector.allow_received_at == clock.now

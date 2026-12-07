@@ -344,6 +344,10 @@ class Connector:
         self.icore_received_at = None
         # Не отвечает (2.2.0): счёт «звонил до конца и не взял» по интерфейсу, из событий AMI.
         self.noanswer = queue_guard.NoAnswerWatch()
+        # Входящие очереди — только разрешённым (2.2.0): список от портала и когда он пришёл.
+        self.allow_raw = None
+        self.allow_received_at = None
+        self.allow_watch = queue_guard.AllowWatch()
         self.lock = threading.RLock()
         self.tracker = pbx_calls.CallTracker()
         self.ami = None
@@ -707,6 +711,12 @@ class Connector:
             with self.lock:
                 self.icore_statuses_raw = icore['statuses']
                 self.icore_received_at = self.clock()
+        # Кому iCORE разрешает входящие очереди (портал 2.2+). Нет в ответе — старый список стареет.
+        allow = (reply or {}).get('queue_allow')
+        if isinstance(allow, dict) and isinstance(allow.get('exts'), list):
+            with self.lock:
+                self.allow_raw = allow
+                self.allow_received_at = self.clock()
         self._heartbeat()
         for command in (reply or {}).get('commands') or []:
             self.execute(command)
@@ -1073,6 +1083,7 @@ class Connector:
                 events.append(queue_guard.event(queue_guard.ACTION_FAILED, member,
                                                 '%s — станция не убрала: %s' % (what, reply.get('Message') or 'отказ'),
                                                 at=moment))
+        events.extend(self._remove_unallowed(members, removed, queue_names, now, moment, mode))
         alive = [m for m in members if (m['queue'], m['interface']) not in removed]
         events.extend(self._icore_pauses(alive, now, moment, mode))
         signature = queue_guard.snapshot_signature(
@@ -1095,6 +1106,69 @@ class Connector:
         if send:
             self.uplink_wake.set()
         return verdict
+
+    def _remove_unallowed(self, members, removed, queue_names, now, moment, mode):
+        """Входящие очереди ОП — только номерам, которым iCORE их разрешает (2.2.0). Участник с номером не
+        из списка портала две проверки подряд — QueueRemove из входящих очередей ОП; статичный — сообщение
+        «правка в FreePBX». removed пополняется на месте: составу для портала и паузе по iCORE убранные
+        уже не видны."""
+        with self.lock:
+            allow = queue_guard.normalize_queue_allow(self.allow_raw, self.allow_received_at, now)
+        candidates = [m for m in members if (m['queue'], m['interface']) not in removed]
+        if allow is None:
+            self.allow_watch.streak = {}
+            return []
+        verdict = self.allow_watch.review(queue_guard.unallowed(candidates, allow, queue_names))
+        events = []
+        if verdict['blocked']:
+            if self.guard.should_notice(queue_guard.ACTION_BLOCKED, 'allow', '', now):
+                events.append(queue_guard.event(queue_guard.ACTION_BLOCKED, message=verdict['blocked'], at=moment))
+                log.warning('сторож очередей: %s', verdict['blocked'])
+            return events
+        by_ext = {}
+        for member in verdict['remove']:
+            by_ext.setdefault((member['ext'], member['interface']), []).append(member)
+        what = 'номера нет среди тех, кому iCORE разрешает входящие очереди (только «Основа» и кому включён вход в FOP2)'
+        for (ext, interface), rows in sorted(by_ext.items()):
+            static = [m for m in rows if m['membership'] != 'dynamic']
+            dynamic = [m for m in rows if m['membership'] == 'dynamic']
+            name = (rows[0].get('name') or '')[:80]
+            if static and self.guard.should_notice(queue_guard.ACTION_STATIC, 'allow', interface, now):
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_STATIC, message='%s, но он вписан в настройки очереди %s — убрать в FreePBX '
+                    '(Queues → участники)' % (what, ', '.join(sorted(m['queue'] for m in static))),
+                    at=moment, interface=interface, ext=ext), name=name))
+            if not dynamic:
+                continue
+            if mode != queue_guard.MODE_AUTO:
+                if self.guard.should_notice(queue_guard.ACTION_FOUND, 'allow', interface, now):
+                    events.append(dict(queue_guard.event(
+                        queue_guard.ACTION_FOUND, message='%s — в %d входящих очередях; режим «только сообщать»'
+                        % (what, len(dynamic)), at=moment, interface=interface, ext=ext), name=name))
+                continue
+            done, refused = [], []
+            for member in dynamic:
+                key = (member['queue'], member['interface'])
+                try:
+                    reply = self.ami.action(ami_mod.queue_remove_action(*key))
+                except ami_mod.AmiError as exc:
+                    reply = {'Response': 'Error', 'Message': str(exc)}
+                if reply.get('Response') == 'Success':
+                    done.append(member['queue'])
+                    removed.add(key)
+                    self.allow_watch.forget(member)
+                else:
+                    refused.append('%s (%s)' % (member['queue'], reply.get('Message') or 'отказ'))
+            if done:
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_REMOVED, message='%s — убран из входящих очередей: %s' % (what, ', '.join(done)),
+                    at=moment, queue=(done[0] if len(done) == 1 else ''), interface=interface, ext=ext), name=name))
+                log.warning('сторож очередей: %s (%s) не из списка iCORE — убран из %s', ext, interface, ', '.join(done))
+            if refused and self.guard.should_notice(queue_guard.ACTION_FAILED, 'allow', interface, now):
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_FAILED, message='%s — станция не убрала из: %s' % (what, '; '.join(refused)),
+                    at=moment, interface=interface, ext=ext), name=name))
+        return events
 
     def _icore_pauses(self, members, now, moment, mode):
         """Пауза по статусу iCORE (2.2.0): статус телефона против паузы в очередях станции.
