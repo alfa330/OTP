@@ -6450,6 +6450,7 @@ class SchemaMixin:
             self._backfill_user_profiles_tx(cursor)
             self._backfill_work_hours_rate_from_history_tx(cursor)
             self._repair_ic359_november_rates_tx(cursor)
+            self._repair_ic359_december_rates_tx(cursor)
             # Сидинг групп из текущих супервайзеров (одноразово, идемпотентно).
             # Под SAVEPOINT — сбой сидинга не должен ронять инициализацию БД.
             try:
@@ -8685,6 +8686,41 @@ class SchemaMixin:
             """, (correct, operator_id, month, written))
             fixed += cursor.rowcount or 0
         logging.info("IC-359: ставка ноября возвращена в %s строках из %s", fixed, len(fixes))
+
+    def _repair_ic359_december_rates_tx(self, cursor):
+        """IC-359: декабрь двух операторов — ставкой, которую они выбрали 1 декабря.
+
+        Ночная смена 1 декабря записала новую ставку в ноябрь, а декабрь своей ставки
+        не получил: строку декабря завела норма в 03:00 с пустой ставкой, и «Учёт
+        часов» брал декабрю ставку переносом из ноября. Правка ноября (выше) вернула
+        ноябрю прежнюю ставку — и перенос понёс её в декабрь (07.12.2026 11:02: у 326
+        декабрь стал 0,75 вместо 0,5, у 388 — 1 вместо 0,75). Здесь декабрь получает
+        свою ставку — ту, что они выбрали; норма декабря уже посчитана по ней. Третий
+        оператор ноябрьской правки (384) днём 1 декабря менял ставку ещё раз, его
+        декабрь записан явно и не тронут.
+
+        Один раз (app_one_time_jobs) и только если у декабря всё ещё нет своей ставки:
+        поставленную с тех пор руками не переписываем.
+        """
+        fixes = (
+            # (оператор, месяц, ставка, выбранная 1 декабря)
+            (326, '2026-12', '0.50'),  # 01.12 00:34 — 0,75 → 0,5; норма декабря 88 = 176 × 0,5
+            (388, '2026-12', '0.75'),  # 01.12 01:23 — 1 → 0,75; норма декабря 132 = 176 × 0,75
+        )
+        cursor.execute("""
+            INSERT INTO app_one_time_jobs (job_key) VALUES (%s)
+            ON CONFLICT (job_key) DO NOTHING RETURNING job_key
+        """, ('work_hours_rate_ic359_december',))
+        if not cursor.fetchone():
+            return
+        fixed = 0
+        for operator_id, month, rate in fixes:
+            cursor.execute("""
+                UPDATE work_hours SET rate = %s::numeric
+                WHERE operator_id = %s AND month = %s AND rate IS NULL
+            """, (rate, operator_id, month))
+            fixed += cursor.rowcount or 0
+        logging.info("IC-359: ставка декабря записана в %s строках из %s", fixed, len(fixes))
 
     def _backfill_groups_from_supervisors_tx(self, cursor):
         """

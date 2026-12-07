@@ -27,16 +27,16 @@ SCHEMA = (ROOT / 'db' / 'schema.py').read_text(encoding='utf-8')
 FLAT = source_cache.database_flat_path().read_text(encoding='utf-8-sig')
 
 
-def _repair():
+def _repair(name='_repair_ic359_november_rates_tx'):
     database = next(node for node in source_cache.parse(FLAT).body
                     if isinstance(node, ast.ClassDef) and node.name == 'Database')
     node = next(item for item in database.body
-                if isinstance(item, ast.FunctionDef) and item.name == '_repair_ic359_november_rates_tx')
+                if isinstance(item, ast.FunctionDef) and item.name == name)
     lines = FLAT.splitlines(keepends=True)
     source = textwrap.dedent(''.join(lines[node.lineno - 1:node.end_lineno]))
     scope = {'logging': SimpleNamespace(info=lambda *a, **k: None)}
     exec(source, scope)
-    return source, scope['_repair_ic359_november_rates_tx']
+    return source, scope[name]
 
 
 class NovemberRepairPlacementTests(unittest.TestCase):
@@ -56,6 +56,22 @@ class NovemberRepairPlacementTests(unittest.TestCase):
         for row in ("(326, '2026-11', '0.50', '0.75')", "(384, '2026-11', '0.50', '0.75')",
                     "(388, '2026-11', '0.75', '1.00')"):
             self.assertIn(row, body)
+
+
+class DecemberRepairPlacementTests(unittest.TestCase):
+    """Правка ноября сняла с декабря перенесённую ставку: декабрь своей не имел (07.12.2026)."""
+
+    def test_runs_right_after_the_november_repair(self):
+        init = SCHEMA[SCHEMA.index('self._repair_ic359_november_rates_tx(cursor)'):]
+        self.assertEqual(init.split('\n', 2)[1].strip(), 'self._repair_ic359_december_rates_tx(cursor)')
+
+    def test_once_and_only_where_december_has_no_rate_of_its_own(self):
+        body, _ = _repair('_repair_ic359_december_rates_tx')
+        self.assertIn("('work_hours_rate_ic359_december',)", body)
+        self.assertIn('WHERE operator_id = %s AND month = %s AND rate IS NULL', body)
+        self.assertIn("(326, '2026-12', '0.50')", body)
+        self.assertIn("(388, '2026-12', '0.75')", body)
+        self.assertNotIn('(384,', body, 'у 384 декабрь записан явно дневной сменой')
 
 
 PORT = os.environ.get('IC359_REPAIR_TEST_PORT')
@@ -94,6 +110,58 @@ def test_november_repair_once_and_only_where_still_wrong():
         repair(None, cur)
         cur.execute("SELECT rate::float FROM work_hours WHERE operator_id = 326 AND month = '2026-11'")
         assert cur.fetchone() == (0.5,)
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+CARRIED = """
+    SELECT COALESCE((SELECT wr.rate FROM work_hours wr
+                     WHERE wr.operator_id = %s AND wr.rate IS NOT NULL AND wr.month <= %s
+                     ORDER BY wr.month DESC LIMIT 1), -1)::float
+"""
+
+
+@pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (IC359_REPAIR_TEST_PORT)')
+def test_both_repairs_keep_december_on_the_chosen_rate():
+    """Прод 07.12: ноябрь — ночная ставка, у декабря строка нормы без ставки (перенос из ноября)."""
+    import psycopg2
+
+    conn = psycopg2.connect(host='127.0.0.1', port=int(PORT), user='postgres', dbname='postgres',
+                            password=os.environ.get('PGPASSWORD'))
+    cur = conn.cursor()
+    try:
+        cur.execute('CREATE SCHEMA t_ic359_dec_' + uuid.uuid4().hex)
+        cur.execute('SET LOCAL search_path TO ' + cur.query.decode().split()[-1])
+        cur.execute('''
+            CREATE TABLE app_one_time_jobs (job_key TEXT PRIMARY KEY, done_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
+            CREATE TABLE work_hours (operator_id integer NOT NULL, month VARCHAR(7) NOT NULL, rate DECIMAL(3,2),
+                                     norm_hours FLOAT NOT NULL DEFAULT 0, UNIQUE (operator_id, month));
+            INSERT INTO work_hours (operator_id, month, rate, norm_hours) VALUES
+                (326, '2026-10', 0.75, 132), (326, '2026-11', 0.50, 126), (326, '2026-12', NULL, 88),
+                (388, '2026-10', 0.75, 132), (388, '2026-11', 0.75, 168), (388, '2026-12', NULL, 132),
+                (384, '2026-11', 0.50, 126), (384, '2026-12', 0.50, 88);
+        ''')
+        _, november = _repair()
+        _, december = _repair('_repair_ic359_december_rates_tx')
+        november(None, cur)
+        december(None, cur)
+        seen = {}
+        for uid in (326, 384, 388):
+            for month in ('2026-11', '2026-12'):
+                cur.execute(CARRIED, (uid, month))
+                seen[(uid, month)] = cur.fetchone()[0]
+        assert seen == {
+            (326, '2026-11'): 0.75, (326, '2026-12'): 0.5,
+            (384, '2026-11'): 0.75, (384, '2026-12'): 0.5,
+            (388, '2026-11'): 1.0, (388, '2026-12'): 0.75,
+        }
+        # Декабрь, поставленный с тех пор руками, правка не трогает; второй старт — тоже.
+        cur.execute("UPDATE work_hours SET rate = 1.00 WHERE operator_id = 326 AND month = '2026-12'")
+        cur.execute("DELETE FROM app_one_time_jobs WHERE job_key = 'work_hours_rate_ic359_december'")
+        december(None, cur)
+        cur.execute("SELECT rate::float FROM work_hours WHERE operator_id = 326 AND month = '2026-12'")
+        assert cur.fetchone() == (1.0,)
     finally:
         conn.rollback()
         conn.close()
