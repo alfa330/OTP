@@ -13,7 +13,9 @@ import {
   reportReasonGroups, reportReasonRows, saveLabel, senderColor, toggleTopic,
   topicLabel, topicsOfAudience, topicsPayload,
   uploadsProblem, wrapupLeft,
-  appendToColumn, initialsOf, isMine, mergeBoard, moveOnBoard, replaceOnBoard, requestBadge, requestTitle,
+  isMine, requestBadge, requestTitle,
+  EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS, activeFilterCount, appendRows, applyRequest, matchesStage,
+  mergeRows, pageCursor, requestListParams, requestPerson, shiftCounts, shortTopic, stageFilters, stageParams,
 } from '../src/components/client_cards/cardRules.js';
 
 /* «Карточка клиента» (задача #335): правила экранов — страницы карточки в iCORE Phone
@@ -545,59 +547,135 @@ test('цвет имени держится на id отправителя, а н
   assert.notEqual(senderColor({ author_user_id: 1 }), senderColor({ author_user_id: 2 }));
 });
 
-// ─── Доска «Запросы» ─────────────────────────────────────────────────────────
+// ─── Список «Запросы» ────────────────────────────────────────────────────────
+// Владелец, 07.12.2026: «Раздел запросы надо переделать в формате строк (сейчас колонки) с
+// запросами и статусами с основной информацией, фильтрацией всей нужной».
 
-const board = () => ([
-  { stage: 'new', label: 'Новое обращение', total: 3, items: [{ id: 3, stage: 'new' }, { id: 2, stage: 'new' }] },
-  { stage: 'in_work', label: 'В работе', total: 1, items: [{ id: 1, stage: 'in_work' }] },
-  { stage: 'resolved', label: 'Решено', total: 0, items: [] },
-]);
+const STAGES = [
+  ['new', 'Новое обращение'], ['in_work', 'В работе'], ['needs_info', 'Требует информацию'],
+  ['developers', 'Передано разработчикам'], ['analysts', 'Передано аналитикам'], ['two_gis', 'Передано в 2ГИС'],
+  ['failed', 'Сделка провалена'], ['resolved', 'Решено'],
+].map(([value, label]) => ({ value, label }));
 
-test('доска: перенесённая карточка встаёт наверх новой колонки, счётчики сходятся', () => {
-  const before = board();
-  const after = moveOnBoard(before, 2, 'resolved');
-  assert.deepEqual(after.map((column) => [column.stage, column.total, column.items.map((item) => item.id)]), [
-    ['new', 2, [3]], ['in_work', 1, [1]], ['resolved', 1, [2]],
+test('строка статусов: «Все», «Открытые» и каждая стадия со счётчиком; старый сервер — без чисел', () => {
+  const counts = { new: 2, in_work: 1, needs_info: 0, developers: 4, analysts: 0, two_gis: 0, failed: 3, resolved: 10 };
+  const strip = stageFilters(STAGES, counts);
+  assert.deepEqual(strip.slice(0, 2), [
+    { value: '', label: 'Все', count: 20, tone: null },
+    { value: 'open', label: 'Открытые', count: 7, tone: null },
   ]);
-  assert.deepEqual(after[2].items[0], { id: 2, stage: 'resolved', stage_label: 'Решено', closed: true });
-  // Исходные колонки не тронуты — откат после отказа сервера берёт их из ответа, а не из памяти.
-  assert.deepEqual(before, board());
-  assert.deepEqual(moveOnBoard(after, 1, 'new')[0].items.map((item) => item.id), [1, 3]);
-  // Той же колонки, неизвестной карточки и неизвестной стадии перенос не меняет.
-  assert.equal(moveOnBoard(before, 3, 'new'), before);
-  assert.equal(moveOnBoard(before, 99, 'resolved'), before);
-  assert.equal(moveOnBoard(before, 3, 'nowhere'), before);
-  assert.deepEqual(moveOnBoard(null, 1, 'new'), []);
+  assert.deepEqual(strip.slice(2).map((item) => [item.value, item.label, item.count, item.tone]), [
+    ['new', 'Новое обращение', 2, 'blue'], ['in_work', 'В работе', 1, null], ['needs_info', 'Требует информацию', 0, 'amber'],
+    ['developers', 'Передано разработчикам', 4, null], ['analysts', 'Передано аналитикам', 0, null],
+    ['two_gis', 'Передано в 2ГИС', 0, null], ['failed', 'Сделка провалена', 3, 'red'], ['resolved', 'Решено', 10, 'green'],
+  ]);
+  // Сервер без списка строками счётчиков не присылает — чисел нет, а не нули.
+  assert.ok(stageFilters(STAGES, null).every((item) => item.count === null));
+  assert.equal(stageFilters(STAGES, { new: '5' })[0].count, 5);
+  assert.deepEqual(stageFilters(null, counts).map((item) => item.value), ['', 'open']);
 });
 
-test('доска: свежий запрос заменяет карточку на месте, догрузка колонки без повторов', () => {
-  const updated = replaceOnBoard(board(), { id: 2, stage: 'new', unread: 0, stage_changed_by_name: 'Анна' });
-  assert.deepEqual(updated[0].items[1], { id: 2, stage: 'new', unread: 0, stage_changed_by_name: 'Анна' });
-  assert.equal(replaceOnBoard(board(), null).length, 3);
-  const more = appendToColumn(board(), 'new', [{ id: 2, stage: 'new' }, { id: 0, stage: 'new' }]);
-  assert.deepEqual(more[0].items.map((item) => item.id), [3, 2, 0]);
-  assert.deepEqual(more[1], board()[1]);
+test('статус и фильтры — параметрами сервера; пустое серверу не уходит', () => {
+  assert.deepEqual(stageParams('open'), { status: 'active' });
+  assert.deepEqual(stageParams('developers'), { stage: 'developers' });
+  assert.deepEqual(stageParams(''), {});
+  assert.deepEqual(requestListParams({ departmentId: 560, stage: 'open', search: 'бонус', sort: 'created' }),
+    { status: 'active', department_id: 560, q: 'бонус', sort: 'created' });
+  assert.deepEqual(requestListParams({
+    stage: 'new',
+    filters: { from: '2026-12-01', to: '2026-12-07', authorId: '30', categoryId: '12', kind: 'client', destinationId: 'none' },
+  }), {
+    stage: 'new', from: '2026-12-01', to: '2026-12-07', author_id: '30', category_id: '12', kind: 'client',
+    destination_id: 'none',
+  });
+  assert.deepEqual(requestListParams(), {});
+  assert.deepEqual(requestListParams({ filters: EMPTY_REQUEST_FILTERS, search: '' }), {});
+  // «Сбросить» — когда выбран хоть один фильтр; период — один фильтр, даже из двух дат.
+  assert.equal(activeFilterCount(EMPTY_REQUEST_FILTERS), 0);
+  assert.equal(activeFilterCount({ from: '2026-12-01', to: '2026-12-01', kind: 'driver' }), 2);
+  assert.equal(activeFilterCount({ to: '2026-12-01' }), 1);
+  assert.equal(activeFilterCount({ authorId: '30', categoryId: '4', destinationId: 'none' }), 3);
+  assert.equal(activeFilterCount(null), 0);
+  assert.deepEqual(KIND_FILTERS.map((item) => item.value), ['', 'driver', 'client', 'none']);
+  assert.deepEqual(REQUEST_SORTS.map((item) => [item.value, item.label]), [
+    ['created', 'Сначала новые'], ['oldest', 'Сначала старые'], ['updated', 'Недавние изменения']]);
 });
 
-test('доска: фоновый опрос не сбрасывает «Показать ещё», а перенесённое уходит из хвоста', () => {
-  // На экране колонка догружена: 4 карточки при первой порции в 2.
-  const screen = [
-    { stage: 'new', label: 'Новое обращение', total: 4, items: [5, 4, 3, 2].map((id) => ({ id, stage: 'new' })) },
-    { stage: 'resolved', label: 'Решено', total: 0, items: [] },
+test('«Показать ещё»: по свежести — со временем последней строки, по номеру — только номер; без повторов', () => {
+  const row = { id: 12, last_message_at: '2026-12-07T10:00:00+05:00' };
+  assert.deepEqual(pageCursor(row, 'updated'), { before_at: row.last_message_at, before_id: 12 });
+  assert.deepEqual(pageCursor(row, undefined), { before_at: row.last_message_at, before_id: 12 });
+  assert.deepEqual(pageCursor(row, 'created'), { before_id: 12 });
+  assert.deepEqual(pageCursor(row, 'oldest'), { before_id: 12 });
+  assert.deepEqual(pageCursor(null, 'created'), {});
+  assert.deepEqual(appendRows([{ id: 3 }, { id: 2 }], [{ id: 2 }, { id: 1 }]).map((item) => item.id), [3, 2, 1]);
+  assert.deepEqual(appendRows(null, [{ id: 1 }]).map((item) => item.id), [1]);
+  assert.deepEqual(appendRows([{ id: 1 }], null).map((item) => item.id), [1]);
+});
+
+test('фоновый опрос не сбрасывает «Показать ещё», а строка, ушедшая из выборки, пропадает', () => {
+  const ids = (list) => list.map((item) => item.id);
+  // Сначала новые: на экране две порции (6…1). Опрос: пришёл №7, №5 перенесли в другой статус.
+  const screen = [6, 5, 4, 3, 2, 1].map((id) => ({ id }));
+  const fresh = [7, 6, 4].map((id) => ({ id }));
+  assert.deepEqual(ids(mergeRows(screen, fresh, { sort: 'created', freshHasMore: true })), [7, 6, 4, 3, 2, 1]);
+  // Свежая порция — весь список: хвоста нет. Не догружали — берём ответ как есть.
+  assert.deepEqual(ids(mergeRows(screen, fresh, { sort: 'created', freshHasMore: false })), [7, 6, 4]);
+  assert.deepEqual(ids(mergeRows([{ id: 6 }], fresh, { sort: 'created', freshHasMore: true })), [7, 6, 4]);
+  assert.equal(mergeRows(null, fresh, { freshHasMore: true }), fresh);
+  assert.deepEqual(mergeRows(screen, null, { freshHasMore: true }), []);
+  // Сначала старые: №3 закрыли — из хвоста уходит только он.
+  assert.deepEqual(ids(mergeRows([1, 2, 3, 4, 5, 6].map((id) => ({ id })), [1, 2, 4].map((id) => ({ id })),
+    { sort: 'oldest', freshHasMore: true })), [1, 2, 4, 5, 6]);
+  // Недавние изменения: по времени переписки, при равном — по номеру.
+  const at = (minute) => `2026-12-07T10:${String(minute).padStart(2, '0')}:00+05:00`;
+  const shown = [
+    { id: 5, last_message_at: at(52) }, { id: 1, last_message_at: at(50) }, { id: 2, last_message_at: at(40) },
+    { id: 3, last_message_at: at(30) }, { id: 4, last_message_at: at(20) },
   ];
-  // Опрос: пришёл новый №6, а №3 тем временем закрыли — он наверху «Решено».
-  const fresh = [
-    { stage: 'new', label: 'Новое обращение', total: 4, items: [6, 5].map((id) => ({ id, stage: 'new' })) },
-    { stage: 'resolved', label: 'Решено', total: 1, items: [{ id: 3, stage: 'resolved' }] },
-  ];
-  const merged = mergeBoard(screen, fresh);
-  assert.deepEqual(merged[0].items.map((item) => item.id), [6, 5, 4, 2]);
-  assert.deepEqual(merged[1].items.map((item) => item.id), [3]);
-  assert.equal(merged[0].total, 4);
-  // Не догружали — колонка ровно как в опросе; доски ещё не было — берём ответ целиком.
-  const plain = mergeBoard(fresh, screen);
-  assert.deepEqual(plain[0].items.map((item) => item.id), [5, 4, 3, 2]);
-  assert.equal(mergeBoard(null, fresh), fresh);
+  // №3 ответили (он наверху), №5 закрыли (из выборки ушёл) — №2 и №4 остаются хвостом.
+  const polled = [{ id: 3, last_message_at: at(55) }, { id: 1, last_message_at: at(50) }];
+  assert.deepEqual(ids(mergeRows(shown, polled, { sort: 'updated', freshHasMore: true })), [3, 1, 2, 4]);
+  const tie = [{ id: 9, last_message_at: at(50) }, { id: 8, last_message_at: at(50) }];
+  assert.deepEqual(ids(mergeRows(tie, [tie[0]], { sort: 'updated', freshHasMore: true })), [9, 8]);
+});
+
+test('перенос и ответ: строка обновляется на месте, не подходящая под статус — уходит, счётчики сходятся', () => {
+  const rows = [{ id: 1, stage: 'new', unread: 1 }, { id: 2, stage: 'in_work' }];
+  assert.deepEqual(applyRequest(rows, { id: 1, stage: 'new', unread: 0 }, 'open'),
+    [{ id: 1, stage: 'new', unread: 0 }, { id: 2, stage: 'in_work' }]);
+  assert.deepEqual(applyRequest(rows, { id: 1, stage: 'resolved' }, 'open').map((item) => item.id), [2]);
+  assert.deepEqual(applyRequest(rows, { id: 1, stage: 'in_work' }, 'new').map((item) => item.id), [2]);
+  assert.deepEqual(applyRequest(rows, { id: 1, stage: 'resolved' }, ''), [
+    { id: 1, stage: 'resolved', unread: 1 }, { id: 2, stage: 'in_work' }]);
+  // Строки нет на экране — список тот же самый.
+  assert.equal(applyRequest(rows, { id: 9, stage: 'new' }, ''), rows);
+  assert.equal(applyRequest(rows, null, ''), rows);
+  assert.equal(applyRequest(null, { id: 1 }, ''), null);
+  assert.equal(matchesStage({ stage: 'failed' }, 'open'), false);
+  assert.equal(matchesStage({ stage: 'two_gis' }, 'open'), true);
+  assert.equal(matchesStage({ stage: 'two_gis' }, 'two_gis'), true);
+  assert.equal(matchesStage({ stage: 'two_gis' }, 'new'), false);
+  assert.equal(matchesStage(null, ''), false);
+  assert.deepEqual(shiftCounts({ new: 1, in_work: 0 }, 'new', 'in_work'), { new: 0, in_work: 1 });
+  assert.deepEqual(shiftCounts({ new: 0 }, 'new', 'resolved'), { new: 0, resolved: 1 });
+  const same = { new: 1 };
+  assert.equal(shiftCounts(same, 'new', 'new'), same);
+  assert.equal(shiftCounts(null, 'new', 'in_work'), null);
+});
+
+test('строка запроса: кто обращался и причина коротко', () => {
+  const phone = '+7 701 234-56-78';
+  assert.deepEqual(requestPerson({ phone_text: phone, account: { kind_label: 'Водитель', tez_id: 81234, full_name: 'Сапаров Ерлан' } }),
+    { title: 'Сапаров Ерлан', sub: `Водитель · ID 81234 · ${phone}` });
+  assert.deepEqual(requestPerson({ phone_text: phone, account: { kind_label: 'Клиент', tez_id: 55 } }),
+    { title: 'ID 55', sub: `Клиент · ${phone}` });
+  assert.deepEqual(requestPerson({ phone_text: phone, account: null }), { title: phone, sub: 'Без аккаунта' });
+  assert.deepEqual(requestPerson({}), { title: '—', sub: 'Без аккаунта' });
+  assert.equal(shortTopic('Запрос → Проблема с заказом → Не может завершить заказ'), 'Проблема с заказом → Не может завершить заказ');
+  assert.equal(shortTopic('Заказы → Отмена заказа'), 'Заказы → Отмена заказа');
+  assert.equal(shortTopic('Выплаты'), 'Выплаты');
+  assert.equal(shortTopic(null), '');
 });
 
 test('запрос: название, бейдж стадии, «не доставлен» и моё сообщение', () => {
@@ -615,23 +693,23 @@ test('запрос: название, бейдж стадии, «не доста
   assert.equal(isMine({ author_user_id: 30, direction: 'out' }, 476), false);
   assert.equal(isMine({ direction: 'in', tg_from_id: 77 }, 30), false);
   assert.equal(isMine({ direction: 'out', author_user_id: 30 }, null), true);
-  assert.equal(initialsOf('Анна  Оператор Иванова'), 'АО');
-  assert.equal(initialsOf(''), '');
 });
 
-test('доска подключена: вкладка «Запросы» — доска, окно запроса — та же переписка, что в телефоне', () => {
+test('вкладка «Запросы» — список строками: окно запроса — та же переписка, что в телефоне; доски нет', () => {
   const view = source('../src/components/client_cards/ClientCardsView.jsx');
-  assert.match(view, /<RequestsBoard key=\{departmentId\}/);
-  assert.doesNotMatch(view, /RequestsPanel/);
+  assert.match(view, /<RequestsList key=\{departmentId\}/);
+  assert.match(view, /categories=\{boot\.categories \|\| \[\]\} destinations=\{boot\.destinations \|\| \[\]\}/);
+  assert.doesNotMatch(view, /RequestsBoard|RequestsPanel/);
   assert.match(view, /canJournal && \{ value: 'journal', label: 'Обращения' \}/);
-  const boardCode = source('../src/components/client_cards/RequestsBoard.jsx');
-  assert.match(boardCode, /import \{ Thread \} from '\.\/RequestsPanel';/);
-  assert.match(boardCode, /api\.setRequestStage\(item\.id, stage\)/);
-  // Тянуть карточки и бросать в колонки можно только тем, кто ведёт доску.
-  assert.match(boardCode, /draggable=\{canMove\}/);
-  assert.match(boardCode, /const dropProps = canMove \?/);
+  const list = source('../src/components/client_cards/RequestsList.jsx');
+  assert.match(list, /import \{ Thread \} from '\.\/RequestsPanel';/);
+  assert.match(list, /api\.setRequestStage\(request\.id, next\)/);
+  // Сводку (счётчики стадий, операторов) список просит всегда — по ней узнаёт новый сервер.
+  assert.match(list, /api\.requests\(\{ \.\.\.params, counts: 1 \}\)/);
+  // Перетаскивания по колонкам больше нет.
+  assert.doesNotMatch(list, /draggable|onDrop|dataTransfer/);
   const api = source('../src/components/client_cards/cardsApi.js');
-  assert.match(api, /board: \(params\) => axios\.get\(url\('\/requests\/board'\)/);
+  assert.doesNotMatch(api, /requests\/board|board:/);
   assert.doesNotMatch(api, /setRequestStatus/);
   // Телефон показывает тот же список с бейджем стадии; номер учётки — чтобы различать «моё».
   assert.match(source('../src/client_card_embed/ClientCardEmbed.jsx'), /userId=\{boot\.user\?\.id\} stages=\{boot\.request_stages \|\| \[\]\}/);
@@ -720,7 +798,7 @@ test('раздел называется «Запросы КЦ»: меню, за�
 
 test('системных выпадашек и полей даты в разделе нет', () => {
   // Правило портала: <select> и input[type=date] рисует ОС — в интерфейсе iOS/macOS это чужая деталь.
-  for (const file of ['ClientCardsView', 'JournalTab', 'ReportTab', 'SettingsTab', 'RequestsPanel', 'RequestsBoard', 'RequestComposer', 'CardDetail']) {
+  for (const file of ['ClientCardsView', 'JournalTab', 'ReportTab', 'SettingsTab', 'RequestsPanel', 'RequestsList', 'RequestComposer', 'CardDetail']) {
     const code = source(`../src/components/client_cards/${file}.jsx`);
     assert.doesNotMatch(code, /<select\b/, file);
     assert.doesNotMatch(code, /type="date"/, file);

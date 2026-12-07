@@ -939,13 +939,52 @@ def get_request(cursor, request_id):
     return _request(row) if row else None
 
 
-def _requests_where(department_ids, *, author_id=None, search=None):
-    """Общее условие списка и доски: отделы, «только свои», поиск. (where, params)."""
+def _requests_where(department_ids, *, author_id=None, search=None, filters=None):
+    """Общее условие списка и счётчиков стадий: отделы, «только свои», фильтры, поиск.
+    (where, params).
+
+    filters — фильтры списка, все необязательны:
+        date_from, date_to   создан в [date_from, date_to) — наивное время Алматы;
+        created_by           кто создал (фильтр «Оператор» у тех, кто видит запросы отдела);
+        kind                 driver | client — вид аккаунта, none — запрос без аккаунта;
+        destination          id группы или rules.DESTINATION_NONE — запрос только в портале;
+        category_nodes       причина и её подтемы любого уровня у карточки запроса.
+    """
     params = {'deps': [int(x) for x in department_ids]}
     where = ["r.department_id = ANY(%(deps)s)"]
     if author_id:
         params['author'] = int(author_id)
         where.append("r.created_by = %(author)s")
+    filters = filters or {}
+    if filters.get('date_from') is not None:
+        params['date_from'] = filters['date_from']
+        where.append("r.created_at >= %(date_from)s")
+    if filters.get('date_to') is not None:
+        params['date_to'] = filters['date_to']
+        where.append("r.created_at < %(date_to)s")
+    if filters.get('created_by'):
+        params['created_by'] = int(filters['created_by'])
+        where.append("r.created_by = %(created_by)s")
+    kind = filters.get('kind')
+    if kind == rules.KIND_NONE:
+        where.append("r.account_id IS NULL")
+    elif kind in rules.KINDS:
+        params['kind'] = kind
+        where.append("""EXISTS (SELECT 1 FROM client_card_accounts ka
+                                 WHERE ka.id = r.account_id AND ka.kind = %(kind)s)""")
+    destination = filters.get('destination')
+    if destination == rules.DESTINATION_NONE:
+        where.append("r.destination_id IS NULL")
+    elif destination:
+        params['destination'] = int(destination)
+        where.append("r.destination_id = %(destination)s")
+    if filters.get('category_nodes') is not None:
+        # Причина — у карточки звонка, из которой создан запрос: любая из её причин, как в
+        # журнале обращений (в самом запросе — снимок первой причины строкой).
+        params['nodes'] = [int(x) for x in filters['category_nodes']]
+        where.append("""EXISTS (SELECT 1 FROM client_card_topics rt
+                                 WHERE rt.card_id = r.card_id
+                                   AND COALESCE(rt.subcategory_id, rt.category_id) = ANY(%(nodes)s))""")
     text = str(search or '').strip()
     if text:
         digits = ''.join(ch for ch in text if ch.isdigit())
@@ -970,14 +1009,25 @@ def _requests_where(department_ids, *, author_id=None, search=None):
     return where, params
 
 
-def list_requests(cursor, department_ids, *, author_id=None, status=None, stage=None, search=None, before=None,
-                  limit=40):
-    """Запросы отделов; author_id — только свои (оператор). Порядок — по свежести переписки.
+_REQUEST_ORDER = {
+    rules.REQUEST_SORT_UPDATED: "r.last_message_at DESC, r.id DESC",
+    # Номер запроса растёт вместе со временем создания: порядок по нему — порядок поступления.
+    rules.REQUEST_SORT_CREATED: "r.id DESC",
+    rules.REQUEST_SORT_OLDEST: "r.id ASC",
+}
 
-    status: 'active' — открытые стадии, 'resolved' — «Решено»; stage — одна колонка доски
-    (её «Показать ещё»). before — (last_message_at, id) последней строки прошлой порции.
+
+def list_requests(cursor, department_ids, *, author_id=None, status=None, stage=None, search=None, before=None,
+                  limit=40, filters=None, sort=rules.REQUEST_SORT_UPDATED):
+    """Запросы отделов; author_id — только свои (оператор).
+
+    status: 'active' — открытые стадии, 'resolved' — «Решено»; stage — одна стадия. filters —
+    фильтры списка (_requests_where). sort — порядок (rules.REQUEST_SORTS), по умолчанию по
+    свежести переписки. before — (last_message_at, id) последней строки прошлой порции; при
+    порядке по номеру нужен только id.
     """
-    where, params = _requests_where(department_ids, author_id=author_id, search=search)
+    sort = sort if sort in _REQUEST_ORDER else rules.REQUEST_SORT_UPDATED
+    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters)
     params['limit'] = int(limit) + 1
     params['closed'] = list(rules.REQUEST_STAGES_CLOSED)
     if status == 'active':
@@ -989,45 +1039,46 @@ def list_requests(cursor, department_ids, *, author_id=None, status=None, stage=
         params['stage'] = stage
         where.append("r.stage = %(stage)s")
     if before:
-        params['before_at'], params['before_id'] = before
-        where.append("(r.last_message_at, r.id) < (%(before_at)s, %(before_id)s)")
+        params['before_id'] = int(before[1])
+        if sort == rules.REQUEST_SORT_UPDATED:
+            params['before_at'] = before[0]
+            where.append("(r.last_message_at, r.id) < (%(before_at)s, %(before_id)s)")
+        elif sort == rules.REQUEST_SORT_CREATED:
+            where.append("r.id < %(before_id)s")
+        else:
+            where.append("r.id > %(before_id)s")
     cursor.execute("SELECT " + _REQUEST_SELECT + " FROM client_card_requests r WHERE " + ' AND '.join(where)
-                   + " ORDER BY r.last_message_at DESC, r.id DESC LIMIT %(limit)s", params)
+                   + " ORDER BY " + _REQUEST_ORDER[sort] + " LIMIT %(limit)s", params)
     rows = [_request(row) for row in cursor.fetchall()]
     has_more = len(rows) > int(limit)
     return rows[:int(limit)], has_more
 
 
-def board(cursor, department_ids, *, author_id=None, search=None, limit=rules.BOARD_COLUMN_LIMIT):
-    """Доска «Запросы»: {стадия: {'total': n, 'items': [первые limit по свежести]}}.
-
-    Колонка — отдельным проходом по индексу (отдел, стадия, свежесть): в «Решено» за год
-    накопятся тысячи строк, а на экран нужны первые полсотни каждой стадии и счётчик.
-    """
-    where, params = _requests_where(department_ids, author_id=author_id, search=search)
-    condition = ' AND '.join(where)
-    params['stages'] = list(rules.REQUEST_STAGES)
-    params['limit'] = int(limit)
-    result = {stage: {'total': 0, 'items': []} for stage in rules.REQUEST_STAGES}
-    cursor.execute("SELECT r.stage, COUNT(*) FROM client_card_requests r WHERE " + condition
+def request_counts(cursor, department_ids, *, author_id=None, search=None, filters=None):
+    """Сколько запросов в каждой стадии при тех же отделах, фильтрах и поиске, что у списка,
+    кроме самой стадии: {стадия: n}. Это строка статусов над списком — то, что раньше
+    показывали счётчики колонок доски."""
+    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters)
+    cursor.execute("SELECT r.stage, COUNT(*) FROM client_card_requests r WHERE " + ' AND '.join(where)
                    + " GROUP BY r.stage", params)
+    counts = {stage: 0 for stage in rules.REQUEST_STAGES}
     for stage, total in cursor.fetchall():
-        if stage in result:
-            result[stage]['total'] = int(total)
-    cursor.execute("SELECT " + _REQUEST_SELECT + """
-          FROM unnest(%(stages)s::text[]) AS s(stage)
-          CROSS JOIN LATERAL (
-              SELECT r.* FROM client_card_requests r
-               WHERE r.stage = s.stage AND """ + condition + """
-               ORDER BY r.last_message_at DESC, r.id DESC
-               LIMIT %(limit)s) r
-         ORDER BY r.last_message_at DESC, r.id DESC
-    """, params)
-    for row in cursor.fetchall():
-        item = _request(row)
-        if item['stage'] in result:
-            result[item['stage']]['items'].append(item)
-    return result
+        if stage in counts:
+            counts[stage] = int(total)
+    return counts
+
+
+def request_authors(cursor, department_ids):
+    """Кто создавал запросы отделов — варианты фильтра «Оператор»: [{id, name}] по имени.
+    Имя — из последнего запроса человека: его могли переименовать."""
+    cursor.execute("""
+        SELECT r.created_by, (ARRAY_AGG(r.created_by_name ORDER BY r.id DESC))[1]
+          FROM client_card_requests r
+         WHERE r.department_id = ANY(%s) AND r.created_by IS NOT NULL
+         GROUP BY r.created_by
+    """, ([int(x) for x in department_ids],))
+    authors = [{'id': int(user_id), 'name': name or 'Сотрудник %s' % user_id} for user_id, name in cursor.fetchall()]
+    return sorted(authors, key=lambda item: (item['name'].lower(), item['id']))
 
 
 def set_request_stage(cursor, request_id, stage, *, by, by_name, now):

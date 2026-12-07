@@ -1,7 +1,7 @@
 /* Раздел «Запросы КЦ» (задача #335; до 07.12.2026 назывался «Карточка клиента» — владелец:
- * «Раздел надо переименовать в Запросы КЦ»): запросы в другие отделы, журнал обращений,
- * отчёт по причинам и настройки карточки звонка. Сама карточка звонка в iCORE Phone
- * по-прежнему «Карточка клиента».
+ * «Раздел надо переименовать в Запросы КЦ»): запросы в другие отделы — список строками со
+ * статусами и фильтрами (RequestsList), журнал обращений, отчёт по причинам и настройки
+ * карточки звонка. Сама карточка звонка в iCORE Phone по-прежнему «Карточка клиента».
  *
  * Саму карточку оператор заполняет в iCORE Phone (страница client_card.html) — здесь то,
  * что вокруг неё: оператор видит свои запросы и ответы по ним и свои обращения,
@@ -20,7 +20,7 @@ import CustomSelect from '../ui/CustomSelect';
 import { APPLE_FONT, IosSegmented, iosCard } from '../ui/ios';
 import JournalTab from './JournalTab';
 import ReportTab from './ReportTab';
-import RequestsBoard from './RequestsBoard';
+import RequestsList from './RequestsList';
 import SettingsTab from './SettingsTab';
 import { createCardsApi } from './cardsApi';
 import { errorText } from './cardRules';
@@ -118,7 +118,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     };
 
     // Раздел занимает всю ширину экрана (владелец, 13.11.2026: «сжатым… лучше на всю ширину»):
-    // потолка ширины нет, широкий экран разбирают сами вкладки — колонками.
+    // потолка ширины нет, широкий экран разбирают сами вкладки — колонками строк.
     const shell = (children) => (
         <div className="relative min-h-screen w-full bg-gray-50 px-3 py-4 sm:px-5 sm:py-6 md:min-h-0"
              style={{ fontFamily: APPLE_FONT }}>
@@ -157,11 +157,12 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
             </div>
 
             {active === 'requests' && (
-                <RequestsBoard key={departmentId} api={api} toast={toast} departmentId={departmentId}
-                               canMove={Boolean(boot.can_move)} userId={boot.user_id} stages={boot.request_stages || []}
-                               focusRequestId={focus} onFocusHandled={clearFocus}
-                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
-                                   ? { ...prev, unread_requests: count } : prev))} />
+                <RequestsList key={departmentId} api={api} toast={toast} departmentId={departmentId}
+                              canMove={Boolean(boot.can_move)} userId={boot.user_id} stages={boot.request_stages || []}
+                              categories={boot.categories || []} destinations={boot.destinations || []}
+                              focusRequestId={focus} onFocusHandled={clearFocus}
+                              onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
+                                  ? { ...prev, unread_requests: count } : prev))} />
             )}
             {active === 'journal' && (
                 <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast}

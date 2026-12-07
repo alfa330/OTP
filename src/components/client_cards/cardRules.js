@@ -504,61 +504,162 @@ export const isMine = (message, userId) => {
     return message?.direction === 'out';
 };
 
-/** Перенос карточки на доске до ответа сервера: из своей колонки — наверх новой (сервер
- *  ставит перенесённый запрос первым: он самый свежий). Колонки — [{stage, label, total,
- *  items}]; возвращает новые колонки, исходные не трогает. Карточки нет или она уже там —
- *  колонки как были. */
-export const moveOnBoard = (columns, requestId, stage) => {
-    const list = Array.isArray(columns) ? columns : [];
-    const from = list.find((column) => column.items.some((item) => item.id === requestId));
-    const to = list.find((column) => column.stage === stage);
-    if (!from || !to || from.stage === stage) return list;
-    const card = from.items.find((item) => item.id === requestId);
-    const moved = { ...card, stage, stage_label: to.label, closed: CLOSED_STAGES.includes(stage) };
-    return list.map((column) => {
-        if (column.stage === from.stage) {
-            return { ...column, total: Math.max(0, column.total - 1), items: column.items.filter((item) => item.id !== requestId) };
-        }
-        if (column.stage === stage) return { ...column, total: column.total + 1, items: [moved, ...column.items] };
-        return column;
-    });
+// ─── Список «Запросы» ────────────────────────────────────────────────────────
+
+/* Вкладка «Запросы» раздела — список строками вместо доски (владелец, 07.12.2026: «Раздел
+   запросы надо переделать в формате строк (сейчас колонки) с запросами и статусами с основной
+   информацией, фильтрацией всей нужной»). Над списком — строка статусов: «Все», «Открытые» и
+   каждая стадия со своим числом — то, что раньше показывали заголовки колонок доски. */
+export const STAGE_ALL = '';
+export const STAGE_OPEN = 'open';
+
+/** Строка статусов: [{value, label, count, tone}]. counts нет (сервер, который ещё не умеет
+ *  список строками) — без чисел: count = null. */
+export const stageFilters = (stages, counts = null) => {
+    const list = Array.isArray(stages) ? stages : [];
+    const known = Boolean(counts) && typeof counts === 'object';
+    const countOf = (stage) => (known ? Number(counts[stage]) || 0 : null);
+    const sum = (items) => (known ? items.reduce((total, item) => total + countOf(item.value), 0) : null);
+    return [
+        { value: STAGE_ALL, label: 'Все', count: sum(list), tone: null },
+        { value: STAGE_OPEN, label: 'Открытые', count: sum(list.filter((item) => !CLOSED_STAGES.includes(item.value))), tone: null },
+        ...list.map((item) => ({ value: item.value, label: item.label, count: countOf(item.value), tone: STAGE_TONES[item.value] || null })),
+    ];
 };
 
-/** Запрос на доске заменить свежим (после переноса или ответа), не трогая остальное. */
-export const replaceOnBoard = (columns, request) => {
-    if (!request) return columns;
-    return (columns || []).map((column) => ({
-        ...column,
-        items: column.items.map((item) => (item.id === request.id ? { ...item, ...request } : item)),
-    }));
+/** Выбранный статус — параметрами сервера: «Открытые» — status=active, стадия — stage. */
+export const stageParams = (value) => {
+    if (value === STAGE_OPEN) return { status: 'active' };
+    if (value) return { stage: value };
+    return {};
 };
 
-/** «Показать ещё» колонки: добавить следующую порцию без повторов (карточку мог уже
- *  принести фоновый опрос). */
-export const appendToColumn = (columns, stage, items) => (columns || []).map((column) => {
-    if (column.stage !== stage) return column;
-    const seen = new Set(column.items.map((item) => item.id));
-    return { ...column, items: [...column.items, ...(items || []).filter((item) => !seen.has(item.id))] };
+/** Подходит ли запрос под выбранный статус. Перенесённый в другую стадию уходит из списка
+ *  этой стадии сразу, как письмо из папки, — список всегда равен своему фильтру. */
+export const matchesStage = (request, value) => {
+    if (!request) return false;
+    if (value === STAGE_OPEN) return !CLOSED_STAGES.includes(request.stage);
+    if (value) return request.stage === value;
+    return true;
+};
+
+/** Перенос в счётчиках статусов до ответа сервера: минус в старой стадии, плюс в новой. */
+export const shiftCounts = (counts, from, to) => {
+    if (!counts || !from || !to || from === to) return counts;
+    return { ...counts, [from]: Math.max(0, (Number(counts[from]) || 0) - 1), [to]: (Number(counts[to]) || 0) + 1 };
+};
+
+/* Порядок строк (client_cards/rules.py: REQUEST_SORTS). По умолчанию — сначала новые: строка
+   не прыгает от каждого ответа и переноса, а новый запрос встаёт наверх. */
+export const REQUEST_SORT_CREATED = 'created';
+export const REQUEST_SORT_OLDEST = 'oldest';
+export const REQUEST_SORT_UPDATED = 'updated';
+export const REQUEST_SORTS = [
+    { value: REQUEST_SORT_CREATED, label: 'Сначала новые' },
+    { value: REQUEST_SORT_OLDEST, label: 'Сначала старые' },
+    { value: REQUEST_SORT_UPDATED, label: 'Недавние изменения' },
+];
+
+/* Фильтры списка. kind — вид аккаунта обратившегося, destinationId — Telegram-группа
+   (DESTINATION_NONE — запрос только в портале), from/to — день создания включительно. */
+export const DESTINATION_NONE = 'none';
+export const EMPTY_REQUEST_FILTERS = Object.freeze({
+    from: '', to: '', authorId: '', categoryId: '', kind: '', destinationId: '',
 });
+export const KIND_FILTERS = [
+    { value: '', label: 'Все аккаунты' },
+    { value: 'driver', label: 'Водители' },
+    { value: 'client', label: 'Клиенты' },
+    { value: 'none', label: 'Без аккаунта' },
+];
 
-/** Свежая доска из фонового опроса поверх той, что на экране. Опрос приносит первые
- *  карточки каждой колонки; догруженное «Показать ещё» не должно от этого пропадать — его
- *  хвост остаётся под свежими карточками. Карточка, которую тем временем перенесли в другую
- *  колонку, там и встала наверх (перенос делает её самой свежей) — из хвоста она уходит. */
-export const mergeBoard = (current, fresh) => {
-    if (!Array.isArray(current) || !current.length || !Array.isArray(fresh)) return fresh;
-    const freshIds = new Set(fresh.flatMap((column) => column.items.map((item) => item.id)));
-    return fresh.map((column) => {
-        const old = current.find((item) => item.stage === column.stage);
-        if (!old || old.items.length <= column.items.length) return column;
-        const tail = old.items.filter((item) => !freshIds.has(item.id));
-        return tail.length ? { ...column, items: [...column.items, ...tail] } : column;
-    });
+/** Параметры запроса списка: только заданное, пустое серверу не уходит. */
+export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, search = '', sort = '', filters = null } = {}) => {
+    const params = { ...stageParams(stage) };
+    if (departmentId) params.department_id = departmentId;
+    if (search) params.q = search;
+    if (sort) params.sort = sort;
+    const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
+    if (picked.from) params.from = picked.from;
+    if (picked.to) params.to = picked.to;
+    if (picked.authorId) params.author_id = picked.authorId;
+    if (picked.categoryId) params.category_id = picked.categoryId;
+    if (picked.kind) params.kind = picked.kind;
+    if (picked.destinationId) params.destination_id = picked.destinationId;
+    return params;
 };
 
-/** «Анна Оператор» → «АО»: кружок того, кто последним перенёс запрос. */
-export const initialsOf = (name) => String(name || '').split(/\s+/).filter(Boolean).slice(0, 2)
-    .map((word) => word[0]).join('').toUpperCase();
+/** Сколько фильтров выбрано (статус, поиск и порядок — не в счёт): есть ли что сбрасывать. */
+export const activeFilterCount = (filters) => {
+    const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
+    return [picked.from || picked.to, picked.authorId, picked.categoryId, picked.kind, picked.destinationId]
+        .filter(Boolean).length;
+};
+
+/** «Показать ещё»: порция после последней строки. При порядке по свежести переписки серверу
+ *  нужно и её время, при порядке по номеру — только номер. */
+export const pageCursor = (row, sort) => {
+    if (!row) return {};
+    if (sort === REQUEST_SORT_CREATED || sort === REQUEST_SORT_OLDEST) return { before_id: row.id };
+    return { before_at: row.last_message_at, before_id: row.id };
+};
+
+/** Меньше нуля — a стоит в списке выше b. */
+const compareRows = (a, b, sort) => {
+    if (sort === REQUEST_SORT_OLDEST) return a.id - b.id;
+    if (sort === REQUEST_SORT_CREATED) return b.id - a.id;
+    const at = (Date.parse(b.last_message_at || '') || 0) - (Date.parse(a.last_message_at || '') || 0);
+    return at || b.id - a.id;
+};
+
+/** Свежая первая порция фонового опроса поверх того, что на экране. Догруженное «Показать
+ *  ещё» не пропадает: строки ниже последней строки свежей порции остаются хвостом. Строка
+ *  выше неё, которой в свежей порции нет, из выборки ушла (перенесли в другую стадию) — с
+ *  экрана тоже. freshHasMore=false — свежая порция и есть весь список. */
+export const mergeRows = (current, fresh, { sort = REQUEST_SORT_UPDATED, freshHasMore = false } = {}) => {
+    const next = Array.isArray(fresh) ? fresh : [];
+    if (!Array.isArray(current) || !current.length || !freshHasMore || !next.length) return next;
+    const last = next[next.length - 1];
+    const seen = new Set(next.map((row) => row.id));
+    const tail = current.filter((row) => !seen.has(row.id) && compareRows(last, row, sort) < 0);
+    return tail.length ? [...next, ...tail] : next;
+};
+
+/** Следующая порция «Показать ещё» под строками без повторов (строку мог уже принести опрос). */
+export const appendRows = (current, more) => {
+    const list = Array.isArray(current) ? current : [];
+    const seen = new Set(list.map((row) => row.id));
+    return [...list, ...(more || []).filter((row) => !seen.has(row.id))];
+};
+
+/** Запрос поменялся (перенос, ответ, «прочитано»): свежие поля поверх строки. Под выбранный
+ *  статус больше не подходит — строка уходит. Строки нет на экране — список как был. */
+export const applyRequest = (rows, request, stage = STAGE_ALL) => {
+    if (!request || !Array.isArray(rows) || !rows.some((row) => row.id === request.id)) return rows;
+    if (!matchesStage(request, stage)) return rows.filter((row) => row.id !== request.id);
+    return rows.map((row) => (row.id === request.id ? { ...row, ...request } : row));
+};
+
+/** Кто обращался — для строки списка: имя (или ID аккаунта), под ним — «Водитель · ID … ·
+ *  номер». Аккаунта нет — номер и «Без аккаунта». */
+export const requestPerson = (request) => {
+    const account = request?.account;
+    if (account) {
+        return {
+            title: account.full_name || `ID ${account.tez_id}`,
+            sub: [account.kind_label, account.full_name ? `ID ${account.tez_id}` : '', request.phone_text]
+                .filter(Boolean).join(' · '),
+        };
+    }
+    return { title: request?.phone_text || '—', sub: 'Без аккаунта' };
+};
+
+/** Причина в строке: путь «Запрос → Проблема с заказом → Не может завершить заказ» длинный, а
+ *  самое точное — в конце; в строке — два последних уровня, целиком — в подсказке. */
+export const shortTopic = (title) => {
+    const parts = String(title || '').split(PATH_SEPARATOR).map((part) => part.trim()).filter(Boolean);
+    return parts.slice(-2).join(PATH_SEPARATOR);
+};
 
 /** Цитата сообщения, на которое ответили: ищем в уже загруженной нити. */
 export const quoteOf = (message, messages) => {

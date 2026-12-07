@@ -52,9 +52,8 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         cardRecord: (cardId) => axios.get(url(`/cards/${cardId}/record`), config()),
         cardBundle: (cardId) => axios.get(url(`/cards/${cardId}`), config({ params: { bundle: 1 } })),
         history: (params) => axios.get(url('/history'), config({ params })),
-        // Запросы в другие отделы — доска «Запросы»
+        // Запросы в другие отделы — вкладка «Запросы» (список строками) и список в телефоне
         requests: (params) => axios.get(url('/requests'), config({ params })),
-        board: (params) => axios.get(url('/requests/board'), config({ params })),
         request: (id) => axios.get(url(`/requests/${id}`), config()),
         createRequest: (fields, files) => axios.post(url('/requests'), form(fields, files), config()),
         replyRequest: (id, fields, files) => axios.post(url(`/requests/${id}/reply`), form(fields, files), config()),

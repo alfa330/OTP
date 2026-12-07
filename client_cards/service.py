@@ -737,33 +737,50 @@ class ClientCardsService:
         return departments, only_own
 
     def list_requests(self, ctx, *, department_id=None, mine=False, status=None, stage=None, search=None,
-                      before=None):
-        """Запросы раздела: тем, кто ведёт доску отдела, — все запросы отдела, остальным — свои."""
-        departments, only_own = self._request_scope(ctx, department_id)
-        if not departments:
-            return [], False, {}
-        with self._cursor() as cursor:
-            rows, has_more = queries.list_requests(
-                cursor, departments, author_id=ctx['user_id'] if (mine or only_own) else None, status=status,
-                stage=stage, search=search, before=before, limit=REQUESTS_PAGE)
-            names = queries.account_names(cursor, [row['account_id'] for row in rows])
-        return rows, has_more, names
+                      before=None, filters=None, sort=None):
+        """Запросы раздела: тем, кто ведёт доску отдела, — все запросы отдела, остальным — свои.
+        (строки, есть ли ещё, аккаунты строк)."""
+        page = self.requests_page(ctx, department_id=department_id, mine=mine, status=status, stage=stage,
+                                  search=search, before=before, filters=filters, sort=sort)
+        return page['rows'], page['has_more'], page['names']
 
-    def board(self, ctx, *, department_id=None, search=None):
-        """Доска «Запросы» отдела: колонки стадий с первыми карточками и счётчиками.
+    def requests_page(self, ctx, *, department_id=None, mine=False, status=None, stage=None, search=None,
+                      before=None, filters=None, sort=None, summary=False):
+        """Порция списка «Запросы» с фильтрами (владелец, 07.12.2026: «в формате строк… с
+        фильтрацией всей нужной»).
 
-        Возвращает (колонки {стадия: {'total', 'items'}}, аккаунты карточек, можно ли
-        переносить). Оператор видит на доске только свои запросы и не переносит их.
+        filters — фильтры списка (queries._requests_where); category_id в них — причина любого
+        уровня: в список попадают и запросы по её подтемам. «Оператор» (created_by) — только у
+        тех, кто видит запросы отдела: оператору и так видны лишь свои.
+
+        summary — заодно то, что нужно строке статусов и фильтрам: counts — сколько запросов
+        в каждой стадии при тех же фильтрах и поиске, authors — кто создавал запросы отдела.
+        Всё одним соединением с базой.
         """
         departments, only_own = self._request_scope(ctx, department_id)
+        result = {'rows': [], 'has_more': False, 'names': {}}
+        if summary:
+            result.update(counts={stage: 0 for stage in rules.REQUEST_STAGES}, authors=[])
         if not departments:
-            return {stage: {'total': 0, 'items': []} for stage in rules.REQUEST_STAGES}, {}, False
+            return result
+        own = ctx['user_id'] if (mine or only_own) else None
+        filters = dict(filters or {})
+        if own:
+            filters.pop('created_by', None)
+        category_id = filters.pop('category_id', None)
         with self._cursor() as cursor:
-            columns = queries.board(cursor, departments, author_id=ctx['user_id'] if only_own else None,
-                                    search=search)
-            names = queries.account_names(
-                cursor, [item['account_id'] for column in columns.values() for item in column['items']])
-        return columns, names, all(access.works_board(ctx, dep) for dep in departments)
+            if category_id:
+                filters['category_nodes'] = queries.category_subtree_ids(cursor, category_id)
+            rows, has_more = queries.list_requests(
+                cursor, departments, author_id=own, status=status, stage=stage, search=search, before=before,
+                limit=REQUESTS_PAGE, filters=filters, sort=sort or rules.REQUEST_SORT_UPDATED)
+            result.update(rows=rows, has_more=has_more,
+                          names=queries.account_names(cursor, [row['account_id'] for row in rows]))
+            if summary:
+                result['counts'] = queries.request_counts(cursor, departments, author_id=own, search=search,
+                                                          filters=filters)
+                result['authors'] = [] if own else queries.request_authors(cursor, departments)
+        return result
 
     def reply(self, ctx, request_id, *, body, uploads=None, reply_to=None):
         """Пишут в открытую нить запроса.

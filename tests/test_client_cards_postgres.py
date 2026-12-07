@@ -15,6 +15,7 @@ import contextlib
 import os
 import uuid
 from datetime import datetime, timedelta
+from urllib.parse import quote
 
 import pytest
 
@@ -1211,21 +1212,27 @@ def test_board_moves_and_who_hears_about_them(world):
         w.svc.set_request_stage(boarder, first, 'bogus')
     assert failure.value.code == 'REQUEST_BAD_STAGE'
 
-    # Доска: ведущему и главе — все запросы отдела по колонкам.
-    columns, _names, can_move = w.svc.board(boarder)
-    assert can_move is True
-    assert {stage: [item['id'] for item in column['items']] for stage, column in columns.items() if column['items']} \
-        == {rules.STAGE_NEW: [second], rules.STAGE_NEEDS_INFO: [first]}
-    assert columns[rules.STAGE_NEW]['total'] == 1 and columns[rules.STAGE_RESOLVED]['total'] == 0
-    assert w.svc.board(head)[0][rules.STAGE_NEW]['total'] == 1
-    # Оператору — только свои и без переноса.
-    own, _names, own_move = w.svc.board(anna)
-    assert own_move is False
-    assert own[rules.STAGE_NEEDS_INFO]['total'] == 1 and own[rules.STAGE_NEW]['total'] == 0
-    # Поиск — по тем же правилам, что у списка.
-    found = w.svc.board(boarder, search='бонусы')[0]
-    assert found[rules.STAGE_NEW]['total'] == 1 and found[rules.STAGE_NEEDS_INFO]['total'] == 0
-    # Колонка дальше листается списком; «открытые» — все незакрытые стадии.
+    # Список: ведущему и главе — все запросы отдела, над списком — счётчики стадий (раньше —
+    # счётчики колонок доски) и операторы для фильтра.
+    page = w.svc.requests_page(boarder, summary=True)
+    assert [row['id'] for row in page['rows']] == [first, second]
+    assert {stage: n for stage, n in page['counts'].items() if n} == {rules.STAGE_NEW: 1, rules.STAGE_NEEDS_INFO: 1}
+    assert page['authors'] == [{'id': ANNA, 'name': 'Анна Оператор'}, {'id': BORIS, 'name': 'Борис Оператор'}]
+    assert w.svc.requests_page(head, summary=True)['counts'][rules.STAGE_NEW] == 1
+    # Оператору — только свои; выбирать оператора ему не из кого.
+    own = w.svc.requests_page(anna, summary=True)
+    assert [row['id'] for row in own['rows']] == [first] and own['authors'] == []
+    assert own['counts'][rules.STAGE_NEEDS_INFO] == 1 and own['counts'][rules.STAGE_NEW] == 0
+    # Без сводки её и нет: список оператора в телефоне её не просит.
+    assert 'counts' not in w.svc.requests_page(anna)
+    # Поиск — и в строках, и в счётчиках.
+    found = w.svc.requests_page(boarder, search='бонусы', summary=True)
+    assert [row['id'] for row in found['rows']] == [second]
+    assert found['counts'][rules.STAGE_NEW] == 1 and found['counts'][rules.STAGE_NEEDS_INFO] == 0
+    # Счётчики не зависят от выбранной стадии: строка статусов показывает все сразу.
+    staged = w.svc.requests_page(boarder, stage=rules.STAGE_NEW, summary=True)
+    assert [row['id'] for row in staged['rows']] == [second] and staged['counts'] == page['counts']
+    # «Открытые» — все незакрытые стадии.
     assert [row['id'] for row in w.svc.list_requests(boarder, stage=rules.STAGE_NEW)[0]] == [second]
     w.svc.set_request_stage(boarder, second, rules.STAGE_FAILED)
     assert [row['id'] for row in w.svc.list_requests(boarder, status='active')[0]] == [first]
@@ -1242,7 +1249,9 @@ def test_board_moves_and_who_hears_about_them(world):
     assert failure.value.status == 403
 
 
-def test_board_column_shows_the_freshest_first_and_counts_all(world, monkeypatch):
+def test_requests_list_orders_and_pages(world, monkeypatch):
+    """Порядок строк списка и порции «Показать ещё» при каждом порядке: сначала новые, сначала
+    старые, недавние изменения. Счётчики стадий — по всем строкам, а не по порции."""
     w = world
     anna, boarder = w.ctx(ANNA), w.ctx(BOARDER)
     card_id = _ready_card(w, anna)
@@ -1250,24 +1259,106 @@ def test_board_column_shows_the_freshest_first_and_counts_all(world, monkeypatch
     for index in range(5):
         w.clock.tick(minutes=1)
         ids.append(_request(w, anna, card_id, destination_id=None, body='Запрос %d' % index)[0]['request']['id'])
-    with w.db._get_cursor() as cursor:
-        columns = queries.board(cursor, [TEZ], limit=2)
-    assert columns[rules.STAGE_NEW]['total'] == 5
-    assert [item['id'] for item in columns[rules.STAGE_NEW]['items']] == ids[:-3:-1]
-    # Перенесённый встаёт наверх новой колонки, даже самый старый.
+    monkeypatch.setattr(service_module, 'REQUESTS_PAGE', 2)
+    # Перенос делает самый старый запрос самым свежим по переписке, но по номеру он на месте.
     w.clock.tick(minutes=1)
-    w.svc.set_request_stage(boarder, ids[0], rules.STAGE_RESOLVED)
-    w.clock.tick(minutes=1)
-    w.svc.set_request_stage(boarder, ids[1], rules.STAGE_RESOLVED)
+    w.svc.set_request_stage(boarder, ids[0], rules.STAGE_IN_WORK)
+
+    def walk(sort, **kwargs):
+        seen, before = [], None
+        while True:
+            rows, more, _names = w.svc.list_requests(boarder, sort=sort, before=before, **kwargs)
+            assert len(rows) <= 2
+            seen += [row['id'] for row in rows]
+            if not more:
+                return seen
+            before = (rows[-1]['last_message_at'], rows[-1]['id'])
+
+    assert walk(rules.REQUEST_SORT_CREATED) == ids[::-1]
+    assert walk(rules.REQUEST_SORT_OLDEST) == ids
+    assert walk(rules.REQUEST_SORT_UPDATED) == [ids[0]] + ids[:0:-1]
+    # Без порядка — по свежести переписки, как раньше: так листает список оператор в телефоне.
+    assert walk(None) == walk(rules.REQUEST_SORT_UPDATED)
+    # Порции и со стадией: «Новое обращение» — четыре, перенесённого там нет.
+    assert walk(rules.REQUEST_SORT_CREATED, stage=rules.STAGE_NEW) == ids[:0:-1]
+    assert walk(rules.REQUEST_SORT_OLDEST, status='active') == ids
     with w.db._get_cursor() as cursor:
-        columns = queries.board(cursor, [TEZ], limit=2)
-    assert [item['id'] for item in columns[rules.STAGE_RESOLVED]['items']] == [ids[1], ids[0]]
-    assert columns[rules.STAGE_NEW]['total'] == 3
-    # «Показать ещё» колонки: следующая порция после последней показанной карточки.
-    last = columns[rules.STAGE_NEW]['items'][-1]
-    rows, _more, _names = w.svc.list_requests(boarder, stage=rules.STAGE_NEW,
-                                              before=(last['last_message_at'], last['id']))
-    assert [row['id'] for row in rows] == [ids[2]]
+        rows, _more = queries.list_requests(cursor, [TEZ], sort='bogus', limit=10)
+    assert [row['id'] for row in rows] == [ids[0]] + ids[:0:-1]
+    counts = w.svc.requests_page(boarder, sort=rules.REQUEST_SORT_CREATED, summary=True)['counts']
+    assert (counts[rules.STAGE_NEW], counts[rules.STAGE_IN_WORK], sum(counts.values())) == (4, 1, 5)
+
+
+def test_requests_list_filters(world):
+    """Фильтры списка «Запросы» (владелец, 07.12.2026: «…с фильтрацией всей нужной»): период,
+    оператор, водитель или клиент, группа, причина любого уровня — и в строках, и в счётчиках
+    стадий над списком; фильтры складываются."""
+    w = world
+    anna, boris, boarder = w.ctx(ANNA), w.ctx(BORIS), w.ctx(BOARDER)
+    with w.db._get_cursor() as cursor:
+        charges = queries.create_category(cursor, TEZ, title='Списания', parent_id=None, by=HEAD, now=w.clock(),
+                                          audience=rules.KIND_CLIENT)
+    # 12.11 Анна: водитель, «Заказы → Не приходят заказы», в группу «Финансы».
+    driver_request = _request(w, anna, _ready_card(w, anna, key='f1'))[0]['request']['id']
+    # 13.11 ровно в полночь Борис: клиент, «Списания», только в портале — граница периода.
+    w.clock.tick(hours=14)
+    card_id = w.svc.open_call(boris, phone=OTHER_PHONE, direction='in', call_key='f2')['card']['id']
+    w.svc.call_event(boris, card_id, 'answered')
+    w.svc.attach_link(boris, card_id, 'https://admin.tezapp.org/admin/clients/4321')
+    w.svc.save_card(boris, card_id, {'topics': [{'category_id': charges, 'subcategory_id': None}]})
+    client_request = _request(w, boris, card_id, destination_id=None,
+                              body='Двойное списание за поездку')[0]['request']['id']
+    # 14.11 Анна: «Аккаунта нет», «Заказы → Отмена заказа», только в портале; ведущий взял в работу.
+    w.clock.tick(days=1, hours=10)
+    card_id = w.svc.open_call(anna, phone='77019990011', direction='in', call_key='f3')['card']['id']
+    w.svc.call_event(anna, card_id, 'answered')
+    w.svc.mark_no_account(anna, card_id)
+    w.svc.save_card(anna, card_id, {'topics': [{'category_id': w.orders, 'subcategory_id': w.cancel}]})
+    lost_request = _request(w, anna, card_id, destination_id=None, body='Заказ отменился сам')[0]['request']['id']
+    w.svc.set_request_stage(boarder, lost_request, rules.STAGE_IN_WORK)
+
+    def listed(ctx=boarder, **filters):
+        page = w.svc.requests_page(ctx, filters=filters, sort=rules.REQUEST_SORT_OLDEST, summary=True)
+        return [row['id'] for row in page['rows']], {stage: n for stage, n in page['counts'].items() if n}
+
+    assert listed() == ([driver_request, client_request, lost_request], {rules.STAGE_NEW: 2, rules.STAGE_IN_WORK: 1})
+    # Период — по времени создания: [начало, конец); одна граница — период открыт с другой стороны.
+    day = lambda number: datetime(2026, 11, number)  # noqa: E731
+    assert listed(date_from=day(13), date_to=day(14)) == ([client_request], {rules.STAGE_NEW: 1})
+    assert listed(date_from=day(13))[0] == [client_request, lost_request]
+    assert listed(date_to=day(13))[0] == [driver_request]
+    # Оператор.
+    assert listed(created_by=ANNA) == ([driver_request, lost_request], {rules.STAGE_NEW: 1, rules.STAGE_IN_WORK: 1})
+    assert listed(created_by=BORIS)[0] == [client_request]
+    # Водитель, клиент, без аккаунта.
+    assert listed(kind=rules.KIND_DRIVER)[0] == [driver_request]
+    assert listed(kind=rules.KIND_CLIENT)[0] == [client_request]
+    assert listed(kind=rules.KIND_NONE) == ([lost_request], {rules.STAGE_IN_WORK: 1})
+    # Группа: «Финансы» и «только в портале».
+    assert listed(destination=w.finance)[0] == [driver_request]
+    assert listed(destination=rules.DESTINATION_NONE)[0] == [client_request, lost_request]
+    assert listed(destination=w.no_chat) == ([], {})
+    # Причина любого уровня: «Заказы» — вместе с подтемами, подтема — только она.
+    assert listed(category_id=w.orders)[0] == [driver_request, lost_request]
+    assert listed(category_id=w.cancel) == ([lost_request], {rules.STAGE_IN_WORK: 1})
+    assert listed(category_id=charges)[0] == [client_request]
+    assert listed(category_id=999999) == ([], {})
+    # Фильтры складываются, поиск — поверх них.
+    assert listed(created_by=ANNA, category_id=w.orders, date_from=day(13))[0] == [lost_request]
+    assert w.svc.requests_page(boarder, filters={'kind': rules.KIND_DRIVER}, search='списание')['rows'] == []
+    # Оператору видны только свои: чужое имя в фильтре их не подменяет.
+    assert listed(anna, created_by=BORIS)[0] == [driver_request, lost_request]
+    assert listed(boris) == ([client_request], {rules.STAGE_NEW: 1})
+    # Кто создавал запросы — варианты фильтра «Оператор», по имени; фильтры на них не влияют.
+    assert w.svc.requests_page(boarder, filters={'created_by': BORIS}, summary=True)['authors'] == [
+        {'id': ANNA, 'name': 'Анна Оператор'}, {'id': BORIS, 'name': 'Борис Оператор'}]
+    # Запрос другого отдела — ни в операторах, ни в строках, ни в счётчиках Тез КЦ.
+    with w.db._get_cursor() as cursor:
+        queries.create_request(cursor, department_id=OP, card_id=None, destination=None, body='Чужой отдел',
+                               account_id=None, phone=None, topic_title=None, by=OUTSIDER,
+                               by_name='Чужой Оператор', now=w.clock())
+        assert [item['id'] for item in queries.request_authors(cursor, [TEZ])] == [ANNA, BORIS]
+    assert listed() == ([driver_request, client_request, lost_request], {rules.STAGE_NEW: 2, rules.STAGE_IN_WORK: 1})
 
 
 # ─── Алерты ──────────────────────────────────────────────────────────────────
@@ -2156,14 +2247,21 @@ def test_api_requests_flow(api):
     assert api.post('/requests/%d/retry' % request['id'])[1]['delivery_error'] is None
 
 
-def test_api_board(api):
-    """Доска «Запросы»: колонки в порядке Битрикса; ведущему доску — все запросы и перенос,
-    оператору — свои; раздел у ведущего доску — одна вкладка."""
+def test_api_requests_list(api):
+    """Вкладка «Запросы» — список строками (владелец, 07.12.2026: «переделать в формате строк
+    (сейчас колонки)… с фильтрацией всей нужной»): ведущему доску — все запросы отдела и перенос,
+    оператору — свои; ?counts=1 — счётчики стадий и операторы для фильтра; фильтры, порядок и
+    порции — из адреса; раздел у ведущего — одна вкладка; доски больше нет."""
     w = api.w
     card_id = _ready_card(w, w.ctx(ANNA), key='bd1')
     status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Не может выйти на линию'})
     assert status == 201 and created['request']['delivery_status'] == 'none' and w.outbox.messages == []
     request_id = created['request']['id']
+    w.clock.tick(minutes=1)
+    status, created = api.post('/requests', json={'card_id': card_id, 'destination_id': w.finance,
+                                                  'body': 'Проверьте выплату за 10.11'})
+    assert status == 201
+    second_id = created['request']['id']
 
     status, screen = api.get('', user=BOARDER)
     assert status == 200 and screen['department_id'] == TEZ and screen['user_id'] == BOARDER
@@ -2174,29 +2272,70 @@ def test_api_board(api):
     assert api.get('/report', user=BOARDER)[0] == 403
     assert api.get('/journal', user=BOARDER)[1]['items'] == []
 
-    status, board = api.get('/requests/board', user=BOARDER)
-    assert status == 200 and board['can_move'] is True
-    assert [column['stage'] for column in board['columns']] == list(rules.REQUEST_STAGES)
-    new = board['columns'][0]
-    assert (new['label'], new['total'], [item['id'] for item in new['items']]) == ('Новое обращение', 1, [request_id])
-    assert new['items'][0]['account']['tez_id'] == 12345 and new['items'][0]['created_by_name'] == 'Анна Оператор'
-    # Оператору — свои запросы без переноса; чужому оператору отдела — пусто.
-    status, own = api.get('/requests/board')
-    assert own['can_move'] is False and own['columns'][0]['total'] == 1
-    assert api.get('/requests/board', user=BORIS)[1]['columns'][0]['total'] == 0
+    def ids(query='', user=BOARDER):
+        status, body = api.get('/requests' + query, user=user)
+        assert status == 200, body
+        return [item['id'] for item in body['items']]
+
+    status, listing = api.get('/requests?counts=1&sort=created', user=BOARDER)
+    assert status == 200 and [item['id'] for item in listing['items']] == [second_id, request_id]
+    assert listing['counts'] == {stage: 2 if stage == 'new' else 0 for stage in rules.REQUEST_STAGES}
+    assert listing['authors'] == [{'id': ANNA, 'name': 'Анна Оператор'}]
+    row = listing['items'][1]
+    assert (row['stage'], row['stage_label'], row['created_by_name']) == ('new', 'Новое обращение', 'Анна Оператор')
+    assert row['account']['tez_id'] == 12345 and row['topic_title'] == 'Заказы → Не приходят заказы'
+    # Без ?counts=1 сводки нет — так отвечает и сервер до списка строками: по ней экран узнаёт новый.
+    plain = api.get('/requests', user=BOARDER)[1]
+    assert 'counts' not in plain and 'authors' not in plain
+    # Оператору — свои запросы, выбирать оператора не из кого; чужому оператору отдела — пусто.
+    own = api.get('/requests?counts=1')[1]
+    assert [item['id'] for item in own['items']] == [second_id, request_id] and own['authors'] == []
+    assert ids('?author_id=%d' % BORIS, user=ANNA) == [second_id, request_id]
+    boris = api.get('/requests?counts=1', user=BORIS)[1]
+    assert boris['items'] == [] and sum(boris['counts'].values()) == 0
+
+    # Переписка без группы: ведущий доску пишет оператору — у того «непрочитано», а запрос
+    # становится свежим по переписке, но не по номеру.
+    w.clock.tick(minutes=1)
+    status, replied = api.post('/requests/%d/reply' % request_id, json={'body': 'Какая версия приложения?'},
+                               user=BOARDER)
+    assert status == 200 and replied['messages'][-1]['direction'] == 'in' and replied['messages'][-1]['pending'] is False
+    assert api.get('/requests')[1]['unread_requests'] == 1
+    assert ids() == [request_id, second_id] == ids('?sort=updated') == ids('?sort=bogus')
+    assert ids('?sort=created') == [second_id, request_id]
+    assert ids('?sort=oldest') == [request_id, second_id]
+    # Порции: после последней показанной строки при каждом порядке.
+    assert ids('?sort=created&before_id=%d' % second_id) == [request_id]
+    assert ids('?sort=oldest&before_id=%d' % request_id) == [second_id]
+    top = api.get('/requests', user=BOARDER)[1]['items'][0]
+    assert ids('?before_id=%d&before_at=%s' % (top['id'], quote(top['last_message_at']))) == [second_id]
+    # Без времени при порядке по свежести порцию не угадать — первая порция, а не пустота.
+    assert ids('?before_id=%d' % top['id']) == [request_id, second_id]
+
+    # Фильтры из адреса.
+    assert ids('?from=2026-11-12&to=2026-11-12') == [request_id, second_id]
+    assert ids('?from=2026-11-12') == [request_id, second_id]
+    assert ids('?from=2026-11-13') == [] and ids('?to=2026-11-11') == []
+    assert ids('?from=2026-11-12&to=2026-11-11') == [request_id, second_id]
+    assert ids('?author_id=%d' % ANNA) == [request_id, second_id] and ids('?author_id=%d' % BORIS) == []
+    assert ids('?kind=driver') == [request_id, second_id] and ids('?kind=client') == []
+    assert ids('?kind=none') == []
+    assert ids('?destination_id=none') == [request_id] and ids('?destination_id=%d' % w.finance) == [second_id]
+    assert ids('?category_id=%d' % w.orders) == [request_id, second_id] and ids('?category_id=%d' % w.money) == []
+    status, counted = api.get('/requests?counts=1&destination_id=none', user=BOARDER)
+    assert counted['counts']['new'] == 1 and counted['authors'] == [{'id': ANNA, 'name': 'Анна Оператор'}]
+    # Непонятное значение — фильтра нет, а не ошибка.
+    assert ids('?kind=bogus&destination_id=x&author_id=abc&category_id=&from=вчера') == [request_id, second_id]
 
     status, moved = api.post('/requests/%d/stage' % request_id, json={'stage': 'developers'}, user=BOARDER)
     assert status == 200 and moved['request']['stage_label'] == 'Передано разработчикам'
     assert moved['request']['stage_changed_by_name'] == 'Ведущий Доски'
-    columns = {column['stage']: column for column in api.get('/requests/board', user=HEAD)[1]['columns']}
-    assert columns['new']['total'] == 0 and columns['developers']['items'][0]['id'] == request_id
-    # Колонка дальше листается списком со стадией.
-    assert [item['id'] for item in api.get('/requests?stage=developers', user=BOARDER)[1]['items']] == [request_id]
-    # Переписка без группы: ведущий доску пишет оператору — у того «непрочитано».
-    status, replied = api.post('/requests/%d/reply' % request_id, json={'body': 'Какая версия приложения?'},
-                               user=BOARDER)
-    assert status == 200 and replied['messages'][-1]['direction'] == 'in' and replied['messages'][-1]['pending'] is False
-    assert api.get('/requests/board')[1]['unread_requests'] == 1
+    status, staged = api.get('/requests?counts=1&stage=developers', user=HEAD)
+    assert [item['id'] for item in staged['items']] == [request_id]
+    assert (staged['counts']['new'], staged['counts']['developers']) == (1, 1)
+    assert ids('?status=active') == [request_id, second_id] and ids('?stage=new') == [second_id]
+    # Доски больше нет: её заменил список.
+    assert api.get('/requests/board', user=BOARDER)[0] == 404
 
 
 def test_api_management(api):

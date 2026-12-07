@@ -26,9 +26,9 @@ Blueprint собирается фабрикой и получает зависи
     GET    /cards/<id>                       карточка целиком (история, журнал)
     GET    /history                          обращения человека / отдела с поиском
 
-Запросы в другие отделы (доска «Запросы»):
-    GET    /requests                         список: оператору — свои, ведущим доску — все
-    GET    /requests/board                   доска: колонки стадий, первые карточки и счётчики
+Запросы в другие отделы (вкладка «Запросы» — список строками со стадиями):
+    GET    /requests                         список: оператору — свои, ведущим доску — все;
+                                             фильтры, порядок, ?counts=1 — счётчики стадий
     POST   /requests                         создать из карточки (multipart: текст и файлы)
     GET    /requests/<id>                    запрос с перепиской
     POST   /requests/<id>/reply              написать в нить (multipart)
@@ -519,38 +519,55 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 ctx, card_id=_int(form.get('card_id')), destination_id=_int(form.get('destination_id')),
                 body=form.get('body'), uploads=_uploads())
             return jsonify(_request_detail(detail, error)), 201
-        before = None
-        before_at, before_id = request.args.get('before_at'), _int(request.args.get('before_id'))
-        if before_at and before_id:
-            try:
-                before = (datetime.fromisoformat(before_at).replace(tzinfo=None), before_id)
-            except ValueError:
-                before = None
-        rows, has_more, names = service.list_requests(
+        sort = request.args.get('sort')
+        sort = sort if sort in rules.REQUEST_SORTS else rules.REQUEST_SORT_UPDATED
+        page = service.requests_page(
             ctx, department_id=_int(request.args.get('department_id')),
             mine=request.args.get('mine') in ('1', 'true'), status=request.args.get('status') or None,
-            stage=request.args.get('stage') or None, search=request.args.get('q'), before=before)
+            stage=request.args.get('stage') or None, search=request.args.get('q'),
+            before=_list_cursor(sort), filters=_list_filters(), sort=sort,
+            summary=request.args.get('counts') in ('1', 'true'))
         admin_url = service.admin_url()
         with db._get_cursor() as cursor:
             unread = queries.unread_total(cursor, ctx['user_id'])
-        return jsonify({'items': [public_request(row, names, admin_url) for row in rows],
-                        'has_more': has_more, 'unread_requests': unread})
+        payload = {'items': [public_request(row, page['names'], admin_url) for row in page['rows']],
+                   'has_more': page['has_more'], 'unread_requests': unread}
+        if 'counts' in page:
+            # По сводке экран узнаёт сервер со списком строками: старый сервер её не присылает,
+            # и экран тогда не показывает фильтров, которых тот не понимает.
+            payload['counts'] = page['counts']
+            payload['authors'] = page['authors']
+        return jsonify(payload)
 
-    @cards_route('/requests/board')
-    def client_cards_requests_board(ctx):
-        """Доска «Запросы»: колонки в порядке стадий, в каждой — первые карточки и счётчик.
-        Колонку дальше листают списком: /requests?stage=…&before_at=…&before_id=…"""
-        department_id = _section_department(ctx, request.args.get('department_id'))
-        columns, names, can_move = service.board(ctx, department_id=department_id, search=request.args.get('q'))
-        admin_url = service.admin_url()
-        with db._get_cursor() as cursor:
-            unread = queries.unread_total(cursor, ctx['user_id'])
-        return jsonify({
-            'columns': [{'stage': stage, 'label': rules.stage_label(stage), 'total': columns[stage]['total'],
-                         'items': [public_request(row, names, admin_url) for row in columns[stage]['items']]}
-                        for stage in rules.REQUEST_STAGES],
-            'can_move': can_move, 'unread_requests': unread,
-        })
+    def _list_cursor(sort):
+        """Последняя строка прошлой порции: (last_message_at, id) при порядке по свежести,
+        (None, id) — при порядке по номеру. Нет или не разобралась — первая порция."""
+        before_id = _int(request.args.get('before_id'))
+        if not before_id:
+            return None
+        if sort != rules.REQUEST_SORT_UPDATED:
+            return None, before_id
+        try:
+            return datetime.fromisoformat(request.args.get('before_at') or '').replace(tzinfo=None), before_id
+        except ValueError:
+            return None
+
+    def _list_filters():
+        """Фильтры списка «Запросы» из адреса. Неизвестное значение — фильтра нет."""
+        date_from, date_to = _day(request.args.get('from')), _day(request.args.get('to'))
+        if date_from and date_to and date_to < date_from:
+            date_from, date_to = date_to, date_from
+        kind = request.args.get('kind')
+        destination = request.args.get('destination_id')
+        return {
+            'date_from': datetime.combine(date_from, datetime.min.time()) if date_from else None,
+            'date_to': datetime.combine(date_to, datetime.min.time()) + timedelta(days=1) if date_to else None,
+            'created_by': _int(request.args.get('author_id')),
+            'kind': kind if kind in rules.KINDS + (rules.KIND_NONE,) else None,
+            'destination': (rules.DESTINATION_NONE if destination == rules.DESTINATION_NONE
+                            else _int(destination)),
+            'category_id': _int(request.args.get('category_id')),
+        }
 
     def _request_detail(detail, delivery_error=None):
         admin_url = service.admin_url()
