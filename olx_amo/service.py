@@ -90,6 +90,44 @@ SLA_MS = 60 * 1000
 # минуты, посмотреть журнал и только потом отпустить.
 HORIZON = timedelta(hours=float(os.getenv('OLX_MESSAGE_HORIZON_HOURS') or 6))
 
+# Насколько назад робот догоняет новые чаты, которые он пропустил, пока стоял.
+#
+# Горизонт выше — предохранитель ПЕРВОГО запуска, а не правило на каждый день. На
+# проде его так и оставили в 15 минутах, и любой новый чат, который робот не
+# успел прочитать за 15 минут, разбирался «как история»: закладка вставала на
+# первое сообщение, в журнал и к партнёру (Syntony) оно не попадало, а в OLX чат
+# висел непрочитанным. 25.11.2026 прод переезжал в Yandex Cloud, робот стоял с
+# 09:40 до 13:11 — так пропали три отклика с телефоном.
+#
+# Поэтому у кабинета, который робот уже ведёт, новый чат разбирается целиком, если
+# он моложе этого окна, — сколько бы робот ни простоял (выкладка, обрыв связи,
+# блокировка лимитом). Историю это не поднимает: окно не уходит раньше момента,
+# когда робот начал вести кабинет (`new_thread_edge`), а чаты, которые он уже
+# видел, идут по своей закладке.
+CATCH_UP = timedelta(days=float(os.getenv('OLX_CATCH_UP_DAYS') or 7))
+
+
+def new_thread_edge(tracked_since, now=None):
+    """Начиная с какого момента брать сообщения чата, которого робот ещё не видел.
+
+    `tracked_since` — когда робот впервые увидел чат этого кабинета
+    (`queries.tracked_since`). Три случая:
+
+    * кабинет ещё не вели (None) — первый запуск: только горизонт, история
+      кабинета остаётся человеку;
+    * кабинет ведут давно — окно догона `CATCH_UP`: всё, что появилось за время
+      простоя, разбирается;
+    * кабинет ведут недавно — окно не уходит раньше начала ведения (минус
+      горизонт, как на первом опросе): догон не превращается в подъём истории.
+
+    Широкий горизонт окно не сужает: из двух границ берётся более ранняя.
+    """
+    now = now or queries.now_almaty()
+    edge = now - HORIZON
+    if tracked_since is None:
+        return edge
+    return min(edge, max(now - CATCH_UP, tracked_since - HORIZON))
+
 
 # Автоответ и сделки в amoCRM выключены решением владельца 19.11.2026: обращения OLX ведёт
 # Syntony — она заводит заявку на каждый чат из событий для партнёров (partner_events) и
@@ -485,10 +523,14 @@ def poll_cabinet(db, cabinet, amo_client=None):
 
     with db._get_cursor() as cursor:
         run_id = queries.start_poll_run(cursor, cabinet.code)
+        since = queries.tracked_since(cursor, cabinet.code)
 
     handled = 0
     truncated = False
     try:
+        # С какого момента брать сообщения чатов, которых робот ещё не видел: после
+        # простоя — всё пропущенное, на первом опросе кабинета — только горизонт.
+        edge = new_thread_edge(since)
         for page in range(MAX_THREAD_PAGES):
             threads, _, _ = client.threads(offset=page * THREADS_PAGE_SIZE,
                                            limit=THREADS_PAGE_SIZE)
@@ -501,7 +543,7 @@ def poll_cabinet(db, cabinet, amo_client=None):
             # на `fresh`: страница, где всё непрочитанное уже разобрано, ещё не
             # значит, что дальше пусто, а сортировка выдачи OLX не документирована.
             unread = [t for t in threads if int(t.get('unread_count') or 0) > 0]
-            fresh = _candidates(db, cabinet, threads)
+            fresh = _candidates(db, cabinet, threads, new_edge=edge)
             for index, thread in enumerate(fresh):
                 if handled >= MAX_THREADS_PER_CYCLE:
                     # Молчаливого усечения быть не должно: «разобрали всё» и
@@ -515,7 +557,7 @@ def poll_cabinet(db, cabinet, amo_client=None):
                         cabinet.code, handled, len(fresh) - index)
                     truncated = True
                     break
-                _poll_thread(db, writers, cabinet, thread, result)
+                _poll_thread(db, writers, cabinet, thread, result, new_edge=edge)
                 handled += 1
             if truncated:
                 break
@@ -556,7 +598,7 @@ def poll_cabinet(db, cabinet, amo_client=None):
     return result
 
 
-def _poll_thread(db, writers, cabinet, thread, result):
+def _poll_thread(db, writers, cabinet, thread, result, new_edge=None):
     """Разобрать новое в одном чате.
 
     Транзакций здесь несколько, и все короткие: между ними идут походы в OLX и
@@ -564,6 +606,9 @@ def _poll_thread(db, writers, cabinet, thread, result):
     `_handle_message`). Согласованность обеспечивает не длинная транзакция, а
     порядок: сначала записывается результат обращения, и только потом двигается
     закладка чата.
+
+    `new_edge` — край для чата без закладки (`new_thread_edge`); не передан —
+    прежний горизонт.
     """
     thread_id = str(thread.get('id'))
     try:
@@ -587,7 +632,7 @@ def _poll_thread(db, writers, cabinet, thread, result):
             queries.clear_awaiting_human(cursor, cabinet.code, thread_id)
 
     fresh = _after_bookmark(messages, state.get('last_message_id'),
-                            seen_until=state.get('last_message_at'))
+                            seen_until=state.get('last_message_at'), new_edge=new_edge)
     incoming = [m for m in fresh if message_is_incoming(m)]
     result.messages_seen += len(incoming)
 
@@ -633,7 +678,7 @@ def _poll_thread(db, writers, cabinet, thread, result):
                   cabinet.code, thread_id, exc)
 
 
-def _candidates(db, cabinet, threads):
+def _candidates(db, cabinet, threads, new_edge=None):
     """Чаты, которые стоит прочитать на этом круге.
 
     Непрочитанного мало для отбора, и это выяснилось на проде 02.09.2026: чат,
@@ -647,8 +692,10 @@ def _candidates(db, cabinet, threads):
     * чат нам ЗНАКОМ, и число сообщений в нём выросло — значит появилось новое,
       даже если счётчик непрочитанного уже погашен человеком;
     * чат СОВСЕМ новый и создан только что — его мог открыть человек в те
-      секунды, что прошли до нашего опроса. Окно берём равным горизонту: всё,
-      что старше, робот и так не стал бы разбирать.
+      секунды, что прошли до нашего опроса. Окно — `new_edge` (то же, с какого
+      момента робот разбирает сообщения нового чата, см. `new_thread_edge`): после
+      простоя робот догоняет и прочитанные человеком новые чаты. Не передан —
+      горизонт: всё, что старше, робот и так не стал бы разбирать.
 
     Обратная сторона — отсев. Чат, отсечённый горизонтом, робот намеренно НЕ
     помечает прочитанным (он оставляет его человеку), поэтому тот висит
@@ -672,7 +719,7 @@ def _candidates(db, cabinet, threads):
                                               [t.get('id') for t in threads]) or [])
         }
 
-    edge = queries.now_almaty() - HORIZON
+    edge = new_edge if new_edge is not None else queries.now_almaty() - HORIZON
     picked = []
     for thread in threads:
         tid = str(thread.get('id'))
@@ -699,7 +746,7 @@ def _thread_created(thread):
     return message_time({'created_at': (thread or {}).get('created_at')})
 
 
-def _after_bookmark(messages, bookmark, seen_until=None, now=None):
+def _after_bookmark(messages, bookmark, seen_until=None, now=None, new_edge=None):
     """Сообщения, которые ещё не разбирали.
 
     Три правила, и каждое закрывает свой способ ошибиться.
@@ -718,7 +765,9 @@ def _after_bookmark(messages, bookmark, seen_until=None, now=None):
        без ограничения он разобрал бы всю историю. На первом же запуске по
        девяти кабинетам это сотни сделок задним числом, и дедупликация тут не
        поможет — она работает в границах суток, а история лежит по разным дням.
-       Поэтому у нового чата берутся только сообщения не старше `HORIZON`.
+       Поэтому у нового чата берутся только сообщения новее `new_edge`
+       (`new_thread_edge`: у кабинета, который робот уже ведёт, — всё
+       пропущенное за время простоя), а без него — не старше `HORIZON`.
     """
     ordered = sorted(messages or [], key=_order_key)
 
@@ -729,6 +778,8 @@ def _after_bookmark(messages, bookmark, seen_until=None, now=None):
 
     # Закладки по id нет или она не нашлась — отсекаем по времени.
     edge = seen_until
+    if edge is None:
+        edge = new_edge
     if edge is None:
         edge = (now or queries.now_almaty()) - HORIZON
     return [m for m in ordered

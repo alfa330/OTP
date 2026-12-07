@@ -463,6 +463,20 @@ def threads_state(cursor, cabinet_code, thread_ids):
     return _all(cursor)
 
 
+def tracked_since(cursor, cabinet_code):
+    """С какого момента робот ведёт кабинет: когда он впервые увидел в нём чат.
+
+    None — ни одного чата кабинета робот ещё не видел (первый запуск, новый
+    кабинет). Тогда историю кабинета поднимать нельзя, работает только горизонт —
+    см. `service.new_thread_edge`.
+    """
+    cursor.execute(
+        "SELECT MIN(first_seen_at) FROM olx_threads WHERE cabinet_code = %(cabinet_code)s",
+        {'cabinet_code': cabinet_code},
+    )
+    return _scalar(cursor)
+
+
 def upsert_thread(cursor, cabinet_code, thread_id, **fields):
     """Завести или обновить закладку по чату.
 
