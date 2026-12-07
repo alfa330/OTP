@@ -391,8 +391,9 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
             ({ data } = await api.post('/join', { wish: pendingWishRef.current, signature }));
         } catch (error) {
             toast?.(errorText(error, 'Не удалось отправить письмо'), 'error');
-            // Срок вышел, пока писали, — экран перечитываем: он покажет «приём закрыт».
-            if (error?.response?.data?.code === 'SANTA_REGISTRATION_CLOSED') {
+            // Срок вышел, пока писали (или, при вступлении после срока, коллеги разобрали
+            // последние имена), — экран перечитываем: он покажет «приём закрыт».
+            if (['SANTA_REGISTRATION_CLOSED', 'SANTA_LATE_NO_PAIR'].includes(error?.response?.data?.code)) {
                 setAgreement(null);
                 reload().then(applyFresh);
             }
@@ -536,6 +537,10 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
     const canvasUnder = phase === 'letter' || (phase === 'sending' && !letterHidden) || phase === 'result';
     const blocked = blockedText(screen.draw?.reason);
     const deadline = screen.schedule?.wish_deadline || null;
+    /* Срок приёма в письме и условиях — пока он идёт. Вступающему после срока
+       (вступление открыл супер-админ, 07.12.2026) прошедшая дата «принимаются до…»
+       противоречила бы тому, что он видит письмо. */
+    const joinDeadline = screen.phase === 'registration' ? deadline : null;
     const drawFrom = screen.schedule?.draw_from || null;
     const giftDay = screen.schedule?.gift_day || null;
     // Сумма подарка (03.12.2026) — её вписывают со сроками; у старых сроков её может не быть.
@@ -561,10 +566,10 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                                   text="Пожелание увидят тот, кто вытянет ваше имя, и руководитель группы, который ведёт игру. Кто ваш Санта — тайна до самого праздника." />
                     </span>
                 </CardTitle>
-                {(deadline || giftLimit) && (
+                {(joinDeadline || giftLimit) && (
                     <p className="santa-muted mt-1.5 text-[13px]">
-                        {deadline && <>Письма принимаются до {formatDay(deadline)} включительно</>}
-                        {deadline && giftLimit && ' · '}
+                        {joinDeadline && <>Письма принимаются до {formatDay(joinDeadline)} включительно</>}
+                        {joinDeadline && giftLimit && ' · '}
                         {giftLimit && <span className="santa-limit">сумма подарка {limitText}</span>}
                     </p>
                 )}
@@ -634,9 +639,11 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
         <SantaCard seed={47} className="mx-auto mt-12 w-full max-w-[600px] px-5 pb-6 text-center sm:px-8 santa-rise">
             <CardTitle center icon={CalendarClock} className="text-[19px]">Приём писем закрыт</CardTitle>
             <p className="santa-muted mx-auto mt-1.5 max-w-[440px] text-[13.5px]">
-                {deadline
-                    ? `Письма принимались до ${formatDay(deadline)}. В игре этого года вы не участвуете — в следующий раз обязательно!`
-                    : 'В игре этого года вы не участвуете.'}
+                {screen.late_join === 'no_one_left'
+                    ? 'Вступление вам открыли, но коллеги уже вытянули все имена — пары для вас не осталось. В игре этого года вы не участвуете — в следующий раз обязательно!'
+                    : deadline
+                        ? `Письма принимались до ${formatDay(deadline)}. В игре этого года вы не участвуете — в следующий раз обязательно!`
+                        : 'В игре этого года вы не участвуете.'}
             </p>
         </SantaCard>
     );
@@ -779,7 +786,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
             )}
 
             <SantaAgreement open={agreement !== null} mode={agreement === 'view' ? 'view' : 'sign'}
-                            giftDay={giftDay} giftLimit={giftLimit} deadline={phase === 'letter' ? deadline : null}
+                            giftDay={giftDay} giftLimit={giftLimit} deadline={phase === 'letter' ? joinDeadline : null}
                             acceptedAt={screen.agreement?.accepted_at || null}
                             savedSignature={screen.agreement?.signature || null}
                             busy={busy} onAccept={acceptAgreement}

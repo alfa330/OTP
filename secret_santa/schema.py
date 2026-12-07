@@ -37,6 +37,13 @@
   UNIQUE подопечного — одно имя не задать двоим. Порядок задания (set_at) —
   старшинство: если состав изменился и все пары разом уже не сложатся,
   уступает поздняя (rules.effective_presets).
+
+* **Вступление после срока — по строке на человека в сезоне**
+  (secret_santa_late_joins, владелец 07.12.2026: «у девочки не получилось во
+  время присоединиться… сделай суперадминам возможность таким сотрудникам
+  открывать доступ»): супер-админ открыл — человек может подписать условия и
+  написать пожелание и после срока своего отдела. Строка привязана к отделу:
+  перевели человека — разрешение старого отдела в новом не действует.
 """
 
 _NOW = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')"
@@ -118,6 +125,17 @@ _STATEMENTS = [
         PRIMARY KEY (season, department_id, giver_id),
         CONSTRAINT secret_santa_presets_one_santa UNIQUE (season, department_id, receiver_id),
         CONSTRAINT secret_santa_presets_not_self CHECK (giver_id <> receiver_id)
+    )
+    """ % _NOW,
+
+    """
+    CREATE TABLE IF NOT EXISTS secret_santa_late_joins (
+        season         SMALLINT NOT NULL,
+        user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        department_id  INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+        opened_by      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        opened_at      TIMESTAMP NOT NULL DEFAULT %s,
+        PRIMARY KEY (season, user_id)
     )
     """ % _NOW,
 
@@ -242,6 +260,6 @@ def schema_is_ready(cursor):
     так что есть она — есть и остальные. Имя без схемы — по search_path: в
     бою это public, а тест на настоящем Postgres живёт в своей схеме.
     """
-    cursor.execute("SELECT to_regclass('secret_santa_presets') IS NOT NULL")
+    cursor.execute("SELECT to_regclass('secret_santa_late_joins') IS NOT NULL")
     row = cursor.fetchone()
     return bool(row and row[0])

@@ -1,5 +1,5 @@
-"""«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки, учёт
-и пары, заданные главой СЗоВ.
+"""«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки, учёт,
+пары, заданные главой СЗоВ, и вступление после срока, открытое супер-админом.
 
 Каждая функция работает одним курсором, который ей дают ручки (routes.py).
 Ошибки для человека — SantaError: ручка ловит её СНАРУЖИ `with
@@ -101,6 +101,46 @@ def _availability(members, pairs, giver_id, presets=()):
     return None if allowed else 'no_one_left'
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Вступление после срока (владелец 07.12.2026: «у девочки не получилось во время
+# присоединиться… сделать так, чтобы она смогла сейчас присоединиться, поставить
+# подпись и написать желание; так же сделай суперадминам возможность таким
+# сотрудникам открывать доступ участвовать в игре»)
+# ─────────────────────────────────────────────────────────────────────────────
+
+LATE_OPEN = 'open'              # супер-админ открыл — можно вступить
+LATE_NO_PAIR = 'no_one_left'    # открыто, но жеребьёвка без него уже сложилась
+
+_LATE_NO_PAIR_TEXT = ('Все коллеги уже вытянули имена — пары для нового участника не осталось, '
+                      'вступить в игру этого года уже нельзя')
+
+
+def _room_for(cursor, season, department_id, user_id):
+    """Есть ли user_id место в идущей жеребьёвке отдела (rules.room_for_newcomer)."""
+    members = queries.load_members(cursor, season, department_id)
+    if user_id not in members:
+        return False
+    candidates, givers_left, received = draw_inputs(members, queries.load_pairs(cursor, season, department_id))
+    return rules.room_for_newcomer(user_id, user_key=members[user_id]['key'], candidates=candidates,
+                                   givers_left=givers_left, received=received,
+                                   presets=queries.load_presets(cursor, season, department_id))
+
+
+def _late_join_state(cursor, season, department_id, user_id, schedule, today):
+    """None — вступление после срока не открыто; LATE_OPEN — можно вступить;
+    LATE_NO_PAIR — открыто, но жеребьёвка идёт и места для него уже нет.
+
+    Разрешение действует в том отделе, где его открыли: перевели человека —
+    в новом отделе его нет. До дня жеребьёвки места хватает всегда: пар ещё нет,
+    состав просто становится больше."""
+    grant = queries.get_late_join(cursor, season, user_id)
+    if not grant or grant['department_id'] != department_id:
+        return None
+    if rules.phase_of(schedule, today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+        return LATE_NO_PAIR
+    return LATE_OPEN
+
+
 def _pair_view(cursor, season, department_id, own, avatar_url_for):
     """Кому человек дарит: карточка подопечного и на месте ли он.
 
@@ -153,6 +193,8 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
         'schedule': None,
         'phase': None,
         'can_join': False,
+        # Вступление после срока, открытое супер-админом: None / 'open' / 'no_one_left'.
+        'late_join': None,
         'joined': False,
         'agreement': None,
         'wish': None,
@@ -169,10 +211,16 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
     agreement = queries.get_agreement(cursor, season, me)
     wish = queries.get_wish(cursor, season, me)
     joined = bool(agreement and wish)
+    can_join = rules.can_join(schedule, today)
+    late = None
+    if not joined and not can_join:
+        late = _late_join_state(cursor, season, department_id, me, schedule, today)
+        can_join = late == LATE_OPEN
     payload.update({
         'schedule': schedule_view(schedule),
         'phase': phase,
-        'can_join': rules.can_join(schedule, today),
+        'can_join': can_join,
+        'late_join': late,
         'joined': joined,
         'agreement': ({'accepted_at': agreement['accepted_at'], 'signature': agreement['signature']}
                       if agreement else None),
@@ -205,15 +253,27 @@ def join(cursor, ctx, *, season, today, wish, signature_json):
 
     wish — сырой текст из запроса (проверяется здесь: при уже записанном
     пожелании он не нужен), signature_json — подпись после rules.validate_signature.
+
+    После срока вступает только тот, кому супер-админ открыл вступление
+    (07.12.2026). Если жеребьёвка уже идёт — под замком отдела, тем же, что у
+    жеребьёвки: место для новичка проверяется и занимается одной транзакцией, и
+    коллега не вытянет в эту секунду последнее свободное имя мимо него.
     """
     if not access.plays(ctx):
         raise SantaError('Ваш отдел в этом году не участвует', 'SANTA_NOT_IN_GAME')
     department_id = ctx['department_id']
     schedule = queries.get_schedule(cursor, season, department_id)
-    if not rules.can_join(schedule, today):
-        raise SantaError('Приём писем закрылся %s — вступить в игру этого года уже нельзя'
-                         % rules.format_day(schedule['wish_deadline']), 'SANTA_REGISTRATION_CLOSED')
     me = ctx['user_id']
+    if not rules.can_join(schedule, today):
+        grant = queries.get_late_join(cursor, season, me)
+        if not grant or grant['department_id'] != department_id:
+            raise SantaError('Приём писем закрылся %s — вступить в игру этого года уже нельзя'
+                             % rules.format_day(schedule['wish_deadline']), 'SANTA_REGISTRATION_CLOSED')
+        if rules.phase_of(schedule, today) == rules.PHASE_DRAW:
+            queries.lock_department(cursor, department_id)
+            if not (queries.get_agreement(cursor, season, me) and queries.get_wish(cursor, season, me)) \
+                    and not _room_for(cursor, season, department_id, me):
+                raise SantaError(_LATE_NO_PAIR_TEXT, 'SANTA_LATE_NO_PAIR')
     if queries.get_wish(cursor, season, me) is None:
         try:
             text = rules.validate_wish(wish)
@@ -354,6 +414,11 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
     department = _department_or_404(cursor, department_id)
     details = access.can_see_pairs(ctx, department_id)
     people = queries.department_people(cursor, season, department_id, details=details)
+    # Кому открыто вступление после срока (07.12.2026): видно всем, кто ведёт игру
+    # группы; открывать и закрывать — только супер-админу (блок late_join ниже).
+    late_ids = queries.late_join_ids(cursor, season, department_id)
+    for person in people:
+        person['late_join'] = person['id'] in late_ids
     joined = [p for p in people if p['joined']]
     payload = {
         'season': season,
@@ -369,7 +434,44 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
     }
     if access.can_preset(ctx, department_id):
         payload['presets'] = _preset_view(cursor, season, department_id, today or queries.today_almaty(), people)
+    if access.can_open_late_join(ctx):
+        # Кнопка «Открыть» у не вступивших — когда приём писем уже закрыт: до срока
+        # человек вступает сам.
+        phase = rules.phase_of(queries.get_schedule(cursor, season, department_id), today or queries.today_almaty())
+        payload['late_join'] = {'can_open': phase in (rules.PHASE_WAITING, rules.PHASE_DRAW)}
     return payload
+
+
+def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened):
+    """Открыть сотруднику вступление после срока (opened=True) или закрыть его.
+
+    Только супер-админ, только работающему сотруднику отдела в игре, который
+    ещё не вступил, и только когда приём писем закрыт. Если жеребьёвка уже идёт
+    и все коллеги вытянули имена — не открываем: вступив, человек остался бы без
+    пары (чужие, уже открытые пары не переписываем). Под замком отдела, как
+    жеребьёвка и вступление.
+    """
+    if not access.can_open_late_join(ctx):
+        raise SantaError('Вступление после срока открывает супер-админ', 'SANTA_LATE_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    if not queries.department_enabled(cursor, season, department_id):
+        raise SantaError('Отдел не участвует в игре: включить его может супер-админ', 'SANTA_DEPARTMENT_DISABLED')
+    queries.lock_department(cursor, department_id)
+    person = queries.load_members(cursor, season, department_id).get(user_id)
+    if not person:
+        raise SantaError('Сотрудника нет среди работающих в этом отделе', 'SANTA_LATE_NOT_MEMBER', 404)
+    if person['joined']:
+        raise SantaError('Сотрудник уже вступил в игру', 'SANTA_LATE_ALREADY_JOINED')
+    if not opened:
+        queries.delete_late_join(cursor, season, user_id)
+        return
+    schedule = queries.get_schedule(cursor, season, department_id)
+    if rules.can_join(schedule, today):
+        raise SantaError('Приём писем ещё идёт — сотрудник может вступить сам', 'SANTA_LATE_NOT_NEEDED')
+    if rules.phase_of(schedule, today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+        raise SantaError('Все коллеги уже вытянули имена — вступив, сотрудник остался бы без пары',
+                         'SANTA_LATE_NO_PAIR')
+    queries.save_late_join(cursor, season, user_id, department_id, ctx['user_id'])
 
 
 # ─────────────────────────────────────────────────────────────────────────────

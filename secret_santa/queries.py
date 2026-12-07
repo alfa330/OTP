@@ -295,6 +295,49 @@ def delete_preset(cursor, season, department_id, giver_id):
     return cursor.rowcount
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Вступление после срока (владелец 07.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def get_late_join(cursor, season, user_id):
+    """Разрешение вступить после срока: {'department_id', 'opened_at'} или None."""
+    cursor.execute(
+        "SELECT department_id, opened_at FROM secret_santa_late_joins WHERE season = %s AND user_id = %s",
+        (int(season), int(user_id)))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    return {'department_id': int(row[0]), 'opened_at': _iso(row[1])}
+
+
+def save_late_join(cursor, season, user_id, department_id, actor_id):
+    """Открыть вступление после срока. Повторно — переоткрыть (новый отдел, новое время)."""
+    cursor.execute(
+        """
+        INSERT INTO secret_santa_late_joins (season, user_id, department_id, opened_by)
+        VALUES (%(season)s, %(user_id)s, %(department_id)s, %(actor)s)
+        ON CONFLICT (season, user_id) DO UPDATE
+           SET department_id = EXCLUDED.department_id,
+               opened_by = EXCLUDED.opened_by,
+               opened_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+        """,
+        {'season': int(season), 'user_id': int(user_id), 'department_id': int(department_id), 'actor': actor_id})
+
+
+def delete_late_join(cursor, season, user_id):
+    cursor.execute("DELETE FROM secret_santa_late_joins WHERE season = %s AND user_id = %s",
+                   (int(season), int(user_id)))
+    return cursor.rowcount
+
+
+def late_join_ids(cursor, season, department_id):
+    """Кому в отделе открыто вступление после срока — для учёта отдела."""
+    cursor.execute(
+        "SELECT user_id FROM secret_santa_late_joins WHERE season = %s AND department_id = %s",
+        (int(season), int(department_id)))
+    return {int(row[0]) for row in cursor.fetchall()}
+
+
 def user_names(cursor, user_ids):
     """{id: ФИО} — для заданных пар с человеком, которого уже нет в учёте отдела."""
     ids = sorted({int(x) for x in user_ids})

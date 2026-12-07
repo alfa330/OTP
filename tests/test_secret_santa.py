@@ -228,6 +228,49 @@ class ChooseReceiverTests(unittest.TestCase):
         members[5] = {'id': 5, 'name': 'Поздний', 'key': 'k5', 'joined': True}
         self.assertIsNone(_draw_one(members, pairs, 5, rng))
 
+    def test_room_for_newcomer_while_someone_has_not_drawn(self):
+        """Вступление после срока (владелец 07.12.2026): место есть, пока кто-то из
+        коллег ещё не тянул, — новичок вытягивает свободное имя, его самого
+        вытягивает оставшийся, цепочка замыкается при любом порядке."""
+        for seed in range(400):
+            rng = random.Random(seed)
+            members = _members(6)
+            order = list(members)
+            rng.shuffle(order)
+            pairs = self._play(members, order[:5], rng)        # пятеро вытянули, один ещё нет
+            candidates, left, received = service.draw_inputs(members, pairs)
+            self.assertTrue(rules.room_for_newcomer(7, user_key='k7', candidates=candidates, givers_left=left,
+                                                    received=received), seed)
+            members[7] = {'id': 7, 'name': 'Новенький', 'key': 'k7', 'joined': True}
+            rest = [order[5], 7]
+            rng.shuffle(rest)
+            pairs = self._play(members, rest, rng, pairs)
+            self.assertIsNotNone(pairs, seed)
+            self.assertEqual(sorted(r for _g, r in pairs), sorted(members))
+
+    def test_no_room_for_newcomer_after_everyone_drew(self):
+        members = _members(4)
+        pairs = self._play(members, [1, 2, 3, 4], random.Random(5))
+        candidates, left, received = service.draw_inputs(members, pairs)
+        self.assertFalse(rules.room_for_newcomer(5, user_key='k5', candidates=candidates, givers_left=left,
+                                                 received=received))
+        # До жеребьёвки пар нет — место есть всегда.
+        candidates, left, received = service.draw_inputs(members, [])
+        self.assertTrue(rules.room_for_newcomer(5, user_key='k5', candidates=candidates, givers_left=left,
+                                                received=received))
+
+    def test_no_room_when_only_the_newcomers_second_account_is_left(self):
+        """Не тянул только сам новичок второй учёткой — друг друга им не вытянуть."""
+        for seed in range(50):
+            rng = random.Random(seed)
+            members = _members(4)
+            pairs = self._play(members, [1, 2, 3], rng)
+            candidates, left, received = service.draw_inputs(members, pairs)
+            self.assertFalse(rules.room_for_newcomer(5, user_key='k4', candidates=candidates, givers_left=left,
+                                                     received=received), seed)
+            self.assertTrue(rules.room_for_newcomer(5, user_key='k5', candidates=candidates, givers_left=left,
+                                                    received=received), seed)
+
     def test_departed_giver_frees_the_receiver(self):
         members = _members(4)
         pairs = [(1, 2)]
@@ -459,6 +502,7 @@ class FakeStore:
         self.presets = []          # [season, department, giver, receiver, порядок задания]
         self.preset_tick = 0
         self.enabled = set()       # (season, department)
+        self.late = {}             # (season, user) -> вступление после срока: отдел и кто открыл
         self.locks = []
 
     def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
@@ -670,6 +714,19 @@ class FakeStore:
     def user_names(self, cursor, user_ids):
         return {uid: self.users[uid]['name'] for uid in user_ids if uid in self.users}
 
+    def get_late_join(self, cursor, season, user_id):
+        row = self.late.get((season, user_id))
+        return {'department_id': row['department_id'], 'opened_at': '2026-12-11T10:00:00'} if row else None
+
+    def save_late_join(self, cursor, season, user_id, department_id, actor_id):
+        self.late[(season, user_id)] = {'department_id': department_id, 'by': actor_id}
+
+    def delete_late_join(self, cursor, season, user_id):
+        return 1 if self.late.pop((season, user_id), None) else 0
+
+    def late_join_ids(self, cursor, season, department_id):
+        return {uid for (s, uid), row in self.late.items() if s == season and row['department_id'] == department_id}
+
     def draw_reminder_state(self, cursor, season, user_id):
         user = self.users.get(user_id)
         if not user or not rules.is_playing_status(user['status']) or not self._joined(season, user_id):
@@ -705,7 +762,8 @@ class FakeStore:
                 'department_info', 'department_enabled', 'set_department_enabled', 'settings_overview',
                 'department_people', 'member_agreement', 'load_context', 'draw_reminder_state',
                 'claim_draw_announcements', 'draw_announcement_recipients',
-                'load_presets', 'save_preset', 'delete_preset', 'user_names')
+                'load_presets', 'save_preset', 'delete_preset', 'user_names',
+                'get_late_join', 'save_late_join', 'delete_late_join', 'late_join_ids')
 
     @contextmanager
     def patched(self):
@@ -715,11 +773,11 @@ class FakeStore:
 
     def snapshot(self):
         return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-                              self.presets))
+                              self.presets, self.late))
 
     def restore(self, state):
         (self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-         self.presets) = state
+         self.presets, self.late) = state
 
 
 class StoreTestCase(unittest.TestCase):
@@ -1260,6 +1318,131 @@ class AnnounceTests(StoreTestCase):
     def test_html_is_escaped(self):
         from secret_santa import notify
         self.assertIn('«A &lt;b&gt; B»', notify.announcement_text('A <b> B', None))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Вступление после срока (владелец 07.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+AFTER_DEADLINE = date(2026, 12, 11)
+
+
+class LateJoinTests(StoreTestCase):
+    """«У девочки не получилось во время присоединиться… сделать так, чтобы она
+    смогла сейчас присоединиться, поставить подпись и написать желание; так же
+    сделай суперадминам возможность таким сотрудникам открывать доступ»."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.add(40, role='sv')                                  # глава отдела 5, играет в нём
+        self.store.departments[5]['head'] = 40
+
+    def open_late(self, user_id, viewer=50, today=AFTER_DEADLINE, opened=True, department_id=5):
+        return service.set_late_join(None, self.me(viewer), season=SEASON, today=today, department_id=department_id,
+                                     user_id=user_id, opened=opened)
+
+    def refused(self, call, code, status=409):
+        with self.assertRaises(service.SantaError) as error:
+            call()
+        self.assertEqual((error.exception.code, error.exception.status), (code, status))
+
+    def test_opened_after_deadline_joins_and_plays(self):
+        self.join_all(1, 2, 3)
+        screen = self.screen(4, today=AFTER_DEADLINE)
+        self.assertEqual((screen['phase'], screen['can_join'], screen['late_join']), ('waiting', False, None))
+        self.refused(lambda: self.join(4, today=AFTER_DEADLINE), 'SANTA_REGISTRATION_CLOSED')
+        self.open_late(4)
+        screen = self.screen(4, today=AFTER_DEADLINE)
+        self.assertEqual((screen['can_join'], screen['late_join'], screen['joined']), (True, 'open', False))
+        self.join(4, wish='Плед', today=AFTER_DEADLINE)
+        screen = self.screen(4, today=AFTER_DEADLINE)
+        self.assertTrue(screen['joined'])
+        self.assertEqual((screen['wish']['text'], screen['late_join']), ('Плед', None))
+        self.assertEqual(screen['draw'], {'available': False, 'reason': 'not_yet'})
+        for uid in (4, 1, 3, 2):
+            self.assertEqual(self.draw(uid, seed=uid), {'drawn': True})
+        self.assertEqual(sorted(r for *_x, r in self.store.pairs), [1, 2, 3, 4])
+
+    def test_during_draw_takes_a_free_name_and_gets_a_santa(self):
+        """Жеребьёвка идёт, двое уже вытянули: опоздавший встаёт в неё — вытягивает
+        свободное имя, а его вытягивает тот, кто ещё не тянул, при любом порядке."""
+        self.join_all(1, 2, 3)
+        start = self.store.snapshot()
+        for seed in range(60):
+            self.store.restore(copy.deepcopy(start))
+            self.store.locks = []
+            self.draw(1, seed=seed)
+            self.draw(2, seed=seed + 1)
+            self.open_late(4, today=DRAW_DAY)
+            self.store.locks = []
+            self.join(4, today=DRAW_DAY)
+            self.assertEqual(self.store.locks, [5])                 # под замком отдела, как жеребьёвка
+            self.assertTrue(self.screen(4, today=DRAW_DAY)['draw']['available'])
+            for uid in ((4, 3) if seed % 2 else (3, 4)):
+                self.assertEqual(self.draw(uid, seed=seed + uid), {'drawn': True}, seed)
+            self.assertEqual(sorted(r for *_x, r in self.store.pairs), [1, 2, 3, 4], seed)
+
+    def test_no_place_after_everyone_drew(self):
+        self.join_all(1, 2, 3)
+        for uid in (1, 2):
+            self.draw(uid, seed=uid)
+        self.open_late(4, today=DRAW_DAY)                           # пока третий не тянул — место есть
+        self.draw(3, seed=3)                                        # …а он вытянул раньше, чем она вступила
+        screen = self.screen(4, today=DRAW_DAY)
+        self.assertEqual((screen['can_join'], screen['late_join']), (False, 'no_one_left'))
+        before = self.store.snapshot()
+        self.refused(lambda: self.join(4, today=DRAW_DAY), 'SANTA_LATE_NO_PAIR')
+        self.assertEqual((self.store.agreements, self.store.wishes), (before[3], before[2]))
+        # Открыть вступление тоже не дадут: вступив, он остался бы без пары.
+        self.store.late.clear()
+        self.refused(lambda: self.open_late(4, today=DRAW_DAY), 'SANTA_LATE_NO_PAIR')
+        self.assertEqual(self.store.late, {})
+
+    def test_only_super_admin_opens_and_only_when_needed(self):
+        self.join_all(1, 2)
+        for viewer in (40, 1):
+            self.refused(lambda: self.open_late(4, viewer=viewer), 'SANTA_LATE_FORBIDDEN', 403)
+        self.refused(lambda: self.open_late(4, today=TODAY), 'SANTA_LATE_NOT_NEEDED')        # приём ещё идёт
+        self.refused(lambda: self.open_late(1), 'SANTA_LATE_ALREADY_JOINED')
+        self.store.add(8, status='fired')
+        self.store.add(9, department_id=6)
+        for uid in (8, 9, 404):
+            self.refused(lambda: self.open_late(uid), 'SANTA_LATE_NOT_MEMBER', 404)
+        self.refused(lambda: self.open_late(9, department_id=6), 'SANTA_DEPARTMENT_DISABLED')
+        self.assertEqual(self.store.late, {})
+        # Открыл — закрыл: до вступления это можно, человек снова видит «приём закрыт».
+        self.open_late(4)
+        self.assertEqual(self.store.late, {(SEASON, 4): {'department_id': 5, 'by': 50}})
+        self.open_late(4, opened=False)
+        self.assertEqual(self.store.late, {})
+        self.assertFalse(self.screen(4, today=AFTER_DEADLINE)['can_join'])
+
+    def test_opened_in_one_department_does_not_work_in_another(self):
+        self.open_late(4)
+        self.store.users[4]['department_id'] = 6                     # перевели в отдел 6, он тоже в игре
+        self.store.enabled.add((SEASON, 6))
+        self.store.schedule(department_id=6)
+        screen = self.screen(4, today=AFTER_DEADLINE)
+        self.assertEqual((screen['can_join'], screen['late_join']), (False, None))
+        self.refused(lambda: self.join(4, today=AFTER_DEADLINE), 'SANTA_REGISTRATION_CLOSED')
+
+    def test_people_view_marks_opened_and_button_only_for_super_admin(self):
+        self.join_all(1, 2)
+
+        def people(viewer, today):
+            return service.department_people(None, self.me(viewer), season=SEASON, department_id=5, today=today)
+
+        self.assertEqual(people(50, TODAY)['late_join'], {'can_open': False})              # приём ещё идёт
+        self.assertEqual(people(50, AFTER_DEADLINE)['late_join'], {'can_open': True})
+        self.assertEqual(people(50, DRAW_DAY)['late_join'], {'can_open': True})
+        self.open_late(4)
+        rows = {p['id']: p for p in people(50, AFTER_DEADLINE)['people']}
+        self.assertTrue(rows[4]['late_join'])
+        self.assertFalse(rows[3]['late_join'] or rows[1]['late_join'])
+        head = people(40, AFTER_DEADLINE)
+        self.assertNotIn('late_join', head)                         # глава видит отметку, но не кнопку
+        self.assertTrue({p['id']: p for p in head['people']}[4]['late_join'])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1872,6 +2055,51 @@ class PresetRouteTests(unittest.TestCase):
         self.assertEqual((closed.status_code, closed.get_json()['code']), (409, 'SANTA_PRESET_CLOSED'))
 
 
+class LateJoinRouteTests(unittest.TestCase):
+    """Стенд RouteTests (его setUp): приём писем закрыт 10.12, сегодня 11.12; первый и
+    второй вступили, третий не успел — супер-админ 50 открывает ему вступление."""
+
+    def setUp(self):
+        RouteTests.setUp(self)
+        self.addCleanup(RouteTests.tearDown, self)
+        for uid in (1, 2):
+            self.store.join(uid)
+        self.now = datetime(2026, 12, 11, 12, 0)
+        self.viewer = 50
+
+    def put(self, user_id, body):
+        return self.client.put('/api/secret_santa/settings/departments/5/people/%d/late_join' % user_id, json=body)
+
+    def test_super_admin_opens_and_person_joins(self):
+        response = self.put(3, {'open': True})
+        self.assertEqual(response.status_code, 200)
+        data = response.get_json()
+        self.assertEqual(data['late_join'], {'can_open': True})
+        self.assertTrue({p['id']: p for p in data['people']}[3]['late_join'])
+        self.viewer = 3
+        screen = self.client.get('/api/secret_santa').get_json()
+        self.assertEqual((screen['can_join'], screen['late_join']), (True, 'open'))
+        joined = self.client.post('/api/secret_santa/join', json={'wish': 'Плед', 'signature': SIGN_POINTS})
+        self.assertEqual(joined.status_code, 200)
+        self.assertTrue(joined.get_json()['joined'])
+
+    def test_bad_body_and_rights(self):
+        for body in ({}, {'open': 'yes'}, {'open': 1}, {'open': None}):
+            response = self.put(3, body)
+            self.assertEqual((response.status_code, response.get_json()['code']), (400, 'SANTA_LATE_INVALID'))
+        for viewer in (40, 1):                                      # глава отдела и участник
+            self.viewer = viewer
+            response = self.put(3, {'open': True})
+            self.assertEqual((response.status_code, response.get_json()['code']), (403, 'SANTA_MANAGE_FORBIDDEN'))
+        self.assertEqual(self.store.late, {})
+
+    def test_refusal_writes_nothing(self):
+        self.now = datetime(2026, 12, 2, 12, 0)                     # приём ещё идёт — вступит сам
+        response = self.put(3, {'open': True})
+        self.assertEqual((response.status_code, response.get_json()['code']), (409, 'SANTA_LATE_NOT_NEEDED'))
+        self.assertEqual(self.store.late, {})
+
+
 class ProfileFlagTests(unittest.TestCase):
     def test_flag_follows_access_rule(self):
         store = FakeStore()
@@ -1917,7 +2145,7 @@ class WiringTests(unittest.TestCase):
         schema.init_secret_santa_schema(Cursor())
         tables = [i for i, sql in enumerate(executed) if 'CREATE TABLE' in sql]
         indexes = [i for i, sql in enumerate(executed) if 'CREATE INDEX' in sql]
-        self.assertEqual(len(tables), 6)
+        self.assertEqual(len(tables), 7)                # + вступление после срока (07.12.2026)
         self.assertLess(max(tables), min(indexes))
         # Каждый старт повторяет DDL — всё идемпотентно.
         self.assertTrue(all('IF NOT EXISTS' in sql or 'CREATE OR REPLACE' in sql for sql in executed))

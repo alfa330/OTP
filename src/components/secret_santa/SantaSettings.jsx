@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, Minus, Pin, ShieldCheck } from 'lucide-react';
+import {
+    AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, LockOpen, Minus, Pin, ShieldCheck, UserPlus, X,
+} from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
@@ -40,6 +42,12 @@ import {
  * в каждой строке вступившего — список коллег, по умолчанию «Случайно».
  * Сохраняется сразу; сервер не пропустит пару, после которой кому-то не
  * останется имени, и объяснит у строки, кто остался бы без пары.
+ *
+ * Не успел вступить к сроку — супер-админ открывает вступление после срока
+ * (владелец 07.12.2026: «сделай суперадминам такую возможность таким сотрудникам
+ * открывать доступ участвовать в игре»): «Открыть» в колонке «Вступил». Кнопку
+ * рисует блок late_join ответа — его шлёт только сервер, который это умеет
+ * (фронт выкладывается пушем раньше бэкенда).
  */
 
 function Counts({ department }) {
@@ -180,6 +188,46 @@ function GiverCell({ person, people, mode, busy, error, onPick }) {
     return <span className="santa-person-none">—</span>;
 }
 
+/* «Вступил» у не вступившего: открыто ли ему вступление после срока. Супер-админ
+   открывает («Открыть») и закрывает (крестик), пока человек не вступил; глава
+   группы видит отметку «Открыто». */
+function LateJoinCell({ person, late, busy, error, onToggle }) {
+    const manage = Boolean(late);
+    let body;
+    if (person.late_join) {
+        body = (
+            <span className="santa-late" title="Вступление открыто после срока: ждём подпись и пожелание">
+                <LockOpen size={13} strokeWidth={2.3} aria-hidden="true" />
+                Открыто
+                {manage && (
+                    <button type="button" className="santa-late-close" onClick={() => onToggle(person, false)}
+                            disabled={busy} aria-label={`${person.name}: закрыть вступление`} title="Закрыть вступление">
+                        <X size={12} strokeWidth={2.6} aria-hidden="true" />
+                    </button>
+                )}
+            </span>
+        );
+    } else if (manage && late.can_open) {
+        body = (
+            <button type="button" className="santa-late-open" onClick={() => onToggle(person, true)} disabled={busy}
+                    title="Открыть вступление после срока" aria-label={`${person.name}: открыть вступление после срока`}>
+                <UserPlus size={13} strokeWidth={2.3} aria-hidden="true" />
+                {busy ? 'Открываем…' : 'Открыть'}
+            </button>
+        );
+    } else {
+        body = <Mark state={false} no="Ещё не вступил в игру" />;
+    }
+    return (
+        <span className="santa-late-cell min-w-0">
+            <span>{body}</span>
+            {error && <span className="santa-field-error" role="alert">{error}</span>}
+        </span>
+    );
+}
+
+const LATE_HINT = 'Не успел вступить к сроку — «Открыть»: сотрудник сможет подписать условия и написать пожелание. Если жеребьёвка уже идёт, он встанет в неё, пока кто-то из коллег ещё не вытянул имя.';
+
 const PRESET_HINT = {
     open: 'Выберите, чьё имя вытянет сотрудник: в его конверте окажется этот коллега — для него это обычная жеребьёвка. «Случайно» — имя выпадет случайно из тех, кого вы никому не задали. Менять можно до дня жеребьёвки. Участники заданных пар не видят.',
     not_yet: 'Когда назначены сроки и сумма подарка, здесь можно выбрать, кому кто попадётся, — до дня жеребьёвки.',
@@ -194,6 +242,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     const [signedError, setSignedError] = useState('');
     const [presetBusy, setPresetBusy] = useState(null);       // id строки, чья пара сохраняется
     const [presetErrors, setPresetErrors] = useState({});     // id строки → почему пара не сохранилась
+    const [lateBusy, setLateBusy] = useState(null);           // id строки, где открывают/закрывают вступление
+    const [lateErrors, setLateErrors] = useState({});         // id строки → почему не вышло
 
     useEffect(() => {
         let alive = true;
@@ -221,6 +271,22 @@ function DepartmentPeople({ api, departmentId, version }) {
         }
     };
 
+    // Открыть или закрыть вступление после срока; ответ — учёт заново.
+    const toggleLate = async (person, open) => {
+        if (lateBusy !== null) return;
+        setLateBusy(person.id);
+        setLateErrors((prev) => ({ ...prev, [person.id]: '' }));
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/people/${person.id}/late_join`,
+                { open });
+            setData(payload);
+        } catch (requestError) {
+            setLateErrors((prev) => ({ ...prev, [person.id]: errorText(requestError, 'Не сохранилось — попробуйте ещё раз') }));
+        } finally {
+            setLateBusy(null);
+        }
+    };
+
     const openSigned = async (person) => {
         setSignedError('');
         try {
@@ -238,6 +304,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     const details = Boolean(data.details);
     // Заданные пары — у главы СЗоВ и владельца портала (блок presets сервер шлёт лишь им).
     const presets = details && data.presets ? data.presets : null;
+    // Вступление после срока — блок шлёт сервер только супер-админу.
+    const late = data.late_join || null;
     const people = data.people.filter(FILTERS[filter]);
     const count = (key) => data.people.filter(FILTERS[key]).length;
     const options = [
@@ -262,9 +330,12 @@ function DepartmentPeople({ api, departmentId, version }) {
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
             {details ? (
-                <div className="santa-people-head" aria-hidden={presets ? undefined : 'true'}>
+                <div className="santa-people-head" aria-hidden={presets || late?.can_open ? undefined : 'true'}>
                     <span>Сотрудник</span>
-                    <span>Вступил</span>
+                    <span>
+                        Вступил
+                        {late?.can_open && <InfoHint side="right" className="ml-1 align-middle" text={LATE_HINT} />}
+                    </span>
                     <span>Пожелание</span>
                     <span>
                         Дарит подарок
@@ -300,7 +371,10 @@ function DepartmentPeople({ api, departmentId, version }) {
                                             <FileSignature size={13} strokeWidth={2.3} aria-hidden="true" />
                                             {formatDay(String(person.accepted_at || person.joined_at || '').slice(0, 10)) || 'подписал'}
                                         </button>
-                                    ) : <Mark state={false} no="Ещё не вступил в игру" />}
+                                    ) : (
+                                        <LateJoinCell person={person} late={late} busy={lateBusy === person.id}
+                                                      error={lateErrors[person.id] || ''} onToggle={toggleLate} />
+                                    )}
                                 </span>
                                 <span className="santa-person-wish" title={person.wish || ''}>{person.wish || '—'}</span>
                                 {presets ? (

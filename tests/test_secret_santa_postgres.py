@@ -551,6 +551,54 @@ def test_presets_table_appears_on_live_base(db):
     готов», пока старт её не создаст."""
     with db._get_cursor() as cur:
         cur.execute('DROP TABLE secret_santa_presets')
+        cur.execute('DROP TABLE secret_santa_late_joins')          # её тогда тоже не было (07.12.2026)
+        assert not schema.schema_is_ready(cur)
+        schema.init_secret_santa_schema(cur)
+        assert schema.schema_is_ready(cur)
+
+
+def test_late_join_on_real_sql(db):
+    """Вступление после срока (владелец 07.12.2026): супер-админ (9) открывает, человек
+    вступает во время жеребьёвки и встаёт в неё; таблица держит одну строку на
+    человека в сезоне; перевод в другой отдел разрешение не переносит."""
+    _schedule(db)
+    _join(db, 1, 2, 4)
+    _draw(db, 1, seed=1)                                   # жеребьёвка идёт: один вытянул
+    admin = _ctx(db, 9)
+    with db._get_cursor() as cur:
+        assert queries.get_late_join(cur, SEASON, 5) is None
+        service.set_late_join(cur, admin, season=SEASON, today=DRAW_DAY, department_id=5, user_id=5, opened=True)
+        service.set_late_join(cur, admin, season=SEASON, today=DRAW_DAY, department_id=5, user_id=5, opened=True)
+        assert queries.get_late_join(cur, SEASON, 5)['department_id'] == 5
+        assert queries.late_join_ids(cur, SEASON, 5) == {5}
+        assert queries.late_join_ids(cur, SEASON, 6) == set()
+        cur.execute('SELECT count(*), max(opened_by) FROM secret_santa_late_joins')
+        assert cur.fetchone() == (1, 9)
+        view = service.department_people(cur, admin, season=SEASON, department_id=5, today=DRAW_DAY)
+    assert view['late_join'] == {'can_open': True}
+    assert {p['id']: p['late_join'] for p in view['people']}[5] is True
+    with db._get_cursor() as cur:
+        screen = service.screen(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY, now=queries.now_almaty())
+        assert (screen['can_join'], screen['late_join']) == (True, 'open')
+        service.join(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY, wish='Плед', signature_json=SIGNATURE)
+    for uid, seed in ((5, 2), (2, 3), (4, 4)):
+        assert _draw(db, uid, seed=seed) == {'drawn': True}
+    with db._get_cursor() as cur:
+        pairs = dict(queries.load_pairs(cur, SEASON, 5))
+        assert sorted(pairs.values()) == [1, 2, 4, 5] and 5 in pairs
+        # Закрыть уже вступившему нельзя; не вступившему — строка уходит.
+        with pytest.raises(service.SantaError):
+            service.set_late_join(cur, admin, season=SEASON, today=DRAW_DAY, department_id=5, user_id=5,
+                                  opened=False)
+    with db._get_cursor() as cur:
+        assert queries.delete_late_join(cur, SEASON, 5) == 1
+        assert queries.get_late_join(cur, SEASON, 5) is None
+
+
+def test_late_join_table_appears_on_live_base(db):
+    """Живая база до 07.12.2026 — без таблицы вступления после срока."""
+    with db._get_cursor() as cur:
+        cur.execute('DROP TABLE secret_santa_late_joins')
         assert not schema.schema_is_ready(cur)
         schema.init_secret_santa_schema(cur)
         assert schema.schema_is_ready(cur)

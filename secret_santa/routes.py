@@ -19,6 +19,7 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>               включить отдел в игру или выключить (супер-админ)
     PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
     PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, до жеребьёвки)
+    PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
 
 Пожелание не правится: отдельной ручки для этого нет (02.12.2026: «само
 пожелание потом не меняется»).
@@ -169,6 +170,20 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             service.set_preset(cursor, ctx, season=season, today=today, department_id=department_id,
                                giver_id=giver_id, receiver_id=receiver_id)
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                     today=today))
+
+    # Вступление после срока — открывает супер-админ (владелец 07.12.2026). open: true —
+    # открыть, false — закрыть. Ответ — учёт отдела заново.
+    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/late_join', methods=('PUT',),
+                 need='manage')
+    def secret_santa_set_late_join(ctx, season, today, now, department_id, user_id):
+        opened = _payload().get('open')
+        if not isinstance(opened, bool):
+            return _bad('Укажите, открыть ли вступление', 'SANTA_LATE_INVALID', 400)
+        with db._get_cursor() as cursor:
+            service.set_late_join(cursor, ctx, season=season, today=today, department_id=department_id,
+                                  user_id=user_id, opened=opened)
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today))
 
