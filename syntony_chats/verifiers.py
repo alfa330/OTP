@@ -20,6 +20,10 @@ Wazzup), оставшиеся пять в Wazzup заблокированы. С 
 Откат на Wazzup — OP_CHAT_SOURCE=wazzup. Без ключа истории и без секрета вебхука Syntony
 источник тоже Wazzup: брать переписку было бы неоткуда.
 
+С 07.12.2026 статусы на табло — статусы Syntony (владелец: «переведи на статусы в синтони
+табло»): с 02.12.2026 Syntony отдаёт их и верификаторам. По ответам табло считает онлайн, только
+пока статусы замерли (см. раздел «Статусы Syntony» внизу).
+
 Здесь — только чтение базы и перевод строк Syntony в форму строк Wazzup (`chat.classify`);
 переписку в базу приносят вебхук (routes.py) и сторож API истории (sync.py).
 """
@@ -31,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from . import queries, rules, szov
+from . import queries, rules, statuses, szov
 
 SOURCE = 'syntony'
 SOURCE_LABEL = 'Syntony'
@@ -478,3 +482,232 @@ def presence(replies, resolve, roster_ids, now, *, window_seconds=PRESENCE_WINDO
             live[user_id] = {'status_key': OFFLINE_KEY, 'event_at': _stamp(gone),
                              'seconds': int(max(0.0, (now - gone).total_seconds()))}
     return live, events
+
+
+# ── Статусы Syntony (07.12.2026) ────────────────────────────────────────────────────────────
+#
+# Владелец 07.12.2026: «переведи на статусы в синтони табло». Syntony отдаёт статусы верификаторов
+# методом /operator-statuses с 02.12.2026, с 04.12 — у каждого, кто работал (сверка 07.12: из 979
+# ответов верификаторов за 6 часов 970 — в «Онлайн», остальные — в «Перерыве» и «Тренинге», вне
+# статуса — ни одного). Статусы всей сети кладёт в базу сторож (statuses.pull); человек — по нашему
+# id в partnerUserIds, без него — по ФИО тем же сопоставлением, что авторы ответов.
+#
+# Статус на табло — тот, что человек поставил в Syntony, её подписью: «Онлайн», «Перерыв»,
+# «Тренинг», «Занят»… («Закрытие чатов» вместо «Занят» — решение только для чатников СЗоВ,
+# 27.11.2026). Открытого интервала нет — «Не в системе»: время — с конца последнего, если он
+# кончился за 16 часов, а раньше — без времени: сегодня человек смену не начинал (как «Нет событий»
+# у статусов смены). Статусы замерли (сторож не дочитывал их дольше 10 минут, как у табло СЗоВ) —
+# табло считает онлайн по ответам, как до 07.12: замершие статусы держали бы «на смене» ушедших.
+
+STATUS_KEY_PREFIX = 'syntony_status:'
+# Ключ Syntony → (оформление строки, вес порядка). Оформление — ключи OP_STATUS_STYLE экрана:
+# «Онлайн» — зелёный, как «Активный» у смены и прежний «Онлайн» по ответам; перерыв, тренинг и
+# техническая причина — цветами одноимённых статусов «Линии»; «Занят» — фиолетовым, как на табло
+# чата СЗоВ; «Офлайн работа» и незнакомые — нейтральным. Порядок — как плитки: онлайн, перерыв,
+# потом прочие (как у табло СЗоВ, szov.DISPLAY_RANK), ниже — «Не в системе».
+SYNTONY_STATUS_STYLE = {
+    'available': ('free', 20),
+    'break': ('break', 30),
+    'busy': ('busy', 40),
+    'training': ('training', 41),
+    'technical': ('tech', 42),
+    'offline_work': ('other', 43),
+}
+_SYNTONY_OTHER_STYLE = ('other', 44)
+# Подписи — когда Syntony не прислала свою: её подпись показывается как есть.
+SYNTONY_STATUS_LABELS = {
+    'available': 'Онлайн', 'break': 'Перерыв', 'busy': 'Занят', 'training': 'Тренинг',
+    'technical': 'Техническая причина', 'offline_work': 'Офлайн работа',
+}
+_NO_STATUS = ('Не в системе', 'unknown', 90)
+# Своими плитками — «Онлайн» и «Перерыв»; прочие статусы — строкой «Ещё …» под плитками.
+STATUS_ONLINE = 'available'
+STATUS_BREAK = 'break'
+# Новая смена — после промежутка без статуса от 4 часов, как у смены по телефону
+# (snapshot.SESSION_GAP_HOURS): вход ночной смены остаётся вчерашним.
+STATUS_ENTRY_GAP_HOURS = 4
+
+
+def load_statuses(cursor, *, since, until):
+    """Интервалы статусов всей сети Syntony, задевающие [since, until) (наивное время Алматы)."""
+    return statuses.load_window(cursor, _aware(since), _aware(until))
+
+
+def load_status_state(cursor):
+    """Отметки сторожа статусов: дочитано до … и с какого момента статусы есть (statuses.state)."""
+    return statuses.state(cursor)
+
+
+def statuses_live(state, now):
+    """Статусам можно верить «сейчас»: сторож дочитал их не позже 10 минут назад (правило табло
+    СЗоВ — szov._statuses_live). now — наивное время Алматы."""
+    return szov._statuses_live(state or {}, _aware(now))
+
+
+def status_mark_at(state):
+    """Когда сторож последний раз дочитал статусы — строкой по Алматы, для диагностики снимка."""
+    since = (state or {}).get('since')
+    if not since or since[1] is None:
+        return None
+    return _stamp(_local(since[1]))
+
+
+def status_matcher(names, resolve):
+    """statuses.matcher по составу верификаторов: наш id в partnerUserIds, без него — ФИО тем же
+    resolve, что у авторов ответов (он ищет только среди верификаторов)."""
+    roster = [{'id': int(user_id)} for user_id in names or {}]
+    ids = {item['id'] for item in roster}
+
+    def find(name):
+        user_id = resolve(name) if name else None
+        return {'id': int(user_id)} if user_id is not None and int(user_id) in ids else None
+
+    return statuses.matcher(roster, find)
+
+
+def _status_live_key(key, label):
+    """Ключ живого статуса для каталога табло: ключ и подпись Syntony в одной строке."""
+    return '%s%s|%s' % (STATUS_KEY_PREFIX, key or '', label or '')
+
+
+def status_entry_syntony(key):
+    """Каталог табло при статусах Syntony: ключ живого статуса → (подпись, оформление, вес).
+
+    Статус Syntony — её подписью; «Не в системе» с временем — та же строка, что по ответам; нет
+    статуса за 16 часов — «Не в системе» без времени (оформление unknown: такой человек без чатов
+    сворачивается в «не начинавших смену», как «Нет событий» у статусов смены)."""
+    text = str(key or '')
+    if text.startswith(STATUS_KEY_PREFIX):
+        syntony_key, _sep, label = text[len(STATUS_KEY_PREFIX):].partition('|')
+        style, weight = SYNTONY_STATUS_STYLE.get(syntony_key, _SYNTONY_OTHER_STYLE)
+        return (label or SYNTONY_STATUS_LABELS.get(syntony_key) or syntony_key or 'Статус', style, weight)
+    if text == OFFLINE_KEY:
+        return _STATUS_CATALOG[OFFLINE_KEY]
+    return _NO_STATUS
+
+
+def _open_at(interval, moment):
+    return (interval.started_at is not None and interval.started_at <= moment
+            and (interval.ended_at is None or interval.ended_at > moment))
+
+
+def _roster_id(interval, match, roster):
+    operator = match(interval)
+    if operator is None:
+        return None
+    user_id = int(operator['id'])
+    return user_id if user_id in roster else None
+
+
+def status_presence(intervals, match, roster_ids, now, *, lookback_hours=PRESENCE_LOOKBACK_HOURS):
+    """Статусы верификаторов по Syntony → {id: живой статус} — форма presence() плюс поля плиток.
+
+    Открытый интервал — его статус, время — с его начала; у человека в двух парках главный — по
+    statuses.STATUS_RANK (онлайн в одном парке значит, что он на линии), при равенстве — кто раньше
+    начал. Нет открытого, а последний кончился за lookback_hours — «Не в системе» с его конца.
+    Иначе человека в словаре нет: сегодня смену не начинал. intervals — statuses.Interval (моменты
+    с поясом), match — status_matcher, now — наивное время Алматы."""
+    roster = {int(value) for value in roster_ids or ()}
+    aware_now = _aware(now)
+    floor = aware_now - timedelta(hours=lookback_hours)
+    best, last_end = {}, {}
+    for interval in intervals or ():
+        user_id = _roster_id(interval, match, roster)
+        if user_id is None:
+            continue
+        if _open_at(interval, aware_now):
+            rank = statuses.STATUS_RANK.get(interval.key, statuses.OTHER_RANK)
+            held = best.get(user_id)
+            if held is None or (rank, interval.started_at) < (held[0], held[1].started_at):
+                best[user_id] = (rank, interval)
+        elif interval.ended_at is not None and interval.ended_at <= aware_now:
+            if user_id not in last_end or interval.ended_at > last_end[user_id]:
+                last_end[user_id] = interval.ended_at
+    live = {}
+    for user_id, (_rank, interval) in best.items():
+        since = _local(interval.started_at)
+        label = interval.label or SYNTONY_STATUS_LABELS.get(interval.key) or interval.key or 'Статус'
+        live[user_id] = {'status_key': _status_live_key(interval.key, label), 'event_at': _stamp(since),
+                         'seconds': int(max(0.0, (now - since).total_seconds())),
+                         'open': True, 'syntony_key': interval.key, 'label': label}
+    for user_id, ended in last_end.items():
+        if user_id in live or ended < floor:
+            continue
+        gone = _local(ended)
+        live[user_id] = {'status_key': OFFLINE_KEY, 'event_at': _stamp(gone),
+                         'seconds': int(max(0.0, (now - gone).total_seconds()))}
+    return live
+
+
+def status_breakdown(live, roster_ids):
+    """Плиткам табло: {'online', 'on_break', 'offline', 'other': [{key, label, count}]}.
+
+    «Не в системе» — весь состав без открытого статуса, и ушедшие, и не начинавшие смену; прочие
+    статусы — по подписи, в порядке строк табло."""
+    counts = {'online': 0, 'on_break': 0, 'offline': 0}
+    other = {}
+    for user_id in {int(value) for value in roster_ids or ()}:
+        entry = (live or {}).get(user_id) or {}
+        key = entry.get('syntony_key')
+        if not entry.get('open'):
+            counts['offline'] += 1
+        elif key == STATUS_ONLINE:
+            counts['online'] += 1
+        elif key == STATUS_BREAK:
+            counts['on_break'] += 1
+        else:
+            slot = (key, entry.get('label') or '')
+            other[slot] = other.get(slot, 0) + 1
+    order = lambda item: (SYNTONY_STATUS_STYLE.get(item[0][0], _SYNTONY_OTHER_STYLE)[1], item[0][1])
+    counts['other'] = [{'key': key, 'label': label, 'count': count}
+                       for (key, label), count in sorted(other.items(), key=order)]
+    return counts
+
+
+def status_entries(intervals, match, roster_ids, day, now, *, gap_hours=STATUS_ENTRY_GAP_HOURS):
+    """{id: время входа} по статусам Syntony — правило входа смены (snapshot.entry_moment) на
+    интервалах: интервалы человека любого статуса сливаются в смену, пока промежуток без статуса
+    короче gap_hours; вход — начало первой смены, начатой в эти сутки, а без неё — начало вчерашней,
+    которая шла и после полуночи. Открытый интервал тянется до now. Моменты — наивное Алматы."""
+    roster = {int(value) for value in roster_ids or ()}
+    aware_now = _aware(now)
+    day_start = datetime.combine(day, dtime(0, 0), tzinfo=LOCAL_TZ)
+    gap = timedelta(hours=gap_hours)
+    spans = defaultdict(list)
+    for interval in intervals or ():
+        if interval.started_at is None or interval.started_at > aware_now:
+            continue
+        user_id = _roster_id(interval, match, roster)
+        if user_id is None:
+            continue
+        end = aware_now if interval.ended_at is None else min(interval.ended_at, aware_now)
+        spans[user_id].append((interval.started_at, max(end, interval.started_at)))
+    entries = {}
+    for user_id, items in spans.items():
+        shifts = []
+        for begin, end in sorted(items):
+            if shifts and begin - shifts[-1][1] < gap:
+                shifts[-1][1] = max(shifts[-1][1], end)
+            else:
+                shifts.append([begin, end])
+        started_today = next((begin for begin, _end in shifts if begin >= day_start), None)
+        carried = next((begin for begin, end in shifts if begin < day_start < end), None)
+        entry = started_today or carried
+        if entry is not None:
+            entries[user_id] = _local(entry)
+    return entries
+
+
+def apply_entries(rows, entries):
+    """Время входа строкам табло (вместо входа по событиям): нет смены за сутки — прочерк."""
+    for row in rows or ():
+        moment = (entries or {}).get(row.get('id'))
+        row['entry_at'] = _stamp(moment) if moment is not None else None
+
+
+def replied_without_status(replies_live, live, names):
+    """Кто из верификаторов отвечал за последние 15 минут, а открытого статуса в Syntony у него
+    нет, — ФИО для диагностики снимка: так видно, если Syntony перестала отдавать чьи-то статусы."""
+    return sorted((names or {}).get(user_id) or str(user_id)
+                  for user_id, entry in (replies_live or {}).items()
+                  if entry.get('status_key') == ONLINE_KEY and not ((live or {}).get(user_id) or {}).get('open'))

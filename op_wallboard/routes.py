@@ -326,6 +326,16 @@ def load_syntony_state(cursor):
     return verifiers_mod.load_state(cursor)
 
 
+def load_syntony_statuses(cursor, since, until):
+    """Интервалы статусов Syntony всей сети за [since, until) — статусы людей на стене (с 07.12.2026)."""
+    return verifiers_mod.load_statuses(cursor, since=since, until=until)
+
+
+def load_syntony_status_state(cursor):
+    """Отметки сторожа статусов Syntony — свежи ли статусы (verifiers.statuses_live)."""
+    return verifiers_mod.load_status_state(cursor)
+
+
 def load_chat_verifiers(cursor, day_from, day_to=None):
     """{user_id: ФИО} — верификаторы: состоят в группе модели op_verificator.
 
@@ -937,8 +947,9 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         return value
 
     # ── Syntony (26.11.2026) ──
-    # Та же переписка суток раз в chat_messages_ttl_seconds, что у Wazzup; статусы — по ответам
-    # (решение владельца), поэтому отдельных точечных запросов на каждом снимке нет.
+    # Та же переписка суток раз в chat_messages_ttl_seconds, что у Wazzup. Статусы людей с
+    # 07.12.2026 — статусы Syntony (владелец: «переведи на статусы в синтони табло»): их интервалы
+    # читаются на каждом снимке, как статусы смены у Wazzup, — это десятки строк по индексу.
     syntony_cache = {'ts': 0.0, 'day': None, 'value': None}
 
     def _syntony_covers(day):
@@ -971,13 +982,31 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         syntony_cache.update(ts=time.time(), day=day, value=value)
         return value
 
+    def _syntony_statuses(cursor, now, day):
+        """(отметки сторожа статусов, интервалы) — с вечера прошлых суток, как события смены: вход
+        ночной смены и «Не в системе с …» за 16 часов. Статусов ещё нет — интервалы не читаются."""
+        status_state = load_syntony_status_state(cursor)
+        if not status_state.get('since'):
+            return status_state, []
+        start = (datetime.combine(day, datetime.min.time())
+                 - timedelta(hours=snapshot_mod.ENTRY_LOOKBACK_HOURS, minutes=1))
+        return status_state, load_syntony_statuses(cursor, start, now + timedelta(minutes=1))
+
     def _chat_fetch_syntony(now, day):
         """Снимок «Чата» по Syntony: правила табло верификаторов (chat.py), ИИ и передача человеку
-        — по решению владельца 26.11.2026, онлайн — ответ клиенту за 15 минут на любом номере."""
+        — по решению владельца 26.11.2026. Статусы людей — статусы Syntony (07.12.2026); пока они
+        замерли — онлайн по ответу клиенту за 15 минут на любом номере, как до 07.12."""
         gap = settings.get('gap_seconds', chat_mod.EPISODE_GAP_SECONDS)
         since = datetime.combine(day, datetime.min.time()) - timedelta(seconds=gap)
         with db._get_cursor() as cursor:
             names, window, replies, state = _syntony_data(cursor, now, day, since)
+        try:
+            with db._get_cursor() as cursor:
+                status_state, intervals = _syntony_statuses(cursor, now, day)
+        except Exception:  # noqa: BLE001
+            # Без статусов цифры чатов верны: люди считаются по ответам, как до 07.12.
+            log.exception('%s: статусы Syntony не прочитались', chat_label)
+            status_state, intervals = {}, []
         newest_reply = max((moment for _author, moment in replies), default=None)
         newest = max((moment for moment in (window.newest, newest_reply) if moment is not None),
                      default=None)
@@ -989,25 +1018,50 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         waiting_max = settings.get('waiting_max_seconds', chat_mod.WAITING_MAX_SECONDS)
         waiting_since = verifiers_mod.waiting_since(
             window, rows, chat_mod.waiting_candidates(rows, now, waiting_max))
-        live, events = verifiers_mod.presence(replies, resolve, names, now)
+        replies_live, events = verifiers_mod.presence(replies, resolve, names, now)
+        by_statuses = verifiers_mod.statuses_live(status_state, now)
+        if by_statuses:
+            # Статусы Syntony: строка — статус, который человек поставил, вход — начало смены по
+            # статусам; событий для входа chat.assemble не нужно — вход ставится ниже.
+            match = verifiers_mod.status_matcher(names, resolve)
+            live = verifiers_mod.status_presence(intervals, match, names, now)
+            entry_of, status_events = verifiers_mod.status_entry_syntony, []
+        else:
+            live, entry_of, status_events = replies_live, verifiers_mod.status_entry, events
         payload = chat_mod.assemble(rows, now, verifier_ids=names, names=names,
                                     last_message_at=window.newest, live_statuses=live,
-                                    status_entry=verifiers_mod.status_entry, status_events=events,
+                                    status_entry=entry_of, status_events=status_events,
                                     waiting_since=waiting_since,
                                     entry_gap_hours=verifiers_mod.ENTRY_GAP_HOURS, **settings)
         payload.update(
             source=verifiers_mod.SOURCE,
             source_label=verifiers_mod.SOURCE_LABEL,
-            # Статусы — по ответам: экран подписывает их так, а журнала смен у них нет.
-            statuses_source='replies',
-            presence_minutes=round(verifiers_mod.PRESENCE_WINDOW_SECONDS / 60),
+            # Откуда статусы — экран подписывает их по этому полю; журнала смен у них нет.
+            statuses_source='syntony' if by_statuses else 'replies',
             journal=False,
         )
+        if by_statuses:
+            verifiers_mod.apply_entries(payload['now']['operators'], verifiers_mod.status_entries(
+                intervals, match, names, day, now, gap_hours=snapshot_mod.SESSION_GAP_HOURS))
+            counts = verifiers_mod.status_breakdown(live, names)
+            payload['now'].update(
+                verifiers_online=counts['online'],
+                verifiers_on_break=counts['on_break'],
+                verifiers_offline=counts['offline'],
+                verifiers_other=counts['other'],
+            )
+        else:
+            payload['presence_minutes'] = round(verifiers_mod.PRESENCE_WINDOW_SECONDS / 60)
         payload['diagnostics'].update(
             channels=len(_syntony_channels()),
             # Писали клиентам на этих номерах, но не верификаторы (или имя не сопоставилось с
             # карточкой) — по списку видно расхождение имён в Syntony и в iCORE.
             other_authors=verifiers_mod.other_authors(window, resolve, day),
+            # Когда сторож дочитал статусы и кто отвечает без статуса — видно, если Syntony
+            # перестала отдавать чьи-то статусы (тогда он на стене «Не в системе»).
+            statuses_mark_at=verifiers_mod.status_mark_at(status_state),
+            replied_without_status=(verifiers_mod.replied_without_status(replies_live, live, names)
+                                    if by_statuses else []),
         )
         return payload
 

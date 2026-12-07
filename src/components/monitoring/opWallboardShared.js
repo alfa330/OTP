@@ -198,6 +198,8 @@ export const OP_STATUS_STYLE = {
     autodial: { label: 'Автодозвон', chip: 'bg-sky-100 text-sky-700' },
     training: { label: 'Тренинг', chip: 'bg-purple-100 text-purple-700' },
     tech: { label: 'Техническая пауза', chip: 'bg-fuchsia-100 text-fuchsia-700' },
+    // «Занят» Syntony у верификаторов на «Чате» (07.12.2026) — фиолетовым, как «Занят» у чата СЗоВ.
+    busy: { label: 'Занят', chip: 'bg-violet-100 text-violet-700' },
     break: { label: 'Перерыв', chip: 'bg-orange-100 text-orange-700' },
     idle_offline: { label: 'Офлайн', chip: 'bg-red-100 text-red-700' },
     offline: { label: 'Не в сети', chip: 'bg-slate-100 text-slate-500' },

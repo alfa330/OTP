@@ -9,6 +9,10 @@
     только ИИ, — не чат верификаторов ни в итогах, ни на стене;
   * статусы — по ответам: «Онлайн» — ответил клиенту за 15 минут на любом номере сети, «Не в
     системе» — с ухода (последний ответ плюс 15 минут), 16 часов без ответа — «Нет ответов»;
+  * с 07.12.2026 («переведи на статусы в синтони табло») статусы — Syntony: подпись Syntony как
+    есть («Занят» — не «Закрытие чатов» чатников СЗоВ), время — с начала статуса, «Не в системе» —
+    с конца последнего за 16 часов, вход — начало смены по статусам; плитки «Онлайн / Перерыв /
+    Не в системе»; статусы замерли больше 10 минут — снова по ответам;
   * закрытие диалога в Syntony — то же, что кнопка «Ответ не нужен» «Чатов ОП»;
   * только Syntony с дня перехода; выгрузка за сутки до перехода — Wazzup; откат —
     OP_CHAT_SOURCE=wazzup;
@@ -29,7 +33,7 @@ from flask import Flask
 from openpyxl import load_workbook
 
 from op_wallboard import chat as C, routes as op_routes
-from syntony_chats import szov as S, verifiers as V
+from syntony_chats import statuses as ST, szov as S, verifiers as V
 from tests import source_cache
 from tests.test_szov_wallboard import _load_names
 
@@ -272,6 +276,126 @@ class PresenceTests(unittest.TestCase):
         self.assertEqual(live[VER_A]['event_at'], '2026-11-25T14:30:00')
 
 
+def _aware(moment):
+    return moment.replace(tzinfo=ALMATY) if moment is not None else None
+
+
+def interval(key, start, end=None, *, author='Тлеукабыл Асем', partner=(), label=None, park='Центр регистрации'):
+    """Интервал статуса Syntony, как его читает statuses.load_window (моменты с поясом)."""
+    return ST.Interval(id=f'{author}-{key}-{start.isoformat()}-{park}', operator_id=f'syn-{author}',
+                       operator_name=author, partner_ids=tuple(partner), park_name=park, key=key,
+                       label=label, started_at=_aware(start), ended_at=_aware(end))
+
+
+class SyntonyStatusTests(unittest.TestCase):
+    """Статусы Syntony на табло верификаторов (07.12.2026)."""
+
+    def setUp(self):
+        self.match = V.status_matcher(NAMES, _resolve)
+
+    def test_current_status_by_syntony_label_and_time(self):
+        now = at(15)
+        live = V.status_presence([
+            interval('available', at(9), at(12), label='Онлайн'),
+            interval('break', at(12), at(12, 30), label='Перерыв'),
+            interval('available', at(12, 30), label='Онлайн'),
+            # В Syntony имя другое — человек находится по нашему id в partnerUserIds.
+            interval('busy', at(14), author='Бекет Н.', partner=['77', str(VER_B)], label='Занят'),
+            interval('available', at(8), at(13), author='Оразова Дильбар', label='Онлайн'),
+            interval('available', at(10), author='Сидоров Пётр', label='Онлайн'),   # не верификатор
+        ], self.match, NAMES, now)
+        self.assertEqual(set(live), {VER_A, VER_B, VER_C})
+        self.assertEqual((live[VER_A]['event_at'], live[VER_A]['seconds']), ('2026-11-25T12:30:00', 9000))
+        self.assertEqual(V.status_entry_syntony(live[VER_A]['status_key']), ('Онлайн', 'free', 20))
+        # «Занят» у верификатора — подписью Syntony: «Закрытие чатов» — правило только чатников СЗоВ.
+        self.assertEqual(V.status_entry_syntony(live[VER_B]['status_key']), ('Занят', 'busy', 40))
+        self.assertEqual(live[VER_B]['seconds'], 3600)
+        # Кончился в 13:00 — «Не в системе» с 13:00.
+        self.assertEqual((live[VER_C]['status_key'], live[VER_C]['event_at'], live[VER_C]['seconds']),
+                         (V.OFFLINE_KEY, '2026-11-25T13:00:00', 7200))
+        self.assertEqual(V.status_entry_syntony(live[VER_C]['status_key']), ('Не в системе', 'offline', 70))
+
+    def test_no_status_for_sixteen_hours_is_no_shift(self):
+        now = at(15)
+        live = V.status_presence([interval('available', at(8, day=DAY - timedelta(days=1)),
+                                           at(22, 59, day=DAY - timedelta(days=1)), label='Онлайн')],
+                                 self.match, NAMES, now)
+        self.assertEqual(live, {})
+        self.assertEqual(V.status_entry_syntony(None), ('Не в системе', 'unknown', 90))
+
+    def test_online_in_one_park_wins_over_a_break_in_another(self):
+        live = V.status_presence([
+            interval('break', at(14), label='Перерыв', park='iTaxi'),
+            interval('available', at(14, 30), label='Онлайн'),
+        ], self.match, NAMES, at(15))
+        self.assertEqual(V.status_entry_syntony(live[VER_A]['status_key'])[0], 'Онлайн')
+        self.assertEqual(live[VER_A]['event_at'], '2026-11-25T14:30:00')
+
+    def test_catalog_keeps_syntony_labels(self):
+        key = V._status_live_key
+        self.assertEqual(V.status_entry_syntony(key('available', '')), ('Онлайн', 'free', 20))
+        self.assertEqual(V.status_entry_syntony(key('break', 'Перерыв')), ('Перерыв', 'break', 30))
+        self.assertEqual(V.status_entry_syntony(key('training', 'Тренинг')), ('Тренинг', 'training', 41))
+        self.assertEqual(V.status_entry_syntony(key('technical', 'Тех. причина')), ('Тех. причина', 'tech', 42))
+        self.assertEqual(V.status_entry_syntony(key('offline_work', '')), ('Офлайн работа', 'other', 43))
+        # Без подписи Syntony «Занят» остаётся «Занят»: «Закрытие чатов» — только у чатников СЗоВ.
+        self.assertEqual(V.status_entry_syntony(key('busy', '')), ('Занят', 'busy', 40))
+        # Статус, которого ещё не было, не пропадает: своей подписью и нейтральным цветом.
+        self.assertEqual(V.status_entry_syntony(key('meeting', 'Совещание | 1')), ('Совещание | 1', 'other', 44))
+
+    def test_breakdown_for_tiles(self):
+        live = {
+            1: {'open': True, 'syntony_key': 'available', 'label': 'Онлайн'},
+            2: {'open': True, 'syntony_key': 'available', 'label': 'Онлайн'},
+            3: {'open': True, 'syntony_key': 'break', 'label': 'Перерыв'},
+            4: {'open': True, 'syntony_key': 'training', 'label': 'Тренинг'},
+            5: {'open': True, 'syntony_key': 'busy', 'label': 'Занят'},
+            6: {'status_key': V.OFFLINE_KEY},
+            99: {'open': True, 'syntony_key': 'available', 'label': 'Онлайн'},            # не в составе
+        }
+        counts = V.status_breakdown(live, [1, 2, 3, 4, 5, 6, 7])
+        self.assertEqual((counts['online'], counts['on_break'], counts['offline']), (2, 1, 2))
+        self.assertEqual(counts['other'], [{'key': 'busy', 'label': 'Занят', 'count': 1},
+                                           {'key': 'training', 'label': 'Тренинг', 'count': 1}])
+
+    def test_entry_is_the_start_of_the_shift_by_statuses(self):
+        yesterday = DAY - timedelta(days=1)
+        entries = V.status_entries([
+            # Дневная смена: вышла из Syntony на час в обед — смена та же.
+            interval('available', at(9), at(11)),
+            interval('available', at(12), None),
+            # Ночная смена с вечера: вход вчерашний.
+            interval('available', at(20, day=yesterday), at(2), author='Нұрлан Бекет'),
+            interval('break', at(2), at(2, 30), author='Нұрлан Бекет'),
+            interval('available', at(2, 30), at(8), author='Нұрлан Бекет'),
+            # Ночная смена кончилась в 01:00, сегодняшняя начата в 13:00 — промежуток больше 4 часов:
+            # вход — начало сегодняшней, а не вчерашней.
+            interval('available', at(20, day=yesterday), at(1), author='Оразова Дильбар'),
+            interval('available', at(13), None, author='Оразова Дильбар'),
+        ], self.match, NAMES, DAY, at(15))
+        self.assertEqual(entries, {VER_A: at(9), VER_B: at(20, day=yesterday), VER_C: at(13)})
+        rows = [{'id': VER_A}, {'id': VER_B}, {'id': 4242}]
+        V.apply_entries(rows, entries)
+        self.assertEqual([row['entry_at'] for row in rows],
+                         ['2026-11-25T09:00:00', '2026-11-24T20:00:00', None])
+
+    def test_frozen_statuses_are_not_trusted(self):
+        now = at(15)
+        fresh = {'since': (_aware(at(14, 56)), _aware(at(14, 56))), 'from': _aware(at(1))}
+        self.assertTrue(V.statuses_live(fresh, now))
+        self.assertEqual(V.status_mark_at(fresh), '2026-11-25T14:56:00')
+        stale = {'since': (_aware(at(14, 49)), _aware(at(14, 49))), 'from': _aware(at(1))}
+        self.assertFalse(V.statuses_live(stale, now))
+        self.assertFalse(V.statuses_live({}, now))
+        self.assertIsNone(V.status_mark_at({}))
+
+    def test_who_replies_without_a_status(self):
+        replies_live = {VER_A: {'status_key': V.ONLINE_KEY}, VER_B: {'status_key': V.ONLINE_KEY},
+                        VER_C: {'status_key': V.OFFLINE_KEY}}
+        live = {VER_A: {'open': True}, VER_B: {'status_key': V.OFFLINE_KEY}}
+        self.assertEqual(V.replied_without_status(replies_live, live, NAMES), [NAMES[VER_B]])
+
+
 class SourceTests(unittest.TestCase):
     def test_verifier_numbers_are_not_szov_numbers(self):
         self.assertEqual(len(V.VERIFIER_CHANNEL_IDS), 48)
@@ -368,13 +492,17 @@ class RouteTests(unittest.TestCase):
         self.replies = [('Тлеукабыл Асем', now - timedelta(hours=3)), ('Тлеукабыл Асем', minutes(9)),
                         ('Нұрлан Бекет', now - timedelta(hours=2))]
         self.state = {'marks': {}, 'earliest': datetime(2026, 11, 17, tzinfo=ALMATY)}
-        self.asked = {'window': [], 'wazzup': [], 'phone': 0, 'live': 0}
+        self.asked = {'window': [], 'wazzup': [], 'phone': 0, 'live': 0, 'statuses': []}
+        # Статусов Syntony по умолчанию нет — табло считает людей по ответам, как до 07.12.
+        self.status_state, self.intervals = {}, []
         for name, value in (
                 ('load_chat_verifiers', lambda cursor, day_from, day_to=None: dict(NAMES)),
                 ('load_chat_verifier_days', lambda cursor, day_from, day_to=None: (dict(NAMES), {})),
                 ('load_syntony_window', self.load_window),
                 ('load_syntony_replies', lambda cursor, since, until: list(self.replies)),
                 ('load_syntony_state', lambda cursor: dict(self.state)),
+                ('load_syntony_status_state', self.load_status_state),
+                ('load_syntony_statuses', self.load_statuses),
                 ('load_chat_messages', self.load_wazzup),
                 ('load_chat_last_message_at', lambda cursor, account='op': now),
                 ('load_chat_waiting', lambda cursor, keys, account='op': {}),
@@ -410,6 +538,24 @@ class RouteTests(unittest.TestCase):
     def load_wazzup(self, cursor, since, until, account='op'):
         self.asked['wazzup'].append((since, until))
         return []
+
+    def load_status_state(self, cursor):
+        if isinstance(self.status_state, Exception):
+            raise self.status_state
+        return dict(self.status_state)
+
+    def load_statuses(self, cursor, since, until):
+        self.asked['statuses'].append((since, until))
+        return list(self.intervals)
+
+    def fresh_statuses(self, minutes_ago=1):
+        """Сторож дочитал статусы minutes_ago минут назад."""
+        mark = _aware(self.now - timedelta(minutes=minutes_ago))
+        self.status_state = {'since': (mark, mark), 'from': _aware(self.now - timedelta(days=5))}
+
+    def snapshot_people(self):
+        body = self.client.get('/api/op_wallboard/chat_snapshot').get_json()
+        return body, {row['user_id']: row for row in body['now']['operators']}
 
     def load_phone_events(self, cursor, ids, day, lookback_hours=0):
         self.asked['phone'] += 1
@@ -459,6 +605,72 @@ class RouteTests(unittest.TestCase):
                   self.client.get('/api/op_wallboard/chat_snapshot').get_json()['now']['operators']}
         self.assertEqual(people[VER_B]['entry_at'],
                          (midnight - timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M:%S'))
+
+    def test_statuses_come_from_syntony(self):
+        """07.12.2026: статус — тот, что человек поставил в Syntony, плитки — по нему же."""
+        self.fresh_statuses()
+        midnight = datetime.combine(self.today, datetime.min.time())
+        self.intervals = [
+            interval('available', self.now - timedelta(hours=3), self.now - timedelta(hours=2),
+                     partner=[str(VER_A)], label='Онлайн'),
+            interval('available', self.now - timedelta(hours=2), partner=[str(VER_A)], label='Онлайн'),
+            interval('break', self.now - timedelta(minutes=10), author='Нұрлан Бекет', label='Перерыв'),
+            interval('available', midnight - timedelta(hours=1), midnight - timedelta(minutes=30),
+                     author='Нұрлан Бекет', label='Онлайн'),
+            interval('available', self.now - timedelta(hours=1), author='Сидоров Пётр', label='Онлайн'),
+        ]
+        body, people = self.snapshot_people()
+        self.assertEqual((body['statuses_source'], body['journal']), ('syntony', False))
+        self.assertNotIn('presence_minutes', body)
+        a, b, c = people[VER_A], people[VER_B], people[VER_C]
+        self.assertEqual((a['status_label'], a['status_key'], a['status_seconds']), ('Онлайн', 'free', 2 * 3600))
+        self.assertEqual((b['status_label'], b['status_key'], b['status_seconds']), ('Перерыв', 'break', 600))
+        self.assertEqual((c['status_label'], c['status_key'], c['status_seconds']), ('Не в системе', 'unknown', None))
+        # Вход — начало смены по статусам: у А три часа назад; у Б смена до полуночи кончилась
+        # в 23:30, а сегодняшняя начата перерывом 10 минут назад — вход сегодняшний.
+        stamp = lambda moment: moment.strftime('%Y-%m-%dT%H:%M:%S')
+        self.assertEqual(a['entry_at'], stamp(self.now - timedelta(hours=3)))
+        self.assertEqual(b['entry_at'], stamp(self.now - timedelta(minutes=10)))
+        self.assertIsNone(c['entry_at'])
+        self.assertEqual(list(people), [VER_A, VER_B, VER_C])          # онлайн, перерыв, не в системе
+        now = body['now']
+        self.assertEqual((now['verifiers_online'], now['verifiers_on_break'], now['verifiers_offline'],
+                          now['verifiers_other']), (1, 1, 1, []))
+        # Статусы — с вечера прошлых суток (16 ч), как события смены у «Линии».
+        since, _until = self.asked['statuses'][-1]
+        self.assertEqual(since, midnight - timedelta(hours=16, minutes=1))
+        self.assertEqual(body['diagnostics']['replied_without_status'], [])
+        self.assertEqual(body['diagnostics']['statuses_mark_at'],
+                         (self.now - timedelta(minutes=1)).strftime('%Y-%m-%dT%H:%M:%S'))
+
+    def test_reply_without_a_status_is_not_online(self):
+        """Отвечает, а статуса в Syntony нет — на стене «Не в системе», в диагностике — его ФИО."""
+        self.fresh_statuses()
+        self.intervals = [interval('available', self.now - timedelta(hours=8), self.now - timedelta(hours=5),
+                                   label='Онлайн')]
+        body, people = self.snapshot_people()
+        self.assertEqual((people[VER_A]['status_label'], people[VER_A]['status_key']), ('Не в системе', 'offline'))
+        self.assertEqual(body['now']['verifiers_offline'], 3)
+        self.assertEqual(body['diagnostics']['replied_without_status'], [NAMES[VER_A]])
+
+    def test_frozen_statuses_fall_back_to_replies(self):
+        self.fresh_statuses(minutes_ago=11)
+        self.intervals = [interval('break', self.now - timedelta(hours=1), label='Перерыв')]
+        body, people = self.snapshot_people()
+        self.assertEqual((body['statuses_source'], body['presence_minutes']), ('replies', 15))
+        self.assertEqual(people[VER_A]['status_label'], 'Онлайн')        # ответил 9 минут назад
+        self.assertNotIn('verifiers_online', body['now'])
+
+    def test_unreadable_statuses_fall_back_to_replies(self):
+        self.status_state = RuntimeError('нет таблицы')
+        with self.assertLogs(op_routes.log, 'ERROR'):
+            body, people = self.snapshot_people()
+        self.assertEqual(body['statuses_source'], 'replies')
+        self.assertEqual(people[VER_A]['status_label'], 'Онлайн')
+
+    def test_no_statuses_yet_reads_no_intervals(self):
+        self.snapshot_people()
+        self.assertEqual(self.asked['statuses'], [])
 
     def test_frozen_syntony_is_an_error_in_words(self):
         self.state['earliest'] = datetime.combine(self.today, datetime.min.time(), tzinfo=ALMATY) + timedelta(hours=3)
@@ -551,6 +763,14 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('const canOpen = snapshot?.journal !== false', self.board)
         self.assertIn("snapshot?.statuses_source === 'replies'", self.board)
         self.assertIn("byReplies ? 'не отвечавших' : 'не начинавших смену'", self.board)
+
+    def test_syntony_statuses_have_tiles_and_their_styles(self):
+        self.assertIn("snapshot?.statuses_source === 'syntony'", self.board)
+        self.assertIn('{syntonyStatuses(snapshot) ? <PeopleNow now={snapshot?.now} scale={scale} /> : null}', self.board)
+        # Каждому оформлению каталога сервера — свой цвет на экране (иначе строка была бы серой).
+        styles = {style for style, _weight in V.SYNTONY_STATUS_STYLE.values()} | {'offline', 'unknown', 'other'}
+        for style in styles:
+            self.assertRegex(self.shared, rf"\n    {style}: {{ label: ")
 
 
 if __name__ == '__main__':

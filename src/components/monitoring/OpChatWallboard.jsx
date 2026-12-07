@@ -23,9 +23,13 @@ import { OP_CHAT_METRIC_MAP, formatCount, formatSeconds, opMetricHint, opStatusC
  * «Табло ОП» · «Чат» — чаты верификаторов (задача #367): с 26.11.2026 в Syntony, раньше в Wazzup.
  * Сверху — как у «Чата» табло СЗоВ: плитки «сейчас» про чаты, итоги дня, график по часам. Снизу —
  * люди, как «Сотрудники» у «Линии» (владелец 19.10.2026): статус, время входа и счётчики дня
- * одной таблицей. У Syntony статус — по ответам (решение владельца 26.11.2026): «Онлайн» —
- * ответил клиенту за последние 15 минут, журнала смен у такого статуса нет. У Wazzup статус
- * ставил сам верификатор кнопкой смены в «Чатах ОП», и по нажатию на ФИО открывался журнал.
+ * одной таблицей. У Syntony с 07.12.2026 статус — тот, что человек поставил в Syntony, её
+ * подписью (владелец: «переведи на статусы в синтони табло»), а сверху, как у «Чата» СЗоВ,
+ * плитки «Онлайн / Перерыв / Не в системе». Пока статусы Syntony замерли, сервер считает
+ * статус по ответам (`statuses_source: 'replies'`, решение 26.11.2026): «Онлайн» — ответил
+ * клиенту за последние 15 минут, плиток людей тогда нет. Журнала смен у статусов Syntony нет.
+ * У Wazzup статус ставил сам верификатор кнопкой смены в «Чатах ОП», и по нажатию на ФИО
+ * открывался журнал.
  *
  * Цвет — только у времени ответа и только относительно нормы из снимка (первый ответ — минута,
  * внутри чата — четыре, решение владельца) и у статусов людей (те же цвета, что у «Линии»).
@@ -56,6 +60,40 @@ const isIdleVerifier = (row) => row.status_key === 'unknown' && !row.chats && !r
 
 /* Статусы по ответам (Syntony): «не начинал смену» там значит «не отвечал» — так и подписано. */
 const repliesStatuses = (snapshot) => snapshot?.statuses_source === 'replies';
+
+/* Статусы Syntony (07.12.2026): плитки людей и точный статус у каждого. */
+const syntonyStatuses = (snapshot) => snapshot?.statuses_source === 'syntony';
+
+/*
+ * Статусы без своей плитки — приглушённой строкой под плитками и только когда есть кого
+ * показывать, как у «Чата» СЗоВ: «Ещё 1 на тренинге · 2 в статусе «Занят»». Подпись — Syntony.
+ */
+const statusAside = (other) => (Array.isArray(other) ? other : [])
+    .filter((item) => Number(item?.count) > 0)
+    .map((item) => `${formatInt(item.count)} ${item.key === 'training' ? 'на тренинге' : `в статусе «${item.label}»`}`)
+    .join(' · ');
+
+/*
+ * Люди «сейчас» по статусам Syntony — три плитки, как у «Чата» СЗоВ. Перерыв горит только
+ * когда кто-то на нём (как «На перерыве» у «Линии»): ноль цветом не выделяется.
+ */
+const PeopleNow = ({ now, scale }) => {
+    const onBreak = Number(now?.verifiers_on_break) || 0;
+    const aside = statusAside(now?.verifiers_other);
+    return (
+        <Section icon="fa-user-check" title="Верификаторы · сейчас">
+            <Grid cols={3}>
+                <KeyTile label="Онлайн" value={formatInt(now?.verifiers_online)} tone="info" scale={scale}
+                         hint="статус «Онлайн» в Syntony" />
+                <KeyTile label="Перерыв" value={formatInt(now?.verifiers_on_break)}
+                         tone={onBreak > 0 ? 'warn' : 'neutral'} scale={scale} />
+                <KeyTile label="Не в системе" value={formatInt(now?.verifiers_offline)} tone="neutral"
+                         scale={scale} />
+            </Grid>
+            {aside ? <div className="mt-3 px-1 text-[14px] text-slate-400">Ещё {aside}</div> : null}
+        </Section>
+    );
+};
 
 /*
  * Поимённый список — та же таблица, что «Сотрудники» у «Линии»: статус смены с временем в нём,
@@ -339,6 +377,8 @@ export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = 
 
     return (
         <div className="space-y-4" style={{ fontFamily: APPLE_FONT }}>
+            {syntonyStatuses(snapshot) ? <PeopleNow now={snapshot?.now} scale={scale} /> : null}
+
             {/* «Ждёт дольше всех» владелец убрал 27.11.2026 («он не нужен») — здесь, в отбивке и в виджете:
                 три плитки — по колонкам «Показателей за день» ниже. */}
             <Section icon="fa-bolt" title="Чаты · сейчас">
@@ -383,7 +423,9 @@ export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = 
                          <span className="text-[12px] text-slate-500">
                              {repliesStatuses(snapshot)
                                  ? `онлайн — ответил клиенту за ${snapshot?.presence_minutes ?? 15} мин, счётчики — переписка за день`
-                                 : 'статусы — смена в «Архивных чатах», счётчики — переписка за день'}
+                                 : syntonyStatuses(snapshot)
+                                     ? 'статусы — Syntony, счётчики — переписка за день'
+                                     : 'статусы — смена в «Архивных чатах», счётчики — переписка за день'}
                          </span>
                      )}>
                 <VerifiersTable snapshot={snapshot} firstTarget={firstTarget} innerTarget={innerTarget}

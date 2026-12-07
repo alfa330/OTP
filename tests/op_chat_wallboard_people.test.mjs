@@ -157,3 +157,62 @@ test('виджет «ОП · Чат»: «Ждёт дольше всех» нет
     assert.deepEqual(sanitizeWidgetMetrics(['op_chat_longest_wait'], OP_CHAT_METRIC_MAP), []);
     assert.ok(DEFAULT_OP_CHAT_WIDGET_METRICS.every((key) => OP_CHAT_METRIC_MAP[key]));
 });
+
+/* Плитки ключевых показателей: [класс цвета подписи, подпись, значение]. */
+const keyTiles = (html) => [...html.matchAll(
+    /<div class="text-\[15px\] font-semibold ([^"]*)">([^<]+)<\/div><div class="font-semibold tabular-nums leading-none [^"]*"[^>]*>([^<]+)<\/div>/g,
+)].map((match) => [match[1], match[2], match[3]]);
+
+const syntonyBody = (now) => renderBody({ snapshot: { day: '2026-12-07', statuses_source: 'syntony', journal: false,
+    now: { chats_in_work: 9, chats_waiting: 2, verifiers_in_work: 4, operators: [], ...now }, today: { chats: 300 } } });
+
+test('статусы Syntony (07.12.2026): плитки «Онлайн / Перерыв / Не в системе», прочие статусы — строкой', () => {
+    const html = syntonyBody({
+        verifiers_online: 5, verifiers_on_break: 1, verifiers_offline: 8,
+        verifiers_other: [{ key: 'busy', label: 'Занят', count: 2 }, { key: 'training', label: 'Тренинг', count: 1 }],
+    });
+    const people = html.slice(html.indexOf('Верификаторы · сейчас'), html.indexOf('Чаты · сейчас'));
+    assert.ok(html.indexOf('Верификаторы · сейчас') >= 0 && html.indexOf('Верификаторы · сейчас') < html.indexOf('Чаты · сейчас'));
+    assert.deepEqual(keyTiles(people), [
+        ['text-blue-700', 'Онлайн', '5'],
+        ['text-amber-700', 'Перерыв', '1'],
+        ['text-slate-700', 'Не в системе', '8'],
+    ]);
+    assert.match(people, /статус «Онлайн» в Syntony/);
+    assert.match(people, /Ещё 2 в статусе «Занят» · 1 на тренинге/);
+    assert.match(html, /статусы — Syntony, счётчики — переписка за день/);
+    // Ноль на перерыве цветом не выделяется, а строки «Ещё» нет, когда прочих статусов нет.
+    const quiet = syntonyBody({ verifiers_online: 3, verifiers_on_break: 0, verifiers_offline: 11, verifiers_other: [] });
+    assert.deepEqual(keyTiles(quiet).slice(0, 3).map(([tone, label]) => [tone, label]),
+        [['text-blue-700', 'Онлайн'], ['text-slate-700', 'Перерыв'], ['text-slate-700', 'Не в системе']]);
+    assert.ok(!quiet.includes('Ещё '));
+});
+
+test('статусы по ответам (Syntony замерла) — плиток людей нет, как до 07.12.2026', () => {
+    const html = renderBody({ snapshot: { day: '2026-12-07', statuses_source: 'replies', presence_minutes: 15,
+        journal: false, now: { chats_in_work: 9, operators: [] }, today: { chats: 300 } } });
+    assert.ok(!html.includes('Верификаторы · сейчас'));
+    assert.match(html, /онлайн — ответил клиенту за 15 мин/);
+});
+
+test('таблица при статусах Syntony: подпись Syntony, «Занят» — фиолетовым, не начинавшие смену — свёрнуты', () => {
+    const html = renderTable({
+        snapshot: { day: '2026-12-07', statuses_source: 'syntony', journal: false, now: { operators: [
+            person({ id: 1, user_id: 1, name: 'Иванова Айгерим', status_key: 'free', status_label: 'Онлайн',
+                status_weight: 20, status_seconds: 5400, entry_at: '2026-12-07T09:01:00', chats: 40 }),
+            person({ id: 2, user_id: 2, name: 'Петров Данияр', status_key: 'busy', status_label: 'Занят',
+                status_weight: 40, status_seconds: 300, entry_at: '2026-12-07T10:00:00', chats: 12 }),
+            person({ id: 3, user_id: 3, name: 'Сидорова Дана', status_key: 'offline', status_label: 'Не в системе',
+                status_weight: 70, status_seconds: 3600, entry_at: '2026-12-07T00:00:00', chats: 30 }),
+            person({ id: 4, user_id: 4, name: 'Абаев Ерлан', status_label: 'Не в системе' }),
+        ] } },
+        firstTarget: 60, innerTarget: 240, onOpenJournal: () => {},
+    });
+    assert.deepEqual(cells(html, 'Иванова Айгерим').slice(1, 3), ['Онлайн1:30:00', '09:01']);
+    assert.deepEqual(cells(html, 'Петров Данияр').slice(1, 2), ['Занят5:00']);
+    assert.match(html, /bg-violet-100 text-violet-700[^>]*>Занят/);
+    assert.deepEqual(cells(html, 'Сидорова Дана').slice(1, 2), ['Не в системе1:00:00']);
+    assert.ok(!html.includes('>Абаев Ерлан<'));
+    assert.match(html, /Показать не начинавших смену<span class="tabular-nums text-slate-400">1<\/span>/);
+    assert.ok(!html.includes('title="Журнал статусов"'));
+});
