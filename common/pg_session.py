@@ -16,11 +16,43 @@ TIMESTAMPTZ, которые фронт режет как UTC. Managed PostgreSQL
 
 Модуль без зависимостей от проекта: его импортируют и пул (db/core.py), и соединения LISTEN
 (bot_schedule2.py), и «ИИ-оценка» (call_qa/config.py).
+
+Подпись соединений (раздел «База данных», 07.12.2026). В pg_stat_activity все соединения портала были
+«unknown - 10.21.0.18:…» — видно узел кластера, но не процесс: при упоре в предел соединений роли
+(25.11.2026: пять подов × пол пула) не понять, кто их держит. Теперь процесс подписывает свои соединения
+«icore-<роль>-<под>» (icore-api-x2kqz): libpq берёт имя из PGAPPNAME сам, для любого соединения процесса —
+пула, LISTEN, «ИИ-оценки». Стартовый параметр application_name пулер Odyssey пропускает (проверено на проде
+07.12.2026: сеанс с именем виден в pg_stat_activity как «<имя> - <адрес>:<порт>»). PGAPPNAME из окружения
+(если девопс задаст свой) не перезаписывается.
 """
+import os
+import re
+import socket
+
 import psycopg2
 import psycopg2.extensions
 
 SESSION_TIME_ZONE = 'UTC'
+APPLICATION_PREFIX = 'icore-'
+
+
+def process_application_name(role=None, host=None):
+    """Имя соединений процесса: «icore-<роль>-<хвост имени пода>».
+
+    Под в k8s — portal-7d9c8b6f5d-x2kqz: хвост после последнего дефиса уникален среди реплик и короток. Только
+    латиница и цифры: имя уходит стартовым параметром, и лишний знак не должен стоить подключения."""
+    role = str(role if role is not None else (os.getenv('OTP_ROLE') or 'all')).strip().lower()
+    role = re.sub(r'[^a-z0-9]', '', role)[:12] or 'all'
+    if host is None:
+        try:
+            host = os.getenv('HOSTNAME') or socket.gethostname() or ''
+        except OSError:
+            host = ''
+    pod = re.sub(r'[^A-Za-z0-9]', '', str(host).rsplit('-', 1)[-1])[:16]
+    return APPLICATION_PREFIX + role + ('-' + pod if pod else '')
+
+
+os.environ.setdefault('PGAPPNAME', process_application_name())
 
 
 def pin_session_time_zone(conn):

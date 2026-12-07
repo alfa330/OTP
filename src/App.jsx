@@ -365,6 +365,7 @@ const SecretSantaView = lazyWithRetry(() => import('./components/secret_santa/Se
 const HrOfficeView = lazyWithRetry(() => import('./components/hr_office/HrOfficeView'));
 const MailView = lazyWithRetry(() => import('./components/mail/MailView'));
 const FixedAssetsView = lazyWithRetry(() => import('./components/fixed_assets/FixedAssetsView'));
+const DbMonitorView = lazyWithRetry(() => import('./components/db_monitor/DbMonitorView'));
 const SzovWallboardView = lazyWithRetry(() => import('./components/monitoring/SzovWallboardView'));
 const TezWallboardView = lazyWithRetry(() => import('./components/monitoring/TezWallboardView'));
 const OpWallboardView = lazyWithRetry(() => import('./components/monitoring/OpWallboardView'));
@@ -1082,6 +1083,7 @@ const APP_VIEW_ANALYTICS_NAMES = Object.freeze({
     hr_office: 'HR office',
     mail: 'Mail',
     fixed_assets: 'Fixed assets',
+    db_monitor: 'Database monitor',
     olx_leads: 'OLX leads',
     olx_ads: 'OLX adverts',
     touches: 'Sales touches',
@@ -3618,6 +3620,8 @@ const buildAppViewUrl = (nextView) => {
         if (nextView !== 'mail') url.searchParams.delete('mail_tab');
         /* И метки «Основных средств»: вкладка и открытая карточка (FixedAssetsView.jsx). */
         if (nextView !== 'fixed_assets') ['fa_tab', 'fa_request', 'fa_asset'].forEach((name) => url.searchParams.delete(name));
+        /* И вкладка и период «Базы данных» (db_tab, db_period — DbMonitorView.jsx). */
+        if (nextView !== 'db_monitor') ['db_tab', 'db_period'].forEach((name) => url.searchParams.delete(name));
         /* И метка фото «Дресс-кода» (dc_check=… — ссылка из Telegram на вкладку в «Отметках»). */
         if (nextView !== 'group_late_bot') url.searchParams.delete('dc_check');
         /* И вкладка «Кадров» (hr_tab=…, HrOfficeView). Своя метка, а не «tab»: «tab» — вкладка вики,
@@ -3704,6 +3708,8 @@ const syncAppViewWithUrl = (nextView) => {
         if (nextView !== 'mail') url.searchParams.delete('mail_tab');
         /* И метки «Основных средств» (fa_tab, fa_request, fa_asset) — по тому же правилу. */
         if (nextView !== 'fixed_assets') ['fa_tab', 'fa_request', 'fa_asset'].forEach((name) => url.searchParams.delete(name));
+        /* И вкладка и период «Базы данных» (db_tab, db_period — DbMonitorView.jsx). */
+        if (nextView !== 'db_monitor') ['db_tab', 'db_period'].forEach((name) => url.searchParams.delete(name));
         /* И метка фото «Дресс-кода» (dc_check=… — ссылка из Telegram на вкладку в «Отметках»). */
         if (nextView !== 'group_late_bot') url.searchParams.delete('dc_check');
         /* И вкладка «Кадров» (hr_tab=…, HrOfficeView). Своя метка, а не «tab»: «tab» — вкладка вики,
@@ -50091,6 +50097,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     (requestedViewFromUrl !== 'mail' || canAccessMailSection) &&
                     // «Основные средства»: ссылка на запрос — ?view=fixed_assets&fa_request=<id>.
                     (requestedViewFromUrl !== 'fixed_assets' || canAccessFixedAssetsSection) &&
+                    // «База данных» — раздел суперадмина: ссылка у остальных вела бы на пустой экран.
+                    (requestedViewFromUrl !== 'db_monitor' || isSuperAdmin) &&
                     (requestedViewFromUrl !== 'touches' || canAccessTouchesSection) &&
                     (requestedViewFromUrl !== 'op_funnel' || canAccessOpFunnelSection) &&
                     (requestedViewFromUrl !== 'library' || canAccessLibrarySection) &&
@@ -50358,7 +50366,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else if (isPlainTrainer) redirectToView('surveys');
                     else redirectToView('hours');
                 }
-            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessFourYouSection]);
+                // «База данных» — только суперадмину (ручки /api/admin/db-monitor отвечают остальным 403).
+                if (view === 'db_monitor' && !isSuperAdmin) {
+                    if (isAdminLikeRole) redirectToView('sv_list');
+                    else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
+                    else if (isSupervisorRole(user?.role)) redirectToView('operators');
+                    else if (isPlainTrainer) redirectToView('surveys');
+                    else redirectToView('hours');
+                }
+            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isSuperAdmin, canAccessFourYouSection]);
 
             useEffect(() => {
                 // Only mirror `view` into the URL after authentication has
@@ -57896,6 +57912,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     <FaIcon className="fas fa-laptop-house"></FaIcon> <span className="sidebar-text">Сессии</span>
                                                 </button>
                                             </li>
+                                            {/* «База данных» (db_monitor): нагрузка на базу портала — суперадмину. */}
+                                            {isSuperAdmin && (
+                                            <li>
+                                                <button onClick={(e) => handleSidebarViewNavigation(e, 'db_monitor')} className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'db_monitor' ? 'bg-blue-700' : ''}`}>
+                                                    <FaIcon className="fas fa-database"></FaIcon> <span className="sidebar-text">База данных</span>
+                                                </button>
+                                            </li>
+                                            )}
                                         </>
                                     )}
                                     {isDepartmentManager && !isAdminLikeRole && (
@@ -62464,6 +62488,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     apiBaseUrl={API_BASE_URL}
                                     withAccessTokenHeader={withAccessTokenHeader}
                                     showToast={showToast}
+                                />
+                            </Suspense>
+                        )}
+                        {/* «База данных» (db_monitor/): запросы, соединения, диск и таблицы базы портала — суперадмину.
+                            Показатели снимает сборщик на воркере раз в минуту; в «Сейчас» — текст запросов со
+                            значениями, поэтому только суперадмин. */}
+                        {view === 'db_monitor' && isSuperAdmin && (
+                            <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
+                                <DbMonitorView
+                                    apiBaseUrl={API_BASE_URL}
+                                    withAccessTokenHeader={withAccessTokenHeader}
                                 />
                             </Suspense>
                         )}

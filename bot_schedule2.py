@@ -57962,6 +57962,23 @@ try:
 except Exception:
     logging.exception("Журнал телефона: Blueprint НЕ подключён")
 
+# «База данных» (db_monitor/, владелец 07.12.2026: «сделать раздел… что бы следить за всеми метриками бдшки, сколько
+# запросов и т.д»): нагрузка на базу портала — запросы, время, соединения, таблицы; суперадмину. Ручки — во всех ролях
+# с HTTP; сборщик метрик (снимок раз в минуту) — своим потоком в роли worker, рядом со сторожем линий ниже. Схема —
+# своей транзакцией, сбой не роняет приложение (ручки ответят 503).
+try:
+    from db_monitor import schema as _db_monitor_schema  # noqa: E402
+    from db_monitor.routes import build_db_monitor_blueprint  # noqa: E402
+
+    _db_monitor_schema.ensure_schema(db)
+    app.register_blueprint(build_db_monitor_blueprint(
+        db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        is_super_admin=lambda requester_id, requester: _is_super_admin_role(requester[3])))
+    logging.info("База данных (раздел): Blueprint подключён на /api/admin/db-monitor")
+except Exception:
+    logging.exception("База данных (раздел): Blueprint НЕ подключён")
+
 
 # Связь iCORE Phone с сервером (phone_control/, владелец 03.12.2026): «при открытии icore phone с одного устройства
 # с других устройств просто выкидывало» и «удаленно менять статусы операторов и разлогиневать их». Без опроса
@@ -63660,6 +63677,15 @@ if __name__ == '__main__':
             logging.info("⏰ Пульс телефона: обход раз в две минуты запущен")
     except Exception:
         logging.exception("Пульс телефона: поток не запущен")
+
+    # Сборщик раздела «База данных» — своим потоком, не из общего пула бота: снимок счётчиков базы раз в минуту.
+    try:
+        from db_monitor import sampler as _db_monitor_sampler  # noqa: E402
+
+        if _db_monitor_sampler.start(db):
+            logging.info("⏰ База данных (раздел): снимок метрик базы раз в минуту запущен")
+    except Exception:
+        logging.exception("База данных (раздел): сборщик не запущен")
 
     scheduler.start()
 
