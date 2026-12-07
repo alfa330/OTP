@@ -608,7 +608,10 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
             COALESCE(dc.autodial_code, '') AS department_autodial_code,
             COALESCE(dc.autodial_server, '') AS department_autodial_server,
             COALESCE(dc.autodial_base_password, '') AS department_autodial_base_password,
-            COALESCE(s.fop2_enabled, TRUE) AS fop2_enabled,
+            -- Своего значения нет — вход в FOP2 по группе: только «Основа» (решение владельца
+            -- 07.12.2026, db.core.SIP_FOP2_DEFAULT_GROUP_MODELS и sip_fop2_default_sql — то же
+            -- правило; сверяет test_fop2_default_sql_matches_the_python_rule).
+            COALESCE(s.fop2_enabled, LOWER(COALESCE(grp.group_model, '')) IN ('op_osnova')) AS fop2_enabled,
             COALESCE(dc.provider, 'asterisk') AS department_provider,
             COALESCE(s.sip_login, '') AS sip_login,
             COALESCE(b.cabinet_login, '') AS binotel_cabinet_login,
@@ -647,7 +650,11 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
             -- Автосброс исходящего без ответа — ярус только отдела, личного нет.
             -- Сырым, как и ярус автоприёма: NULL = «не задано» (действуют 5
             -- гудков), 0 = не сбрасывать, и COALESCE схлопнул бы одно с другим.
-            dc.ring_timeout_rings AS department_ring_timeout_rings
+            dc.ring_timeout_rings AS department_ring_timeout_rings,
+            -- Модель группы (groups.calculation_model_code): по ней вход в FOP2 по умолчанию.
+            grp.group_model AS group_model,
+            -- Вход в FOP2 не задан сотруднику — действует правило группы (панель так и пишет).
+            (s.fop2_enabled IS NULL) AS fop2_by_group
         FROM users u
         LEFT JOIN departments dep ON dep.id = u.department_id
         LEFT JOIN user_sip_settings s ON s.user_id = u.id
@@ -659,7 +666,7 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         LEFT JOIN directions dir ON dir.id = u.direction_id
         LEFT JOIN users upd ON upd.id = s.updated_by
         LEFT JOIN LATERAL (
-            SELECT g.name AS group_name
+            SELECT g.name AS group_name, g.calculation_model_code AS group_model
             FROM group_operator_memberships gom
             JOIN groups g ON g.id = gom.group_id
             WHERE gom.operator_id = u.id AND gom.end_date IS NULL

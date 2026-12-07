@@ -491,6 +491,26 @@ def normalize_sip_provider(value, default=SIP_PROVIDER_DEFAULT) -> str:
     return provider
 
 
+# Вход в FOP2 по умолчанию — у кого в user_sip_settings нет своего значения. Вход в FOP2 станции
+# ставит номер во ВСЕ 46 очередей, а входящие из них берёт только «Основа»: «Поток» в «Исходе»,
+# ЯР и верификаторы входящие отбивают, очередь звонит им впустую, и на табло потеря ложится на
+# них. 07.12.2026: новая учётка «Потока» (6781) с первого входа стояла во всех входящих очередях до
+# ручного выключения FOP2 — 11 «пропущенных» на ней. Решение владельца 07.12.2026: «FOP2 только у
+# «Основы»». Своё значение сотрудника («Вход в FOP2» в «Настройках SIP») сильнее этого правила.
+SIP_FOP2_DEFAULT_GROUP_MODELS = ('op_osnova',)
+
+
+def sip_fop2_default(group_model) -> bool:
+    """Вход в FOP2 по умолчанию для модели расчёта группы сотрудника (groups.calculation_model_code)."""
+    return str(group_model or '').strip().lower() in SIP_FOP2_DEFAULT_GROUP_MODELS
+
+
+def sip_fop2_default_sql(column) -> str:
+    """То же правило выражением SQL — для COALESCE(s.fop2_enabled, …): одно правило на базу и Python."""
+    models = ', '.join("'%s'" % model for model in SIP_FOP2_DEFAULT_GROUP_MODELS)
+    return "LOWER(COALESCE(%s, '')) IN (%s)" % (column, models)
+
+
 SIP_FLAG_FALSE = ('', '0', 'false', 'no', 'off')
 
 

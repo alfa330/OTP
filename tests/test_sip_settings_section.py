@@ -145,6 +145,8 @@ def _database_namespace(method_names):
             "sip_ring_timeout_seconds",
             # «Офлайн» за простой «Исхода» у отдела продаж Тез: тоже ярус только отдела.
             "parse_sip_idle_offline_enabled", "parse_sip_idle_offline_sec", "resolve_sip_idle_offline",
+            # Вход в FOP2 по умолчанию — по группе (только «Основа», 07.12.2026).
+            "sip_fop2_default", "sip_fop2_default_sql",
         ):
             exec(_source_of(node, DATABASE_SOURCE), ns)
     for node in DATABASE_CLASS.body:
@@ -482,6 +484,55 @@ class SaveUserSipSettingsTests(unittest.TestCase):
         self._save({"fop2_enabled": True})
         self.assertTrue(any("DELETE FROM user_sip_settings" in s for s in self._sql()))
 
+    # ── Вход в FOP2 по группе (07.12.2026) ──────────────────────────────
+    # «FOP2 только у «Основы»»: без своего значения у сотрудника FOP2 включён лишь в
+    # «Основе». Строку user_sip_settings держит FOP2, ОТЛИЧНЫЙ от правила группы.
+
+    def _potok(self):
+        """Сотрудник «Потока» без своего значения: по правилу группы FOP2 выключен."""
+        self.current.update(group_model="op_potok", fop2_default=False, fop2_by_group=True,
+                            fop2_enabled=False)
+
+    def test_potok_saved_with_fop2_off_stays_by_group(self):
+        """Выключенный FOP2 у «Потока» совпадает с правилом — строка не нужна (иначе
+        «выключено» закрепилось бы навсегда и не включилось бы при переводе в «Основу»)."""
+        self._potok()
+        self.current["fop2_enabled"] = True     # было явное «включено» — его снимают
+        self._save({"fop2_enabled": False})
+        self.assertTrue(any("DELETE FROM user_sip_settings" in s for s in self._sql()))
+        self.assertFalse(any("INSERT INTO user_sip_settings" in s for s in self._sql()))
+
+    def test_potok_with_fop2_turned_on_keeps_the_row(self):
+        """Включить FOP2 «Потоку» руками — своё значение против правила группы: строка держится
+        (так у верификатора 6661, который берёт входящие)."""
+        self._potok()
+        self._save({"fop2_enabled": True})
+        sql, params = next((s, p) for s, p in self.db.cursor.calls if "INSERT INTO user_sip_settings" in s)
+        self.assertIs(True, params[7])
+        self.assertFalse(any("DELETE FROM user_sip_settings" in s for s in self._sql()))
+
+    def test_osnova_keeps_the_old_rule(self):
+        """У «Основы» правило прежнее: выключенный FOP2 держит строку, включённый — нет."""
+        self.current.update(group_model="op_osnova", fop2_default=True, fop2_by_group=True)
+        self._save({"fop2_enabled": False})
+        self.assertTrue(any("INSERT INTO user_sip_settings" in s for s in self._sql()))
+
+    def test_the_row_maps_the_group_rule(self):
+        """Маппер строки: модель группы, правило по умолчанию и «своего значения нет»."""
+        row = [None] * 41
+        row[39], row[40] = "OP_POTOK", True
+        mapped = self.ns["_sip_operator_row"](row)
+        self.assertEqual("op_potok", mapped["group_model"])
+        self.assertIs(False, mapped["fop2_default"])
+        self.assertIs(True, mapped["fop2_by_group"])
+        row[39], row[40] = "op_osnova", False
+        mapped = self.ns["_sip_operator_row"](row)
+        self.assertIs(True, mapped["fop2_default"])
+        self.assertIs(False, mapped["fop2_by_group"])
+        row[39] = None
+        self.assertIs(False, self.ns["_sip_operator_row"](row)["fop2_default"],
+                      "без группы FOP2 по умолчанию выключен: телефон стартует в «Исходе»")
+
     def test_fop2_flag_is_written_to_history(self):
         """Флаг меняет маршрутизацию звонков — в истории он должен быть виден."""
         self._save({"fop2_enabled": False})
@@ -642,9 +693,24 @@ class SaveUserSipSettingsTests(unittest.TestCase):
         # Код отдела дописан следующим: по нему карточка узнаёт отдел, чья
         # телефония — кабинет Oktell.
         self.assertTrue(columns[37].endswith("AS department_code"), columns[37])
-        # Ярус автосброса исходящего (11.10.2026) — новый хвост, за кодом отдела.
+        # Ярус автосброса исходящего (11.10.2026) — за кодом отдела.
         self.assertTrue(
-            columns[-1].endswith("AS department_ring_timeout_rings"), columns[-1])
+            columns[38].endswith("AS department_ring_timeout_rings"), columns[38])
+        # Модель группы и «FOP2 по группе» (07.12.2026) — новый хвост.
+        self.assertTrue(columns[39].endswith("AS group_model"), columns[39])
+        self.assertTrue(columns[-1].endswith("AS fop2_by_group"), columns[-1])
+
+    def test_fop2_default_sql_matches_the_python_rule(self):
+        """Своего значения нет — вход в FOP2 по группе (только «Основа», 07.12.2026).
+
+        Правило записано дважды: выражением в SELECT (оно решает, что получит телефон) и
+        в db.core.sip_fop2_default (по нему сохранение решает, держать ли строку). Разойдутся —
+        сохранение начнёт стирать или навечно закреплять чужое значение."""
+        sql = " ".join(self.ns["_SIP_OPERATOR_SELECT"].split())
+        self.assertIn("COALESCE(s.fop2_enabled, %s) AS fop2_enabled"
+                      % self.ns["sip_fop2_default_sql"]('grp.group_model'), sql)
+        self.assertNotIn("COALESCE(s.fop2_enabled, TRUE)", sql)
+        self.assertIn("g.calculation_model_code AS group_model", sql)
 
     def test_the_auto_answer_columns_are_read_raw_and_not_collapsed(self):
         """COALESCE(s.auto_answer, FALSE) схлопнул бы «как у отдела» с «выключено».
@@ -914,6 +980,13 @@ class SaveUserSipSettingsBinotelTests(unittest.TestCase):
         self.assertIs(False, json.loads(params[2])["binotel_cabinet_password_set"])
 
 
+def _osnova(rows):
+    """Строки массовой выборки — сотрудники «Основы»: модель группы последней колонкой.
+    Вход в FOP2 по умолчанию у них включён (db.core.sip_fop2_default, 07.12.2026), и прежние
+    проверки про «выключенный FOP2 держит строку» остаются про то же самое."""
+    return [tuple(row) + ('op_osnova',) for row in rows]
+
+
 class BulkUpdateSipOverridesTests(unittest.TestCase):
     """Массовое изменение пароля/домена и входа в FOP2 (Ctrl-выбор в списке)."""
 
@@ -933,7 +1006,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
             (2, 'Пётр', 'own', 'pbx.old', '', '', '', '1088', '', '', True, '', None, None),  # были персональные значения
             (3, 'Мария', '', 'pbx.new', '', '', '', '1099', '', '', True, '', None, None),    # уже с нужным доменом — не трогаем
         ]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         # Общего яруса нет: домен по умолчанию берётся только у отдела.
         self.db.get_sip_config = _no_common_tier
@@ -993,7 +1066,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
     def test_department_domain_is_the_default_in_bulk_too(self):
         """Сотрудник отдела с своей АТС считается на её домене, а не на общем."""
         rows = [(1, 'Иван', '', '', '', '', '', '1024', 'pbx.sales', '', True, '', False, 2)]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: []
@@ -1008,7 +1081,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
             (1, 'Иван', '', '', '', '', '', '1024', '', '', True, '', False, 2),
             (2, 'Пётр', '', 'pbx.old', '', '', '', '1024', '', '', True, '', False, 2),   # тот же номер, но другая АТС
         ]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.find_sip_number_owners = lambda entries, exclude_user_ids=None: {}
@@ -1026,7 +1099,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
             (1, 'Иван', '', 'pbx.new', '', '', '', '1024', '', '', True, '', False, 2),   # уже там — не двинется
             (2, 'Пётр', '', 'pbx.old', '', '', '', '1024', '', '', True, '', False, 2),   # переезжает на pbx.new
         ]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1044,7 +1117,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
             (1, 'Иван', '', '', '', '', '', '1024', '', '', True, '', False, 2),
             (2, 'Пётр', '', '', '', '', '', '1024', '', '', True, '', False, 2),
         ]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1087,10 +1160,42 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
     # Ради этого раздел и получил массовую правку: выключать FOP2 приходилось
     # заходя в карточку каждого сотрудника по отдельности.
 
+    def _potok_row(self, fop2, sip_password=''):
+        """Подменяет выборку на одного сотрудника «Потока» (модель группы op_potok)."""
+        rows = [(2, 'Пётр', sip_password, '', '', '', '', '1088', '', '', fop2, '', None, None, 'op_potok')]
+        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
+        self.db.get_sip_config = _no_common_tier
+        self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
+        self.db.find_sip_number_owners = lambda entries, exclude_user_ids=None: {}
+
+    def test_bulk_fop2_off_for_potok_releases_the_row(self):
+        """Массово выключить FOP2 «Потоку» — значение правила группы: строка не нужна."""
+        self._potok_row(True)
+        self._bulk({"fop2_enabled": False}, ids=(2,))
+        self.assertIsNotNone(self._batched("DELETE FROM user_sip_settings"))
+        self.assertIsNone(self._batched("INSERT INTO user_sip_settings"))
+
+    def test_bulk_fop2_on_for_potok_keeps_the_row(self):
+        """Массово включить FOP2 «Потоку» — своё значение против правила: строка держится."""
+        self._potok_row(False)
+        self._bulk({"fop2_enabled": True}, ids=(2,))
+        self.assertIsNotNone(self._batched("INSERT INTO user_sip_settings"))
+        self.assertIsNone(self._batched("DELETE FROM user_sip_settings"))
+
+    def test_bulk_select_reads_the_group_rule(self):
+        """Выборка массовой правки берёт FOP2 по тому же правилу группы, что и раздел."""
+        self._potok_row(False)
+        self._bulk({"fop2_enabled": True}, ids=(2,))
+        select = next(sql for sql, *_ in self.db.cursor.calls if "FROM users u" in sql)
+        self.assertIn("COALESCE(s.fop2_enabled, %s)" % self.ns["sip_fop2_default_sql"]('grp.group_model'),
+                      select)
+        self.assertNotIn("COALESCE(s.fop2_enabled, TRUE)", select)
+
     def _only_fop2_off(self, sip_password='', sip_domain=''):
         """Подменяет выборку на одного Петра с выключенным FOP2."""
         rows = [(2, 'Пётр', sip_password, sip_domain, '', '', '', '1088', '', '', False, '', None, None)]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1120,7 +1225,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
             (1, 'Иван', '', '', '', '', '', '1024', '', '', True, '', False, 2),
             (2, 'Пётр', '', '', '', '', '', '1024', '', '', True, '', False, 2),
         ]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1202,7 +1307,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
         провайдера — и телефон перестанет регистрироваться вообще.
         """
         rows = [(2, 'Пётр', 'own', 'pbx.old', '', '', '', '6715', '', '', True, 'sip-fixture-912', False, 2)]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1221,7 +1326,7 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
         """Подменяет выборку на одного Петра с включённым автопринятием."""
         rows = [(2, 'Пётр', sip_password, sip_domain, '', '', '', '1088', '', '',
                  True, '', True, delay)]
-        self.db = _StubDb(self.ns, _FakeCursor(rows))
+        self.db = _StubDb(self.ns, _FakeCursor(_osnova(rows)))
         self.db.normalize_sip_domain = self.ns["normalize_sip_domain"]
         self.db.get_sip_config = _no_common_tier
         self.db.get_sip_operators_by_ids = lambda ids: [{"id": i} for i in ids]
@@ -1260,8 +1365,8 @@ class BulkUpdateSipOverridesTests(unittest.TestCase):
     def test_an_unchanged_auto_answer_writes_nothing(self):
         """Повторное «выключить» тем, у кого уже стоит своё «выключено», — no-op."""
         self._with_auto_answer_on()
-        self.db.cursor._rows = [(2, 'Пётр', '', '', '', '', '', '1088', '', '',
-                                 True, '', False, None)]
+        self.db.cursor._rows = _osnova([(2, 'Пётр', '', '', '', '', '', '1088', '', '',
+                                         True, '', False, None)])
         self._bulk({"auto_answer": False}, ids=(2,))
         self.assertIsNone(self._batched("INSERT INTO user_sip_settings"))
         self.assertIsNone(self._batched("DELETE FROM user_sip_settings"))

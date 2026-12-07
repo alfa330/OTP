@@ -21,6 +21,8 @@ from db.core import (  # noqa: F401
     resolve_sip_idle_offline,
     resolve_sip_ring_timeout_rings,
     SIP_PROVIDER_DEFAULT,
+    sip_fop2_default,
+    sip_fop2_default_sql,
     sip_ring_timeout_seconds,
 )
 
@@ -421,8 +423,14 @@ class SipMixin:
             "department_code": row[37] or "",
             # Автосброс исходящего: эффективное значение считает
             # resolve_sip_ring_timeout_rings (не задано — 5 гудков).
-            # Сдвигается вместе с любой новой колонкой: это ПОСЛЕДНИЙ индекс.
             "department_ring_timeout_rings": None if row[38] is None else int(row[38]),
+            # Модель группы и правило входа в FOP2 по умолчанию (только «Основа», 07.12.2026):
+            # сохранение держит строку user_sip_settings ради FOP2, только если значение
+            # расходится с этим правилом. fop2_by_group — своего значения у сотрудника нет.
+            # Сдвигается вместе с любой новой колонкой: это ПОСЛЕДНИЙ индекс.
+            "group_model": (row[39] or "").strip().lower(),
+            "fop2_default": sip_fop2_default(row[39]),
+            "fop2_by_group": bool(row[40]),
         }
 
     def get_sip_operators(self, department_ids=None, supervisor_id=None,
@@ -686,8 +694,15 @@ class SipMixin:
         # персонального значения, а не его истинность: личное «выключено» при
         # общем «включено» — это настройка, и терять её при чистке нельзя
         # (прямое требование владельца: своё у оператора сохраняется).
+        # 07.12.2026 правило по умолчанию стало групповым (COALESCE в _SIP_OPERATOR_SELECT:
+        # «Основа» — включён, остальные — выключен), поэтому строку держит FOP2, ОТЛИЧНЫЙ от
+        # правила группы. Совпадающее значение строку не держит: «Поток», сохранённый с
+        # выключенным FOP2, остаётся «по группе» и сам получит FOP2 при переводе в «Основу».
+        # У Binotel FOP2 нет вовсе — там прежнее правило (флаг всегда «выключен»).
+        fop2_personal = (not fop2_enabled) if binotel else (
+            fop2_enabled != bool(current.get('fop2_default', True)))
         has_overrides = any((sip_password, sip_domain, sip_login, autodial_number,
-                             autodial_password, autodial_domain, not fop2_enabled,
+                             autodial_password, autodial_domain, fop2_personal,
                              auto_answer is not None,
                              auto_answer_delay is not None))
 
@@ -892,18 +907,30 @@ class SipMixin:
                        COALESCE(s.autodial_number, ''), COALESCE(s.autodial_password, ''),
                        COALESCE(s.autodial_domain, ''), COALESCE(u.sip_number, ''),
                        COALESCE(dc.sip_server, ''), COALESCE(dc.autodial_server, ''),
-                       COALESCE(s.fop2_enabled, TRUE), COALESCE(s.sip_login, ''),
+                       COALESCE(s.fop2_enabled, %(fop2_default)s), COALESCE(s.sip_login, ''),
                        -- Сырыми, без COALESCE: NULL = «как у отдела», и схлопнуть
                        -- его с «выключено» значило бы стереть наследование у всей
                        -- выбранной пачки при правке любого другого поля.
                        s.auto_answer,
-                       s.auto_answer_delay
+                       s.auto_answer_delay,
+                       -- Модель группы: вход в FOP2 по умолчанию (только «Основа», 07.12.2026).
+                       grp.group_model
                 FROM users u
                 LEFT JOIN user_sip_settings s ON s.user_id = u.id
                 LEFT JOIN sip_department_config dc ON dc.department_id = u.department_id
-                WHERE u.id = ANY(%s)
-            """, (ids,))
+                -- Та же группа, что у _SIP_OPERATOR_SELECT: открытое членство, самое позднее.
+                LEFT JOIN LATERAL (
+                    SELECT g.calculation_model_code AS group_model
+                      FROM group_operator_memberships gom
+                      JOIN groups g ON g.id = gom.group_id
+                     WHERE gom.operator_id = u.id AND gom.end_date IS NULL
+                     ORDER BY gom.start_date DESC, gom.id DESC
+                     LIMIT 1
+                ) grp ON TRUE
+                WHERE u.id = ANY(%%s)
+            """ % {'fop2_default': sip_fop2_default_sql('grp.group_model')}, (ids,))
             current, names, numbers, dept_domain, dept_autodial = {}, {}, {}, {}, {}
+            fop2_default = {}
             for r in cur.fetchall():
                 current[r[0]] = {
                     "sip_password": r[2], "sip_domain": r[3], "autodial_number": r[4],
@@ -924,6 +951,7 @@ class SipMixin:
                 }
                 names[r[0]] = r[1] or ""
                 numbers[r[0]] = r[7]
+                fop2_default[r[0]] = sip_fop2_default(r[14])
                 # Домен «по умолчанию» у каждого свой: отдела, иначе общий.
                 # У автодозвона — своя цепочка (может быть отдельная АТС).
                 dept_domain[r[0]] = self.normalize_sip_domain(r[8]) or global_domain
@@ -994,9 +1022,12 @@ class SipMixin:
                 # Правило то же, что в save_user_sip_settings: строку держит сам
                 # факт персонального автопринятия, а не его истинность — личное
                 # «выключено» поверх общего «включено» обязано пережить чистку.
+                # FOP2 держит строку, только если расходится с правилом группы (07.12.2026:
+                # по умолчанию включён лишь у «Основы») — как в save_user_sip_settings.
                 if any((after['sip_password'], after['sip_domain'], after['sip_login'],
                         after['autodial_number'], after['autodial_password'],
-                        after['autodial_domain'], not after['fop2_enabled'],
+                        after['autodial_domain'],
+                        after['fop2_enabled'] != fop2_default.get(user_id, True),
                         after['auto_answer'] is not None,
                         after['auto_answer_delay'] is not None)):
                     upserts.append((
