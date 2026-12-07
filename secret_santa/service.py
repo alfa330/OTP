@@ -489,9 +489,10 @@ def mark_gift(cursor, ctx, *, season, department_id, user_id, brought):
 
 def export_people(cursor, ctx, *, season, department_id):
     """Учёт СЗоВ для выгрузки в Excel (владелец 07.12.2026: «кнопку выгрузки для
-    сзов, чтобы там были именно кто вступили и все колонки которые сейчас есть, в
-    выгрузку не стоит включать тех кто не участвует»): те же строки и колонки,
-    что видят в учёте руководитель и супер-админы, — только вступившие.
+    сзов… все колонки которые сейчас есть»; затем — «нужно сделать так чтобы в
+    выгрузке были все вне зависимости участвует он или нет»): те же строки и
+    колонки, что видят в учёте руководитель и супер-админы, — все, кто в учёте
+    отдела, вступили они или нет; кому открыто вступление после срока — помечено.
 
     Заданных главой пар в файле нет: файл уходит дальше экрана, а они — тайна
     даже от остальных супер-админов; в «Дарит подарок» — кого человек вытянул."""
@@ -499,8 +500,11 @@ def export_people(cursor, ctx, *, season, department_id):
     if not access.can_see_gifts(ctx, department):
         raise SantaError('Выгрузка учёта — у руководителя СЗоВ и супер-админов', 'SANTA_EXPORT_FORBIDDEN', 403)
     people = queries.department_people(cursor, season, department_id, details=True)
+    late_ids = queries.late_join_ids(cursor, season, department_id)
+    for person in people:
+        person['late_join'] = person['id'] in late_ids
     return {'season': season, 'department': {'id': department['id'], 'name': department['name']},
-            'people': [person for person in people if person['joined']]}
+            'people': people}
 
 
 def edit_wish(cursor, ctx, *, season, department_id, user_id, wish):

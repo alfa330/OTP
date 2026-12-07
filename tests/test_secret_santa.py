@@ -25,7 +25,8 @@
     «изменено» с тем, кто поменял; сам участник своё по-прежнему не меняет;
   * «Принёс подарок» (07.12.2026) отмечают руководитель СЗоВ, владелец портала и
     Руслан — у того, кто вытянул имя, отметка живёт на паре; видят её и выгружают
-    учёт СЗоВ в Excel руководитель и все супер-админы; в файле — только вступившие;
+    учёт СЗоВ в Excel руководитель и все супер-админы; в файле — все из учёта,
+    вступили они или нет;
   * раздел подключён: схема, Blueprint, флаг профиля, пункт меню, колокол,
     фоновое задание и гарды.
 
@@ -2454,15 +2455,21 @@ class GiftServiceTests(StoreTestCase):
             self.assertNotIn('gifts', view)
             self.assertNotIn('export', view)
 
-    def test_export_has_only_joined_people(self):
+    def test_export_has_everyone_joined_or_not(self):
+        """«Чтобы в выгрузке были все вне зависимости участвует он или нет»: весь учёт
+        отдела — и вступившие, и нет; кому открыто вступление после срока — помечено."""
         self.mark(2)
+        self.store.save_late_join(None, SEASON, 5, 5, 50)
         for who in (40, 50):
             data = service.export_people(None, self.me(who), season=SEASON, department_id=5)
             self.assertEqual(data['department'], {'id': 5, 'name': 'Отдел 5'})
-            self.assertEqual([p['id'] for p in data['people']], [1, 2, 3, 4])      # 5 и руководитель не вступали
-            self.assertEqual([bool(p['gift']) for p in data['people']], [False, True, False, False])
-            self.assertTrue(all(p['receiver'] and p['santa'] for p in data['people']))
-            self.assertTrue(all('preset' not in p for p in data['people']))       # заданных пар в файле нет
+            people = data['people']
+            self.assertEqual([p['id'] for p in people], [40, 1, 2, 3, 4, 5])       # порядок учёта, по имени
+            self.assertEqual([p['joined'] for p in people], [False, True, True, True, True, False])
+            self.assertEqual([p['late_join'] for p in people], [False, False, False, False, False, True])
+            self.assertEqual([bool(p['gift']) for p in people], [False, False, True, False, False, False])
+            self.assertEqual([report.row_values(p)[1] for p in (people[0], people[5])], ['—', 'Открыто после срока'])
+            self.assertTrue(all('preset' not in p for p in people))                # заданных пар в файле нет
         for who, department_id in ((60, 6), (60, 5), (1, 5), (50, 6)):
             with self.assertRaises(service.SantaError) as error:
                 service.export_people(None, self.me(who), season=SEASON, department_id=department_id)
@@ -2488,6 +2495,12 @@ class GiftReportTests(unittest.TestCase):
         waiting = dict(self.PERSON, receiver=None, santa=None, gift=None, accepted_at=None)
         self.assertEqual(report.row_values(waiting)[1:],
                          [date(2026, 12, 2), 'Тёплый плед и настольную игру', '—', '—', '—'])
+        outsider = dict(self.PERSON, joined=False, accepted_at=None, joined_at=None, wish=None, receiver=None,
+                        santa=None, gift=None)
+        self.assertEqual(report.row_values(outsider), ['Иванова Айгерим', '—', '—', '—', '—', '—'])
+        self.assertEqual(report.row_values(dict(outsider, late_join=True))[1], 'Открыто после срока')
+        # Подпись без пожелания (не вступил) — не дата вступления.
+        self.assertEqual(report.row_values(dict(outsider, accepted_at='2026-12-02T10:15:00'))[1], '—')
         gone = dict(self.PERSON, gift=None, receiver=dict(self.PERSON['receiver'], in_game=False),
                     santa=dict(self.PERSON['santa'], in_game=False))
         self.assertEqual(report.row_values(gone)[3:],
@@ -2498,7 +2511,7 @@ class GiftReportTests(unittest.TestCase):
         from openpyxl import load_workbook
         other = dict(self.PERSON, id=4, name='Ахметов Бауыржан', gift=None)
         sheet = load_workbook(report.build_workbook([self.PERSON, other])).active
-        self.assertEqual(sheet.title, 'Участники')
+        self.assertEqual(sheet.title, 'Сотрудники')
         rows = list(sheet.iter_rows(values_only=True))
         self.assertEqual(rows[0], ('Сотрудник', 'Вступил', 'Пожелание', 'Дарит подарок', 'Его Санта',
                                    'Принёс подарок'))
@@ -2507,6 +2520,7 @@ class GiftReportTests(unittest.TestCase):
         self.assertEqual((rows[1][5], rows[2][5]), ('Да', 'Нет'))
         self.assertEqual(sheet['B2'].number_format, 'dd.mm.yyyy')                # «DD» на Mac — день года
         self.assertTrue(sheet['C2'].alignment.wrap_text)
+        self.assertEqual(sheet['B2'].alignment.horizontal, 'center')             # дата и «—» — в одну линию
         self.assertEqual((sheet.freeze_panes, sheet.auto_filter.ref), ('A2', 'A1:F3'))
         empty = load_workbook(report.build_workbook([])).active
         self.assertEqual((empty.max_row, empty.auto_filter.ref), (1, 'A1:F1'))
@@ -2575,7 +2589,7 @@ class GiftRouteTests(unittest.TestCase):
         people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
         self.assertEqual(people['gifts'], {'can_mark': True})
 
-    def test_export_is_a_workbook_of_joined_people(self):
+    def test_export_is_a_workbook_of_everyone(self):
         from openpyxl import load_workbook
         from urllib.parse import unquote
         self.put(2, {'brought': True})
@@ -2589,8 +2603,10 @@ class GiftRouteTests(unittest.TestCase):
                              'Тайный Санта 2026 — Отдел 5 — 15.12.2026.xlsx')
             rows = list(load_workbook(io.BytesIO(response.data)).active.iter_rows(values_only=True))
             self.assertEqual(rows[0], tuple(title for title, _width in report.COLUMNS))
-            self.assertEqual({row[0]: row[5] for row in rows[1:]},          # 40 не вступал — его в файле нет
-                             {'Сотрудник 1': 'Нет', 'Сотрудник 2': 'Да', 'Сотрудник 3': 'Нет'})
+            # Все из учёта: руководитель 40 не вступал — он в файле с «—».
+            self.assertEqual({row[0]: (row[1], row[5]) for row in rows[1:]},
+                             {'Сотрудник 1': (datetime(2026, 12, 2), 'Нет'), 'Сотрудник 2': (datetime(2026, 12, 2), 'Да'),
+                              'Сотрудник 3': (datetime(2026, 12, 2), 'Нет'), 'Сотрудник 40': ('—', '—')})
 
     def test_export_refused_outside_szov_and_to_participants(self):
         self.viewer = 1

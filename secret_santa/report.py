@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """Выгрузка учёта «Тайного Санты» в Excel — для СЗоВ (владелец 07.12.2026:
-«сделать кнопку выгрузки для сзов, чтобы там были именно кто вступили и все
-колонки которые сейчас есть, в выгрузку не стоит включать тех кто не участвует»).
+«сделать кнопку выгрузки для сзов… все колонки которые сейчас есть»; затем —
+«нужно сделать так чтобы в выгрузке были все вне зависимости участвует он или нет»).
 
-Один лист «Участники»: строки — только вступившие (подписали условия и
-написали пожелание), в том же порядке, что в учёте; колонки — те же, что видят в
-учёте руководитель и супер-админы, вместе с «Принёс подарок». Подписи колонок —
-дословно как в шапке учёта (SantaSettings.jsx), это сторожит тест.
+Один лист «Сотрудники»: строки — все, кто в учёте отдела (состав игры), вступили
+они или нет, в том же порядке, что в учёте; колонки — те же, что видят в учёте
+руководитель и супер-админы, вместе с «Принёс подарок». У не вступившего в
+«Вступил» — «—» или «Открыто после срока», как в учёте; дальше — «—». Подписи
+колонок — дословно как в шапке учёта (SantaSettings.jsx), это сторожит тест.
 
 Соглашения выгрузок портала: шапка тёмной заливкой и закреплена, у колонок
 автофильтр, «Вступил» — настоящей датой (сортируется), длинное пожелание
@@ -25,7 +26,7 @@ from openpyxl.utils import get_column_letter
 
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
-SHEET_TITLE = 'Участники'
+SHEET_TITLE = 'Сотрудники'
 
 # Подпись — дословно как в шапке учёта; ширина — в символах.
 COLUMNS = (
@@ -43,6 +44,8 @@ NOT_BROUGHT = 'Нет'
 # Пометки ушедших — те же, что у имени в учёте.
 RECEIVER_GONE = 'ушёл(ла) из игры, тянет заново'
 SANTA_GONE = 'ушёл(ла) из игры'
+# Не вступил, но вступление открыто после срока — как метка «Открыто» в учёте.
+LATE_JOIN_OPEN = 'Открыто после срока'
 
 HEADER_FILL = PatternFill('solid', fgColor='1F2937')
 HEADER_FONT = Font(bold=True, color='FFFFFF')
@@ -81,8 +84,16 @@ def _who(person, gone_note):
     return name if person.get('in_game', True) else '%s — %s' % (name, gone_note)
 
 
+def _joined_cell(person):
+    """«Вступил»: день вступления — у вступившего; у остальных — открыто ли им
+    вступление после срока, иначе «—»."""
+    if person.get('joined'):
+        return _day(person.get('accepted_at') or person.get('joined_at'))
+    return LATE_JOIN_OPEN if person.get('late_join') else NONE
+
+
 def row_values(person):
-    """Значения строки участника по COLUMNS (без форматов) — их же проверяет тест."""
+    """Значения строки сотрудника по COLUMNS (без форматов) — их же проверяет тест."""
     receiver = person.get('receiver')
     if not receiver:
         brought = NONE
@@ -90,7 +101,7 @@ def row_values(person):
         brought = BROUGHT if person.get('gift') else NOT_BROUGHT
     return [
         _text(person.get('name')),
-        _day(person.get('accepted_at') or person.get('joined_at')),
+        _joined_cell(person),
         _text(person.get('wish')) or NONE,
         _who(receiver, RECEIVER_GONE),
         _who(person.get('santa'), SANTA_GONE),
@@ -99,8 +110,8 @@ def row_values(person):
 
 
 def build_workbook(people):
-    """Книга xlsx: строки — вступившие участники (уже отобранные service.export_people).
-    Возвращает BytesIO, готовый к send_file."""
+    """Книга xlsx: строки — сотрудники учёта (service.export_people), вступили они
+    или нет. Возвращает BytesIO, готовый к send_file."""
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = SHEET_TITLE
@@ -115,8 +126,9 @@ def build_workbook(people):
         for column, value in enumerate(row_values(person), start=1):
             cell = sheet.cell(row=row_index, column=column, value=value)
             if column == 2:
+                # По центру: дата (число) и «—» (текст) иначе встали бы к разным краям.
                 cell.number_format = DAY_FORMAT
-                cell.alignment = TOP
+                cell.alignment = CENTER_TOP
             elif column == 3:
                 cell.alignment = WRAP_TOP
             elif column == 6:

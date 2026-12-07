@@ -713,7 +713,8 @@ def test_gift_marks_on_real_sql(db):
     assert rows[2]['gift'] == first['gift'] and rows[1]['gift'] is None and rows[5]['gift'] is None
     assert (head['gifts'], head['export']) == ({'can_mark': True}, True)
     assert (admin['gifts'], admin['export']) == ({'can_mark': False}, True)
-    assert [p['id'] for p in export['people']] == [1, 2, 3]       # руководитель 4 и 5 не вступали
+    # Все из учёта, вступили или нет (руководитель 4 и 5 — нет); уволенного и «Б/С» в учёте нет.
+    assert [(p['id'], p['joined']) for p in export['people']] == [(1, True), (2, True), (3, True), (4, False), (5, False)]
     for who, user_id, code in ((4, 5, 'SANTA_GIFT_NO_PAIR'), (4, 6, 'SANTA_GIFT_NOT_MEMBER'),
                                (4, 8, 'SANTA_GIFT_NOT_MEMBER'), (9, 2, 'SANTA_GIFT_FORBIDDEN'),
                                (1, 2, 'SANTA_GIFT_FORBIDDEN')):

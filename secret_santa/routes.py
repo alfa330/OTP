@@ -22,7 +22,7 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
     PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала и Руслан)
     PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель СЗоВ, владелец портала, Руслан)
-    GET  /settings/departments/<id>/export                  учёт СЗоВ в Excel: только вступившие (руководитель, супер-админ)
+    GET  /settings/departments/<id>/export                  учёт СЗоВ в Excel: все из учёта (руководитель, супер-админ)
 
 Участник своё пожелание не правит: ручки для этого у него нет (02.12.2026:
 «само пожелание потом не меняется»). Поменять его могут только владелец портала
@@ -214,13 +214,14 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return jsonify(service.mark_gift(cursor, ctx, season=season, department_id=department_id,
                                              user_id=user_id, brought=brought))
 
-    # Учёт СЗоВ в Excel — только вступившие (владелец 07.12.2026: «кнопку выгрузки для сзов»).
+    # Учёт СЗоВ в Excel — все из учёта, вступили они или нет (владелец 07.12.2026: «кнопку выгрузки для сзов»,
+    # затем «чтобы в выгрузке были все вне зависимости участвует он или нет»).
     @santa_route('/settings/departments/<int:department_id>/export', need='settings')
     def secret_santa_export(ctx, season, today, now, department_id):
         with db._get_cursor() as cursor:
             data = service.export_people(cursor, ctx, season=season, department_id=department_id)
         workbook = report.build_workbook(data['people'])
-        log.info('Тайный Санта: выгрузка учёта отдела %s (%d вступивших), собрал %s',
+        log.info('Тайный Санта: выгрузка учёта отдела %s (%d в учёте), собрал %s',
                  department_id, len(data['people']), ctx.get('user_id'))
         return send_file(workbook, mimetype=report.XLSX_MIME, as_attachment=True,
                          download_name=report.report_filename(season, data['department']['name'], today))
