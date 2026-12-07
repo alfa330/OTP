@@ -74,6 +74,9 @@ STREAM_HEARTBEAT_SECONDS = 20
 STREAM_MAX_SECONDS = 600
 
 _ALMATY = timezone(timedelta(hours=5))
+# Статусы телефонов для паузы по iCORE (сторож очередей 2.2): считаются не чаще раза в столько секунд.
+ICORE_STATUSES_TTL = 10.0
+_icore_cache = {'at': 0.0, 'value': None}
 _schema_ready = {'ok': False}
 _queues_schema_ready = {'ok': False}
 
@@ -258,6 +261,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
             if lines is not None:
                 queries.save_lines(cursor, _clean_lines(lines))
             guard_mode = _save_queue_report(cursor, queues_report, queue_events)
+            icore = _icore_statuses(cursor) if guard_mode and guard_mode != 'off' else None
             commands = [] if has_stream else queries.claim_commands(cursor)
             # Тычки уходят при коммите — вместе с тем, о чём сообщают.
             realtime.notify(cursor, 'conn', seen=time.time(), ami=bool(ami.get('connected')),
@@ -273,7 +277,30 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         reply = {'status': 'ok', 'stored': len(changed), 'commands': commands}
         if guard_mode:
             reply['queue_guard'] = guard_mode
+        if icore is not None:
+            # Пауза по статусу iCORE (коннектор 2.2): номер → [статус телефона, секунд в нём].
+            reply['icore'] = {'statuses': icore}
         return jsonify(reply)
+
+    def _icore_statuses(cursor):
+        """Статусы телефонов для сторожа очередей — из кэша процесса (ICORE_STATUSES_TTL): пачки
+        коннектора идут по каждому событию станции, и считать статусы на каждую незачем. Возраст
+        статуса досчитывается на момент ответа. Чтение под своим SAVEPOINT: сбой не роняет пачку
+        живых звонков, коннектор тогда просто не получает карту и паузы не ставит."""
+        moment = time.monotonic()
+        cached = _icore_cache.get('value')
+        if cached is None or moment - _icore_cache['at'] >= ICORE_STATUSES_TTL:
+            cursor.execute('SAVEPOINT pbx_icore')
+            try:
+                cached = queries.icore_statuses(cursor)
+            except Exception:  # noqa: BLE001
+                cursor.execute('ROLLBACK TO SAVEPOINT pbx_icore')
+                log.exception('АТС: статусы телефонов для сторожа очередей не прочитались')
+                return None
+            cursor.execute('RELEASE SAVEPOINT pbx_icore')
+            _icore_cache.update(at=moment, value=cached)
+        elapsed = int(max(0.0, moment - _icore_cache['at']))
+        return {ext: [status, age + elapsed] for ext, (status, age) in cached.items()}
 
     def _save_queue_report(cursor, report, events):
         """Отчёт сторожа очередей под своим SAVEPOINT → режим сторожа для ответа (None — таблиц
@@ -289,7 +316,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                 removed = [e for e in events if isinstance(e, dict) and e.get('action') == 'removed']
                 if removed:
                     log.warning('АТС: сторож очередей убрал %d участников: %s', len(removed), ', '.join(
-                        '%s из %s' % (e.get('ext') or e.get('interface'), e.get('queue')) for e in removed[:20]))
+                        '%s из %s' % (e.get('ext') or e.get('interface'), e.get('queue') or 'очередей') for e in removed[:20]))
                 elif stored:
                     log.info('АТС: сторож очередей — событий %d', stored)
             mode = effective_queue_guard_mode(cursor)

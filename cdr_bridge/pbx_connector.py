@@ -98,7 +98,7 @@ from cdr import pbx_calls  # noqa: E402
 from cdr_bridge import ami as ami_mod, queue_guard  # noqa: E402
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'pbx/2.1.0'
+VERSION = 'pbx/2.2.0'
 log = logging.getLogger('cdr_bridge.pbx_connector')
 
 PORTAL_TIMEOUT = (10, 30)
@@ -338,6 +338,12 @@ class Connector:
         self.directory = None
         self.directory_at = None
         self.directory_error = ''
+        # Пауза по статусу iCORE (2.2.0): карта «номер → [статус, секунд в нём]» из ответа портала
+        # и когда она пришла (часы коннектора). Старая карта не в счёт (queue_guard.ICORE_STATUSES_MAX_AGE).
+        self.icore_statuses_raw = None
+        self.icore_received_at = None
+        # Не отвечает (2.2.0): счёт «звонил до конца и не взял» по интерфейсу, из событий AMI.
+        self.noanswer = queue_guard.NoAnswerWatch()
         self.lock = threading.RLock()
         self.tracker = pbx_calls.CallTracker()
         self.ami = None
@@ -422,6 +428,17 @@ class Connector:
                     self.bootstrap_hangups.add(str(event['Uniqueid']))
             elif name == 'OriginateResponse':
                 self._originate_outcome(event)
+            elif name == 'AgentRingNoAnswer':
+                # Звон до конца без ответа — в счёт «не отвечает»; убирает поток обслуживания: из
+                # потока AMI действие станции не отправить (ответ читает этот же поток).
+                interface = str(event.get('Interface') or '')
+                if self.noanswer.ring_no_answer(
+                        interface, queue_guard.member_ext(interface, event.get('StateInterface')),
+                        str(event.get('MemberName') or ''), str(event.get('Queue') or ''),
+                        event.get('RingTime'), self.clock()):
+                    self.main_wake.set()
+            elif name == 'AgentConnect':
+                self.noanswer.answered(event.get('Interface'))
             changed = self.tracker.feed(event)
             for call in changed:
                 self.pending[call['linkedid']] = call
@@ -683,6 +700,13 @@ class Connector:
         if mode != self.guard_mode:
             log.info('сторож очередей: режим %s → %s', self.guard_mode, mode)
             self.guard_mode = mode
+        # Статусы телефонов для паузы по iCORE (портал 2.2+). Старый портал их не шлёт — тогда карта
+        # стареет и сторож паузы не ставит.
+        icore = (reply or {}).get('icore')
+        if isinstance(icore, dict) and isinstance(icore.get('statuses'), dict):
+            with self.lock:
+                self.icore_statuses_raw = icore['statuses']
+                self.icore_received_at = self.clock()
         self._heartbeat()
         for command in (reply or {}).get('commands') or []:
             self.execute(command)
@@ -1050,6 +1074,7 @@ class Connector:
                                                 '%s — станция не убрала: %s' % (what, reply.get('Message') or 'отказ'),
                                                 at=moment))
         alive = [m for m in members if (m['queue'], m['interface']) not in removed]
+        events.extend(self._icore_pauses(alive, now, moment, mode))
         signature = queue_guard.snapshot_signature(
             [dict(m, on_station=(None if directory is None else m['ext'] in directory)) for m in alive], params)
         with self.lock:
@@ -1070,6 +1095,134 @@ class Connector:
         if send:
             self.uplink_wake.set()
         return verdict
+
+    def _icore_pauses(self, members, now, moment, mode):
+        """Пауза по статусу iCORE (2.2.0): статус телефона против паузы в очередях станции.
+
+        Ставит паузу во всех очередях участника (QueuePause без Queue), если телефон дольше
+        ICORE_PAUSE_GRACE_SECONDS в статусе, где входящие отбиваются, а станция держит участника
+        свободным; снимает только свою паузу («iCORE: …»), когда телефон снова «готов». Режим
+        «только сообщать» — без действий, событием раз в REPEAT_NOTICE_SECONDS. members меняются
+        на месте: отчёт порталу видит паузу сразу, а не через минуту."""
+        with self.lock:
+            statuses = queue_guard.normalize_icore_statuses(self.icore_statuses_raw, self.icore_received_at, now)
+        plan = queue_guard.icore_pause_plan(members, statuses)
+        events = []
+        for kind, paused in (('pause', True), ('unpause', False)):
+            for row, status in plan[kind]:
+                if paused:
+                    what = ('в iCORE «%s», а станция держала свободным (очередей без паузы: %d)'
+                            % (status, len(row['unpaused'])))
+                else:
+                    what = 'в iCORE снова «готов» — снята пауза сторожа'
+                action = queue_guard.ACTION_PAUSED if paused else queue_guard.ACTION_UNPAUSED
+                if mode != queue_guard.MODE_AUTO:
+                    if self.guard.should_notice(queue_guard.ACTION_FOUND, kind, row['interface'], now):
+                        events.append(queue_guard.event(
+                            queue_guard.ACTION_FOUND, message=what + ' — режим «только сообщать»',
+                            at=moment, interface=row['interface'],
+                            ext=row['ext']))
+                    continue
+                reason = queue_guard.icore_pause_reason(status) if paused else ''
+                try:
+                    reply = self.ami.action(ami_mod.queue_pause_action(row['interface'], paused, reason))
+                except ami_mod.AmiError as exc:
+                    reply = {'Response': 'Error', 'Message': str(exc)}
+                if reply.get('Response') != 'Success':
+                    if self.guard.should_notice(queue_guard.ACTION_FAILED, kind, row['interface'], now):
+                        events.append(queue_guard.event(
+                            queue_guard.ACTION_FAILED, message='%s — станция не %s паузу: %s' % (
+                                what, 'поставила' if paused else 'сняла', reply.get('Message') or 'отказ'),
+                            at=moment, interface=row['interface'], ext=row['ext']))
+                    continue
+                event = queue_guard.event(action, message=what, at=moment,
+                                          interface=row['interface'], ext=row['ext'])
+                event['name'] = row['name'][:80]
+                events.append(event)
+                log.warning('сторож очередей: %s %s (%s) — %s', 'пауза' if paused else 'снята пауза',
+                            row['ext'], row['interface'], what)
+                for member in members:
+                    if member['interface'] == row['interface']:
+                        member['paused'] = paused
+                        member['paused_reason'] = reason
+        return events
+
+    def handle_noanswer(self, now):
+        """«Не отвечает» (2.2.0): номер, который NOANSWER_LIMIT раз подряд звонил до конца и не взял
+        трубку, убирается из всех очередей, где стоит. Очереди — по последнему составу и по событиям
+        звона; статичного станция не уберёт — тогда сообщение «правка в FreePBX». Режим «только
+        сообщать» и предел «в час» — без уборки, событием."""
+        with self.lock:
+            due = self.noanswer.due(now)
+        if not due:
+            return []
+        moment = self._now_local()
+        mode = self.guard_mode
+        events, changed = [], False
+        for interface in due:
+            with self.lock:
+                info = dict(self.noanswer.info(interface) or {})
+                members = [m for (q, i), m in self.queue_members.items() if i == interface]
+            if not info:
+                continue
+            queues = sorted({m['queue'] for m in members} | set(info.get('queues') or ()))
+            what = ('%d раза подряд звонил до %d с и не взял трубку' % (info['count'], info['ring_ms'] // 1000))
+            base = {'interface': interface, 'ext': info.get('ext') or '', 'name': info.get('name') or ''}
+            if any(m.get('in_call') for m in members):
+                # Пока считали, человек уже разговаривает — значит, на месте.
+                with self.lock:
+                    self.noanswer.done(interface, now, removed=False)
+                continue
+            if mode != queue_guard.MODE_AUTO or self.noanswer.capped(now):
+                note = (' — режим «только сообщать»' if mode != queue_guard.MODE_AUTO else
+                        ' — за час уже убрано %d номеров: похоже на сбой станции, не трогаю'
+                        % self.noanswer.max_per_hour)
+                kind = queue_guard.ACTION_FOUND if mode != queue_guard.MODE_AUTO else queue_guard.ACTION_BLOCKED
+                if self.guard.should_notice(kind, 'noanswer', interface, now):
+                    events.append(dict(queue_guard.event(kind, message=what + note, at=moment,
+                                                         interface=interface,
+                                                         ext=base['ext']), name=base['name'][:80]))
+                with self.lock:
+                    self.noanswer.done(interface, now, removed=False)
+                continue
+            removed, refused = [], []
+            for queue in queues:
+                member = next((m for m in members if m['queue'] == queue), None)
+                if member is not None and member.get('membership') not in ('dynamic', ''):
+                    refused.append('%s (вписан в настройки очереди — убрать в FreePBX)' % queue)
+                    continue
+                try:
+                    reply = self.ami.action(ami_mod.queue_remove_action(queue, interface))
+                except ami_mod.AmiError as exc:
+                    reply = {'Response': 'Error', 'Message': str(exc)}
+                if reply.get('Response') == 'Success':
+                    removed.append(queue)
+                elif member is not None:
+                    refused.append('%s (%s)' % (queue, reply.get('Message') or 'отказ'))
+            with self.lock:
+                self.noanswer.done(interface, now, removed=bool(removed))
+                for queue in removed:
+                    self.queue_members.pop((queue, interface), None)
+            if removed:
+                changed = True
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_REMOVED, message='%s — убран из очередей: %s' % (what, ', '.join(removed)),
+                    at=moment, queue=(removed[0] if len(removed) == 1 else ''), interface=interface, ext=base['ext']),
+                    name=base['name'][:80]))
+                log.warning('сторож очередей: %s (%s) %s — убран из %s', base['ext'], interface, what,
+                            ', '.join(removed))
+            if refused and self.guard.should_notice(queue_guard.ACTION_FAILED, 'noanswer', interface, now):
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_FAILED, message='%s — не убран из: %s' % (what, '; '.join(refused)),
+                    at=moment, interface=interface, ext=base['ext']), name=base['name'][:80]))
+        if events:
+            with self.lock:
+                self.queue_events.extend(events)
+                if changed:
+                    # Состав пересмотреть сразу: экран «Очереди» и табло должны увидеть уборку.
+                    self.last_queue_check = 0.0
+            self.uplink_wake.set()
+        return events
 
     # ── линии и обслуживание ─────────────────────────────────────────────────
 
@@ -1098,6 +1251,11 @@ class Connector:
             if self.authoritative and moment - self.last_reconcile >= RECONCILE_SECONDS:
                 self.last_reconcile = moment
                 self.reconcile()
+            if self.config.get('queue_guard', True) and self.guard_mode != queue_guard.MODE_OFF:
+                try:
+                    self.handle_noanswer(moment)
+                except Exception:  # noqa: BLE001
+                    log.exception('сторож очередей: «не отвечает» упал')
             if (self.config.get('queue_guard', True) and self.guard_mode != queue_guard.MODE_OFF
                     and moment - self.last_queue_check >= queue_guard.CHECK_SECONDS):
                 self.last_queue_check = moment

@@ -325,6 +325,20 @@ def hangup_action(channel, action_id):
     return {'Action': 'Hangup', 'ActionID': action_id, 'Channel': channel, 'Cause': 16}
 
 
+def queue_pause_action(interface, paused, reason='', action_id=None, queue=None):
+    """Поставить/снять паузу участнику очереди (право `agent` на запись у учётки AMI). Без Queue —
+    во всех очередях, где стоит этот интерфейс (так же ставит паузу FOP2). Причину видно в
+    QueueStatus (PausedReason) и журнале очередей — по ней сторож узнаёт свою паузу."""
+    fields = {'Action': 'QueuePause', 'Interface': interface, 'Paused': 'true' if paused else 'false'}
+    if queue:
+        fields['Queue'] = queue
+    if reason:
+        fields['Reason'] = str(reason)[:60]
+    if action_id:
+        fields['ActionID'] = action_id
+    return fields
+
+
 def queue_remove_action(queue, interface, action_id=None):
     """Убрать участника из очереди (право `agent` на запись у учётки AMI). Убирается только
     динамический участник; статичного (из настроек очереди FreePBX) станция не уберёт и ответит

@@ -448,7 +448,8 @@ def command(cursor, command_id):
 QUEUE_GUARD_MODES = ('auto', 'report', 'off')
 # Режим по умолчанию — убирать: так просил владелец 06.12.2026 («код, который будет убирать их»).
 DEFAULT_QUEUE_GUARD_MODE = 'auto'
-QUEUE_LOG_ACTIONS = ('removed', 'failed', 'static', 'found', 'blocked', 'manual')
+# paused / unpaused — пауза по статусу iCORE (коннектор 2.2, cdr_bridge/queue_guard.py).
+QUEUE_LOG_ACTIONS = ('removed', 'failed', 'static', 'found', 'blocked', 'manual', 'paused', 'unpaused')
 MAX_QUEUE_MEMBERS = 5000
 _QUEUE_RE = re.compile(r'^[0-9A-Za-z_\-]{1,32}$')
 _INTERFACE_RE = re.compile(r'^[0-9A-Za-z_@/.:#*+\-]{1,120}$')
@@ -586,6 +587,60 @@ def add_queue_events(cursor, events):
     execute_values(cursor, "INSERT INTO pbx_queue_log (%s) VALUES %%s" % ', '.join(fields),
                    [tuple(row[f] for f in fields) for row in rows], page_size=200)
     return len(rows)
+
+
+# Статусы телефонов для паузы по iCORE: последнее событие телефона не старше этого (как у табло —
+# Database.OPERATOR_LIVE_STATUS_LOOKBACK_HOURS); старше — телефон умер молча, судить по нему нельзя.
+ICORE_STATUS_LOOKBACK_HOURS = 16
+
+
+def icore_statuses(cursor, now=None):
+    """{внутренний номер: [статус телефона, секунд в нём]} — для сторожа очередей (пауза по iCORE).
+
+    Только события самого телефона (client_event_id), только сотрудники отделов на локальной АТС
+    (провайдер asterisk): у Binotel очередей станции нет. Один номер у двоих (номер передали, а
+    прежний ещё числится) — берётся самое свежее событие. Время событий — местное без пояса."""
+    now = now or now_almaty().replace(tzinfo=None)
+    cursor.execute("""
+        SELECT DISTINCT ON (e.operator_id) u.sip_number, LOWER(e.status_key), e.event_at
+          FROM operator_status_events e
+          JOIN users u ON u.id = e.operator_id
+         WHERE e.event_at >= %s AND e.event_at <= %s
+           AND e.client_event_id IS NOT NULL
+           AND COALESCE(u.sip_number, '') <> ''
+           AND u.department_id IN (SELECT department_id FROM sip_department_config
+                                    WHERE COALESCE(provider, 'asterisk') = 'asterisk')
+         ORDER BY e.operator_id, e.event_at DESC, e.id DESC
+    """, (now - timedelta(hours=ICORE_STATUS_LOOKBACK_HOURS), now + timedelta(minutes=5)))
+    out = {}
+    for sip_number, status, event_at in cursor.fetchall():
+        ext = str(sip_number or '').strip()
+        if not pbx_calls.EXT_RE.match(ext) or not status or event_at is None:
+            continue
+        age = max(0, int((now - event_at).total_seconds()))
+        if ext not in out or age < out[ext][1]:
+            out[ext] = [str(status)[:24], age]
+    return out
+
+
+# Состав очередей для табло ОП свежий, если отчёт сторожа моложе этого: коннектор шлёт его при каждой
+# смене состава и не реже раза в 5 минут (cdr_bridge/pbx_connector.py QUEUES_REPORT_SECONDS).
+QUEUE_PRESENCE_MAX_AGE_SECONDS = 480
+
+
+def queue_presence(cursor, max_age_seconds=QUEUE_PRESENCE_MAX_AGE_SECONDS):
+    """Внутренние номера, которые стоят хотя бы в одной очереди станции, по последнему отчёту
+    сторожа очередей. None — отчёта нет или он старше max_age_seconds (коннектор молчит): сказать,
+    кого в очередях нет, нельзя."""
+    cursor.execute("""
+        SELECT queues_at IS NOT NULL AND queues_at >= NOW() - make_interval(secs => %s)
+          FROM pbx_connector_state WHERE id = 1
+    """, (int(max_age_seconds),))
+    row = cursor.fetchone()
+    if not row or not row[0]:
+        return None
+    cursor.execute("SELECT DISTINCT ext FROM pbx_queue_members WHERE ext <> ''")
+    return {str(r[0]) for r in cursor.fetchall()}
 
 
 def queue_guard_mode(cursor):

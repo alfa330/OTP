@@ -90,7 +90,7 @@ test('удалённый номер — тревога сверху с очер�
 
 test('сторож: режим словами, переключатель для глобального админа, время состава по Алматы', async () => {
     const html = (await build(RESPONSE))(props);
-    assert.ok(html.includes('убирает номера, которых нет на АТС'));
+    assert.ok(html.includes('убирает лишние номера и ставит паузу по iCORE'));
     assert.ok(html.includes('Убирать сам') && html.includes('Только сообщать') && html.includes('Выключен'));
     assert.ok(html.includes('Состав на 09:01'));
     assert.ok(html.includes('номеров на станции 419'));
@@ -108,7 +108,7 @@ test('без прав — ни кнопок уборки, ни переключ�
     const html = (await build({ ...RESPONSE, me: { can_manage_queues: false, can_set_queue_guard: false } }))(props);
     assert.ok(!html.includes('Убрать из всех очередей'));
     assert.ok(!html.includes('Только сообщать'), 'переключателя нет — подпись режима есть только в подсказке');
-    assert.ok(html.includes('убирает номера, которых нет на АТС'));
+    assert.ok(html.includes('убирает лишние номера и ставит паузу по iCORE'));
 });
 
 test('старый коннектор и сбой справочника — сказано словами', async () => {

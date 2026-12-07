@@ -98,6 +98,18 @@ class PbxQueueRoutesTests(unittest.TestCase):
         patches.append(mock.patch.object(pbx_routes.schema, 'queues_ready', lambda cursor: True))
         patches.append(mock.patch.object(pbx_routes, '_queues_schema_ready', {'ok': False}))
         patches.append(mock.patch.dict(os.environ, {'PBX_QUEUE_GUARD': ''}))
+        # Статусы телефонов для паузы по iCORE: двойник SQL-слоя, кэш процесса — с чистого листа.
+        self.icore_calls = []
+        self.icore_map = {'6752': ['перерыв', 40], '6739': ['готов', 300]}
+        self.icore_error = None
+
+        def icore_statuses(cursor, now=None):
+            self.icore_calls.append(now)
+            if self.icore_error:
+                raise self.icore_error
+            return {ext: list(value) for ext, value in self.icore_map.items()}
+        patches.append(mock.patch.object(queries, 'icore_statuses', icore_statuses))
+        patches.append(mock.patch.dict(pbx_routes._icore_cache, {'at': 0.0, 'value': None}))
         for patch in patches:
             patch.start()
             self.addCleanup(patch.stop)
@@ -116,6 +128,46 @@ class PbxQueueRoutesTests(unittest.TestCase):
         self.assertEqual(self.queues.reports, [report])
         self.assertEqual(self.queues.events, events)
         self.assertEqual([c['linkedid'] for c in self.recorder.stored], ['1.100'])
+
+    def test_sync_hands_the_connector_phone_statuses(self):
+        """Пауза по iCORE (коннектор 2.2): ответ на пачку несёт статусы телефонов — номер →
+        [статус, секунд в нём]."""
+        response = self.sync({'events': []})
+        self.assertEqual(response.get_json()['icore'], {'statuses': {'6752': ['перерыв', 40],
+                                                                     '6739': ['готов', 300]}})
+
+    def test_statuses_are_read_once_per_ttl_and_aged_on_the_way(self):
+        clock = [1000.0]
+        with mock.patch.object(pbx_routes.time, 'monotonic', lambda: clock[0]):
+            self.sync({'events': []})
+            clock[0] += 4
+            reply = self.sync({'events': []}).get_json()
+            self.assertEqual(len(self.icore_calls), 1, 'пачки идут по каждому событию — статусы из кэша')
+            self.assertEqual(reply['icore']['statuses']['6752'], ['перерыв', 44], 'возраст досчитан')
+            clock[0] += pbx_routes.ICORE_STATUSES_TTL
+            self.sync({'events': []})
+            self.assertEqual(len(self.icore_calls), 2)
+
+    def test_guard_off_or_unknown_sends_no_statuses(self):
+        with mock.patch.dict(os.environ, {'PBX_QUEUE_GUARD': 'off'}):
+            self.assertNotIn('icore', self.sync({'events': []}).get_json())
+        pbx_routes._queues_schema_ready['ok'] = False   # готовность таблиц кэшируется процессом
+        with mock.patch.object(pbx_routes.schema, 'queues_ready', lambda cursor: False):
+            self.assertNotIn('icore', self.sync({'events': []}).get_json())
+        self.assertEqual(self.icore_calls, [])
+
+    def test_broken_statuses_keep_the_calls_and_say_nothing(self):
+        self.icore_error = RuntimeError('нет таблицы')
+        response = self.sync({'events': [talking_call()]})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertNotIn('icore', response.get_json())
+        self.assertEqual(response.get_json()['queue_guard'], 'auto')
+        self.assertEqual([c['linkedid'] for c in self.recorder.stored], ['1.100'])
+
+    def test_pause_events_are_kept_in_the_log(self):
+        for action in ('paused', 'unpaused'):
+            self.assertIsNotNone(queries.clean_queue_event({'action': action, 'interface': 'Local/6752@from-queue/n',
+                                                            'ext': '6752', 'message': 'в iCORE «перерыв»'}))
 
     def test_env_switch_beats_the_screen_choice(self):
         with mock.patch.dict(os.environ, {'PBX_QUEUE_GUARD': 'off'}):

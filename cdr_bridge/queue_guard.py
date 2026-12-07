@@ -41,10 +41,37 @@
 * участник статичный, то есть вписан в настройки очереди FreePBX. QueueRemove его не уберёт, а
   после «Apply Config» он вернётся: нужна правка в FreePBX, о ней и сообщаем.
 
+Пауза по статусу iCORE (2.2.0)
+------------------------------
+07.12.2026, разбор «звонки ОП пропущены без причины»: статус телефона доходит до станции через
+FOP2, и иногда не доходит. Перерыв, нажатый в первые секунды после запуска телефона (до входа в
+FOP2) или восстановленный после перезапуска, станция не получает: вход в FOP2 ставит номер во все
+очереди БЕЗ паузы, а телефон стоит в «не беспокоить» и отбивает каждый входящий (6752 07.12
+00:53–01:24 — 268 отбитых вызовов, четыре клиента ждали 44–316 с и ушли; ещё три таких случая за
+неделю). Оператор «Потока» в «Исходе» для FOP2 «доступен», а телефон входящие тоже отбивает.
+Портал присылает коннектору статусы телефонов (номер → статус и сколько секунд в нём), и сторож
+сверяет их с паузами очередей:
+* статус из ICORE_PAUSE_STATUSES дольше ICORE_PAUSE_GRACE_SECONDS, а участник без паузы и не в
+  разговоре — пауза во всех очередях (QueuePause без Queue) с причиной «iCORE: <статус>»;
+* участник на паузе с ЭТОЙ причиной, а статус — «готов» дольше ICORE_UNPAUSE_GRACE_SECONDS —
+  пауза снимается. Чужие паузы (Break, Wrapup, Training от FOP2) сторож не трогает никогда.
+Статусы от портала старше ICORE_STATUSES_MAX_AGE — портал молчит, сторож не судит.
+
+Не отвечает — убрать (2.2.0)
+---------------------------
+Очередь со стратегией `leastrecent` отдаёт каждый звонок тому, кто дольше всех без звонка, а номер,
+который звонит и не отвечает, всегда «дольше всех» (02.12.2026 SIP 6651 на станции «Eshan Almas»:
+клиент ждал 300 с, очередь 43 раза звонила только ему при шести свободных операторах; так же 6764
+04–06.12 и Admin_OP 06.12). Отбой «занято» так не держит — очередь сразу берёт следующего, поэтому
+считается только звон до конца: NOANSWER_LIMIT раз подряд звонил дольше NOANSWER_RING_MS и не взял
+трубку — номер убирается из очередей. Предохранитель — не больше NOANSWER_MAX_PER_HOUR номеров в
+час: больше — похоже на сбой станции или сети, тогда только сообщение.
+
 Модуль чистый: ни сети, ни базы. Станцию спрашивает коннектор (cdr_bridge/pbx_connector.py).
 """
 
 import re
+from collections import deque
 
 from cdr import pbx_calls
 
@@ -82,7 +109,33 @@ ACTION_STATIC = 'static'        # мёртвый, но вписан в наст�
 ACTION_FOUND = 'found'          # мёртвый, режим «только сообщать»
 ACTION_BLOCKED = 'blocked'      # сработал предохранитель — ничего не тронуто
 ACTION_MANUAL = 'manual'        # убран по кнопке с портала
-ACTIONS = (ACTION_REMOVED, ACTION_FAILED, ACTION_STATIC, ACTION_FOUND, ACTION_BLOCKED, ACTION_MANUAL)
+ACTION_PAUSED = 'paused'        # пауза по статусу iCORE
+ACTION_UNPAUSED = 'unpaused'    # снята своя пауза: в iCORE снова «готов»
+ACTIONS = (ACTION_REMOVED, ACTION_FAILED, ACTION_STATIC, ACTION_FOUND, ACTION_BLOCKED, ACTION_MANUAL,
+           ACTION_PAUSED, ACTION_UNPAUSED)
+
+# ── пауза по статусу iCORE ───────────────────────────────────────────────────
+ICORE_PAUSE_PREFIX = 'iCORE: '
+# Статусы телефона, в которых он входящие отбивает (DND): очередь им звонить не должна. «занят» и
+# «соединение» — разговор и набор: станция видит их сама, это не повод для паузы.
+ICORE_PAUSE_STATUSES = frozenset(('перерыв', 'тех причина', 'тренинг', 'офлайн', 'выключен', 'исход',
+                                  'перезвон'))
+ICORE_READY_STATUS = 'готов'
+# FOP2 ставит паузу сам за секунду-две после смены статуса; сторож ждёт дольше, чтобы с ним не гоняться.
+ICORE_PAUSE_GRACE_SECONDS = 30
+ICORE_UNPAUSE_GRACE_SECONDS = 10
+# Статусы от портала старше — портал недоступен: решать по ним нельзя.
+ICORE_STATUSES_MAX_AGE = 180
+# Участник в разговоре, на звонке или на удержании — паузу сторож не ставит.
+BUSY_DEVICE_STATES = frozenset((DEVICE_INUSE, DEVICE_BUSY, DEVICE_RINGING, DEVICE_RINGINUSE, DEVICE_ONHOLD))
+
+# ── не отвечает ──────────────────────────────────────────────────────────────
+# Звон дольше этого и без ответа — «звонил и не взял»: автоответ «Основы» — 2 с, отказ «занято» — 0 с,
+# таймаут очередей ОП — 5 или 15 с.
+NOANSWER_RING_MS = 4000
+NOANSWER_LIMIT = 3
+NOANSWER_RESET_SECONDS = 900      # прошлый «не взял» старше — счёт заново
+NOANSWER_MAX_PER_HOUR = 5
 
 _HINT_RE = re.compile(r'^hint:([^@]+)@(.+)$')
 _QUEUE_NAME_RE = re.compile(r'^[0-9A-Za-z_\-]{1,32}$')
@@ -339,3 +392,149 @@ def event(action, member=None, message='', at=None, queue='', interface='', ext=
         'message': str(message or '')[:300],
         'at': at,
     }
+
+
+# ── пауза по статусу iCORE ───────────────────────────────────────────────────
+
+def normalize_icore_statuses(raw, received_at, now):
+    """Карта статусов от портала → {номер: (статус, секунд в нём на момент now)}.
+
+    raw: {номер: [статус, секунд в нём на момент ответа портала]}. received_at — когда пришёл ответ
+    (часы коннектора). Карта старше ICORE_STATUSES_MAX_AGE — пустая: портал молчит, судить нельзя."""
+    if not isinstance(raw, dict) or received_at is None or now - received_at > ICORE_STATUSES_MAX_AGE:
+        return {}
+    elapsed = max(0.0, now - received_at)
+    out = {}
+    for ext, value in raw.items():
+        ext = str(ext or '').strip()
+        if not pbx_calls.EXT_RE.match(ext) or not isinstance(value, (list, tuple)) or len(value) < 2:
+            continue
+        status = str(value[0] or '').strip().lower()
+        try:
+            age = float(value[1]) + elapsed
+        except (TypeError, ValueError):
+            continue
+        if status:
+            out[ext] = (status, age)
+    return out
+
+
+def _by_interface(members):
+    """Участники по интерфейсу: QueuePause без Queue действует сразу во всех очередях участника."""
+    out = {}
+    for member in members:
+        if not member.get('ext') or not removable(member):
+            continue
+        row = out.setdefault(member['interface'], {
+            'interface': member['interface'], 'ext': member['ext'], 'name': member.get('name') or '',
+            'queues': [], 'unpaused': [], 'ours': [], 'dynamic': False, 'busy': False,
+            'status': member.get('status')})
+        row['queues'].append(member['queue'])
+        if member.get('membership') == 'dynamic':
+            row['dynamic'] = True
+        if member.get('in_call') or member.get('status') in BUSY_DEVICE_STATES:
+            row['busy'] = True
+        if not member.get('paused'):
+            row['unpaused'].append(member['queue'])
+        elif str(member.get('paused_reason') or '').startswith(ICORE_PAUSE_PREFIX):
+            row['ours'].append(member['queue'])
+    return out
+
+
+def icore_pause_plan(members, statuses):
+    """Что сделать с паузами по статусам iCORE.
+
+    members — из parse_queue_status; statuses — normalize_icore_statuses(...).
+    → {'pause': [(участник, статус)], 'unpause': [(участник, статус)]}, участник — по интерфейсу
+    ({interface, ext, name, queues, unpaused, ours, dynamic, busy}).
+
+    Пауза: динамический участник без паузы хотя бы в одной очереди, не в разговоре, а телефон дольше
+    ICORE_PAUSE_GRACE_SECONDS в статусе, где входящие отбиваются. Снятие: на паузе с причиной сторожа
+    хотя бы в одной очереди, а телефон дольше ICORE_UNPAUSE_GRACE_SECONDS «готов». Номер без статуса
+    в карте (нет iCORE Phone, телефон молчит) — не трогается."""
+    plan = {'pause': [], 'unpause': []}
+    if not statuses:
+        return plan
+    for row in sorted(_by_interface(members).values(), key=lambda r: r['interface']):
+        found = statuses.get(row['ext'])
+        if not found or not row['dynamic']:
+            continue
+        status, age = found
+        if (status in ICORE_PAUSE_STATUSES and age >= ICORE_PAUSE_GRACE_SECONDS
+                and row['unpaused'] and not row['busy']):
+            plan['pause'].append((row, status))
+        elif status == ICORE_READY_STATUS and age >= ICORE_UNPAUSE_GRACE_SECONDS and row['ours']:
+            plan['unpause'].append((row, status))
+    return plan
+
+
+def icore_pause_reason(status):
+    """Причина паузы сторожа — по ней сторож потом узнаёт свою паузу (ICORE_PAUSE_PREFIX)."""
+    return (ICORE_PAUSE_PREFIX + str(status or '?'))[:60]
+
+
+# ── не отвечает ──────────────────────────────────────────────────────────────
+
+class NoAnswerWatch:
+    """Счёт «звонил до конца и не взял трубку» подряд, по интерфейсу участника.
+
+    Отбой «занято» (звон короче NOANSWER_RING_MS) счёт не трогает: так отказывает телефон на перерыве
+    или в разговоре, и очередь при этом сразу берёт следующего. Ответ (AgentConnect) счёт обнуляет;
+    прошлый «не взял» старше NOANSWER_RESET_SECONDS — счёт с начала."""
+
+    def __init__(self, limit=NOANSWER_LIMIT, ring_ms=NOANSWER_RING_MS, reset_seconds=NOANSWER_RESET_SECONDS,
+                 max_per_hour=NOANSWER_MAX_PER_HOUR):
+        self.limit = int(limit)
+        self.ring_ms = int(ring_ms)
+        self.reset_seconds = float(reset_seconds)
+        self.max_per_hour = int(max_per_hour)
+        self.streak = {}          # интерфейс → {count, last, ext, name, queues, ring_ms}
+        self.removals = deque()   # когда сторож убирал «неотвечающих» (для предела в час)
+
+    def ring_no_answer(self, interface, ext, name, queue, ring_ms, now):
+        """AgentRingNoAnswer. → True, если интерфейс набрал предел (пора убирать)."""
+        interface = str(interface or '').strip()
+        if not interface or not ext:
+            return False
+        try:
+            ring_ms = int(float(ring_ms))
+        except (TypeError, ValueError):
+            return False
+        if ring_ms < self.ring_ms:
+            return False
+        row = self.streak.get(interface)
+        if row is None or now - row['last'] > self.reset_seconds:
+            row = self.streak[interface] = {'count': 0, 'last': now, 'ext': ext, 'name': name or '',
+                                            'queues': set(), 'ring_ms': 0}
+        row['count'] += 1
+        row['last'] = now
+        row['ring_ms'] = max(row['ring_ms'], ring_ms)
+        if queue:
+            row['queues'].add(str(queue))
+        if name:
+            row['name'] = name
+        return row['count'] >= self.limit
+
+    def answered(self, interface):
+        """AgentConnect: человек снял трубку — счёт с начала."""
+        self.streak.pop(str(interface or '').strip(), None)
+
+    def due(self, now):
+        """Интерфейсы, набравшие предел (свежие), — по порядку."""
+        return sorted(interface for interface, row in self.streak.items()
+                      if row['count'] >= self.limit and now - row['last'] <= self.reset_seconds)
+
+    def info(self, interface):
+        return self.streak.get(interface)
+
+    def capped(self, now):
+        """Предел «убрано за час» исчерпан — дальше только сообщать."""
+        while self.removals and now - self.removals[0] > 3600:
+            self.removals.popleft()
+        return len(self.removals) >= self.max_per_hour
+
+    def done(self, interface, now, removed=True):
+        """Интерфейс обработан (убран или решено не убирать) — счёт по нему с начала."""
+        self.streak.pop(interface, None)
+        if removed:
+            self.removals.append(now)

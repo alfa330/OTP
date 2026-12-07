@@ -20,7 +20,7 @@ const alive = (queue, label, over = {}) => ({
 test('подсказка «i» называет ровно варианты переключателя, и у каждого режима есть фраза', () => {
     assert.deepEqual(GUARD_HINT.options.map(([name]) => name), GUARD_MODES.map((mode) => mode.label));
     for (const mode of GUARD_MODES) assert.ok(GUARD_STATE_LABEL[mode.value], mode.value);
-    for (const action of ['removed', 'manual', 'failed', 'static', 'found', 'blocked']) assert.ok(ACTION_LABEL[action], action);
+    for (const action of ['removed', 'manual', 'failed', 'static', 'found', 'blocked', 'paused', 'unpaused']) assert.ok(ACTION_LABEL[action], action);
 });
 
 test('состояние участника: «нет на АТС» важнее всего, потом разговор, пауза, телефон', () => {

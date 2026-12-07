@@ -320,3 +320,58 @@ def test_queue_events_and_guard_mode(conn):
         with pytest.raises(ValueError):
             queries.set_queue_guard_mode(cursor, 'remove-everything', 1)
         assert queries.queue_member(cursor, '3010', 'Local/6764@from-queue/n') is False
+
+
+# ── статусы телефонов для паузы по iCORE (сторож очередей 2.2) ───────────────
+
+@pytest.fixture()
+def icore_conn():
+    name = 'pbx_icore_%s' % uuid.uuid4().hex[:10]
+    admin = _connect('postgres')
+    admin.autocommit = True
+    admin.cursor().execute('CREATE DATABASE %s' % name)
+    conn = _connect(name)
+    with conn, conn.cursor() as cursor:
+        cursor.execute("""
+            CREATE TABLE users (id integer PRIMARY KEY, name text, sip_number text, department_id integer,
+                                status text);
+            CREATE TABLE sip_department_config (department_id integer PRIMARY KEY, provider text);
+            CREATE TABLE operator_status_events (id bigserial PRIMARY KEY, operator_id integer,
+                                                 event_at timestamp, status_key text, client_event_id text);
+            INSERT INTO sip_department_config VALUES (367, 'asterisk'), (560, 'binotel'), (999, NULL);
+            INSERT INTO users VALUES
+                (1, 'ОП, перерыв после старта', '6752', 367, 'working'),
+                (2, 'ОП, готов', '6739', 367, 'working'),
+                (3, 'Тез, Binotel', '925', 560, 'working'),
+                (4, 'без номера', '', 367, 'working'),
+                (5, 'статус старше 16 часов', '6740', 367, 'working'),
+                (6, 'тот же номер, событие новее', '6739', 367, 'fired'),
+                (7, 'отдел без провайдера — локальная АТС', '6800', 999, 'working'),
+                (8, 'только импорт, без события телефона', '6801', 367, 'working');
+            INSERT INTO operator_status_events (operator_id, event_at, status_key, client_event_id) VALUES
+                (1, '2026-12-07 00:53:01', 'готов', 'a1'), (1, '2026-12-07 00:53:04', 'Перерыв', 'a2'),
+                (2, '2026-12-07 00:30:00', 'готов', 'b1'),
+                (3, '2026-12-07 00:59:00', 'перерыв', 'c1'),
+                (4, '2026-12-07 00:59:00', 'перерыв', 'd1'),
+                (5, '2026-12-06 08:00:00', 'перерыв', 'e1'),
+                (6, '2026-12-07 00:59:00', 'тренинг', 'f1'),
+                (7, '2026-12-07 00:40:00', 'исход', 'g1'),
+                (8, '2026-12-07 00:58:00', 'перерыв', NULL),
+                (2, '2026-12-07 02:00:00', 'выключен', 'b2');
+        """)
+    yield conn
+    conn.close()
+    admin.cursor().execute('DROP DATABASE %s' % name)
+    admin.close()
+
+
+def test_icore_statuses_for_the_queue_guard(icore_conn):
+    now = datetime(2026, 12, 7, 1, 0, 0)
+    with icore_conn, icore_conn.cursor() as cursor:
+        statuses = queries.icore_statuses(cursor, now=now)
+    assert statuses == {
+        '6752': ['перерыв', 416],      # последнее событие телефона, ключ — строчными
+        '6739': ['тренинг', 60],       # один номер у двоих — самое свежее событие
+        '6800': ['исход', 1200],       # отдел без провайдера — локальная АТС
+    }, 'Binotel, без номера, старше 16 ч, импорт без события телефона и будущее время — не в счёт'
+

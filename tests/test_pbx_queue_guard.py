@@ -199,7 +199,8 @@ class GuardAmi(FakeAmi):
 
     def __init__(self, queue_items, missing_hints=()):
         super().__init__()
-        self.queue_items = queue_items
+        # Копия: пауза меняет участников на месте, а наборы участников общие у тестов модуля.
+        self.queue_items = [dict(item) for item in queue_items]
         self.missing_hints = set(missing_hints)
         self.removed = []
         self.remove_reply = {'Response': 'Success', 'Message': 'Removed interface from queue'}
@@ -224,6 +225,16 @@ class GuardAmi(FakeAmi):
             if self.remove_reply.get('Response') == 'Success':
                 self.removed.append((fields['Queue'], fields['Interface']))
             return dict(self.remove_reply)
+        if name == 'QueuePause':
+            # Как у Asterisk: без Queue — во всех очередях интерфейса; станция запоминает причину.
+            self.actions.append((dict(fields), {}))
+            for item in self.queue_items:
+                if (item.get('Event') == 'QueueMember' and item.get('Location') == fields['Interface']
+                        and (fields.get('Queue') is None or item.get('Queue') == fields['Queue'])):
+                    paused = fields['Paused'] == 'true'
+                    item['Paused'] = '1' if paused else '0'
+                    item['PausedReason'] = fields.get('Reason', '') if paused else ''
+            return {'Response': 'Success', 'Message': 'Interface paused successfully'}
         return super().action(fields, variables, timeout)
 
 
@@ -395,3 +406,254 @@ def test_manual_remove_only_for_a_member_the_connector_has_seen():
     connector.execute({'id': 8, 'kind': 'queue_remove', 'queue': '3010', 'interface': 'SIP/evil'})
     assert connector.results[-1]['status'] == 'failed'
     assert removals(fake_ami) == [('3010', 'Local/6739@from-queue/n')], 'незнакомый интерфейс на станцию не ушёл'
+
+
+# ── пауза по статусу iCORE (2.2.0) ───────────────────────────────────────────
+# 07.12.2026: перерыв, нажатый до входа телефона в FOP2, станция не получила — оператор 31 минуту
+# стоял в очередях без паузы, а телефон отбивал каждый входящий; «Поток» в «Исходе» для FOP2 «доступен».
+
+def paused_member(queue, ext, reason, **kw):
+    item = member(queue, ext, paused=1, **kw)
+    item['PausedReason'] = reason
+    return item
+
+
+def plan_of(items, statuses):
+    members, _params = queue_guard.parse_queue_status(items)
+    return queue_guard.icore_pause_plan(members, statuses)
+
+
+def test_icore_statuses_are_aged_and_a_silent_portal_is_not_trusted():
+    raw = {'6752': ['перерыв', 100], 'bad': ['готов', 1], '6739': ['готов', 'x'], '6740': ['', 3], '6741': ['готов']}
+    assert queue_guard.normalize_icore_statuses(raw, 1000.0, 1010.0) == {'6752': ('перерыв', 110.0)}
+    assert queue_guard.normalize_icore_statuses(raw, 1000.0, 1000.0 + queue_guard.ICORE_STATUSES_MAX_AGE + 1) == {}
+    assert queue_guard.normalize_icore_statuses(None, 1000.0, 1001.0) == {}
+    assert queue_guard.normalize_icore_statuses(raw, None, 1001.0) == {}
+
+
+def test_operator_on_break_left_free_is_paused_in_all_queues_at_once():
+    items = [member('3010', '6752'), member('3034', '6752'), member('3010', '6739')]
+    plan = plan_of(items, {'6752': ('перерыв', 40), '6739': ('готов', 600)})
+    assert [(row['ext'], status) for row, status in plan['pause']] == [('6752', 'перерыв')]
+    assert sorted(plan['pause'][0][0]['unpaused']) == ['3010', '3034']
+    assert plan['unpause'] == []
+
+
+@pytest.mark.parametrize('items, statuses', [
+    # FOP2 ещё может поставить паузу сам — сторож с ним не гоняется.
+    ([member('3010', '6752')], {'6752': ('перерыв', queue_guard.ICORE_PAUSE_GRACE_SECONDS - 1)}),
+    # В разговоре или телефон звонит — не пауза.
+    ([member('3010', '6752', in_call=1)], {'6752': ('перерыв', 600)}),
+    ([member('3010', '6752', status=queue_guard.DEVICE_INUSE)], {'6752': ('тренинг', 600)}),
+    ([member('3010', '6752', status=queue_guard.DEVICE_RINGING)], {'6752': ('тренинг', 600)}),
+    # Уже на паузе FOP2 — ставить нечего.
+    ([paused_member('3010', '6752', 'Break'), paused_member('3034', '6752', 'Break')], {'6752': ('перерыв', 600)}),
+    # Статуса нет (нет iCORE Phone) — номер не трогается; «готов», «занят», «соединение» — не повод.
+    ([member('3010', '6651')], {}),
+    ([member('3010', '6752')], {'6752': ('готов', 600)}),
+    ([member('3010', '6752')], {'6752': ('занят', 600)}),
+    ([member('3010', '6752')], {'6752': ('соединение', 600)}),
+    # Статичный участник (вписан в FreePBX) и чужой интерфейс — не трогаются.
+    ([member('3010', '6752', membership='static')], {'6752': ('перерыв', 600)}),
+    ([member('3010', '6752', interface='SIP/trunk-6752')], {'6752': ('перерыв', 600)}),
+])
+def test_never_paused(items, statuses):
+    assert plan_of(items, statuses)['pause'] == []
+
+
+def test_break_that_reached_only_some_queues_is_completed():
+    items = [paused_member('3010', '6752', 'Break'), member('3034', '6752')]
+    plan = plan_of(items, {'6752': ('перерыв', 600)})
+    assert [row['unpaused'] for row, _ in plan['pause']] == [['3034']]
+
+
+@pytest.mark.parametrize('status', sorted(queue_guard.ICORE_PAUSE_STATUSES))
+def test_every_do_not_disturb_status_pauses(status):
+    assert len(plan_of([member('3010', '6781')], {'6781': (status, 600)})['pause']) == 1
+
+
+def test_only_its_own_pause_is_lifted_when_the_phone_is_ready_again():
+    ours = queue_guard.icore_pause_reason('перерыв')
+    assert ours == 'iCORE: перерыв'
+    items = [paused_member('3010', '6752', ours), paused_member('3034', '6752', ours),
+             paused_member('3010', '6739', 'Break'), paused_member('3010', '6740', 'Wrapup')]
+    statuses = {'6752': ('готов', 60), '6739': ('готов', 600), '6740': ('готов', 600)}
+    plan = plan_of(items, statuses)
+    assert [row['ext'] for row, _ in plan['unpause']] == ['6752'], 'паузы FOP2 сторож не снимает'
+    assert plan['pause'] == []
+    early = plan_of(items, {'6752': ('готов', queue_guard.ICORE_UNPAUSE_GRACE_SECONDS - 1)})
+    assert early['unpause'] == []
+    still_away = plan_of(items, {'6752': ('перерыв', 600)})
+    assert still_away == {'pause': [], 'unpause': []}
+
+
+def test_no_answer_counts_only_full_rings_in_a_row():
+    watch = queue_guard.NoAnswerWatch()
+    iface = 'Local/6651@from-queue/n'
+    for _ in range(5):
+        assert watch.ring_no_answer(iface, '6651', 'Eshan Almas', '3010', '0', 100.0) is False, 'отказ «занято» не в счёт'
+    assert watch.due(100.0) == []
+    assert watch.ring_no_answer(iface, '6651', 'Eshan Almas', '3010', '5000', 101.0) is False
+    assert watch.ring_no_answer(iface, '6651', 'Eshan Almas', '3034', '5000', 108.0) is False
+    watch.answered(iface)
+    assert watch.ring_no_answer(iface, '6651', '', '3010', '5000', 115.0) is False, 'ответил — счёт заново'
+    assert watch.ring_no_answer(iface, '6651', '', '3010', '15000', 122.0) is False
+    assert watch.ring_no_answer(iface, '6651', '', '3041', '15000', 129.0) is True
+    assert watch.due(129.0) == [iface]
+    assert watch.info(iface)['queues'] == {'3010', '3041'}
+    assert watch.info(iface)['ring_ms'] == 15000
+    assert watch.due(129.0 + queue_guard.NOANSWER_RESET_SECONDS + 1) == [], 'давний счёт не в счёт'
+
+
+def test_no_answer_streak_resets_after_a_long_gap():
+    watch = queue_guard.NoAnswerWatch()
+    iface = 'Local/6651@from-queue/n'
+    watch.ring_no_answer(iface, '6651', '', '3010', '5000', 0.0)
+    watch.ring_no_answer(iface, '6651', '', '3010', '5000', 7.0)
+    assert watch.ring_no_answer(iface, '6651', '', '3010', '5000', 7.0 + queue_guard.NOANSWER_RESET_SECONDS + 1) is False
+    assert watch.info(iface)['count'] == 1
+
+
+def test_no_answer_removals_are_capped_per_hour():
+    watch = queue_guard.NoAnswerWatch(max_per_hour=2)
+    watch.done('a', 0.0)
+    assert not watch.capped(10.0)
+    watch.done('b', 20.0)
+    assert watch.capped(30.0)
+    assert not watch.capped(3601.0 + 20.0), 'через час предел снова свободен'
+    watch.done('c', 4000.0, removed=False)
+    assert not watch.capped(4001.0), 'не убранный не в счёт предела'
+
+
+BREAK_LEFT_FREE = [params('3010'), member('3010', '6752', name='Bayasheva_Yerkenaz'), member('3010', '6739'),
+                   params('3034'), member('3034', '6752', name='Bayasheva_Yerkenaz')]
+
+
+def pauses(fake_ami):
+    return [f for f, _v in fake_ami.actions if f.get('Action') == 'QueuePause']
+
+
+def with_statuses(connector, clock, statuses):
+    connector.icore_statuses_raw = {ext: list(value) for ext, value in statuses.items()}
+    connector.icore_received_at = clock.now
+
+
+def test_auto_mode_pauses_an_operator_on_break_the_station_kept_free():
+    connector, session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    connector.guard_mode = 'auto'
+    with_statuses(connector, clock, {'6752': ('перерыв', 120), '6739': ('готов', 300)})
+    run_checks(connector, clock, 1)
+    assert pauses(fake_ami) == [{'Action': 'QueuePause', 'Interface': 'Local/6752@from-queue/n', 'Paused': 'true',
+                                 'Reason': 'iCORE: перерыв'}], 'одна пауза на все очереди интерфейса'
+    event = next(e for e in connector.queue_events if e['action'] == 'paused')
+    assert event['ext'] == '6752' and 'перерыв' in event['message'] and event['name'] == 'Bayasheva_Yerkenaz'
+    members = connector.queues_pending['members']
+    assert {(m['queue'], m['paused']) for m in members if m['ext'] == '6752'} == {('3010', True), ('3034', True)}
+    run_checks(connector, clock, 3)
+    assert len(pauses(fake_ami)) == 1, 'пауза стоит — второй раз не ставится'
+
+
+def test_pause_is_lifted_when_the_phone_is_ready_and_fop2_pauses_are_left_alone():
+    items = [params('3010'), paused_member('3010', '6752', 'iCORE: перерыв'), paused_member('3010', '6739', 'Break')]
+    connector, _session, fake_ami, clock, _reads = guard_connector(items)
+    connector.guard_mode = 'auto'
+    with_statuses(connector, clock, {'6752': ('готов', 30), '6739': ('готов', 900)})
+    run_checks(connector, clock, 1)
+    assert pauses(fake_ami) == [{'Action': 'QueuePause', 'Interface': 'Local/6752@from-queue/n', 'Paused': 'false'}]
+    assert [e['action'] for e in connector.queue_events] == ['unpaused']
+
+
+def test_report_mode_only_tells_about_the_break_once():
+    connector, _session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    assert connector.guard_mode == 'report'
+    with_statuses(connector, clock, {'6752': ('перерыв', 120)})
+    run_checks(connector, clock, 3)
+    assert pauses(fake_ami) == []
+    found = [e for e in connector.queue_events if e['action'] == 'found']
+    assert len(found) == 1 and 'только сообщать' in found[0]['message']
+
+
+def test_stale_statuses_pause_nobody():
+    connector, _session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    connector.guard_mode = 'auto'
+    with_statuses(connector, clock, {'6752': ('перерыв', 120)})
+    clock.now += queue_guard.ICORE_STATUSES_MAX_AGE
+    run_checks(connector, clock, 1)
+    assert pauses(fake_ami) == [], 'портал молчит дольше трёх минут — по старой карте не судим'
+
+
+def test_portal_reply_brings_the_statuses():
+    connector, session, _ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    session.replies.append(FakeResponse(body={'status': 'ok', 'commands': [], 'queue_guard': 'auto',
+                                              'icore': {'statuses': {'6752': ['перерыв', 45]}}}))
+    connector.sync()
+    assert connector.icore_statuses_raw == {'6752': ['перерыв', 45]}
+    assert connector.icore_received_at == clock.now
+    session.replies.append(FakeResponse(body={'status': 'ok', 'commands': [], 'queue_guard': 'auto'}))
+    connector.sync()
+    assert connector.icore_statuses_raw == {'6752': ['перерыв', 45]}, 'карта без статусов не стирает прежнюю'
+
+
+def ring_no_answer(connector, ext, queue, ring_ms='5000', name='Eshan Almas'):
+    connector.on_event({'Event': 'AgentRingNoAnswer', 'Queue': queue, 'Interface': 'Local/%s@from-queue/n' % ext,
+                        'MemberName': name, 'RingTime': str(ring_ms), 'Channel': 'PJSIP/+77475777778-00001',
+                        'Uniqueid': '1796629144.1', 'Linkedid': '1796629144.1'})
+
+
+NO_ANSWER = [params('3010'), member('3010', '6651', name='Eshan Almas'), member('3010', '6741'),
+             params('3034'), member('3034', '6651', name='Eshan Almas')]
+
+
+def test_number_that_rings_and_never_answers_is_removed_from_every_queue():
+    connector, session, fake_ami, clock, _reads = guard_connector(NO_ANSWER)
+    connector.guard_mode = 'auto'
+    run_checks(connector, clock, 1)            # состав очередей известен
+    for _ in range(2):
+        ring_no_answer(connector, '6651', '3010')
+    connector.maintain_once()
+    assert removals(fake_ami) == [], 'два раза — ещё не приговор'
+    ring_no_answer(connector, '6651', '3010')
+    connector.maintain_once()
+    assert sorted(removals(fake_ami)) == [('3010', 'Local/6651@from-queue/n'), ('3034', 'Local/6651@from-queue/n')]
+    event = next(e for e in connector.queue_events if e['action'] == 'removed')
+    assert event['ext'] == '6651' and 'не взял трубку' in event['message'] and event['name'] == 'Eshan Almas'
+    kinds = [f.get('Action') for f, _v in fake_ami.actions]
+    last_remove = max(i for i, kind in enumerate(kinds) if kind == 'QueueRemove')
+    assert 'QueueStatus' in kinds[last_remove:], 'состав пересматривается в том же такте'
+    assert {(m['queue'], m['ext']) for m in connector.queues_pending['members']} == {('3010', '6741')}
+    connector.maintain_once()
+    assert len(removals(fake_ami)) == 2, 'убран один раз'
+
+
+def test_busy_rejections_and_answers_never_remove():
+    connector, _session, fake_ami, clock, _reads = guard_connector(NO_ANSWER)
+    connector.guard_mode = 'auto'
+    run_checks(connector, clock, 1)
+    for _ in range(6):
+        ring_no_answer(connector, '6651', '3010', ring_ms='0')
+    ring_no_answer(connector, '6651', '3010')
+    ring_no_answer(connector, '6651', '3010')
+    connector.on_event({'Event': 'AgentConnect', 'Queue': '3010', 'Interface': 'Local/6651@from-queue/n',
+                        'MemberName': 'Eshan Almas', 'HoldTime': '3', 'Channel': 'PJSIP/+77475777778-00002',
+                        'Uniqueid': '1796629144.2', 'Linkedid': '1796629144.2'})
+    ring_no_answer(connector, '6651', '3010')
+    connector.maintain_once()
+    assert removals(fake_ami) == []
+
+
+def test_report_mode_and_the_hourly_cap_only_tell():
+    connector, _session, fake_ami, clock, _reads = guard_connector(NO_ANSWER)
+    run_checks(connector, clock, 1)
+    for _ in range(3):
+        ring_no_answer(connector, '6651', '3010')
+    connector.maintain_once()
+    assert removals(fake_ami) == []
+    assert [e['action'] for e in connector.queue_events if 'не взял' in e['message']] == ['found']
+    connector.guard_mode = 'auto'
+    connector.noanswer.removals.extend([clock.now] * queue_guard.NOANSWER_MAX_PER_HOUR)
+    for _ in range(3):
+        ring_no_answer(connector, '6651', '3010')
+    connector.maintain_once()
+    assert removals(fake_ami) == []
+    blocked = [e for e in connector.queue_events if e['action'] == 'blocked']
+    assert blocked and 'похоже на сбой станции' in blocked[0]['message']
