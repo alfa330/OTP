@@ -170,6 +170,31 @@ class SnapshotTests(unittest.TestCase):
         self.assertFalse(S.set_status(snap, 99, status_entry('готов'), {}))
 
 
+class StationQueuesTests(unittest.TestCase):
+    """«Нет в очередях» (07.12.2026): «Активный» в iCORE, а номера в очередях станции нет."""
+
+    def rows(self, station_queues):
+        body = S.assemble(day=date(2026, 10, 22), touches=[], people=PEOPLE, live_statuses=dict(STATUSES),
+                          status_entry=status_entry, resolve_name=None, bridge_state=None, now=NOW,
+                          memberships=MEMBERSHIPS, queue_owners={}, phone_events=[], live_calls=[],
+                          live_online=False, station_queues=station_queues)
+        return {row['ext']: row['station_queues'] for row in body['operators']}
+
+    def test_ready_operator_missing_from_the_queues_is_marked(self):
+        marks = self.rows({'present': {'6650'}, 'expected': {'6650', '6652'}})
+        self.assertEqual(marks, {'6650': True, '6651': None, '6652': False},
+                         'кому в очередях стоять не положено (FOP2 выключен) — не судим')
+
+    def test_unknown_composition_marks_nobody(self):
+        self.assertEqual(set(self.rows(None).values()), {None})
+        self.assertEqual(set(self.rows({'present': None, 'expected': {'6650'}}).values()), {None})
+
+    def test_strangers_outside_the_roster_are_not_marked(self):
+        rows = S.attach_station_queues([{'ext': '6699', 'in_roster': False}, {'ext': '', 'in_roster': True}],
+                                       {'present': set(), 'expected': {'6699'}})
+        self.assertEqual([r['station_queues'] for r in rows], [None, None])
+
+
 class _FakeDb:
     def get_departments(self):
         return [{'id': 7, 'code': 'op'}]
@@ -323,6 +348,50 @@ class LiveStreamTests(unittest.TestCase):
         self.assertIn('served_at', body)
         self.assertEqual(body['now']['queue'], 1)
         self.assertTrue(body['live']['online'])
+
+
+class StationQueuesRouteTests(LiveStreamTests):
+    """Снимок табло: состав очередей станции из отчёта сторожа и вход в FOP2 из «Настроек SIP»."""
+
+    def setUp(self):
+        super().setUp()
+        self.presence = {'6650'}
+        self.fop2_second = True
+        self.sip_reads = []
+        for name, value in (('queue_presence', lambda cursor: self.presence),):
+            patcher = mock.patch('pbx.queries.%s' % name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        patcher = mock.patch('pbx.schema.queues_ready', lambda cursor: True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        def get_sip_operators_by_ids(_db, ids):
+            self.sip_reads.append(list(ids))
+            return [{'id': 1, 'sip_number': '6650', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+                    {'id': 2, 'sip_number': '6651', 'fop2_enabled': self.fop2_second, 'department_provider': 'asterisk'}]
+        patcher = mock.patch.object(_FakeDb, 'get_sip_operators_by_ids', get_sip_operators_by_ids, create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_snapshot_marks_ready_people_missing_from_the_queues(self):
+        body = self.client.get('/api/op_wallboard/snapshot').get_json()
+        marks = {row['ext']: row['station_queues'] for row in body['operators']}
+        self.assertEqual(marks, {'6650': True, '6651': False})
+        self.assertEqual(self.sip_reads, [[1, 2]])
+
+    def test_people_without_fop2_are_never_marked(self):
+        """Вход в FOP2 выключен («Поток», ЯР) — в очередях ему стоять не положено: без пометки."""
+        self.presence = set()
+        self.fop2_second = False
+        body = self.client.get('/api/op_wallboard/snapshot').get_json()
+        marks = {row['ext']: row['station_queues'] for row in body['operators']}
+        self.assertEqual(marks, {'6650': False, '6651': None})
+
+    def test_silent_connector_means_no_marks(self):
+        self.presence = None
+        body = self.client.get('/api/op_wallboard/snapshot').get_json()
+        self.assertEqual({row['station_queues'] for row in body['operators']}, {None})
 
 
 class LiveStreamHeartbeatTests(LiveStreamTests):

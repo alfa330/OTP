@@ -517,6 +517,26 @@ def build_people(people, live_statuses, status_entry, by_ext, resolve_name):
     return rows
 
 
+def attach_station_queues(rows, station_queues):
+    """«Нет в очередях» (решение владельца 07.12.2026): человек «Активный» в iCORE, а его номера в
+    очередях станции нет — звонки ему не придут (компьютер уснул и телефон сам вернул «Активный»,
+    FOP2 не вошёл). Пометка `station_queues` у строки: True — номер в очередях, False — нет,
+    None — не судим: состав очередей неизвестен (коннектор молчит) или человеку в очередях быть
+    не положено (вход в FOP2 выключен — «Поток», ЯР).
+
+    station_queues — {'present': номера в очередях станции, 'expected': номера, которым положено
+    в них стоять} или None."""
+    present = (station_queues or {}).get('present')
+    expected = (station_queues or {}).get('expected') or set()
+    for row in rows:
+        ext = str(row.get('ext') or '')
+        if present is None or not ext or ext not in expected or not row.get('in_roster'):
+            row['station_queues'] = None
+        else:
+            row['station_queues'] = ext in present
+    return rows
+
+
 def effective_status_key(row):
     """Статус строки на экране: живой звонок станции (коннектор АТС) главнее статуса телефона."""
     return (row.get('live') or {}).get('status_key') or row['status_key']
@@ -694,7 +714,7 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
              bridge_state, now, sl_seconds=DEFAULT_SL_SECONDS,
              ar_min_percent=DEFAULT_AR_MIN_PERCENT, ar_max_percent=DEFAULT_AR_MAX_PERCENT,
              announce_seconds=None, memberships=None, queue_owners=None, phone_events=None,
-             lead_speed=None, live_calls=None, live_online=False):
+             lead_speed=None, live_calls=None, live_online=False, station_queues=None):
     """Снимок целиком. `bridge_state` — строка `cdr_agent_state` (live_at, last_seen_at);
     `announce_seconds` — {очередь: длина автоинформатора}, по которой касаниям уже поставлен
     `queued_at` (отдаётся в снимке для прозрачности: видно, от чего отсчитано ожидание).
@@ -707,12 +727,16 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
     «Основы» и возраст снимка сделок); None — сделки не прочитались, на экране прочерк.
 
     `live_calls` — идущие звонки станции от коннектора АТС, `live_online` — на связи ли он
-    (см. `live_overlay` и `queue_fields`); без них «сейчас» — по одним статусам телефонов."""
+    (см. `live_overlay` и `queue_fields`); без них «сейчас» — по одним статусам телефонов.
+
+    `station_queues` — кто стоит в очередях станции и кому положено (`attach_station_queues`):
+    у строки людей появляется пометка «нет в очередях»; без него пометок нет."""
     parts = aggregate(touches, sl_seconds)
     rows = build_people(people, live_statuses, status_entry, parts['by_ext'], resolve_name)
     catalog = group_catalog(memberships)
     attach_groups(rows, memberships, catalog)
     attach_entry_times(rows, phone_events, day, status_entry)
+    attach_station_queues(rows, station_queues)
     apply_live(rows, live_overlay(live_calls) if live_online else {})
     groups = group_breakdown(touches, rows, people, memberships, catalog, queue_owners, sl_seconds)
     queue_groups = {str(queue): group_id for queue, group_id in (queue_owners or {}).items()}

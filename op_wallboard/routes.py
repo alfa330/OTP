@@ -643,6 +643,43 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             log.exception('%s: живые звонки станции не прочитались', label)
             return [], False
 
+    # «Нет в очередях» (07.12.2026): кому положено стоять в очередях станции — у кого действует вход в
+    # FOP2 (своё значение или правило группы: только «Основа»). Состав людей меняется редко, правило —
+    # тем более: держим 5 минут, а не читаем на каждый снимок.
+    station_expected = {'at': 0.0, 'key': None, 'value': set()}
+    STATION_EXPECTED_TTL = 300.0
+    queues_schema = {'ok': False}
+
+    def _station_queues(people, now_ts):
+        """{'present': номера в очередях станции, 'expected': кому положено} или None — своей
+        транзакцией и без права уронить снимок: табло без пометок лучше табло без людей."""
+        ids = tuple(sorted(int(p['id']) for p in people if p.get('id') is not None))
+        if not ids:
+            return None
+        try:
+            from pbx import queries as pbx_queries, schema as pbx_schema
+            with db._get_cursor() as cursor:
+                if not queues_schema['ok']:
+                    queues_schema['ok'] = pbx_schema.queues_ready(cursor)
+                    if not queues_schema['ok']:
+                        return None
+                present = pbx_queries.queue_presence(cursor)
+        except Exception:  # noqa: BLE001
+            log.exception('%s: состав очередей станции не прочитался', label)
+            return None
+        if present is None:
+            return None
+        if station_expected['key'] != ids or now_ts - station_expected['at'] >= STATION_EXPECTED_TTL:
+            try:
+                rows = db.get_sip_operators_by_ids(list(ids))
+            except Exception:  # noqa: BLE001
+                log.exception('%s: вход в FOP2 у людей табло не прочитался', label)
+                return None
+            expected = {str(row.get('sip_number') or '').strip() for row in rows
+                        if row.get('fop2_enabled') and (row.get('department_provider') or 'asterisk') == 'asterisk'}
+            station_expected.update(at=now_ts, key=ids, value={ext for ext in expected if ext})
+        return {'present': present, 'expected': set(station_expected['value'])}
+
     def _fetch():
         now = datetime.now(_ALMATY).replace(tzinfo=None)
         day = now.date()
@@ -674,6 +711,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             log.exception('%s: принятие лида в работу не посчиталось', label)
             lead_speed = None
         live_calls, live_online = (live_loader or _live_calls)()
+        station_queues = _station_queues(people, time.time())
         return snapshot_mod.assemble(
             day=day, touches=touches, people=people, live_statuses=statuses,
             status_entry=status_entry, resolve_name=_resolve_name(),
@@ -681,7 +719,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             ar_min_percent=ar_min_percent, ar_max_percent=ar_max_percent,
             announce_seconds=announce_seconds, memberships=memberships,
             queue_owners=queue_owners, phone_events=phone_events, lead_speed=lead_speed,
-            live_calls=live_calls, live_online=live_online)
+            live_calls=live_calls, live_online=live_online, station_queues=station_queues)
 
     def _snapshot():
         """Снимок из общего кэша — один на всех зрителей и на отбивку. Бросает, если

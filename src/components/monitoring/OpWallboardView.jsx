@@ -26,6 +26,8 @@ import {
     opChatClockLabel,
     opChatFreshnessNotice,
     opStatusChip,
+    OP_NOT_IN_QUEUES_HINT,
+    opNotInQueues,
     readOpMetric,
     useOpChatWallboardSnapshot,
     useOpWallboardSnapshot,
@@ -261,6 +263,15 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
                                                 {elapsed ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(elapsed)}</span> : null}
                                             </span>
                                         )}
+                                        {opNotInQueues(row) ? (
+                                            <span
+                                                title={OP_NOT_IN_QUEUES_HINT}
+                                                className="ml-1.5 inline-flex items-center gap-1 whitespace-nowrap text-[0.85em] font-medium text-red-600"
+                                            >
+                                                <FaIcon className="fas fa-circle-exclamation" style={{ width: '0.85em', height: '0.85em' }} />
+                                                нет в очередях
+                                            </span>
+                                        ) : null}
                                     </td>
                                     <td className={`px-3 py-2.5 tabular-nums ${entry.time === '—' ? 'text-slate-300' : ''}`}>
                                         {entry.time}
