@@ -58075,8 +58075,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         </button>
                                     </li>
                                     )}
-                                    {/* «Карточка клиента» (#335) — тоже один раз на все роли: круг — руководитель
-                                        отдела, которому раздел выдан, и сотрудники, которым телефон открывает карточку. */}
+                                    {/* «Запросы КЦ» (#335; до 07.12.2026 — «Карточка клиента») — тоже один раз на все роли:
+                                        круг — руководитель отдела, которому раздел выдан, ведущий запросы и сотрудники,
+                                        которым телефон открывает карточку. */}
                                     {canAccessClientCardsSection && (
                                     <li>
                                         <button
@@ -58084,7 +58085,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             onClick={(e) => handleSidebarViewNavigation(e, 'client_cards')}
                                             className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'client_cards' ? 'bg-blue-700' : ''}`}
                                         >
-                                            <FaIcon className="fas fa-id-card"></FaIcon> <span className="sidebar-text">Карточка клиента</span>
+                                            <FaIcon className="fas fa-id-card"></FaIcon> <span className="sidebar-text">Запросы КЦ</span>
                                         </button>
                                     </li>
                                     )}
@@ -62336,12 +62337,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 />
                             </Suspense>
                         )}
-                        {/* «Карточка клиента» (#335). У рядового раздел открывается после QR-подтверждения
-                            сессии, как окно Syntony: в запросах и обращениях — аккаунты и телефоны водителей
-                            и клиентов. Двойник правила — замок QR в client_cards/routes.py. */}
+                        {/* «Запросы КЦ» (#335, бывшая «Карточка клиента»). У рядового раздел открывается после
+                            QR-подтверждения сессии, как окно Syntony: в запросах и обращениях — аккаунты и телефоны
+                            водителей и клиентов. Двойник правила — замок QR в client_cards/routes.py. */}
                         {view === 'client_cards' && canAccessClientCardsSection && (syntonyLocked ? (
                             <SensitiveSectionGate
-                                sectionTitle="Карточка клиента"
+                                sectionTitle="Запросы КЦ"
                                 description="В разделе запросы и обращения с данными водителей и клиентов. Он открывается после подтверждения доступа старшим."
                                 checking={syntonyChecking}
                                 onRequestQr={requestSensitiveQrAccess}

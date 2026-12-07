@@ -60,7 +60,7 @@ const NOTICES = {
     checking: { icon: Loader2, spin: true, title: 'Открываем карточку…' },
     'no-session': { icon: LogIn, title: 'Нужен вход', text: 'Войдите в iCORE Phone заново — и карточка откроется.' },
     disabled: { icon: ShieldOff, title: 'Карточка клиента не включена',
-                text: 'Её включает руководитель отдела в разделе «Карточка клиента» портала.' },
+                text: 'Её включает руководитель отдела в разделе «Запросы КЦ» портала.' },
     error: { icon: WifiOff, title: 'Нет связи с порталом', text: 'Повторим сами.' },
 };
 

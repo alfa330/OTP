@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""HTTP-эндпоинты раздела «Карточка клиента» (Flask Blueprint /api/client_cards).
+"""HTTP-эндпоинты раздела «Запросы КЦ» (до 07.12.2026 — «Карточка клиента»; Flask Blueprint
+/api/client_cards).
 
 Blueprint собирается фабрикой и получает зависимости аргументами — bot_schedule2 сам
 подключает этот модуль, обратный импорт был бы циклом (как у «Аренды авто»).
@@ -266,7 +267,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                     if not ctx:
                         return jsonify({"error": "Пользователь не найден"}), 404
                     if not access.can_open_section(ctx):
-                        return _bad('Раздел «Карточка клиента» вам не открыт', 'CLIENT_CARDS_CLOSED', 403)
+                        return _bad('Раздел «Запросы КЦ» вам не открыт', 'CLIENT_CARDS_CLOSED', 403)
                     if qr_locked is not None and qr_locked(requester_id):
                         return _bad('Покажите QR-код руководителю — карточка откроется после подтверждения',
                                     'SENSITIVE_ACCESS_REQUIRED', 403)
@@ -275,7 +276,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                     return _bad(exc.message, exc.code, exc.status)
                 except Exception as exc:  # noqa: BLE001
                     logging.exception('client_cards: ошибка в %s', rule)
-                    return jsonify({"error": "Внутренняя ошибка раздела «Карточка клиента»",
+                    return jsonify({"error": "Внутренняя ошибка раздела «Запросы КЦ»",
                                     "detail": type(exc).__name__}), 500
 
             return wrapper

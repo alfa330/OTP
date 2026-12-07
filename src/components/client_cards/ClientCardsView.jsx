@@ -1,5 +1,7 @@
-/* Раздел «Карточка клиента» (задача #335): доска запросов в другие отделы, журнал обращений,
- * отчёт по причинам и настройки карточки звонка.
+/* Раздел «Запросы КЦ» (задача #335; до 07.12.2026 назывался «Карточка клиента» — владелец:
+ * «Раздел надо переименовать в Запросы КЦ»): запросы в другие отделы, журнал обращений,
+ * отчёт по причинам и настройки карточки звонка. Сама карточка звонка в iCORE Phone
+ * по-прежнему «Карточка клиента».
  *
  * Саму карточку оператор заполняет в iCORE Phone (страница client_card.html) — здесь то,
  * что вокруг неё: оператор видит свои запросы и ответы по ним и свои обращения,
@@ -134,7 +136,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
         <>
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
-                    <h1 className="text-[22px] font-semibold tracking-tight text-slate-900">Карточка клиента</h1>
+                    <h1 className="text-[22px] font-semibold tracking-tight text-slate-900">Запросы КЦ</h1>
                     {canManage && !boot.settings.enabled && (
                         <p className="mt-0.5 text-[12.5px] text-amber-700">
                             Карточка операторам ещё не включена — заведите причины и включите её во вкладке «Настройки».

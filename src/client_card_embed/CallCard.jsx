@@ -500,7 +500,7 @@ export default function CallCard({
                         )}
                         {!boot.categories?.length && (
                             <p className="text-[12.5px] text-slate-500">
-                                Причины ещё не заведены — их добавляет руководитель в разделе «Карточка клиента» → «Настройки».
+                                Причины ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
                             </p>
                         )}
                         {boot.categories?.length > 0 && !audience && (
@@ -508,7 +508,7 @@ export default function CallCard({
                         )}
                         {boot.categories?.length > 0 && audience && !reasons.length && (
                             <p className="text-[12.5px] text-slate-500">
-                                Причины для {AUDIENCES.find((item) => item.value === audience)?.many} ещё не заведены — их добавляет руководитель в разделе «Карточка клиента» → «Настройки».
+                                Причины для {AUDIENCES.find((item) => item.value === audience)?.many} ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
                             </p>
                         )}
                         {reasons.length > 0 && !categories.length && (

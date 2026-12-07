@@ -695,6 +695,29 @@ test('раздел подключён в портал: меню, охрана д
   assert.match(source('../src/components/notifications/NotificationsBell.jsx'), /^\s{4}client_cards: \{ label: 'Запросы в отделы'/m);
 });
 
+test('раздел называется «Запросы КЦ»: меню, заголовок, замок QR, подсказки карточки и ошибки сервера', () => {
+  // Владелец 07.12.2026: «Раздел надо переименовать в Запросы КЦ». Карточка звонка в телефоне
+  // по-прежнему «Карточка клиента» — переименован раздел портала.
+  const app = source('../src/App.jsx');
+  assert.match(app, /handleSidebarViewNavigation\(e, 'client_cards'\)[\s\S]{0,400}<span className="sidebar-text">Запросы КЦ<\/span>/);
+  assert.doesNotMatch(app, /sidebar-text">Карточка клиента</);
+  assert.match(app, /<SensitiveSectionGate\s+sectionTitle="Запросы КЦ"/);
+  assert.doesNotMatch(app, /sectionTitle="Карточка клиента"/);
+  const view = source('../src/components/client_cards/ClientCardsView.jsx');
+  assert.match(view, /<h1 [^>]*>Запросы КЦ<\/h1>/);
+  assert.doesNotMatch(view, />Карточка клиента</);
+  // Подсказки в карточке звонка отправляют в раздел портала — его новым именем.
+  for (const file of ['CallCard', 'ClientCardEmbed']) {
+    const code = source(`../src/client_card_embed/${file}.jsx`);
+    assert.doesNotMatch(code, /разделе «Карточка клиента»/, file);
+    assert.match(code, /разделе «Запросы КЦ»/, file);
+  }
+  const routes = source('../client_cards/routes.py');
+  assert.match(routes, /'Раздел «Запросы КЦ» вам не открыт'/);
+  assert.match(routes, /"Внутренняя ошибка раздела «Запросы КЦ»"/);
+  assert.doesNotMatch(routes, /раздела? «Карточка клиента»/);
+});
+
 test('системных выпадашек и полей даты в разделе нет', () => {
   // Правило портала: <select> и input[type=date] рисует ОС — в интерфейсе iOS/macOS это чужая деталь.
   for (const file of ['ClientCardsView', 'JournalTab', 'ReportTab', 'SettingsTab', 'RequestsPanel', 'RequestsBoard', 'RequestComposer', 'CardDetail']) {
