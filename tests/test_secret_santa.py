@@ -23,6 +23,9 @@
   * пожелание участника (07.12.2026) меняют только владелец портала и Руслан —
     у того, кто в игре отдела и уже написал его; Санта видит новое, в учёте —
     «изменено» с тем, кто поменял; сам участник своё по-прежнему не меняет;
+  * «Принёс подарок» (07.12.2026) отмечают руководитель СЗоВ, владелец портала и
+    Руслан — у того, кто вытянул имя, отметка живёт на паре; видят её и выгружают
+    учёт СЗоВ в Excel руководитель и все супер-админы; в файле — только вступившие;
   * раздел подключён: схема, Blueprint, флаг профиля, пункт меню, колокол,
     фоновое задание и гарды.
 
@@ -30,6 +33,7 @@ SQL исполняется в tests/test_secret_santa_postgres.py (нужен л
 """
 
 import copy
+import io
 import json
 import random
 import re
@@ -50,7 +54,7 @@ try:
 except ImportError:  # pragma: no cover
     Flask = None
 
-from secret_santa import access, queries, routes, rules, schema, service  # noqa: E402
+from secret_santa import access, queries, report, routes, rules, schema, service  # noqa: E402
 from tests import source_cache  # noqa: E402
 
 APP_JSX = ROOT / 'src' / 'App.jsx'
@@ -512,6 +516,7 @@ class FakeStore:
         self.enabled = set()       # (season, department)
         self.late = {}             # (season, user) -> вступление после срока: отдел и кто открыл
         self.wish_edits = {}       # (season, user) -> кто поменял пожелание (updated_by)
+        self.gift_marks = {}       # (season, giver) -> кто отметил «Принёс подарок» (живёт на паре)
         self.locks = []
 
     def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
@@ -608,16 +613,40 @@ class FakeStore:
     def lock_department(self, cursor, department_id):
         self.locks.append(department_id)
 
+    def _drop_marks_of_gone_pairs(self):
+        """Отметка «Принёс подарок» — колонка пары: стёрта пара — стёрта и отметка."""
+        alive = {(s, g) for s, _d, g, _r in self.pairs}
+        self.gift_marks = {key: by for key, by in self.gift_marks.items() if key in alive}
+
     def delete_pairs_of_givers(self, cursor, season, department_id, giver_ids):
         ids = set(giver_ids)
         before = len(self.pairs)
         self.pairs = [p for p in self.pairs if not (p[0] == season and p[1] == department_id and p[2] in ids)]
+        self._drop_marks_of_gone_pairs()
         return before - len(self.pairs)
 
     def delete_foreign_pair(self, cursor, season, giver_id, department_id):
         before = len(self.pairs)
         self.pairs = [p for p in self.pairs if not (p[0] == season and p[2] == giver_id and p[1] != department_id)]
+        self._drop_marks_of_gone_pairs()
         return before - len(self.pairs)
+
+    def mark_gift(self, cursor, season, department_id, giver_id, brought, actor_id):
+        """Как UPDATE пары в SQL: только у пары дарящего в этом отделе; повторная
+        отметка не меняет того, кто отметил."""
+        if not any(s == season and d == department_id and g == giver_id for s, d, g, _r in self.pairs):
+            return False
+        if brought:
+            self.gift_marks.setdefault((season, giver_id), actor_id)
+        else:
+            self.gift_marks.pop((season, giver_id), None)
+        return self._gift_view(season, giver_id)
+
+    def _gift_view(self, season, giver_id):
+        by = self.gift_marks.get((season, giver_id))
+        if by is None:
+            return None
+        return {'at': '2026-12-25T10:00:00', 'by_name': self.users.get(by, {}).get('name', '')}
 
     def insert_pair(self, cursor, season, department_id, giver_id, receiver_id):
         assert giver_id != receiver_id
@@ -629,7 +658,10 @@ class FakeStore:
 
     def department_info(self, cursor, department_id):
         dep = self.departments.get(department_id)
-        return {'id': department_id, 'name': dep['name'], 'active': dep['active']} if dep else None
+        if not dep:
+            return None
+        return {'id': department_id, 'name': dep['name'], 'active': dep['active'],
+                'code': (dep.get('code') or '').strip().lower()}
 
     def department_enabled(self, cursor, season, department_id):
         return (season, department_id) in self.enabled
@@ -689,6 +721,7 @@ class FakeStore:
                 person['wish_edited'] = ({'by_name': self.users.get(editor, {}).get('name', ''),
                                           'at': '2026-12-07T14:30:00'}
                                          if editor is not None and person['wish'] is not None else None)
+                person['gift'] = self._gift_view(season, uid) if own is not None else None
             people.append(person)
         return people
 
@@ -790,7 +823,7 @@ class FakeStore:
                 'claim_draw_announcements', 'draw_announcement_recipients',
                 'load_presets', 'save_preset', 'delete_preset', 'user_names',
                 'get_late_join', 'save_late_join', 'delete_late_join', 'late_join_ids',
-                'update_wish', 'in_department_roster')
+                'update_wish', 'in_department_roster', 'mark_gift')
 
     @contextmanager
     def patched(self):
@@ -800,11 +833,11 @@ class FakeStore:
 
     def snapshot(self):
         return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-                              self.presets, self.late, self.wish_edits))
+                              self.presets, self.late, self.wish_edits, self.gift_marks))
 
     def restore(self, state):
         (self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-         self.presets, self.late, self.wish_edits) = state
+         self.presets, self.late, self.wish_edits, self.gift_marks) = state
 
 
 class StoreTestCase(unittest.TestCase):
@@ -2284,6 +2317,295 @@ class WishEditRouteTests(unittest.TestCase):
         self.assertEqual((response.status_code, response.get_json()['code']), (404, 'SANTA_WISH_NOT_FOUND'))
         self.assertNotIn((SEASON, 2), self.store.wishes)
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Учёт СЗоВ: «Принёс подарок» и выгрузка в Excel (владелец 07.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+SZOV = {'id': 5, 'name': 'СЗоВ', 'active': True, 'code': 'szov'}
+
+
+class GiftAccessTests(unittest.TestCase):
+    """«Рукводитель сзов могла отмечать в доп колонке галочкой…», затем «галочку могут
+    ставить, аур, я и руслан» — руководитель СЗоВ, владелец портала и Руслан; отметки
+    видят и учёт выгружают все, кому он открыт целиком."""
+
+    def test_head_of_szov_marks(self):
+        head = ctx(role='sv', headed=(5,), headed_enabled=(5,))
+        self.assertEqual(access.GIFT_DEPARTMENT_CODES, ('szov',))
+        self.assertTrue(access.can_mark_gift(head, SZOV))
+        self.assertTrue(access.can_mark_gift(dict(head, role='operator'), SZOV))   # глава по «Отделам», не по роли
+        self.assertTrue(access.can_mark_gift(head, dict(SZOV, code=' SZOV ')))
+        self.assertFalse(access.can_mark_gift(head, dict(SZOV, code='op')))         # его отдел, но не СЗоВ
+        self.assertFalse(access.can_mark_gift(ctx(role='sv', headed=(5,)), SZOV))   # отдел не в игре
+        self.assertFalse(access.can_mark_gift(ctx(role='sv', headed=(6,), headed_enabled=(6,)), SZOV))  # глава ОП
+        self.assertFalse(access.can_mark_gift(ctx(role='super_admin'), SZOV))     # другой супер-админ
+        self.assertFalse(access.can_mark_gift(ctx(), SZOV))                         # участник
+        self.assertFalse(access.can_mark_gift(None, SZOV))
+        self.assertFalse(access.can_mark_gift(head, None))
+
+    def test_owner_and_ruslan_mark_too(self):
+        """«Аур, я и руслан»: 448 — владелец портала, 2 — Ядигаров Руслан."""
+        self.assertEqual(access.GIFT_MARK_USER_IDS, (448, 2))
+        for uid in access.GIFT_MARK_USER_IDS:
+            self.assertTrue(access.can_mark_gift(ctx(user_id=uid, role='super_admin', department_id=None), SZOV))
+            self.assertFalse(access.can_mark_gift(ctx(user_id=uid, role='super_admin'), dict(SZOV, code='op')))
+            # Не супер-админ и не руководитель — учёт СЗоВ ему не открыт, отмечать негде.
+            self.assertFalse(access.can_mark_gift(ctx(user_id=uid, department_id=6), SZOV))
+        for uid in (50, 22, 10):                                                     # другие супер-админы
+            self.assertFalse(access.can_mark_gift(ctx(user_id=uid, role='super_admin'), SZOV))
+
+    def test_head_and_super_admins_see_marks_and_export(self):
+        self.assertTrue(access.can_see_gifts(ctx(role='sv', headed=(5,), headed_enabled=(5,)), SZOV))
+        self.assertTrue(access.can_see_gifts(ctx(role='super_admin', department_id=None), SZOV))
+        self.assertFalse(access.can_see_gifts(ctx(role='super_admin'), dict(SZOV, code='op')))  # только СЗоВ
+        op_head = ctx(role='sv', headed=(6,), headed_enabled=(6,))
+        self.assertFalse(access.can_see_gifts(op_head, SZOV))
+        self.assertFalse(access.can_see_gifts(op_head, {'id': 6, 'name': 'ОП', 'active': True, 'code': 'op'}))
+        self.assertFalse(access.can_see_gifts(ctx(), SZOV))
+        self.assertFalse(access.can_see_gifts(None, SZOV))
+        self.assertFalse(access.can_see_gifts(ctx(role='super_admin'), None))
+
+
+class GiftServiceTests(StoreTestCase):
+    """Отдел 5 — СЗоВ с руководителем 40; 1–4 вступили и вытянули имена, 5 не
+    вступал. 50 — супер-админ, 448 — владелец портала; отдел 6 в игре — другой,
+    его глава 60."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.departments[5].update(code='szov', head=40)
+        self.store.add(40, role='sv', name='Руководитель СЗоВ')
+        self.store.add(5)
+        self.store.add(50, department_id=None, role='super_admin')
+        self.owner = access.PRESET_USER_IDS[0]
+        self.store.add(self.owner, department_id=None, role='super_admin', name='Владелец Портала')
+        self.store.add(60, department_id=6, role='sv')
+        self.store.add(61, department_id=6)
+        self.store.departments[6]['head'] = 60
+        self.store.enabled.add((SEASON, 6))
+        self.join_all(1, 2, 3, 4)
+        for uid in (1, 2, 3, 4):
+            self.assertEqual(self.draw(uid, seed=uid), {'drawn': True})
+
+    def mark(self, user_id, brought=True, who=40, department_id=5):
+        return service.mark_gift(None, self.me(who), season=SEASON, department_id=department_id,
+                                 user_id=user_id, brought=brought)
+
+    def people(self, who, department_id=5):
+        return service.department_people(None, self.me(who), season=SEASON, department_id=department_id,
+                                         today=GIFT_DAY)
+
+    def refused(self, code, status, *args, **kwargs):
+        before = self.store.snapshot()
+        with self.assertRaises(service.SantaError) as error:
+            self.mark(*args, **kwargs)
+        self.assertEqual((error.exception.code, error.exception.status), (code, status))
+        self.assertEqual(self.store.snapshot(), before)
+
+    def test_head_marks_and_unmarks(self):
+        marked = {'id': 2, 'gift': {'at': '2026-12-25T10:00:00', 'by_name': 'Руководитель СЗоВ'}}
+        self.assertEqual(self.mark(2), marked)
+        self.assertEqual(self.mark(2), marked)                       # повторно — то же, без второй отметки
+        for who in (40, 50, self.owner):                            # видят руководитель и супер-админы
+            rows = {p['id']: p for p in self.people(who)['people']}
+            self.assertEqual(rows[2]['gift'], marked['gift'])
+            self.assertEqual([rows[uid]['gift'] for uid in (1, 3, 4, 5, 40)], [None] * 5)
+        self.assertEqual(self.mark(2, brought=False), {'id': 2, 'gift': None})
+        self.assertEqual(self.store.gift_marks, {})
+        self.assertEqual(self.mark(3, brought=False), {'id': 3, 'gift': None})   # снять пустое — не ошибка
+
+    def test_refusals_write_nothing(self):
+        self.refused('SANTA_GIFT_NO_PAIR', 409, 5)                  # не вступал — подопечного нет
+        self.store.add(8, status='fired')
+        for uid in (8, 61, 404):                                    # уволен, из другого отдела, нет учётки
+            self.refused('SANTA_GIFT_NOT_MEMBER', 404, uid)
+        self.refused('SANTA_DEPARTMENT_NOT_FOUND', 404, 2, department_id=777)
+        for who in (50, 1, 60):                     # другой супер-админ, участник, глава другого отдела
+            self.refused('SANTA_GIFT_FORBIDDEN', 403, 2, who=who)
+        self.refused('SANTA_GIFT_FORBIDDEN', 403, 61, who=60, department_id=6)   # глава в своём отделе — не СЗоВ
+
+    def test_owner_marks_too_and_head_can_unmark(self):
+        """«Галочку могут ставить, аур, я и руслан»: владелец портала отмечает, руководитель
+        видит, кто отметил, и может снять."""
+        self.assertEqual(self.mark(3, who=self.owner)['gift']['by_name'], 'Владелец Портала')
+        self.assertEqual({p['id']: p for p in self.people(40)['people']}[3]['gift']['by_name'], 'Владелец Портала')
+        self.assertEqual(self.mark(3, brought=False), {'id': 3, 'gift': None})
+        self.assertEqual(self.store.gift_marks, {})
+
+    def test_mark_lives_on_the_pair(self):
+        """Подопечный ушёл, человек вытянул другое имя — на новой паре отметки нет."""
+        self.mark(1)
+        self.store.add(7)
+        self.store.join(7)                                           # свободное имя для нового конверта
+        receiver = next(r for _s, _d, g, r in self.store.pairs if g == 1)
+        self.store.users[receiver]['status'] = 'fired'
+        self.assertEqual(self.draw(1, replace=True, seed=3), {'drawn': True})
+        self.assertNotIn((SEASON, 1), self.store.gift_marks)
+        self.assertIsNone({p['id']: p for p in self.people(40)['people']}[1]['gift'])
+
+    def test_people_block_and_export_flag(self):
+        for who in (40, self.owner):                                # руководитель и владелец портала
+            view = self.people(who)
+            self.assertEqual((view['gifts'], view['export']), ({'can_mark': True}, True))
+        view = self.people(50)                                      # другой супер-админ — без правки
+        self.assertEqual((view['gifts'], view['export']), ({'can_mark': False}, True))
+        for who in (60, 50):                                        # другой отдел — ни колонки, ни выгрузки
+            view = self.people(who, department_id=6)
+            self.assertNotIn('gifts', view)
+            self.assertNotIn('export', view)
+
+    def test_export_has_only_joined_people(self):
+        self.mark(2)
+        for who in (40, 50):
+            data = service.export_people(None, self.me(who), season=SEASON, department_id=5)
+            self.assertEqual(data['department'], {'id': 5, 'name': 'Отдел 5'})
+            self.assertEqual([p['id'] for p in data['people']], [1, 2, 3, 4])      # 5 и руководитель не вступали
+            self.assertEqual([bool(p['gift']) for p in data['people']], [False, True, False, False])
+            self.assertTrue(all(p['receiver'] and p['santa'] for p in data['people']))
+            self.assertTrue(all('preset' not in p for p in data['people']))       # заданных пар в файле нет
+        for who, department_id in ((60, 6), (60, 5), (1, 5), (50, 6)):
+            with self.assertRaises(service.SantaError) as error:
+                service.export_people(None, self.me(who), season=SEASON, department_id=department_id)
+            self.assertEqual((error.exception.code, error.exception.status), ('SANTA_EXPORT_FORBIDDEN', 403))
+
+
+class GiftReportTests(unittest.TestCase):
+    """Книга выгрузки: колонки учёта, «Вступил» — датой, пометки ушедших как на экране."""
+
+    PERSON = {
+        'id': 1, 'name': 'Иванова Айгерим', 'joined': True,
+        'accepted_at': '2026-12-02T10:15:00', 'joined_at': '2026-12-02T10:16:00',
+        'wish': 'Тёплый плед и настольную игру',
+        'receiver': {'id': 2, 'name': 'Петров Пётр', 'in_game': True},
+        'santa': {'id': 3, 'name': 'Сидорова Анна', 'in_game': True, 'drawn_at': '2026-12-11T09:00:00'},
+        'gift': {'at': '2026-12-26T10:00:00', 'by_name': 'Руководитель'},
+    }
+
+    def test_row_values_follow_the_screen(self):
+        self.assertEqual(report.row_values(self.PERSON),
+                         ['Иванова Айгерим', date(2026, 12, 2), 'Тёплый плед и настольную игру',
+                          'Петров Пётр', 'Сидорова Анна', 'Да'])
+        waiting = dict(self.PERSON, receiver=None, santa=None, gift=None, accepted_at=None)
+        self.assertEqual(report.row_values(waiting)[1:],
+                         [date(2026, 12, 2), 'Тёплый плед и настольную игру', '—', '—', '—'])
+        gone = dict(self.PERSON, gift=None, receiver=dict(self.PERSON['receiver'], in_game=False),
+                    santa=dict(self.PERSON['santa'], in_game=False))
+        self.assertEqual(report.row_values(gone)[3:],
+                         ['Петров Пётр — ушёл(ла) из игры, тянет заново', 'Сидорова Анна — ушёл(ла) из игры', 'Нет'])
+        self.assertEqual(report.row_values(dict(self.PERSON, wish='\x07 Плед\x00 '))[2], 'Плед')
+
+    def test_workbook_layout(self):
+        from openpyxl import load_workbook
+        other = dict(self.PERSON, id=4, name='Ахметов Бауыржан', gift=None)
+        sheet = load_workbook(report.build_workbook([self.PERSON, other])).active
+        self.assertEqual(sheet.title, 'Участники')
+        rows = list(sheet.iter_rows(values_only=True))
+        self.assertEqual(rows[0], ('Сотрудник', 'Вступил', 'Пожелание', 'Дарит подарок', 'Его Санта',
+                                   'Принёс подарок'))
+        self.assertEqual([row[0] for row in rows[1:]], ['Иванова Айгерим', 'Ахметов Бауыржан'])   # порядок учёта
+        self.assertEqual(rows[1][1], datetime(2026, 12, 2))
+        self.assertEqual((rows[1][5], rows[2][5]), ('Да', 'Нет'))
+        self.assertEqual(sheet['B2'].number_format, 'dd.mm.yyyy')                # «DD» на Mac — день года
+        self.assertTrue(sheet['C2'].alignment.wrap_text)
+        self.assertEqual((sheet.freeze_panes, sheet.auto_filter.ref), ('A2', 'A1:F3'))
+        empty = load_workbook(report.build_workbook([])).active
+        self.assertEqual((empty.max_row, empty.auto_filter.ref), (1, 'A1:F1'))
+
+    def test_file_name(self):
+        day = date(2026, 12, 7)
+        self.assertEqual(report.report_filename(2026, 'СЗоВ', day), 'Тайный Санта 2026 — СЗоВ — 07.12.2026.xlsx')
+        self.assertEqual(report.report_filename(2026, ' А/Б: "В" ', day), 'Тайный Санта 2026 — А Б В — 07.12.2026.xlsx')
+        self.assertEqual(report.report_filename(2026, '', day), 'Тайный Санта 2026 — отдел — 07.12.2026.xlsx')
+
+    def test_columns_are_the_screen_columns(self):
+        """Подписи колонок файла — дословно как в шапке учёта."""
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        head = settings[settings.index('<div className="santa-people-head" aria-hidden={presets'):]
+        head = head[:head.index('</div>')]
+        labels = [re.sub(r'\s+', ' ', text).strip() for text in re.findall(r'<span>\s*([^<{]+?)\s*(?:<|\{)', head)]
+        self.assertEqual(labels, [title for title, _width in report.COLUMNS])
+
+
+@unittest.skipIf(Flask is None, 'нет Flask')
+class GiftRouteTests(unittest.TestCase):
+    """Стенд RouteTests (его setUp): отдел 5 — СЗоВ, руководитель 40; 1–3 вступили и
+    вытянули имена в день жеребьёвки, 50 — супер-админ."""
+
+    def setUp(self):
+        RouteTests.setUp(self)
+        self.addCleanup(RouteTests.tearDown, self)
+        self.store.departments[5]['code'] = 'szov'
+        for uid in (1, 2, 3):
+            self.store.join(uid)
+        self.now = datetime(2026, 12, 15, 12, 0)
+        for uid in (1, 2, 3):
+            self.viewer = uid
+            self.assertTrue(self.client.post('/api/secret_santa/draw', json={}).get_json()['drawn_now'])
+        self.viewer = 40
+
+    def put(self, user_id, body):
+        return self.client.put('/api/secret_santa/settings/departments/5/people/%d/gift' % user_id, json=body)
+
+    def test_head_marks_and_gets_only_the_row_back(self):
+        response = self.put(2, {'brought': True})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json(),
+                         {'id': 2, 'gift': {'at': '2026-12-25T10:00:00', 'by_name': 'Сотрудник 40'}})
+        self.assertEqual(self.put(2, {'brought': False}).get_json(), {'id': 2, 'gift': None})
+        self.assertEqual(self.store.gift_marks, {})
+
+    def test_bad_body_and_rights(self):
+        for body in ({}, {'brought': 'да'}, {'brought': 1}, {'brought': None}):
+            response = self.put(2, body)
+            self.assertEqual((response.status_code, response.get_json()['code']), (400, 'SANTA_GIFT_INVALID'))
+        # 2 здесь — рядовой участник: номер Руслана без учёта отдела права не даёт.
+        for viewer, code in ((50, 'SANTA_GIFT_FORBIDDEN'), (1, 'SANTA_SETTINGS_FORBIDDEN'),
+                             (2, 'SANTA_SETTINGS_FORBIDDEN')):
+            self.viewer = viewer
+            response = self.put(2, {'brought': True})
+            self.assertEqual((response.status_code, response.get_json()['code']), (403, code))
+        self.assertEqual(self.store.gift_marks, {})
+
+    def test_portal_owner_marks(self):
+        owner = access.GIFT_MARK_USER_IDS[0]
+        self.store.add(owner, department_id=None, role='super_admin', name='Владелец Портала')
+        self.viewer = owner
+        response = self.put(3, {'brought': True})
+        self.assertEqual((response.status_code, response.get_json()['gift']['by_name']), (200, 'Владелец Портала'))
+        people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
+        self.assertEqual(people['gifts'], {'can_mark': True})
+
+    def test_export_is_a_workbook_of_joined_people(self):
+        from openpyxl import load_workbook
+        from urllib.parse import unquote
+        self.put(2, {'brought': True})
+        for viewer in (40, 50):
+            self.viewer = viewer
+            response = self.client.get('/api/secret_santa/settings/departments/5/export')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.mimetype, report.XLSX_MIME)
+            disposition = response.headers['Content-Disposition']
+            self.assertEqual(unquote(disposition.split("filename*=UTF-8''")[1]),
+                             'Тайный Санта 2026 — Отдел 5 — 15.12.2026.xlsx')
+            rows = list(load_workbook(io.BytesIO(response.data)).active.iter_rows(values_only=True))
+            self.assertEqual(rows[0], tuple(title for title, _width in report.COLUMNS))
+            self.assertEqual({row[0]: row[5] for row in rows[1:]},          # 40 не вступал — его в файле нет
+                             {'Сотрудник 1': 'Нет', 'Сотрудник 2': 'Да', 'Сотрудник 3': 'Нет'})
+
+    def test_export_refused_outside_szov_and_to_participants(self):
+        self.viewer = 1
+        response = self.client.get('/api/secret_santa/settings/departments/5/export')
+        self.assertEqual((response.status_code, response.get_json()['code']), (403, 'SANTA_SETTINGS_FORBIDDEN'))
+        self.store.departments[5]['code'] = 'op'
+        for viewer in (40, 50):
+            self.viewer = viewer
+            response = self.client.get('/api/secret_santa/settings/departments/5/export')
+            self.assertEqual((response.status_code, response.get_json()['code']), (403, 'SANTA_EXPORT_FORBIDDEN'))
+            people = self.client.get('/api/secret_santa/settings/departments/5/people').get_json()
+            self.assertNotIn('gifts', people)
+            self.assertNotIn('export', people)
+
+
 
 class ProfileFlagTests(unittest.TestCase):
     def test_flag_follows_access_rule(self):
@@ -2388,6 +2710,19 @@ class WiringTests(unittest.TestCase):
         self.assertIn('{wishEdit && wishEditing === person.id && person.wish && (', settings)
         game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
         self.assertNotIn('/wish`', game)
+
+    def test_gift_marks_and_export_follow_server_flags(self):
+        """07.12.2026: «Принёс подарок» и «Выгрузить в Excel» — в учёте СЗоВ; рисуют их
+        блок gifts и флаг export — их шлёт только сервер, который это умеет (фронт
+        выкладывается раньше бэкенда). Файл — запросом с заголовком, не ссылкой."""
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        self.assertIn('const gifts = details && data.gifts ? data.gifts : null;', settings)
+        self.assertIn('const exportable = details && data.export === true;', settings)
+        self.assertIn("api.put(`/settings/departments/${departmentId}/people/${person.id}/gift`", settings)
+        self.assertIn('api.download(`/settings/departments/${departmentId}/export`)', settings)
+        self.assertIn('{gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} />}', settings)
+        view = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SecretSantaView.jsx')
+        self.assertIn("download: (path) => axios.get(url(path), { ...config(), responseType: 'blob' }),", view)
 
     def test_menu_item_once_for_all_roles_and_guards(self):
         app = _read(APP_JSX)

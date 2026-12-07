@@ -45,6 +45,8 @@ function createSantaApi(apiBaseUrl, headersRef) {
         get: (path) => axios.get(url(path), config()),
         put: (path, body) => axios.put(url(path), body ?? {}, config()),
         post: (path, body) => axios.post(url(path), body ?? {}, config()),
+        // Файл (выгрузка учёта): ссылкой его не скачать — портал авторизуется заголовком.
+        download: (path) => axios.get(url(path), { ...config(), responseType: 'blob' }),
     };
 }
 

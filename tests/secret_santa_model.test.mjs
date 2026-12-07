@@ -9,8 +9,9 @@ import { readFileSync } from 'node:fs';
 import {
     CAP_HEIGHT, GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, LETTER_COLORS, RING_BRAKE_MS, RING_SPEED, RING_SPIN_UP_MS,
     SIGNATURE_HEIGHT, SIGNATURE_MAX_POINTS, SIGNATURE_MAX_STROKES, SIGNATURE_WIDTH, WISH_MAX_LENGTH, almatyMidnight,
-    blockedText, cleanWish, clockOffset, countdownParts, counterVisible, easeOutCubic, formatDay, formatMoney,
-    giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, phaseAfterRefresh, planStop, plural,
+    blobErrorText, blockedText, cleanWish, clockOffset, countdownParts, counterVisible, easeOutCubic, exportFileName,
+    formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, phaseAfterRefresh,
+    planStop, plural,
     ringFront, signatureFits, signatureReady, spinDistance, stageOf, stopPosition, snowCapLayout, strokesLength,
     wishLength, wishProblem,
 } from '../src/components/secret_santa/santaModel.js';
@@ -214,4 +215,33 @@ test('сумма подарка: формат как у сервера, ввод
     const rules = readFileSync(new URL('../secret_santa/rules.py', import.meta.url), 'utf8');
     assert.equal(Number(/GIFT_LIMIT_MIN = ([\d_]+)/.exec(rules)[1].replace(/_/g, '')), GIFT_LIMIT_MIN);
     assert.equal(Number(/GIFT_LIMIT_MAX = ([\d_]+)/.exec(rules)[1].replace(/_/g, '')), GIFT_LIMIT_MAX);
+});
+
+test('«Принёс подарок»: считаются только вытянувшие, отмеченные — из них', () => {
+    const people = [
+        { id: 1, receiver: { id: 2 }, gift: { at: '2026-12-26T10:00:00', by_name: 'Руководитель' } },
+        { id: 2, receiver: { id: 3 }, gift: null },
+        { id: 3, receiver: null, gift: null },                 // ещё не вытянул — отмечать нечего
+        { id: 4, joined: false },
+    ];
+    assert.deepEqual(giftCounts(people), { brought: 1, of: 2 });
+    assert.deepEqual(giftCounts([]), { brought: 0, of: 0 });
+    assert.deepEqual(giftCounts(), { brought: 0, of: 0 });
+});
+
+test('имя файла выгрузки — как у сервера (report_filename)', () => {
+    const day = new Date(2026, 11, 7, 15, 30);
+    assert.equal(exportFileName(2026, 'СЗоВ', day), 'Тайный Санта 2026 — СЗоВ — 07.12.2026.xlsx');
+    assert.equal(exportFileName(2026, ' А/Б: "В" ', day), 'Тайный Санта 2026 — А Б В — 07.12.2026.xlsx');
+    assert.equal(exportFileName(2026, '', day), 'Тайный Санта 2026 — отдел — 07.12.2026.xlsx');
+    assert.equal(exportFileName(2026, `Отдел${String.fromCharCode(7)}1`, day), 'Тайный Санта 2026 — Отдел 1 — 07.12.2026.xlsx');
+});
+
+test('ошибка выгрузки: JSON сервера из Blob, иначе — общая фраза', async () => {
+    const asBlob = (text) => ({ response: { status: 403, data: new Blob([text], { type: 'application/json' }) } });
+    assert.equal(await blobErrorText(asBlob('{"error":"Выгрузка учёта — у руководителя СЗоВ и супер-админов"}'), 'общая'),
+        'Выгрузка учёта — у руководителя СЗоВ и супер-админов');
+    assert.equal(await blobErrorText(asBlob('<html>502</html>'), 'общая'), 'общая');
+    assert.equal(await blobErrorText({ response: { status: 500, data: { error: 'Текст' } } }, 'общая'), 'Текст');
+    assert.match(await blobErrorText(new Error('Network Error'), 'общая'), /Нет связи с сервером/);
 });

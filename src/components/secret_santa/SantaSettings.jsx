@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertCircle, CalendarClock, Check, ChevronDown, FileSignature, Lock, LockOpen, Minus, Pencil, Pin, ShieldCheck, UserPlus, X,
+    AlertCircle, CalendarClock, Check, ChevronDown, Download, FileSignature, Lock, LockOpen, Minus, Pencil, Pin, ShieldCheck,
+    UserPlus, X,
 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
@@ -9,8 +10,8 @@ import { IosSegmented, IosToggle } from '../ui/ios';
 import SantaAgreement from './SantaAgreement';
 import { SantaCard } from './SantaDecor';
 import {
-    GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, cleanWish, counterVisible, errorText, formatDay, formatMoney,
-    giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
+    GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, blobErrorText, cleanWish, counterVisible, errorText, exportFileName,
+    formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
 } from './santaModel';
 
 /*
@@ -55,6 +56,15 @@ import {
  * правка открывается под строкой во всю ширину учёта. Флаг wish_edit шлёт только
  * сервер, который правку умеет. Поменял не сам участник — под пожеланием бледное
  * «изменено», кто и когда — в подсказке; это видят все, кто видит пожелания.
+ *
+ * Учёт СЗоВ (владелец 07.12.2026: «рукводитель сзов могла отмечать в доп колонке
+ * галочкой принесли этот человек своему подопечному подарок, и сделать кнопку
+ * выгрузки для сзов… в выгрузку не стоит включать тех кто не участвует»):
+ * колонка «Принёс подарок» — галочки у руководителя, владельца портала и Руслана
+ * («галочку могут ставить, аур, я и руслан»), у остальных супер-админов — отметки
+ * без правки; кнопка «Выгрузить в Excel» — вступившие со всеми колонками учёта.
+ * Блок gifts и флаг export шлёт только сервер, который это умеет. Галочка
+ * ставится сразу, а сохраняется следом; ответ сервера — только эта строка.
  */
 
 function Counts({ department }) {
@@ -246,13 +256,15 @@ const PRESET_HINT = {
 const WISH_HINT = 'Нажмите на пожелание, чтобы поменять его — например, если участник попросил. Новое пожелание сразу увидит его Санта. У поменянного — пометка «изменено».';
 
 /* «Изменил(а) Ядигаров Руслан — 7 декабря, 14:30»: время сервера — Алматы, без пояса. */
-function editedTitle(edited) {
-    const at = String(edited?.at || '');
+function byWhen(verb, entry, nobody) {
+    const at = String(entry?.at || '');
     const day = formatDay(at.slice(0, 10));
     const time = /T(\d{2}:\d{2})/.exec(at)?.[1] || '';
     const when = [day, time].filter(Boolean).join(', ');
-    return `Изменил(а) ${edited?.by_name || 'ведущий игры'}${when ? ` — ${when}` : ''}`;
+    return `${verb} ${entry?.by_name || nobody}${when ? ` — ${when}` : ''}`;
 }
+
+const editedTitle = (edited) => byWhen('Изменил(а)', edited, 'ведущий игры');
 
 /* Пожелание в учёте. Владельцу портала и Руслану — кнопка правки (карандаш
    проявляется при наведении); поменял не сам участник — бледное «изменено». */
@@ -334,7 +346,49 @@ function WishEditRow({ person, busy, error, onSave, onCancel }) {
     );
 }
 
-function DepartmentPeople({ api, departmentId, version }) {
+const GIFT_HINT = {
+    mark: 'Поставьте галочку, когда сотрудник принёс подарок тому, кого вытянул. Отметки видят руководитель группы и супер-админы, участникам они не показываются.',
+    view: 'Отмечают руководитель группы, владелец портала и Руслан: принёс ли сотрудник подарок тому, кого вытянул.',
+};
+
+const giftTitle = (gift) => byWhen('Отметил(а)', gift, 'ведущий игры');
+
+/* «Принёс подарок» (учёт СЗоВ): у руководителя, владельца портала и Руслана —
+   галочка, у остальных супер-админов — отметка без правки. Пока человек не
+   вытянул имя, отмечать нечего. */
+function GiftCell({ person, canMark, onToggle }) {
+    if (!person.receiver) {
+        return <span className="santa-person-none" title="Ещё не вытянул(а) подопечного">—</span>;
+    }
+    const brought = Boolean(person.gift);
+    // Только что поставленная галочка ещё без времени — подсказка появится с ответом сервера.
+    const title = brought && person.gift.at ? giftTitle(person.gift) : '';
+    if (!canMark) {
+        return <Mark state={brought} yes={title || 'Принёс подарок'} no="Подарок не отмечен" />;
+    }
+    return (
+        <button type="button" role="checkbox" aria-checked={brought} onClick={() => onToggle(person, !brought)}
+                className={`santa-gift-check ${brought ? 'is-on' : ''}`} title={title || undefined}
+                aria-label={`${person.name}: принёс подарок`}>
+            <Check size={14} strokeWidth={3} aria-hidden="true" />
+        </button>
+    );
+}
+
+/* Файл с сервера — браузеру временной ссылкой на blob, как в остальных выгрузках
+   портала: ссылкой на сервер его не скачать — портал авторизуется заголовком. */
+function saveBlob(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function DepartmentPeople({ api, departmentId, version, toast }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [filter, setFilter] = useState('all');
@@ -347,6 +401,8 @@ function DepartmentPeople({ api, departmentId, version }) {
     const [wishEditing, setWishEditing] = useState(null);     // id строки, где правят пожелание
     const [wishBusy, setWishBusy] = useState(false);
     const [wishError, setWishError] = useState('');
+    const giftSaving = useRef(new Set());                    // id строк, чья отметка «Принёс подарок» сохраняется
+    const [exporting, setExporting] = useState(false);
 
     useEffect(() => {
         let alive = true;
@@ -418,6 +474,44 @@ function DepartmentPeople({ api, departmentId, version }) {
         }
     };
 
+    const setGift = (id, gift) => setData((prev) => prev && ({
+        ...prev,
+        people: prev.people.map((p) => (p.id === id ? { ...p, gift } : p)),
+    }));
+
+    // «Принёс подарок»: галочка на экране сразу, запись — следом. Ответ — только эта
+    // строка: галочки ставят подряд, и учёт целиком из ответа на раннее нажатие
+    // откатил бы на экране позднее. Пока строка сохраняется, повторное нажатие ждёт.
+    const toggleGift = async (person, brought) => {
+        if (giftSaving.current.has(person.id)) return;
+        giftSaving.current.add(person.id);
+        const before = person.gift || null;
+        setGift(person.id, brought ? (before || { at: '', by_name: '' }) : null);
+        try {
+            const { data: row } = await api.put(`/settings/departments/${departmentId}/people/${person.id}/gift`,
+                { brought });
+            setGift(person.id, row?.gift ?? null);
+        } catch (requestError) {
+            setGift(person.id, before);
+            toast?.(`${person.name}: ${errorText(requestError, 'отметка не сохранилась — попробуйте ещё раз')}`, 'error');
+        } finally {
+            giftSaving.current.delete(person.id);
+        }
+    };
+
+    const exportPeople = async () => {
+        if (exporting) return;
+        setExporting(true);
+        try {
+            const response = await api.download(`/settings/departments/${departmentId}/export`);
+            saveBlob(response.data, exportFileName(data.season, data.department?.name));
+        } catch (requestError) {
+            toast?.(await blobErrorText(requestError, 'Выгрузка не собралась — попробуйте ещё раз'), 'error');
+        } finally {
+            setExporting(false);
+        }
+    };
+
     const openSigned = async (person) => {
         setSignedError('');
         try {
@@ -439,6 +533,11 @@ function DepartmentPeople({ api, departmentId, version }) {
     const late = data.late_join || null;
     // Правка пожелания — флаг шлёт сервер только владельцу портала и Руслану.
     const wishEdit = details && data.wish_edit === true;
+    // «Принёс подарок» и выгрузка — в учёте СЗоВ (блок и флаг шлёт сервер).
+    const gifts = details && data.gifts ? data.gifts : null;
+    const canMarkGift = Boolean(gifts?.can_mark);
+    const exportable = details && data.export === true;
+    const giftTotals = gifts ? giftCounts(data.people) : null;
     const people = data.people.filter(FILTERS[filter]);
     const count = (key) => data.people.filter(FILTERS[key]).length;
     const options = [
@@ -448,11 +547,21 @@ function DepartmentPeople({ api, departmentId, version }) {
     ];
     if (details) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
     return (
-        <div className={`santa-people ${details ? 'is-full' : ''} ${presets ? 'has-presets' : ''}`}>
+        <div className={`santa-people ${details ? 'is-full' : ''} ${presets ? 'has-presets' : ''} ${gifts ? 'has-gifts' : ''}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать" options={options} />
-                <span className="santa-muted text-[12px] tabular-nums">
-                    Санта есть у {data.counts.with_santa} из {data.counts.joined}
+                <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
+                    <span className="santa-muted text-[12px] tabular-nums">
+                        Санта есть у {data.counts.with_santa} из {data.counts.joined}
+                        {giftTotals?.of ? ` · подарки принесли ${giftTotals.brought} из ${giftTotals.of}` : ''}
+                    </span>
+                    {exportable && (
+                        <button type="button" className="santa-export" onClick={exportPeople} disabled={exporting}
+                                title="Вступившие в игру со всеми колонками учёта">
+                            <Download size={13} strokeWidth={2.4} aria-hidden="true" />
+                            {exporting ? 'Готовим файл…' : 'Выгрузить в Excel'}
+                        </button>
+                    )}
                 </span>
             </div>
             {details && (
@@ -463,7 +572,7 @@ function DepartmentPeople({ api, departmentId, version }) {
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
             {details ? (
-                <div className="santa-people-head" aria-hidden={presets || late?.can_open || wishEdit ? undefined : 'true'}>
+                <div className="santa-people-head" aria-hidden={presets || late?.can_open || wishEdit || gifts ? undefined : 'true'}>
                     <span>Сотрудник</span>
                     <span>
                         Вступил
@@ -478,6 +587,12 @@ function DepartmentPeople({ api, departmentId, version }) {
                         {presets && <InfoHint side="left" className="ml-1 align-middle" text={PRESET_HINT[presets.mode] || PRESET_HINT.open} />}
                     </span>
                     <span>Его Санта</span>
+                    {gifts && (
+                        <span>
+                            Принёс подарок
+                            <InfoHint side="left" className="ml-1 align-middle" text={canMarkGift ? GIFT_HINT.mark : GIFT_HINT.view} />
+                        </span>
+                    )}
                 </div>
             ) : (
                 <div className="santa-people-head" aria-hidden="true">
@@ -528,6 +643,7 @@ function DepartmentPeople({ api, departmentId, version }) {
                                     <PairCell person={person.santa} pinned={Boolean(presets) && person.preset_santa?.id === person.santa?.id}
                                               gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
                                 )}
+                                {gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} />}
                                 {wishEdit && wishEditing === person.id && person.wish && (
                                     <WishEditRow person={person} busy={wishBusy} error={wishError}
                                                  onSave={saveWish} onCancel={closeWish} />
@@ -878,7 +994,9 @@ export default function SantaSettings({ api, toast, onChanged }) {
                                         <ScheduleForm api={api} department={department} today={data.today}
                                                       seasonLastDay={data.season_last_day} onSaved={scheduleSaved} toast={toast} />
                                     )}
-                                    {department.enabled && <DepartmentPeople api={api} departmentId={department.id} version={version} />}
+                                    {department.enabled && (
+                                        <DepartmentPeople api={api} departmentId={department.id} version={version} toast={toast} />
+                                    )}
                                     {!department.enabled && (
                                         <div className="santa-people-empty">Отдел не в игре — включите его, чтобы выставить сроки</div>
                                     )}

@@ -1,6 +1,7 @@
 """«Тайный Санта»: экран участника, вступление в игру, жеребьёвка, сроки, учёт,
-пары, заданные главой СЗоВ, вступление после срока, открытое супер-админом, и
-правка пожелания участника владельцем портала и Русланом.
+пары, заданные главой СЗоВ, вступление после срока, открытое супер-админом,
+правка пожелания участника владельцем портала и Русланом, отметки «Принёс
+подарок» руководителя СЗоВ и выгрузка учёта СЗоВ в Excel.
 
 Каждая функция работает одним курсором, который ей дают ручки (routes.py).
 Ошибки для человека — SantaError: ручка ловит её СНАРУЖИ `with
@@ -456,7 +457,50 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
         # Правка пожелания — у владельца портала и Руслана (07.12.2026): экран рисует
         # её по этому флагу (его шлёт только сервер, который правку умеет).
         payload['wish_edit'] = True
+    if details and access.can_see_gifts(ctx, department):
+        # Учёт СЗоВ (07.12.2026): колонка «Принёс подарок» — галочки у руководителя,
+        # отметки без правки у супер-админов — и выгрузка в Excel. Блок и флаг шлёт
+        # только сервер, который это умеет (фронт выкладывается раньше бэкенда).
+        payload['gifts'] = {'can_mark': access.can_mark_gift(ctx, department)}
+        payload['export'] = True
     return payload
+
+
+def mark_gift(cursor, ctx, *, season, department_id, user_id, brought):
+    """Отметить, что сотрудник принёс подарок своему подопечному (brought=True),
+    или снять отметку — руководитель СЗоВ, владелец портала и Руслан (владелец
+    07.12.2026: «рукводитель сзов могла отмечать в доп колонке галочкой принесли
+    этот человек своему подопечному подарок»; «галочку могут ставить, аур, я и руслан»).
+
+    Только тому, кто в игре отдела и уже вытянул имя: отметка живёт на его паре.
+    Ответ — строка учёта: {'id', 'gift'}; учёт целиком не пересылается — галочки
+    ставят подряд, и ответ на раннее нажатие не должен откатить на экране позднее.
+    """
+    department = _department_or_404(cursor, department_id)
+    if not access.can_mark_gift(ctx, department):
+        raise SantaError('Подарки отмечают руководитель СЗоВ, владелец портала и Руслан', 'SANTA_GIFT_FORBIDDEN', 403)
+    if not queries.in_department_roster(cursor, season, user_id, department_id):
+        raise SantaError('Сотрудник не в игре этого отдела', 'SANTA_GIFT_NOT_MEMBER', 404)
+    gift = queries.mark_gift(cursor, season, department_id, user_id, brought, ctx['user_id'])
+    if gift is False:
+        raise SantaError('Сотрудник ещё не вытянул подопечного — отмечать нечего', 'SANTA_GIFT_NO_PAIR')
+    return {'id': int(user_id), 'gift': gift}
+
+
+def export_people(cursor, ctx, *, season, department_id):
+    """Учёт СЗоВ для выгрузки в Excel (владелец 07.12.2026: «кнопку выгрузки для
+    сзов, чтобы там были именно кто вступили и все колонки которые сейчас есть, в
+    выгрузку не стоит включать тех кто не участвует»): те же строки и колонки,
+    что видят в учёте руководитель и супер-админы, — только вступившие.
+
+    Заданных главой пар в файле нет: файл уходит дальше экрана, а они — тайна
+    даже от остальных супер-админов; в «Дарит подарок» — кого человек вытянул."""
+    department = _department_or_404(cursor, department_id)
+    if not access.can_see_gifts(ctx, department):
+        raise SantaError('Выгрузка учёта — у руководителя СЗоВ и супер-админов', 'SANTA_EXPORT_FORBIDDEN', 403)
+    people = queries.department_people(cursor, season, department_id, details=True)
+    return {'season': season, 'department': {'id': department['id'], 'name': department['name']},
+            'people': [person for person in people if person['joined']]}
 
 
 def edit_wish(cursor, ctx, *, season, department_id, user_id, wish):

@@ -30,6 +30,13 @@
     меняет        владелец портала и Руслан — правят пожелание участника в учёте
     пожелания     отдела (владелец 07.12.2026: «я и Руслан могли поменять
                   пожелание человека»). Сам участник своё пожелание не меняет.
+    отмечает      руководитель СЗоВ, владелец портала и Руслан — галочкой в
+    подарки       учёте, принёс ли человек подарок своему подопечному (владелец
+                  07.12.2026: «рукводитель сзов могла отмечать в доп колонке
+                  галочкой», затем — «галочку могут ставить, аур, я и руслан»).
+                  Отметки видят все, кому открыт учёт СЗоВ целиком (руководитель
+                  и супер-админы), они же выгружают его в Excel («кнопку выгрузки
+                  для сзов»). Участникам отметки не показываются.
 
 Наборы разделов «только это» (удалённый КЦ, отделы-проекты, АХО…) раздел не
 прячут: у него свой круг, и выбранный отдел по решению владельца играет весь
@@ -132,6 +139,42 @@ def can_edit_wish(ctx, department_id):
     if not ctx or department_id is None:
         return False
     return int(ctx.get('user_id') or 0) in WISH_EDIT_USER_IDS and can_see_pairs(ctx, department_id)
+
+
+# Отделы, где у учёта колонка «Принёс подарок» и выгрузка в Excel (владелец 07.12.2026:
+# «рукводитель сзов могла отмечать в доп колонке галочкой… и сделать кнопку выгрузки
+# для сзов»). Отдел — по коду в «Отделах», как PRESET_DEPARTMENT_CODES.
+GIFT_DEPARTMENT_CODES = ('szov',)
+
+
+def _gift_department(department):
+    """department — queries.department_info: отдел с колонкой «Принёс подарок»."""
+    return bool(department) and (department.get('code') or '').strip().lower() in GIFT_DEPARTMENT_CODES
+
+
+def can_see_gifts(ctx, department):
+    """Колонка «Принёс подарок» и выгрузка учёта в Excel: отдел из
+    GIFT_DEPARTMENT_CODES, учёт с парами открыт (руководитель группы, супер-админ)."""
+    return _gift_department(department) and can_see_pairs(ctx, department.get('id'))
+
+
+# Кроме руководителя СЗоВ галочку ставят владелец портала (448) и Ядигаров Руслан (2)
+# (владелец 07.12.2026: «галочку могут ставить, аур, я и руслан»). Учётки — по id, как
+# WISH_EDIT_USER_IDS; остальные супер-админы и главы других отделов — нет.
+GIFT_MARK_USER_IDS = (448, 2)
+
+
+def can_mark_gift(ctx, department):
+    """Отметить, что человек принёс подарок подопечному: руководитель отдела (СЗоВ)
+    в игре, а ещё владелец портала и Руслан — там, где им открыт учёт отдела с
+    парами (can_see_pairs). Остальные супер-админы и главы других отделов видят
+    отметки, но не ставят их."""
+    if not ctx or not _gift_department(department):
+        return False
+    department_id = int(department.get('id') or 0)
+    if department_id in scheduled_department_ids(ctx):
+        return True
+    return int(ctx.get('user_id') or 0) in GIFT_MARK_USER_IDS and can_see_pairs(ctx, department_id)
 
 
 def can_open_section(ctx):

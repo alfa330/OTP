@@ -250,6 +250,46 @@ export const errorText = (error, fallback = 'Не получилось — по�
     return 'Нет связи с сервером — проверьте интернет и попробуйте ещё раз';
 };
 
+/* Ошибка запроса файла (responseType 'blob'): сервер ответил JSON-ом, а пришёл
+   Blob — разворачиваем, иначе в тост уехало бы «[object Blob]». */
+export const blobErrorText = async (error, fallback = 'Не получилось — попробуйте ещё раз') => {
+    const data = error?.response?.data;
+    if (data && typeof data.text === 'function') {
+        try {
+            const parsed = JSON.parse(await data.text());
+            if (parsed && parsed.error) return String(parsed.error);
+        } catch (_) { /* не JSON — общая фраза */ }
+        return fallback;
+    }
+    return errorText(error, fallback);
+};
+
+// ─────────────────────────────────────────────────────────────────────────
+// Учёт СЗоВ: «Принёс подарок» и выгрузка в Excel (владелец 07.12.2026)
+// ─────────────────────────────────────────────────────────────────────────
+
+/* Сколько вытянувших принесли подарок: of — у кого есть подопечный (отметка
+   живёт на паре, без неё отмечать нечего), brought — у кого отмечено. */
+export const giftCounts = (people = []) => people.reduce((acc, person) => {
+    if (!person?.receiver) return acc;
+    return { brought: acc.brought + (person.gift ? 1 : 0), of: acc.of + 1 };
+}, { brought: 0, of: 0 });
+
+/* Имя файла выгрузки — как у сервера (report_filename в secret_santa/report.py):
+   «Тайный Санта 2026 — СЗоВ — 07.12.2026.xlsx». Знаки, которых не любят
+   файловые системы, — пробелом. */
+export const exportFileName = (season, departmentName, day = new Date()) => {
+    const name = Array.from(String(departmentName || ''))
+        .map((ch) => (ch.codePointAt(0) < 32 ? '|' : ch))
+        .join('')
+        .replace(/[\\/:*?"<>|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim() || 'отдел';
+    const pad = (n) => String(n).padStart(2, '0');
+    const stamp = `${pad(day.getDate())}.${pad(day.getMonth() + 1)}.${day.getFullYear()}`;
+    return `Тайный Санта ${season} — ${name} — ${stamp}.xlsx`;
+};
+
 // ─────────────────────────────────────────────────────────────────────────
 // Хоровод конвертов — рандомайзер
 // ─────────────────────────────────────────────────────────────────────────

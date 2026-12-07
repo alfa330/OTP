@@ -1245,6 +1245,65 @@ html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !imp
 /* Сумма минимумов колонок с отступами — 840 px: уже — прокрутка вбок, как у учёта. */
 .santa-people.is-full.has-presets .santa-people-head,
 .santa-people.is-full.has-presets .santa-people-list { min-width: 840px; }
+/* «Принёс подарок» (учёт СЗоВ, 07.12.2026): шестая колонка — галочка руководителя. */
+.santa-people.is-full.has-gifts .santa-people-head,
+.santa-people.is-full.has-gifts .santa-person {
+    grid-template-columns: minmax(150px, 1.1fr) 116px minmax(170px, 1.7fr) minmax(140px, 1fr) minmax(140px, 1fr) 124px;
+}
+.santa-people.is-full.has-presets.has-gifts .santa-people-head,
+.santa-people.is-full.has-presets.has-gifts .santa-person {
+    grid-template-columns: minmax(150px, 1.1fr) 116px minmax(170px, 1.4fr) minmax(200px, 1.3fr) minmax(140px, 1fr) 124px;
+}
+/* Сумма минимумов колонок с отступами: 916 px, с выбором пар — 976; уже — прокрутка вбок. */
+.santa-people.is-full.has-gifts .santa-people-head,
+.santa-people.is-full.has-gifts .santa-people-list { min-width: 916px; }
+.santa-people.is-full.has-presets.has-gifts .santa-people-head,
+.santa-people.is-full.has-presets.has-gifts .santa-people-list { min-width: 976px; }
+/* С шестой колонкой первая уже (в окне настроек — до своих 150 px): длинное ФИО
+   переносится, как имена в «Дарит подарок» и «Его Санта», а не обрезается. */
+.santa-people.is-full.has-gifts .santa-person-name { white-space: normal; overflow-wrap: break-word; }
+/* Отметка без правки (супер-админы) — у левого края колонки, как заголовок и «—» (в
+   коротком учёте отметки по центру своих узких колонок). */
+.santa-people.is-full .santa-person > .santa-mark { justify-self: start; }
+/* Галочка: пустая — белый квадрат с серой каймой, отмеченная — зелёная, как «да» в учёте. */
+.santa-gift-check {
+    display: inline-grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    border-radius: 7px;
+    border: 1.5px solid #c3cfdf;
+    color: transparent;
+    background: #ffffff;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, transform 0.12s ease;
+}
+.santa-gift-check:hover { border-color: #94a3b8; }
+.santa-gift-check:active { transform: scale(0.92); }
+.santa-gift-check.is-on { color: #ffffff; background: #16a34a; border-color: #16a34a; }
+.santa-gift-check.is-on:hover { background: #15803d; border-color: #15803d; }
+.santa-gift-check:focus-visible { outline: 2px solid #86efac; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+    .santa-gift-check { transition: none; }
+}
+/* «Выгрузить в Excel» — тихая белая таблетка: действие не главное в учёте. */
+.santa-export {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid #d6e0ee;
+    color: #334155;
+    background: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.santa-export:hover:not(:disabled) { background: #eef3fa; border-color: #c3cfdf; }
+.santa-export:focus-visible { outline: 2px solid #93c5fd; outline-offset: 1px; }
+.santa-export:disabled { opacity: 0.6; cursor: default; }
 .santa-pin { display: inline-block; margin-right: 4px; vertical-align: -1px; color: #94a3b8; }
 .santa-preset-planned { display: block; color: #64748b; font-size: 13px; font-weight: 500; }
 /* Список портала в светлой карточке раздела: тёмная тема перекрасила бы кнопку. */

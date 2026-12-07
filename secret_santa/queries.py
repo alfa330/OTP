@@ -337,6 +337,41 @@ def insert_pair(cursor, season, department_id, giver_id, receiver_id):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# «Принёс подарок» — отметка на паре (владелец 07.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def mark_gift(cursor, season, department_id, giver_id, brought, actor_id):
+    """Отметить у пары дарящего в отделе, что подарок принесён (brought=True), или
+    снять отметку. Повторная отметка не сдвигает ни время, ни того, кто отметил.
+    Возвращает отметку после записи ({'at', 'by_name'} или None) — или False,
+    если у человека нет пары в этом отделе (ещё не тянул или тянул в другом)."""
+    params = {'season': int(season), 'department_id': int(department_id), 'giver_id': int(giver_id),
+              'actor_id': int(actor_id)}
+    pair = "p.season = %(season)s AND p.department_id = %(department_id)s AND p.giver_id = %(giver_id)s"
+    if brought:
+        cursor.execute(
+            "UPDATE secret_santa_pairs p SET gift_marked_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'), "
+            "gift_marked_by = %(actor_id)s WHERE " + pair + " AND p.gift_marked_at IS NULL", params)
+    else:
+        cursor.execute(
+            "UPDATE secret_santa_pairs p SET gift_marked_at = NULL, gift_marked_by = NULL WHERE " + pair, params)
+    cursor.execute(
+        "SELECT p.gift_marked_at, u.name FROM secret_santa_pairs p "
+        "LEFT JOIN users u ON u.id = p.gift_marked_by WHERE " + pair, params)
+    row = cursor.fetchone()
+    if not row:
+        return False
+    return _gift_view(row[0], row[1])
+
+
+def _gift_view(marked_at, marker_name):
+    """Отметка «Принёс подарок» для учёта: когда и кто отметил, или None."""
+    if marked_at is None:
+        return None
+    return {'at': _iso(marked_at), 'by_name': marker_name or ''}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Пары, заданные главой (владелец 04.12.2026)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -623,7 +658,8 @@ SELECT u.id, u.name, u.status,
        w.wish,
        p.receiver_id, rp.name AS receiver_name,
        sp.giver_id AS santa_id, g.name AS santa_name, sp.drawn_at AS santa_drawn_at,
-       w.updated_by, w.updated_at AS wish_updated_at, we.name AS wish_editor_name
+       w.updated_by, w.updated_at AS wish_updated_at, we.name AS wish_editor_name,
+       p.gift_marked_at, gm.name AS gift_marker_name
   FROM roster m
   JOIN users u ON u.id = m.user_id
   LEFT JOIN secret_santa_agreements a ON a.season = %(season)s AND a.user_id = u.id
@@ -632,6 +668,7 @@ SELECT u.id, u.name, u.status,
   LEFT JOIN secret_santa_pairs p ON p.season = %(season)s AND p.giver_id = u.id
                                 AND p.department_id = m.department_id
   LEFT JOIN users rp ON rp.id = p.receiver_id
+  LEFT JOIN users gm ON gm.id = p.gift_marked_by
   LEFT JOIN secret_santa_pairs sp ON sp.season = %(season)s AND sp.receiver_id = u.id
                                  AND sp.department_id = m.department_id
   LEFT JOIN users g ON g.id = sp.giver_id
@@ -650,6 +687,7 @@ def department_people(cursor, season, department_id, details=False):
     пожелания, кого человек вытянул и кто его Санта. Санта засчитывается, только если дарящий ещё в игре — пару
     ушедшего следующая жеребьёвка всё равно сотрёт. wish_edited — пожелание
     поменял не сам участник (владелец портала или Руслан, 07.12.2026): кто и когда.
+    gift — отметка «Принёс подарок» на его паре (07.12.2026): когда и кто отметил.
     """
     cursor.execute(_PEOPLE_SQL, {
         'season': int(season),
@@ -659,7 +697,7 @@ def department_people(cursor, season, department_id, details=False):
     for row in cursor.fetchall():
         (user_id, name, status, accepted_at, wish_at, drawn_at, receiver_in_game, has_santa,
          wish, receiver_id, receiver_name, santa_id, santa_name, santa_drawn_at,
-         wish_editor_id, wish_updated_at, wish_editor_name) = row
+         wish_editor_id, wish_updated_at, wish_editor_name, gift_marked_at, gift_marker_name) = row
         pair = 'none'
         if drawn_at is not None:
             pair = 'active' if receiver_in_game else 'gone'
@@ -683,6 +721,8 @@ def department_people(cursor, season, department_id, details=False):
                                if santa_id is not None else None)
             person['wish_edited'] = ({'by_name': wish_editor_name or '', 'at': _iso(wish_updated_at)}
                                      if wish is not None and wish_editor_id is not None else None)
+            # «Принёс подарок» — отметка на его паре (07.12.2026): показывает её учёт СЗоВ.
+            person['gift'] = _gift_view(gift_marked_at, gift_marker_name) if receiver_id is not None else None
         people.append(person)
     return people
 
@@ -711,11 +751,14 @@ def member_agreement(cursor, season, department_id, user_id):
 
 
 def department_info(cursor, department_id):
-    cursor.execute("SELECT name, is_active FROM departments WHERE id = %s", (int(department_id),))
+    """Отдел: имя, действует ли и код из «Отделов» (по коду — колонка «Принёс
+    подарок» и выгрузка учёта, access.GIFT_DEPARTMENT_CODES)."""
+    cursor.execute("SELECT name, is_active, code FROM departments WHERE id = %s", (int(department_id),))
     row = cursor.fetchone()
     if not row:
         return None
-    return {'id': int(department_id), 'name': row[0] or '', 'active': bool(row[1])}
+    return {'id': int(department_id), 'name': row[0] or '', 'active': bool(row[1]),
+            'code': (row[2] or '').strip().lower()}
 
 
 def department_enabled(cursor, season, department_id):

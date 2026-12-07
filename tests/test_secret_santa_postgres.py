@@ -685,6 +685,90 @@ def test_wish_editor_column_appears_on_live_base(db):
 
 
 
+def _mark(db, who, user_id, brought=True, department_id=5):
+    with db._get_cursor() as cur:
+        return service.mark_gift(cur, _ctx(db, who), season=SEASON, department_id=department_id,
+                                 user_id=user_id, brought=brought)
+
+
+def test_gift_marks_on_real_sql(db):
+    """«Принёс подарок» (07.12.2026): ставят руководитель СЗоВ, владелец портала и Руслан — отметка на паре,
+    повторная не сдвигает ни время, ни автора, снять можно; без пары и не из состава —
+    отказ; видят руководитель и супер-админ; в выгрузке — только вступившие."""
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    for uid in (1, 2, 3):
+        assert _draw(db, uid, seed=uid)['drawn']
+    first = _mark(db, 4, 2)
+    assert first['id'] == 2 and first['gift']['by_name'] == 'Глава Отдела' and first['gift']['at']
+    assert _mark(db, 4, 2) == first                               # повторно — то же время и автор
+    with db._get_cursor() as cur:
+        assert queries.department_info(cur, 5)['code'] == 'szov'
+        cur.execute('SELECT giver_id, gift_marked_by FROM secret_santa_pairs WHERE gift_marked_at IS NOT NULL')
+        assert cur.fetchall() == [(2, 4)]
+        head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=DRAW_DAY)
+        admin = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5, today=DRAW_DAY)
+        export = service.export_people(cur, _ctx(db, 9), season=SEASON, department_id=5)
+    rows = {p['id']: p for p in head['people']}
+    assert rows[2]['gift'] == first['gift'] and rows[1]['gift'] is None and rows[5]['gift'] is None
+    assert (head['gifts'], head['export']) == ({'can_mark': True}, True)
+    assert (admin['gifts'], admin['export']) == ({'can_mark': False}, True)
+    assert [p['id'] for p in export['people']] == [1, 2, 3]       # руководитель 4 и 5 не вступали
+    for who, user_id, code in ((4, 5, 'SANTA_GIFT_NO_PAIR'), (4, 6, 'SANTA_GIFT_NOT_MEMBER'),
+                               (4, 8, 'SANTA_GIFT_NOT_MEMBER'), (9, 2, 'SANTA_GIFT_FORBIDDEN'),
+                               (1, 2, 'SANTA_GIFT_FORBIDDEN')):
+        with pytest.raises(service.SantaError) as error:
+            _mark(db, who, user_id)
+        assert error.value.code == code, (who, user_id)
+    assert _mark(db, 4, 2, brought=False) == {'id': 2, 'gift': None}
+    # «Галочку могут ставить, аур, я и руслан»: владелец портала отмечает, руководитель снимает.
+    owner = access.GIFT_MARK_USER_IDS[0]
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')", (owner,))
+    assert _mark(db, owner, 3)['gift']['by_name'] == 'Владелец Портала'
+    assert _mark(db, 4, 3, brought=False) == {'id': 3, 'gift': None}
+    with db._get_cursor() as cur:
+        cur.execute('SELECT count(*) FROM secret_santa_pairs '
+                    'WHERE gift_marked_at IS NOT NULL OR gift_marked_by IS NOT NULL')
+        assert cur.fetchone()[0] == 0
+
+
+def test_gift_mark_goes_with_the_pair(db):
+    """Подопечный ушёл, человек вытянул другое имя — новая пара без отметки; пару
+    в чужом отделе отметка не находит."""
+    _schedule(db)
+    _join(db, 1, 2, 3, 5)
+    for uid in (1, 2, 3):
+        assert _draw(db, uid, seed=uid)['drawn']
+    _mark(db, 4, 1)
+    with db._get_cursor() as cur:
+        receiver = dict(queries.load_pairs(cur, SEASON, 5))[1]
+        cur.execute("UPDATE users SET status = 'fired' WHERE id = %s", (receiver,))
+    assert _draw(db, 1, seed=7, replace=True)['drawn']
+    with db._get_cursor() as cur:
+        assert dict(queries.load_pairs(cur, SEASON, 5))[1] != receiver
+        cur.execute('SELECT count(*) FROM secret_santa_pairs WHERE gift_marked_at IS NOT NULL')
+        assert cur.fetchone()[0] == 0
+        assert queries.mark_gift(cur, SEASON, 6, 1, True, 4) is False
+        assert queries.mark_gift(cur, SEASON - 1, 5, 1, True, 4) is False
+
+
+def test_gift_columns_appear_on_live_base(db):
+    """Живая база до 07.12.2026 — пары без отметок: старт добавляет колонки, пары
+    целы, отметок нет."""
+    _schedule(db)
+    _join(db, 1, 2)
+    for uid in (1, 2):
+        assert _draw(db, uid, seed=uid)['drawn']
+    with db._get_cursor() as cur:
+        cur.execute('ALTER TABLE secret_santa_pairs DROP COLUMN gift_marked_at, DROP COLUMN gift_marked_by')
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                   # повторный старт — без ошибок
+        rows = {p['id']: p for p in queries.department_people(cur, SEASON, 5, details=True)}
+        assert len(queries.load_pairs(cur, SEASON, 5)) == 2
+    assert rows[1]['receiver'] and rows[1]['gift'] is None and rows[2]['gift'] is None
+
+
 ROSTER_DDL = '''
     INSERT INTO departments (id, code, name, head_user_id) VALUES (8, 'tez', 'Тез КЦ', 27);
     INSERT INTO users (id, name, role, status, department_id, supervisor_id, telegram_id) VALUES

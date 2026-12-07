@@ -21,6 +21,8 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, до жеребьёвки)
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
     PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала и Руслан)
+    PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель СЗоВ, владелец портала, Руслан)
+    GET  /settings/departments/<id>/export                  учёт СЗоВ в Excel: только вступившие (руководитель, супер-админ)
 
 Участник своё пожелание не правит: ручки для этого у него нет (02.12.2026:
 «само пожелание потом не меняется»). Поменять его могут только владелец портала
@@ -30,9 +32,9 @@ bot_schedule2 сам подключает этот модуль, обратны�
 import logging
 from functools import wraps
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 
-from . import access, queries, rules, schema, service
+from . import access, queries, report, rules, schema, service
 
 log = logging.getLogger(__name__)
 
@@ -199,6 +201,29 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
                               wish=_payload().get('wish'))
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today))
+
+    # «Принёс подарок» — галочку ставят руководитель СЗоВ, владелец портала и Руслан (владелец 07.12.2026).
+    # brought: true — отметить, false — снять. Ответ — только эта строка: {id, gift}.
+    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/gift', methods=('PUT',),
+                 need='settings')
+    def secret_santa_mark_gift(ctx, season, today, now, department_id, user_id):
+        brought = _payload().get('brought')
+        if not isinstance(brought, bool):
+            return _bad('Укажите, принёс ли сотрудник подарок', 'SANTA_GIFT_INVALID', 400)
+        with db._get_cursor() as cursor:
+            return jsonify(service.mark_gift(cursor, ctx, season=season, department_id=department_id,
+                                             user_id=user_id, brought=brought))
+
+    # Учёт СЗоВ в Excel — только вступившие (владелец 07.12.2026: «кнопку выгрузки для сзов»).
+    @santa_route('/settings/departments/<int:department_id>/export', need='settings')
+    def secret_santa_export(ctx, season, today, now, department_id):
+        with db._get_cursor() as cursor:
+            data = service.export_people(cursor, ctx, season=season, department_id=department_id)
+        workbook = report.build_workbook(data['people'])
+        log.info('Тайный Санта: выгрузка учёта отдела %s (%d вступивших), собрал %s',
+                 department_id, len(data['people']), ctx.get('user_id'))
+        return send_file(workbook, mimetype=report.XLSX_MIME, as_attachment=True,
+                         download_name=report.report_filename(season, data['department']['name'], today))
 
     # Подписанные условия сотрудника — контроль игры: супер-админ и глава группы (03.12.2026).
     @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/agreement', need='settings')
