@@ -2256,9 +2256,13 @@ class ReportTest(unittest.TestCase):
         self.assertRegex(sheet, rb'</sheetData>.*<ignoredErrors><ignoredError sqref="B2:E5" '
                                 rb'numberStoredAsText="1"/></ignoredErrors></worksheet>$')
         before = zipfile.ZipFile(plain)
+        # docProps/core.xml несёт время сохранения с точностью до секунды: две сборки подряд на медленном CI
+        # попадают в разные секунды (CI 07.12.2026: 12:24:49 и 12:24:50) — время вычёркиваем, остальное сравниваем.
+        import re
+        saved_at = re.compile(rb'(<dcterms:(?:created|modified)[^>]*>)[^<]*(</dcterms:)')
         for name in before.namelist():
             if name != 'xl/worksheets/sheet2.xml':
-                self.assertEqual(before.read(name), book.read(name), name)
+                self.assertEqual(saved_at.sub(rb'\1\2', before.read(name)), saved_at.sub(rb'\1\2', book.read(name)), name)
         again = report.suppress_text_warning(stream, 'B2:E5', sheet_path='xl/worksheets/sheet2.xml')
         self.assertEqual(zipfile.ZipFile(again).read('xl/worksheets/sheet2.xml').count(
             b'<ignoredErrors>'), 1)
