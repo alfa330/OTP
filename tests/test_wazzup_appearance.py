@@ -128,7 +128,7 @@ class Storage:
         return Blob()
 
 
-def build(db=None, storage=None, closed=(CLOSED,), admins=(ADMIN,)):
+def build(db=None, storage=None, closed=(CLOSED,), admins=(ADMIN,), extra=None):
     db = db or Database()
     storage = storage or Storage(db)
     app = Flask(__name__)
@@ -153,7 +153,8 @@ def build(db=None, storage=None, closed=(CLOSED,), admins=(ADMIN,)):
 
     app.register_blueprint(appearance.build_appearance_blueprint(
         db=db, require_api_key=require_api_key, preflight=lambda: ('', 204),
-        chat_access=chat_access, is_admin=lambda user_id: user_id in admins, gcs=storage.config))
+        chat_access=chat_access, is_admin=lambda user_id: user_id in admins, gcs=storage.config,
+        extra_access=extra))
     return app.test_client(), db, storage
 
 
@@ -330,6 +331,33 @@ def test_a_closed_section_answers_nothing():
     for method, url in (('get', PATH), ('put', PATH), ('post', PATH + '/wallpaper'),
                         ('delete', PATH + '/wallpaper'), ('get', PATH + '/wallpapers')):
         assert getattr(client, method)(url, headers=as_user(CLOSED)).status_code == 403, (method, url)
+
+
+def test_the_syntony_chat_screen_opens_the_same_wallpaper_without_op_chats():
+    """Свой экран «Чатов Syntony» носит те же темы и обои (07.12.2026): «Чаты ОП» человеку
+    закрыты, а экран Syntony открыт — обои его, те же, что видны в «Чатах ОП»; кому закрыто и
+    то и другое — отказ, как прежде. Чужие обои по-прежнему только админам."""
+    asked = []
+
+    def syntony_screen():
+        asked.append(g.user_id)
+        return g.user_id if g.user_id == CLOSED else None
+
+    client, db, _ = build(closed=(CLOSED, OTHER), extra=syntony_screen)
+    answer = client.get(PATH, headers=as_user(CLOSED))
+    assert answer.status_code == 200
+    assert answer.get_json()['mayUpload'] is True
+    assert upload(client, CLOSED, picture()).status_code == 201
+    stored = client.get(PATH, headers=as_user(CLOSED)).get_json()['wallpaper']
+    assert stored and db.rows[CLOSED]['wallpaper_id'] == stored['id']
+    assert client.get(PATH + '/wallpaper/' + stored['id'], headers=as_user(CLOSED)).status_code == 200
+    assert client.get(PATH + '/wallpapers', headers=as_user(CLOSED)).status_code == 403
+    for method, url in (('get', PATH), ('post', PATH + '/wallpaper'), ('get', PATH + '/wallpaper/' + stored['id'])):
+        assert getattr(client, method)(url, headers=as_user(OTHER)).status_code == 403, (method, url)
+    # Открытым «Чатам ОП» второе окно не нужно — его и не спрашивают.
+    asked.clear()
+    assert client.get(PATH, headers=as_user(OWNER)).status_code == 200
+    assert asked == []
 
 
 def test_admins_see_who_has_which_wallpaper_newest_first():

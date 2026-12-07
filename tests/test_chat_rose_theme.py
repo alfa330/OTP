@@ -68,9 +68,12 @@ class ChatRoseThemeTests(unittest.TestCase):
         scope = builder().SCOPE
         self.assertIn('.wz-workspace[data-chat-theme="rose"]', scope)
         self.assertIn('body[data-wz-chat-rose] > [role="menu"]', scope)
+        # Панели выбора (CustomSelect) рисуются в портал, как меню, — та же метка на body.
+        self.assertIn('body[data-wz-chat-rose] > [data-picker-panel]', scope)
         allowed = (scope + ' ',
                    "html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='rose']",
-                   "html:not([data-otp-theme='dark']) body[data-wz-chat-rose] > [role='menu']")
+                   "html:not([data-otp-theme='dark']) body[data-wz-chat-rose] > [role='menu']",
+                   "html:not([data-otp-theme='dark']) body[data-wz-chat-rose] > :is([role='menu'], [data-picker-panel])")
         outside = [s for s in selectors(LAYER.read_text(encoding='utf-8')) if not s.startswith(allowed)]
         self.assertEqual(outside[:5], [], 'Правила «Розы» вне её окна')
 

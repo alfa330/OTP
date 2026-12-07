@@ -1,7 +1,9 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, ExternalLink, Loader2, RotateCw, Users } from 'lucide-react';
+import { BarChart3, ExternalLink, Loader2, Palette, RotateCw, Users } from 'lucide-react';
 import lazyWithRetry from '../../utils/lazyWithRetry';
 import { IosModal } from '../ui/ios';
+import { DEFAULT_CHAT_THEME, chatThemeStyle, useChatTheme, usePortalDark, useThemeMenus, wallpaperAllowed } from '../wazzup/chatThemes';
+import { useChatWallpaper } from '../wazzup/chatWallpaper';
 import SyntonyAccessSheet from './SyntonyAccessSheet';
 import SyntonyWindow from './SyntonyWindow';
 import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS } from './syntonyRules';
@@ -18,6 +20,12 @@ const ANALYTICS_SECTION = 'syntony_chats';
    (владелец: «мне и Сабыр Азане»), остальным — прежнее окно. «Заявки Syntony» — всегда окно. */
 const NATIVE_SECTION = 'syntony_chats';
 const SyntonyInbox = lazyWithRetry(() => import('./SyntonyInbox.jsx'));
+/* «Кастомизация» — то же окно, что в «Архивных чатах» (владелец 07.12.2026: «можно ли добавить
+   возможность ставить обои как и в чатах оп, то есть кастомизация… перенести полностью»): тема
+   окна, своя картинка на фоне и её вид. Настройка у человека одна на оба раздела. Код окна
+   грузится по первому наведению на кнопку. */
+const loadCustomizeSheet = () => import('../wazzup/ChatCustomizeSheet');
+const ChatCustomizeSheet = lazyWithRetry(loadCustomizeSheet);
 
 /*
  * Разделы «Чаты Syntony» и «Заявки Syntony».
@@ -37,7 +45,8 @@ const SyntonyInbox = lazyWithRetry(() => import('./SyntonyInbox.jsx'));
  *
  * Над окном — одна тонкая строка: название раздела, «Открыть заново» (ТЗ, задача 5:
  * окно само пишет «Откройте окно заново» через 8 часов и когда связь сняли), «Аналитика»
- * и, у супер-админа, «Доступ».
+ * и, у супер-админа, «Доступ». У своего экрана чатов вместо «Открыть заново» — статус Syntony
+ * и «Кастомизация» (тема и обои окна, как в «Архивных чатах», 07.12.2026).
  *
  * «АНАЛИТИКА» (IC-3, владелец 02.12.2026: «в разделе чаты синтони, слева от кнопки доступ
  * сделать кнопку аналитика, она будет для ОП… доступы пусть будут как и были с аналитикой в
@@ -92,7 +101,7 @@ const analyticsFallback = (
 const SyntonySection = ({
     sectionKey, hidden, apiBaseUrl, withAccessTokenHeader, showToast, canManage, canWindow = true,
     analyticsAllowed = false, analyticsOpen = false, onAnalytics, onAccess, registerReload,
-    userId = null, onOpenWindow, canInbox = false,
+    userId = null, onOpenWindow, canInbox = false, isAdmin = false, userName = '',
 }) => {
     const section = SECTIONS[sectionKey];
     const native = sectionKey === NATIVE_SECTION && canInbox;
@@ -113,10 +122,40 @@ const SyntonySection = ({
        вторая рядом была бы повтором. */
     const [phase, setPhase] = useState('loading');
 
+    /* Тема и обои — у своего экрана чатов, пока он на экране (не под аналитикой), как в
+       «Архивных чатах»: те же хуки и та же настройка человека. Раздел носит класс их окна
+       (wz-workspace) — по нему темы красят и строку раздела. В тёмном режиме портала окно и так
+       тёмное: там тем и обоев нет. */
+    const inbox = native && canWindow;
+    const inboxShown = inbox && !showAnalytics;
+    const portalDark = usePortalDark();
+    const chatTheme = useChatTheme(inbox ? userId ?? null : null);
+    const themed = inboxShown && !portalDark && chatTheme.applied.id !== DEFAULT_CHAT_THEME;
+    // Меню, что рисуются в портал, тема красит меткой на body — только пока раздел на экране:
+    // спрятанный раздел живёт в дереве, и чужие меню перекрашивать не должен.
+    useThemeMenus(themed && !hidden ? chatTheme.applied.id : null);
+    const wallpaper = useChatWallpaper(inbox && !portalDark && wallpaperAllowed(userId) ? userId ?? null : null,
+        { apiBaseUrl, headers: withAccessTokenHeader });
+    const wallpaperShown = inboxShown && !portalDark && Boolean(wallpaper.wallpaper && wallpaper.url);
+    const customizable = inboxShown && !portalDark && (chatTheme.themes.length > 1 || wallpaper.mayUpload
+        || Boolean(wallpaper.wallpaper) || isAdmin);
+    /* Превью в окне — копия полотна переписки тех же пропорций: размер берём в момент открытия.
+       Окно остаётся смонтированным после первого открытия — иначе закрытию нечем было бы сыграть. */
+    const chatPane = useRef(null);
+    const [customize, setCustomize] = useState({ open: false, mounted: false, pane: null });
+    const openCustomize = () => {
+        const box = chatPane.current?.getBoundingClientRect();
+        setCustomize({ open: true, mounted: true, pane: box && box.width > 200 && box.height > 200
+            ? { width: Math.round(box.width), height: Math.round(box.height) } : null });
+    };
+    const closeCustomize = useCallback(() => setCustomize((current) => ({ ...current, open: false })), []);
+
     return (
         <section
-            className="syntony-section flex h-full min-h-0 flex-col bg-white"
-            style={hidden ? { display: 'none' } : undefined}
+            className={`syntony-section ${inbox ? 'wz-workspace' : ''} flex h-full min-h-0 flex-col bg-white`}
+            style={{ ...(hidden ? { display: 'none' } : {}), ...(themed ? chatThemeStyle(chatTheme.applied) : {}) }}
+            data-chat-theme={themed ? chatTheme.applied.id : undefined}
+            data-chat-wallpaper={wallpaperShown ? '' : undefined}
             aria-hidden={hidden || undefined}
             // По этой отметке syntony.css растягивает на телефоне только видимый раздел:
             // спрятанное окно не должно менять раскладку чужого раздела.
@@ -132,6 +171,18 @@ const SyntonySection = ({
                         <StatusChip me={me} nowIso={meAt}
                             onClick={() => onOpenWindow?.({ phones: [], title: 'Окно Syntony',
                                 subtitle: 'Статус, чаты и заявки — как в самой Syntony' })} />
+                    )}
+                    {customizable && (
+                        <button type="button" onClick={openCustomize}
+                            onPointerEnter={() => loadCustomizeSheet().catch(() => {})}
+                            onFocus={() => loadCustomizeSheet().catch(() => {})}
+                            aria-haspopup="dialog" aria-expanded={customize.open} aria-label="Кастомизация"
+                            title="Тема окна чатов и обои"
+                            className={`${barButton} text-slate-600 hover:bg-slate-100`}>
+                            <Palette size={14} aria-hidden="true" />
+                            {/* На телефоне — только значок: строка одна. */}
+                            <span className="hidden sm:inline">Кастомизация</span>
+                        </button>
                     )}
                     {canWindow && !native && !showAnalytics && phase === 'ready' && (
                         <button type="button" onClick={() => windowRef.current?.reload()}
@@ -181,6 +232,8 @@ const SyntonySection = ({
                                 userId={userId}
                                 onMe={rememberMe}
                                 onOpenWindow={onOpenWindow}
+                                wallpaper={wallpaperShown ? wallpaper : null}
+                                paneRef={chatPane}
                             />
                         </Suspense>
                     </div>
@@ -216,13 +269,20 @@ const SyntonySection = ({
                     </div>
                 </div>
             )}
+            {customize.mounted && (
+                <Suspense fallback={null}>
+                    <ChatCustomizeSheet open={customize.open} onClose={closeCustomize} pane={customize.pane}
+                        themes={chatTheme.themes} selectedTheme={chatTheme.selected} onChooseTheme={chatTheme.choose}
+                        wallpaper={wallpaper} admin={isAdmin} author={userName} />
+                </Suspense>
+            )}
         </section>
     );
 };
 
 const SyntonyView = ({
     active = null, apiBaseUrl, withAccessTokenHeader, showToast, canManage = false, currentUserId = null,
-    canWindow = true, canAnalytics = false, canInbox = false,
+    canWindow = true, canAnalytics = false, canInbox = false, isAdmin = false, userName = '',
 }) => {
     // Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
     const allowed = useCallback((key) => Boolean(SECTIONS[key]) && (canWindow || key === ANALYTICS_SECTION),
@@ -280,6 +340,8 @@ const SyntonyView = ({
                     userId={currentUserId}
                     onOpenWindow={openWindow}
                     canInbox={canInbox}
+                    isAdmin={isAdmin}
+                    userName={userName}
                 />
             ))}
             {canWindow && canInbox && (

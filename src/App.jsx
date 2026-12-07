@@ -60399,6 +60399,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     canWindow={syntonyWindowReady}
                                     canAnalytics={canAccessSyntonyOpAnalytics}
                                     canInbox={user?.syntony_inbox === true}
+                                    isAdmin={isAdminLikeRoleFn(user?.role)}
+                                    userName={user?.name || ''}
                                 />
                             </Suspense>
                         )}

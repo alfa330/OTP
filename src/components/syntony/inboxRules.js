@@ -207,3 +207,96 @@ export const replyPhones = (card) => {
     const digits = String(card?.phone ?? '').replace(/\D/g, '');
     return digits.length >= 10 && digits.length <= 15 ? [digits] : [];
 };
+
+/*
+ * Лента переписки в виде «Архивных чатов» (SyntonyThread.jsx; владелец 07.12.2026: «сделай чат
+ * в таком стиле»). Сообщения приходят формой общей ленты портала (syntony_chats/thread.py):
+ * from_client — водитель слева; to_client — сотрудник справа, author — его имя; autoreply —
+ * ИИ-агент (label) и прочая автоматика, тоже справа; system — строка по центру.
+ */
+
+const MONTHS = Object.freeze(['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа',
+    'сентября', 'октября', 'ноября', 'декабря']);
+
+/* Плашка дня — как в «Архивных чатах»: «7 декабря 2026 г.». Время ленты — стенные часы Алматы. */
+export const dayLabel = (iso) => {
+    const at = parseLocal(iso);
+    return at ? `${at.d} ${MONTHS[at.m - 1]} ${at.y} г.` : '';
+};
+
+const DELIVERY = new Set(['sent', 'delivered', 'read', 'failed', 'unknown']);
+
+/* Статус доставки Syntony → значок в пузыре (MessageDeliveryStatus «Архивных чатов»).
+   pending Syntony — одна серая галочка «Отправляется»: подпись «Принято Wazzup» была бы неправдой. */
+export const deliveryStatus = (status) => {
+    const value = String(status ?? '').toLowerCase();
+    if (value === 'pending') return 'queued';
+    return DELIVERY.has(value) ? value : null;
+};
+
+export const AUTO_AUTHOR = 'Автоответ';
+// Отметка недоставки от сервера (syntony_inbox/routes.py): id «failed-<id сообщения>».
+const FAILED_PREFIX = 'failed-';
+
+/* Сообщения → строки ленты: { kind: 'day' | 'system' | 'message', key, … }.
+   Подпись над своим пузырём — у первого в серии того же автора (имя сотрудника, «ИИ-агент»);
+   новый день и строка по центру серию прерывают. «Не доставлено» встаёт строкой под своим
+   пузырём (failure), а не отдельной плашкой; нет пузыря в ленте — остаётся плашкой. */
+export const threadItems = (messages) => {
+    const list = (Array.isArray(messages) ? messages : []).filter(Boolean);
+    const ids = new Set(list.filter((m) => m.type !== 'system').map((m) => String(m.id ?? '')));
+    const failures = new Map();
+    list.forEach((m) => {
+        const id = String(m.id ?? '');
+        const target = id.slice(FAILED_PREFIX.length);
+        if (m.type === 'system' && id.startsWith(FAILED_PREFIX) && ids.has(target)) {
+            failures.set(target, m.text || 'Не доставлено');
+        }
+    });
+    const items = [];
+    let lastDay = '';
+    let previous = null;
+    list.forEach((m, index) => {
+        const id = String(m.id ?? '');
+        if (m.type === 'system' && id.startsWith(FAILED_PREFIX) && failures.has(id.slice(FAILED_PREFIX.length))) return;
+        const at = parseLocal(m.created);
+        const day = at ? `${at.y}-${pad(at.m)}-${pad(at.d)}` : '';
+        if (day && day !== lastDay) {
+            items.push({ kind: 'day', key: `day-${day}`, label: dayLabel(m.created) });
+            lastDay = day;
+            previous = null;
+        }
+        const time = clockTime(m.created);
+        if (m.type === 'system') {
+            items.push({ kind: 'system', key: `system-${id || index}`, text: m.text || 'Системное сообщение', time });
+            previous = null;
+            return;
+        }
+        const out = m.type !== 'from_client';
+        const auto = out && m.type !== 'to_client';
+        const author = auto ? (String(m.label || '').trim() || AUTO_AUTHOR)
+            : out ? (String(m.author || '').trim() || null) : null;
+        const item = {
+            kind: 'message',
+            key: id || `message-${index}`,
+            id,
+            out,
+            auto,
+            author,
+            showAuthor: Boolean(out && author) && !(previous && previous.out && previous.author === author),
+            text: m.text || '',
+            time,
+            created: m.created || '',
+            status: out ? deliveryStatus(m.status) : null,
+            photo: m.photo || null,
+            video: m.video || null,
+            audio: m.audio || null,
+            pdf: m.pdf || null,
+            attachments: (Array.isArray(m.attachments) ? m.attachments : []).filter((att) => att && att.link),
+            failure: failures.get(id) || '',
+        };
+        items.push(item);
+        previous = item;
+    });
+    return items;
+};

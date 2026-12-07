@@ -26,20 +26,27 @@ import build_dark_theme as dark  # noqa: E402
 
 ROOT = dark.ROOT
 OUT = os.path.join(ROOT, 'src', 'components', 'wazzup', 'chatThemeNight.css')
-# Окно раздела и его меню: меню рисуются в портал (вне окна) и в «Ночи»
-# помечаются меткой на body (useNightMenus в chatThemes.js).
-SCOPE = ':is(.wz-workspace[data-chat-theme="night"], body[data-wz-chat-night] > [role="menu"])'
+# Окно раздела и его меню: меню и панели выбора (CustomSelect: фильтры «Чатов Syntony», парк
+# архива) рисуются в портал (вне окна) и в «Ночи» помечаются меткой на body (useThemeMenus в
+# chatThemes.js).
+SCOPE = (':is(.wz-workspace[data-chat-theme="night"], body[data-wz-chat-night] > [role="menu"], '
+         'body[data-wz-chat-night] > [data-picker-panel])')
 
 # Что рисуется внутри окна раздела: сам раздел и его компоненты, плюс общие
 # примитивы, из которых собраны шапка, поиск и меню.
 WAZZUP_DIR = os.path.join(ROOT, 'src', 'components', 'wazzup')
 SHARED = ('ios.jsx', 'CustomSelect.jsx', 'DateRangePicker.jsx')
+# «Чаты Syntony» своим экраном носят те же темы (IC-358, владелец 07.12.2026: «кастомизацию…
+# перенести полностью»): строка раздела, список, лента и поле ответа.
+SYNTONY_DIR = os.path.join(ROOT, 'src', 'components', 'syntony')
+SYNTONY = ('SyntonyView.jsx', 'SyntonyInbox.jsx', 'SyntonyThread.jsx', 'inboxRules.js')
 
 
 def files():
     paths = [os.path.join(WAZZUP_DIR, name) for name in os.listdir(WAZZUP_DIR)
              if name.endswith(('.js', '.jsx'))]
     paths += [os.path.join(ROOT, 'src', 'components', 'ui', name) for name in SHARED]
+    paths += [os.path.join(SYNTONY_DIR, name) for name in SYNTONY]
     return sorted(paths)
 
 

@@ -30,9 +30,10 @@ import build_dark_theme as dark  # noqa: E402
 ROOT = dark.ROOT
 OUT = os.path.join(ROOT, 'src', 'components', 'wazzup', 'chatThemeRose.css')
 CHROME = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chat_rose_theme_chrome.css')
-# Окно раздела и его меню: меню рисуются в портал (вне окна) и в «Розе»
-# помечаются меткой на body (useThemeMenus в chatThemes.js).
-SCOPE = ':is(.wz-workspace[data-chat-theme="rose"], body[data-wz-chat-rose] > [role="menu"])'
+# Окно раздела и его меню: меню и панели выбора (CustomSelect) рисуются в портал (вне окна)
+# и в «Розе» помечаются меткой на body (useThemeMenus в chatThemes.js).
+SCOPE = (':is(.wz-workspace[data-chat-theme="rose"], body[data-wz-chat-rose] > [role="menu"], '
+         'body[data-wz-chat-rose] > [data-picker-panel])')
 
 # Поверхности: белая карточка и подложки 50…600. Тёмные 700…950 не трогаем.
 BG_NEUTRAL = {

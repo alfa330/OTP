@@ -85,10 +85,11 @@ function WallpaperSlider({ label, value, min, max, origin, format, onChange }) {
     );
 }
 
-/* Образец темы — маленькое окно: подложка, чужой пузырь слева, свой справа. */
+/* Образец темы — маленькое окно: подложка, чужой пузырь слева, свой справа. Три в ряд: при
+   четырёх подпись «Стандартная» не помещалась в колонку панели и обрезалась. */
 function ThemePicker({ themes, value, onChange }) {
     return (
-        <div role="radiogroup" aria-label="Тема" className="grid grid-cols-4 gap-x-2 gap-y-3">
+        <div role="radiogroup" aria-label="Тема" className="grid grid-cols-3 gap-x-2 gap-y-3">
             {themes.map((theme) => {
                 const active = theme.id === value;
                 return (

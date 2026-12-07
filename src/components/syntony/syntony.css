@@ -63,3 +63,15 @@ body.mobile-shell .main-content .syntony-bar h1 {
     font-size: 15px;
     line-height: 1.3;
 }
+
+/*
+ * Свой экран «Чатов Syntony» носит классы окна «Архивных чатов» (wz-workspace, wz-columns —
+ * по ним ложатся темы и обои «Кастомизации», 07.12.2026). Их раскладка на телефоне
+ * (wazzup/workspace.css: высота колонок от высоты экрана) — для того окна, а не для этого:
+ * здесь колонки занимают свою область раздела, как и без тем.
+ */
+body.mobile-shell .syntony-section .wz-columns {
+    flex: initial;
+    height: 100%;
+    min-height: 0;
+}

@@ -12,7 +12,12 @@ const { build } = require('esbuild');
 const cache = join(process.cwd(), 'node_modules/.cache/otp-tests');
 mkdirSync(cache, { recursive: true });
 const view = readFileSync('src/components/wazzup/WazzupChatsView.jsx', 'utf8');
-const bubbleSource = view.slice(view.indexOf('const MessageBubble ='), view.indexOf('// Own state keeps scrolling'));
+// Пузырь — от своего объявления до следующего компонента файла (SegButton): плашка даты,
+// что стояла между ними, переехала в ThreadScrollDate.jsx.
+const bubbleStart = view.indexOf('const MessageBubble =');
+const bubbleEnd = view.indexOf('const SegButton =', bubbleStart);
+assert.ok(bubbleStart >= 0 && bubbleEnd > bubbleStart, 'MessageBubble не найден в WazzupChatsView.jsx');
+const bubbleSource = view.slice(bubbleStart, bubbleEnd);
 const outfile = join(cache, 'wazzup-message-bubble.mjs');
 await build({ stdin: { contents: `
     import React from 'react';

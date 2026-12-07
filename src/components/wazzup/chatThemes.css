@@ -44,9 +44,9 @@ html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='night'] {
     background-color: #17191e;
     color-scheme: dark;
 }
-/* Меню раздела рисуются в портал (useNightMenus в chatThemes.js): сама
-   подложка меню — здесь, пункты — в chatThemeNight.css. */
-html:not([data-otp-theme='dark']) body[data-wz-chat-night] > [role='menu'] {
+/* Меню раздела и панели выбора (CustomSelect) рисуются в портал (useThemeMenus в
+   chatThemes.js): сама подложка — здесь, пункты — в chatThemeNight.css. */
+html:not([data-otp-theme='dark']) body[data-wz-chat-night] > :is([role='menu'], [data-picker-panel]) {
     background-color: rgba(30, 33, 39, 0.96) !important;
     --tw-ring-color: rgba(70, 78, 89, 0.8) !important;
     color-scheme: dark;

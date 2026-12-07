@@ -33,7 +33,8 @@ import ChatChannelsOfNumber from './ChatChannelsOfNumber';
 import { chatThemeStyle, useChatTheme, usePortalDark, useThemeMenus, wallpaperAllowed } from './chatThemes';
 import { useChatWallpaper } from './chatWallpaper';
 import ChatWallpaperLayer from './ChatWallpaperLayer';
-import { firstVisibleMessage, messageQuote, shouldShowMessageAuthor } from './threadPresentation';
+import { messageQuote, shouldShowMessageAuthor } from './threadPresentation';
+import ThreadScrollDate from './ThreadScrollDate';
 import { attachmentName, attachmentPreviewKind } from './chatAttachments';
 import { buildAttachmentGroup } from './chatAttachmentGroups';
 import { latestInboundTime } from './useWabaWindowExpired';
@@ -370,47 +371,6 @@ const MessageBubble = React.memo(function MessageBubble({ msg, quote, onReply, o
         </div>
     );
 });
-
-// Own state keeps scrolling from rerendering the message list or composer.
-function ThreadScrollDate({ box, chatKey }) {
-    const [date, setDate] = useState('');
-    const [visible, setVisible] = useState(false);
-    useEffect(() => {
-        const element = box.current;
-        if (!element) return undefined;
-        let nodes = null;
-        const observer = new MutationObserver(() => { nodes = null; });
-        observer.observe(element.firstElementChild || element, { childList: true });
-        let frame = null;
-        let hide = setTimeout(() => setVisible(false), 900);
-        const scrolled = () => {
-            clearTimeout(hide);
-            hide = setTimeout(() => setVisible(false), 900);
-            if (frame !== null) return;
-            frame = requestAnimationFrame(() => {
-                frame = null;
-                if (!nodes) nodes = [...element.querySelectorAll('[data-message-date]')];
-                const row = firstVisibleMessage(nodes, element.getBoundingClientRect().top + 8);
-                const value = row?.dataset.messageDate;
-                if (!value) return;
-                setDate(fmtDay(value));
-                setVisible(true);
-            });
-        };
-        element.addEventListener('scroll', scrolled, { passive: true });
-        return () => {
-            element.removeEventListener('scroll', scrolled);
-            observer.disconnect();
-            if (frame !== null) cancelAnimationFrame(frame);
-            clearTimeout(hide);
-        };
-    }, [box, chatKey]);
-    useEffect(() => { setVisible(false); setDate(''); }, [chatKey]);
-    return <div aria-hidden="true"
-        className={`pointer-events-none absolute inset-x-0 top-3 z-10 flex justify-center transition-opacity duration-200 motion-reduce:transition-none ${visible ? 'opacity-100' : 'opacity-0'}`}>
-        {date && <span className="wz-day-pill rounded-full bg-white/95 px-3 py-1 text-[12px] font-medium text-slate-600 shadow-sm ring-1 ring-slate-200/80 backdrop-blur-sm">{date}</span>}
-    </div>;
-}
 
 const SegButton = ({ active, onClick, icon: Icon, children }) => (
     <button onClick={onClick}

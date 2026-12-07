@@ -61,10 +61,13 @@ class ChatCherryThemeTests(unittest.TestCase):
         scope = builder().SCOPE.replace("'", '"')
         self.assertIn('.wz-workspace[data-chat-theme="cherry"]', scope)
         self.assertIn('body[data-wz-chat-cherry] > [role="menu"]', scope)
+        # Picker panels (CustomSelect) are portals like menus and carry the same body mark.
+        self.assertIn('body[data-wz-chat-cherry] > [data-picker-panel]', scope)
         allowed = (
             scope + ' ',
             'html:not([data-otp-theme="dark"]) .wz-workspace[data-chat-theme="cherry"]',
             'html:not([data-otp-theme="dark"]) body[data-wz-chat-cherry] > [role="menu"]',
+            'html:not([data-otp-theme="dark"]) body[data-wz-chat-cherry] > :is([role="menu"], [data-picker-panel])',
         )
         for selector in selectors(LAYER.read_text(encoding='utf-8')):
             self.assertTrue(selector.startswith(allowed), 'Unscoped Cherry rule: ' + selector)

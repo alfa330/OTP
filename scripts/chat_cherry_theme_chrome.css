@@ -36,15 +36,15 @@ html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='cherry'] .wz-co
     background-color: var(--wz-pill) !important;
     color: var(--wz-pill-ink) !important;
 }
-html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='cherry'] [data-testid='wazzup-pilot-composer'] button[type='submit'] {
+html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='cherry'] :is([data-testid='wazzup-pilot-composer'], [data-testid='syntony-reply-composer']) button[type='submit'] {
     background-color: #ac2c65 !important;
 }
-html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='cherry'] [data-testid='wazzup-pilot-composer'] button[type='submit']:hover {
+html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='cherry'] :is([data-testid='wazzup-pilot-composer'], [data-testid='syntony-reply-composer']) button[type='submit']:hover {
     background-color: #922551 !important;
 }
 
-/* Section menus are portals outside the workspace. */
-html:not([data-otp-theme='dark']) body[data-wz-chat-cherry] > [role='menu'] {
+/* Section menus and picker panels (CustomSelect) are portals outside the workspace. */
+html:not([data-otp-theme='dark']) body[data-wz-chat-cherry] > :is([role='menu'], [data-picker-panel]) {
     background-color: rgba(255, 248, 251, 0.97) !important;
     --tw-ring-color: rgba(239, 201, 220, 0.8) !important;
 }

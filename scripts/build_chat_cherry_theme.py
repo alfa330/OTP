@@ -19,8 +19,10 @@ import build_dark_theme as dark  # noqa: E402
 ROOT = dark.ROOT
 OUT = os.path.join(ROOT, 'src', 'components', 'wazzup', 'chatThemeCherry.css')
 CHROME = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'chat_cherry_theme_chrome.css')
+# Панели выбора (CustomSelect) рисуются в портал, как меню, — та же метка на body.
 SCOPE = ('html:not([data-otp-theme="dark"]) '
-         ':is(.wz-workspace[data-chat-theme="cherry"], body[data-wz-chat-cherry] > [role="menu"])')
+         ':is(.wz-workspace[data-chat-theme="cherry"], body[data-wz-chat-cherry] > [role="menu"], '
+         'body[data-wz-chat-cherry] > [data-picker-panel])')
 
 # Dark overlays keep their original fills. The workspace, selected row, and
 # message colors follow the approved palette; other steps support controls.

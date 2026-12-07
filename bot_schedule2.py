@@ -9053,9 +9053,23 @@ if ROLE_RUNS_BACKGROUND:
 # Свои — каждому, кому раздел открыт; у кого какие стоят — видят админы.
 from wazzup import appearance as wazzup_appearance  # noqa: E402
 
+
+def _syntony_inbox_appearance_user():
+    """Тема и обои окна чатов — и у своего экрана «Чатов Syntony» (IC-358, владелец 07.12.2026:
+    «можно ли добавить возможность ставить обои как и в чатах оп… перенести полностью»): тем,
+    кому этот экран открыт (пункт меню и пилот — как флаг syntony_inbox профиля), даже если
+    «Архивные чаты» им закрыты. Обои — личная картинка, не переписка: QR для них не нужен."""
+    user_id = getattr(g, 'user_id', None)
+    if user_id is None:
+        return None
+    sections_open, _window_open = _syntony_flags_for(user_id)
+    return user_id if sections_open and _syntony_inbox_enabled_for(user_id) else None
+
+
 app.register_blueprint(wazzup_appearance.build_appearance_blueprint(
     db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
     chat_access=_wazzup_chat_access,
+    extra_access=_syntony_inbox_appearance_user,
     is_admin=lambda user_id: _is_admin_role((db.get_user(id=user_id) or (None,) * 4)[3]),
     gcs={'client': get_gcs_client, 'bucket_name': lambda: (
         os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET_TASKS') or os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip()},

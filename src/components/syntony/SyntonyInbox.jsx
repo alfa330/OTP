@@ -6,12 +6,17 @@ import {
 } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import { APPLE_FONT, iosBtnPrimary, iosInput } from '../ui/ios';
-import ChatThread from '../c2d_eval/ChatThread';
+import ChatWallpaperLayer from '../wazzup/ChatWallpaperLayer';
+import SyntonyThread from './SyntonyThread';
 import {
     DEFAULT_TAB, NOTIFICATIONS_TAB, POLL_MS, SEARCH_DEBOUNCE_MS, TABS, absolutizeMessages, chatBanner,
     emptyText, initials, listQuery, listTime, ownerLabel, phoneText, readSeen, replyPhones, tabAlert,
     writeSeen,
 } from './inboxRules';
+// Вид окна — как у «Архивных чатов»: лента, темы и обои «Кастомизации» (SyntonyView.jsx).
+import '../wazzup/chatThread.css';
+import '../wazzup/chatThemes.css';
+import '../wazzup/chatWallpaper.css';
 
 /*
  * «Чаты Syntony» своим экраном iCORE (IC-358, решение владельца 04.12.2026: «свой экран + ответ
@@ -19,8 +24,15 @@ import {
  *
  * Слева — как у оператора в Syntony: поиск, «Все парки / Все операторы», восемь вкладок с
  * числами (семь Syntony и «Уведомления») и список. Справа — шапка чата, полоса «кто ведёт»,
- * переписка (общая лента портала ChatThread) и поле ответа с переводом на русский, на казахский
- * и перефразом — тот же ИИ, что в бывших «Чатах ОП».
+ * переписка и поле ответа с переводом на русский, на казахский и перефразом — тот же ИИ, что в
+ * бывших «Чатах ОП».
+ *
+ * ВИД ОКНА — КАК У «АРХИВНЫХ ЧАТОВ» (владелец 07.12.2026: «сделай чат в таком стиле… так же
+ * можно ли добавить возможность ставить обои как и в чатах оп… перенести полностью»): лента
+ * SyntonyThread — их разметка и классы, а окно носит их структурные классы (wz-columns,
+ * wz-contact-list, wz-contact-row, wz-chat-pane), по которым ложатся темы и обои. Тему и обои
+ * выбирает человек в «Кастомизации» в строке раздела (SyntonyView), настройка — та же, что в
+ * «Архивных чатах»: тема — в этом браузере, обои — на сервере (wazzup/appearance.py).
  *
  * ОТВЕТ — ОКНОМ SYNTONY. Ключ iCORE переписку только читает; «Ответить в Syntony» копирует
  * готовый текст и открывает поверх экрана окно Syntony этого чата (по номеру водителя): там
@@ -97,7 +109,7 @@ const ChatRow = memo(({ chat, selected, nowIso, myIds, onOpen }) => {
             type="button"
             onClick={() => onOpen(chat.id)}
             aria-current={selected || undefined}
-            className={`block w-full rounded-xl px-3 py-2.5 text-left transition ${
+            className={`wz-contact-row block w-full rounded-xl px-3 py-2.5 text-left transition ${
                 selected ? 'bg-blue-50 ring-1 ring-blue-200' : 'hover:bg-slate-50'}`}
         >
             <div className="flex items-baseline justify-between gap-2">
@@ -135,7 +147,7 @@ const NoticeRow = memo(({ item, selected, nowIso, onOpen }) => {
             type="button"
             onClick={() => onOpen(item.conversation_id, item.id)}
             aria-current={selected || undefined}
-            className={`block w-full rounded-xl px-3 py-2.5 text-left transition ${
+            className={`wz-contact-row block w-full rounded-xl px-3 py-2.5 text-left transition ${
                 selected ? 'bg-blue-50 ring-1 ring-blue-200' : 'hover:bg-slate-50'}`}
         >
             <div className="flex items-start gap-2.5">
@@ -250,146 +262,144 @@ const ReplyComposer = ({ chatId, apiBaseUrl, withAccessTokenHeader, onReply }) =
     };
 
     const empty = !text.trim();
+    // Вид — поля «Архивных чатов» (ChatPilotComposer.jsx): колонка той же ширины, что лента.
     return (
-        <form onSubmit={submit} className="shrink-0 border-t border-slate-200/70 bg-white px-3 py-2.5 sm:px-4">
-            <div className="flex items-end gap-2">
-                <textarea
-                    ref={textareaRef}
-                    value={text}
-                    rows={1}
-                    maxLength={4096}
-                    onChange={(event) => change(event.target.value)}
-                    onKeyDown={(event) => {
-                        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent?.isComposing
-                            && event.keyCode !== 229) submit(event);
-                    }}
-                    placeholder="Сообщение…"
-                    aria-label="Сообщение"
-                    className="block max-h-40 min-h-10 min-w-0 flex-1 resize-none rounded-xl bg-slate-100 px-3 py-2 text-[14.5px] leading-6 text-slate-900 outline-none ring-0 placeholder:text-slate-400 focus:bg-white focus:ring-2 focus:ring-blue-500/60"
-                />
-                <div className="flex shrink-0 items-center gap-0.5 pb-0.5">
-                    {ASSIST_ACTIONS.map(([action, label, short]) => (
-                        <button key={action} type="button" disabled={empty || Boolean(busy)} onClick={() => assist(action)}
-                            aria-label={label} title={label}
-                            className="relative flex h-9 w-9 items-start justify-center rounded-lg pt-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-blue-600 disabled:opacity-35">
-                            {busy === action ? <Loader2 size={16} className="animate-spin" /> : <Languages size={16} />}
-                            <span aria-hidden="true" className="absolute bottom-0.5 text-[8px] font-semibold leading-3">{short}</span>
+        <form onSubmit={submit} className="shrink-0 border-t border-slate-200/70 bg-white p-2.5 sm:px-4"
+            data-testid="syntony-reply-composer">
+            <div className="mx-auto w-full max-w-[1040px]">
+                <div className="flex flex-wrap items-end gap-1.5 sm:flex-nowrap">
+                    <textarea
+                        ref={textareaRef}
+                        value={text}
+                        rows={1}
+                        maxLength={4096}
+                        onChange={(event) => change(event.target.value)}
+                        onKeyDown={(event) => {
+                            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent?.isComposing
+                                && event.keyCode !== 229) submit(event);
+                        }}
+                        placeholder="Сообщение…"
+                        aria-label="Сообщение"
+                        className="wazzup-thin-scrollbar order-first block max-h-40 min-h-10 w-full min-w-0 resize-none rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[14.5px] leading-6 text-slate-900 outline-none placeholder:text-slate-400 focus:border-blue-400 focus:ring-2 focus:ring-blue-100 sm:order-none sm:flex-1"
+                    />
+                    <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                        {ASSIST_ACTIONS.map(([action, label, short]) => (
+                            <button key={action} type="button" disabled={empty || Boolean(busy)} onClick={() => assist(action)}
+                                aria-label={label} title={label}
+                                className="relative flex h-10 w-9 items-start justify-center rounded-lg pt-1.5 text-slate-500 hover:bg-slate-100 hover:text-blue-600 disabled:opacity-35">
+                                {busy === action ? <Loader2 size={17} className="animate-spin" /> : <Languages size={17} />}
+                                <span aria-hidden="true" className="absolute bottom-0.5 text-[8px] font-semibold leading-3">{short}</span>
+                            </button>
+                        ))}
+                        <button type="button" disabled={empty || Boolean(busy)} onClick={() => assist('rewrite')}
+                            aria-label="Перефразировать" title="Перефразировать: вежливо и грамотно"
+                            className="flex h-10 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-blue-600 disabled:opacity-35">
+                            {busy === 'rewrite' ? <Loader2 size={18} className="animate-spin" /> : <Sparkles size={18} />}
                         </button>
-                    ))}
-                    <button type="button" disabled={empty || Boolean(busy)} onClick={() => assist('rewrite')}
-                        aria-label="Перефразировать" title="Перефразировать: вежливо и грамотно"
-                        className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-blue-600 disabled:opacity-35">
-                        {busy === 'rewrite' ? <Loader2 size={17} className="animate-spin" /> : <Sparkles size={17} />}
-                    </button>
-                    {undo !== null && (
-                        <button type="button" onClick={() => { change(undo); setUndo(null); }}
-                            aria-label="Вернуть исходный текст" title="Вернуть исходный текст"
-                            className="flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100">
-                            <Undo2 size={16} />
+                        {undo !== null && (
+                            <button type="button" onClick={() => { change(undo); setUndo(null); }}
+                                aria-label="Вернуть исходный текст" title="Вернуть исходный текст"
+                                className="flex h-10 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100">
+                                <Undo2 size={17} />
+                            </button>
+                        )}
+                        <button type="submit" disabled={Boolean(busy)}
+                            title={empty ? 'Открыть этот чат в окне Syntony' : 'Скопировать текст и открыть чат в окне Syntony · Enter'}
+                            className="ml-1 inline-flex h-10 shrink-0 items-center justify-center gap-1.5 rounded-xl bg-blue-500 px-3 text-[12.5px] font-semibold text-white transition hover:bg-blue-600 active:scale-[0.98] disabled:opacity-50">
+                            <Send size={17} aria-hidden="true" />
+                            <span className="hidden lg:inline">Ответить в Syntony</span>
+                            <span className="lg:hidden">Ответить</span>
                         </button>
-                    )}
-                    <button type="submit" disabled={Boolean(busy)}
-                        title={empty ? 'Открыть этот чат в окне Syntony' : 'Скопировать текст и открыть чат в окне Syntony · Enter'}
-                        className="ml-1 inline-flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-[13px] font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.98] disabled:opacity-50">
-                        <Send size={15} aria-hidden="true" />
-                        <span className="hidden lg:inline">Ответить в Syntony</span>
-                        <span className="lg:hidden">Ответить</span>
-                    </button>
+                    </div>
                 </div>
+                {error && (
+                    <div role="alert" className="mt-2 flex items-start gap-1.5 text-[12px] text-amber-700">
+                        <AlertCircle size={14} className="mt-0.5 shrink-0" /> <span>{error}</span>
+                    </div>
+                )}
             </div>
-            {error && (
-                <div role="alert" className="mt-1.5 flex items-start gap-1.5 text-[12px] text-amber-700">
-                    <AlertCircle size={14} className="mt-0.5 shrink-0" /> <span>{error}</span>
-                </div>
-            )}
         </form>
     );
 };
 
+/* Открытый чат. Лежит на полотне .wz-chat-pane (его держит SyntonyInbox вместе с обоями):
+   шапка и полоса «кто ведёт» — стеклом поверх полотна, как шапка чата в «Архивных чатах». */
 const ChatPane = ({ chatId, thread, myIds, onBack, onReply, onCopyPhone, copied, apiBaseUrl, withAccessTokenHeader }) => {
     const card = thread.card;
     const banner = chatBanner(card, myIds);
     const [summaryOpen, setSummaryOpen] = useState(false);
     useEffect(() => { setSummaryOpen(false); }, [chatId]);
-    const snapshot = useMemo(() => (thread.messages ? { messages: thread.messages } : null), [thread.messages]);
     // «ИИ» у имени — пока чат ведёт ИИ; передал оператору — уже не ведёт.
     const aiLed = card && card.status === 'active' && card.kind !== 'user' && card.handoff?.state !== 'open';
 
     return (
-        <section className="flex h-full min-h-0 flex-col bg-white" aria-label="Переписка">
-            <header className="flex h-14 shrink-0 items-center gap-3 border-b border-slate-200/70 px-3 sm:px-4">
+        <section className="flex h-full min-h-0 flex-col" aria-label="Переписка">
+            <header className="relative z-20 flex shrink-0 items-center gap-2.5 border-b border-slate-200/70 bg-white/85 px-3 py-2.5 backdrop-blur-xl sm:px-4">
                 <button type="button" onClick={onBack} aria-label="К списку чатов"
-                    className="grid h-9 w-9 place-items-center rounded-full text-blue-600 transition hover:bg-slate-100 md:hidden">
+                    className="-ml-1 grid h-9 w-9 shrink-0 place-items-center rounded-full text-blue-600 transition hover:bg-slate-100 md:hidden">
                     <ArrowLeft size={18} />
                 </button>
-                <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-blue-100 text-[12.5px] font-semibold text-blue-700">
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-slate-200 text-[13px] font-medium text-slate-600">
                     {initials(card?.name)}
-                </span>
+                </div>
                 <div className="min-w-0 flex-1">
                     <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[15px] font-semibold text-slate-900">{card?.name || '…'}</span>
+                        <span className="truncate text-[14px] font-semibold text-slate-900">{card?.name || '…'}</span>
                         {aiLed && (
                             <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-600 ring-1 ring-indigo-100">
                                 <Sparkles size={10} aria-hidden="true" /> ИИ
                             </span>
                         )}
                     </div>
-                    <div className="flex min-w-0 items-center gap-1.5 text-[12px] text-slate-500">
-                        {card?.park && <span className="truncate">{card.park}</span>}
+                    <div className="flex min-w-0 items-center gap-1.5 text-[11px] text-slate-400">
                         {card?.phone && (
-                            <>
-                                {card.park && <span aria-hidden="true">·</span>}
-                                <button type="button" onClick={() => onCopyPhone(card.phone)} title="Скопировать номер"
-                                    className="inline-flex shrink-0 items-center gap-1 rounded-md tabular-nums text-slate-500 transition hover:text-blue-600">
-                                    {phoneText(card.phone)}
-                                    {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={11} />}
-                                </button>
-                            </>
+                            <button type="button" onClick={() => onCopyPhone(card.phone)} title="Скопировать номер"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md tabular-nums text-slate-400 transition hover:text-blue-600">
+                                {phoneText(card.phone)}
+                                {copied ? <Check size={11} className="text-emerald-500" /> : <Copy size={10} />}
+                            </button>
                         )}
+                        {card?.phone && card?.park && <span aria-hidden="true">·</span>}
+                        {card?.park && <span className="truncate">{card.park}</span>}
                     </div>
                 </div>
                 <button type="button" onClick={() => onReply('')} disabled={!card}
-                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full bg-slate-100 px-3 text-[12.5px] font-semibold text-slate-600 transition hover:bg-slate-200 active:scale-[0.97] disabled:opacity-50">
-                    <ExternalLink size={14} aria-hidden="true" />
+                    title="Открыть этот чат в окне Syntony: ответить, взять, завершить"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-[12px] font-semibold text-slate-600 transition hover:bg-slate-200 active:scale-[0.97] disabled:opacity-50">
+                    <ExternalLink size={12} aria-hidden="true" />
                     <span className="hidden sm:inline">Открыть в Syntony</span>
                 </button>
             </header>
             {banner && (
-                <div className={`shrink-0 border-b px-4 py-2 ${banner.tone === 'amber'
-                    ? 'border-amber-200/70 bg-amber-50/80' : 'border-slate-200/70 bg-slate-50/80'}`}>
-                    <div className="flex items-center justify-between gap-3">
+                <div className={`relative z-10 shrink-0 border-b px-4 py-2 backdrop-blur-xl ${banner.tone === 'amber'
+                    ? 'border-amber-200/70 bg-amber-50/90' : 'border-slate-200/70 bg-white/80'}`}>
+                    <div className="mx-auto flex w-full max-w-[1040px] items-center justify-between gap-3">
                         <span className={`min-w-0 text-[13px] ${banner.tone === 'amber' ? 'font-medium text-amber-800' : 'text-slate-600'}`}>
                             {banner.text}
                         </span>
                         {banner.action && (
                             <button type="button" onClick={() => onReply('')}
-                                className="inline-flex h-8 shrink-0 items-center rounded-full bg-blue-600 px-3.5 text-[12.5px] font-semibold text-white shadow-sm transition hover:bg-blue-700 active:scale-[0.97]">
+                                className="inline-flex h-8 shrink-0 items-center rounded-full bg-blue-500 px-3.5 text-[12.5px] font-semibold text-white shadow-sm transition hover:bg-blue-600 active:scale-[0.97]">
                                 Взять в работу
                             </button>
                         )}
                     </div>
                     {banner.summary && (
                         <button type="button" onClick={() => setSummaryOpen((open) => !open)} aria-expanded={summaryOpen}
-                            className={`mt-1 block w-full text-left text-[12.5px] leading-snug text-amber-900/80 ${summaryOpen ? '' : 'line-clamp-2'}`}
+                            className={`mx-auto mt-1 block w-full max-w-[1040px] text-left text-[12.5px] leading-snug text-amber-900/80 ${summaryOpen ? '' : 'line-clamp-2'}`}
                             title={summaryOpen ? 'Свернуть' : 'Показать целиком'}>
                             {banner.summary}
                         </button>
                     )}
                 </div>
             )}
-            <ChatThread
-                snapshot={snapshot}
-                loading={thread.loading && !thread.messages}
+            <SyntonyThread
+                chatKey={chatId}
+                messages={thread.messages}
+                loading={thread.loading}
                 error={thread.error}
-                initialScroll="end"
-                emptyText="В этом чате пока нет сообщений"
-                loadingText="Загрузка переписки…"
+                truncated={thread.truncated}
             />
-            {thread.truncated && (
-                <div className="shrink-0 bg-[#f2f2f7] pb-1 text-center text-[11.5px] text-slate-400">
-                    Показаны последние сообщения — вся переписка в окне Syntony
-                </div>
-            )}
             {card && (
                 <ReplyComposer key={chatId} chatId={chatId} apiBaseUrl={apiBaseUrl}
                     withAccessTokenHeader={withAccessTokenHeader} onReply={onReply} />
@@ -398,7 +408,10 @@ const ChatPane = ({ chatId, thread, myIds, onBack, onReply, onCopyPhone, copied,
     );
 };
 
-const SyntonyInbox = ({ apiBaseUrl, withAccessTokenHeader, showToast, active = true, userId = null, onMe, onOpenWindow }) => {
+const SyntonyInbox = ({
+    apiBaseUrl, withAccessTokenHeader, showToast, active = true, userId = null, onMe, onOpenWindow,
+    wallpaper = null, paneRef = null,
+}) => {
     const headersRef = useRef(withAccessTokenHeader);
     useEffect(() => { headersRef.current = withAccessTokenHeader; }, [withAccessTokenHeader]);
     const onMeRef = useRef(onMe);
@@ -593,9 +606,9 @@ const SyntonyInbox = ({ apiBaseUrl, withAccessTokenHeader, showToast, active = t
     }
 
     return (
-        <div className="flex h-full min-h-0 bg-white" style={{ fontFamily: APPLE_FONT }} data-testid="syntony-inbox">
+        <div className="wz-columns flex h-full min-h-0 bg-white" style={{ fontFamily: APPLE_FONT }} data-testid="syntony-inbox">
             {/* Слева — список. На узком экране он на весь экран, пока чат не открыт. */}
-            <aside className={`${selectedId ? 'hidden md:flex' : 'flex'} h-full min-h-0 w-full flex-col border-r border-slate-200/70 md:w-[340px] lg:w-[380px] 2xl:w-[420px]`}>
+            <aside className={`wz-contact-list ${selectedId ? 'hidden md:flex' : 'flex'} h-full min-h-0 w-full flex-col border-r border-slate-200/70 md:w-[340px] lg:w-[380px] 2xl:w-[420px]`}>
                 <div className="shrink-0 space-y-2.5 border-b border-slate-200/70 p-3">
                     <div className="relative">
                         <Search size={15} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
@@ -616,9 +629,9 @@ const SyntonyInbox = ({ apiBaseUrl, withAccessTokenHeader, showToast, active = t
                     </div>
                     <div className="grid grid-cols-2 gap-2">
                         <CustomSelect variant="ios" value={park} onChange={setPark} options={parkOptions}
-                            searchable={parkOptions.length > 8} ariaLabel="Таксопарк" textClassName="text-[13px]" />
+                            searchable={parkOptions.length > 8} ariaLabel="Таксопарк" textClassName="text-[13px] text-slate-700" />
                         <CustomSelect variant="ios" value={operator} onChange={setOperator} options={operatorOptions}
-                            searchable={operatorOptions.length > 8} ariaLabel="Сотрудник" textClassName="text-[13px]" />
+                            searchable={operatorOptions.length > 8} ariaLabel="Сотрудник" textClassName="text-[13px] text-slate-700" />
                     </div>
                     <TabGrid tab={tab} counts={data?.counts} onTab={setTab} />
                 </div>
@@ -659,8 +672,11 @@ const SyntonyInbox = ({ apiBaseUrl, withAccessTokenHeader, showToast, active = t
                     )}
                 </div>
             </aside>
-            {/* Справа — открытый чат. */}
-            <div className={`${selectedId ? 'flex' : 'hidden md:flex'} h-full min-h-0 min-w-0 flex-1 flex-col`}>
+            {/* Справа — открытый чат на полотне окна. isolate — слой обоев ложится под всё
+                содержимое полотна (ChatWallpaperLayer.jsx), как в «Архивных чатах». */}
+            <div ref={paneRef}
+                className={`wz-chat-pane relative isolate ${selectedId ? 'flex' : 'hidden md:flex'} h-full min-h-0 min-w-0 flex-1 flex-col bg-[#f2f2f7]`}>
+                {wallpaper?.url && <ChatWallpaperLayer url={wallpaper.url} settings={wallpaper.settings} className="-z-10" />}
                 {selectedId ? (
                     <ChatPane
                         chatId={selectedId}
@@ -674,14 +690,15 @@ const SyntonyInbox = ({ apiBaseUrl, withAccessTokenHeader, showToast, active = t
                         withAccessTokenHeader={withAccessTokenHeader}
                     />
                 ) : (
-                    <div className="flex h-full flex-col items-center justify-center gap-2 bg-[#f2f2f7] px-6 text-center">
-                        <span className="grid h-12 w-12 place-items-center rounded-2xl bg-white text-slate-400 ring-1 ring-slate-200/70">
-                            <MessagesSquare size={22} aria-hidden="true" />
-                        </span>
-                        <p className="text-[14px] font-medium text-slate-600">Выберите чат слева</p>
-                        <p className="max-w-xs text-[12.5px] leading-relaxed text-slate-400">
-                            Ответить, взять или завершить чат можно в окне Syntony — кнопкой в чате.
-                        </p>
+                    <div className="flex flex-1 items-center justify-center px-6">
+                        {/* wz-wall-card — подложка-стекло, когда стоят обои (chatWallpaper.css). */}
+                        <div className="wz-wall-card flex max-w-xs flex-col items-center gap-2 text-center text-slate-400">
+                            <MessagesSquare size={32} strokeWidth={1.5} aria-hidden="true" />
+                            <span className="text-sm">Выберите чат слева</span>
+                            <span className="text-[12.5px] leading-relaxed">
+                                Ответить, взять или завершить чат можно в окне Syntony — кнопкой в чате.
+                            </span>
+                        </div>
                     </div>
                 )}
             </div>

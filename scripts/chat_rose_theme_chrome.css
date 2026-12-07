@@ -16,9 +16,9 @@ html:not([data-otp-theme='dark']) .wz-workspace[data-chat-theme='rose'] .wz-colu
     background: url('./chatThemeRose.svg') 0 0 / 320px 320px repeat, var(--wz-wall) !important;
 }
 
-/* Меню раздела рисуются в портал (useThemeMenus в chatThemes.js): подложка
- * меню — здесь, пункты — утилитами ниже. */
-html:not([data-otp-theme='dark']) body[data-wz-chat-rose] > [role='menu'] {
+/* Меню раздела и панели выбора (CustomSelect) рисуются в портал (useThemeMenus в
+ * chatThemes.js): подложка — здесь, пункты — утилитами ниже. */
+html:not([data-otp-theme='dark']) body[data-wz-chat-rose] > :is([role='menu'], [data-picker-panel]) {
     background-color: rgba(255, 247, 250, 0.97) !important;
     --tw-ring-color: rgba(209, 160, 181, 0.55) !important;
 }

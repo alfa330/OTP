@@ -6,7 +6,9 @@
 так админ может посмотреть, у кого какие стоят.
 
 Кто что может:
-  * свои обои — каждый, кому раздел открыт (любой режим _wazzup_chat_access);
+  * свои обои — каждый, кому раздел открыт (любой режим _wazzup_chat_access), и тот, кому
+    открыт свой экран «Чатов Syntony» (extra_access): там те же темы и обои, настройка у
+    человека одна на оба окна (владелец 07.12.2026: «кастомизацию… перенести полностью»);
   * учёткам STANDARD_ONLY обоев нет: загрузка закрыта, сохранённые не отдаются;
   * чужие обои и их список — только админам (роль admin и выше).
 
@@ -178,17 +180,23 @@ def _drop(gcs, bucket, paths):
                 logging.warning('Chat wallpaper cleanup failed error_type=%s', type(error).__name__)
 
 
-def build_appearance_blueprint(*, db, require_api_key, preflight, chat_access, is_admin, gcs=None):
+def build_appearance_blueprint(*, db, require_api_key, preflight, chat_access, is_admin, gcs=None,
+                               extra_access=None):
     """chat_access() -> режим «Чатов ОП» человека запроса (_wazzup_chat_access
-    монолита); is_admin(user_id) -> роль admin и выше."""
+    монолита); is_admin(user_id) -> роль admin и выше; extra_access() -> id человека
+    запроса, если ему открыто другое окно чатов с той же кастомизацией (свой экран
+    «Чатов Syntony»), иначе None. Спрашивается, только когда «Чаты ОП» закрыты."""
     bp = Blueprint('wazzup_appearance', __name__, url_prefix='/api/wazzup/appearance')
 
     def person():
         state = chat_access() or {}
         user_id = state.get('user_id')
-        if user_id is None or state.get('mode') is None:
-            return None, _json(403, error='Раздел «Чаты ОП» вам не открыт')
-        return int(user_id), None
+        if user_id is not None and state.get('mode') is not None:
+            return int(user_id), None
+        other = extra_access() if extra_access else None
+        if other is not None:
+            return int(other), None
+        return None, _json(403, error='Окна чатов вам не открыты')
 
     def state_of(user_id):
         if user_id in STANDARD_ONLY:
