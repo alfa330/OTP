@@ -50,6 +50,9 @@ class FakeDb(object):
         self.outbound_keys = set()
         self.open_cursors = 0
         self.max_open = 0
+        # Когда робот впервые увидел чат кабинета (queries.tracked_since); None —
+        # кабинет ещё не вели.
+        self.tracked_since = None
 
     @contextmanager
     def _get_cursor(self):
@@ -94,6 +97,9 @@ class FakeQueries(object):
     # -- состояние чата ------------------------------------------------
     def get_thread(self, cursor, cabinet_code, thread_id):
         return self.db.threads.get((cabinet_code, str(thread_id)))
+
+    def tracked_since(self, cursor, cabinet_code):
+        return self.db.tracked_since
 
     def upsert_thread(self, cursor, cabinet_code, thread_id, **fields):
         key = (cabinet_code, str(thread_id))
@@ -517,6 +523,8 @@ class SwitchedOffTests(unittest.TestCase):
                 return [], None, None
 
         class _Queries(object):
+            now_almaty = staticmethod(FakeQueries.now_almaty)
+
             def __getattr__(self, name):
                 return lambda *args, **kwargs: None
 
@@ -568,6 +576,68 @@ class SwitchedOffTests(unittest.TestCase):
             result = service.poll_cabinet(db, self.cab)
         self.assertEqual((0, 1), (result.errors, result.received))
         self.assertEqual([(True, True)], polled)
+
+    def poll_after_downtime(self, tracked_since):
+        """Опрос кабинета, в котором, пока робот стоял, появился чат с откликом.
+
+        Чат трёхчасовой и уже прочитан человеком (непрочитанного нет), горизонт —
+        15 минут, как на проде.
+        """
+        db = self.db
+        db.tracked_since = tracked_since
+        stamp = (FakeQueries.now_almaty() - timedelta(hours=3)
+                 - timedelta(hours=5)).strftime('%Y-%m-%d %H:%M:%S')   # OLX отдаёт UTC
+        thread = {'id': '77', 'unread_count': 0, 'total_count': 1, 'created_at': stamp}
+        form = {'id': '77', 'type': 'received', 'created_at': stamp,
+                'text': 'Мне интересна эта вакансия, поэтому я отправляю отклик. '
+                        'Телефон 87757025144'}
+        outcomes = []
+
+        class _Olx(object):
+            def __init__(self, token_provider=None):
+                pass
+
+            def threads(self, offset=0, limit=50):
+                return ([thread] if offset == 0 else []), None, None
+
+            def messages(self, thread_id, limit=30):
+                return [form], None, None
+
+            def mark_read(self, thread_id):
+                pass
+
+        extra = {
+            'start_poll_run': lambda cursor, code: 1,
+            'finish_poll_run': lambda cursor, run_id, **kw: None,
+            'set_account_state': lambda cursor, code, state, error=None: None,
+            'threads_state': lambda cursor, code, ids: [],
+            'mark_polled': lambda cursor, code, saw_message=False, made_lead=False: None,
+        }
+
+        def _published(db_, cabinet, thread_, state, message_, outcome, **kwargs):
+            outcomes.append(outcome)
+            return 1
+
+        with mock.patch.object(service, 'HORIZON', timedelta(minutes=15)), \
+                mock.patch.multiple(self.queries, create=True, **extra), \
+                mock.patch.object(service, 'ensure_access_token', return_value=('t', None)), \
+                mock.patch.object(service, 'OlxClient', _Olx), \
+                mock.patch.object(service.partner_events, 'message_received', _published):
+            result = service.poll_cabinet(db, self.cab)
+        return result, outcomes
+
+    def test_poll_catches_up_a_form_that_came_while_the_robot_was_down(self):
+        """25.11.2026: робот стоял три часа — отклик доходит до журнала и до Syntony."""
+        result, outcomes = self.poll_after_downtime(datetime(2026, 8, 1, 9, 0))
+        self.assertEqual((0, 1), (result.errors, result.received))
+        self.assertEqual(['received'], outcomes, 'событие партнёру — по отклику')
+        self.assertEqual(['received'], [row['result'] for row in self.db.journal])
+
+    def test_first_poll_of_a_cabinet_does_not_raise_its_history(self):
+        """Кабинет ещё не вели — трёхчасовой чат остаётся историей, как и было."""
+        result, outcomes = self.poll_after_downtime(None)
+        self.assertEqual((0, 0, []), (result.errors, result.received, outcomes))
+        self.assertEqual([], self.db.journal)
 
 
 class JournalWriteTests(unittest.TestCase):
@@ -839,6 +909,96 @@ class CandidateTests(unittest.TestCase):
         self.assertEqual([], self.pick([{
             'id': '99', 'unread_count': 0, 'total_count': 1,
             'created_at': created.strftime('%Y-%m-%d %H:%M:%S')}]))
+
+    def test_new_thread_read_by_a_human_during_downtime_is_caught_up(self):
+        """Робот стоял, человек успел открыть новый чат — непрочитанного уже нет."""
+        self.states = []
+        created = (FakeQueries.now_almaty() - timedelta(hours=3)
+                   - timedelta(hours=5))          # OLX отдаёт UTC
+        thread = {'id': '99', 'unread_count': 0, 'total_count': 1,
+                  'created_at': created.strftime('%Y-%m-%d %H:%M:%S')}
+        self.assertEqual([], self.pick([thread]), 'без окна догона чат потерян')
+        edge = service.new_thread_edge(datetime(2026, 8, 1, 9, 0),
+                                       now=FakeQueries.now_almaty())
+        picked = service._candidates(self.db, self.cab, [thread], new_edge=edge)
+        self.assertEqual(['99'], [str(t['id']) for t in picked])
+
+
+class CatchUpTests(unittest.TestCase):
+    """Робот стоял — новые чаты за время простоя он обязан догнать.
+
+    Прод, 25.11.2026: горизонт 15 минут (OLX_MESSAGE_HORIZON_HOURS=0.25 — так его
+    оставили после первого запуска), прод переезжал в Yandex Cloud, робот стоял с
+    09:40 до 13:11. Три новых чата с откликом и телефоном (10:28, 10:30, 11:21) он
+    увидел уже «старыми»: закладка встала на отклик, в журнал и в Syntony он не
+    попал, а в OLX чат так и висел непрочитанным.
+    """
+
+    NOW = datetime(2026, 11, 25, 13, 11, 37)
+    TRACKED = datetime(2026, 9, 2, 12, 0)
+
+    def setUp(self):
+        for name, value in (('HORIZON', timedelta(minutes=15)),
+                            ('CATCH_UP', timedelta(days=3))):
+            patcher = mock.patch.object(service, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def form(mid, utc):
+        return {'id': mid, 'type': 'received', 'text': 'отклик', 'created_at': utc}
+
+    def test_first_run_of_a_cabinet_is_still_limited_by_the_horizon(self):
+        self.assertEqual(self.NOW - timedelta(minutes=15),
+                         service.new_thread_edge(None, now=self.NOW))
+
+    def test_cabinet_tracked_for_months_catches_up_the_whole_window(self):
+        self.assertEqual(self.NOW - timedelta(days=3),
+                         service.new_thread_edge(self.TRACKED, now=self.NOW))
+
+    def test_young_cabinet_does_not_dig_into_its_history(self):
+        """Кабинет ведут сутки: окно — не раньше его первого опроса минус горизонт."""
+        since = self.NOW - timedelta(hours=20)
+        self.assertEqual(since - timedelta(minutes=15),
+                         service.new_thread_edge(since, now=self.NOW))
+
+    def test_wide_horizon_is_not_narrowed_by_the_window(self):
+        with mock.patch.object(service, 'HORIZON', timedelta(days=5)):
+            self.assertEqual(self.NOW - timedelta(days=5),
+                             service.new_thread_edge(self.TRACKED, now=self.NOW))
+
+    def test_window_is_configurable(self):
+        source = (ROOT / 'olx_amo' / 'service.py').read_text(encoding='utf-8')
+        self.assertIn("os.getenv('OLX_CATCH_UP_DAYS')", source)
+
+    def test_form_older_than_the_horizon_passes_after_downtime(self):
+        """Ровно случай 25.11: отклик в 10:28, робот увидел чат в 13:11."""
+        form = self.form('6558104155', '2026-11-25 05:28:06')   # 10:28:06 по Алматы
+        self.assertEqual([], service._after_bookmark([form], None, now=self.NOW),
+                         'так было: старше 15 минут — «история»')
+        edge = service.new_thread_edge(self.TRACKED, now=self.NOW)
+        fresh = service._after_bookmark([form], None, now=self.NOW, new_edge=edge)
+        self.assertEqual(['6558104155'], [m['id'] for m in fresh])
+
+    def test_bookmarks_still_win_over_the_window(self):
+        """Разобранное не переразбирается: закладка по id и по времени главнее окна."""
+        messages = [self.form('1', '2026-11-25 05:28:06'),
+                    self.form('2', '2026-11-25 05:29:06')]
+        edge = self.NOW - timedelta(days=3)
+        by_id = service._after_bookmark(messages, '1', now=self.NOW, new_edge=edge)
+        self.assertEqual(['2'], [m['id'] for m in by_id])
+        by_time = service._after_bookmark(
+            messages, 'закладки-нет-в-выдаче', now=self.NOW, new_edge=edge,
+            seen_until=datetime(2026, 11, 25, 10, 29, 6))
+        self.assertEqual([], by_time)
+
+    def test_poll_asks_when_the_cabinet_is_tracked_from(self):
+        """Проводка: опрос берёт край из базы, а не только из горизонта."""
+        source = (ROOT / 'olx_amo' / 'service.py').read_text(encoding='utf-8')
+        body = source[source.index('def poll_cabinet'):source.index('def _poll_thread')]
+        self.assertIn('queries.tracked_since(cursor, cabinet.code)', body)
+        self.assertIn('_candidates(db, cabinet, threads, new_edge=edge)', body)
+        self.assertIn('_poll_thread(db, writers, cabinet, thread, result, new_edge=edge)', body)
 
 
 class ThreadSafetyTests(unittest.TestCase):
