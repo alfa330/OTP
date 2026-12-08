@@ -219,6 +219,42 @@ def new_staff(cursor, department_codes, limit):
             for row in cursor.fetchall()]
 
 
+def new_marketing_staff(cursor, scan=500):
+    """Кандидаты «Маркетинга» в список: работающие сотрудники отдела 'marketing' и глава
+    отдела, которых нет в списке и кого из него ни разу не убирали — как в new_staff.
+
+    Окно им выдаёт не отдел целиком, а должность (таблица владельца 08.12.2026:
+    глава, таргетолог, контекстолог), поэтому строки несут то, по чему её узнаёт
+    common/marketing_access.position_of, а отбор делает сторож (autogrant).
+    [{'id', 'name', 'card_email', 'role', 'department_code', 'job_title', 'status',
+      'headed_codes'}] по возрастанию id. Предел scan — страховка, а не порция: отбор по
+    должности идёт после выборки, и порция сторожа (BATCH) отсчитывается уже от отобранных —
+    иначе SMM и видеограф, которым окно не положено, занимали бы её каждый прогон.
+    """
+    cursor.execute("""
+        SELECT u.id, u.name, COALESCE(u.email, ''), u.role, lower(d.code), u.job_title, u.status,
+               COALESCE((SELECT array_agg(lower(hd.code)) FROM departments hd
+                          WHERE hd.head_user_id = u.id AND COALESCE(hd.is_active, TRUE)
+                            AND hd.code IS NOT NULL), '{{}}')
+          FROM users u
+          LEFT JOIN departments d ON d.id = u.department_id
+         WHERE (lower(d.code) = %s
+                OR EXISTS (SELECT 1 FROM departments md
+                            WHERE md.head_user_id = u.id AND lower(md.code) = %s
+                              AND COALESCE(md.is_active, TRUE)))
+           AND {working}
+           AND NOT EXISTS (SELECT 1 FROM syntony_window_access a WHERE a.user_id = u.id)
+           AND NOT EXISTS (SELECT 1 FROM syntony_window_access_log l
+                            WHERE l.user_id = u.id AND l.action = 'revoke')
+         ORDER BY u.id
+         LIMIT %s
+    """.format(working=_WORKING), ('marketing', 'marketing', int(scan)))
+    return [{'id': int(row[0]), 'name': row[1] or '', 'card_email': rules.clean_email(row[2]),
+             'role': row[3], 'department_code': row[4], 'job_title': row[5], 'status': row[6],
+             'headed_codes': list(row[7] or [])}
+            for row in cursor.fetchall()]
+
+
 def rows_awaiting_card_email(cursor, limit):
     """Строки списка без почты, чей работающий сотрудник уже записан в карточке с почтой.
 

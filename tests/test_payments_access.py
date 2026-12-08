@@ -466,8 +466,9 @@ class FrontendWiringTests(unittest.TestCase):
         self.assertIn("if (view !== 'payments') setPaymentsFocusRequest(null);", self.app)
 
     def test_my_assets_block_is_in_both_profiles(self):
-        """П. 12: имущество, переданное сотруднику, видно в его профиле — в обоих видах «Профиля»."""
-        self.assertEqual(self.app.count('<MyAssetsCard'), 2)
+        """П. 12: имущество, переданное сотруднику, видно в его профиле — в обоих видах «Профиля».
+        Третье место — «Профиль» главы «Маркетинга» (таблица владельца 08.12.2026): прежний вид."""
+        self.assertEqual(self.app.count('<MyAssetsCard'), 3)
         profile = (ROOT / 'src' / 'components' / 'profile' / 'ProfileView.jsx').read_text(encoding='utf-8')
         self.assertIn('{failed ? null : myAssets}', profile)
         card = (ROOT / 'src' / 'components' / 'profile' / 'MyAssetsCard.jsx').read_text(encoding='utf-8')

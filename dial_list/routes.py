@@ -299,6 +299,9 @@ from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATIO
 
 log = logging.getLogger(__name__)
 
+# «Обзвон СЗоК» на просмотр (activation_viewer): запись отбивается до ручки.
+ACTIVATION_VIEW_ONLY_DENIED = "Раздел «Обзвон СЗоК» открыт вам только на просмотр"
+
 LEADS_MAX_FILE_SIZE_MB = 10
 # Самый большой файл шаблона WhatsApp (видео и PDF) — дальше загрузку не читаем.
 WA_MEDIA_MAX_BYTES = max(m["max_bytes"] for m in WA_MEDIA.values())
@@ -320,7 +323,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                               is_super_admin_role=None, is_supervisor_role=None,
                               department_code_of=None, service=None, tez_leads_mirror=None,
                               is_global_admin=None, excel_text_warning=None, informer_service=None,
-                              qr_locked=None, qr_granted=None, call_journal_client=None):
+                              qr_locked=None, qr_granted=None, call_journal_client=None,
+                              activation_viewer=None):
     """resolve_requester() -> (requester_id, requester_row, error|None);
     is_admin_role(role) -> bool; headed_department_ids(requester_id) -> iterable[int];
     is_global_admin(requester_id, role) -> bool — администратор всей компании, а не глава отдела
@@ -345,7 +349,9 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     телефону удалённого КЦ звонки прямые, False — нет, но роль QR показывает (телефону кнопка QR), None — роль без
     QR (_qr_extra, владелец 24.11.2026); не передан — у удалённого КЦ все звонки через АТС, кнопки нет;
     call_journal_client() -> клиент Binotel компании Тез (тот же, что у зеркала звонков tez_lead_calls) — записи
-    разговоров журнала звонков (#469, п. 2); не передан — записи нет (503)."""
+    разговоров журнала звонков (#469, п. 2); не передан — записи нет (503);
+    activation_viewer(user_id) -> bool — «Обзвон СЗоК» (профиль activation) открыт человеку только на просмотр
+    (глава «Маркетинга» по должности, владелец 08.12.2026): отделы активации и одно чтение; не передан — никому."""
     bp = Blueprint('dial_list', __name__)
     svc = service or DialListService(db)
     bp.service = svc  # для тестов и для /api/operator/sip_settings
@@ -441,12 +447,19 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     def _view_only_scope(requester_id):
         """Временный просмотр раздела (DIAL_LIST_VIEW_ONLY_USER_IDS, владелец 21.11.2026): все отделы «Удаленного
         КЦ», как у админа, но только чтение — запись (не GET) отбивается здесь, до ручки. Отделы автообзвона Тез в
-        зону не входят: это другой раздел сайта. Не из списка — [] (раздел не его)."""
-        if not view_only_user(requester_id):
-            return []
-        if request.method not in ('GET', 'HEAD'):
-            raise DialListError(VIEW_ONLY_DENIED, 403)
-        return [d["department_id"] for d in svc.list_departments(None, profile=PROFILE_REMOTE_CC)]
+        зону не входят: это другой раздел сайта. Не из списка — [] (раздел не его).
+
+        «Обзвон СЗоК» на просмотр (activation_viewer, глава «Маркетинга» по должности, 08.12.2026) — так же, но
+        зона — отделы активации: остальные разделы движка ему не открыты."""
+        if view_only_user(requester_id):
+            if request.method not in ('GET', 'HEAD'):
+                raise DialListError(VIEW_ONLY_DENIED, 403)
+            return [d["department_id"] for d in svc.list_departments(None, profile=PROFILE_REMOTE_CC)]
+        if activation_viewer is not None and activation_viewer(requester_id):
+            if request.method not in ('GET', 'HEAD'):
+                raise DialListError(ACTIVATION_VIEW_ONLY_DENIED, 403)
+            return [d["department_id"] for d in svc.list_departments(None, profile=PROFILE_ACTIVATION)]
+        return []
 
     def _global_admin():
         """Администратор всей компании (is_global_admin). Глава отдела с ролью «админ» им не

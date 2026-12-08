@@ -21,6 +21,9 @@
     глобальный админ            весь раздел, все четыре направления
     глава отдела продаж         весь раздел, все четыре направления
     супервайзер ОП              только направления своих групп
+    «Маркетинг» по должности    все четыре направления, ТОЛЬКО ПРОСМОТР и выгрузка:
+                                глава, таргетолог, контекстолог (таблица владельца
+                                08.12.2026, common/marketing_access.py)
     оператор, стажёр, тренер    нет
 
 Почему оператору нет. В `op_funnel_leads` лежат `full_name` и `phone` водителей
@@ -88,6 +91,8 @@ QR на экране человек не различит.
 почему право на норму и право на пересчёт стоит держать в одних руках, а не
 раздавать по отдельности.
 """
+
+from common import marketing_access
 
 from .schema import DIRECTION_CODES
 
@@ -176,9 +181,8 @@ def heads_sales(ctx):
         ctx.get('headed_department_codes'))
 
 
-def can_open_section(ctx):
-    """Пускать ли в раздел. Проверяется на КАЖДОМ роуте, а не только в меню:
-    спрятанный пункт доступом не является, раздел открывается прямым адресом."""
+def _opens_by_role(ctx):
+    """Раздел открыт по роли и отделу — со всеми правами этой роли."""
     if is_global_admin(ctx):
         return True
     if not belongs_to_sales(ctx):
@@ -186,6 +190,23 @@ def can_open_section(ctx):
     if is_department_head(ctx):
         return True
     return normalize_role(ctx.get('role')) in _SECTION_ROLES
+
+
+def is_marketing_viewer(ctx):
+    """Зритель из «Маркетинга»: раздел ему выдан должностью (глава, таргетолог,
+    контекстолог), а не ролью. Видит все четыре направления, но ничего не меняет:
+    ни выкачки из amoCRM, ни сопоставления людей, ни норм, ни ручной выгрузки —
+    ответ владельца 08.12.2026 «только просмотр». Выгрузка xlsx — это чтение того же
+    экрана (can_export), её зритель делает."""
+    if _opens_by_role(ctx):
+        return False
+    return marketing_access.allows(ctx.get('marketing_position'), 'op_funnel')
+
+
+def can_open_section(ctx):
+    """Пускать ли в раздел. Проверяется на КАЖДОМ роуте, а не только в меню:
+    спрятанный пункт доступом не является, раздел открывается прямым адресом."""
+    return _opens_by_role(ctx) or is_marketing_viewer(ctx)
 
 
 def visible_directions(ctx):
@@ -211,7 +232,7 @@ def visible_directions(ctx):
     """
     if not can_open_section(ctx):
         return ()
-    if is_global_admin(ctx) or heads_sales(ctx):
+    if is_global_admin(ctx) or heads_sales(ctx) or is_marketing_viewer(ctx):
         return DIRECTION_CODES
     mine = {str(group_id).strip() for group_id in (ctx.get('supervisor_group_ids') or [])
             if group_id is not None}
@@ -247,8 +268,10 @@ def can_sync(ctx):
 
     Границу «чьи сутки перечитывать» держит `can_see_direction` в роуте:
     направление у ручки обязательное, и СВ не запустит пересчёт чужого таба.
+
+    Зритель из «Маркетинга» выкачку не запускает: у него только просмотр.
     """
-    return can_open_section(ctx)
+    return can_open_section(ctx) and not is_marketing_viewer(ctx)
 
 
 def can_export(ctx):
@@ -275,8 +298,10 @@ def can_map_operators(ctx):
     «Только своих» проверить в этой функции нечем — строки на входе нет. Границу
     держит роут: у строки карты есть `hint_direction`, и он проходит через
     `can_see_direction`.
+
+    Зрителю из «Маркетинга» — нет: сопоставление меняет цифры направлений.
     """
-    return can_open_section(ctx)
+    return can_open_section(ctx) and not is_marketing_viewer(ctx)
 
 
 def can_edit_targets(ctx):
@@ -305,7 +330,7 @@ def can_import_manual(ctx):
     некуда, и ошибка «направление не ваше» на 30-м мегабайте multipart — плохой
     способ это сообщить.
     """
-    if not can_open_section(ctx):
+    if not can_open_section(ctx) or is_marketing_viewer(ctx):
         return False
     if is_global_admin(ctx) or heads_sales(ctx):
         return True
@@ -330,4 +355,5 @@ def capabilities(ctx):
         'is_global_admin': is_global_admin(ctx),
         'is_department_head': is_department_head(ctx),
         'is_supervisor': is_supervisor(ctx),
+        'read_only': is_marketing_viewer(ctx),
     }

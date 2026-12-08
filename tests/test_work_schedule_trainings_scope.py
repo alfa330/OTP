@@ -24,6 +24,7 @@ from contextlib import contextmanager
 from datetime import date as dt_date, datetime
 from types import SimpleNamespace
 
+from common import marketing_access
 from tests import source_cache
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -145,6 +146,9 @@ def _load(portal, requester_id, args):
         '_headed_department_ids': lambda user_id: frozenset(headed(user_id)),
         # Временный просмотр «Графиков работы» — свой тест (test_work_schedule_view_only.py).
         '_is_work_schedule_view_only': lambda user_id: False,
+        # Сетка своего отдела рядовому «Маркетинга» — свой тест (test_work_schedule_view_only.py).
+        '_marketing_grant': lambda *_a, **_k: False,
+        'marketing_access': marketing_access,
         '_department_scope_id_for_requester': lambda user_id: (
             next(iter(headed(user_id)), None) or portal.department_of(user_id)),
         '_trainer_work_schedule_member_ids': lambda: set(portal.TRAINER_PLANNER),

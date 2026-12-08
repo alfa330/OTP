@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
     headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole,
 } from '../src/utils/roles.js';
+import { marketingGrantAllows } from '../src/utils/marketingAccess.js';
 
 /**
  * Кому виден пункт «Касания» (canAccessTouchesSectionForUser в src/App.jsx).
@@ -51,10 +52,10 @@ const NAMES = [
 ];
 
 const canAccessTouchesSectionForUser = new Function('deps', `
-    const { headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole } = deps;
+    const { headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole, marketingGrantAllows } = deps;
     ${NAMES.map(declarationOf).join('\n')}
     return canAccessTouchesSectionForUser;
-`)({ headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole });
+`)({ headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole, marketingGrantAllows });
 
 const OP = 367;
 const MARKETING = 1041;
@@ -87,6 +88,21 @@ const PEOPLE = [
     ['оператор ОП', { id: 8, role: 'operator', department_id: OP, department_code: 'op' }, false],
     ['тренер ОП', { id: 9, role: 'trainer', department_code: 'op' }, false],
     ['нет сессии', null, false],
+    // «Маркетинг» по должности (таблица владельца 08.12.2026): глава, таргетолог и
+    // контекстолог — по списку разделов, который сервер кладёт в профиль.
+    ['глава «Маркетинга» по должности', {
+        id: 999, role: 'admin', department_id: MARKETING, department_code: 'marketing',
+        headed_department_id: MARKETING, headed_department_codes: ['marketing'],
+        marketing_grants: ['touches', 'op_funnel', 'profile'],
+    }, true],
+    ['таргетолог по должности', {
+        id: 998, role: 'marketing_manager', department_id: MARKETING, department_code: 'marketing',
+        marketing_grants: ['touches', 'op_funnel'],
+    }, true],
+    ['SMM — разделов из списка нет', {
+        id: 997, role: 'marketing_manager', department_id: MARKETING, department_code: 'marketing',
+        marketing_grants: ['group_late_bot', 'work_schedules'],
+    }, false],
 ];
 
 test('пункт «Касания»: поимённые сверх ролей, остальной периметр прежний', () => {

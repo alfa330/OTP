@@ -69,8 +69,13 @@ def build_group_late_blueprint(
     bot,
     group_late_pool,
     require_api_key,
+    _marks_people=None,
 ):
-    """Собирает Blueprint раздела; все зависимости от bot_schedule2 — аргументами."""
+    """Собирает Blueprint раздела; все зависимости от bot_schedule2 — аргументами.
+
+    _marks_people(requester_id) -> множество users.id или None — чьи отметки человеку
+    видны, когда сам раздел ему не открыт: «Маркетинг» по должности (владелец 08.12.2026:
+    главе — сотрудники отдела, сотруднику — свои). Не передан — такого круга нет."""
     bp = Blueprint('group_late', __name__, url_prefix='/api')
 
     def _group_late_bot_scope_by_department_id():
@@ -155,6 +160,69 @@ def build_group_late_blueprint(
         if scope:
             return requester_id, scope, None
         return requester_id, None, (jsonify({"error": "forbidden"}), 403)
+
+    def _group_late_marks_guard():
+        """Граница списка отметок и его справочника: (requester_id, scope, people, err).
+
+    Раздел целиком — как _group_late_bot_guard, people = None. Сверх него — «Маркетинг» по
+    должности (таблица владельца 08.12.2026): только сами отметки, без бота, отбивок,
+    графиков и отчётов, и только чтение; people — наши сотрудники, чьи отметки видны
+    (главе отдела — его отдел, сотруднику — он сам). Остальные ручки раздела зовут
+    _group_late_bot_guard и такому человеку отвечают 403."""
+        requester_id, scope, err = _group_late_bot_guard()
+        if not err:
+            return requester_id, scope, None, None
+        people = None
+        if _marks_people is not None and requester_id is not None:
+            try:
+                people = _marks_people(requester_id)
+            except Exception:
+                logging.exception("group_late: не удалось определить круг отметок пользователя %s", requester_id)
+                people = None
+        if not people:
+            return requester_id, None, None, err
+        if request.method not in ('GET', 'HEAD'):
+            return requester_id, None, None, (jsonify({"error": "Отметки открыты вам только на просмотр"}), 403)
+        return requester_id, None, frozenset(int(value) for value in people), None
+
+    def _group_late_people_matcher(user_ids):
+        """Предикат «отметка нашего человека» для круга _group_late_marks_guard.
+
+    Карточка Workpace или Clockster считается человеком из user_ids, если она привязана к
+    нему вручную («Сопоставления», glb_employee_links) или его ФИО совпало полностью либо по
+    «Фамилия Имя» — те же ключи, что у вкладки «Сотрудники» (_glb_name_keys). Ручная привязка
+    главнее: карточка, отданная другому или помеченная «не наш сотрудник», чужая и при
+    совпавшем ФИО. Опечатку в фамилии здесь не прощаем (в отличие от _glb_resolve_entry):
+    строки идут со всей компании, и «похожий» человек из другого отдела показал бы чужие
+    отметки. Тёзки внутри круга обнуляют ключ — показать чужого хуже, чем не показать."""
+        ids = sorted({int(value) for value in (user_ids or ())})
+        with db._get_cursor() as cursor:
+            cursor.execute(
+                "SELECT id, btrim(name) FROM users WHERE id = ANY(%s) AND btrim(COALESCE(name, '')) <> ''",
+                (ids,))
+            people_rows = cursor.fetchall()
+            cursor.execute("SELECT workpace_ext_id, user_id FROM glb_employee_links")
+            links = {str(ext_id): user_id for ext_id, user_id in cursor.fetchall()}
+        wanted = set(ids)
+        by_key, by_short = {}, {}
+        for user_id, name in people_rows:
+            full_key, short_key = db._glb_name_keys(name)
+            entry = {'user_id': int(user_id)}
+            db._glb_index_put(by_key, full_key, entry)
+            db._glb_index_put(by_short, short_key, entry)
+
+        def belongs(ext_id, name):
+            ext_id = str(ext_id or '')
+            if ext_id and ext_id in links:
+                linked = links[ext_id]
+                return linked is not None and int(linked) in wanted
+            full_key, short_key = db._glb_name_keys(name or '')
+            entry = by_key.get(full_key) if full_key else None
+            if entry is None and short_key:
+                entry = by_short.get(short_key)
+            return entry is not None
+
+        return belongs
 
     def _group_late_bot_actor(requester_id):
         """Кто выполнил действие — попадает в created_by, чтобы в разделе было видно,
@@ -535,10 +603,13 @@ def build_group_late_blueprint(
     (`group_late.attendance_cache`), а из внешних API тянется только сегодняшний.
     Дни, которые не успели добрать за один заход, возвращаются в `pending_days`
     — молча обрезать период нельзя, иначе кадровик решит, что в эти дни никто не
-    отмечался."""
+    отмечался.
+
+    Круг «Маркетинга» (_group_late_marks_guard): строки только его людей, без
+    перечитывания из систем (refresh) — это право того, кто ведёт раздел."""
         if request.method == 'OPTIONS':
             return _build_cors_preflight_response()
-        _, scope, err = _group_late_bot_guard()
+        _, scope, people, err = _group_late_marks_guard()
         if err:
             return err
         if not group_late.is_configured():
@@ -558,7 +629,8 @@ def build_group_late_blueprint(
 
             from group_late import attendance_cache as _attendance_cache
             department = scope or request.args.get('department')
-            refresh = str(request.args.get('refresh') or '').strip().lower() in ('1', 'true', 'yes')
+            refresh = (people is None
+                       and str(request.args.get('refresh') or '').strip().lower() in ('1', 'true', 'yes'))
             # «Последние отметки» (30.09.2026): без периода — каждый сотрудник один
             # раз, днём своей последней отметки, от самых свежих.
             latest = str(request.args.get('mode') or '').strip().lower() == 'latest'
@@ -579,7 +651,12 @@ def build_group_late_blueprint(
                     }), 400
                 payload = _attendance_cache.rows_for(
                     db, date_start, date_end, department=department, refresh=refresh)
-            rows = _attendance.search_rows(payload['rows'], request.args.get('q'))
+            source_rows = payload['rows']
+            if people is not None:
+                belongs = _group_late_people_matcher(people)
+                source_rows = [row for row in source_rows
+                               if belongs(row.get('employee_id'), row.get('employee'))]
+            rows = _attendance.search_rows(source_rows, request.args.get('q'))
             rows = _attendance.sort_rows(rows, request.args.get('sort'))
 
             # Фильтры экрана: тип отметки и конкретные сотрудники (ТЗ просит отчёт
@@ -622,6 +699,7 @@ def build_group_late_blueprint(
                 'date_start': date_start.isoformat() if date_start else None,
                 'date_end': date_end.isoformat() if date_end else None,
                 'department_scope': scope,
+                'people_scope': people is not None,
                 'clockster_error': payload.get('clockster_error'),
                 'pending_days': payload.get('pending_days') or [],
                 'status_counts': status_counts,
@@ -646,14 +724,31 @@ def build_group_late_blueprint(
     отчёта они обязаны быть."""
         if request.method == 'OPTIONS':
             return _build_cors_preflight_response()
-        _, scope, err = _group_late_bot_guard()
+        _, scope, people, err = _group_late_marks_guard()
         if err:
             return err
-        _group_late_refresh_clockster_roster_if_stale()
+        if people is None:
+            _group_late_refresh_clockster_roster_if_stale()
         try:
             payload = db.glb_attendance_directory(department=scope)
+            if people is not None:
+                # Круг «Маркетинга»: в фильтрах — только его люди и их подразделения.
+                belongs = _group_late_people_matcher(people)
+                employees = [item for item in payload.get('employees') or []
+                             if belongs(item.get('id'), item.get('name'))]
+                counts = {}
+                for item in employees:
+                    key = (item.get('department'), item.get('source'))
+                    counts[key] = counts.get(key, 0) + 1
+                payload = {
+                    'employees': employees,
+                    'departments': [{'name': name, 'source': source, 'employees_count': count}
+                                    for (name, source), count in sorted(
+                                        counts.items(), key=lambda pair: str(pair[0][0] or ''))],
+                }
             payload['status'] = 'success'
             payload['department_scope'] = scope
+            payload['people_scope'] = people is not None
             return jsonify(payload), 200
         except Exception as error:
             logging.exception("group_late_bot directory failed")

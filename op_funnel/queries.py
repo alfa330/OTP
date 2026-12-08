@@ -53,6 +53,8 @@ import json
 import logging
 from datetime import date, datetime, timedelta
 
+from common import marketing_access
+
 from . import metrics
 from .schema import DIRECTION_CODES
 
@@ -172,7 +174,7 @@ def load_access_context(cursor, user_id):
     cursor.execute(
         """
         SELECT u.id AS user_id, u.name, u.role, u.department_id, u.direction_id,
-               u.status,
+               u.status, u.job_title,
                d.code AS department_code,
                dir.calculation_model_code AS direction_code
         FROM users u
@@ -222,6 +224,12 @@ def load_access_context(cursor, user_id):
             item.get('group_id'): (item.get('calculation_model_code') or '')
             for item in groups
         },
+        # Должность в «Маркетинге» (таблица владельца 08.12.2026): зритель раздела
+        # (access.is_marketing_viewer) — глава, таргетолог, контекстолог.
+        'marketing_position': marketing_access.position_of(
+            role=row.get('role'), department_code=row.get('department_code'),
+            headed_department_codes=[item.get('code') for item in headed],
+            job_title=row.get('job_title'), status=row.get('status')),
     }
 
 

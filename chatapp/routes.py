@@ -35,6 +35,7 @@ def build_chatapp_blueprint(
     _normalize_user_role,
     require_api_key,
     sync_chatapp_data,
+    _marketing_grant=None,
 ):
     """Собирает Blueprint раздела; все зависимости от bot_schedule2 — аргументами."""
     bp = Blueprint('chatapp', __name__, url_prefix='/api')
@@ -59,7 +60,8 @@ def build_chatapp_blueprint(
     Доступ: глобальные админы, глава отдела ТЭЗ и СВ отдела ТЭЗ. СВ и главу
     режем по отделу намеренно — граница отдела в проекте держится строго, и
     главе/СВ чужого отдела переписка ТЭЗ не нужна. _ai_qa_guard здесь не
-    годится: он про ОП/СЗоВ."""
+    годится: он про ОП/СЗоВ. Сверх них — глава «Маркетинга», только чтение
+    (решение владельца 08.12.2026)."""
         requester_id, requester, auth_error = _get_authenticated_requester()
         if auth_error:
             message, status_code = auth_error
@@ -73,6 +75,13 @@ def build_chatapp_blueprint(
                 return requester_id, None
             if _is_supervisor_role(role) and db.get_user_department_id(requester_id) == department_id:
                 return requester_id, None
+        # Глава «Маркетинга» — по должности (таблица владельца 08.12.2026,
+        # common/marketing_access.py) и только на просмотр: синхронизация и привязка
+        # операторов (POST) остаются у руководства ТЭЗ и админов.
+        if _marketing_grant is not None and _marketing_grant(requester_id, 'chatapp'):
+            if request.method in ('GET', 'HEAD'):
+                return requester_id, None
+            return requester_id, (jsonify({"error": "Раздел «Чаты ChatApp» открыт вам только на просмотр"}), 403)
         return requester_id, (jsonify({"error": "forbidden"}), 403)
 
     @bp.route('/chatapp/overview', methods=['GET', 'OPTIONS'])

@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 
 import source_cache
+from common import marketing_access
 
 ROOT = Path(__file__).resolve().parents[1]
 BOT = ROOT / 'bot_schedule2.py'
@@ -28,6 +29,7 @@ APP = ROOT / 'src' / 'App.jsx'
 
 SZOV = 1
 OP = 367
+MARKETING = 1041
 
 
 def _constant(name):
@@ -55,7 +57,11 @@ PEOPLE = {
     SUPERVISOR: ('sv', OP),
     900: ('operator', OP),
     901: ('sv', OP),
+    # «Маркетинг» (таблица владельца 08.12.2026): рядовым — сетка своего отдела на просмотр.
+    7001: ('marketing_manager', MARKETING),
+    7002: ('marketing_manager', MARKETING),
 }
+MKT_VIEWER, MKT_COLLEAGUE = 7001, 7002
 
 
 def _role(role):
@@ -76,9 +82,12 @@ def _load(name, namespace):
     return namespace[name]
 
 
-def _namespace(requester_id, view_only=VIEW_ONLY):
+def _namespace(requester_id, view_only=VIEW_ONLY, marketing=frozenset()):
     ns = {
         'WORK_SCHEDULE_VIEW_ONLY_USER_IDS': view_only,
+        # Должность в «Маркетинге» — стаб: кому выдана сетка своего отдела (marketing_access).
+        '_marketing_grant': lambda uid, section: section == 'work_schedules' and uid in marketing,
+        'marketing_access': marketing_access,
         '_get_authenticated_requester': lambda: (requester_id, _user(requester_id), None),
         '_normalize_user_role': _role,
         '_is_admin_role': lambda role: _role(role) in ('admin', 'super_admin'),
@@ -98,6 +107,10 @@ def _namespace(requester_id, view_only=VIEW_ONLY):
         def get_department_member_ids(dept_id):
             return {uid for uid, (_r, dept) in PEOPLE.items() if dept == dept_id}
 
+        @staticmethod
+        def get_user_department_id(uid):
+            return PEOPLE[uid][1]
+
     ns['db'] = Db()
     _load('_is_work_schedule_view_only', ns)
     return ns
@@ -115,6 +128,15 @@ class GateTests(unittest.TestCase):
     def test_operator_outside_the_list_stays_out(self):
         _uid, _row, error = _load('_resolve_work_schedule_viewer', _namespace(OPERATOR))()
         self.assertEqual(error, ('Forbidden', 403))
+
+    def test_marketing_employee_reads_but_cannot_write(self):
+        """Сетка своего отдела рядовому «Маркетинга» — только чтение (ответ владельца 08.12.2026)."""
+        ns = lambda: _namespace(MKT_VIEWER, frozenset(), marketing=frozenset({MKT_VIEWER}))
+        _uid, _row, error = _load('_resolve_work_schedule_viewer', ns())()
+        self.assertIsNone(error)
+        for gate in ('_resolve_management_requester', '_resolve_work_schedule_editor'):
+            _uid, _row, error = _load(gate, ns())()
+            self.assertEqual(error, ('Forbidden', 403), gate)
 
     def test_viewer_cannot_write(self):
         """Правка графика, штрафы, заявки — через эти две проверки; просмотр их не открывает."""
@@ -138,6 +160,23 @@ class ScopeTests(unittest.TestCase):
     def test_operator_outside_the_list_sees_nobody(self):
         scope = self._scope(OPERATOR)
         self.assertEqual(scope(_user(OPERATOR), OPERATOR, ITEMS, schedule_keeping=True), [])
+
+    def test_marketing_employee_sees_only_own_department(self):
+        """Рядовой «Маркетинга» с сеткой по должности — только люди своего отдела."""
+        ns = _namespace(MKT_VIEWER, frozenset(), marketing=frozenset({MKT_VIEWER}))
+        _load('_filter_operators_for_requester_role', ns)
+        scope = _load('_filter_operators_for_requester_scope', ns)
+        items = ITEMS + [{'id': MKT_VIEWER, 'role': 'marketing_manager'},
+                         {'id': MKT_COLLEAGUE, 'role': 'marketing_manager'}]
+        for keeping in (True, False):
+            visible = scope(_user(MKT_VIEWER), MKT_VIEWER, items, schedule_keeping=keeping)
+            self.assertEqual([item['id'] for item in visible], [MKT_VIEWER, MKT_COLLEAGUE], keeping)
+
+    def test_marketing_without_grant_sees_nobody(self):
+        ns = _namespace(MKT_VIEWER, frozenset())
+        _load('_filter_operators_for_requester_role', ns)
+        scope = _load('_filter_operators_for_requester_scope', ns)
+        self.assertEqual(scope(_user(MKT_VIEWER), MKT_VIEWER, ITEMS, schedule_keeping=True), [])
 
     def test_own_boundary_wins_over_view_only(self):
         """СВ из списка видит свой отдел, как раньше: просмотр — последняя ветка."""

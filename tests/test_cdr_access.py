@@ -199,10 +199,11 @@ class AccessContextTests(unittest.TestCase):
     поимённым (пункт в меню есть, сервер отвечает 403), а глава и СВ отдела
     продаж ничего бы не заметили: их пускают роль и отдел."""
 
-    # Строка, как её отдаёт запрос: имя, роль, отдел, код отдела, главенство.
+    # Строка, как её отдаёт запрос: имя, роль, отдел, код отдела, главенство,
+    # «Должность» и статус (с 08.12.2026 — по ним раздел открыт и должности маркетинга).
     ROWS = {
-        415: ('Кто-то', 'admin', 1041, 'marketing', [1041], ['marketing']),
-        471: ('Кто-то', 'marketing_manager', 1041, 'marketing', [], []),
+        415: ('Кто-то', 'admin', 1041, 'marketing', [1041], ['marketing'], None, 'working'),
+        471: ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], None, 'working'),
     }
 
     def test_real_context_carries_the_id_the_grant_needs(self):
@@ -217,14 +218,32 @@ class AccessContextTests(unittest.TestCase):
                 self.assertTrue(access.can_sync(context))
 
     def test_same_row_under_another_id_stays_closed(self):
-        for user_id, row in self.ROWS.items():
-            with self.subTest(user_id=user_id):
+        # Маркетолог без узнаваемой «Должности»: раздел ему выдан только поимённо.
+        context = queries.load_access_context(_OneRowCursor(self.ROWS[471]), 999)
+        self.assertFalse(access.can_open_section(context))
+
+    def test_marketing_position_opens_the_section_without_the_list(self):
+        """Таблица владельца 08.12.2026: «Касания» — руководителю, таргетологу и
+        контекстологу «Маркетинга» по должности; SMM и видеографу — нет. Новый глава
+        или таргетолог получает раздел без правки списка."""
+        cases = [
+            ('глава «Маркетинга»', ('Кто-то', 'admin', 1041, 'marketing', [1041], ['marketing'], None, 'working'), True),
+            ('таргетолог', ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], 'Маркетолог - таргетолог', 'working'), True),
+            ('контекстолог', ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], 'Маркетолог - контекстолог', 'working'), True),
+            ('SMM', ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], 'SMM', 'working'), False),
+            ('видеограф', ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], 'Видеограф', 'working'), False),
+            ('таргетолог из другого отдела', ('Кто-то', 'marketing_manager', 7, 'hr', [], [], 'Таргетолог', 'working'), False),
+            ('уволенный таргетолог', ('Кто-то', 'marketing_manager', 1041, 'marketing', [], [], 'Таргетолог', 'fired'), False),
+        ]
+        for label, row, expected in cases:
+            with self.subTest(label):
                 context = queries.load_access_context(_OneRowCursor(row), 999)
-                self.assertFalse(access.can_open_section(context))
+                self.assertEqual(access.can_open_section(context), expected)
+                self.assertEqual(access.can_sync(context), expected)
 
     def test_unknown_user_gives_no_context(self):
         self.assertIsNone(queries.load_access_context(
-            _OneRowCursor((None, None, None, None, [], [])), 415))
+            _OneRowCursor((None, None, None, None, [], [], None, None)), 415))
 
 
 class FrontendMirrorTests(unittest.TestCase):

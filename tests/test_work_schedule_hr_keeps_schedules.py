@@ -20,6 +20,7 @@ import unittest
 from pathlib import Path
 
 import source_cache
+from common import marketing_access
 
 ROOT = Path(__file__).resolve().parents[1]
 BOT = ROOT / 'bot_schedule2.py'
@@ -72,6 +73,9 @@ def _base_namespace(requester_id):
         '_is_employee_accounting_manager': lambda uid: uid is not None and PEOPLE.get(uid, (None, None))[1] == HR_DEPT,
         # Временный просмотр «Графиков работы» — свой тест (test_work_schedule_view_only.py).
         '_is_work_schedule_view_only': lambda uid: False,
+        # Сетка своего отдела рядовому «Маркетинга» — свой тест (test_work_schedule_view_only.py).
+        '_marketing_grant': lambda uid, section: False,
+        'marketing_access': marketing_access,
         '_is_global_admin_requester': lambda role, uid=None: _role(role) == 'super_admin' or (
             _role(role) == 'admin' and not HEADS.get(uid)),
     }

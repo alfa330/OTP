@@ -17,6 +17,7 @@ import test from 'node:test';
 import {
     headedDepartmentId, isAdminLikeRole, isDepartmentHead, isSupervisorRole, normalizeRole,
 } from '../src/utils/roles.js';
+import { marketingGrantAllows } from '../src/utils/marketingAccess.js';
 
 const readLf = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
     .split('\r\n').join('\n');
@@ -191,13 +192,18 @@ test('пункт меню, страж маршрута и экран держа�
 
 // «Активация водителей» (26.11.2026): админы, глава и супервайзеры СЗоВ. Разбор 27.11 — правило не было покрыто:
 // пункт меню у главы любого отдела или вне пилота тесты не заметили бы. Исполняем то же НАСТОЯЩЕЕ объявление.
+// С 08.12.2026 флаг собран из двух: кто ведёт раздел, и просмотр по должности в «Маркетинге»
+// (глава, таблица владельца) — список разделов приходит в профиле (marketing_grants).
+const ACTIVATION_NAMES = ['canManageDriverActivationSection', 'driverActivationViewOnly', 'canAccessDriverActivationSection'];
 const evaluateActivation = new Function(
     'user', 'normalizeRole', 'isDepartmentHead', 'headedDepartmentId', 'isAdminLikeRoleFn', 'isSupervisorRole',
-    `${[...MODULE_NAMES, ...FLAG_NAMES, 'canAccessDriverActivationSection'].map(declarationOf).join('\n')}
-     return canAccessDriverActivationSection;`,
+    'marketingGrantAllows',
+    `${[...MODULE_NAMES, ...FLAG_NAMES, ...ACTIVATION_NAMES].map(declarationOf).join('\n')}
+     return { canAccessDriverActivationSection, canManageDriverActivationSection, driverActivationViewOnly };`,
 );
-const canOpenActivation = (user) => evaluateActivation(user, normalizeRole, isDepartmentHead, headedDepartmentId,
-    isAdminLikeRole, isSupervisorRole);
+const activationFlags = (user) => evaluateActivation(user, normalizeRole, isDepartmentHead, headedDepartmentId,
+    isAdminLikeRole, isSupervisorRole, marketingGrantAllows);
+const canOpenActivation = (user) => activationFlags(user).canAccessDriverActivationSection;
 
 test('«Активация водителей»: админы, глава и супервайзеры СЗоВ — и только они', () => {
     assert.equal(canOpenActivation(profile({ role: 'admin', department_id: null, department_code: null })), true);
@@ -213,4 +219,21 @@ test('«Активация водителей»: админы, глава и с�
     }
     // Меню и страж маршрута — по этому флагу.
     assert.ok(appSource.includes("if (view === 'driver_activation' && canAccessDriverActivationSection) return;"));
+});
+
+test('«Обзвон СЗоК» главе «Маркетинга» — только просмотр, по списку разделов из профиля', () => {
+    const marketingHead = { ...head(1041, 'marketing'), marketing_grants: ['driver_activation', 'profile'] };
+    const flagsOfHead = activationFlags(marketingHead);
+    assert.equal(flagsOfHead.canAccessDriverActivationSection, true);
+    assert.equal(flagsOfHead.driverActivationViewOnly, true);
+    assert.equal(flagsOfHead.canManageDriverActivationSection, false);
+    // Без строки в списке (старый кэш профиля, другая должность) — раздела нет.
+    assert.equal(canOpenActivation(head(1041, 'marketing')), false);
+    assert.equal(canOpenActivation({ ...profile({ role: 'marketing_manager', department_code: 'marketing' }),
+        marketing_grants: ['touches', 'op_funnel'] }), false);
+    // Кто ведёт раздел, тот не «зритель», даже если строка в списке есть.
+    const szovHead = { ...head(SZOV, 'szov'), marketing_grants: ['driver_activation'] };
+    assert.equal(activationFlags(szovHead).driverActivationViewOnly, false);
+    // Экран без кнопок правки — у зрителя.
+    assert.ok(appSource.includes('canEdit={canManageDriverActivationSection}'));
 });

@@ -17,6 +17,7 @@ from datetime import datetime, timedelta
 
 from psycopg2.extras import Json, execute_values
 
+from common import marketing_access
 from test_numbers import keys as test_keys
 
 from . import access, queue_facts, sync, touches as touches_mod
@@ -43,7 +44,7 @@ def today_almaty():
 
 _ACCESS_CONTEXT_SQL = """
 WITH me AS (
-    SELECT id, name, role, department_id FROM users WHERE id = %(user_id)s
+    SELECT id, name, role, department_id, job_title, status FROM users WHERE id = %(user_id)s
 ),
 headed AS (
     SELECT d.id, d.code FROM departments d
@@ -55,7 +56,9 @@ SELECT
     (SELECT department_id FROM me),
     (SELECT d.code FROM departments d WHERE d.id = (SELECT department_id FROM me)),
     COALESCE((SELECT array_agg(id)   FROM headed), '{}'),
-    COALESCE((SELECT array_agg(code) FROM headed), '{}')
+    COALESCE((SELECT array_agg(code) FROM headed), '{}'),
+    (SELECT job_title     FROM me),
+    (SELECT status        FROM me)
 """
 
 
@@ -64,7 +67,7 @@ def load_access_context(cursor, user_id):
     row = cursor.fetchone()
     if not row or row[1] is None:
         return None
-    name, role, department_id, department_code, headed_ids, headed_codes = row
+    name, role, department_id, department_code, headed_ids, headed_codes, job_title, status = row
     return {
         'user_id': int(user_id),
         'name': name,
@@ -73,6 +76,11 @@ def load_access_context(cursor, user_id):
         'department_code': department_code,
         'headed_department_ids': list(headed_ids or []),
         'headed_department_codes': list(headed_codes or []),
+        # Должность в «Маркетинге» (таблица владельца 08.12.2026): по ней раздел открыт
+        # главе, таргетологу и контекстологу (access.can_open_section).
+        'marketing_position': marketing_access.position_of(
+            role=role, department_code=department_code, headed_department_codes=headed_codes,
+            job_title=job_title, status=status),
     }
 
 

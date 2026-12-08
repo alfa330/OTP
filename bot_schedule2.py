@@ -202,6 +202,8 @@ from common import log_secrets
 
 log_secrets.install()
 from common import bot_polling  # noqa: E402
+# Разделы «Маркетинга» по должностям (таблица владельца 08.12.2026).
+from common import marketing_access  # noqa: E402
 
 
 def _env_bool(name, default=False):
@@ -1256,6 +1258,15 @@ def _get_user_payload(user):
     syntony_inbox_directions = (_syntony_inbox_directions_for(role, department_code, headed_department_codes)
                                 if syntony_inbox else [])
 
+    # Разделы «Маркетинга» по должности (таблица владельца 08.12.2026, common/marketing_access.py):
+    # портал рисует по этому списку пункты меню, сам должность не считает. Спрашиваем базу только у
+    # «Маркетинга» — своим отделом или как его глава: у остальных список пуст, и лишний запрос на
+    # каждый вход был бы платой ни за что.
+    marketing_grants = []
+    if user_id is not None and marketing_access.DEPARTMENT_CODE in (
+            [str(department_code or '').strip().lower()] + list(headed_department_codes or [])):
+        marketing_grants = marketing_access.sections_for(_marketing_position_for(user_id))
+
     # Открыт ли раздел «Карточка клиента» (#335): руководителю отдела, которому раздел выдан,
     # и сотруднику, которому телефон открывает карточку (он видит свои запросы и ответы по
     # ним). Пункт меню экран рисует по флагу (canAccessClientCardsForUser), границу держат
@@ -1300,6 +1311,7 @@ def _get_user_payload(user):
         "syntony_window": syntony_window_open,
         "syntony_inbox": syntony_inbox,
         "syntony_inbox_directions": syntony_inbox_directions,
+        "marketing_grants": marketing_grants,
         "client_cards_access": client_cards_access,
         "mail_access": mail_access,
         "fixed_assets_access": fixed_assets_access,
@@ -1995,6 +2007,87 @@ def _is_marketing_observer(requester_id, role=None):
     except Exception:
         pass
     return verdict
+
+
+# Должность в «Маркетинге» — разделы по таблице владельца 08.12.2026
+# (common/marketing_access.py): глава отдела и четыре должности рядовых, которых
+# различает только «Должность» в карточке.
+_MARKETING_POSITION_SQL = """
+    SELECT u.role, d.code, u.job_title, u.status,
+           COALESCE((SELECT array_agg(lower(hd.code)) FROM departments hd
+                      WHERE hd.head_user_id = u.id AND COALESCE(hd.is_active, TRUE)
+                        AND hd.code IS NOT NULL), '{}')
+      FROM users u
+      LEFT JOIN departments d ON d.id = u.department_id
+     WHERE u.id = %s
+"""
+
+
+def _marketing_position_for(user_id):
+    """Должность человека в «Маркетинге» (marketing_access.HEAD, SMM, …) или None.
+
+    Один запрос на человека; ответ запоминается на время запроса (flask.g): гарды
+    нескольких разделов спрашивают одно и то же. Сбой базы — None: сверх прежнего
+    человек ничего не получает, а прежние права от этой функции не зависят.
+    """
+    if user_id is None:
+        return None
+    try:
+        key = int(user_id)
+    except (TypeError, ValueError):
+        return None
+    try:
+        cached = getattr(g, '_marketing_position_cache', None)
+    except Exception:
+        cached = None
+    if isinstance(cached, dict) and key in cached:
+        return cached[key]
+    try:
+        with db._get_cursor() as cursor:
+            cursor.execute(_MARKETING_POSITION_SQL, (key,))
+            row = cursor.fetchone()
+    except Exception:
+        logging.exception("Не удалось определить должность в «Маркетинге» пользователя %s", key)
+        return None
+    position = marketing_access.position_of(
+        role=row[0], department_code=row[1], job_title=row[2], status=row[3],
+        headed_department_codes=row[4]) if row else None
+    try:
+        if not isinstance(cached, dict):
+            cached = {}
+            g._marketing_position_cache = cached
+        cached[key] = position
+    except Exception:
+        pass
+    return position
+
+
+def _marketing_grant(user_id, section):
+    """Выдан ли человеку раздел section по должности в «Маркетинге»."""
+    return marketing_access.allows(_marketing_position_for(user_id), section)
+
+
+def _group_late_marks_people_for(requester_id):
+    """Чьи отметки в «Отметках» видит человек, которому раздел выдан должностью в
+    «Маркетинге» (ответ владельца 08.12.2026: «глава — отдел, сотрудник — свои»).
+
+    Глава — все, кто числится в отделе (и уволенные: их отметки за прошлые дни тоже
+    отметки отдела), и он сам; рядовой — он сам. None — такого круга у человека нет,
+    и раздел решает обычная граница (_group_late_bot_guard)."""
+    position = _marketing_position_for(requester_id)
+    if not marketing_access.allows(position, 'group_late_bot'):
+        return None
+    people = {int(requester_id)}
+    if position != marketing_access.HEAD:
+        return people
+    with db._get_cursor() as cursor:
+        cursor.execute("""
+            SELECT u.id FROM users u
+              JOIN departments d ON d.id = u.department_id
+             WHERE lower(d.code) = %s
+        """, (marketing_access.DEPARTMENT_CODE,))
+        people.update(int(row[0]) for row in cursor.fetchall())
+    return people
 
 
 # ─────────────────── «Учет сотрудников» у отдела кадров ───────────────────
@@ -2947,6 +3040,18 @@ def _filter_operators_for_requester_role(requester, requester_id, operators):
     # админа. Последней веткой: у СВ, главы и тренера граница своя.
     if _is_work_schedule_view_only(requester_id):
         return items
+    # Рядовой «Маркетинга» — сетка СВОЕГО отдела на просмотр (таблица владельца
+    # 08.12.2026, common/marketing_access.py): видит смены коллег, правит глава.
+    # Должность — сначала по роли из строки: остальным лишний запрос в базу не нужен.
+    if requester_role == marketing_access.EMPLOYEE_ROLE and _marketing_grant(requester_id, 'work_schedules'):
+        try:
+            own_department_id = db.get_user_department_id(requester_id)
+        except Exception:
+            own_department_id = None
+        if own_department_id is None:
+            return []
+        member_ids = db.get_department_member_ids(own_department_id) or set()
+        return [it for it in items if _operator_item_id(it) in member_ids]
     return []
 
 
@@ -3046,6 +3151,9 @@ def _resolve_work_schedule_viewer():
         or _normalize_user_role(requester[3]) == 'trainer'
         or _is_employee_accounting_manager(requester_id)
         or _is_work_schedule_view_only(requester_id)
+        # Рядовой «Маркетинга» — своя сетка отдела на просмотр (08.12.2026).
+        or (_normalize_user_role(requester[3]) == marketing_access.EMPLOYEE_ROLE
+            and _marketing_grant(requester_id, 'work_schedules'))
     ):
         return requester_id, requester, None
     return None, None, ("Forbidden", 403)
@@ -10693,6 +10801,7 @@ app.register_blueprint(build_chatapp_blueprint(
         _normalize_user_role=_normalize_user_role,
         require_api_key=require_api_key,
         sync_chatapp_data=sync_chatapp_data,
+        _marketing_grant=_marketing_grant,
 ))
 
 
@@ -43134,9 +43243,12 @@ def get_work_schedule_break_rules():
         # той же причине: сетка без правил легла бы без перерывов.
         keeps_all_schedules = (_is_employee_accounting_manager(requester_id)
                                or _is_work_schedule_view_only(requester_id))
+        # Рядовой «Маркетинга» смотрит сетку своего отдела (08.12.2026) — правила его
+        # отдела ему нужны для той же раскладки; изоляция ниже режет их до отдела.
         if not (
             _is_admin_role(role) or _is_supervisor_role(role)
             or _headed_department_id(requester_id) is not None or keeps_all_schedules
+            or (role == marketing_access.EMPLOYEE_ROLE and _marketing_grant(requester_id, 'work_schedules'))
         ):
             return jsonify({"error": "Forbidden"}), 403
 
@@ -57815,6 +57927,8 @@ try:
         # Журнал звонков Тез КЦ (#469, п. 2): записи разговоров — тем же клиентом Binotel, что качает зеркало
         # звонков tez_lead_calls (компания Тез).
         call_journal_client=_tez_leads_binotel_client,
+        # «Обзвон СЗоК» на просмотр — глава «Маркетинга» по должности (таблица владельца 08.12.2026).
+        activation_viewer=lambda requester_id: _marketing_grant(requester_id, 'driver_activation'),
     )
     app.register_blueprint(_dial_list_bp)
     _dial_list_service = _dial_list_bp.service
@@ -62112,6 +62226,8 @@ app.register_blueprint(build_group_late_blueprint(
         bot=bot,
         group_late_pool=group_late_pool,
         require_api_key=require_api_key,
+        # «Отметки» «Маркетингу» по должности — только сами отметки (08.12.2026).
+        _marks_people=_group_late_marks_people_for,
 ))
 
 

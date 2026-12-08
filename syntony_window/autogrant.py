@@ -7,8 +7,10 @@
 операторами «Поток 1», пришедшими 13–16.11. Теперь сторож раз в 15 минут делает то же, что
 супер-админ кнопкой «Доступ»:
 
-1. добавляет работающих сотрудников ОП и СЗоВ, которых нет в списке. Кого из списка хоть
-   раз убирали — не возвращает: снятие — решение супер-админа. Почта — рабочая из карточки
+1. добавляет работающих сотрудников ОП и СЗоВ, которых нет в списке, а из «Маркетинга» —
+   главу, таргетолога и контекстолога (по должности, таблица владельца 08.12.2026:
+   common/marketing_access.py). Кого из списка хоть раз убирали — не возвращает: снятие —
+   решение супер-админа. Почта — рабочая из карточки
    (users.email, личная сюда не попадает), если она годится и не занята другой строкой;
    иначе строка без почты;
 2. строкам без почты подставляет рабочую почту, появившуюся в карточке позже, — только
@@ -35,6 +37,8 @@ import logging
 import os
 import threading
 import time
+
+from common import marketing_access
 
 from . import access, client, queries, rules, service
 
@@ -67,9 +71,29 @@ def is_enabled(environ=None):
     return str(environ.get(ENV_ENABLED, 'true')).strip().lower() not in ('0', 'false', 'off', 'no')
 
 
+def _marketing_candidates(store, cursor, limit):
+    """«Маркетинг» — по должности, а не отделом целиком (таблица владельца 08.12.2026):
+    окно положено главе, таргетологу и контекстологу (common/marketing_access.py)."""
+    finder = getattr(store, 'new_marketing_staff', None)
+    if finder is None or limit <= 0:
+        return []
+    picked = []
+    for person in finder(cursor):
+        position = marketing_access.position_of(
+            role=person.get('role'), department_code=person.get('department_code'),
+            headed_department_codes=person.get('headed_codes'), job_title=person.get('job_title'),
+            status=person.get('status'))
+        if marketing_access.allows(position, 'syntony'):
+            picked.append(person)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
 def _grant_new(db, store, limit):
     with db._get_cursor() as cursor:
         people = store.new_staff(cursor, DEPARTMENT_CODES, limit)
+        people = people + _marketing_candidates(store, cursor, limit - len(people))
     granted = []
     for person in people:
         try:

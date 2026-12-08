@@ -343,7 +343,9 @@ function AuthorRow({ author, operators, saving, onSave }) {
 }
 
 export default function ChatAppChatsView(props) {
-    const { apiBaseUrl, withAccessTokenHeader, showToast } = props;
+    // readOnly — раздел выдан на просмотр (глава «Маркетинга», 08.12.2026): без
+    // синхронизации, пересборки эпизодов и привязки операторов — сервер их и не примет.
+    const { apiBaseUrl, withAccessTokenHeader, showToast, readOnly = false } = props;
     const headers = () => (withAccessTokenHeader ? withAccessTokenHeader() : {});
     const [mainTab, setMainTab] = useState('chats');
 
@@ -547,6 +549,7 @@ export default function ChatAppChatsView(props) {
                     </p>
                 </div>
                 <div className="flex items-center gap-2">
+                    {!readOnly && (
                     <div className="flex rounded-xl bg-slate-100 p-1">
                         <SegButton active={mainTab === 'chats'} onClick={() => setMainTab('chats')} icon={MessageSquare}>
                             Чаты
@@ -555,25 +558,32 @@ export default function ChatAppChatsView(props) {
                             Операторы
                         </SegButton>
                     </div>
+                    )}
                     {/* Глубже 45 дней выбирать нечего: наш ретеншн переписки
                         всё равно удалит её ближайшей ночью. */}
+                    {!readOnly && (
                     <IosDateRangePicker
                         from={syncRange.from} to={syncRange.to}
                         max={isoDate(new Date())}
                         min={isoDate(new Date(Date.now() - 45 * 864e5))}
                         presets={syncPresets}
                         onChange={setSyncRange} />
+                    )}
+                    {!readOnly && (
                     <button onClick={runSync} disabled={syncing || !syncRange.from}
                             title={`Забрать переписку за ${rangeLabel(syncRange.from, syncRange.to)}`}
                             className={iosBtnPrimary}>
                         {syncing ? <Loader2 size={13} className="animate-spin" /> : <CloudDownload size={13} />}
                         {syncing ? 'Синхронизирую…' : 'Синхронизировать'}
                     </button>
+                    )}
+                    {!readOnly && (
                     <button onClick={runRebuild} disabled={rebuilding} className={iosBtnGhost}
                             title="Пересобрать эпизоды из уже скачанной переписки (без обращения к ChatApp)">
                         {rebuilding ? <Loader2 size={13} className="animate-spin" /> : <Layers size={13} />}
                         Эпизоды
                     </button>
+                    )}
                     {mainTab === 'chats' && (
                         <button onClick={refreshAll} className={iosBtnGhost}>
                             <RefreshCw size={13} /> Обновить
@@ -582,7 +592,7 @@ export default function ChatAppChatsView(props) {
                 </div>
             </div>
 
-            {overview && overview.configured === false && (
+            {!readOnly && overview && overview.configured === false && (
                 <div className={`${iosCard} mb-3 flex items-center gap-2 px-4 py-3 text-[13px] text-amber-700 ring-amber-200`}>
                     <KeyRound size={15} />
                     Доступы ChatApp не заданы в окружении сервера — синхронизация будет пропускаться.
@@ -597,18 +607,18 @@ export default function ChatAppChatsView(props) {
                     <IosBadge tone="slate">
                         {overview.episodesAttributed}/{overview.episodes} эпизодов с оператором
                     </IosBadge>
-                    {overview.episodes === 0 && overview.messages > 0 && (
+                    {!readOnly && overview.episodes === 0 && overview.messages > 0 && (
                         <IosBadge tone="amber">
                             эпизоды не собраны — нажмите «Эпизоды»
                         </IosBadge>
                     )}
-                    {overview.authorsUnmapped > 0 && (
+                    {!readOnly && overview.authorsUnmapped > 0 && (
                         <IosBadge tone="amber">без привязки: {overview.authorsUnmapped}</IosBadge>
                     )}
                 </div>
             )}
 
-            {mainTab === 'authors' && (
+            {mainTab === 'authors' && !readOnly && (
                 <OperatorsTab apiBaseUrl={apiBaseUrl} headers={headers} showToast={showToast} />
             )}
 
@@ -672,9 +682,12 @@ export default function ChatAppChatsView(props) {
                             <div className="px-6 py-12 text-center">
                                 <Inbox size={26} className="mx-auto mb-2 text-slate-300" />
                                 <div className="text-[13.5px] font-medium text-slate-600">Переписки пока нет</div>
+                                {/* На просмотре кнопки синхронизации нет — и подсказки о ней тоже. */}
+                                {!readOnly && (
                                 <div className="mt-1 text-[12px] text-slate-400">
                                     Нажмите «Синхронизировать», чтобы забрать чаты из ChatApp
                                 </div>
+                                )}
                             </div>
                         )}
                         {(chats || []).map((c) => {

@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from common import marketing_access  # noqa: E402
 from notifications import sources  # noqa: E402
 from tests import source_cache  # noqa: E402
 
@@ -993,6 +994,9 @@ class ProfileCarriesHeadedDepartmentsTests(unittest.TestCase):
             '_fixed_assets_section_open_for': lambda _user_id: False,
             # Флаг окна «Чатов ОП» в CRM читает сессию запроса из flask.g; вне окна он пуст.
             'g': SimpleNamespace(),
+            # Разделы «Маркетинга» по должности (08.12.2026) — свой тест (test_marketing_position_access.py).
+            'marketing_access': marketing_access,
+            '_marketing_position_for': lambda _user_id: None,
         }
         exec(_endpoint("_get_user_payload"), namespace)
         return namespace["_get_user_payload"]({'id': 300, 'role': 'admin', 'name': 'Руководитель'})

@@ -159,6 +159,8 @@ import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, 
 import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed } from './utils/departmentViews';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
+// Разделы «Маркетинга» по должностям (таблица владельца 08.12.2026): список считает сервер.
+import { marketingGrantAllows } from './utils/marketingAccess';
 import SupervisorDayMarksModal from './components/hours/SupervisorDayMarksModal';
 import HoursReportDialog from './components/hours/HoursReportDialog';
 import { MANUAL_WORK_TIME_HINT, isManualWorkTime, manualWorkTimeMarkerTitle, manualWorkTimeNote } from './components/hours/manualWorkTime';
@@ -2580,7 +2582,8 @@ const isChatAppDepartmentHead = (userLike) => (
     )
 );
 
-const canAccessChatAppForUser = (userLike) => {
+// Ведёт раздел (синхронизация, привязка операторов) — руководство ТЭЗ и админы.
+const canManageChatAppForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
     // Глава отдела с базовой admin-ролью — не глобальный админ: главам чужих
@@ -2590,6 +2593,12 @@ const canAccessChatAppForUser = (userLike) => {
     return isSupervisorRole(role)
         && Number(userLike?.department_id ?? userLike?.departmentId) === CHATAPP_DEPARTMENT_ID;
 };
+
+// Видит раздел: те, кто его ведёт, и глава «Маркетинга» — по должности, только чтение
+// (таблица владельца 08.12.2026; граница — _chatapp_guard, запись ему отвечает 403).
+const canAccessChatAppForUser = (userLike) => (
+    canManageChatAppForUser(userLike) || marketingGrantAllows(userLike, 'chatapp')
+);
 
 // Раздел «Бот опозданий» — управление Telegram-ботом контроля Workpace. Отделы там
 // свои, из Workpace, и с нашими не сопоставлены, поэтому целиком раздел открыт только
@@ -2614,7 +2623,8 @@ const isGroupLateBotFullAccessDepartment = (userLike) => GROUP_LATE_BOT_FULL_DEP
     normalizeDepartmentCode(userLike?.department_code ?? userLike?.departmentCode),
 );
 
-const canAccessGroupLateBotForUser = (userLike) => {
+// Раздел целиком (или в границах отдела Workpace у главы фронт-офисов) — те, кто его ведёт.
+const canManageGroupLateBotForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
     if (isGroupLateBotFullAccessDepartment(userLike)) return true;
@@ -2622,6 +2632,13 @@ const canAccessGroupLateBotForUser = (userLike) => {
     // Глава отдела с базовой admin-ролью — не глобальный админ.
     return role === 'admin' && !isDepartmentHead(userLike);
 };
+
+// Сверх них — «Маркетинг» по должности (таблица владельца 08.12.2026): только вкладка
+// «Отметки» — главе сотрудники отдела, сотруднику свои; круг режет сервер
+// (_group_late_marks_guard), бот и отчёты ему закрыты.
+const canAccessGroupLateBotForUser = (userLike) => (
+    canManageGroupLateBotForUser(userLike) || marketingGrantAllows(userLike, 'group_late_bot')
+);
 
 /* Состав выпадашки «Учет сотрудников» у кадровика — те же списки, что у
    супер-админа, и в том же порядке. Данными, а не копиями разметки:
@@ -3262,6 +3279,9 @@ const canAccessTouchesSectionForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
     if (TOUCHES_EXTRA_ACCESS_USER_IDS.has(Number(userLike?.id))) return true;
+    // «Маркетинг» по должности (глава, таргетолог, контекстолог — таблица владельца 08.12.2026):
+    // список считает сервер (marketing_grants), граница — cdr/access.py.
+    if (marketingGrantAllows(userLike, 'touches')) return true;
     if (role === 'trainer') return false;
     // Глава отдела с базовой admin-ролью — не глобальный админ: звонки продаж
     // главам чужих отделов не нужны (глава ОП проходит проверкой ниже).
@@ -3299,6 +3319,9 @@ const isOpFunnelSectionDepartmentHead = (userLike) => (
 const canAccessOpFunnelSectionForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
+    // «Маркетинг» по должности (глава, таргетолог, контекстолог — таблица владельца 08.12.2026):
+    // только просмотр, кнопки раздел рисует по capabilities сервера (op_funnel/access.py).
+    if (marketingGrantAllows(userLike, 'op_funnel')) return true;
     if (role === 'trainer') return false;
     // Глава отдела с базовой admin-ролью — не глобальный админ: воронка продаж
     // главам чужих отделов не нужна (глава ОП проходит проверкой ниже).
@@ -46002,7 +46025,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user);
             const isMarketingObserverUser = isMarketingObserver(user);
             const canAccessChatAppSection = canAccessChatAppForUser(user);
+            // Только чтение: раздел выдан должностью в «Маркетинге», а не ролью в ТЭЗ.
+            const chatAppReadOnly = canAccessChatAppSection && !canManageChatAppForUser(user);
             const canAccessGroupLateBotSection = canAccessGroupLateBotForUser(user);
+            // «Отметки» выданы должностью в «Маркетинге», а не ролью: экран — одни отметки.
+            const groupLateMarksOnly = canAccessGroupLateBotSection && !canManageGroupLateBotForUser(user);
             const canAccessCrmSection = canAccessCrmSectionForUser(user);
             const canAccessComplaintsSection = canAccessComplaintsSectionForUser(user);
             const canAccessParcelsSection = canAccessParcelsSectionForUser(user);
@@ -46106,16 +46133,25 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // «Активация водителей» (26.11.2026, профиль activation): автообзвон новичков до N поездок и перевод на
             // Sapar для СЗоВ — админы, глава СЗоВ и СВ СЗоВ (те, кому весь «Удаленный КЦ»). Решающий — сервер
             // (dial_list.service.manager_scope; подключает отдел администратор компании).
-            const canAccessDriverActivationSection = dialListPilotAllows(user) && (isAdminLikeRole
+            const canManageDriverActivationSection = dialListPilotAllows(user) && (isAdminLikeRole
                 || (isDepartmentHead(user)
                     && aiQaHeadDepartmentCodesOf(user).some((code) => DIAL_LIST_OVERSEER_DEPARTMENT_CODES.has(code)))
                 || (isSupervisorRole(currentUserRole)
                     && DIAL_LIST_FULL_ACCESS_SUPERVISOR_DEPARTMENT_CODES.has(
                         normalizeDepartmentCode(user?.department_code ?? user?.departmentCode))));
+            // Только просмотр — глава «Маркетинга» по должности (таблица владельца 08.12.2026): экран без
+            // кнопок правки, запись сервер отбивает (dial_list/routes.py, activation_viewer).
+            const driverActivationViewOnly = !canManageDriverActivationSection && dialListPilotAllows(user)
+                && marketingGrantAllows(user, 'driver_activation');
+            const canAccessDriverActivationSection = canManageDriverActivationSection || driverActivationViewOnly;
             // То же для «Графиков работы» (WORK_SCHEDULE_VIEW_ONLY_USER_IDS): сетка всех отделов
             // на просмотр — у рядового отдельным пунктом меню рядом с «Мои смены».
-            const workSchedulesViewOnly = isRankAndFileRole(currentUserRole) && !isScopedDepartmentHead
-                && WORK_SCHEDULE_VIEW_ONLY_USER_IDS.has(Number(user?.id));
+            // Рядовой «Маркетинга» — та же сетка на просмотр, но только своего отдела (таблица владельца
+            // 08.12.2026): состав режет сервер (_filter_operators_for_requester_role), шапке — один отдел.
+            const workSchedulesOwnDepartmentView = isRankAndFileRole(currentUserRole) && !isScopedDepartmentHead
+                && marketingGrantAllows(user, 'work_schedules');
+            const workSchedulesViewOnly = (isRankAndFileRole(currentUserRole) && !isScopedDepartmentHead
+                && WORK_SCHEDULE_VIEW_ONLY_USER_IDS.has(Number(user?.id))) || workSchedulesOwnDepartmentView;
             // «Воронка ОП Tez» (15.10.2026, до 03.11.2026 — «Автообзвон Тез»): тот же движок, что «Удаленный КЦ», но раздел
             // отдела Тез КЦ (профиль tez) — админы, глава Тез КЦ и его супервайзеры. Решающий —
             // сервер (dial_list.service.manager_scope: СВ отдела из DIAL_LIST_OWN_SUPERVISOR_CODES
@@ -46534,6 +46570,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const departmentsOutsideEmployeeAccountingList = useMemo(
                 () => departmentsOutsideEmployeeAccounting(departments, user),
                 [departments, user],
+            );
+            // Шапка сетки «Графиков работы» на просмотр: рядовому «Маркетинга» — один свой отдел
+            // (08.12.2026), временному просмотру всех графиков — все.
+            const workSchedulesViewOnlyDepartments = useMemo(
+                () => (workSchedulesOwnDepartmentView
+                    ? (departmentsOutsideEmployeeAccountingList || []).filter(
+                        (dep) => Number(dep?.id) === Number(user?.department_id ?? user?.departmentId))
+                    : departmentsOutsideEmployeeAccountingList),
+                [workSchedulesOwnDepartmentView, departmentsOutsideEmployeeAccountingList, user],
             );
             const [adminSessionPeople, setAdminSessionPeople] = useState([]);
             const [adminSessionsSummary, setAdminSessionsSummary] = useState({
@@ -56694,6 +56739,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
             }, [user?.id, currentUserRole, isScopedDepartmentHead, selectedMonth, view, isOpSalaryDept, isTezSalaryDept, profileHidesOperatorBlocks]);
 
+            /* «Профиль» главе «Маркетинга» (таблица владельца 08.12.2026): эффект выше грузит
+               данные только рядовым, у руководителя в остальном своя ветка разделов — здесь
+               ему нужен один сам профиль, без часов, оценок и тренингов. */
+            useEffect(() => {
+                if (!user?.id || CHATS_EMBED || view !== 'profile') return;
+                if (isRankAndFileRole(currentUserRole) && !isScopedDepartmentHead) return;
+                if (!marketingGrantAllows(user, 'profile')) return;
+                fetchProfileData();
+            }, [user?.id, currentUserRole, isScopedDepartmentHead, view]); // eslint-disable-line react-hooks/exhaustive-deps
+
             useEffect(() => {
                 if (!user || !user.id || !['operator', 'trainee'].includes(currentUserRole) || isScopedDepartmentHead) return;
                 if (!['surveys', 'trainings', 'contests'].includes(view)) return;
@@ -58673,6 +58728,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 {renderTasksSidebarButtonInner()}
                                             </li>
                                             )}
+                                            {/* «Профиль» главе «Маркетинга» — по должности (таблица владельца
+                                                08.12.2026): у руководителей пункта нет, у рядовых он в своей ветке. */}
+                                            {marketingGrantAllows(user, 'profile') && (
+                                            <li>
+                                                <button onClick={(e) => handleSidebarViewNavigation(e, 'profile')} className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'profile' ? 'bg-blue-700' : ''}`}>
+                                                    <FaIcon className="fas fa-user-circle"></FaIcon> <span className="sidebar-text">Профиль</span>
+                                                </button>
+                                            </li>
+                                            )}
 
                                             {renderDividerIfInner(
                                                 departmentAllowsView(user, 'call_evaluation'),
@@ -60596,6 +60660,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     showToast={showToast}
                                     apiBaseUrl={API_BASE_URL}
                                     withAccessTokenHeader={withAccessTokenHeader}
+                                    readOnly={chatAppReadOnly}
                                 />
                             </Suspense>
                         )}
@@ -60606,6 +60671,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     withAccessTokenHeader={withAccessTokenHeader}
                                     showToast={showToast}
                                     hrStatuses={user?.hr_office_features === true}
+                                    marksOnly={groupLateMarksOnly}
                                 />
                             </Suspense>
                         )}
@@ -62453,7 +62519,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     showToast={showToast}
                                     apiBaseUrl={API_BASE_URL}
                                     withAccessTokenHeader={withAccessTokenHeader}
-                                    canEdit={canAccessDriverActivationSection}
+                                    canEdit={canManageDriverActivationSection}
                                     profile="activation"
                                 />
                             </Suspense>
@@ -63538,7 +63604,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 {/* Временный просмотр всех графиков (WORK_SCHEDULE_VIEW_ONLY_USER_IDS): сетка
                                     руководителя без правки. key — свой экземпляр, не «Мои смены» того же человека. */}
                                 {( view === WORK_SCHEDULES_VIEW_ONLY_VIEW && workSchedulesViewOnly && (
-                                    <ShiftPlannerViewWithCalendar key={WORK_SCHEDULES_VIEW_ONLY_VIEW} viewOnlyAll initialOperators={usersOutsideEmployeeAccounting} user={user} departments={departmentsOutsideEmployeeAccountingList}/>
+                                    <ShiftPlannerViewWithCalendar key={WORK_SCHEDULES_VIEW_ONLY_VIEW} viewOnlyAll initialOperators={usersOutsideEmployeeAccounting} user={user} departments={workSchedulesViewOnlyDepartments}/>
                                 ))}
                                 {( view === "surveys" && (<SurveysView user={user} operators={usersOutsideEmployeeAccounting} directions={directionsOutsideEmployeeAccounting} departments={departmentsOutsideEmployeeAccountingList} showToast={showToast} apiBaseUrl={API_BASE_URL} onSurveyProgressChanged={fetchSurveysPendingBadgeCount} />))}
                                 {/* «Деление звонков»: пункт меню у рядового есть (ветка выше), а
@@ -65827,6 +65893,29 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         })()}
                                     </div>
                                     )}
+                            </>
+                        )}
+                        {/* «Профиль» главе «Маркетинга» (таблица владельца 08.12.2026). Экран рядовых —
+                            в ветке выше; у руководителя профиль без операторских плиток (часы, ставка),
+                            и «Быстрых действий» в разделы рядового у него нет. */}
+                        {view === 'profile' && marketingGrantAllows(user, 'profile')
+                            && !(isRankAndFileRole(currentUserRole) && !isScopedDepartmentHead) && (
+                            <>
+                                <LegacyProfileView
+                                    loading={isLoading}
+                                    profile={profileData}
+                                    isMobileShell={isMobileShell}
+                                    AvatarImage={AvatarImage}
+                                    hidesOperatorBlocks
+                                    supervisorLabel="Руководитель"
+                                    quickViews={[]}
+                                />
+                                <MyAssetsCard
+                                    legacy
+                                    apiBaseUrl={API_BASE_URL}
+                                    userId={user?.id}
+                                    withAccessTokenHeader={withAccessTokenHeader}
+                                />
                             </>
                         )}
                                         {myEvalChatView && (

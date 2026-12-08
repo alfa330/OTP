@@ -865,7 +865,11 @@ const DepartmentPicker = ({ all, selected, onChange }) => {
     );
 };
 
-export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, showToast, hrStatuses = false }) {
+/* marksOnly — раздел выдан «Маркетингу» по должности (владелец 08.12.2026: «глава —
+ * отдел, сотрудник — свои»): только вкладка «Отметки» и только чтение. Чьи строки
+ * видны, решает сервер (_group_late_marks_guard); бот, отбивки, графики, отчёты,
+ * «Обновить» из систем и фото отметок ему не открыты — их здесь и не грузим. */
+export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, showToast, hrStatuses = false, marksOnly = false }) {
     const headers = useCallback(
         () => (withAccessTokenHeader ? withAccessTokenHeader() : {}),
         [withAccessTokenHeader],
@@ -901,7 +905,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
     }, []);
 
     // «Отметки» — то, ради чего в раздел заходят чаще всего, поэтому они и открываются.
-    const [tab, setTab] = useState(() => (dressCodeFocus ? 'dress_code' : 'attendance'));
+    const [tab, setTab] = useState(() => (dressCodeFocus && !marksOnly ? 'dress_code' : 'attendance'));
 
     const [overview, setOverview] = useState(null);
     const [overviewError, setOverviewError] = useState(null);
@@ -1297,11 +1301,12 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
     }, [base, headers]);
 
     useEffect(() => {
+        if (marksOnly) return;
         loadOverview();
         loadChats();
         loadDepartments();
         /* eslint-disable-next-line react-hooks/exhaustive-deps */
-    }, [apiBaseUrl]);
+    }, [apiBaseUrl, marksOnly]);
 
     useEffect(() => {
         if (tab === 'overview') loadPollRuns();
@@ -1340,7 +1345,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
         setMarkPhotos({});
         setMarkPhotoOpen(null);
         const row = attendanceDetail;
-        if (!row) return undefined;
+        if (!row || marksOnly) return undefined;
         const wanted = asArray(row.marks)
             .map((mark, index) => ({ mark, index }))
             .filter(({ mark }) => (mark.system || 'workpace') === 'workpace' && (mark.id || mark.at));
@@ -1375,7 +1380,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
             cancelled = true;
             urls.forEach((url) => URL.revokeObjectURL(url));
         };
-    }, [attendanceDetail, base, headers]);
+    }, [attendanceDetail, base, headers, marksOnly]);
 
     // Снимки дня по порядку отметок — для листания в просмотре.
     const markPhotoOrder = useMemo(() => asArray(attendanceDetail?.marks)
@@ -1976,7 +1981,9 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
                                 </div>
                             </FilterField>
                             {/* Прошедшие дни читаются из кэша — «Обновить» перечитывает
-                                их из Воркпейса и Клокстера. Нужна редко, поэтому тихая. */}
+                                их из Воркпейса и Клокстера. Нужна редко, поэтому тихая.
+                                В режиме «только отметки» её нет: перечитывать — право ведущих раздел. */}
+                            {!marksOnly && (
                             <button type="button" onClick={refreshAttendance}
                                     className="col-start-2 row-start-1 grid h-[38px] w-[38px] shrink-0 place-items-center rounded-xl bg-slate-100 text-slate-500 transition hover:bg-slate-200 active:scale-95 disabled:opacity-50 sm:h-9 sm:w-9"
                                     disabled={attendance === null}
@@ -1986,6 +1993,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
                                         : 'Перечитать период из Воркпейса и Клокстера'}>
                                 <RefreshCw className={`h-4 w-4 ${attendance === null ? 'animate-spin' : ''}`} />
                             </button>
+                            )}
                         </div>
                         <div className="col-span-2 grid grid-cols-2 gap-2 sm:order-2 sm:flex sm:gap-2.5">
                             {!scoped && (
@@ -3233,7 +3241,9 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
                                     занимало всегда — прячем под «i», как в «Опросах». */}
                                 <IosHint
                                     label="О разделе"
-                                    text={scoped
+                                    text={marksOnly
+                                        ? 'Отметки прихода и ухода по Воркпейсу и Клокстеру: кто когда пришёл и ушёл.'
+                                        : scoped
                                         ? `Отметки прихода и ухода по отделу «${departmentScope}»: кто когда пришёл и ушёл, графики, отчёты и уведомления отдела в Telegram.`
                                         : 'Отметки прихода и ухода по Воркпейсу и Клокстеру: кто когда пришёл и ушёл, свои графики смен, выгрузки в Excel и уведомления руководителям в Telegram.'}
                                 />
@@ -3249,6 +3259,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
                     Пять из них — про Telegram-бота, кадровику они не нужны каждый
                     день, поэтому живут вместе под «Уведомлениями». Ряд не
                     переносится, а прокручивается: так он остаётся одной строкой. */}
+                {!marksOnly && (
                 <div className="overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
                     <div className="inline-flex rounded-xl bg-slate-100 p-1" role="tablist" aria-label="Разделы">
                         {PRIMARY_TABS.map((item) => (
@@ -3259,8 +3270,9 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
                         ))}
                     </div>
                 </div>
+                )}
 
-                {primaryTab === 'bot' && (
+                {!marksOnly && primaryTab === 'bot' && (
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="max-w-full overflow-x-auto" style={{ scrollbarWidth: 'none' }}>
                             <IosSegmented
@@ -3295,7 +3307,7 @@ export default function GroupLateBotView({ apiBaseUrl, withAccessTokenHeader, sh
             )}
 
             {tab === 'attendance' && renderAttendance()}
-            {tab === 'dress_code' && (
+            {!marksOnly && tab === 'dress_code' && (
                 <DressCodeReviewTab apiBaseUrl={apiBaseUrl} headers={headers} showToast={showToast}
                                     focusCheckId={dressCodeFocus} onFocusHandled={clearDressCodeFocus} />
             )}

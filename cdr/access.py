@@ -20,6 +20,8 @@ parcels/access.py и crm/access.py).
     глава отдела продаж     весь раздел (в границах своего отдела — он и есть)
     супервайзер ОП          весь раздел
     поимённо                весь раздел (EXTRA_ACCESS_USER_IDS)
+    «Маркетинг» по должности весь раздел — глава, таргетолог, контекстолог
+                            (таблица владельца 08.12.2026, common/marketing_access.py)
     оператор, тренер        нет
 
 Почему оператору нет. Выгрузка — это телефоны клиентов за период целиком, а не
@@ -38,6 +40,8 @@ parcels/access.py и crm/access.py).
 Граница «глава отдела ≠ глобальный админ» — действующая семантика портала:
 назначение главой ЗАМЕНЯЕТ базовую роль и режет периметр своим отделом.
 """
+
+from common import marketing_access
 
 _KNOWN_ROLES = ('super_admin', 'admin', 'sv', 'supervisor', 'trainer', 'operator', 'trainee')
 
@@ -110,6 +114,10 @@ def can_open_section(ctx):
     if is_global_admin(ctx):
         return True
     if _user_id(ctx) in EXTRA_ACCESS_USER_IDS:
+        return True
+    # Должность в «Маркетинге» (ctx готовит queries.load_access_context): раздел целиком,
+    # как у поимённых, — новому таргетологу без правки списка выше.
+    if marketing_access.allows(ctx.get('marketing_position'), 'touches'):
         return True
     if not belongs_to_sales(ctx):
         return False

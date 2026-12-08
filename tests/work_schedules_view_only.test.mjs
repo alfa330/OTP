@@ -16,6 +16,7 @@ import test from 'node:test';
 
 import { BACK_OFFICE_EMPLOYEE_ROLES } from '../src/utils/departmentViews.js';
 import { headedDepartmentId, isAdminLikeRole, isDepartmentHead, normalizeRole } from '../src/utils/roles.js';
+import { marketingGrantAllows } from '../src/utils/marketingAccess.js';
 
 const readLf = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8')
     .split('\r\n').join('\n');
@@ -45,14 +46,17 @@ const declarationOf = (name) => {
     throw new Error(`не нашёл конец объявления ${name} — проверь тест`);
 };
 
+// workSchedulesOwnDepartmentView — сетка своего отдела рядовому «Маркетинга» (08.12.2026): по списку
+// разделов из профиля (marketing_grants), тот же режим просмотра.
 const NAMES = ['RANK_AND_FILE_ROLES', 'isRankAndFileRole', 'WORK_SCHEDULE_VIEW_ONLY_USER_IDS',
     'currentUserRole', 'isSuperAdmin', 'isDepartmentHeadUser', 'scopedDepartmentId', 'isScopedDepartmentHead',
-    'workSchedulesViewOnly'];
+    'workSchedulesOwnDepartmentView', 'workSchedulesViewOnly'];
 // Настоящий список сейчас пуст (допуск снят 23.11.2026): правило проверяем на выдуманных id —
 // объявление списка подменяется в вычислителе; зеркало «сайт = сервер» сверяется с настоящим.
 const TEST_VIEWERS = [9170, 9225];
 const buildEvaluate = (ids) => new Function(
     'user', 'normalizeRole', 'isDepartmentHead', 'headedDepartmentId', 'isAdminLikeRoleFn', 'BACK_OFFICE_EMPLOYEE_ROLES',
+    'marketingGrantAllows',
     `${NAMES.map((name) => (ids && name === 'WORK_SCHEDULE_VIEW_ONLY_USER_IDS'
         ? `const WORK_SCHEDULE_VIEW_ONLY_USER_IDS = new Set(${JSON.stringify(ids)});`
         : declarationOf(name))).join('\n')}
@@ -60,7 +64,8 @@ const buildEvaluate = (ids) => new Function(
 );
 const evaluateReal = buildEvaluate(null);
 const evaluateTest = buildEvaluate(TEST_VIEWERS);
-const args = [normalizeRole, isDepartmentHead, headedDepartmentId, isAdminLikeRole, BACK_OFFICE_EMPLOYEE_ROLES];
+const args = [normalizeRole, isDepartmentHead, headedDepartmentId, isAdminLikeRole, BACK_OFFICE_EMPLOYEE_ROLES,
+    marketingGrantAllows];
 const viewOnly = (user) => evaluateTest(user, ...args);
 const viewOnlyReal = (user) => evaluateReal(user, ...args);
 
@@ -91,6 +96,23 @@ test('просмотр — только у рядовых из списка', ()
         assert.equal(viewOnly(profile({ id: TEST_VIEWERS[0], role })), false, role);
     }
     assert.equal(viewOnly(profile({ id: TEST_VIEWERS[0], headed_department_id: 1, headed_department_ids: [1] })), false);
+});
+
+test('рядовой «Маркетинга» — сетка своего отдела по списку разделов из профиля (08.12.2026)', () => {
+    const marketer = (grants, overrides = {}) => profile({
+        id: 7001, role: 'marketing_manager', department_id: 1041, department_code: 'marketing',
+        marketing_grants: grants, ...overrides,
+    });
+    assert.equal(viewOnlyReal(marketer(['group_late_bot', 'work_schedules'])), true);
+    assert.equal(viewOnlyReal(marketer(['group_late_bot'])), false, 'без строки в списке');
+    assert.equal(viewOnlyReal(marketer(undefined)), false, 'старый кэш профиля без списка');
+    // Глава отдела «Графики работы» ведёт сам — отдельный пункт просмотра ему не нужен.
+    assert.equal(viewOnlyReal(marketer(['work_schedules'], {
+        role: 'admin', headed_department_id: 1041, headed_department_ids: [1041],
+    })), false);
+    // Шапке сетки — один свой отдел.
+    assert.ok(appSource.includes('const workSchedulesViewOnlyDepartments = useMemo('));
+    assert.ok(appSource.includes('departments={workSchedulesViewOnlyDepartments}/>'));
 });
 
 test('пункт меню — у рядового, рядом с его «Мои смены», которые остаются', () => {

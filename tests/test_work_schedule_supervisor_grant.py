@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
+from common import marketing_access
 from tests import source_cache
 
 
@@ -216,6 +217,9 @@ class _Portal:
             "_has_employee_accounting_user_grant": lambda *_a, **_k: False,
             # Временный просмотр «Графиков работы» — свой тест (test_work_schedule_view_only.py).
             "_is_work_schedule_view_only": lambda *_a, **_k: False,
+            # Сетка своего отдела рядовому «Маркетинга» — свой тест (test_work_schedule_view_only.py).
+            "_marketing_grant": lambda *_a, **_k: False,
+            "marketing_access": marketing_access,
             "_trainer_work_schedule_member_ids": lambda: set(),
             "_ws_query_bool": lambda _name, default=False: default,
             "_record_elapsed_server_timing": lambda *_a, **_k: None,

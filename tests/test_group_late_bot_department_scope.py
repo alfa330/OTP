@@ -298,11 +298,17 @@ class FrontendAccessTests(unittest.TestCase):
         self.assertIn("GROUP_LATE_BOT_HEAD_DEPARTMENT_CODES.has(code)", APP_SRC)
 
     def test_access_predicate_lets_the_head_in(self):
-        block = APP_SRC.split("const canAccessGroupLateBotForUser = (userLike) => {", 1)[1]
+        # Круг тех, кто ведёт раздел, — canManageGroupLateBotForUser; раздел видят они
+        # и «Маркетинг» по должности (только отметки, 08.12.2026).
+        block = APP_SRC.split("const canManageGroupLateBotForUser = (userLike) => {", 1)[1]
         block = block.split("};", 1)[0]
         self.assertIn("if (isGroupLateBotDepartmentHead(userLike)) return true;", block)
         # Глава ЧУЖОГО отдела с базовой admin-ролью по-прежнему не проходит.
         self.assertIn("return role === 'admin' && !isDepartmentHead(userLike);", block)
+        access = APP_SRC.split("const canAccessGroupLateBotForUser = (userLike) => (", 1)[1]
+        access = access.split(");", 1)[0]
+        self.assertIn("canManageGroupLateBotForUser(userLike)", access)
+        self.assertIn("marketingGrantAllows(userLike, 'group_late_bot')", access)
 
     def test_menu_item_lives_in_the_common_part_of_the_sidebar(self):
         # Раздел выдаётся разнородной аудитории: глобальные админы, глава фронт-офисов
@@ -325,7 +331,7 @@ class FrontendAccessTests(unittest.TestCase):
         # по id: id засеян миграцией и в разных окружениях разный.
         self.assertIn("const GROUP_LATE_BOT_FULL_DEPARTMENT_CODES = new Set(['hr']);", APP_SRC)
         self.assertIn("GROUP_LATE_BOT_FULL_DEPARTMENT_CODE = 'hr'", BOT_SOURCE)
-        block = APP_SRC.split("const canAccessGroupLateBotForUser = (userLike) => {", 1)[1]
+        block = APP_SRC.split("const canManageGroupLateBotForUser = (userLike) => {", 1)[1]
         block = block.split("};", 1)[0]
         self.assertIn("if (isGroupLateBotFullAccessDepartment(userLike)) return true;", block)
 
