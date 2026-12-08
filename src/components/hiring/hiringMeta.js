@@ -1275,12 +1275,20 @@ export const birthDateProblem = (text, dayIso = todayIso()) => {
         ? `Проверьте год: стажёру должно быть от ${TRAINEE_AGE_MIN} до ${TRAINEE_AGE_MAX} лет` : '';
 };
 
-/** Чего не хватает в ФИО и дате рождения стажёра перед выбором группы — текстом для человека; всё есть — ''. */
-export const traineeProblem = ({ full_name: fullName, birth } = {}, dayIso = todayIso()) => {
+/** Чего не хватает в ФИО и дате рождения стажёра перед выбором группы — текстом для человека; всё есть — ''.
+ *  birthOptional — дата рождения необязательна (владелец 07.12.2026, сервер говорит об этом отметкой в мете): пустое поле
+ *  годится, набранное не до конца или неверное — нет. */
+export const traineeProblem = ({ full_name: fullName, birth } = {}, dayIso = todayIso(), { birthOptional = false } = {}) => {
     if (!traineeName(fullName)) return 'Укажите ФИО стажёра: фамилию и имя';
-    if (String(birth || '').replace(/\D/g, '').length < 8) return 'Укажите дату рождения стажёра';
+    const digits = String(birth || '').replace(/\D/g, '').length;
+    if (birthOptional && digits === 0) return '';
+    if (digits < 8) return birthOptional ? 'Дата рождения набрана не до конца — допечатайте её или сотрите' : 'Укажите дату рождения стажёра';
     return birthDateProblem(birth, dayIso);
 };
+
+/** Сервер пропускает перевод на обучение без даты рождения (владелец 07.12.2026: «Указание день рождения при переводе на
+ *  обучение нужно убрать или сделать не обязательной»). Портал выходит раньше сервера: без отметки дата обязательна. */
+export const birthDateOptional = (boot) => Boolean(boot?.meta?.birth_date_optional);
 
 /*
  * Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры

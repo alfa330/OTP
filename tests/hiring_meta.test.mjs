@@ -14,7 +14,8 @@ import {
     groupDirection, groupPickSections, groupTimeInName, otherDirection,
     CONTACT_STATUSES, FLOW_VERSION, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
     rescheduleLabel, CONTACT_SUBSTAGES, HELD_SUBSTAGES, thinkingAfterInterview,
-    TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
+    TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateOptional, birthDateProblem, maskBirthDate, traineeName,
+    traineeProblem,
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
     journalRowNote, markLabel, markOf, withMark,
@@ -1008,6 +1009,25 @@ test('trainee step: the group opens only after the name and the birth date', () 
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.20' }, today), 'Укажите дату рождения стажёра');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '30.02.2001' }, today), 'Такой даты нет');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.2001' }, today), '');
+});
+
+test('trainee step: the birth date is optional when the server says so (owner 07.12.2026)', () => {
+    const today = '2026-12-07';
+    const optional = { birthOptional: true };
+    assert.equal(birthDateOptional({ meta: { birth_date_optional: true } }), true);
+    assert.equal(birthDateOptional({ meta: {} }), false);                // прежний сервер — дата обязательна
+    assert.equal(birthDateOptional(null), false);
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель' }, today, optional), '');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '' }, today, optional), '');
+    assert.equal(traineeProblem({ full_name: 'Асель' }, today, optional), 'Укажите ФИО стажёра: фамилию и имя');
+    // Вписанная дата проверяется, как раньше: набранная не до конца, несуществующая или вне возраста — группа закрыта.
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03' }, today, optional),
+        'Дата рождения набрана не до конца — допечатайте её или сотрите');
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '30.02.2001' }, today, optional), 'Такой даты нет');
+    assert.match(traineeProblem({ full_name: 'Ахметова Асель', birth: '01.01.2020' }, today, optional), /от 14 до 80/);
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.2001' }, today, optional), '');
+    // Без отметки сервера — как было: дата обязательна.
+    assert.equal(traineeProblem({ full_name: 'Ахметова Асель' }, today), 'Укажите дату рождения стажёра');
 });
 
 test('card flow: in work — contact status first, the two ways only after a dial or a chat', () => {

@@ -237,6 +237,8 @@ def test_boot_rights_and_dictionaries(client):
     # Цепочка кнопок — версия 2: портал выходит раньше сервера и по этой отметке включает новые шаги; срок молчания —
     # тоже из меты (подсказки карточки).
     assert lead['meta']['flow'] == 3 and lead['meta']['no_response_hours'] == 48
+    # Дата рождения стажёра в окне перевода необязательна — по этой отметке окно перестаёт её требовать.
+    assert lead['meta']['birth_date_optional'] is True
     assert lead['meta']['targets']['in_work'] == ['invited_office', 'online_interview', 'refused']
     # «Думает» — после собеседования, в офисе и онлайн (владелец 07.12.2026), а не статус связи «В работе»: по мете
     # «Приглашен в офис» страница узнаёт, что сервер его знает.
@@ -360,9 +362,11 @@ def test_card_flow_through_routes(client):
     old_page = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 2}, headers=as_user(REC1))
     assert old_page.get_json()['error'] == ('Укажите ФИО стажёра: фамилию и имя. Обновите страницу — в окне перевода появятся '
                                             'ФИО и дата рождения стажёра')
-    dateless = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 3, 'full_name': 'Ахметова Асель'},
-                           headers=as_user(REC1))
-    assert dateless.status_code == 409 and dateless.get_json()['code'] == 'HIRING_NEED_BIRTH_DATE'
+    # Дата рождения необязательна (владелец 07.12.2026), но вписанная проверяется: опечатка в годе — отказ.
+    typo = client.post(move_url, json={'target': 'invited_training', 'group_id': 1, 'flow': 3, 'full_name': 'Ахметова Асель',
+                                       'birth_date': '2099-01-01'}, headers=as_user(REC1))
+    assert typo.status_code == 409 and typo.get_json()['code'] == 'HIRING_BAD_BIRTH_DATE'
+    assert 'от 14 до 80' in typo.get_json()['error']
     assert [touch['result'] for touch in full['touches']][-2:] == ['came', 'interview_result']
     desk = client.get('/api/hiring/desk', query_string={'month': '2026-10'}, headers=as_user(REC1)).get_json()
     assert desk['recruiter_id'] == REC1 and desk['funnel'][0]['stage'] == 'in_work' and desk['motivation']['counted'] == 0

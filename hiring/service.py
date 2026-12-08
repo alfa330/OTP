@@ -2221,8 +2221,8 @@ class HiringService:
             if 'comment' in payload:
                 fields['comment'] = _text(payload.get('comment'), 4000)
             if 'birth_date' in payload:
-                # Дата рождения: её спрашивает перевод на обучение. У стажёра вписанную дату можно исправить, но не
-                # стереть; у карточки, приглашённой до этого правила, даты нет — её правят как раньше, с пустой датой.
+                # Дата рождения: её спрашивает перевод на обучение (с 07.12.2026 — необязательно). У стажёра вписанную дату
+                # можно исправить, но не стереть; у стажёра без даты её правят как раньше, с пустой датой.
                 birth_date = rules.parse_birth_date(payload.get('birth_date'))
                 if birth_date is None and payload.get('birth_date') not in (None, ''):
                     raise HiringError('HIRING_BAD_BIRTH_DATE', 'Не разобрать дату рождения')
@@ -2741,7 +2741,9 @@ class HiringService:
                 fields['training_date'] = None
                 fields['training_by_journal'] = False
                 # ФИО и дата рождения стажёра — их спрашивает окно перевода до выбора группы (проверены правилом перехода).
-                fields['full_name'], fields['birth_date'] = rules.trainee_fields(payload, now.date())
+                # Дата необязательна (владелец 07.12.2026): не вписали — остаётся та, что уже есть в карточке.
+                full_name, birth_date = rules.trainee_fields(payload, now.date())
+                fields['full_name'], fields['birth_date'] = full_name, birth_date or card.get('birth_date')
                 if not card.get('vacancy_id') and group.get('vacancy_id'):
                     fields['vacancy_id'] = group['vacancy_id']
             elif target == rules.ON_TRAINING:

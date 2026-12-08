@@ -65,7 +65,11 @@ def _iso(value):
     return value.isoformat() if hasattr(value, 'isoformat') else (str(value) if value else None)
 
 
-def name_taken():
+def name_taken(ask_birth_date=False):
+    if ask_birth_date:
+        return AccountError('HIRING_TRAINEE_NAME_TAKEN',
+                            'Стажёр с таким ФИО уже есть в «Учёте сотрудников» — если это он, укажите дату рождения; если '
+                            'нет — уточните ФИО, например добавьте отчество')
     return AccountError('HIRING_TRAINEE_NAME_TAKEN',
                         'Стажёр с таким ФИО уже есть в «Учёте сотрудников» — уточните ФИО, например добавьте отчество')
 
@@ -154,12 +158,14 @@ class TraineeAccounts:
         if current is None:
             # Стажёр с тем же ФИО уже есть. Та же дата рождения или её нет вовсе (учётку завели вручную, дату не
             # спрашивали) — это он: учётка прикрепляется к карточке. Другая дата рождения или учётка уже у другой
-            # открытой карточки — однофамилец: двум стажёрам с одним ФИО портал учётки не даёт.
+            # открытой карточки — однофамилец: двум стажёрам с одним ФИО портал учётки не даёт. У учётки дата есть, а
+            # перевод пришёл без даты (она необязательна с 07.12.2026) — кто это, не узнать: отказ подсказывает вписать её.
             same = self.find_trainee(full_name)
             if same:
                 born = _iso(same['birth_date'])
-                if (born and born != _iso(birth_date)) or (in_use and in_use(same['id'])):
-                    raise name_taken()
+                busy = bool(in_use and in_use(same['id']))
+                if busy or (born and born != _iso(birth_date)):
+                    raise name_taken(ask_birth_date=not busy and birth_date is None)
                 current, adopted = same, True
         if current is None:
             return dict(self._create(full_name, birth_date, department_id, hire_date), adopted=False)

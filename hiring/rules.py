@@ -578,8 +578,10 @@ def group_day_problem(day, start_date, days):
 
 # ─── Стажёр: ФИО и дата рождения при переводе на обучение ─────────────────────
 # Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего выбирается
-# группа». Имя из отклика бывает ником («Асель», «Алия hh») — на обучение идёт человек с фамилией и именем; дата рождения
-# отличает однофамильцев. Возраст — защита от опечатки в годе, а не правило найма.
+# группа». Имя из отклика бывает ником («Асель», «Алия hh») — на обучение идёт человек с фамилией и именем. Дата рождения
+# с 07.12.2026 необязательна (владелец: «Указание день рождения при переводе на обучение нужно убрать или сделать не
+# обязательной»): вписанная отличает однофамильцев и проверяется, как раньше; не вписали — перевод идёт без неё. Возраст —
+# защита от опечатки в годе, а не правило найма.
 TRAINEE_AGE_MIN, TRAINEE_AGE_MAX = 14, 80
 TRAINEE_NAME_MAX = 200
 
@@ -618,15 +620,21 @@ def birth_date_problem(birth_date, today):
 
 
 def trainee_fields(payload, today):
-    """(ФИО, дата рождения) стажёра из тела перехода на обучение — проверенные; иначе TransitionError."""
+    """(ФИО, дата рождения) стажёра из тела перехода на обучение — проверенные; иначе TransitionError. Дата рождения
+    необязательна: пусто — None; вписанная, но не дата или вне возраста — отказ."""
     payload = payload or {}
     name = trainee_name(payload.get('full_name'))
     if not name:
         raise TransitionError('HIRING_NEED_TRAINEE_NAME', 'Укажите ФИО стажёра: фамилию и имя')
-    birth_date = parse_birth_date(payload.get('birth_date'))
+    raw = payload.get('birth_date')
+    if raw is None or not str(raw).strip():
+        return name, None
+    birth_date = parse_birth_date(raw)
+    if birth_date is None:
+        raise TransitionError('HIRING_BAD_BIRTH_DATE', 'Не разобрать дату рождения')
     problem = birth_date_problem(birth_date, today)
     if problem:
-        raise TransitionError('HIRING_NEED_BIRTH_DATE' if birth_date is None else 'HIRING_BAD_BIRTH_DATE', problem)
+        raise TransitionError('HIRING_BAD_BIRTH_DATE', problem)
     return name, birth_date
 
 

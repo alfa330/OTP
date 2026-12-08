@@ -2677,16 +2677,17 @@ def test_reschedule_training_into_another_group(world):
 
 def test_training_move_records_trainee_name_and_birth_date(world):
     """«В момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего выбирается группа»:
-    перевод без них отказывает раньше группы, с ними — пишет ФИО и дату в карточку. У стажёра их можно исправить, но не
-    стереть; до обучения дата рождения необязательна."""
+    перевод без ФИО отказывает раньше группы, с ним — пишет ФИО и дату в карточку. Дата рождения с 07.12.2026
+    необязательна (владелец: «нужно убрать или сделать не обязательной»): без неё перевод проходит, вписанная проверяется,
+    а дату, уже записанную в карточке, пустое поле окна не стирает. У стажёра ФИО и дату можно исправить, но не стереть."""
     service = world['service']
     me = ctx_of(world, REC1)
     group_id = world['group_id']
     card = ready_for_training(world, REC1, '8 705 830 00 01', full_name='Асель')
     for payload, code in (({'group_id': group_id}, 'HIRING_NEED_TRAINEE_NAME'),
                           ({'group_id': group_id, 'full_name': 'Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_TRAINEE_NAME'),
-                          ({'group_id': group_id, 'full_name': 'Ахметова Асель'}, 'HIRING_NEED_BIRTH_DATE'),
                           ({'group_id': group_id, 'full_name': 'Ахметова Асель', 'birth_date': '2020-01-01'}, 'HIRING_BAD_BIRTH_DATE'),
+                          ({'group_id': group_id, 'full_name': 'Ахметова Асель', 'birth_date': '12.03.2001'}, 'HIRING_BAD_BIRTH_DATE'),
                           ({'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_GROUP')):
         with pytest.raises(HiringError) as caught:
             service.move(me, card['id'], 'invited_training', payload)
@@ -2694,6 +2695,20 @@ def test_training_move_records_trainee_name_and_birth_date(world):
     with world['db']._get_cursor() as cur:
         untouched = queries.get_card(cur, card['id'])
     assert (untouched['stage'], untouched['full_name'], untouched['birth_date']) == ('online_interview', 'Асель', None)
+    # Без даты рождения — проходит: пустое поле и отсутствие поля одинаковы.
+    for phone, payload in (('8 705 830 00 04', {'group_id': group_id, 'full_name': 'Сейтова Дана', 'birth_date': ''}),
+                           ('8 705 830 00 05', {'group_id': group_id, 'full_name': 'Сейтова Дина'})):
+        dateless = ready_for_training(world, REC1, phone, full_name='Ник')
+        dateless = service.move(me, dateless['id'], 'invited_training', payload)
+        assert (dateless['stage'], dateless['full_name'], dateless['birth_date']) == (
+            'invited_training', payload['full_name'], None), payload
+    # Дата, вписанная в карточку до перевода, пустым полем окна не стирается.
+    known = ready_for_training(world, REC1, '8 705 830 00 06')
+    service.edit_card(me, known['id'], {'birth_date': '2000-05-05'})
+    known = service.move(me, known['id'], 'invited_training', {'group_id': group_id, 'full_name': 'Омарова Жанна', 'birth_date': None})
+    assert (known['stage'], known['birth_date']) == ('invited_training', date(2000, 5, 5))
+    # Стажёру без даты её можно вписать потом в «Изменить карточку».
+    assert service.edit_card(me, dateless['id'], {'birth_date': '2003-08-01'})['birth_date'] == date(2003, 8, 1)
     moved = service.move(me, card['id'], 'invited_training', trainee(group_id, '  Ахметова   Асель Сериковна ', '2001-03-12'))
     assert (moved['stage'], moved['full_name'], moved['birth_date']) == (
         'invited_training', 'Ахметова Асель Сериковна', date(2001, 3, 12))

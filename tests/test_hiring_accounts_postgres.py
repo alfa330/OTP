@@ -301,6 +301,41 @@ def test_accounts_made_by_hand_are_picked_up(portal):
     assert (brief['login'], brief['state'], brief['can_password'], brief['can_operator']) == ('user_byhand2', 'operator', False, False)
 
 
+def test_trainee_without_birth_date(portal):
+    """Дата рождения при переводе на обучение необязательна (владелец 07.12.2026): учётка стажёра заводится и без неё.
+    Стажёр с тем же ФИО и с датой рождения уже есть — без даты не понять, он ли это: отказ просит вписать дату (или
+    уточнить ФИО), карточка не двигается; вписали ту же дату — его учётка прикрепляется и открывается снова. Учётка
+    однофамильца, занятая другой открытой карточкой, — отказ без просьбы о дате: дата тут не поможет."""
+    service = portal['service']
+    me = ctx_of(portal, REC1)
+    card = ready_for_training(portal, REC1, '8 705 870 00 01')
+    moved = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Нурланова Айжан', None))
+    issued = moved.pop('account_issued')
+    account = user(portal, moved['employee_user_id'])
+    assert (account['name'], account['role'], account['login'], account['birth_date']) == (
+        'Нурланова Айжан', 'trainee', issued['login'], None)
+    assert moved['birth_date'] is None
+    with portal['db']._get_cursor() as cur:
+        cur.execute("""INSERT INTO users (id, name, role, status, department_id, login, birth_date) VALUES
+                         (710, 'Ли Мария Игоревна', 'trainee', 'fired', 367, 'trainee_lee', '2001-04-04')""")
+    second = ready_for_training(portal, REC1, '8 705 870 00 02')
+    with pytest.raises(HiringError) as caught:
+        service.move(me, second['id'], 'invited_training', trainee(portal['group_id'], 'Ли Мария Игоревна', ''))
+    assert caught.value.code == 'HIRING_TRAINEE_NAME_TAKEN' and 'укажите дату рождения' in caught.value.message
+    with portal['db']._get_cursor() as cur:
+        assert queries.get_card(cur, second['id'])['stage'] == 'online_interview'
+    moved = service.move(me, second['id'], 'invited_training', trainee(portal['group_id'], 'Ли Мария Игоревна', '2001-04-04'))
+    assert moved['employee_user_id'] == 710 and 'account_issued' not in moved
+    assert (user(portal, 710)['status'], user(portal, 710)['birth_date']) == ('working', date(2001, 4, 4))
+    assert account_notes(portal, second['id']) == ['Прикреплена учётка стажёра, заведённая раньше: trainee_lee']
+    # Учётка «Ли Марии» уже у открытой карточки: третьему однофамильцу без даты отказ без просьбы о дате.
+    third = ready_for_training(portal, REC1, '8 705 870 00 03')
+    with pytest.raises(HiringError) as caught:
+        service.move(me, third['id'], 'invited_training', trainee(portal['group_id'], 'Ли Мария Игоревна', None))
+    assert caught.value.code == 'HIRING_TRAINEE_NAME_TAKEN' and 'укажите дату рождения' not in caught.value.message
+    assert 'отчество' in caught.value.message
+
+
 def test_without_accounts_the_funnel_works_as_before(world):
     """Сервис без учёток (тесты, стенды): перевод на обучение учётку не заводит и ничего о ней не говорит."""
     service = world['service']

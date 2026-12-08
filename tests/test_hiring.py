@@ -483,9 +483,9 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         выбирается группа». Окно перевода: поля стажёра, группа заперта до них; сервер без шага — окно прежнее."""
         self.assertIn('export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;', self.meta)
         self.assertIn("const traineeStep = target === 'invited_training' && traineeStepReady(boot);", self.sheet)
-        self.assertIn("const traineeIssue = traineeStep ? traineeProblem(form) : '';", self.sheet)
+        self.assertIn("const traineeIssue = traineeStep ? traineeProblem(form, todayIso(), { birthOptional }) : '';", self.sheet)
         self.assertIn("if (traineeIssue) { toast(traineeIssue, 'error'); return; }", self.sheet)
-        self.assertIn('if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth); }',
+        self.assertIn('if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth) || null; }',
                       self.sheet)
         self.assertIn("full_name: card?.full_name || '', birth: card?.birth_date ? fullDate(card.birth_date) : '' };", self.sheet)
         self.assertIn('<BirthDateField id="hiring-trainee-birth" value={form.birth}', self.sheet)
@@ -496,7 +496,12 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('export const TRAINEE_AGE_MIN = %d;' % rules.TRAINEE_AGE_MIN, self.meta)
         self.assertIn('export const TRAINEE_AGE_MAX = %d;' % rules.TRAINEE_AGE_MAX, self.meta)
         self.assertIn("return 'Укажите ФИО стажёра: фамилию и имя';", self.meta)
-        self.assertIn("return 'Укажите дату рождения стажёра';", self.meta)
+        self.assertIn("'Укажите дату рождения стажёра';", self.meta)
+        # Дата рождения необязательна, когда так говорит сервер (meta.birth_date_optional), — окно узнаёт его отметкой.
+        self.assertIn('const birthOptional = traineeStep && birthDateOptional(boot);', self.sheet)
+        self.assertIn("traineeProblem(form, todayIso(), { birthOptional })", self.sheet)
+        self.assertIn('<Label required={!birthOptional} htmlFor="hiring-trainee-birth"', self.sheet)
+        self.assertIn('payload.birth_date = birthDateIso(form.birth) || null;', self.sheet)
         # Дата рождения видна в карточке и правится в «Изменить карточку»; без телефона её не отдают.
         self.assertIn('{card.birth_date && <InfoRow label="Дата рождения">{fullDate(card.birth_date)} · {ageText(card.birth_date)}</InfoRow>}',
                       self.sheet)
@@ -862,14 +867,16 @@ class TransitionTests(unittest.TestCase):
 
     def test_training_asks_trainee_name_and_birth_date_before_the_group(self):
         """Владелец 04.12.2026: «в момент перевода карточки сразу указать ФИО стажера и дату рождения только после чего
-        выбирается группа» — без них перевод отказывает раньше, чем спросит группу."""
+        выбирается группа» — без ФИО перевод отказывает раньше, чем спросит группу. Дата рождения с 07.12.2026
+        необязательна («нужно убрать или сделать не обязательной»), но вписанная проверяется."""
         for card in ({'stage': 'invited_office', 'substage': 'came', 'interview_result': 'Подходит'},
                      {'stage': 'online_interview', 'substage': 'done', 'interview_result': 'Подходит'}):
             self.assertEqual(rules.TRANSITIONS[(card['stage'], 'invited_training')]['needs'], ('trainee', 'group'))
             for payload, code in (({'group_id': 1}, 'HIRING_NEED_TRAINEE_NAME'),
                                   ({'group_id': 1, 'full_name': 'Асель', 'birth_date': '2001-03-12'}, 'HIRING_NEED_TRAINEE_NAME'),
-                                  ({'group_id': 1, 'full_name': 'Ахметова Асель'}, 'HIRING_NEED_BIRTH_DATE'),
-                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '12.03.2001'}, 'HIRING_NEED_BIRTH_DATE'),
+                                  ({'full_name': 'Ахметова Асель'}, 'HIRING_NEED_GROUP'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '12.03.2001'}, 'HIRING_BAD_BIRTH_DATE'),
+                                  ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': 'вчера'}, 'HIRING_BAD_BIRTH_DATE'),
                                   ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '2099-01-01'}, 'HIRING_BAD_BIRTH_DATE'),
                                   ({'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': '1901-01-01'}, 'HIRING_BAD_BIRTH_DATE')):
                 with self.assertRaises(rules.TransitionError) as caught:
@@ -877,6 +884,10 @@ class TransitionTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, code, payload)
             self.check(card, 'invited_training', ['owner'],
                        payload={'group_id': 1, 'full_name': '  Ахметова   Асель Сериковна ', 'birth_date': '2001-03-12'})
+            # Без даты рождения — можно: пустое поле, пробелы и null — «не указана».
+            for birth in (None, '', '   '):
+                self.check(card, 'invited_training', ['owner'], payload={'group_id': 1, 'full_name': 'Ахметова Асель', 'birth_date': birth})
+            self.check(card, 'invited_training', ['owner'], payload={'group_id': 1, 'full_name': 'Ахметова Асель'})
 
     def test_trainee_name_and_birth_date_rules(self):
         from datetime import date
@@ -895,6 +906,11 @@ class TransitionTests(unittest.TestCase):
         self.assertIn('от 14 до 80', rules.birth_date_problem(date(2012, 12, 5), today))
         self.assertIn('от 14 до 80', rules.birth_date_problem(date(1945, 1, 1), today))
         self.assertEqual(rules.birth_date_problem(None, today), 'Укажите дату рождения стажёра')
+        self.assertEqual(rules.trainee_fields({'full_name': 'Ахметова Асель'}, today), ('Ахметова Асель', None))
+        self.assertEqual(rules.trainee_fields({'full_name': 'Ахметова Асель', 'birth_date': ' '}, today), ('Ахметова Асель', None))
+        with self.assertRaises(rules.TransitionError) as caught:
+            rules.trainee_fields({'full_name': 'Ахметова Асель', 'birth_date': '2001-02-30'}, today)
+        self.assertEqual((caught.exception.code, caught.exception.message), ('HIRING_BAD_BIRTH_DATE', 'Не разобрать дату рождения'))
         self.assertEqual(rules.trainee_fields({'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12'}, today),
                          ('Ахметова Асель', date(2001, 3, 12)))
 

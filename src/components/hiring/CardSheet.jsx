@@ -11,7 +11,7 @@ import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondar
 import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
     HELD_SUBSTAGES, MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
-    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
+    SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso, birthDateOptional,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
     HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
@@ -264,13 +264,15 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     // Перевод на обучение: сначала ФИО и дата рождения стажёра, группа — после них (владелец 04.12.2026). Сервер без
     // этого шага (портал выходит раньше него) полей не спрашивает — окно остаётся прежним.
     const traineeStep = target === 'invited_training' && traineeStepReady(boot);
-    const traineeIssue = traineeStep ? traineeProblem(form) : '';
+    // Дата рождения необязательна, когда так говорит сервер (владелец 07.12.2026); прежнему серверу она нужна.
+    const birthOptional = traineeStep && birthDateOptional(boot);
+    const traineeIssue = traineeStep ? traineeProblem(form, todayIso(), { birthOptional }) : '';
 
     const submit = async () => {
         if (traineeIssue) { toast(traineeIssue, 'error'); return; }
         // flow — отметка «страница знает цепочку кнопок»: по ней сервер отличает страницу, открытую до выкладки.
         const payload = { target, flow: FLOW_VERSION };
-        if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth); }
+        if (traineeStep) { payload.full_name = traineeName(form.full_name); payload.birth_date = birthDateIso(form.birth) || null; }
         if (target === 'invited_office') payload.office_visit_at = joinDateTime(form.office_date, form.office_time);
         // Время собеседования онлайн — сразу или позже, в карточке (схема владельца 04.12.2026).
         if (target === 'online_interview') payload.online_at = form.online_date ? joinDateTime(form.online_date, form.online_time) : null;
@@ -307,7 +309,8 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
     const title = `В «${STAGE_LABELS[target] || target}»`;
     const subtitle = {
         invited_office: 'Дата и время собеседования в офисе', online_interview: 'Время можно указать сразу или позже',
-        invited_training: traineeStep ? 'ФИО и дата рождения стажёра, затем группа' : 'Группа на обучение: старт и свободные места',
+        invited_training: !traineeStep ? 'Группа на обучение: старт и свободные места'
+            : birthOptional ? 'ФИО стажёра, затем группа' : 'ФИО и дата рождения стажёра, затем группа',
         refused: 'Сначала инициатор, затем причина из его списка', dropped: 'Инициатор, причина и день отсева',
         on_training: 'Дата первого дня обучения', on_line: 'Дата выхода на линию',
         in_work: backToWork ? 'Снова к закреплённому рекрутеру — срок без ответа считается заново'
@@ -344,14 +347,17 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                     <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_172px]">
                         <div>
                             <Label required htmlFor="hiring-trainee-name"
-                                   hint={boot.meta?.accounts ? 'По ФИО и дате рождения стажёру заводится учётка портала — логин и пароль появятся сразу после перевода.' : undefined}>
+                                   hint={boot.meta?.accounts ? `По ФИО${birthOptional ? '' : ' и дате рождения'} стажёру заводится учётка портала — логин и пароль появятся сразу после перевода.` : undefined}>
                                 ФИО стажёра
                             </Label>
                             <input id="hiring-trainee-name" className={FIELD} value={form.full_name || ''} onChange={set('full_name')}
                                    maxLength={200} autoComplete="off" placeholder="Фамилия Имя Отчество" />
                         </div>
                         <div>
-                            <Label required htmlFor="hiring-trainee-birth">Дата рождения</Label>
+                            <Label required={!birthOptional} htmlFor="hiring-trainee-birth"
+                                   hint={birthOptional ? 'Необязательно. Вписанная дата помогает отличить однофамильцев.' : undefined}>
+                                Дата рождения
+                            </Label>
                             <BirthDateField id="hiring-trainee-birth" value={form.birth} onChange={set('birth')} />
                         </div>
                     </div>
@@ -362,7 +368,11 @@ const MoveDialog =({ open, onClose, card, target, boot, caps, api, toast, onDone
                             Группа на обучение
                         </Label>
                         {Boolean(traineeIssue) && picker.groups !== null && picker.groups.length > 0 && (
-                            <div className="mb-1.5 text-[12px] text-slate-500">Группа выбирается после ФИО и даты рождения</div>
+                            <div className="mb-1.5 text-[12px] text-slate-500">
+                                {!birthOptional ? 'Группа выбирается после ФИО и даты рождения'
+                                    : traineeName(form.full_name) ? 'Группа выбирается, когда дата рождения набрана целиком или стёрта'
+                                        : 'Группа выбирается после ФИО стажёра'}
+                            </div>
                         )}
                         <GroupChoice picker={picker} value={form.group_id} onChange={set('group_id')} locked={Boolean(traineeIssue)} card={card} />
                     </div>
