@@ -3,6 +3,13 @@
 
 Таблица перенесена дословно из ТЗ задачи #223 (раздел 4 «Кабинеты OLX и теги» и
 раздел 5 «Заготовленные сообщения»). Она же лежала в приложенном файле доступов.
+08.12.2026 номера линий ЦР, Аманата, Global и Ноль такси сменены по нынешней
+таблице заказчика (задача IC-366); теги и id кабинетов в ней прежние.
+
+Номер линии нужен не только автоответу (с 19.11.2026 он выключен, см.
+`service.canned_replies_enabled`): по нему робот отличает наш номер от номера
+кандидата (`LINE_PHONES`), он уходит партнёрам в событиях и в списке кабинетов
+(`partner_events`, Syntony) и виден в разделах «Лиды OLX» и «Объявления OLX».
 
 Что здесь есть и чего здесь нет
 -------------------------------
@@ -35,22 +42,21 @@ import os
 # Порядок = порядок в ТЗ и в файле доступов. Он же задаёт `env_index`.
 _ROWS = (
     # code,          olx_id,       line_phone,     tag_form,            tag_call
-    ('cr',           '62369008',   '77008581223', 'forma_olx_цр',      'call_цр_olx',      'цр_olx'),
+    ('cr',           '62369008',   '77470939684', 'forma_olx_цр',      'call_цр_olx',      'цр_olx'),
     ('adal',         '325202099',  '77008581244', 'forma_olx_adal',    'call_adal_olx',    'adal_olx'),
-    ('amanat',       '326525084',  '77002512629', 'forma_olx_amanat',  'call_amanat_olx',  'amanat_olx'),
+    ('amanat',       '326525084',  '77470939673', 'forma_olx_amanat',  'call_amanat_olx',  'amanat_olx'),
     ('itaxi',        '188288847',  '77470939685', 'forma_olx_itaxi',   'call_itaxi_olx',   'itaxi_olx'),
-    ('global',       '161323828',  '77008581230', 'forma_olx_global',  'call_global_olx',  'global_olx'),
+    ('global',       '161323828',  '77470942015', 'forma_olx_global',  'call_global_olx',  'global_olx'),
     ('jana',         '419058226',  '77470939675', 'forma_olx_jana',    'call_jana_olx',    'jana_olx'),
     ('tenge',        '1210922526', '77470939672', 'forma_olx_tenge',   'call_tenge_olx',   'tenge_olx'),
-    ('noltaxi',      '1238655992', '77082364569', 'forma_olx_noltaxi', 'call_noltaxi_olx', 'noltaxi_olx'),
+    ('noltaxi',      '1238655992', '77075486624', 'forma_olx_noltaxi', 'call_noltaxi_olx', 'noltaxi_olx'),
     ('arenda',       '1243262924', '77470957682', 'forma_arenda_olx',  'call_arenda_olx',  'arenda_olx'),
 )
 
-# Текст автоответа отличается только номером, но в ТЗ он выписан по кабинетам, и
-# у первого кабинета в конце стоит точка, а у остальных нет. Точку не
-# «причёсываем»: текст согласован с заказчиком, и расхождение в один символ —
-# не повод переписывать согласованное. Номер в тексте намеренно в виде 8XXX —
-# так его набирают с мобильного, и так он написан в постановке.
+# Текст автоответа у всех кабинетов один, отличается только номером, — так он
+# выписан в таблице заказчика. До 08.12.2026 у первого кабинета в конце стояла
+# точка, в нынешней таблице её нет (IC-366). Номер в тексте намеренно в виде
+# 8XXX — так его набирают с мобильного, и так он написан в постановке.
 _GREETING = 'Здравствуйте! По Вашему вопросу просьба позвонить по номеру 8%s'
 
 
@@ -131,7 +137,7 @@ class Cabinet(object):
 CABINETS = tuple(
     Cabinet(code=code, title=title, olx_id=olx_id, line_phone=phone,
             tag_form=tag_form, tag_call=tag_call, env_index=index,
-            canned_reply=_GREETING % phone[1:] + ('.' if code == 'cr' else ''))
+            canned_reply=_GREETING % phone[1:])
     for index, (code, olx_id, phone, tag_form, tag_call, title)
     in enumerate(_ROWS, start=1)
 )

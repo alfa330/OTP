@@ -31,7 +31,7 @@ X-Api-Key: <ключ>
 
 ```json
 {"cabinets": [
-  {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77008581230",
+  {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77470942015",
    "enabled": true, "state": "ok", "last_poll_at": "2026-10-29T14:05:02+05:00",
    "last_message_at": "2026-10-29T13:48:10+05:00", "last_lead_at": "2026-10-29T13:48:14+05:00",
    "stale": false}
@@ -76,7 +76,7 @@ GET /api/olx/threads/global/4195536101
 ```
 
 ```json
-{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77008581230"},
+{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77470942015"},
  "thread": {"id": "4195536101", "advert_id": "1234567", "advert_title": "Водитель такси",
             "interlocutor_id": "88123", "interlocutor_name": "Айдар",
             "awaiting_human_since": null, "phone": "77011234567", "amo_lead_id": 123456},
@@ -197,7 +197,7 @@ def verify(secret, timestamp, body: bytes, signature):
 ### Событие `message.received`
 
 ```json
-{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77008581230"},
+{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77470942015"},
  "thread": {"id": "4195536101", "advert_id": "1234567", "advert_title": "Водитель такси",
             "interlocutor_id": "88123", "interlocutor_name": "Айдар",
             "awaiting_human_since": null, "phone": null, "amo_lead_id": null},
@@ -217,7 +217,7 @@ def verify(secret, timestamp, body: bytes, signature):
 ### Событие `message.sent`
 
 ```json
-{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77008581230"},
+{"cabinet": {"code": "global", "title": "Global", "olx_id": "161323828", "line_phone": "77470942015"},
  "thread": {"id": "4195536101", "advert_id": null, "advert_title": null, "interlocutor_id": null,
             "interlocutor_name": null, "awaiting_human_since": null, "phone": null, "amo_lead_id": null},
  "message": {"text": "Здравствуйте! …", "at": "2026-10-29T13:48:40+05:00", "kind": "canned",

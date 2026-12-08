@@ -273,9 +273,9 @@ class MessageBranchingTests(unittest.TestCase):
     def test_our_own_line_quoted_back_is_not_a_lead(self):
         """Кандидат процитировал наш автоответ — сделка с нашим номером мусор."""
         found, _, scan = service.extract_phone(
-            self.msg('Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87008581223'))
+            self.msg('Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87470939684'))
         self.assertIsNone(found)
-        self.assertEqual(['77008581223'], scan.own_lines)
+        self.assertEqual(['77470939684'], scan.own_lines)
         self.assertFalse(scan.needs_manual_review)
 
     def test_our_own_message_is_not_an_appeal(self):

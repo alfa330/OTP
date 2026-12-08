@@ -85,14 +85,14 @@ class ScanTests(unittest.TestCase):
 
     def test_our_own_line_is_not_a_candidate_phone(self):
         """Кандидат процитировал наш автоответ — это не его номер."""
-        text = 'Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87008581223'
+        text = 'Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87470939684'
         found = phones.scan(text, own_lines=cabinets.LINE_PHONES)
         self.assertEqual([], found.phones)
-        self.assertEqual(['77008581223'], found.own_lines)
+        self.assertEqual(['77470939684'], found.own_lines)
         self.assertFalse(found.needs_manual_review)
 
     def test_own_line_does_not_hide_the_candidate_number(self):
-        text = ('Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87008581223. '
+        text = ('Здравствуйте! По Вашему вопросу просьба позвонить по номеру 87470939684. '
                 'Хорошо, мой номер 8 775 702 51 44')
         found = phones.scan(text, own_lines=cabinets.LINE_PHONES)
         self.assertEqual(['77757025144'], found.phones)
@@ -120,6 +120,19 @@ class CabinetsTests(unittest.TestCase):
         for cab in cabinets.CABINETS:
             self.assertIn('8' + cab.line_phone[1:], cab.canned_reply, cab.code)
             self.assertTrue(cab.canned_reply.startswith('Здравствуйте!'), cab.code)
+
+    def test_lines_and_replies_follow_the_customer_table(self):
+        """IC-366, 08.12.2026: номера четырёх кабинетов сменены по таблице заказчика, текст
+        у всех кабинетов один — как в таблице, без точки в конце (раньше она была у ЦР)."""
+        changed = {'cr': '77470939684', 'amanat': '77470939673',
+                   'global': '77470942015', 'noltaxi': '77075486624'}
+        for code, phone in changed.items():
+            self.assertEqual(phone, cabinets.BY_CODE[code].line_phone, code)
+            self.assertIn(phone, cabinets.LINE_PHONES, code)
+        for cab in cabinets.CABINETS:
+            self.assertEqual(
+                'Здравствуйте! По Вашему вопросу просьба позвонить по номеру 8' + cab.line_phone[1:],
+                cab.canned_reply, cab.code)
 
     def test_lookup_by_code_and_by_olx_id(self):
         self.assertIs(cabinets.BY_CODE['itaxi'], cabinets.get('itaxi'))
