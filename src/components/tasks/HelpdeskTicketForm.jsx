@@ -4,24 +4,22 @@ import { Check, LoaderCircle, Settings, Sparkles } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import InfoHint from '../common/InfoHint';
 import { parseTelegramText, stripTelegramTags } from '../technical/telegramText';
-import { WORKPLACE_CABINETS } from '../technical/workplaceCabinets';
-import HelpdeskWorkplacePicker from './HelpdeskWorkplacePicker';
 import {
   HELPDESK_PROFILES,
+  PLACE_ISSUE_TEXT,
   aiErrorText,
   applyTicketAiResult,
-  cabinetsForProfile,
   catalogCategories,
   catalogItems,
   clipboardFiles,
-  helpdeskProfileLabel,
+  emptyPlace,
+  isPlaceFilled,
   isTicketTextFresh,
   requestFieldShown,
   ticketAiRequest,
   ticketDescriptionAddendum,
   ticketExtraLines,
   ticketNeedsCompose,
-  ticketProfileChange,
   ticketSignature,
   toggleTicketCheck,
 } from './helpdeskTicket';
@@ -33,13 +31,15 @@ import './helpdesk-ticket.css';
  * намного лучше визуально… с таким же функционалом»).
  *
  * Тот же порядок, что у обычной задачи: сверху — описание (на месте «Что нужно
- * сделать?»), потом проект и исполнители, потом капсулы «+ Тема», «+ Срочность»,
+ * сделать?»), потом проект и исполнители, потом капсулы «+ РМ», «+ Тема»,
  * «+ Файлы» с серой панелью раскрытого. Что умел «Тикет в IT-отдел», умеет и
- * она: ИИ разбирает описание, подбирает тему из каталога отдела, срочность по
- * массовости, поля «что уточнить» (номер РМ — кликом по схеме кабинета) и советы
- * «попробуйте сначала»; собирает короткий текст, его можно поправить руками.
- * Вложения — как у задачи (несколько файлов), скриншот вставляется в описание
- * прямо из буфера. Уходит заявка задачей на доску ITH — её ставит TasksView.
+ * она: ИИ разбирает описание, подбирает тему из каталога, срочность по
+ * массовости, место (этаж, отдел и номер РМ — в «+ РМ», владелец 08.12.2026),
+ * поля «что уточнить» и советы «попробуйте сначала»; собирает короткий текст,
+ * его можно поправить руками. Отдел каталога (ОП / СЗоВ) в форме не выбирают —
+ * его ставит сервер по отделу заявителя. Вложения — как у задачи (несколько
+ * файлов), скриншот вставляется в описание прямо из буфера. Уходит заявка
+ * задачей на доску ITH — её ставит TasksView.
  *
  * Состояние заявки живёт в форме задачи (values.ticket) и меняется через
  * onChange(patch); правила — в helpdeskTicket.js.
@@ -80,24 +80,13 @@ const Segmented = ({ value, options, onChange, ariaLabel, disabled = false }) =>
 
 /* Поле, которое подобрал ИИ. Обёртка одна при любой ошибке — меняется только
    класс: иначе первая же буква, снявшая ошибку, пересоздавала бы поле ввода. */
-const TicketField = memo(function TicketField({ field, value, onChange, cabinets, disabled, issue, anchor }) {
+const TicketField = memo(function TicketField({ field, value, onChange, disabled, issue, anchor }) {
   const labelId = useId();
   const type = field.type;
-  const wide = type === 'workplace' || type === 'textarea';
+  const wide = type === 'textarea';
   const change = (next) => onChange(field.key, next);
   let control;
-  if (type === 'workplace') {
-    control = (
-      <HelpdeskWorkplacePicker
-        cabinets={cabinets}
-        value={value}
-        onChange={change}
-        disabled={disabled}
-        invalid={Boolean(issue)}
-        labelId={labelId}
-      />
-    );
-  } else if (type === 'textarea') {
+  if (type === 'textarea') {
     control = (
       <textarea
         className="tv-textarea"
@@ -175,15 +164,55 @@ const TicketField = memo(function TicketField({ field, value, onChange, cabinets
   );
 });
 
+/* Где — этаж, отдел и номер РМ в одну строку (владелец 08.12.2026: «этаж -отдел
+   -рм(просто номер вписать)»). Этаж и РМ — цифрами: на телефоне сразу цифровая
+   клавиатура. Хватает любого из трёх — красным подсвечена вся строка. */
+const PLACE_INPUTS = [
+  { key: 'floor', label: 'Этаж', inputMode: 'numeric' },
+  { key: 'department', label: 'Отдел' },
+  { key: 'workplace', label: '№ РМ', inputMode: 'numeric' },
+];
+
+const PlaceFields = memo(function PlaceFields({ place, onChange, disabled, issue }) {
+  const id = useId();
+  return (
+    <div
+      className={`tv-hd-field is-wide tv-hd-place${issue ? ' is-invalid' : ''}`}
+      role="group"
+      aria-label="Где"
+      data-issue-anchor="ticket-place"
+    >
+      <div className="tv-hd-place-row">
+        {PLACE_INPUTS.map((input) => (
+          <div key={input.key} className="tv-hd-place-cell">
+            <label className="tv-hd-field-label" htmlFor={`${id}-${input.key}`}>{input.label}</label>
+            <input
+              id={`${id}-${input.key}`}
+              className="tv-input"
+              type="text"
+              inputMode={input.inputMode}
+              autoComplete="off"
+              value={place?.[input.key] ?? ''}
+              disabled={disabled}
+              onChange={(event) => onChange(input.key, event.target.value)}
+            />
+          </div>
+        ))}
+      </div>
+      {issue && <p className="tv-brief-issue">{issue}</p>}
+    </div>
+  );
+});
+
 /* Капсулы внизу формы. С категорией (IC-4, владелец 01.12: «моменты касательно выбора РМ
    и т.д в нижней части где стоят +»): РМ, поля категории и телефон рядом с темой и
    файлами; «Срочность» не выбирают — приоритет считает система (ТЗ §3). Без справочника
-   категорий на сервере — прежние капсулы. «Наблюдатели» (владелец 04.12.2026: «в айти
-   хелпдеск проекте нельзя сейчас этого сделать») — как у обычной задачи, перед файлами;
-   капсулы нет, когда звать некого (окно не передало renderWatchers). */
-const SECTION_IDS = ['topic', 'priority', 'watchers', 'files'];
+   категорий на сервере — прежние капсулы и «+ РМ»: место у заявки одно, этаж, отдел и
+   номер РМ. «Наблюдатели» (владелец 04.12.2026: «в айти хелпдеск проекте нельзя сейчас
+   этого сделать») — как у обычной задачи, перед файлами; капсулы нет, когда звать
+   некого (окно не передало renderWatchers). */
+const SECTION_IDS = ['workplace', 'topic', 'priority', 'watchers', 'files'];
 const REQUEST_SECTION_IDS = ['workplace', 'details', 'phone', 'topic', 'watchers', 'files'];
-const WORKPLACE_FIELD = { key: 'workplace', label: 'Рабочее место / кабинет', type: 'workplace', options: [] };
 
 const HelpdeskTicketForm = ({
   ticket,
@@ -281,13 +310,13 @@ const HelpdeskTicketForm = ({
     return () => { alive = false; };
   }, [apiBaseUrl, buildHeaders, toast, settingsVersion, onChange]);
 
-  // Отдел заявки — по отделу заявителя, пока человек не выбрал другой.
+  /* Отдел каталога — по отделу заявителя (сервер: ОП или СЗоВ, по умолчанию ОП):
+     от него темы и инструкции ИИ. В форме его не выбирают (владелец 08.12.2026). */
   useEffect(() => {
     if (meta.loading || ticket.profile) return;
     onChange({ profile: HELPDESK_PROFILES.includes(meta.defaultProfile) ? meta.defaultProfile : HELPDESK_PROFILES[0] });
   }, [meta.loading, meta.defaultProfile, ticket.profile, onChange]);
 
-  const cabinets = useMemo(() => cabinetsForProfile(ticket.profile, WORKPLACE_CABINETS), [ticket.profile]);
   const aiBusy = aiMode !== null;
   const locked = disabled || aiBusy;
   const hasAiResult = ticket.fields.length > 0 || ticket.checks.length > 0 || Boolean(ticket.text);
@@ -302,7 +331,7 @@ const HelpdeskTicketForm = ({
     try {
       const res = await axios.post(
         `${apiBaseUrl}/api/it_tickets/ai`,
-        ticketAiRequest(base, mode, cabinets),
+        ticketAiRequest(base, mode),
         { headers: buildHeaders() }
       );
       if (!aliveRef.current) return;
@@ -310,8 +339,10 @@ const HelpdeskTicketForm = ({
         toast(aiErrorText(res?.data?.error), 'error');
         return;
       }
-      const { patch, status } = applyTicketAiResult(base, res.data.result || {}, meta.catalog);
+      const { patch, status, showPlace } = applyTicketAiResult(base, res.data.result || {}, meta.catalog);
       onChange(patch);
+      // ИИ спросил место или нашёл его в описании — этаж, отдел и РМ сразу на виду.
+      if (showPlace) setOpenIds((prev) => new Set(prev).add('workplace'));
       setAskedMissing(status === 'need_more_info');
       if (status === 'ready') setEditingText(false);
     } catch (error) {
@@ -319,7 +350,7 @@ const HelpdeskTicketForm = ({
     } finally {
       if (aliveRef.current) setAiMode(null);
     }
-  }, [apiBaseUrl, buildHeaders, cabinets, meta.catalog, onChange, toast]);
+  }, [apiBaseUrl, buildHeaders, meta.catalog, onChange, toast]);
 
   /* ─── Капсулы «+ Тема», «+ Срочность», «+ Файлы» ───
      Раскрыто то, что открыли руками, и то, у чего есть значение (тему и
@@ -334,19 +365,24 @@ const HelpdeskTicketForm = ({
   const setDetail = useCallback((key, value) => {
     onChange({ details: { ...(ticketRef.current.details || {}), [key]: value } });
   }, [onChange]);
+  const setPlace = useCallback((key, value) => {
+    onChange({ place: { ...emptyPlace(), ...(ticketRef.current.place || {}), [key]: value } });
+  }, [onChange]);
+  const placeFilled = isPlaceFilled(ticket.place);
 
   const sectionMeta = useMemo(() => ({
     workplace: {
       label: 'РМ',
-      hasValue: Boolean(String(details.workplace || '').trim()),
-      summary: String(details.workplace || '').trim().slice(0, 24),
-      clear: () => onChange({ details: { ...(ticketRef.current.details || {}), workplace: '' } }),
+      hasValue: placeFilled,
+      // Раскрытая капсула и так показывает этаж, отдел и номер — на капсуле не повторяем.
+      summary: '',
+      clear: () => onChange({ place: emptyPlace() }),
     },
     details: {
       label: 'Поля категории',
       hasValue: filledCategoryFields > 0,
       summary: shownCategoryFields.length ? `${filledCategoryFields}/${shownCategoryFields.length}` : '',
-      clear: () => onChange({ details: { workplace: (ticketRef.current.details || {}).workplace || '' } }),
+      clear: () => onChange({ details: {} }),
     },
     phone: {
       label: 'Телефон',
@@ -380,17 +416,18 @@ const HelpdeskTicketForm = ({
       summary: files.length ? String(files.length) : '',
       clear: () => onClearFiles?.(),
     },
-  }), [ticket.category, ticket.subcategory, ticket.priority, ticket.phone, details.workplace, filledCategoryFields,
+  }), [ticket.category, ticket.subcategory, ticket.priority, ticket.phone, placeFilled, filledCategoryFields,
     shownCategoryFields.length, priorityOptions, watcherCount, onClearWatchers, files.length, onChange, onClearFiles]);
   // Пустое обязательное раскрывает свою капсулу: подвал «Не хватает» листает к полю.
-  const sectionIssue = (id) => (id === 'workplace' ? Boolean(issueFor('request-workplace'))
+  const placeIssue = issueFor('ticket-place')
+    || (askedMissing && ticket.placeAsked && !placeFilled ? PLACE_ISSUE_TEXT : '');
+  const sectionIssue = (id) => (id === 'workplace' ? Boolean(placeIssue)
     : id === 'details' ? shownCategoryFields.some((field) => issueFor(`request-field-${field.key}`)) : false);
   const isOpen = (id) => openIds.has(id) || sectionMeta[id].hasValue || sectionIssue(id);
   const sectionIds = (ticket.typesOn
     ? REQUEST_SECTION_IDS.filter((id) => id !== 'details' || categoryFields.length > 0)
     : SECTION_IDS
   ).filter((id) => id !== 'watchers' || typeof renderWatchers === 'function');
-  const workplaceRequired = (ticket.requestFields || []).some((field) => field.key === 'workplace' && field.required);
   // С категорией срочность не выбирают (ТЗ §3): её ставит сервер, а срочность от ИИ панель не раскрывает.
   const showPriority = !ticket.typesOn && isOpen('priority');
   const toggleSection = (id) => {
@@ -430,9 +467,6 @@ const HelpdeskTicketForm = ({
   const fresh = isTicketTextFresh(ticket);
   const extraLines = ticketExtraLines(ticket);
   const addendum = ticketDescriptionAddendum(ticket);
-  const changeProfile = (profile) => {
-    if (profile !== ticket.profile) onChange(ticketProfileChange(profile));
-  };
   const plainText = useMemo(() => stripTelegramTags(ticket.text || ''), [ticket.text]);
   const describeIssue = issueFor('ticket-description');
   const fieldIssue = (field) => issueFor(`ticket-field-${field.key}`)
@@ -448,8 +482,8 @@ const HelpdeskTicketForm = ({
       requestName: kind.name,
       requestTemplate: kind.template,
       requestFields: meta.requestFields[kind.template] || [],
-      // Поля прежней категории к новой не относятся; рабочее место — общее.
-      details: details.workplace ? { workplace: details.workplace } : {},
+      // Поля прежней категории к новой не относятся; место (этаж, отдел, РМ) — общее, остаётся.
+      details: {},
     });
     onRoute?.(kind.executor_id || null);
   };
@@ -532,19 +566,8 @@ const HelpdeskTicketForm = ({
           </button>
           <InfoHint
             side="left"
-            text="ИИ подберёт тему и срочность, спросит недостающее (например, номер рабочего места) и соберёт короткий текст заявки. Можно и без него — заявка уйдёт с вашим описанием. Скриншот вставляется сюда же: Ctrl+V. Справа — отдел заявки: от него зависят темы, схема кабинетов и подсказки ИИ; сначала стоит ваш."
+            text="ИИ подберёт тему и срочность, спросит, где проблема (этаж, отдел и номер РМ), и соберёт короткий текст заявки. Можно и без него — заявка уйдёт с вашим описанием. Скриншот вставляется сюда же: Ctrl+V."
           />
-          {/* Отдел — на виду с первого взгляда, как «Профиль» в «Тех причинах»: не
-              тот отдел — ИИ разбирал бы по чужому каталогу и показал чужую схему. */}
-          <div className="tv-hd-describe-profile">
-            <Segmented
-              value={ticket.profile}
-              options={HELPDESK_PROFILES.map((profile) => ({ value: profile, label: helpdeskProfileLabel(profile) }))}
-              ariaLabel="Отдел заявки"
-              disabled={locked}
-              onChange={changeProfile}
-            />
-          </div>
         </div>
         {describeIssue && <p className="tv-brief-issue">{describeIssue}</p>}
       </div>
@@ -583,17 +606,9 @@ const HelpdeskTicketForm = ({
         )}
       </div>
 
-      {ticket.typesOn && isOpen('workplace') && (
+      {isOpen('workplace') && (
         <div className="tv-composer-details tv-hd-fields">
-          <TicketField
-            field={{ ...WORKPLACE_FIELD, required: workplaceRequired }}
-            value={details.workplace}
-            onChange={setDetail}
-            cabinets={cabinets}
-            disabled={locked}
-            issue={issueFor('request-workplace')}
-            anchor="request-workplace"
-          />
+          <PlaceFields place={ticket.place} onChange={setPlace} disabled={locked} issue={placeIssue} />
         </div>
       )}
 
@@ -605,7 +620,6 @@ const HelpdeskTicketForm = ({
               field={categoryField(field)}
               value={details[field.key]}
               onChange={setDetail}
-              cabinets={cabinets}
               disabled={locked}
               issue={issueFor(`request-field-${field.key}`)}
               anchor={`request-field-${field.key}`}
@@ -724,7 +738,7 @@ const HelpdeskTicketForm = ({
             <span className="tv-hd-group-title">Детали заявки</span>
             <InfoHint
               side="left"
-              text="Поля подобрал ИИ под вашу проблему. Со звёздочкой — обязательные: без них сисадмин не поймёт, куда идти и что взять с собой."
+              text="Поля подобрал ИИ под вашу проблему. Со звёздочкой — обязательные: без них сисадмин не поймёт, что случилось и что взять с собой."
             />
           </div>
           <div className="tv-hd-fields">
@@ -734,7 +748,6 @@ const HelpdeskTicketForm = ({
                 field={field}
                 value={ticket.values?.[field.key]}
                 onChange={setFieldValue}
-                cabinets={cabinets}
                 disabled={locked}
                 issue={fieldIssue(field)}
               />

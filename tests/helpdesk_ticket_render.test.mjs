@@ -6,8 +6,9 @@
 //     правка задачи (без helpdesk) остаётся формой задачи;
 //   • строки «Проект» и «Исполнители» на месте — по ним видно, куда уйдёт заявка;
 //   • ответ ИИ показан блоками: советы с отметками, поля со звёздочкой,
-//     схема кабинета, текст заявки без сырых тегов; устаревший текст — с
-//     «Пересобрать» и строками «Детали»;
+//     место — этаж, отдел и № РМ полями (схемы кабинетов и выбора «ОП / СЗоВ»
+//     нет, владелец 08.12.2026), текст заявки без сырых тегов; устаревший
+//     текст — с «Пересобрать» и строками «Детали»;
 //   • заявка уходит задачей: только её поля, без скрытых полей формы задачи.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -108,9 +109,12 @@ test('доска IT Helpdesk в окне «Новая задача» — фор�
   assert.match(text, /Проект/);
   assert.match(text, /ITH · IT Helpdesk/);
   assert.match(text, /Исполнители/);
-  for (const chip of ['Тема', 'Срочность', 'Файлы']) assert.match(text, new RegExp(`\\+ ${chip}`));
-  // Отдел заявки — на виду сразу, в строке описания (до любого ответа ИИ).
-  assert.match(html, /class="tv-hd-describe-profile"><div class="tv-composer-segmented" role="group" aria-label="Отдел заявки">/);
+  for (const chip of ['РМ', 'Тема', 'Срочность', 'Файлы']) assert.match(text, new RegExp(`\\+ ${chip}`));
+  // Отдел (ОП / СЗоВ) в заявке не выбирают (владелец 08.12.2026: «убрать выбор оп/сзов»).
+  assert.doesNotMatch(html, /Отдел заявки/);
+  assert.doesNotMatch(html, />ОП<\/button>|>СЗоВ<\/button>/, 'кнопок «ОП» и «СЗоВ» нет');
+  // Место ещё не спрашивали — капсула «+ РМ» закрыта, полей нет.
+  assert.doesNotMatch(html, /aria-label="Где"/);
   // У заявки нет полей задачи: ни заголовка «Что нужно сделать?», ни «В бэклог», ни «Дедлайна».
   assert.doesNotMatch(html, /Что нужно сделать\?/);
   assert.doesNotMatch(text, /В бэклог/);
@@ -134,11 +138,13 @@ const AI_TICKET = {
   subcategory: 'Не работают наушники/гарнитура',
   note: 'Это про гарнитуру, а не про интернет',
   description: 'не слышно водителя на 27 месте',
+  place: { floor: '18', department: 'СЗоВ', workplace: '27' },
+  placeAsked: true,
   fields: [
-    { key: 'workplace', label: 'Где (№ РМ)', type: 'workplace', required: true, placeholder: '', hint: '', options: [], value: '' },
+    { key: 'what', label: 'Что случилось', type: 'text', required: true, placeholder: '', hint: '', options: [], value: '' },
     { key: 'when', label: 'Когда началось', type: 'text', required: false, placeholder: 'сегодня утром', hint: '', options: [], value: '' },
   ],
-  values: { workplace: 'РМ 27 (Тех поддержка)', when: '' },
+  values: { what: 'не слышно водителя', when: '' },
   checks: ['Переподключить гарнитуру в другой USB-порт', 'Выбрать гарнитуру устройством вывода'],
   done: [1],
   priority: 'urgent',
@@ -151,7 +157,7 @@ const AI_TICKET = {
   composedDescription: 'не слышно водителя на 27 месте',
 };
 
-test('ответ ИИ: тема, советы, поля со схемой и текст заявки', () => {
+test('ответ ИИ: тема, советы, место, поля и текст заявки', () => {
   const ticket = { ...AI_TICKET };
   ticket.composedSig = ticketSignature(ticket);
   const html = render(emptyForm({ projectId: '4', ticket }), { helpdesk });
@@ -160,17 +166,23 @@ test('ответ ИИ: тема, советы, поля со схемой и т�
   // Тема и срочность раскрыты сами: их поставил ИИ. Тема — списками в панели,
   // на капсуле её не повторяем (длинная строка вытолкнула бы соседей).
   // (Каталог при серверной отрисовке не загружен — списки показывают «Загрузка…».)
-  assert.match(text, /× Тема × Срочность Срочная \+ Файлы/);
+  assert.match(text, /× РМ × Тема × Срочность Срочная \+ Файлы/);
   assert.doesNotMatch(text, /Телефония и Oktell → /);
   assert.match(text, /Это про гарнитуру, а не про интернет/);
   assert.match(text, /× Срочность/);
   // Советы: отмеченный — aria-checked="true".
   assert.match(html, /role="checkbox" aria-checked="false" class="tv-hd-check"[^>]*>.*Переподключить гарнитуру/s);
   assert.match(html, /role="checkbox" aria-checked="true" class="tv-hd-check is-done"/);
-  // Поля: обязательное со звёздочкой, РМ — на схеме кабинета, выбранное место нажато.
-  assert.match(html, /Где \(№ РМ\)<\/span><span class="tv-hd-required"[^>]*>\*<\/span>/);
-  assert.match(html, /class="tv-hd-seat is-selected"[^>]*aria-pressed="true" aria-label="РМ 27"/);
-  assert.match(text, /РМ 27 \(Тех поддержка\)/);
+  // Поля: обязательное со звёздочкой.
+  assert.match(html, /Что случилось<\/span><span class="tv-hd-required"[^>]*>\*<\/span>/);
+  // Место — три поля в «+ РМ»: этаж, отдел, номер; схемы кабинетов нет.
+  assert.match(html, /role="group" aria-label="Где" data-issue-anchor="ticket-place"/);
+  assert.match(html, /<label class="tv-hd-field-label" for="[^"]+-floor">Этаж<\/label><input id="[^"]+-floor" class="tv-input" type="text" inputMode="numeric" autoComplete="off" value="18"\/>/);
+  assert.match(html, /<label class="tv-hd-field-label" for="[^"]+-department">Отдел<\/label><input id="[^"]+-department" class="tv-input" type="text" autoComplete="off" value="СЗоВ"\/>/);
+  assert.match(html, /<label class="tv-hd-field-label" for="[^"]+-workplace">№ РМ<\/label><input id="[^"]+-workplace" class="tv-input" type="text" inputMode="numeric" autoComplete="off" value="27"\/>/);
+  assert.doesNotMatch(html, /tv-hd-seat|tv-hd-map/);
+  // Место заполнено — красного нет.
+  assert.doesNotMatch(html, /tv-hd-place is-invalid/);
   // Текст заявки — без сырых тегов: <b> отрисован, а не напечатан.
   assert.match(html, /<b>Что:<\/b> не слышно водителя/);
   assert.doesNotMatch(html, /&lt;b&gt;/);
@@ -190,25 +202,15 @@ test('дозаполнили после сборки — «Пересобрат�
   assert.match(text, /Когда началось: с 9 утра/);
 });
 
-const opTicket = (workplace) => ({
-  ...AI_TICKET,
-  profile: 'op',
-  category: '',
-  subcategory: '',
-  note: '',
-  checks: [],
-  done: [],
-  values: { workplace, when: '' },
-});
-
-test('схема ОП открывает кабинет, где ИИ нашёл место, и подсвечивает отдельно стоящие места', () => {
-  // РМ 96 — отдельно стоящее место кабинета «ОП · 17 этаж».
-  const corner = render(emptyForm({ projectId: '4', ticket: opTicket('РМ 96 (ОП · 17 этаж)') }), { helpdesk });
-  assert.match(corner, /class="tv-hd-seat is-selected"[^>]*aria-pressed="true" aria-label="РМ 96"/);
-  // РМ 50 — во втором кабинете: схема открыта на нём, а не на первом.
-  const second = render(emptyForm({ projectId: '4', ticket: opTicket('РМ 50 (ОП 2 · 18 этаж)') }), { helpdesk });
-  assert.match(second, /role="tab" aria-selected="true" class="is-active">ОП 2 · 18 этаж/);
-  assert.match(second, /class="tv-hd-seat is-selected"[^>]*aria-label="РМ 50"/);
+test('место не указано, а нужно — строка «Где» красным, капсула раскрыта', () => {
+  const ticket = { ...AI_TICKET, place: { floor: '', department: '', workplace: '' } };
+  ticket.composedSig = ticketSignature(ticket);
+  const issueFor = (key) => (key === 'ticket-place' ? 'Укажите этаж, отдел или номер РМ' : '');
+  const html = render(emptyForm({ projectId: '4', ticket }), { helpdesk, issueFor });
+  assert.match(html, /class="tv-hd-field is-wide tv-hd-place is-invalid" role="group" aria-label="Где"/);
+  assert.match(textOf(html), /× РМ .*Укажите этаж, отдел или номер РМ/);
+  // Без подсказки подвала пустое место капсулу само не раскрывает.
+  assert.doesNotMatch(render(emptyForm({ projectId: '4', ticket }), { helpdesk }), /aria-label="Где"/);
 });
 
 test('описание дописали после сборки — в заявке блок «Со слов заявителя» и «Пересобрать»', () => {
@@ -275,6 +277,7 @@ test('тело заявки: её поля, файлы, наблюдатели �
   assert.deepEqual(sent.filter(([name]) => name === 'files').map(([, value]) => value), [file]);
   const log = JSON.parse(get('it_ticket'));
   assert.deepEqual([log.profile, log.category, log.priority], ['szov', 'Телефония и Oktell', 'high']);
+  assert.equal(log.fields.workplace, '18 этаж, СЗоВ, РМ 27');
 });
 
 test('заявка уходит задачей доски: только её поля', () => {

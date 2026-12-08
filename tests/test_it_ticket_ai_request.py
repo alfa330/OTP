@@ -70,10 +70,22 @@ class GeminiGenerationConfigTests(unittest.TestCase):
         # не применит исправленную ИИ тему.
         required = set(service.IT_TICKET_RESPONSE_SCHEMA["required"])
         for field in ("category", "subcategory", "category_adjusted",
-                      "category_adjustment_note", "priority", "form", "checks",
+                      "category_adjustment_note", "priority", "place", "form", "checks",
                       "ticket", "status"):
             with self.subTest(field=field):
                 self.assertIn(field, required)
+
+    def test_place_is_floor_department_and_workplace_number(self):
+        # Владелец 08.12.2026: «после описания проблемы иишка выдает по типу - этаж -отдел
+        # -рм(просто номер вписать)». Место — объектом place, все четыре ключа обязательны:
+        # необязательное модель под схемой не заполняет, и форма осталась бы без места.
+        place = service.IT_TICKET_RESPONSE_SCHEMA["properties"]["place"]
+        self.assertEqual(set(place["required"]), {"needed", "floor", "department", "workplace"})
+        self.assertEqual(place["properties"]["needed"]["type"], "boolean")
+        # Схемы кабинетов в форме больше нет — и поля такого типа модель не отдаёт.
+        field_types = (service.IT_TICKET_RESPONSE_SCHEMA["properties"]["form"]["properties"]["fields"]
+                       ["items"]["properties"]["type"]["enum"])
+        self.assertNotIn("workplace", field_types)
 
     def test_lightest_model_goes_first(self):
         self.assertEqual(service.DEFAULT_GEMINI_MODEL_CHAIN[0], "gemini-2.5-flash-lite")
@@ -291,6 +303,23 @@ class PromptAssemblyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("проверьте настройки", core)
         self.assertIn("НЕ придумывай пункты ради количества", core)
         self.assertIn("для «сделать» верни []", core)
+
+    async def test_prompt_asks_place_as_floor_department_and_number(self):
+        core = service.IT_TICKET_PROMPT_CORE
+        self.assertIn("МЕСТО (place)", core)
+        for key in ("floor", "department", "workplace", "needed"):
+            with self.subTest(key=key):
+                self.assertIn(key, core)
+        # Номер РМ — только цифры, отдел — по описанию или отдел заявителя; этаж и РМ не выдумывать.
+        self.assertIn("только цифры", core)
+        self.assertIn("CONTEXT.department", core)
+        self.assertIn("Этаж и номер РМ НЕ выдумывай", core)
+        self.assertIn("в form.fields НЕ добавляй", core)
+        self.assertNotIn("схема кабинетов", core)
+        self.assertNotIn("|workplace)", core)
+        self.assertIn('"place": {"needed"', service.IT_TICKET_PROMPT_JSON)
+        prompt = await self._prompt_for("draft")
+        self.assertIn("МЕСТО (place)", prompt)
 
     async def test_draft_may_return_ready_in_one_call(self):
         # Первый проход должен уметь сразу отдать готовую заявку, если критичное уже известно —

@@ -6,16 +6,16 @@
  *
  * Выбрали в форме задачи доску IT Helpdesk — форма становится заявкой: человек
  * описывает проблему своими словами, ИИ (те же ручки /api/it_tickets, что были в
- * «Тех причинах») подбирает тему из каталога, срочность по массовости, поля
- * «что уточнить» с выбором РМ на схеме и советы «что попробовать до заявки», а
- * потом собирает короткий текст. Уходит заявка обычной задачей на доску ITH:
- * заголовок — заголовок заявки, описание — тема и текст, срочность — срочность.
+ * «Тех причинах») подбирает тему из каталога, срочность по массовости, место
+ * (этаж, отдел, номер РМ), поля «что уточнить» и советы «что попробовать до
+ * заявки», а потом собирает короткий текст. Уходит заявка обычной задачей на
+ * доску ITH: заголовок — заголовок заявки, описание — тема и текст, срочность —
+ * срочность.
  *
  * Здесь только правила, без React: их гоняет node --test
  * (tests/helpdesk_ticket.test.mjs). Вид — HelpdeskTicketForm.jsx.
  */
 import { stripTelegramTags } from '../technical/telegramText.js';
-import { cabinetLabel, cabinetSeatNumbers } from '../technical/workplaceCabinets.js';
 
 /* Доску узнаём по ключу. Тот же ключ — в task_projects.HELPDESK_PROJECT_CODE на
    сервере (тест сверяет оба): по нему сервер пускает людей доски к ИИ заявок и
@@ -30,8 +30,10 @@ export const isHelpdeskProject = (project) => (
 );
 
 /* Профили каталога — по отделу заявителя (как в «Тех причинах»): у ОП и СЗоВ
-   свои темы и свои инструкции к ИИ. Подпись в сегменте короткая: «Отдел продаж
-   (ОП)» из каталога в сегмент не влезает. */
+   свои темы и свои инструкции к ИИ. В форме заявки профиль не выбирают (владелец
+   08.12.2026: «убрать выбор оп/сзов») — он берётся по отделу заявителя с сервера;
+   выбор остался в настройках тем. Подпись короткая: «Отдел продаж (ОП)» из
+   каталога в сегмент настроек не влезает. */
 export const HELPDESK_PROFILES = ['op', 'szov'];
 export const HELPDESK_PROFILE_LABELS = Object.freeze({ op: 'ОП', szov: 'СЗоВ' });
 export const helpdeskProfileLabel = (profile) => HELPDESK_PROFILE_LABELS[profile] || String(profile || '');
@@ -52,7 +54,17 @@ export const TASK_TICKET_PRIORITY = Object.freeze({
   critical: 'critical',
 });
 
-export const HELPDESK_FIELD_TYPES = ['text', 'textarea', 'select', 'date', 'time', 'number', 'workplace'];
+export const HELPDESK_FIELD_TYPES = ['text', 'textarea', 'select', 'date', 'time', 'number'];
+
+/* ─── Где: этаж, отдел и номер РМ ───
+   Владелец 08.12.2026: «убрать выбор оп/сзов, после описания проблемы иишка выдает
+   по типу - этаж -отдел -рм(просто номер вписать)». Схема кабинетов была только у
+   ОП и СЗоВ, а заявки в IT ставят все отделы: место пишут тремя полями. Оно общее
+   для разбора ИИ и для категории заявки (там «Рабочее место» обязательно у
+   оборудования), живёт в капсуле «+ РМ» и уходит в задачу одной строкой. */
+export const PLACE_KEYS = ['floor', 'department', 'workplace'];
+export const emptyPlace = () => ({ floor: '', department: '', workplace: '' });
+export const PLACE_ISSUE_TEXT = 'Укажите этаж, отдел или номер РМ';
 
 export const emptyHelpdeskTicket = () => ({
   /* Категория заявки (IC-4, ТЗ §2): выбирается первой, задаёт поля «+ Поля категории»
@@ -66,6 +78,9 @@ export const emptyHelpdeskTicket = () => ({
   details: {},
   impact: '',
   phone: '',
+  // Где: этаж, отдел, номер РМ. placeAsked — ИИ сказал, что без места заявку не взять.
+  place: emptyPlace(),
+  placeAsked: false,
   profile: '',
   category: '',
   subcategory: '',
@@ -177,105 +192,85 @@ export function toggleTicketCheck(ticket, index) {
   };
 }
 
-/* ─── Рабочие места на схеме ───
-   Значение поля — читаемая строка «РМ 3, 5 (Тех поддержка); РМ 70 (ОП · 17 этаж)»:
-   так её читает и ИИ, и сисадмин в задаче. Выбор на схеме восстанавливается из
-   строки (ИИ мог распознать «РМ 16» в описании): каждое число привязываем к
-   первому кабинету, где такой номер есть. */
+/* ─── Место ─── */
 
-export const seatKey = (cabinetId, number) => `${cabinetId}:${number}`;
+export const isPlaceFilled = (place) => PLACE_KEYS.some((key) => trimmed(place?.[key]));
 
-const numbersIn = (text) => (String(text || '').match(/\d+/g) || []).map(Number).filter(Number.isFinite);
+/* Место от ИИ — без подписей, которые поле и так показывает: «18 этаж» → «18»,
+   «РМ 16» → «16». Что не похоже на номер («цоколь», «у окна»), остаётся как есть. */
+const floorOnly = (value) => trimmed(value)
+  .replace(/этаж[а-яё]*/gi, ' ')
+  .replace(/\s+/g, ' ')
+  .replace(/^[\s\-–.,]+|[\s\-–.,]+$/g, '')
+  .replace(/^(\d+)\s*-?\s*(?:й|ой|ый)$/i, '$1');
+const seatOnly = (value) => trimmed(value).replace(/^(?:рм|р\.\s?м\.|№)\s*[№:.\-–]?\s*(?=\d)/i, '');
 
-export function selectionFromValue(value, cabinets) {
-  const selected = new Set();
-  const list = Array.isArray(cabinets) ? cabinets : [];
-  const text = String(value ?? '');
-  if (!text.trim() || !list.length) return selected;
-  const index = list.map((cabinet) => ({ cabinet, label: `(${cabinetLabel(cabinet)})`, seats: new Set(cabinetSeatNumbers(cabinet)) }));
-  /* Номера 28–30 есть и в «Тех поддержке», и в «ОП 3»: часть строки с названием
-     кабинета («РМ 28 (ОП 3 (Честный) · 18 этаж)») читаем в этом кабинете —
-     иначе выбранное в ОП 3 место загоралось бы в тех-поддержке. Цифры самого
-     названия («18 этаж») номерами РМ не считаем. */
-  text.split(';').forEach((part) => {
-    const owner = index
-      .filter((item) => part.includes(item.label))
-      .sort((a, b) => b.label.length - a.label.length)[0];
-    if (owner) {
-      numbersIn(part.replace(owner.label, ' ')).forEach((number) => {
-        if (owner.seats.has(number)) selected.add(seatKey(owner.cabinet.id, number));
-      });
-      return;
-    }
-    numbersIn(part).forEach((number) => {
-      const hit = index.find((item) => item.seats.has(number));
-      if (hit) selected.add(seatKey(hit.cabinet.id, number));
-    });
-  });
-  return selected;
+export const normalizePlace = (place) => ({
+  floor: floorOnly(place?.floor),
+  department: trimmed(place?.department),
+  workplace: seatOnly(place?.workplace),
+});
+
+/* Строка для сисадмина: «18 этаж, СЗоВ, РМ 16». Голое число этажа и РМ
+   подписываем, написанное словами («цоколь», «РМ у окна») — как есть. */
+export function placeText(place) {
+  const floor = trimmed(place?.floor);
+  const department = trimmed(place?.department);
+  const seat = trimmed(place?.workplace);
+  return [
+    floor && /^\d+$/.test(floor) ? `${floor} этаж` : floor,
+    department,
+    seat && /^\d/.test(seat) ? `РМ ${seat}` : seat,
+  ].filter(Boolean).join(', ');
 }
 
-/* Схема — кабинеты отдела заявки: у ОП свои три кабинета, у СЗоВ тех-поддержка.
-   В «Тех причинах» схема шла по отделу самого супервайзера, и СВ, выбравший
-   профиль другого отдела, видел не те места. */
-export const cabinetsForProfile = (profile, cabinets) => {
-  const list = Array.isArray(cabinets) ? cabinets : [];
-  if (profile === 'op') return list.filter((cabinet) => cabinet.group === 'sales');
-  if (profile === 'szov') return list.filter((cabinet) => cabinet.group === 'support');
-  return list;
+/* Где место в ответе ИИ. Новый промпт отдаёт его объектом place; прежний (до
+   выкладки сервера) — полем «Где (№ РМ)» со схемой, а модель, не послушав, — полями
+   floor / department / workplace. Такие поля в «Детали заявки» не идут: у места
+   своя капсула, второго поля РМ рядом с ней нет. */
+const placeKeyOf = (field) => {
+  const key = norm(field?.key);
+  if (key === 'workplace' || norm(field?.type) === 'workplace') return 'workplace';
+  return key === 'floor' || key === 'department' ? key : '';
 };
 
-export function workplaceValue(selected, cabinets) {
-  const keys = [...(selected || [])];
-  return (Array.isArray(cabinets) ? cabinets : []).map((cabinet) => {
-    const numbers = keys
-      .map((key) => String(key).split(':'))
-      .filter(([cabinetId]) => cabinetId === cabinet.id)
-      .map(([, number]) => Number(number))
-      .filter(Number.isFinite)
-      .sort((a, b) => a - b);
-    return numbers.length ? `РМ ${numbers.join(', ')} (${cabinetLabel(cabinet)})` : '';
-  }).filter(Boolean).join('; ');
+// Модель без схемы ответа (Groq) может прислать "false" строкой — это «нет».
+const isTrue = (value) => value === true || norm(value) === 'true';
+
+export function splitAiPlace(result) {
+  const source = result?.place && typeof result.place === 'object' ? result.place : {};
+  const place = { ...emptyPlace() };
+  PLACE_KEYS.forEach((key) => {
+    const value = source[key];
+    place[key] = value === undefined || value === null ? '' : String(value);
+  });
+  let required = isTrue(source.needed);
+  let shown = required;
+  const fields = [];
+  (Array.isArray(result?.form?.fields) ? result.form.fields : []).forEach((field) => {
+    const key = placeKeyOf(field);
+    if (!key) {
+      fields.push(field);
+      return;
+    }
+    shown = true;
+    if (isTrue(field?.required)) required = true;
+    if (!trimmed(place[key]) && field?.value !== undefined && field?.value !== null) place[key] = String(field.value);
+  });
+  const normalized = normalizePlace(place);
+  return { place: normalized, required, shown: shown || isPlaceFilled(normalized), fields };
 }
 
-/* Масштаб для оценки срочности: сколько РМ затронуто относительно кабинета и
-   всей зоны заявителя. Текст уходит в ИИ (MASS_CONTEXT), правило массовости — в
-   промпте: ≥50% кабинета — критично. */
-export function massContext(cabinets, fields, values) {
-  const list = Array.isArray(cabinets) ? cabinets : [];
-  if (!list.length) return '';
-  const index = list.map((cabinet) => ({ cabinet, seats: new Set(cabinetSeatNumbers(cabinet)) }));
-  const total = index.reduce((sum, item) => sum + item.seats.size, 0);
-  const numbers = new Set();
-  (Array.isArray(fields) ? fields : [])
-    .filter((field) => norm(field?.type) === 'workplace')
-    .forEach((field) => {
-      (String(values?.[field.key] ?? '').match(/\d+/g) || []).map(Number).filter(Number.isFinite)
-        .forEach((number) => numbers.add(number));
-    });
-  const zone = `В зоне ответственности супервайзера ~${total} РМ.`;
-  if (!numbers.size) {
-    return total > 0 ? `${zone} Конкретные РМ на схеме не выбраны — оцени массовость по описанию.` : '';
-  }
-  const perCabinet = new Map();
-  let affected = 0;
-  numbers.forEach((number) => {
-    const hit = index.find((item) => item.seats.has(number));
-    if (!hit) return;
-    perCabinet.set(hit.cabinet.id, (perCabinet.get(hit.cabinet.id) || 0) + 1);
-    affected += 1;
-  });
-  if (!affected) return total > 0 ? zone : '';
-  const share = total > 0 ? Math.round((affected / total) * 100) : 0;
-  const parts = index
-    .filter((item) => perCabinet.get(item.cabinet.id))
-    .map((item) => {
-      const count = perCabinet.get(item.cabinet.id);
-      const capacity = item.seats.size;
-      return `${cabinetLabel(item.cabinet)} — ${count}/${capacity} РМ (${capacity ? Math.round((count / capacity) * 100) : 0}%)`;
-    });
-  return `${zone} Затронуто ${affected} РМ (~${share}% отдела). По кабинетам: ${parts.join('; ')}.`;
-}
+/* Место — полями для ИИ: заполненное он видит в FIELDS и не спрашивает заново. */
+const placeFields = (place) => Object.fromEntries(
+  PLACE_KEYS.map((key) => [key, trimmed(place?.[key])]).filter(([, value]) => value),
+);
+
+/* Место обязательно: ИИ сказал, что без него заявку не взять, или его требует
+   категория («Рабочее место» у оборудования). Хватает любого из трёх полей: при
+   сбое на весь кабинет номера РМ нет, а этажа и отдела сисадмину достаточно. */
+export const placeRequired = (ticket) => Boolean(ticket?.placeAsked)
+  || (Boolean(ticket?.typesOn) && (ticket?.requestFields || []).some((field) => field?.key === 'workplace' && field?.required));
 
 /* ─── ИИ ─── */
 
@@ -288,34 +283,31 @@ export const AI_ERROR_MESSAGES = Object.freeze({
 });
 export const aiErrorText = (code) => AI_ERROR_MESSAGES[code] || 'ИИ не смог разобрать заявку';
 
-export const ticketAiRequest = (ticket, mode, cabinets) => ({
+export const ticketAiRequest = (ticket, mode) => ({
   mode,
   profile: ticket?.profile || '',
   category: ticket?.category || '',
   subcategory: ticket?.subcategory || '',
   description: ticket?.description || '',
-  // ИИ видит и категорию с массовостью, и уже заполненные поля категории (РМ, номера).
+  // ИИ видит и категорию с массовостью, и уже заполненное: место, поля категории.
   fields: {
     ...(ticket?.values || {}),
     ...(ticket?.details || {}),
+    ...placeFields(ticket?.place),
     ...(ticket?.requestName ? { category_type: ticket.requestName } : {}),
     ...(ticket?.impact ? { impact: ticket.impact } : {}),
   },
-  mass_context: massContext(
-    cabinets,
-    [...(ticket?.fields || []), { type: 'workplace', key: 'workplace' }],
-    { ...(ticket?.values || {}), ...(ticket?.details || {}) },
-  ),
 });
 
-/* Отпечаток данных, из которых собран текст: описание, тема и поля. Срочность
-   и заголовок в него не входят — текст заявки от них не зависит. */
+/* Отпечаток данных, из которых собран текст: описание, тема, место и поля.
+   Срочность и заголовок в него не входят — текст заявки от них не зависит. */
 export const ticketSignature = (ticket) => JSON.stringify([
   trimmed(ticket?.description),
   trimmed(ticket?.category),
   trimmed(ticket?.subcategory),
   trimmed(ticket?.requestKind),
   trimmed(ticket?.impact),
+  PLACE_KEYS.map((key) => trimmed(ticket?.place?.[key])),
   Object.entries({ ...(ticket?.values || {}), ...(ticket?.details || {}) })
     .map(([key, value]) => [key, trimmed(value)])
     .filter(([, value]) => value)
@@ -337,8 +329,10 @@ export const ticketNeedsCompose = (ticket) => (Array.isArray(ticket?.fields) && 
  * Ответ ИИ → изменения заявки. Тему из ответа берём, только если она есть в
  * действующем каталоге (с точной строкой оттуда): иначе список показал бы
  * пустоту. Тему, выбранную человеком, ИИ меняет, только когда сам говорит, что
- * поправил её (category_adjusted), и тогда же объясняет — note.
- * @returns {{patch: object, status: string}}
+ * поправил её (category_adjusted), и тогда же объясняет — note. Место (этаж,
+ * отдел, РМ) ложится в капсулу «+ РМ»: пустое заполняет ИИ, написанное человеком
+ * остаётся; showPlace — ИИ спросил место или нашёл его, капсулу пора раскрыть.
+ * @returns {{patch: object, status: string, showPlace: boolean}}
  */
 export function applyTicketAiResult(ticket, result, catalog) {
   const current = ticket || emptyHelpdeskTicket();
@@ -375,18 +369,19 @@ export function applyTicketAiResult(ticket, result, catalog) {
     patch.aiPriority = aiPriority;
   }
 
-  let fields = sanitizeTicketFields(result?.form?.fields);
-  if (current.requestKind) {
-    // Категория выбрана: рабочее место живёт в «+ РМ» — ИИ его не дублирует отдельным полем,
-    // а найденное в описании место кладёт туда, если человек его ещё не выбрал.
-    const workplace = fields.find((field) => field.type === 'workplace');
-    if (workplace) {
-      if (!trimmed(current.details?.workplace) && trimmed(workplace.value)) {
-        patch.details = { ...(current.details || {}), workplace: trimmed(workplace.value) };
-      }
-      fields = fields.filter((field) => field.type !== 'workplace');
+  const ai = splitAiPlace(result);
+  const place = { ...emptyPlace(), ...(current.place || {}) };
+  let placeFound = false;
+  PLACE_KEYS.forEach((key) => {
+    if (!trimmed(place[key]) && ai.place[key]) {
+      place[key] = ai.place[key];
+      placeFound = true;
     }
-  }
+  });
+  if (placeFound) patch.place = place;
+  patch.placeAsked = ai.required;
+
+  const fields = sanitizeTicketFields(ai.fields);
   if (fields.length) {
     // Поля нового ответа и те прежние, что уже заполнены: заполненное не пропадает.
     const keys = new Set(fields.map((field) => field.key));
@@ -422,30 +417,8 @@ export function applyTicketAiResult(ticket, result, catalog) {
     patch.text = markdown;
     patch.composedDescription = trimmed(current.description);
   }
-  return { patch, status };
+  return { patch, status, showPlace: ai.shown };
 }
-
-/* Смена отдела заявки: у отдела свой каталог тем и своя схема кабинетов, поэтому
-   разбор ИИ начинается заново — как в «Тех причинах». Иначе в задачу ушло бы
-   «РМ 27 (Тех поддержка)» под отделом ОП, а схема ОП стояла бы пустой. Описание и
-   срочность остаются: их писал и выбирал человек. */
-export const ticketProfileChange = (profile) => ({
-  profile,
-  category: '',
-  subcategory: '',
-  note: '',
-  fields: [],
-  values: {},
-  checks: [],
-  done: [],
-  aiPriority: '',
-  title: '',
-  titleEdited: false,
-  text: '',
-  composed: false,
-  composedSig: '',
-  composedDescription: '',
-});
 
 /* Исполнители при смене доски в окне «Новая задача». Заявку в IT берёт любой
    исполнитель доски — на доске IT Helpdesk сразу «Все». А уходя с неё, «Все»
@@ -456,20 +429,6 @@ export const assigneeBaseForBoardChange = (values, currentProject, nextProject) 
   if (isHelpdeskProject(currentProject)) return { ...values, assignAll: false, assigneeIds: [] };
   return values;
 };
-
-/* «Весь кабинет»: отметить все места активного кабинета (массовый сбой) или,
-   если уже отмечены все, снять их. Места других кабинетов не трогаем. */
-export function toggleCabinetSeats(selected, cabinet) {
-  const next = new Set(selected || []);
-  const seats = cabinetSeatNumbers(cabinet);
-  if (!cabinet || !seats.length) return next;
-  const all = seats.every((number) => next.has(seatKey(cabinet.id, number)));
-  seats.forEach((number) => {
-    const key = seatKey(cabinet.id, number);
-    if (all) next.delete(key); else next.add(key);
-  });
-  return next;
-}
 
 /* ─── Задача из заявки ─── */
 
@@ -488,13 +447,15 @@ const flat = (value) => trimmed(value).replace(/\s+/g, ' ').toLowerCase();
 /* Дозаполненное после сборки текста. Текст собран и свежий — в нём уже всё,
    ИИ сам вписал поля. Текста нет или он устарел (дозаполнили номер РМ, а
    «Пересобрать» не нажали; ИИ недоступен) — поля, которых в тексте нет, идут
-   строками «подпись: значение» под ним: ничего из заполненного не теряется. */
+   строками «подпись: значение» под ним: ничего из заполненного не теряется.
+   Место заявки с категорией идёт строкой категории (ticketRequestLines). */
 export function ticketExtraLines(ticket) {
   if (isTicketTextFresh(ticket)) return [];
   const body = flat(ticketBodyText(ticket));
   const fields = Array.isArray(ticket?.fields) ? ticket.fields : [];
   const triedKey = triedFieldKey(fields);
-  return Object.entries(ticket?.values || {})
+  const place = ticket?.requestKind ? '' : placeText(ticket?.place);
+  const lines = Object.entries(ticket?.values || {})
     .map(([key, value]) => [key, trimmed(value)])
     .filter(([, value]) => value && !body.includes(flat(value)))
     .map(([key, value]) => {
@@ -504,6 +465,7 @@ export function ticketExtraLines(ticket) {
         || (key === triedKey ? 'Уже пробовали' : key);
       return `${label}: ${value}`;
     });
+  return place && !body.includes(flat(place)) ? [`Где: ${place}`, ...lines] : lines;
 }
 
 /* Описание, дописанное после сборки текста ИИ («и микрофон на РМ 6 тоже»): в
@@ -538,7 +500,8 @@ export function ticketRequestLines(ticket) {
   // Подпись-вопрос («Можно пересесть на другое место?») — без двоеточия после знака вопроса.
   fields.filter((f) => f.key !== 'workplace' && requestFieldShown(f, details) && trimmed(details[f.key]))
     .forEach((f) => lines.push(`${f.label}${/[?:]$/.test(f.label) ? '' : ':'} ${readableDate(trimmed(details[f.key]))}`));
-  if (trimmed(details.workplace)) lines.push(`Рабочее место: ${trimmed(details.workplace)}`);
+  const place = placeText(ticket.place);
+  if (place) lines.push(`Где: ${place}`);
   if (trimmed(ticket.phone)) lines.push(`Контактный телефон: ${trimmed(ticket.phone)}`);
   return lines;
 }
@@ -583,15 +546,16 @@ export function ticketIssues(ticket, files = []) {
   if (ticket?.typesOn) {
     if (!ticket.requestKind) issues.push({ key: 'request-kind', text: 'Выберите категорию заявки' });
     if (!trimmed(ticket.impact)) issues.push({ key: 'request-impact', text: 'Ответьте, сколько людей не может работать' });
+  }
+  // Место — капсула «+ РМ», она в форме перед полями категории.
+  if (placeRequired(ticket) && !isPlaceFilled(ticket?.place)) issues.push({ key: 'ticket-place', text: PLACE_ISSUE_TEXT });
+  if (ticket?.typesOn) {
     const details = ticket.details || {};
     (ticket.requestFields || []).forEach((f) => {
-      if (!f.required || !requestFieldShown(f, details) || trimmed(details[f.key])) return;
+      if (f.key === 'workplace' || !f.required || !requestFieldShown(f, details) || trimmed(details[f.key])) return;
       // Скриншот или аудио, приложенные через «+ Файлы», заменяют текст поля (ТЗ §6).
       if (f.attachment && files.some((file) => String(file?.type || '').startsWith(`${f.attachment}/`))) return;
-      issues.push({
-        key: f.key === 'workplace' ? 'request-workplace' : `request-field-${f.key}`,
-        text: `Заполните «${f.label}»`,
-      });
+      issues.push({ key: `request-field-${f.key}`, text: `Заполните «${f.label}»` });
     });
   }
   if (!ticketBodyText(ticket)) issues.push({ key: 'ticket-description', text: 'Опишите, что случилось' });
@@ -602,13 +566,17 @@ export function ticketIssues(ticket, files = []) {
 }
 
 /* Журнал заявок (it_tickets): тема, профиль, срочность в шкале ИИ и
-   заполненные поля. Заголовок и текст сервер берёт из самой задачи. */
+   заполненные поля. Заголовок и текст сервер берёт из самой задачи. Место —
+   строкой «18 этаж, СЗоВ, РМ 16» под прежним ключом workplace: им же категория
+   («Рабочее место» у оборудования) проверяет, что место указано. */
 export function ticketLogPayload(ticket) {
+  const place = placeText(ticket?.place).slice(0, 2000);
   const fields = {};
   Object.entries(ticket?.values || {}).forEach(([key, value]) => {
     const text = trimmed(value);
     if (key && text) fields[key] = text.slice(0, 2000);
   });
+  if (place) fields.workplace = place;
   const aiPriority = norm(ticket?.aiPriority);
   const priority = aiPriority && TICKET_TASK_PRIORITY[aiPriority] === ticket?.priority
     ? aiPriority
@@ -618,6 +586,7 @@ export function ticketLogPayload(ticket) {
     const text = trimmed(value);
     if (key && text) details[key] = text.slice(0, 2000);
   });
+  if (place) details.workplace = place;
   return {
     profile: HELPDESK_PROFILES.includes(ticket?.profile) ? ticket.profile : '',
     category: trimmed(ticket?.category),
