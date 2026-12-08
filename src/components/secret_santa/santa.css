@@ -1383,6 +1383,11 @@ html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !imp
 }
 .santa-remove-title svg { flex-shrink: 0; margin-top: 2px; color: #be123c; }
 .santa-remove-notes { display: grid; gap: 3px; padding-left: 23px; color: #475569; font-size: 12.5px; line-height: 1.45; }
+/* «Поменять подопечного?» (08.12.2026) — та же строка под сотрудником, но без тревожного
+   красного: смена пары — не удаление, тон — как у правки пожелания. */
+.santa-pair-confirm { background: #ffffff; box-shadow: inset 0 0 0 1px #dfe8f4; }
+.santa-pair-confirm .santa-remove-title { color: #0f172a; }
+.santa-pair-confirm .santa-remove-title svg { color: #2563eb; }
 @media (prefers-reduced-motion: reduce) {
     .santa-remove-confirm { animation: none; }
 }

@@ -349,6 +349,47 @@ const changedScheduleParts = (before, after) => SCHEDULE_PARTS
     .filter(([keys]) => keys.some((key) => (before?.[key] ?? null) !== (after?.[key] ?? null)))
     .map(([keys]) => keys[0]);
 
+/*
+ * Что случится, если поменять подопечного у того, кто уже вытянул имя (владелец
+ * 08.12.2026: «даже после жеребьёвки можно было поменять людей»), — для строки
+ * подтверждения в учёте. Как у сервера (service.change_pair): новое имя у другого
+ * Санты — они меняются подопечными; свободное — прежний подопечный снова выпадет в
+ * жеребьёвке. blocked — так нельзя: другой Санта стал бы дарить сам себе (он сейчас
+ * подопечный этого сотрудника). Решает всё равно сервер — это подсказка до нажатия.
+ */
+export const pairChangeNotes = (people = [], giverId, receiverId) => {
+    const byId = new Map(people.map((person) => [person.id, person]));
+    const giver = byId.get(giverId);
+    const target = byId.get(receiverId);
+    const before = giver?.receiver;
+    if (!giver || !target || !before) return { notes: [], blocked: '', swapWith: null };
+    const other = people.find((person) => person.id !== giverId && person.receiver?.in_game
+        && person.receiver.id === receiverId) || null;
+    const notes = [`${giver.name} будет дарить подарок: ${target.name} (сейчас — ${before.name}).`];
+    let blocked = '';
+    if (other) {
+        if (other.id === before.id) {
+            blocked = `${other.name} — подопечный(ая) у ${giver.name}: поменявшись, дарил(а) бы подарок сам(а) себе. Выберите другого коллегу.`;
+        } else {
+            notes.push(`${other.name} будет дарить подарок: ${before.name} (сейчас — ${target.name}).`);
+        }
+    } else {
+        notes.push(`${before.name} снова выпадет в жеребьёвке.`);
+    }
+    if (target.receiver?.in_game && target.receiver.id === giverId) {
+        notes.push(`Получится пара «друг другу»: ${giver.name} и ${target.name}.`);
+    }
+    const beforePerson = byId.get(before.id);
+    if (other && !blocked && beforePerson?.receiver?.in_game && beforePerson.receiver.id === other.id) {
+        notes.push(`Получится пара «друг другу»: ${other.name} и ${before.name}.`);
+    }
+    [giver, other].filter((person) => person && person.gift && !blocked).forEach((person) => {
+        notes.push(`Отметка «Принёс подарок» у ${person.name} снимется — пара новая.`);
+    });
+    if (!blocked) notes.push('Каждый увидит нового подопечного в своей карточке; кто чей Санта — по-прежнему тайна.');
+    return { notes, blocked, swapWith: blocked ? null : other };
+};
+
 /* Действия участников; остальное — действия ведущих (как LOG_PLAYER_ACTIONS сервера). */
 export const LOG_PLAYER_ACTIONS = ['join', 'draw', 'pair_cleared'];
 
@@ -432,6 +473,15 @@ export const logEntryView = (entry, people = {}) => {
         pin = Boolean(details.preset);
         detail = details.replace && details.before_id !== undefined ? `прежний подопечный выбыл: ${name(details.before_id)}` : '';
         break;
+    case 'pair_change': {
+        line = by('поменял(а) подопечного: ', ...pair(user, target));
+        const notes = [];
+        if (details.before_id !== undefined) notes.push(`было: ${name(details.before_id)}`);
+        if (details.swap_id !== undefined) notes.push(`поменялся(ась) подопечными с ${name(details.swap_id)}`);
+        if (details.gift_cleared) notes.push('отметка «Принёс подарок» снята');
+        detail = notes.join(' · ');
+        break;
+    }
     case 'pair_cleared':
         line = [{ text: 'Пара снята: ' }, ...pair(user, target)];
         detail = details.reason === 'moved' ? 'дарящий переведён(а) в другой отдел' : 'дарящий больше не в игре';

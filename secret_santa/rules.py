@@ -187,20 +187,24 @@ def can_join(schedule, today):
     return phase_of(schedule, today) in (PHASE_UNSCHEDULED, PHASE_REGISTRATION)
 
 
-# Когда глава может задавать пары (владелец 04.12.2026: «после установки сроков
-# и сумму, до дня жеребьёвки»): сроки и сумма уже назначены, день жеребьёвки
-# ещё не настал. В сам день жеребьёвки пары уже не меняются — люди тянут.
+# Когда ведущие задают и меняют пары (владелец 04.12.2026: «после установки сроков
+# и сумму, до дня жеребьёвки»; 08.12.2026: «даже после жеребьёвки можно было
+# поменять людей»): сроки и сумма уже назначены. До начала жеребьёвки — пары
+# задают заранее; с её начала тем, кто ещё не тянул, имя по-прежнему задают
+# заранее (выпадет, когда он потянет конверт), а у вытянувших меняют подопечного
+# (service.change_pair).
 PRESETS_NOT_YET = 'not_yet'
 PRESETS_OPEN = 'open'
-PRESETS_CLOSED = 'closed'
+PRESETS_DRAW = 'draw'
 
 
 def presets_window(schedule, when):
-    """not_yet — нет сроков или суммы; open — можно задавать; closed — жеребьёвка началась."""
+    """not_yet — нет сроков или суммы; open — жеребьёвка не началась, пары задают
+    заранее; draw — жеребьёвка идёт: не вытянувшим задают заранее, вытянувшим меняют."""
     if not schedule or schedule.get('gift_limit') is None:
         return PRESETS_NOT_YET
     if _moment(when) >= draw_start(schedule):
-        return PRESETS_CLOSED
+        return PRESETS_DRAW
     return PRESETS_OPEN
 
 

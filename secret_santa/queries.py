@@ -373,6 +373,29 @@ def insert_pair(cursor, season, department_id, giver_id, receiver_id):
     return _iso(row[0]) if row else None
 
 
+def rewrite_pairs(cursor, season, department_id, changes):
+    """Поменять подопечных у вытянувших: {дарящий: новый подопечный} (владелец 08.12.2026:
+    «даже после жеребьёвки можно было поменять людей»). Когда человек вытянул имя —
+    остаётся прежним; отметка «Принёс подарок» снимается: пара новая. Строки стираются
+    и пишутся заново: «одно имя — один Санта» (UNIQUE) не дал бы поменять подопечных
+    местами построчным UPDATE. Возвращает {дарящий: была ли отметка на прежней паре}."""
+    givers = sorted({int(g) for g in changes})
+    if not givers:
+        return {}
+    cursor.execute(
+        "DELETE FROM secret_santa_pairs WHERE season = %s AND department_id = %s AND giver_id = ANY(%s) "
+        "RETURNING giver_id, drawn_at, gift_marked_at IS NOT NULL",
+        (int(season), int(department_id), givers))
+    old = {int(giver): (drawn_at, bool(marked)) for giver, drawn_at, marked in cursor.fetchall()}
+    for giver in givers:
+        drawn_at = old.get(giver, (None, False))[0]
+        cursor.execute(
+            "INSERT INTO secret_santa_pairs (season, department_id, giver_id, receiver_id, drawn_at) "
+            "VALUES (%s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'))",
+            (int(season), int(department_id), giver, int(changes[giver]), drawn_at))
+    return {giver: old.get(giver, (None, False))[1] for giver in givers}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # «Принёс подарок» — отметка на паре (владелец 07.12.2026)
 # ─────────────────────────────────────────────────────────────────────────────

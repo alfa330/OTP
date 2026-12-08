@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    LOG_PLAYER_ACTIONS, groupLogByDay, logEntryView, logTime, removalNotes, scheduleText,
+    LOG_PLAYER_ACTIONS, groupLogByDay, logEntryView, logTime, pairChangeNotes, removalNotes, scheduleText,
 } from '../src/components/secret_santa/santaModel.js';
 
 const PEOPLE = { 448: 'Владелец Портала', 2: 'Руслан Ведущий', 5: 'Иванов Иван', 7: 'Петрова Анна', 9: 'Сидоров Пётр' };
@@ -124,4 +124,57 @@ test('действия участников — те же, что у серве�
     const match = /LOG_PLAYER_ACTIONS = \(([^)]*)\)/.exec(queries);
     assert.ok(match);
     assert.deepEqual(match[1].split(',').map((s) => s.trim().replace(/'/g, '')).filter(Boolean), LOG_PLAYER_ACTIONS);
+});
+
+// ─── Поменять подопечного после жеребьёвки (владелец 08.12.2026: «даже после
+// жеребьёвки можно было поменять людей») ──────────────────────────────────
+
+test('журнал: смена подопечного — «кто → кому», что было и с кем поменялись', () => {
+    const swap = logEntryView(entry('pair_change', { target_id: 7, details: { before_id: 9, swap_id: 2, gift_cleared: true } }),
+        PEOPLE);
+    assert.equal(swap.text, 'Владелец Портала поменял(а) подопечного: Иванов Иван → Петрова Анна');
+    assert.equal(swap.detail, 'было: Сидоров Пётр · поменялся(ась) подопечными с Руслан Ведущий · отметка «Принёс подарок» снята');
+    assert.equal(swap.pin, false);
+    const free = logEntryView(entry('pair_change', { target_id: 7, details: { before_id: 9 } }), PEOPLE);
+    assert.equal(free.detail, 'было: Сидоров Пётр');
+    assert.equal(LOG_PLAYER_ACTIONS.includes('pair_change'), false);          // действие ведущего
+});
+
+// Учёт: 1 → 2, 2 → 3, 3 → 4, 4 → 1 (у 1 и 3 отмечен подарок).
+const row = (id, receiver, extra = {}) => ({
+    id, name: `Сотрудник ${id}`, joined: true,
+    receiver: receiver === null ? null : { id: receiver, name: `Сотрудник ${receiver}`, in_game: true }, ...extra,
+});
+const CIRCLE = [row(1, 2, { gift: { at: 'x' } }), row(2, 3), row(3, 4, { gift: { at: 'y' } }), row(4, 1)];
+
+test('подтверждение: имя у другого Санты — меняются подопечными, отметки снимутся', () => {
+    const { notes, blocked, swapWith } = pairChangeNotes(CIRCLE, 1, 4);
+    assert.equal(blocked, '');
+    assert.equal(swapWith.id, 3);
+    assert.deepEqual(notes, [
+        'Сотрудник 1 будет дарить подарок: Сотрудник 4 (сейчас — Сотрудник 2).',
+        'Сотрудник 3 будет дарить подарок: Сотрудник 2 (сейчас — Сотрудник 4).',
+        'Получится пара «друг другу»: Сотрудник 1 и Сотрудник 4.',
+        'Получится пара «друг другу»: Сотрудник 3 и Сотрудник 2.',
+        'Отметка «Принёс подарок» у Сотрудник 1 снимется — пара новая.',
+        'Отметка «Принёс подарок» у Сотрудник 3 снимется — пара новая.',
+        'Каждый увидит нового подопечного в своей карточке; кто чей Санта — по-прежнему тайна.',
+    ]);
+});
+
+test('подтверждение: другой Санта стал бы дарить сам себе — нельзя', () => {
+    const { notes, blocked, swapWith } = pairChangeNotes(CIRCLE, 1, 3);        // 3 у Сотрудника 2 — он подопечный 1
+    assert.match(blocked, /^Сотрудник 2 — подопечный\(ая\) у Сотрудник 1: поменявшись, дарил\(а\) бы подарок сам\(а\) себе/);
+    assert.equal(swapWith, null);
+    assert.deepEqual(notes, ['Сотрудник 1 будет дарить подарок: Сотрудник 3 (сейчас — Сотрудник 2).']);
+});
+
+test('подтверждение: свободное имя — прежний подопечный снова выпадет', () => {
+    const people = [row(1, 2), row(2, null), row(3, null), row(4, null)];
+    const { notes, blocked, swapWith } = pairChangeNotes(people, 1, 3);
+    assert.equal(blocked, '');
+    assert.equal(swapWith, null);
+    assert.deepEqual(notes.slice(0, 2), ['Сотрудник 1 будет дарить подарок: Сотрудник 3 (сейчас — Сотрудник 2).',
+        'Сотрудник 2 снова выпадет в жеребьёвке.']);
+    assert.deepEqual(pairChangeNotes(people, 2, 3), { notes: [], blocked: '', swapWith: null });   // 2 ещё не тянул
 });

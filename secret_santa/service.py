@@ -742,10 +742,12 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
     """Задать дарящему подопечного (receiver_id) или вернуть «Случайно» (None).
 
     Только руководитель группы, владелец портала и Руслан (access.can_preset), только после
-    сроков и суммы и до дня жеребьёвки, только среди вступивших в игру. Под тем же замком отдела, что и жеребьёвка: пара не
-    меняется посреди чужого вытягивания, и две вкладки главы не зададут одно имя
-    двоим. Пару, после которой кому-то не останется имени, не записываем —
-    объясняем, кто остался бы без пары.
+    сроков и суммы, только среди вступивших в игру и только тому, кто ещё не тянул: до
+    жеребьёвки — всем, с её начала — не вытянувшим (владелец 08.12.2026: «даже после
+    жеребьёвки можно было поменять людей»; вытянувшим меняют подопечного — change_pair).
+    Под тем же замком отдела, что и жеребьёвка: пара не меняется посреди чужого
+    вытягивания, и две вкладки главы не зададут одно имя двоим. Пару, после которой
+    кому-то не останется имени, не записываем — объясняем, кто остался бы без пары.
     """
     if not access.can_preset(ctx, department_id):
         raise SantaError('Задавать, кому кто попадётся, могут руководитель группы, владелец портала и Руслан',
@@ -755,8 +757,6 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
     if window == rules.PRESETS_NOT_YET:
         raise SantaError('Сначала назначьте сроки и сумму подарка — потом можно задавать пары',
                          'SANTA_PRESET_NOT_YET')
-    if window == rules.PRESETS_CLOSED:
-        raise SantaError('Жеребьёвка уже началась — заданные пары больше не меняются', 'SANTA_PRESET_CLOSED')
 
     queries.lock_department(cursor, department_id)
     members = queries.load_members(cursor, season, department_id)
@@ -788,7 +788,7 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
     pairs = queries.load_pairs(cursor, season, department_id)
     candidates, givers_left, received = draw_inputs(members, pairs)
     if giver_id not in givers_left:
-        raise SantaError('Сотрудник уже вытянул имя — пару ему не поменять', 'SANTA_PRESET_DRAWN')
+        raise SantaError('Сотрудник уже вытянул имя — поменяйте ему подопечного', 'SANTA_PRESET_DRAWN')
     if receiver_id in received:
         raise SantaError('Это имя уже вытянули', 'SANTA_PRESET_TAKEN')
     trial = presets + [(giver_id, receiver_id)]
@@ -802,6 +802,99 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
     if previous != receiver_id:
         queries.log_event(cursor, season, department_id, 'preset_set', actor_id=ctx['user_id'], user_id=giver_id,
                           target_id=receiver_id, details={'before_id': previous} if previous is not None else None)
+
+
+def _person_name(members, user_id):
+    return (members.get(user_id) or {}).get('name') or 'сотрудник'
+
+
+def change_pair(cursor, ctx, *, season, today, department_id, giver_id, receiver_id, now=None):
+    """Поменять подопечного тому, кто уже вытянул имя (владелец 08.12.2026: «даже после
+    жеребьёвки можно было поменять людей»): руководитель группы, владелец портала и
+    Руслан (access.can_preset), с начала жеребьёвки.
+
+    Новое имя уже вытянул другой Санта — они меняются подопечными: дарящий получает
+    это имя, тот Санта — прежнего подопечного дарящего; у обоих по-прежнему по одному
+    подопечному, у каждого подопечного — один Санта. Имя ещё свободно — дарящий получает
+    его, а прежний подопечный снова выпадет в жеребьёвке; так — только если она после
+    этого складывается, и не имя, заданное заранее тому, кто ещё не тянул.
+
+    Время, когда человек вытянул имя, остаётся прежним; отметка «Принёс подарок» на
+    поменянной паре снимается — пара новая (в журнале это видно). «1 дарит 2, а 2 — 1»
+    ведущий может поставить сам: это правило — для случайной жеребьёвки, как и с парами,
+    заданными заранее. Под замком отдела, как жеребьёвка. Возвращает поменянные пары
+    {дарящий: (было, стало)}.
+    """
+    if not access.can_preset(ctx, department_id):
+        raise SantaError('Менять пары могут руководитель группы, владелец портала и Руслан',
+                         'SANTA_PAIR_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    window = rules.presets_window(queries.get_schedule(cursor, season, department_id), now or today)
+    if window != rules.PRESETS_DRAW:
+        raise SantaError('Жеребьёвка ещё не началась — задайте пару заранее', 'SANTA_PAIR_NOT_YET')
+
+    queries.lock_department(cursor, department_id)
+    members = queries.load_members(cursor, season, department_id)
+    pairs = queries.load_pairs(cursor, season, department_id)
+    settled = settled_pairs(members, pairs)
+    giver = members.get(giver_id)
+    before = settled.get(giver_id)
+    if not giver or before is None:
+        raise SantaError('Сотрудник ещё не вытянул имя — задайте ему пару заранее', 'SANTA_PAIR_NOT_DRAWN')
+    if receiver_id == before:
+        return {}
+    receiver = members.get(receiver_id)
+    if receiver_id == giver_id:
+        raise SantaError('Себе подарок не дарят — выберите другого коллегу', 'SANTA_PAIR_SELF', 400)
+    if not receiver or not receiver['joined']:
+        raise SantaError('Этот коллега не в игре — подарить ему нельзя', 'SANTA_PAIR_NOT_JOINED')
+    if receiver['key'] == giver['key']:
+        raise SantaError('Это то же ФИО — похоже, вторая учётка того же человека', 'SANTA_PAIR_SAME_PERSON', 400)
+
+    changes = {giver_id: receiver_id}
+    other = next((g for g, r in settled.items() if r == receiver_id), None)
+    if other is not None:
+        # Меняются подопечными: тот Санта получает прежнего подопечного дарящего.
+        if before == other or members[before]['key'] == members[other]['key']:
+            raise SantaError('%s сейчас подопечный(ая) у %s — поменявшись, дарил(а) бы подарок сам(а) себе. '
+                             'Выберите другого коллегу' % (_person_name(members, other), giver['name']),
+                             'SANTA_PAIR_SELF_SWAP')
+        changes[other] = before
+    else:
+        presets = queries.load_presets(cursor, season, department_id)
+        candidates, givers_left, received = draw_inputs(members, pairs)
+        fixed = rules.effective_presets(presets, candidates=candidates, givers_left=givers_left, received=received)
+        reserved = next((g for g, r in fixed.items() if r == receiver_id), None)
+        if reserved is not None:
+            raise SantaError('Это имя задано заранее в строке «%s» — сначала поставьте там «Случайно»'
+                             % _person_name(members, reserved), 'SANTA_PAIR_TAKEN')
+        trial = [(g, receiver_id if g == giver_id else r) for g, r in pairs]
+        if _draw_gap(members, pairs, presets) is None and _draw_gap(members, trial, presets) is not None:
+            t_candidates, t_left, t_received = draw_inputs(members, trial)
+            t_fixed = rules.effective_presets(presets, candidates=t_candidates, givers_left=t_left,
+                                              received=t_received)
+            name = _stuck_name(members, t_fixed, t_candidates, t_left, t_received)
+            raise SantaError(_dead_end_text(name) + ' — выберите другого коллегу', 'SANTA_PAIR_DEAD_END')
+
+    # Пары ушедших из игры дарящих держат имена (одно имя — один Санта): снимаем, как жеребьёвка.
+    for left_giver, left_receiver in queries.delete_pairs_of_givers(
+            cursor, season, department_id, [g for g, _r in pairs if g not in members]):
+        queries.log_event(cursor, season, department_id, 'pair_cleared', user_id=left_giver,
+                          target_id=left_receiver, details={'reason': 'left'})
+    marked = queries.rewrite_pairs(cursor, season, department_id, changes)
+    result = {}
+    for changed_giver, new_receiver in changes.items():
+        was = settled[changed_giver]
+        result[changed_giver] = (was, new_receiver)
+        details = {'before_id': was}
+        partner = next((g for g in changes if g != changed_giver), None)
+        if partner is not None:
+            details['swap_id'] = partner
+        if marked.get(changed_giver):
+            details['gift_cleared'] = True
+        queries.log_event(cursor, season, department_id, 'pair_change', actor_id=ctx['user_id'],
+                          user_id=changed_giver, target_id=new_receiver, details=details)
+    return result
 
 
 def member_agreement(cursor, ctx, *, season, department_id, user_id):

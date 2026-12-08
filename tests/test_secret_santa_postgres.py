@@ -545,9 +545,7 @@ def test_presets_on_real_sql(db):
     _preset(db, 1, 2)
     with db._get_cursor() as cur:
         assert queries.load_presets(cur, SEASON, 5) == [(3, 4), (1, 2)]
-    with pytest.raises(service.SantaError) as error:
-        _preset(db, 2, 3, today=DRAW_DAY)
-    assert error.value.code == 'SANTA_PRESET_CLOSED'
+    _preset(db, 2, 3, today=DRAW_DAY)                          # жеребьёвка идёт: 2 ещё не тянул (08.12.2026)
     for seed, uid in enumerate((2, 4, 1, 3)):
         assert _draw(db, uid, seed)['drawn']
     with db._get_cursor() as cur:
@@ -556,7 +554,7 @@ def test_presets_on_real_sql(db):
         admin = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5, today=DRAW_DAY)
     assert (pairs[1], pairs[3]) == (2, 4) and sorted(pairs.values()) == [1, 2, 3, 4]
     rows = {p['id']: p for p in view['people']}
-    assert view['presets'] == {'mode': 'closed', 'count': 2}
+    assert view['presets'] == {'mode': 'draw', 'count': 3}
     assert rows[1]['preset']['state'] == 'done' and rows[4]['preset_santa']['id'] == 3
     assert 'presets' not in admin and 'preset' not in json.dumps(admin, ensure_ascii=False)
 
@@ -1206,6 +1204,45 @@ def test_change_log_on_real_sql(db):
         with pytest.raises(service.SantaError) as error:
             _log(db, who)
         assert error.value.code == 'SANTA_LOG_FORBIDDEN'
+
+
+def _change(db, giver, receiver, who=4, today=DRAW_DAY):
+    with db._get_cursor() as cur:
+        return service.change_pair(cur, _ctx(db, who), season=SEASON, today=today, department_id=5,
+                                   giver_id=giver, receiver_id=receiver)
+
+
+def test_pair_change_on_real_sql(db):
+    """Поменять подопечного после жеребьёвки (владелец 08.12.2026): обмен двумя строками
+    не упирается в «одно имя — один Санта», время вытягивания прежнее, отметка «Принёс
+    подарок» на новой паре снята, журнал — две строки."""
+    _schedule(db, gift_limit=10000)
+    _join(db, 1, 2, 3, 4)
+    with db._get_cursor() as cur:
+        for giver, receiver in ((1, 2), (2, 3), (3, 4), (4, 1)):
+            queries.insert_pair(cur, SEASON, 5, giver, receiver)
+        cur.execute("UPDATE secret_santa_pairs SET drawn_at = drawn_at - interval '1 day' * giver_id")
+        cur.execute('SELECT giver_id, drawn_at FROM secret_santa_pairs ORDER BY giver_id')
+        drawn = dict(cur.fetchall())
+        queries.mark_gift(cur, SEASON, 5, 1, True, 4)
+        queries.mark_gift(cur, SEASON, 5, 2, True, 4)
+    assert _change(db, 1, 4) == {1: (2, 4), 3: (4, 2)}
+    with db._get_cursor() as cur:
+        assert dict(queries.load_pairs(cur, SEASON, 5)) == {1: 4, 2: 3, 3: 2, 4: 1}
+        cur.execute('SELECT giver_id, drawn_at, gift_marked_at IS NOT NULL FROM secret_santa_pairs ORDER BY giver_id')
+        rows = cur.fetchall()
+        assert [(g, at) for g, at, _m in rows] == sorted(drawn.items())          # когда вытянули — прежнее
+        assert [g for g, _at, marked in rows if marked] == [2]                  # у 1 пара новая, у 2 — та же
+        cur.execute("SELECT user_id, target_id, details FROM secret_santa_log WHERE action = 'pair_change' ORDER BY id")
+        assert cur.fetchall() == [(1, 4, {'before_id': 2, 'swap_id': 3, 'gift_cleared': True}),
+                                  (3, 2, {'before_id': 4, 'swap_id': 1})]
+    assert _change(db, 4, 1) == {}                                              # тот же подопечный — ничего
+    with pytest.raises(service.SantaError) as error:
+        _change(db, 4, 4)
+    assert error.value.code == 'SANTA_PAIR_SELF'
+    with pytest.raises(service.SantaError) as error:
+        _change(db, 1, 3, who=9)                                                # другой супер-админ
+    assert error.value.code == 'SANTA_PAIR_FORBIDDEN'
 
 
 def test_gift_mark_says_whether_it_changed(db):

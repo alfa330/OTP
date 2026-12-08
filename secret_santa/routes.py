@@ -18,7 +18,8 @@ bot_schedule2 сам подключает этот модуль, обратны�
     GET  /settings/departments/<id>/people        сотрудники отдела и их отметки (без пар)
     PUT  /settings/departments/<id>               включить отдел в игру или выключить (супер-админ)
     PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
-    PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (руководитель группы, владелец портала, Руслан; до жеребьёвки)
+    PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (руководитель группы, владелец портала, Руслан; ещё не тянувшему)
+    PUT  /settings/departments/<id>/pairs/<uid>   поменять подопечного вытянувшему (они же; с начала жеребьёвки)
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
     PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (руководитель группы, владелец портала, Руслан)
     PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель группы, владелец портала, Руслан)
@@ -180,6 +181,25 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
                                giver_id=giver_id, receiver_id=receiver_id, now=now)
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today, now=now))
+
+    # Поменять подопечного тому, кто уже вытянул имя (владелец 08.12.2026: «даже после
+    # жеребьёвки можно было поменять людей»): руководитель группы, владелец портала, Руслан.
+    # receiver_id — новый подопечный; уже у другого Санты — меняются подопечными. Ответ —
+    # учёт отдела заново и changed: кто кому теперь дарит.
+    @santa_route('/settings/departments/<int:department_id>/pairs/<int:giver_id>', methods=('PUT',),
+                 need='settings')
+    def secret_santa_change_pair(ctx, season, today, now, department_id, giver_id):
+        receiver_id = _payload().get('receiver_id')
+        if isinstance(receiver_id, bool) or not isinstance(receiver_id, int):
+            return _bad('Укажите, кому дарит подарок', 'SANTA_PAIR_INVALID', 400)
+        with db._get_cursor() as cursor:
+            changed = service.change_pair(cursor, ctx, season=season, today=today, department_id=department_id,
+                                          giver_id=giver_id, receiver_id=receiver_id, now=now)
+            payload = service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                today=today, now=now)
+            payload['changed'] = [{'giver_id': giver, 'before_id': was, 'after_id': became}
+                                  for giver, (was, became) in sorted(changed.items())]
+            return jsonify(payload)
 
     # Вступление после срока — открывает супер-админ (владелец 07.12.2026). open: true —
     # открыть, false — закрыть. Ответ — учёт отдела заново.

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertCircle, CalendarClock, Check, ChevronDown, ChevronLeft, Download, FileSignature, History, Lock, LockOpen, Minus,
-    Pencil, Pin, RotateCcw, ShieldCheck, UserMinus, UserPlus, X,
+    AlertCircle, ArrowLeftRight, CalendarClock, Check, ChevronDown, ChevronLeft, Download, FileSignature, History, Lock,
+    LockOpen, Minus, Pencil, Pin, RotateCcw, ShieldCheck, UserMinus, UserPlus, X,
 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
@@ -13,8 +13,8 @@ import { SantaCard } from './SantaDecor';
 import SantaLog from './SantaLog';
 import {
     GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, blobErrorText, cleanWish, counterVisible, errorText, exportFileName,
-    formatDay, formatMoney, formatWhen, giftCounts, giftLimitProblem, groupDigits, parseMoney, removalNotes, wishLength,
-    wishProblem,
+    formatDay, formatMoney, formatWhen, giftCounts, giftLimitProblem, groupDigits, pairChangeNotes, parseMoney, removalNotes,
+    wishLength, wishProblem,
 } from './santaModel';
 
 /*
@@ -47,6 +47,12 @@ import {
  * в каждой строке вступившего — список коллег, по умолчанию «Случайно».
  * Сохраняется сразу; сервер не пропустит пару, после которой кому-то не
  * останется имени, и объяснит у строки, кто остался бы без пары.
+ *
+ * С начала жеребьёвки (владелец 08.12.2026: «даже после жеребьёвки можно было
+ * поменять людей») тем, кто ещё не тянул, имя так же задают заранее, а тем, кто
+ * уже вытянул, в «Дарит подарок» — список коллег: выбранное имя у другого Санты —
+ * они меняются подопечными, свободное — прежний подопечный снова выпадет в
+ * жеребьёвке. Перед записью — подтверждение под строкой: кто кому будет дарить.
  *
  * Не успел вступить к сроку — супер-админ открывает вступление после срока
  * (владелец 07.12.2026: «сделай суперадминам такую возможность таким сотрудникам
@@ -205,18 +211,49 @@ function PresetPicker({ person, people, busy, error, onPick }) {
     );
 }
 
-/* «Дарит подарок» у того, кто задаёт пары: вытянутое — как у всех (с булавкой, если
-   выпало заданное); до дня жеребьёвки у вступившего — выбор; потом — заданное. */
-function GiverCell({ person, people, mode, busy, error, onPick }) {
+/* Кому дарит тот, кто уже вытянул имя, — список коллег с начала жеребьёвки. Выбор
+   не пишется сразу: под строкой открывается подтверждение (PairChangeRow). Имя,
+   заданное заранее тому, кто ещё не тянул, занято — сервер так же откажет. */
+function PairPicker({ person, people, busy, onPick }) {
+    const options = useMemo(() => {
+        const reserved = new Set();
+        people.forEach((p) => {
+            if (p.id !== person.id && !p.receiver && p.preset && p.preset.state === 'works') reserved.add(p.preset.id);
+        });
+        return people
+            .filter((p) => p.joined && p.id !== person.id)
+            .map((p) => ({
+                value: String(p.id), label: p.name, disabled: reserved.has(p.id), meta: reserved.has(p.id) ? 'задано' : '',
+            }));
+    }, [people, person.id]);
+    return (
+        <span className="santa-preset min-w-0">
+            <CustomSelect variant="ios" value={String(person.receiver.id)}
+                          onChange={(value) => onPick(person, Number(value))}
+                          options={options} searchable={options.length > 8}
+                          searchPlaceholder="Найти коллегу" disabled={busy}
+                          ariaLabel={`${person.name}: поменять подопечного`} />
+        </span>
+    );
+}
+
+/* «Дарит подарок» у того, кто задаёт пары: до жеребьёвки у вступившего — выбор
+   заранее; с её начала у вытянувшего — смена подопечного (mode draw), у ещё не
+   тянувшего — выбор заранее; вытянутое без права менять — как у всех (с булавкой,
+   если выпало заданное). */
+function GiverCell({ person, people, mode, busy, error, onPick, onChange }) {
     const preset = person.preset;
     if (person.receiver) {
+        if (mode === 'draw' && person.receiver.in_game && onChange) {
+            return <PairPicker person={person} people={people} busy={busy} onPick={onChange} />;
+        }
         return (
             <PairCell person={person.receiver} pinned={preset?.id === person.receiver.id}
                       gone={!person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
         );
     }
     if (!person.joined) return <span className="santa-person-none" title="Не вступил(а) в игру">—</span>;
-    if (mode === 'open') {
+    if (mode === 'open' || mode === 'draw') {
         return <PresetPicker person={person} people={people} busy={busy} error={error} onPick={onPick} />;
     }
     if (preset) {
@@ -269,6 +306,7 @@ function LateJoinCell({ person, late, busy, error, onToggle }) {
 const LATE_HINT = 'Не успел вступить к сроку — «Открыть»: сотрудник сможет подписать условия и написать пожелание. Если жеребьёвка уже идёт, он встанет в неё, пока кто-то из коллег ещё не вытянул имя.';
 
 const PRESET_HINT = {
+    draw: 'Жеребьёвка идёт. Тому, кто уже вытянул, можно поменять подопечного: выберите коллегу — если его имя у другого Санты, они поменяются подопечными. Тому, кто ещё не тянул, можно задать имя заранее — оно выпадет, когда сотрудник потянет конверт. Участникам пары по-прежнему не показываются: каждый видит только своего подопечного.',
     open: 'Выберите, чьё имя вытянет сотрудник: в его конверте окажется этот коллега — для него это обычная жеребьёвка. «Случайно» — имя выпадет случайно из тех, кого вы никому не задали: парню — девушка, девушке — парень, пока так складывается, и без «1 дарит 2, а 2 — 1». Менять можно до дня жеребьёвки. Участники заданных пар не видят.',
     not_yet: 'Когда назначены сроки и сумма подарка, здесь можно выбрать, кому кто попадётся, — до дня жеребьёвки.',
     closed: 'Жеребьёвка началась — заданные пары больше не меняются. Булавка — пара задана заранее.',
@@ -442,6 +480,52 @@ function RemoveRow({ person, busy, error, onConfirm, onCancel }) {
     );
 }
 
+/* «Поменять подопечного?» — под строкой сотрудника во всю ширину учёта, как «Убрать
+   из игры»: кто кому будет дарить после смены (pairChangeNotes). Фокус — на «Отмене»:
+   случайный Enter ничего не меняет; Esc — отмена. */
+function PairChangeRow({ person, receiverId, people, busy, error, onConfirm, onCancel }) {
+    const boxRef = useRef(null);
+    const cancelRef = useRef(null);
+    useEffect(() => {
+        const box = boxRef.current?.closest('.santa-people');
+        if (box && box.scrollLeft) box.scrollLeft = 0;
+        boxRef.current?.scrollIntoView?.({ block: 'nearest' });
+        cancelRef.current?.focus({ preventScroll: true });
+    }, []);
+    const { notes, blocked } = pairChangeNotes(people, person.id, receiverId);
+    return (
+        <div ref={boxRef} className="santa-remove-confirm santa-pair-confirm" role="alertdialog"
+             aria-label={`Поменять подопечного: ${person.name}`}
+             onKeyDown={(event) => {
+                 if (event.key === 'Escape' && !busy) {
+                     event.preventDefault();
+                     event.stopPropagation();
+                     onCancel();
+                 }
+             }}>
+            <p className="santa-remove-title">
+                <ArrowLeftRight size={15} strokeWidth={2.4} aria-hidden="true" />
+                <span>Поменять подопечного: {person.name}?</span>
+            </p>
+            <ul className="santa-remove-notes">
+                {blocked ? <li>{blocked}</li> : notes.map((note) => <li key={note}>{note}</li>)}
+            </ul>
+            <div className="santa-wish-edit-foot">
+                <span className="min-w-0">{error && <span className="santa-field-error" role="alert">{error}</span>}</span>
+                <span className="flex items-center gap-2">
+                    <button ref={cancelRef} type="button" className="santa-btn-secondary santa-btn-sm" onClick={onCancel} disabled={busy}>
+                        Отмена
+                    </button>
+                    <button type="button" className="santa-btn santa-btn-sm" onClick={() => onConfirm(person, receiverId)}
+                            disabled={busy || Boolean(blocked)}>
+                        {busy ? 'Меняем…' : 'Поменять'}
+                    </button>
+                </span>
+            </div>
+        </div>
+    );
+}
+
 /* Строка вкладки «Убраны»: кто и когда убрал; руководителю группы, владельцу портала и Руслану — «Вернуть». */
 function RemovedRow({ person, canRestore, busy, error, onRestore }) {
     const note = STATUS_NOTE[person.status];
@@ -499,6 +583,9 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
     const [removeError, setRemoveError] = useState('');
     const [restoreBusy, setRestoreBusy] = useState(null);     // id строки «Убраны», которую возвращают
     const [restoreErrors, setRestoreErrors] = useState({});
+    const [changing, setChanging] = useState(null);           // { giverId, receiverId } — ждёт подтверждения
+    const [changeBusy, setChangeBusy] = useState(false);
+    const [changeError, setChangeError] = useState('');
 
     useEffect(() => {
         let alive = true;
@@ -519,7 +606,43 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
         if (removeBusy) return;
         setRemoveError('');
         setWishEditing(null);
+        setChanging(null);
         setRemoving((current) => (current === person.id ? null : person.id));
+    };
+
+    // Смена подопечного вытянувшему: выбор в списке открывает подтверждение под строкой.
+    const askChange = (person, receiverId) => {
+        if (changeBusy || person.receiver?.id === receiverId) return;
+        setChangeError('');
+        setRemoving(null);
+        setWishEditing(null);
+        setChanging({ giverId: person.id, receiverId });
+    };
+
+    const closeChange = () => {
+        setChanging(null);
+        setChangeError('');
+    };
+
+    // Поменять; ответ — учёт заново и changed: кто кому теперь дарит (для тоста).
+    const changePair = async (person, receiverId) => {
+        if (changeBusy) return;
+        setChangeBusy(true);
+        setChangeError('');
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/pairs/${person.id}`,
+                { receiver_id: receiverId });
+            setData(payload);
+            setChanging(null);
+            const names = new Map((payload.people || []).map((p) => [p.id, p.name]));
+            const done = (payload.changed || [])
+                .map((row) => `${names.get(row.giver_id) || 'сотрудник'} → ${names.get(row.after_id) || 'сотрудник'}`);
+            if (done.length) toast?.(`Поменяли: ${done.join(', ')}`, 'success');
+        } catch (requestError) {
+            setChangeError(errorText(requestError, 'Не поменялось — попробуйте ещё раз'));
+        } finally {
+            setChangeBusy(false);
+        }
     };
 
     const closeRemove = () => {
@@ -600,6 +723,7 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
         if (wishBusy) return;
         setWishError('');
         setRemoving(null);
+        setChanging(null);
         setWishEditing((current) => (current === person.id ? null : person.id));
     };
 
@@ -807,8 +931,9 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
                                           editing={wishEditing === person.id} onEdit={editWish} />
                                 {presets ? (
                                     <GiverCell person={person} people={data.people} mode={presets.mode}
-                                               busy={presetBusy === person.id} error={presetErrors[person.id] || ''}
-                                               onPick={pickPreset} />
+                                               busy={presetBusy === person.id || (changeBusy && changing?.giverId === person.id)}
+                                               error={presetErrors[person.id] || ''}
+                                               onPick={pickPreset} onChange={askChange} />
                                 ) : (
                                     <PairCell person={person.receiver}
                                               gone={person.receiver && !person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
@@ -827,6 +952,11 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
                                 {canExclude && removing === person.id && (
                                     <RemoveRow person={person} busy={removeBusy} error={removeError}
                                                onConfirm={removePerson} onCancel={closeRemove} />
+                                )}
+                                {presets && changing?.giverId === person.id && (
+                                    <PairChangeRow person={person} receiverId={changing.receiverId} people={data.people}
+                                                   busy={changeBusy} error={changeError}
+                                                   onConfirm={changePair} onCancel={closeChange} />
                                 )}
                             </li>
                         );
