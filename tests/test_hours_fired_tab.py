@@ -88,13 +88,29 @@ class HoursTransferredTabTests(unittest.TestCase):
         """Уволенный раньше месяца остаётся в «Уволенных», даже если ушёл из группы."""
         self.assertLess(self.memo.index("firedList.push(op);"), self.memo.index("getHoursGroupLeave(op, rowsMonth)"))
 
-    def test_transfer_is_read_only_in_the_group_mode(self):
-        self.assertIn("hoursTransfersTracked ? getHoursGroupLeave(op, rowsMonth) : null", self.memo)
-        start = self.src.index("const hoursTransfersTracked = ")
-        rule = self.src[start:self.src.index(";", start)]
-        self.assertIn("Boolean(selectedGroupId)", rule)
-        self.assertIn("Boolean(loadedHoursScope.groupId)", rule)
-        self.assertIn("hoursPeopleKind === 'supervisors'", rule)
+    def test_transfer_is_read_in_the_group_and_department_modes(self):
+        """Группа — по сегментам членства; отдел у главы без группы — по department_leave
+        (ушедшие в другой отдел, владелец 08.12.2026). Список по СВ ушедших не знает."""
+        self.assertIn(
+            "(hoursGroupTransfersTracked ? getHoursGroupLeave(op, rowsMonth) : getHoursDepartmentLeave(op, rowsMonth))",
+            self.memo)
+        self.assertIn("!hoursTransfersTracked\n                ? null", self.memo)
+
+        def rule(name):
+            start = self.src.index(f"const {name} = ")
+            return self.src[start:self.src.index(";", start)]
+
+        group = rule("hoursGroupTransfersTracked")
+        self.assertIn("Boolean(selectedGroupId)", group)
+        self.assertIn("Boolean(loadedHoursScope.groupId)", group)
+        department = rule("hoursDepartmentTransfersTracked")
+        self.assertIn("isHoursDepartmentHead", department)
+        self.assertIn("!selectedGroupId", department)
+        self.assertIn("!loadedHoursScope.groupId", department)
+        self.assertIn("Boolean(loadedHoursScope.month)", department)
+        tracked = rule("hoursTransfersTracked")
+        self.assertIn("hoursGroupTransfersTracked || hoursDepartmentTransfersTracked", tracked)
+        self.assertIn("hoursPeopleKind === 'supervisors'", tracked)
 
     def test_transfer_is_judged_by_the_month_the_rows_were_loaded_for(self):
         """Пока грузится новый месяц, в таблице строки прошлого: сентябрьское членство
@@ -113,8 +129,18 @@ class HoursTransferredTabTests(unittest.TestCase):
         """Уволенного в этом месяце вывели из группы — это увольнение, не перевод.
         Уволенный позже месяца (статус сегодняшний, записи в истории нет) в этом
         месяце ещё работал — его уход из группы остаётся переводом."""
-        self.assertIn("groupLeave && (groupLeave.movedToGroup || !firedThisMonth)", self.memo)
+        self.assertIn(
+            "groupLeave && (groupLeave.movedToGroup || groupLeave.movedToDepartment || !firedThisMonth)", self.memo)
         self.assertIn("const firedThisMonth = isFiredLike && (firedMonth === null || firedMonth <= rowsMonth);", self.memo)
+
+    def test_department_move_badge_names_the_new_department(self):
+        """Значок у имени ушедшего в другой отдел — с подсказкой «Переведён(а) в «…» с …»
+        и на телефоне той же строкой (formatHoursDepartmentLeave)."""
+        self.assertIn("formatHoursDepartmentLeave(op, loadedHoursScope.month) && (", self.src)
+        self.assertIn("title={formatHoursDepartmentLeave(op, loadedHoursScope.month)}", self.src)
+        self.assertIn("departmentLeave: (op) => formatHoursDepartmentLeave(op, loadedHoursScope.month),", self.src)
+        deps = self.memo[self.memo.rindex("}, ["):]
+        self.assertIn("hoursGroupTransfersTracked", deps)
 
     def test_hidden_tab_falls_back_to_active(self):
         self.assertIn("operatorsViewTab === 'transferred' && !hoursTransfersTracked", self.src)

@@ -1642,6 +1642,12 @@ class UsersMixin:
             if updated and field == 'rate':
                 self._anchor_rate_change_by_month_tx(cursor, user_id, old_value, value)
 
+            # Перевод в другой отдел выводит из групп прежнего отдела — той же
+            # транзакцией (db/groups.py: _end_group_memberships_outside_department_tx).
+            if (updated and field == 'department_id' and value is not None
+                    and str(value) != str(old_value) and current_role in ('operator', 'trainee')):
+                self._end_group_memberships_outside_department_tx(cursor, user_id, int(value))
+
             return updated
 
     def get_user_avatar_storage(self, user_id):

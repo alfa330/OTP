@@ -181,7 +181,7 @@ import {
     wholeMonthPeriod,
 } from './components/hours/frontOfficeTimesheet';
 import { downloadTimesheet, fetchTimesheetScope } from './components/hours/frontOfficeTimesheetApi';
-import { getHoursGroupLeave } from './components/hours/hoursGroupLeave';
+import { formatHoursDepartmentLeave, getHoursDepartmentLeave, getHoursGroupLeave } from './components/hours/hoursGroupLeave';
 import { calculateOperatorSalary, calculateChatSalary, resolveMonthlySalaryQuality, calculateTezOpMonthlyPlan, calculateTezOpSalary, calculateTezLineSalary, calculateOsnovaSalary, calculatePotokSalary, calculateVerificatorSalary, calculateYandexRegSalary, opFteNormHoursForMonth } from './utils/salaryFormula';
 import { calculateWeightedChatAverage, getChatScoreContribution } from './utils/chatScore';
 import { stripTechnicalQueryParams } from './utils/urlHygiene';
@@ -7451,12 +7451,18 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return false;
         };
 
-        // «Переведённые» считаются относительно выбранной группы: только в её режиме
-        // сервер отдаёт членства месяца (group_segments). Без группы список строится
-        // по нынешнему СВ или отделу, ушедших в нём нет — и вкладки нет. У строк СВ
-        // членств нет вовсе. Группа нужна и выбранная, и у загруженных строк: после
-        // «Без группы» вкладка появляется вместе с данными группы, а не раньше них.
-        const hoursTransfersTracked = Boolean(selectedGroupId) && Boolean(loadedHoursScope.groupId)
+        // «Переведённые» считаются в двух видах. Группа: сервер отдаёт членства месяца
+        // (group_segments), ушедший из группы — переведён. Отдел у главы без группы:
+        // сервер отдаёт и ушедших в другой отдел (членство в группах отдела пересекло
+        // месяц) с department_leave — владелец 08.12.2026: «нужно было сделать так,
+        // чтобы она отображалась в переведённых, даже если её перевели в другой отдел».
+        // Список по СВ (админ выбрал супервайзера) ушедших не знает — вкладки нет. У
+        // строк СВ членств нет вовсе. Вид — и выбранный, и у загруженных строк: после
+        // смены группы вкладка появляется вместе с её данными, а не раньше них.
+        const hoursGroupTransfersTracked = Boolean(selectedGroupId) && Boolean(loadedHoursScope.groupId);
+        const hoursDepartmentTransfersTracked = isHoursDepartmentHead && !selectedGroupId
+            && !loadedHoursScope.groupId && Boolean(loadedHoursScope.month);
+        const hoursTransfersTracked = (hoursGroupTransfersTracked || hoursDepartmentTransfersTracked)
             && !(showSupervisorHoursTabs && hoursPeopleKind === 'supervisors');
         const shownOperatorsTab = operatorsViewTab === 'transferred' && !hoursTransfersTracked
             ? 'active'
@@ -7491,13 +7497,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 continue;
                 }
             }
-            // Ушёл из выбранной группы до конца месяца — «Переведённые». Уволенного в
-            // этом месяце, которого вывели из группы без новой, туда не кладём: это не
-            // перевод, а увольнение, и для него действует правило выше. Уволенный ПОЗЖЕ
-            // месяца (статус сегодняшний, записи в истории нет) в этом месяце ещё работал.
-            const groupLeave = hoursTransfersTracked ? getHoursGroupLeave(op, rowsMonth) : null;
+            // Ушёл из выбранной группы (в виде отдела — из отдела) до конца месяца —
+            // «Переведённые». Уволенного в этом месяце, которого вывели из группы без
+            // новой, туда не кладём: это не перевод, а увольнение, и для него действует
+            // правило выше. Уволенный ПОЗЖЕ месяца (статус сегодняшний, записи в истории
+            // нет) в этом месяце ещё работал. Ушедший в другой отдел — перевод всегда.
+            const groupLeave = !hoursTransfersTracked
+                ? null
+                : (hoursGroupTransfersTracked ? getHoursGroupLeave(op, rowsMonth) : getHoursDepartmentLeave(op, rowsMonth));
             const firedThisMonth = isFiredLike && (firedMonth === null || firedMonth <= rowsMonth);
-            if (groupLeave && (groupLeave.movedToGroup || !firedThisMonth)) {
+            if (groupLeave && (groupLeave.movedToGroup || groupLeave.movedToDepartment || !firedThisMonth)) {
                 transferredList.push(op);
                 continue;
             }
@@ -7523,7 +7532,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             transferredCount: transferredList.length,
             firedCount: firedList.length
             };
-        }, [hoursPeopleRows, shownOperatorsTab, hoursTransfersTracked, loadedHoursScope.month, selectedDirections, trainingsMap, technicalIssuesMap, offlineActivitiesMap, month]);
+        }, [hoursPeopleRows, shownOperatorsTab, hoursTransfersTracked, hoursGroupTransfersTracked, loadedHoursScope.month, selectedDirections, trainingsMap, technicalIssuesMap, offlineActivitiesMap, month]);
 
         // Group operators by direction (key fallbacks: direction, direction_name, direction_id)
         const groupedByDirection = useMemo(() => {
@@ -9139,6 +9148,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             helpers: phoneHelpers,
                             isFired: isFiredLikeOperator,
                             dismissalDate: formatDismissalDate,
+                            departmentLeave: (op) => formatHoursDepartmentLeave(op, loadedHoursScope.month),
                             chatAverageFor: getWeightedChatAverage,
                             responseAverageFor: (op) => {
                                 const values = daysArray
@@ -11045,6 +11055,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     <span
                                         className="shrink-0 inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-100 text-amber-600"
                                         title={`Переведён. ${op.group_segments.map(s => `${s.group_name}: дни ${s.start_day}–${s.end_day}`).join('; ')}`}
+                                    >
+                                        <FaIcon className="fas fa-right-left" style={{ fontSize: '9px' }} />
+                                    </span>
+                                    )}
+                                    {formatHoursDepartmentLeave(op, loadedHoursScope.month) && (
+                                    <span
+                                        className="shrink-0 inline-flex items-center justify-center w-4 h-4 rounded-full bg-amber-100 text-amber-600"
+                                        title={formatHoursDepartmentLeave(op, loadedHoursScope.month)}
                                     >
                                         <FaIcon className="fas fa-right-left" style={{ fontSize: '9px' }} />
                                     </span>
