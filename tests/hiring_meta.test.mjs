@@ -18,7 +18,7 @@ import {
     traineeProblem,
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
-    journalRowNote, markLabel, markOf, withMark,
+    journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
@@ -1009,6 +1009,42 @@ test('trainee step: the group opens only after the name and the birth date', () 
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.20' }, today), 'Укажите дату рождения стажёра');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '30.02.2001' }, today), 'Такой даты нет');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.2001' }, today), '');
+});
+
+test('group journal search: name in any order, phone with 8 or +7, candidate number (owner 07.12.2026)', () => {
+    const rows = [
+        { card_id: 1, candidate_no: 101, full_name: 'Ахметова Асель Сериковна', phone: '+77051234567', whatsapp: null },
+        { card_id: 2, candidate_no: 102, full_name: 'Сейтов Ерлан', phone: '+77779876543', whatsapp: '+77010001122' },
+        { card_id: 3, candidate_no: 12, full_name: 'Пётр Ёлкин', phone: null, whatsapp: null },
+    ];
+    const ids = (query) => journalSearch(rows, query).map((row) => row.card_id);
+    assert.deepEqual(ids(''), [1, 2, 3]);
+    assert.deepEqual(ids('   '), [1, 2, 3]);
+    // ФИО: часть, другой регистр, слова в любом порядке, «е» вместо «ё».
+    assert.deepEqual(ids('асель'), [1]);
+    assert.deepEqual(ids('Асель Ахметова'), [1]);
+    assert.deepEqual(ids('елкин петр'), [3]);
+    assert.deepEqual(ids('ахметова ерлан'), []);
+    // Телефон — от трёх цифр; «8 705…», «+7 705…», «705 123», с пробелами и скобками; и номер WhatsApp.
+    assert.equal(JOURNAL_PHONE_MIN_DIGITS, 3);
+    assert.deepEqual(ids('8 705 123 45 67'), [1]);
+    assert.deepEqual(ids('+7 (705) 123-45-67'), [1]);
+    assert.deepEqual(ids('705123'), [1]);
+    assert.deepEqual(ids('8705'), [1]);
+    assert.deepEqual(ids('987 65'), [2]);
+    assert.deepEqual(ids('8 701 000'), [2]);
+    assert.deepEqual(ids('70'), []);                                   // две цифры — не телефон
+    // Номер кандидата — точно, с «№» и без.
+    assert.deepEqual(ids('102'), [2]);
+    assert.deepEqual(ids('№ 12'), [3]);
+    assert.deepEqual(ids('12'), [3]);                                    // 12 — номер кандидата, для телефона мало цифр
+    // Буквы с цифрами — не номер: цифры не ищутся.
+    assert.deepEqual(ids('Асель 705'), []);
+    // Строки прежнего сервера без телефона — поиск по ФИО работает, по номеру — нет; поле подсказывает, что ищется.
+    assert.equal(journalPhonesReady(rows), true);
+    assert.equal(journalPhonesReady([{ card_id: 1, full_name: 'Ахметова Асель' }]), false);
+    assert.equal(journalPhonesReady([]), false);
+    assert.equal(journalRowMatches({ full_name: 'Ахметова Асель' }, '705'), false);
 });
 
 test('trainee step: the birth date is optional when the server says so (owner 07.12.2026)', () => {

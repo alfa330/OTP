@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Settings2, X } from 'lucide-react';
+import { Check, Search, Settings2, X } from 'lucide-react';
 import IosDatePicker from '../ui/DatePicker';
 import { IosHint, IosMenu, IosModal } from '../ui/ios';
 import {
     addDays, attendanceLine, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay,
-    journalRowNote, markLabel, markOf, withMark,
+    journalPhonesReady, journalRowNote, journalSearch, markLabel, markOf, withMark,
 } from './hiringMeta';
 import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
 
@@ -13,7 +13,9 @@ import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
  * приходят он должен у себя отмечать присутсвие»). Сверху — дни обучения полосой (старт группы — всегда день обучения,
  * остальные тренер добавляет сам), ниже — стажёры выбранного дня с отметкой «Был / Не был». Первый «Был» сам переводит
  * карточку в «Вышел на обучение»; отметка ничего никому не рассылает, ошибочную снимают вторым нажатием. «Все были» —
- * отметка сразу всем, у кого день ещё пуст. Журнал ведут тренер группы и руководитель рекрутинга.
+ * отметка сразу всем, у кого день ещё пуст. Журнал ведут тренер группы и руководитель рекрутинга. Над списком — поиск по
+ * ФИО, телефону и номеру кандидата (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона,
+ * по фио и т.д»); пока ищут, «Все были» скрыта — она отмечает всю группу, а не найденных.
  */
 
 const DAY_CHIP = 'flex h-[50px] min-w-[56px] shrink-0 flex-col items-center justify-center rounded-xl px-2 transition active:scale-[0.97] '
@@ -87,6 +89,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     // Что сейчас сохраняется: id карточки, 'all' («Все были») или 'days' (добавить или убрать день).
     const [busy, setBusy] = useState(null);
     const [removing, setRemoving] = useState(null);
+    const [query, setQuery] = useState('');
     const groupId = group?.id || null;
 
     // Ответ по группе, которую уже закрыли или сменили, отбрасывается.
@@ -110,6 +113,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setError('');
         setDay('');
         setRemoving(null);
+        setQuery('');
     }, [open, groupId]);
     // Карточку стажёра могли изменить в её окне (отказ, отсев) — журнал перечитывается вместе с разделом.
     useEffect(() => { if (open && groupId) load(); }, [open, groupId, load, version]);
@@ -117,6 +121,10 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const today = journal?.today || '';
     const days = useMemo(() => journal?.days || [], [journal]);
     const rows = journal?.rows || [];
+    const searching = Boolean(query.trim());
+    const shownRows = useMemo(() => journalSearch(rows, query), [rows, query]);
+    // Номер в строке — когда ищут по цифрам: видно, почему человек нашёлся.
+    const byDigits = /\d/.test(query);
     // Выбранный день: пока его не выбрали (или его убрали) — сегодня, если это день обучения, иначе последний прошедший.
     const current = days.some((item) => item.day === day) ? day : journalDefaultDay(days, today);
     const stripRef = useRef(null);
@@ -224,7 +232,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                 <IosHint label="Как работают отметки"
                                          text="Первый «Был» сам переводит карточку стажёра в «Вышел на обучение». Нажатие на выбранную отметку её снимает." />
                             </span>
-                            {dayOpen && counts.unmarked > 0 && (
+                            {dayOpen && counts.unmarked > 0 && !searching && (
                                 <button type="button" className={TOOLBAR_BTN} onClick={markAll} disabled={Boolean(busy)}>
                                     <Check size={14} /> Все были
                                 </button>
@@ -234,27 +242,49 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                          items={[{ key: 'remove', label: 'Убрать день', danger: true, onSelect: () => removeDay(current, false) }]} />
                             )}
                         </div>
+                        {rows.length > 0 && (
+                            <label className="relative block">
+                                <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                                <input type="search" value={query} onChange={(event) => setQuery(event.target.value)} enterKeyHint="search"
+                                       aria-label="Поиск стажёра" autoComplete="off"
+                                       placeholder={journalPhonesReady(rows) ? 'ФИО, телефон или № кандидата' : 'ФИО или № кандидата'}
+                                       className="h-9 w-full rounded-xl bg-white pl-8 pr-8 text-[13px] text-slate-900 ring-1 ring-slate-200/70 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/70 [&::-webkit-search-cancel-button]:hidden" />
+                                {query && (
+                                    <button type="button" aria-label="Очистить поиск" onClick={() => setQuery('')}
+                                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-full p-0.5 text-slate-400 hover:text-slate-600">
+                                        <X size={14} />
+                                    </button>
+                                )}
+                            </label>
+                        )}
                         {rows.length === 0 ? (
                             <div className="rounded-2xl bg-slate-50 ring-1 ring-slate-200/60">
                                 <Empty>В группе пока нет стажёров — их приглашают рекрутеры</Empty>
                             </div>
+                        ) : shownRows.length === 0 ? (
+                            <div className="flex flex-col items-center gap-2 rounded-2xl bg-slate-50 py-8 text-[13px] text-slate-500 ring-1 ring-slate-200/60">
+                                Никого не нашли по «{query.trim()}»
+                                <button type="button" className={TOOLBAR_BTN} onClick={() => setQuery('')}>Сбросить поиск</button>
+                            </div>
                         ) : (
                             <ul className="divide-y divide-slate-200/60 overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60">
-                                {rows.map((row) => {
+                                {shownRows.map((row) => {
                                     const name = row.full_name || `Кандидат №${row.candidate_no || row.card_id}`;
                                     const value = markOf(row, current);
                                     const note = journalRowNote(row);
                                     const line = attendanceLine(row.marks);
+                                    const phone = byDigits ? row.phone_pretty || row.phone || '' : '';
                                     return (
                                         <li key={row.card_id} className="flex items-center gap-3 px-3.5 py-2">
                                             <button type="button" onClick={() => onOpenCard?.(row.card_id)}
                                                     className="min-w-0 grow basis-0 rounded-lg text-left transition hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70">
                                                 <span className={`block truncate text-[13.5px] font-medium ${row.markable ? 'text-slate-900' : 'text-slate-500'}`}>{name}</span>
                                                 {/* На телефоне точек-дней нет — итог «был 3 из 4» строкой под именем. */}
-                                                {(note || line) && (
+                                                {(note || line || phone) && (
                                                     <span className="block truncate text-[12px] text-slate-500">
-                                                        {note}
-                                                        {line && <span className="sm:hidden">{note ? ' · ' : ''}был {line}</span>}
+                                                        {phone && <span className="tabular-nums">{phone}</span>}
+                                                        {note && `${phone ? ' · ' : ''}${note}`}
+                                                        {line && <span className="sm:hidden">{note || phone ? ' · ' : ''}был {line}</span>}
                                                     </span>
                                                 )}
                                             </button>

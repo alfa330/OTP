@@ -1366,6 +1366,39 @@ export const journalRowNote = (row) => {
     return '';
 };
 
+/*
+ * Поиск в журнале группы (владелец 07.12.2026: «у тренера когда он отмечает своих стажеров кто пришел и не пришел на
+ * обучение, надо добавить возможность Поиска в плашке отметок по номеру телефона, по фио и т.д»). ФИО — все слова запроса
+ * в любом порядке, «е» и «ё» одинаковы; телефон и WhatsApp — от трёх цифр, с «8» или «+7» впереди и без; номер
+ * кандидата — точным совпадением. Цифры ищутся, только когда запрос — номер (цифры, пробелы, скобки, «+», «-», «№»).
+ */
+const journalText = (value) => String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+const digitsOf = (value) => String(value || '').replace(/\D/g, '');
+export const JOURNAL_PHONE_MIN_DIGITS = 3;
+
+export const journalRowMatches = (row, query) => {
+    const text = journalText(query);
+    if (!text) return true;
+    const name = journalText(row?.full_name);
+    if (text.split(' ').every((word) => name.includes(word))) return true;
+    if (/[^\d\s()+\-№]/.test(text)) return false;
+    const digits = digitsOf(text);
+    if (!digits) return false;
+    if (String(row?.candidate_no ?? '') === digits) return true;
+    if (digits.length < JOURNAL_PHONE_MIN_DIGITS) return false;
+    // «8 705…» — тот же номер, что «+7 705…»: восьмёрка впереди — выход на межгород, в записи номера её нет.
+    const local = digits.length > 1 && digits[0] === '8' ? digits.slice(1) : digits;
+    return [row?.phone, row?.whatsapp].some((phone) => {
+        const own = digitsOf(phone);
+        return Boolean(own) && (own.includes(digits) || own.includes(local));
+    });
+};
+
+export const journalSearch = (rows, query) => (rows || []).filter((row) => journalRowMatches(row, query));
+
+/** Сервер присылает телефоны в строках журнала (после выкладки 07.12.2026): тогда поиск и по номеру. */
+export const journalPhonesReady = (rows) => (rows || []).some((row) => row && Object.prototype.hasOwnProperty.call(row, 'phone'));
+
 /** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
 export const withMark = (journal, cardId, day, mark) => (journal ? {
     ...journal,

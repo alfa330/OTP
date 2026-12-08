@@ -502,10 +502,10 @@ def training_absent_cards(cursor, user_id, filters=None):
 def group_trainees(cursor, group_id, seat_stages):
     """Стажёры журнала группы: кто занимает в ней место (seat_stages), и те, у кого в ней остались отметки, — отпавшие и
     перенесённые в другую группу (владелец 05.12.2026): их строки остаются в журнале. group_id и group_name — нынешняя
-    группа карточки. По фамилии."""
+    группа карточки. Телефон и WhatsApp — для поиска в журнале (владелец 07.12.2026). По фамилии."""
     cursor.execute("""
         SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
-               c.training_date, c.training_started_at, c.group_id, g.name AS group_name
+               c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp
           FROM hiring_cards c
           LEFT JOIN hiring_groups g ON g.id = c.group_id
          WHERE c.group_id IS NOT NULL

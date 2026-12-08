@@ -2750,6 +2750,23 @@ def test_training_move_records_trainee_name_and_birth_date(world):
 
 # ─── Журнал группы: дни обучения и присутствие (владелец 04.12.2026) ───
 
+def test_group_journal_rows_carry_phones_for_search(world):
+    """Поиск в журнале по телефону (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру
+    телефона, по фио и т.д»): в строке стажёра — телефон, WhatsApp и номер для глаза; тренеру группы и руководителю их
+    видно и в карточке. Отметка отдаёт журнал с теми же полями."""
+    service, clock = world['service'], world['clock']
+    trainer, lead = ctx_of(world, TRAINER), ctx_of(world, LEAD_GRANT)
+    group_id = world['group_id']
+    seated = to_training(world, REC1, take_and_touch(world, REC1, '8 705 840 10 01', whatsapp='8 701 840 10 02')['id'])
+    for ctx in (trainer, lead):
+        row = next(item for item in service.group_journal(ctx, group_id)['rows'] if item['card_id'] == seated['id'])
+        assert (row['phone'], row['whatsapp'], row['phone_pretty']) == ('+77058401001', '+77018401002', '+7 705 840 10 01')
+    clock.now = datetime(2026, 10, 20, 12, 0)
+    marked = service.mark_attendance(trainer, group_id, {'card_id': seated['id'], 'day': '2026-10-20', 'present': True})
+    row = next(item for item in marked['rows'] if item['card_id'] == seated['id'])
+    assert row['phone'] == '+77058401001' and row['marks'] == {'2026-10-20': True}
+
+
 def test_group_journal_days(world):
     """«Тренер своей группе отмечает дни обучения (каждой группе)»: старт группы — день обучения всегда, остальные дни
     тренер добавляет и убирает; журнал ведут тренер группы и руководитель рекрутинга."""

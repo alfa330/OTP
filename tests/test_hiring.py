@@ -508,6 +508,33 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('if (withBirth) payload.birth_date = birthDateIso(form.birth) || null;', self.sheet)
         self.assertIn("data['birth_date'] = None", (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
 
+    def test_group_journal_search_wiring(self):
+        """Владелец 07.12.2026: «у тренера когда он отмечает своих стажеров кто пришел и не пришел на обучение, надо
+        добавить возможность Поиска в плашке отметок по номеру телефона, по фио и т.д». Поле над списком ищет по ФИО,
+        телефону, WhatsApp и номеру кандидата (правило — journalRowMatches, его проверяет node-тест); пока ищут, «Все
+        были» скрыта — она отмечает всю группу; при поиске по цифрам в строке виден номер. Телефоны в строках журнала
+        отдаёт сервер — тем, кому они видны в карточке."""
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        service = (ROOT / 'hiring' / 'service.py').read_text(encoding='utf-8')
+        queries_text = (ROOT / 'hiring' / 'queries.py').read_text(encoding='utf-8')
+        self.assertIn('const shownRows = useMemo(() => journalSearch(rows, query), [rows, query]);', journal)
+        self.assertIn('{shownRows.map((row) => {', journal)
+        self.assertNotIn('{rows.map((row) => {', journal)
+        self.assertIn('{dayOpen && counts.unmarked > 0 && !searching && (', journal)
+        self.assertIn('<input type="search" value={query} onChange={(event) => setQuery(event.target.value)}', journal)
+        self.assertIn("placeholder={journalPhonesReady(rows) ? 'ФИО, телефон или № кандидата' : 'ФИО или № кандидата'}", journal)
+        self.assertIn('Никого не нашли по «{query.trim()}»', journal)
+        self.assertIn("const phone = byDigits ? row.phone_pretty || row.phone || '' : '';", journal)
+        # Другая группа — поиск с чистого листа.
+        reset = journal[journal.index("setRemoving(null);" + chr(10) + "        setQuery('');"):]
+        self.assertTrue(reset.startswith("setRemoving(null);"))
+        # Сервер: телефоны строк журнала — по правилу видимости телефона карточки.
+        self.assertIn("if not access.sees_phone(ctx, card):" + chr(10) + "            return {'phone': None, 'whatsapp': None, 'phone_pretty': None}",
+                      service)
+        self.assertEqual(service.count('self._journal(cursor, group, now.date(), ctx)'), 6)
+        self.assertNotIn('self._journal(cursor, group, now.date())', service)
+        self.assertIn("g.name AS group_name, c.phone, c.whatsapp", queries_text)
+
     def test_group_journal_wiring(self):
         """Владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры приходят
         он должен у себя отмечать присутсвие». Нажатие на группу открывает журнал (сервер без журнала — настройки, как
@@ -538,7 +565,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("{ mark: true, label: 'Был', icon: Check,", journal)
         self.assertIn("{ mark: false, label: 'Не был', icon: X,", journal)
         self.assertIn('{cellMarkable(row, current, today) ? (', journal)
-        self.assertIn('{dayOpen && counts.unmarked > 0 && (', journal)
+        # «Все были» — пока день открыт и в нём есть пустые отметки; во время поиска её нет (07.12.2026).
+        self.assertIn('{dayOpen && counts.unmarked > 0 && !searching && (', journal)
         # День с отметками убирают только после подтверждения.
         self.assertIn("if (codeOf(requestError) === 'HIRING_DAY_HAS_MARKS' && !force) setRemoving({ day: value, text: errorOf(requestError, '') });",
                       journal)

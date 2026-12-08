@@ -2542,8 +2542,10 @@ class HiringService:
         return group
 
     @staticmethod
-    def _journal(cursor, group, today):
-        """Журнал группы: дни обучения по порядку и стажёры с отметками."""
+    def _journal(cursor, group, today, ctx):
+        """Журнал группы: дни обучения по порядку и стажёры с отметками. Телефон и WhatsApp стажёра — для поиска в журнале
+        (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона, по фио»); их видит тот,
+        кому телефон карточки виден и в ней самой (access.sees_phone)."""
         marks = queries.group_attendance(cursor, group['id'])
         days = rules.group_days(group['start_date'], queries.group_stored_days(cursor, group['id']),
                                 [day for _card_id, day, _present in marks])
@@ -2562,13 +2564,22 @@ class HiringService:
                       # журнале только для истории; moved_to — куда перенесли.
                       'markable': card['stage'] in rules.SEAT_STAGES and card['group_id'] == group['id'],
                       'moved_to': card['group_name'] if card['group_id'] != group['id'] else None,
-                      'marks': by_card.get(card['id'], {})}
+                      'marks': by_card.get(card['id'], {}),
+                      **HiringService._journal_phones(card, ctx)}
                      for card in queries.group_trainees(cursor, group['id'], rules.SEAT_STAGES)],
         }
 
+    @staticmethod
+    def _journal_phones(card, ctx):
+        """Телефон и WhatsApp строки журнала: как в карточке — скрытый телефон скрыт и здесь."""
+        if not access.sees_phone(ctx, card):
+            return {'phone': None, 'whatsapp': None, 'phone_pretty': None}
+        return {'phone': card.get('phone'), 'whatsapp': card.get('whatsapp'),
+                'phone_pretty': rules.pretty_phone(card.get('phone')) if card.get('phone') else None}
+
     def group_journal(self, ctx, group_id):
         with self._cursor() as cursor:
-            return self._journal(cursor, self._journal_group(cursor, ctx, group_id), self._now().date())
+            return self._journal(cursor, self._journal_group(cursor, ctx, group_id), self._now().date(), ctx)
 
     def add_group_day(self, ctx, group_id, payload):
         """Добавить группе день обучения — после старта, не дальше rules.GROUP_DAYS_SPAN дней от него."""
@@ -2576,12 +2587,12 @@ class HiringService:
         now = self._now()
         with self._cursor() as cursor:
             group = self._journal_group(cursor, ctx, group_id, lock=True)
-            journal = self._journal(cursor, group, now.date())
+            journal = self._journal(cursor, group, now.date(), ctx)
             problem = rules.group_day_problem(day, group['start_date'], [item['day'] for item in journal['days']])
             if problem:
                 raise HiringError('HIRING_BAD_DAY', problem, 409)
             queries.add_group_day(cursor, group['id'], day, ctx['user_id'], now)
-            return self._journal(cursor, group, now.date())
+            return self._journal(cursor, group, now.date(), ctx)
 
     def remove_group_day(self, ctx, group_id, day, force=False):
         """Убрать день обучения. Старт группы не убирают — его меняют в настройках группы. За день стоят отметки —
@@ -2601,7 +2612,7 @@ class HiringService:
                     self._mark(cursor, ctx, group, card, day, None, now)
             queries.delete_group_day_attendance(cursor, group['id'], day)
             queries.delete_group_day(cursor, group['id'], day)
-            return self._journal(cursor, group, now.date())
+            return self._journal(cursor, group, now.date(), ctx)
 
     def mark_attendance(self, ctx, group_id, payload):
         """Отметка дня у стажёра: present True — был, False — не был, None — снять отметку. Только за сегодня и
@@ -2616,7 +2627,7 @@ class HiringService:
         now = self._now()
         with self._cursor() as cursor:
             group = self._journal_group(cursor, ctx, group_id)
-            journal = self._journal(cursor, group, now.date())
+            journal = self._journal(cursor, group, now.date(), ctx)
             if everyone:
                 self._check_mark_day(day, journal, now)
                 for row in journal['rows']:
@@ -2626,7 +2637,7 @@ class HiringService:
                     card = queries.get_card(cursor, row['card_id'], lock=True)
                     if card and card.get('group_id') == group['id'] and card['stage'] in rules.SEAT_STAGES:
                         self._mark(cursor, ctx, group, card, day, True, now)
-                return self._journal(cursor, group, now.date())
+                return self._journal(cursor, group, now.date(), ctx)
             card = queries.get_card(cursor, _int(payload.get('card_id')) or 0, lock=True)
             if not card or card.get('group_id') != group['id']:
                 raise HiringError('HIRING_NOT_FOUND', 'Стажёра нет в этой группе', 404)
@@ -2634,7 +2645,7 @@ class HiringService:
             if card['stage'] not in rules.SEAT_STAGES:
                 raise HiringError('HIRING_ATTENDANCE_CLOSED', 'Стажёр выбыл из группы — его отметки не меняют', 409)
             self._mark(cursor, ctx, group, card, day, present, now)
-            return self._journal(cursor, group, now.date())
+            return self._journal(cursor, group, now.date(), ctx)
 
     @staticmethod
     def _check_mark_day(day, journal, now):
