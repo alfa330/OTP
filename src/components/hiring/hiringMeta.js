@@ -1062,9 +1062,11 @@ export const SYSTEM_TOUCH_LABELS = {
     rescheduled: 'Перенос даты',
     // Стажёрская учётка карточки: создана, вход закрыт или открыт снова, новый пароль, переведена в операторскую.
     account: 'Учётка',
-    // Цепочка кнопок (схема владельца 04.12.2026): отметки статуса связи, «Пришел», итог, «Не пришел».
+    // Цепочка кнопок (схема владельца 04.12.2026): отметки статуса связи, «Пришел», итог, «Не пришел»; «Думает» после
+    // собеседования (07.12.2026). mark_thinking — «Думает» в работе, как его отмечали 05–07.12.2026.
     mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи', mark_thinking: 'Статус связи',
     came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
+    thinking: 'Решение', thinking_undone: 'Решение',
 };
 
 /*
@@ -1074,9 +1076,10 @@ export const SYSTEM_TOUCH_LABELS = {
  *
  * cardFlow — что сейчас делать с кандидатом: вид шага (step), кнопки в порядке схемы (actions) и можно ли оформить
  * отказ или отсев (closing). Кнопка: { key, label, primary? } и одно из — status (статус связи: PUT /substage),
- * move (переход: окно с его полями), act (действие карточки: came, no_show, result, reschedule, undo_came).
- * can(target) — вправе ли человек на переход (права считает карточка по ролям), ownerOrLead — закреплённый рекрутер
- * или руководитель: статус связи, «Пришел», итог и перенос — его.
+ * move (переход: окно с его полями), act (действие карточки: came, no_show, result, reschedule, undo_came, thinking,
+ * undo_thinking). can(target) — вправе ли человек на переход (права считает карточка по ролям), ownerOrLead —
+ * закреплённый рекрутер или руководитель: статус связи, «Пришел», итог, «Думает» и перенос — его. thinking — сервер знает
+ * «Думает» после собеседования (thinkingAfterInterview).
  */
 export const FLOW_VERSION = 3;
 // С какой версии сервер ведёт шаг: 2 — сама цепочка кнопок, 3 — ФИО и дата рождения стажёра в окне перевода на обучение.
@@ -1084,8 +1087,12 @@ const FLOW_CHAIN = 2;
 const FLOW_TRAINEE = 3;
 export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_CHAIN;
 export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;
-// «Думает» (владелец 05.12.2026) — тоже связь: кандидат на связи, но ещё не решил; решит — приглашают сразу.
+// Связь с кандидатом есть — из «В работе» можно приглашать. «Думает» здесь — отметка «В работе», поставленная 05–07.12.2026:
+// кандидат тогда ответил; новой такой отметки нет — «Думает» ставят после собеседования.
 export const CONTACT_SUBSTAGES = ['dial', 'whatsapp', 'thinking'];
+// «Думает» здесь — только пока сервер прежний и держит его статусом связи (meta.substages.in_work): портал выходит раньше
+// сервера, и без этого до выкладки сервера кнопки «Думает» не было бы нигде. Сервер с «Думает» после собеседования
+// (07.12.2026) его «В работе» не называет — кнопка уходит сама.
 export const CONTACT_STATUSES = [
     { value: 'dial', label: 'Дозвон' },
     { value: 'whatsapp', label: 'Переписка в WhatsApp' },
@@ -1093,15 +1100,24 @@ export const CONTACT_STATUSES = [
     { value: 'no_answer', label: 'Недозвон / не ответил' },
 ];
 
-/** Кнопки статуса связи, которые знает сервер (meta.substages.in_work): портал выходит раньше сервера, и «Думает» до
- *  его выкладки сервер не принял бы. Без меты — прежние три. */
+/** Кнопки статуса связи, которые знает сервер (meta.substages.in_work). Без меты — прежние три. */
 export const contactStatuses = (meta) => {
     const known = meta?.substages?.in_work;
     const codes = Array.isArray(known) ? known.map((item) => item?.code) : ['dial', 'whatsapp', 'no_answer'];
     return CONTACT_STATUSES.filter((status) => codes.includes(status.value));
 };
 
-export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuses = CONTACT_STATUSES } = {}) => {
+/** «Думает» после собеседования (владелец 07.12.2026: «Кнопку думает нужно поставить после собеседования, потому что
+ *  оператор обдумывает решение после собеса») — кнопка есть, когда её знает сервер: «Думает» среди подстатусов
+ *  «Приглашен в офис». Портал выходит раньше сервера, и прежний сервер такую отметку не принял бы. */
+export const thinkingAfterInterview = (meta) => {
+    const known = meta?.substages?.invited_office;
+    return Array.isArray(known) && known.some((item) => item?.code === 'thinking');
+};
+// Собеседование состоялось: в офисе — «Пришел», онлайн — «Проведено»; снятый «Думает» возвращает сюда же.
+export const HELD_SUBSTAGES = { invited_office: 'came', online_interview: 'done' };
+
+export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuses = CONTACT_STATUSES, thinking = false } = {}) => {
     const empty = { step: null, actions: [], closing: null };
     if (!card || card.is_closed && !can('in_work')) return empty;
     const stage = card.stage;
@@ -1123,12 +1139,19 @@ export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuse
     }
     if (stage === 'invited_office' || stage === 'online_interview') {
         const office = stage === 'invited_office';
-        const held = office ? card.substage === 'came' : Boolean(card.interview_at);
+        const thinks = card.substage === 'thinking';
+        const held = office ? card.substage === 'came' || thinks : Boolean(card.interview_at);
         const result = String(card.interview_result || '').trim();
         const closing = closingOf('refused');
         if (held && result) {
-            return { step: 'result', actions: moves('invited_training').map((action) => ({ ...action, primary: true })), closing,
-                     editable: ownerOrLead };
+            // «Думает» (владелец 07.12.2026) — после итога: кандидат прошёл собеседование и ещё не решил. Решил — «Пригласить
+            // на обучение» или «Отказ»; отмеченный по ошибке «Думает» снимается тихой кнопкой.
+            const decision = !ownerOrLead || !thinking ? []
+                : thinks ? [{ key: 'undo_thinking', act: 'undo_thinking', label: 'Снять «Думает»', quiet: true }]
+                    : [{ key: 'thinking', act: 'thinking', label: 'Думает',
+                         hint: 'Кандидат прошёл собеседование и ещё не решил. Отметка видна на доске и в «Отчётах»' }];
+            return { step: 'result', actions: [...moves('invited_training').map((action) => ({ ...action, primary: true })), ...decision],
+                     closing, editable: ownerOrLead };
         }
         if (office && held) {
             return { step: 'write_result', actions: ownerOrLead ? [{ key: 'undo_came', act: 'undo_came', label: 'Снять «Пришел»', quiet: true }] : [],
@@ -1183,7 +1206,9 @@ export const flowHeadline = (card, flow, { noResponseHours = 48 } = {}) => {
             }
             return card.online_at ? `Собеседование онлайн — ${longTime(card.online_at)}` : 'Время собеседования онлайн ещё не назначено';
         case 'write_result': return 'Кандидат пришёл — запишите итог собеседования';
-        case 'result': return card.stage === 'invited_office' ? 'Итог собеседования' : 'Итог собеседования онлайн';
+        case 'result':
+            return `${card.stage === 'invited_office' ? 'Итог собеседования' : 'Итог собеседования онлайн'}${
+                card.substage === 'thinking' ? ' · кандидат думает' : ''}`;
         case 'training': {
             const day = trainingDay(card);
             return [day ? `Обучение с ${longTime(day)}` : 'Обучение', card.group_name].filter(Boolean).join(' · ');

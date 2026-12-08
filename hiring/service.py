@@ -2063,24 +2063,33 @@ class HiringService:
         """Подстатус рукой рекрутера — кнопки цепочки карточки (схема владельца 04.12.2026).
 
         «В работе»: «Дозвон», «Переписка в WhatsApp», «Недозвон / не ответил» — кандидату звонили или писали мимо
-        портала (со звонка с линии и из окна «Чаты» статус ставится сам); «Думает» — кандидат на связи, но не решил
-        (владелец 05.12.2026). Отметка — строка ленты: «Недозвон» — попытка связаться, с неё идёт срок до «Не отвечает
-        звонок/чат»; остальные — ответ кандидата.
+        портала (со звонка с линии и из окна «Чаты» статус ставится сам). Отметка — строка ленты: «Недозвон» — попытка
+        связаться, с неё идёт срок до «Не отвечает звонок/чат»; остальные — ответ кандидата.
         «Приглашен в офис»: «Пришел» — собеседование состоялось (строка hiring_interviews, по ней отчёты считают
-        проведённые собеседования); любой другой подстатус снимает «Пришел», поставленный по ошибке."""
+        проведённые собеседования); любой другой подстатус снимает «Пришел», поставленный по ошибке.
+        «Приглашен в офис» и «Собеседование онлайн»: «Думает» (владелец 07.12.2026: «после собеседования, потому что
+        оператор обдумывает решение после собеса») — после итога собеседования; снятая отметка возвращает «Пришел» /
+        «Проведено» (_thinking)."""
         now = self._now()
         with self._cursor() as cursor:
             card = self._load_visible(cursor, ctx, card_id, lock=True)
             if not self._is_owner_or_lead(ctx, card):
                 raise _forbidden()
-            if card['stage'] not in (rules.IN_WORK, rules.INVITED_OFFICE) or not rules.substage_allowed(card['stage'], substage):
+            stage = card['stage']
+            if stage not in (rules.IN_WORK,) + rules.THINKING_STAGES or not rules.substage_allowed(stage, substage):
                 raise HiringError('HIRING_BAD_SUBSTAGE', 'Такого подстатуса у этапа нет')
             if card['is_closed']:
                 raise HiringError('HIRING_CLOSED', 'Карточка завершена', 409)
             if substage == card.get('substage'):
                 return card
             fields = {'substage': substage, 'updated_at': now}
-            if card['stage'] == rules.IN_WORK:
+            if stage in rules.THINKING_STAGES and rules.THINKING in (substage, card.get('substage')):
+                fields.update(self._thinking(cursor, ctx, card, substage, now))
+            elif stage == rules.ONLINE_INTERVIEW:
+                # Остальное у собеседования онлайн отмечает сам ход дела: «Ожидается» — приглашение и перенос времени,
+                # «Проведено» — записанный итог.
+                raise HiringError('HIRING_BAD_SUBSTAGE', 'Собеседование онлайн отмечается проведённым записью итога', 409)
+            elif stage == rules.IN_WORK:
                 if substage:
                     queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_MARKS[substage],
                                       'Отмечено: %s' % rules.SUBSTAGE_LABELS[rules.IN_WORK][substage],
@@ -2097,6 +2106,25 @@ class HiringService:
                                   ctx['user_id'], ctx['name'], now)
             queries.update_card(cursor, card_id, **fields)
             return queries.get_card(cursor, card_id)
+
+    @staticmethod
+    def _thinking(cursor, ctx, card, substage, now):
+        """«Думает» после собеседования (владелец 07.12.2026): отметить — когда собеседование состоялось и итог записан
+        (rules.thinking_problem); снять — только обратно в «Пришел» / «Проведено»: собеседование и итог остаются, а снять
+        «Пришел» у думающего нельзя — сначала снимают «Думает». Отметка — касание кандидата (срок без касаний считается
+        от неё); и она, и снятие — строкой ленты. Возвращает поля карточки."""
+        if substage == rules.THINKING:
+            problem = rules.thinking_problem(card)
+            if problem:
+                raise HiringError('HIRING_THINKING_EARLY', problem, 409)
+            queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_THINKING, 'Кандидат думает после собеседования',
+                              ctx['user_id'], ctx['name'], now)
+            return {'last_touch_at': now}
+        if substage != rules.HELD_SUBSTAGE[card['stage']]:
+            raise HiringError('HIRING_BAD_SUBSTAGE', 'Сначала снимите отметку «Думает»', 409)
+        queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_THINKING_UNDONE, 'Отметка «Думает» снята',
+                          ctx['user_id'], ctx['name'], now)
+        return {}
 
     # ─── Собеседование в офисе и онлайн: «Пришел» и итог (схема владельца 04.12.2026) ─────
     # Проведённое собеседование — строка hiring_interviews: когда прошло и за кем засчитано. По ней, а не по дате
@@ -2136,12 +2164,14 @@ class HiringService:
                 raise _forbidden('Итог пишет закреплённый рекрутер или руководитель')
             if card['is_closed']:
                 raise HiringError('HIRING_CLOSED', 'Карточка завершена', 409)
+            # Итог правят и у думающего после собеседования: отметка «Думает» при этом остаётся.
             if card['stage'] == rules.INVITED_OFFICE:
-                if card.get('substage') != 'came':
+                if card.get('substage') not in ('came', rules.THINKING):
                     raise HiringError('HIRING_NOT_CAME', 'Сначала отметьте «Пришел»', 409)
                 kind, fields, title = rules.INTERVIEW_OFFICE, {}, 'Итог собеседования'
             elif card['stage'] == rules.ONLINE_INTERVIEW:
-                kind, fields, title = rules.INTERVIEW_ONLINE, {'substage': 'done'}, 'Итог собеседования онлайн'
+                kind, title = rules.INTERVIEW_ONLINE, 'Итог собеседования онлайн'
+                fields = {} if card.get('substage') == rules.THINKING else {'substage': 'done'}
             else:
                 raise HiringError('HIRING_NO_INTERVIEW', 'Итог пишут после визита в офис или собеседования онлайн', 409)
             if card.get('interview_id'):

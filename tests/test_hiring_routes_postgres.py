@@ -238,8 +238,13 @@ def test_boot_rights_and_dictionaries(client):
     # тоже из меты (подсказки карточки).
     assert lead['meta']['flow'] == 3 and lead['meta']['no_response_hours'] == 48
     assert lead['meta']['targets']['in_work'] == ['invited_office', 'online_interview', 'refused']
+    # «Думает» — после собеседования, в офисе и онлайн (владелец 07.12.2026), а не статус связи «В работе»: по мете
+    # «Приглашен в офис» страница узнаёт, что сервер его знает.
     assert lead['meta']['substages']['online_interview'] == [{'code': 'expected', 'label': 'Ожидается'},
-                                                             {'code': 'done', 'label': 'Проведено'}]
+                                                             {'code': 'done', 'label': 'Проведено'},
+                                                             {'code': 'thinking', 'label': 'Думает'}]
+    assert {'code': 'thinking', 'label': 'Думает'} in lead['meta']['substages']['invited_office']
+    assert 'thinking' not in {row['code'] for row in lead['meta']['substages']['in_work']}
     assert lead['meta']['shifts_for_trainer'] == 10 and 'hired_10' not in {row['code'] for row in lead['meta']['stages']}
     assert lead['meta']['stages'][-1] == {'code': 'no_response', 'label': 'Не отвечает звонок/чат'}
     assert {row['code'] for row in lead['integrations']} == {'hh', 'olx', 'webhook', 'whatsapp'}

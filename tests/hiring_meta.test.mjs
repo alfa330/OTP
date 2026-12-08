@@ -13,7 +13,7 @@ import {
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleGroupReady, rescheduleProblem, trainingDay,
     groupDirection, groupPickSections, groupTimeInName, otherDirection,
     CONTACT_STATUSES, FLOW_VERSION, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
-    rescheduleLabel,
+    rescheduleLabel, CONTACT_SUBSTAGES, HELD_SUBSTAGES, thinkingAfterInterview,
     TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateProblem, maskBirthDate, traineeName, traineeProblem,
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
@@ -1014,19 +1014,23 @@ test('card flow: in work — contact status first, the two ways only after a dia
     assert.deepEqual(CONTACT_STATUSES.map((item) => item.value), ['dial', 'whatsapp', 'thinking', 'no_answer']);
     assert.deepEqual(flowOf({ stage: 'in_work' }), { step: 'status', buttons: [], closing: 'refused', primary: [] });
     assert.deepEqual(flowOf({ stage: 'in_work', substage: 'no_answer' }), { step: 'no_answer', buttons: [], closing: 'refused', primary: [] });
-    // «Думает» (владелец 05.12.2026) — тоже связь: решит кандидат — его приглашают сразу.
+    // «Думает», отмеченный «В работе» 05–07.12.2026, — тоже связь: решит кандидат — его приглашают сразу.
+    assert.deepEqual(CONTACT_SUBSTAGES, ['dial', 'whatsapp', 'thinking']);
     for (const substage of ['dial', 'whatsapp', 'thinking']) {
         assert.deepEqual(flowOf({ stage: 'in_work', substage }),
             { step: 'contact', buttons: ['Пригласить в офис', 'Собеседование онлайн'], closing: 'refused',
               primary: ['Пригласить в офис', 'Собеседование онлайн'] });       // два пути схемы равноправны
     }
-    assert.equal(cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true }).statuses.length, 4);
     assert.deepEqual(SUBSTAGE_LABELS.thinking, 'Думает');
-    // Кнопка «Думает» — только когда сервер её знает: портал выходит раньше сервера.
+    // Кнопки статуса связи — те, что знает сервер. Сервер с «Думает» после собеседования (07.12.2026) «В работе» его не
+    // называет — кнопки нет; прежний сервер (до его выкладки) ещё держит «Думает» статусом связи — кнопка есть там.
     const known = (codes) => ({ substages: { in_work: codes.map((code) => ({ code, label: code })) } });
     assert.deepEqual(contactStatuses(known(['dial', 'no_answer', 'whatsapp'])).map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
     assert.deepEqual(contactStatuses(known(['dial', 'no_answer', 'whatsapp', 'thinking'])).map((item) => item.value),
         ['dial', 'whatsapp', 'thinking', 'no_answer']);
+    const current = cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true,
+                                                  statuses: contactStatuses(known(['dial', 'no_answer', 'whatsapp'])) });
+    assert.deepEqual(current.statuses.map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
     assert.deepEqual(contactStatuses(undefined).map((item) => item.value), ['dial', 'whatsapp', 'no_answer']);
     const older = cardFlow({ stage: 'in_work' }, { ownerOrLead: true, can: () => true, statuses: contactStatuses(known(['dial', 'no_answer', 'whatsapp'])) });
     assert.equal(older.statuses.length, 3);
@@ -1070,6 +1074,47 @@ test('card flow: online interview — time now or later, the result opens traini
     assert.deepEqual(flowOf(done),
         { step: 'result', buttons: ['Пригласить на обучение'], closing: 'refused', primary: ['Пригласить на обучение'] });
     assert.equal(flowHeadline(done, { step: 'result' }), 'Итог собеседования онлайн');
+});
+
+test('card flow: «Думает» comes after the interview result — office and online (owner 07.12.2026)', () => {
+    // Кнопка — когда её знает сервер: «Думает» среди подстатусов «Приглашен в офис».
+    const meta = (codes) => ({ substages: { invited_office: codes.map((code) => ({ code, label: code })) } });
+    assert.equal(thinkingAfterInterview(meta(['expected', 'came', 'no_show', 'thinking'])), true);
+    assert.equal(thinkingAfterInterview(meta(['expected', 'came', 'no_show'])), false);   // прежний сервер
+    assert.equal(thinkingAfterInterview(undefined), false);
+    assert.deepEqual(HELD_SUBSTAGES, { invited_office: 'came', online_interview: 'done' });
+    const flowWith = (card, { ownerOrLead = true } = {}) => {
+        const flow = cardFlow(card, { ownerOrLead, can: () => true, thinking: true });
+        return { step: flow.step, buttons: (flow.actions || []).map((action) => action.label),
+                 acts: (flow.actions || []).map((action) => action.act || action.move), closing: flow.closing,
+                 quiet: (flow.actions || []).filter((action) => action.quiet).map((action) => action.label) };
+    };
+    const office = { stage: 'invited_office', substage: 'came', office_visit_at: '2026-12-05T10:00:00',
+                     interview_at: '2026-12-05T10:00:00', interview_result: 'Подходит, думает до завтра' };
+    // После итога — «Пригласить на обучение» и рядом «Думает»; до итога и до «Пришел» «Думает» нет.
+    assert.deepEqual(flowWith(office), { step: 'result', buttons: ['Пригласить на обучение', 'Думает'],
+                                         acts: ['invited_training', 'thinking'], closing: 'refused', quiet: [] });
+    assert.deepEqual(flowWith({ ...office, interview_result: '' }).buttons, ['Снять «Пришел»']);
+    assert.deepEqual(flowWith({ ...office, substage: 'expected', interview_at: null }).buttons, ['Пришел', 'Перенести визит', 'Не пришел']);
+    // Думает: собеседование состоялось — на обучение можно сразу, отметка снимается тихой кнопкой; «Не пришел» нет.
+    const thinks = { ...office, substage: 'thinking' };
+    assert.deepEqual(flowWith(thinks), { step: 'result', buttons: ['Пригласить на обучение', 'Снять «Думает»'],
+                                         acts: ['invited_training', 'undo_thinking'], closing: 'refused', quiet: ['Снять «Думает»'] });
+    assert.equal(flowHeadline(thinks, { step: 'result' }), 'Итог собеседования · кандидат думает');
+    // Онлайн — так же после итога.
+    const online = { stage: 'online_interview', substage: 'done', online_at: '2026-12-05T15:00:00',
+                     interview_at: '2026-12-05T15:00:00', interview_result: 'Подходит' };
+    assert.deepEqual(flowWith(online).buttons, ['Пригласить на обучение', 'Думает']);
+    assert.deepEqual(flowWith({ ...online, substage: 'thinking' }).buttons, ['Пригласить на обучение', 'Снять «Думает»']);
+    assert.equal(flowHeadline({ ...online, substage: 'thinking' }, { step: 'result' }), 'Итог собеседования онлайн · кандидат думает');
+    assert.deepEqual(flowWith({ ...online, substage: 'expected', interview_at: null, interview_result: null }).buttons,
+        ['Написать итог', 'Перенести собеседование']);
+    // Тренер и руководитель отдела читают — ни «Думает», ни снятия.
+    assert.deepEqual(flowWith(office, { ownerOrLead: false }).buttons, ['Пригласить на обучение']);
+    assert.deepEqual(flowWith(thinks, { ownerOrLead: false }).buttons, ['Пригласить на обучение']);
+    // Подписи строк ленты.
+    assert.equal(SYSTEM_TOUCH_LABELS.thinking, 'Решение');
+    assert.equal(SYSTEM_TOUCH_LABELS.thinking_undone, 'Решение');
 });
 
 test('card flow: later stages keep their steps; refusal on every stage before training, drop-out after', () => {

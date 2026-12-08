@@ -96,7 +96,7 @@ def row_values(row):
         day_report.CHANNEL_LABELS.get(channel, channel), row['source_name'], row['batch_file'], row['campaign'],
         row['referred_by'], row['full_name'] or None, phone_text(row['phone']), phone_text(row['whatsapp']),
         row['city'], row['vacancy_name'], row['recruiter_name'], row['taken_first'],
-        rules.STAGE_LABELS.get(stage, stage), rules.SUBSTAGE_LABELS.get(stage, {}).get(row['substage'], row['substage']),
+        rules.STAGE_LABELS.get(stage, stage), rules.substage_label(stage, row['substage']),
         row['next_contact_at'], row['office_visit_at'], row['online_at'], row['interview_at'], row['interview_result'],
         row['group_name'], row['training_date'],
         row['training_started_at'], row['line_started_at'], row['shifts_done'], row['hired_at'], row['hired10_at'],

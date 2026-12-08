@@ -10,14 +10,15 @@ import { copyText } from '../call_qa/evalLink';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
     ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
-    MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
+    HELD_SUBSTAGES, MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
     HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
     joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
-    shortTime, sourceChoices, sourceTone, splitDateTime, todayIso, traineeName, traineeProblem, traineeStepReady, trainingDay,
+    shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeStepReady,
+    trainingDay,
 } from './hiringMeta';
 import {
     ConfirmDialog, DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN,
@@ -964,7 +965,8 @@ const RESULT_MAX = 4000;
 /* Шаг цепочки карточки (схема владельца 04.12.2026: «в карточках построить правильную последовательность нажиманий
    кнопок»): что сейчас делать с кандидатом. «В работе» — статус связи, после дозвона или переписки — «Пригласить в офис»
    и «Собеседование онлайн»; в офисе — «Пришел / Перенести визит / Не пришел»; после «Пришел» и после собеседования
-   онлайн — итог, и только потом «Пригласить на обучение». «Отказ» (на обучении и на линии — «Отсев») — справа на каждом
+   онлайн — итог, и только потом «Пригласить на обучение» — или «Думает», если кандидат ещё не решил (владелец
+   07.12.2026). «Отказ» (на обучении и на линии — «Отсев») — справа на каждом
    шаге. Какие кнопки и в каком порядке — cardFlow (hiringMeta, проверен node-тестом); здесь — их вид и поле итога. */
 const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
     const [writing, setWriting] = useState(false);
@@ -1021,9 +1023,7 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
         <section className="space-y-2.5 rounded-2xl bg-slate-50 px-4 py-3 ring-1 ring-slate-200/60">
             {(flow.statuses || []).length > 0 && (
                 <div>
-                    <Label hint={`Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.${
-                        flow.statuses.some((status) => status.value === 'thinking')
-                            ? ' «Думает» — кандидат на связи, но ещё не решил: решит — пригласите его отсюда же. Наши сообщения эту отметку не снимают.' : ''}`}>
+                    <Label hint="Звонок с линии и сообщение из «Чатов» ставят статус сами. Отметьте его здесь, если связались иначе — например, с личного телефона.">
                         Связь с кандидатом
                     </Label>
                     <StatusChoice value={picked ?? (card.substage || '')} options={flow.statuses} onChange={pickStatus} />
@@ -1058,7 +1058,7 @@ const FlowSteps = ({ card, flow, meta, onStatus, onMove, onAct, onResult }) => {
                         <button type="button" className={TOOLBAR_BTN} onClick={() => setWriting(false)} disabled={saving}>Отмена</button>
                     )}
                     {actions.map((action) => (
-                        <button key={action.key} type="button" onClick={() => run(action)}
+                        <button key={action.key} type="button" onClick={() => run(action)} title={action.hint}
                                 className={action.quiet ? FLOW_QUIET_BTN : action.primary ? TOOLBAR_BTN_PRIMARY : TOOLBAR_BTN}>
                             {action.act === 'reschedule' && <CalendarClock size={14} className="opacity-70" />}
                             {action.label}
@@ -1247,10 +1247,14 @@ const CardSheet = ({
     };
     // Цепочка кнопок (схема владельца 04.12.2026): шаг карточки, если сервер её ведёт (meta.flow); иначе — прежние кнопки.
     const flow = card && flowReady(boot)
-        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, statuses: contactStatuses(boot.meta) }) : null;
+        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, statuses: contactStatuses(boot.meta),
+                           thinking: thinkingAfterInterview(boot.meta) }) : null;
     const flowAct = (act) => {
         if (act === 'came') return setSubstage('came');
         if (act === 'undo_came') return setSubstage('expected');
+        // «Думает» после собеседования (владелец 07.12.2026); снятая отметка возвращает «Пришел» / «Проведено».
+        if (act === 'thinking') return setSubstage('thinking');
+        if (act === 'undo_thinking') return setSubstage(HELD_SUBSTAGES[card.stage]);
         if (act === 'no_show') return setMove('no_response');
         if (act === 'reschedule') return setRescheduling(true);
         return undefined;

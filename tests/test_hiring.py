@@ -125,10 +125,46 @@ class StageTests(unittest.TestCase):
             self.assertEqual(credits(stage, None, 15), [], stage)                # только линия и «7 дней»
         self.assertEqual((rules.SHIFTS_TO_HIRE, rules.SHIFTS_FOR_TRAINER), (7, 10))
 
-    def test_thinking_stays_until_the_candidate_decides(self):
-        # «Думает» (владелец 05.12.2026): кандидат на связи, но не решил. Наше сообщение и звонок, где он ответил, отметку
-        # не снимают; недозвон — снимает: дальше, как у всех, срок молчания.
-        self.assertEqual(rules.SUBSTAGE_LABELS['in_work']['thinking'], 'Думает')
+    def test_thinking_comes_after_the_interview(self):
+        # Владелец 07.12.2026: «Кнопку думает нужно поставить после собеседования, потому что оператор обдумывает решение
+        # после собеса». «Думает» — подстатус «Приглашен в офис» и «Собеседование онлайн», не статус связи «В работе».
+        self.assertNotIn('thinking', rules.SUBSTAGE_LABELS['in_work'])
+        self.assertEqual(rules.SUBSTAGE_LABELS['invited_office']['thinking'], 'Думает')
+        self.assertEqual(rules.SUBSTAGE_LABELS['online_interview']['thinking'], 'Думает')
+        self.assertEqual(rules.THINKING_STAGES, ('invited_office', 'online_interview'))
+        self.assertEqual(rules.HELD_SUBSTAGE, {'invited_office': 'came', 'online_interview': 'done'})
+        self.assertFalse(rules.substage_allowed('in_work', 'thinking'))
+        # Ставят только после собеседования и записанного итога.
+        office = {'stage': 'invited_office', 'substage': 'came', 'interview_result': 'Подходит'}
+        online = {'stage': 'online_interview', 'substage': 'done', 'interview_result': 'Берём'}
+        self.assertIsNone(rules.thinking_problem(office))
+        self.assertIsNone(rules.thinking_problem(online))
+        self.assertIsNone(rules.thinking_problem(dict(office, substage='thinking')))
+        self.assertEqual(rules.thinking_problem(dict(office, substage='expected')), 'Сначала отметьте «Пришел»')
+        self.assertEqual(rules.thinking_problem(dict(office, substage='no_show')), 'Сначала отметьте «Пришел»')
+        self.assertEqual(rules.thinking_problem(dict(office, interview_result='  ')), 'Сначала запишите итог собеседования')
+        self.assertEqual(rules.thinking_problem(dict(online, substage='expected', interview_result=None)),
+                         'Сначала запишите итог собеседования онлайн')
+        for stage in ('in_work', 'invited_training', 'responses'):
+            self.assertIn('после собеседования', rules.thinking_problem({'stage': stage, 'interview_result': 'x'}), stage)
+        # Решил — на обучение прямо из «Думает»; в «Не отвечает звонок/чат» думающего не отправить.
+        trainee = {'full_name': 'Ахметова Асель', 'birth_date': '2001-03-12', 'group_id': 1}
+        rules.check_transition(dict(office, substage='thinking', recruiter_id=7), 'invited_training', {'owner'}, payload=trainee)
+        rules.check_transition(dict(online, substage='thinking', recruiter_id=7), 'invited_training', {'owner'}, payload=trainee)
+        with self.assertRaises(rules.TransitionError) as caught:
+            rules.check_transition(dict(office, substage='thinking'), 'no_response', {'owner'}, payload={})
+        self.assertEqual(caught.exception.code, 'HIRING_ALREADY_CAME')
+        rules.check_transition(dict(office, substage='thinking'), 'refused', {'owner'},
+                               payload={'initiator': 'candidate', 'reason_id': 3})
+        # Выгрузка подписывает «Думает» и у карточек «В работе», отмеченных 05–07.12.2026.
+        self.assertEqual(rules.substage_label('in_work', 'thinking'), 'Думает')
+        self.assertEqual(rules.substage_label('invited_office', 'thinking'), 'Думает')
+        self.assertEqual(rules.substage_label('in_work', 'dial'), 'Дозвон')
+        self.assertIsNone(rules.substage_label('in_work', None))
+
+    def test_thinking_marked_in_work_before_the_move_stays_until_the_candidate_decides(self):
+        # «Думает» «В работе» (05–07.12.2026) у уже отмеченных карточек: кандидат на связи, но не решил. Наше сообщение и
+        # звонок, где он ответил, отметку не снимают; недозвон — снимает: дальше, как у всех, срок молчания.
         self.assertEqual(rules.call_substage('thinking', True), 'thinking')
         self.assertEqual(rules.call_substage('thinking', False), 'no_answer')
         for current in (None, 'dial', 'whatsapp', 'no_answer'):
@@ -142,9 +178,10 @@ class StageTests(unittest.TestCase):
         rules.check_transition(card, 'online_interview', {'owner'}, payload={})
 
     def test_substages_of_tz_4_1(self):
-        self.assertEqual([c for c, _ in rules.SUBSTAGES['in_work']], ['dial', 'no_answer', 'whatsapp', 'thinking'])
-        self.assertEqual([c for c, _ in rules.SUBSTAGES['invited_office']], ['expected', 'came', 'no_show'])
-        self.assertEqual(rules.SUBSTAGES['online_interview'], (('expected', 'Ожидается'), ('done', 'Проведено')))
+        self.assertEqual([c for c, _ in rules.SUBSTAGES['in_work']], ['dial', 'no_answer', 'whatsapp'])
+        self.assertEqual([c for c, _ in rules.SUBSTAGES['invited_office']], ['expected', 'came', 'no_show', 'thinking'])
+        self.assertEqual(rules.SUBSTAGES['online_interview'],
+                         (('expected', 'Ожидается'), ('done', 'Проведено'), ('thinking', 'Думает')))
         self.assertEqual([c for c, _ in rules.SUBSTAGES['refused']], ['ours', 'candidate'])
         self.assertEqual([c for c, _ in rules.SUBSTAGES['dropped']], ['self', 'we'])
         self.assertTrue(rules.substage_allowed('in_work', None))
@@ -288,11 +325,12 @@ class StageTests(unittest.TestCase):
         meta = (ROOT / 'src' / 'components' / 'hiring' / 'hiringMeta.js').read_text(encoding='utf-8')
         block = re.search(r'export const SYSTEM_TOUCH_LABELS = \{(.*?)\n\};', meta, re.S).group(1)
         self.assertIn("%s: 'Перенос даты'," % rules.TOUCH_RESCHEDULED, block)
-        # Цепочка кнопок (схема владельца 04.12.2026): у отметок статуса связи, «Пришел», «Не пришел» и итога в ленте —
-        # свои подписи; коды — те же, что пишет сервер.
+        # Цепочка кнопок (схема владельца 04.12.2026): у отметок статуса связи, «Пришел», «Не пришел», итога и «Думает»
+        # после собеседования (07.12.2026) в ленте — свои подписи; коды — те же, что пишет сервер.
         labelled = set(re.findall(r'(\w+): \'', block))
         self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
-                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT})
+                                    rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT,
+                                    rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -642,7 +680,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         from hiring import routes
         self.assertIn('export const FLOW_VERSION = %d;' % routes.FLOW_VERSION, self.meta)
         self.assertIn('const flow = card && flowReady(boot)\n        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, '
-                      'statuses: contactStatuses(boot.meta) }) : null;', self.sheet)
+                      'statuses: contactStatuses(boot.meta),\n                           thinking: thinkingAfterInterview(boot.meta) })'
+                      ' : null;', self.sheet)
         self.assertIn('{flow && (\n                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}',
                       self.sheet)
         self.assertIn('{!flow && (targets.length > 0 || reschedulable) && (', self.sheet)
@@ -665,11 +704,16 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
                       self.sheet)
         # Коды те же, что у сервера: этапы, статусы связи, срок молчания — из меты.
         self.assertIn("export const CONTACT_SUBSTAGES = ['dial', 'whatsapp', 'thinking'];", self.meta)
+        # «Думает» среди кнопок статуса связи — только пока его так называет прежний сервер (мета in_work).
         self.assertEqual(tuple(re.findall(r"\{ value: '(\w+)', label:", self.meta[self.meta.index('export const CONTACT_STATUSES'):][:400])),
                          ('dial', 'whatsapp', 'thinking', 'no_answer'))
         self.assertEqual(set(rules.CONTACT_SUBSTAGES), {'dial', 'whatsapp', 'thinking'})
-        # «Думает» — только когда сервер его знает: кнопки статуса связи сверяются с метой раздела.
+        # Кнопки статуса связи сверяются с метой раздела; «Думает» после собеседования — когда сервер его знает.
         self.assertIn('statuses: contactStatuses(boot.meta)', self.sheet)
+        self.assertIn('thinking: thinkingAfterInterview(boot.meta)', self.sheet)
+        self.assertIn("if (act === 'undo_thinking') return setSubstage(HELD_SUBSTAGES[card.stage]);", self.sheet)
+        self.assertIn("export const HELD_SUBSTAGES = { invited_office: 'came', online_interview: 'done' };", self.meta)
+        self.assertEqual(rules.HELD_SUBSTAGE, {'invited_office': 'came', 'online_interview': 'done'})
         self.assertIn("flowHeadline(card, flow, { noResponseHours: meta?.no_response_hours })", self.sheet)
         # Рабочий стол: собеседования онлайн сегодняшнего дня — своей группой задач.
         desk = (ROOT / 'src' / 'components' / 'hiring' / 'DeskTab.jsx').read_text(encoding='utf-8')

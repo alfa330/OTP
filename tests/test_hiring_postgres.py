@@ -1210,29 +1210,141 @@ def test_silent_candidates_go_to_no_response_after_48_hours(world):
     assert _stage(world, called['id'])[0] == 'no_response'
 
 
-def test_thinking_mark_stays_until_the_candidate_decides(world):
-    """«Думает» (владелец 05.12.2026: «когда карточка в работе надо добавить кнопку Думает что бы фиксировать тех кто ещё не
-    принял решения»): отметка рекрутера строкой ленты; наше сообщение и звонок, где кандидат ответил, её не снимают,
-    недозвон — снимает. Отметка — ответ кандидата: срок молчания с неё считается заново, а наша новая попытка без ответа —
-    как у всех, 48 часов до «Не отвечает звонок/чат». Решил — приглашают прямо из «Думает». Сколько таких — плитка
-    «Отчётов»."""
+def _mark_thinking_in_work(world, card_id, at, author=REC1):
+    """«Думает» «В работе», как его отмечали 05–07.12.2026, до переноса кнопки за собеседование: подстатус и строка ленты
+    mark_thinking. Новой такой отметки сервер не ставит — в тесте её кладут в базу, как она лежит у прежних карточек."""
+    with world['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_cards SET substage = 'thinking', no_answer_streak = 0, last_touch_at = %s WHERE id = %s",
+                    (at, card_id))
+        queries.add_touch(cur, card_id, rules.TOUCH_SYSTEM, 'mark_thinking', 'Отмечено: Думает', author, 'Первый Рекрутер', at,
+                          meta={'substage': 'thinking'})
+
+
+def test_thinking_comes_after_the_interview(world):
+    """Владелец 07.12.2026: «Кнопку думает нужно поставить после собеседования, потому что оператор обдумывает решение
+    после собеса». «В работе» отметки «Думает» больше нет; после собеседования — в офисе после «Пришел», онлайн после
+    проведённого — и записанного итога рекрутер отмечает «Думает» (строка ленты). Решил — на обучение прямо из «Думает»;
+    отказ — как всегда; снятая отметка возвращает «Пришел» / «Проведено», собеседование остаётся в счёте. Сколько думают —
+    плитка «Отчётов»."""
+    service, clock = world['service'], world['clock']
+    me, lead, trainer, other = ctx_of(world, REC1), ctx_of(world, LEAD_GRANT), ctx_of(world, TRAINER), ctx_of(world, REC2)
+    # «В работе» «Думает» не ставится — ни рекрутером, ни руководителем.
+    fresh = take_and_touch(world, REC1, '8 705 840 00 01')
+    for ctx in (me, lead):
+        with pytest.raises(HiringError) as caught:
+            service.set_substage(ctx, fresh['id'], 'thinking')
+        assert caught.value.code == 'HIRING_BAD_SUBSTAGE'
+    # Офис: до «Пришел» и до итога — рано.
+    card = service.move(me, fresh['id'], 'invited_office', {'office_visit_at': '2026-10-16T10:00'})
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, card['id'], 'thinking')
+    assert (caught.value.code, caught.value.message) == ('HIRING_THINKING_EARLY', 'Сначала отметьте «Пришел»')
+    clock.now = datetime(2026, 10, 16, 10, 20)
+    card = service.set_substage(me, card['id'], 'came')
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, card['id'], 'thinking')
+    assert (caught.value.code, caught.value.message) == ('HIRING_THINKING_EARLY', 'Сначала запишите итог собеседования')
+    service.interview_result(me, card['id'], {'result': 'Подходит, хочет подумать до завтра'})
+    # Отмечают закреплённый рекрутер и руководитель; тренер и чужой рекрутер — нет.
+    for ctx, code in ((trainer, 'HIRING_FORBIDDEN'), (other, 'HIRING_NOT_FOUND')):
+        with pytest.raises(HiringError) as caught:
+            service.set_substage(ctx, card['id'], 'thinking')
+        assert caught.value.code == code
+    clock.now = datetime(2026, 10, 16, 11, 0)
+    card = service.set_substage(me, card['id'], 'thinking')
+    assert (card['stage'], card['substage'], card['last_touch_at']) == ('invited_office', 'thinking', clock.now)
+    assert card['interview_at'] == datetime(2026, 10, 16, 10, 0) and card['interview_result'] == 'Подходит, хочет подумать до завтра'
+    with world['db']._get_cursor() as cur:
+        mark = queries.card_touches(cur, card['id'])[-1]
+        assert (mark['kind'], mark['result'], mark['body'], mark['author_id']) == (
+            'system', 'thinking', 'Кандидат думает после собеседования', REC1)
+        assert len(queries.card_interviews(cur, card['id'])) == 1
+    assert service.set_substage(me, card['id'], 'thinking')['substage'] == 'thinking'      # второе нажатие — ничего
+    # Думающий уже был на собеседовании: «Не пришел» и перенос визита закрыты; «Пришел» не снять, пока стоит «Думает».
+    with pytest.raises(HiringError) as caught:
+        service.move(me, card['id'], 'no_response', {})
+    assert caught.value.code == 'HIRING_ALREADY_CAME'
+    with pytest.raises(HiringError) as caught:
+        service.reschedule(me, card['id'], {'when': '2026-10-20T10:00', 'reason': 'plans'})
+    assert caught.value.code == 'HIRING_ALREADY_HELD'
+    for substage in ('expected', 'no_show', None):
+        with pytest.raises(HiringError) as caught:
+            service.set_substage(me, card['id'], substage)
+        assert caught.value.code == 'HIRING_BAD_SUBSTAGE', substage
+    # Итог правят и у думающего — отметка остаётся.
+    card = service.interview_result(me, card['id'], {'result': 'Подходит, решит до пятницы'})
+    assert (card['substage'], card['interview_result']) == ('thinking', 'Подходит, решит до пятницы')
+    # Сколько думают — плитка «Отчётов».
+    with world['db']._get_cursor() as cur:
+        filters = reports.parse_filters({'month': '2026-10'})
+        tiles = {tile['key']: tile for tile in reports.dashboard(cur, filters)['totals']}
+        assert tiles['total:thinking']['label'] == 'Думает' and tiles['total:thinking']['value'] == 1
+        assert 'прошёл собеседование' in tiles['total:thinking']['hint']
+        assert reports.card_ids_for(cur, filters, 'total:thinking') == [card['id']]
+        labels = [tile['label'] for tile in reports.dashboard(cur, filters)['totals']]
+        assert labels[labels.index('Недозвон / не ответил') + 1] == 'Думает'
+    # Снять по ошибке — обратно «Пришел»: собеседование и итог остаются, второй строки собеседования нет.
+    card = service.set_substage(me, card['id'], 'came')
+    assert (card['substage'], card['interview_result']) == ('came', 'Подходит, решит до пятницы') and card['interview_id']
+    with world['db']._get_cursor() as cur:
+        assert len(queries.card_interviews(cur, card['id'])) == 1
+        assert [t['result'] for t in queries.card_touches(cur, card['id'])][-3:] == ['thinking', 'interview_result', 'thinking_undone']
+        assert queries.card_touches(cur, card['id'])[-1]['body'] == 'Отметка «Думает» снята'
+    # Решил — на обучение прямо из «Думает».
+    service.set_substage(lead, card['id'], 'thinking')
+    moved = service.move(me, card['id'], 'invited_training', trainee(world['group_id']))
+    assert (moved['stage'], moved['substage']) == ('invited_training', None)
+    with world['db']._get_cursor() as cur:
+        assert queries.card_stages(cur, card['id'])[-1]['stage'] == 'invited_training'
+    # Онлайн: «Думает» — после итога; итог у думающего не сбрасывает отметку в «Проведено»; отказ — из «Думает».
+    online = take_and_touch(world, REC1, '8 705 840 00 02')
+    online = service.move(me, online['id'], 'online_interview', {'online_at': '2026-10-17T15:00'})
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, online['id'], 'thinking')
+    assert (caught.value.code, caught.value.message) == ('HIRING_THINKING_EARLY', 'Сначала запишите итог собеседования онлайн')
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, online['id'], 'done')                         # «Проведено» ставит только итог
+    assert caught.value.code == 'HIRING_BAD_SUBSTAGE'
+    clock.now = datetime(2026, 10, 17, 15, 40)
+    online = service.interview_result(me, online['id'], {'result': 'Сомневается из-за графика'})
+    assert online['substage'] == 'done'
+    online = service.set_substage(me, online['id'], 'thinking')
+    assert online['substage'] == 'thinking'
+    online = service.interview_result(me, online['id'], {'result': 'Сомневается из-за графика 2/2'})
+    assert online['substage'] == 'thinking'
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, online['id'], 'expected')
+    assert caught.value.code == 'HIRING_BAD_SUBSTAGE'
+    assert service.set_substage(me, online['id'], 'done')['substage'] == 'done'
+    service.set_substage(me, online['id'], 'thinking')
+    with world['db']._get_cursor() as cur:
+        doubts = queries.reason_by_name(cur, 'refusal_candidate', 'Другое')
+    refused = service.move(me, online['id'], 'refused', {'initiator': 'candidate', 'reason_id': doubts['id'], 'comment': 'Выбрал другую работу'})
+    assert (refused['stage'], refused['is_closed']) == ('refused', True)
+    # Закрытой карточке «Думает» не ставят.
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, online['id'], 'thinking')
+    assert caught.value.code in ('HIRING_BAD_SUBSTAGE', 'HIRING_CLOSED')
+
+
+def test_thinking_marked_in_work_before_the_move_stays_until_the_candidate_decides(world):
+    """«Думает» «В работе» (05–07.12.2026, до переноса кнопки за собеседование) у карточек, отмеченных тогда: наше сообщение
+    и звонок, где кандидат ответил, отметку не снимают, недозвон — снимает. Отметка — ответ кандидата: срок молчания с неё
+    считается заново, а наша новая попытка без ответа — как у всех, 48 часов до «Не отвечает звонок/чат». Решил —
+    приглашают прямо из «Думает». В плитку «Думает» (после собеседования) такие карточки не идут."""
     service, clock = world['service'], world['clock']
     H = rules.NO_RESPONSE_HOURS
     me = ctx_of(world, REC1)
     card = _taken(world, REC1, '+77055558931')
     service.touch(me, card['id'], {'kind': 'call', 'result': 'no_answer'})
     clock.now = NOW + timedelta(hours=1)
-    card = service.set_substage(me, card['id'], 'thinking')
-    assert card['substage'] == 'thinking' and card['no_answer_streak'] == 0
+    _mark_thinking_in_work(world, card['id'], clock.now)
     with world['db']._get_cursor() as cur:
-        mark = queries.card_touches(cur, card['id'])[-1]
-        assert (mark['kind'], mark['result'], mark['body'], mark['author_id']) == ('system', 'mark_thinking', 'Отмечено: Думает', REC1)
+        card = queries.get_card(cur, card['id'])
+        assert card['substage'] == 'thinking' and card['no_answer_streak'] == 0
         filters = reports.parse_filters({'month': '2026-10'})
         tiles = {tile['key']: tile for tile in reports.dashboard(cur, filters)['totals']}
-        assert tiles['total:thinking']['label'] == 'Думает' and tiles['total:thinking']['value'] == 1
-        assert reports.card_ids_for(cur, filters, 'total:thinking') == [card['id']]
-        labels = [tile['label'] for tile in reports.dashboard(cur, filters)['totals']]
-        assert labels[labels.index('Недозвон / не ответил') + 1] == 'Думает'
+        assert tiles['total:thinking']['value'] == 0
     # Отметка после недозвона — ответ: срок молчания с недозвона не идёт.
     clock.now = NOW + timedelta(hours=H + 1)
     assert service.archive_silent() == 0 and _stage(world, card['id'])[:2] == ('in_work', 'thinking')
@@ -1247,12 +1359,19 @@ def test_thinking_mark_stays_until_the_candidate_decides(world):
     clock.now = NOW
     # Недозвон снимает «Думает»; кандидат решил — приглашают сразу из «Думает».
     other = _taken(world, REC1, '+77055558932')
-    service.set_substage(me, other['id'], 'thinking')
+    _mark_thinking_in_work(world, other['id'], clock.now)
     other = service.touch(me, other['id'], {'kind': 'call', 'result': 'no_answer'})
     assert (other['substage'], other['no_answer_streak']) == ('no_answer', 1)
-    service.set_substage(me, other['id'], 'thinking')
+    _mark_thinking_in_work(world, other['id'], clock.now)
     moved = service.move(me, other['id'], 'invited_office', {'office_visit_at': (NOW + timedelta(days=1)).isoformat()})
     assert (moved['stage'], moved['substage']) == ('invited_office', 'expected')
+    # Другой статус связи рукой снимает прежнюю отметку, а вернуть «Думает» «В работе» уже нельзя.
+    third = _taken(world, REC1, '+77055558933')
+    _mark_thinking_in_work(world, third['id'], clock.now)
+    assert service.set_substage(me, third['id'], 'dial')['substage'] == 'dial'
+    with pytest.raises(HiringError) as caught:
+        service.set_substage(me, third['id'], 'thinking')
+    assert caught.value.code == 'HIRING_BAD_SUBSTAGE'
 
 
 def test_no_response_card_comes_back_when_candidate_answers(world):
