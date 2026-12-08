@@ -305,6 +305,153 @@ export const exportFileName = (season, departmentName, day = new Date()) => {
 };
 
 // ─────────────────────────────────────────────────────────────────────────
+// «Убрать из игры» и журнал изменений (владелец 08.12.2026)
+// ─────────────────────────────────────────────────────────────────────────
+
+/* Что случится, если убрать человека из игры, — строки окна подтверждения по его
+   строке учёта: кого он уже вытянул (коллеге имя выпадет заново) и кто вытянул
+   его (вытянет другое имя). Ушедших из игры не упоминаем — их пары и так не в счёт. */
+export const removalNotes = (person) => {
+    const notes = [];
+    const receiver = person?.receiver;
+    const santa = person?.santa;
+    if (receiver && receiver.in_game !== false) {
+        notes.push(`Уже вытянул(а) ${receiver.name} — это имя снова выпадет в жеребьёвке.`);
+    }
+    if (santa && santa.in_game !== false) {
+        notes.push(`${santa.name} уже вытянул(а) его (её) — вытянет другое имя.`);
+    }
+    if (!notes.length && person?.joined) notes.push('Уже вступил(а) в игру: подпись и пожелание сохранятся — если вернуть, он(а) снова в игре.');
+    return notes;
+};
+
+/* Время записи журнала «14:30»: сервер пишет время Алматы без пояса. */
+export const logTime = (at) => /T(\d{2}:\d{2})/.exec(String(at || ''))?.[1] || '';
+
+/* Сроки строкой для журнала: «письма до 10 декабря · жеребьёвка 15 декабря в 15:00 ·
+   подарки 25 декабря · сумма до 5 000 ₸» (время — если задано, 08.12.2026); only —
+   только эти части (что поменялось). Часть — поля, которые она показывает. */
+const SCHEDULE_PARTS = [
+    [['wish_deadline'], (v) => `письма до ${formatDay(v.wish_deadline)}`],
+    [['draw_from', 'draw_time'], (v) => `жеребьёвка ${formatWhen(v.draw_from, v.draw_time)}`],
+    [['gift_day', 'gift_time'], (v) => `подарки ${formatWhen(v.gift_day, v.gift_time)}`],
+    [['gift_limit'], (v) => `сумма до ${formatMoney(v.gift_limit)}`],
+];
+
+export const scheduleText = (values, only = null) => SCHEDULE_PARTS
+    .filter(([keys]) => values && values[keys[0]] !== null && values[keys[0]] !== undefined
+        && (!only || only.includes(keys[0])))
+    .map(([, show]) => show(values))
+    .join(' · ');
+
+/* Какие части сроков поменялись (по первому полю части): время — вместе со своим днём. */
+const changedScheduleParts = (before, after) => SCHEDULE_PARTS
+    .filter(([keys]) => keys.some((key) => (before?.[key] ?? null) !== (after?.[key] ?? null)))
+    .map(([keys]) => keys[0]);
+
+/* Действия участников; остальное — действия ведущих (как LOG_PLAYER_ACTIONS сервера). */
+export const LOG_PLAYER_ACTIONS = ['join', 'draw', 'pair_cleared'];
+
+/*
+ * Строка журнала для экрана: line — куски предложения ({ text } — обычный, { name } —
+ * имя жирным), detail — бледная строка под ним, pin — пара была задана заранее.
+ * «Кто сделал» — первым: «Руслан убрал(а) из игры: Иванов Иван» — имя после
+ * двоеточия не надо склонять. Сами участники (вступил, вытянул) — без «кто сделал»,
+ * пара, снятая жеребьёвкой, — «Пара снята»: её никто не снимал руками.
+ */
+export const logEntryView = (entry, people = {}) => {
+    const name = (id) => (id === null || id === undefined ? '' : (people[String(id)] || 'сотрудник'));
+    const details = entry?.details || {};
+    const actor = entry?.actor_id === null || entry?.actor_id === undefined ? 'Ведущий игры' : name(entry.actor_id);
+    const user = name(entry?.user_id);
+    const target = name(entry?.target_id);
+    const by = (verb, ...rest) => [{ text: `${actor} ${verb}` }, ...rest];
+    const pair = (from, to) => [{ name: from }, { text: ' → ' }, { name: to }];
+    let line;
+    let detail = '';
+    let pin = false;
+    switch (entry?.action) {
+    case 'exclude': {
+        line = by('убрал(а) из игры: ', { name: user });
+        const notes = [];
+        if (details.receiver_id !== undefined) notes.push(`уже вытянул(а): ${name(details.receiver_id)}`);
+        if (details.santa_id !== undefined) notes.push(`его (её) Санта: ${name(details.santa_id)} — вытянет другое имя`);
+        if (!notes.length && details.joined) notes.push('уже вступил(а) в игру');
+        detail = notes.join(' · ');
+        break;
+    }
+    case 'restore':
+        line = by('вернул(а) в игру: ', { name: user });
+        break;
+    case 'wish_edit':
+        line = by('изменил(а) пожелание: ', { name: user });
+        detail = details.before ? `«${details.before}» → «${details.after || ''}»` : `«${details.after || ''}»`;
+        break;
+    case 'preset_set':
+        line = by('задал(а) пару: ', ...pair(user, target));
+        pin = true;
+        detail = details.before_id !== undefined ? `было: ${name(details.before_id)}` : '';
+        break;
+    case 'preset_clear':
+        line = by('снял(а) заданную пару: ', { name: user }, { text: ' — теперь «Случайно»' });
+        detail = details.before_id !== undefined ? `было: ${name(details.before_id)}` : '';
+        break;
+    case 'late_open':
+        line = by('открыл(а) вступление после срока: ', { name: user });
+        break;
+    case 'late_close':
+        line = by('закрыл(а) вступление после срока: ', { name: user });
+        break;
+    case 'gift_mark':
+        line = by('отметил(а) «Принёс подарок»: ', ...pair(user, target));
+        break;
+    case 'gift_unmark':
+        line = by('снял(а) отметку «Принёс подарок»: ', ...pair(user, target));
+        break;
+    case 'schedule': {
+        line = by(details.before ? 'изменил(а) сроки игры' : 'назначил(а) сроки игры');
+        detail = scheduleText(details.after);
+        if (details.before) {
+            const was = scheduleText(details.before, changedScheduleParts(details.before, details.after));
+            if (was) detail += ` (было: ${was})`;
+        }
+        break;
+    }
+    case 'department_on':
+        line = by('включил(а) отдел в игру');
+        break;
+    case 'department_off':
+        line = by('выключил(а) отдел из игры');
+        break;
+    case 'join':
+        line = [{ name: user }, { text: ' вступил(а) в игру' }];
+        detail = details.late ? 'после срока — вступление открыл ведущий' : '';
+        break;
+    case 'draw':
+        line = [{ name: user }, { text: details.replace ? ' вытянул(а) другое имя: ' : ' вытянул(а) имя: ' }, { name: target }];
+        pin = Boolean(details.preset);
+        detail = details.replace && details.before_id !== undefined ? `прежний подопечный выбыл: ${name(details.before_id)}` : '';
+        break;
+    case 'pair_cleared':
+        line = [{ text: 'Пара снята: ' }, ...pair(user, target)];
+        detail = details.reason === 'moved' ? 'дарящий переведён(а) в другой отдел' : 'дарящий больше не в игре';
+        break;
+    default:
+        line = [{ text: String(entry?.action || '') }];
+    }
+    return { line, detail, pin, text: line.map((part) => part.text ?? part.name).join('') };
+};
+
+/* Записи журнала по дням (от новых к старым, как пришли): [{ day, entries }]. */
+export const groupLogByDay = (entries = []) => entries.reduce((groups, entry) => {
+    const day = String(entry?.at || '').slice(0, 10);
+    const last = groups[groups.length - 1];
+    if (last && last.day === day) last.entries.push(entry);
+    else groups.push({ day, entries: [entry] });
+    return groups;
+}, []);
+
+// ─────────────────────────────────────────────────────────────────────────
 // Хоровод конвертов — рандомайзер
 // ─────────────────────────────────────────────────────────────────────────
 

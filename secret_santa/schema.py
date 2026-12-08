@@ -52,6 +52,26 @@
   принесли этот человек своему подопечному подарок»): отметка — о подарке
   именно этому подопечному. Человек вытянул другое имя (прежний подопечный
   ушёл) — строка пары новая, и отметки на ней нет.
+
+* **Убран из игры — по строке на человека в сезоне** (secret_santa_exclusions,
+  владелец 08.12.2026: «чтобы я и Руслан могли удалять некоторых сотрудников,
+  чтобы в будущем они не участвовали в жеребьёвке»; на вопрос — «только этот
+  год»): строка есть — человека нет в составе игры ни одного отдела
+  (queries.roster_sql), со всем, что из этого следует: не вступает, не тянет,
+  его имя не выпадает. Вернули — строку удаляем. Отдел — где он играл, когда
+  его убрали (для журнала). Без внешних ключей на users: таблица появляется на
+  живой базе, а ключ взял бы на старте блокировку таблицы пользователей — ту, на
+  которой проверка входа на каждом запросе (как updated_by у пожеланий).
+
+* **Журнал изменений — строка на событие** (secret_santa_log, владелец
+  08.12.2026: «журнал изменений, что я и Руслан, так же Ару могли всё видеть»;
+  на вопрос — «всё»: и ведущие, и участники). Пишется той же транзакцией, что
+  само изменение: откатилось изменение — нет и строки. Кто (actor_id), с кем
+  (user_id, target_id — второй человек пары), что было и что стало (details).
+  Имена не копируются — журнал читает их из users. restored — строка
+  восстановлена по данным игры, когда журнала ещё не было: время и автор
+  последнего изменения известны, прежние значения — нет. Без внешних ключей —
+  история не должна пропадать вместе с отделом или учёткой.
 """
 
 _NOW = "(CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')"
@@ -150,10 +170,41 @@ _STATEMENTS = [
     )
     """ % _NOW,
 
+    """
+    CREATE TABLE IF NOT EXISTS secret_santa_exclusions (
+        season         SMALLINT NOT NULL,
+        user_id        INTEGER NOT NULL,
+        department_id  INTEGER,
+        excluded_by    INTEGER,
+        excluded_at    TIMESTAMP NOT NULL DEFAULT %s,
+        PRIMARY KEY (season, user_id)
+    )
+    """ % _NOW,
+
+    """
+    CREATE TABLE IF NOT EXISTS secret_santa_log (
+        id             BIGSERIAL PRIMARY KEY,
+        season         SMALLINT NOT NULL,
+        department_id  INTEGER,
+        at             TIMESTAMP NOT NULL DEFAULT %s,
+        actor_id       INTEGER,
+        action         TEXT NOT NULL,
+        user_id        INTEGER,
+        target_id      INTEGER,
+        details        JSONB,
+        restored       BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """ % _NOW,
+
     "CREATE INDEX IF NOT EXISTS idx_secret_santa_pairs_department "
     "ON secret_santa_pairs(season, department_id)",
     "CREATE INDEX IF NOT EXISTS idx_secret_santa_pairs_receiver "
     "ON secret_santa_pairs(season, receiver_id)",
+    # Журнал читают страницами от новых к старым — всего сезона или одного отдела.
+    "CREATE INDEX IF NOT EXISTS idx_secret_santa_log_season "
+    "ON secret_santa_log(season, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_secret_santa_log_department "
+    "ON secret_santa_log(season, department_id, id DESC)",
 
     # Колокол: строка «пора выбрать подопечного» — состояние, а не запись
     # (service.bell_item). Чтобы она гасла сразу, как человек вытянул имя, а не
@@ -175,6 +226,14 @@ _STATEMENTS = [
                 targets := ARRAY[OLD.giver_id];
             ELSE
                 targets := ARRAY[NEW.giver_id];
+            END IF;
+        ELSIF TG_TABLE_NAME = 'secret_santa_exclusions' THEN
+            -- Убрали из игры или вернули: строка «пора выбрать подопечного» у него
+            -- гаснет или возвращается сразу.
+            IF TG_OP = 'DELETE' THEN
+                targets := ARRAY[OLD.user_id];
+            ELSE
+                targets := ARRAY[NEW.user_id];
             END IF;
         ELSIF TG_TABLE_NAME = 'secret_santa_schedules' THEN
             -- Состав игры отдела с запасом (точный — queries.roster_sql): глава,
@@ -229,6 +288,70 @@ _STATEMENTS = [
                 AFTER INSERT OR UPDATE OF wish_deadline, draw_from, draw_time, gift_day, gift_time
                 ON secret_santa_schedules
                 FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
+        END IF;
+        IF NOT EXISTS (SELECT 1 FROM pg_trigger
+                        WHERE tgname = 'trg_secret_santa_bell_exclusions'
+                          AND tgrelid = 'secret_santa_exclusions'::regclass) THEN
+            CREATE TRIGGER trg_secret_santa_bell_exclusions
+                AFTER INSERT OR DELETE ON secret_santa_exclusions
+                FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
+        END IF;
+    END
+    $$
+    """,
+
+    # Журнал появился 08.12.2026, а игра шла с 24.11: пустой журнал при старте
+    # заполняется тем, что уже известно по данным игры (restored) — кто и когда
+    # включил отдел, поставил сроки, вступил, вытянул имя, поменял пожелание, задал
+    # пару, открыл вступление после срока и отметил подарок. Прежних значений нет:
+    # у строк игры хранится только последнее изменение. Старты идут по одному
+    # (общий замок схемы), а журнал с первой записью уже не пуст — второй раз не
+    # заполняется.
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM secret_santa_log) THEN
+            INSERT INTO secret_santa_log
+                   (season, department_id, at, actor_id, action, user_id, target_id, details, restored)
+            SELECT season, department_id, at, actor_id, action, user_id, target_id, details, TRUE
+              FROM (
+                SELECT season, department_id, enabled_at AS at, enabled_by AS actor_id,
+                       'department_on' AS action, NULL::integer AS user_id, NULL::integer AS target_id,
+                       NULL::jsonb AS details, 1 AS step
+                  FROM secret_santa_departments
+                UNION ALL
+                SELECT season, department_id, set_at, set_by, 'schedule', NULL, NULL,
+                       jsonb_build_object('after', jsonb_build_object(
+                           'wish_deadline', wish_deadline, 'draw_from', draw_from, 'gift_day', gift_day,
+                           'gift_limit', gift_limit)), 2
+                  FROM secret_santa_schedules
+                UNION ALL
+                SELECT season, department_id, set_at, set_by, 'preset_set', giver_id, receiver_id, NULL, 3
+                  FROM secret_santa_presets
+                UNION ALL
+                SELECT season, department_id, opened_at, opened_by, 'late_open', user_id, NULL, NULL, 4
+                  FROM secret_santa_late_joins
+                UNION ALL
+                SELECT a.season, a.department_id, GREATEST(a.accepted_at, w.created_at), a.user_id, 'join',
+                       a.user_id, NULL, NULL, 5
+                  FROM secret_santa_agreements a
+                  JOIN secret_santa_wishes w ON w.season = a.season AND w.user_id = a.user_id
+                UNION ALL
+                SELECT w.season, a.department_id, w.updated_at, w.updated_by, 'wish_edit', w.user_id, NULL,
+                       jsonb_build_object('after', w.wish), 6
+                  FROM secret_santa_wishes w
+                  LEFT JOIN secret_santa_agreements a ON a.season = w.season AND a.user_id = w.user_id
+                 WHERE w.updated_by IS NOT NULL
+                UNION ALL
+                SELECT season, department_id, drawn_at, giver_id, 'draw', giver_id, receiver_id, NULL, 7
+                  FROM secret_santa_pairs
+                UNION ALL
+                SELECT season, department_id, gift_marked_at, gift_marked_by, 'gift_mark', giver_id, receiver_id,
+                       NULL, 8
+                  FROM secret_santa_pairs
+                 WHERE gift_marked_at IS NOT NULL
+              ) known
+             ORDER BY at, step, user_id;
         END IF;
     END
     $$
@@ -322,6 +445,6 @@ def schema_is_ready(cursor):
     так что есть она — есть и остальные. Имя без схемы — по search_path: в
     бою это public, а тест на настоящем Postgres живёт в своей схеме.
     """
-    cursor.execute("SELECT to_regclass('secret_santa_late_joins') IS NOT NULL")
+    cursor.execute("SELECT to_regclass('secret_santa_log') IS NOT NULL")
     row = cursor.fetchone()
     return bool(row and row[0])

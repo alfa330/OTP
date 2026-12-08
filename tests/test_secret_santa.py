@@ -519,6 +519,8 @@ class FakeStore:
         self.late = {}             # (season, user) -> вступление после срока: отдел и кто открыл
         self.wish_edits = {}       # (season, user) -> кто поменял пожелание (updated_by)
         self.gift_marks = {}       # (season, giver) -> кто отметил «Принёс подарок» (живёт на паре)
+        self.excluded = {}         # (season, user) -> убран из игры: отдел и кто убрал (08.12.2026)
+        self.log = []              # журнал изменений: строки, как их пишет queries.log_event
         self.locks = []
 
     def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
@@ -537,6 +539,18 @@ class FakeStore:
 
     def _joined(self, season, user_id):
         return (season, user_id) in self.wishes and (season, user_id) in self.agreements
+
+    def _plays_in(self, season, user_id, department_id=None):
+        """Как roster_sql: работает, в отделе (фейк — по карточке) и не убран из игры сезона."""
+        user = self.users.get(user_id)
+        if not user or not rules.is_playing_status(user['status']) or (season, user_id) in self.excluded:
+            return False
+        return department_id is None or user['department_id'] == department_id
+
+    def actions(self, action=None):
+        """Журнал для проверок: [(действие, кто, с кем, второй человек, подробности)]."""
+        return [(row['action'], row['actor_id'], row['user_id'], row['target_id'], row['details'])
+                for row in self.log if action is None or row['action'] == action]
 
     # contract
     def get_schedule(self, cursor, season, department_id):
@@ -602,14 +616,14 @@ class FakeStore:
         if not user:
             return None
         return {'id': receiver_id, 'name': user['name'], 'status': user['status'],
-                'department_id': user['department_id'], 'avatar_bucket': None, 'avatar_blob_path': None,
+                'department_id': None if (season, receiver_id) in self.excluded else user['department_id'],
+                'avatar_bucket': None, 'avatar_blob_path': None,
                 'wish': self.wishes.get((season, receiver_id)), 'wish_created_at': None}
 
     def load_members(self, cursor, season, department_id):
         return {uid: {'id': uid, 'name': u['name'], 'key': rules.person_key(u['name']),
                       'avatar_bucket': None, 'avatar_blob_path': None, 'joined': self._joined(season, uid)}
-                for uid, u in sorted(self.users.items())
-                if u['department_id'] == department_id and rules.is_playing_status(u['status'])}
+                for uid, u in sorted(self.users.items()) if self._plays_in(season, uid, department_id)}
 
     def load_pairs(self, cursor, season, department_id):
         return [(g, r) for s, d, g, r in self.pairs if s == season and d == department_id]
@@ -623,28 +637,32 @@ class FakeStore:
         self.gift_marks = {key: by for key, by in self.gift_marks.items() if key in alive}
 
     def delete_pairs_of_givers(self, cursor, season, department_id, giver_ids):
+        """Как DELETE … RETURNING: стёртые пары [(дарит, получает)]."""
         ids = set(giver_ids)
-        before = len(self.pairs)
+        gone = sorted((p[2], p[3]) for p in self.pairs if p[0] == season and p[1] == department_id and p[2] in ids)
         self.pairs = [p for p in self.pairs if not (p[0] == season and p[1] == department_id and p[2] in ids)]
         self._drop_marks_of_gone_pairs()
-        return before - len(self.pairs)
+        return gone
 
     def delete_foreign_pair(self, cursor, season, giver_id, department_id):
-        before = len(self.pairs)
+        """Как DELETE … RETURNING: [(прежний отдел, подопечный)]."""
+        gone = [(p[1], p[3]) for p in self.pairs if p[0] == season and p[2] == giver_id and p[1] != department_id]
         self.pairs = [p for p in self.pairs if not (p[0] == season and p[2] == giver_id and p[1] != department_id)]
         self._drop_marks_of_gone_pairs()
-        return before - len(self.pairs)
+        return gone
 
     def mark_gift(self, cursor, season, department_id, giver_id, brought, actor_id):
         """Как UPDATE пары в SQL: только у пары дарящего в этом отделе; повторная
         отметка не меняет того, кто отметил."""
-        if not any(s == season and d == department_id and g == giver_id for s, d, g, _r in self.pairs):
+        pair = next((p for p in self.pairs if p[0] == season and p[1] == department_id and p[2] == giver_id), None)
+        if pair is None:
             return False
+        before = (season, giver_id) in self.gift_marks
         if brought:
             self.gift_marks.setdefault((season, giver_id), actor_id)
         else:
             self.gift_marks.pop((season, giver_id), None)
-        return self._gift_view(season, giver_id)
+        return {'gift': self._gift_view(season, giver_id), 'changed': before != brought, 'receiver_id': pair[3]}
 
     def _gift_view(self, season, giver_id):
         by = self.gift_marks.get((season, giver_id))
@@ -671,11 +689,13 @@ class FakeStore:
         return (season, department_id) in self.enabled
 
     def set_department_enabled(self, cursor, season, department_id, enabled, actor_id):
+        """Как INSERT … DO NOTHING / DELETE: 1 — поменялось, 0 — так уже было."""
+        before = (season, department_id) in self.enabled
         if enabled:
             self.enabled.add((season, department_id))
         else:
             self.enabled.discard((season, department_id))
-        return 1
+        return int(before != bool(enabled))
 
     def settings_overview(self, cursor, season, only_ids=None):
         rows = []
@@ -698,18 +718,14 @@ class FakeStore:
         """Как _PEOPLE_SQL: работающие сотрудники отдела; пары и пожелания — только с details."""
         people = []
         for uid, u in sorted(self.users.items(), key=lambda item: (item[1]['name'], item[0])):
-            if u['department_id'] != department_id or not rules.is_playing_status(u['status']):
+            if not self._plays_in(season, uid, department_id):
                 continue
             own = next((r for s, d, g, r in self.pairs if s == season and d == department_id and g == uid), None)
             pair = 'none'
             if own is not None:
-                receiver = self.users.get(own, {})
-                in_game = receiver.get('department_id') == department_id and rules.is_playing_status(receiver.get('status'))
-                pair = 'active' if in_game else 'gone'
+                pair = 'active' if self._plays_in(season, own, department_id) else 'gone'
             has_santa = any(
-                s == season and d == department_id and r == uid
-                and self.users.get(g, {}).get('department_id') == department_id
-                and rules.is_playing_status(self.users.get(g, {}).get('status'))
+                s == season and d == department_id and r == uid and self._plays_in(season, g, department_id)
                 for s, d, g, r in self.pairs)
             person = {'id': uid, 'name': u['name'], 'status': u['status'],
                       'joined': self._joined(season, uid), 'joined_at': None,
@@ -733,7 +749,7 @@ class FakeStore:
     def member_agreement(self, cursor, season, department_id, user_id):
         user = self.users.get(user_id)
         signature = self.agreements.get((season, user_id))
-        if not user or user['department_id'] != department_id or not signature:
+        if not self._plays_in(season, user_id, department_id) or not signature:
             return None
         return {'name': user['name'], 'accepted_at': '2026-12-02T10:00:00', 'signature': json.loads(signature),
                 'wish': self.wishes.get((season, user_id))}
@@ -744,12 +760,14 @@ class FakeStore:
             return None
         dept = user['department_id']
         headed = [d for d, dep in sorted(self.departments.items()) if dep['head'] == user_id and dep['active']]
+        # Убранный из игры (08.12.2026) — ни в чьём составе, как в roster_sql.
+        in_roster = dept is not None and (season, user_id) not in self.excluded
         return {'user_id': user_id, 'name': user['name'], 'role': user.get('role', 'operator'),
                 'status': user['status'], 'department_id': dept,
                 'department_name': self.departments.get(dept, {}).get('name'),
-                'department_enabled': dept is not None and (season, dept) in self.enabled,
+                'department_enabled': in_roster and (season, dept) in self.enabled,
                 # department_id фейка — уже отдел состава игры (roster_sql в SQL).
-                'in_roster': dept is not None,
+                'in_roster': in_roster,
                 'headed_department_ids': headed,
                 'headed_enabled_ids': [d for d in headed if (season, d) in self.enabled],
                 'preset_department_ids': [d for d, dep in sorted(self.departments.items())
@@ -793,7 +811,7 @@ class FakeStore:
 
     def draw_reminder_state(self, cursor, season, user_id):
         user = self.users.get(user_id)
-        if not user or not rules.is_playing_status(user['status']) or not self._joined(season, user_id):
+        if not self._plays_in(season, user_id) or not self._joined(season, user_id):
             return None
         dept = user['department_id']
         row = self.schedules.get((season, dept))
@@ -819,9 +837,68 @@ class FakeStore:
     def draw_announcement_recipients(self, cursor, season, department_ids):
         return [{'user_id': uid, 'department_id': u['department_id'], 'telegram_id': u['telegram_id']}
                 for uid, u in sorted(self.users.items())
-                if u['department_id'] in department_ids and rules.is_playing_status(u['status'])
+                if u['department_id'] in department_ids and self._plays_in(season, uid)
                 and u['telegram_id'] is not None and self._joined(season, uid)
                 and not any(s == season and g == uid for s, _d, g, _r in self.pairs)]
+
+    def exclude_user(self, cursor, season, user_id, department_id, actor_id):
+        if (season, user_id) in self.excluded:
+            return False
+        self.excluded[(season, user_id)] = {'department_id': department_id, 'by': actor_id}
+        return True
+
+    def restore_user(self, cursor, season, user_id):
+        return self.excluded.pop((season, user_id), None) is not None
+
+    def removed_from_department(self, cursor, season, user_id, department_id):
+        user = self.users.get(user_id)
+        return ((season, user_id) in self.excluded and bool(user) and rules.is_playing_status(user['status'])
+                and user['department_id'] == department_id)
+
+    def removed_people(self, cursor, season, department_id):
+        return [{'id': uid, 'name': u['name'], 'status': u['status'],
+                 'removed': {'at': '2026-12-08T14:30:00',
+                             'by_name': self.users.get(self.excluded[(season, uid)]['by'], {}).get('name', '')}}
+                for uid, u in sorted(self.users.items(), key=lambda item: (item[1]['name'], item[0]))
+                if self.removed_from_department(None, season, uid, department_id)]
+
+    def log_event(self, cursor, season, department_id, action, *, actor_id=None, user_id=None, target_id=None,
+                  details=None):
+        # Как в SQL: details — JSON (даты строками), пустые — NULL.
+        stored = json.loads(json.dumps(details, default=str)) if details else None
+        self.log.append({'id': len(self.log) + 1, 'season': season, 'department_id': department_id,
+                         'actor_id': actor_id, 'action': action, 'user_id': user_id, 'target_id': target_id,
+                         'details': stored, 'at': '2026-12-08T14:30:%02d' % (len(self.log) % 60),
+                         'restored': False})
+
+    def read_log(self, cursor, season, *, department_ids=None, preset_department_ids=(), department_id=None,
+                 kind=None, before=None, limit=100):
+        rows = []
+        for row in reversed(self.log):
+            if row['season'] != season:
+                continue
+            if department_ids is not None and row['department_id'] not in department_ids:
+                continue
+            if row['action'] in queries.LOG_PRESET_ACTIONS and row['department_id'] not in preset_department_ids:
+                continue
+            if department_id is not None and row['department_id'] != department_id:
+                continue
+            player = row['action'] in queries.LOG_PLAYER_ACTIONS
+            if (kind == 'players' and not player) or (kind == 'leaders' and player):
+                continue
+            if before is not None and row['id'] >= before:
+                continue
+            rows.append(dict(row, details=copy.deepcopy(row['details']) or {}))
+        return [{key: row[key] for key in ('id', 'at', 'department_id', 'actor_id', 'action', 'user_id',
+                                           'target_id', 'details', 'restored')} for row in rows[:limit]], \
+            len(rows) > limit
+
+    def log_overview(self, cursor, season, *, department_ids=None, preset_department_ids=()):
+        seen = {row['department_id'] for row in self.log
+                if row['season'] == season and (department_ids is None or row['department_id'] in department_ids)}
+        return {'departments': [{'id': d, 'name': self.departments[d]['name']} for d in sorted(seen)
+                                if d in self.departments],
+                'restored_until': None}
 
     CONTRACT = ('get_schedule', 'save_schedule', 'department_has_pairs', 'get_agreement', 'insert_agreement',
                 'get_wish', 'insert_wish', 'own_pair', 'load_receiver', 'load_members', 'load_pairs',
@@ -831,7 +908,9 @@ class FakeStore:
                 'claim_draw_announcements', 'draw_announcement_recipients',
                 'load_presets', 'save_preset', 'delete_preset', 'user_names',
                 'get_late_join', 'save_late_join', 'delete_late_join', 'late_join_ids',
-                'update_wish', 'in_department_roster', 'mark_gift')
+                'update_wish', 'in_department_roster', 'mark_gift',
+                'exclude_user', 'restore_user', 'removed_from_department', 'removed_people',
+                'log_event', 'read_log', 'log_overview')
 
     @contextmanager
     def patched(self):
@@ -841,11 +920,11 @@ class FakeStore:
 
     def snapshot(self):
         return copy.deepcopy((self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-                              self.presets, self.late, self.wish_edits, self.gift_marks))
+                              self.presets, self.late, self.wish_edits, self.gift_marks, self.excluded, self.log))
 
     def restore(self, state):
         (self.users, self.pairs, self.wishes, self.agreements, self.schedules, self.enabled,
-         self.presets, self.late, self.wish_edits, self.gift_marks) = state
+         self.presets, self.late, self.wish_edits, self.gift_marks, self.excluded, self.log) = state
 
 
 class StoreTestCase(unittest.TestCase):
@@ -2930,15 +3009,34 @@ class WiringTests(unittest.TestCase):
         schema.init_secret_santa_schema(Cursor())
         tables = [i for i, sql in enumerate(executed) if 'CREATE TABLE' in sql]
         indexes = [i for i, sql in enumerate(executed) if 'CREATE INDEX' in sql]
-        self.assertEqual(len(tables), 7)                # + вступление после срока (07.12.2026)
+        self.assertEqual(len(tables), 9)                # + убранные из игры и журнал (08.12.2026)
         self.assertLess(max(tables), min(indexes))
         # Каждый старт повторяет DDL — всё идемпотентно.
         self.assertTrue(all('IF NOT EXISTS' in sql or 'CREATE OR REPLACE' in sql for sql in executed))
-        # Колокол будят свои триггеры раздела (пара — дарящего, сроки — отдел).
+        # Колокол будят свои триггеры раздела (пара — дарящего, сроки — отдел, убрали или вернули — его самого).
         ddl = '\n'.join(executed)
-        for trigger in ('trg_secret_santa_bell_pairs', 'trg_secret_santa_bell_schedules'):
+        for trigger in ('trg_secret_santa_bell_pairs', 'trg_secret_santa_bell_schedules',
+                        'trg_secret_santa_bell_exclusions'):
             self.assertIn(trigger, ddl)
         self.assertIn("pg_notify('bell_events'", ddl)
+        # Журнал: пустой при старте — заполняется по данным игры, и это — после таблиц и колонок,
+        # которые добавляют миграции (отметки подарка, кто поменял пожелание).
+        backfill = next(i for i, sql in enumerate(executed) if 'INSERT INTO secret_santa_log' in sql)
+        self.assertIn('IF NOT EXISTS (SELECT 1 FROM secret_santa_log)', executed[backfill])
+        migrations = [i for i, sql in enumerate(executed) if 'ADD COLUMN IF NOT EXISTS' in sql]
+        self.assertGreater(backfill, max(tables + migrations))
+        # Готовность схемы смотрит последнюю таблицу.
+        self.assertEqual([t for t in re.findall(r'CREATE TABLE IF NOT EXISTS (\w+)', ddl)][-1], 'secret_santa_log')
+
+        class ReadyCursor:
+            def execute(self, sql, params=None):
+                executed.append(sql)
+
+            def fetchone(self):
+                return (True,)
+
+        self.assertTrue(schema.schema_is_ready(ReadyCursor()))
+        self.assertIn("to_regclass('secret_santa_log')", executed[-1])
 
     def test_draw_announcement_job_is_scheduled(self):
         bot = _read(BOT_PY)

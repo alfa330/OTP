@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlertCircle, CalendarClock, Check, ChevronDown, Download, FileSignature, Lock, LockOpen, Minus, Pencil, Pin, ShieldCheck,
-    UserPlus, X,
+    AlertCircle, CalendarClock, Check, ChevronDown, ChevronLeft, Download, FileSignature, History, Lock, LockOpen, Minus,
+    Pencil, Pin, RotateCcw, ShieldCheck, UserMinus, UserPlus, X,
 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
@@ -10,9 +10,11 @@ import { IosTimePicker } from '../ui/TimePicker';
 import { IosSegmented, IosToggle } from '../ui/ios';
 import SantaAgreement from './SantaAgreement';
 import { SantaCard } from './SantaDecor';
+import SantaLog from './SantaLog';
 import {
     GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, blobErrorText, cleanWish, counterVisible, errorText, exportFileName,
-    formatDay, formatMoney, formatWhen, giftCounts, giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
+    formatDay, formatMoney, formatWhen, giftCounts, giftLimitProblem, groupDigits, parseMoney, removalNotes, wishLength,
+    wishProblem,
 } from './santaModel';
 
 /*
@@ -69,6 +71,17 @@ import {
  * вступили они или нет («чтобы в выгрузке были все вне зависимости участвует он или нет»).
  * Блок gifts и флаг export шлёт только сервер, который это умеет. Галочка
  * ставится сразу, а сохраняется следом; ответ сервера — только эта строка.
+ *
+ * Убрать из игры этого года — владелец портала и Руслан (владелец 08.12.2026: «чтобы
+ * я и Руслан могли удалять некоторых сотрудников, чтобы в будущем они не участвовали
+ * в жеребьёвке»): у имени — кнопка (проявляется по наведению), подтверждение — под
+ * строкой, с тем, что случится с уже вытянутыми парами. Убранные — во вкладке
+ * «Убраны» (её видят все, кому открыт учёт), там же «Вернуть». Кнопки рисует флаг
+ * exclude, список — removed: их шлёт только сервер, который это умеет.
+ *
+ * Журнал изменений (08.12.2026: «журнал изменений, что я и Руслан, так же Ару могли
+ * всё видеть») — кнопка «Журнал» над отделами, журнал — на их месте (SantaLog).
+ * Кнопку рисует флаг log ответа настроек.
  */
 
 function Counts({ department }) {
@@ -379,6 +392,76 @@ function GiftCell({ person, canMark, onToggle }) {
     );
 }
 
+/* «Убрать из игры?» — под строкой сотрудника во всю ширину учёта, как правка
+   пожелания: что будет с уже вытянутыми парами (removalNotes). Фокус — на «Отмене»:
+   случайный Enter никого не убирает; Esc — отмена. */
+function RemoveRow({ person, busy, error, onConfirm, onCancel }) {
+    const boxRef = useRef(null);
+    const cancelRef = useRef(null);
+    useEffect(() => {
+        // Как у правки пожелания: учёт на телефоне прокручен вбок — вернуть к началу строки.
+        const box = boxRef.current?.closest('.santa-people');
+        if (box && box.scrollLeft) box.scrollLeft = 0;
+        boxRef.current?.scrollIntoView?.({ block: 'nearest' });
+        cancelRef.current?.focus({ preventScroll: true });
+    }, []);
+    const notes = removalNotes(person);
+    return (
+        <div ref={boxRef} className="santa-remove-confirm" role="alertdialog" aria-label={`Убрать из игры: ${person.name}`}
+             onKeyDown={(event) => {
+                 if (event.key === 'Escape' && !busy) {
+                     event.preventDefault();
+                     event.stopPropagation();
+                     onCancel();
+                 }
+             }}>
+            <p className="santa-remove-title">
+                <UserMinus size={15} strokeWidth={2.4} aria-hidden="true" />
+                <span>Убрать из игры этого года: {person.name}?</span>
+            </p>
+            <ul className="santa-remove-notes">
+                <li>Не будет ни тянуть имя, ни выпадать коллегам. Вернуть можно во вкладке «Убраны».</li>
+                {notes.map((note) => <li key={note}>{note}</li>)}
+            </ul>
+            <div className="santa-wish-edit-foot">
+                <span className="min-w-0">{error && <span className="santa-field-error" role="alert">{error}</span>}</span>
+                <span className="flex items-center gap-2">
+                    <button ref={cancelRef} type="button" className="santa-btn-secondary santa-btn-sm" onClick={onCancel} disabled={busy}>
+                        Отмена
+                    </button>
+                    <button type="button" className="santa-btn santa-btn-sm" onClick={() => onConfirm(person)} disabled={busy}>
+                        {busy ? 'Убираем…' : 'Убрать из игры'}
+                    </button>
+                </span>
+            </div>
+        </div>
+    );
+}
+
+/* Строка вкладки «Убраны»: кто и когда убрал; владельцу портала и Руслану — «Вернуть». */
+function RemovedRow({ person, canRestore, busy, error, onRestore }) {
+    const note = STATUS_NOTE[person.status];
+    return (
+        <li className="santa-person">
+            <span className="min-w-0">
+                <span className="santa-person-name">{person.name}</span>
+                {note && <span className="santa-person-note">{note}</span>}
+            </span>
+            <span className="santa-removed-when">{byWhen('Убрал(а)', person.removed, 'ведущий игры')}</span>
+            <span className="santa-late-cell santa-removed-action">
+                {canRestore && (
+                    <button type="button" className="santa-late-open" onClick={() => onRestore(person)} disabled={busy}
+                            aria-label={`${person.name}: вернуть в игру`} title="Вернуть в игру этого года">
+                        <RotateCcw size={13} strokeWidth={2.3} aria-hidden="true" />
+                        {busy ? 'Возвращаем…' : 'Вернуть'}
+                    </button>
+                )}
+                {error && <span className="santa-field-error" role="alert">{error}</span>}
+            </span>
+        </li>
+    );
+}
+
 /* Файл с сервера — браузеру временной ссылкой на blob, как в остальных выгрузках
    портала: ссылкой на сервер его не скачать — портал авторизуется заголовком. */
 function saveBlob(blob, name) {
@@ -392,7 +475,7 @@ function saveBlob(blob, name) {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function DepartmentPeople({ api, departmentId, version, toast }) {
+function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [filter, setFilter] = useState('all');
@@ -407,6 +490,11 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
     const [wishError, setWishError] = useState('');
     const giftSaving = useRef(new Set());                    // id строк, чья отметка «Принёс подарок» сохраняется
     const [exporting, setExporting] = useState(false);
+    const [removing, setRemoving] = useState(null);           // id строки, где спрашиваем «убрать из игры?»
+    const [removeBusy, setRemoveBusy] = useState(false);
+    const [removeError, setRemoveError] = useState('');
+    const [restoreBusy, setRestoreBusy] = useState(null);     // id строки «Убраны», которую возвращают
+    const [restoreErrors, setRestoreErrors] = useState({});
 
     useEffect(() => {
         let alive = true;
@@ -416,6 +504,60 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
             .catch((requestError) => { if (alive) setError(errorText(requestError, 'Список не загрузился — попробуйте ещё раз')); });
         return () => { alive = false; };
     }, [api, departmentId, version]);
+
+    // Вернули последнего убранного — вкладки «Убраны» больше нет: обратно ко всем.
+    const removedCount = data?.removed?.length || 0;
+    useEffect(() => {
+        if (filter === 'removed' && !removedCount) setFilter('all');
+    }, [filter, removedCount]);
+
+    const askRemove = (person) => {
+        if (removeBusy) return;
+        setRemoveError('');
+        setWishEditing(null);
+        setRemoving((current) => (current === person.id ? null : person.id));
+    };
+
+    const closeRemove = () => {
+        setRemoving(null);
+        setRemoveError('');
+    };
+
+    // Убрать из игры этого года; ответ — учёт заново (строка уходит во вкладку «Убраны»).
+    const removePerson = async (person) => {
+        if (removeBusy) return;
+        setRemoveBusy(true);
+        setRemoveError('');
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/people/${person.id}/excluded`,
+                { excluded: true });
+            setData(payload);
+            setRemoving(null);
+            onRosterChanged?.();
+            toast?.(`${person.name}: убран(а) из игры`, 'success');
+        } catch (requestError) {
+            setRemoveError(errorText(requestError, 'Не получилось — попробуйте ещё раз'));
+        } finally {
+            setRemoveBusy(false);
+        }
+    };
+
+    const restorePerson = async (person) => {
+        if (restoreBusy !== null) return;
+        setRestoreBusy(person.id);
+        setRestoreErrors((prev) => ({ ...prev, [person.id]: '' }));
+        try {
+            const { data: payload } = await api.put(`/settings/departments/${departmentId}/people/${person.id}/excluded`,
+                { excluded: false });
+            setData(payload);
+            onRosterChanged?.();
+            toast?.(`${person.name}: снова в игре`, 'success');
+        } catch (requestError) {
+            setRestoreErrors((prev) => ({ ...prev, [person.id]: errorText(requestError, 'Не получилось — попробуйте ещё раз') }));
+        } finally {
+            setRestoreBusy(null);
+        }
+    };
 
     // Выбор в строке сохраняется сразу; ответ — учёт заново (у соседних строк
     // могли измениться «занято» и пояснения).
@@ -453,6 +595,7 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
     const editWish = (person) => {
         if (wishBusy) return;
         setWishError('');
+        setRemoving(null);
         setWishEditing((current) => (current === person.id ? null : person.id));
     };
 
@@ -542,7 +685,12 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
     const canMarkGift = Boolean(gifts?.can_mark);
     const exportable = details && data.export === true;
     const giftTotals = gifts ? giftCounts(data.people) : null;
-    const people = data.people.filter(FILTERS[filter]);
+    // Убрать из игры и вернуть — флаг шлёт сервер только владельцу портала и Руслану;
+    // кого убрали (removed), видят все, кому открыт учёт.
+    const canExclude = details && data.exclude === true;
+    const removed = data.removed || [];
+    const showRemoved = filter === 'removed' && removed.length > 0;
+    const people = showRemoved ? [] : data.people.filter(FILTERS[filter] || FILTERS.all);
     const count = (key) => data.people.filter(FILTERS[key]).length;
     const options = [
         { value: 'all', label: 'Все', count: count('all') },
@@ -550,8 +698,9 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
         { value: 'not_drawn', label: 'Не вытянули', count: count('not_drawn') },
     ];
     if (details) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
+    if (removed.length) options.push({ value: 'removed', label: 'Убраны', count: removed.length });
     return (
-        <div className={`santa-people ${details ? 'is-full' : ''} ${presets ? 'has-presets' : ''} ${gifts ? 'has-gifts' : ''}`}>
+        <div className={`santa-people ${details ? 'is-full' : ''} ${showRemoved ? 'is-removed' : `${presets ? 'has-presets' : ''} ${gifts ? 'has-gifts' : ''}`}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать" options={options} />
                 <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
@@ -575,7 +724,13 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
                 </p>
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
-            {details ? (
+            {showRemoved ? (
+                <div className="santa-people-head" aria-hidden="true">
+                    <span>Сотрудник</span>
+                    <span>Кто убрал</span>
+                    <span />
+                </div>
+            ) : details ? (
                 <div className="santa-people-head" aria-hidden={presets || late?.can_open || wishEdit || gifts ? undefined : 'true'}>
                     <span>Сотрудник</span>
                     <span>
@@ -607,12 +762,25 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
                 </div>
             )}
             <ul className="santa-people-list">
+                {showRemoved && removed.map((person) => (
+                    <RemovedRow key={person.id} person={person} canRestore={canExclude} busy={restoreBusy === person.id}
+                                error={restoreErrors[person.id] || ''} onRestore={restorePerson} />
+                ))}
                 {people.map((person) => {
                     const note = STATUS_NOTE[person.status];
                     const name = (
-                        <span className="min-w-0">
-                            <span className="santa-person-name">{person.name}</span>
-                            {note && <span className="santa-person-note">{note}</span>}
+                        <span className="santa-person-namecell">
+                            <span className="min-w-0">
+                                <span className="santa-person-name">{person.name}</span>
+                                {note && <span className="santa-person-note">{note}</span>}
+                            </span>
+                            {canExclude && (
+                                <button type="button" className={`santa-remove-btn ${removing === person.id ? 'is-open' : ''}`}
+                                        onClick={() => askRemove(person)} title="Убрать из игры"
+                                        aria-expanded={removing === person.id} aria-label={`${person.name}: убрать из игры`}>
+                                    <UserMinus size={13} strokeWidth={2.3} aria-hidden="true" />
+                                </button>
+                            )}
                         </span>
                     );
                     if (details) {
@@ -652,6 +820,10 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
                                     <WishEditRow person={person} busy={wishBusy} error={wishError}
                                                  onSave={saveWish} onCancel={closeWish} />
                                 )}
+                                {canExclude && removing === person.id && (
+                                    <RemoveRow person={person} busy={removeBusy} error={removeError}
+                                               onConfirm={removePerson} onCancel={closeRemove} />
+                                )}
                             </li>
                         );
                     }
@@ -666,7 +838,7 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
                         </li>
                     );
                 })}
-                {!people.length && <li className="santa-people-empty">Таких сотрудников нет</li>}
+                {!people.length && !showRemoved && <li className="santa-people-empty">Таких сотрудников нет</li>}
             </ul>
             <SantaAgreement open={Boolean(signed)} mode="view"
                             giftDay={signed?.schedule?.gift_day || null}
@@ -896,6 +1068,7 @@ export default function SantaSettings({ api, toast, onChanged }) {
     const [pending, setPending] = useState(() => new Set());
     const [open, setOpen] = useState(() => new Set());
     const [version, setVersion] = useState(0);
+    const [view, setView] = useState('departments');     // 'log' — журнал изменений на месте отделов
     /* Ответы на переключения разных отделов могут прийти не по порядку: ответ на
        ранний запрос — снимок, где позднее включённый отдел ещё выключен. Экран
        берёт только ответ на последний запрос (разбор 24.11.2026). */
@@ -970,23 +1143,46 @@ export default function SantaSettings({ api, toast, onChanged }) {
 
     const manage = Boolean(data.can_manage);
     const playing = data.departments.filter((d) => d.enabled);
+    const title = manage ? 'Отделы в игре' : (data.departments.length > 1 ? 'Ваши отделы' : 'Ваш отдел');
+    if (view === 'log' && data.log === true) {
+        return (
+            <div className="santa-settings-wrap mx-auto w-full space-y-6 santa-rise">
+                <div className="flex items-end justify-between gap-3 px-1">
+                    <button type="button" className="santa-back" onClick={() => setView('departments')}>
+                        <ChevronLeft size={17} strokeWidth={2.4} aria-hidden="true" />
+                        {title}
+                    </button>
+                </div>
+                <SantaLog api={api} toast={toast} />
+            </div>
+        );
+    }
     return (
         <div className="santa-settings-wrap mx-auto w-full space-y-6 santa-rise">
             <div className="flex items-end justify-between gap-3 px-1">
                 <div className="santa-on-dark text-[14px] font-semibold">
                     <span className="whitespace-nowrap">
-                        {manage ? 'Отделы в игре' : (data.departments.length > 1 ? 'Ваши отделы' : 'Ваш отдел')}
+                        {title}
                         <InfoHint side="left" className="ml-1.5 align-middle"
                                   text={manage
                                       ? 'Включённый отдел играет целиком: каждый работающий сотрудник видит раздел и может вступить в игру своего отдела. В СЗоВ играет состав: руководитель, супервайзеры, их операторы и стажёры. Сроки и сумму подарка выставляет глава отдела (или вы). Нажмите на отдел — сроки и учёт: кто вступил, кто кого вытянул и пожелания. Пары видят руководитель группы и супер-админы, участникам они не показываются.'
                                       : 'Здесь игра вашей группы: выставьте сроки и сумму подарка, следите, кто вступил, кто кого вытянул и какие пожелания. Участникам пары не показываются.'} />
                     </span>
                 </div>
-                {manage && (
-                    <div className="santa-on-dark-muted text-[13px]">
-                        {playing.length ? `Играют: ${playing.length}` : 'Пока ни одного'}
-                    </div>
-                )}
+                <div className="flex items-center gap-3">
+                    {manage && (
+                        <div className="santa-on-dark-muted text-[13px]">
+                            {playing.length ? `Играют: ${playing.length}` : 'Пока ни одного'}
+                        </div>
+                    )}
+                    {/* Журнал изменений (08.12.2026) — владельцу портала, Руслану и Ару: флаг log шлёт сервер. */}
+                    {data.log === true && (
+                        <button type="button" className="santa-log-btn" onClick={() => setView('log')}>
+                            <History size={14} strokeWidth={2.3} aria-hidden="true" />
+                            Журнал
+                        </button>
+                    )}
+                </div>
             </div>
             <SantaCard as="div" seed={13} className="!pt-6">
                 {data.departments.map((department, index) => {
@@ -1021,7 +1217,8 @@ export default function SantaSettings({ api, toast, onChanged }) {
                                                       canTime={manage} />
                                     )}
                                     {department.enabled && (
-                                        <DepartmentPeople api={api} departmentId={department.id} version={version} toast={toast} />
+                                        <DepartmentPeople api={api} departmentId={department.id} version={version} toast={toast}
+                                                          onRosterChanged={load} />
                                     )}
                                     {!department.enabled && (
                                         <div className="santa-people-empty">Отдел не в игре — включите его, чтобы выставить сроки</div>

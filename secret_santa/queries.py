@@ -70,7 +70,7 @@ def _roster_code_sql(alias):
     return "lower(btrim(COALESCE(%s.code, ''))) = ANY(%s)" % (alias, _text_array(rules.ROSTER_DEPARTMENT_CODES))
 
 
-def roster_sql(season='%(season)s', user=None):
+def roster_sql(season='%(season)s', user=None, removed=False):
     """Кто в игре: строка (user_id, department_id, enabled) на человека со
     статусом из PLAYING_STATUSES, в действующем отделе.
 
@@ -83,6 +83,11 @@ def roster_sql(season='%(season)s', user=None):
     дарящего (PRIMARY KEY пар) досталась бы любому из них. Порядок выбора: отдел в
     игре этого сезона, затем отдел из его карточки, затем меньший id. Выключенный
     отдел считает своими только тех, кого не забрал отдел в игре.
+
+    Убранных из игры этого сезона (secret_santa_exclusions, владелец 08.12.2026) в
+    составе нет — ни в каком отделе: отсюда и всё остальное (не вступают, не тянут,
+    их имя не выпадает, учёт и рассылки их не видят). removed=True — наоборот,
+    только убранные, каждый в том отделе, где играл бы: список «Убраны» учёта.
 
     season — SQL сезона (параметр запроса), user — SQL id человека, чтобы
     собрать состав одного человека, а не всей компании. СВ оператора берётся
@@ -116,12 +121,14 @@ def roster_sql(season='%(season)s', user=None):
       JOIN departments d ON d.id = c.department_id AND d.is_active
       JOIN users u ON u.id = c.user_id AND u.status = ANY({statuses})
       LEFT JOIN secret_santa_departments s ON s.season = {season} AND s.department_id = c.department_id
+     WHERE {removed}EXISTS (SELECT 1 FROM secret_santa_exclusions x
+                             WHERE x.season = {season} AND x.user_id = c.user_id)
      ORDER BY c.user_id, (s.department_id IS NOT NULL) DESC, (c.department_id = u.department_id) DESC,
               c.department_id, c.kind
     """.format(whole=only('wu.id'), head=only('hd.head_user_id'), sv=only('sv.id'), op=only('op.id'),
                whole_code=_roster_code_sql('wd'), head_code=_roster_code_sql('hd'), sv_code=_roster_code_sql('sd'),
                season=season, sv_roles=_text_array(rules.SUPERVISOR_ROLES), team_roles=_text_array(rules.TEAM_ROLES),
-               statuses=_text_array(rules.PLAYING_STATUSES))
+               statuses=_text_array(rules.PLAYING_STATUSES), removed='' if removed else 'NOT ')
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -309,7 +316,8 @@ def lock_department(cursor, department_id):
 
 
 def delete_pairs_of_givers(cursor, season, department_id, giver_ids):
-    """Стереть пары дарящих — только в этом отделе.
+    """Стереть пары дарящих — только в этом отделе. Возвращает стёртые пары
+    [(дарит, получает)] — для журнала.
 
     Отдел обязателен: чистка идёт под замком ОДНОГО отдела, а человек, которого
     перевели, в ту же секунду может тянуть в новом отделе под другим замком.
@@ -317,20 +325,23 @@ def delete_pairs_of_givers(cursor, season, department_id, giver_ids):
     (воспроизведено на Postgres разбором 24.11.2026)."""
     ids = sorted({int(x) for x in giver_ids})
     if not ids:
-        return 0
+        return []
     cursor.execute(
-        "DELETE FROM secret_santa_pairs WHERE season = %s AND department_id = %s AND giver_id = ANY(%s)",
+        "DELETE FROM secret_santa_pairs WHERE season = %s AND department_id = %s AND giver_id = ANY(%s) "
+        "RETURNING giver_id, receiver_id",
         (int(season), int(department_id), ids))
-    return cursor.rowcount
+    return sorted((int(giver), int(receiver)) for giver, receiver in cursor.fetchall())
 
 
 def delete_foreign_pair(cursor, season, giver_id, department_id):
     """Пара человека, вытянутая в ПРЕЖНЕМ отделе (его перевели): в новом отделе
-    он тянет заново, а его прежний подопечный освобождается для коллег."""
+    он тянет заново, а его прежний подопечный освобождается для коллег.
+    Возвращает стёртое [(прежний отдел, подопечный)] — для журнала."""
     cursor.execute(
-        "DELETE FROM secret_santa_pairs WHERE season = %s AND giver_id = %s AND department_id <> %s",
+        "DELETE FROM secret_santa_pairs WHERE season = %s AND giver_id = %s AND department_id <> %s "
+        "RETURNING department_id, receiver_id",
         (int(season), int(giver_id), int(department_id)))
-    return cursor.rowcount
+    return [(int(department), int(receiver)) for department, receiver in cursor.fetchall()]
 
 
 def insert_pair(cursor, season, department_id, giver_id, receiver_id):
@@ -349,8 +360,9 @@ def insert_pair(cursor, season, department_id, giver_id, receiver_id):
 def mark_gift(cursor, season, department_id, giver_id, brought, actor_id):
     """Отметить у пары дарящего в отделе, что подарок принесён (brought=True), или
     снять отметку. Повторная отметка не сдвигает ни время, ни того, кто отметил.
-    Возвращает отметку после записи ({'at', 'by_name'} или None) — или False,
-    если у человека нет пары в этом отделе (ещё не тянул или тянул в другом)."""
+    Возвращает {'gift': отметка после записи ({'at', 'by_name'} или None),
+    'changed': поменялась ли она, 'receiver_id': кому подарок} — или False, если у
+    человека нет пары в этом отделе (ещё не тянул или тянул в другом)."""
     params = {'season': int(season), 'department_id': int(department_id), 'giver_id': int(giver_id),
               'actor_id': int(actor_id)}
     pair = "p.season = %(season)s AND p.department_id = %(department_id)s AND p.giver_id = %(giver_id)s"
@@ -360,14 +372,16 @@ def mark_gift(cursor, season, department_id, giver_id, brought, actor_id):
             "gift_marked_by = %(actor_id)s WHERE " + pair + " AND p.gift_marked_at IS NULL", params)
     else:
         cursor.execute(
-            "UPDATE secret_santa_pairs p SET gift_marked_at = NULL, gift_marked_by = NULL WHERE " + pair, params)
+            "UPDATE secret_santa_pairs p SET gift_marked_at = NULL, gift_marked_by = NULL WHERE " + pair
+            + " AND p.gift_marked_at IS NOT NULL", params)
+    changed = cursor.rowcount == 1
     cursor.execute(
-        "SELECT p.gift_marked_at, u.name FROM secret_santa_pairs p "
+        "SELECT p.gift_marked_at, u.name, p.receiver_id FROM secret_santa_pairs p "
         "LEFT JOIN users u ON u.id = p.gift_marked_by WHERE " + pair, params)
     row = cursor.fetchone()
     if not row:
         return False
-    return _gift_view(row[0], row[1])
+    return {'gift': _gift_view(row[0], row[1]), 'changed': changed, 'receiver_id': int(row[2])}
 
 
 def _gift_view(marked_at, marker_name):
@@ -459,12 +473,165 @@ def late_join_ids(cursor, season, department_id):
 
 
 def user_names(cursor, user_ids):
-    """{id: ФИО} — для заданных пар с человеком, которого уже нет в учёте отдела."""
+    """{id: ФИО} — для заданных пар с человеком, которого уже нет в учёте отдела,
+    и для журнала."""
     ids = sorted({int(x) for x in user_ids})
     if not ids:
         return {}
     cursor.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (ids,))
     return {int(uid): name or '' for uid, name in cursor.fetchall()}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Убраны из игры (владелец 08.12.2026: «чтобы я и Руслан могли удалять некоторых
+# сотрудников, чтобы в будущем они не участвовали в жеребьёвке»)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def exclude_user(cursor, season, user_id, department_id, actor_id):
+    """Убрать человека из игры сезона. True — убран сейчас, False — уже был убран."""
+    cursor.execute(
+        "INSERT INTO secret_santa_exclusions (season, user_id, department_id, excluded_by) "
+        "VALUES (%s, %s, %s, %s) ON CONFLICT (season, user_id) DO NOTHING",
+        (int(season), int(user_id), int(department_id), actor_id))
+    return cursor.rowcount == 1
+
+
+def restore_user(cursor, season, user_id):
+    """Вернуть убранного в игру сезона. True — вернули, False — он не был убран."""
+    cursor.execute("DELETE FROM secret_santa_exclusions WHERE season = %s AND user_id = %s",
+                   (int(season), int(user_id)))
+    return cursor.rowcount == 1
+
+
+def removed_from_department(cursor, season, user_id, department_id):
+    """Убран ли человек из игры именно этого отдела — там ли он играл бы
+    (roster_sql убранных), а не просто есть ли строка."""
+    cursor.execute(
+        "SELECT EXISTS (SELECT 1 FROM (" + roster_sql(user='%(user_id)s', removed=True) + ") r "
+        "WHERE r.department_id = %(department_id)s)",
+        {'season': int(season), 'user_id': int(user_id), 'department_id': int(department_id)})
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+_REMOVED_SQL = """
+SELECT u.id, u.name, u.status, x.excluded_at, eb.name
+  FROM (""" + roster_sql(removed=True) + """) r
+  JOIN users u ON u.id = r.user_id
+  JOIN secret_santa_exclusions x ON x.season = %(season)s AND x.user_id = r.user_id
+  LEFT JOIN users eb ON eb.id = x.excluded_by
+ WHERE r.department_id = %(department_id)s
+ ORDER BY u.name, u.id
+"""
+
+
+def removed_people(cursor, season, department_id):
+    """Убранные из игры отдела — для списка «Убраны» учёта: каждый в том отделе,
+    где играл бы, кто и когда его убрал. Уволенных и ушедших в «Б/С» здесь нет:
+    в игре их не было бы и так."""
+    cursor.execute(_REMOVED_SQL, {'season': int(season), 'department_id': int(department_id)})
+    return [{'id': int(user_id), 'name': name or '', 'status': status,
+             'removed': {'at': _iso(at), 'by_name': by_name or ''}}
+            for user_id, name, status, at, by_name in cursor.fetchall()]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Журнал изменений (владелец 08.12.2026: «журнал изменений, что я и Руслан, так
+# же Ару могли всё видеть»)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Действия участников; остальное в журнале — действия ведущих игры.
+LOG_PLAYER_ACTIONS = ('join', 'draw', 'pair_cleared')
+# Заданные пары — тайна даже от остальных супер-админов (04.12.2026): их строки
+# журнала видят только те, кто сам задаёт пары в этом отделе.
+LOG_PRESET_ACTIONS = ('preset_set', 'preset_clear')
+
+
+def _json_default(value):
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    return str(value)
+
+
+def _int_or_none(value):
+    return None if value is None else int(value)
+
+
+def log_event(cursor, season, department_id, action, *, actor_id=None, user_id=None, target_id=None, details=None):
+    """Записать событие журнала — тем же курсором, что и само изменение: откатится
+    изменение — откатится и строка."""
+    cursor.execute(
+        "INSERT INTO secret_santa_log (season, department_id, actor_id, action, user_id, target_id, details) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb)",
+        (int(season), _int_or_none(department_id), _int_or_none(actor_id), action, _int_or_none(user_id),
+         _int_or_none(target_id),
+         json.dumps(details, ensure_ascii=False, default=_json_default) if details else None))
+
+
+def _log_scope(season, department_ids, preset_department_ids):
+    where = ['l.season = %(season)s',
+             '(NOT (l.action = ANY(%(preset_actions)s)) OR l.department_id = ANY(%(preset_ok)s))']
+    params = {'season': int(season), 'preset_actions': list(LOG_PRESET_ACTIONS),
+              'preset_ok': sorted({int(x) for x in preset_department_ids or ()})}
+    if department_ids is not None:
+        where.append('l.department_id = ANY(%(departments)s)')
+        params['departments'] = sorted({int(x) for x in department_ids})
+    return where, params
+
+
+def read_log(cursor, season, *, department_ids=None, preset_department_ids=(), department_id=None, kind=None,
+             before=None, limit=100):
+    """Страница журнала от новых записей к старым: (строки, есть ли ещё).
+
+    department_ids — отделы, которые человеку открыты (None — все); department_id —
+    фильтр по одному отделу; kind — 'players' (вступил, вытянул, пара снята сама) или
+    'leaders' (всё остальное); before — id, с которого продолжить. Строки заданных
+    пар — только в отделах preset_department_ids."""
+    where, params = _log_scope(season, department_ids, preset_department_ids)
+    if department_id is not None:
+        where.append('l.department_id = %(department_id)s')
+        params['department_id'] = int(department_id)
+    if kind in ('players', 'leaders'):
+        where.append(('' if kind == 'players' else 'NOT ') + '(l.action = ANY(%(player_actions)s))')
+        params['player_actions'] = list(LOG_PLAYER_ACTIONS)
+    if before is not None:
+        where.append('l.id < %(before)s')
+        params['before'] = int(before)
+    params['limit'] = int(limit) + 1
+    cursor.execute(
+        "SELECT l.id, l.at, l.department_id, l.actor_id, l.action, l.user_id, l.target_id, l.details, l.restored "
+        "FROM secret_santa_log l WHERE " + ' AND '.join(where) + " ORDER BY l.id DESC LIMIT %(limit)s",
+        params)
+    rows = cursor.fetchall()
+    entries = []
+    for entry_id, at, department, actor, action, user, target, details, restored in rows[:int(limit)]:
+        if isinstance(details, str):
+            try:
+                details = json.loads(details)
+            except ValueError:
+                details = None
+        entries.append({
+            'id': int(entry_id), 'at': _iso(at), 'department_id': _int_or_none(department),
+            'actor_id': _int_or_none(actor), 'action': action, 'user_id': _int_or_none(user),
+            'target_id': _int_or_none(target), 'details': details if isinstance(details, dict) else {},
+            'restored': bool(restored),
+        })
+    return entries, len(rows) > int(limit)
+
+
+def log_overview(cursor, season, *, department_ids=None, preset_department_ids=()):
+    """Для шапки журнала: отделы, по которым в нём есть записи ([{id, name}]), и до
+    какого времени записи восстановлены по данным игры (None — таких нет)."""
+    where, params = _log_scope(season, department_ids, preset_department_ids)
+    scope = ' AND '.join(where)
+    cursor.execute(
+        "SELECT d.id, d.name FROM departments d WHERE d.id IN "
+        "(SELECT DISTINCT l.department_id FROM secret_santa_log l WHERE " + scope + ") ORDER BY d.name, d.id",
+        params)
+    departments = [{'id': int(department), 'name': name or ''} for department, name in cursor.fetchall()]
+    cursor.execute("SELECT max(l.at) FROM secret_santa_log l WHERE " + scope + " AND l.restored", params)
+    row = cursor.fetchone()
+    return {'departments': departments, 'restored_until': _iso(row[0]) if row and row[0] else None}
 
 
 def own_pair(cursor, season, giver_id):

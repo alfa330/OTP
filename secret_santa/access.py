@@ -39,6 +39,14 @@
                   Отметки видят все, кому открыт учёт СЗоВ целиком (руководитель
                   и супер-админы), они же выгружают его в Excel («кнопку выгрузки
                   для сзов»). Участникам отметки не показываются.
+    убирает       владелец портала и Руслан — убирают сотрудника из игры этого
+    из игры       года и возвращают его (владелец 08.12.2026: «чтобы я и Руслан
+                  могли удалять некоторых сотрудников, чтобы в будущем они не
+                  участвовали в жеребьёвке»). Кого убрали, видят все, кому открыт
+                  учёт отдела.
+    читает        владелец портала и Руслан — всех отделов, Ару — своей группы
+    журнал        (владелец 08.12.2026: «журнал изменений, что я и Руслан, так же
+                  Ару могли всё видеть»; про Ару на вопрос — «только СЗоВ»).
 
 Наборы разделов «только это» (удалённый КЦ, отделы-проекты, АХО…) раздел не
 прячут: у него свой круг, и выбранный отдел по решению владельца играет весь
@@ -180,6 +188,54 @@ def can_mark_gift(ctx, department):
     if department_id in scheduled_department_ids(ctx):
         return True
     return int(ctx.get('user_id') or 0) in GIFT_MARK_USER_IDS and can_see_pairs(ctx, department_id)
+
+
+# Убрать сотрудника из игры этого года и вернуть его — владелец портала (448) и Руслан
+# (2) (владелец 08.12.2026: «чтобы я и Руслан могли удалять некоторых сотрудников»).
+# Учётки — по id, как WISH_EDIT_USER_IDS; остальные супер-админы и главы — нет.
+EXCLUDE_USER_IDS = (448, 2)
+
+
+def can_exclude(ctx, department_id):
+    """Убрать из игры сотрудника отдела department_id или вернуть его: владелец
+    портала и Руслан — там, где им открыт учёт отдела (can_see_pairs)."""
+    if not ctx or department_id is None:
+        return False
+    return int(ctx.get('user_id') or 0) in EXCLUDE_USER_IDS and can_see_pairs(ctx, department_id)
+
+
+# Журнал изменений — владелец портала (448), Руслан (2) и Ару (1, руководитель СЗоВ)
+# (владелец 08.12.2026: «журнал изменений, что я и Руслан, так же Ару могли всё
+# видеть»). Владелец и Руслан — супер-админы, ведут игру всех отделов — и журнал у
+# них всех отделов; Ару — своей группы (на вопрос владелец ответил «только СЗоВ»).
+LOG_USER_IDS = (448, 2, 1)
+LOG_ALL_DEPARTMENTS_USER_IDS = (448, 2)
+
+
+def log_department_ids(ctx):
+    """Отделы журнала: None — все; [] — журнал закрыт; иначе — эти отделы (Ару —
+    отделы, которые она возглавляет и которые в игре: её группа)."""
+    if not ctx:
+        return []
+    user_id = int(ctx.get('user_id') or 0)
+    if user_id not in LOG_USER_IDS:
+        return []
+    if user_id in LOG_ALL_DEPARTMENTS_USER_IDS and can_manage(ctx):
+        return None
+    return scheduled_department_ids(ctx)
+
+
+def can_view_log(ctx):
+    departments = log_department_ids(ctx)
+    return departments is None or bool(departments)
+
+
+def log_preset_department_ids(ctx):
+    """Где строки заданных пар видны в журнале: только в отделах, где человек сам
+    их задаёт (can_preset) — остальным пары не показываются и там."""
+    if not ctx:
+        return []
+    return [d for d in ctx.get('preset_department_ids') or [] if can_preset(ctx, d)]
 
 
 def can_open_section(ctx):

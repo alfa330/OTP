@@ -22,7 +22,9 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
     PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала, Руслан, Ару)
     PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель СЗоВ, владелец портала, Руслан)
+    PUT  /settings/departments/<id>/people/<uid>/excluded   убрать из игры этого года или вернуть (владелец портала, Руслан)
     GET  /settings/departments/<id>/export                  учёт СЗоВ в Excel: все из учёта (руководитель, супер-админ)
+    GET  /settings/log                                      журнал изменений (владелец портала и Руслан — всех отделов, Ару — своей группы)
 
 Участник своё пожелание не правит: ручки для этого у него нет (02.12.2026:
 «само пожелание потом не меняется»). Поменять его могут только владелец портала,
@@ -215,6 +217,38 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             return jsonify(service.mark_gift(cursor, ctx, season=season, department_id=department_id,
                                              user_id=user_id, brought=brought))
+
+    # Убрать сотрудника из игры этого года или вернуть — владелец портала и Руслан (владелец 08.12.2026:
+    # «чтобы я и Руслан могли удалять некоторых сотрудников»). excluded: true — убрать, false — вернуть.
+    # Ответ — учёт отдела заново.
+    @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/excluded', methods=('PUT',),
+                 need='settings')
+    def secret_santa_set_excluded(ctx, season, today, now, department_id, user_id):
+        excluded = _payload().get('excluded')
+        if not isinstance(excluded, bool):
+            return _bad('Укажите, убрать ли сотрудника из игры', 'SANTA_EXCLUDE_INVALID', 400)
+        with db._get_cursor() as cursor:
+            service.set_excluded(cursor, ctx, season=season, today=today, department_id=department_id,
+                                 user_id=user_id, excluded=excluded, now=now)
+            return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
+                                                     today=today, now=now))
+
+    # Журнал изменений (владелец 08.12.2026): ?department_id= — один отдел, ?kind=leaders|players —
+    # действия ведущих или участников, ?before=<id> — следующая страница.
+    @santa_route('/settings/log', need='settings')
+    def secret_santa_log(ctx, season, today, now):
+        args = request.args
+        try:
+            department_id = int(args['department_id']) if args.get('department_id') else None
+            before = int(args['before']) if args.get('before') else None
+        except ValueError:
+            return _bad('Неверный фильтр журнала', 'SANTA_LOG_INVALID', 400)
+        kind = args.get('kind') or 'all'
+        if kind not in service.LOG_KINDS:
+            return _bad('Неверный фильтр журнала', 'SANTA_LOG_INVALID', 400)
+        with db._get_cursor() as cursor:
+            return jsonify(service.change_log(cursor, ctx, season=season, department_id=department_id, kind=kind,
+                                              before=before))
 
     # Учёт СЗоВ в Excel — все из учёта, вступили они или нет (владелец 07.12.2026: «кнопку выгрузки для сзов»,
     # затем «чтобы в выгрузке были все вне зависимости участвует он или нет»).

@@ -19,6 +19,7 @@ import os
 import random
 import select
 import threading
+import time
 import uuid
 from datetime import date, datetime
 
@@ -558,6 +559,7 @@ def test_presets_table_appears_on_live_base(db):
     with db._get_cursor() as cur:
         cur.execute('DROP TABLE secret_santa_presets')
         cur.execute('DROP TABLE secret_santa_late_joins')          # её тогда тоже не было (07.12.2026)
+        cur.execute('DROP TABLE secret_santa_exclusions, secret_santa_log')   # и их (08.12.2026)
         assert not schema.schema_is_ready(cur)
         schema.init_secret_santa_schema(cur)
         assert schema.schema_is_ready(cur)
@@ -606,6 +608,7 @@ def test_late_join_table_appears_on_live_base(db):
     """Живая база до 07.12.2026 — без таблицы вступления после срока."""
     with db._get_cursor() as cur:
         cur.execute('DROP TABLE secret_santa_late_joins')
+        cur.execute('DROP TABLE secret_santa_exclusions, secret_santa_log')   # их тогда тоже не было (08.12.2026)
         assert not schema.schema_is_ready(cur)
         schema.init_secret_santa_schema(cur)
         assert schema.schema_is_ready(cur)
@@ -992,3 +995,236 @@ def test_same_day_draw_order_constraint_on_live_base(db):
     with pytest.raises(psycopg2.errors.CheckViolation):                          # раньше писем — держит база
         with db._get_cursor() as cur:
             queries.save_schedule(cur, SEASON, 5, {**DAYS, 'draw_from': date(2026, 12, 9)}, 4)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Убрать из игры и журнал изменений (владелец 08.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _owner(db):
+    owner = access.EXCLUDE_USER_IDS[0]
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin') "
+                    "ON CONFLICT (id) DO NOTHING", (owner,))
+    return owner
+
+
+def _exclude(db, who, user_id, excluded=True, today=TODAY):
+    with db._get_cursor() as cur:
+        service.set_excluded(cur, _ctx(db, who), season=SEASON, today=today, department_id=5, user_id=user_id,
+                             excluded=excluded)
+
+
+def _log(db, who, **kwargs):
+    with db._get_cursor() as cur:
+        return service.change_log(cur, _ctx(db, who), season=SEASON, **kwargs)
+
+
+def test_removed_person_leaves_the_roster_on_real_sql(db):
+    """Убран из игры: его нет в составе ни одного отдела — контекст, учёт, счётчики,
+    колокол и рассылка его не видят; в списке «Убраны» — в своём отделе, с тем, кто
+    убрал; вернули — вступление на месте. Прошлый сезон этот не задевает."""
+    owner = _owner(db)
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    _exclude(db, owner, 2)
+    me = _ctx(db, 2)
+    assert (me['in_roster'], me['department_enabled']) == (False, False)
+    assert not access.can_open_section(me)
+    with db._get_cursor() as cur:
+        assert 2 not in queries.load_members(cur, SEASON, 5)
+        assert not queries.in_department_roster(cur, SEASON, 2, 5)
+        assert queries.removed_from_department(cur, SEASON, 2, 5)
+        assert not queries.removed_from_department(cur, SEASON, 2, 6)
+        assert not queries.removed_from_department(cur, SEASON, 1, 5)
+        overview = {d['id']: d for d in queries.settings_overview(cur, SEASON)}
+        assert (overview[5]['people'], overview[5]['joined']) == (4, 2)
+        assert queries.draw_reminder_state(cur, SEASON, 2) is None
+        assert 2 not in [r['user_id'] for r in queries.draw_announcement_recipients(cur, SEASON, [5])]
+        view = service.department_people(cur, _ctx(db, owner), season=SEASON, department_id=5, today=TODAY)
+        head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=TODAY)
+        cur.execute('SELECT season, user_id, department_id, excluded_by FROM secret_santa_exclusions')
+        assert cur.fetchall() == [(SEASON, 2, 5, owner)]
+    assert [p['id'] for p in view['people']] == [1, 3, 4, 5]
+    assert [(p['id'], p['removed']['by_name']) for p in view['removed']] == [(2, 'Владелец Портала')]
+    assert view['removed'][0]['removed']['at'] and view['exclude'] is True
+    assert 'exclude' not in head and [p['id'] for p in head['removed']] == [2]
+    _exclude(db, owner, 2, excluded=False)
+    assert _ctx(db, 2)['department_enabled'] is True
+    with db._get_cursor() as cur:
+        assert queries.load_members(cur, SEASON, 5)[2]['joined'] is True
+        assert queries.removed_people(cur, SEASON, 5) == []
+        queries.exclude_user(cur, SEASON - 1, 3, 5, owner)
+    assert _ctx(db, 3)['department_enabled'] is True
+
+
+def test_removed_in_the_middle_of_the_draw_on_real_sql(db):
+    """Его вытянули — Санта тянет другое имя; он вытянул — его пару снимает следующая
+    жеребьёвка, журнал пишет, чья и почему; вернуть, когда все уже вытянули, нельзя —
+    отказ откатывает возврат."""
+    owner = _owner(db)
+    _schedule(db)
+    _join(db, 1, 2, 3, 5)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        queries.insert_pair(cur, SEASON, 5, 2, 3)
+    _exclude(db, owner, 2, today=DRAW_DAY)
+    with db._get_cursor() as cur:
+        screen = service.screen(cur, _ctx(db, 1), season=SEASON, today=DRAW_DAY, now=queries.now_almaty())
+    assert screen['pair']['state'] == 'gone'
+    assert _draw(db, 1, seed=3, replace=True) == {'drawn': True}
+    for uid, seed in ((3, 4), (5, 5)):
+        assert _draw(db, uid, seed=seed) == {'drawn': True}
+    with db._get_cursor() as cur:
+        pairs = dict(queries.load_pairs(cur, SEASON, 5))
+        assert sorted(pairs) == [1, 3, 5] and sorted(pairs.values()) == [1, 3, 5]
+        cur.execute("SELECT action, actor_id, user_id, target_id, details FROM secret_santa_log "
+                    "WHERE action IN ('exclude', 'pair_cleared') OR details ? 'replace' ORDER BY id")
+        assert cur.fetchall() == [
+            ('exclude', owner, 2, None, {'joined': True, 'receiver_id': 3, 'santa_id': 1}),
+            ('pair_cleared', None, 2, 3, {'reason': 'left'}),
+            ('draw', 1, 1, pairs[1], {'replace': True, 'before_id': 2}),
+        ]
+    with pytest.raises(service.SantaError) as error:
+        _exclude(db, owner, 2, excluded=False, today=DRAW_DAY)
+    assert error.value.code == 'SANTA_RESTORE_NO_PAIR'
+    with db._get_cursor() as cur:
+        assert queries.removed_from_department(cur, SEASON, 2, 5)
+        cur.execute("SELECT count(*) FROM secret_santa_log WHERE action = 'restore'")
+        assert cur.fetchone()[0] == 0
+
+
+def test_bell_wakes_the_removed_and_the_returned(db):
+    owner = _owner(db)
+    _schedule(db)
+    _join(db, 1, 2)
+    listener = db.connect()
+    listener.autocommit = True
+    try:
+        with listener.cursor() as cur:
+            cur.execute('LISTEN bell_events')
+
+        def woke(user_ids):
+            # Канал общий для всей базы: соседний прогон тестов может прислать своё — ждём своё.
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if select.select([listener], [], [], 0.5) != ([], [], []):
+                    listener.poll()
+                    while listener.notifies:
+                        if json.loads(listener.notifies.pop(0).payload)['u'] == user_ids:
+                            return True
+            return False
+
+        _exclude(db, owner, 2, today=DRAW_DAY)
+        assert woke([2])
+        _exclude(db, owner, 2, excluded=False, today=DRAW_DAY)
+        assert woke([2])
+    finally:
+        listener.close()
+
+
+def test_change_log_on_real_sql(db):
+    """Журнал на настоящем SQL: подробности — jsonb, имена — из users, фильтры и
+    страницы; строки заданных пар — только там, где человек сам их задаёт; Ару —
+    своя группа; прошлый сезон не виден."""
+    owner = _owner(db)
+    _schedule(db)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        service.edit_wish(cur, _ctx(db, owner), season=SEASON, department_id=5, user_id=2, wish='Плед «тёплый»')
+        queries.log_event(cur, SEASON, 6, 'preset_set', actor_id=12, user_id=8, target_id=12)
+        queries.log_event(cur, SEASON - 1, 5, 'join', actor_id=1, user_id=1)
+        service.set_department(cur, _ctx(db, owner), season=SEASON, department_id=6, enabled=True)
+    page = _log(db, owner)
+    assert [e['action'] for e in page['entries']] == ['department_on', 'wish_edit', 'join', 'join', 'join']
+    assert page['entries'][1]['details'] == {'before': 'Пожелание 2', 'after': 'Плед «тёплый»'}
+    assert page['entries'][1]['at'] and page['entries'][1]['restored'] is False
+    assert page['people'][str(owner)] == 'Владелец Портала' and page['people']['2'] == 'Бекова Дана'
+    assert page['departments'] == [{'id': 6, 'name': 'Отдел продаж'}, {'id': 5, 'name': 'СЗоВ'}]
+    assert page['restored_until'] is None and page['next_before'] is None
+    first = _log(db, owner, limit=2)
+    rest = _log(db, owner, before=first['next_before'])
+    assert first['next_before'] == first['entries'][-1]['id']
+    assert [e['id'] for e in first['entries'] + rest['entries']] == [e['id'] for e in page['entries']]
+    assert [e['action'] for e in _log(db, owner, kind='leaders')['entries']] == ['department_on', 'wish_edit']
+    assert [e['action'] for e in _log(db, owner, kind='players')['entries']] == ['join'] * 3
+    assert [e['action'] for e in _log(db, owner, department_id=6)['entries']] == ['department_on']
+    # Ару — глава своей группы: журнал только её отдела.
+    with db._get_cursor() as cur:
+        cur.execute('UPDATE departments SET head_user_id = %s WHERE id = 5', (access.LOG_USER_IDS[2],))
+    aru = _log(db, access.LOG_USER_IDS[2])
+    assert {e['department_id'] for e in aru['entries']} == {5} and aru['departments'] == [{'id': 5, 'name': 'СЗоВ'}]
+    for who in (9, 4):
+        with pytest.raises(service.SantaError) as error:
+            _log(db, who)
+        assert error.value.code == 'SANTA_LOG_FORBIDDEN'
+
+
+def test_gift_mark_says_whether_it_changed(db):
+    _schedule(db)
+    _join(db, 1, 2)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        got = [queries.mark_gift(cur, SEASON, 5, 1, brought, 4)['changed'] for brought in (True, True, False, False)]
+        assert queries.mark_gift(cur, SEASON, 5, 1, True, 4)['receiver_id'] == 2
+    assert got == [True, False, True, False]
+
+
+def test_log_is_filled_from_the_game_once(db):
+    """Журнал появился, когда игра уже шла: пустой при старте — заполняется по данным
+    игры (кто и когда включил отдел, поставил сроки, задал пару, открыл вступление,
+    вступил, поменял пожелание, вытянул имя, отметил подарок) — один раз."""
+    owner = _owner(db)
+    with db._get_cursor() as cur:
+        queries.save_schedule(cur, SEASON, 5, dict(DAYS, gift_limit=5000), 4)
+        for uid in (1, 2, 3):
+            queries.insert_wish(cur, SEASON, uid, 'Пожелание %d' % uid)
+            queries.insert_agreement(cur, SEASON, uid, 5, SIGNATURE)
+        queries.update_wish(cur, SEASON, 2, 'Плед', owner)
+        queries.save_preset(cur, SEASON, 5, 1, 2, 4)
+        queries.save_late_join(cur, SEASON, 5, 5, 9)
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        queries.mark_gift(cur, SEASON, 5, 1, True, 4)
+        cur.execute('SELECT count(*) FROM secret_santa_log')
+        assert cur.fetchone()[0] == 0
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                  # второй старт не дублирует
+        cur.execute('SELECT action, department_id, actor_id, user_id, target_id, details, restored '
+                    'FROM secret_santa_log ORDER BY id')
+        rows = cur.fetchall()
+    assert all(row[6] for row in rows)
+    assert sorted(rows[:2]) == [('department_on', 5, None, None, None, None, True),
+                                ('department_on', 7, None, None, None, None, True)]
+    assert rows[2:] == [
+        ('schedule', 5, 4, None, None, {'after': {'wish_deadline': '2026-12-10', 'draw_from': '2026-12-15',
+                                                  'gift_day': '2026-12-25', 'gift_limit': 5000}}, True),
+        ('preset_set', 5, 4, 1, 2, None, True),
+        ('late_open', 5, 9, 5, None, None, True),
+        ('join', 5, 1, 1, None, None, True),
+        ('join', 5, 2, 2, None, None, True),
+        ('join', 5, 3, 3, None, None, True),
+        ('wish_edit', 5, owner, 2, None, {'after': 'Плед'}, True),
+        ('draw', 5, 1, 1, 2, None, True),
+        ('gift_mark', 5, 4, 1, 2, None, True),
+    ]
+    page = _log(db, owner)
+    assert page['restored_until'] and page['entries'][0]['restored'] is True
+    # Дальше — обычные строки, а следующий старт журнал уже не трогает.
+    _join(db, 4)
+    with db._get_cursor() as cur:
+        schema.init_secret_santa_schema(cur)
+        cur.execute('SELECT count(*), count(*) FILTER (WHERE NOT restored) FROM secret_santa_log')
+        assert cur.fetchone() == (len(rows) + 1, 1)
+
+
+def test_exclusions_and_log_appear_on_live_base(db):
+    """Живая база до 08.12.2026 — без таблиц: раздел «не готов», пока старт их не
+    создаст; триггер колокола на убранных — вместе с таблицей."""
+    with db._get_cursor() as cur:
+        cur.execute('DROP TABLE secret_santa_exclusions, secret_santa_log')
+        assert not schema.schema_is_ready(cur)
+        schema.init_secret_santa_schema(cur)
+        assert schema.schema_is_ready(cur)
+        cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_secret_santa_bell_exclusions' "
+                    "AND tgrelid = 'secret_santa_exclusions'::regclass")
+        assert cur.fetchone()[0] == 1
