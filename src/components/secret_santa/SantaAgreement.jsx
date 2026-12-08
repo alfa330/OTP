@@ -173,7 +173,8 @@ function signedLine(signerName, acceptedAt) {
 }
 
 export default function SantaAgreement({
-    open, mode = 'sign', giftDay = null, giftTime = null, deadline = null, giftLimit = null, acceptedAt = null, savedSignature = null,
+    open, mode = 'sign', giftDay = null, giftTime = null, deadline = null, deadlineTime = null, giftLimit = null, acceptedAt = null,
+    savedSignature = null,
     signerName = '', signerWish = '', busy = false, onAccept, onClose,
 }) {
     const readOnly = mode === 'view';
@@ -331,7 +332,7 @@ export default function SantaAgreement({
                             <Lock size={15} strokeWidth={2.4} aria-hidden="true" />
                             <span>
                                 Пожелание отправляется вместе с подписью — <b>изменить его потом нельзя</b>.
-                                {deadline && ` Принять условия и написать пожелание можно до ${formatDay(deadline)} включительно.`}
+                                {deadline && ` Принять условия и написать пожелание можно до ${deadlineTime ? formatWhen(deadline, deadlineTime) : `${formatDay(deadline)} включительно`}.`}
                             </span>
                         </p>
 

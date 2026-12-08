@@ -20,7 +20,7 @@ import random
 import select
 import threading
 import uuid
-from datetime import date
+from datetime import date, datetime
 
 import pytest
 
@@ -227,7 +227,9 @@ def test_constraints_hold_without_the_code(db):
         with db._get_cursor() as cur:
             queries.insert_agreement(cur, SEASON, 1, 5, 'x' * 60001)
     with pytest.raises(psycopg2.IntegrityError):                              # порядок дат держит CHECK
-        _schedule(db, draw_from=DAYS['wish_deadline'])
+        _schedule(db, draw_from=date(2026, 12, 9))                            # жеребьёвка раньше писем
+    # Тот же день база пускает (с 08.12.2026 — жеребьёвка в последний день приёма писем
+    # с точным временем); что без времени нельзя, держит rules.validate_schedule.
 
 
 def test_schedule_and_announcement_marks(db):
@@ -582,7 +584,8 @@ def test_late_join_on_real_sql(db):
     assert view['late_join'] == {'can_open': True}
     assert {p['id']: p['late_join'] for p in view['people']}[5] is True
     with db._get_cursor() as cur:
-        screen = service.screen(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY, now=queries.now_almaty())
+        screen = service.screen(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY,
+                                now=datetime.combine(DRAW_DAY, datetime.min.time()).replace(hour=12))
         assert (screen['can_join'], screen['late_join']) == (True, 'open')
         service.join(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY, wish='Плед', signature_json=SIGNATURE)
     for uid, seed in ((5, 2), (2, 3), (4, 4)):
@@ -966,3 +969,26 @@ def test_time_columns_and_trigger_appear_on_live_base(db):
         assert cur.fetchone()[0] == ['draw_from', 'draw_time', 'gift_day', 'gift_time', 'wish_deadline']
         cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_secret_santa_bell_schedules'")
         assert cur.fetchone()[0] == 1
+
+
+def test_same_day_draw_order_constraint_on_live_base(db):
+    """Живая база до 08.12.2026: строгое «письма < жеребьёвка» в ограничении таблицы. Старт
+    пересобирает его в «≤» — жеребьёвка в последний день приёма писем (с временем) пишется."""
+    from datetime import time
+    import psycopg2
+    with db._get_cursor() as cur:
+        cur.execute('ALTER TABLE secret_santa_schedules DROP CONSTRAINT secret_santa_schedules_order')
+        cur.execute('ALTER TABLE secret_santa_schedules ADD CONSTRAINT secret_santa_schedules_order '
+                    'CHECK (wish_deadline < draw_from AND draw_from <= gift_day)')
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                                     # повторный старт — без ошибок
+        cur.execute("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'secret_santa_schedules_order' "
+                    "AND conrelid = 'secret_santa_schedules'::regclass")
+        assert [row[0] for row in cur.fetchall()] == ['CHECK (((wish_deadline <= draw_from) AND (draw_from <= gift_day)))']
+    _schedule(db, draw_from=DAYS['wish_deadline'], draw_time=time(16, 30))
+    with db._get_cursor() as cur:
+        schedule = queries.get_schedule(cur, SEASON, 5)
+        assert (schedule['draw_from'], schedule['draw_time']) == (DAYS['wish_deadline'], time(16, 30))
+    with pytest.raises(psycopg2.errors.CheckViolation):                          # раньше писем — держит база
+        with db._get_cursor() as cur:
+            queries.save_schedule(cur, SEASON, 5, {**DAYS, 'draw_from': date(2026, 12, 9)}, 4)

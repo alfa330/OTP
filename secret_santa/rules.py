@@ -154,7 +154,9 @@ def phase_of(schedule, when):
     (datetime) или день (date — тогда его начало, 00:00)."""
     if not schedule:
         return PHASE_UNSCHEDULED
-    if _day(when) <= schedule['wish_deadline']:
+    # Жеребьёвка в последний день приёма писем (с точным временем, 08.12.2026) — письма
+    # принимают до её начала, ожидания нет.
+    if _day(when) <= schedule['wish_deadline'] and _moment(when) < draw_start(schedule):
         return PHASE_REGISTRATION
     if _moment(when) < draw_start(schedule):
         return PHASE_WAITING
@@ -318,7 +320,7 @@ def validate_schedule(raw, *, today, season, current=None, locked=False, now=Non
         if day is None:
             raise ScheduleError('Укажите %s' % _SCHEDULE_LABELS[field], 'SANTA_DATES_REQUIRED')
         days[field] = day
-    if not days['wish_deadline'] < days['draw_from']:
+    if days['draw_from'] < days['wish_deadline']:
         raise ScheduleError('Жеребьёвка начинается на следующий день после приёма писем или позже',
                             'SANTA_DATES_ORDER')
     if days['gift_day'] < days['draw_from']:
@@ -328,6 +330,12 @@ def validate_schedule(raw, *, today, season, current=None, locked=False, now=Non
         raise ScheduleError('День подарков — не позже %s: потом начинается новый сезон игры' % format_day(last),
                             'SANTA_DATES_SEASON')
     days.update(_validate_times(raw, current, can_time))
+    # В последний день приёма писем жеребьёвка — только с точным временем (владелец
+    # 08.12.2026: «не могу поставить срок жеребьёвки 8 декабря 16:30»): письма принимают
+    # до него. Без времени — со следующего дня, как было.
+    if days['draw_from'] == days['wish_deadline'] and days['draw_time'] is None:
+        raise ScheduleError('Жеребьёвка начинается на следующий день после приёма писем или позже; в сам последний '
+                            'день — только с точным временем (его задаёт супер-админ)', 'SANTA_DATES_ORDER')
     if gift_start(days) < draw_start(days):
         raise ScheduleError('Подарки вручают не раньше начала жеребьёвки', 'SANTA_DATES_ORDER')
     changed = [f for f in SCHEDULE_FIELDS + TIME_FIELDS if (current or {}).get(f) != days[f]]

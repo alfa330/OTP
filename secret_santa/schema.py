@@ -108,7 +108,7 @@ _STATEMENTS = [
         draw_notified_at  TIMESTAMP,
         PRIMARY KEY (season, department_id),
         CONSTRAINT secret_santa_schedules_order
-            CHECK (wish_deadline < draw_from AND draw_from <= gift_day),
+            CHECK (wish_deadline <= draw_from AND draw_from <= gift_day),
         CONSTRAINT secret_santa_schedules_gift_limit
             CHECK (gift_limit IS NULL OR gift_limit BETWEEN 100 AND 10000000)
     )
@@ -267,6 +267,22 @@ _MIGRATIONS = [
     # точное время нужно задавать, могут менять суперадмины»). NULL — с начала дня, как было.
     "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS draw_time TIME",
     "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS gift_time TIME",
+    # Жеребьёвка в последний день приёма писем — с точным временем (08.12.2026): порядок
+    # дат допускает тот же день. Прежнее строгое «<» пересобирается один раз.
+    """
+    DO $$
+    BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                        WHERE conname = 'secret_santa_schedules_order'
+                          AND conrelid = 'secret_santa_schedules'::regclass
+                          AND pg_get_constraintdef(oid) LIKE '%wish_deadline <= draw_from%') THEN
+            ALTER TABLE secret_santa_schedules DROP CONSTRAINT IF EXISTS secret_santa_schedules_order;
+            ALTER TABLE secret_santa_schedules ADD CONSTRAINT secret_santa_schedules_order
+                CHECK (wish_deadline <= draw_from AND draw_from <= gift_day);
+        END IF;
+    END
+    $$
+    """,
 ]
 
 

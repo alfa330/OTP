@@ -552,6 +552,9 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
     const limitText = giftLimit ? `до ${formatMoney(giftLimit)}` : '';
     // Подарки — по часам сервера: с заданным временем отсчёт идёт до него, а не до полуночи.
     const giftDayCome = Boolean(giftDay && Date.parse(screen.server_now || '') >= almatyMoment(giftDay, giftTime));
+    // Жеребьёвка в последний день приёма писем (08.12.2026): письма — до её времени, а не «включительно».
+    const closeTime = deadline && drawFrom && drawTime && deadline === drawFrom ? drawTime : null;
+    const untilText = (day) => (closeTime ? formatWhen(day, closeTime) : `${formatDay(day)} включительно`);
 
     const letterCard = (
         <SantaCard ref={letterRef} seed={11}
@@ -573,7 +576,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                 </CardTitle>
                 {(joinDeadline || giftLimit) && (
                     <p className="santa-muted mt-1.5 text-[13px]">
-                        {joinDeadline && <>Письма принимаются до {formatDay(joinDeadline)} включительно</>}
+                        {joinDeadline && <>Письма принимаются до {untilText(joinDeadline)}</>}
                         {joinDeadline && giftLimit && ' · '}
                         {giftLimit && <span className="santa-limit">сумма подарка {limitText}</span>}
                     </p>
@@ -629,7 +632,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     <SantaCountdown day={drawFrom} time={drawTime} serverNow={screen.server_now} title="До жеребьёвки"
                                     onDone={onCountdownDone}
                                     caption={screen.phase === 'registration' && deadline
-                                        ? `Письма коллег принимаются до ${formatDay(deadline)} включительно`
+                                        ? `Письма коллег принимаются до ${untilText(deadline)}`
                                         : null} />
                 </>
             ) : (
@@ -647,7 +650,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                 {screen.late_join === 'no_one_left'
                     ? 'Вступление вам открыли, но коллеги уже вытянули все имена — пары для вас не осталось. В игре этого года вы не участвуете — в следующий раз обязательно!'
                     : deadline
-                        ? `Письма принимались до ${formatDay(deadline)}. В игре этого года вы не участвуете — в следующий раз обязательно!`
+                        ? `Письма принимались до ${closeTime ? formatWhen(deadline, closeTime) : formatDay(deadline)}. В игре этого года вы не участвуете — в следующий раз обязательно!`
                         : 'В игре этого года вы не участвуете.'}
             </p>
         </SantaCard>
@@ -793,6 +796,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
 
             <SantaAgreement open={agreement !== null} mode={agreement === 'view' ? 'view' : 'sign'}
                             giftDay={giftDay} giftTime={giftTime} giftLimit={giftLimit} deadline={phase === 'letter' ? joinDeadline : null}
+                            deadlineTime={closeTime}
                             acceptedAt={screen.agreement?.accepted_at || null}
                             savedSignature={screen.agreement?.signature || null}
                             busy={busy} onAccept={acceptAgreement}

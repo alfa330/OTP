@@ -1468,6 +1468,57 @@ class ScheduleTimeRulesTests(unittest.TestCase):
         self.assertEqual((days['draw_time'], days['gift_time']), (None, time(18, 0)))
 
 
+class SameDayDrawTests(StoreTestCase):
+    """Владелец 08.12.2026: «я не могу поставить срок жеребьёвки 8 декабря 16:30» — письма до
+    8 декабря, жеребьёвка в тот же день: письма принимают до её времени, потом сразу тянут."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.add(40, role='sv')
+        self.store.departments[5]['head'] = 40
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        self.join_all(1, 2)
+
+    def save(self, who, now=datetime(2026, 12, 10, 12, 0), **raw):
+        body = dict({k: v.isoformat() for k, v in SCHEDULE.items()}, gift_limit=10000)
+        body.update(raw)
+        return service.set_schedule(None, self.me(who), season=SEASON, today=now.date(), department_id=5, raw=body,
+                                    now=now)
+
+    def test_super_admin_sets_draw_on_the_deadline_day_with_time(self):
+        with self.assertRaises(service.SantaError) as error:                       # без времени — нельзя
+            self.save(50, draw_from='2026-12-10')
+        self.assertEqual(error.exception.code, 'SANTA_DATES_ORDER')
+        with self.assertRaises(service.SantaError) as error:                       # глава время не ставит
+            self.save(40, draw_from='2026-12-10', draw_time='16:30')
+        self.assertEqual(error.exception.code, 'SANTA_DATES_ORDER')
+        self.save(50, draw_from='2026-12-10', draw_time='16:30')
+        row = self.store.schedules[(SEASON, 5)]
+        self.assertEqual((row['wish_deadline'], row['draw_from'], row['draw_time']),
+                         (DEADLINE, DEADLINE, time(16, 30)))
+        schedule = self.store.get_schedule(None, SEASON, 5)
+        self.assertEqual(rules.phase_of(schedule, datetime(2026, 12, 10, 16, 29)), rules.PHASE_REGISTRATION)
+        self.assertEqual(rules.phase_of(schedule, datetime(2026, 12, 10, 16, 30)), rules.PHASE_DRAW)
+
+    def test_letters_close_at_the_draw_time(self):
+        self.save(50, draw_from='2026-12-10', draw_time='16:30')
+        before, after = datetime(2026, 12, 10, 16, 29), datetime(2026, 12, 10, 16, 30)
+        screen = service.screen(None, self.me(3), season=SEASON, today=DEADLINE, now=before)
+        self.assertEqual((screen['phase'], screen['can_join']), ('registration', True))
+        service.join(None, self.me(3), season=SEASON, today=DEADLINE, wish='Плед', signature_json=SIGNATURE,
+                     now=before)
+        screen = service.screen(None, self.me(4), season=SEASON, today=DEADLINE, now=after)
+        self.assertEqual((screen['phase'], screen['can_join']), ('draw', False))
+        with self.assertRaises(service.SantaError) as error:
+            service.join(None, self.me(4), season=SEASON, today=DEADLINE, wish='Плед', signature_json=SIGNATURE,
+                         now=after)
+        self.assertEqual(error.exception.code, 'SANTA_REGISTRATION_CLOSED')
+        self.assertIn('10.12.2026 в 16:30', error.exception.message)
+        self.assertEqual(service.draw(None, self.me(1), season=SEASON, today=DEADLINE, rng=random.Random(2),
+                                      now=after), {'drawn': True})
+
+
 class ScheduleTimeServiceTests(StoreTestCase):
     """Отдел 5: глава 40, супер-админ 50; вступили 1, 2, 3. Сроки — письма до 10.12,
     жеребьёвка 15.12, подарки 25.12."""

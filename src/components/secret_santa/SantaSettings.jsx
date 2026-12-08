@@ -792,7 +792,9 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast, c
 
     const mins = {
         wish_deadline: today,
-        draw_from: form.wish_deadline ? addDays(form.wish_deadline, 1) : today,
+        // Супер-админ может назначить жеребьёвку в последний день приёма писем — с точным
+        // временем (08.12.2026); главе — со следующего дня, как было.
+        draw_from: form.wish_deadline ? (canTime ? form.wish_deadline : addDays(form.wish_deadline, 1)) : today,
         gift_day: form.draw_from || today,
     };
     const disabledField = (key) => locked && key !== 'gift_day';

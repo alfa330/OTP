@@ -228,7 +228,7 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
     agreement = queries.get_agreement(cursor, season, me)
     wish = queries.get_wish(cursor, season, me)
     joined = bool(agreement and wish)
-    can_join = rules.can_join(schedule, today)
+    can_join = rules.can_join(schedule, now)
     late = None
     if not joined and not can_join:
         late = _late_join_state(cursor, season, department_id, me, schedule, now)
@@ -281,11 +281,13 @@ def join(cursor, ctx, *, season, today, wish, signature_json, now=None):
     department_id = ctx['department_id']
     schedule = queries.get_schedule(cursor, season, department_id)
     me = ctx['user_id']
-    if not rules.can_join(schedule, today):
+    if not rules.can_join(schedule, now or today):
         grant = queries.get_late_join(cursor, season, me)
         if not grant or grant['department_id'] != department_id:
             raise SantaError('Приём писем закрылся %s — вступить в игру этого года уже нельзя'
-                             % rules.format_day(schedule['wish_deadline']), 'SANTA_REGISTRATION_CLOSED')
+                             % rules.format_moment(schedule['wish_deadline'],
+                                                   schedule.get('draw_time') if schedule['draw_from'] == schedule['wish_deadline']
+                                                   else None), 'SANTA_REGISTRATION_CLOSED')
         if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW:
             queries.lock_department(cursor, department_id)
             if not (queries.get_agreement(cursor, season, me) and queries.get_wish(cursor, season, me)) \
@@ -567,7 +569,7 @@ def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened,
         queries.delete_late_join(cursor, season, user_id)
         return
     schedule = queries.get_schedule(cursor, season, department_id)
-    if rules.can_join(schedule, today):
+    if rules.can_join(schedule, now or today):
         raise SantaError('Приём писем ещё идёт — сотрудник может вступить сам', 'SANTA_LATE_NOT_NEEDED')
     if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
         raise SantaError('Все коллеги уже вытянули имена — вступив, сотрудник остался бы без пары',
