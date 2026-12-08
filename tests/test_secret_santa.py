@@ -1525,7 +1525,7 @@ class LateJoinTests(StoreTestCase):
 
 class WishEditAccessTests(unittest.TestCase):
     def test_only_owner_ruslan_and_aru_where_wishes_are_open_to_them(self):
-        """«Я и Руслан»: 448 — владелец портала, 2 — Ядигаров Руслан; 08.12.2026 «открой
+        """«Я и Руслан»: 448 — владелец портала, 2 — Руслан; 08.12.2026 «открой
         доступ для Ару» — 1, руководитель СЗоВ."""
         self.assertEqual(access.WISH_EDIT_USER_IDS, (448, 2, 1))
         for uid in access.WISH_EDIT_USER_IDS:
@@ -1551,7 +1551,7 @@ class WishEditTests(StoreTestCase):
         super().setUp()
         self.owner, self.ruslan, self.aru = access.WISH_EDIT_USER_IDS
         self.store.add(self.owner, department_id=None, role='super_admin', name='Владелец Портала')
-        self.store.add(self.ruslan, department_id=None, role='super_admin', name='Ядигаров Руслан')
+        self.store.add(self.ruslan, department_id=None, role='super_admin', name='Второй Разработчик')
         self.store.add(5)
         self.store.add(50, department_id=None, role='super_admin')
         self.store.add(40, role='sv')
@@ -1875,7 +1875,7 @@ class PresetServiceTests(StoreTestCase):
         """08.12.2026: «так же Руслану открой возможность менять и ставить людей именно
         Сант как и у меня». Руслан (2) здесь — супер-админ вне отделов, а не участник."""
         ruslan = access.PRESET_USER_IDS[1]
-        self.store.add(ruslan, department_id=None, role='super_admin', name='Ядигаров Руслан')
+        self.store.add(ruslan, department_id=None, role='super_admin', name='Второй Разработчик')
         self.join_all(1, 3, 4)
         self.preset(1, 3, who=ruslan)                               # ставит
         self.preset(1, 4, who=ruslan)                               # меняет
@@ -2382,7 +2382,7 @@ class GiftAccessTests(unittest.TestCase):
         self.assertFalse(access.can_mark_gift(head, None))
 
     def test_owner_and_ruslan_mark_too(self):
-        """«Аур, я и руслан»: 448 — владелец портала, 2 — Ядигаров Руслан."""
+        """«Аур, я и руслан»: 448 — владелец портала, 2 — Руслан."""
         self.assertEqual(access.GIFT_MARK_USER_IDS, (448, 2))
         for uid in access.GIFT_MARK_USER_IDS:
             self.assertTrue(access.can_mark_gift(ctx(user_id=uid, role='super_admin', department_id=None), SZOV))
