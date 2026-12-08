@@ -963,7 +963,16 @@ class EmployeeSectionDeptScopedColumnsTests(unittest.TestCase):
             "            });",
             app,
         )
-        self.assertIn("buildEmployeeSectionColumns(role === 'operator' ? 'operator' : 'staff')", app)
+        # Шаблон списков берёт вариант по роли и поля отдела смотрящего, пока список не задал своих: их задаёт только
+        # «Стажёры» (владелец 07.12.2026) — по фильтру отдела, как «Сотрудники»; СВ, тренеры и админы — как раньше.
+        self.assertIn("const columnsVariant = variant || (role === 'operator' ? 'operator' : 'staff');", app)
+        self.assertIn('const columns = buildEmployeeSectionColumns(columnsVariant, deptFields);', app)
+        directory = app.split('const renderEmployeeDirectorySection = ({', 1)[1].split('}) => {', 1)[0]
+        self.assertIn('                deptFields = null,', directory)
+        self.assertIn('                variant = null,', directory)
+        calls = app.split('renderEmployeeDirectorySection({')[2:]
+        passing = [call.split("title: '", 1)[1].split("'", 1)[0] for call in calls if 'deptFields:' in call.split('})}', 1)[0]]
+        self.assertEqual(passing, ['Стажёры'])
 
     def test_section_table_reads_its_own_columns(self):
         # Один набор кормил два раздела с ДВУМЯ разными фильтрами отдела.

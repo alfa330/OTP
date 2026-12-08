@@ -136,6 +136,7 @@ const LIST_STATE = {
     showsAdminLists: true,
     showsAdmins: true,
     showsOperators: true,
+    showsTrainees: false,
     staffRoles: ['operator', 'trainee'],
     operatorRoles: ['operator', 'sv'],
     page: 3,
@@ -144,6 +145,7 @@ const LIST_STATE = {
     staff: { status: 'bs', department: '11', search: 'staff' },
     sv: { status: 'fired', department: '12', search: 'sv' },
     trainers: { status: 'working', search: 'trainers' },
+    trainees: { status: 'sick_leave', department: '14', search: 'trainees' },
     admins: { status: 'annual_leave', search: 'admins' },
     operators: { status: 'sick_leave', department: '13', search: 'operators' },
 };
@@ -175,6 +177,26 @@ test('чужой раздел запрос не шлёт: те же услови
     }
     assert.equal(employeeListParamsFor('manage_admins', { ...LIST_STATE, showsAdmins: false }), null);
     assert.equal(employeeListParamsFor('manage_operators', { ...LIST_STATE, showsOperators: false }), null);
+    assert.equal(employeeListParamsFor('manage_trainees', LIST_STATE), null, 'списка «Стажёры» у смотрящего нет');
+});
+
+test('«Стажёры» (владелец 07.12.2026): свой список кадровику, супер-админу и тренеру; в «Сотрудниках» их тогда нет', () => {
+    const usersOrder = { sort: 'hire_date', dir: 'desc', page: 3 };
+    const withTrainees = { ...LIST_STATE, showsTrainees: true };
+    const trainees = { list: 'users', roles: ['trainee'], status: 'sick_leave', department: '14', search: 'trainees', ...usersOrder };
+    assert.deepEqual(employeeListParamsFor('manage_trainees', withTrainees), trainees);
+    // Тренеру админских списков не положено, а «Стажёры» — да.
+    assert.deepEqual(employeeListParamsFor('manage_trainees', { ...withTrainees, showsAdminLists: false, showsAdmins: false }), trainees);
+    assert.equal(employeeListParamsFor('manage_trainees', { ...withTrainees, userId: null }), null);
+    assert.equal(employeeListParamsFor('manage_trainees', { ...withTrainees, embed: true }), null);
+    // Стажёры у того, кому открыт их список, в «Сотрудниках» не повторяются; у главы отдела (без списка) — как раньше.
+    for (const view of ['manage_users', 'employees']) {
+        assert.deepEqual(employeeListParamsFor(view, withTrainees).roles, ['operator'], view);
+        assert.deepEqual(employeeListParamsFor(view, LIST_STATE).roles, ['operator', 'trainee'], view);
+    }
+    // Остальные списки выбор «Стажёров» не трогает.
+    assert.deepEqual(employeeListParamsFor('manage_trainers', withTrainees).roles, ['trainer']);
+    assert.deepEqual(employeeListParamsFor('manage_operators', withTrainees).roles, ['operator', 'sv']);
 });
 
 // ─── Когда запрос уходит ───
@@ -403,6 +425,7 @@ test('App.jsx отдаёт каждому списку его собственн
         'showsAdminLists: isAdminLikeRole || isDepartmentHeadAdminEmployeeView || isEmployeeAccountingManagerView,',
         'showsAdmins: isSuperAdmin || isEmployeeAccountingManager,',
         'showsOperators: isDepartmentManager || isPlainTrainer,',
+        'showsTrainees: canSeeTraineesList,',
         'staffRoles: manageOperatorRoleList.filter(isRankAndFileRole),',
         'operatorRoles: manageOperatorRoleList,',
         'page: employeeListPage,',
@@ -411,12 +434,13 @@ test('App.jsx отдаёт каждому списку его собственн
         'staff: { status: activeUserTab, department: manageUsersDeptFilter, search: manageUsersSearchQuery },',
         'sv: { status: activeSvTab, department: svListDeptFilter, search: supervisorSearchQuery },',
         'trainers: { status: activeTrainerTab, search: trainerSearchQuery },',
+        'trainees: { status: activeTraineeTab, department: traineeDeptFilter, search: traineeSearchQuery },',
         'admins: { status: activeAdminTab, search: adminSearchQuery },',
         'operators: { status: activeTab, department: manageOperatorsDeptFilter, search: manageOperatorsSearchQuery },',
     ]) {
         assert.ok(params.includes(`\n                ${line}\n`), line);
     }
-    assert.equal(params.split('\n').filter((line) => line.trim()).length, 16, 'лишнее или пропавшее поле состояния');
+    assert.equal(params.split('\n').filter((line) => line.trim()).length, 18, 'лишнее или пропавшее поле состояния');
     // Набор ролей у страницы и у полного списка — одно правило.
     assert.match(APP, /const manageOperatorRoles = new Set\(manageOperatorRoleList\);/);
     assert.equal(APP.split('useEmployeesPage({').length - 1, 1, 'одна страница на раздел');

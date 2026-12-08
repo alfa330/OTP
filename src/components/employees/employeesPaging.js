@@ -109,7 +109,10 @@ export const employeeListParamsFor = (view, state) => {
         }
         if (view === 'manage_users' || view === 'employees') {
             const { status, department, search } = state.staff;
-            return { list: 'users', roles: state.staffRoles, status, department, search, ...usersOrder };
+            // У кого есть свой список «Стажёры», у того стажёры — только в нём (владелец 07.12.2026: «в отдельном разделе»).
+            const roles = state.showsTrainees && Array.isArray(state.staffRoles)
+                ? state.staffRoles.filter((role) => role !== 'trainee') : state.staffRoles;
+            return { list: 'users', roles, status, department, search, ...usersOrder };
         }
         if (view === 'manage_trainers') {
             const { status, search } = state.trainers;
@@ -119,6 +122,12 @@ export const employeeListParamsFor = (view, state) => {
             const { status, search } = state.admins;
             return { list: 'users', roles: ['admin'], status, search, ...usersOrder };
         }
+    }
+    // «Стажёры» (владелец 07.12.2026: «Стажеры в учете сотрудников должны отображаться в отдельном разделе через выпадашку
+    // как стажеры, отображаются HR, суперадминам, тренеру») — свой список у кадровика, супер-админа и тренера.
+    if (view === 'manage_trainees' && state.showsTrainees) {
+        const { status, department, search } = state.trainees;
+        return { list: 'users', roles: ['trainee'], status, department, search, ...usersOrder };
     }
     if (view === 'manage_operators' && state.showsOperators) {
         const { status, department, search } = state.operators;

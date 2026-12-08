@@ -967,6 +967,8 @@ const OP_DEFAULT_SALARY_CALCULATOR_MODEL = 'op_osnova';
 const TRAINER_ALLOWED_VIEWS = Object.freeze([
     'surveys',
     'manage_operators',
+    // «Стажёры» в «Учете сотрудников» — тренеру для чтения (владелец 07.12.2026).
+    'manage_trainees',
     'tasks',
     'lms',
     'shift_auction',
@@ -1055,6 +1057,7 @@ const APP_VIEW_ANALYTICS_NAMES = Object.freeze({
     manage_admins: 'Manage admins',
     manage_operators: 'Manage operators',
     manage_trainers: 'Manage trainers',
+    manage_trainees: 'Manage trainees',
     manage_users: 'Manage users',
     monitoring_scale: 'Monitoring scale',
     szov_wallboard: 'SZoV wallboard',
@@ -2619,14 +2622,17 @@ const canAccessGroupLateBotForUser = (userLike) => {
     return role === 'admin' && !isDepartmentHead(userLike);
 };
 
-/* Состав выпадашки «Учет сотрудников» у кадровика — те же четыре списка, что у
-   супер-админа, и в том же порядке. Данными, а не четырьмя копиями разметки:
+/* Состав выпадашки «Учет сотрудников» у кадровика — те же списки, что у
+   супер-админа, и в том же порядке. Данными, а не копиями разметки:
    ветка кадровика в сайдбаре отдельная от админской (у роли hr_manager своей
    ветки нет вовсе), и без общего списка пункты разъехались бы при первой
-   правке одной из них. */
+   правке одной из них. «Стажёры» — свой список с 07.12.2026 (владелец:
+   «Стажеры в учете сотрудников должны отображаться в отдельном разделе через
+   выпадашку как стажеры, отображаются HR, суперадминам, тренеру»). */
 const EMPLOYEE_ACCOUNTING_MANAGER_MENU = [
     { view: 'sv_list', icon: 'fa-users', label: 'Супервайзеры' },
     { view: 'manage_users', icon: 'fa-user-cog', label: 'Сотрудники' },
+    { view: 'manage_trainees', icon: 'fa-user-graduate', label: 'Стажёры' },
     { view: 'manage_trainers', icon: 'fa-book', label: 'Тренеры' },
     { view: 'manage_admins', icon: 'fa-user-shield', label: 'Админы' },
 ];
@@ -45954,6 +45960,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                компании (?scope=…), а остальным разделам отдаётся срез главы —
                см. usersOutsideEmployeeAccounting ниже. */
             const employeeAccountingUserGrant = hasEmployeeAccountingUserGrant(user);
+            /* «Стажёры» — свой список «Учета сотрудников» (владелец 07.12.2026: «отображаются HR, суперадминам,
+               тренеру»). Кадровик и супер-админ правят стажёров, как остальных людей раздела; тренеру список — для
+               чтения, как его «Операторы» (сервер правку людей тренеру и не даёт). */
+            const canSeeTraineesList = isSuperAdmin || isEmployeeAccountingManager || isPlainTrainer;
+            const canManageTrainees = isSuperAdmin || isEmployeeAccountingManager;
             const employeeAccountingListsParams = employeeAccountingUserGrant
                 ? { params: { scope: EMPLOYEE_ACCOUNTING_LISTS_SCOPE } }
                 : {};
@@ -46483,6 +46494,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [directions, setDirections] = useState([]);
             const [departments, setDepartments] = useState([]);
             const [manageUsersDeptFilter, setManageUsersDeptFilter] = useState('');
+            const [traineeDeptFilter, setTraineeDeptFilter] = useState('');
             const [manageOperatorsDeptFilter, setManageOperatorsDeptFilter] = useState('');
             const [svListDeptFilter, setSvListDeptFilter] = useState('');
             const [selectedMonth, setSelectedMonth] = useState(() => getStoredValue('selectedMonth', currentMonth));
@@ -46490,6 +46502,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [adminUsers, setAdminUsers] = useState([]);
             const [systemAdmins, setSystemAdmins] = useState([]);
             const [trainerUsers, setTrainerUsers] = useState([]);
+            // Стажёры для карточки из списка «Стажёры» — из полного ответа /api/admin/users (там их отдают и тренеру).
+            const traineeUsers = useMemo(
+                () => (Array.isArray(adminUsers) ? adminUsers : []).filter((u) => normalizeRole(u?.role) === 'trainee'),
+                [adminUsers],
+            );
             /* Поимённый допуск к «Учету сотрудников» (EMPLOYEE_ACCOUNTING_USER_GRANTS):
                общие справочники выше пришли по всей компании — их просит раздел
                (employeeAccountingListsParams). Остальным разделам — графикам,
@@ -46779,6 +46796,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [manageOperatorsSearchQuery, setManageOperatorsSearchQuery] = useState('');
             const [supervisorSearchQuery, setSupervisorSearchQuery] = useState('');
             const [trainerSearchQuery, setTrainerSearchQuery] = useState('');
+            const [traineeSearchQuery, setTraineeSearchQuery] = useState('');
             const [adminSearchQuery, setAdminSearchQuery] = useState('');
             const [showHistoryModal, setShowHistoryModal] = useState(false);
             const [userHistory, setUserHistory] = useState([]);
@@ -47038,6 +47056,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const operatorsDirectionFilterMenuRef = useRef(null);
             const [activeSvTab, setActiveSvTab] = useState("active");
             const [activeTrainerTab, setActiveTrainerTab] = useState("active");
+            const [activeTraineeTab, setActiveTraineeTab] = useState("active");
             const [dismissingAdminId, setDismissingAdminId] = useState(null);
             const [employeeTableSection, setEmployeeTableSection] = useState('general');
             useEffect(() => {
@@ -48073,6 +48092,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const manageUsersDeptFields = (canFilterByDepartment && (departments || []).length === 0)
                 ? employeeDeptFieldsOfViewer()
                 : employeeDeptFieldsForCode(manageUsersSelectedDeptCode);
+
+            const traineeDeptFields = (departments || []).length === 0
+                ? employeeDeptFieldsOfViewer()
+                : employeeDeptFieldsForCode(traineeDeptFilter
+                    ? (departments || []).find((dep) => Number(dep?.id) === Number(traineeDeptFilter))?.code ?? null
+                    : null);
 
             const manageUsersSectionColumns = buildEmployeeSectionColumns(
                 'operator',
@@ -54637,7 +54662,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // Кусок страницы — заранее, пока человек смотрит на список: иначе
             // первый переход ждал бы его загрузки на пустом месте.
             useEffect(() => {
-                if (isMobileShell || !['manage_users', 'employees', 'sv_list', 'manage_trainers', 'manage_admins'].includes(view)) return;
+                if (isMobileShell || !['manage_users', 'employees', 'sv_list', 'manage_trainers', 'manage_admins', 'manage_trainees'].includes(view)) return;
                 import('./components/employees/EmployeeCardPage').catch(() => {});
             }, [view, isMobileShell]);
 
@@ -54652,6 +54677,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 activeUserTab, manageUsersDeptFilter, manageUsersSearchQuery,
                 activeSvTab, supervisorSearchQuery, svListDeptFilter,
                 activeTrainerTab, trainerSearchQuery,
+                activeTraineeTab, traineeSearchQuery, traineeDeptFilter,
                 activeAdminTab, adminSearchQuery,
                 activeTab, manageOperatorsDeptFilter, manageOperatorsSearchQuery,
                 usersSortField, usersSortDirection, sortField, sortDirection,
@@ -54683,6 +54709,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 showsAdminLists: isAdminLikeRole || isDepartmentHeadAdminEmployeeView || isEmployeeAccountingManagerView,
                 showsAdmins: isSuperAdmin || isEmployeeAccountingManager,
                 showsOperators: isDepartmentManager || isPlainTrainer,
+                showsTrainees: canSeeTraineesList,
                 staffRoles: manageOperatorRoleList.filter(isRankAndFileRole),
                 operatorRoles: manageOperatorRoleList,
                 page: employeeListPage,
@@ -54691,6 +54718,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 staff: { status: activeUserTab, department: manageUsersDeptFilter, search: manageUsersSearchQuery },
                 sv: { status: activeSvTab, department: svListDeptFilter, search: supervisorSearchQuery },
                 trainers: { status: activeTrainerTab, search: trainerSearchQuery },
+                trainees: { status: activeTraineeTab, department: traineeDeptFilter, search: traineeSearchQuery },
                 admins: { status: activeAdminTab, search: adminSearchQuery },
                 operators: { status: activeTab, department: manageOperatorsDeptFilter, search: manageOperatorsSearchQuery },
             });
@@ -55709,15 +55737,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 departmentFilter = '',
                 setDepartmentFilter = null,
                 departmentOptions = [],
+                // Колонки: по умолчанию — по роли списка; поля отдела — у смотрящего, если список их не задал.
+                variant = null,
+                deptFields = null,
+                // Только чтение: ни правки, ни истории в строке и в карточке (тренер в «Стажёрах»).
+                readOnly = false,
             }) => {
                 // Полный список — для карточки сотрудника; на экран идёт страница
                 // с сервера (employeesPage выше): отдел, вкладка, поиск и порядок
                 // уже применены.
                 const allRows = Array.isArray(items) ? items : [];
                 const listPage = employeesPage.page;
-                const columnsVariant = role === 'operator' ? 'operator' : 'staff';
+                const columnsVariant = variant || (role === 'operator' ? 'operator' : 'staff');
                 // Действия над человеком — одни на телефоне и в карточке компьютера.
                 const actionsFor = (employee) => {
+                    if (readOnly) return [];
                     const statusCode = normalizeEmployeeStatusCode(employee?.status);
                     const isDismissed = statusCode === 'fired' || statusCode === 'dismissal';
                     const isDismissing = dismissingAdminId === Number(employee?.id);
@@ -55762,6 +55796,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         sv: ['супервайзер', 'супервайзера', 'супервайзеров'],
                         trainer: ['тренер', 'тренера', 'тренеров'],
                         admin: ['админ', 'админа', 'админов'],
+                        trainee: ['стажёр', 'стажёра', 'стажёров'],
                     };
                     return renderEmployeesPhone({
                         title,
@@ -55773,7 +55808,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         onStatusTab: setActiveStatusTab,
                         search: searchQuery,
                         onSearch: setSearchQuery,
-                        columnsFor: (tableSection) => buildEmployeeColumnsOfSection(tableSection, columnsVariant),
+                        columnsFor: (tableSection) => buildEmployeeColumnsOfSection(tableSection, columnsVariant, deptFields),
                         ...usersSortPhone,
                         // Отдел в строке — только когда в списке люди разных отделов.
                         subtitleOf: setDepartmentFilter && !departmentFilter ? departmentNameOfEmployee : null,
@@ -55785,7 +55820,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         actionsFor,
                     });
                 }
-                const columns = buildEmployeeSectionColumns(role === 'operator' ? 'operator' : 'staff');
+                const columns = buildEmployeeSectionColumns(columnsVariant, deptFields);
 
                 if (employeeCardId != null) {
                     return renderEmployeeCardPage({
@@ -55794,7 +55829,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         columnsFor: (tableSection, employee) => buildEmployeeColumnsOfSection(
                             tableSection,
                             columnsVariant,
-                            employeeCardDeptFields(employee, employeeDeptFieldsOfViewer()),
+                            employeeCardDeptFields(employee, deptFields || employeeDeptFieldsOfViewer()),
                         ),
                         subtitleOf: (employee) => [employee?.job_title, departmentNameOfEmployee(employee)]
                             .filter(Boolean).join(' · '),
@@ -56554,7 +56589,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 if (!user?.id) return;
                 if (!(isAdminLikeRole || isDepartmentManager || isEmployeeAccountingManager
                       || normalizeRole(user?.role) === 'trainer')) return;
-                const managementViews = ['manage_users', 'employees', 'sv_list', 'manage_trainers', 'manage_admins', 'manage_operators', 'departments', 'surveys'];
+                const managementViews = ['manage_users', 'employees', 'sv_list', 'manage_trainers', 'manage_admins', 'manage_operators', 'manage_trainees', 'departments', 'surveys'];
                 if (showUserEditModal || managementViews.includes(view)) {
                     fetchDepartments();
                 }
@@ -57793,7 +57828,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             <button
                                                 onClick={stableSidebarHandleToggleEmployeesDropdown}
                                                 className={`group w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 relative ${
-                                                    ['sv_list', 'manage_users', 'manage_trainers', 'manage_admins'].includes(view) ? 'bg-blue-700' : ''
+                                                    EMPLOYEE_ACCOUNTING_MANAGER_MENU.some((item) => item.view === view) ? 'bg-blue-700' : ''
                                                 }`}
                                                 aria-expanded={showSidebarEmployeesDropdown}
                                                 aria-haspopup="menu"
@@ -57840,7 +57875,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 <button
                                                     onClick={stableSidebarHandleToggleEmployeesDropdown}
                                                     className={`group w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 relative ${
-                                                        ['sv_list', 'manage_users', 'employees', 'manage_trainers', 'manage_admins'].includes(view) ? 'bg-blue-700' : ''
+                                                        ['sv_list', 'manage_users', 'employees', 'manage_trainees', 'manage_trainers', 'manage_admins'].includes(view) ? 'bg-blue-700' : ''
                                                     }`}
                                                     aria-expanded={showSidebarEmployeesDropdown}
                                                     aria-haspopup="menu"
@@ -57871,6 +57906,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                         >
                                                             <FaIcon className="fas fa-user-cog mr-2"></FaIcon> Сотрудники
                                                         </button>
+
+                                                        {/* «Стажёры» — супер-админу (владелец 07.12.2026). */}
+                                                        {isSuperAdmin && (
+                                                            <>
+                                                                <div className="border-t border-gray-200" />
+                                                                <button
+                                                                    onClick={(e) => handleSidebarViewNavigation(e, 'manage_trainees', { onNavigate: () => stableSidebarHandleToggleEmployeesDropdown(true) })}
+                                                                    className={`w-full text-left px-4 py-2 hover:bg-gray-100 text-black ${view === 'manage_trainees' ? 'bg-gray-100 font-medium' : ''}`}
+                                                                >
+                                                                    <FaIcon className="fas fa-user-graduate mr-2"></FaIcon> Стажёры
+                                                                </button>
+                                                            </>
+                                                        )}
 
                                                         <div className="border-t border-gray-200" />
 
@@ -57992,12 +58040,43 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             )}
                                         </>
                                     )}
+                                    {/* Тренер: «Учет сотрудников» — выпадашкой, как у админа: его «Операторы» и «Стажёры»
+                                        (владелец 07.12.2026: «через выпадашку как стажеры… тренеру»). Оба списка — для чтения. */}
                                     {isPlainTrainer && (
                                         <>
-                                            <li>
-                                                <button onClick={(e) => handleSidebarViewNavigation(e, 'manage_operators')} className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'manage_operators' ? 'bg-blue-700' : ''}`}>
+                                            <li className="relative" ref={sidebarEmployeesRef}>
+                                                <button
+                                                    onClick={stableSidebarHandleToggleEmployeesDropdown}
+                                                    className={`group w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 relative ${['manage_operators', 'manage_trainees'].includes(view) ? 'bg-blue-700' : ''}`}
+                                                    aria-expanded={showSidebarEmployeesDropdown}
+                                                    aria-haspopup="menu"
+                                                >
                                                     <FaIcon className="fas fa-user-edit"></FaIcon> <span className="sidebar-text">Учет сотрудников</span>
+                                                    <FaIcon className="fas fa-chevron-right ml-auto opacity-0 transform translate-x-2 transition-all duration-300 group-hover:opacity-100 group-hover:translate-x-0 sidebar-text"></FaIcon>
                                                 </button>
+
+                                                {(showSidebarEmployeesDropdown || isEmployeesClosing) && (
+                                                    <div
+                                                        className={`origin-top bg-white/95 text-black backdrop-blur-sm rounded-md shadow-lg border border-gray-200 w-56 ${showSidebarEmployeesDropdown && !isEmployeesClosing ? "animate-dropdown" : "animate-dropdown-reverse"}`}
+                                                        style={{ position: 'fixed', top: employeesDropdownPos.top, left: employeesDropdownPos.left, zIndex: 9999 }}
+                                                    >
+                                                        <button
+                                                            onClick={(e) => handleSidebarViewNavigation(e, 'manage_operators', { onNavigate: () => stableSidebarHandleToggleEmployeesDropdown(true) })}
+                                                            className={`w-full text-left px-4 py-2 hover:bg-gray-100 text-black ${view === 'manage_operators' ? 'bg-gray-100 font-medium' : ''}`}
+                                                        >
+                                                            <FaIcon className="fas fa-user-edit mr-2"></FaIcon> Операторы
+                                                        </button>
+
+                                                        <div className="border-t border-gray-200" />
+
+                                                        <button
+                                                            onClick={(e) => handleSidebarViewNavigation(e, 'manage_trainees', { onNavigate: () => stableSidebarHandleToggleEmployeesDropdown(true) })}
+                                                            className={`w-full text-left px-4 py-2 hover:bg-gray-100 text-black ${view === 'manage_trainees' ? 'bg-gray-100 font-medium' : ''}`}
+                                                        >
+                                                            <FaIcon className="fas fa-user-graduate mr-2"></FaIcon> Стажёры
+                                                        </button>
+                                                    </div>
+                                                )}
                                             </li>
                                         </>
                                     )}
@@ -61870,6 +61949,29 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     )}
                                 </div>
                                 )}
+                                {view === 'manage_trainees' && canSeeTraineesList && renderEmployeeDirectorySection({
+                                    title: 'Стажёры',
+                                    addLabel: 'Добавить стажёра',
+                                    addIcon: 'fas fa-user-graduate',
+                                    role: 'trainee',
+                                    // Стажёр — будущий оператор: колонки как у «Сотрудников», по отделу из фильтра.
+                                    variant: 'operator',
+                                    deptFields: traineeDeptFields,
+                                    items: traineeUsers,
+                                    activeStatusTab: activeTraineeTab,
+                                    setActiveStatusTab: setActiveTraineeTab,
+                                    searchQuery: traineeSearchQuery,
+                                    setSearchQuery: setTraineeSearchQuery,
+                                    searchPlaceholder: 'Поиск по имени стажёра...',
+                                    emptyText: 'Стажёры не найдены.',
+                                    emptySearchText: 'Стажёры по запросу не найдены.',
+                                    countLabel: 'стажёров',
+                                    canAdd: canManageTrainees,
+                                    readOnly: !canManageTrainees,
+                                    departmentFilter: traineeDeptFilter,
+                                    setDepartmentFilter: setTraineeDeptFilter,
+                                    departmentOptions: departments,
+                                })}
                                 {view === 'manage_trainers' && renderEmployeeDirectorySection({
                                     title: 'Тренеры',
                                     addLabel: 'Добавить тренера',

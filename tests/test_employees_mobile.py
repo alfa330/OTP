@@ -147,7 +147,7 @@ class AppBranchTests(unittest.TestCase):
         """Супервайзеры, тренеры, админы: ветка телефона до колонок таблицы."""
         source = directory_source()
         self.assertLess(source.index('if (isMobileShell) {'),
-                        source.index("const columns = buildEmployeeSectionColumns(role === 'operator' ? 'operator' : 'staff');"))
+                        source.index("const columns = buildEmployeeSectionColumns(columnsVariant, deptFields);"))
         self.assertLess(source.index('return renderEmployeesPhone({'), source.index('<table'))
 
     def test_employees_section_desktop_block_is_closed_on_a_phone(self):
