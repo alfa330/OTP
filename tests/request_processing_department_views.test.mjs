@@ -20,6 +20,7 @@ import {
     departmentHidesEmployeeTaxiproId,
     departmentRestrictsViews,
     firstAllowedView,
+    isRestrictedTrainee,
     rankAndFileTasksAllowed,
 } from '../src/utils/departmentViews.js';
 
@@ -38,6 +39,16 @@ const employee = (role = 'operator', code = CODE) => ({ id: 3, role, department_
 const head = () => ({
     id: 1, role: 'admin', department_code: CODE, department_id: 2008,
     headed_department_id: 2008,
+});
+
+/* Стажёра ООЗ с 08.12.2026 ведёт набор его должности — «Вики» (тренажёры),
+   «Тренажёр», «Списки Байги», «Термокороба»: он сильнее карты отдела. */
+test('ООЗ: стажёр — набор своей должности, а не «Рассылки»', () => {
+    const user = employee('trainee');
+    assert.equal(departmentRestrictsViews(user), true);
+    assert.equal(departmentAllowsView(user, 'driver_mailings'), false);
+    assert.equal(departmentAllowsView(user, 'voice_trainer'), true);
+    assert.equal(firstAllowedView(user, []), 'wiki');
 });
 
 for (const role of ['operator']) {
@@ -59,18 +70,6 @@ for (const role of ['operator']) {
         assert.equal(firstAllowedView(user, []), 'driver_mailings');
     });
 }
-
-/* Стажёру ООЗ записан тот же список, что оператору, — это «стажёр как оператор», и набор стажёра его заменяет
-   (владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть операторы. Надо исправлять»;
-   ТЗ IC-355 — «Вики», «Тренажёр», «Списки Байги»). Дом — «Профиль». */
-test('ООЗ: стажёр — набором стажёра, без «Рассылок»', () => {
-    const user = employee('trainee');
-    assert.equal(departmentRestrictsViews(user), true);
-    assert.equal(departmentAllowsView(user, 'driver_mailings'), false);
-    assert.equal(departmentAllowsView(user, 'profile'), true);
-    assert.equal(departmentAllowsView(user, 'events'), false);
-    assert.equal(firstAllowedView(user, []), 'profile');
-});
 
 test('ООЗ: глава отдела без ограничений — её меню не меняется', () => {
     assert.equal(departmentRestrictsViews(head()), false);
@@ -166,8 +165,9 @@ test('ООЗ: «Мои смены» — только названным, а не
         for (const role of ['operator', 'trainee']) {
             const user = named(id, { role });
             assert.equal(departmentAllowsView(user, 'work_schedules'), false, `${role}/${id}`);
-            // Стажёр — своим набором (08.12.2026): дом у него «Профиль».
-            assert.equal(firstAllowedView(user, []), role === 'trainee' ? 'profile' : 'driver_mailings', `${role}/${id}`);
+            // Стажёра (08.12.2026) ведёт набор его должности: первым — «Вики».
+            assert.equal(firstAllowedView(user, []), role === 'trainee' ? 'wiki' : 'driver_mailings',
+                `${role}/${id}`);
         }
     }
     // Карта отдела не тронута: добавка живёт отдельной строкой.
@@ -368,6 +368,7 @@ const scopeFor = (user, view, url, redirectToView) => ({
     EMPLOYEE_ACCOUNTING_MANAGER_MENU: [], TRAINER_ALLOWED_VIEWS: [],
     isAdminLikeRole: false, isDepartmentHeadUser: false, isPlainTrainer: false,
     departmentAllowsView, departmentRestrictsViews, firstAllowedView, isDepartmentHead, isSupervisorRole,
+    isRestrictedTrainee,
     canAccessDriverMailings: canAccessDriverMailingsForUser(user),
     redirectToView,
 });

@@ -65,10 +65,14 @@ for (const code of BACK_OFFICE_CODES) {
     });
 
     test(`${code}: у рядового сотрудника профиль и задачи`, () => {
-        // Собственная роль отдела — рядом с operator/trainee: людей, заведённых
-        // до её появления, никто не переписывал, и ограничение обязано
-        // действовать на всех троих одинаково.
-        for (const role of ['operator', 'trainee', ownRole(code)]) {
+        // Собственная роль отдела — рядом с operator: людей, заведённых до её
+        // появления, никто не переписывал, и ограничение обязано действовать на
+        // обоих одинаково. Стажёра с 08.12.2026 ведёт набор его должности
+        // (четыре раздела, «на данный момент») — сильнее карты отдела.
+        const trainee = employee(code, 'trainee');
+        assert.equal(departmentAllowsView(trainee, 'profile'), false);
+        assert.equal(firstAllowedView(trainee, []), 'wiki');
+        for (const role of ['operator', ownRole(code)]) {
             const user = employee(code, role);
             assert.equal(departmentRestrictsViews(user), true);
             assert.equal(departmentAllowsView(user, 'profile'), true);
@@ -264,11 +268,11 @@ test('маркетинг: «Вики», «Ивенты» и «Лиды OLX» в�
 test('маркетинг: ограничение легло ТОЛЬКО на свою должность', () => {
     // Решение владельца: людей, заведённых в отделе до появления должности,
     // ограничение не касается, и глава отдела остаётся без ограничений.
+    // Стажёра (08.12.2026) ограничивает не карта отдела, а набор его должности.
     for (const role of ['operator', 'sv']) {
         assert.equal(departmentRestrictsViews(employee(MARKETING_CODE, role)), false, role);
     }
-    // Стажёр — своим набором (08.12.2026, ТЗ IC-355), как в любом отделе без набора для стажёра.
-    assert.equal(departmentRestrictsViews(employee(MARKETING_CODE, 'trainee')), true, 'trainee');
+    assert.equal(departmentRestrictsViews(employee(MARKETING_CODE, 'trainee')), true, 'стажёр');
     assert.equal(departmentRestrictsViews(head(MARKETING_CODE)), false, 'глава');
 });
 

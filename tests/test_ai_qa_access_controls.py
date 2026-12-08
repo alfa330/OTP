@@ -140,8 +140,10 @@ class AiQaAccessControlTests(unittest.TestCase):
         # СВ — только отдела продаж, не «любой СВ раздела ИИ-оценки».
         self.assertIn("isOpSalesSupervisorForAiQa(userLike)", predicate)
         self.assertNotIn("isAiQaSupervisor", predicate)
+        # «&& traineeViewsAllow» — набор стажёра (08.12.2026) прячет и разделы со своим кругом.
         self.assertIn(
-            "const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user);",
+            "const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user)"
+            " && traineeViewsAllow(user, 'wazzup_chats');",
             self.app_source,
         )
         self.assertNotIn("canAccessAiQaSection = canAccessVerifierChats", self.app_source)

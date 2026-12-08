@@ -487,6 +487,11 @@ def register(bp, wiki_route, db, log_ip, gcs):
         # /articles/<id>/docx проверяет ту же формулу — кнопка не появится у
         # того, кому дверь ответит отказом.
         article['can_download'] = wiki_access.may_export(ctx['otp_role'])
+        # «История» — не стажёру: в вики у него только тренажёры (08.12.2026), и
+        # дверь истории ему закрыта (access.TRAINERS_ONLY_ROUTES). Кнопка
+        # рисуется по этому признаку — иначе она отвечала бы отказом.
+        article['can_view_history'] = not wiki_access.trainers_only(
+            ctx['otp_role'], is_department_head=bool(ctx['headed_department_ids']))
         article['file_urls'] = _display_urls(cursor, ctx, article, visible)
         return jsonify(article)
 

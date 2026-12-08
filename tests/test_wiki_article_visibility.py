@@ -37,7 +37,10 @@ ROOT = Path(__file__).resolve().parents[1]
 _STUBS = """
 WITH wiki_articles AS (
     SELECT id::int, status::text, visibility_mode::text, strict_mode::boolean,
-           author_id::int, owner_user_id::int
+           author_id::int, owner_user_id::int,
+           -- Тип читает сужение стажёра (08.12.2026); сценарии файла про него не
+           -- говорят — все статьи обычные.
+           'general'::text AS article_type
       FROM (VALUES {articles}) AS t(
         id, status, visibility_mode, strict_mode, author_id, owner_user_id)
 ),
@@ -144,6 +147,8 @@ class ArticleVisibilitySqlTest(unittest.TestCase):
             # тому, кому поручили его выпустить, и только там (wiki/queries.py:
             # granted_rule_rights). Пусто — заведомо непопадающее значение.
             draft_sections=list(draft_sections) or [-1],
+            # Сужение стажёра до тренажёров (08.12.2026) здесь не действует.
+            only_types=None,
         )
         cur = self.conn.cursor()
         try:

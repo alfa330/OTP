@@ -1124,6 +1124,11 @@ class DocxRouteTests(unittest.TestCase):
             for article_id in (1, 2, 777):
                 response = client.get('/api/wiki/articles/%d/docx' % article_id)
                 self.assertEqual(response.status_code, 403, (role, article_id))
+                if role == 'trainee':
+                    # Стажёру в вики — только тренажёры (08.12.2026): дверь выгрузки
+                    # закрыта ему раньше прав статьи (TRAINERS_ONLY_ROUTES).
+                    self.assertEqual(response.get_json().get('code'), 'WIKI_TRAINERS_ONLY')
+                    continue
                 self.assertEqual(response.get_json().get('code'), 'WIKI_FORBIDDEN')
                 self.assertEqual(response.get_json().get('required'), 'admin')
             self.assertEqual(self.logged, [], 'отказ в журнал статьи не пишется')

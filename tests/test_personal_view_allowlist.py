@@ -177,10 +177,10 @@ class MirrorTests(unittest.TestCase):
             server = namespace['_personal_views_for'](user_id, role)
             self.assertEqual(answer, list(server) if server is not None else None, (user_id, role, head))
             restricted += answer is not None
-        # Сетка не вырождена: набор и действует, и снимается. Действует он у
-        # двух записей id (число и строка) на пяти рядовых ролях и на роли в
-        # другом регистре — без главенства; и у стажёра с остальными тремя id —
-        # набор стажёра по умолчанию (08.12.2026, ТЗ IC-355).
+        # Сетка не вырождена: набор и действует, и снимается. Личный — у двух
+        # записей id (число и строка) на пяти рядовых ролях и на роли в другом
+        # регистре — без главенства; у стажёра — набор должности (08.12.2026), у
+        # трёх остальных записей id тоже.
         self.assertEqual(restricted, 2 * 6 + 3)
         self.assertLess(restricted, len(cases) - 10)
 
@@ -213,8 +213,11 @@ class MirrorTests(unittest.TestCase):
         views = _server_namespace()['_personal_views_for']
         self.assertEqual(views(ANALYST_ID, 'operator'), ('baiga', 'wiki'))
         self.assertEqual(views(str(ANALYST_ID), 'operator'), ('baiga', 'wiki'))
-        for role in ('trainee', 'hr_manager', 'accounting_manager', 'marketing_manager'):
+        for role in ('hr_manager', 'accounting_manager', 'marketing_manager'):
             self.assertEqual(views(ANALYST_ID, role), ('baiga', 'wiki'), role)
+        # Стажёр — набор его должности (08.12.2026): сильнее личного, при любом id.
+        for user_id in (ANALYST_ID, ANALYST_ID + 1, None):
+            self.assertEqual(views(user_id, 'trainee'), ('wiki', 'voice_trainer', 'baiga', 'thermoboxes'), user_id)
         self.assertIsNone(views(ANALYST_ID + 1, 'operator'))
         self.assertIsNone(views(None, 'operator'))
         self.assertIsNone(views('abc', 'operator'))

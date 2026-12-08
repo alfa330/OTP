@@ -21,7 +21,16 @@ const STEPS = [
     'Он подтвердит доступ у себя в разделе «QR доступ» — раздел откроется сам.',
 ];
 
-const SensitiveSectionGate = ({ sectionTitle, description, checking = false, onRequestQr }) => {
+/* Стажёру код открывает тренер (решение владельца 08.12.2026): «покажите
+   супервайзеру» отправило бы его не к тому человеку. */
+const TRAINER_STEPS = [
+    STEPS[0],
+    'Покажите его тренеру.',
+    STEPS[2],
+];
+
+const SensitiveSectionGate = ({ sectionTitle, description, checking = false, onRequestQr, approver = null }) => {
+    const steps = approver === 'trainer' ? TRAINER_STEPS : STEPS;
     if (checking) {
         // Пока статус сессии не приехал, замок не показываем: у того, кто уже
         // подтвердил доступ, он мигнул бы на долю секунды — и это выглядело бы
@@ -52,7 +61,7 @@ const SensitiveSectionGate = ({ sectionTitle, description, checking = false, onR
                 </div>
 
                 <ol className="mt-6 space-y-2.5">
-                    {STEPS.map((step, index) => (
+                    {steps.map((step, index) => (
                         <li key={index} className="flex items-start gap-3 text-[13.5px] text-slate-700">
                             <span className="mt-[1px] flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-500">
                                 {index + 1}

@@ -103,7 +103,7 @@ OWN_CIRCLE_VIEWS = frozenset({'crm_tickets', 'complaints', 'payments', 'discipli
                               'client_cards', 'secret_santa', 'hiring'})
 
 
-def sources_outside_views(allowed_views):
+def sources_outside_views(allowed_views, own_circle=OWN_CIRCLE_VIEWS):
     """Источники, ВСЕ строки которых ведут в разделы, скрытые личным набором.
 
     Набор прячет раздел, если его нет в allowed_views и у раздела нет своего
@@ -111,8 +111,12 @@ def sources_outside_views(allowed_views):
     один нескрытый раздел, и источник, у которого есть строки без перехода: они
     никуда не зовут. Незнакомый источник тоже остаётся: забытая строка карты
     должна стоить лишнего уведомления, а не пропавшего.
+
+    own_circle — какие разделы со своим кругом набор НЕ прячет. Набор стажёра
+    строже (решение владельца 08.12.2026): прячет и их, все — ему передают
+    пустой own_circle.
     """
-    shown = set(allowed_views or ()) | OWN_CIRCLE_VIEWS
+    shown = set(allowed_views or ()) | set(own_circle or ())
     hidden = []
     for name in SOURCES:
         views = SOURCE_VIEWS.get(name)

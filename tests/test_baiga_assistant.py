@@ -251,10 +251,14 @@ class AccessTests(unittest.TestCase):
         always = [person('super_admin', None), person('admin', 'marketing', ('marketing',)),
                   person('admin', 'op', ('op',)), person('admin', 'szov', ('szov',)),
                   person('sv', 'op'), person('supervisor', 'szov')]
+        # Стажёр — строкой стажёров раздела, в любом отделе (08.12.2026). Сам
+        # помощник вики стажёру закрыт своей дверью (wiki/access.py:
+        # TRAINERS_ONLY_ROUTES), здесь — только гейты раздела.
         after_qr = [person('operator', 'op'), person('operator', 'szov'),
-                    person('marketing_manager', 'marketing'), person('operator', 'marketing')]
+                    person('marketing_manager', 'marketing'), person('operator', 'marketing'),
+                    person('trainee', 'op'), person('trainee', 'tez')]
         never = [person('operator', 'tez'), person('admin', 'tez', ('tez',)), person('sv', 'tez'),
-                 person('trainer', 'szov'), person('trainee', 'op'), person('admin', 'szov'),
+                 person('trainer', 'szov'), person('admin', 'szov'),
                  person('sv', 'marketing'), person('operator', 'front_office'),
                  person('admin', 'front_office', ('front_office',))]
         for ctx in always:
@@ -1962,11 +1966,12 @@ class RouteTests(unittest.TestCase):
 
     def test_section_gate_is_asked_even_when_the_wiki_gate_is_not(self):
         """Кого вика про QR не спрашивает, раздел спрашивает: наборы должностей
-        под двумя замками разные. Это стажёр, которому раздел выдан из него
-        самого (кнопка «Доступ»): общий замок портала стажёра не спрашивает,
-        замок раздела — да."""
-        self.wiki_viewer = wiki_person('trainee')
-        self.viewer = person('trainee', 'szov', user_id=42, grants=('read',))
+        под двумя замками разные. Это оператор отдела разработки, которому раздел
+        выдан из него самого (кнопка «Доступ»): вику отделу открыли без QR
+        (01.12.2026), а замок раздела его спрашивает. (До 08.12.2026 здесь был
+        стажёр — теперь его спрашивают оба замка, а помощник ему закрыт.)"""
+        self.wiki_viewer = dict(wiki_person('operator'), department_code='development')
+        self.viewer = person('operator', 'development', user_id=42, grants=('read',))
         self.key.return_value = False
         response = self.ask('ВУ ZZ123456 какое место')
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
@@ -1977,6 +1982,16 @@ class RouteTests(unittest.TestCase):
         self.key.return_value = True
         self.ask('ВУ ZZ123456 какое место')
         self.assertIn('Списки Байги', self.seen['user'])
+
+    def test_trainee_has_no_assistant_door(self):
+        """Стажёру в вики — только тренажёры (08.12.2026): помощника нет и после QR."""
+        self.wiki_viewer = wiki_person('trainee')
+        self.viewer = person('trainee', 'szov', user_id=42)
+        self.key.return_value = True
+        response = self.ask('ВУ ZZ123456 какое место')
+        self.assertEqual(response.status_code, 403, response.get_data(as_text=True))
+        self.assertEqual(response.get_json()['code'], 'WIKI_TRAINERS_ONLY')
+        self.assertNotIn('user', self.seen)
 
     def test_neither_gate_asks_the_hr_manager_with_a_granted_section(self):
         """Кадровику портал QR не выдаёт: вика его не спрашивает, и раздел,

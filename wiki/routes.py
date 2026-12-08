@@ -174,6 +174,19 @@ def build_wiki_blueprint(*, db, require_api_key, build_cors_preflight_response,
                                 "code": "SENSITIVE_ACCESS_REQUIRED",
                             }), 403
 
+                        # Стажёру — только тренажёры (решение владельца
+                        # 08.12.2026): статьи сужает периметр чтения, а двери
+                        # без статей (помощник, справочники, новости, правка)
+                        # закрыты перечнем — wiki/access.py: TRAINERS_ONLY_ROUTES.
+                        if wiki_access.trainers_only(
+                                context['otp_role'],
+                                is_department_head=bool(context['headed_department_ids']),
+                        ) and not wiki_access.trainers_only_route_allowed(rule, request.method):
+                            return jsonify({
+                                "error": "Стажёру в «Вики» открыты только тренажёры",
+                                "code": "WIKI_TRAINERS_ONLY",
+                            }), 403
+
                         gate = (context['role_capabilities'] if capability_from_role
                                 else capabilities)
                         if capability and not gate.get(capability):
@@ -249,6 +262,11 @@ def build_wiki_blueprint(*, db, require_api_key, build_cors_preflight_response,
                 and bool(ctx['capabilities'].get('can_manage_access')),
             ),
             "subjects": ctx['subjects'],
+            # Стажёр: в вики только тренажёры — интерфейс гасит остальные
+            # вкладки (spaceFeatures.js: effectiveFeatures). Признак считает
+            # сервер тем же правилом, что сужает периметр и закрывает двери.
+            "trainers_only": wiki_access.trainers_only(
+                ctx['otp_role'], is_department_head=bool(ctx['headed_department_ids'])),
         }
         if ready:
             # Гостевой доступ отвечает на два разных вопроса, и оба — здесь.

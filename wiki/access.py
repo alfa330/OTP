@@ -84,6 +84,49 @@ QR_GATED_ROLES = frozenset({'operator', 'accounting_manager', 'marketing_manager
 # src/utils/departmentViews.js; тест сверяет оба места.
 WIKI_QR_FREE_DEPARTMENT_CODES = frozenset({'development'})
 
+# Стажёр «на данный момент» — только тренажёры (решение владельца 08.12.2026:
+# «Вики — только с возможностью использования тренажёров»). Должность, а не
+# отдел: стажёр любого отдела видит в вики одни статьи типа «Тренажёр» — ни
+# остальных статей, ни помощника, ни справочников парков, офисов и городов.
+# Сужает ПЕРИМЕТР ЧТЕНИЯ (articles._VISIBLE_ARTICLES_SQL), а не витрину: тогда
+# список, поиск, подсказки, главная, «Связанные материалы» и наставник
+# «Тренажёра» (voice_trainer) отдают одно и то же, и закрытая статья не утечёт
+# заголовком ни в одном из них. Своим правилам раздела и статьи сужение не
+# мешает: тренажёр вне периметра стажёра так и останется ему закрытым.
+# Главу отдела не касается — как и замок QR ниже. Зеркало во фронте —
+# isRestrictedTrainee (src/utils/departmentViews.js); тест сверяет оба места.
+TRAINERS_ONLY_ROLES = frozenset({'trainee'})
+TRAINER_ARTICLE_TYPES = ('trainer',)
+
+# Двери вики, открытые стажёру: чтение витрины и статьи, поиск по ним, файлы и
+# ролики внутри статей, прохождение тренажёра (его учёт), ознакомление и
+# избранное. Остальное — помощник, справочники, новости, вопросы, правка,
+# выгрузки — отвечает WIKI_TRAINERS_ONLY: перечень, а не исключения, чтобы новая
+# дверь вики не открылась стажёру молча. Пара — шаблон пути, как он объявлен в
+# wiki_route, и метод.
+TRAINERS_ONLY_ROUTES = frozenset({
+    ('/ping', 'GET'),
+    ('/me', 'GET'),
+    ('/structure', 'GET'),
+    ('/home', 'GET'),
+    ('/articles', 'GET'),
+    ('/articles/<slug>', 'GET'),
+    ('/search', 'GET'),
+    ('/search/authors', 'GET'),
+    ('/suggest', 'GET'),
+    ('/file/<file_id>', 'GET'),
+    ('/file/<file_id>/url', 'GET'),
+    ('/videos/<file_id>', 'GET'),
+    ('/trainers/runs', 'POST'),
+    ('/trainers/runs/<int:run_id>', 'POST'),
+    ('/ack/my', 'GET'),
+    ('/articles/<int:article_id>/ack', 'GET'),
+    ('/articles/<int:article_id>/ack/read', 'POST'),
+    ('/articles/<int:article_id>/ack/confirm', 'POST'),
+    ('/articles/<int:article_id>/favorite', 'POST'),
+    ('/articles/<int:article_id>/favorite', 'DELETE'),
+})
+
 
 def role_level_of(role):
     """Уровень должности по шкале ROLE_LEVELS. Незнакомая роль — 0.
@@ -137,9 +180,16 @@ def requires_sensitive_qr(otp_role, *, is_department_head=False, department_code
 
     department_code — код отдела человека: отделам из
     WIKI_QR_FREE_DEPARTMENT_CODES вики открыта без подтверждения.
+
+    Стажёр (TRAINERS_ONLY_ROLES) — за подтверждением в любом отделе, и это
+    сильнее снятия QR отделу: его четыре раздела открывает тренер сканом
+    (решение владельца 08.12.2026: «должен быть ограничитель кюар который будет
+    открыть тренер»).
     """
     if is_department_head:
         return False
+    if trainers_only(otp_role):
+        return True
     if str(department_code or '').strip().lower() in WIKI_QR_FREE_DEPARTMENT_CODES:
         return False
     # Бэк-офис здесь наравне с операторами. Их роль отделена от
@@ -147,6 +197,27 @@ def requires_sensitive_qr(otp_role, *, is_department_head=False, department_code
     # переименование должности не повод молча снять подтверждение,
     # которое до него действовало.
     return normalize_role(otp_role) in QR_GATED_ROLES
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Стажёр: только тренажёры
+# ─────────────────────────────────────────────────────────────────────────────
+
+def trainers_only(otp_role, *, is_department_head=False):
+    """Видит ли человек в вики одни тренажёры (TRAINERS_ONLY_ROLES)."""
+    return not is_department_head and normalize_role(otp_role) in TRAINERS_ONLY_ROLES
+
+
+def reader_article_types(otp_role, *, is_department_head=False):
+    """Типы статей, которыми сужен периметр чтения, или None — не сужен."""
+    if trainers_only(otp_role, is_department_head=is_department_head):
+        return TRAINER_ARTICLE_TYPES
+    return None
+
+
+def trainers_only_route_allowed(rule, method):
+    """Открыта ли стажёру дверь вики: шаблон пути и метод (TRAINERS_ONLY_ROUTES)."""
+    return (str(rule or ''), str(method or '').upper()) in TRAINERS_ONLY_ROUTES
 
 
 # ─────────────────────────────────────────────────────────────────────────────

@@ -11,6 +11,9 @@
     супервайзеры ОП и СЗоВ          поиск и просмотр
     операторы ОП и СЗоВ,
     сотрудники «Маркетинга»         поиск и просмотр — после QR
+    стажёры любого отдела           поиск и просмотр — после QR, который
+                                    открывает тренер (08.12.2026: «Списки
+                                    Байги» — один из четырёх разделов стажёра)
     остальные                       раздел закрыт
 
 «Остальные» — это и те, кого постановка #356 (п. 2) называла шире: главы прочих
@@ -34,8 +37,9 @@
 
 Рядовой сотрудник входит ТОЛЬКО через QR-замок, ключ тот же, что у «Посылок»
 (двух разных QR на один экран человек не различит). Кого общий замок портала не
-спрашивает и кто не назван выше (стажёр, тренер), тому раздел по кругу закрыт:
-открыть его без замка значило бы показать ФИО и номера ВУ без подтверждения.
+спрашивает и кто не назван выше (тренер), тому раздел по кругу закрыт: открыть
+его без замка значило бы показать ФИО и номера ВУ без подтверждения. Стажёр —
+своей строкой круга (SLOT_TRAINEE), не по отделу: его замок спрашивает всегда.
 Вошедшего по выдаче спрашивают так же — см. requires_sensitive_qr.
 
 Аналитик — единственный, кого замок не спрашивает вопреки должности: он назван
@@ -99,6 +103,15 @@ SLOT_HEAD, SLOT_SV, SLOT_STAFF, SLOT_NAMED = 'head', 'sv', 'staff', 'named'
 CIRCLE = ((MANAGE_DEPARTMENT_CODE, ((SLOT_HEAD, LEVEL_FULL), (SLOT_STAFF, LEVEL_READ))),) + tuple(
     (code, ((SLOT_HEAD, LEVEL_READ), (SLOT_SV, LEVEL_READ), (SLOT_STAFF, LEVEL_READ)))
     for code in READ_DEPARTMENT_CODES)
+
+# Стажёры — строкой на ВСЮ должность, а не по отделу (решение владельца
+# 08.12.2026: у стажёра любого отдела четыре раздела, «Списки Байги» среди них).
+# Уровень «Чтение» — поиск и просмотр, без выгрузки: как у операторов. Замок
+# спрашивает стажёра всегда (QR_ASKED_ROLES), открывает его тренер. Глава отдела
+# с должностью стажёра под строку не подпадает — у главы своя строка отдела.
+SLOT_TRAINEE = 'trainee'
+TRAINEE_SLOT = SLOT_TRAINEE + ':all'
+TRAINEE_LEVEL = LEVEL_READ
 
 # Кому выдают: человеку, группе, отделу — ровно то, что назвал владелец.
 SUBJECT_USER, SUBJECT_GROUP, SUBJECT_DEPARTMENT = 'user', 'group', 'department'
@@ -192,6 +205,7 @@ def circle_defaults():
     строки, которые можно править. Функцией, а не константой: именной список
     читается в момент вызова."""
     defaults = {circle_slot(kind, code): level for code, kinds in CIRCLE for kind, level in kinds}
+    defaults[TRAINEE_SLOT] = TRAINEE_LEVEL
     defaults.update((circle_slot(SLOT_NAMED, user_id), LEVEL_FULL) for user_id in ANALYST_USER_IDS)
     return defaults
 
@@ -213,7 +227,14 @@ def _circle_slots(ctx):
                     or (kind == SLOT_SV and supervisor and own == code)
                     or (kind == SLOT_STAFF and staff and own == code)):
                 slots.append(circle_slot(kind, code))
+    if is_trainee(ctx):
+        slots.append(TRAINEE_SLOT)
     return slots
+
+
+def is_trainee(ctx):
+    """Стажёр, не глава отдела, — под строку TRAINEE_SLOT."""
+    return not is_department_head(ctx) and _exact_role(ctx.get('role')) == 'trainee'
 
 
 def _slot_level(slot, edited, default):
@@ -268,6 +289,11 @@ def circle(edited=None):
     rows = [{'slot': 'super_admin', 'kind': 'super_admin', 'level': LEVEL_FULL, 'qr': False, 'locked': True}]
     rows.extend(row(circle_slot(kind, code), kind, default, code=code)
                 for code, kinds in CIRCLE for kind, default in kinds)
+    # Стажёры — после отделов: строка не отдела, а должности во всех отделах.
+    # Замок спрашивает их всегда (QR_ASKED_ROLES), поэтому qr — как у рядовых.
+    trainee_row = row(TRAINEE_SLOT, SLOT_TRAINEE, TRAINEE_LEVEL)
+    trainee_row['qr'] = True
+    rows.append(trainee_row)
     rows.extend(row(circle_slot(SLOT_NAMED, user_id), SLOT_NAMED, LEVEL_FULL, user_id=user_id)
                 for user_id in sorted(ANALYST_USER_IDS))
     return rows

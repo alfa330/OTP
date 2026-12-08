@@ -28,7 +28,14 @@ const head = () => ({
     id: 30, role: 'operator', department_code: CODE, department_id: 900, headed_department_id: 900,
 });
 
-for (const role of ['operator', 'trainee']) {
+// Стажёра с 08.12.2026 ведёт набор его должности (четыре раздела) — сильнее набора отдела.
+test('аренда: стажёр — набор своей должности, а не отдела', () => {
+    const user = employee('trainee');
+    assert.equal(departmentAllowsView(user, 'profile'), false);
+    assert.equal(firstAllowedView(user, []), 'wiki');
+});
+
+for (const role of ['operator']) {
     test(`аренда: ${role} видит только «Профиль»`, () => {
         const user = employee(role);
         assert.equal(departmentRestrictsViews(user), true);

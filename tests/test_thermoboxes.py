@@ -93,11 +93,30 @@ class PerimeterTests(unittest.TestCase):
     def test_head_of_another_department_is_not_let_in(self):
         self.assertFalse(any(self.caps(role='admin', department_code=None, headed_codes=('hr',)).values()))
 
-    def test_other_departments_and_trainers_are_not_let_in(self):
+    def test_other_departments_are_not_let_in(self):
         for kwargs in ({'department_code': 'tez'}, {'department_code': 'hr'}, {'department_code': None},
-                       {'role': 'sv', 'department_code': 'tez'},
-                       {'role': 'trainer', 'department_code': 'szov'}, {'role': 'trainer', 'department_code': 'op'}):
+                       {'role': 'sv', 'department_code': 'tez'}):
             self.assertFalse(any(self.caps(**kwargs).values()), kwargs)
+
+    def test_trainer_and_trainee_look_in_any_department(self):
+        """Владелец 08.12.2026: «так же для тренера открой доступ к разделу
+        термокороб»; у стажёра раздел — один из четырёх его разделов. Только
+        смотрят — ни выгрузки, ни обновления."""
+        for role in ('trainer', 'trainee'):
+            for code in ('szov', 'op', 'tez', 'hr', None):
+                self.assertEqual(self.caps(role=role, department_code=code), {
+                    'can_open': True, 'can_edit': False, 'can_manage': False, 'can_edit_memo': False,
+                    'can_export': False, 'can_sync': False}, (role, code))
+
+    def test_only_trainee_is_asked_for_qr(self):
+        """Замок — у стажёра, его открывает тренер (08.12.2026). Глава отдела с
+        должностью стажёра и все остальные входят без QR: данных водителей в
+        разделе нет."""
+        self.assertTrue(access.requires_sensitive_qr(person(role='trainee', department_code='szov')))
+        self.assertFalse(access.requires_sensitive_qr(
+            person(role='trainee', department_code='szov', headed_codes=('szov',))))
+        for role in ('operator', 'trainer', 'sv', 'admin', 'super_admin'):
+            self.assertFalse(access.requires_sensitive_qr(person(role=role, department_code='szov')), role)
 
     def test_global_admin_exports_and_refreshes(self):
         for role in ('super_admin', 'admin'):
@@ -140,8 +159,10 @@ class AccessTests(unittest.TestCase):
         self.assertFalse(caps['can_open'])
         self.assertFalse(caps['can_edit_memo'])
 
-    def test_trainer_is_not_let_in(self):
-        self.assertFalse(self.caps(role='trainer', department_code='szov')['can_open'])
+    def test_trainer_looks_but_does_not_edit(self):
+        caps = self.caps(role='trainer', department_code='szov')
+        self.assertTrue(caps['can_open'])
+        self.assertFalse(caps['can_edit'] or caps['can_manage'] or caps['can_edit_memo'] or caps['can_export'])
 
     def test_other_departments_are_not_let_in(self):
         for code in ('tez', 'hr', None):
@@ -471,11 +492,14 @@ class _Base(unittest.TestCase):
         self.addCleanup(today.stop)
 
         app = Flask(__name__)
+        # QR сессии спрашивается только у стажёра (08.12.2026); по умолчанию не подтверждён.
+        self.qr_granted = False
         app.register_blueprint(routes.build_thermoboxes_blueprint(
             db=self.db,
             require_api_key=lambda f: f,
             build_cors_preflight_response=lambda: ('', 204),
             resolve_requester=lambda: (self.viewer['user_id'], None, None),
+            sensitive_access_granted=lambda user_id: self.qr_granted,
         ))
         app.config['TESTING'] = True
         self.client = app.test_client()
@@ -510,6 +534,21 @@ class ScreenTests(_Base):
         response = self.client.get('/api/thermoboxes')
         self.assertEqual(response.status_code, 403)
         self.assertEqual(response.get_json()['code'], 'THERMO_SECTION_CLOSED')
+
+    def test_trainee_sees_the_screen_after_qr_and_trainer_without_it(self):
+        """Владелец 08.12.2026: стажёру раздел — после QR, который открывает
+        тренер; тренеру — сразу. Подтверждения нет — ни строки данных."""
+        self.viewer = person(role='trainee', department_code='tez')
+        response = self.client.get('/api/thermoboxes')
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.get_json()['code'], 'SENSITIVE_ACCESS_REQUIRED')
+        self.qr_granted = True
+        data = self.client.get('/api/thermoboxes').get_json()
+        self.assertEqual(len(data['rows']), 2)
+        self.assertFalse(data['capabilities']['can_export'])
+        self.qr_granted = False
+        self.viewer = person(role='trainer', department_code='hr')
+        self.assertEqual(len(self.client.get('/api/thermoboxes').get_json()['rows']), 2)
 
     def test_sales_department_sees_the_screen_without_export(self):
         self.viewer = person(department_code='op')
@@ -752,13 +791,19 @@ class WiringTests(unittest.TestCase):
         self.assertIn('from thermoboxes.routes import build_thermoboxes_blueprint', source)
         self.assertIn('app.register_blueprint(build_thermoboxes_blueprint(', source)
 
-    def test_lazy_view_without_qr_gate(self):
+    def test_lazy_view_with_qr_gate_only_for_the_trainee(self):
+        """Замка у раздела нет ни у кого, кроме стажёра: его четыре раздела
+        открывает тренер (08.12.2026), и замок — тот самый, что у «Тренажёра»."""
         self.assertIn(
             "const ThermoboxesView = lazyWithRetry(() => import('./components/thermoboxes/ThermoboxesView'));",
             self.app)
-        block = self.app.split('{view === "thermoboxes" && canAccessThermoboxesSection && (')[1].split('</Suspense>')[0]
+        block = self.app.split('{view === "thermoboxes" && canAccessThermoboxesSection && (traineeSectionLocked ? (')[1]
+        block = block.split('</Suspense>')[0]
+        self.assertIn('<SensitiveSectionGate', block)
+        self.assertIn('checking={traineeSectionChecking}', block)
         self.assertIn('<ThermoboxesView', block)
-        self.assertNotIn('SensitiveSectionGate', block)
+        self.assertIn('const traineeSectionLocked = traineeSectionQrRequiredFor(user) && !sensitiveAccess.granted;',
+                      self.app)
 
     def test_menu_item_is_declared_once_in_the_common_part(self):
         self.assertEqual(self.app.count("handleSidebarViewNavigation(e, 'thermoboxes')"), 1)
@@ -771,7 +816,9 @@ class WiringTests(unittest.TestCase):
         self.assertIn("const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov', 'op'];", self.app)
         self.assertEqual(set(access.SECTION_DEPARTMENT_CODES), {'front_office', 'szov', 'op'})
         predicate = self.app.split('const canAccessThermoboxesSectionForUser = (userLike) => {')[1].split('\n};')[0]
-        self.assertIn("if (role === 'trainer') return false;", predicate)
+        # Тренер и стажёр — должностью, в любом отделе (08.12.2026), как access.VIEW_ROLES.
+        self.assertIn("if (role === 'trainer' || role === 'trainee') return true;", predicate)
+        self.assertEqual(access.VIEW_ROLES, ('trainer', 'trainee'))
         self.assertIn("role === 'admin' && !isDepartmentHead(userLike)", predicate)
 
     def test_prototype_variants_are_gone(self):
@@ -798,8 +845,9 @@ class WiringTests(unittest.TestCase):
         self.assertIn("    thermoboxes: ['front_office', 'szov', 'op'],", self.app)
         self.assertIn("    thermoboxes: 'Thermoboxes',", self.app)
         self.assertIn("canAccessThermoboxesSection && deptAllowsInner('thermoboxes'),", self.app)
+        # Тренеру раздел открыт (08.12.2026) — тренерский гард его не уводит.
         trainer = self.app.split('const TRAINER_ALLOWED_VIEWS = Object.freeze([')[1].split(']);')[0]
-        self.assertNotIn("'thermoboxes'", trainer)
+        self.assertIn("    'thermoboxes',\n", trainer)
         # Флаг доступа обязан стоять в зависимостях гарда видимости: иначе
         # пришедший позже профиль не пустит человека в раздел до перезагрузки.
         deps = self.app.split("if (view === 'thermoboxes' && canAccessThermoboxesSection) return;")[1]

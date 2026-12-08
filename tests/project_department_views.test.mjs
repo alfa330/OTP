@@ -45,7 +45,14 @@ const employee = (code, role = 'operator') => ({ id: 41, role, department_code: 
 const head = (code) => ({ id: 40, role: 'operator', department_code: code, department_id: 990, headed_department_id: 990 });
 
 for (const code of ALL) {
-    for (const role of ['operator', 'trainee']) {
+    // Стажёра с 08.12.2026 ведёт набор его должности (четыре раздела, «на данный
+    // момент») — сильнее набора отдела: строка отдела для стажёра ждёт его снятия.
+    test(`${code}: стажёр — набор своей должности, а не отдела`, () => {
+        const user = employee(code, 'trainee');
+        assert.equal(departmentAllowsView(user, 'profile'), false);
+        assert.equal(firstAllowedView(user, []), 'wiki');
+    });
+    for (const role of ['operator']) {
         test(`${code}: ${role} видит «Профиль» и свои смены`, () => {
             const user = employee(code, role);
             assert.equal(departmentRestrictsViews(user), true);
@@ -109,12 +116,16 @@ test('aho: без групп и направлений, глава ведёт л
 /* «Вики» отделу разработки — решение владельца 01.12.2026, без QR. Карта отдела
    вики не открывает никому (свой флаг), поэтому смотрим набор «только это». */
 test('development: «Вики» в наборе оператора и стажёра и без QR; другим проектам — нет', () => {
-    for (const role of ['operator', 'trainee']) {
-        const user = employee('development', role);
-        assert.equal(personalViewsAllow(user, 'wiki'), true, role);
-        assert.equal(personalViewsOf(user)[0], 'profile', role);
-        assert.equal(departmentSkipsWikiQr(user), true, role);
-    }
+    const operator = employee('development', 'operator');
+    assert.equal(personalViewsAllow(operator, 'wiki'), true);
+    assert.equal(personalViewsOf(operator)[0], 'profile');
+    assert.equal(departmentSkipsWikiQr(operator), true);
+    // Стажёр (08.12.2026): набор его должности, вика в нём первой; QR в вики снят
+    // отделу, но у стажёра замок свой — его разделы открывает тренер
+    // (traineeSectionQrRequiredFor в App.jsx, trainers_only в wiki/access.py).
+    const trainee = employee('development', 'trainee');
+    assert.equal(personalViewsAllow(trainee, 'wiki'), true);
+    assert.equal(personalViewsOf(trainee)[0], 'wiki');
     // Поимённая добавка («Задачи») дописывается после вики, «Профиль» — первым.
     assert.deepEqual(personalViewsOf({ id: 667, role: 'operator', department_code: 'development' }),
         ['profile', 'work_schedules', 'wiki', 'tasks']);

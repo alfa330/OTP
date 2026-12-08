@@ -360,7 +360,8 @@ class WiringTests(unittest.TestCase):
         for needle in (
                 "const MailView = lazyWithRetry(() => import('./components/mail/MailView'));",
                 "const canAccessMailForUser = (userLike) => userLike?.mail_access === true;",
-                "const canAccessMailSection = canAccessMailForUser(user);",
+                # «&& traineeViewsAllow» — набор стажёра (08.12.2026).
+                "const canAccessMailSection = canAccessMailForUser(user) && traineeViewsAllow(user, 'mail');",
                 "(requestedViewFromUrl !== 'mail' || canAccessMailSection) &&",
                 "if (view === 'mail' && !canAccessMailSection) {",
                 "if (view === 'mail' && canAccessMailSection) return;",

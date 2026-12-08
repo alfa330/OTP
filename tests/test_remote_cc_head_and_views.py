@@ -1150,13 +1150,18 @@ class RemoteCcViewsMirrorTests(unittest.TestCase):
             for role, views in by_role.items():
                 if 'wiki' not in views:
                     continue
+                if role == 'trainee':
+                    # Стажёра (08.12.2026) замок спрашивает в любом отделе: его
+                    # разделы открывает тренер; строка отдела ждёт снятия набора.
+                    self.assertTrue(wiki_access.requires_sensitive_qr(role, department_code=code), (code, role))
+                    continue
                 if code in wiki_access.WIKI_QR_FREE_DEPARTMENT_CODES:
                     self.assertFalse(wiki_access.requires_sensitive_qr(role, department_code=code),
                                      (code, role))
                     continue
                 self.assertIn(role, gated_in_portal, role)
                 self.assertTrue(wiki_access.requires_sensitive_qr(role, department_code=code), (code, role))
-        self.assertFalse(wiki_access.requires_sensitive_qr('trainee'))
+        self.assertTrue(wiki_access.requires_sensitive_qr('trainee'))
         self.assertNotIn('wiki', _front_department_only_views()['remote_cc']['trainee'])
 
     def test_server_reads_the_set_like_the_frontend(self):
@@ -1192,7 +1197,8 @@ class RemoteCcViewsMirrorTests(unittest.TestCase):
 
         self.assertEqual(views(700, 'operator'), ('profile', 'work_schedules', 'wiki'))
         self.assertEqual(views('700', ' Operator '), ('profile', 'work_schedules', 'wiki'))
-        self.assertEqual(views(700, 'trainee'), ('profile', 'work_schedules'))
+        # Стажёр — набор его должности (08.12.2026), а не отдела.
+        self.assertEqual(views(700, 'trainee'), ('wiki', 'voice_trainer', 'baiga', 'thermoboxes'))
         # Роли вне набора отдела и чужие отделы — без набора.
         for role in ('hr_manager', 'accounting_manager', 'marketing_manager'):
             self.assertIsNone(views(700, role), role)
@@ -1261,12 +1267,17 @@ class RemoteCcBellTests(unittest.TestCase):
         self.assertEqual(hidden, {'tasks', 'it_tickets', 'task_board_requests', 'task_board_access'} | set(
             sources.sources_outside_views(('profile', 'work_schedules', 'wiki'))))
 
-    def test_trainee_has_no_wiki_in_the_bell_either(self):
+    def test_trainee_hears_only_about_his_four_sections(self):
+        """Стажёр (08.12.2026) — набор его должности: «Вики», «Тренажёр», «Списки
+        Байги», «Термокороба». О вики колокол говорит, о сменах — нет; набор строже
+        остальных и прячет и разделы со своим кругом — «Тайного Санту» тоже."""
         hidden = set(self._viewer(700, 'trainee', {700: 'remote_cc'})['hidden_sources'])
 
-        self.assertIn('wiki_ack', hidden)
-        self.assertIn('wiki_questions', hidden)
-        self.assertNotIn('shift_requests', hidden)
+        self.assertNotIn('wiki_ack', hidden)
+        self.assertNotIn('wiki_questions', hidden)
+        for name in ('shift_requests', 'crm', 'complaints', 'discipline', 'twofa', 'client_cards', 'hiring',
+                     'secret_santa'):
+            self.assertIn(name, hidden)
 
     def test_head_supervisor_and_other_departments_are_untouched(self):
         self.assertEqual(self._viewer(700, 'operator', {700: 'szov'})['hidden_sources'],

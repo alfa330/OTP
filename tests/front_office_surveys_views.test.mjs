@@ -22,6 +22,7 @@ import {
     departmentRestrictsViews,
     departmentUsesSimpleEmployeeAccounting,
     firstAllowedView,
+    isRestrictedTrainee,
     rankAndFileTasksAllowed,
 } from '../src/utils/departmentViews.js';
 import {
@@ -120,9 +121,12 @@ test('стажёру фронт-офиса «Опросы» не выданы �
     const user = employee('trainee');
     assert.deepEqual(DEPARTMENT_VIEW_ALLOWLIST.front_office.trainee, ['profile', 'work_schedules']);
     assert.equal(departmentAllowsView(user, 'surveys'), false);
-    assert.equal(departmentAllowsView(user, 'profile'), true);
-    assert.equal(departmentAllowsView(user, 'work_schedules'), true);
-    assert.equal(firstAllowedView(user, []), 'profile');
+    // С 08.12.2026 стажёра ведёт набор его должности («Вики», «Тренажёр», «Списки
+    // Байги», «Термокороба») — сильнее карты отдела: строка карты ждёт дня, когда
+    // ограничение «на данный момент» снимут.
+    assert.equal(departmentAllowsView(user, 'profile'), false);
+    assert.equal(departmentAllowsView(user, 'work_schedules'), false);
+    assert.equal(firstAllowedView(user, []), 'wiki');
     // Наборы сотрудника и стажёра — разные массивы: строка, дописанная одному,
     // не должна приехать второму.
     assert.notEqual(
@@ -259,7 +263,8 @@ test('стражи: глава и сотрудник остаются в «Оп�
     assert.deepEqual(settle(head(), 'surveys').trail, ['surveys']);
     assert.deepEqual(settle(employee(), 'surveys').trail, ['surveys']);
     assert.deepEqual(settle(supervisor(), 'surveys').trail, ['surveys', 'manage_operators']);
-    assert.deepEqual(settle(employee('trainee'), 'surveys').trail, ['surveys', 'profile']);
+    // Стажёра — набор его должности (08.12.2026): первым разделом — «Вики».
+    assert.deepEqual(settle(employee('trainee'), 'surveys').trail, ['surveys', 'wiki']);
 });
 
 test('стражи: вход и чужие разделы у фронт-офисов — как были, без зацикливания', () => {
@@ -387,6 +392,7 @@ const MOBILE_ACCESS = (() => {
 const mobileBar = (user, sections = {}) => {
     const access = evaluateIn({
         ...personFlags(user),
+        isRestrictedTrainee,
         wikiSectionEnabled: Boolean(sections.wiki),
         eventsSectionShown: departmentAllowsView(user, 'events'),
         canAccessGroupLateBotSection: Boolean(sections.groupLate),
@@ -399,10 +405,11 @@ test('бар телефона у фронт-офисов прежний: «Оп�
     const staff = mobileBar(employee(), { wiki: true });
     assert.equal(staff.access.surveys, true);
     assert.deepEqual(staff.tabs, ['work_schedules']);
-    // Стажёр: раздела нет ни в баре, ни во флагах.
+    // Стажёр: раздела нет ни в баре, ни во флагах. С 08.12.2026 бар стажёра — из
+    // его четырёх разделов; здесь открыта одна «Вики».
     const trainee = mobileBar(employee('trainee'), { wiki: true });
     assert.equal(trainee.access.surveys, false);
-    assert.deepEqual(trainee.tabs, ['work_schedules']);
+    assert.deepEqual(trainee.tabs, ['wiki']);
     // Глава: четыре места бара заняты разделами, стоящими в реестре раньше.
     const manager = mobileBar(head(), { wiki: true, groupLate: true });
     assert.deepEqual(manager.tabs, ['qr_access', 'wiki', 'tasks', 'events']);

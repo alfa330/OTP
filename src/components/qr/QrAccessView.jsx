@@ -190,7 +190,17 @@ const cameraAlreadyAllowed = async () => {
     }
 };
 
-const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '' }) => {
+/* Что откроет подтверждение — строкой на экране подтверждения. Стажёру — четыре его
+   раздела (решение владельца 08.12.2026); должность сервер отдаёт в предпросмотре
+   (operator_role). */
+const OPENS_FOR_STAFF = 'Откроются «Обращения», «Вики» и «Посылки», а в оценках — полный номер '
+    + 'и записи разговоров.';
+const OPENS_FOR_TRAINEE = 'Откроются «Вики» с тренажёрами, «Тренажёр», «Списки Байги» и «Термокороба».';
+
+/* audience='trainees' — сканер тренера: он открывает доступ только стажёрам
+   (08.12.2026), и подпись под заголовком говорит о них, а не о всех сотрудниках. */
+const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '', audience = '' }) => {
+    const forTrainees = audience === 'trainees';
     const isNarrow = useIsMobileShell();
 
     const videoRef = useRef(null);
@@ -679,10 +689,13 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '' 
                         кнопкой: там он и нужен, а здесь три абзаца отодвигали
                         видоискатель на треть экрана вниз. */}
                     <p className="mt-1 text-[13px] leading-relaxed text-slate-500">
-                        Наведите камеру на код сотрудника.
-                        {!isNarrow && ' Подтверждение открывает ему «Обращения», «Вики» и «Посылки»,'
-                            + ' а в оценках — полный номер и записи разговоров. Только в текущей'
-                            + ' сессии этого человека.'}
+                        {forTrainees ? 'Наведите камеру на код стажёра.' : 'Наведите камеру на код сотрудника.'}
+                        {!isNarrow && (forTrainees
+                            ? ' Подтверждение открывает ему «Вики» с тренажёрами, «Тренажёр», «Списки Байги»'
+                                + ' и «Термокороба». Только в текущей сессии этого человека.'
+                            : ' Подтверждение открывает ему «Обращения», «Вики» и «Посылки»,'
+                                + ' а в оценках — полный номер и записи разговоров. Только в текущей'
+                                + ' сессии этого человека.')}
                         {scopeHint ? ` ${scopeHint}` : ''}
                     </p>
                 </div>
@@ -978,8 +991,7 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '' 
                                     {chatCandidate
                                         ? 'Откроется обработка чатов в разделе «Архивные чаты»: сотрудник сможет '
                                             + 'отвечать клиентам из портала.'
-                                        : 'Откроются «Обращения», «Вики» и «Посылки», а в оценках — полный номер '
-                                            + 'и записи разговоров.'}
+                                        : candidate.operator_role === 'trainee' ? OPENS_FOR_TRAINEE : OPENS_FOR_STAFF}
                                 </p>
                             </div>
                             <div className="flex items-start gap-3 px-3.5 py-3">

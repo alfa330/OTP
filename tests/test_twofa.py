@@ -480,7 +480,9 @@ class WiringTest(unittest.TestCase):
         self.assertRegex(allowed, r"^\s*'twofa',$|\n\s*'twofa',\n")
 
     def test_section_flag_and_menu_item_place(self):
-        self.assertIn('            const canAccessTwofaSection = canAccessTwofaSectionForUser(user);\n', self.app)
+        # «&& traineeViewsAllow» — набор стажёра (08.12.2026) прячет и разделы со своим кругом.
+        self.assertIn("            const canAccessTwofaSection = canAccessTwofaSectionForUser(user)"
+                      " && traineeViewsAllow(user, 'twofa');\n", self.app)
         # Пункт — в общем блоке рядом с «Продакшн», до первой ролевой ветки после него:
         # внутри {isAdminLikeRole && (…)} сотрудники его потеряли бы.
         production = self.app.index('<span className="sidebar-text">Продакшн</span>')

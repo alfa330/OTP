@@ -32,6 +32,7 @@
 # с разделами, из wiki/queries.py. Двух определений быть не должно:
 # в оригинальной вике они разошлись, и список статей с деревом разделов
 # показывали разное.
+from . import access as wiki_access
 from . import links as wiki_links
 from . import schema as wiki_schema
 from .queries import SUBJECT_MATCH as _SUBJECT_MATCH, subject_params
@@ -142,6 +143,10 @@ SELECT a.id
         OR %(is_super_admin)s
         OR a.id IN (SELECT article_id FROM granted)
         OR a.author_id = %(user_id)s)
+   -- Стажёр — только тренажёры (access.reader_article_types, 08.12.2026). Сужает
+   -- уже посчитанное выше и ничего не открывает: NULL — периметр не сужен.
+   AND (%(only_types)s::text[] IS NULL
+        OR a.article_type = ANY(%(only_types)s::text[]))
 """
 
 
@@ -186,8 +191,19 @@ def _subject_params(ctx, subjects, sections, master_key=True):
         # Разделы, где право выпускать пришло из правила. Пусто — заведомо
         # непопадающее значение, как и у 'sections': NULL сравнивать нельзя.
         'draft_sections': list(ctx.get('publish_sections') or ()) or [-1],
+        # Стажёру — одни тренажёры (access.reader_article_types): и в витрине,
+        # и по слагу, и у наставника «Тренажёра» — периметр один. Главу отдела
+        # не касается; headed_department_ids — тем же ключом, что у замка QR.
+        'only_types': _reader_types(ctx),
         },
     )
+
+
+def _reader_types(ctx):
+    """Типы, которыми сужен периметр чтения (list) или None."""
+    types = wiki_access.reader_article_types(
+        ctx.get('otp_role'), is_department_head=bool(ctx.get('headed_department_ids')))
+    return list(types) if types else None
 
 
 def visible_article_ids(cursor, ctx, subjects, allowed_sections, *, master_key=True):

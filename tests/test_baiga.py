@@ -213,8 +213,6 @@ class AccessTests(unittest.TestCase):
         for kwargs in (
                 {'role': 'trainer', 'department_code': 'szov'}, {'role': 'trainer', 'department_code': 'op'},
                 {'role': 'trainer', 'department_code': 'marketing'},
-                # Стажёра общий QR-замок не спрашивает — значит, и раздел ему закрыт.
-                {'role': 'trainee', 'department_code': 'szov'}, {'role': 'trainee', 'department_code': 'op'},
                 # Админ, не возглавляющий отдел, в круг не назван — где бы ни числился.
                 {'role': 'admin', 'department_code': None}, {'role': 'admin', 'department_code': 'szov'},
                 {'role': 'admin', 'department_code': 'op'}, {'role': 'admin', 'department_code': 'marketing'},
@@ -227,6 +225,19 @@ class AccessTests(unittest.TestCase):
                 {'department_code': 'tez'}, {'department_code': 'front_office'}, {'department_code': None},
                 {'role': 'sv', 'department_code': 'tez'}):
             self.assertEqual(self.caps(**kwargs), CLOSED, kwargs)
+
+    def test_trainee_reads_after_qr_in_any_department(self):
+        """Решение владельца 08.12.2026: «Списки Байги» — один из четырёх разделов
+        стажёра, в любом отделе. Чтение, без выгрузки; за QR, который открывает
+        тренер. Строка круга своя — trainee:all."""
+        for code in ('szov', 'op', 'tez', 'front_office', 'marketing', 'analytik', None):
+            ctx = person(role='trainee', department_code=code)
+            self.assertEqual(access.capabilities(ctx), READ, code)
+            self.assertTrue(access.requires_sensitive_qr(ctx), code)
+        # Глава отдела с должностью стажёра под строку стажёров не подпадает.
+        self.assertEqual(self.caps(role='trainee', department_code='tez', headed_codes=('tez',)), CLOSED)
+        # Строку закрыли в листе «Доступ» — стажёрам раздел закрыт.
+        self.assertEqual(self.caps(role='trainee', department_code='szov', circle={'trainee:all': 'none'}), CLOSED)
 
     def test_department_codes_are_compared_without_case_and_spaces(self):
         self.assertEqual(self.caps(department_code=' OP '), READ)
@@ -247,9 +258,11 @@ class AccessTests(unittest.TestCase):
         self.assertEqual(access.capabilities(analyst), FULL)
         self.assertFalse(access.requires_sensitive_qr(analyst))
         # Выдано человеку, а не отделу: сосед по отделу и его глава раздела не видят.
-        for kwargs in ({'user_id': ANALYST_ID + 1}, {'role': 'trainee', 'user_id': ANALYST_ID + 1},
+        for kwargs in ({'user_id': ANALYST_ID + 1},
                        {'role': 'admin', 'headed_codes': ('analytik',), 'user_id': 229}):
             self.assertEqual(self.caps(department_code='analytik', **kwargs), CLOSED, kwargs)
+        # Стажёр-сосед читает — строкой стажёров (08.12.2026), а не выдачей аналитику.
+        self.assertEqual(self.caps(department_code='analytik', role='trainee', user_id=ANALYST_ID + 1), READ)
 
     def test_analyst_is_never_asked_for_qr_whatever_the_role_and_department(self):
         """Замок снят с человека из списка, а не с его должности: на любом
@@ -294,9 +307,11 @@ class AccessTests(unittest.TestCase):
                 continue
             entered += 1
             if access.requires_sensitive_qr(ctx):
-                # Рядовой: только чтение и только отделы раздела.
+                # Рядовой: только чтение и только отделы раздела — кроме стажёра,
+                # которому раздел открыт в любом отделе (08.12.2026).
                 self.assertEqual(access.capabilities(ctx), READ, (role, code, heads))
-                self.assertIn(code, access.SECTION_DEPARTMENT_CODES, (role, code, heads))
+                if not (role == 'trainee' and not heads):
+                    self.assertIn(code, access.SECTION_DEPARTMENT_CODES, (role, code, heads))
                 continue
             named = (role == 'super_admin'
                      or bool(set(heads) & set(access.SECTION_DEPARTMENT_CODES))
@@ -484,6 +499,8 @@ class CircleEditTests(unittest.TestCase):
             'head:marketing': 'full', 'staff:marketing': 'read',
             'head:op': 'read', 'sv:op': 'read', 'staff:op': 'read',
             'head:szov': 'read', 'sv:szov': 'read', 'staff:szov': 'read',
+            # Стажёры — строкой на всю должность (08.12.2026).
+            'trainee:all': 'read',
             'named:%d' % ANALYST_ID: 'full',
         })
         self.assertEqual(access.CIRCLE_LEVELS, ('none',) + access.LEVELS)
@@ -493,7 +510,8 @@ class CircleEditTests(unittest.TestCase):
                 expected = 'full'
             elif (set(heads) & {'op', 'szov'}
                   or (role in ('sv', 'supervisor') and code in ('op', 'szov'))
-                  or (role in _RANK_AND_FILE and not heads and code in ('marketing', 'op', 'szov'))):
+                  or (role in _RANK_AND_FILE and not heads and code in ('marketing', 'op', 'szov'))
+                  or (role == 'trainee' and not heads)):
                 expected = 'read'
             else:
                 expected = None
@@ -540,6 +558,7 @@ class CircleEditTests(unittest.TestCase):
             'head:szov': person(role='admin', department_code=None, headed_codes=('szov',)),
             'sv:szov': person(role='supervisor', department_code='szov'),
             'staff:szov': person(role='operator', department_code='szov'),
+            'trainee:all': person(role='trainee', department_code='tez'),
             'named:%d' % ANALYST_ID: person(role='operator', department_code='analytik', user_id=ANALYST_ID),
         }
         self.assertEqual(set(people), set(access.circle_defaults()))
@@ -583,8 +602,7 @@ class CircleEditTests(unittest.TestCase):
                  'trainer:op': 'full', 'named:78': 'full', 'super_admin': 'none'}
         for kwargs in ({'department_code': 'tez'}, {'role': 'admin', 'department_code': 'tez', 'headed_codes': ('tez',)},
                        {'role': 'sv', 'department_code': 'marketing'}, {'department_code': 'front_office'},
-                       {'role': 'trainer', 'department_code': 'op'}, {'department_code': 'analytik', 'user_id': 78},
-                       {'role': 'trainee', 'department_code': 'szov'}):
+                       {'role': 'trainer', 'department_code': 'op'}, {'department_code': 'analytik', 'user_id': 78}):
             self.assertEqual(access.capabilities(person(circle=edits, **kwargs)), CLOSED, kwargs)
         for slot in edits:
             self.assertNotIn(slot, access.circle_defaults())
@@ -640,7 +658,7 @@ class CircleEditTests(unittest.TestCase):
         берутся из того же круга, уровень — как его посчитает правило."""
         rows = access.circle()
         self.assertEqual([row['slot'] for row in rows],
-                         ['super_admin'] + list(DEPARTMENT_ROWS) + ['named:%d' % ANALYST_ID])
+                         ['super_admin'] + list(DEPARTMENT_ROWS) + ['trainee:all', 'named:%d' % ANALYST_ID])
         self.assertEqual(rows[0], {'slot': 'super_admin', 'kind': 'super_admin', 'level': 'full', 'qr': False,
                                    'locked': True})
         # Правятся все строки, кроме строки супер-админа, — ровно те, что знает ручка.
@@ -650,9 +668,10 @@ class CircleEditTests(unittest.TestCase):
         self.assertEqual(by_slot['staff:op'], {'slot': 'staff:op', 'kind': 'staff', 'code': 'op', 'level': 'read',
                                                'qr': True, 'locked': False})
         self.assertEqual(by_slot['named:%d' % ANALYST_ID]['user_id'], ANALYST_ID)
-        # «После QR» — у строк рядовых, и замок правила с этим согласен.
+        # «После QR» — у строк рядовых и стажёров, и замок правила с этим согласен.
         for row in rows[1:]:
-            self.assertEqual(row['qr'], row['kind'] == 'staff', row['slot'])
+            self.assertEqual(row['qr'], row['kind'] in ('staff', 'trainee'), row['slot'])
+        self.assertTrue(access.requires_sensitive_qr(person(role='trainee', department_code='tez')))
         self.assertTrue(access.requires_sensitive_qr(person(department_code='op')))
         self.assertFalse(access.requires_sensitive_qr(person(role='sv', department_code='op')))
         # Уровень строки — с правками: закрытая и испорченная показаны как «нет».
@@ -665,7 +684,8 @@ class CircleEditTests(unittest.TestCase):
                 kind, code = slot.split(':')
                 sample = {'head': person(role='admin', department_code=code, headed_codes=(code,)),
                           'sv': person(role='sv', department_code=code),
-                          'staff': person(role='operator', department_code=code)}[kind]
+                          'staff': person(role='operator', department_code=code),
+                          'trainee': person(role='trainee', department_code='tez')}[kind]
                 got = access.level_of(dict(sample, circle_levels={'staff:op': 'none', 'head:szov': 'export',
                                                                   'sv:op': 'owner'}))
                 self.assertEqual(got or 'none', level, slot)
@@ -1873,7 +1893,7 @@ class GateTests(_Base):
         self.assertEqual(client.post('/api/baiga/rows', json={}).status_code, 401)
 
     def test_closed_section_says_so_before_qr(self):
-        for kwargs in ({'department_code': 'tez'}, {'role': 'trainee', 'department_code': 'szov'},
+        for kwargs in ({'department_code': 'tez'}, {'role': 'trainer', 'department_code': 'szov'},
                        {'role': 'trainer', 'department_code': 'op'}, {'role': 'admin', 'department_code': None},
                        {'role': 'admin', 'department_code': 'tez', 'headed_codes': ('tez',)}):
             self.viewer = person(**kwargs)
@@ -2964,7 +2984,8 @@ class WiringTests(unittest.TestCase):
                                (profile('admin', 'marketing', ('marketing',)), True),
                                (profile('marketing_manager', 'marketing'), True),
                                (profile('operator', 'tez'), False), (profile('trainer', 'op'), False),
-                               (profile('trainee', 'szov'), False), (profile('admin', None), False),
+                               # Стажёр — строкой стажёров в любом отделе (08.12.2026).
+                               (profile('trainee', 'szov'), True), (profile('admin', None), False),
                                (profile(None, None), False), ({}, False), (None, False)):
             self.assertIs(broken(31, case), expected, case)
         self.assertIs(broken(ANALYST_ID, profile('operator', 'analytik')), True)

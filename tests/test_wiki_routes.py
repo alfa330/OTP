@@ -1247,7 +1247,9 @@ class AuditLadderTest(_RouteHarness, unittest.TestCase):
         for role in ('operator', 'trainee', 'trainer', 'кладовщик'):
             response = self._audit(make_context(role))
             self.assertEqual(response.status_code, 403, role)
-            self.assertEqual(response.get_json()['code'], 'WIKI_AUDIT_FORBIDDEN', role)
+            # Стажёру журнал закрыт раньше: в вики у него только тренажёры (08.12.2026).
+            expected = 'WIKI_TRAINERS_ONLY' if role == 'trainee' else 'WIKI_AUDIT_FORBIDDEN'
+            self.assertEqual(response.get_json()['code'], expected, role)
 
     def test_wiki_access_admin_keeps_the_journal(self):
         """У администратора доступов журнал был и остаётся — при любой должности."""

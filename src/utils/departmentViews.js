@@ -472,32 +472,61 @@ const departmentOnlyViewsOf = (user) => {
     return Array.isArray(extra) ? [...allow, ...extra] : allow;
 };
 
-// Набор «только это» пользователя — личный, а без него набор его отдела, —
-// либо null (набора нет).
-/* Стажёр (роль trainee) — набор «только это», если у его отдела нет своего набора для стажёра
-   (DEPARTMENT_ONLY_VIEWS выше: удалённый КЦ, отделы-проекты, разработка — их решения остаются). ТЗ IC-355:
-   «Стажёрам должны быть доступны только следующие разделы: Вики — только с возможностью использования
-   тренажёров; Тренажёр; Списки Байги»; «Профиль» — личный кабинет. Владелец 08.12.2026: «Стажеры попали во все
-   разделы куда только могут попасть операторы. Надо исправлять» — учётки стажёров заводит «Воронка найма» на
-   время обучения, до линии человек не сотрудник. «Тренажёр» и «Списки Байги» открывают их собственные флаги, набор
-   их только не прячет. Зеркало — VIEWS в common/trainee_scope.py (колокол и ворота ручек); тест сверяет оба места. */
-export const TRAINEE_ONLY_VIEWS = Object.freeze(['profile', 'wiki', 'voice_trainer', 'baiga']);
+/* Стажёр «на данный момент» — четыре раздела: «Вики» (только тренажёры), «Тренажёр», «Списки Байги»,
+   «Термокороба». ТЗ IC-355: «Стажёрам должны быть доступны только следующие разделы: Вики — только с
+   возможностью использования тренажёров; Тренажёр; Списки Байги»; владелец 08.12.2026: «на данный момент сделай
+   чтобы у стажерского аккаунта были разделы: Вики — только с возможностью использования тренажёров, Тренажёр,
+   Списки Байги, Термокороб; должен быть ограничитель кюар который будет открыть тренер», «Стажеры попали во все
+   разделы куда только могут попасть операторы. Надо исправлять». Учётки стажёров заводит «Воронка найма» на время
+   обучения — до линии человек не сотрудник. Все четыре раздела — за QR, который открывает тренер.
 
-/* Своё решение отдела для стажёра в карте разделов: список стажёра в DEPARTMENT_VIEW_ALLOWLIST не совпадает со
-   списком оператора (фронт-офисы: «Профиль» и «Мои смены»). Там набор по умолчанию не действует. Где стажёру
-   записан тот же список, что оператору (ОП, Тез, бухгалтерия, HR, ООЗ), — это и есть «стажёр как оператор», и
-   набор стажёра его заменяет. Зеркало — OWN_SET_DEPARTMENTS в common/trainee_scope.py; тест сверяет. */
-export const traineeHasOwnDepartmentSet = (user) => {
-    const code = normalizeDepartmentCodeValue(departmentCodeOf(user));
-    const byRole = code ? DEPARTMENT_VIEW_ALLOWLIST[code] : null;
-    const trainee = byRole ? byRole.trainee : null;
-    if (!Array.isArray(trainee)) return false;
-    const operator = byRole.operator;
-    return !(Array.isArray(operator) && operator.length === trainee.length
-        && operator.every((viewKey, index) => viewKey === trainee[index]));
+   «Профиля» в наборе нет и исключений для отделов нет: при совмещении с первой версией (5072f357: «Профиль» —
+   домашний раздел, отделы со своим набором для стажёра жили по нему) владелец выбрал «Ваши 4 раздела» — для
+   стажёров всех отделов одинаково; «Тайный Санта» тоже скрыт («оставь разделы которые говорил я и все»).
+
+   Набор сильнее личного и отдельского. И СТРОЖЕ их: личный и отдельский набор не прячут разделы со своим кругом
+   («Обращения», «Посылки», «Чаты водителей», флаги профиля), поэтому App.jsx сверяет с ним и предикаты таких
+   разделов (traineeViewsAllow), меню (SidebarMenuArranger: only) и перебросы. Ручки стережёт сервер — ворота
+   common/trainee_scope.py.
+
+   Доступа набор не выдаёт: «Вики» — тумблер отдела (и в ней только статьи-тренажёры, wiki/access.py:
+   TRAINERS_ONLY_ROLES), «Тренажёр», «Списки Байги» и «Термокороба» открывает стажёру сервер (voice_trainer,
+   baiga, thermoboxes).
+
+   Порядок — раздел входа первым (firstAllowedView): «Вики», а у отдела без вики — «Тренажёр». «Вики» набор не
+   открывает (OWN_FLAG_VIEWS), и, стоя первой у выключенной вики, она оставила бы человека на пустом экране.
+
+   Строки 'trainee' в картах отделов (DEPARTMENT_VIEW_ALLOWLIST, DEPARTMENT_ONLY_VIEWS) пока не действуют —
+   набор должности сильнее. Они оставлены на день, когда «на данный момент» кончится.
+
+   Зеркало — VIEWS в common/trainee_scope.py (колокол и ворота ручек); тест сверяет оба места. Двойник «кто
+   стажёр» в вики — trainers_only в wiki/access.py. */
+export const TRAINEE_ONLY_VIEWS = Object.freeze(['wiki', 'voice_trainer', 'baiga', 'thermoboxes']);
+
+/** Стажёр, на которого действует набор: должность trainee, не глава отдела. */
+export const isRestrictedTrainee = (user) => (
+    normalizeRole(user?.role) === 'trainee' && !isDepartmentHead(user)
+);
+
+/** Набор стажёра (массив) или null — человек не стажёр. */
+export const traineeViewsOf = (user) => {
+    if (!isRestrictedTrainee(user)) return null;
+    // «Вики» выключена отделу — раздел входа следующий в наборе.
+    if (user?.wiki_enabled === false) return [...TRAINEE_ONLY_VIEWS.filter((v) => v !== 'wiki'), 'wiki'];
+    return TRAINEE_ONLY_VIEWS;
 };
 
+/** Не скрыт ли раздел набором стажёра — включая разделы со своим кругом. */
+export const traineeViewsAllow = (user, viewKey) => {
+    const allow = traineeViewsOf(user);
+    return !allow || allow.includes(viewKey);
+};
+
+// Набор «только это» пользователя — у стажёра набор должности, иначе личный, а
+// без него набор его отдела, — либо null (набора нет).
 export const personalViewsOf = (user) => {
+    const trainee = traineeViewsOf(user);
+    if (trainee) return trainee;
     if (!personalViewsApplyTo(user)) return null;
     // Number(): id в профиле бывает строкой, а имя из прототипа («constructor»)
     // превращается в NaN и ключом карты не становится.
@@ -505,8 +534,7 @@ export const personalViewsOf = (user) => {
     // Пустой набор — не «спрятать всё», а ошибка записи: набора нет.
     if (Array.isArray(personal) && personal.length) return personal;
     const allow = departmentOnlyViewsOf(user);
-    if (Array.isArray(allow) && allow.length) return allow;
-    return normalizeRole(user?.role) === 'trainee' && !traineeHasOwnDepartmentSet(user) ? TRAINEE_ONLY_VIEWS : null;
+    return Array.isArray(allow) && allow.length ? allow : null;
 };
 
 // Не скрыт ли раздел набором «только это». Нет набора — не скрыт ничем.

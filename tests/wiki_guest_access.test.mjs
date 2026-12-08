@@ -296,7 +296,8 @@ test('экран статьи и списка прячет срок бессро
             || []).length, 2);
     // «История» по-прежнему прячется у ЛЮБОЙ гостевой выдачи: сервер её гостю
     // не отдаёт (routes_edit._history_denied), бессрочный он или нет.
-    assert.ok(article.includes('{!article.guest_access && ('));
+    // Стажёру (08.12.2026) — тоже нет: признак can_view_history с сервера.
+    assert.ok(article.includes('{!article.guest_access && article.can_view_history !== false && ('));
     const list = readFileSync(
         new URL('../src/components/wiki/WikiGuests.jsx', import.meta.url), 'utf8');
     assert.ok(list.includes('{deadlineLabel(item)}'));

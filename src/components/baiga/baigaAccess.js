@@ -164,7 +164,11 @@ const RELOAD_NOTE = 'Раздел появится в меню после обн
 /* Строки «открыт по умолчанию» — кому раздел открыт без выдач. Состав и порядок
    задаёт сервер (access.circle()): строка = должность в отделе или человек,
    названный поимённо; оттуда же названия отделов и имена. */
-const SLOT_TITLE = { super_admin: 'Супер-админы', head: 'Глава отдела', sv: 'Супервайзеры', staff: 'Операторы' };
+const SLOT_TITLE = {
+    super_admin: 'Супер-админы', head: 'Глава отдела', sv: 'Супервайзеры', staff: 'Операторы',
+    // Стажёры — строкой на всю должность, в любом отделе (baiga/access.py: TRAINEE_SLOT, 08.12.2026).
+    trainee: 'Все стажёры',
+};
 
 /* В «Маркетинге» рядовые — не операторы: там свои должности. */
 const STAFF_TITLE_BY_CODE = { marketing: 'Сотрудники' };
@@ -178,10 +182,13 @@ export const slotTitle = (row) => {
 
 /* Чья строка — подзаголовок её экрана и заголовок секции. */
 export const NAMED_SECTION = 'Поимённо';
+/* Строка стажёров — не отдела, а должности во всех отделах. */
+export const TRAINEE_SECTION = 'Стажёры';
 
 export const slotOwner = (row) => {
     if (!row) return '';
     if (row.kind === 'named') return NAMED_SECTION;
+    if (row.kind === 'trainee') return TRAINEE_SECTION;
     return row.department || '';
 };
 
@@ -208,7 +215,8 @@ export function circleSections(circle = []) {
         const title = slotTitle(row);
         // Строка без подписи (незнакомый вид, человек без имени) — показывать нечего.
         if (!title) return;
-        const key = row.locked ? 'always' : row.kind === 'named' ? 'named' : `department:${row.code}`;
+        const key = row.locked ? 'always'
+            : (row.kind === 'named' || row.kind === 'trainee') ? row.kind : `department:${row.code}`;
         let section = sections.find((item) => item.key === key);
         if (!section) {
             section = { key, title: row.locked ? '' : slotOwner(row), rows: [] };
@@ -225,8 +233,10 @@ export function circleSections(circle = []) {
 export const circleSummary = (circle = []) => {
     const names = [];
     circle.forEach((row) => {
-        if (row.locked || !slotOpen(row) || !row.department) return;
-        if (!names.includes(row.department)) names.push(row.department);
+        if (row.locked || !slotOpen(row)) return;
+        // Стажёры — не отдел: строкой «стажёры», в конце.
+        const name = row.kind === 'trainee' ? 'стажёры' : row.department;
+        if (name && !names.includes(name)) names.push(name);
     });
     return ['супер-админы', ...names].join(', ');
 };

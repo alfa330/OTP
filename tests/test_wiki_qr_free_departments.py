@@ -38,7 +38,11 @@ class WikiQrFreeDepartmentsTest(unittest.TestCase):
     def test_development_reads_wiki_without_qr(self):
         for code in ('development', ' Development ', 'DEVELOPMENT'):
             self.assertFalse(wiki_access.requires_sensitive_qr('operator', department_code=code), code)
-        self.assertFalse(wiki_access.requires_sensitive_qr('trainee', department_code='development'))
+        # Стажёра — с QR и здесь (08.12.2026): его разделы открывает тренер, и это
+        # сильнее снятия QR отделу. Глава отдела — без замка, как всегда.
+        self.assertTrue(wiki_access.requires_sensitive_qr('trainee', department_code='development'))
+        self.assertFalse(wiki_access.requires_sensitive_qr('trainee', is_department_head=True,
+                                                           department_code='development'))
 
     def test_other_departments_keep_qr(self):
         for code in (None, '', 'szov', 'remote_cc', 'op', 'tez_project', 'constructor'):

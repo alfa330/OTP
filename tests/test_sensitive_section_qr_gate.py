@@ -655,7 +655,7 @@ class ApprovalPerimeterTest(unittest.TestCase):
         cls.check = staticmethod(_approval_perimeter())
 
     def verdict(self, *, role, approver_id=100, approver_dept=SZOV, headed=(),
-                operator_dept=SZOV, operator_supervisor=None):
+                operator_dept=SZOV, operator_supervisor=None, operator_role='operator'):
         return self.check(
             approver_role=role,
             approver_id=approver_id,
@@ -663,6 +663,7 @@ class ApprovalPerimeterTest(unittest.TestCase):
             approver_headed_department_ids=list(headed),
             operator_department_id=operator_dept,
             operator_supervisor_id=operator_supervisor,
+            operator_role=operator_role,
         )
 
     def test_super_admin_approves_anyone(self):
@@ -709,13 +710,37 @@ class ApprovalPerimeterTest(unittest.TestCase):
     def test_head_of_two_departments_covers_both(self):
         self.assertIsNone(self.verdict(role='admin', headed=[SZOV, OP], operator_dept=OP))
 
-    def test_trainer_and_operator_approve_nobody(self):
-        for role in ('trainer', 'operator', 'trainee', ''):
-            with self.subTest(role=role):
-                error = self.verdict(role=role)
-                self.assertIsNotNone(error)
-                self.assertEqual(error[1], 403)
-                self.assertIn('администратор', error[0])
+    def test_operator_and_trainee_approve_nobody(self):
+        for role in ('operator', 'trainee', ''):
+            for operator_role in ('operator', 'trainee'):
+                with self.subTest(role=role, operator_role=operator_role):
+                    error = self.verdict(role=role, operator_role=operator_role)
+                    self.assertIsNotNone(error)
+                    self.assertEqual(error[1], 403)
+                    self.assertIn('администратор', error[0])
+
+    def test_trainer_approves_trainees_of_any_department_and_nobody_else(self):
+        """Решение владельца 08.12.2026: «должен быть ограничитель кюар который
+        будет открыть тренер». Стажёров тренер ведёт по всей компании (его список
+        «Стажёры» — тоже), а операторов не открывает никому."""
+        for operator_dept in (SZOV, OP, None):
+            self.assertIsNone(self.verdict(role='trainer', operator_role='trainee', operator_dept=operator_dept),
+                              operator_dept)
+            self.assertIsNone(self.verdict(role='trainer', approver_dept=None, operator_role='trainee',
+                                           operator_dept=operator_dept), operator_dept)
+        for operator_role in ('operator', 'accounting_manager', 'marketing_manager', None):
+            error = self.verdict(role='trainer', operator_role=operator_role)
+            self.assertEqual(error, ('Тренер подтверждает доступ только стажёрам', 403), operator_role)
+        # Тренер-глава отдела — по правилу главы: свой отдел, а не стажёры всей компании.
+        self.assertIsNotNone(self.verdict(role='trainer', headed=(OP,), operator_role='trainee', operator_dept=SZOV))
+        self.assertIsNone(self.verdict(role='trainer', headed=(OP,), operator_role='trainee', operator_dept=OP))
+
+    def test_supervisor_and_head_still_approve_trainees(self):
+        """«Тренер + как сейчас» (ответ владельца 08.12.2026): прежние подтверждающие
+        стажёра своего отдела не теряют."""
+        self.assertIsNone(self.verdict(role='sv', operator_role='trainee'))
+        self.assertIsNone(self.verdict(role='admin', headed=(SZOV,), operator_role='trainee'))
+        self.assertIsNone(self.verdict(role='super_admin', operator_role='trainee', operator_dept=OP))
 
 
 if __name__ == '__main__':

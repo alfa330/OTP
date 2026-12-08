@@ -34,6 +34,7 @@ import {
 import WikiSpaceModal from './WikiSpaceModal';
 import WikiSpaceSwitch from './WikiSpaceSwitch';
 import { effectiveFeatures } from './spaceFeatures';
+import { isRestrictedTrainee } from '../../utils/departmentViews';
 import {
     isRefusal, keepUnchanged, memoryKey, recall, remember,
 } from './entryMemory';
@@ -442,7 +443,14 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
         () => spaces.find((sp) => sp.id === spaceId) || spaces[0] || null,
         [spaces, spaceId],
     );
-    const features = useMemo(() => effectiveFeatures(activeSpace), [activeSpace]);
+    /* Стажёр — только тренажёры (08.12.2026): вкладки, кроме главной, выключены.
+       Признак — по должности из профиля, а не из ответа /ping: витрина ходит за
+       рельсом парков одновременно с /ping, и стажёр получил бы отказ раньше, чем
+       узнал бы, что рельса у него нет. Сервер считает то же правило
+       (trainers_only в ответе /ping) — оба источника складываются. */
+    const trainersOnly = isRestrictedTrainee(user) || Boolean(state?.trainers_only);
+    const features = useMemo(() => effectiveFeatures(activeSpace, { trainersOnly }),
+        [activeSpace, trainersOnly]);
 
     /* Дерево, суженное до активного пространства. Витрина, каталог, оглавление
        и журнал получают ИМЕННО его: сервер отдаёт всё, к чему у человека есть
@@ -870,12 +878,12 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
         const wanted = Number(directoryFocus.space_id) || null;
         const target = wanted ? spaces.find((sp) => sp.id === wanted) : null;
         const allowed = wanted
-            ? !!target && !!effectiveFeatures(target)[directoryFocus.tab]
+            ? !!target && !!effectiveFeatures(target, { trainersOnly })[directoryFocus.tab]
             : tabs.some((t) => t.key === directoryFocus.tab);
         if (state && allowed) openDirectory(directoryFocus);
         onDirectoryFocusConsumed?.();
     }, [directoryFocus, directoryDone, tabs, spaces, state, loading, openDirectory,
-        openClassifierSource, onDirectoryFocusConsumed]);
+        openClassifierSource, onDirectoryFocusConsumed, trainersOnly]);
 
     /* С ВИТРИНЫ ВОТ-ВОТ УЙДУТ: вкладка из адреса, переход из колокола или
        справочник из шарика помощника ещё не исполнены, но эффекты выше сделают
@@ -1413,6 +1421,7 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                         base={base}
                         headers={headers}
                         showToast={showToast}
+                        trainersOnly={trainersOnly}
                         structure={scopedStructure}
                         catalog={catalog}
                         features={features}

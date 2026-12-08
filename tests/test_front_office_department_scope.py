@@ -392,9 +392,9 @@ class FrontOfficeMyShiftsFrontendTests(unittest.TestCase):
             " departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle,"
             " departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting,"
             " EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant,"
-            " hasFullEmployeeAccounting, isBackOfficeEmployeeRole, keepOutsideEmployeeAccounting,"
+            " hasFullEmployeeAccounting, isBackOfficeEmployeeRole, isRestrictedTrainee, keepOutsideEmployeeAccounting,"
             " managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow,"
-            " rankAndFileTasksAllowed }"
+            " rankAndFileTasksAllowed, traineeViewsAllow }"
             " from './utils/departmentViews';",
             source,
         )

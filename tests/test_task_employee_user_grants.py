@@ -288,9 +288,10 @@ class GrantBellViewsTests(unittest.TestCase):
             views = self._views({int(user["id"]): code_ids[user["department_code"]]})
             server = views(user["id"], user["role"])
             self.assertEqual(personal, list(server) if server is not None else None, label)
+            # Стажёра (08.12.2026) ведёт набор его должности — «Задач» в нём нет:
+            # допуск по отделу и поимённый на сервере остаются, пункта меню у него нет.
             granted = (int(user["id"]) == GRANTED and code_ids[user["department_code"]] == DEVELOPMENT
-                       and user["role"] in ("operator", "trainee"))
-            # Стажёр IT без набора отдела — набор стажёра (08.12.2026, ТЗ IC-355): «Задач» в нём нет.
+                       and user["role"] == "operator")
             in_it = code_ids[user["department_code"]] == IT and user["role"] == "operator"
             self.assertEqual(granted or in_it, tasks_item, label)
             if granted:

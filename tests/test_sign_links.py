@@ -936,7 +936,9 @@ class FrontendWiringTests(unittest.TestCase):
 
     def test_menu_item_is_gated_by_the_section_predicate_and_the_department_filter(self):
         self.assertIn('{canAccessSignLinksSection && (', self.source)
-        self.assertIn('const canAccessSignLinksSection = canAccessSignLinksSectionForUser(user);',
+        # «&& traineeViewsAllow» — набор стажёра (08.12.2026) прячет и разделы со своим кругом.
+        self.assertIn("const canAccessSignLinksSection = canAccessSignLinksSectionForUser(user)"
+                      " && traineeViewsAllow(user, 'sign_links');",
                       self.source)
         self.assertIn('<SidebarDeptScope section="sign_links"', self.source)
         self.assertIn("sign_links: ['front_office', 'szov', 'op'],", self.source)

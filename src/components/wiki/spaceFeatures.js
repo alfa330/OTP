@@ -80,11 +80,22 @@ export const featureOn = (space, key) => (space ? spaceFeatures(space.features)[
  * вплоть до супервайзера, и без этой строки вкладка ему бы открылась. */
 const GUEST_HIDDEN = ['parks', 'offices', 'cities', 'analytics', 'audit', 'overview', 'news'];
 
+/* Стажёру в вики — только тренажёры (решение владельца 08.12.2026: «Вики —
+ * только с возможностью использования тренажёров»). Остаётся одна главная: на
+ * ней статьи-тренажёры — сервер сузил стажёру периметр чтения до них
+ * (wiki/access.py: TRAINERS_ONLY_ROLES). Помощника, справочников, новостей и
+ * рельса парков нет, и сервер этих дверей стажёру не открывает
+ * (TRAINERS_ONLY_ROUTES): вкладка, отвечающая отказом, была бы молчаливым
+ * отказом с обратной стороны стола, как у гостя. */
+
 /* Родитель выключен — выключены и его половины. Возвращаем именно это, а не
  * «как записано»: половина, оставшаяся включённой под выключенной вкладкой,
- * однажды всплывёт где-нибудь ещё (в фильтре типов, в подборке, в счётчике). */
-export const effectiveFeatures = (space) => {
+ * однажды всплывёт где-нибудь ещё (в фильтре типов, в подборке, в счётчике).
+ *
+ * trainersOnly — стажёр (см. выше): выключено всё, кроме главной. */
+export const effectiveFeatures = (space, { trainersOnly = false } = {}) => {
     const flags = spaceFeatures(space?.features);
+    if (trainersOnly) FEATURE_KEYS.forEach((key) => { flags[key] = false; });
     if (space?.guest_only) GUEST_HIDDEN.forEach((key) => { flags[key] = false; });
     SPACE_TABS.forEach((tab) => {
         if (tab.locked || flags[tab.key]) return;

@@ -217,6 +217,9 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                                       searchTarget, onSearchTargetConsumed,
                                       features = null, spaceId = null,
                                       onAskAssistant = null,
+                                      /* Стажёр: в вики только тренажёры (08.12.2026) —
+                                         обложка говорит о них, а не обо «всех статьях». */
+                                      trainersOnly = false,
                                       /* Вернуть человека на вкладку, с которой он
                                          открыл статью (каталог, журнал, отчёт). */
                                       onReturnTo = null,
@@ -1043,17 +1046,21 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                 <section className={`${iosCard} wiki-m-hero px-5 py-6 text-center sm:px-8`}>
                     <span className="inline-flex items-center gap-1.5 rounded-full bg-indigo-50 px-2.5 py-1 text-[10.5px] font-bold text-indigo-600">
                         <Sparkles size={11} />
-                        {isEditor ? 'Режим редактора' : 'База знаний компании'}
+                        {isEditor ? 'Режим редактора' : trainersOnly ? 'Тренажёры' : 'База знаний компании'}
                     </span>
 
                     <h2 className="mx-auto mt-2.5 max-w-[520px] text-[26px] font-bold leading-[1.1] tracking-[-0.03em] text-slate-900 sm:text-[30px]">
-                        Все статьи вики<br className="hidden sm:block" /> в одном месте.
+                        {trainersOnly
+                            ? <>Тренажёры<br className="hidden sm:block" /> для обучения.</>
+                            : <>Все статьи вики<br className="hidden sm:block" /> в одном месте.</>}
                     </h2>
 
                     <p className="mx-auto mt-2 max-w-[500px] text-[12.5px] leading-relaxed text-slate-500">
                         {isEditor
                             ? 'Статьи, разделы и парки: черновики, доступы и порядок публикаций — на одном экране.'
-                            : 'Поиск по содержимому статей, разделы по отделам и материалы таксопарков — без переходов между сервисами.'}
+                            : trainersOnly
+                                ? 'Учебные экраны с подсказкой на каждом шаге: пройдите их, прежде чем работать с водителями.'
+                                : 'Поиск по содержимому статей, разделы по отделам и материалы таксопарков — без переходов между сервисами.'}
                     </p>
 
                     <div className="mx-auto mt-4 flex max-w-[560px] items-center gap-2 rounded-xl bg-slate-100 px-3.5 py-2.5 transition focus-within:bg-white focus-within:ring-2 focus-within:ring-blue-500/70">

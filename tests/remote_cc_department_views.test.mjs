@@ -28,6 +28,7 @@ import {
     departmentSkipsWikiQr,
     employeeRoleForDepartmentCode,
     firstAllowedView,
+    isRestrictedTrainee,
     personalViewsAllow,
     personalViewsOf,
 } from '../src/utils/departmentViews.js';
@@ -82,14 +83,20 @@ test('«Вики» в наборе значит «не прятать»: отк�
     assert.equal(departmentAllowsView({ id: 6, role: 'operator', department_code: 'tez' }, 'wiki'), false);
 });
 
-test('стажёру удалённого КЦ — то же, но без «Вики»', () => {
-    // Вику запирает QR, а стажёру QR не выдают: раздел открывался бы без подтверждения.
+test('стажёру удалённого КЦ — набор его должности, а не отдела (08.12.2026)', () => {
+    /* С 08.12.2026 у стажёра любого отдела четыре раздела — «Вики» (тренажёры),
+       «Тренажёр», «Списки Байги», «Термокороба», все за QR, который открывает
+       тренер. Набор должности сильнее набора отдела; строка отдела для стажёра
+       ждёт дня, когда ограничение «на данный момент» снимут. */
     const trainee = employee({ role: 'trainee' });
-    assert.deepEqual(personalViewsOf(trainee), ['profile', 'work_schedules']);
-    assert.equal(personalViewsAllow(trainee, 'wiki'), false);
+    assert.deepEqual(personalViewsOf(trainee), ['wiki', 'voice_trainer', 'baiga', 'thermoboxes']);
+    assert.equal(personalViewsAllow(trainee, 'wiki'), true);
     assert.equal(personalViewsAllow(trainee, 'library'), false);
+    assert.equal(personalViewsAllow(trainee, 'profile'), false);
     assert.equal(departmentAllowsView(trainee, 'events'), false);
-    assert.equal(firstAllowedView(trainee, []), 'profile');
+    assert.equal(firstAllowedView(trainee, []), 'wiki');
+    // Вика отделу выключена — раздел входа следующий: «Вики» набор не открывает.
+    assert.equal(firstAllowedView(employee({ role: 'trainee', wiki_enabled: false }), []), 'voice_trainer');
 });
 
 test('набор — только рядовому: глава, супервайзер, тренер и админы без него', () => {
@@ -168,10 +175,10 @@ test('меню рядового: из ролевых пунктов остают
     const branch = appSource.slice(start, end);
     const keys = new Set([...branch.matchAll(/departmentAllowsView\(user, '([a-z_]+)'\)/g)].map((m) => m[1]));
     assert.ok(keys.size >= 9, `пунктов в ветке слишком мало: ${[...keys]}`);
-    for (const role of ['operator', 'trainee']) {
-        const shown = [...keys].filter((key) => departmentAllowsView(employee({ role }), key)).sort();
-        assert.deepEqual(shown, ['profile', 'work_schedules'], role);
-    }
+    const shown = [...keys].filter((key) => departmentAllowsView(employee(), key)).sort();
+    assert.deepEqual(shown, ['profile', 'work_schedules']);
+    // У стажёра (08.12.2026) из ролевых пунктов не остаётся ни одного: его разделы — свои.
+    assert.deepEqual([...keys].filter((key) => departmentAllowsView(employee({ role: 'trainee' }), key)), []);
     // «Рассылки» в этой ветке стоят под своим предикатом — набор их не выдаёт.
     assert.ok(branch.includes('{canAccessDriverMailings && ('));
 });
@@ -193,8 +200,10 @@ test('«Вики», «Библиотека» и «Ивенты» читают н
 
 test('«Вики» без QR — только отделу разработки; удалённый КЦ и остальные — с QR', () => {
     const wikiQrRequiredFor = new Function('normalizeRole', 'isDepartmentHead', 'departmentSkipsWikiQr',
-        `${['SENSITIVE_QR_GATED_ROLES', 'sensitiveSectionQrRequiredFor', 'wikiQrRequiredFor'].map(declarationOf).join('\n')}
-         return wikiQrRequiredFor;`)(normalizeRole, isDepartmentHead, departmentSkipsWikiQr);
+        'isRestrictedTrainee',
+        `${['SENSITIVE_QR_GATED_ROLES', 'sensitiveSectionQrRequiredFor', 'traineeSectionQrRequiredFor',
+            'wikiQrRequiredFor'].map(declarationOf).join('\n')}
+         return wikiQrRequiredFor;`)(normalizeRole, isDepartmentHead, departmentSkipsWikiQr, isRestrictedTrainee);
     assert.equal(wikiQrRequiredFor(employee({ department_code: 'development' })), false);
     assert.equal(wikiQrRequiredFor(employee({ department_code: ' Development ' })), false);
     assert.equal(wikiQrRequiredFor(employee()), true);
@@ -202,8 +211,11 @@ test('«Вики» без QR — только отделу разработки;
         assert.equal(wikiQrRequiredFor(employee({ department_code: code })), true, String(code));
     }
     assert.equal(wikiQrRequiredFor(employee({ role: 'accounting_manager', department_code: 'accounting' })), true);
-    // Стажёра общий замок не спрашивает и так; глава — без замка, как раньше.
-    assert.equal(wikiQrRequiredFor(employee({ role: 'trainee' })), false);
+    // Стажёра (08.12.2026) — в любом отделе, и в отделе разработки тоже: его разделы
+    // открывает тренер. Глава — без замка, как раньше.
+    assert.equal(wikiQrRequiredFor(employee({ role: 'trainee' })), true);
+    assert.equal(wikiQrRequiredFor(employee({ role: 'trainee', department_code: 'development' })), true);
+    assert.equal(wikiQrRequiredFor(employee({ role: 'trainee', headed_department_id: REMOTE })), false);
     assert.equal(wikiQrRequiredFor(employee({ headed_department_id: REMOTE })), false);
     // Остальные разделы с QR отдел разработки не касается: общий замок прежний.
     const sensitiveSectionQrRequiredFor = new Function('normalizeRole', 'isDepartmentHead',
@@ -283,17 +295,28 @@ const settle = (user, start, access = {}) => {
 
 const STARTS = ['hours', 'events', 'library', 'surveys', 'salary', 'tasks', 'lms', 'four_you',
     'evaluation', 'contests', 'shift_auction', 'ai_feedback', 'manage_operators', 'baiga', 'dial_list',
-    'crm_tickets', 'complaints', 'sip_settings'];
+    'crm_tickets', 'complaints', 'sip_settings', 'secret_santa'];
 
 test('стражи: из любого чужого раздела оператор приходит в «Профиль» и остаётся', () => {
-    for (const role of ['operator', 'trainee']) {
-        for (const wiki of [true, false]) {
-            for (const start of STARTS) {
-                const result = settle(employee({ role }), start, { wiki, library: true });
-                assert.equal(result.settled, true, `${start}: переброс не остановился: ${result.trail.join(' → ')}`);
-                assert.equal(result.view, 'profile', `${role}/${start}: ${result.trail.join(' → ')}`);
-                assert.ok(result.trail.length <= 3, `${start}: лишние перебросы: ${result.trail.join(' → ')}`);
-            }
+    for (const wiki of [true, false]) {
+        for (const start of STARTS) {
+            const result = settle(employee(), start, { wiki, library: true });
+            assert.equal(result.settled, true, `${start}: переброс не остановился: ${result.trail.join(' → ')}`);
+            assert.equal(result.view, 'profile', `${start}: ${result.trail.join(' → ')}`);
+            assert.ok(result.trail.length <= 3, `${start}: лишние перебросы: ${result.trail.join(' → ')}`);
+        }
+    }
+    /* Стажёр (08.12.2026) — в первый раздел своего набора: «Вики», а у отдела без
+       вики — «Тренажёр». «Списки Байги» в его наборе: закрытый раздел его не уводит
+       (как человека из набора), без зацикливания. */
+    for (const wiki of [true, false]) {
+        const trainee = employee({ role: 'trainee', wiki_enabled: wiki });
+        for (const start of STARTS) {
+            const result = settle(trainee, start, { wiki, library: true });
+            const expected = start === 'baiga' ? 'baiga' : (wiki ? 'wiki' : 'voice_trainer');
+            assert.equal(result.settled, true, `стажёр/${start}: ${result.trail.join(' → ')}`);
+            assert.equal(result.view, expected, `стажёр/${start}: ${result.trail.join(' → ')}`);
+            assert.ok(result.trail.length <= 3, `стажёр/${start}: лишние перебросы: ${result.trail.join(' → ')}`);
         }
     }
     // Вход: общий для рядового — в «Мои часы», оттуда тем же проходом в «Профиль».
@@ -302,19 +325,23 @@ test('стражи: из любого чужого раздела операто
 
 test('стражи: в своих трёх разделах оператор стоит на месте', () => {
     for (const start of ['profile', 'work_schedules']) {
-        for (const role of ['operator', 'trainee']) {
-            assert.deepEqual(settle(employee({ role }), start, { wiki: true, library: true }).trail, [start],
-                `${role}/${start}`);
-        }
+        assert.deepEqual(settle(employee(), start, { wiki: true, library: true }).trail, [start], start);
     }
     assert.deepEqual(settle(employee(), 'wiki', { wiki: true }).trail, ['wiki']);
+    // Стажёр — в своих разделах (08.12.2026).
+    for (const start of ['wiki', 'voice_trainer', 'baiga', 'thermoboxes']) {
+        assert.deepEqual(settle(employee({ role: 'trainee' }), start, { wiki: true }).trail, [start],
+            `стажёр/${start}`);
+    }
 });
 
 test('стражи: вику, выключенную отделу, набор не открывает', () => {
     // Тумблер отдела выключен или отдел не включён ни в одно пространство вики.
     assert.deepEqual(settle(employee(), 'wiki', { wiki: false }).trail, ['wiki', 'profile']);
-    // Стажёру вика не выдана набором, даже когда отделу она включена.
-    assert.deepEqual(settle(employee({ role: 'trainee' }), 'wiki', { wiki: true }).trail, ['wiki', 'profile']);
+    // Стажёру вика — в наборе его должности (08.12.2026); выключена отделу — в «Тренажёр».
+    assert.deepEqual(settle(employee({ role: 'trainee' }), 'wiki', { wiki: true }).trail, ['wiki']);
+    assert.deepEqual(settle(employee({ role: 'trainee', wiki_enabled: false }), 'wiki', { wiki: false }).trail,
+        ['wiki', 'voice_trainer']);
     // «Библиотеку» роль даёт, набор — нет.
     assert.deepEqual(settle(employee(), 'library', { wiki: true, library: true }).trail, ['library', 'profile']);
 });
@@ -355,10 +382,11 @@ test('бар телефона: у оператора в нём только «М
     };
     assert.equal(access.wiki, true);
     assert.deepEqual(pickMobileTabs(access, {}).map((tab) => tab.view), ['work_schedules']);
-    // Стажёр: то же, и «Вики» ему не выдана набором.
+    // Стажёр (08.12.2026): личных разделов нет, «Вики» — в наборе его должности.
     const trainee = employee({ role: 'trainee' });
-    assert.equal(personalViewsAllow(trainee, 'wiki'), false);
-    assert.equal(departmentAllowsView(trainee, 'work_schedules'), true);
+    assert.equal(isRestrictedTrainee(trainee), true);
+    assert.equal(personalViewsAllow(trainee, 'wiki'), true);
+    assert.equal(departmentAllowsView(trainee, 'work_schedules'), false);
 });
 
 test('в карточке сотрудника удалённого КЦ нет поля «SIP номер»', () => {

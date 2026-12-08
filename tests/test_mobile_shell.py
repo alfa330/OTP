@@ -210,7 +210,8 @@ class SheetTests(unittest.TestCase):
     def test_orb_is_off_on_a_phone(self):
         """Плавающий помощник на экране 390 px закрывает собой раздел и
         читается как случайно прилипший пузырь."""
-        self.assertIn('{!isMobileShell && (\n                    <AssistantOrb', APP)
+        # Стажёру шарика нет вовсе (08.12.2026): в вики у него только тренажёры.
+        self.assertIn('{!isMobileShell && !isRestrictedTrainee(user) && (\n                    <AssistantOrb', APP)
 
     def test_desktop_sidebar_lift_is_off_on_a_phone(self):
         """Подъём сайдбара над окном «Задач» (z 100) на телефоне поднял бы

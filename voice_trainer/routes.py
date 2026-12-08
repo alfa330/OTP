@@ -219,7 +219,8 @@ def _json_value(raw):
 
 def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_response,
                             resolve_requester, is_super_admin_role, env,
-                            is_trainer_role=None, run_job=None):
+                            is_trainer_role=None, run_job=None,
+                            is_trainee_role=None, trainee_qr_locked=None):
     """Собирает Blueprint раздела.
 
     is_super_admin_role, is_trainer_role — (role) -> bool из монолита:
@@ -227,6 +228,13 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
     значило бы завести вторую трактовку слов «супер-админ» и «тренер».
     is_trainer_role необязателен: не передали — раздел остаётся за одним
     супер-админом, то есть ошибка подключения закрывает, а не открывает.
+
+    is_trainee_role — (role) -> bool: стажёр (решение владельца 08.12.2026 —
+    «Тренажёр» среди четырёх его разделов). trainee_qr_locked — (user_id) ->
+    bool: заперт ли стажёр замком QR в этой сессии (замок открывает тренер
+    сканом). Оба необязательны тем же правилом: стажёр без is_trainee_role в
+    раздел не входит, а без trainee_qr_locked считается запертым — ошибка
+    подключения закрывает, а не открывает.
 
     env — (key, default=None) -> str: доступ к секретам. Приходит аргументом,
     чтобы раздел не решал сам, откуда берутся ключи (на проде это окружение
@@ -247,7 +255,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         submit_job = run_job
 
     def can_open_section(role):
-        """Кто входит в раздел: супер-админ и тренер (задача #362, 25.09.2026).
+        """Кто входит в раздел: супер-админ и тренер (задача #362, 25.09.2026),
+        стажёр (решение владельца 08.12.2026, за QR — см. trainer_route).
 
         Тренер — роль целиком, а не «чистый» тренер: глава-тренер тоже тренер.
         Двойник правила — canAccessVoiceTrainerSection в src/App.jsx; там оно
@@ -255,7 +264,18 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
         """
         if is_super_admin_role(role):
             return True
+        if is_trainee(role):
+            return True
         return bool(is_trainer_role is not None and is_trainer_role(role))
+
+    def is_trainee(role):
+        """Стажёр: раздел открыт, но журнал — только свои звонки, и вход — за QR."""
+        return bool(is_trainee_role is not None and is_trainee_role(role))
+
+    def own_sessions_only(user):
+        """Чьи звонки видны в журнале: стажёру — только свои. Супер-админ и тренер
+        разбирают звонки всех — ради этого журнал и заведён."""
+        return is_trainee(user['role'])
 
     def trainer_route(rule, methods=('GET',)):
         """Каркас роута: preflight, авторизация, гейт раздела, ошибки."""
@@ -285,8 +305,17 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                     # не является, раздел открывается и прямым адресом.
                     if not can_open_section(user['role']):
                         return jsonify({
-                            'error': 'Раздел «Тренажёр» доступен только супер-админу и тренеру',
+                            'error': 'Раздел «Тренажёр» доступен супер-админу, тренеру и стажёру',
                             'code': 'TRAINER_FORBIDDEN',
+                        }), 403
+                    # Стажёр входит после QR — его открывает тренер (решение
+                    # владельца 08.12.2026). Экран с замком — удобство, доступом
+                    # является этот ответ.
+                    if is_trainee(user['role']) and (
+                            trainee_qr_locked is None or trainee_qr_locked(user['id'])):
+                        return jsonify({
+                            'error': 'Раздел «Тренажёр» откроется после QR-подтверждения доступа',
+                            'code': 'SENSITIVE_ACCESS_REQUIRED',
                         }), 403
                     return handler(*args, user=user, **kwargs)
                 except Exception as exc:  # noqa: BLE001
@@ -1475,10 +1504,22 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
             'finished_at': state.get('finished_at'),
         }
 
+    def _foreign_session(user, session_id):
+        """Чужой звонок для того, кому журнал — только свои (own_sessions_only):
+        ему отвечаем «не найдена», как будто звонка нет вовсе."""
+        if not own_sessions_only(user):
+            return False
+        with db._get_cursor() as cursor:
+            cursor.execute('SELECT 1 FROM trainer_sessions WHERE id = %s AND user_id = %s',
+                           (session_id, user['id']))
+            return cursor.fetchone() is None
+
     @trainer_route('/sessions/<int:session_id>/qa', methods=('GET', 'POST'))
     def trainer_session_qa(user, session_id):
         """ИИ-оценка звонка: GET — где она сейчас, POST — запустить ещё раз
         (после сбоя или если зависла; готовую не пересчитывает)."""
+        if _foreign_session(user, session_id):
+            return jsonify({'error': 'сессия не найдена'}), 404
         if request.method == 'POST':
             with db._get_cursor() as cursor:
                 cursor.execute('SELECT mode FROM trainer_sessions WHERE id = %s', (session_id,))
@@ -1509,6 +1550,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
     @trainer_route('/sessions')
     def trainer_sessions(user):
         mode = request.args.get('mode')
+        # Стажёру — только свои звонки (own_sessions_only); остальным — все.
+        owner = user['id'] if own_sessions_only(user) else None
         with db._get_cursor() as cursor:
             cursor.execute(
                 """
@@ -1527,9 +1570,10 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
                   FROM trainer_sessions s
                   LEFT JOIN users u ON u.id = s.user_id
                  WHERE (%s IS NULL OR s.mode = %s)
+                   AND (%s::int IS NULL OR s.user_id = %s::int)
                  ORDER BY s.started_at DESC
                  LIMIT 200
-                """, (qa.STALE_AFTER_S, mode, mode))
+                """, (qa.STALE_AFTER_S, mode, mode, owner, owner))
             rows = cursor.fetchall()
         return jsonify({'sessions': [{
             'id': r[0], 'mode': r[1], 'title': r[2], 'difficulty': r[3], 'lang': r[4],
@@ -1552,6 +1596,8 @@ def build_trainer_blueprint(*, db, require_api_key, build_cors_preflight_respons
 
     @trainer_route('/sessions/<int:session_id>')
     def trainer_session_detail(user, session_id):
+        if _foreign_session(user, session_id):
+            return jsonify({'error': 'сессия не найдена'}), 404
         with db._get_cursor() as cursor:
             cursor.execute(
                 """

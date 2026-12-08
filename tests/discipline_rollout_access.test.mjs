@@ -118,5 +118,7 @@ test('пункт меню: поимённому — сразу, остальны
 });
 
 test('компонент показывает пункт по той же функции', () => {
-    assert.ok(source.includes('const showDisciplineMenu = isDisciplineMenuVisibleFor(user, disciplineOwnTotal);'));
+    // «&& traineeViewsAllow» — набор стажёра (08.12.2026) прячет и разделы со своим кругом.
+    assert.ok(source.includes("const showDisciplineMenu = isDisciplineMenuVisibleFor(user, disciplineOwnTotal)"
+        + " && traineeViewsAllow(user, 'discipline');"));
 });

@@ -1565,8 +1565,10 @@ class FrontendAccessTests(unittest.TestCase):
 
     def test_menu_item_is_gated_by_the_section_predicate(self):
         self.assertIn('{canAccessDriverChatsSection && (', self.source)
+        # «&& traineeViewsAllow» — набор стажёра (08.12.2026) прячет и разделы со своим кругом.
         self.assertIn(
-            'const canAccessDriverChatsSection = canAccessDriverChatsSectionForUser(user);',
+            "const canAccessDriverChatsSection = canAccessDriverChatsSectionForUser(user)"
+            " && traineeViewsAllow(user, 'driver_chats');",
             self.source)
 
     def test_view_is_rendered_and_wrapped_into_the_qr_gate(self):

@@ -156,10 +156,10 @@ import IosDatePicker from './components/ui/DatePicker';
 import CustomSelect from './components/ui/CustomSelect';
 import MonthPicker from './components/trainings/MonthPicker';
 import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, isDepartmentHead, headedDepartmentId, headedDepartmentsOf } from './utils/roles';
-import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed } from './utils/departmentViews';
+import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, isRestrictedTrainee, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed, traineeViewsAllow } from './utils/departmentViews';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
-import { personalViewsOf, TRAINEE_ONLY_VIEWS, traineeHasOwnDepartmentSet } from './utils/departmentViews';
+import { personalViewsOf, TRAINEE_ONLY_VIEWS } from './utils/departmentViews';
 // Разделы «Маркетинга» по должностям (таблица владельца 08.12.2026): список считает сервер.
 import { marketingGrantAllows } from './utils/marketingAccess';
 import SupervisorDayMarksModal from './components/hours/SupervisorDayMarksModal';
@@ -867,6 +867,12 @@ const MOBILE_TAB_SECTIONS = [
     { view: 'shift_auction', label: 'Аукцион', icon: 'fas fa-gavel', personal: true, allowed: (access) => access.myShiftAuction },
     { view: 'evaluation', label: 'Оценки', icon: 'fas fa-chart-bar', personal: true, allowed: (access) => access.myEvaluations },
     { view: 'wiki', label: 'Вики', icon: 'fas fa-book', allowed: (access) => access.wiki },
+    /* Стажёр (владелец 08.12.2026): четыре его раздела — весь его портал, и бар
+       собирается из них. Флаги взводит только набор стажёра (isRestrictedTrainee),
+       поэтому у остальных бар прежний. */
+    { view: 'voice_trainer', label: 'Тренажёр', icon: 'fas fa-microphone', allowed: (access) => access.traineeVoiceTrainer },
+    { view: 'baiga', label: 'Байга', icon: 'fas fa-trophy', allowed: (access) => access.traineeBaiga },
+    { view: 'thermoboxes', label: 'Короба', icon: 'fas fa-box-open', allowed: (access) => access.traineeThermoboxes },
     { view: 'tasks', label: 'Задачи', icon: 'fas fa-tasks', allowed: (access) => access.tasks, badge: 'tasks' },
     { view: 'lms', label: 'Курсы', icon: 'fas fa-graduation-cap', allowed: (access) => access.lms },
     { view: 'events', label: 'Ивенты', icon: 'fas fa-calendar-days', allowed: (access) => access.events, badge: 'events' },
@@ -969,18 +975,16 @@ const OP_DEFAULT_SALARY_CALCULATOR_MODEL = 'op_osnova';
 // меню и сам экран по-прежнему решают предикаты разделов (canAccess…Section,
 // canAccessVoiceTrainerSection), а обязательную границу — бэкенд.
 /* Пункты меню, которые видит учётка стажёра: подписи разделов его набора «только это»
-   (personalViewsOf: набор по умолчанию TRAINEE_ONLY_VIEWS или набор его отдела). Обёртка меню
+   (TRAINEE_ONLY_VIEWS: «Вики», «Тренажёр», «Списки Байги», «Термокороба»). Обёртка меню
    (SidebarMenuArranger) узнаёт строку по подписи и оставляет только эти — так прячутся и разделы
    со своими флагами («Тайный Санта», «Учёт воды», «Обращения»…), которые набор не спрашивают.
    Владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть операторы. Надо
-   исправлять»; ТЗ IC-355 — «Вики», «Тренажёр», «Списки Байги». */
+   исправлять»; ТЗ IC-355 и «оставь разделы которые говорил я и все». */
 const TRAINEE_MENU_LABEL_OF_VIEW = Object.freeze({
-    profile: 'Профиль',
     wiki: 'Вики',
     voice_trainer: 'Тренажёр',
     baiga: 'Списки Байги',
-    work_schedules: 'Мои смены',
-    hours: 'Мои часы',
+    thermoboxes: 'Термокороба',
 });
 
 const TRAINER_ALLOWED_VIEWS = Object.freeze([
@@ -1043,6 +1047,12 @@ const TRAINER_ALLOWED_VIEWS = Object.freeze([
     // руководитель, СВ, их операторы и стажёры). Флаг считает сервер (canAccessSecretSantaForUser),
     // без него раздел закрыт.
     'secret_santa',
+    // «Термокороба»: тренеру — смотреть, в любом отделе (владелец 08.12.2026: «так же для тренера
+    // открой доступ к разделу термокороб»). Сервер — thermoboxes/access.py, VIEW_ROLES.
+    'thermoboxes',
+    // «QR доступ»: тренер открывает стажёрам их четыре раздела (владелец 08.12.2026: «ограничитель
+    // кюар который будет открыть тренер»). Кому именно — решает сервер: только стажёрам.
+    'qr_access',
 ]);
 // Выдан ли отделу раздел «Вики». Поле приходит в профиле; его отсутствие
 // (старый кэш профиля, служебная учётка без отдела) означает «выдан» — раздел
@@ -3074,17 +3084,20 @@ const isDisciplineMenuVisibleFor = (userLike, ownTotal) => canAccessDisciplineSe
    Смотрят фронт-офисы, колл-центр СЗоВ и отдел продаж (владелец 03.12.2026:
    «открыть доступ для СЗоВ и ОП, только просмотр»; «фронт-офисам тоже»).
    Выгрузка — руководителям отделов, «Обновить из таблицы» — глобальному
-   админу (capabilities с сервера). Тренер не входит: у него свой набор разделов.
+   админу (capabilities с сервера). Тренер и стажёр — должностью, в любом
+   отделе (владелец 08.12.2026: «так же для тренера открой доступ к разделу
+   термокороб»; у стажёра раздел — один из четырёх его разделов).
 
    Здесь решается только «показывать ли пункт меню»; кто правит данные и
    памятку, считает thermoboxes/access.py. QR-замка нет: в разделе адреса
-   офисов и числа, ни одного водителя. */
+   офисов и числа, ни одного водителя. Кроме стажёра — его четыре раздела
+   открывает тренер (traineeSectionQrRequiredFor). */
 const THERMOBOXES_SECTION_DEPARTMENT_CODES = ['front_office', 'szov', 'op'];
 
 const canAccessThermoboxesSectionForUser = (userLike) => {
     const role = normalizeRole(userLike?.role);
     if (role === 'super_admin') return true;
-    if (role === 'trainer') return false;
+    if (role === 'trainer' || role === 'trainee') return true;
     // Глава чужого отдела с базовой admin-ролью — не глобальный админ.
     if (role === 'admin' && !isDepartmentHead(userLike)) return true;
     if (isDepartmentHead(userLike) && aiQaHeadDepartmentCodesOf(userLike).some(
@@ -3376,11 +3389,22 @@ const sensitiveSectionQrRequiredFor = (userLike) => (
     && !isDepartmentHead(userLike)
 );
 
+/* Стажёр — за QR во всех четырёх своих разделах (владелец 08.12.2026: «Вики»,
+   «Тренажёр», «Списки Байги», «Термокороба»; «должен быть ограничитель кюар
+   который будет открыть тренер»). Сильнее снятия QR отделу: стажёру отдела
+   разработки вики тоже по коду. «Байгу» стажёру запирает её замок
+   (baigaQrRequiredFor), остальные три — этот. Двойники — trainers_only в
+   wiki/access.py (requires_sensitive_qr), trainee_qr_locked в
+   voice_trainer/routes.py и requires_sensitive_qr в thermoboxes/access.py. */
+const traineeSectionQrRequiredFor = (userLike) => isRestrictedTrainee(userLike);
+
 /* Замок «Вики» — общий, кроме отделов, которым владелец снял QR именно в вики
-   (departmentSkipsWikiQr, 01.12.2026 — «Отдел разработки»). Двойник —
-   requires_sensitive_qr(..., department_code=...) в wiki/access.py. */
+   (departmentSkipsWikiQr, 01.12.2026 — «Отдел разработки»), и у стажёра
+   (traineeSectionQrRequiredFor). Двойник — requires_sensitive_qr(...,
+   department_code=...) в wiki/access.py. */
 const wikiQrRequiredFor = (userLike) => (
-    sensitiveSectionQrRequiredFor(userLike) && !departmentSkipsWikiQr(userLike)
+    (sensitiveSectionQrRequiredFor(userLike) && !departmentSkipsWikiQr(userLike))
+    || traineeSectionQrRequiredFor(userLike)
 );
 
 /* «Чаты водителей» спрашивают QR ШИРЕ остальных чувствительных разделов: ещё и
@@ -45999,21 +46023,22 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const isDepartmentManager = isSupervisorRole(currentUserRole) || isScopedDepartmentHead;
             const isPlainTrainer = currentUserRole === 'trainer' && !isDepartmentHeadUser;
             /* Учётка стажёра (её заводит «Воронка найма» на время обучения): только разделы её набора —
-               по умолчанию «Профиль», «Вики», «Тренажёр», «Списки Байги» (ТЗ IC-355). Меню, переходы и
-               профиль ниже; ручки стережёт сервер (common/trainee_scope.py). */
-            // Отдел со своим решением для стажёра в карте разделов (фронт-офисы) — живёт по нему, как раньше.
-            const isTraineeViewer = currentUserRole === 'trainee' && !isDepartmentHeadUser && !traineeHasOwnDepartmentSet(user);
+               «Вики» (только тренажёры), «Тренажёр», «Списки Байги», «Термокороба» (ТЗ IC-355), все за QR
+               тренера. Меню и переходы ниже; ручки стережёт сервер (common/trainee_scope.py). */
+            // Стажёр любого отдела, кроме главы (владелец 08.12.2026: «Ваши 4 раздела» — для всех отделов одинаково).
+            const isTraineeViewer = isRestrictedTrainee(user);
             const traineeViews = isTraineeViewer ? (personalViewsOf(user) || TRAINEE_ONLY_VIEWS) : null;
             // Набор — константа модуля, поэтому и множество подписей одно на сессию: меню не пересобирается.
             const traineeMenuLabels = useMemo(() => (traineeViews
                 ? new Set(traineeViews.map((viewKey) => TRAINEE_MENU_LABEL_OF_VIEW[viewKey]).filter(Boolean))
                 : null), [traineeViews]);
             // «Тренажёр» (голосовой разговор с ИИ-водителем): супер-админ и тренер —
-            // тренеру открыт 25.09.2026 по задаче #362. Правило буквально совпадает с
-            // серверным (voice_trainer/routes.py, гейт trainer_route): там оно и
-            // обязательное, а здесь решает только пункт меню и экран. Роль, а не
-            // isPlainTrainer — сервер главу-тренера тоже пускает.
-            const canAccessVoiceTrainerSection = isSuperAdmin || currentUserRole === 'trainer';
+            // тренеру открыт 25.09.2026 по задаче #362, стажёру — 08.12.2026 (один из
+            // четырёх его разделов, за QR). Правило буквально совпадает с серверным
+            // (voice_trainer/routes.py, гейт trainer_route): там оно и обязательное, а
+            // здесь решает только пункт меню и экран. Роль, а не isPlainTrainer — сервер
+            // главу-тренера тоже пускает.
+            const canAccessVoiceTrainerSection = isSuperAdmin || currentUserRole === 'trainer' || currentUserRole === 'trainee';
             // Выгрузка операторов в Excel из раздела СВ: область та же, что у главы отдела —
             // весь свой отдел со всеми группами, поэтому окно параметров у них одинаковое.
             const canSupervisorExportOperators = isSupervisorRole(currentUserRole) && !isDepartmentHeadUser;
@@ -46066,25 +46091,30 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // отсекает, рядовых бэк-офиса и IT пропускает.
             const canUsePinnedTasks = isAdminLikeRole || isDepartmentManager || isPlainTrainer
                 || (isRankAndFileRole(currentUserRole) && rankAndFileTasksAllowed(user));
+            /* Стажёр «на данный момент» — четыре раздела (владелец 08.12.2026): набор его
+               должности (traineeViewsAllow) прячет и разделы со своим кругом — «Обращения»,
+               «Посылки», «Чаты водителей», флаги профиля, — у которых в карте отдела строки
+               нет. Поэтому он стоит прямо в их предикатах: на них же держатся пункт меню,
+               бар телефона и гарды перебросов. Исключений нет — «Тайный Санта» тоже. */
             const canAccessLmsSection = canAccessLmsSectionForUser(user);
             const canAccessResourceFteSection = canAccessResourceFteSectionForUser(user);
             const canAccessOpResourceFteSection = canAccessOpResourceFteForUser(user);
             const canAccessAiQaSection = canAccessAiQaForUser(user);
             // «Чаты ОП» открыты шире «ИИ-оценки» — см.
             // canAccessVerifierChatsForUser: в раздел допущены и глобальные админы.
-            const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user);
+            const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user) && traineeViewsAllow(user, 'wazzup_chats');
             const isMarketingObserverUser = isMarketingObserver(user);
-            const canAccessChatAppSection = canAccessChatAppForUser(user);
+            const canAccessChatAppSection = canAccessChatAppForUser(user) && traineeViewsAllow(user, 'chatapp_chats');
             // Только чтение: раздел выдан должностью в «Маркетинге», а не ролью в ТЭЗ.
             const chatAppReadOnly = canAccessChatAppSection && !canManageChatAppForUser(user);
-            const canAccessGroupLateBotSection = canAccessGroupLateBotForUser(user);
+            const canAccessGroupLateBotSection = canAccessGroupLateBotForUser(user) && traineeViewsAllow(user, 'group_late_bot');
             // «Отметки» выданы должностью в «Маркетинге», а не ролью: экран — одни отметки.
             const groupLateMarksOnly = canAccessGroupLateBotSection && !canManageGroupLateBotForUser(user);
-            const canAccessCrmSection = canAccessCrmSectionForUser(user);
+            const canAccessCrmSection = canAccessCrmSectionForUser(user) && traineeViewsAllow(user, 'crm_tickets');
             const canAccessComplaintsSection = canAccessComplaintsSectionForUser(user);
-            const canAccessParcelsSection = canAccessParcelsSectionForUser(user);
-            const canAccessWaterSection = canAccessWaterSectionForUser(user);
-            const canAccessDisciplineSection = canAccessDisciplineSectionForUser(user);
+            const canAccessParcelsSection = canAccessParcelsSectionForUser(user) && traineeViewsAllow(user, 'parcels');
+            const canAccessWaterSection = canAccessWaterSectionForUser(user) && traineeViewsAllow(user, 'water');
+            const canAccessDisciplineSection = canAccessDisciplineSectionForUser(user) && traineeViewsAllow(user, 'discipline');
             // Оператору пункт «Дисциплина» — только если у него есть записи (поимённым
             // выкладки — сразу, isDisciplineMenuVisibleFor): число своих записей
             // сервер отдаёт в /ping без QR (сами записи — за QR).
@@ -46120,7 +46150,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 document.addEventListener('visibilitychange', onVisible);
                 return () => document.removeEventListener('visibilitychange', onVisible);
             }, [user?.id, disciplineOperator]);
-            const showDisciplineMenu = isDisciplineMenuVisibleFor(user, disciplineOwnTotal);
+            const showDisciplineMenu = isDisciplineMenuVisibleFor(user, disciplineOwnTotal) && traineeViewsAllow(user, 'discipline');
             const canAccessThermoboxesSection = canAccessThermoboxesSectionForUser(user);
             const canAccessTestNumbersSection = canAccessTestNumbersSectionForUser(user);
             const canAccessBaigaSection = canAccessBaigaSectionForUser(user);
@@ -46130,8 +46160,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // Личный набор разделов её прячет: роль раздел даёт, набор — нет.
             const canAccessLibrarySection = canAccessLibrarySectionForUser(user)
                 && personalViewsAllow(user, 'library');
-            const canAccessSignLinksSection = canAccessSignLinksSectionForUser(user);
-            const canAccessDriverChatsSection = canAccessDriverChatsSectionForUser(user);
+            const canAccessSignLinksSection = canAccessSignLinksSectionForUser(user) && traineeViewsAllow(user, 'sign_links');
+            const canAccessDriverChatsSection = canAccessDriverChatsSectionForUser(user) && traineeViewsAllow(user, 'driver_chats');
             const canAccessOlxLeadsSection = canAccessOlxLeadsForUser(user);
             const canAccessOlxAdsSection = canAccessOlxAdsForUser(user);
             // «Касания»: глобальные админы, глава отдела продаж, СВ ОП и поимённые.
@@ -46248,8 +46278,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessPaymentsSection = canAccessPaymentsForUser(user);
             // «Продакшн»: флаг сервера; личный набор разделов прячет его, как «Вики».
             const canAccessProductionSection = canAccessProductionForUser(user) && personalViewsAllow(user, 'production');
-            const canAccessTwofaSection = canAccessTwofaSectionForUser(user);
-            const canAccessSyntonySection = canAccessSyntonyForUser(user);
+            const canAccessTwofaSection = canAccessTwofaSectionForUser(user) && traineeViewsAllow(user, 'twofa');
+            const canAccessSyntonySection = canAccessSyntonyForUser(user) && traineeViewsAllow(user, 'syntony_chats');
             /* Разделы окна по людям (владелец 08.12.2026): оператору СЗоВ — ни «Чатов», ни «Заявок»
                (тогда снят и syntony_access), чат-менеджеру — без «Заявок». Сервер без этих флагов (до
                выкладки) — оба раздела по общему флагу, как было. */
@@ -46257,20 +46287,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessSyntonyLeads = canAccessSyntonySection && user?.syntony_leads_access !== false;
             /* «Чаты Syntony» открыты и тем, у кого из всего раздела только «Аналитика» (IC-3):
                окно — списку доступа, показатели — кругу «Аналитики» «Чатов ОП». «Заявки» — как были. */
-            const canAccessSyntonyOpAnalytics = canAccessOpChatAnalyticsForUser(user);
+            const canAccessSyntonyOpAnalytics = canAccessOpChatAnalyticsForUser(user) && traineeViewsAllow(user, 'syntony_chats');
             const canOpenSyntonyChats = canAccessSyntonyChats || canAccessSyntonyOpAnalytics;
-            const canAccessRentalSection = canAccessRentalSectionForUser(user);
-            const canAccessHiringSection = canAccessHiringSectionForUser(user);
-            const canAccessClientCardsSection = canAccessClientCardsForUser(user);
-            const canAccessDressCodeSection = canAccessDressCodeForUser(user);
+            const canAccessRentalSection = canAccessRentalSectionForUser(user) && traineeViewsAllow(user, 'rental');
+            const canAccessHiringSection = canAccessHiringSectionForUser(user) && traineeViewsAllow(user, 'hiring');
+            const canAccessClientCardsSection = canAccessClientCardsForUser(user) && traineeViewsAllow(user, 'client_cards');
+            const canAccessDressCodeSection = canAccessDressCodeForUser(user) && traineeViewsAllow(user, 'dress_code');
             // «Тайный Санта»: свой круг — отделы, выбранные в игру, и ведущий игру.
-            const canAccessSecretSantaSection = canAccessSecretSantaForUser(user);
+            const canAccessSecretSantaSection = canAccessSecretSantaForUser(user) && traineeViewsAllow(user, 'secret_santa');
             // «Кадры»: вкладки «Прием» и «Табель…» — отделу кадров, «АВР» — ещё главам и СВ.
-            const canAccessHrOfficeSection = canAccessHrOfficeForUser(user);
+            const canAccessHrOfficeSection = canAccessHrOfficeForUser(user) && traineeViewsAllow(user, 'hr_office');
             // «Почта» — свой круг: «Участники» раздела и суперадмины.
-            const canAccessMailSection = canAccessMailForUser(user);
+            const canAccessMailSection = canAccessMailForUser(user) && traineeViewsAllow(user, 'mail');
             // «Основные средства» — свой круг: роли раздела и каждый, за кем числится ОС.
-            const canAccessFixedAssetsSection = canAccessFixedAssetsForUser(user);
+            const canAccessFixedAssetsSection = canAccessFixedAssetsForUser(user) && traineeViewsAllow(user, 'fixed_assets');
             // Раздел «Вики» выдан отделу. Тумблер на отделе, не в allowlist:
             // раздел общий, и в карте разделов пришлось бы держать его у всех.
             // Личный набор разделов прячет его так же, как «Библиотеку».
@@ -46283,18 +46313,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // должность, отдел, дата найма, стаж.
             // Стажёру — тоже: часов, оценок и тренингов у него нет, а ручки ему закрыты.
             const profileHidesOperatorBlocks = departmentHidesOperatorFields(user) || isTraineeViewer;
-            /* Дом стажёра — «Профиль»: первый раздел его набора, туда же ведёт и гард карты отделов (Этап 10), и
-               два стража не спорят; в личном кабинете будет и QR тренеру (вторая часть ТЗ IC-355). */
-            const traineeHomeView = 'profile';
             /* Может ли стажёр открыть раздел: раздел в его наборе и открыт самим разделом — «Вики» флагом отдела,
-               «Тренажёр» и «Списки Байги» — своими правилами (выдача). Иначе стражи ведут его домой одним переходом:
-               чужой страж увёл бы рядового в «Мои часы», а оттуда страж стажёра — ещё раз. */
+               «Тренажёр» и «Термокороба» — должностью, «Списки Байги» — своим кругом (строка стажёров) или выдачей.
+               Иначе стражи ведут его домой одним переходом: чужой страж увёл бы рядового в «Мои часы», а оттуда
+               страж стажёра — ещё раз. */
             const traineeCanOpen = (viewKey) => Boolean(traineeViews && traineeViews.includes(viewKey) && (
                 viewKey === 'wiki' ? wikiSectionEnabled
                     : viewKey === 'voice_trainer' ? canAccessVoiceTrainerSection
                         : viewKey === 'baiga' ? canAccessBaigaSection
-                            : true
+                            : viewKey === 'thermoboxes' ? canAccessThermoboxesSection
+                                : true
             ));
+            /* Дом стажёра — первый открытый раздел его набора: «Вики», у отдела без вики — «Тренажёр» (он открыт
+               стажёру должностью). Тот же раздел даёт гард карты отделов (Этап 10: firstAllowedView — набор начинается
+               с «Вики» или, без неё, с «Тренажёра»), и два стража не спорят. */
+            const traineeHomeView = (traineeViews && traineeViews.find(traineeCanOpen)) || 'voice_trainer';
             // Просмотр переписки оценённого чата Chat2Desk из «Мои оценки»
             // (оценки чатов ЧМ живут в журнале оценок: calls.c2d_snapshot_id).
             const [myEvalChatView, setMyEvalChatView] = useState(null); // {snapshotId, quotes, title}
@@ -46402,8 +46435,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     /* «QR доступ». Гейт повторяет два пункта сайдбара: у админа
                        он безусловный, у главы отдела — по карте разделов. */
                     qrAccess: isAdminLikeRole
-                        || (isDepartmentManager && !isAdminLikeRole && departmentAllowsView(user, 'qr_access')),
+                        || (isDepartmentManager && !isAdminLikeRole && departmentAllowsView(user, 'qr_access'))
+                        // Тренер открывает стажёрам их разделы (08.12.2026).
+                        || isPlainTrainer,
                     wiki: wikiSectionEnabled,
+                    // Стажёр: бар — из его разделов (MOBILE_TAB_SECTIONS, 08.12.2026).
+                    traineeVoiceTrainer: isRestrictedTrainee(user) && canAccessVoiceTrainerSection,
+                    traineeBaiga: isRestrictedTrainee(user) && canAccessBaigaSection,
+                    traineeThermoboxes: isRestrictedTrainee(user) && canAccessThermoboxesSection,
                     lms: canAccessLmsSection && departmentAllowsView(user, 'lms'),
                     events: eventsSectionShown,
                     groupLate: canAccessGroupLateBotSection,
@@ -46427,6 +46466,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 isAdminLikeRole, isDepartmentManager, isPlainTrainer, currentUserRole,
                 isScopedDepartmentHead, isHrDepartmentMember, eventsUnreadCount, tasksActionRequiredCount,
                 pendingSurveysBadgeCount, canAccessDressCodeSection,
+                canAccessVoiceTrainerSection, canAccessBaigaSection, canAccessThermoboxesSection,
             ]);
             /* «Обращения». Бейдж — непрочитанные ответы из Telegram-групп.
                crmRealtimePulse — счётчик «тычков» колокола: раздел перечитывает
@@ -46953,6 +46993,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // У «Списков Байги» круг уже на аналитика — свой замок, тот же ключ.
             const baigaLocked = baigaQrRequiredFor(user) && !sensitiveAccess.granted;
             const baigaChecking = baigaLocked && !sensitiveAccess.checked;
+            /* Стажёр (08.12.2026): «Тренажёр» и «Термокороба» — за тем же ключом; открывает
+               тренер. «Вики» и «Байга» спрашивают его своими замками выше. */
+            const traineeSectionLocked = traineeSectionQrRequiredFor(user) && !sensitiveAccess.granted;
+            const traineeSectionChecking = traineeSectionLocked && !sensitiveAccess.checked;
+            // Кто открывает замок — подпись экрана замка: стажёру — тренер.
+            const sensitiveGateApprover = isRestrictedTrainee(user) ? 'trainer' : null;
             /* Окно Syntony рядовой сотрудник открывает после того же QR, что «Чаты ОП»
                (решение владельца 11.11.2026). Круг замка — все, кому портал выдаёт QR:
                двойник правила — syntony_window/access.py: requires_qr. */
@@ -56848,6 +56894,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 if (view === 'complaints' || view === 'crm_tickets' || view === 'wiki' || view === 'parcels'
                         || view === 'water' || view === 'driver_chats' || view === 'sign_links'
                         || view === 'syntony_chats' || view === 'syntony_leads'
+                        // «Термокороба» и «Тренажёр» — у стажёра (08.12.2026), открывает тренер.
+                        || view === 'thermoboxes' || view === 'voice_trainer'
                         || view === 'baiga' || view === 'driver_mailings') {
                     fetchSensitiveAccessStatus();
                 }
@@ -58276,6 +58324,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                         </button>
                                                     </div>
                                                 )}
+                                            </li>
+                                            {/* «QR доступ»: тренер открывает стажёрам их четыре раздела
+                                                (владелец 08.12.2026). Кому — решает сервер: только стажёрам. */}
+                                            <li>
+                                                <button onClick={(e) => handleSidebarViewNavigation(e, 'qr_access')} className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'qr_access' ? 'bg-blue-700' : ''}`}>
+                                                    <FaIcon className="fas fa-qrcode"></FaIcon> <span className="sidebar-text">QR доступ</span>
+                                                </button>
                                             </li>
                                         </>
                                     )}
@@ -60884,8 +60939,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 />
                             </Suspense>
                         )}
-                        {/* «Термокороба» — без QR-замка: в разделе нет персональных данных. */}
-                        {view === "thermoboxes" && canAccessThermoboxesSection && (
+                        {/* «Термокороба» — без QR-замка: в разделе нет персональных данных. Кроме
+                            стажёра: четыре его раздела открывает тренер (08.12.2026). */}
+                        {view === "thermoboxes" && canAccessThermoboxesSection && (traineeSectionLocked ? (
+                            <SensitiveSectionGate
+                                sectionTitle="Термокороба"
+                                description="Условия выдачи термокоробов в офисах. Раздел откроется, когда тренер подтвердит ваш доступ."
+                                checking={traineeSectionChecking}
+                                onRequestQr={requestSensitiveQrAccess}
+                                approver={sensitiveGateApprover}
+                            />
+                        ) : (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
                                 <ThermoboxesView
                                     apiBaseUrl={API_BASE_URL}
@@ -60893,7 +60957,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     showToast={showToast}
                                 />
                             </Suspense>
-                        )}
+                        ))}
                         {/* «Реестр тестовых номеров» — без QR-замка: раздел только у админов и глав. */}
                         {view === 'test_numbers' && canAccessTestNumbersSection && (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
@@ -60911,9 +60975,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         {view === "baiga" && canAccessBaigaSection && (baigaLocked ? (
                             <SensitiveSectionGate
                                 sectionTitle="Списки Байги"
-                                description="В списках ФИО и номера ВУ водителей. Раздел открывается после подтверждения доступа старшим."
+                                description={sensitiveGateApprover
+                                    ? 'В списках ФИО и номера ВУ водителей. Раздел откроется, когда тренер подтвердит ваш доступ.'
+                                    : 'В списках ФИО и номера ВУ водителей. Раздел открывается после подтверждения доступа старшим.'}
                                 checking={baigaChecking}
                                 onRequestQr={requestSensitiveQrAccess}
+                                approver={sensitiveGateApprover}
                             />
                         ) : (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка раздела…</div>}>
@@ -61038,9 +61105,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         {view === "wiki" && (wikiLocked ? (
                             <SensitiveSectionGate
                                 sectionTitle="Вики"
-                                description="База знаний компании: регламенты, тарифы, инструкции, контакты офисов и парков. Раздел открывается после подтверждения доступа старшим."
+                                description={sensitiveGateApprover
+                                    ? 'Тренажёры по работе с водителями. Раздел откроется, когда тренер подтвердит ваш доступ.'
+                                    : 'База знаний компании: регламенты, тарифы, инструкции, контакты офисов и парков. Раздел открывается после подтверждения доступа старшим.'}
                                 checking={wikiChecking}
                                 onRequestQr={requestSensitiveQrAccess}
+                                approver={sensitiveGateApprover}
                             />
                         ) : (
                             /* Надпись проявляется только через треть секунды — тем же приёмом, что у
@@ -61081,7 +61151,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 />
                             </Suspense>
                         ))}
-                        {view === "voice_trainer" && canAccessVoiceTrainerSection && (
+                        {view === "voice_trainer" && canAccessVoiceTrainerSection && (traineeSectionLocked ? (
+                            /* Стажёру — после QR, который открывает тренер (08.12.2026). */
+                            <SensitiveSectionGate
+                                sectionTitle="Тренажёр"
+                                description="Учебные звонки с ИИ-водителем. Раздел откроется, когда тренер подтвердит ваш доступ."
+                                checking={traineeSectionChecking}
+                                onRequestQr={requestSensitiveQrAccess}
+                                approver={sensitiveGateApprover}
+                            />
+                        ) : (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка тренажёра…</div>}>
                                 <TrainerView
                                     apiBaseUrl={API_BASE_URL}
@@ -61090,7 +61169,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     user={user}
                                 />
                             </Suspense>
-                        )}
+                        ))}
                         {(isAdminLikeRole || isDepartmentHeadAdminEmployeeView || isEmployeeAccountingManagerView) && (
                         <>
                             {view === 'qr_access' && (
@@ -62826,7 +62905,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             user={user}
                                             apiBaseUrl={API_BASE_URL}
                                             withAccessTokenHeader={withAccessTokenHeader}
-                                            scopeHint="Вы подтверждаете доступ сотрудникам своего отдела."
+                                            /* Тренер открывает доступ стажёрам любого отдела (08.12.2026). */
+                                            audience={isPlainTrainer ? 'trainees' : undefined}
+                                            scopeHint={isPlainTrainer ? '' : 'Вы подтверждаете доступ сотрудникам своего отдела.'}
                                         />
                                     </Suspense>
                                 )}
@@ -67497,7 +67578,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     </button>
                                 </div>
                                 <p className="text-sm text-gray-600 mb-4">
-                                    Покажите этот QR администратору или супервайзеру в разделе "QR доступ". После подтверждения закрытые разделы и данные — «Обращения», «Вики», записи и переписки в оценках — откроются только в вашей текущей сессии.
+                                    {/* Стажёру код открывает тренер, и открывает четыре его раздела (08.12.2026). */}
+                                    {isRestrictedTrainee(user)
+                                        ? 'Покажите этот QR тренеру. После подтверждения откроются «Вики» с тренажёрами, «Тренажёр», «Списки Байги» и «Термокороба» — только в вашей текущей сессии.'
+                                        : 'Покажите этот QR администратору или супервайзеру в разделе "QR доступ". После подтверждения закрытые разделы и данные — «Обращения», «Вики», записи и переписки в оценках — откроются только в вашей текущей сессии.'}
                                 </p>
                                 {sensitiveQrError && (
                                     <div className="mb-3 text-sm text-red-600 bg-red-50 border border-red-200 rounded-lg p-2">
@@ -67729,7 +67813,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         закрывает собой содержимое раздела: экран 390 px, и шарик
                         поверх него читается как случайно прилипший пузырь
                         (решение владельца 09.09.2026). */}
-                    {!isMobileShell && (
+                    {/* Стажёру шарика нет: в вики у него только тренажёры, помощника сервер
+                        ему не открывает (wiki/access.py: TRAINERS_ONLY_ROUTES). */}
+                    {!isMobileShell && !isRestrictedTrainee(user) && (
                     <AssistantOrb
                         user={user}
                         view={view}

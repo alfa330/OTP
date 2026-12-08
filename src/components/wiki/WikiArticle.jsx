@@ -1039,8 +1039,10 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
                         правит, поэтому кнопка не гейтится правом на правку.
                         Гостю её не показываем: гостевой доступ открывает статью,
                         а не всё, что из неё когда-то убрали (сервер такой запрос
-                        тоже отклоняет — wiki/routes_edit.py: _history_denied). */}
-                    {!article.guest_access && (
+                        тоже отклоняет — wiki/routes_edit.py: _history_denied).
+                        Стажёру — тоже нет: у него в вики одни тренажёры
+                        (can_view_history с сервера, 08.12.2026). */}
+                    {!article.guest_access && article.can_view_history !== false && (
                         <button
                             type="button"
                             className={iosBtnSecondary}

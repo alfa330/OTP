@@ -128,12 +128,14 @@ class AccessTest(unittest.TestCase):
 
     def test_frontend_twin_matches_the_server_rule(self):
         """Пункт меню, разделитель и экран решает один предикат, и он
-        буквально повторяет серверное правило: супер-админ или роль тренера."""
+        буквально повторяет серверное правило: супер-админ, роль тренера или
+        стажёра (08.12.2026, за QR — traineeSectionLocked)."""
         app = (ROOT / 'src' / 'App.jsx').read_text(encoding='utf-8')
         self.assertIn(
-            "const canAccessVoiceTrainerSection = isSuperAdmin || currentUserRole === 'trainer';", app)
+            "const canAccessVoiceTrainerSection = isSuperAdmin || currentUserRole === 'trainer'"
+            " || currentUserRole === 'trainee';", app)
         self.assertIn("canAccessVoiceTrainerSection && deptAllowsInner('voice_trainer'),", app)
-        self.assertIn('{view === "voice_trainer" && canAccessVoiceTrainerSection && (', app)
+        self.assertIn('{view === "voice_trainer" && canAccessVoiceTrainerSection && (traineeSectionLocked ? (', app)
         self.assertNotIn('isSuperAdmin && deptAllowsInner(\'voice_trainer\')', app)
         self.assertNotIn('view === "voice_trainer" && isSuperAdmin', app)
         item = app.index("handleSidebarViewNavigation(e, 'voice_trainer')")
@@ -357,3 +359,124 @@ class VoiceTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Стажёр (решение владельца 08.12.2026): «Тренажёр» — один из четырёх его
+# разделов, за QR, который открывает тренер; в журнале — только свои звонки.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _is_trainee(value):
+    """Та же трактовка, что передаёт монолит: _normalize_user_role(role) == 'trainee'."""
+    return str(value or '').strip().lower() == 'trainee'
+
+
+class OwnershipCursor(Cursor):
+    """Пользователь — как у Cursor; вопрос «чей звонок» отвечает по owner_of."""
+
+    def __init__(self, user_row, owner_of):
+        super().__init__(user_row)
+        self.owner_of = owner_of
+        self.params = []
+        self._last = ''
+
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self.params.append(params)
+        self._last = ' '.join(str(sql).split())
+
+    def fetchone(self):
+        if self._last.startswith('SELECT 1 FROM trainer_sessions WHERE id = %s AND user_id = %s'):
+            session_id, user_id = self.params[-1]
+            return (1,) if self.owner_of.get(session_id) == user_id else None
+        return super().fetchone()
+
+
+def trainee_client(role='trainee', *, requester_id=7, locked=False, wire_lock=True, owner_of=None):
+    from flask import Flask
+    from voice_trainer.routes import build_trainer_blueprint
+
+    db = Db((requester_id, 'Тест', role))
+    db.cursor = OwnershipCursor((requester_id, 'Тест', role), owner_of or {})
+    extra = {'trainee_qr_locked': (lambda user_id: locked)} if wire_lock else {}
+    app = Flask(__name__)
+    app.register_blueprint(build_trainer_blueprint(
+        db=db,
+        require_api_key=lambda f: f,
+        build_cors_preflight_response=lambda: ('', 204),
+        resolve_requester=lambda: (requester_id, None, None),
+        is_super_admin_role=lambda value: str(value or '').strip().lower() == 'super_admin',
+        env=lambda key, default=None: {'SONIOX_API_KEY': 'x', 'GEMINI_API_KEY': 'y'}.get(key, default),
+        is_trainer_role=_is_trainer,
+        is_trainee_role=_is_trainee,
+        **extra,
+    ))
+    return app.test_client(), db.cursor
+
+
+class TraineeAccessTest(unittest.TestCase):
+    ENTRY_POINTS = (('get', '/api/trainer/ping'), ('get', '/api/trainer/scenarios'),
+                    ('get', '/api/trainer/sessions'), ('post', '/api/trainer/tokens'))
+
+    def test_trainee_enters_after_qr(self):
+        client, _cursor = trainee_client()
+        for method, path in (('get', '/api/trainer/ping'), ('get', '/api/trainer/scenarios'),
+                             ('get', '/api/trainer/sessions')):
+            self.assertEqual(200, getattr(client, method)(path).status_code, path)
+
+    def test_locked_trainee_gets_the_qr_answer_on_every_entry_point(self):
+        client, _cursor = trainee_client(locked=True)
+        for method, path in self.ENTRY_POINTS:
+            response = getattr(client, method)(path)
+            self.assertEqual(403, response.status_code, path)
+            self.assertEqual('SENSITIVE_ACCESS_REQUIRED', response.get_json().get('code'), path)
+
+    def test_lock_that_is_not_wired_keeps_the_trainee_out(self):
+        """Без trainee_qr_locked стажёр считается запертым: ошибка подключения
+        закрывает, а не открывает."""
+        client, _cursor = trainee_client(wire_lock=False)
+        response = client.get('/api/trainer/scenarios')
+        self.assertEqual(403, response.status_code)
+        self.assertEqual('SENSITIVE_ACCESS_REQUIRED', response.get_json().get('code'))
+
+    def test_trainer_and_super_admin_are_not_asked_for_qr(self):
+        for role in ('trainer', 'super_admin'):
+            client, _cursor = trainee_client(role, locked=True)
+            self.assertEqual(200, client.get('/api/trainer/scenarios').status_code, role)
+
+    def test_operator_still_stays_out(self):
+        client, _cursor = trainee_client('operator')
+        response = client.get('/api/trainer/scenarios')
+        self.assertEqual(403, response.status_code)
+        self.assertEqual('TRAINER_FORBIDDEN', response.get_json().get('code'))
+
+    def test_trainee_journal_lists_only_his_calls(self):
+        client, cursor = trainee_client(requester_id=7)
+        self.assertEqual(200, client.get('/api/trainer/sessions').status_code)
+        listing = [params for sql, params in zip(cursor.executed, cursor.params)
+                   if 'FROM trainer_sessions s' in sql and 'ORDER BY s.started_at DESC' in sql]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0][-2:], (7, 7))
+        # Тренеру журнал — всех: фильтра по человеку нет.
+        client, cursor = trainee_client('trainer', requester_id=8)
+        client.get('/api/trainer/sessions')
+        listing = [params for sql, params in zip(cursor.executed, cursor.params)
+                   if 'FROM trainer_sessions s' in sql and 'ORDER BY s.started_at DESC' in sql]
+        self.assertEqual(listing[0][-2:], (None, None))
+
+    def test_foreign_call_is_not_found_for_the_trainee(self):
+        client, _cursor = trainee_client(requester_id=7, owner_of={41: 9})
+        for method, path in (('get', '/api/trainer/sessions/41'), ('get', '/api/trainer/sessions/41/qa'),
+                             ('post', '/api/trainer/sessions/41/qa')):
+            response = getattr(client, method)(path)
+            self.assertEqual(404, response.status_code, path)
+
+    def test_monolith_wires_the_trainee_and_his_lock(self):
+        source = (source_cache.monolith_flat_path()).read_text(encoding='utf-8')
+        start = source.index('app.register_blueprint(build_trainer_blueprint(')
+        block = source[start:source.index('))', start)]
+        self.assertIn("is_trainee_role=lambda role: _normalize_user_role(role) == 'trainee',", block)
+        self.assertIn('trainee_qr_locked=_trainee_sections_qr_locked,', block)
+        lock = source.split('def _trainee_sections_qr_locked(user_id):', 1)[1].split('\ndef ', 1)[0]
+        self.assertIn('if _headed_department_id(user_id) is not None:', lock)
+        self.assertIn('return not _sensitive_access_granted_for_user(user_id)', lock)

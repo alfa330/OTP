@@ -6,11 +6,12 @@
 даже в тайном санте есть». Учётки стажёров с 04.12 заводит «Воронка найма» на время обучения; меню и ручки разделов
 пускали стажёра наравне с оператором. Теперь:
 
-* набор «только это» стажёра по умолчанию — «Профиль», «Вики», «Тренажёр», «Списки Байги» (common/trainee_scope.VIEWS,
-  зеркало TRAINEE_ONLY_VIEWS в src/utils/departmentViews.js); у отдела со своим набором для стажёра — его набор;
-* ворота ручек (common/trainee_scope.refusal) — стажёру с набором по умолчанию открыты вход, профиль, колокол,
-  раскладка меню, QR и ручки трёх разделов; остальное — 403 TRAINEE_SCOPE. Стоят там же, где правила сеанса
-  «Посмотреть как»: в хуке запроса и в проверке личности декоратора ручки;
+* набор «только это» стажёра (не главы отдела) в любом отделе — «Вики», «Тренажёр», «Списки Байги», «Термокороба»
+  (common/trainee_scope.VIEWS, зеркало TRAINEE_ONLY_VIEWS в src/utils/departmentViews.js). При совмещении с правкой
+  по тому же ТЗ из этой сессии владелец выбрал «Ваши 4 раздела»: без «Профиля» и для всех отделов одинаково;
+* ворота ручек (common/trainee_scope.refusal) — стажёру открыты вход, профиль, колокол, раскладка меню, QR и ручки
+  четырёх разделов; остальное — 403 TRAINEE_SCOPE. Стоят там же, где правила сеанса «Посмотреть как»: в хуке
+  запроса и в проверке личности декоратора ручки;
 * меню стажёра — только пункты его набора (SidebarMenuArranger only), переходы — только в его разделы.
 """
 
@@ -43,11 +44,12 @@ class RefusalTests(unittest.TestCase):
             '/api/user/avatar', '/api/user/change_login', '/api/user/change_password', '/api/sidebar_layout',
             '/api/notifications', '/api/notifications/stream', '/api/sensitive-access/status',
             '/api/sensitive-access/request', '/api/wiki/structure', '/api/wiki/articles/12', '/api/trainer/sessions',
-            '/api/baiga/lists')
+            '/api/baiga/lists', '/api/thermoboxes', '/api/thermoboxes/stream')
     CLOSED = ('/api/secret_santa', '/api/secret_santa/join', '/api/sv/daily_hours', '/api/trainings',
               '/api/news/pending', '/api/birthdays/today', '/api/payments/my-assets', '/api/call_evaluations',
               '/api/work_schedules/break_rules', '/api/admin/users', '/api/hiring/meta', '/api/tasks',
-              '/api/user/1/details', '/api/wikipedia', '/api/baiga_other', '/api/trainers')
+              '/api/user/1/details', '/api/wikipedia', '/api/baiga_other', '/api/trainers', '/api/thermoboxes_x',
+              '/api/crm/tickets', '/api/parcels', '/api/water')
 
     def test_trainee_gets_only_own_sections(self):
         for path in self.OPEN:
@@ -66,11 +68,11 @@ class RefusalTests(unittest.TestCase):
         self.assertIsNone(trainee_scope.refusal('trainee', '/'))
         self.assertIsNone(trainee_scope.refusal('trainee', '/static/app.js'))
 
-    def test_department_or_personal_set_keeps_previous_rules(self):
-        """У отдела со своим набором для стажёра (удалённый КЦ, отделы-проекты — там «Мои смены») ручки решают сами
-        разделы, как до 08.12.2026: ворота «трёх разделов» сломали бы им смены."""
-        self.assertIsNone(trainee_scope.refusal('trainee', '/api/work_schedules/my', views=('profile', 'work_schedules')))
+    def test_gate_only_for_the_trainee_set(self):
+        """Ворота — у стажёра с его набором; глава отдела с должностью стажёра набора не получает (views=None), и
+        ручки ему решают сами разделы."""
         self.assertIsNone(trainee_scope.refusal('trainee', '/api/secret_santa', views=None))
+        self.assertIsNone(trainee_scope.refusal('trainee', '/api/work_schedules/my', views=('profile', 'work_schedules')))
         self.assertIsNotNone(trainee_scope.refusal('trainee', '/api/secret_santa', views=list(trainee_scope.VIEWS)))
 
 
@@ -79,31 +81,24 @@ class MirrorTests(unittest.TestCase):
         match = re.search(r"export const TRAINEE_ONLY_VIEWS = Object\.freeze\(\[([^\]]*)\]\);", VIEWS_JS)
         self.assertIsNotNone(match)
         self.assertEqual(tuple(re.findall(r"'(\w+)'", match.group(1))), trainee_scope.VIEWS)
-        self.assertEqual(trainee_scope.VIEWS, ('profile', 'wiki', 'voice_trainer', 'baiga'))
+        self.assertEqual(trainee_scope.VIEWS, ('wiki', 'voice_trainer', 'baiga', 'thermoboxes'))
 
-    def test_front_default_only_when_department_has_no_set(self):
+    def test_front_trainee_set_first_and_in_any_department(self):
+        """Набор стажёра — раньше личного и отдельского, в любом отделе («Ваши 4 раздела», 08.12.2026)."""
         body = _block(VIEWS_JS, 'export const personalViewsOf = (user) => {', '\n};')
-        self.assertLess(body.index('PERSONAL_VIEW_ALLOWLIST[Number(user?.id)]'), body.index('departmentOnlyViewsOf(user)'))
-        self.assertLess(body.index('departmentOnlyViewsOf(user)'), body.index('TRAINEE_ONLY_VIEWS'))
-        self.assertIn("return normalizeRole(user?.role) === 'trainee' && !traineeHasOwnDepartmentSet(user)"
-                      " ? TRAINEE_ONLY_VIEWS : null;", body)
-
-
-class OwnDepartmentDecisionTests(unittest.TestCase):
-    def test_server_list_matches_the_front_map(self):
-        """Отдел со своим решением для стажёра (список стажёра в карте разделов не совпадает с операторским) —
-        фронт считает его по карте, сервер держит списком: разойдутся — колокол и ворота ручек станут жить по
-        набору стажёра, а меню — по решению отдела."""
+        self.assertLess(body.index('traineeViewsOf(user)'), body.index('PERSONAL_VIEW_ALLOWLIST[Number(user?.id)]'))
+        self.assertNotIn('traineeHasOwnDepartmentSet', VIEWS_JS)
+        self.assertFalse(hasattr(trainee_scope, 'OWN_SET_DEPARTMENTS'))
         node = shutil.which('node')
         if not node:
             self.skipTest('node недоступен')
-        script = ("import { DEPARTMENT_VIEW_ALLOWLIST, traineeHasOwnDepartmentSet } from '%s';"
-                  "process.stdout.write(JSON.stringify(Object.keys(DEPARTMENT_VIEW_ALLOWLIST).filter("
-                  "(code) => traineeHasOwnDepartmentSet({ role: 'trainee', department_code: code }))));"
+        script = ("import { DEPARTMENT_VIEW_ALLOWLIST, personalViewsOf } from '%s';"
+                  "process.stdout.write(JSON.stringify(Object.keys(DEPARTMENT_VIEW_ALLOWLIST).concat(['szov', 'it'])"
+                  ".map((code) => personalViewsOf({ role: 'trainee', department_code: code }))));"
                   % (ROOT / 'src' / 'utils' / 'departmentViews.js').as_uri())
         out = subprocess.run([node, '--input-type=module', '-e', script], capture_output=True, check=True)
-        self.assertEqual(sorted(json.loads(out.stdout.decode('utf-8'))), sorted(trainee_scope.OWN_SET_DEPARTMENTS))
-        self.assertEqual(trainee_scope.OWN_SET_DEPARTMENTS, ('front_office',))
+        for views in json.loads(out.stdout.decode('utf-8')):
+            self.assertEqual(tuple(views), trainee_scope.VIEWS)
 
 
 class MonolithWiringTests(unittest.TestCase):
@@ -122,12 +117,13 @@ class MonolithWiringTests(unittest.TestCase):
         role = _block(MONOLITH, 'def _auth_user_role():', 'def _trainee_scope_response():')
         self.assertIn('return user[3]', role)       # строка сессии: id, telegram_id, name, role… (db/users.py)
 
-    def test_bell_set_defaults_to_trainee_views(self):
+    def test_bell_set_is_the_trainee_set_in_any_department(self):
         views = _block(MONOLITH, 'def _personal_views_for(requester_id, role):', 'def _honor_board_hidden_for(')
-        # Без id и при отказе базы — набор стажёра; отдел без набора — тоже, кроме отдела со своим решением.
-        self.assertEqual(views.count('return tuple(trainee_scope.VIEWS) if trainee_scope.is_trainee(role) else None'), 2)
-        self.assertIn('if trainee_scope.is_trainee(role) and code not in trainee_scope.OWN_SET_DEPARTMENTS:\n'
-                      '            return tuple(trainee_scope.VIEWS)', views)
+        # Стажёр — первым, без id и отдела: набор должности; глава отдела — без набора.
+        self.assertIn('if trainee_scope.is_trainee(role):\n'
+                      '        return tuple(trainee_scope.VIEWS) if _headed_department_id(requester_id) is None else None',
+                      views)
+        self.assertLess(views.index('trainee_scope.is_trainee(role)'), views.index('PERSONAL_VIEW_ALLOWLIST.get('))
 
 
 class OtherPeopleListsTests(unittest.TestCase):
@@ -157,22 +153,25 @@ class OtherPeopleListsTests(unittest.TestCase):
 
 class FrontTests(unittest.TestCase):
     def test_menu_route_and_profile_follow_the_set(self):
-        self.assertIn("const isTraineeViewer = currentUserRole === 'trainee' && !isDepartmentHeadUser"
-                      " && !traineeHasOwnDepartmentSet(user);", APP)
+        self.assertIn("const isTraineeViewer = isRestrictedTrainee(user);", APP)
         self.assertIn('const traineeViews = isTraineeViewer ? (personalViewsOf(user) || TRAINEE_ONLY_VIEWS) : null;', APP)
         self.assertIn('only={traineeMenuLabels}', APP)
         labels = _block(APP, 'const TRAINEE_MENU_LABEL_OF_VIEW = Object.freeze({', '});')
-        for view, label in (('profile', 'Профиль'), ('wiki', 'Вики'), ('voice_trainer', 'Тренажёр'),
-                            ('baiga', 'Списки Байги')):
+        for view, label in (('wiki', 'Вики'), ('voice_trainer', 'Тренажёр'), ('baiga', 'Списки Байги'),
+                            ('thermoboxes', 'Термокороба')):
             self.assertIn("%s: '%s'," % (view, label), labels)
+        self.assertNotIn("profile: 'Профиль',", labels)
         self.assertIn('const profileHidesOperatorBlocks = departmentHidesOperatorFields(user) || isTraineeViewer;', APP)
         self.assertIn("if (isTraineeViewer && !traineeCanOpen(view)) {\n                    redirectToView(traineeHomeView);",
                       APP)
         self.assertIn("if (requestedViewFromUrl && traineeCanOpen(requestedViewFromUrl)) {", APP)
-        self.assertIn("const traineeHomeView = 'profile';", APP)
+        # Дом — первый открытый раздел набора: «Вики», без неё — «Тренажёр» (как firstAllowedView у гарда отдела).
+        self.assertIn("const traineeHomeView = (traineeViews && traineeViews.find(traineeCanOpen)) || 'voice_trainer';", APP)
+        self.assertLess(APP.index('const traineeCanOpen = (viewKey) => Boolean('), APP.index('const traineeHomeView = '))
         can_open = _block(APP, 'const traineeCanOpen = (viewKey) => Boolean(', '));')
         for gate in ("viewKey === 'wiki' ? wikiSectionEnabled", "viewKey === 'voice_trainer' ? canAccessVoiceTrainerSection",
-                     "viewKey === 'baiga' ? canAccessBaigaSection"):
+                     "viewKey === 'baiga' ? canAccessBaigaSection",
+                     "viewKey === 'thermoboxes' ? canAccessThermoboxesSection"):
             self.assertIn(gate, can_open)
         self.assertIn('if (isTraineeViewer && !traineeViews.includes(view)) return;', APP)
         self.assertIn('{!isTraineeViewer && <NewsOfDayModal', APP)

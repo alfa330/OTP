@@ -61,8 +61,13 @@ def _bad(message, code, status=400, **extra):
 
 
 def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_response,
-                                resolve_requester, listen_connect=None, stream_limit=10):
+                                resolve_requester, listen_connect=None, stream_limit=10,
+                                sensitive_access_granted=None):
     """Собирает Blueprint раздела.
+
+    sensitive_access_granted — (user_id) -> bool: подтверждена ли QR-кодом ТЕКУЩАЯ
+    сессия. Спрашивается только у стажёра (access.requires_sensitive_qr); без него
+    стажёр раздела не получит — ошибка подключения закрывает, а не открывает.
 
     listen_connect() → новое соединение Postgres для LISTEN (своё, вне пула). Без него /stream отвечает 503,
     и открытый экран живёт на опросе /source раз в 30 с — так же, как в юнит-тестах, где базы нет."""
@@ -102,6 +107,12 @@ def build_thermoboxes_blueprint(*, db, require_api_key, build_cors_preflight_res
 
                     if not access.can_open_section(ctx):
                         return _bad('Раздел «Термокороба» вам не открыт', 'THERMO_SECTION_CLOSED', 403)
+                    # Стажёр — после QR, который открывает тренер (08.12.2026).
+                    if access.requires_sensitive_qr(ctx) and not (
+                            sensitive_access_granted is not None
+                            and sensitive_access_granted(ctx['user_id'])):
+                        return _bad('Раздел «Термокороба» откроется после QR-подтверждения доступа',
+                                    'SENSITIVE_ACCESS_REQUIRED', 403)
                     if need in ('edit', 'manage', 'memo') and access.SHEET_MIRROR:
                         return _bad('Данные берутся из Google-таблицы — поправьте их там, раздел '
                                     'обновится сам', 'THERMO_SHEET_MIRROR', 409)

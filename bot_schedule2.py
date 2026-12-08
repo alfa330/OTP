@@ -2476,9 +2476,23 @@ def _sensitive_access_granted_for_user(user_id, cursor=None):
         user_id, _current_session_id_from_access_token(), cursor=cursor))
 
 
+def _trainee_sections_qr_locked(user_id):
+    """Заперт ли стажёр замком QR в ТЕКУЩЕЙ сессии.
+
+    Решение владельца 08.12.2026: у стажёра четыре раздела — «Вики» (тренажёры),
+    «Тренажёр», «Списки Байги» и «Термокороба», — и все за QR, который открывает
+    тренер (_sensitive_access_approval_error). Ключ общий с остальными закрытыми
+    разделами: один скан открывает все четыре. Главу отдела замок не касается —
+    как и во фронте (isRestrictedTrainee). Роль проверяет вызывающий.
+    """
+    if _headed_department_id(user_id) is not None:
+        return False
+    return not _sensitive_access_granted_for_user(user_id)
+
+
 def _sensitive_access_approval_error(*, approver_role, approver_id, approver_department_id,
                                     approver_headed_department_ids, operator_department_id,
-                                    operator_supervisor_id):
+                                    operator_supervisor_id, operator_role=None):
     """Вправе ли этот человек подтвердить QR оператора. None — вправе.
 
     Правило (решение владельца 20.08.2026): подтверждает тот, кто отвечает за
@@ -2488,7 +2502,14 @@ def _sensitive_access_approval_error(*, approver_role, approver_id, approver_dep
         админ без своего отдела     любого оператора (он вне отделов вовсе)
         глава отдела                сотрудников СВОИХ отделов
         супервайзер                 операторов СВОЕГО отдела
+        тренер                      любого СТАЖЁРА компании (решение владельца
+                                    08.12.2026: «ограничитель кюар который будет
+                                    открыть тренер»); операторов — нет
         остальные                   никого
+
+    Тренер — по всей компании, как и его список «Стажёры» в «Учете
+    сотрудников»: стажёров он ведёт не по отделу. operator_role — должность
+    того, чей код сканируют (без неё тренер не подтверждает никого).
 
     Две границы стоит отметить отдельно.
 
@@ -2527,7 +2548,12 @@ def _sensitive_access_approval_error(*, approver_role, approver_id, approver_dep
             return None
         return ("Супервайзер подтверждает доступ только операторам своего отдела", 403)
 
-    return ("Подтвердить доступ может администратор, супервайзер или глава отдела", 403)
+    if role == 'trainer':
+        if _normalize_user_role(operator_role) == 'trainee':
+            return None
+        return ("Тренер подтверждает доступ только стажёрам", 403)
+
+    return ("Подтвердить доступ может администратор, супервайзер, глава отдела или тренер", 403)
 
 
 def _sanitize_evaluations_for_access(evaluations, reveal_sensitive, hide_hidden_operator_comments=False):
@@ -14098,6 +14124,7 @@ def _sensitive_access_grant_capability(*, requester_id, requester_role, target_i
         approver_headed_department_ids=requester_headed,
         operator_department_id=db.get_user_department_id(target_id),
         operator_supervisor_id=target_supervisor_id,
+        operator_role=target_role,
     )
     return error is None, error
 
@@ -14778,8 +14805,11 @@ def _resolve_sensitive_qr_target(approver_id, raw_value):
     # заменяет её, и глава с ролью оператора отвечает за отдел так же.
     approver_headed_ids = [d['id'] for d in
                            (db.get_headed_departments_for_user(approver_id) or [])]
-    if not approver or not (_is_privileged_role(approver[3]) or approver_headed_ids):
-        return None, ("Подтвердить доступ может администратор, супервайзер или глава отдела", 403)
+    # Тренер — с 08.12.2026: открывает QR стажёрам (кому именно — решает
+    # _sensitive_access_approval_error ниже, оператору он доступ не откроет).
+    if not approver or not (_is_privileged_role(approver[3]) or approver_headed_ids
+                            or _normalize_user_role(approver[3]) == 'trainer'):
+        return None, ("Подтвердить доступ может администратор, супервайзер, глава отдела или тренер", 403)
 
     token = _normalize_sensitive_qr_token(raw_value)
     if not token:
@@ -14812,6 +14842,7 @@ def _resolve_sensitive_qr_target(approver_id, raw_value):
         approver_headed_department_ids=approver_headed_ids,
         operator_department_id=db.get_user_department_id(operator_id),
         operator_supervisor_id=operator[6] if len(operator) > 6 else None,
+        operator_role=operator[3],
     )
     if perimeter_error:
         return None, perimeter_error
@@ -14866,6 +14897,9 @@ def preview_sensitive_access_qr():
             "operator_login": operator[7],
             "operator_direction": operator[4],
             "operator_department": (department or {}).get('name'),
+            # Должность — экрану подтверждения: стажёру откроются его четыре
+            # раздела, а не «Обращения» и «Посылки» оператора (08.12.2026).
+            "operator_role": _normalize_user_role(operator[3]),
             "avatar_url": _build_avatar_signed_url(operator[15], operator[16]),
             # Код уже подтверждён этой же сессии — повторное нажатие ничего не
             # сломает, но человеку честнее сказать заранее.
@@ -56312,6 +56346,8 @@ try:
         # соединение слушатель замечает за полминуты, а не за четверть часа повторов передачи.
         listen_connect=lambda: psycopg2.connect(**{**_build_postgres_connection_params(), 'tcp_user_timeout': 30000}),
         stream_limit=_env_int('THERMOBOX_STREAM_LIMIT', 10, minimum=2, maximum=WAITRESS_THREADS),
+        # Стажёру раздел — после QR, который открывает тренер (08.12.2026).
+        sensitive_access_granted=_sensitive_access_granted_for_user,
     ))
     logging.info("Раздел «Термокороба»: Blueprint подключён на /api/thermoboxes")
 except Exception:
@@ -59081,6 +59117,9 @@ try:
         # раздел 25.09.2026 по задаче #362.
         is_super_admin_role=_is_super_admin_role,
         is_trainer_role=lambda role: _normalize_user_role(role) == 'trainer',
+        # Стажёр — с 08.12.2026, за QR, который открывает тренер.
+        is_trainee_role=lambda role: _normalize_user_role(role) == 'trainee',
+        trainee_qr_locked=_trainee_sections_qr_locked,
         env=_trainer_env,
     ))
     logging.info("Раздел «Тренажёр»: Blueprint подключён на /api/trainer")
@@ -59174,19 +59213,23 @@ def _personal_views_for(requester_id, role):
     сотрудника, не возглавляющего отдел; на супервайзера, тренера, админа и
     главу он не действует. То же правило, что во фронте (personalViewsOf), —
     иначе колокол молчал бы у того, у кого меню полное.
+
+    Стажёр — набор должности (common/trainee_scope.VIEWS: «Вики», «Тренажёр»,
+    «Списки Байги», «Термокороба»), раньше личного и отдельского, в любом отделе
+    и без оглядки на id: во фронте его решает одна должность (isRestrictedTrainee).
+    По этому же ответу ворота ручек (_trainee_scope_response) узнают стажёра.
     """
+    role = _normalize_user_role(role)
+    if trainee_scope.is_trainee(role):
+        return tuple(trainee_scope.VIEWS) if _headed_department_id(requester_id) is None else None
     try:
         user_id = int(requester_id)
     except (TypeError, ValueError):
-        user_id = None
-    role = _normalize_user_role(role)
+        return None
     if role not in PERSONAL_VIEW_BASE_ROLES and role not in BACK_OFFICE_EMPLOYEE_ROLES:
         return None
     if _headed_department_id(requester_id) is not None:
         return None
-    if user_id is None:
-        # Без id ни личного набора, ни отдела не узнать; у стажёра набор — от роли (08.12.2026), как во фронте.
-        return tuple(trainee_scope.VIEWS) if trainee_scope.is_trainee(role) else None
     views = PERSONAL_VIEW_ALLOWLIST.get(user_id)
     if views:
         return views
@@ -59196,18 +59239,13 @@ def _personal_views_for(requester_id, role):
     try:
         _department_id, department_code = db.get_user_department(user_id)
     except Exception:
-        return tuple(trainee_scope.VIEWS) if trainee_scope.is_trainee(role) else None
+        return None
     code = str(department_code or '').strip().lower()
     views = DEPARTMENT_ONLY_VIEWS.get(code, {}).get(role)
     if not views:
-        # Стажёр без набора отдела — набор стажёра (ТЗ IC-355; common/trainee_scope.py), кроме отдела со своим
-        # решением для стажёра в карте разделов (фронт-офисы): там, как и раньше, набора нет.
-        if trainee_scope.is_trainee(role) and code not in trainee_scope.OWN_SET_DEPARTMENTS:
-            return tuple(trainee_scope.VIEWS)
         return None
     # Поимённая добавка — в хвост набора, как во фронте (departmentOnlyViewsOf).
     return tuple(views) + tuple(DEPARTMENT_PERSONAL_EXTRA_VIEWS.get(code, {}).get(user_id, ()))
-
 
 def _honor_board_hidden_for(requester_id, role):
     """Доска почёта человеку не показывается — то же правило, что у её ручек
@@ -59281,9 +59319,11 @@ def _notifications_viewer_context(requester_id, requester):
     # молчат — иначе бейдж висел бы над уведомлением, которое некуда открыть.
     personal_views = _personal_views_for(requester_id, role)
     if personal_views is not None:
-        from notifications.sources import sources_outside_views
+        from notifications.sources import OWN_CIRCLE_VIEWS, sources_outside_views
+        # Набор стажёра строже: прячет и разделы со своим кругом — все.
+        own_circle = () if _normalize_user_role(role) == 'trainee' else OWN_CIRCLE_VIEWS
         hidden_sources = tuple(dict.fromkeys(
-            hidden_sources + sources_outside_views(personal_views)))
+            hidden_sources + sources_outside_views(personal_views, own_circle)))
 
     return {
         'user_id': int(requester_id),
