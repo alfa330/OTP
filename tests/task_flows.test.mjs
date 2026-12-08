@@ -7,6 +7,7 @@ import {
   FLOW_FIELD_SECRET,
   emptyFlowDraft,
   emptyFlowStep,
+  flowBlockStep,
   flowDraftFromTemplate,
   flowDraftIssues,
   flowDraftPayload,
@@ -14,6 +15,7 @@ import {
   flowRouteLabel,
   flowRunStatusLabel,
   flowStageFraction,
+  flowStepMissing,
   flowStepSpentLabel,
   flowStepStateText,
   flowTimingLabel,
@@ -162,4 +164,60 @@ test('telegram link to a run', () => {
   assert.equal(readFlowRunLink('?view=tasks&flow_run=15'), 15);
   assert.equal(readFlowRunLink('?view=tasks&flow_run=abc'), null);
   assert.equal(readFlowRunLink(''), null);
+});
+
+// Ответ GET /api/task_flows/tasks/<id> (service._items_view): исполнитель видит свои пункты.
+const executorStep = (overrides = {}) => ({
+  id: 7,
+  can_edit: true,
+  items: [
+    {
+      key: 'chat', title: 'Учётка корп. чата', kind: 'fields', required: true, done: false,
+      fields: [
+        { key: 'login', label: 'Логин', type: 'text', required: true, value: '' },
+        { key: 'pass', label: 'Пароль', type: FLOW_FIELD_SECRET, required: true, has_value: false },
+        { key: 'note', label: 'Заметка', type: 'text', required: false, value: '' },
+      ],
+    },
+    { key: 'face', title: 'Face ID', kind: 'check', required: true, done: false, fields: [] },
+    { key: 'extra', title: 'Необязательное', kind: 'check', required: false, done: false, fields: [] },
+  ],
+  ...overrides,
+});
+
+test('task card finds its own step in the run', () => {
+  const step = executorStep();
+  const block = { current_step_id: 7, stages: [{ steps: [{ id: 3 }] }, { steps: [{ id: 9 }, step] }] };
+  assert.equal(flowBlockStep(block), step);
+  assert.equal(flowBlockStep({ current_step_id: 8, stages: block.stages }), null);
+  assert.equal(flowBlockStep({ current_step_id: null, stages: block.stages }), null);
+  assert.equal(flowBlockStep(null), null);
+});
+
+test('required items left to the executor follow the server rule', () => {
+  assert.equal(flowStepMissing(executorStep()), 2);
+  // Поля чата заполнены на сервере, галочка Face ID — нет.
+  const saved = executorStep();
+  saved.items[0].fields[0].value = 'serikova.chat';
+  saved.items[0].fields[1].has_value = true;
+  assert.equal(flowStepMissing(saved), 1);
+  saved.items[1].done = true;
+  assert.equal(flowStepMissing(saved), 0);
+  // Необязательные поле и пункт сдаче не мешают; не исполнитель — сдачу решает сервер.
+  assert.equal(flowStepMissing(executorStep({ can_edit: false })), 0);
+  assert.equal(flowStepMissing(null), 0);
+});
+
+test('typed but not yet saved fields count, erased ones do not', () => {
+  const step = executorStep();
+  step.items[1].done = true;
+  assert.equal(flowStepMissing(step, { login: true }), 1);
+  assert.equal(flowStepMissing(step, { login: true, pass: true }), 0);
+  // Стёр сохранённый логин — пункт снова не выполнен; пустое поле пароля не стирает вписанный.
+  const saved = executorStep();
+  saved.items[0].fields[0].value = 'serikova.chat';
+  saved.items[0].fields[1].has_value = true;
+  saved.items[1].done = true;
+  assert.equal(flowStepMissing(saved, { login: false }), 1);
+  assert.equal(flowStepMissing(saved, { pass: false }), 0);
 });

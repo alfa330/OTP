@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Check, ChevronRight, Copy, Eye, EyeOff, Workflow } from 'lucide-react';
-import { FLOW_FIELD_SECRET, flowRunStatusLabel, flowStageFraction } from './taskFlows';
+import { FLOW_FIELD_SECRET, flowBlockStep, flowStageFraction, flowStepMissing } from './taskFlows';
 
 /*
  * Блок «Процесс» в карточке задачи этапа (владелец 08.12.2026: «flow задачи»).
@@ -93,9 +93,14 @@ const SecretValue = ({ revealed, onReveal, busy }) => {
 };
 
 /* Поле исполнителя: своё значение, пока он печатает; на выходе из поля — на сервер. */
-const FieldInput = ({ field, busy, onSave }) => {
+const FieldInput = ({ field, onSave, onDraft }) => {
   const isSecret = field.type === FLOW_FIELD_SECRET;
   const [value, setValue] = useState(isSecret ? '' : (field.value || ''));
+  /* Вписанное, но ещё не сохранённое (поле сохраняется на выходе из него) — блок считает пункт
+     заполненным: человек, вписавший последний пароль и сразу нажавший «Отметить выполненной», не
+     должен получать «сначала выполните пункты». Сервер к отправке отчёта значение уже сохранит. */
+  useEffect(() => { onDraft?.(field.key, isSecret ? value !== '' : value.trim() !== ''); },
+    [value, field.key, isSecret, onDraft]);
   const [shown, setShown] = useState(false);
   const saved = useRef(isSecret ? '' : (field.value || ''));
   useEffect(() => {
@@ -118,7 +123,6 @@ const FieldInput = ({ field, busy, onSave }) => {
         className="w-full rounded-lg bg-white px-2.5 py-1.5 pr-8 text-[13px] text-slate-900 ring-1 ring-slate-200 placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/60 disabled:opacity-60"
         value={value}
         placeholder={isSecret ? (field.has_value ? 'Вписан — введите новый, чтобы заменить' : 'Пароль') : field.label}
-        disabled={busy}
         onChange={(event) => setValue(event.target.value)}
         onBlur={commit}
         onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur(); } }}
@@ -151,7 +155,7 @@ const DoneMark = ({ done }) => (
 
 /* Пункты задачи этапа. editable — исполнитель заполняет; иначе — только чтение: у
    невыполненного пункта пустые поля не перечисляются (прочерки были бы шумом). */
-export const FlowStepItems = ({ step, editable, busy, onToggle, onSaveField, revealed, onReveal, revealing }) => (
+export const FlowStepItems = ({ step, editable, busy, onToggle, onSaveField, onDraft, revealed, onReveal, revealing }) => (
   <div className="space-y-2">
     {(step.items || []).map((item) => {
       const fields = editable
@@ -182,7 +186,7 @@ export const FlowStepItems = ({ step, editable, busy, onToggle, onSaveField, rev
                     <div key={field.key} className="text-[13px]" style={flowRow('minmax(56px, max-content) minmax(0, 1fr)')}>
                       <span className="text-slate-500">{field.label}</span>
                       {editable ? (
-                        <FieldInput field={field} busy={busy} onSave={onSaveField} />
+                        <FieldInput field={field} onSave={onSaveField} onDraft={onDraft} />
                       ) : field.type === FLOW_FIELD_SECRET ? (
                         <SecretValue
                           revealed={revealed ? revealed[field.key] : undefined}
@@ -204,13 +208,17 @@ export const FlowStepItems = ({ step, editable, busy, onToggle, onSaveField, rev
   </div>
 );
 
-const TaskFlowStepBlock = ({ task, apiBaseUrl, buildHeaders, notify, onOpenRun }) => {
+const TaskFlowStepBlock = ({ task, apiBaseUrl, buildHeaders, notify, onOpenRun, onMissingChange }) => {
   const taskId = task?.id;
   const [block, setBlock] = useState(null);
   const [busy, setBusy] = useState(false);
   const [revealed, setRevealed] = useState(null);
   const [revealing, setRevealing] = useState(false);
   const [earlierOpen, setEarlierOpen] = useState(false);
+  const [drafts, setDrafts] = useState({});
+  const onDraft = useCallback((key, filled) => {
+    setDrafts((prev) => (prev[key] === filled ? prev : { ...prev, [key]: filled }));
+  }, []);
   const statusKey = `${taskId}:${task?.status}:${task?.updated_at}`;
 
   /* Блок перечитывается при смене задачи и её статуса: сдали — поля закрылись,
@@ -225,12 +233,9 @@ const TaskFlowStepBlock = ({ task, apiBaseUrl, buildHeaders, notify, onOpenRun }
     // statusKey включает статус и время правки задачи.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [statusKey, apiBaseUrl, buildHeaders]);
-  useEffect(() => { setBlock(null); setRevealed(null); setEarlierOpen(false); }, [taskId]);
+  useEffect(() => { setBlock(null); setRevealed(null); setEarlierOpen(false); setDrafts({}); }, [taskId]);
 
-  const loaded = block && block.current_step_id && (block.stages || []).length;
-  const step = loaded
-    ? (block.stages || []).flatMap((stage) => stage.steps || []).find((item) => item.id === block.current_step_id) || null
-    : null;
+  const step = flowBlockStep(block);
 
   const patch = useCallback(async (body) => {
     if (!step) return false;
@@ -264,15 +269,23 @@ const TaskFlowStepBlock = ({ task, apiBaseUrl, buildHeaders, notify, onOpenRun }
      пункты едут с сервера. */
   const flow = task?.flow || {};
   const title = block?.title || flow.title || '';
-  const subtitle = block
-    ? `${block.name} · ${flowRunStatusLabel(block)}`
-    : `${flow.name || 'Процесс'} · Этап ${flow.stage || 1} из ${flow.stages || 1}`;
   const canOpenRun = Boolean(block?.is_initiator) && typeof onOpenRun === 'function';
   const stageIndex = step
     ? (block.stages || []).findIndex((stage) => (stage.steps || []).some((item) => item.id === step.id))
     : -1;
+  /* В шапке — этап САМОЙ задачи (её задача из этапа 1, даже когда процесс уже на этапе 2); ход
+     всего процесса показывает полоса под шапкой. */
+  const stageTitle = stageIndex >= 0 ? block.stages[stageIndex]?.title : '';
+  const runState = block?.status === 'done' ? ' · процесс завершён' : block?.status === 'cancelled' ? ' · процесс остановлен' : '';
+  const subtitle = step
+    ? `${block.name} · Этап ${stageIndex + 1} из ${block.stage_count}${stageTitle ? ` · ${stageTitle}` : ''}${runState}`
+    : `${flow.name || 'Процесс'} · Этап ${flow.stage || 1} из ${flow.stages || 1}`;
   const items = step?.items || [];
   const done = items.filter((item) => item.done).length;
+  /* Сколько обязательных пунктов осталось исполнителю: карточка по этому числу не даёт открыть
+     окно сдачи раньше времени (сервер всё равно не примет — FLOW_STEP_INCOMPLETE). */
+  const missing = flowStepMissing(step, drafts);
+  useEffect(() => { onMissingChange?.(missing); }, [missing, onMissingChange]);
   // Строки прошлых этапов — исполнителю следующих (без паролей) и стороне инициатора.
   const earlier = step
     ? (block.stages || []).slice(0, Math.max(0, stageIndex))
@@ -322,6 +335,7 @@ const TaskFlowStepBlock = ({ task, apiBaseUrl, buildHeaders, notify, onOpenRun }
             busy={busy}
             onToggle={(key, value) => patch({ checks: { [key]: value } })}
             onSaveField={(key, value) => patch({ values: { [key]: value } })}
+            onDraft={onDraft}
             revealed={revealed}
             onReveal={reveal}
             revealing={revealing}

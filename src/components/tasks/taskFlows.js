@@ -142,6 +142,31 @@ export const flowRunStatusLabel = (run) => {
   return `Этап ${Number(run.current_stage) + 1} из ${run.stage_count}${stage?.title ? ` · ${stage.title}` : ''}`;
 };
 
+/* Задача этапа из ответа GET /api/task_flows/tasks/<id> — та, чья это карточка. */
+export const flowBlockStep = (block) => {
+  if (!block?.current_step_id) return null;
+  return (block.stages || [])
+    .flatMap((stage) => stage.steps || [])
+    .find((step) => step.id === block.current_step_id) || null;
+};
+
+/* Сколько обязательных пунктов исполнителю ещё не выполнить — правило сервера (rules.item_done,
+   item_required): галочка отмечена, у пункта с полями заполнены обязательные поля. typed — вписанное,
+   но ещё не сохранённое (поле уходит на сервер на выходе из него): {ключ поля: заполнено ли}.
+   Не исполнитель (can_edit нет) — 0: сдачу решает сервер. */
+export const flowStepMissing = (step, typed = {}) => {
+  if (!step?.can_edit) return 0;
+  const filled = (field) => {
+    const own = Object.prototype.hasOwnProperty.call(typed, field.key) ? typed[field.key] : null;
+    if (field.type === FLOW_FIELD_SECRET) return Boolean(field.has_value) || own === true;
+    return own === null ? Boolean(field.value) : own;
+  };
+  const ready = (item) => (item.kind === 'check'
+    ? Boolean(item.done)
+    : (item.fields || []).every((field) => !field.required || filled(field)));
+  return (step.items || []).filter((item) => item.required && !ready(item)).length;
+};
+
 /* Доски процесса по этапам — «IT Helpdesk → Разработка, СЗоВ → HR» для плитки и окна запуска. */
 export const flowRouteLabel = (template) => {
   const boards = template?.boards || {};

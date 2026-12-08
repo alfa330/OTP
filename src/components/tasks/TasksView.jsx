@@ -137,7 +137,7 @@ import HelpdeskSettingsPanel from './HelpdeskSettingsPanel';
 import HelpdeskSlaBlock from './HelpdeskSlaBlock';
 import TaskFlowsWorkspace, { useTaskFlowsOverview } from './TaskFlowsWorkspace';
 import TaskFlowStepBlock from './TaskFlowStepBlock';
-import { readFlowRunLink, stripFlowRunLink } from './taskFlows';
+import { flowBlockStep, flowStepMissing, readFlowRunLink, stripFlowRunLink } from './taskFlows';
 import {
   assigneeBaseForBoardChange,
   emptyHelpdeskTicket,
@@ -7932,6 +7932,12 @@ const TaskDrawer = React.memo(({
   const canWriteReport  = typeof onSubmitReport === 'function' && !task?.viewer_is_observer && (
     assigneeIdSet.has(currentUserId) || creatorId === currentUserId || isAdminLikeRole(currentUserRole)
   );
+  /* Задача этапа «Процесса»: сколько обязательных пунктов исполнитель ещё не выполнил (блок
+     считает сам). Пока не ноль, «Отметить выполненной» не открывает окно отчёта, а показывает
+     пункты: иначе исполнитель писал бы отчёт и узнавал о пунктах только из отказа сервера. */
+  const [flowMissing, setFlowMissing] = useState(0);
+  const flowBlockRef = useRef(null);
+  useEffect(() => { setFlowMissing(0); }, [task?.id]);
   // Лист «⋯» с действиями над задачей — только на телефоне.
   const [actionsOpen, setActionsOpen] = useState(false);
 
@@ -8152,7 +8158,11 @@ const TaskDrawer = React.memo(({
 
           {/* Задача этапа «Процесса»: для кого она, на каком этапе и её пункты (логин,
               пароль, галочки) — выше отчётов: пока пункты не выполнены, задачу не сдать. */}
-          {task?.flow && flowBlock && <TaskFlowStepBlock task={task} {...flowBlock} />}
+          {task?.flow && flowBlock && (
+            <div ref={flowBlockRef}>
+              <TaskFlowStepBlock task={task} {...flowBlock} onMissingChange={setFlowMissing} />
+            </div>
+          )}
 
           {/* Participants */}
           <div className="tv-participants">
@@ -8448,7 +8458,15 @@ const TaskDrawer = React.memo(({
                   className={`tv-btn ${btn.cls}`}
                   disabled={!!actionLoadingKey}
                   onClick={() => {
-                    if (btn.action === 'completed') { openCompleteModal(task); return; }
+                    if (btn.action === 'completed') {
+                      if (flowMissing > 0) {
+                        flowBlock?.notify?.('Сначала выполните пункты процесса', 'error');
+                        flowBlockRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                        return;
+                      }
+                      openCompleteModal(task);
+                      return;
+                    }
                     if (btn.action === 'returned' || btn.action === 'reopened') { openStatusModal(task, btn.action); return; }
                     if (btn.action === 'to_backlog') { onMoveToBacklog?.(task); return; }
                     updateStatus(task.id, btn.action);
@@ -11793,9 +11811,26 @@ const TasksView = ({
     return buildTaskActionButtons(task, currentUserId, currentUserRole);
   }, [currentUserId, currentUserRole]);
 
+  /* Задачу этапа «Процесса» с невыполненными пунктами перетащили в «Выполнено»: вместо окна отчёта —
+     её карточка с пунктами, как у «Отметить выполненной» в карточке. Не узнали — окно отчёта:
+     сдачу без пунктов всё равно не примет сервер (FLOW_STEP_INCOMPLETE). */
+  const flowStepLeftUndone = useCallback(async (task) => {
+    if (task?.flow?.run_status !== 'active') return false;
+    try {
+      const res = await axios.get(`${apiBaseUrl}/api/task_flows/tasks/${task.id}`, { headers: buildHeaders() });
+      if (flowStepMissing(flowBlockStep(res?.data)) === 0) return false;
+    } catch {
+      return false;
+    }
+    notify('Сначала выполните пункты процесса', 'error');
+    setDrawerTask(task);
+    return true;
+  }, [apiBaseUrl, buildHeaders, notify]);
+
   /* Смена статуса с доски: действия с обязательным комментарием уходят в свои модалки. */
-  const handleBoardStatusAction = useCallback((task, action) => {
+  const handleBoardStatusAction = useCallback(async (task, action) => {
     if (action === 'completed') {
+      if (await flowStepLeftUndone(task)) return;
       openCompleteModal(task);
       return;
     }
@@ -11804,7 +11839,7 @@ const TasksView = ({
       return;
     }
     updateStatus(task.id, action);
-  }, [openCompleteModal, openStatusModal, updateStatus]);
+  }, [flowStepLeftUndone, openCompleteModal, openStatusModal, updateStatus]);
 
   /* Перенос задачи в бэклог кнопкой — то же действие, что и перетаскивание
      карточки в колонку «Бэклог», но доступное из карточки задачи. */
