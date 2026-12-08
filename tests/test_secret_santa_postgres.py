@@ -896,3 +896,73 @@ def test_team_change_moves_the_player(db):
         assert 1 not in queries.load_members(cur, SEASON, 5)
         cur.execute("UPDATE users SET role = 'operator' WHERE id = 1")                 # обратно оператор — в игре
         assert 1 in queries.load_members(cur, SEASON, 5)
+
+
+def test_draw_and_gift_time_on_real_sql(db):
+    """Точное время (08.12.2026: «дату и точное время нужно задавать, могут менять
+    суперадмины»): сроки хранят время, рассылка и будильник колокола ждут его, правка
+    одного времени будит колокол отдела."""
+    from datetime import datetime, time
+    _schedule(db, draw_time=time(15, 0), gift_time=time(17, 30))
+    _join(db, 1, 2)
+
+    def next_moment(cur, user_id, now):
+        cur.execute('SELECT MIN(moment) FROM (%s) AS m(moment)' % queries.next_draw_day_sql(),
+                    {'user_id': user_id, 'now': now, 'santa_season': SEASON})
+        return cur.fetchone()[0]
+
+    with db._get_cursor() as cur:
+        schedule = queries.get_schedule(cur, SEASON, 5)
+        assert (schedule['draw_time'], schedule['gift_time']) == (time(15, 0), time(17, 30))
+        overview = {d['id']: d for d in queries.settings_overview(cur, SEASON)}
+        assert overview[5]['schedule']['draw_time'] == time(15, 0)
+        assert queries.draw_reminder_state(cur, SEASON, 1)['gift_time'] == time(17, 30)
+        assert next_moment(cur, 1, datetime(2026, 12, 15, 9, 0)) == datetime(2026, 12, 15, 15, 0)
+        assert service.bell_reminder(cur, 1, today=DRAW_DAY, now=datetime(2026, 12, 15, 14, 59)) is None
+        assert service.bell_reminder(cur, 1, today=DRAW_DAY, now=datetime(2026, 12, 15, 15, 0))['gift_time'] \
+            == time(17, 30)
+        assert queries.claim_draw_announcements(cur, SEASON, datetime(2026, 12, 15, 14, 59)) == []
+        claimed = queries.claim_draw_announcements(cur, SEASON, datetime(2026, 12, 15, 15, 0))
+        assert [(c['department_id'], c['gift_time']) for c in claimed] == [(5, time(17, 30))]
+    listener = db.connect()
+    listener.autocommit = True
+    try:
+        with listener.cursor() as cur:
+            cur.execute('LISTEN bell_events')
+        _schedule(db, draw_time=time(16, 0), gift_time=time(17, 30))           # поменяли только время
+        got = []
+        while not got and select.select([listener], [], [], 2) != ([], [], []):
+            listener.poll()
+            while listener.notifies:
+                got.append(json.loads(listener.notifies.pop(0).payload))
+        assert got and 1 in got[0]['u']
+    finally:
+        listener.close()
+    with db._get_cursor() as cur:
+        cur.execute('SELECT draw_notified_at FROM secret_santa_schedules WHERE season = %s AND department_id = 5',
+                    (SEASON,))
+        assert cur.fetchone()[0] is None                                          # новое время — сообщат заново
+
+
+def test_time_columns_and_trigger_appear_on_live_base(db):
+    """Живая база до 08.12.2026: сроки без времени и триггер без него. Старт добавляет
+    колонки (прежние сроки — с начала дня) и один раз пересобирает триггер."""
+    with db._get_cursor() as cur:
+        _schedule(db)
+        cur.execute('DROP TRIGGER trg_secret_santa_bell_schedules ON secret_santa_schedules')
+        cur.execute('ALTER TABLE secret_santa_schedules DROP COLUMN draw_time, DROP COLUMN gift_time')
+        cur.execute('CREATE TRIGGER trg_secret_santa_bell_schedules '
+                    'AFTER INSERT OR UPDATE OF wish_deadline, draw_from, gift_day ON secret_santa_schedules '
+                    'FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify()')
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                                     # повторный старт — без ошибок
+        schedule = queries.get_schedule(cur, SEASON, 5)
+        assert (schedule['draw_time'], schedule['gift_time']) == (None, None)
+        cur.execute("""
+            SELECT array_agg(a.attname ORDER BY a.attname)
+              FROM pg_trigger t JOIN pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = ANY (t.tgattr::int2[])
+             WHERE t.tgname = 'trg_secret_santa_bell_schedules'
+        """)
+        assert cur.fetchone()[0] == ['draw_from', 'draw_time', 'gift_day', 'gift_time', 'wish_deadline']
+        cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_secret_santa_bell_schedules'")
+        assert cur.fetchone()[0] == 1

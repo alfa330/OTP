@@ -130,6 +130,20 @@ export const formatDay = (iso, { withYear = false } = {}) => {
 /* Полночь дня по Алматы (+05:00, без перевода часов) — момент, к которому идёт отсчёт. */
 export const almatyMidnight = (iso) => (iso ? Date.parse(`${String(iso).slice(0, 10)}T00:00:00+05:00`) : NaN);
 
+/* Момент по Алматы: день и время «ЧЧ:ММ» (владелец 08.12.2026: «дату и точное время
+   нужно задавать»). Время не задано — полночь дня, как было. */
+export const almatyMoment = (iso, time = null) => {
+    if (!iso) return NaN;
+    const hhmm = /^([01]\d|2[0-3]):([0-5]\d)$/.test(String(time || '')) ? time : '00:00';
+    return Date.parse(`${String(iso).slice(0, 10)}T${hhmm}:00+05:00`);
+};
+
+/* «11 декабря в 15:00» — или «11 декабря», если время не задано. */
+export const formatWhen = (iso, time = null, options = {}) => {
+    const day = formatDay(iso, options);
+    return day && time ? `${day} в ${time}` : day;
+};
+
 /* Насколько часы сервера впереди часов браузера: отсчёт идёт по серверу —
    у человека часы могут спешить, а «до жеребьёвки 0 секунд» должно совпасть
    с тем, что сервер уже пускает тянуть. */

@@ -137,14 +137,15 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
         except rules.AgreementError as exc:
             return _bad(exc.message, exc.code, 400)
         with db._get_cursor() as cursor:
-            service.join(cursor, ctx, season=season, today=today, wish=data.get('wish'), signature_json=signature)
+            service.join(cursor, ctx, season=season, today=today, wish=data.get('wish'), signature_json=signature,
+                         now=now)
             return jsonify(_screen(cursor, ctx, season, today, now))
 
     @santa_route('/draw', methods=('POST',))
     def secret_santa_draw(ctx, season, today, now):
         replace = _payload().get('replace') is True
         with db._get_cursor() as cursor:
-            result = service.draw(cursor, ctx, season=season, today=today, replace=replace, rng=new_rng())
+            result = service.draw(cursor, ctx, season=season, today=today, replace=replace, rng=new_rng(), now=now)
             payload = _screen(cursor, ctx, season, today, now)
         payload['drawn_now'] = bool(result.get('drawn'))
         return jsonify(payload)
@@ -152,13 +153,13 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
     @santa_route('/settings', need='settings')
     def secret_santa_settings(ctx, season, today, now):
         with db._get_cursor() as cursor:
-            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+            return jsonify(service.settings(cursor, ctx, season=season, today=today, now=now))
 
     @santa_route('/settings/departments/<int:department_id>/people', need='settings')
     def secret_santa_department_people(ctx, season, today, now, department_id):
         with db._get_cursor() as cursor:
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
-                                                     today=today))
+                                                     today=today, now=now))
 
     # Кому кто попадётся — задаёт глава СЗоВ до дня жеребьёвки (владелец 04.12.2026), а
     # ещё владелец портала и Руслан (04.12 и 08.12.2026).
@@ -174,9 +175,9 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return _bad('Укажите, кому выпадет имя', 'SANTA_PRESET_INVALID', 400)
         with db._get_cursor() as cursor:
             service.set_preset(cursor, ctx, season=season, today=today, department_id=department_id,
-                               giver_id=giver_id, receiver_id=receiver_id)
+                               giver_id=giver_id, receiver_id=receiver_id, now=now)
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
-                                                     today=today))
+                                                     today=today, now=now))
 
     # Вступление после срока — открывает супер-админ (владелец 07.12.2026). open: true —
     # открыть, false — закрыть. Ответ — учёт отдела заново.
@@ -188,9 +189,9 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return _bad('Укажите, открыть ли вступление', 'SANTA_LATE_INVALID', 400)
         with db._get_cursor() as cursor:
             service.set_late_join(cursor, ctx, season=season, today=today, department_id=department_id,
-                                  user_id=user_id, opened=opened)
+                                  user_id=user_id, opened=opened, now=now)
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
-                                                     today=today))
+                                                     today=today, now=now))
 
     # Поменять пожелание участника — владелец портала, Руслан и Ару (владелец 07–08.12.2026).
     # Ответ — учёт отдела заново.
@@ -201,7 +202,7 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             service.edit_wish(cursor, ctx, season=season, department_id=department_id, user_id=user_id,
                               wish=_payload().get('wish'))
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
-                                                     today=today))
+                                                     today=today, now=now))
 
     # «Принёс подарок» — галочку ставят руководитель СЗоВ, владелец портала и Руслан (владелец 07.12.2026).
     # brought: true — отметить, false — снять. Ответ — только эта строка: {id, gift}.
@@ -241,13 +242,13 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return _bad('Укажите, участвует ли отдел', 'SANTA_ENABLED_REQUIRED', 400)
         with db._get_cursor() as cursor:
             service.set_department(cursor, ctx, season=season, department_id=department_id, enabled=enabled)
-            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+            return jsonify(service.settings(cursor, ctx, season=season, today=today, now=now))
 
     @santa_route('/settings/departments/<int:department_id>/schedule', methods=('PUT',), need='settings')
     def secret_santa_set_schedule(ctx, season, today, now, department_id):
         with db._get_cursor() as cursor:
             service.set_schedule(cursor, ctx, season=season, today=today, department_id=department_id,
-                                 raw=_payload())
-            return jsonify(service.settings(cursor, ctx, season=season, today=today))
+                                 raw=_payload(), now=now)
+            return jsonify(service.settings(cursor, ctx, season=season, today=today, now=now))
 
     return bp

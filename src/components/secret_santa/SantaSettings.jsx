@@ -6,12 +6,13 @@ import {
 import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
+import { IosTimePicker } from '../ui/TimePicker';
 import { IosSegmented, IosToggle } from '../ui/ios';
 import SantaAgreement from './SantaAgreement';
 import { SantaCard } from './SantaDecor';
 import {
     GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, WISH_MAX_LENGTH, blobErrorText, cleanWish, counterVisible, errorText, exportFileName,
-    formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
+    formatDay, formatMoney, formatWhen, giftCounts, giftLimitProblem, groupDigits, parseMoney, wishLength, wishProblem,
 } from './santaModel';
 
 /*
@@ -88,7 +89,7 @@ function ScheduleLine({ department }) {
     }
     return (
         <span className="tabular-nums">
-            письма до {formatDay(schedule.wish_deadline)} · жеребьёвка {formatDay(schedule.draw_from)} · подарки {formatDay(schedule.gift_day)}
+            письма до {formatDay(schedule.wish_deadline)} · жеребьёвка {formatWhen(schedule.draw_from, schedule.draw_time)} · подарки {formatWhen(schedule.gift_day, schedule.gift_time)}
             {' · '}
             {schedule.gift_limit
                 ? <>сумма до {formatMoney(schedule.gift_limit)}</>
@@ -669,6 +670,7 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
             </ul>
             <SantaAgreement open={Boolean(signed)} mode="view"
                             giftDay={signed?.schedule?.gift_day || null}
+                            giftTime={signed?.schedule?.gift_time || null}
                             deadline={signed?.schedule?.wish_deadline || null}
                             giftLimit={signed?.schedule?.gift_limit || null}
                             acceptedAt={signed?.accepted_at || null}
@@ -682,8 +684,8 @@ function DepartmentPeople({ api, departmentId, version, toast }) {
 
 const DATE_FIELDS = [
     { key: 'wish_deadline', label: 'Письма и условия — до', hint: 'Последний день, когда можно вступить: подписать условия и написать пожелание' },
-    { key: 'draw_from', label: 'Жеребьёвка — с', hint: 'С этого дня вступившие тянут подопечных; в этот день им придёт уведомление' },
-    { key: 'gift_day', label: 'День подарков', hint: 'Когда дарят подарки — до него у вытянувших идёт отсчёт' },
+    { key: 'draw_from', time: 'draw_time', label: 'Жеребьёвка — с', hint: 'С этого дня (и времени, если оно задано) вступившие тянут подопечных; тогда же им придёт уведомление' },
+    { key: 'gift_day', time: 'gift_time', label: 'День подарков', hint: 'Когда дарят подарки — до этого момента у вытянувших идёт отсчёт' },
 ];
 
 const LIMIT_PROBLEM_TEXT = {
@@ -699,7 +701,11 @@ const addDays = (iso, days) => {
     return date.toISOString().slice(0, 10);
 };
 
-function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast }) {
+/* Время начала жеребьёвки и вручения подарков (владелец 08.12.2026: «дату и точное
+   время нужно задавать, могут менять суперадмины») — поле рядом с датой. Менять его
+   может супер-админ (canTime); руководителю заданное время видно, поле закрыто.
+   Время не задано — с начала дня, как было. */
+function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast, canTime = false }) {
     const saved = department.schedule;
     const savedLimit = saved?.gift_limit ?? null;
     const limitLocked = savedLimit !== null && savedLimit !== undefined;
@@ -707,8 +713,10 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
         wish_deadline: saved?.wish_deadline || '',
         draw_from: saved?.draw_from || '',
         gift_day: saved?.gift_day || '',
+        draw_time: saved?.draw_time || '',
+        gift_time: saved?.gift_time || '',
         gift_limit: limitLocked ? groupDigits(savedLimit) : '',
-    }), [saved?.wish_deadline, saved?.draw_from, saved?.gift_day, limitLocked, savedLimit]);
+    }), [saved?.wish_deadline, saved?.draw_from, saved?.gift_day, saved?.draw_time, saved?.gift_time, limitLocked, savedLimit]);
     const [form, setForm] = useState(initial);
     const [missing, setMissing] = useState([]);
     const [limitError, setLimitError] = useState('');
@@ -725,6 +733,7 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
 
     const locked = department.dates_locked;
     const changed = DATE_FIELDS.some(({ key }) => form[key] !== initial[key])
+        || (canTime && ['draw_time', 'gift_time'].some((key) => form[key] !== initial[key]))
         || (!limitLocked && form.gift_limit !== initial.gift_limit);
     const set = (key) => (value) => {
         setForm((prev) => ({ ...prev, [key]: value }));
@@ -745,6 +754,8 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
                 wish_deadline: form.wish_deadline,
                 draw_from: form.draw_from,
                 gift_day: form.gift_day,
+                // Время шлёт только супер-админ: от главы сервер его всё равно не берёт.
+                ...(canTime ? { draw_time: form.draw_time || null, gift_time: form.gift_time || null } : {}),
                 ...(limitLocked ? {} : { gift_limit: parseMoney(form.gift_limit) }),
             };
             const { data } = await api.put(`/settings/departments/${department.id}/schedule`, payload);
@@ -794,12 +805,21 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
                           text="До срока каждый, кто хочет играть, подписывает условия и пишет пожелание. После — состав игры закрыт: вступившие ждут жеребьёвку с обратным отсчётом, в её день им придёт уведомление." />
             </div>
             <div className="santa-schedule-grid">
-                {DATE_FIELDS.map(({ key, label, hint }) => (
+                {DATE_FIELDS.map(({ key, time, label, hint }) => (
                     <div key={key} className={`santa-field ${missing.includes(key) ? 'is-missing' : ''}`}>
                         <span className="santa-field-label">{label}</span>
-                        <IosDatePicker value={form[key]} onChange={set(key)} min={mins[key]} max={seasonLastDay}
-                                       disabled={disabledField(key) || busy} placeholder="Выберите день"
-                                       ariaLabel={label} tip={hint} className="santa-date w-full" />
+                        <div className="santa-when">
+                            <IosDatePicker value={form[key]} onChange={set(key)} min={mins[key]} max={seasonLastDay}
+                                           disabled={disabledField(key) || busy} placeholder="Выберите день"
+                                           ariaLabel={label} tip={hint} className="santa-date min-w-0 flex-1" />
+                            {time && (canTime || form[time]) && (
+                                <span className="santa-time" title={canTime ? undefined : 'Время задаёт супер-админ'}>
+                                    <IosTimePicker value={form[time]} onChange={set(time)} step={5}
+                                                   disabled={!canTime || disabledField(key) || busy}
+                                                   inputClassName="santa-time-input" ariaLabel={`${label}: время`} />
+                                </span>
+                            )}
+                        </div>
                         {missing.includes(key) && <span className="santa-field-error">Выберите день</span>}
                     </div>
                 ))}
@@ -828,7 +848,7 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast })
             </div>
             {locked && (
                 <p className="santa-muted mt-2 text-[12px]">
-                    Жеребьёвка уже идёт: срок писем и день жеребьёвки не меняются — только день подарков.
+                    Жеребьёвка уже идёт: срок писем и начало жеребьёвки не меняются — только {canTime ? 'день и время подарков' : 'день подарков'}.
                 </p>
             )}
             {limitLocked && (
@@ -995,7 +1015,8 @@ export default function SantaSettings({ api, toast, onChanged }) {
                                 <>
                                     {department.can_schedule && (
                                         <ScheduleForm api={api} department={department} today={data.today}
-                                                      seasonLastDay={data.season_last_day} onSaved={scheduleSaved} toast={toast} />
+                                                      seasonLastDay={data.season_last_day} onSaved={scheduleSaved} toast={toast}
+                                                      canTime={manage} />
                                     )}
                                     {department.enabled && (
                                         <DepartmentPeople api={api} departmentId={department.id} version={version} toast={toast} />

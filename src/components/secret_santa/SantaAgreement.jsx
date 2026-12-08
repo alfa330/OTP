@@ -4,7 +4,7 @@ import { Eraser, Feather, Gift, Lock, Undo2, X } from 'lucide-react';
 import { prefersReducedMotion } from '../ui/ios';
 import { holdPageScroll } from '../../utils/pageScrollLock';
 import {
-    SIGNATURE_HEIGHT, SIGNATURE_WIDTH, formatDay, formatMoney, normalizeStrokes, signatureFits, signatureReady,
+    SIGNATURE_HEIGHT, SIGNATURE_WIDTH, formatDay, formatMoney, formatWhen, normalizeStrokes, signatureFits, signatureReady,
 } from './santaModel';
 import fawnImage from './assets/fawn.webp';
 import fawnBlinkImage from './assets/fawn-blink.webp';
@@ -157,10 +157,10 @@ function SignaturePad({ strokes, onStrokesChange, readOnly, invalid }) {
     );
 }
 
-/* «Подарки дарим 25 декабря · сумма до 10 000 ₸» — что известно из сроков. */
-function giftTerms(giftDay, giftLimit) {
+/* «Подарки дарим 25 декабря в 17:30 · сумма до 10 000 ₸» — что известно из сроков. */
+function giftTerms(giftDay, giftLimit, giftTime = null) {
     const parts = [];
-    if (giftDay) parts.push(`подарки дарим ${formatDay(giftDay)}`);
+    if (giftDay) parts.push(`подарки дарим ${formatWhen(giftDay, giftTime)}`);
     if (giftLimit) parts.push(`сумма до ${formatMoney(giftLimit)}`);
     const text = parts.join(' · ');
     return text ? text.charAt(0).toUpperCase() + text.slice(1) : '';
@@ -173,7 +173,7 @@ function signedLine(signerName, acceptedAt) {
 }
 
 export default function SantaAgreement({
-    open, mode = 'sign', giftDay = null, deadline = null, giftLimit = null, acceptedAt = null, savedSignature = null,
+    open, mode = 'sign', giftDay = null, giftTime = null, deadline = null, giftLimit = null, acceptedAt = null, savedSignature = null,
     signerName = '', signerWish = '', busy = false, onAccept, onClose,
 }) {
     const readOnly = mode === 'view';
@@ -315,7 +315,7 @@ export default function SantaAgreement({
                                 <span className="santa-agree-num">1</span>
                                 <span>
                                     <span className="santa-agree-rule-title">Не обижайте подопечного и принесите подарок вовремя</span>
-                                    {giftTerms(giftDay, giftLimit) && <span className="santa-agree-rule-sub">{giftTerms(giftDay, giftLimit)}</span>}
+                                    {giftTerms(giftDay, giftLimit, giftTime) && <span className="santa-agree-rule-sub">{giftTerms(giftDay, giftLimit, giftTime)}</span>}
                                 </span>
                             </li>
                             <li className="santa-agree-rule">

@@ -9,7 +9,8 @@ import SantaCountdown from './SantaCountdown';
 import { SantaCard, Sparkles } from './SantaDecor';
 import { createSantaScene, webglAvailable } from './santaScene';
 import {
-    LETTER_COLORS, WISH_MAX_LENGTH, blockedText, counterVisible, errorText, formatDay, formatMoney, phaseAfterRefresh,
+    LETTER_COLORS, WISH_MAX_LENGTH, almatyMoment, blockedText, counterVisible, errorText, formatDay, formatMoney, formatWhen,
+    phaseAfterRefresh,
     stageOf, wishLength, wishProblem,
 } from './santaModel';
 import envelopeImage from './assets/envelope.webp';
@@ -543,10 +544,14 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
     const joinDeadline = screen.phase === 'registration' ? deadline : null;
     const drawFrom = screen.schedule?.draw_from || null;
     const giftDay = screen.schedule?.gift_day || null;
+    // Точное время начала жеребьёвки и вручения подарков (08.12.2026); нет — с начала дня.
+    const drawTime = screen.schedule?.draw_time || null;
+    const giftTime = screen.schedule?.gift_time || null;
     // Сумма подарка (03.12.2026) — её вписывают со сроками; у старых сроков её может не быть.
     const giftLimit = screen.schedule?.gift_limit || null;
     const limitText = giftLimit ? `до ${formatMoney(giftLimit)}` : '';
-    const giftDayCome = Boolean(giftDay && screen.today && screen.today >= giftDay);
+    // Подарки — по часам сервера: с заданным временем отсчёт идёт до него, а не до полуночи.
+    const giftDayCome = Boolean(giftDay && Date.parse(screen.server_now || '') >= almatyMoment(giftDay, giftTime));
 
     const letterCard = (
         <SantaCard ref={letterRef} seed={11}
@@ -618,10 +623,10 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
             {drawFrom ? (
                 <>
                     <p className="santa-muted mx-auto mt-1.5 max-w-[440px] text-[13.5px]">
-                        Жеребьёвка — {formatDay(drawFrom)}. В этот день придёт уведомление, и вы вытянете имя коллеги.
+                        Жеребьёвка — {formatWhen(drawFrom, drawTime)}. {drawTime ? 'В это время' : 'В этот день'} придёт уведомление, и вы вытянете имя коллеги.
                         {giftLimit && <> Подарок — <span className="santa-limit">{limitText}</span>.</>}
                     </p>
-                    <SantaCountdown day={drawFrom} serverNow={screen.server_now} title="До жеребьёвки"
+                    <SantaCountdown day={drawFrom} time={drawTime} serverNow={screen.server_now} title="До жеребьёвки"
                                     onDone={onCountdownDone}
                                     caption={screen.phase === 'registration' && deadline
                                         ? `Письма коллег принимаются до ${formatDay(deadline)} включительно`
@@ -659,13 +664,14 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     <p className="santa-muted mx-auto mt-1.5 max-w-[440px] text-[13.5px]">
                         {giftDay === screen.today
                             ? 'Не забудьте вручить подарок подопечному — и с наступающим Новым годом!'
-                            : `Подарки дарили ${formatDay(giftDay)}. С наступающим Новым годом!`}
+                            : `Подарки дарили ${formatWhen(giftDay, giftTime)}. С наступающим Новым годом!`}
                     </p>
                 </>
             ) : (
-                <SantaCountdown day={giftDay} serverNow={screen.server_now} title="До дня подарков"
+                <SantaCountdown day={giftDay} time={giftTime} serverNow={screen.server_now}
+                                title={giftTime ? 'До вручения подарков' : 'До дня подарков'}
                                 onDone={onCountdownDone}
-                                caption={`Подарок подопечному — ${formatDay(giftDay)}${limitText ? ` · ${limitText}` : ''}`} />
+                                caption={`Подарок подопечному — ${formatWhen(giftDay, giftTime)}${limitText ? ` · ${limitText}` : ''}`} />
             )}
         </SantaCard>
     );
@@ -786,7 +792,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
             )}
 
             <SantaAgreement open={agreement !== null} mode={agreement === 'view' ? 'view' : 'sign'}
-                            giftDay={giftDay} giftLimit={giftLimit} deadline={phase === 'letter' ? joinDeadline : null}
+                            giftDay={giftDay} giftTime={giftTime} giftLimit={giftLimit} deadline={phase === 'letter' ? joinDeadline : null}
                             acceptedAt={screen.agreement?.accepted_at || null}
                             savedSignature={screen.agreement?.signature || null}
                             busy={busy} onAccept={acceptAgreement}

@@ -198,6 +198,9 @@ def _schedule_row(row):
         'set_at': row[3],
         'set_by_name': row[4],
         'gift_limit': row[5],
+        # Точное время начала жеребьёвки и вручения подарков (08.12.2026); None — с начала дня.
+        'draw_time': row[6],
+        'gift_time': row[7],
     }
 
 
@@ -207,7 +210,7 @@ def get_schedule(cursor, season, department_id):
         return None
     cursor.execute(
         """
-        SELECT s.wish_deadline, s.draw_from, s.gift_day, s.set_at, u.name, s.gift_limit
+        SELECT s.wish_deadline, s.draw_from, s.gift_day, s.set_at, u.name, s.gift_limit, s.draw_time, s.gift_time
           FROM secret_santa_schedules s
           LEFT JOIN users u ON u.id = s.set_by
          WHERE s.season = %s AND s.department_id = %s
@@ -224,23 +227,26 @@ def save_schedule(cursor, season, department_id, days, actor_id):
     cursor.execute(
         """
         INSERT INTO secret_santa_schedules
-               (season, department_id, wish_deadline, draw_from, gift_day, gift_limit, set_by)
+               (season, department_id, wish_deadline, draw_from, gift_day, gift_limit, set_by, draw_time, gift_time)
         VALUES (%(season)s, %(department_id)s, %(wish_deadline)s, %(draw_from)s, %(gift_day)s, %(gift_limit)s,
-                %(actor)s)
+                %(actor)s, %(draw_time)s, %(gift_time)s)
         ON CONFLICT (season, department_id) DO UPDATE
            SET wish_deadline = EXCLUDED.wish_deadline,
                draw_from = EXCLUDED.draw_from,
                gift_day = EXCLUDED.gift_day,
+               draw_time = EXCLUDED.draw_time,
+               gift_time = EXCLUDED.gift_time,
                gift_limit = COALESCE(secret_santa_schedules.gift_limit, EXCLUDED.gift_limit),
                set_by = EXCLUDED.set_by,
                set_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
                draw_notified_at = CASE
-                   WHEN secret_santa_schedules.draw_from IS DISTINCT FROM EXCLUDED.draw_from THEN NULL
+                   WHEN secret_santa_schedules.draw_from IS DISTINCT FROM EXCLUDED.draw_from
+                     OR secret_santa_schedules.draw_time IS DISTINCT FROM EXCLUDED.draw_time THEN NULL
                    ELSE secret_santa_schedules.draw_notified_at END
         """,
         {'season': int(season), 'department_id': int(department_id), 'actor': actor_id,
          'wish_deadline': days['wish_deadline'], 'draw_from': days['draw_from'], 'gift_day': days['gift_day'],
-         'gift_limit': days.get('gift_limit')})
+         'gift_limit': days.get('gift_limit'), 'draw_time': days.get('draw_time'), 'gift_time': days.get('gift_time')})
 
 
 def department_has_pairs(cursor, season, department_id):
@@ -601,7 +607,7 @@ SELECT d.id, d.name, h.name AS head_name,
        (SELECT count(*) FROM secret_santa_pairs p JOIN members m ON m.id = p.giver_id
          WHERE p.season = %(season)s AND p.department_id = d.id AND m.department_id = d.id) AS drawn,
        sc.wish_deadline, sc.draw_from, sc.gift_day, sc.set_at, sb.name AS set_by_name, sc.gift_limit,
-       """ + _roster_code_sql('d') + """ AS composition
+       """ + _roster_code_sql('d') + """ AS composition, sc.draw_time, sc.gift_time
   FROM departments d
   LEFT JOIN users h ON h.id = d.head_user_id
   LEFT JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = d.id
@@ -628,7 +634,8 @@ def settings_overview(cursor, season, only_ids=None):
         schedule = None
         if row[7] is not None:
             schedule = {'wish_deadline': row[7], 'draw_from': row[8], 'gift_day': row[9],
-                        'set_at': row[10], 'set_by_name': row[11], 'gift_limit': row[12]}
+                        'set_at': row[10], 'set_by_name': row[11], 'gift_limit': row[12],
+                        'draw_time': row[14], 'gift_time': row[15]}
         out.append({
             'id': int(row[0]),
             'name': row[1],
@@ -792,7 +799,7 @@ _REMINDER_SQL = """
 SELECT sc.draw_from, sc.gift_day, d.name,
        EXISTS (SELECT 1 FROM secret_santa_pairs p
                 WHERE p.season = %(season)s AND p.giver_id = r.user_id AND p.department_id = r.department_id) AS drawn,
-       sc.gift_limit
+       sc.gift_limit, sc.draw_time, sc.gift_time
   FROM (""" + roster_sql(user='%(user_id)s') + """) r
   JOIN departments d ON d.id = r.department_id
   JOIN secret_santa_schedules sc ON sc.season = %(season)s AND sc.department_id = r.department_id
@@ -809,12 +816,17 @@ def draw_reminder_state(cursor, season, user_id):
     if not row:
         return None
     return {'draw_from': row[0], 'gift_day': row[1], 'department_name': row[2] or '', 'drawn': bool(row[3]),
-            'gift_limit': row[4]}
+            'gift_limit': row[4], 'draw_time': row[5], 'gift_time': row[6]}
 
 
-def claim_draw_announcements(cursor, season, today):
-    """Отделы, которым сегодня пора сообщить «жеребьёвка открыта», — помечаются
-    отправленными тем же запросом (два процесса одно сообщение не отправят)."""
+# Начало жеребьёвки в SQL: день и время (не задано — полночь дня).
+_DRAW_START_SQL = "(sc.draw_from + COALESCE(sc.draw_time, TIME '00:00'))"
+
+
+def claim_draw_announcements(cursor, season, now):
+    """Отделы, у которых жеребьёвка уже открылась (день и время настали), а
+    сообщения «жеребьёвка открыта» ещё не было, — помечаются отправленными тем
+    же запросом (два процесса одно сообщение не отправят)."""
     cursor.execute(
         """
         UPDATE secret_santa_schedules sc
@@ -823,12 +835,13 @@ def claim_draw_announcements(cursor, season, today):
          WHERE sc.season = %(season)s
            AND s.season = sc.season AND s.department_id = sc.department_id
            AND d.id = sc.department_id AND d.is_active
-           AND sc.draw_from <= %(today)s
+           AND """ + _DRAW_START_SQL + """ <= %(now)s
            AND sc.draw_notified_at IS NULL
-        RETURNING sc.department_id, d.name, sc.gift_day, sc.gift_limit
+        RETURNING sc.department_id, d.name, sc.gift_day, sc.gift_limit, sc.gift_time
         """,
-        {'season': int(season), 'today': today})
-    return [{'department_id': int(r[0]), 'department_name': r[1] or '', 'gift_day': r[2], 'gift_limit': r[3]}
+        {'season': int(season), 'now': now})
+    return [{'department_id': int(r[0]), 'department_name': r[1] or '', 'gift_day': r[2], 'gift_limit': r[3],
+             'gift_time': r[4]}
             for r in cursor.fetchall()]
 
 
@@ -855,15 +868,15 @@ def draw_announcement_recipients(cursor, season, department_ids):
 
 def next_draw_day_sql():
     """Часть общего запроса колокола «когда сводка изменится сама»
-    (notifications/sources.py::next_change_at): полночь дня жеребьёвки у
-    вступившего, кто ещё не тянул. Параметры — %(user_id)s, %(now)s и
+    (notifications/sources.py::next_change_at): начало жеребьёвки — полночь её дня
+    или заданное время — у вступившего, кто ещё не тянул. Параметры — %(user_id)s, %(now)s и
     %(santa_season)s; одной строкой в общем MIN, без своих запросов."""
     return """
-        SELECT MIN(sc.draw_from::timestamp)
+        SELECT MIN(""" + _DRAW_START_SQL + """)
           FROM (""" + roster_sql(season='%(santa_season)s', user='%(user_id)s') + """) r
           JOIN secret_santa_schedules sc ON sc.season = %(santa_season)s AND sc.department_id = r.department_id
          WHERE r.enabled
-           AND sc.draw_from::timestamp > %(now)s
+           AND """ + _DRAW_START_SQL + """ > %(now)s
            AND EXISTS (SELECT 1 FROM secret_santa_agreements a
                         WHERE a.season = %(santa_season)s AND a.user_id = r.user_id)
            AND EXISTS (SELECT 1 FROM secret_santa_wishes w

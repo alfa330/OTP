@@ -42,7 +42,7 @@ import struct
 import sys
 import unittest
 from contextlib import contextmanager
-from datetime import date, datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from unittest import mock
 
@@ -333,7 +333,8 @@ class ScheduleTests(unittest.TestCase):
 
     def test_validate_schedule(self):
         raw = dict({k: _iso(v) for k, v in SCHEDULE.items()}, gift_limit='10 000')
-        self.assertEqual(rules.validate_schedule(raw, today=TODAY, season=SEASON), dict(SCHEDULE, gift_limit=10000))
+        self.assertEqual(rules.validate_schedule(raw, today=TODAY, season=SEASON),
+                         dict(SCHEDULE, gift_limit=10000, draw_time=None, gift_time=None))
         for field in rules.SCHEDULE_FIELDS:
             for bad in (None, '', '10.12.2026', '2026-13-01', 20261210, ['2026-12-10']):
                 self._check({**raw, field: bad}, 'SANTA_DATES_REQUIRED')
@@ -543,12 +544,14 @@ class FakeStore:
         if not row:
             return None
         return {'wish_deadline': row['wish_deadline'], 'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
-                'set_at': datetime(2026, 12, 1, 9, 0), 'set_by_name': 'Глава', 'gift_limit': row.get('gift_limit')}
+                'set_at': datetime(2026, 12, 1, 9, 0), 'set_by_name': 'Глава', 'gift_limit': row.get('gift_limit'),
+                'draw_time': row.get('draw_time'), 'gift_time': row.get('gift_time')}
 
     def save_schedule(self, cursor, season, department_id, days, actor_id):
         """Как в SQL: записанная сумма не перезаписывается (COALESCE)."""
         old = self.schedules.get((season, department_id))
-        notified = old['notified'] if old and old['draw_from'] == days['draw_from'] else None
+        notified = (old['notified'] if old and old['draw_from'] == days['draw_from']
+                    and old.get('draw_time') == days.get('draw_time') else None)
         limit = old.get('gift_limit') if old and old.get('gift_limit') is not None else days.get('gift_limit')
         self.schedules[(season, department_id)] = dict(days, notified=notified, gift_limit=limit)
 
@@ -687,7 +690,8 @@ class FakeStore:
                          'joined': sum(1 for m in members.values() if m['joined']),
                          'drawn': sum(1 for s, d, g, _r in self.pairs if s == season and d == dep_id and g in members),
                          'schedule': (dict({k: schedule[k] for k in rules.SCHEDULE_FIELDS},
-                                           gift_limit=schedule.get('gift_limit')) if schedule else None)})
+                                           gift_limit=schedule.get('gift_limit'), draw_time=schedule.get('draw_time'),
+                                           gift_time=schedule.get('gift_time')) if schedule else None)})
         return rows
 
     def department_people(self, cursor, season, department_id, details=False):
@@ -797,16 +801,19 @@ class FakeStore:
             return None
         drawn = any(s == season and g == user_id and d == dept for s, d, g, _r in self.pairs)
         return {'draw_from': row['draw_from'], 'gift_day': row['gift_day'],
+                'draw_time': row.get('draw_time'), 'gift_time': row.get('gift_time'),
                 'department_name': self.departments[dept]['name'], 'drawn': drawn,
                 'gift_limit': row.get('gift_limit')}
 
-    def claim_draw_announcements(self, cursor, season, today):
+    def claim_draw_announcements(self, cursor, season, now):
+        """Как SQL: жеребьёвка открылась (день и время настали), сообщения ещё не было."""
         out = []
         for (s, dept), row in sorted(self.schedules.items()):
-            if s == season and (s, dept) in self.enabled and row['draw_from'] <= today and row['notified'] is None:
-                row['notified'] = today
+            if s == season and (s, dept) in self.enabled and rules.draw_open(row, now) and row['notified'] is None:
+                row['notified'] = now
                 out.append({'department_id': dept, 'department_name': self.departments[dept]['name'],
-                            'gift_day': row['gift_day'], 'gift_limit': row.get('gift_limit')})
+                            'gift_day': row['gift_day'], 'gift_limit': row.get('gift_limit'),
+                            'gift_time': row.get('gift_time')})
         return out
 
     def draw_announcement_recipients(self, cursor, season, department_ids):
@@ -1397,6 +1404,150 @@ class AnnounceTests(StoreTestCase):
 # ─────────────────────────────────────────────────────────────────────────────
 # Вступление после срока (владелец 07.12.2026)
 # ─────────────────────────────────────────────────────────────────────────────
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Точное время жеребьёвки и подарков (владелец 08.12.2026: «сделай чтобы можно было
+# менять время жеребьёвки и время вручения подарков, дату и точное время нужно
+# задавать, могут менять суперадмины»)
+# ─────────────────────────────────────────────────────────────────────────────
+
+AT_15 = time(15, 0)
+
+
+class ScheduleTimeRulesTests(unittest.TestCase):
+    def timed(self, **extra):
+        return dict(SCHEDULE, gift_limit=10000, draw_time=AT_15, gift_time=time(17, 30), **extra)
+
+    def test_phase_and_presets_follow_the_exact_draw_moment(self):
+        schedule = self.timed()
+        self.assertEqual(rules.phase_of(schedule, datetime(2026, 12, 15, 14, 59)), rules.PHASE_WAITING)
+        self.assertEqual(rules.phase_of(schedule, datetime(2026, 12, 15, 15, 0)), rules.PHASE_DRAW)
+        self.assertEqual(rules.phase_of(schedule, DRAW_DAY), rules.PHASE_WAITING)          # день — его начало
+        self.assertEqual(rules.phase_of(dict(SCHEDULE), DRAW_DAY), rules.PHASE_DRAW)       # без времени — как было
+        self.assertEqual(rules.phase_of(schedule, datetime(2026, 12, 10, 23, 0)), rules.PHASE_REGISTRATION)
+        self.assertEqual(rules.presets_window(schedule, datetime(2026, 12, 15, 14, 59)), rules.PRESETS_OPEN)
+        self.assertEqual(rules.presets_window(schedule, datetime(2026, 12, 15, 15, 0)), rules.PRESETS_CLOSED)
+        self.assertEqual(rules.gift_start(schedule), datetime(2026, 12, 25, 17, 30))
+        self.assertEqual(rules.format_moment(DRAW_DAY, AT_15), '15.12.2026 в 15:00')
+        self.assertEqual(rules.format_moment(DRAW_DAY, None), '15.12.2026')
+
+    def validate(self, raw, *, current=None, locked=False, now=datetime(2026, 12, 2, 12, 0), can_time=True):
+        payload = dict({k: v.isoformat() for k, v in SCHEDULE.items()}, gift_limit='10 000')
+        payload.update(raw)
+        return rules.validate_schedule(payload, today=now.date(), season=SEASON, current=current, locked=locked,
+                                       now=now, can_time=can_time)
+
+    def refused(self, code, raw, **kwargs):
+        with self.assertRaises(rules.ScheduleError) as error:
+            self.validate(raw, **kwargs)
+        self.assertEqual(error.exception.code, code)
+
+    def test_super_admin_sets_times_others_keep_what_stands(self):
+        days = self.validate({'draw_time': '15:00', 'gift_time': '9:05'})
+        self.assertEqual((days['draw_time'], days['gift_time']), (AT_15, time(9, 5)))
+        self.assertEqual(self.validate({'draw_time': '', 'gift_time': None})['draw_time'], None)
+        current = self.timed()
+        kept = self.validate({'draw_time': '08:00', 'gift_time': ''}, current=current, can_time=False)
+        self.assertEqual((kept['draw_time'], kept['gift_time']), (AT_15, time(17, 30)))     # глава — время не трогает
+        self.assertEqual(self.validate({}, current=current)['draw_time'], AT_15)            # не прислано — прежнее
+
+    def test_bad_time_order_past_and_lock(self):
+        for bad in ('25:00', '15:7', 'днём', '15:00:00'):
+            self.refused('SANTA_TIME_INVALID', {'draw_time': bad})
+        same_day = {'gift_day': '2026-12-15', 'draw_time': '15:00', 'gift_time': '14:00'}
+        self.refused('SANTA_DATES_ORDER', same_day)                                # подарки раньше жеребьёвки
+        self.assertEqual(self.validate(dict(same_day, gift_time='15:00'))['gift_time'], AT_15)
+        today = datetime(2026, 12, 15, 12, 0)
+        current = dict(SCHEDULE, gift_limit=10000, draw_time=None, gift_time=None)
+        self.refused('SANTA_DATES_PAST', {'draw_time': '11:00'}, current=current, now=today)
+        self.assertEqual(self.validate({'draw_time': '16:00'}, current=current, now=today)['draw_time'], time(16, 0))
+        # Жеребьёвка идёт: её начало не двигается, время подарков — можно.
+        self.refused('SANTA_DATES_LOCKED', {'draw_time': '16:00'}, current=current, now=today, locked=True)
+        days = self.validate({'gift_time': '18:00'}, current=current, now=today, locked=True)
+        self.assertEqual((days['draw_time'], days['gift_time']), (None, time(18, 0)))
+
+
+class ScheduleTimeServiceTests(StoreTestCase):
+    """Отдел 5: глава 40, супер-админ 50; вступили 1, 2, 3. Сроки — письма до 10.12,
+    жеребьёвка 15.12, подарки 25.12."""
+
+    def setUp(self):
+        super().setUp()
+        self.store.add(40, role='sv')
+        self.store.departments[5]['head'] = 40
+        self.store.add(50, department_id=None, role='super_admin')
+        self.store.schedules[(SEASON, 5)]['gift_limit'] = 10000
+        self.join_all(1, 2, 3)
+
+    def save(self, who, now=datetime(2026, 12, 2, 12, 0), **times):
+        raw = dict({k: v.isoformat() for k, v in SCHEDULE.items()}, gift_limit=10000, **times)
+        return service.set_schedule(None, self.me(who), season=SEASON, today=now.date(), department_id=5, raw=raw,
+                                    now=now)
+
+    def test_only_super_admin_sets_times_and_everyone_sees_them(self):
+        self.save(40, draw_time='15:00', gift_time='17:30')                       # глава — время не берётся
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['draw_time'], None)
+        self.save(50, draw_time='15:00', gift_time='17:30')
+        row = self.store.schedules[(SEASON, 5)]
+        self.assertEqual((row['draw_time'], row['gift_time']), (AT_15, time(17, 30)))
+        view = self.screen(1)['schedule']
+        self.assertEqual((view['draw_time'], view['gift_time']), ('15:00', '17:30'))
+        settings = service.settings(None, self.me(40), season=SEASON, today=TODAY, now=datetime(2026, 12, 2, 12, 0))
+        self.assertEqual(settings['departments'][0]['schedule']['draw_time'], '15:00')
+        self.save(40)                                                             # глава сохраняет даты — время цело
+        self.assertEqual(self.store.schedules[(SEASON, 5)]['draw_time'], AT_15)
+
+    def test_draw_opens_at_the_exact_time(self):
+        self.save(50, draw_time='15:00')
+        before, after = datetime(2026, 12, 15, 14, 59), datetime(2026, 12, 15, 15, 0)
+        screen = service.screen(None, self.me(1), season=SEASON, today=DRAW_DAY, now=before)
+        self.assertEqual((screen['phase'], screen['draw']['reason']), ('waiting', 'not_yet'))
+        with self.assertRaises(service.SantaError) as error:
+            service.draw(None, self.me(1), season=SEASON, today=DRAW_DAY, rng=random.Random(1), now=before)
+        self.assertEqual(error.exception.code, 'SANTA_DRAW_NOT_YET')
+        self.assertIn('15.12.2026 в 15:00', error.exception.message)
+        screen = service.screen(None, self.me(1), season=SEASON, today=DRAW_DAY, now=after)
+        self.assertEqual((screen['phase'], screen['draw']['available']), ('draw', True))
+        self.assertEqual(service.draw(None, self.me(1), season=SEASON, today=DRAW_DAY, rng=random.Random(1),
+                                      now=after), {'drawn': True})
+
+    def test_presets_close_at_the_draw_moment(self):
+        self.store.departments[5]['code'] = 'szov'
+        self.save(50, draw_time='15:00')
+
+        def mode(now):
+            return service.department_people(None, self.me(40), season=SEASON, department_id=5, today=now.date(),
+                                             now=now)['presets']['mode']
+
+        self.assertEqual(mode(datetime(2026, 12, 15, 14, 59)), rules.PRESETS_OPEN)
+        self.assertEqual(mode(datetime(2026, 12, 15, 15, 0)), rules.PRESETS_CLOSED)
+
+    def test_bell_and_telegram_wait_for_the_time(self):
+        from notifications import sources
+        from secret_santa import notify
+        self.save(50, draw_time='15:00', gift_time='17:30')
+
+        def bell(when):
+            with mock.patch.object(sources, '_almaty_now', lambda: when):
+                return sources.secret_santa(None, {'user_id': 1}, 5)
+
+        self.assertEqual(bell(datetime(2026, 12, 15, 14, 59)), (0, []))
+        count, items = bell(datetime(2026, 12, 15, 15, 0))
+        self.assertEqual(count, 1)
+        self.assertIn('25.12.2026 в 17:30', items[0]['body'])
+        self.store.users[1]['telegram_id'] = 1001
+        sent = []
+
+        def send(chat_id, text):
+            sent.append(text)
+            return mock.Mock(ok=True)
+
+        db = FakeDb(self.store)
+        self.assertEqual(notify.announce_draws(db, send, now=datetime(2026, 12, 15, 14, 50)), (0, 0))
+        self.assertEqual(notify.announce_draws(db, send, now=datetime(2026, 12, 15, 15, 0)), (1, 1))
+        self.assertIn('День подарков — 25.12.2026 в 17:30.', sent[0])
+
 
 AFTER_DEADLINE = date(2026, 12, 11)
 
@@ -2203,6 +2354,29 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(signed.status_code, 200)
         self.assertIn('signature', signed.get_json())
         self.assertEqual(self.client.get('/api/secret_santa/settings/departments/5/people/2/agreement').status_code, 404)
+
+    def test_super_admin_sets_draw_and_gift_time(self):
+        body = {'wish_deadline': '2026-12-12', 'draw_from': '2026-12-20', 'gift_day': '2026-12-28',
+                'gift_limit': 10000, 'draw_time': '15:00', 'gift_time': '17:30'}
+        self.viewer = 40                                                           # глава — время не берётся
+        data = self.client.put('/api/secret_santa/settings/departments/5/schedule', json=body).get_json()
+        self.assertEqual(data['departments'][0]['schedule']['draw_time'], None)
+        self.viewer = 50
+        saved = self.client.put('/api/secret_santa/settings/departments/5/schedule', json=body)
+        self.assertEqual(saved.status_code, 200)
+        schedule = next(d for d in saved.get_json()['departments'] if d['id'] == 5)['schedule']
+        self.assertEqual((schedule['draw_time'], schedule['gift_time']), ('15:00', '17:30'))
+        bad = self.client.put('/api/secret_santa/settings/departments/5/schedule', json=dict(body, draw_time='31:00'))
+        self.assertEqual((bad.status_code, bad.get_json()['code']), (400, 'SANTA_TIME_INVALID'))
+        # Жеребьёвка — с 15:00: в 14:59 тянуть нельзя, в 15:00 — можно.
+        self.store.join(1)
+        self.store.join(2)
+        self.viewer = 1
+        self.now = datetime(2026, 12, 20, 14, 59)
+        early = self.client.post('/api/secret_santa/draw', json={})
+        self.assertEqual((early.status_code, early.get_json()['code']), (409, 'SANTA_DRAW_NOT_YET'))
+        self.now = datetime(2026, 12, 20, 15, 0)
+        self.assertTrue(self.client.post('/api/secret_santa/draw', json={}).get_json()['drawn_now'])
 
     def test_manager_without_department_sees_section_but_does_not_play(self):
         self.viewer = 50

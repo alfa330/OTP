@@ -32,7 +32,7 @@ import math
 import re
 import unicodedata
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Сезон
@@ -94,23 +94,28 @@ def is_playing_status(status):
 # Сроки отдела и стадия игры
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Стадии игры отдела по датам главы (все даты — дни по Алматы, включительно):
+# Стадии игры отдела по срокам (все даты — дни по Алматы, включительно):
 #   unscheduled  — дат ещё нет: письма принимаются, жеребьёвка закрыта;
 #   registration — по день wish_deadline: принимают условия и пишут пожелания;
-#   waiting      — после срока и до draw_from: состав закрыт, вступившие ждут;
-#   draw         — с draw_from: вступившие тянут подопечных (и после дня подарков —
-#                  кто опоздал, всё равно вытянет).
+#   waiting      — после срока и до начала жеребьёвки: состав закрыт, вступившие ждут;
+#   draw         — с начала жеребьёвки: вступившие тянут подопечных (и после дня
+#                  подарков — кто опоздал, всё равно вытянет).
+# Начало жеребьёвки и вручение подарков — день и точное время (владелец 08.12.2026:
+# «дату и точное время нужно задавать, могут менять суперадмины»): draw_from +
+# draw_time, gift_day + gift_time. Время не задано — с начала дня, как раньше.
 PHASE_UNSCHEDULED = 'unscheduled'
 PHASE_REGISTRATION = 'registration'
 PHASE_WAITING = 'waiting'
 PHASE_DRAW = 'draw'
 SCHEDULE_FIELDS = ('wish_deadline', 'draw_from', 'gift_day')
+TIME_FIELDS = ('draw_time', 'gift_time')
 _SCHEDULE_LABELS = {
     'wish_deadline': 'последний день приёма писем',
     'draw_from': 'день жеребьёвки',
     'gift_day': 'день подарков',
 }
 _ISO_DAY = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_HHMM = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
 
 
 def season_last_day(season):
@@ -118,13 +123,40 @@ def season_last_day(season):
     return date(int(season) + 1, SEASON_FIRST_MONTH, 1) - timedelta(days=1)
 
 
-def phase_of(schedule, today):
-    """Стадия игры отдела в день today. schedule — словарь дат или None."""
+def _moment(when):
+    """Момент времени: день (date) — его начало, 00:00; datetime — как есть."""
+    if isinstance(when, datetime):
+        return when
+    return datetime.combine(when, time.min)
+
+
+def _day(when):
+    return when.date() if isinstance(when, datetime) else when
+
+
+def draw_start(schedule):
+    """Когда открывается жеребьёвка: день и время (не задано — начало дня)."""
+    return datetime.combine(schedule['draw_from'], schedule.get('draw_time') or time.min)
+
+
+def gift_start(schedule):
+    """Когда вручают подарки: день и время (не задано — начало дня)."""
+    return datetime.combine(schedule['gift_day'], schedule.get('gift_time') or time.min)
+
+
+def draw_open(schedule, when):
+    """Открылась ли жеребьёвка к моменту when (datetime или начало дня date)."""
+    return _moment(when) >= draw_start(schedule)
+
+
+def phase_of(schedule, when):
+    """Стадия игры отдела. schedule — словарь сроков или None; when — сейчас
+    (datetime) или день (date — тогда его начало, 00:00)."""
     if not schedule:
         return PHASE_UNSCHEDULED
-    if today <= schedule['wish_deadline']:
+    if _day(when) <= schedule['wish_deadline']:
         return PHASE_REGISTRATION
-    if today < schedule['draw_from']:
+    if _moment(when) < draw_start(schedule):
         return PHASE_WAITING
     return PHASE_DRAW
 
@@ -142,17 +174,38 @@ PRESETS_OPEN = 'open'
 PRESETS_CLOSED = 'closed'
 
 
-def presets_window(schedule, today):
-    """not_yet — нет сроков или суммы; open — можно задавать; closed — день жеребьёвки настал."""
+def presets_window(schedule, when):
+    """not_yet — нет сроков или суммы; open — можно задавать; closed — жеребьёвка началась."""
     if not schedule or schedule.get('gift_limit') is None:
         return PRESETS_NOT_YET
-    if today >= schedule['draw_from']:
+    if _moment(when) >= draw_start(schedule):
         return PRESETS_CLOSED
     return PRESETS_OPEN
 
 
 def format_day(day):
     return day.strftime('%d.%m.%Y') if day else ''
+
+
+def format_time(value):
+    """time → «15:00»; None — пусто."""
+    return value.strftime('%H:%M') if value else ''
+
+
+def format_moment(day, at=None):
+    """«11.12.2026 в 15:00» или «11.12.2026», если время не задано."""
+    text = format_day(day)
+    return '%s в %s' % (text, format_time(at)) if text and at else text
+
+
+def parse_time(value):
+    """Время из «ЧЧ:ММ» (как шлёт поле времени) или None."""
+    if isinstance(value, time):
+        return value.replace(second=0, microsecond=0)
+    match = _HHMM.match(value.strip()) if isinstance(value, str) else None
+    if not match:
+        return None
+    return time(int(match.group(1)), int(match.group(2)))
 
 
 class ScheduleError(ValueError):
@@ -223,8 +276,31 @@ def _validate_gift_limit(raw_value, current_limit):
     return given
 
 
-def validate_schedule(raw, *, today, season, current=None, locked=False):
+def _validate_times(raw, current, can_time):
+    """Время начала жеребьёвки и вручения подарков. Задаёт его супер-админ
+    (can_time): у остальных присланное время не берётся — остаётся то, что стоит."""
+    times = {}
+    for field in TIME_FIELDS:
+        if can_time and field in raw:
+            value = raw.get(field)
+            if value in (None, ''):
+                times[field] = None
+                continue
+            parsed = parse_time(value)
+            if parsed is None:
+                raise ScheduleError('Время — в виде ЧЧ:ММ, например 15:00', 'SANTA_TIME_INVALID')
+            times[field] = parsed
+        else:
+            times[field] = (current or {}).get(field)
+    return times
+
+
+def validate_schedule(raw, *, today, season, current=None, locked=False, now=None, can_time=False):
     """Три даты главы и сумма подарка — или ScheduleError с текстом для человека.
+
+    Время начала жеребьёвки и вручения подарков (draw_time, gift_time; 08.12.2026)
+    задаёт только супер-админ (can_time); не задано — с начала дня. Новый или
+    изменённый момент со временем не может быть раньше now.
 
     current — даты, которые уже стоят (None — ставятся впервые); locked —
     в отделе уже вытянули хоть одно имя: тогда срок приёма и день жеребьёвки
@@ -251,14 +327,23 @@ def validate_schedule(raw, *, today, season, current=None, locked=False):
     if days['gift_day'] > last:
         raise ScheduleError('День подарков — не позже %s: потом начинается новый сезон игры' % format_day(last),
                             'SANTA_DATES_SEASON')
-    changed = [f for f in SCHEDULE_FIELDS if not current or current.get(f) != days[f]]
-    if locked and any(f in ('wish_deadline', 'draw_from') for f in changed):
-        raise ScheduleError('Жеребьёвка в отделе уже идёт: срок приёма писем и день жеребьёвки не меняются — '
-                            'только день подарков', 'SANTA_DATES_LOCKED')
+    days.update(_validate_times(raw, current, can_time))
+    if gift_start(days) < draw_start(days):
+        raise ScheduleError('Подарки вручают не раньше начала жеребьёвки', 'SANTA_DATES_ORDER')
+    changed = [f for f in SCHEDULE_FIELDS + TIME_FIELDS if (current or {}).get(f) != days[f]]
+    if locked and any(f in ('wish_deadline', 'draw_from', 'draw_time') for f in changed):
+        raise ScheduleError('Жеребьёвка в отделе уже идёт: срок приёма писем и начало жеребьёвки не меняются — '
+                            'только день и время подарков', 'SANTA_DATES_LOCKED')
     for field in changed:
-        if days[field] < today:
+        if field in SCHEDULE_FIELDS and days[field] < today:
             raise ScheduleError('%s не может быть в прошлом' % _SCHEDULE_LABELS[field].capitalize(),
                                 'SANTA_DATES_PAST')
+    if now is not None:
+        for day_field, time_field, start, label in (('draw_from', 'draw_time', draw_start, 'Начало жеребьёвки'),
+                                                    ('gift_day', 'gift_time', gift_start, 'Вручение подарков')):
+            moved = day_field in changed or time_field in changed
+            if moved and days[time_field] is not None and start(days) < now:
+                raise ScheduleError('%s не может быть в прошлом — время уже прошло' % label, 'SANTA_DATES_PAST')
     days['gift_limit'] = _validate_gift_limit(raw.get('gift_limit'), (current or {}).get('gift_limit'))
     return days
 

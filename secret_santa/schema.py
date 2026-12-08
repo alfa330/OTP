@@ -101,6 +101,8 @@ _STATEMENTS = [
         draw_from         DATE NOT NULL,
         gift_day          DATE NOT NULL,
         gift_limit        INTEGER,
+        draw_time         TIME,
+        gift_time         TIME,
         set_by            INTEGER REFERENCES users(id) ON DELETE SET NULL,
         set_at            TIMESTAMP NOT NULL DEFAULT %s,
         draw_notified_at  TIMESTAMP,
@@ -210,11 +212,22 @@ _STATEMENTS = [
                 AFTER INSERT OR DELETE ON secret_santa_pairs
                 FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
         END IF;
+        -- Триггер до 08.12.2026 не следил за временем жеребьёвки и подарков —
+        -- пересобирается один раз, когда в его колонках нет draw_time.
+        IF EXISTS (SELECT 1 FROM pg_trigger t
+                    WHERE t.tgname = 'trg_secret_santa_bell_schedules'
+                      AND t.tgrelid = 'secret_santa_schedules'::regclass
+                      AND NOT EXISTS (SELECT 1 FROM pg_attribute a
+                                       WHERE a.attrelid = t.tgrelid AND a.attname = 'draw_time'
+                                         AND a.attnum = ANY (t.tgattr::int2[]))) THEN
+            DROP TRIGGER trg_secret_santa_bell_schedules ON secret_santa_schedules;
+        END IF;
         IF NOT EXISTS (SELECT 1 FROM pg_trigger
                         WHERE tgname = 'trg_secret_santa_bell_schedules'
                           AND tgrelid = 'secret_santa_schedules'::regclass) THEN
             CREATE TRIGGER trg_secret_santa_bell_schedules
-                AFTER INSERT OR UPDATE OF wish_deadline, draw_from, gift_day ON secret_santa_schedules
+                AFTER INSERT OR UPDATE OF wish_deadline, draw_from, draw_time, gift_day, gift_time
+                ON secret_santa_schedules
                 FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
         END IF;
     END
@@ -250,6 +263,10 @@ _MIGRATIONS = [
     # что updated_by у пожеланий.
     "ALTER TABLE secret_santa_pairs ADD COLUMN IF NOT EXISTS gift_marked_at TIMESTAMP",
     "ALTER TABLE secret_santa_pairs ADD COLUMN IF NOT EXISTS gift_marked_by INTEGER",
+    # Точное время начала жеребьёвки и вручения подарков (владелец 08.12.2026: «дату и
+    # точное время нужно задавать, могут менять суперадмины»). NULL — с начала дня, как было.
+    "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS draw_time TIME",
+    "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS gift_time TIME",
 ]
 
 

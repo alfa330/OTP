@@ -1017,6 +1017,34 @@ html[data-otp-theme="dark"] .santa-root .santa-date > button[aria-haspopup="dial
     background: #eef2f7 !important;
     color: #334155 !important;
 }
+/* Дата и время в одной строке поля (08.12.2026: время начала жеребьёвки и вручения
+   подарков задаёт супер-админ). Поле времени — портала (IosTimePicker), вид — как у
+   кнопки календаря рядом: та же высота, серый фон, в тёмной теме — светлое. */
+.santa-when { display: flex; align-items: stretch; gap: 6px; min-width: 0; }
+.santa-time { display: inline-flex; flex-shrink: 0; }
+.santa-time-input {
+    width: 84px;
+    height: 38px;
+    border: 0;
+    border-radius: 12px;
+    padding: 0 22px 0 12px;
+    background: #f1f5f9;
+    color: #334155;
+    font-size: 13px;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+.santa-time-input::placeholder { color: #94a3b8; }
+.santa-time-input:hover:not(:disabled) { background: #e2e8f0; }
+.santa-time-input:focus { outline: none; background: #ffffff; box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.6); }
+.santa-time-input:disabled { cursor: default; opacity: 0.65; }
+html[data-otp-theme="dark"] .santa-root .santa-time-input {
+    background: #eef2f7 !important;
+    color: #334155 !important;
+}
+html[data-otp-theme="dark"] .santa-root .santa-time-input:focus { background: #ffffff !important; }
 .santa-schedule-missing { color: #b45309; font-weight: 600; }
 .santa-btn-sm { min-height: 38px; padding: 0 18px; font-size: 13.5px; }
 

@@ -234,14 +234,15 @@ def secret_santa(cursor, viewer, limit):
     подопечного должно отправиться уведомление»). Строка — состояние: гасит её
     жеребьёвка, а не просмотр колокола (mark_seen её не знает)."""
     from secret_santa import service as santa_service
-    state = santa_service.bell_reminder(cursor, viewer['user_id'], today=_almaty_now().date())
+    now = _almaty_now()
+    state = santa_service.bell_reminder(cursor, viewer['user_id'], today=now.date(), now=now)
     if not state:
         return 0, []
     body = 'Жеребьёвка в отделе открыта — зайдите в «Тайного Санту» и вытяните имя коллеги.'
+    from secret_santa import rules as santa_rules
     if state['gift_day']:
-        body += ' День подарков — %s.' % state['gift_day'].strftime('%d.%m.%Y')
+        body += ' День подарков — %s.' % santa_rules.format_moment(state['gift_day'], state.get('gift_time'))
     if state.get('gift_limit'):
-        from secret_santa import rules as santa_rules
         body += ' Сумма подарка — до %s.' % santa_rules.format_money(state['gift_limit'])
     return 1, [{
         'source': 'secret_santa',

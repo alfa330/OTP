@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { almatyMidnight, clockOffset, countdownParts, plural } from './santaModel';
+import { almatyMoment, clockOffset, countdownParts, plural } from './santaModel';
 
 /*
  * Обратный отсчёт до дня игры (владелец 02.12.2026: «у тех кто всё заполнил
@@ -27,9 +27,10 @@ function Tile({ value, label }) {
     );
 }
 
-export default function SantaCountdown({ day, serverNow, title, caption = null, onDone }) {
+export default function SantaCountdown({ day, time = null, serverNow, title, caption = null, onDone }) {
     const offset = useMemo(() => clockOffset(serverNow), [serverNow]);
-    const target = useMemo(() => almatyMidnight(day), [day]);
+    // До дня и точного времени (08.12.2026); время не задано — до полуночи дня.
+    const target = useMemo(() => almatyMoment(day, time), [day, time]);
     const [now, setNow] = useState(() => Date.now() + offset);
     const doneRef = useRef(false);
 

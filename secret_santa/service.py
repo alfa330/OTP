@@ -68,6 +68,9 @@ def schedule_view(schedule):
         'wish_deadline': _iso_day(schedule['wish_deadline']),
         'draw_from': _iso_day(schedule['draw_from']),
         'gift_day': _iso_day(schedule['gift_day']),
+        # Точное время (08.12.2026); None — с начала дня.
+        'draw_time': rules.format_time(schedule.get('draw_time')) or None,
+        'gift_time': rules.format_time(schedule.get('gift_time')) or None,
         'set_at': set_at.isoformat() if isinstance(set_at, datetime) else set_at,
         'set_by_name': schedule.get('set_by_name'),
         'gift_limit': schedule.get('gift_limit'),
@@ -137,7 +140,7 @@ def _room_for(cursor, season, department_id, user_id):
                                    presets=queries.load_presets(cursor, season, department_id))
 
 
-def _late_join_state(cursor, season, department_id, user_id, schedule, today):
+def _late_join_state(cursor, season, department_id, user_id, schedule, when):
     """None — вступление после срока не открыто; LATE_OPEN — можно вступить;
     LATE_NO_PAIR — открыто, но жеребьёвка идёт и места для него уже нет.
 
@@ -147,7 +150,7 @@ def _late_join_state(cursor, season, department_id, user_id, schedule, today):
     grant = queries.get_late_join(cursor, season, user_id)
     if not grant or grant['department_id'] != department_id:
         return None
-    if rules.phase_of(schedule, today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+    if rules.phase_of(schedule, when) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
         return LATE_NO_PAIR
     return LATE_OPEN
 
@@ -221,14 +224,14 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
     me = ctx['user_id']
     department_id = ctx['department_id']
     schedule = queries.get_schedule(cursor, season, department_id)
-    phase = rules.phase_of(schedule, today)
+    phase = rules.phase_of(schedule, now)
     agreement = queries.get_agreement(cursor, season, me)
     wish = queries.get_wish(cursor, season, me)
     joined = bool(agreement and wish)
     can_join = rules.can_join(schedule, today)
     late = None
     if not joined and not can_join:
-        late = _late_join_state(cursor, season, department_id, me, schedule, today)
+        late = _late_join_state(cursor, season, department_id, me, schedule, now)
         can_join = late == LATE_OPEN
     payload.update({
         'schedule': schedule_view(schedule),
@@ -260,7 +263,7 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
     return payload
 
 
-def join(cursor, ctx, *, season, today, wish, signature_json):
+def join(cursor, ctx, *, season, today, wish, signature_json, now=None):
     """Вступить в игру: принять условия (подпись) и отправить пожелание — одной
     транзакцией. Пожелание пишется один раз: если оно уже есть, присланный текст
     не трогает его (02.12.2026: «само пожелание потом не меняется»).
@@ -283,7 +286,7 @@ def join(cursor, ctx, *, season, today, wish, signature_json):
         if not grant or grant['department_id'] != department_id:
             raise SantaError('Приём писем закрылся %s — вступить в игру этого года уже нельзя'
                              % rules.format_day(schedule['wish_deadline']), 'SANTA_REGISTRATION_CLOSED')
-        if rules.phase_of(schedule, today) == rules.PHASE_DRAW:
+        if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW:
             queries.lock_department(cursor, department_id)
             if not (queries.get_agreement(cursor, season, me) and queries.get_wish(cursor, season, me)) \
                     and not _room_for(cursor, season, department_id, me):
@@ -297,7 +300,7 @@ def join(cursor, ctx, *, season, today, wish, signature_json):
     queries.insert_agreement(cursor, season, me, department_id, signature_json)
 
 
-def draw(cursor, ctx, *, season, today, replace=False, rng=None):
+def draw(cursor, ctx, *, season, today, replace=False, rng=None, now=None):
     """Вытянуть имя. Повторное нажатие отдаёт ту же пару — второй раз не тянут.
 
     Тянут только вступившие и только с дня жеребьёвки. replace — подопечный
@@ -316,9 +319,10 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
         raise SantaError('Вы не вступили в игру: условия и пожелание не отправлены до срока',
                          'SANTA_NOT_JOINED')
     schedule = queries.get_schedule(cursor, season, department_id)
-    if rules.phase_of(schedule, today) != rules.PHASE_DRAW:
+    if rules.phase_of(schedule, now or today) != rules.PHASE_DRAW:
         if schedule:
-            raise SantaError('Жеребьёвка начнётся %s' % rules.format_day(schedule['draw_from']),
+            raise SantaError('Жеребьёвка начнётся %s' % rules.format_moment(schedule['draw_from'],
+                                                                           schedule.get('draw_time')),
                              'SANTA_DRAW_NOT_YET')
         raise SantaError('Жеребьёвка начнётся, когда руководитель отдела назначит её день',
                          'SANTA_DRAW_NOT_YET')
@@ -358,7 +362,7 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None):
 # Настройки: отделы игры (супер-админ), сроки и учёт (супер-админ и глава)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def settings(cursor, ctx, *, season, today):
+def settings(cursor, ctx, *, season, today, now=None):
     """Отделы для шестерёнки. Супер-админу — все (включает и выключает), главе —
     только свои отделы в игре (ставит сроки)."""
     manage = access.can_manage(ctx)
@@ -366,7 +370,7 @@ def settings(cursor, ctx, *, season, today):
     departments = queries.settings_overview(cursor, season, only)
     for department in departments:
         schedule = department['schedule']
-        department['phase'] = rules.phase_of(schedule, today) if department['enabled'] else None
+        department['phase'] = rules.phase_of(schedule, now or today) if department['enabled'] else None
         department['schedule'] = schedule_view(schedule)
         department['can_schedule'] = department['enabled'] and access.can_schedule(ctx, department['id'])
         # Подсказка экрану: после первой пары сроки приёма и жеребьёвки не двигаются
@@ -389,8 +393,10 @@ def _department_or_404(cursor, department_id):
     return department
 
 
-def set_schedule(cursor, ctx, *, season, today, department_id, raw):
-    """Сроки отдела: глава — своего, супер-админ — любого. Отдел должен быть в игре."""
+def set_schedule(cursor, ctx, *, season, today, department_id, raw, now=None):
+    """Сроки отдела: глава — своего, супер-админ — любого. Отдел должен быть в игре.
+    Время начала жеребьёвки и вручения подарков ставит и меняет супер-админ
+    (владелец 08.12.2026: «могут менять суперадмины»); от главы оно не берётся."""
     if not access.can_schedule(ctx, department_id):
         raise SantaError('Сроки игры выставляет руководитель этого отдела', 'SANTA_SCHEDULE_FORBIDDEN', 403)
     _department_or_404(cursor, department_id)
@@ -400,16 +406,17 @@ def set_schedule(cursor, ctx, *, season, today, department_id, raw):
     # Блокирует только идущая жеребьёвка: её день по срокам настал и имена уже
     # тянут. Пары, вытянутые до того, как даты вообще появились (стенды, первые
     # дни раздела), сроки поставить и поправить не мешают.
-    locked = (current is not None and rules.phase_of(current, today) == rules.PHASE_DRAW
+    locked = (current is not None and rules.phase_of(current, now or today) == rules.PHASE_DRAW
               and queries.department_has_pairs(cursor, season, department_id))
     try:
-        days = rules.validate_schedule(raw, today=today, season=season, current=current, locked=locked)
+        days = rules.validate_schedule(raw, today=today, season=season, current=current, locked=locked, now=now,
+                                       can_time=access.can_manage(ctx))
     except rules.ScheduleError as exc:
         raise SantaError(exc.message, exc.code, 400) from exc
     queries.save_schedule(cursor, season, department_id, days, ctx['user_id'])
 
 
-def department_people(cursor, ctx, *, season, department_id, today=None):
+def department_people(cursor, ctx, *, season, department_id, today=None, now=None):
     """Учёт сотрудников отдела (владелец 24.11.2026: «учёт всех сотрудников по
     каждому отделу»): кто в игре отдела (в СЗоВ — руководитель, СВ, их операторы и
     стажёры, 07.12.2026) и отметки каждого. Супер-админу — любой отдел, главе — свой.
@@ -447,11 +454,12 @@ def department_people(cursor, ctx, *, season, department_id, today=None):
         },
     }
     if access.can_preset(ctx, department_id):
-        payload['presets'] = _preset_view(cursor, season, department_id, today or queries.today_almaty(), people)
+        payload['presets'] = _preset_view(cursor, season, department_id, now or today or queries.now_almaty(), people)
     if access.can_open_late_join(ctx):
         # Кнопка «Открыть» у не вступивших — когда приём писем уже закрыт: до срока
         # человек вступает сам.
-        phase = rules.phase_of(queries.get_schedule(cursor, season, department_id), today or queries.today_almaty())
+        phase = rules.phase_of(queries.get_schedule(cursor, season, department_id),
+                               now or today or queries.now_almaty())
         payload['late_join'] = {'can_open': phase in (rules.PHASE_WAITING, rules.PHASE_DRAW)}
     if access.can_edit_wish(ctx, department_id):
         # Правка пожелания — у владельца портала, Руслана и Ару (07–08.12.2026): экран рисует
@@ -535,7 +543,7 @@ def edit_wish(cursor, ctx, *, season, department_id, user_id, wish):
         queries.update_wish(cursor, season, user_id, text, ctx['user_id'])
 
 
-def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened):
+def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened, now=None):
     """Открыть сотруднику вступление после срока (opened=True) или закрыть его.
 
     Только супер-админ, только тому, кто в игре отдела (queries.roster_sql), который
@@ -561,7 +569,7 @@ def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened)
     schedule = queries.get_schedule(cursor, season, department_id)
     if rules.can_join(schedule, today):
         raise SantaError('Приём писем ещё идёт — сотрудник может вступить сам', 'SANTA_LATE_NOT_NEEDED')
-    if rules.phase_of(schedule, today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+    if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
         raise SantaError('Все коллеги уже вытянули имена — вступив, сотрудник остался бы без пары',
                          'SANTA_LATE_NO_PAIR')
     queries.save_late_join(cursor, season, user_id, department_id, ctx['user_id'])
@@ -625,7 +633,7 @@ def preset_states(members, pairs, presets):
     return states
 
 
-def _preset_view(cursor, season, department_id, today, people):
+def _preset_view(cursor, season, department_id, when, people):
     """Заданные пары в учёте главы: у дарящего — кого ему задали (preset), у
     подопечного — кто его Санта по заданию (preset_santa). Возвращает блок
     presets ответа: mode — можно ли их сейчас менять (rules.presets_window)."""
@@ -646,10 +654,10 @@ def _preset_view(cursor, season, department_id, today, people):
     for person in people:
         person['preset'] = by_giver.get(person['id'])
         person['preset_santa'] = by_receiver.get(person['id'])
-    return {'mode': rules.presets_window(schedule, today), 'count': len(presets)}
+    return {'mode': rules.presets_window(schedule, when), 'count': len(presets)}
 
 
-def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_id):
+def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_id, now=None):
     """Задать дарящему подопечного (receiver_id) или вернуть «Случайно» (None).
 
     Только глава СЗоВ, владелец портала и Руслан (access.can_preset), только после
@@ -662,7 +670,7 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
         raise SantaError('Задавать, кому кто попадётся, может только руководитель СЗоВ',
                          'SANTA_PRESET_FORBIDDEN', 403)
     _department_or_404(cursor, department_id)
-    window = rules.presets_window(queries.get_schedule(cursor, season, department_id), today)
+    window = rules.presets_window(queries.get_schedule(cursor, season, department_id), now or today)
     if window == rules.PRESETS_NOT_YET:
         raise SantaError('Сначала назначьте сроки и сумму подарка — потом можно задавать пары',
                          'SANTA_PRESET_NOT_YET')
@@ -729,20 +737,21 @@ def set_department(cursor, ctx, *, season, department_id, enabled):
 # Колокол: «пора выбрать подопечного»
 # ─────────────────────────────────────────────────────────────────────────────
 
-def bell_reminder(cursor, user_id, *, today):
+def bell_reminder(cursor, user_id, *, today, now=None):
     """Состояние для строки колокола (её собирает notifications/sources.py):
-    {'season', 'draw_from', 'gift_day', 'gift_limit'} — у вступившего в игру, когда день
-    жеребьёвки настал, а имя ещё не вытянуто; иначе None.
+    {'season', 'draw_from', 'gift_day', 'gift_time', 'gift_limit'} — у вступившего в
+    игру, когда жеребьёвка открылась, а имя ещё не вытянуто; иначе None.
 
-    Не запись в таблицу, а состояние: строка появляется в полночь дня жеребьёвки
-    (колокол просыпается к этому моменту — queries.next_draw_day_sql) и уходит,
+    Не запись в таблицу, а состояние: строка появляется в начале жеребьёвки — в
+    полночь её дня или в заданное время (колокол просыпается к этому моменту —
+    queries.next_draw_day_sql) и уходит,
     как только человек вытянул имя (запись пары будит колокол триггером схемы).
     """
     if not schema.schema_is_ready(cursor):
         return None
     season = rules.season_for(today)
     state = queries.draw_reminder_state(cursor, season, user_id)
-    if not state or state['drawn'] or today < state['draw_from']:
+    if not state or state['drawn'] or not rules.draw_open(state, now or today):
         return None
     return {'season': season, 'draw_from': state['draw_from'], 'gift_day': state['gift_day'],
-            'gift_limit': state.get('gift_limit')}
+            'gift_time': state.get('gift_time'), 'gift_limit': state.get('gift_limit')}

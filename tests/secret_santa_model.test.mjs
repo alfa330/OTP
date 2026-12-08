@@ -9,6 +9,7 @@ import { readFileSync } from 'node:fs';
 import {
     CAP_HEIGHT, GIFT_LIMIT_MAX, GIFT_LIMIT_MIN, LETTER_COLORS, RING_BRAKE_MS, RING_SPEED, RING_SPIN_UP_MS,
     SIGNATURE_HEIGHT, SIGNATURE_MAX_POINTS, SIGNATURE_MAX_STROKES, SIGNATURE_WIDTH, WISH_MAX_LENGTH, almatyMidnight,
+    almatyMoment, formatWhen,
     blobErrorText, blockedText, cleanWish, clockOffset, countdownParts, counterVisible, easeOutCubic, exportFileName,
     formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, phaseAfterRefresh,
     planStop, plural,
@@ -244,4 +245,14 @@ test('ошибка выгрузки: JSON сервера из Blob, иначе �
     assert.equal(await blobErrorText(asBlob('<html>502</html>'), 'общая'), 'общая');
     assert.equal(await blobErrorText({ response: { status: 500, data: { error: 'Текст' } } }, 'общая'), 'Текст');
     assert.match(await blobErrorText(new Error('Network Error'), 'общая'), /Нет связи с сервером/);
+});
+
+test('момент по Алматы и подпись — с точным временем (08.12.2026)', () => {
+    assert.equal(almatyMoment('2026-12-15', '15:00'), Date.parse('2026-12-15T10:00:00Z'));
+    assert.equal(almatyMoment('2026-12-15', null), almatyMidnight('2026-12-15'));    // без времени — полночь
+    assert.equal(almatyMoment('2026-12-15', '25:00'), almatyMidnight('2026-12-15'));  // мусор — как без времени
+    assert.ok(Number.isNaN(almatyMoment(null, '15:00')));
+    assert.equal(formatWhen('2026-12-25', '17:30'), '25 декабря в 17:30');
+    assert.equal(formatWhen('2026-12-25', null), '25 декабря');
+    assert.equal(formatWhen('', '17:30'), '');
 });
