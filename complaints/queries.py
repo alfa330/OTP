@@ -161,7 +161,8 @@ def department_by_id(cursor, department_id):
 # Уволенных в выборе нет: жалоба приходит на того, кто работает сейчас.
 # «Б/С» и отпуска остаются — жалоба могла прийти на смену до отпуска.
 _NOT_FIRED = "COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')"
-_EMPLOYEE_ROLES = ('operator', 'trainee', 'sv', 'trainer')
+# Стажёров нет (владелец 08.12.2026): учётки стажёров заводит «Воронка найма» на время обучения.
+_EMPLOYEE_ROLES = ('operator', 'sv', 'trainer')
 
 
 def employees(cursor, department_id):

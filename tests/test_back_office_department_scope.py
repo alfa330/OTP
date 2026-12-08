@@ -823,7 +823,8 @@ class ProfileSectionTests(unittest.TestCase):
     def test_operator_blocks_are_gated(self):
         app = _read(APP_PATH)
         self.assertIn(
-            "const profileHidesOperatorBlocks = departmentHidesOperatorFields(user);",
+            # Стажёру — тоже (08.12.2026): часов, оценок и тренингов у него нет, ручки ему закрыты.
+            "const profileHidesOperatorBlocks = departmentHidesOperatorFields(user) || isTraineeViewer;",
             app,
         )
         # Показатели оценок/часов, смена ставки и её строка — всё, что ведёт в
@@ -1149,7 +1150,7 @@ class RankAndFileGatesTests(unittest.TestCase):
         # Часы/оценки/тренинги — только тем, у кого эти плитки в профиле есть.
         self.assertIn("                    if (!profileHidesOperatorBlocks) {\n"
                       "                        fetchHoursData();", app)
-        self.assertIn("profileHidesOperatorBlocks]);", app)
+        self.assertIn("profileHidesOperatorBlocks, isTraineeViewer, traineeViews]);", app)
 
     def test_salary_calculator_is_not_offered_to_rank_and_file(self):
         # Пункт стоял под ЗАПРЕЩАЮЩИМ списком: любая роль, которую забыли

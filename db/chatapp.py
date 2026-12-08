@@ -199,7 +199,7 @@ class ChatappMixin:
                   FROM users u
                   LEFT JOIN directions d ON d.id = u.direction_id
                   JOIN departments dep ON dep.id = u.department_id
-                 WHERE u.role IN ('operator', 'trainee')
+                 WHERE u.role = 'operator'  -- стажёров нет (08.12.2026): до линии не сотрудник
                    AND u.status NOT IN ('fired', 'dismissal')
                    AND lower(dep.code) = %s
                  ORDER BY u.name

@@ -229,11 +229,14 @@ class ScheduleRowsTests(unittest.TestCase):
         return next(sql for sql, _ in cursor.sqls if 'FROM users u' in sql)
 
     def test_planner_rows_take_every_role(self):
+        """Все роли, кроме стажёра (владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть
+        операторы. Надо исправлять»): учётки стажёров заводит «Воронка найма», смен на линии у них нет."""
         cursor = RowsCursor([])
         _RowsStub(cursor).rows('2026-11-01', '2026-11-30', include_all_staff=True)
         sql = self._users_sql(cursor)
         self.assertNotIn("u.role = 'operator'", sql)
-        self.assertNotIn('WHERE', sql.split('LEFT JOIN directions d ON u.direction_id = d.id', 1)[1])
+        self.assertIn("WHERE LOWER(COALESCE(u.role, '')) <> 'trainee'",
+                      sql.split('LEFT JOIN directions d ON u.direction_id = d.id', 1)[1])
 
     def test_other_callers_still_get_only_operators(self):
         """Импорт и выгрузка Excel, симуляция, «смены коллег» ищут людей по ФИО."""
@@ -245,7 +248,7 @@ class ScheduleRowsTests(unittest.TestCase):
         cursor = RowsCursor([])
         _RowsStub(cursor).rows('2026-11-01', '2026-11-30', department_id=7, include_all_staff=True)
         sql, params = next((sql, params) for sql, params in cursor.sqls if 'FROM users u' in sql)
-        self.assertIn('WHERE u.department_id = %s', sql)
+        self.assertIn("WHERE LOWER(COALESCE(u.role, '')) <> 'trainee' AND u.department_id = %s", sql)
         self.assertEqual(params, [7])
 
     def test_row_carries_its_current_group(self):

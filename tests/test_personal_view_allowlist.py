@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from baiga import access as baiga_access  # noqa: E402
+from common import trainee_scope  # noqa: E402
 from notifications import sources  # noqa: E402
 from tests import source_cache  # noqa: E402
 
@@ -115,6 +116,8 @@ def _server_namespace(heads=(), allowlist=None):
         'BACK_OFFICE_EMPLOYEE_ROLES': frozenset(
             _module_literal('BACK_OFFICE_EMPLOYEE_ROLE_BY_DEPARTMENT_CODE').values()),
         '_headed_department_id': lambda requester_id: 2134 if requester_id in heads else None,
+        # Набор стажёра по умолчанию (08.12.2026) — модуль монолита common/trainee_scope.py.
+        'trainee_scope': trainee_scope,
     }
     for name in ('_normalize_user_role', '_personal_views_for'):
         exec(_function_source(name), namespace)
@@ -176,8 +179,9 @@ class MirrorTests(unittest.TestCase):
             restricted += answer is not None
         # Сетка не вырождена: набор и действует, и снимается. Действует он у
         # двух записей id (число и строка) на пяти рядовых ролях и на роли в
-        # другом регистре — без главенства.
-        self.assertEqual(restricted, 2 * 6)
+        # другом регистре — без главенства; и у стажёра с остальными тремя id —
+        # набор стажёра по умолчанию (08.12.2026, ТЗ IC-355).
+        self.assertEqual(restricted, 2 * 6 + 3)
         self.assertLess(restricted, len(cases) - 10)
 
     def test_empty_set_means_no_set_on_both_sides(self):

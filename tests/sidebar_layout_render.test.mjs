@@ -266,3 +266,21 @@ test('«Изменить меню» — в подвале, перед «Выхо
     assert.ok(footer > 0 && row > footer && row < logout);
     assert.match(app, /if \(sidebarCollapsed \|\| isMobileShell\) sidebarLayoutStore\.finishEditing\(\);/);
 });
+
+/* Учётка стажёра (владелец 08.12.2026, ТЗ IC-355): меню — только пункты её набора. Обёртка оставляет строки
+   с подписью из only, остальные — и без подписи — в меню не попадают; разделители без строк не остаются. */
+test('only: меню стажёра — только перечисленные подписи', () => {
+    const { items, defaultBlocks } = mod.readMenu([
+        item('Тайный Санта'),
+        item('Вики'),
+        h('li', null, h('button', null, h('svg'))),
+        h('hr'),
+        item('Мои часы'),
+        h('hr'),
+        item('Профиль'),
+    ], { transparent: [], only: new Set(['Вики', 'Профиль']) });
+    assert.deepEqual(defaultBlocks, [['Вики'], ['Профиль']]);
+    assert.deepEqual([...items.keys()], ['Вики', 'Профиль']);
+    const whole = mod.readMenu([item('Тайный Санта'), item('Вики')], { transparent: [], only: null });
+    assert.deepEqual([...whole.items.keys()], ['Тайный Санта', 'Вики'], 'без only — меню целиком');
+});

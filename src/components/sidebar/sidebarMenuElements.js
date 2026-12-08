@@ -155,8 +155,12 @@ export const itemIsActive = (element) => {
 /** Меню целиком: строки с ключами и стандартные карточки.
  *  Строка без подписи и незнакомый компонент получают ключ по месту ('#…'):
  *  они рисуются там же, где стояли, но в раскладку не сохраняются. */
+/* options.only — множество подписей, которые меню оставляет (учётка стажёра: только разделы его
+   набора, App.jsx TRAINEE_MENU_LABEL_OF_VIEW). Остальные строки, в том числе без подписи, в меню не
+   попадают; null — меню целиком. */
 export const readMenu = (children, options) => {
     const flat = flattenMenu(children, options);
+    const only = options?.only || null;
     const items = new Map();
     const defaultBlocks = [];
     let block = [];
@@ -169,6 +173,7 @@ export const readMenu = (children, options) => {
             return;
         }
         const label = entry.kind === 'item' ? itemLabelOf(entry.element) : null;
+        if (only && !(label && only.has(label))) return;
         let key = label || `#${entry.kind}:${index}`;
         for (let n = 2; items.has(key); n += 1) key = `${label || `#${entry.kind}:${index}`} #${n}`;
         items.set(key, { key, element: entry.element, fixed: !label });

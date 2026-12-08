@@ -1393,6 +1393,28 @@ def _set_request_auth_context(user_id, user=None):
         g.auth_user = user
 
 
+def _auth_user_role():
+    """Роль учётки, подтвердившей запрос (g.auth_user: строка сессии — роль четвёртой, или словарь), или None."""
+    user = getattr(g, 'auth_user', None)
+    if isinstance(user, dict):
+        return user.get('role')
+    if isinstance(user, (tuple, list)) and len(user) > 3:
+        return user[3]
+    return None
+
+
+def _trainee_scope_response():
+    """403 учётке стажёра вне её разделов (common/trainee_scope.py, ТЗ IC-355) или None."""
+    role = _auth_user_role()
+    if not trainee_scope.is_trainee(role):
+        return None
+    # Набор разделов спрашиваем только у стажёра: остальным — ни одного лишнего похода в базу.
+    refused = trainee_scope.refusal(role, request.path, views=_personal_views_for(getattr(g, 'user_id', None), role))
+    if refused:
+        return jsonify({"error": refused[1], "code": refused[0]}), 403
+    return None
+
+
 def _should_touch_user_session(session, ip_address=None, user_agent=None):
     if not session:
         return True
@@ -1479,6 +1501,10 @@ def _validate_authenticated_identity_header():
     view_as_refusal = view_as_scope.refusal(getattr(g, 'auth_scope', None), request.method, request.path)
     if view_as_refusal:
         return jsonify({"error": view_as_refusal[1], "code": view_as_refusal[0]}), 403
+    # Учётка стажёра — только свои разделы (common/trainee_scope.py).
+    trainee_refusal = _trainee_scope_response()
+    if trainee_refusal is not None:
+        return trainee_refusal
 
     original_header = _get_original_request_user_id_header()
     if not original_header:
@@ -4813,6 +4839,11 @@ def enforce_embed_session_scope():
     view_as_refusal = view_as_scope.refusal(getattr(g, 'auth_scope', None), request.method, request.path)
     if view_as_refusal:
         return jsonify({"error": view_as_refusal[1], "code": view_as_refusal[0]}), 403
+    # Учётка стажёра — только «Вики», «Тренажёр», «Списки Байги» и свой профиль (common/trainee_scope.py).
+    if request.method != 'OPTIONS':
+        trainee_refusal = _trainee_scope_response()
+        if trainee_refusal is not None:
+            return trainee_refusal
     return None
 
 
@@ -9125,6 +9156,7 @@ from wazzup.pilot import build_pilot_blueprint  # noqa: E402
 from wazzup import embed_auth as wazzup_embed_auth  # noqa: E402
 from video_tts import scope as video_tts_scope  # noqa: E402
 from view_as import scope as view_as_scope  # noqa: E402
+from common import trainee_scope  # noqa: E402
 from db.core import set_read_only_check as _set_db_read_only_check  # noqa: E402
 
 
@@ -59146,12 +59178,15 @@ def _personal_views_for(requester_id, role):
     try:
         user_id = int(requester_id)
     except (TypeError, ValueError):
-        return None
+        user_id = None
     role = _normalize_user_role(role)
     if role not in PERSONAL_VIEW_BASE_ROLES and role not in BACK_OFFICE_EMPLOYEE_ROLES:
         return None
     if _headed_department_id(requester_id) is not None:
         return None
+    if user_id is None:
+        # Без id ни личного набора, ни отдела не узнать; у стажёра набор — от роли (08.12.2026), как во фронте.
+        return tuple(trainee_scope.VIEWS) if trainee_scope.is_trainee(role) else None
     views = PERSONAL_VIEW_ALLOWLIST.get(user_id)
     if views:
         return views
@@ -59161,10 +59196,14 @@ def _personal_views_for(requester_id, role):
     try:
         _department_id, department_code = db.get_user_department(user_id)
     except Exception:
-        return None
+        return tuple(trainee_scope.VIEWS) if trainee_scope.is_trainee(role) else None
     code = str(department_code or '').strip().lower()
     views = DEPARTMENT_ONLY_VIEWS.get(code, {}).get(role)
     if not views:
+        # Стажёр без набора отдела — набор стажёра (ТЗ IC-355; common/trainee_scope.py), кроме отдела со своим
+        # решением для стажёра в карте разделов (фронт-офисы): там, как и раньше, набора нет.
+        if trainee_scope.is_trainee(role) and code not in trainee_scope.OWN_SET_DEPARTMENTS:
+            return tuple(trainee_scope.VIEWS)
         return None
     # Поимённая добавка — в хвост набора, как во фронте (departmentOnlyViewsOf).
     return tuple(views) + tuple(DEPARTMENT_PERSONAL_EXTRA_VIEWS.get(code, {}).get(user_id, ()))

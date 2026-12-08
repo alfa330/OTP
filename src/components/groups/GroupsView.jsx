@@ -166,7 +166,8 @@ const GroupsView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader }) => {
     };
 
     const operatorsList = useMemo(
-        () => (users || []).filter((u) => ['operator', 'trainee'].includes(normalizeRole(u.role)) && !isFiredStatus(u) && sameGroupDept(u)),
+        // Стажёров в группы линии не ставят (08.12.2026): до выхода на линию учётка стажёрская, группа появится потом.
+        () => (users || []).filter((u) => normalizeRole(u.role) === 'operator' && !isFiredStatus(u) && sameGroupDept(u)),
         // eslint-disable-next-line react-hooks/exhaustive-deps
         [users, membersDeptId]
     );

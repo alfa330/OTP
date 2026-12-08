@@ -249,7 +249,9 @@ class GrantBellViewsTests(unittest.TestCase):
                 department_id = users.get(int(user_id))
                 return department_id, DEPARTMENTS.get(department_id)
 
-        namespace = {"db": _ViewsDb(), "_headed_department_id": lambda requester_id: None}
+        # Набор стажёра по умолчанию (08.12.2026) — модуль монолита common/trainee_scope.py.
+        namespace = {"db": _ViewsDb(), "_headed_department_id": lambda requester_id: None,
+                     "trainee_scope": __import__("common.trainee_scope", fromlist=["trainee_scope"])}
         for name in ("BACK_OFFICE_EMPLOYEE_ROLE_BY_DEPARTMENT_CODE", "BACK_OFFICE_EMPLOYEE_ROLES",
                      "PERSONAL_VIEW_ALLOWLIST", "PERSONAL_VIEW_BASE_ROLES", "DEPARTMENT_ONLY_VIEWS",
                      "DEPARTMENT_PERSONAL_EXTRA_VIEWS", "_normalize_user_role", "_personal_views_for"):
@@ -288,7 +290,8 @@ class GrantBellViewsTests(unittest.TestCase):
             self.assertEqual(personal, list(server) if server is not None else None, label)
             granted = (int(user["id"]) == GRANTED and code_ids[user["department_code"]] == DEVELOPMENT
                        and user["role"] in ("operator", "trainee"))
-            in_it = code_ids[user["department_code"]] == IT and user["role"] in ("operator", "trainee")
+            # Стажёр IT без набора отдела — набор стажёра (08.12.2026, ТЗ IC-355): «Задач» в нём нет.
+            in_it = code_ids[user["department_code"]] == IT and user["role"] == "operator"
             self.assertEqual(granted or in_it, tasks_item, label)
             if granted:
                 # Добавка — в хвост: после входа человек по-прежнему в «Профиле».

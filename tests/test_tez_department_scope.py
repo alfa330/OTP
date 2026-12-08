@@ -104,7 +104,7 @@ class TezDepartmentFrontendScopeTests(unittest.TestCase):
         # Множество выросло вместе с бэк-офисом: тот же фильтр режет и его
         # сотрудников, см. test_back_office_department_scope.
         self.assertIn(
-            "? ['operator', 'trainee', 'sv', 'supervisor', ...BACK_OFFICE_EMPLOYEE_ROLES]",
+            "? ['operator', 'sv', 'supervisor', ...BACK_OFFICE_EMPLOYEE_ROLES]",  # стажёры — своим списком (08.12.2026)
             source,
         )
         self.assertIn("const manageOperatorRoles = new Set(manageOperatorRoleList);", source)

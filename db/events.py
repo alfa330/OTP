@@ -66,6 +66,9 @@ class EventsMixin:
                   AND EXTRACT(MONTH FROM u.birth_date) = %(month)s
                   AND EXTRACT(DAY FROM u.birth_date) = %(day)s
                   AND (u.status IS NULL OR u.status NOT IN ('fired', 'dismissal'))
+                  -- Стажёр — не сотрудник отдела (08.12.2026): его день рождения коллегам не показываем,
+                  -- сам он себя видит, как и раньше.
+                  AND (LOWER(COALESCE(u.role, '')) <> 'trainee' OR u.id = %(self_id)s)
             """ + scope, {'month': day.month, 'day': day.day,
                           'dept': department_id, 'self_id': include_user_id})
             rows = cursor.fetchall()

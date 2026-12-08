@@ -474,6 +474,29 @@ const departmentOnlyViewsOf = (user) => {
 
 // Набор «только это» пользователя — личный, а без него набор его отдела, —
 // либо null (набора нет).
+/* Стажёр (роль trainee) — набор «только это», если у его отдела нет своего набора для стажёра
+   (DEPARTMENT_ONLY_VIEWS выше: удалённый КЦ, отделы-проекты, разработка — их решения остаются). ТЗ IC-355:
+   «Стажёрам должны быть доступны только следующие разделы: Вики — только с возможностью использования
+   тренажёров; Тренажёр; Списки Байги»; «Профиль» — личный кабинет. Владелец 08.12.2026: «Стажеры попали во все
+   разделы куда только могут попасть операторы. Надо исправлять» — учётки стажёров заводит «Воронка найма» на
+   время обучения, до линии человек не сотрудник. «Тренажёр» и «Списки Байги» открывают их собственные флаги, набор
+   их только не прячет. Зеркало — VIEWS в common/trainee_scope.py (колокол и ворота ручек); тест сверяет оба места. */
+export const TRAINEE_ONLY_VIEWS = Object.freeze(['profile', 'wiki', 'voice_trainer', 'baiga']);
+
+/* Своё решение отдела для стажёра в карте разделов: список стажёра в DEPARTMENT_VIEW_ALLOWLIST не совпадает со
+   списком оператора (фронт-офисы: «Профиль» и «Мои смены»). Там набор по умолчанию не действует. Где стажёру
+   записан тот же список, что оператору (ОП, Тез, бухгалтерия, HR, ООЗ), — это и есть «стажёр как оператор», и
+   набор стажёра его заменяет. Зеркало — OWN_SET_DEPARTMENTS в common/trainee_scope.py; тест сверяет. */
+export const traineeHasOwnDepartmentSet = (user) => {
+    const code = normalizeDepartmentCodeValue(departmentCodeOf(user));
+    const byRole = code ? DEPARTMENT_VIEW_ALLOWLIST[code] : null;
+    const trainee = byRole ? byRole.trainee : null;
+    if (!Array.isArray(trainee)) return false;
+    const operator = byRole.operator;
+    return !(Array.isArray(operator) && operator.length === trainee.length
+        && operator.every((viewKey, index) => viewKey === trainee[index]));
+};
+
 export const personalViewsOf = (user) => {
     if (!personalViewsApplyTo(user)) return null;
     // Number(): id в профиле бывает строкой, а имя из прототипа («constructor»)
@@ -482,7 +505,8 @@ export const personalViewsOf = (user) => {
     // Пустой набор — не «спрятать всё», а ошибка записи: набора нет.
     if (Array.isArray(personal) && personal.length) return personal;
     const allow = departmentOnlyViewsOf(user);
-    return Array.isArray(allow) && allow.length ? allow : null;
+    if (Array.isArray(allow) && allow.length) return allow;
+    return normalizeRole(user?.role) === 'trainee' && !traineeHasOwnDepartmentSet(user) ? TRAINEE_ONLY_VIEWS : null;
 };
 
 // Не скрыт ли раздел набором «только это». Нет набора — не скрыт ничем.

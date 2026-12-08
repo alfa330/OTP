@@ -47,7 +47,8 @@ class CallsMixin:
                 FROM users u
                 JOIN departments d ON d.id = u.department_id
                 WHERE d.code = %s
-                  AND LOWER(COALESCE(u.role, '')) IN ('operator', 'trainee')
+                  -- Стажёров нет (08.12.2026): до линии человек не сотрудник.
+                  AND LOWER(COALESCE(u.role, '')) = 'operator'
                   AND LOWER(COALESCE(u.status, '')) <> 'fired'
                 ORDER BY u.name
             """, (FRONT_OFFICE_DEPARTMENT_CODE,))

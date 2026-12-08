@@ -23,6 +23,7 @@ import {
     firstAllowedView,
     personalViewsAllow,
     personalViewsOf,
+    TRAINEE_ONLY_VIEWS,
 } from '../src/utils/departmentViews.js';
 import { isDepartmentHead, normalizeRole } from '../src/utils/roles.js';
 
@@ -242,7 +243,16 @@ const settle = (user, start, access = {}) => {
         canAccessBaigaSection: Boolean(access.baiga),
         canAccessDriverMailings: Boolean(access.mailings),
         canAccessCrmSection: Boolean(access.crm),
+        canAccessVoiceTrainerSection: Boolean(access.voiceTrainer),
     };
+    /* Учётка стажёра — те же значения, что в App.jsx (08.12.2026, ТЗ IC-355); «может ли открыть» —
+       объявление из App.jsx как есть. */
+    flags.isTraineeViewer = role === 'trainee' && !head;
+    flags.traineeViews = flags.isTraineeViewer ? (personalViewsOf(user) || TRAINEE_ONLY_VIEWS) : null;
+    flags.traineeHomeView = 'profile';
+    const holder = { ...flags };
+    runEffect(`${declarationOf('traineeCanOpen')} holder.traineeCanOpen = traineeCanOpen;`, { ...flags, holder });
+    flags.traineeCanOpen = holder.traineeCanOpen;
     let view = start;
     const trail = [view];
     for (let pass = 0; pass < 12; pass += 1) {
@@ -309,9 +319,18 @@ test('стражи: у остальных перебросы прежние', ()
     }
     // В чужие «Списки Байги» его не пускает страж раздела — как и раньше.
     assert.deepEqual(settle(neighbour, 'baiga', {}).trail, ['baiga', 'hours']);
-    // Стажёр СЗоВ (карты у отдела нет, раздел ему закрыт) — тоже в «Мои часы».
+    // Стажёр СЗоВ без выдачи «Списков Байги» — сразу домой, в «Профиль», одним переходом: у стажёра свой набор
+    // (08.12.2026, ТЗ IC-355), «Мои часы» ему закрыты; оба стража ведут в «Профиль» и не спорят.
     const trainee = { id: 8, role: 'trainee', department_code: 'szov' };
-    assert.deepEqual(settle(trainee, 'baiga', {}).trail, ['baiga', 'hours']);
+    assert.deepEqual(settle(trainee, 'baiga', {}).trail, ['baiga', 'profile']);
+    assert.deepEqual(settle(trainee, 'baiga', { wiki: true }).trail, ['baiga', 'profile']);
+    assert.deepEqual(settle(trainee, 'baiga', { baiga: true }).trail, ['baiga']);
+    for (const start of ['hours', 'secret_santa', 'salary', 'events', 'voice_trainer']) {
+        assert.deepEqual(settle(trainee, start, { wiki: true }).trail, [start, 'profile'], start);
+    }
+    assert.deepEqual(settle(trainee, 'profile', { wiki: true }).trail, ['profile']);
+    assert.deepEqual(settle(trainee, 'wiki', { wiki: true }).trail, ['wiki'], 'вики открыта — стоит в ней');
+    assert.deepEqual(settle(trainee, 'wiki', {}).trail, ['wiki', 'profile'], 'вики отделу не выдана — домой');
     // Оператор ОП: раздел открыт — стоит в нём; закрыт — оба стража уводят его
     // одним проходом, и побеждает гард отдела: раздел по умолчанию у ОП — «Зарплата».
     const sales = { id: 9, role: 'operator', department_code: 'op' };
@@ -357,4 +376,37 @@ test('бар телефона: флаг «Ивентов» — тот же, чт
     assert.match(memo, /\n\s+events: eventsSectionShown,\n/);
     assert.match(deps, /\beventsSectionShown\b/, 'бар не пересчитается при смене пользователя');
     assert.ok(appSource.includes('{eventsSectionShown && renderEventsSidebarItemInner()}'));
+});
+
+/* Стажёр (роль trainee) — набор «только это» по умолчанию: ТЗ IC-355 («Вики», «Тренажёр», «Списки Байги») и
+   «Профиль». Владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть операторы. Надо
+   исправлять». Учётки стажёров заводит «Воронка найма»: отделы ОП и СЗоВ своего набора не имеют, и стажёр видел
+   всё меню оператора. Отдел со своим набором для стажёра (удалённый КЦ) — его набор, как решал владелец. */
+test('стажёр без набора отдела — только «Профиль», «Вики», «Тренажёр», «Списки Байги»', () => {
+    for (const code of ['op', 'szov', 'tez', 'hr', null]) {
+        const trainee = { id: 9100, role: 'trainee', department_code: code };
+        assert.deepEqual([...personalViewsOf(trainee)], ['profile', 'wiki', 'voice_trainer', 'baiga'], String(code));
+        for (const view of ['hours', 'work_schedules', 'shift_auction', 'evaluation', 'salary', 'surveys', 'events',
+            'tasks', 'secret_santa', 'library']) {
+            assert.equal(departmentAllowsView(trainee, view), false, `${code}: ${view}`);
+        }
+        assert.equal(departmentAllowsView(trainee, 'profile'), true, String(code));
+        assert.equal(personalViewsAllow(trainee, 'wiki'), true, `${code}: вики открывает её флаг, набор не прячет`);
+    }
+    // Оператор тех же отделов — без набора, как был.
+    assert.equal(personalViewsOf({ id: 9101, role: 'operator', department_code: 'op' }), null);
+    assert.equal(departmentAllowsView({ id: 9101, role: 'operator', department_code: 'op' }, 'hours'), true);
+});
+
+test('стажёр фронт-офиса — своё решение отдела в карте разделов («Профиль» и «Мои смены»), набора стажёра нет', () => {
+    const trainee = { id: 9103, role: 'trainee', department_code: 'front_office' };
+    assert.equal(personalViewsOf(trainee), null);
+    assert.equal(departmentAllowsView(trainee, 'work_schedules'), true);
+    assert.equal(departmentAllowsView(trainee, 'surveys'), false);
+});
+
+test('стажёр отдела со своим набором — набор отдела (удалённый КЦ: «Профиль» и «Мои смены»)', () => {
+    const trainee = { id: 9102, role: 'trainee', department_code: 'remote_cc' };
+    assert.deepEqual([...personalViewsOf(trainee)], ['profile', 'work_schedules']);
+    assert.equal(departmentAllowsView(trainee, 'work_schedules'), true);
 });

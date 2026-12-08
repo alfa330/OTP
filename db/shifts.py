@@ -1238,9 +1238,12 @@ class ShiftsMixin:
                     ORDER BY u.name
                 """, operator_params)
             else:
-                # Без флага — только линия: операторы. С флагом — все роли, и
-                # условие по роли не ставится вовсе (см. include_all_staff выше).
-                operator_filters = [] if include_all_staff else ["u.role = 'operator'"]
+                # Без флага — только линия: операторы. С флагом — все роли (см. include_all_staff выше),
+                # кроме стажёров (владелец 08.12.2026: «Стажеры попали во все разделы куда только могут
+                # попасть операторы. Надо исправлять»): учётки стажёров заводит «Воронка найма» на время
+                # обучения, смен на линии у них нет, и в сетке отдела они стояли пустой группой «Стажёры».
+                operator_filters = (["LOWER(COALESCE(u.role, '')) <> 'trainee'"] if include_all_staff
+                                    else ["u.role = 'operator'"])
                 operator_params = []
                 if department_filter_id is not None:
                     operator_filters.append("u.department_id = %s")

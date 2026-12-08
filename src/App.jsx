@@ -159,6 +159,7 @@ import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, 
 import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed } from './utils/departmentViews';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
+import { personalViewsOf, TRAINEE_ONLY_VIEWS, traineeHasOwnDepartmentSet } from './utils/departmentViews';
 // Разделы «Маркетинга» по должностям (таблица владельца 08.12.2026): список считает сервер.
 import { marketingGrantAllows } from './utils/marketingAccess';
 import SupervisorDayMarksModal from './components/hours/SupervisorDayMarksModal';
@@ -967,6 +968,21 @@ const OP_DEFAULT_SALARY_CALCULATOR_MODEL = 'op_osnova';
 // (тренер просил сам). Список лишь не выкидывает тренера из раздела: пункт
 // меню и сам экран по-прежнему решают предикаты разделов (canAccess…Section,
 // canAccessVoiceTrainerSection), а обязательную границу — бэкенд.
+/* Пункты меню, которые видит учётка стажёра: подписи разделов его набора «только это»
+   (personalViewsOf: набор по умолчанию TRAINEE_ONLY_VIEWS или набор его отдела). Обёртка меню
+   (SidebarMenuArranger) узнаёт строку по подписи и оставляет только эти — так прячутся и разделы
+   со своими флагами («Тайный Санта», «Учёт воды», «Обращения»…), которые набор не спрашивают.
+   Владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть операторы. Надо
+   исправлять»; ТЗ IC-355 — «Вики», «Тренажёр», «Списки Байги». */
+const TRAINEE_MENU_LABEL_OF_VIEW = Object.freeze({
+    profile: 'Профиль',
+    wiki: 'Вики',
+    voice_trainer: 'Тренажёр',
+    baiga: 'Списки Байги',
+    work_schedules: 'Мои смены',
+    hours: 'Мои часы',
+});
+
 const TRAINER_ALLOWED_VIEWS = Object.freeze([
     'surveys',
     'manage_operators',
@@ -45982,6 +45998,16 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const isAdminLikeRole = isAdminLikeRoleFn(currentUserRole) && !isScopedDepartmentHead;
             const isDepartmentManager = isSupervisorRole(currentUserRole) || isScopedDepartmentHead;
             const isPlainTrainer = currentUserRole === 'trainer' && !isDepartmentHeadUser;
+            /* Учётка стажёра (её заводит «Воронка найма» на время обучения): только разделы её набора —
+               по умолчанию «Профиль», «Вики», «Тренажёр», «Списки Байги» (ТЗ IC-355). Меню, переходы и
+               профиль ниже; ручки стережёт сервер (common/trainee_scope.py). */
+            // Отдел со своим решением для стажёра в карте разделов (фронт-офисы) — живёт по нему, как раньше.
+            const isTraineeViewer = currentUserRole === 'trainee' && !isDepartmentHeadUser && !traineeHasOwnDepartmentSet(user);
+            const traineeViews = isTraineeViewer ? (personalViewsOf(user) || TRAINEE_ONLY_VIEWS) : null;
+            // Набор — константа модуля, поэтому и множество подписей одно на сессию: меню не пересобирается.
+            const traineeMenuLabels = useMemo(() => (traineeViews
+                ? new Set(traineeViews.map((viewKey) => TRAINEE_MENU_LABEL_OF_VIEW[viewKey]).filter(Boolean))
+                : null), [traineeViews]);
             // «Тренажёр» (голосовой разговор с ИИ-водителем): супер-админ и тренер —
             // тренеру открыт 25.09.2026 по задаче #362. Правило буквально совпадает с
             // серверным (voice_trainer/routes.py, гейт trainer_route): там оно и
@@ -46015,9 +46041,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 : {};
             /* Кто из ответа /api/admin/users попадает в списки «Учета сотрудников» —
                одно правило на fetchUsers и на страницы с сервера (useEmployeesPage).
-               Пояснение, почему набор именно такой, — у fetchUsers. */
+               Пояснение, почему набор именно такой, — у fetchUsers. Стажёров (trainee) в
+               общих списках нет ни у кого (владелец 08.12.2026: «Стажеры попали во все разделы
+               куда только могут попасть операторы. Надо исправлять»): у кадровика, супер-админа
+               и тренера они в своём списке «Стажёры», у глав и СВ — до выхода на линию нигде. */
             const manageOperatorRoleList = (isDepartmentManager || isEmployeeAccountingManager)
-                ? ['operator', 'trainee', 'sv', 'supervisor', ...BACK_OFFICE_EMPLOYEE_ROLES]
+                ? ['operator', 'sv', 'supervisor', ...BACK_OFFICE_EMPLOYEE_ROLES]
                 : ['operator', ...BACK_OFFICE_EMPLOYEE_ROLES];
             /* Фильтр по отделу кадровику обязателен: без него над списком всей
                компании нет ни одного способа сузить выборку, а колонки «Все
@@ -46252,7 +46281,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // ни супервайзера, ни ставки у него нет — показывать пустые плитки и
             // кнопки в разделы, которых ему не выдали, незачем. Остаётся кадровое:
             // должность, отдел, дата найма, стаж.
-            const profileHidesOperatorBlocks = departmentHidesOperatorFields(user);
+            // Стажёру — тоже: часов, оценок и тренингов у него нет, а ручки ему закрыты.
+            const profileHidesOperatorBlocks = departmentHidesOperatorFields(user) || isTraineeViewer;
+            /* Дом стажёра — «Профиль»: первый раздел его набора, туда же ведёт и гард карты отделов (Этап 10), и
+               два стража не спорят; в личном кабинете будет и QR тренеру (вторая часть ТЗ IC-355). */
+            const traineeHomeView = 'profile';
+            /* Может ли стажёр открыть раздел: раздел в его наборе и открыт самим разделом — «Вики» флагом отдела,
+               «Тренажёр» и «Списки Байги» — своими правилами (выдача). Иначе стражи ведут его домой одним переходом:
+               чужой страж увёл бы рядового в «Мои часы», а оттуда страж стажёра — ещё раз. */
+            const traineeCanOpen = (viewKey) => Boolean(traineeViews && traineeViews.includes(viewKey) && (
+                viewKey === 'wiki' ? wikiSectionEnabled
+                    : viewKey === 'voice_trainer' ? canAccessVoiceTrainerSection
+                        : viewKey === 'baiga' ? canAccessBaigaSection
+                            : true
+            ));
             // Просмотр переписки оценённого чата Chat2Desk из «Мои оценки»
             // (оценки чатов ЧМ живут в журнале оценок: calls.c2d_snapshot_id).
             const [myEvalChatView, setMyEvalChatView] = useState(null); // {snapshotId, quotes, title}
@@ -50141,6 +50183,14 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
 
                 const requestedViewFromUrl = requestedViewFromLocation;
+                if (isTraineeViewer) {
+                    if (requestedViewFromUrl && traineeCanOpen(requestedViewFromUrl)) {
+                        redirectToView(requestedViewFromUrl);
+                        return;
+                    }
+                    redirectToView(traineeHomeView);
+                    return;
+                }
                 if (isPlainTrainer) {
                     // Ссылка на свою жалобу — в «Обращения», где тренер с ней работает.
                     if (requestedViewFromUrl === 'complaints' && canAccessCrmSection) {
@@ -50287,6 +50337,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // null, and the subsequent URL sync effect rewrites the
                 // pathname, erasing the original LMS sub-path on reload.
                 if (isAuthInitializing || !user) return;
+                if (isTraineeViewer && !traineeCanOpen(view)) {
+                    redirectToView(traineeHomeView);
+                    return;
+                }
                 if (isPlainTrainer && !TRAINER_ALLOWED_VIEWS.includes(view)) {
                     redirectToView('surveys');
                 }
@@ -52166,9 +52220,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             // быть и здесь — иначе список сотрудников у главы
                             // Бухгалтерии/HR пуст, хотя люди в базе есть.
                             // Кадровик идёт по широкому набору вместе с
-                            // управленцами: у него на экране вся компания, и
-                            // узкий набор молча съел бы стажёров — их в фирме
-                            // больше, чем кадровиков.
+                            // управленцами: у него на экране вся компания. Стажёров
+                            // в наборе нет (08.12.2026): они в своём списке «Стажёры»
+                            // (traineeUsers ниже берёт их из полного ответа).
                             const manageOperatorRoles = new Set(manageOperatorRoleList);
                             setAdminUsers(nextUsers);
                             setUsers(nextUsers.filter((u) => manageOperatorRoles.has(normalizeRole(u?.role))));
@@ -53432,7 +53486,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                ошибку показывать некому: не ответил сервер — просто не будет
                поздравления, и портал об этом молчит. */
             useEffect(() => {
-                if (!user?.id) return;
+                if (!user?.id || isTraineeViewer) return;
                 let cancelled = false;
                 const requestKey = `birthdaysToday:${user.id}`;
                 runSingleFlight(requestKey, async () => {
@@ -56760,6 +56814,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     return;
                 }
 
+                // Стажёру — только разделы его набора: раздел вне набора гард сейчас уведёт, спрашивать за него нечего.
+                if (isTraineeViewer && !traineeViews.includes(view)) return;
+
                 if (view === 'hours') {
                     fetchHoursData();
                     fetchTrainings();
@@ -56794,7 +56851,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         || view === 'baiga' || view === 'driver_mailings') {
                     fetchSensitiveAccessStatus();
                 }
-            }, [user?.id, currentUserRole, isScopedDepartmentHead, selectedMonth, view, isOpSalaryDept, isTezSalaryDept, profileHidesOperatorBlocks]);
+            }, [user?.id, currentUserRole, isScopedDepartmentHead, selectedMonth, view, isOpSalaryDept, isTezSalaryDept, profileHidesOperatorBlocks, isTraineeViewer, traineeViews]);
 
             /* «Профиль» главе «Маркетинга» (таблица владельца 08.12.2026): эффект выше грузит
                данные только рядовым, у руководителя в остальном своя ветка разделов — здесь
@@ -57567,11 +57624,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             вспомнить. Окно молча перестало бы всплывать у
                             открытой вкладки. Заодно снимается перерисовка всего
                             портала на каждое чужое уведомление. */}
-                        <NewsOfDayModal
+                        {!isTraineeViewer && <NewsOfDayModal
                             apiBaseUrl={API_BASE_URL}
                             user={user}
                             getHeaders={stableNotificationsHeaders}
-                        />
+                        />}
                         {/* Гамбургера здесь больше нет: на телефоне навигация
                             переехала в нижний бар (MobileTabBar), меню открывает
                             кнопка с аватаром, а колокол виден всегда — он висит
@@ -57923,6 +57980,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         отступов — дифф на всё меню и конфликт со второй
                                         машиной. */}
                                     <SidebarMenuArranger
+                                        only={traineeMenuLabels}
                                         listRef={sidebarMenuScrollRef}
                                         onArranged={paintSidebarMenu}
                                         transparent={SIDEBAR_TRANSPARENT_WRAPPERS}
@@ -63728,7 +63786,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         />
                                       ) : null}
                                       // Имущество, числящееся за сотрудником (ТЗ #381, п. 12).
-                                      myAssets={(
+                                      myAssets={isTraineeViewer ? null : (
                                         <MyAssetsCard
                                           apiBaseUrl={API_BASE_URL}
                                           userId={user?.id}
@@ -63740,7 +63798,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 })()}
                                 {/* То же имущество в прежнем виде «Профиля» (остальные отделы):
                                     блок стоит под карточкой профиля. */}
-                                {view === 'profile' && !usesRedesignedProfile(user) && (
+                                {view === 'profile' && !usesRedesignedProfile(user) && !isTraineeViewer && (
                                     <MyAssetsCard
                                         legacy
                                         apiBaseUrl={API_BASE_URL}

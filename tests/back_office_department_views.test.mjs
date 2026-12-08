@@ -74,7 +74,9 @@ for (const code of BACK_OFFICE_CODES) {
             assert.equal(departmentAllowsView(user, 'profile'), true);
             // «Задачи» есть у ВСЕХ ролей отдела, а не только у главы и СВ.
             // Охват рядового считает бэкенд — здесь только видимость пункта.
-            assert.equal(departmentAllowsView(user, 'tasks'), true, `${role}/tasks`);
+            // Кроме стажёра (08.12.2026, ТЗ IC-355): у него свой набор — «Профиль», «Вики»,
+            // «Тренажёр», «Списки Байги», «Задач» в нём нет.
+            assert.equal(departmentAllowsView(user, 'tasks'), role !== 'trainee', `${role}/tasks`);
             // Раздел по умолчанию обязан остаться профилем: firstAllowedView
             // берёт первый элемент набора, и порядок в нём — не косметика.
             assert.equal(firstAllowedView(user, []), 'profile');
@@ -262,9 +264,11 @@ test('маркетинг: «Вики», «Ивенты» и «Лиды OLX» в�
 test('маркетинг: ограничение легло ТОЛЬКО на свою должность', () => {
     // Решение владельца: людей, заведённых в отделе до появления должности,
     // ограничение не касается, и глава отдела остаётся без ограничений.
-    for (const role of ['operator', 'trainee', 'sv']) {
+    for (const role of ['operator', 'sv']) {
         assert.equal(departmentRestrictsViews(employee(MARKETING_CODE, role)), false, role);
     }
+    // Стажёр — своим набором (08.12.2026, ТЗ IC-355), как в любом отделе без набора для стажёра.
+    assert.equal(departmentRestrictsViews(employee(MARKETING_CODE, 'trainee')), true, 'trainee');
     assert.equal(departmentRestrictsViews(head(MARKETING_CODE)), false, 'глава');
 });
 

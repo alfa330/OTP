@@ -19,7 +19,7 @@ class RegContestMixin:
                 FROM users u
                 LEFT JOIN directions d ON d.id = u.direction_id
                 LEFT JOIN departments dep ON dep.id = d.department_id
-                WHERE u.role IN ('operator', 'trainee', 'sv')
+                WHERE u.role IN ('operator', 'sv')  -- стажёров нет (08.12.2026)
             """)
             keys = ("id", "name", "email", "status", "role",
                     "direction_name", "department_name")

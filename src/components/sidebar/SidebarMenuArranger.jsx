@@ -623,6 +623,8 @@ function SidebarPalette({ mode, keys, iconFor, handlers, paletteRef, onReset, ca
 
 export default function SidebarMenuArranger({
     children,
+    // Только эти подписи (Set) или null — меню целиком (readMenu, учётка стажёра).
+    only = null,
     listRef,
     onArranged,
     transparent,
@@ -632,7 +634,7 @@ export default function SidebarMenuArranger({
 }) {
     store.ensureUser(userId);
     const state = useSidebarLayout();
-    const menu = useMemo(() => readMenu(children, { transparent }), [children, transparent]);
+    const menu = useMemo(() => readMenu(children, { transparent, only }), [children, transparent, only]);
     const present = useMemo(() => new Set(menu.items.keys()), [menu]);
     store.setContext({ defaultBlocks: menu.defaultBlocks, present });
 

@@ -1101,6 +1101,8 @@ def _views_namespace(departments, heads=(), personal=None):
         'BACK_OFFICE_EMPLOYEE_ROLES': frozenset(
             _module_literal('BACK_OFFICE_EMPLOYEE_ROLE_BY_DEPARTMENT_CODE').values()),
         '_headed_department_id': lambda requester_id: 1954 if requester_id in heads else None,
+        # Набор стажёра по умолчанию (08.12.2026) — модуль монолита common/trainee_scope.py.
+        'trainee_scope': __import__('common.trainee_scope', fromlist=['trainee_scope']),
     }
     exec(_real('_normalize_user_role', '_personal_views_for'), namespace)
     return namespace, calls
