@@ -2920,6 +2920,10 @@ def build_tasks_blueprint(
                     return jsonify({"error": "Invalid task status transition"}), 400
                 if code == 'CHECKLIST_INCOMPLETE':
                     return jsonify({"error": "Сначала завершите обязательные пункты чек-листа"}), 400
+                if code == 'FLOW_STEP_INCOMPLETE':
+                    # Задача этапа «Процесса»: галочки и поля (логин, пароль) — в карточке задачи.
+                    return jsonify({"error": "Сначала заполните пункты процесса в карточке задачи",
+                                    "code": code}), 400
                 if code == 'INVALID_SPENT_MINUTES':
                     return jsonify({"error": "Invalid spent_minutes"}), 400
                 return jsonify({"error": code}), 400

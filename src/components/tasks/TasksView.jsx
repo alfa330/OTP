@@ -135,6 +135,9 @@ import TaskWatchersSheet from './TaskWatchersSheet';
 import HelpdeskTicketForm from './HelpdeskTicketForm';
 import HelpdeskSettingsPanel from './HelpdeskSettingsPanel';
 import HelpdeskSlaBlock from './HelpdeskSlaBlock';
+import TaskFlowsWorkspace, { useTaskFlowsOverview } from './TaskFlowsWorkspace';
+import TaskFlowStepBlock from './TaskFlowStepBlock';
+import { readFlowRunLink, stripFlowRunLink } from './taskFlows';
 import {
   assigneeBaseForBoardChange,
   emptyHelpdeskTicket,
@@ -3516,6 +3519,11 @@ styleTag.textContent = `
     border-radius: 11px;
     background: var(--ios-fill);
   }
+  /* Пятый сегмент — «Процессы» (08.12.2026): у кого они есть, сегменты те же, пять в ряд. */
+  body:not(.mobile-shell) .tv-root .tv-workspace-tabs.has-flows {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: min(100%, 850px);
+  }
   body:not(.mobile-shell) .tv-root .tv-workspace-tab {
     justify-content: center;
     min-height: 34px;
@@ -4584,6 +4592,9 @@ const WORKSPACE_TABS = [
   { id: 'backlog',  label: 'Бэклог' },
   { id: 'board',    label: 'Доска' },
   { id: 'timeline', label: 'Таймлайн' },
+  // «Процессы» (владелец 08.12.2026: «flow задачи») — видна, только когда сервер их знает
+  // и человеку есть что в них делать (useTaskFlowsOverview).
+  { id: 'flows',    label: 'Процессы' },
 ];
 
 /**
@@ -7880,7 +7891,7 @@ const TaskDrawer = React.memo(({
   onEditTask, onDeleteTask, onTogglePinTask, onCopyTaskLink, onMoveToBacklog, onToggleChecklistItem, onSaveChecklistNote,
   isPinned, currentUserId, currentUserRole, onSubmitReport, onPatchReport, onRemoveReport,
   onSubmitTaskMessage, onWithdrawInfoRequest, isMobileShell = false, loadTaskPhotos, onOpenProduction = null,
-  onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [], onSlaAction = null,
+  onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [], onSlaAction = null, flowBlock = null,
 }) => {
   const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray' };
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
@@ -8138,6 +8149,10 @@ const TaskDrawer = React.memo(({
               onAction={onSlaAction}
             />
           )}
+
+          {/* Задача этапа «Процесса»: для кого она, на каком этапе и её пункты (логин,
+              пароль, галочки) — выше отчётов: пока пункты не выполнены, задачу не сдать. */}
+          {task?.flow && flowBlock && <TaskFlowStepBlock task={task} {...flowBlock} />}
 
           {/* Participants */}
           <div className="tv-participants">
@@ -10434,6 +10449,52 @@ const TasksView = ({
     notify,
   });
 
+  /* «Процессы» (владелец 08.12.2026: «flow задачи»): вкладка — только когда сервер их
+     знает и человеку есть что в них делать: собирать, запускать или смотреть запуски
+     своего отдела. Ссылка из Telegram (?flow_run=15) открывает ход запуска. */
+  const taskFlows = useTaskFlowsOverview({ apiBaseUrl, buildHeaders, userId: user?.id });
+  const [flowRunFocus, setFlowRunFocus] = useState(() => readFlowRunLink());
+  useEffect(() => {
+    if (!flowRunFocus) return;
+    if (taskFlows.available === true) {
+      selectWorkspaceTab('flows');
+      stripFlowRunLink();
+    } else if (taskFlows.available === false) {
+      setFlowRunFocus(null);
+      stripFlowRunLink();
+    }
+  }, [flowRunFocus, taskFlows.available, selectWorkspaceTab]);
+  useEffect(() => {
+    // Запомненная вкладка «Процессы», а сервер их не знает (или делать в них нечего) — «Обзор».
+    if (workspaceTab === 'flows' && taskFlows.available === false) selectWorkspaceTab('overview');
+  }, [workspaceTab, taskFlows.available, selectWorkspaceTab]);
+  const clearFlowRunFocus = useCallback(() => setFlowRunFocus(null), []);
+  /* Задача из хода запуска — по номеру: её может не быть в загруженных страницах. */
+  const openTaskById = useCallback(async (taskId) => {
+    try {
+      const res = await axios.get(`${apiBaseUrl}/api/tasks`, {
+        headers: buildHeaders(),
+        params: { task_id: taskId, summary: 0, limit: 1 },
+      });
+      const task = Array.isArray(res?.data?.tasks) ? res.data.tasks[0] : null;
+      if (task) setDrawerTask(task);
+      else notify('Эта задача вам не видна', 'error');
+    } catch (error) {
+      notify(error?.response?.data?.error || 'Не удалось открыть задачу', 'error');
+    }
+  }, [apiBaseUrl, buildHeaders, notify]);
+  const taskFlowBlock = useMemo(() => ({
+    apiBaseUrl,
+    buildHeaders,
+    notify,
+    // Ход запуска — во вкладке «Процессы»: карточка закрывается, запуск открывается.
+    onOpenRun: (runId) => {
+      setDrawerTask(null);
+      selectWorkspaceTab('flows');
+      setFlowRunFocus(runId);
+    },
+  }), [apiBaseUrl, buildHeaders, notify, selectWorkspaceTab]);
+
   /* Сотрудники для переключателя досок: сервер отдаёт только тех, у кого есть
      задачи, без уволенных и с отделом для группировки. */
   const fetchBoardPeople = useCallback(async () => {
@@ -10626,8 +10687,8 @@ const TasksView = ({
           tab: workspaceTab,
           project: projectToLink(projectFilter, projects),
           section: sectionToLink(effectiveSectionFilter),
-          // На «Обзоре» выбора доски нет — и метки нет.
-          board: workspaceTab === 'overview' ? '' : boardScopeToLink(boardScope),
+          // На «Обзоре» и в «Процессах» выбора доски нет — и метки нет.
+          board: workspaceTab === 'overview' || workspaceTab === 'flows' ? '' : boardScopeToLink(boardScope),
         });
       }
       const next = `${url.pathname}${url.search}${url.hash}`;
@@ -12051,14 +12112,15 @@ const TasksView = ({
 
 
   return (
-    <div className={`tv-root ${workspaceTab === 'overview' ? '' : 'is-board-mode'}`}>
+    <div className={`tv-root ${workspaceTab === 'overview' || workspaceTab === 'flows' ? '' : 'is-board-mode'}`}>
       {/* Top bar */}
       <div className="tv-topbar">
         <div className="tv-topbar-lead">
           <h1 className="tv-topbar-title">Задачи</h1>
           {/* Доска проекта (задача #401). «Мои задачи» переключатель не сужает:
               там задачи и так всегда ваши. */}
-          {showProjectSwitcher && (
+          {/* В «Процессах» доска не выбирается — переключателей доски там нет. */}
+          {showProjectSwitcher && workspaceTab !== 'flows' && (
             <CustomSelect
               className="tv-project-select"
               variant="ios"
@@ -12073,7 +12135,7 @@ const TasksView = ({
             />
           )}
           {/* «Личные доски» людей проекта (IC-8): у руководителей по иерархии и суперадмина. */}
-          {showPersonalViewSwitch && (
+          {showPersonalViewSwitch && workspaceTab !== 'flows' && (
             <div className="tv-board-view">
               <div className="tv-board-view-seg" role="group" aria-label="Задачи проекта или личные доски его людей">
                 <button
@@ -12100,7 +12162,7 @@ const TasksView = ({
             </div>
           )}
           {/* Разделы открытой доски — только у досок, где они заведены. */}
-          {showSectionSwitcher && (
+          {showSectionSwitcher && workspaceTab !== 'flows' && (
             <CustomSelect
               className="tv-section-select"
               variant="ios"
@@ -12235,8 +12297,8 @@ const TasksView = ({
       </FullscreenSheet>
 
       {/* Обзор / Бэклог / Доска / Таймлайн */}
-      <div className="tv-workspace-tabs">
-        {WORKSPACE_TABS.map((tab) => (
+      <div className={`tv-workspace-tabs${taskFlows.available ? ' has-flows' : ''}`}>
+        {WORKSPACE_TABS.filter((tab) => tab.id !== 'flows' || taskFlows.available).map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -12251,7 +12313,21 @@ const TasksView = ({
         ))}
       </div>
 
-      {workspaceTab !== 'overview' && !isProjectResolved && (
+      {workspaceTab === 'flows' && taskFlows.available && (
+        <div className="tv-section">
+          <TaskFlowsWorkspace
+            flows={taskFlows}
+            apiBaseUrl={apiBaseUrl}
+            buildHeaders={buildHeaders}
+            notify={notify}
+            onOpenTask={openTaskById}
+            focusRunId={flowRunFocus}
+            onFocusHandled={clearFlowRunFocus}
+          />
+        </div>
+      )}
+
+      {workspaceTab !== 'overview' && workspaceTab !== 'flows' && !isProjectResolved && (
         <div className="tv-section">
           {/* Доску не монтируем, пока не знаем проект: иначе она успела бы
               сходить за всеми задачами и тут же перезагрузиться на свою доску. */}
@@ -12263,7 +12339,7 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab !== 'overview' && isProjectResolved && (
+      {workspaceTab !== 'overview' && workspaceTab !== 'flows' && isProjectResolved && (
         <div className="tv-section">
           <TaskBoardWorkspace
             mode={workspaceTab}
@@ -12574,6 +12650,7 @@ const TasksView = ({
           onSlaAction={updateTaskSla}
           onPatchReport={patchTaskReport}
           onRemoveReport={removeTaskReport}
+          flowBlock={taskFlowBlock}
           onTogglePinTask={(task) => {
             if (Number(task?.id || 0) === Number(pinnedTaskId)) {
               onUnpinTask?.();

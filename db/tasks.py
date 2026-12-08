@@ -3412,6 +3412,9 @@ class TasksMixin:
             deleted_row = cursor.fetchone()
             if not deleted_row:
                 raise ValueError("TASK_NOT_FOUND")
+            # Удалённая задача этапа «Процесса» этап не держит — запуск идёт дальше.
+            from task_flows import service as task_flows_service
+            task_flows_service.on_task_status_tx(self, cursor, task_id)
 
         attachments = [
             {
@@ -4411,8 +4414,14 @@ class TasksMixin:
             message_rows = []
             assignee_rows = []
             watcher_rows = []
+            flow_info = {}
             if task_rows:
                 task_ids = [row[0] for row in task_rows]
+
+                # «Процессы» (владелец 08.12.2026): у задачи этапа — процесс, запуск и номер
+                # этапа; карточка по ним открывает блок «Процесс». Один пакетный запрос.
+                from task_flows import service as task_flows_service
+                flow_info = task_flows_service.tasks_flow_info(cursor, task_ids)
 
                 # Наблюдатели (задача #401) — тем же пакетным запросом на страницу.
                 # С 01.12.2026 наблюдение от состава доски не зависит: задачу видят
@@ -4697,7 +4706,9 @@ class TasksMixin:
                 "project_number": row[45] if row[44] else None,
                 "key": task_projects.format_task_key(row[46], row[45]) if row[44] else None,
                 "section": {"id": row[48], "name": row[49]} if row[48] else None,
-                "watchers": watcher_map.get(task_id, [])
+                "watchers": watcher_map.get(task_id, []),
+                # Задача этапа «Процесса»: {run_id, step_id, name, title, stage, stages}; иначе None.
+                "flow": flow_info.get(task_id)
             })
 
         payload = {
@@ -4970,6 +4981,10 @@ class TasksMixin:
                 checklist_row = cursor.fetchone()
                 if int((checklist_row or [0])[0] or 0) > 0:
                     raise ValueError("CHECKLIST_INCOMPLETE")
+                # Задача этапа «Процесса» (владелец 08.12.2026): обязательные пункты — галочки
+                # и поля вроде логина и пароля — выполнены, иначе сдавать рано.
+                from task_flows import service as task_flows_service
+                task_flows_service.check_completion_tx(cursor, task_id)
                 target_status = 'completed'
                 history_status = 'completed'
             elif action_norm == 'accepted':
@@ -5042,6 +5057,11 @@ class TasksMixin:
             # «Решить полностью» заново. У задач без строки SLA — пустой запрос.
             from it_tickets import sla as it_sla_rules
             it_sla_rules.on_status_tx(cursor, task_id, target_status, action_norm, requester_id)
+
+            # «Процессы»: задача этапа сдана, принята или вернулась — запуск сдвигается в этой
+            # же транзакции (свой SAVEPOINT — сбой процессов смену статуса не отменяет).
+            from task_flows import service as task_flows_service
+            task_flows_service.on_task_status_tx(self, cursor, task_id)
 
             # Сдача задачи = итоговый отчёт о проделанной работе в журнале.
             completion_report_id = None
@@ -5272,6 +5292,9 @@ class TasksMixin:
                 # SLA заявки в IT идёт за статусом и при переносе суперадмином.
                 from it_tickets import sla as it_sla_rules
                 it_sla_rules.on_status_tx(cursor, task_id, target_status, 'moved', requester_id)
+                # «Процессы»: перенос в «На проверке» или «Готово» закрывает часть отдела.
+                from task_flows import service as task_flows_service
+                task_flows_service.on_task_status_tx(self, cursor, task_id)
 
             # О своём же шаге автор переноса уведомлений не получает: суперадмин-
             # исполнитель, закрывший сданную задачу уволенного постановщика (задача

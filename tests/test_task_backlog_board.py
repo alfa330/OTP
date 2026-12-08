@@ -324,7 +324,8 @@ class TasksViewIntegrationTests(unittest.TestCase):
         start = self.src.index("const WORKSPACE_TABS = [")
         block = self.src[start:self.src.index("];", start)]
         ids = re.findall(r"id: '([a-z]+)'", block)
-        self.assertEqual(ids, ["overview", "backlog", "board", "timeline"])
+        # «Процессы» (08.12.2026) — пятой: видна, только когда сервер их знает и человеку есть что в них делать.
+        self.assertEqual(ids, ["overview", "backlog", "board", "timeline", "flows"])
 
     def test_workspace_is_mounted_with_handlers(self):
         self.assertIn("import TaskBoardWorkspace from './TaskBoardWorkspace';", self.src)
@@ -1926,7 +1927,8 @@ class ProjectSwitcherTests(unittest.TestCase):
         self.assertIn('searchPlaceholder="Найти проект…"', block)
         self.assertIn("onChange={changeProjectFilter}", block)
         # Без единой доски переключатель не рисуем: кнопка с одним «Все проекты» — шум.
-        self.assertIn("{showProjectSwitcher && (", self.view_src)
+        # Во вкладке «Процессы» (08.12.2026) доска не выбирается — переключателя там нет.
+        self.assertIn("{showProjectSwitcher && workspaceTab !== 'flows' && (", self.view_src)
 
     def test_project_reaches_every_task_query_of_the_section(self):
         # Список «Все задачи».
@@ -1953,7 +1955,8 @@ class ProjectSwitcherTests(unittest.TestCase):
         # Иначе первый экран показал бы все проекты и тут же перерисовался на свой.
         self.assertIn("const isProjectResolved = projectFilter !== null;", self.view_src)
         self.assertIn("if (!user || !canAccessTasks || !isProjectResolved) return;", self.view_src)
-        self.assertIn("{workspaceTab !== 'overview' && isProjectResolved && (", self.view_src)
+        # Доска не монтируется и во вкладке «Процессы» (08.12.2026): там своя вкладка, не доска.
+        self.assertIn("{workspaceTab !== 'overview' && workspaceTab !== 'flows' && isProjectResolved && (", self.view_src)
 
     def test_stale_or_unknown_project_falls_back_instead_of_showing_nothing(self):
         start = self.projects_src.index("export const resolveInitialProject =")

@@ -171,6 +171,16 @@ body.mobile-shell .main-content .tv-root .tv-workspace-tabs {
     border-radius: 9px;
 }
 
+/* «Процессы» (08.12.2026) — пятый сегмент: пять в ряд, подписи чуть мельче. */
+body.mobile-shell .main-content .tv-root .tv-workspace-tabs.has-flows {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+body.mobile-shell .tv-root .tv-workspace-tabs.has-flows .tv-workspace-tab {
+    font-size: 12px;
+    padding: 0 2px;
+}
+
 body.mobile-shell .tv-root .tv-workspace-tab,
 body.mobile-shell .tv-root .tv-tab-btn {
     justify-content: center;

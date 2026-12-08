@@ -20523,6 +20523,13 @@ app.register_blueprint(build_tasks_blueprint(
         get_gcs_client=get_gcs_client,
         require_api_key=require_api_key,
 ))
+# «Процессы» раздела «Задачи» (владелец 08.12.2026: «flow задачи») — задачи по отделам
+# этапами: task_flows/. Тот же гард, что у задач; фоновая часть — задание task_flows ниже.
+from task_flows.routes import build_task_flows_blueprint  # noqa: E402
+app.register_blueprint(build_task_flows_blueprint(
+        require_api_key=require_api_key,
+        _task_route_guard=_task_route_guard,
+))
 # Лист на колонку доски, в том же порядке, что колонки в разделе
 # (src/components/tasks/boardColumns.js). Пустой лист не выводится — так и
 # временная колонка «Возвращено на доработку» появляется, только когда есть возвраты.
@@ -61450,6 +61457,48 @@ async def run_it_ticket_notices_async():
         logging.exception("IT-заявки: задание уведомлений упало")
 
 
+# «Процессы» (task_flows): задачи «поступает через N часов», страховочный переход этапов и
+# Telegram о поступивших задачах — своим потоком, как у IT-заявок: зависшая отправка в
+# Telegram не держит общий пул бота.
+_TASK_FLOWS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='task-flows')
+
+
+def task_flows_job():
+    from task_flows import notices as task_flow_notices
+    from task_flows import service as task_flow_service
+
+    try:
+        stats = task_flow_service.tick(db)
+        if any(stats.values()):
+            logging.info("Процессы: %s", stats)
+    except Exception:
+        logging.exception("Процессы: проход по запускам не удался")
+    try:
+        base_url = TASK_WEB_APP_BASE_URL.rstrip('/')
+        stats = task_flow_notices.send_pending(
+            db,
+            send=lambda chat_id, text, markup: _send_telegram_text_message(
+                chat_id, text, parse_mode='HTML', reply_markup=markup),
+            escape=_escape_telegram_html,
+            # Вне запроса — ссылка от адреса портала из настроек (заголовков запроса здесь нет).
+            task_link=lambda item: _build_task_deep_link(item['task_id'], task_key=item.get('key')) or None,
+            run_link=lambda item: f"{base_url}/?view=tasks&flow_run={int(item['run_id'])}" if base_url else None,
+            format_due=_format_task_due_for_notification,
+        )
+        if any(stats.values()):
+            logging.info("Процессы: Telegram — %s", stats)
+    except Exception:
+        logging.exception("Процессы: отправка в Telegram не удалась")
+
+
+async def run_task_flows_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(_TASK_FLOWS_POOL, task_flows_job)
+    except Exception:
+        logging.exception("Процессы: задание упало")
+
+
 def publish_scheduled_news_job():
     """Планировщик раздела «Новости» (ТЗ #300, п.8): выпуск и волны.
 
@@ -62876,6 +62925,17 @@ if __name__ == '__main__':
         run_it_ticket_notices_async,
         CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
         id='it_ticket_notices',
+        misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # «Процессы» (task_flows): каждую минуту — «поступает через N часов» точен до минуты, а
+    # Telegram о поступившей задаче этапа приходит не позже чем через минуту.
+    scheduler.add_job(
+        run_task_flows_async,
+        CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
+        id='task_flows',
         misfire_grace_time=120,
         max_instances=1,
         coalesce=True
