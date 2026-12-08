@@ -16,6 +16,14 @@
  * Правило — то же, что у вкладки «Переведённые» журнала оценок (#347): на
  * последний день месяца человека в группе нет. Пришедший ИЗ другой группы
  * остаётся в «Активных»: теперь он член этой группы.
+ *
+ * Вид отдела (глава без выбранной группы). Список там — по нынешнему отделу, и
+ * переведённый в другой отдел пропадал из всех месяцев, когда работал здесь
+ * (владелец 08.12.2026 про ушедшую в HR 20.11: «нужно было сделать так, чтобы она
+ * отображалась в переведённых, даже если её перевели в другой отдел»). Теперь
+ * сервер (get_daily_hours_for_all_month) отдаёт и тех, чьё членство в группах
+ * отдела пересекло месяц, с днями только из этих групп, а ушедшему в этом месяце —
+ * department_leave: первый день вне отдела и новый отдел.
  */
 
 const monthLastDay = (month) => {
@@ -56,4 +64,37 @@ export function getHoursGroupLeave(op, month) {
         day: lastDayHere + 1,
         movedToGroup: segments.some((seg) => !seg.inViewedGroup && seg.endDay > lastDayHere),
     };
+}
+
+/**
+ * Ушёл ли человек в другой отдел в этом месяце (вид отдела).
+ *   null — не уходил в этом месяце, или строка не от этого месяца;
+ *   { day, date, movedToDepartment: true, departmentName } — day: первый день
+ *       вне отдела. Это перевод, а не увольнение: уволенный потом уже в новом
+ *       отделе остаётся здесь «Переведённым».
+ */
+export function getHoursDepartmentLeave(op, month) {
+    const lastDay = monthLastDay(month);
+    const leave = op?.department_leave;
+    if (!lastDay || !leave || typeof leave !== 'object') return null;
+    const day = Number(leave.day);
+    const date = String(leave.date || '');
+    if (!Number.isInteger(day) || day < 2 || day > lastDay) return null;
+    if (date !== `${String(month).trim()}-${String(day).padStart(2, '0')}`) return null;
+    return {
+        day,
+        date,
+        movedToGroup: false,
+        movedToDepartment: true,
+        departmentName: String(leave.department_name || '').trim() || null,
+    };
+}
+
+/* «Переведён(а) в «HR - Human Resources» с 21.11.2026» — подсказка у имени. */
+export function formatHoursDepartmentLeave(op, month) {
+    const leave = getHoursDepartmentLeave(op, month);
+    if (!leave) return null;
+    const [year, mon, day] = leave.date.split('-');
+    const where = leave.departmentName ? ` в «${leave.departmentName}»` : ' в другой отдел';
+    return `Переведён(а)${where} с ${day}.${mon}.${year}`;
 }

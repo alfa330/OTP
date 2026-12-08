@@ -4,7 +4,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { getHoursGroupLeave } from '../src/components/hours/hoursGroupLeave.js';
+import {
+    formatHoursDepartmentLeave,
+    getHoursDepartmentLeave,
+    getHoursGroupLeave,
+} from '../src/components/hours/hoursGroupLeave.js';
 
 const OCT = '2026-10';
 const seg = (groupId, startDay, endDay, inViewedGroup = false) => ({
@@ -81,4 +85,56 @@ test('месяц не распознан — ничего не решаем', ()
 test('дни приходят строками — читаются как числа', () => {
     const op = { group_segments: [{ ...seg(10, '1', '11', true) }, { ...seg(6, '12', '31') }] };
     assert.deepEqual(getHoursGroupLeave(op, OCT), { day: 12, movedToGroup: true });
+});
+
+// Вид отдела у главы без группы (владелец 08.12.2026: переведённую в HR 20.11 «нужно было…
+// отображать в переведённых, даже если её перевели в другой отдел»). department_leave — в той
+// форме, в какой его отдаёт get_daily_hours_for_all_month ушедшему в этом месяце.
+const NOV = '2026-11';
+const leave = (day, extra = {}) => ({
+    department_leave: {
+        day,
+        date: `2026-11-${String(day).padStart(2, '0')}`,
+        last_day: `2026-11-${String(day - 1).padStart(2, '0')}`,
+        department_id: 1499,
+        department_name: 'HR - Human Resources',
+        ...extra,
+    },
+});
+
+test('ушла в другой отдел в этом месяце — переведена, со дня перехода', () => {
+    assert.deepEqual(getHoursDepartmentLeave(leave(21), NOV), {
+        day: 21,
+        date: '2026-11-21',
+        movedToGroup: false,
+        movedToDepartment: true,
+        departmentName: 'HR - Human Resources',
+    });
+});
+
+test('без отметки об уходе (осталась, ушла позже месяца, строка СВ) — не переведена', () => {
+    assert.equal(getHoursDepartmentLeave({}, NOV), null);
+    assert.equal(getHoursDepartmentLeave({ department_leave: null }, NOV), null);
+    assert.equal(getHoursDepartmentLeave(null, NOV), null);
+});
+
+test('отметка не от этого месяца не в счёт — пока грузится новый месяц, строки прошлого', () => {
+    assert.equal(getHoursDepartmentLeave(leave(21), '2026-12'), null);
+    assert.equal(getHoursDepartmentLeave(leave(21, { date: '2026-10-21' }), NOV), null);
+    assert.equal(getHoursDepartmentLeave(leave(21, { day: 22 }), NOV), null, 'день и дата расходятся');
+});
+
+test('день ухода вне месяца или кривой — ничего не решаем', () => {
+    for (const day of [0, 1, 31, 'x', null, 2.5]) {
+        assert.equal(getHoursDepartmentLeave({ department_leave: { day, date: `2026-11-${day}` } }, NOV), null, String(day));
+    }
+    for (const month of ['', null, '2026-13', 'ноябрь']) {
+        assert.equal(getHoursDepartmentLeave(leave(21), month), null, String(month));
+    }
+});
+
+test('подсказка у имени — куда и с какого дня', () => {
+    assert.equal(formatHoursDepartmentLeave(leave(21), NOV), 'Переведён(а) в «HR - Human Resources» с 21.11.2026');
+    assert.equal(formatHoursDepartmentLeave(leave(18, { department_name: '' }), NOV), 'Переведён(а) в другой отдел с 18.11.2026');
+    assert.equal(formatHoursDepartmentLeave({}, NOV), null);
 });

@@ -16,6 +16,7 @@ from db.core import (  # noqa: F401
     role_has_min,
     supervisor_hours,
     timedelta,
+    ZoneInfo,
 )
 
 
@@ -833,6 +834,70 @@ class GroupsMixin:
             row = cursor.fetchone()
             new_sv = self._group_active_supervisor_id_tx(cursor, row[0]) if row else None
             self._set_operators_supervisor_tx(cursor, [operator_id], new_sv)
+
+    def _end_group_memberships_outside_department_tx(self, cursor, operator_id, department_id, today=None):
+        """Перевод в другой отдел выводит из групп прежнего отдела.
+
+        Карточка при смене отдела сбрасывает группу, если она не из нового отдела,
+        но сервер до 08.12.2026 менял только users.department_id: без нового выбора
+        группы человек оставался в группе прежнего отдела — числился там «Активным» и в
+        следующих месяцах, а его дни штамповались той группе. Теперь — как «Группы →
+        убрать»: членство кончается сегодняшним днём (по Алматы), сегодняшние часы
+        остаются там, где их вели, и в «Учёте часов» прежней группы и отдела он во
+        вкладке «Переведённые» этого месяца. Членство, к сегодняшнему дню ещё не
+        начавшееся и без часов, не действовало ни дня — отменяется, как при переводе
+        между группами (_add_operator_to_group_tx): закрытое «сегодня», оно кончилось бы
+        раньше своего начала. Группы без отдела не трогаем. СВ — от оставшейся
+        открытой группы или никакого, как у remove_operator_from_group.
+
+        Возвращает число закрытых и отменённых членств."""
+        today = today or datetime.now(ZoneInfo('Asia/Almaty')).date()
+        cursor.execute(
+            """
+            DELETE FROM group_operator_memberships gom
+            USING groups g
+            WHERE g.id = gom.group_id
+              AND gom.operator_id = %s AND gom.end_date IS NULL
+              AND g.department_id IS NOT NULL AND g.department_id <> %s
+              AND gom.start_date > %s
+              AND NOT EXISTS (
+                  SELECT 1 FROM daily_hours dh
+                  WHERE dh.operator_id = gom.operator_id
+                    AND dh.group_id = gom.group_id
+                    AND dh.day >= gom.start_date
+                    AND (""" + self._DAILY_HOURS_NON_EMPTY + """)
+              )
+            RETURNING gom.id
+            """,
+            (int(operator_id), int(department_id), today),
+        )
+        changed = len(cursor.fetchall() or [])
+        cursor.execute(
+            """
+            UPDATE group_operator_memberships gom
+            SET end_date = GREATEST(%s::date, gom.start_date)
+            FROM groups g
+            WHERE g.id = gom.group_id
+              AND gom.operator_id = %s AND gom.end_date IS NULL
+              AND g.department_id IS NOT NULL AND g.department_id <> %s
+            RETURNING gom.id
+            """,
+            (today, int(operator_id), int(department_id)),
+        )
+        changed += len(cursor.fetchall() or [])
+        if changed:
+            cursor.execute(
+                """
+                SELECT group_id FROM group_operator_memberships
+                WHERE operator_id = %s AND end_date IS NULL
+                ORDER BY start_date DESC, id DESC LIMIT 1
+                """,
+                (int(operator_id),),
+            )
+            row = cursor.fetchone()
+            new_sv = self._group_active_supervisor_id_tx(cursor, row[0]) if row else None
+            self._set_operators_supervisor_tx(cursor, [operator_id], new_sv)
+        return changed
 
     def update_group_membership_start_date(self, group_id, member_id, kind='operator',
                                            start_date=None):

@@ -641,6 +641,103 @@ class WorkHoursMixin:
 
         return {"month": month, "days_in_month": days_in_month, "operator": operator_obj}
 
+    def _department_leavers_tx(self, cursor, department_id, start, end, user_ids=None):
+        """Кто в этом месяце был в группах отдела, а сейчас числится в другом отделе.
+
+        Вид отдела в «Учёте часов» (и «Общий» отчёт) берёт людей по нынешнему
+        users.department_id, и переведённый в другой отдел пропадал из всех месяцев,
+        когда работал здесь (владелец 08.12.2026 про Дәрібаеву Дәмелі, переведённую
+        в HR 20.11: «нужно было сделать так, чтобы она отображалась в переведённых,
+        даже если её перевели в другой отдел»). Состав группы за месяц — членство,
+        как в режиме группы; здесь так же: человек в отделе за месяц, если его
+        членство в группе этого отдела пересекло месяц. Поле «Отдел» из истории
+        карточки не годится: у вернувшегося из увольнения сразу в другой отдел оно
+        неделями помнит старый отдел (uid 180, сентябрь 2026), а дней там нет.
+
+        Окно — от первого до последнего дня в группах отдела внутри месяца
+        («перевёлся и вернулся» в одном месяце — одно окно, такого на проде нет).
+        Конец окна раньше конца месяца — ушёл в этом месяце. Направление, модель
+        расчёта и СВ — последней группы отдела в окне: нынешние у человека уже
+        от другого отдела (или пустые, как у ушедшей в HR без группы).
+
+        {operator_id: {"start", "end", "partial", "group_id", "direction_name",
+                       "calculation_model_code", "supervisor_id",
+                       "department_id", "department_name"}}
+        """
+        scope = sorted({int(v) for v in user_ids if v is not None}) if user_ids is not None else None
+        cursor.execute("""
+            SELECT gom.operator_id, gom.group_id, gom.start_date, gom.end_date,
+                   dr.name, """ + self._GROUP_MEMBER_MODEL_SQL + """,
+                   sv.supervisor_id, u.department_id, ud.name
+            FROM group_operator_memberships gom
+            JOIN groups gr ON gr.id = gom.group_id
+            JOIN users u ON u.id = gom.operator_id
+            LEFT JOIN directions dr ON dr.id = gr.direction_id
+            LEFT JOIN departments ud ON ud.id = u.department_id
+            LEFT JOIN LATERAL (
+                SELECT gsm.supervisor_id
+                FROM group_supervisor_memberships gsm
+                WHERE gsm.group_id = gom.group_id
+                  AND gsm.start_date <= LEAST(COALESCE(gom.end_date, %(end)s), %(end)s)
+                  AND (gsm.end_date IS NULL
+                       OR gsm.end_date >= LEAST(COALESCE(gom.end_date, %(end)s), %(end)s))
+                ORDER BY gsm.start_date DESC, gsm.id DESC
+                LIMIT 1
+            ) sv ON TRUE
+            WHERE gr.department_id = %(dept)s
+              AND u.department_id IS NOT NULL
+              AND u.department_id <> %(dept)s
+              AND gom.start_date <= %(end)s
+              AND (gom.end_date IS NULL OR gom.end_date >= %(start)s)
+              -- «конец раньше начала» — перевод, отменённый в день заведения, ни дня не покрывает
+              AND (gom.end_date IS NULL OR gom.end_date >= gom.start_date)
+              AND (%(scope)s::int[] IS NULL OR u.id = ANY(%(scope)s::int[]))
+            ORDER BY gom.operator_id, gom.start_date, gom.id
+        """, {"dept": int(department_id), "start": start, "end": end, "scope": scope})
+        leavers = {}
+        for (op_id, group_id, member_start, member_end, direction_name, model_code,
+             supervisor_id, current_department_id, current_department_name) in cursor.fetchall() or []:
+            window_start = max(member_start, start)
+            window_end = min(member_end or end, end)
+            item = leavers.get(int(op_id))
+            if item is None:
+                item = leavers[int(op_id)] = {"start": window_start, "end": window_end}
+            else:
+                item["start"] = min(item["start"], window_start)
+            if window_end >= item["end"] or "group_id" not in item:
+                item["end"] = max(item["end"], window_end)
+                item.update({
+                    "group_id": int(group_id),
+                    "direction_name": direction_name,
+                    "calculation_model_code": model_code,
+                    "supervisor_id": int(supervisor_id) if supervisor_id is not None else None,
+                    "department_id": int(current_department_id),
+                    "department_name": current_department_name,
+                })
+        for item in leavers.values():
+            item["partial"] = item["start"] > start or item["end"] < end
+        return leavers
+
+    @staticmethod
+    def _hours_totals_from_days(op_daily):
+        """Итоги месяца из дней строки — те же формулы, что у режима группы
+        (get_daily_hours_by_supervisor_month): часы, перерыв, разговор, звонки,
+        эффективность, звонков в час и штрафы из списков дня."""
+        regular = break_time = talk = efficiency = fines = 0.0
+        calls = 0
+        for day in (op_daily or {}).values():
+            if not isinstance(day, dict):
+                continue
+            regular += float(day.get("work_time") or 0.0)
+            break_time += float(day.get("break_time") or 0.0)
+            talk += float(day.get("talk_time") or 0.0)
+            efficiency += float(day.get("efficiency") or 0.0)
+            calls += int(day.get("calls") or 0)
+            for fine in (day.get("fines") or []):
+                fines += float(fine.get("amount") or 0.0)
+        calls_per_hour = (float(calls) / regular) if regular > 0 else 0.0
+        return regular, break_time, talk, calls, efficiency, calls_per_hour, fines
+
     def get_daily_hours_for_all_month(self, month, department_id=None, people='operators', user_ids=None):
         """
         Возвращает все daily_hours и агрегаты work_hours для всех операторов за месяц YYYY-MM.
@@ -699,6 +796,14 @@ class WorkHoursMixin:
             people_params = (start, end, end, start, clockster_codes, end, start)
 
         with self._get_cursor() as cursor:
+            # Ушедшие из отдела в другой отдел — по членству в группах отдела за месяц
+            # (_department_leavers_tx). Дни и итоги у них — только за время в группах
+            # отдела; ушедшим в этом месяце строка несёт department_leave, по нему
+            # экран кладёт их во вкладку «Переведённые».
+            leavers = {}
+            if department_id is not None and not supervisors_mode:
+                leavers = self._department_leavers_tx(cursor, department_id, start, end, scope_ids)
+            leaver_ids = sorted(leavers)
             cursor.execute("""
                 SELECT u.id, u.name,
                     COALESCE(
@@ -726,10 +831,10 @@ class WorkHoursMixin:
                 ON w.operator_id = u.id AND w.month = %s
                 LEFT JOIN directions d ON u.direction_id = d.id
                 WHERE """ + people_where + """
-                AND (%s::int IS NULL OR u.department_id = %s::int)
+                AND (%s::int IS NULL OR u.department_id = %s::int OR u.id = ANY(%s::int[]))
                 AND (%s::int[] IS NULL OR u.id = ANY(%s::int[]))
                 ORDER BY u.name
-            """, (month, month, *people_params, department_id, department_id, scope_ids, scope_ids))
+            """, (month, month, *people_params, department_id, department_id, leaver_ids, scope_ids, scope_ids))
             operator_rows = cursor.fetchall()
 
             if not operator_rows:
@@ -759,6 +864,12 @@ class WorkHoursMixin:
             for (op_id, day, work_time, break_time, talk_time, calls, eff,
                 fine_amount, fine_reason, fine_comment, no_phone_minutes, no_phone_seconds,
                 extra_metrics_raw, manual, manual_auto, manual_by, manual_at) in daily_rows:
+                # У ушедшего из отдела — только дни в группах этого отдела; дни в новом
+                # отделе считает уже тот отдел. Вместе с днём уходят его штрафы и бонусы
+                # (они цепляются к дням ниже) и «без телефона».
+                leaver = leavers.get(op_id)
+                if leaver is not None and not (leaver["start"] <= day <= leaver["end"]):
+                    continue
                 day_num = str(int(day.day))
                 no_phone_minutes = int(no_phone_minutes or 0)
                 no_phone_seconds = int(no_phone_seconds or 0)
@@ -858,6 +969,24 @@ class WorkHoursMixin:
                 start_date=start,
                 end_date=end
             )
+            # Ушедшему не весь месяц в отделе тренинги, тех. сбои, офлайн и чаты — только
+            # за окно в группах отдела: режим группы режет их так же, окном членства.
+            for leaver_id, leaver in leavers.items():
+                if not leaver["partial"]:
+                    continue
+                window = {"cursor": cursor, "operator_ids": [leaver_id],
+                          "start_date": leaver["start"], "end_date": leaver["end"]}
+                part_map, part_totals = self._load_technical_issues_by_operator_day_tx(**window)
+                technical_map_by_operator[leaver_id] = part_map.get(leaver_id, {})
+                technical_totals_by_operator[leaver_id] = part_totals.get(leaver_id, 0.0)
+                part_map, part_totals = self._load_offline_activities_by_operator_day_tx(**window)
+                offline_map_by_operator[leaver_id] = part_map.get(leaver_id, {})
+                offline_totals_by_operator[leaver_id] = part_totals.get(leaver_id, 0.0)
+                training_totals_by_operator[leaver_id] = float(
+                    (self._load_training_hours_by_operator_tx(**window) or {}).get(leaver_id, 0.0))
+                part_map, part_totals = self._load_chat_manager_metrics_by_operator_day_tx(**window)
+                chat_metrics_by_operator[leaver_id] = part_map.get(leaver_id, {})
+                chat_totals_by_operator[leaver_id] = part_totals.get(leaver_id, {})
 
             # У СВ своего направления нет — берём направления групп, которые он ведёт.
             supervisor_directions = (
@@ -872,8 +1001,20 @@ class WorkHoursMixin:
                 user_role, job_title) = row
                 if supervisors_mode:
                     direction_name = supervisor_directions.get(op_id) or direction_name
+                leaver = leavers.get(op_id)
+                if leaver is not None:
+                    # Направление, модель и СВ — его группы в этом отделе: нынешние у
+                    # человека уже от нового отдела или пустые.
+                    direction_name = leaver.get("direction_name") or direction_name
+                    calculation_model_raw = leaver.get("calculation_model_code") or calculation_model_raw
+                    sup_id = leaver.get("supervisor_id")
                 calculation_model_code = self._normalize_calculation_model_code(calculation_model_raw, direction_name)
                 op_daily = daily_map.get(op_id, {})
+                if leaver is not None and leaver["partial"]:
+                    # В отделе не весь месяц: итоги — из его дней здесь, как в режиме группы.
+                    # В work_hours — общий итог человека за месяц, вместе с днями в новом отделе.
+                    (regular_hours, total_break_time, total_talk_time, total_calls,
+                     total_efficiency_hours, calls_per_hour, fines) = self._hours_totals_from_days(op_daily)
                 daily_dial_total = sum(
                     float(_dd.get("dial_time") or 0.0)
                     for _dd in op_daily.values()
@@ -978,6 +1119,17 @@ class WorkHoursMixin:
                         "chat_transfer_count": int(chat_metric_totals.get("transfer_chat_count") or 0),
                     }
                 })
+                if leaver is not None and leaver["end"] < end:
+                    # Ушёл из отдела в этом месяце — экран кладёт его в «Переведённые»
+                    # (src/components/hours/hoursGroupLeave.js: getHoursDepartmentLeave).
+                    first_day_outside = leaver["end"] + timedelta(days=1)
+                    operators[-1]["department_leave"] = {
+                        "day": int(first_day_outside.day),
+                        "date": first_day_outside.isoformat(),
+                        "last_day": leaver["end"].isoformat(),
+                        "department_id": leaver["department_id"],
+                        "department_name": leaver["department_name"],
+                    }
 
         return {"month": month, "days_in_month": days, "operators": operators}
 

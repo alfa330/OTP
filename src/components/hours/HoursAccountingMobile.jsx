@@ -855,6 +855,12 @@ export const HoursAccountingPhone = ({
                   </span>
                 </p>
               ) : null}
+              {data.departmentLeave?.(shownRow.op) ? (
+                <p className="mt-1.5 flex items-center gap-2 text-[13px] leading-snug text-amber-700" style={NO_WRAP}>
+                  <TriangleAlert size={14} className="shrink-0" aria-hidden="true" />
+                  <span className="min-w-0 flex-1">{data.departmentLeave(shownRow.op)}</span>
+                </p>
+              ) : null}
             </section>
 
             <AuctionPhoneGroup label="Итоги месяца">
