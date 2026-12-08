@@ -63,7 +63,9 @@ def test_scope_survives_refresh_and_reaches_the_request():
 def test_window_session_is_refused_outside_chats_with_403_not_401():
     ns = _load(('enforce_embed_session_scope',), {
         'wazzup_embed_auth': embed_auth, 'video_tts_scope': video_tts_scope, 'view_as_scope': view_as_scope, 'g': g, 'jsonify': jsonify,
-        'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn)})
+        'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn),
+        # Проверка стажёра (IC-355) — своя, здесь сессии не стажёрские.
+        '_trainee_scope_response': lambda: None})
     app = Flask(__name__)
     for path, scope, expected in (('/api/admin/users', embed_auth.SCOPE, 403), ('/api/wazzup/chats', embed_auth.SCOPE, None),
                                   ('/api/admin/users', None, None)):

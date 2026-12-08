@@ -165,7 +165,9 @@ def section(start, end):
 def test_monolith_refuses_the_mcp_session_outside_the_voicing_in_both_places():
     ns = _load(('enforce_embed_session_scope',), {
         'wazzup_embed_auth': embed_auth, 'video_tts_scope': scope, 'view_as_scope': view_as_scope, 'g': g, 'jsonify': jsonify,
-        'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn)})
+        'request': None, 'app': types.SimpleNamespace(before_request=lambda fn: fn),
+        # Проверка стажёра (IC-355) — своя, здесь сессии не стажёрские.
+        '_trainee_scope_response': lambda: None})
     app = Flask(__name__)
     cases = (('/api/admin/users', scope.SCOPE, 403), ('/api/video-tts/config', scope.SCOPE, None),
              ('/api/admin/users', None, None), ('/api/video-tts/config', embed_auth.SCOPE, 403))
