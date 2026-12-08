@@ -2826,8 +2826,8 @@ def test_journal_search_finds_trainees_in_other_groups(world):
     first = world['group_id']
     with world['db']._get_cursor() as cur:
         evening = queries.create_group(cur, 'Вечер', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=40)
-    mine = _invite(world, REC1, '8 705 860 10 01', first)
-    asel = service.move(rec, ready_for_training(world, REC1, '8 705 860 10 02')['id'], 'invited_training',
+    mine = _invite(world, REC1, '8 705 555 10 01', first)
+    asel = service.move(rec, ready_for_training(world, REC1, '8 705 555 10 02')['id'], 'invited_training',
                         trainee(evening, 'Ахметова Асель Сериковна'))
     service.edit_card(rec, mine['id'], {'full_name': 'Ахметова Айгерим'})
     clock.now = datetime(2026, 10, 22, 12, 0)
@@ -2836,8 +2836,8 @@ def test_journal_search_finds_trainees_in_other_groups(world):
     assert [item['card_id'] for item in found['items']] == [asel['id']] and found['more'] is False
     item = found['items'][0]
     assert (item['group_id'], item['group_name'], item['trainer_name'], item['stage']) == (evening, 'Вечер', 'Тренер Групп', 'on_training')
-    assert (item['marks_total'], item['marks_present'], item['phone'], item['phone_pretty']) == (1, 1, '+77058601002', '+7 705 860 10 02')
-    assert [i['card_id'] for i in service.journal_search(trainer, first, '8 705 860 10 0')['items']] == [asel['id']]
+    assert (item['marks_total'], item['marks_present'], item['phone'], item['phone_pretty']) == (1, 1, '+77055551002', '+7 705 555 10 02')
+    assert [i['card_id'] for i in service.journal_search(trainer, first, '8 705 555 10 0')['items']] == [asel['id']]
     assert [i['card_id'] for i in service.journal_search(trainer, first, str(asel['candidate_no']))['items']] == [asel['id']]
     assert service.journal_search(trainer, first, 'а') == {'items': [], 'more': False}       # одна буква — мало
     # Свою группу экран ищет сам: из журнала «Вечера» Асель не «в другой группе», зато Айгерим — да.
