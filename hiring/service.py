@@ -2327,6 +2327,9 @@ class HiringService:
                     # Как при приглашении: вакансию группа ставит только карточке без вакансии.
                     if not card.get('vacancy_id') and group.get('vacancy_id'):
                         fields['vacancy_id'] = group['vacancy_id']
+                    # Отметки журнала — вместе со стажёром, в журнал новой группы (владелец 07.12.2026: «перевести его со
+                    # всеми отметками»).
+                    moved_marks = queries.move_attendance(cursor, card_id, group['id'])
             if after == before and not group:
                 raise HiringError('HIRING_SAME_DATE', 'Это та же группа и дата — выберите другую' if card['stage'] == rules.INVITED_TRAINING
                                   else 'Это та же дата — выберите новую', 409)
@@ -2335,7 +2338,7 @@ class HiringService:
             meta = {'stage': card['stage'], 'from': before.isoformat() if before else None,
                     'to': after.isoformat(), 'reason': reason or None, 'comment': comment}
             if group:
-                meta.update(group_from=card.get('group_id'), group_to=group['id'])
+                meta.update(group_from=card.get('group_id'), group_to=group['id'], marks=moved_marks)
             queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RESCHEDULED,
                               rules.reschedule_text(card['stage'], before, after, reason or None, comment, groups=moved_groups),
                               ctx['user_id'], ctx['name'], now, meta=meta)
@@ -2555,16 +2558,20 @@ class HiringService:
         return {
             'group': {key: group[key] for key in ('id', 'name', 'start_date', 'status')},
             'today': today,
+            # Сервер переводит стажёров между группами из журнала (07.12.2026): страница без этой отметки кнопки не рисует.
+            'transfer': True,
             'days': [{'day': day, 'start': day == group['start_date'],
                       'present': sum(1 for _c, at, present in marks if at == day and present),
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
             'rows': [{'card_id': card['id'], 'candidate_no': card['candidate_no'], 'full_name': card['full_name'],
                       'stage': card['stage'], 'is_closed': bool(card['is_closed']),
                       # Выбывшему (отказ, отсев) и перенесённому в другую группу отметки здесь не меняют — его строка в
-                      # журнале только для истории; moved_to — куда перенесли.
+                      # журнале только для истории; moved_to — куда перенесли. С 07.12.2026 перевод увозит отметки с собой,
+                      # и такие строки остаются только от переносов 05–07.12.
                       'markable': card['stage'] in rules.SEAT_STAGES and card['group_id'] == group['id'],
                       'moved_to': card['group_name'] if card['group_id'] != group['id'] else None,
                       'marks': by_card.get(card['id'], {}),
+                      'vacancy_id': card.get('vacancy_id'),
                       **HiringService._journal_phones(card, ctx)}
                      for card in queries.group_trainees(cursor, group['id'], rules.SEAT_STAGES)],
         }
@@ -2630,6 +2637,8 @@ class HiringService:
             journal = self._journal(cursor, group, now.date(), ctx)
             if everyone:
                 self._check_mark_day(day, journal, now)
+                if not rules.day_open_for(day, group['start_date'], False):
+                    return journal
                 for row in journal['rows']:
                     if not row['markable'] or day.isoformat() in row['marks']:
                         continue
@@ -2644,8 +2653,49 @@ class HiringService:
             self._check_mark_day(day, journal, now)
             if card['stage'] not in rules.SEAT_STAGES:
                 raise HiringError('HIRING_ATTENDANCE_CLOSED', 'Стажёр выбыл из группы — его отметки не меняют', 409)
+            if not rules.day_open_for(day, group['start_date'], queries.get_attendance(cursor, card['id'], day) is not None):
+                raise HiringError('HIRING_DAY_BEFORE_START', 'Это день до старта группы: отметки в нём есть только у переведённых '
+                                                             'из другой группы', 409)
             self._mark(cursor, ctx, group, card, day, present, now)
             return self._journal(cursor, group, now.date(), ctx)
+
+    def transfer_trainee(self, ctx, group_id, payload):
+        """Перевести стажёра в другую группу из журнала группы group_id (владелец 07.12.2026: «если стажера поиск нашел в
+        другой группе то будет кнопка перевести его в эту что бы перевести его со всеми отметками»; «в самих группах
+        добавить возможность удобно переводить стажеров между группами»). to_group_id — эта же группа (забрать стажёра из
+        другой) или другая (отдать своего); без него — эта. Переводят тренер этой группы и руководитель рекрутинга: свою
+        группу журнал открывает, чужую — нет, поэтому одна из двух групп — его. Место в группе назначения проверяется, как
+        при приглашении; причина не нужна. Отметки журнала едут вместе со стажёром, дата обучения — старт новой группы.
+        Возвращает журнал группы group_id."""
+        payload = payload or {}
+        card_id = _int(payload.get('card_id'))
+        now = self._now()
+        with self._cursor() as cursor:
+            journal_group = self._journal_group(cursor, ctx, group_id)
+            to_group_id = _int(payload.get('to_group_id')) or journal_group['id']
+            card = queries.get_card(cursor, card_id or 0, lock=True)
+            if not card:
+                raise HiringError('HIRING_NOT_FOUND', 'Стажёр не найден', 404)
+            if card['is_closed'] or card['stage'] not in rules.TRANSFER_STAGES or not card.get('group_id'):
+                raise HiringError('HIRING_NOT_TRANSFERABLE', 'Переводят стажёров, которые приглашены на обучение или уже учатся', 409)
+            from_id = int(card['group_id'])
+            if journal_group['id'] not in (from_id, to_group_id):
+                raise _forbidden('Стажёра переводят из своей группы или в свою')
+            if to_group_id == from_id:
+                raise HiringError('HIRING_SAME_GROUP', 'Стажёр уже в этой группе', 409)
+            target = self._training_group(cursor, to_group_id, card['id'])
+            source = queries.get_group(cursor, from_id)
+            fields = {'group_id': target['id'], 'training_date': None, 'updated_at': now}
+            # Как при приглашении: вакансию группа ставит только карточке без вакансии.
+            if not card.get('vacancy_id') and target.get('vacancy_id'):
+                fields['vacancy_id'] = target['vacancy_id']
+            queries.update_card(cursor, card['id'], **fields)
+            marks = queries.move_attendance(cursor, card['id'], target['id'])
+            queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_GROUP_MOVED,
+                              rules.group_moved_text(source['name'] if source else None, target['name'], marks),
+                              ctx['user_id'], ctx['name'], now,
+                              meta={'group_from': from_id, 'group_to': target['id'], 'marks': marks})
+            return self._journal(cursor, journal_group, now.date(), ctx)
 
     @staticmethod
     def _check_mark_day(day, journal, now):

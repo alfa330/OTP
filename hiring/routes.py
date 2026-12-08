@@ -55,6 +55,8 @@ Blueprint собирается фабрикой и получает зависи
     POST   /hh/search/<вакансия hh>/learn|lessons/remove   уточнить критерии сейчас / убрать уточнение (руководитель)
     GET    /groups[?pick=1], POST /groups,   группы на обучение с вместимостью: тренер ведёт свои, руководитель —
     PATCH  /groups/<id>                      любые; pick — выбор при приглашении (действующие, свободные места)
+    POST   /groups/<id>/transfer             перевести стажёра из журнала: забрать в эту группу или отдать в другую,
+                                             со всеми отметками журнала (тренер группы и руководитель)
     GET    /whatsapp, POST /whatsapp/command номер WhatsApp найма: состояние, QR, «Подключить / Возобновить / Отвязать»
     PUT    /whatsapp/settings                кто отвечает с телефона (его первый ответ берёт карточку в работу)
     GET    /cards/<id>/whatsapp              переписка карточки с номером найма
@@ -1065,6 +1067,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/groups/<int:group_id>/attendance', methods=('PUT',))
     def hiring_group_attendance(group_id, ctx):
         return jsonify({'journal': _json(service.mark_attendance(ctx, group_id, _body()))})
+
+    # Перевод стажёра между группами из журнала (владелец 07.12.2026): {card_id, to_group_id} — забрать в эту группу или
+    # отдать в другую; отметки едут вместе с ним. Ответ — журнал этой группы.
+    @hiring_route('/groups/<int:group_id>/transfer', methods=('POST',))
+    def hiring_group_transfer(group_id, ctx):
+        return jsonify({'journal': _json(service.transfer_trainee(ctx, group_id, _body()))})
 
     @hiring_route('/plans')
     def hiring_plans(ctx):

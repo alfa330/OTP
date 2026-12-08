@@ -1642,4 +1642,7 @@ const CardSheet = ({
     );
 };
 
+// Выбор группы с местами — и в журнале группы: перевод стажёра в другую группу (владелец 07.12.2026).
+export { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups };
+
 export default CardSheet;

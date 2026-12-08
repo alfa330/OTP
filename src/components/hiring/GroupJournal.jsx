@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Search, Settings2, X } from 'lucide-react';
 import IosDatePicker from '../ui/DatePicker';
-import { IosHint, IosMenu, IosModal } from '../ui/ios';
+import { IosHint, IosMenu, IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import {
-    addDays, attendanceLine, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay,
-    journalPhonesReady, journalRowNote, journalSearch, markLabel, markOf, withMark,
+    addDays, attendanceLine, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine,
+    journalDefaultDay, journalPhonesReady, journalRowNote, journalSearch, markLabel, markOf, withMark,
 } from './hiringMeta';
 import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
+import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
 
 /*
  * Журнал группы (владелец 04.12.2026: «тренер своей группе отмечает дни обучения (каждой группе) и когда эти стажеры
@@ -15,7 +16,9 @@ import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
  * карточку в «Вышел на обучение»; отметка ничего никому не рассылает, ошибочную снимают вторым нажатием. «Все были» —
  * отметка сразу всем, у кого день ещё пуст. Журнал ведут тренер группы и руководитель рекрутинга. Над списком — поиск по
  * ФИО, телефону и номеру кандидата (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона,
- * по фио и т.д»); пока ищут, «Все были» скрыта — она отмечает всю группу, а не найденных.
+ * по фио и т.д»); пока ищут, «Все были» скрыта — она отмечает всю группу, а не найденных. У строки стажёра — «Перевести в
+ * другую группу» (владелец 07.12.2026: «удобно переводить стажеров между группами… со всеми отметками»): отметки журнала
+ * едут вместе с ним.
  */
 
 const DAY_CHIP = 'flex h-[50px] min-w-[56px] shrink-0 flex-col items-center justify-center rounded-xl px-2 transition active:scale-[0.97] '
@@ -82,7 +85,35 @@ const HistoryDots = ({ row, days, day, name }) => (
     </span>
 );
 
-const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings, version = 0 }) => {
+const traineeName = (row) => row?.full_name || `Кандидат №${row?.candidate_no || row?.card_id}`;
+
+/* Перевод стажёра в другую группу: группы с местами — тот же выбор, что при приглашении на обучение; эта группа подписана
+   «сейчас здесь». Отметки журнала едут вместе со стажёром. */
+const TransferDialog = ({ open, row, group, api, boot, busy, onClose, onConfirm }) => {
+    const picker = usePickGroups(api, boot || {}, open);
+    const [target, setTarget] = useState('');
+    useEffect(() => { if (open) setTarget(''); }, [open, row?.card_id]);
+    const here = group?.id ? String(group.id) : '';
+    const marks = Object.keys(row?.marks || {}).length;
+    const chosen = (picker.groups || []).find((item) => String(item.id) === String(target));
+    return (
+        <IosModal open={open} onClose={onClose} title={`Перевести: ${traineeName(row)}`} maxWidth={GROUP_MODAL_WIDTH}
+                  subtitle={marks ? `Отметки журнала (${marks}) переедут вместе с ним` : 'Место в группе проверяется, как при приглашении'}
+                  footer={(
+                      <div className="flex justify-end gap-2">
+                          <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
+                          <button type="button" className={iosBtnPrimary} disabled={busy || !target || target === here}
+                                  onClick={() => onConfirm(row, target, chosen?.name || '', picker)}>
+                              Перевести
+                          </button>
+                      </div>
+                  )}>
+            <GroupChoice picker={picker} value={target} onChange={setTarget} currentId={here} card={row ? { vacancy_id: row.vacancy_id } : null} />
+        </IosModal>
+    );
+};
+
+const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings, version = 0, boot = null, onChanged }) => {
     const [journal, setJournal] = useState(null);
     const [error, setError] = useState('');
     const [day, setDay] = useState('');
@@ -90,6 +121,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const [busy, setBusy] = useState(null);
     const [removing, setRemoving] = useState(null);
     const [query, setQuery] = useState('');
+    // Стажёр, которого переводят в другую группу (окно выбора группы).
+    const [transferring, setTransferring] = useState(null);
     const groupId = group?.id || null;
 
     // Ответ по группе, которую уже закрыли или сменили, отбрасывается.
@@ -114,6 +147,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setDay('');
         setRemoving(null);
         setQuery('');
+        setTransferring(null);
     }, [open, groupId]);
     // Карточку стажёра могли изменить в её окне (отказ, отсев) — журнал перечитывается вместе с разделом.
     useEffect(() => { if (open && groupId) load(); }, [open, groupId, load, version]);
@@ -176,6 +210,26 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
             setBusy(null);
         }
     };
+    const transfer = async (row, targetId, targetName, picker) => {
+        if (busy) return;
+        setBusy('transfer');
+        try {
+            const { data } = await api.post(`/groups/${groupId}/transfer`, { card_id: row.card_id, to_group_id: Number(targetId) });
+            accept(data, groupId);
+            setTransferring(null);
+            toast(`${traineeName(row)} — в группе «${targetName || 'другой'}»`, 'success');
+            onChanged?.();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Стажёр не переведён'), 'error');
+            // Последнее место заняли, пока окно было открыто: группа гаснет, места перечитываются.
+            if (codeOf(requestError) === 'HIRING_GROUP_FULL') {
+                picker?.markFull(targetId);
+                picker?.reload();
+            }
+        } finally {
+            setBusy(null);
+        }
+    };
     const removeDay = async (value, force) => {
         setBusy('days');
         try {
@@ -193,7 +247,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
 
     const start = journal?.group?.start_date || group?.start_date || '';
     const selected = days.find((item) => item.day === current);
-    const counts = journalDayCounts(rows, current);
+    const counts = journalDayCounts(rows, current, start);
     const dayOpen = Boolean(current) && current <= today;
     const todayMissing = Boolean(today) && Boolean(start) && today > start && !days.some((item) => item.day === today);
     const subtitle = group ? [groupWhen(group), group.trainer_name, group.vacancy_name].filter(Boolean).join(' · ') : '';
@@ -228,7 +282,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                         </div>
                         <div className="flex min-h-[36px] flex-wrap items-center gap-2">
                             <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">
-                                <span className="truncate">{journalDayLine(rows, current, today) || 'Отметок пока нет'}</span>
+                                <span className="truncate">{journalDayLine(rows, current, today, start) || 'Отметок пока нет'}</span>
                                 <IosHint label="Как работают отметки"
                                          text="Первый «Был» сам переводит карточку стажёра в «Вышел на обучение». Нажатие на выбранную отметку её снимает." />
                             </span>
@@ -289,7 +343,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                 )}
                                             </button>
                                             <HistoryDots row={row} days={days.filter((item) => item.day <= today)} day={current} name={name} />
-                                            {cellMarkable(row, current, today) ? (
+                                            {cellMarkable(row, current, today, start) ? (
                                                 <MarkToggle value={value} name={name} disabled={busy === row.card_id || busy === 'all' || busy === 'days'}
                                                             onChange={(next) => mark(row, next)} />
                                             ) : (
@@ -297,6 +351,10 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     {value === null ? '—' : markLabel(value)}
                                                 </span>
                                             )}
+                                            {canTransferRow(row, journal) ? (
+                                                <IosMenu label={`Действия: ${name}`} disabled={Boolean(busy)}
+                                                         items={[{ key: 'transfer', label: 'Перевести в другую группу', onSelect: () => setTransferring(row) }]} />
+                                            ) : journal.transfer ? <span aria-hidden="true" className="w-8 shrink-0" /> : null}
                                         </li>
                                     );
                                 })}
@@ -305,6 +363,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                     </div>
                 )}
             </IosModal>
+            <TransferDialog open={Boolean(transferring)} row={transferring} group={group} api={api} boot={boot} busy={busy === 'transfer'}
+                            onClose={() => setTransferring(null)} onConfirm={transfer} />
             <ConfirmDialog open={Boolean(removing)} onClose={() => setRemoving(null)} danger busy={busy === 'days'}
                            title={removing ? `Убрать день ${journalDayHead(removing.day).date}?` : ''}
                            text={removing ? `${removing.text}. Они будут сняты вместе с днём.` : ''}

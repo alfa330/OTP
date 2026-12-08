@@ -294,6 +294,7 @@ const GroupsTab = ({ api, toast, boot, caps, reloadBoot, version, onOpenCard }) 
                 </div>
             )}
             <GroupJournal open={Boolean(journalGroup)} group={journalGroup} onClose={() => setJournalId(null)} api={api} toast={toast}
+                          boot={boot} onChanged={load}
                           onOpenCard={onOpenCard} onSettings={() => setEditing(journalGroup)} version={version + saves} />
             <GroupModal open={Boolean(editing)} group={editing} onClose={() => setEditing(null)} api={api} toast={toast} boot={boot}
                         lead={lead} users={users} onSaved={onSaved} onStale={onStale} />

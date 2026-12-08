@@ -330,7 +330,7 @@ class StageTests(unittest.TestCase):
         labelled = set(re.findall(r'(\w+): \'', block))
         self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
                                     rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT,
-                                    rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE})
+                                    rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE, rules.TOUCH_GROUP_MOVED})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -508,6 +508,35 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('if (withBirth) payload.birth_date = birthDateIso(form.birth) || null;', self.sheet)
         self.assertIn("data['birth_date'] = None", (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8'))
 
+    def test_transfer_between_groups_rules_and_wiring(self):
+        """Владелец 07.12.2026: «удобно переводить стажеров между группами… со всеми отметками». Переводят приглашённых и
+        учащихся; строка ленты называет обе группы и сколько отметок переехало; день до старта группы открыт только тем, у
+        кого в нём уже стоит отметка (перевезённые). Экран зовёт ту же ручку, что объявляет сервер."""
+        from datetime import date
+        self.assertEqual(rules.TRANSFER_STAGES, ('invited_training', 'on_training'))
+        self.assertEqual(rules.group_moved_text('ОАК 11:00', 'ОАК 15:00', 2),
+                         'Переведён в группу «ОАК 15:00» из «ОАК 11:00» — с отметками журнала: 2')
+        self.assertEqual(rules.group_moved_text('ОАК 11:00', 'ОАК 15:00', 0), 'Переведён в группу «ОАК 15:00» из «ОАК 11:00»')
+        self.assertEqual(rules.group_moved_text(None, 'ОАК 15:00'), 'Переведён в группу «ОАК 15:00»')
+        start = date(2026, 10, 22)
+        self.assertTrue(rules.day_open_for(date(2026, 10, 22), start, False))
+        self.assertTrue(rules.day_open_for(date(2026, 10, 23), start, False))
+        self.assertFalse(rules.day_open_for(date(2026, 10, 21), start, False))
+        self.assertTrue(rules.day_open_for(date(2026, 10, 21), start, True))
+        self.assertTrue(rules.day_open_for(date(2026, 10, 21), None, False))
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        self.assertIn("api.post(`/groups/${groupId}/transfer`, { card_id: row.card_id, to_group_id: Number(targetId) })", journal)
+        self.assertIn("@hiring_route('/groups/<int:group_id>/transfer', methods=('POST',))", routes_text)
+        self.assertIn("export { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups };", self.sheet)
+        self.assertIn("import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';", journal)
+        # Дни до старта, счётчик и «Все были» знают старт группы.
+        for line in ('const counts = journalDayCounts(rows, current, start);', '{cellMarkable(row, current, today, start) ? (',
+                     "journalDayLine(rows, current, today, start) || 'Отметок пока нет'"):
+            self.assertIn(line, journal)
+        # После перевода места в карточках групп перечитываются.
+        self.assertIn('boot={boot} onChanged={load}', self.groups)
+
     def test_group_journal_search_wiring(self):
         """Владелец 07.12.2026: «у тренера когда он отмечает своих стажеров кто пришел и не пришел на обучение, надо
         добавить возможность Поиска в плашке отметок по номеру телефона, по фио и т.д». Поле над списком ищет по ФИО,
@@ -564,7 +593,7 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('onClick={() => onChange(active ? null : option.mark)}', journal)
         self.assertIn("{ mark: true, label: 'Был', icon: Check,", journal)
         self.assertIn("{ mark: false, label: 'Не был', icon: X,", journal)
-        self.assertIn('{cellMarkable(row, current, today) ? (', journal)
+        self.assertIn('{cellMarkable(row, current, today, start) ? (', journal)
         # «Все были» — пока день открыт и в нём есть пустые отметки; во время поиска её нет (07.12.2026).
         self.assertIn('{dayOpen && counts.unmarked > 0 && !searching && (', journal)
         # День с отметками убирают только после подтверждения.

@@ -2608,8 +2608,8 @@ def test_reschedule_training_into_another_group(world):
     обучение на 7-е число к 15:00. При переносе кандидата хотелось бы иметь возможность открыть доступные группы и
     самостоятельно выбрать нужную дату, время и направление». Перенос в другую группу — и в тот же день: карточка переходит
     в неё со старта группы (или со своей даты), если там есть место; закрытую или полную группу не выбрать; строка ленты
-    называет обе группы. Отметки прежней группы остаются в её журнале строкой «перенос в …», а «Не был» оттуда больше не
-    держит кандидата на рабочем столе рекрутера."""
+    называет обе группы. Отметки журнала едут вместе со стажёром в новую группу (владелец 07.12.2026: «перевести его со
+    всеми отметками»), а перевезённый «Не был» кандидата на рабочем столе рекрутера больше не держит."""
     service, clock = world['service'], world['clock']
     me, trainer = ctx_of(world, REC1), ctx_of(world, TRAINER)
     first = world['group_id']                                         # «Группа 1», старт 20.10
@@ -2646,18 +2646,25 @@ def test_reschedule_training_into_another_group(world):
     with world['db']._get_cursor() as cur:
         touch = queries.card_touches(cur, card['id'])[-1]
         assert touch['body'] == 'Обучение перенесено: 20.10, «Группа 1» → 20.10, «ОАК 15:00» · Поменялись планы\nНе успевает к 11'
-        assert (touch['meta']['group_from'], touch['meta']['group_to']) == (first, late)
+        assert (touch['meta']['group_from'], touch['meta']['group_to'], touch['meta']['marks']) == (first, late, 1)
         # «Не был» прежней группы рекрутера больше не тревожит.
         assert queries.training_absent_cards(cur, REC1) == []
-    # Журнал прежней группы: строка с её отметкой остаётся — без права отметки и с подписью, куда перенесли.
-    rows = {row['card_id']: row for row in service.group_journal(trainer, first)['rows']}
-    assert (rows[card['id']]['markable'], rows[card['id']]['moved_to'], rows[card['id']]['marks']) == (False, 'ОАК 15:00', {'2026-10-20': False})
+    # Отметки — вместе со стажёром: в журнале прежней группы его больше нет, в журнале новой — обычная строка со своей
+    # отметкой «Не был».
+    assert card['id'] not in {row['card_id'] for row in service.group_journal(trainer, first)['rows']}
     with pytest.raises(HiringError) as caught:
         service.mark_attendance(trainer, first, {'card_id': card['id'], 'day': '2026-10-20', 'present': True})
     assert caught.value.code == 'HIRING_NOT_FOUND'
-    # В журнале новой группы — обычная строка; «Был» в тот же день — выход на обучение, отметка уходит в новую группу.
     rows = {row['card_id']: row for row in service.group_journal(trainer, late)['rows']}
-    assert (rows[card['id']]['markable'], rows[card['id']]['moved_to'], rows[card['id']]['marks']) == (True, None, {})
+    assert (rows[card['id']]['markable'], rows[card['id']]['moved_to'], rows[card['id']]['marks']) == (
+        True, None, {'2026-10-20': False})
+    # Пришёл к 15:00 — «Был» в новой группе: перевезённая отметка заменена своей, кандидат вышел на обучение.
+    journal = service.mark_attendance(trainer, late, {'card_id': card['id'], 'day': '2026-10-20', 'present': True})
+    assert next(row for row in journal['rows'] if row['card_id'] == card['id'])['marks'] == {'2026-10-20': True}
+    with world['db']._get_cursor() as cur:
+        assert queries.get_card(cur, card['id'])['stage'] == 'on_training'
+        cur.execute("SELECT group_id, moved_from FROM hiring_attendance WHERE card_id = %s", (card['id'],))
+        assert cur.fetchall() == [(late, None)]
     clock.now = NOW
 
     # Другая группа со своей датой — дата кандидата; места считаются по новой группе.
@@ -2671,6 +2678,100 @@ def test_reschedule_training_into_another_group(world):
     # Без группы в запросе (страница до выкладки) — как раньше: только дата в своей группе.
     other = service.reschedule(me, other['id'], {'when': '2026-10-24', 'reason': 'plans'})
     assert (other['group_id'], other['training_date']) == (later, date(2026, 10, 24))
+
+
+def test_transfer_trainee_between_groups_from_the_journal(world):
+    """Владелец 07.12.2026: «в самих группах добавить возможность удобно переводить стажеров между группами если вдруг они
+    решили поменять группу»; «перевести его со всеми отметками». Из журнала своей группы тренер отдаёт стажёра в другую
+    группу или забирает к себе из чужой; отметки едут с ним; место проверяется, как при приглашении; причина не нужна.
+    Тренер другой группы переводит, только если одна из двух групп — его; рекрутер журнала не открывает. День до старта
+    новой группы есть в её журнале только из-за перевезённых отметок — в нём меняют лишь их, остальных не отмечают, и
+    «Все были» никого не трогает."""
+    service, clock = world['service'], world['clock']
+    _add_trainer(world)
+    trainer, other_trainer, lead, rec = (ctx_of(world, TRAINER), ctx_of(world, NEW_TRAINER), ctx_of(world, LEAD_GRANT),
+                                         ctx_of(world, REC1))
+    first = world['group_id']                                          # «Группа 1», старт 20.10, тренер TRAINER
+    with world['db']._get_cursor() as cur:
+        evening = queries.create_group(cur, 'Вечер', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+        full = queries.create_group(cur, 'Полная', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=1)
+        alien = queries.create_group(cur, 'Чужая', date(2026, 10, 22), NEW_TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+    other_trainer = ctx_of(world, NEW_TRAINER)
+    x = _invite(world, REC1, '8 705 850 10 01', first)
+    y = _invite(world, REC1, '8 705 850 10 02', evening)
+    _invite(world, REC1, '8 705 850 10 03', full)                     # последнее место «Полной» занято
+    # В «Группе 1» у стажёра два дня: 20.10 был (вышел на обучение), 21.10 не был.
+    clock.now = datetime(2026, 10, 21, 12, 0)
+    service.add_group_day(trainer, first, {'day': '2026-10-21'})
+    service.mark_attendance(trainer, first, {'card_id': x['id'], 'day': '2026-10-20', 'present': True})
+    service.mark_attendance(trainer, first, {'card_id': x['id'], 'day': '2026-10-21', 'present': False})
+
+    # Отдать в «Вечер» из журнала своей группы: отметки едут с ним, в прежнем журнале его больше нет.
+    journal = service.transfer_trainee(trainer, first, {'card_id': x['id'], 'to_group_id': evening})
+    assert x['id'] not in {row['card_id'] for row in journal['rows']} and journal['transfer'] is True
+    with world['db']._get_cursor() as cur:
+        moved = queries.get_card(cur, x['id'])
+        touch = queries.card_touches(cur, x['id'])[-1]
+    assert (moved['group_id'], moved['stage'], moved['training_started_at'], moved['training_date']) == (
+        evening, 'on_training', date(2026, 10, 20), None)
+    assert (touch['kind'], touch['result'], touch['author_id']) == ('system', 'group_moved', TRAINER)
+    assert touch['body'] == 'Переведён в группу «Вечер» из «Группа 1» — с отметками журнала: 2'
+    assert (touch['meta']['group_from'], touch['meta']['group_to'], touch['meta']['marks']) == (first, evening, 2)
+    night = service.group_journal(trainer, evening)
+    rows = {row['card_id']: row for row in night['rows']}
+    assert rows[x['id']]['marks'] == {'2026-10-20': True, '2026-10-21': False} and rows[x['id']]['markable']
+    assert [item['day'] for item in night['days']] == [date(2026, 10, 20), date(2026, 10, 21), date(2026, 10, 22)]
+    assert (_group(world, first)['seats_taken'], _group(world, evening)['seats_taken']) == (0, 2)
+
+    # День до старта «Вечера»: перевезённую отметку менять можно, новых не ставят, «Все были» никого не трогает.
+    clock.now = datetime(2026, 10, 22, 12, 0)
+    with pytest.raises(HiringError) as caught:
+        service.mark_attendance(trainer, evening, {'card_id': y['id'], 'day': '2026-10-21', 'present': True})
+    assert (caught.value.code, caught.value.status) == ('HIRING_DAY_BEFORE_START', 409)
+    service.mark_attendance(trainer, evening, {'card_id': x['id'], 'day': '2026-10-21', 'present': True})
+    night = service.mark_attendance(trainer, evening, {'day': '2026-10-21', 'all': True})
+    rows = {row['card_id']: row for row in night['rows']}
+    assert (rows[x['id']]['marks']['2026-10-21'], rows[y['id']]['marks']) == (True, {})
+    # В свой день — как всегда: «Все были» отмечает и стажёра, приглашённого прямо в «Вечер».
+    night = service.mark_attendance(trainer, evening, {'day': '2026-10-22', 'all': True})
+    assert {row['card_id']: row['marks'].get('2026-10-22') for row in night['rows']} == {x['id']: True, y['id']: True}
+
+    # Нельзя: в полную группу, в ту же, выбывшего; чужой тренер — только со своей группой; рекрутер журнала не ведёт.
+    with pytest.raises(HiringError) as caught:
+        service.transfer_trainee(trainer, evening, {'card_id': x['id'], 'to_group_id': full})
+    assert caught.value.code == 'HIRING_GROUP_FULL'
+    with pytest.raises(HiringError) as caught:
+        service.transfer_trainee(trainer, evening, {'card_id': x['id']})
+    assert caught.value.code == 'HIRING_SAME_GROUP'
+    with pytest.raises(HiringError) as caught:
+        service.transfer_trainee(other_trainer, alien, {'card_id': y['id'], 'to_group_id': first})
+    assert caught.value.code == 'HIRING_FORBIDDEN'
+    for ctx in (other_trainer, rec):
+        with pytest.raises(HiringError) as caught:
+            service.transfer_trainee(ctx, evening, {'card_id': x['id'], 'to_group_id': alien})
+        assert caught.value.code == 'HIRING_FORBIDDEN'
+    with world['db']._get_cursor() as cur:
+        reason = queries.reason_by_name(cur, 'refusal_candidate', 'Другое')
+    gone = _invite(world, REC1, '8 705 850 10 04', evening)
+    service.move(rec, gone['id'], 'refused', {'initiator': 'candidate', 'reason_id': reason['id'], 'comment': 'передумал'})
+    with pytest.raises(HiringError) as caught:
+        service.transfer_trainee(trainer, evening, {'card_id': gone['id'], 'to_group_id': first})
+    assert caught.value.code == 'HIRING_NOT_TRANSFERABLE'
+
+    # Забрать к себе из чужой группы: тренер «Чужой» забирает стажёра из «Вечера» — без to_group_id, в эту.
+    journal = service.transfer_trainee(other_trainer, alien, {'card_id': x['id']})
+    rows = {row['card_id']: row for row in journal['rows']}
+    assert rows[x['id']]['marks'] == {'2026-10-20': True, '2026-10-21': True, '2026-10-22': True}
+    assert x['id'] not in {row['card_id'] for row in service.group_journal(trainer, evening)['rows']}
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT day, group_id, moved_from FROM hiring_attendance WHERE card_id = %s ORDER BY day", (x['id'],))
+        # Где отметку поставили, помнится: 20.10 — в «Группе 1», остальные — в «Вечере».
+        assert cur.fetchall() == [(date(2026, 10, 20), alien, first), (date(2026, 10, 21), alien, evening),
+                                  (date(2026, 10, 22), alien, evening)]
+    # Руководитель переводит откуда угодно — из журнала любой группы, где стажёр сейчас или куда переводят.
+    journal = service.transfer_trainee(lead, first, {'card_id': x['id']})
+    assert x['id'] in {row['card_id'] for row in journal['rows']}
+    clock.now = NOW
 
 
 # ─── Стажёр: ФИО и дата рождения при переводе на обучение (владелец 04.12.2026) ───

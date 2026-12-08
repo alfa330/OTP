@@ -1067,6 +1067,8 @@ export const SYSTEM_TOUCH_LABELS = {
     mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи', mark_thinking: 'Статус связи',
     came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
     thinking: 'Решение', thinking_undone: 'Решение',
+    // Перевод в другую группу из журнала (07.12.2026).
+    group_moved: 'Группа',
 };
 
 /*
@@ -1324,25 +1326,31 @@ export const journalDefaultDay = (days, today) => {
 };
 
 /** Ставится ли отметка: стажёр ещё в группе, день — сегодня или прошедший. */
-export const cellMarkable = (row, day, today) => Boolean(row?.markable) && Boolean(day) && String(day) <= String(today);
+/** Ставится ли отметка: стажёр ещё в группе, день — сегодня или прошедший. День раньше старта группы (start) есть в журнале
+ *  только из-за чьих-то отметок — стажёра перевели из другой группы, старт сдвинули позже: в нём меняют лишь уже стоящие
+ *  отметки (сервер — rules.day_open_for). */
+export const cellMarkable = (row, day, today, start = '') => Boolean(row?.markable) && Boolean(day) && String(day) <= String(today)
+    && (!start || String(day) >= String(start) || markOf(row, day) !== null);
 
 /** Итог дня: сколько были, не были и скольким стажёрам группы день ещё не отмечен. */
-export const journalDayCounts = (rows, day) => {
+export const journalDayCounts = (rows, day, start = '') => {
     const counts = { present: 0, absent: 0, unmarked: 0 };
+    // До старта группы неотмеченных нет: тогда учились только переведённые, и их отметки уже стоят.
+    const open = !start || String(day) >= String(start);
     (rows || []).forEach((row) => {
         const mark = markOf(row, day);
         if (mark === true) counts.present += 1;
         else if (mark === false) counts.absent += 1;
-        else if (row?.markable) counts.unmarked += 1;
+        else if (row?.markable && open) counts.unmarked += 1;
     });
     return counts;
 };
 
 /** Строка итога дня: «был 5 · не был 1 · не отмечено 2» — без нулевых частей; день ещё не наступил — так и сказано. */
-export const journalDayLine = (rows, day, today) => {
+export const journalDayLine = (rows, day, today, start = '') => {
     if (!day) return '';
     if (String(day) > String(today)) return 'День ещё не наступил';
-    const counts = journalDayCounts(rows, day);
+    const counts = journalDayCounts(rows, day, start);
     const parts = [counts.present && `был ${counts.present}`, counts.absent && `не был ${counts.absent}`,
         counts.unmarked && `не отмечено ${counts.unmarked}`].filter(Boolean);
     return parts.join(' · ');
@@ -1398,6 +1406,16 @@ export const journalSearch = (rows, query) => (rows || []).filter((row) => journ
 
 /** Сервер присылает телефоны в строках журнала (после выкладки 07.12.2026): тогда поиск и по номеру. */
 export const journalPhonesReady = (rows) => (rows || []).some((row) => row && Object.prototype.hasOwnProperty.call(row, 'phone'));
+
+/*
+ * Перевод стажёра между группами из журнала (владелец 07.12.2026: «в самих группах добавить возможность удобно переводить
+ * стажеров между группами если вдруг они решили поменять группу»; «перевести его со всеми отметками»). Переводят тех, кто
+ * приглашён на обучение или уже учится; сервер говорит, что умеет это, отметкой journal.transfer.
+ */
+export const TRANSFER_STAGES = ['invited_training', 'on_training'];
+export const journalTransferReady = (journal) => Boolean(journal?.transfer);
+export const canTransferRow = (row, journal) => journalTransferReady(journal) && Boolean(row?.markable)
+    && TRANSFER_STAGES.includes(row?.stage);
 
 /** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
 export const withMark = (journal, cardId, day, mark) => (journal ? {

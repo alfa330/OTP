@@ -451,8 +451,20 @@ def set_attendance(cursor, group_id, card_id, day, present, by, by_name, now):
         INSERT INTO hiring_attendance (card_id, day, group_id, present, marked_by, marked_by_name, marked_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (card_id, day) DO UPDATE SET group_id = EXCLUDED.group_id, present = EXCLUDED.present,
-            marked_by = EXCLUDED.marked_by, marked_by_name = EXCLUDED.marked_by_name, marked_at = EXCLUDED.marked_at
+            marked_by = EXCLUDED.marked_by, marked_by_name = EXCLUDED.marked_by_name, marked_at = EXCLUDED.marked_at,
+            moved_from = NULL
     """, (int(card_id), day, int(group_id), bool(present), by, by_name, now))
+
+
+def move_attendance(cursor, card_id, group_id):
+    """Все отметки стажёра — в журнал группы group_id: при переводе в другую группу они едут вместе с ним (владелец
+    07.12.2026: «перевести его со всеми отметками»). Отметка одна на день у карточки, так что спорить им не с чем.
+    Возвращает, сколько отметок переехало."""
+    cursor.execute("""
+        UPDATE hiring_attendance SET group_id = %s, moved_from = COALESCE(moved_from, group_id)
+         WHERE card_id = %s AND group_id <> %s
+    """, (int(group_id), int(card_id), int(group_id)))
+    return cursor.rowcount
 
 
 def delete_group_day_attendance(cursor, group_id, day):
@@ -486,12 +498,13 @@ def drop_last_stage(cursor, card_id, stage):
 
 def training_absent_cards(cursor, user_id, filters=None):
     """Рабочий стол рекрутера: приглашённые на обучение, кого тренер отметил «Не был» в день их обучения или позже и кто
-    так и не пришёл. Обучение перенесли на более поздний день (training_date) — прежние «Не был» не в счёт."""
+    так и не пришёл. Обучение перенесли на более поздний день (training_date) — прежние «Не был» не в счёт; перевезённые
+    из прежней группы (moved_from) — тоже."""
     where, params = _filters(filters or {})
     cursor.execute("SELECT " + _CARD_COLUMNS + _CARD_FROM + """
          WHERE c.recruiter_id = %s AND NOT c.is_closed AND c.stage = 'invited_training'
            AND EXISTS (SELECT 1 FROM hiring_attendance a
-                        WHERE a.card_id = c.id AND a.group_id = c.group_id AND NOT a.present
+                        WHERE a.card_id = c.id AND a.group_id = c.group_id AND NOT a.present AND a.moved_from IS NULL
                           AND a.day >= COALESCE(c.training_date, g.start_date))
     """ + "".join(" AND " + clause for clause in where) + """
          ORDER BY COALESCE(c.training_date, g.start_date), c.id
@@ -505,7 +518,7 @@ def group_trainees(cursor, group_id, seat_stages):
     группа карточки. Телефон и WhatsApp — для поиска в журнале (владелец 07.12.2026). По фамилии."""
     cursor.execute("""
         SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
-               c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp
+               c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp, c.vacancy_id
           FROM hiring_cards c
           LEFT JOIN hiring_groups g ON g.id = c.group_id
          WHERE c.group_id IS NOT NULL

@@ -19,6 +19,7 @@ import {
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
     journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
+    TRANSFER_STAGES, canTransferRow, journalTransferReady,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
@@ -1009,6 +1010,33 @@ test('trainee step: the group opens only after the name and the birth date', () 
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.20' }, today), 'Укажите дату рождения стажёра');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '30.02.2001' }, today), 'Такой даты нет');
     assert.equal(traineeProblem({ full_name: 'Ахметова Асель', birth: '12.03.2001' }, today), '');
+});
+
+test('group journal: days before the group start are open only to marks already there; transfer menu (owner 07.12.2026)', () => {
+    const start = '2026-10-22';
+    const today = '2026-10-23';
+    const moved = { card_id: 1, markable: true, stage: 'on_training', marks: { '2026-10-20': true, '2026-10-21': false } };
+    const fresh = { card_id: 2, markable: true, stage: 'invited_training', marks: {} };
+    // До старта: у перевезённого отметку менять можно, остальным — нет; со старта — как всегда.
+    assert.equal(cellMarkable(moved, '2026-10-21', today, start), true);
+    assert.equal(cellMarkable(fresh, '2026-10-21', today, start), false);
+    assert.equal(cellMarkable(fresh, '2026-10-22', today, start), true);
+    assert.equal(cellMarkable(fresh, '2026-10-21', today), true);                // без старта — прежнее правило
+    // Неотмеченных до старта нет: «Все были» там не появляется.
+    assert.deepEqual(journalDayCounts([moved, fresh], '2026-10-21', start), { present: 0, absent: 1, unmarked: 0 });
+    assert.deepEqual(journalDayCounts([moved, fresh], '2026-10-22', start), { present: 0, absent: 0, unmarked: 2 });
+    assert.equal(journalDayLine([moved, fresh], '2026-10-21', today, start), 'не был 1');
+    // Меню перевода — когда сервер умеет переводить, у тех, кто приглашён или учится в этой группе.
+    const journal = { transfer: true };
+    assert.deepEqual(TRANSFER_STAGES, ['invited_training', 'on_training']);
+    assert.equal(journalTransferReady(journal), true);
+    assert.equal(journalTransferReady({}), false);
+    assert.equal(canTransferRow(moved, journal), true);
+    assert.equal(canTransferRow(fresh, journal), true);
+    assert.equal(canTransferRow(moved, {}), false);                               // прежний сервер
+    assert.equal(canTransferRow({ ...moved, markable: false }, journal), false);  // выбыл или перенесён раньше
+    assert.equal(canTransferRow({ ...moved, stage: 'on_line' }, journal), false);
+    assert.equal(SYSTEM_TOUCH_LABELS.group_moved, 'Группа');
 });
 
 test('group journal search: name in any order, phone with 8 or +7, candidate number (owner 07.12.2026)', () => {
