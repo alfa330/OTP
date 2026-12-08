@@ -512,6 +512,24 @@ def training_absent_cards(cursor, user_id, filters=None):
     return _all(cursor)
 
 
+def trainees_in_other_groups(cursor, group_id, stages):
+    """Стажёры других групп для поиска в журнале (владелец 07.12.2026: «если стажера поиск нашел в другой группе то будет
+    кнопка перевести его в эту»): открытые карточки этапов stages не в группе group_id — с их группой, её стартом и
+    тренером и счётом отметок журнала. Отбор по запросу — rules.trainee_matches, тем же правилом, что у экрана."""
+    cursor.execute("""
+        SELECT c.id, c.candidate_no, c.full_name, c.stage, c.recruiter_id, c.phone, c.whatsapp, c.vacancy_id, c.group_id,
+               g.name AS group_name, g.start_date AS group_start_date, t.name AS trainer_name,
+               (SELECT count(*) FROM hiring_attendance a WHERE a.card_id = c.id) AS marks_total,
+               (SELECT count(*) FROM hiring_attendance a WHERE a.card_id = c.id AND a.present) AS marks_present
+          FROM hiring_cards c
+          JOIN hiring_groups g ON g.id = c.group_id
+          LEFT JOIN users t ON t.id = g.trainer_id
+         WHERE NOT c.is_closed AND c.stage = ANY(%s) AND c.group_id <> %s
+         ORDER BY lower(c.full_name), c.id
+    """, (list(stages), int(group_id)))
+    return _all(cursor)
+
+
 def group_trainees(cursor, group_id, seat_stages):
     """Стажёры журнала группы: кто занимает в ней место (seat_stages), и те, у кого в ней остались отметки, — отпавшие и
     перенесённые в другую группу (владелец 05.12.2026): их строки остаются в журнале. group_id и group_name — нынешняя

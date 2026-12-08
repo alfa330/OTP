@@ -537,6 +537,35 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         # После перевода места в карточках групп перечитываются.
         self.assertIn('boot={boot} onChanged={load}', self.groups)
 
+    def test_journal_search_rule_is_the_same_on_server_and_screen(self):
+        """Поиск по другим группам (владелец 07.12.2026: «если стажера поиск нашел в другой группе то будет кнопка
+        перевести его в эту») ищет на сервере тем же правилом, что поиск по своей группе на экране (journalRowMatches): те же
+        случаи, что в node-тесте, и те же пороги."""
+        rows = [
+            {'card_id': 1, 'candidate_no': 101, 'full_name': 'Ахметова Асель Сериковна', 'phone': '+77051234567', 'whatsapp': None},
+            {'card_id': 2, 'candidate_no': 102, 'full_name': 'Сейтов Ерлан', 'phone': '+77779876543', 'whatsapp': '+77010001122'},
+            {'card_id': 3, 'candidate_no': 12, 'full_name': 'Пётр Ёлкин', 'phone': None, 'whatsapp': None},
+        ]
+        ids = lambda query: [row['card_id'] for row in rows if rules.trainee_matches(row, query)]   # noqa: E731
+        for query, want in (('', [1, 2, 3]), ('   ', [1, 2, 3]), ('асель', [1]), ('Асель Ахметова', [1]),
+                            ('елкин петр', [3]), ('ахметова ерлан', []), ('8 705 123 45 67', [1]),
+                            ('+7 (705) 123-45-67', [1]), ('705123', [1]), ('8705', [1]), ('987 65', [2]),
+                            ('8 701 000', [2]), ('70', []), ('102', [2]), ('№ 12', [3]), ('12', [3]), ('Асель 705', [])):
+            with self.subTest(query=query):
+                self.assertEqual(ids(query), want)
+        consts = dict(re.findall(r'export const (JOURNAL_\w+) = (\d+);', self.meta))
+        self.assertEqual(int(consts['JOURNAL_PHONE_MIN_DIGITS']), rules.JOURNAL_PHONE_MIN_DIGITS)
+        self.assertEqual(int(consts['JOURNAL_SEARCH_MIN_CHARS']), rules.JOURNAL_SEARCH_MIN_CHARS)
+        self.assertEqual(rules.JOURNAL_SEARCH_LIMIT, 20)
+        self.assertEqual([rules.journal_search_ready(q) for q in ('а', ' а ', 'ас', '7', '12', '')], [False, False, True, True, True, False])
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        self.assertIn("api.get(`/groups/${groupId}/journal/search`, { q: asked })", journal)
+        self.assertIn("@hiring_route('/groups/<int:group_id>/journal/search')", routes_text)
+        # «Перевести сюда» — та же ручка перевода, без to_group_id: в эту группу.
+        self.assertIn("api.post(`/groups/${groupId}/transfer`, { card_id: item.card_id })", journal)
+        self.assertIn('Показаны первые 20 — уточните запрос', journal)
+
     def test_group_journal_search_wiring(self):
         """Владелец 07.12.2026: «у тренера когда он отмечает своих стажеров кто пришел и не пришел на обучение, надо
         добавить возможность Поиска в плашке отметок по номеру телефона, по фио и т.д». Поле над списком ищет по ФИО,

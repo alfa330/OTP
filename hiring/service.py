@@ -2560,6 +2560,8 @@ class HiringService:
             'today': today,
             # Сервер переводит стажёров между группами из журнала (07.12.2026): страница без этой отметки кнопки не рисует.
             'transfer': True,
+            # И ищет стажёров по другим группам — для «Перевести сюда» (07.12.2026).
+            'search_elsewhere': True,
             'days': [{'day': day, 'start': day == group['start_date'],
                       'present': sum(1 for _c, at, present in marks if at == day and present),
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
@@ -2658,6 +2660,26 @@ class HiringService:
                                                              'из другой группы', 409)
             self._mark(cursor, ctx, group, card, day, present, now)
             return self._journal(cursor, group, now.date(), ctx)
+
+    def journal_search(self, ctx, group_id, query):
+        """Поиск стажёра из журнала группы — по другим группам (владелец 07.12.2026: «если стажера поиск нашел в другой
+        группе то будет кнопка перевести его в эту»): кто приглашён на обучение или учится в другой группе и подходит под
+        запрос (rules.trainee_matches). Журнал открывают тренер группы и руководитель; телефон — тому, кому он виден и в
+        карточке. Возвращает {'items', 'more'}: не больше rules.JOURNAL_SEARCH_LIMIT человек, more — нашлось больше."""
+        text = ' '.join(str(query or '').split())[:100]
+        with self._cursor() as cursor:
+            group = self._journal_group(cursor, ctx, group_id)
+            if not rules.journal_search_ready(text):
+                return {'items': [], 'more': False}
+            found = [row for row in queries.trainees_in_other_groups(cursor, group['id'], rules.TRANSFER_STAGES)
+                     if rules.trainee_matches(row, text)]
+        items = [{'card_id': row['id'], 'candidate_no': row['candidate_no'], 'full_name': row['full_name'], 'stage': row['stage'],
+                  'group_id': row['group_id'], 'group_name': row['group_name'], 'group_start_date': row['group_start_date'],
+                  'trainer_name': row['trainer_name'], 'vacancy_id': row['vacancy_id'],
+                  'marks_total': int(row['marks_total'] or 0), 'marks_present': int(row['marks_present'] or 0),
+                  **self._journal_phones(row, ctx)}
+                 for row in found[:rules.JOURNAL_SEARCH_LIMIT]]
+        return {'items': items, 'more': len(found) > rules.JOURNAL_SEARCH_LIMIT}
 
     def transfer_trainee(self, ctx, group_id, payload):
         """Перевести стажёра в другую группу из журнала группы group_id (владелец 07.12.2026: «если стажера поиск нашел в

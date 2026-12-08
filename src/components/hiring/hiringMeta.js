@@ -1417,6 +1417,23 @@ export const journalTransferReady = (journal) => Boolean(journal?.transfer);
 export const canTransferRow = (row, journal) => journalTransferReady(journal) && Boolean(row?.markable)
     && TRANSFER_STAGES.includes(row?.stage);
 
+/* Поиск по другим группам (владелец 07.12.2026: «если стажера поиск нашел в другой группе то будет кнопка перевести его в
+   эту»): сервер ищет от двух знаков тем же правилом (rules.trainee_matches) и говорит, что умеет, отметкой
+   journal.search_elsewhere. */
+export const JOURNAL_SEARCH_MIN_CHARS = 2;
+export const journalSearchElsewhere = (journal, query) => {
+    const text = String(query || '').trim();
+    // От двух знаков; номер кандидата — и одной цифрой (совпадение точное), как на сервере (rules.journal_search_ready).
+    return Boolean(journal?.search_elsewhere) && (text.length >= JOURNAL_SEARCH_MIN_CHARS || /^[0-9]+$/.test(text));
+};
+
+/** Подпись найденного в другой группе: номер (когда ищут по цифрам), группа и сколько дней был. */
+export const journalElsewhereLine = (item, { phone = false } = {}) => [
+    phone ? item?.phone_pretty || item?.phone || '' : '',
+    item?.group_name ? `«${item.group_name}»` : '',
+    item?.marks_total ? `был ${item.marks_present || 0} из ${item.marks_total}` : '',
+].filter(Boolean).join(' · ');
+
 /** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
 export const withMark = (journal, cardId, day, mark) => (journal ? {
     ...journal,

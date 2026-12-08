@@ -57,6 +57,7 @@ Blueprint собирается фабрикой и получает зависи
     PATCH  /groups/<id>                      любые; pick — выбор при приглашении (действующие, свободные места)
     POST   /groups/<id>/transfer             перевести стажёра из журнала: забрать в эту группу или отдать в другую,
                                              со всеми отметками журнала (тренер группы и руководитель)
+    GET    /groups/<id>/journal/search?q=    поиск стажёра из журнала по другим группам (ФИО, телефон, № кандидата)
     GET    /whatsapp, POST /whatsapp/command номер WhatsApp найма: состояние, QR, «Подключить / Возобновить / Отвязать»
     PUT    /whatsapp/settings                кто отвечает с телефона (его первый ответ берёт карточку в работу)
     GET    /cards/<id>/whatsapp              переписка карточки с номером найма
@@ -1073,6 +1074,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/groups/<int:group_id>/transfer', methods=('POST',))
     def hiring_group_transfer(group_id, ctx):
         return jsonify({'journal': _json(service.transfer_trainee(ctx, group_id, _body()))})
+
+    # Поиск стажёра из журнала — по другим группам (07.12.2026): ?q= ФИО, телефон или № кандидата.
+    @hiring_route('/groups/<int:group_id>/journal/search')
+    def hiring_group_journal_search(group_id, ctx):
+        return jsonify(_json(service.journal_search(ctx, group_id, request.args.get('q'))))
 
     @hiring_route('/plans')
     def hiring_plans(ctx):

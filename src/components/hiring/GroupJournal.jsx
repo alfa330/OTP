@@ -4,7 +4,8 @@ import IosDatePicker from '../ui/DatePicker';
 import { IosHint, IosMenu, IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import {
     addDays, attendanceLine, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine,
-    journalDefaultDay, journalPhonesReady, journalRowNote, journalSearch, markLabel, markOf, withMark,
+    journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote, journalSearch, journalSearchElsewhere, markLabel, markOf,
+    withMark,
 } from './hiringMeta';
 import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
 import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
@@ -18,7 +19,7 @@ import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
  * ФИО, телефону и номеру кандидата (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона,
  * по фио и т.д»); пока ищут, «Все были» скрыта — она отмечает всю группу, а не найденных. У строки стажёра — «Перевести в
  * другую группу» (владелец 07.12.2026: «удобно переводить стажеров между группами… со всеми отметками»): отметки журнала
- * едут вместе с ним.
+ * едут вместе с ним. Поиск находит стажёра и в других группах — с кнопкой «Перевести сюда» (тот же перевод).
  */
 
 const DAY_CHIP = 'flex h-[50px] min-w-[56px] shrink-0 flex-col items-center justify-center rounded-xl px-2 transition active:scale-[0.97] '
@@ -98,7 +99,7 @@ const TransferDialog = ({ open, row, group, api, boot, busy, onClose, onConfirm 
     const chosen = (picker.groups || []).find((item) => String(item.id) === String(target));
     return (
         <IosModal open={open} onClose={onClose} title={`Перевести: ${traineeName(row)}`} maxWidth={GROUP_MODAL_WIDTH}
-                  subtitle={marks ? `Отметки журнала (${marks}) переедут вместе с ним` : 'Место в группе проверяется, как при приглашении'}
+                  subtitle={marks ? `Отметки журнала (${marks}) переедут вместе со стажёром` : 'Место в группе проверяется, как при приглашении'}
                   footer={(
                       <div className="flex justify-end gap-2">
                           <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
@@ -123,6 +124,10 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const [query, setQuery] = useState('');
     // Стажёр, которого переводят в другую группу (окно выбора группы).
     const [transferring, setTransferring] = useState(null);
+    // Найденные поиском в других группах ({ query, items, more, loading }) и тот, кого забирают в эту группу.
+    const [elsewhere, setElsewhere] = useState(null);
+    const [pulling, setPulling] = useState(null);
+    const [searchStamp, setSearchStamp] = useState(0);
     const groupId = group?.id || null;
 
     // Ответ по группе, которую уже закрыли или сменили, отбрасывается.
@@ -148,6 +153,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setRemoving(null);
         setQuery('');
         setTransferring(null);
+        setElsewhere(null);
+        setPulling(null);
     }, [open, groupId]);
     // Карточку стажёра могли изменить в её окне (отказ, отсев) — журнал перечитывается вместе с разделом.
     useEffect(() => { if (open && groupId) load(); }, [open, groupId, load, version]);
@@ -159,6 +166,21 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const shownRows = useMemo(() => journalSearch(rows, query), [rows, query]);
     // Номер в строке — когда ищут по цифрам: видно, почему человек нашёлся.
     const byDigits = /\d/.test(query);
+    // Тот же запрос — по другим группам, когда человек перестал печатать. Ответ по прежнему запросу не показывается.
+    const askElsewhere = journalSearchElsewhere(journal, query);
+    const asked = query.trim();
+    useEffect(() => {
+        if (!askElsewhere || !groupId) { setElsewhere(null); return undefined; }
+        let alive = true;
+        setElsewhere((prev) => ({ ...(prev?.query === asked ? prev : { items: [], more: false }), query: asked, loading: true }));
+        const timer = setTimeout(() => {
+            api.get(`/groups/${groupId}/journal/search`, { q: asked })
+                .then(({ data }) => { if (alive) setElsewhere({ query: asked, items: data.items || [], more: Boolean(data.more), loading: false }); })
+                .catch(() => { if (alive) setElsewhere({ query: asked, items: [], more: false, loading: false }); });
+        }, 300);
+        return () => { alive = false; clearTimeout(timer); };
+    }, [api, groupId, askElsewhere, asked, searchStamp]);
+    const elsewhereItems = elsewhere?.query === asked ? elsewhere.items : [];
     // Выбранный день: пока его не выбрали (или его убрали) — сегодня, если это день обучения, иначе последний прошедший.
     const current = days.some((item) => item.day === day) ? day : journalDefaultDay(days, today);
     const stripRef = useRef(null);
@@ -226,6 +248,24 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                 picker?.markFull(targetId);
                 picker?.reload();
             }
+        } finally {
+            setBusy(null);
+        }
+    };
+    // «Перевести сюда»: найденного в другой группе — в эту, со всеми отметками.
+    const pull = async () => {
+        const item = pulling;
+        if (!item || busy) return;
+        setBusy('transfer');
+        try {
+            const { data } = await api.post(`/groups/${groupId}/transfer`, { card_id: item.card_id });
+            accept(data, groupId);
+            setPulling(null);
+            setSearchStamp((value) => value + 1);
+            toast(`${traineeName(item)} — в этой группе`, 'success');
+            onChanged?.();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Стажёр не переведён'), 'error');
         } finally {
             setBusy(null);
         }
@@ -316,10 +356,18 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                 <Empty>В группе пока нет стажёров — их приглашают рекрутеры</Empty>
                             </div>
                         ) : shownRows.length === 0 ? (
-                            <div className="flex flex-col items-center gap-2 rounded-2xl bg-slate-50 py-8 text-[13px] text-slate-500 ring-1 ring-slate-200/60">
-                                Никого не нашли по «{query.trim()}»
-                                <button type="button" className={TOOLBAR_BTN} onClick={() => setQuery('')}>Сбросить поиск</button>
-                            </div>
+                            elsewhereItems.length > 0 ? (
+                                <div className="px-1 text-[13px] text-slate-500">В этой группе никого не нашли по «{query.trim()}»</div>
+                            ) : askElsewhere && elsewhere?.loading ? (
+                                <div className="rounded-2xl bg-slate-50 py-8 text-center text-[13px] text-slate-500 ring-1 ring-slate-200/60">
+                                    Ищем в других группах…
+                                </div>
+                            ) : (
+                                <div className="flex flex-col items-center gap-2 rounded-2xl bg-slate-50 py-8 text-[13px] text-slate-500 ring-1 ring-slate-200/60">
+                                    Никого не нашли по «{query.trim()}»
+                                    <button type="button" className={TOOLBAR_BTN} onClick={() => setQuery('')}>Сбросить поиск</button>
+                                </div>
+                            )
                         ) : (
                             <ul className="divide-y divide-slate-200/60 overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60">
                                 {shownRows.map((row) => {
@@ -360,9 +408,40 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                 })}
                             </ul>
                         )}
+                        {elsewhereItems.length > 0 && (
+                            <div>
+                                <div className="mb-1.5 px-1 text-[12px] font-semibold text-slate-500">В других группах</div>
+                                <ul className="divide-y divide-slate-200/60 overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60">
+                                    {elsewhereItems.map((item) => (
+                                        <li key={item.card_id} className="flex items-center gap-3 px-3.5 py-2">
+                                            <button type="button" onClick={() => onOpenCard?.(item.card_id)}
+                                                    className="min-w-0 grow basis-0 rounded-lg text-left transition hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70">
+                                                <span className="block truncate text-[13.5px] font-medium text-slate-900">{traineeName(item)}</span>
+                                                <span className="block truncate text-[12px] text-slate-500 tabular-nums">
+                                                    {journalElsewhereLine(item, { phone: byDigits })}
+                                                </span>
+                                            </button>
+                                            {journal.transfer && (
+                                                <button type="button" className={TOOLBAR_BTN} onClick={() => setPulling(item)} disabled={Boolean(busy)}>
+                                                    Перевести сюда
+                                                </button>
+                                            )}
+                                        </li>
+                                    ))}
+                                </ul>
+                                {elsewhere?.more && (
+                                    <div className="mt-1.5 px-1 text-[12px] text-slate-500">Показаны первые 20 — уточните запрос</div>
+                                )}
+                            </div>
+                        )}
                     </div>
                 )}
             </IosModal>
+            <ConfirmDialog open={Boolean(pulling)} onClose={() => setPulling(null)} busy={busy === 'transfer'}
+                           title="Перевести в эту группу?"
+                           text={pulling ? `${traineeName(pulling)} — сейчас в «${pulling.group_name}»${pulling.trainer_name ? `, тренер ${pulling.trainer_name}` : ''}. ${
+                               pulling.marks_total ? `Отметки журнала (${pulling.marks_total}) переедут вместе со стажёром.` : 'Отметок журнала пока нет.'}` : ''}
+                           confirmLabel="Перевести" onConfirm={pull} />
             <TransferDialog open={Boolean(transferring)} row={transferring} group={group} api={api} boot={boot} busy={busy === 'transfer'}
                             onClose={() => setTransferring(null)} onConfirm={transfer} />
             <ConfirmDialog open={Boolean(removing)} onClose={() => setRemoving(null)} danger busy={busy === 'days'}

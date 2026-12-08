@@ -2774,6 +2774,55 @@ def test_transfer_trainee_between_groups_from_the_journal(world):
     clock.now = NOW
 
 
+def test_journal_search_finds_trainees_in_other_groups(world):
+    """Владелец 07.12.2026: «если стажера поиск нашел в другой группе то будет кнопка перевести его в эту что бы перевести
+    его со всеми отметками». Поиск из журнала находит приглашённых и учащихся других групп по ФИО, телефону и № кандидата —
+    с их группой, тренером и отметками; своих, выбывших и вышедших на линию не находит; от двух знаков, не больше 20
+    человек. «Перевести сюда» — тот же перевод: забрать в эту группу со всеми отметками."""
+    service, clock = world['service'], world['clock']
+    trainer, rec = ctx_of(world, TRAINER), ctx_of(world, REC1)
+    first = world['group_id']
+    with world['db']._get_cursor() as cur:
+        evening = queries.create_group(cur, 'Вечер', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=40)
+    mine = _invite(world, REC1, '8 705 860 10 01', first)
+    asel = service.move(rec, ready_for_training(world, REC1, '8 705 860 10 02')['id'], 'invited_training',
+                        trainee(evening, 'Ахметова Асель Сериковна'))
+    service.edit_card(rec, mine['id'], {'full_name': 'Ахметова Айгерим'})
+    clock.now = datetime(2026, 10, 22, 12, 0)
+    service.mark_attendance(trainer, evening, {'card_id': asel['id'], 'day': '2026-10-22', 'present': True})
+    found = service.journal_search(trainer, first, 'ахметова')
+    assert [item['card_id'] for item in found['items']] == [asel['id']] and found['more'] is False
+    item = found['items'][0]
+    assert (item['group_id'], item['group_name'], item['trainer_name'], item['stage']) == (evening, 'Вечер', 'Тренер Групп', 'on_training')
+    assert (item['marks_total'], item['marks_present'], item['phone'], item['phone_pretty']) == (1, 1, '+77058601002', '+7 705 860 10 02')
+    assert [i['card_id'] for i in service.journal_search(trainer, first, '8 705 860 10 0')['items']] == [asel['id']]
+    assert [i['card_id'] for i in service.journal_search(trainer, first, str(asel['candidate_no']))['items']] == [asel['id']]
+    assert service.journal_search(trainer, first, 'а') == {'items': [], 'more': False}       # одна буква — мало
+    # Свою группу экран ищет сам: из журнала «Вечера» Асель не «в другой группе», зато Айгерим — да.
+    assert [i['card_id'] for i in service.journal_search(trainer, evening, 'ахметова')['items']] == [mine['id']]
+    # Журнал ищут его ведущие: рекрутер — нет.
+    with pytest.raises(HiringError) as caught:
+        service.journal_search(rec, first, 'ахметова')
+    assert caught.value.code == 'HIRING_FORBIDDEN'
+    # Не больше 20 — и «нашлось больше».
+    for index in range(21):
+        card = ready_for_training(world, REC1, '8 705 861 %02d %02d' % (index // 100, index % 100))
+        service.move(rec, card['id'], 'invited_training', trainee(evening, 'Тестова Стажёрка %d' % index))
+    many = service.journal_search(trainer, first, 'тестова')
+    assert len(many['items']) == 20 and many['more'] is True
+    # «Перевести сюда»: забрать Асель в «Группу 1» — со всеми отметками; поиск её больше «в другой группе» не находит.
+    journal = service.transfer_trainee(trainer, first, {'card_id': asel['id']})
+    rows = {row['card_id']: row for row in journal['rows']}
+    assert rows[asel['id']]['marks'] == {'2026-10-22': True}
+    assert asel['id'] not in [i['card_id'] for i in service.journal_search(trainer, first, 'ахметова')['items']]
+    # Выбывших не находит.
+    with world['db']._get_cursor() as cur:
+        reason = queries.reason_by_name(cur, 'refusal_candidate', 'Другое')
+    service.move(rec, mine['id'], 'refused', {'initiator': 'candidate', 'reason_id': reason['id'], 'comment': 'передумала'})
+    assert service.journal_search(trainer, evening, 'айгерим')['items'] == []
+    clock.now = NOW
+
+
 # ─── Стажёр: ФИО и дата рождения при переводе на обучение (владелец 04.12.2026) ───
 
 def test_training_move_records_trainee_name_and_birth_date(world):

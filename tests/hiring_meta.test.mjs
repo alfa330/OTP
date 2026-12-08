@@ -19,7 +19,7 @@ import {
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
     journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
-    TRANSFER_STAGES, canTransferRow, journalTransferReady,
+    TRANSFER_STAGES, canTransferRow, journalTransferReady, JOURNAL_SEARCH_MIN_CHARS, journalElsewhereLine, journalSearchElsewhere,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
@@ -1037,6 +1037,19 @@ test('group journal: days before the group start are open only to marks already 
     assert.equal(canTransferRow({ ...moved, markable: false }, journal), false);  // выбыл или перенесён раньше
     assert.equal(canTransferRow({ ...moved, stage: 'on_line' }, journal), false);
     assert.equal(SYSTEM_TOUCH_LABELS.group_moved, 'Группа');
+});
+
+test('group journal: search in other groups and the line of a trainee found there (owner 07.12.2026)', () => {
+    assert.equal(JOURNAL_SEARCH_MIN_CHARS, 2);
+    const journal = { search_elsewhere: true };
+    assert.equal(journalSearchElsewhere(journal, 'ас'), true);
+    assert.equal(journalSearchElsewhere(journal, ' а '), false);                 // одна буква — только своя группа
+    assert.equal(journalSearchElsewhere(journal, '7'), true);                    // номер кандидата — и одной цифрой
+    assert.equal(journalSearchElsewhere({}, 'асель'), false);                    // прежний сервер
+    const item = { group_name: 'ОАК 15:00', marks_total: 3, marks_present: 2, phone_pretty: '+7 705 123 45 67' };
+    assert.equal(journalElsewhereLine(item), '«ОАК 15:00» · был 2 из 3');
+    assert.equal(journalElsewhereLine(item, { phone: true }), '+7 705 123 45 67 · «ОАК 15:00» · был 2 из 3');
+    assert.equal(journalElsewhereLine({ group_name: 'СЗоК 11:00', marks_total: 0 }), '«СЗоК 11:00»');
 });
 
 test('group journal search: name in any order, phone with 8 or +7, candidate number (owner 07.12.2026)', () => {

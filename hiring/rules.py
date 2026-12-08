@@ -570,6 +570,54 @@ def group_moved_text(before, after, marks=0):
     return text + (' — с отметками журнала: %d' % marks if marks else '')
 
 
+# Поиск стажёра в журнале группы (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона, по
+# фио и т.д»; «если стажера поиск нашел в другой группе то будет кнопка перевести его в эту») — то же правило, что у поиска
+# на экране (hiringMeta.journalRowMatches): ФИО — слова в любом порядке, «е» и «ё» одинаковы; телефон и WhatsApp — от трёх
+# цифр, с «8» или «+7» впереди и без; № кандидата — точно. По другим группам сервер ищет от двух знаков (номер кандидата —
+# и одной цифрой) и отдаёт не больше JOURNAL_SEARCH_LIMIT человек.
+JOURNAL_PHONE_MIN_DIGITS = 3
+JOURNAL_SEARCH_MIN_CHARS = 2
+JOURNAL_SEARCH_LIMIT = 20
+_NUMBER_QUERY = re.compile(r'^[0-9\s()+\-№]+$')
+
+
+def journal_search_ready(query):
+    """Искать ли по другим группам: от двух знаков, а номер кандидата — и одной цифрой (совпадение точное)."""
+    text = ' '.join(str(query or '').split())
+    return len(text) >= JOURNAL_SEARCH_MIN_CHARS or text.isdigit()
+
+
+def search_text(value):
+    """Строка для сравнения: нижний регистр, «ё» → «е», пробелы схлопнуты."""
+    return ' '.join(str(value or '').lower().replace('ё', 'е').split())
+
+
+def trainee_matches(card, query):
+    """Подходит ли стажёр под запрос поиска журнала (правило — в комментарии выше)."""
+    text = search_text(query)
+    if not text:
+        return True
+    name = search_text(card.get('full_name'))
+    if all(word in name for word in text.split(' ')):
+        return True
+    if not _NUMBER_QUERY.match(text):
+        return False
+    digits = re.sub(r'[^0-9]', '', text)
+    if not digits:
+        return False
+    if str(card.get('candidate_no') if card.get('candidate_no') is not None else '') == digits:
+        return True
+    if len(digits) < JOURNAL_PHONE_MIN_DIGITS:
+        return False
+    # «8 705…» — тот же номер, что «+7 705…»: восьмёрка впереди — выход на межгород, в записи номера её нет.
+    local = digits[1:] if len(digits) > 1 and digits[0] == '8' else digits
+    for phone in (card.get('phone'), card.get('whatsapp')):
+        own = re.sub(r'[^0-9]', '', str(phone or ''))
+        if own and (digits in own or local in own):
+            return True
+    return False
+
+
 def day_open_for(day, start_date, has_mark):
     """Можно ли поставить или поменять отметку стажёра в этот день журнала. День раньше старта группы есть в журнале
     только из-за чьих-то отметок (стажёра перевели из другой группы, старт сдвинули позже) — в нём меняют лишь уже стоящие
