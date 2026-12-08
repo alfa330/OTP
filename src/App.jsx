@@ -56061,6 +56061,37 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 );
             };
 
+            /* Рисуется ли блок списков «Учета сотрудников» админа, главы отдела и кадровика — то же условие,
+               что у самого блока в разметке ниже (там оно записано выражением: его разбирают тесты разметки).
+               Тренер в блок не попадает — его «Операторы» живут в блоке СВ и тренера. */
+            const employeeAdminListsShown = isAdminLikeRole || isDepartmentHeadAdminEmployeeView || isEmployeeAccountingManagerView;
+            /* «Стажёры» (владелец 07.12.2026: «отображаются HR, суперадминам, тренеру») — один экран на
+               оба блока: у кадровика и супер-админа — в блоке админа, у тренера — в его блоке (08.12.2026:
+               в блоке админа тренеру открывалась пустая страница). Рисуется ровно в одном из двух. */
+            const renderTraineesSection = () => renderEmployeeDirectorySection({
+                title: 'Стажёры',
+                addLabel: 'Добавить стажёра',
+                addIcon: 'fas fa-user-graduate',
+                role: 'trainee',
+                // Стажёр — будущий оператор: колонки как у «Сотрудников», по отделу из фильтра.
+                variant: 'operator',
+                deptFields: traineeDeptFields,
+                items: traineeUsers,
+                activeStatusTab: activeTraineeTab,
+                setActiveStatusTab: setActiveTraineeTab,
+                searchQuery: traineeSearchQuery,
+                setSearchQuery: setTraineeSearchQuery,
+                searchPlaceholder: 'Поиск по имени стажёра...',
+                emptyText: 'Стажёры не найдены.',
+                emptySearchText: 'Стажёры по запросу не найдены.',
+                countLabel: 'стажёров',
+                canAdd: canManageTrainees,
+                readOnly: !canManageTrainees,
+                departmentFilter: traineeDeptFilter,
+                setDepartmentFilter: setTraineeDeptFilter,
+                departmentOptions: departments,
+            });
+
             const changeSvTable = async (svId, url) => {
                 if (!validateUrl(url)) {
                     showToast('Invalid Google Sheets URL', 'error');
@@ -62047,29 +62078,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     )}
                                 </div>
                                 )}
-                                {view === 'manage_trainees' && canSeeTraineesList && renderEmployeeDirectorySection({
-                                    title: 'Стажёры',
-                                    addLabel: 'Добавить стажёра',
-                                    addIcon: 'fas fa-user-graduate',
-                                    role: 'trainee',
-                                    // Стажёр — будущий оператор: колонки как у «Сотрудников», по отделу из фильтра.
-                                    variant: 'operator',
-                                    deptFields: traineeDeptFields,
-                                    items: traineeUsers,
-                                    activeStatusTab: activeTraineeTab,
-                                    setActiveStatusTab: setActiveTraineeTab,
-                                    searchQuery: traineeSearchQuery,
-                                    setSearchQuery: setTraineeSearchQuery,
-                                    searchPlaceholder: 'Поиск по имени стажёра...',
-                                    emptyText: 'Стажёры не найдены.',
-                                    emptySearchText: 'Стажёры по запросу не найдены.',
-                                    countLabel: 'стажёров',
-                                    canAdd: canManageTrainees,
-                                    readOnly: !canManageTrainees,
-                                    departmentFilter: traineeDeptFilter,
-                                    setDepartmentFilter: setTraineeDeptFilter,
-                                    departmentOptions: departments,
-                                })}
+                                {view === 'manage_trainees' && canSeeTraineesList && renderTraineesSection()}
                                 {view === 'manage_trainers' && renderEmployeeDirectorySection({
                                     title: 'Тренеры',
                                     addLabel: 'Добавить тренера',
@@ -62727,6 +62736,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         ))}
                         {(isDepartmentManager || isPlainTrainer) && (
                             <>
+                                {/* «Стажёры» тренера: блок админа ему не рисуется (renderTraineesSection). */}
+                                {view === 'manage_trainees' && canSeeTraineesList && !employeeAdminListsShown && renderTraineesSection()}
                                 {view === 'qr_access' && (
                                     <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка сканера…</div>}>
                                         <QrAccessView

@@ -970,8 +970,14 @@ class EmployeeSectionDeptScopedColumnsTests(unittest.TestCase):
         directory = app.split('const renderEmployeeDirectorySection = ({', 1)[1].split('}) => {', 1)[0]
         self.assertIn('                deptFields = null,', directory)
         self.assertIn('                variant = null,', directory)
-        calls = app.split('renderEmployeeDirectorySection({')[2:]
-        passing = [call.split("title: '", 1)[1].split("'", 1)[0] for call in calls if 'deptFields:' in call.split('})}', 1)[0]]
+        # Вызовы шаблона — в разметке ({… && renderEmployeeDirectorySection({…})}) и экран «Стажёры» функцией
+        # renderTraineesSection (… = () => renderEmployeeDirectorySection({…});) — он один на два блока (08.12.2026).
+        def body_of(call):
+            return call[:min(at for at in (call.find('})}'), call.find('});')) if at != -1)]
+
+        calls = [body_of(call) for call in app.split('renderEmployeeDirectorySection({')[1:]]
+        self.assertEqual(len(calls), 4)
+        passing = [call.split("title: '", 1)[1].split("'", 1)[0] for call in calls if 'deptFields:' in call]
         self.assertEqual(passing, ['Стажёры'])
 
     def test_section_table_reads_its_own_columns(self):

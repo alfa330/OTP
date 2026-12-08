@@ -69,12 +69,27 @@ class TraineesListTests(unittest.TestCase):
     def test_who_sees_and_who_edits(self):
         self.assertIn('const canSeeTraineesList = isSuperAdmin || isEmployeeAccountingManager || isPlainTrainer;', APP)
         self.assertIn('const canManageTrainees = isSuperAdmin || isEmployeeAccountingManager;', APP)
-        section = _block("{view === 'manage_trainees' && canSeeTraineesList && renderEmployeeDirectorySection({", '})}')
+        section = _block('const renderTraineesSection = () => renderEmployeeDirectorySection({', '});')
         for line in ("title: 'Стажёры',", "role: 'trainee',", "variant: 'operator',", 'items: traineeUsers,',
                      'canAdd: canManageTrainees,', 'readOnly: !canManageTrainees,', 'departmentOptions: departments,',
                      'activeStatusTab: activeTraineeTab,', 'searchQuery: traineeSearchQuery,',
                      'departmentFilter: traineeDeptFilter,', 'deptFields: traineeDeptFields,'):
             self.assertIn(line, section)
+
+    def test_trainer_block_renders_the_list_too(self):
+        """08.12.2026: экран «Стажёры» стоял только в блоке админа, главы и кадровика — тренеру по пункту меню
+        открывалась пустая страница. Теперь он и в блоке СВ и тренера, и рисуется ровно в одном из двух."""
+        # Флаг блока тренера — то же выражение, что у блока админа в разметке: разойдутся — «Стажёры» нарисуются
+        # дважды или нигде.
+        condition = 'isAdminLikeRole || isDepartmentHeadAdminEmployeeView || isEmployeeAccountingManagerView'
+        self.assertIn('const employeeAdminListsShown = %s;' % condition, APP)
+        admin = _block('{(%s) && (\n' % condition, '{/* Глава отдела: «Группы» своего отдела')
+        self.assertIn("{view === 'manage_trainees' && canSeeTraineesList && renderTraineesSection()}", admin)
+        trainer = _block('{(isDepartmentManager || isPlainTrainer) && (\n',
+                         "{view === 'manage_operators' && isMobileShell && renderEmployeesPhone({")
+        self.assertIn("{view === 'manage_trainees' && canSeeTraineesList && !employeeAdminListsShown"
+                      ' && renderTraineesSection()}', trainer)
+        self.assertEqual(APP.count('renderTraineesSection()'), 2)
 
     def test_read_only_list_has_no_actions(self):
         """Тренеру ни «Изменить», ни «История изменений»: сервер правку людей ему не даёт, и кнопки заканчивались бы
