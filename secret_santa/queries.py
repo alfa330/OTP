@@ -65,6 +65,16 @@ def _text_array(values):
     return 'ARRAY[%s]::text[]' % ', '.join("'%s'" % value for value in values)
 
 
+def _extra_members_sql():
+    """rules.ROSTER_EXTRA_MEMBERS литералом SQL: (VALUES ('szov', 543), …) — код отдела и учётка."""
+    rows = []
+    for code, user_id in rules.ROSTER_EXTRA_MEMBERS:
+        if not re.fullmatch(r'[a-z_]+', code) or not isinstance(user_id, int) or isinstance(user_id, bool):
+            raise ValueError('not an SQL-safe roster member: %r' % ((code, user_id),))
+        rows.append("('%s', %d)" % (code, user_id))
+    return '(VALUES %s)' % ', '.join(rows) if rows else None
+
+
 def _roster_code_sql(alias):
     """Отдел играет составом (rules.ROSTER_DEPARTMENT_CODES — СЗоВ), а не целиком."""
     return "lower(btrim(COALESCE(%s.code, ''))) = ANY(%s)" % (alias, _text_array(rules.ROSTER_DEPARTMENT_CODES))
@@ -81,8 +91,10 @@ def roster_sql(season='%(season)s', user=None, removed=False):
     Человек может попасть в два отдела (глава СЗоВ из другого отдела, оператор
     другого отдела у СВ СЗоВ) — играет он в одном, иначе одна пара сезона на
     дарящего (PRIMARY KEY пар) досталась бы любому из них. Порядок выбора: отдел в
-    игре этого сезона, затем отдел из его карточки, затем меньший id. Выключенный
-    отдел считает своими только тех, кого не забрал отдел в игре.
+    игре этого сезона, затем отдел, куда его добавили поимённо
+    (rules.ROSTER_EXTRA_MEMBERS, владелец 08.12.2026), затем отдел из его карточки,
+    затем меньший id. Выключенный отдел считает своими только тех, кого не забрал
+    отдел в игре.
 
     Убранных из игры этого сезона (secret_santa_exclusions, владелец 08.12.2026) в
     составе нет — ни в каком отделе: отсюда и всё остальное (не вступают, не тянут,
@@ -117,15 +129,21 @@ def roster_sql(season='%(season)s', user=None, removed=False):
               JOIN users sv ON sv.id = op.supervisor_id
               JOIN departments sd ON sd.id = sv.department_id
              WHERE lower(op.role) = ANY({team_roles})
-               AND lower(sv.role) = ANY({sv_roles}) AND {sv_code}{op}) c
+               AND lower(sv.role) = ANY({sv_roles}) AND {sv_code}{op}{extra}) c
       JOIN departments d ON d.id = c.department_id AND d.is_active
       JOIN users u ON u.id = c.user_id AND u.status = ANY({statuses})
       LEFT JOIN secret_santa_departments s ON s.season = {season} AND s.department_id = c.department_id
      WHERE {removed}EXISTS (SELECT 1 FROM secret_santa_exclusions x
                              WHERE x.season = {season} AND x.user_id = c.user_id)
-     ORDER BY c.user_id, (s.department_id IS NOT NULL) DESC, (c.department_id = u.department_id) DESC,
+     ORDER BY c.user_id, (s.department_id IS NOT NULL) DESC, (c.kind = 4) DESC, (c.department_id = u.department_id) DESC,
               c.department_id, c.kind
     """.format(whole=only('wu.id'), head=only('hd.head_user_id'), sv=only('sv.id'), op=only('op.id'),
+               extra=('''
+            UNION ALL
+            SELECT xm.user_id, xd.id, 4
+              FROM %s AS xm(code, user_id)
+              JOIN departments xd ON lower(btrim(COALESCE(xd.code, ''))) = xm.code
+             WHERE TRUE%s''' % (_extra_members_sql(), only('xm.user_id'))) if _extra_members_sql() else '',
                whole_code=_roster_code_sql('wd'), head_code=_roster_code_sql('hd'), sv_code=_roster_code_sql('sd'),
                season=season, sv_roles=_text_array(rules.SUPERVISOR_ROLES), team_roles=_text_array(rules.TEAM_ROLES),
                statuses=_text_array(rules.PLAYING_STATUSES), removed='' if removed else 'NOT ')

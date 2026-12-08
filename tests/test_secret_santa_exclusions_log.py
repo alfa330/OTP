@@ -13,6 +13,7 @@ tests/test_secret_santa_postgres.py. Люди выдуманы.
 """
 import random
 import unittest
+import unittest.mock
 from datetime import date, datetime
 
 from secret_santa import access, report, routes, service
@@ -397,6 +398,22 @@ class RouteTests(unittest.TestCase):
         for query in ('?kind=mine', '?department_id=x', '?before=1.5'):
             response = self.client.get('/api/secret_santa/settings/log' + query)
             self.assertEqual((response.status_code, response.get_json()['code']), (400, 'SANTA_LOG_INVALID'), query)
+
+
+class RosterExtraTests(unittest.TestCase):
+    def test_two_recruiters_join_szov_by_account(self):
+        """«Двух рекрутеров нужно добавить в тайную санту — Айсулу и Дамели» (08.12.2026)."""
+        from secret_santa import queries, rules
+        self.assertEqual(rules.ROSTER_EXTRA_MEMBERS, (('szov', 543), ('szov', 521)))
+        sql = queries.roster_sql()
+        self.assertIn("(VALUES ('szov', 543), ('szov', 521)) AS xm(code, user_id)", sql)
+        self.assertLess(sql.index('(c.kind = 4) DESC'), sql.index('(c.department_id = u.department_id) DESC'))
+        for bad in ((("szov'; --", 1),), (('szov', '1'),), (('szov', True),)):
+            with unittest.mock.patch.object(rules, 'ROSTER_EXTRA_MEMBERS', bad):
+                with self.assertRaises(ValueError):
+                    queries.roster_sql()
+        with unittest.mock.patch.object(rules, 'ROSTER_EXTRA_MEMBERS', ()):
+            self.assertNotIn('xm.user_id', queries.roster_sql())
 
 
 class WiringTests(unittest.TestCase):

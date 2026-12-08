@@ -1251,3 +1251,36 @@ def test_members_carry_gender_and_draws_avoid_mutual_pairs(db):
     assert all(pairs[pairs[giver]] != giver for giver in pairs), pairs                    # взаимных нет
     gender = {1: 'male', 2: 'female', 3: 'male', 5: 'female'}
     assert all(gender[giver] != gender[receiver] for giver, receiver in pairs.items()), pairs
+
+
+def test_two_recruiters_play_in_szov(db):
+    """Владелец 08.12.2026: «для отдела сзов двух рекрутеров нужно добавить в тайную
+    санту — Айсулу и Дамели» (на вопрос — «только этих двоих»): учётки из
+    rules.ROSTER_EXTRA_MEMBERS играют в СЗоВ, хотя их роль и отдел в карточке в состав
+    не входят, — даже если отдел из карточки тоже в игре; коллега из того же отдела —
+    нет; убрать их можно, как любого."""
+    extra = [uid for code, uid in rules.ROSTER_EXTRA_MEMBERS if code == 'szov']
+    assert sorted(extra) == [521, 543]
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO departments (id, code, name) VALUES (9, 'hr', 'Кадры')")
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES "
+                    "(543, 'Рекрутер Первая', 'hr_manager', 'working', 9), "
+                    "(521, 'Рекрутер Вторая', 'operator', 'working', 9), "
+                    "(600, 'Кадровик Отдела', 'hr_manager', 'working', 9)")
+        members = queries.load_members(cur, SEASON, 5)
+    assert {521, 543} <= set(members) and 600 not in members
+    assert _ctx(db, 543)['department_id'] == 5 and _ctx(db, 543)['department_enabled'] is True
+    with db._get_cursor() as cur:
+        cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 9)', (SEASON,))
+    assert _ctx(db, 521)['department_id'] == 5                       # отдел карточки тоже в игре — всё равно СЗоВ
+    assert _ctx(db, 600)['department_id'] == 9
+    _schedule(db)
+    _join(db, 543)
+    with db._get_cursor() as cur:
+        rows = {p['id']: p for p in queries.department_people(cur, SEASON, 5)}
+    assert rows[543]['joined'] is True and 521 in rows
+    owner = _owner(db)
+    _exclude(db, owner, 521)
+    with db._get_cursor() as cur:
+        assert 521 not in queries.load_members(cur, SEASON, 5)
+        assert [p['id'] for p in queries.removed_people(cur, SEASON, 5)] == [521]
