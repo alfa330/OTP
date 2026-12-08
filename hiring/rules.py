@@ -560,6 +560,8 @@ GROUP_DAYS_SPAN = 120
 # на обучение или уже учится. Отметки журнала едут вместе с ним — в журнал новой группы.
 TRANSFER_STAGES = (INVITED_TRAINING, ON_TRAINING)
 TOUCH_GROUP_MOVED = 'group_moved'
+# ФИО стажёра поменяли отдельно от правки карточки — и тренер его группы (владелец 07.12.2026): строка ленты.
+TOUCH_RENAMED = 'renamed'
 
 
 def group_moved_text(before, after, marks=0):

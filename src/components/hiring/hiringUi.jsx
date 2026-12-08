@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, CircleAlert, Loader2, SlidersHorizontal } from 'lucide-react';
 import { IosHint, IosModal, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
-import { monthLabel, shiftMonth, sourceTone } from './hiringMeta';
+import { monthLabel, shiftMonth, sourceTone, traineeName } from './hiringMeta';
 
 /*
  * Общие детали интерфейса раздела «Воронка найма» — одни на все вкладки.
@@ -221,6 +221,42 @@ export const ReasonDialog = ({ open, onClose, title, subtitle, label = 'Прич
                   )}>
             <Label required>{label}</Label>
             <textarea className={`${FIELD} min-h-[84px]`} value={value} onChange={(event) => setValue(event.target.value)} placeholder={placeholder} />
+        </IosModal>
+    );
+};
+
+/* ФИО стажёра — окно для тренера в журнале и в карточке (владелец 07.12.2026: «поменять фио стажера (поскольку до
+   обновления все стажеры записались как кандидат просто)»): фамилия и имя, можно с отчеством. onSubmit(name) —
+   асинхронный: окно закрывается после успешного ответа, ошибку показывает вызывающий. */
+export const TraineeNameDialog = ({ open, onClose, initial = '', onSubmit }) => {
+    const [value, setValue] = useState('');
+    const [busy, setBusy] = useState(false);
+    useEffect(() => { if (open) setValue(initial || ''); }, [open, initial]);
+    const name = traineeName(value);
+    const submit = async () => {
+        if (!name || busy) return;
+        setBusy(true);
+        try {
+            await onSubmit(name);
+            onClose();
+        } catch (error) {
+            // Причину показал вызывающий; введённое остаётся в поле.
+        } finally {
+            setBusy(false);
+        }
+    };
+    return (
+        <IosModal open={open} onClose={onClose} title="ФИО стажёра" subtitle="Фамилия и имя, можно с отчеством" maxWidth="max-w-md"
+                  footer={(
+                      <div className="flex justify-end gap-2">
+                          <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
+                          <button type="button" className={iosBtnPrimary} onClick={submit} disabled={busy || !name}>Сохранить</button>
+                      </div>
+                  )}>
+            <input className={FIELD} value={value} maxLength={200} autoFocus autoComplete="off" placeholder="Фамилия Имя Отчество"
+                   aria-label="ФИО стажёра" onChange={(event) => setValue(event.target.value)}
+                   onKeyDown={(event) => { if (event.key === 'Enter') submit(); }} />
+            {value.trim() && !name && <div className="mt-1 text-[12px] text-rose-600">Нужны фамилия и имя</div>}
         </IosModal>
     );
 };

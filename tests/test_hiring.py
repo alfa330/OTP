@@ -330,7 +330,8 @@ class StageTests(unittest.TestCase):
         labelled = set(re.findall(r'(\w+): \'', block))
         self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
                                     rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT,
-                                    rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE, rules.TOUCH_GROUP_MOVED})
+                                    rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE, rules.TOUCH_GROUP_MOVED,
+                                    rules.TOUCH_RENAMED})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -565,6 +566,23 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         # «Перевести сюда» — та же ручка перевода, без to_group_id: в эту группу.
         self.assertIn("api.post(`/groups/${groupId}/transfer`, { card_id: item.card_id })", journal)
         self.assertIn('Показаны первые 20 — уточните запрос', journal)
+
+    def test_trainer_rename_wiring(self):
+        """Владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера». В журнале — «Изменить ФИО» в меню
+        строки, в карточке у тренера — кнопка «Изменить ФИО»; обе зовут PUT /cards/<id>/name, когда сервер это умеет."""
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        ui = (ROOT / 'src' / 'components' / 'hiring' / 'hiringUi.jsx').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        self.assertIn("@hiring_route('/cards/<int:card_id>/name', methods=('PUT',))", routes_text)
+        self.assertIn("await api.put(`/cards/${row.card_id}/name`, { full_name: name });", journal)
+        self.assertIn("await api.put(`/cards/${card.id}/name`, { full_name: name });", self.sheet)
+        self.assertIn("canRenameRow(row, journal) && { key: 'rename', label: 'Изменить ФИО', onSelect: () => setRenaming(row) },", journal)
+        self.assertIn("const trainerRenames = Boolean(card) && !isOwnerOrLead && actor.includes('trainer') && TRAINEE_STAGES.includes(card.stage)",
+                      self.sheet)
+        self.assertIn("'trainee_rename': True,", routes_text)
+        self.assertIn('export const TraineeNameDialog = ', ui)
+        self.assertEqual(re.findall(r"'(\w+)'", self.meta[self.meta.index('export const TRAINEE_STAGES = ['):][:120])[:4],
+                         list(rules.TRAINEE_STAGES))
 
     def test_group_journal_search_wiring(self):
         """Владелец 07.12.2026: «у тренера когда он отмечает своих стажеров кто пришел и не пришел на обучение, надо

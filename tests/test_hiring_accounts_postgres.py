@@ -336,6 +336,26 @@ def test_trainee_without_birth_date(portal):
     assert 'отчество' in caught.value.message
 
 
+def test_trainer_rename_follows_to_the_trainee_account(portal):
+    """ФИО, которое тренер поменял стажёру (владелец 07.12.2026: «до обновления все стажеры записались как кандидат
+    просто»), идёт и в его стажёрскую учётку; занятое другим стажёром ФИО — отказ, ни карточка, ни учётка не меняются."""
+    service = portal['service']
+    me, trainer = ctx_of(portal, REC1), ctx_of(portal, TRAINER)
+    card = ready_for_training(portal, REC1, '8 705 880 00 01')
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Кандидат Номерсемь', None))
+    account_id = card['employee_user_id']
+    renamed = service.rename_trainee(trainer, card['id'], {'full_name': 'Оспанова Улжан'})
+    assert renamed['full_name'] == 'Оспанова Улжан' and user(portal, account_id)['name'] == 'Оспанова Улжан'
+    other = ready_for_training(portal, REC1, '8 705 880 00 02')
+    service.move(me, other['id'], 'invited_training', trainee(portal['group_id'], 'Рахимова Фарида', None))
+    with pytest.raises(HiringError) as caught:
+        service.rename_trainee(trainer, card['id'], {'full_name': 'Рахимова  Фарида'})
+    assert caught.value.code == 'HIRING_TRAINEE_NAME_TAKEN'
+    with portal['db']._get_cursor() as cur:
+        assert queries.get_card(cur, card['id'])['full_name'] == 'Оспанова Улжан'
+    assert user(portal, account_id)['name'] == 'Оспанова Улжан'
+
+
 def test_without_accounts_the_funnel_works_as_before(world):
     """Сервис без учёток (тесты, стенды): перевод на обучение учётку не заводит и ничего о ней не говорит."""
     service = world['service']

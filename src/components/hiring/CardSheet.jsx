@@ -17,12 +17,12 @@ import {
     HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
     joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
-    shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeStepReady,
-    trainingDay,
+    shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeRenameReady,
+    traineeStepReady, trainingDay, TRAINEE_STAGES,
 } from './hiringMeta';
 import {
     ConfirmDialog, DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN,
-    TOOLBAR_BTN_PRIMARY,
+    TOOLBAR_BTN_PRIMARY, TraineeNameDialog,
 } from './hiringUi';
 import { HhResume } from './HhResume';
 import { WhatsAppThread } from './WhatsAppPanel';
@@ -1095,6 +1095,8 @@ const CardSheet = ({
     const [move, setMove] = useState(null);
     const [rescheduling, setRescheduling] = useState(false);
     const [editing, setEditing] = useState(false);
+    // Тренер меняет ФИО стажёра своей группы (владелец 07.12.2026).
+    const [renaming, setRenaming] = useState(false);
     const [reassigning, setReassigning] = useState(false);
     const [cancelling, setCancelling] = useState(false);
     const [comment, setComment] = useState('');
@@ -1142,6 +1144,19 @@ const CardSheet = ({
     const card = data?.card;
     const actor = data?.actor || [];
     const isOwnerOrLead = actor.includes('owner') || actor.includes('lead');
+    // Тренеру группы — только ФИО стажёра, если сервер это умеет; закреплённый рекрутер и руководитель правят всю карточку.
+    const trainerRenames = Boolean(card) && !isOwnerOrLead && actor.includes('trainer') && TRAINEE_STAGES.includes(card.stage)
+        && traineeRenameReady(boot);
+    const renameTrainee = async (name) => {
+        try {
+            await api.put(`/cards/${card.id}/name`, { full_name: name });
+            toast('ФИО сохранено', 'success');
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'ФИО не сохранено'), 'error');
+            throw requestError;
+        }
+    };
     // Тренер читает всю воронку (владелец 19.11.2026): в чужой карточке — только просмотр, без комментария и пересчёта смен.
     const readOnly = Boolean(data?.read_only);
     const canMoveTo = (target) => {
@@ -1393,6 +1408,9 @@ const CardSheet = ({
             <IosModal open={open} onClose={onClose} title={title} subtitle={subtitle} maxWidth="max-w-3xl" sizeKey={card ? `ready-${activeTab}` : 'loading'}
                       headerActions={card && isOwnerOrLead && !card.is_closed ? (
                           <button type="button" className={TOOLBAR_BTN} onClick={() => setEditing(true)}><Pencil size={14} /> Изменить</button>
+                      ) : card && trainerRenames ? (
+                          // Тренеру — только ФИО стажёра (владелец 07.12.2026: «у Тренера должна быть возможность поменять фио»).
+                          <button type="button" className={TOOLBAR_BTN} onClick={() => setRenaming(true)}><Pencil size={14} /> Изменить ФИО</button>
                       ) : null}>
                 {error && <div className="py-10 text-center text-[13px] text-rose-600">{error}</div>}
                 {!card && !error && <Loading text="Открываем карточку…" />}
@@ -1632,6 +1650,9 @@ const CardSheet = ({
                            onConfirm={newPassword} text="Прежний пароль перестанет действовать — стажёру придётся войти заново." />
             <CredentialsDialog issued={issued} onClose={() => setIssued(null)} toast={toast} />
             {card && <EditDialog open={editing} onClose={() => setEditing(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
+            {card && trainerRenames && (
+                <TraineeNameDialog open={renaming} onClose={() => setRenaming(false)} initial={card.full_name || ''} onSubmit={renameTrainee} />
+            )}
             {card && <ReassignDialog open={reassigning} onClose={() => setReassigning(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && (
                 <ReasonDialog open={cancelling} onClose={() => setCancelling(false)} title="Отменить начисление" danger confirmLabel="Отменить начисление"

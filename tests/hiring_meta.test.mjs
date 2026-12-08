@@ -19,7 +19,7 @@ import {
     traineeStepReady,
     attendanceLine, attendanceSummary, cellMarkable, journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalReady,
     journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
-    TRANSFER_STAGES, canTransferRow, journalTransferReady, JOURNAL_SEARCH_MIN_CHARS, journalElsewhereLine, journalSearchElsewhere,
+    TRANSFER_STAGES, canTransferRow, journalTransferReady, TRAINEE_STAGES, canRenameRow, traineeRenameReady, JOURNAL_SEARCH_MIN_CHARS, journalElsewhereLine, journalSearchElsewhere,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
     HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
@@ -1037,6 +1037,19 @@ test('group journal: days before the group start are open only to marks already 
     assert.equal(canTransferRow({ ...moved, markable: false }, journal), false);  // выбыл или перенесён раньше
     assert.equal(canTransferRow({ ...moved, stage: 'on_line' }, journal), false);
     assert.equal(SYSTEM_TOUCH_LABELS.group_moved, 'Группа');
+});
+
+test('trainee name: the trainer renames trainees of the group when the server can (owner 07.12.2026)', () => {
+    assert.deepEqual(TRAINEE_STAGES, ['invited_training', 'on_training', 'on_line', 'hired']);
+    const journal = { rename: true };
+    assert.equal(canRenameRow({ stage: 'on_training' }, journal), true);
+    assert.equal(canRenameRow({ stage: 'hired' }, journal), true);
+    assert.equal(canRenameRow({ stage: 'refused' }, journal), false);                    // выбыл
+    assert.equal(canRenameRow({ stage: 'on_training', moved_to: 'ОАК 15:00' }, journal), false);  // уже в другой группе
+    assert.equal(canRenameRow({ stage: 'on_training' }, {}), false);                      // прежний сервер
+    assert.equal(traineeRenameReady({ meta: { trainee_rename: true } }), true);
+    assert.equal(traineeRenameReady({ meta: {} }), false);
+    assert.equal(SYSTEM_TOUCH_LABELS.renamed, 'ФИО');
 });
 
 test('group journal: search in other groups and the line of a trainee found there (owner 07.12.2026)', () => {

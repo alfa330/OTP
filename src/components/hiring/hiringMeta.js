@@ -1067,8 +1067,8 @@ export const SYSTEM_TOUCH_LABELS = {
     mark_dial: 'Статус связи', mark_whatsapp: 'Статус связи', mark_no_answer: 'Статус связи', mark_thinking: 'Статус связи',
     came: 'Собеседование', came_undone: 'Собеседование', no_show: 'Собеседование', interview_result: 'Итог',
     thinking: 'Решение', thinking_undone: 'Решение',
-    // Перевод в другую группу из журнала (07.12.2026).
-    group_moved: 'Группа',
+    // Перевод в другую группу из журнала (07.12.2026); ФИО стажёра поменяли отдельно — и тренер (07.12.2026).
+    group_moved: 'Группа', renamed: 'ФИО',
 };
 
 /*
@@ -1433,6 +1433,13 @@ export const journalElsewhereLine = (item, { phone = false } = {}) => [
     item?.group_name ? `«${item.group_name}»` : '',
     item?.marks_total ? `был ${item.marks_present || 0} из ${item.marks_total}` : '',
 ].filter(Boolean).join(' · ');
+
+/* ФИО стажёра — и тренеру его группы (владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера»):
+   стажёрам — приглашённым на обучение и дальше; сервер говорит, что умеет, отметкой journal.rename (в журнале) и
+   meta.trainee_rename (в карточке). */
+export const TRAINEE_STAGES = ['invited_training', 'on_training', 'on_line', 'hired'];
+export const canRenameRow = (row, journal) => Boolean(journal?.rename) && TRAINEE_STAGES.includes(row?.stage) && !row?.moved_to;
+export const traineeRenameReady = (boot) => Boolean(boot?.meta?.trainee_rename);
 
 /** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
 export const withMark = (journal, cardId, day, mark) => (journal ? {

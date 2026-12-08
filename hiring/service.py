@@ -2562,6 +2562,8 @@ class HiringService:
             'transfer': True,
             # И ищет стажёров по другим группам — для «Перевести сюда» (07.12.2026).
             'search_elsewhere': True,
+            # ФИО стажёра меняет и тренер группы — «Изменить ФИО» в строке (07.12.2026).
+            'rename': True,
             'days': [{'day': day, 'start': day == group['start_date'],
                       'present': sum(1 for _c, at, present in marks if at == day and present),
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
@@ -2660,6 +2662,36 @@ class HiringService:
                                                              'из другой группы', 409)
             self._mark(cursor, ctx, group, card, day, present, now)
             return self._journal(cursor, group, now.date(), ctx)
+
+    def rename_trainee(self, ctx, card_id, payload):
+        """ФИО стажёра — и тренеру его группы (владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера
+        (поскольку до обновления все стажеры записались как кандидат просто)»; IC-341: «Предоставить тренеру доступ к
+        редактированию информации (Фамилия Имя)»). Меняют тренер группы карточки, закреплённый рекрутер и руководитель —
+        только стажёру: приглашённому на обучение и дальше. ФИО — фамилия и имя (rules.trainee_name); стажёрская учётка
+        идёт следом (учётку сотрудника правка не трогает); строка ленты «ФИО: «…» → «…»». Возвращает карточку."""
+        name = rules.trainee_name((payload or {}).get('full_name'))
+        if not name:
+            raise HiringError('HIRING_NEED_TRAINEE_NAME', 'Укажите ФИО стажёра: фамилию и имя')
+        now = self._now()
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id, lock=True)
+            kinds = rules.actor_kinds(self._caps(ctx), card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
+            if not kinds & {'owner', 'lead', 'trainer'}:
+                raise _forbidden('ФИО стажёра меняют тренер его группы, закреплённый рекрутер и руководитель')
+            if card['stage'] not in rules.TRAINEE_STAGES:
+                raise HiringError('HIRING_NOT_TRAINEE', 'ФИО здесь меняют стажёрам — приглашённым на обучение и дальше', 409)
+            before = ' '.join(str(card.get('full_name') or '').split())
+            if name == before:
+                return queries.get_card(cursor, card_id)
+            if self._accounts is not None and card.get('employee_user_id'):
+                try:
+                    self._accounts.sync(card['employee_user_id'], full_name=name, by=ctx['user_id'])
+                except accounts.AccountError as exc:
+                    raise HiringError(exc.code, exc.message, 409)
+            queries.update_card(cursor, card_id, full_name=name, updated_at=now)
+            queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RENAMED, 'ФИО: «%s» → «%s»' % (before or '—', name),
+                              ctx['user_id'], ctx['name'], now, meta={'from': before, 'to': name})
+            return queries.get_card(cursor, card_id)
 
     def journal_search(self, ctx, group_id, query):
         """Поиск стажёра из журнала группы — по другим группам (владелец 07.12.2026: «если стажера поиск нашел в другой

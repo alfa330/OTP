@@ -2774,6 +2774,48 @@ def test_transfer_trainee_between_groups_from_the_journal(world):
     clock.now = NOW
 
 
+def test_trainer_renames_trainee_of_own_group(world):
+    """Владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера (поскольку до обновления все стажеры
+    записались как кандидат просто)»; IC-341: «Предоставить тренеру доступ к редактированию информации (Фамилия Имя)».
+    ФИО стажёра меняют тренер его группы, закреплённый рекрутер и руководитель; тренер другой группы и чужой рекрутер —
+    нет; кандидату до обучения — нет (это правка карточки рекрутера); ФИО — фамилия и имя; строка ленты «ФИО: … → …»;
+    то же ФИО — ничего не пишет."""
+    service = world['service']
+    _add_trainer(world)
+    trainer, stranger, lead, rec, other = (ctx_of(world, TRAINER), ctx_of(world, NEW_TRAINER), ctx_of(world, LEAD_GRANT),
+                                           ctx_of(world, REC1), ctx_of(world, REC2))
+    card = _invite(world, REC1, '8 705 870 20 01', world['group_id'])
+    with world['db']._get_cursor() as cur:
+        cur.execute("UPDATE hiring_cards SET full_name = 'Кандидат' WHERE id = %s", (card['id'],))   # как записывали до 04.12
+    renamed = service.rename_trainee(trainer, card['id'], {'full_name': '  Жумабаева   Камила '})
+    assert renamed['full_name'] == 'Жумабаева Камила'
+    with world['db']._get_cursor() as cur:
+        touch = queries.card_touches(cur, card['id'])[-1]
+    assert (touch['kind'], touch['result'], touch['author_id']) == ('system', 'renamed', TRAINER)
+    assert touch['body'] == 'ФИО: «Кандидат» → «Жумабаева Камила»'
+    assert (touch['meta']['from'], touch['meta']['to']) == ('Кандидат', 'Жумабаева Камила')
+    # То же ФИО — ничего не меняется и не пишется.
+    service.rename_trainee(trainer, card['id'], {'full_name': 'Жумабаева  Камила'})
+    with world['db']._get_cursor() as cur:
+        assert queries.card_touches(cur, card['id'])[-1]['id'] == touch['id']
+    # Рекрутер карточки и руководитель — тоже; ФИО — фамилия и имя.
+    assert service.rename_trainee(rec, card['id'], {'full_name': 'Жумабаева Камила Ериковна'})['full_name'] == 'Жумабаева Камила Ериковна'
+    assert service.rename_trainee(lead, card['id'], {'full_name': 'Жумабаева Камила'})['full_name'] == 'Жумабаева Камила'
+    with pytest.raises(HiringError) as caught:
+        service.rename_trainee(trainer, card['id'], {'full_name': 'Камила'})
+    assert caught.value.code == 'HIRING_NEED_TRAINEE_NAME'
+    # Тренер другой группы и чужой рекрутер — нет.
+    for ctx, code in ((stranger, 'HIRING_FORBIDDEN'), (other, 'HIRING_NOT_FOUND')):
+        with pytest.raises(HiringError) as caught:
+            service.rename_trainee(ctx, card['id'], {'full_name': 'Иванова Анна'})
+        assert caught.value.code == code
+    # Кандидат до обучения — не стажёр: его ФИО правит рекрутер в карточке.
+    early = take_and_touch(world, REC1, '8 705 870 20 02')
+    with pytest.raises(HiringError) as caught:
+        service.rename_trainee(rec, early['id'], {'full_name': 'Иванова Анна'})
+    assert caught.value.code == 'HIRING_NOT_TRAINEE'
+
+
 def test_journal_search_finds_trainees_in_other_groups(world):
     """Владелец 07.12.2026: «если стажера поиск нашел в другой группе то будет кнопка перевести его в эту что бы перевести
     его со всеми отметками». Поиск из журнала находит приглашённых и учащихся других групп по ФИО, телефону и № кандидата —

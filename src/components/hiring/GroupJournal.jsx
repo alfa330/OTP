@@ -3,11 +3,11 @@ import { Check, Search, Settings2, X } from 'lucide-react';
 import IosDatePicker from '../ui/DatePicker';
 import { IosHint, IosMenu, IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import {
-    addDays, attendanceLine, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine,
+    addDays, attendanceLine, canRenameRow, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine,
     journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote, journalSearch, journalSearchElsewhere, markLabel, markOf,
     withMark,
 } from './hiringMeta';
-import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN } from './hiringUi';
+import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN, TraineeNameDialog } from './hiringUi';
 import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
 
 /*
@@ -19,7 +19,8 @@ import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
  * ФИО, телефону и номеру кандидата (владелец 07.12.2026: «добавить возможность Поиска в плашке отметок по номеру телефона,
  * по фио и т.д»); пока ищут, «Все были» скрыта — она отмечает всю группу, а не найденных. У строки стажёра — «Перевести в
  * другую группу» (владелец 07.12.2026: «удобно переводить стажеров между группами… со всеми отметками»): отметки журнала
- * едут вместе с ним. Поиск находит стажёра и в других группах — с кнопкой «Перевести сюда» (тот же перевод).
+ * едут вместе с ним. Поиск находит стажёра и в других группах — с кнопкой «Перевести сюда» (тот же перевод). «Изменить
+ * ФИО» в том же меню — тренеру тоже (до 04.12.2026 многих стажёров записали ником или «Кандидатом»).
  */
 
 const DAY_CHIP = 'flex h-[50px] min-w-[56px] shrink-0 flex-col items-center justify-center rounded-xl px-2 transition active:scale-[0.97] '
@@ -127,6 +128,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     // Найденные поиском в других группах ({ query, items, more, loading }) и тот, кого забирают в эту группу.
     const [elsewhere, setElsewhere] = useState(null);
     const [pulling, setPulling] = useState(null);
+    // Стажёр, которому меняют ФИО.
+    const [renaming, setRenaming] = useState(null);
     const [searchStamp, setSearchStamp] = useState(0);
     const groupId = group?.id || null;
 
@@ -155,6 +158,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setTransferring(null);
         setElsewhere(null);
         setPulling(null);
+        setRenaming(null);
     }, [open, groupId]);
     // Карточку стажёра могли изменить в её окне (отказ, отсев) — журнал перечитывается вместе с разделом.
     useEffect(() => { if (open && groupId) load(); }, [open, groupId, load, version]);
@@ -268,6 +272,17 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
             toast(errorOf(requestError, 'Стажёр не переведён'), 'error');
         } finally {
             setBusy(null);
+        }
+    };
+    const rename = async (name) => {
+        const row = renaming;
+        try {
+            await api.put(`/cards/${row.card_id}/name`, { full_name: name });
+            toast('ФИО сохранено', 'success');
+            await load();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'ФИО не сохранено'), 'error');
+            throw requestError;
         }
     };
     const removeDay = async (value, force) => {
@@ -399,9 +414,12 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     {value === null ? '—' : markLabel(value)}
                                                 </span>
                                             )}
-                                            {canTransferRow(row, journal) ? (
+                                            {canTransferRow(row, journal) || canRenameRow(row, journal) ? (
                                                 <IosMenu label={`Действия: ${name}`} disabled={Boolean(busy)}
-                                                         items={[{ key: 'transfer', label: 'Перевести в другую группу', onSelect: () => setTransferring(row) }]} />
+                                                         items={[
+                                                             canTransferRow(row, journal) && { key: 'transfer', label: 'Перевести в другую группу', onSelect: () => setTransferring(row) },
+                                                             canRenameRow(row, journal) && { key: 'rename', label: 'Изменить ФИО', onSelect: () => setRenaming(row) },
+                                                         ]} />
                                             ) : journal.transfer ? <span aria-hidden="true" className="w-8 shrink-0" /> : null}
                                         </li>
                                     );
@@ -442,6 +460,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                            text={pulling ? `${traineeName(pulling)} — сейчас в «${pulling.group_name}»${pulling.trainer_name ? `, тренер ${pulling.trainer_name}` : ''}. ${
                                pulling.marks_total ? `Отметки журнала (${pulling.marks_total}) переедут вместе со стажёром.` : 'Отметок журнала пока нет.'}` : ''}
                            confirmLabel="Перевести" onConfirm={pull} />
+            <TraineeNameDialog open={Boolean(renaming)} onClose={() => setRenaming(null)} initial={renaming?.full_name || ''} onSubmit={rename} />
             <TransferDialog open={Boolean(transferring)} row={transferring} group={group} api={api} boot={boot} busy={busy === 'transfer'}
                             onClose={() => setTransferring(null)} onConfirm={transfer} />
             <ConfirmDialog open={Boolean(removing)} onClose={() => setRemoving(null)} danger busy={busy === 'days'}
