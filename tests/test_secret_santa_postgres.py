@@ -508,16 +508,24 @@ def _preset(db, giver, receiver, today=TODAY, who=4):
 
 
 def test_presets_on_real_sql(db):
-    """Пары главы СЗоВ (04.12.2026): код отдела в контексте, порядок задания,
-    ограничения таблицы, жеребьёвка отдаёт заданное, учёт главы показывает."""
+    """Заданные пары (04.12.2026 — глава СЗоВ, с 08.12.2026 — руководитель любой группы):
+    отделы в игре в контексте, порядок задания, ограничения таблицы, жеребьёвка отдаёт
+    заданное, учёт главы показывает."""
     import psycopg2
     head = _ctx(db, 4)
-    assert head['preset_department_ids'] == [5] and access.can_preset(head, 5)
+    assert head['enabled_department_ids'] == [5] and access.can_preset(head, 5)   # 7 в игре, но закрыт
     assert not access.can_preset(_ctx(db, 9), 5)                  # супер-админ — нет
     with db._get_cursor() as cur:                              # владелец портала — да
         cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')",
-                    (access.PRESET_USER_IDS[0],))
-    assert access.can_preset(_ctx(db, access.PRESET_USER_IDS[0]), 5)
+                    (access.LEAD_USER_IDS[0],))
+    assert access.can_preset(_ctx(db, access.LEAD_USER_IDS[0]), 5)
+    assert not access.can_preset(_ctx(db, access.LEAD_USER_IDS[0]), 6)            # ОП ещё не в игре
+    with db._get_cursor() as cur:                              # ОП в игре, его глава — СВ продаж 12
+        cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 6)', (SEASON,))
+        cur.execute('UPDATE departments SET head_user_id = 12 WHERE id = 6')
+    assert _ctx(db, 4)['enabled_department_ids'] == [5, 6]
+    assert access.can_preset(_ctx(db, 12), 6) and not access.can_preset(_ctx(db, 12), 5)
+    assert access.can_preset(_ctx(db, access.LEAD_USER_IDS[0]), 6) and not access.can_preset(_ctx(db, 4), 6)
     _schedule(db, gift_limit=10000)
     _join(db, 1, 2, 3, 4)
     _preset(db, 1, 2)
@@ -620,12 +628,12 @@ def _edit_wish(db, who, user_id, wish):
 
 
 def test_wish_edit_on_real_sql(db):
-    """Пожелание меняют владелец портала и Руслан (07.12.2026): текст новый, когда
-    человек вступил — прежнее, кто поменял — в учёте у всех, кто видит пожелания;
-    Санта видит новое. Без пожелания и не из состава отдела — не трогаем; CHECK
-    длины держит и правку."""
+    """Пожелание меняют владелец портала и Руслан (07.12.2026), с 08.12.2026 — и
+    руководитель группы: текст новый, когда человек вступил — прежнее, кто поменял —
+    в учёте у всех, кто видит пожелания; Санта видит новое. Без пожелания и не из
+    состава отдела — не трогаем; CHECK длины держит и правку."""
     import psycopg2
-    owner = access.WISH_EDIT_USER_IDS[0]
+    owner = access.LEAD_USER_IDS[0]
     with db._get_cursor() as cur:
         cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')", (owner,))
     _schedule(db)
@@ -656,15 +664,15 @@ def test_wish_edit_on_real_sql(db):
     assert rows[3]['wish_edited']['at'] and rows[3]['joined_at'] == before[3]['joined_at']
     assert rows[1]['wish_edited'] is None and rows[5]['wish_edited'] is None
     assert len(head['people']) == len(before)                   # джойн не плодит строки
-    assert mine['wish_edit'] is True and 'wish_edit' not in head
+    assert mine['wish_edit'] is True and head['wish_edit'] is True
     # У уволенного и у сотрудника другого отдела пожелания есть, но в учёте отдела 5 их нет.
     with db._get_cursor() as cur:
         cur.execute("INSERT INTO secret_santa_wishes (season, user_id, wish) VALUES (%s, 6, 'Плед'), (%s, 8, 'Плед')",
                     (SEASON, SEASON))
     for who, user_id, code in ((owner, 5, 'SANTA_WISH_NOT_FOUND'), (owner, 6, 'SANTA_WISH_NOT_MEMBER'),
                                (owner, 8, 'SANTA_WISH_NOT_MEMBER'), (owner, 9, 'SANTA_WISH_NOT_MEMBER'),
-                               (4, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (9, 3, 'SANTA_WISH_EDIT_FORBIDDEN'),
-                               # 2 и 1 здесь — участницы, не Руслан и не Ару: без учёта номер правки не даёт
+                               (12, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (9, 3, 'SANTA_WISH_EDIT_FORBIDDEN'),
+                               # 2 здесь — участница, не Руслан: без учёта номер правки не даёт
                                (2, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (1, 3, 'SANTA_WISH_EDIT_FORBIDDEN')):
         with pytest.raises(service.SantaError) as error:
             _edit_wish(db, who, user_id, 'Другое')
@@ -699,7 +707,8 @@ def _mark(db, who, user_id, brought=True, department_id=5):
 
 
 def test_gift_marks_on_real_sql(db):
-    """«Принёс подарок» (07.12.2026): ставят руководитель СЗоВ, владелец портала и Руслан — отметка на паре,
+    """«Принёс подарок» (07.12.2026, с 08.12.2026 — в любом отделе): ставят руководитель группы,
+    владелец портала и Руслан — отметка на паре,
     повторная не сдвигает ни время, ни автора, снять можно; без пары и не из состава —
     отказ; видят руководитель и супер-админ; в выгрузке — только вступившие."""
     _schedule(db)
@@ -730,7 +739,7 @@ def test_gift_marks_on_real_sql(db):
         assert error.value.code == code, (who, user_id)
     assert _mark(db, 4, 2, brought=False) == {'id': 2, 'gift': None}
     # «Галочку могут ставить, аур, я и руслан»: владелец портала отмечает, руководитель снимает.
-    owner = access.GIFT_MARK_USER_IDS[0]
+    owner = access.LEAD_USER_IDS[0]
     with db._get_cursor() as cur:
         cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin')", (owner,))
     assert _mark(db, owner, 3)['gift']['by_name'] == 'Владелец Портала'
@@ -1027,7 +1036,7 @@ def test_same_day_draw_order_constraint_on_live_base(db):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _owner(db):
-    owner = access.EXCLUDE_USER_IDS[0]
+    owner = access.LEAD_USER_IDS[0]
     with db._get_cursor() as cur:
         cur.execute("INSERT INTO users (id, name, role) VALUES (%s, 'Владелец Портала', 'super_admin') "
                     "ON CONFLICT (id) DO NOTHING", (owner,))
@@ -1068,12 +1077,15 @@ def test_removed_person_leaves_the_roster_on_real_sql(db):
         assert 2 not in [r['user_id'] for r in queries.draw_announcement_recipients(cur, SEASON, [5])]
         view = service.department_people(cur, _ctx(db, owner), season=SEASON, department_id=5, today=TODAY)
         head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=TODAY)
+        admin = service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5, today=TODAY)
         cur.execute('SELECT season, user_id, department_id, excluded_by FROM secret_santa_exclusions')
         assert cur.fetchall() == [(SEASON, 2, 5, owner)]
     assert [p['id'] for p in view['people']] == [1, 3, 4, 5]
     assert [(p['id'], p['removed']['by_name']) for p in view['removed']] == [(2, 'Владелец Портала')]
     assert view['removed'][0]['removed']['at'] and view['exclude'] is True
-    assert 'exclude' not in head and [p['id'] for p in head['removed']] == [2]
+    # Руководитель группы убирает и возвращает сам (08.12.2026), другой супер-админ — только видит.
+    assert head['exclude'] is True and [p['id'] for p in head['removed']] == [2]
+    assert 'exclude' not in admin and [p['id'] for p in admin['removed']] == [2]
     _exclude(db, owner, 2, excluded=False)
     assert _ctx(db, 2)['department_enabled'] is True
     with db._get_cursor() as cur:
@@ -1150,20 +1162,21 @@ def test_bell_wakes_the_removed_and_the_returned(db):
 
 def test_change_log_on_real_sql(db):
     """Журнал на настоящем SQL: подробности — jsonb, имена — из users, фильтры и
-    страницы; строки заданных пар — только там, где человек сам их задаёт; Ару —
-    своя группа; прошлый сезон не виден."""
+    страницы; строки заданных пар — только там, где человек сам их задаёт (в отделе
+    вне игры — никому); руководитель — своя группа; прошлый сезон не виден."""
     owner = _owner(db)
     _schedule(db)
     _join(db, 1, 2, 3)
     with db._get_cursor() as cur:
         service.edit_wish(cur, _ctx(db, owner), season=SEASON, department_id=5, user_id=2, wish='Плед «тёплый»')
         queries.log_event(cur, SEASON, 6, 'preset_set', actor_id=12, user_id=8, target_id=12)
+        queries.log_event(cur, SEASON, 7, 'preset_set', actor_id=12, user_id=10, target_id=12)   # отдел закрыт
         queries.log_event(cur, SEASON - 1, 5, 'join', actor_id=1, user_id=1)
         service.set_department(cur, _ctx(db, owner), season=SEASON, department_id=6, enabled=True)
     page = _log(db, owner)
-    assert [e['action'] for e in page['entries']] == ['department_on', 'wish_edit', 'join', 'join', 'join']
-    assert page['entries'][1]['details'] == {'before': 'Пожелание 2', 'after': 'Плед «тёплый»'}
-    assert page['entries'][1]['at'] and page['entries'][1]['restored'] is False
+    assert [e['action'] for e in page['entries']] == ['department_on', 'preset_set', 'wish_edit', 'join', 'join', 'join']
+    assert page['entries'][2]['details'] == {'before': 'Пожелание 2', 'after': 'Плед «тёплый»'}
+    assert page['entries'][2]['at'] and page['entries'][2]['restored'] is False
     assert page['people'][str(owner)] == 'Владелец Портала' and page['people']['2'] == 'Бекова Дана'
     assert page['departments'] == [{'id': 6, 'name': 'Отдел продаж'}, {'id': 5, 'name': 'СЗоВ'}]
     assert page['restored_until'] is None and page['next_before'] is None
@@ -1171,14 +1184,24 @@ def test_change_log_on_real_sql(db):
     rest = _log(db, owner, before=first['next_before'])
     assert first['next_before'] == first['entries'][-1]['id']
     assert [e['id'] for e in first['entries'] + rest['entries']] == [e['id'] for e in page['entries']]
-    assert [e['action'] for e in _log(db, owner, kind='leaders')['entries']] == ['department_on', 'wish_edit']
+    assert [e['action'] for e in _log(db, owner, kind='leaders')['entries']] == ['department_on', 'preset_set', 'wish_edit']
     assert [e['action'] for e in _log(db, owner, kind='players')['entries']] == ['join'] * 3
-    assert [e['action'] for e in _log(db, owner, department_id=6)['entries']] == ['department_on']
-    # Ару — глава своей группы: журнал только её отдела.
+    assert [e['action'] for e in _log(db, owner, department_id=6)['entries']] == ['department_on', 'preset_set']
+    assert _log(db, owner, department_id=7)['entries'] == []
+    # Руководитель группы (здесь 1) — журнал только своего отдела; ОП 6 в игре, его журнал ему не виден.
     with db._get_cursor() as cur:
-        cur.execute('UPDATE departments SET head_user_id = %s WHERE id = 5', (access.LOG_USER_IDS[2],))
-    aru = _log(db, access.LOG_USER_IDS[2])
-    assert {e['department_id'] for e in aru['entries']} == {5} and aru['departments'] == [{'id': 5, 'name': 'СЗоВ'}]
+        cur.execute('UPDATE departments SET head_user_id = 1 WHERE id = 5')
+    head = _log(db, 1)
+    assert {e['department_id'] for e in head['entries']} == {5} and head['departments'] == [{'id': 5, 'name': 'СЗоВ'}]
+    with pytest.raises(service.SantaError) as error:
+        _log(db, 1, department_id=6)
+    assert error.value.code == 'SANTA_LOG_FORBIDDEN'
+    # Глава ОП (12) — журнал своей группы, и строки заданных там пар он видит: задаёт их сам.
+    with db._get_cursor() as cur:
+        cur.execute('UPDATE departments SET head_user_id = 12 WHERE id = 6')
+    op_head = _log(db, 12)
+    assert [e['action'] for e in op_head['entries']] == ['department_on', 'preset_set']
+    assert op_head['departments'] == [{'id': 6, 'name': 'Отдел продаж'}]
     for who in (9, 4):
         with pytest.raises(service.SantaError) as error:
             _log(db, who)

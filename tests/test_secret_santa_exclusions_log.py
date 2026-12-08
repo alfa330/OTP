@@ -5,7 +5,9 @@
 сотрудников, чтобы в будущем они не участвовали в жеребьёвке и т. д., так же
 добавить журнал изменений, что я и Руслан, так же Ару могли всё видеть». Ответы
 на вопросы: убран — только в этом году; журнал у Ару — только СЗоВ; в журнале —
-всё (действия ведущих и участников).
+всё (действия ведущих и участников). Затем (тот же день): «все что есть у сзов
+сделать и у других, доступы будут у руководителей и у нас с русланом» — убирать и
+читать журнал своей группы может руководитель любого отдела.
 
 База — та же в памяти, что у tests/test_secret_santa.py (FakeStore): убранный
 выпадает из состава так же, как в roster_sql. Настоящий SQL — в
@@ -31,45 +33,53 @@ except ImportError:  # pragma: no cover
 
 def _ctx(user_id, role='operator', **extra):
     ctx = {'user_id': user_id, 'role': role, 'status': 'working', 'department_id': 5, 'department_enabled': True,
-           'in_roster': True, 'headed_department_ids': [], 'headed_enabled_ids': [], 'preset_department_ids': [5]}
+           'in_roster': True, 'headed_department_ids': [], 'headed_enabled_ids': [], 'enabled_department_ids': [5]}
     ctx.update(extra)
     return ctx
 
 
 class ExclusionAccessTests(unittest.TestCase):
-    def test_only_owner_and_ruslan_remove(self):
-        self.assertEqual(access.EXCLUDE_USER_IDS, (OWNER, RUSLAN))
+    def test_heads_owner_and_ruslan_remove(self):
+        self.assertEqual(access.LEAD_USER_IDS, (OWNER, RUSLAN))
         self.assertTrue(access.can_exclude(_ctx(OWNER, 'super_admin'), 5))
         self.assertTrue(access.can_exclude(_ctx(RUSLAN, 'super_admin'), 7))
-        # Остальные супер-админы, главы (и Ару) — нет.
+        # Руководитель — в своей группе (Ару и любой другой), не в чужой.
+        for head in (ARU, 40):
+            self.assertTrue(access.can_exclude(_ctx(head, 'sv', headed_enabled_ids=[5]), 5))
+            self.assertFalse(access.can_exclude(_ctx(head, 'sv', headed_enabled_ids=[5]), 6))
+        self.assertFalse(access.can_exclude(_ctx(40, 'sv', headed_department_ids=[5]), 5))     # отдел не в игре
+        # Остальные супер-админы и участники — нет.
         self.assertFalse(access.can_exclude(_ctx(50, 'super_admin'), 5))
-        self.assertFalse(access.can_exclude(_ctx(ARU, 'sv', headed_enabled_ids=[5]), 5))
-        self.assertFalse(access.can_exclude(_ctx(40, 'sv', headed_enabled_ids=[5]), 5))
+        self.assertFalse(access.can_exclude(_ctx(3), 5))
         # Номер учётки без открытого учёта отдела права не даёт.
         self.assertFalse(access.can_exclude(_ctx(OWNER, 'operator'), 5))
         self.assertFalse(access.can_exclude(_ctx(OWNER, 'super_admin'), None))
         self.assertFalse(access.can_exclude(None, 5))
 
-    def test_log_owner_and_ruslan_everything_aru_her_group(self):
+    def test_log_owner_and_ruslan_everything_heads_their_group(self):
         self.assertEqual(access.log_department_ids(_ctx(OWNER, 'super_admin')), None)
         self.assertEqual(access.log_department_ids(_ctx(RUSLAN, 'super_admin')), None)
         self.assertEqual(access.log_department_ids(_ctx(ARU, 'sv', headed_enabled_ids=[5])), [5])
+        self.assertEqual(access.log_department_ids(_ctx(40, 'sv', headed_enabled_ids=[6, 9])), [6, 9])
         # «Только СЗоВ»: даже будь Ару супер-админом — её группа, а не все отделы.
         self.assertEqual(access.log_department_ids(_ctx(ARU, 'super_admin', headed_enabled_ids=[5])), [5])
         self.assertEqual(access.log_department_ids(_ctx(ARU, 'sv')), [])
-        for ctx in (_ctx(50, 'super_admin'), _ctx(40, 'sv', headed_enabled_ids=[5]), _ctx(3), None):
+        for ctx in (_ctx(50, 'super_admin'), _ctx(40, 'sv', headed_department_ids=[5]), _ctx(3), None):
             self.assertEqual(access.log_department_ids(ctx), [])
             self.assertFalse(access.can_view_log(ctx))
         self.assertTrue(access.can_view_log(_ctx(OWNER, 'super_admin')))
-        self.assertTrue(access.can_view_log(_ctx(ARU, 'sv', headed_enabled_ids=[5])))
+        self.assertTrue(access.can_view_log(_ctx(40, 'sv', headed_enabled_ids=[5])))
         # Владелец портала не супер-админ (так не бывает, но правило не должно открыть всё) — свои отделы.
         self.assertEqual(access.log_department_ids(_ctx(OWNER, 'sv', headed_enabled_ids=[9])), [9])
 
     def test_preset_lines_only_where_the_viewer_presets(self):
         self.assertEqual(access.log_preset_department_ids(_ctx(OWNER, 'super_admin')), [5])
         self.assertEqual(access.log_preset_department_ids(_ctx(ARU, 'sv', headed_enabled_ids=[5])), [5])
+        self.assertEqual(access.log_preset_department_ids(_ctx(40, 'sv', headed_enabled_ids=[5])), [5])
+        self.assertEqual(access.log_preset_department_ids(
+            _ctx(40, 'sv', headed_enabled_ids=[6], enabled_department_ids=[5, 6])), [6])
         self.assertEqual(access.log_preset_department_ids(_ctx(50, 'super_admin')), [])
-        self.assertEqual(access.log_preset_department_ids(_ctx(OWNER, 'super_admin', preset_department_ids=[])), [])
+        self.assertEqual(access.log_preset_department_ids(_ctx(OWNER, 'super_admin', enabled_department_ids=[])), [])
 
 
 class _Base(base.StoreTestCase):
@@ -183,7 +193,7 @@ class ExclusionTests(_Base):
 
     def test_rights_and_wrong_people(self):
         self.join_all(1, 2, 3)
-        for who in (50, ARU, 41, 3):
+        for who in (50, 41, 3):                     # другой супер-админ, глава другого отдела, участник
             self.refused(lambda: self.exclude(3, who=who), 'SANTA_EXCLUDE_FORBIDDEN', 403)
         self.refused(lambda: self.exclude(41), 'SANTA_EXCLUDE_NOT_MEMBER', 404)          # не из отдела 5
         self.refused(lambda: self.exclude(3, excluded=False), 'SANTA_EXCLUDE_NOT_REMOVED', 404)
@@ -192,12 +202,24 @@ class ExclusionTests(_Base):
         self.refused(lambda: self.exclude(3), 'SANTA_EXCLUDE_NOT_MEMBER', 404)            # уже убран
         self.assertEqual(len(self.store.actions()), 1)
 
-    def test_head_and_other_admins_see_who_was_removed_but_get_no_buttons(self):
-        self.exclude(3)
-        for who in (ARU, 50):
-            view = self.people(who=who)
-            self.assertEqual([p['id'] for p in view['removed']], [3])
-            self.assertNotIn('exclude', view)
+    def test_heads_remove_in_their_group_other_admins_only_see(self):
+        """08.12.2026 «доступы будут у руководителей»: Ару убирает и возвращает в своей
+        группе, глава отдела 6 — в своей; другой супер-админ только видит, кого убрали."""
+        self.join_all(1, 2, 3)
+        self.exclude(3, who=ARU)
+        view = self.people(who=ARU)
+        self.assertEqual(([p['id'] for p in view['removed']], view['exclude']), ([3], True))
+        self.assertEqual(view['removed'][0]['removed']['by_name'], 'Сотрудник 1')
+        view = self.people(who=50)
+        self.assertEqual([p['id'] for p in view['removed']], [3])
+        self.assertNotIn('exclude', view)
+        self.exclude(3, excluded=False, who=ARU)
+        self.assertEqual(self.store.actions(), [('exclude', ARU, 3, None, {'joined': True}),
+                                                ('restore', ARU, 3, None, None)])
+        self.store.add(7, department_id=6)
+        self.exclude(7, who=41, department_id=6)
+        self.assertEqual([p['id'] for p in self.people(who=41, department_id=6)['removed']], [7])
+        self.refused(lambda: self.exclude(7, excluded=False, who=ARU, department_id=6), 'SANTA_EXCLUDE_FORBIDDEN', 403)
 
     def test_export_lists_removed_at_the_end(self):
         self.join_all(1, 2, 3, 4)
@@ -307,13 +329,19 @@ class LogTests(_Base):
         self.assertEqual(page['people'], {str(OWNER): 'Владелец Портала', '2': 'Сотрудник 2', '3': 'Сотрудник 3'})
         self.assertEqual(page['departments'], [{'id': 5, 'name': 'Отдел 5'}, {'id': 6, 'name': 'Отдел 6'}])
         self.assertIsNone(page['next_before'])
-        # Ару (глава отдела 5) — только своя группа; другой супер-админ и глава другого отдела — нет журнала.
+        # Ару (глава отдела 5) — только своя группа; другой супер-админ — нет журнала; глава
+        # отдела 6 — журнал своей группы, пока она в игре (здесь её только что выключили).
         self.assertEqual([e['action'] for e in self.log(who=ARU)['entries']], ['exclude', 'wish_edit'])
         for who in (50, 41):
             self.refused(lambda: self.log(who=who), 'SANTA_LOG_FORBIDDEN', 403)
         self.refused(lambda: self.log(who=ARU, department_id=6), 'SANTA_LOG_FORBIDDEN', 403)
+        service.set_department(None, me, season=SEASON, department_id=6, enabled=True)
+        head_of_six = self.log(who=41)
+        self.assertEqual([e['action'] for e in head_of_six['entries']], ['department_on', 'department_off'])
+        self.assertEqual(head_of_six['departments'], [{'id': 6, 'name': 'Отдел 6'}])
+        self.refused(lambda: self.log(who=41, department_id=5), 'SANTA_LOG_FORBIDDEN', 403)
         # Фильтры: отдел, ведущие и участники, страницы.
-        self.assertEqual([e['action'] for e in self.log(department_id=6)['entries']], ['department_off'])
+        self.assertEqual([e['action'] for e in self.log(department_id=6)['entries']], ['department_on', 'department_off'])
         self.draw(1, today=DRAW_DAY)
         self.assertEqual([e['action'] for e in self.log(kind='players')['entries']], ['draw'])
         self.assertNotIn('draw', [e['action'] for e in self.log(kind='leaders')['entries']])
@@ -325,9 +353,16 @@ class LogTests(_Base):
 
     def test_pairs_set_in_advance_stay_secret(self):
         """Строки заданных пар и пометку «выпала заданная» видит только тот, кто сам
-        задаёт пары в отделе; в отделе без заданных пар их не покажут никому."""
+        задаёт пары в отделе: глава отдела и владелец портала — да, другой глава этих
+        строк в своём журнале не получит; в отделе вне игры их не покажут никому."""
         self.store.log_event(None, SEASON, 6, 'preset_set', actor_id=41, user_id=7, target_id=8)
         self.store.log_event(None, SEASON, 6, 'draw', actor_id=7, user_id=7, target_id=8, details={'preset': True})
+        for who in (OWNER, 41):
+            entries = self.log(who=who)['entries']
+            self.assertEqual([(e['action'], e['details']) for e in entries],
+                             [('draw', {'preset': True}), ('preset_set', {})], who)
+        self.assertEqual(self.log(who=ARU)['entries'], [])                   # её группа — отдел 5
+        self.store.enabled.discard((SEASON, 6))
         entries = self.log()['entries']
         self.assertEqual([(e['action'], e['details']) for e in entries], [('draw', {})])
 

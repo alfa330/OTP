@@ -11,7 +11,7 @@ import json
 import re
 from datetime import date, datetime, timedelta
 
-from . import access, rules
+from . import rules
 
 # Пространство ключей pg_advisory_xact_lock(int, int): 'SANT' в ASCII. Второй
 # ключ — отдел; сезон в ключ не входит — играет всегда текущий.
@@ -165,7 +165,7 @@ SELECT u.name, u.role, u.status, u.department_id, d.name,
                   WHERE h.head_user_id = u.id AND h.is_active), '{}'),
        COALESCE((SELECT array_agg(p.id ORDER BY p.id) FROM departments p
                   JOIN secret_santa_departments s ON s.department_id = p.id AND s.season = %(season)s
-                  WHERE p.is_active AND lower(btrim(COALESCE(p.code, ''))) = ANY(%(preset_codes)s)), '{}')
+                  WHERE p.is_active), '{}')
   FROM users u
   LEFT JOIN departments d ON d.id = u.department_id
   LEFT JOIN (""" + roster_sql(user='%(user_id)s') + """) r ON TRUE
@@ -183,13 +183,12 @@ def load_context(cursor, user_id, season):
     (выключенный в «Отделах» отдел состава не даёт). in_roster — в составе ли он
     хоть какого-то отдела: отдел ещё не включили, но включат — он будет играть.
     """
-    cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season),
-                                  'preset_codes': list(access.PRESET_DEPARTMENT_CODES)})
+    cursor.execute(_CONTEXT_SQL, {'user_id': int(user_id), 'season': int(season)})
     row = cursor.fetchone()
     if not row:
         return None
     (name, role, status, own_department_id, own_department_name, roster_department_id, roster_department_name,
-     roster_enabled, headed, headed_enabled, preset_departments) = row
+     roster_enabled, headed, headed_enabled, enabled_departments) = row
     in_roster = roster_department_id is not None
     headed_enabled = [int(x) for x in (headed_enabled or [])]
     return {
@@ -205,9 +204,8 @@ def load_context(cursor, user_id, season):
         # Отделы, которые человек возглавляет и которые в игре: в них он
         # выставляет сроки и видит учёт сотрудников.
         'headed_enabled_ids': headed_enabled,
-        # Отделы в игре, где задают пары (access.PRESET_DEPARTMENT_CODES — СЗоВ):
-        # их глава, владелец портала и Руслан (access.can_preset).
-        'preset_department_ids': [int(x) for x in (preset_departments or [])],
+        # Отделы в игре в этом сезоне: пары задают только в них (access.can_preset).
+        'enabled_department_ids': [int(x) for x in (enabled_departments or [])],
     }
 
 
@@ -947,8 +945,7 @@ def member_agreement(cursor, season, department_id, user_id):
 
 
 def department_info(cursor, department_id):
-    """Отдел: имя, действует ли и код из «Отделов» (по коду — колонка «Принёс
-    подарок» и выгрузка учёта, access.GIFT_DEPARTMENT_CODES)."""
+    """Отдел: имя, действует ли и код из «Отделов»."""
     cursor.execute("SELECT name, is_active, code FROM departments WHERE id = %s", (int(department_id),))
     row = cursor.fetchone()
     if not row:
