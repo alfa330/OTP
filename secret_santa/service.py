@@ -101,6 +101,12 @@ def draw_inputs(members, pairs):
     return candidates, givers_left, received
 
 
+def settled_pairs(members, pairs):
+    """{дарит: получает} — пары, которые жеребьёвка считает состоявшимися (оба ещё в
+    игре; как settled в draw_inputs): по ним правило «без 1 ↔ 2» видит цепочки."""
+    return {giver: receiver for giver, receiver in pairs if giver in members and receiver in members}
+
+
 def _availability(members, pairs, giver_id, presets=()):
     """Можно ли тянуть сейчас и почему нет: None, 'alone' или 'no_one_left'.
 
@@ -362,9 +368,12 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None, now=None):
 
     candidates, givers_left, received = draw_inputs(members, pairs)
     presets = queries.load_presets(cursor, season, department_id)
+    # Без «1 дарит 2, а 2 — 1» и с «парень — девушка», пока так складывается (владелец
+    # 08.12.2026): правилу нужны вытянутые пары и пол участников.
     receiver_id = rules.draw_for(
         me, giver_key=members[me]['key'], candidates=candidates, givers_left=givers_left, received=received,
-        presets=presets, rng=rng or system_rng())
+        presets=presets, rng=rng or system_rng(), settled=settled_pairs(members, pairs),
+        genders={uid: m.get('gender') for uid, m in members.items()})
     if receiver_id is None:
         others = [uid for uid, m in members.items() if m['joined'] and uid != me]
         if not others:

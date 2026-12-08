@@ -523,9 +523,11 @@ class FakeStore:
         self.log = []              # журнал изменений: строки, как их пишет queries.log_event
         self.locks = []
 
-    def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None):
+    def add(self, user_id, department_id=5, status='working', name=None, role='operator', telegram_id=None,
+            gender=None):
         self.users[user_id] = {'name': name or 'Сотрудник %d' % user_id, 'status': status,
-                               'department_id': department_id, 'role': role, 'telegram_id': telegram_id}
+                               'department_id': department_id, 'role': role, 'telegram_id': telegram_id,
+                               'gender': gender}
 
     def join(self, user_id, wish='Книга', season=SEASON):
         self.wishes[(season, user_id)] = wish
@@ -622,7 +624,8 @@ class FakeStore:
 
     def load_members(self, cursor, season, department_id):
         return {uid: {'id': uid, 'name': u['name'], 'key': rules.person_key(u['name']),
-                      'avatar_bucket': None, 'avatar_blob_path': None, 'joined': self._joined(season, uid)}
+                      'avatar_bucket': None, 'avatar_blob_path': None, 'joined': self._joined(season, uid),
+                      'gender': rules.gender_of(u.get('gender'), u['name'])}
                 for uid, u in sorted(self.users.items()) if self._plays_in(season, uid, department_id)}
 
     def load_pairs(self, cursor, season, department_id):

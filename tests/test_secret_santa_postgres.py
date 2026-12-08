@@ -41,7 +41,7 @@ BASE_DDL = '''
                               head_user_id integer, is_active boolean NOT NULL DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, role text NOT NULL,
                         status text NOT NULL DEFAULT 'working', department_id integer REFERENCES departments(id),
-                        supervisor_id integer,
+                        supervisor_id integer, gender varchar(20),
                         avatar_bucket text, avatar_blob_path text, telegram_id bigint);
     INSERT INTO departments (id, code, name, head_user_id) VALUES
         (5, 'szov', 'СЗоВ', 4), (6, 'op', 'Отдел продаж', NULL), (7, 'old', 'Закрытый', NULL);
@@ -1228,3 +1228,26 @@ def test_exclusions_and_log_appear_on_live_base(db):
         cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_secret_santa_bell_exclusions' "
                     "AND tgrelid = 'secret_santa_exclusions'::regclass")
         assert cur.fetchone()[0] == 1
+
+
+def test_members_carry_gender_and_draws_avoid_mutual_pairs(db):
+    """Распределение (владелец 08.12.2026): пол — из карточки, а если там пусто — по
+    ФИО; настоящая жеребьёвка под замком отдела не делает «1 дарит 2, а 2 — 1» и даёт
+    «парень — девушка», пока так складывается."""
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET name = 'Арманов Айдос', gender = NULL WHERE id = 1")      # по ФИО — парень
+        cur.execute("UPDATE users SET gender = 'female' WHERE id = 2")                         # Бекова — по карточке
+        cur.execute("UPDATE users SET name = 'Ветрова Илья', gender = 'male' WHERE id = 3")    # карточка главнее ФИО
+        cur.execute("UPDATE users SET name = 'Ким Алия', gender = NULL WHERE id = 5")
+        members = queries.load_members(cur, SEASON, 5)
+    assert {uid: members[uid]['gender'] for uid in (1, 2, 3, 5)} == {1: 'male', 2: 'female', 3: 'male', 5: 'female'}
+    _schedule(db)
+    _join(db, 1, 2, 3, 5)
+    for seed, uid in enumerate((2, 1, 5, 3)):
+        assert _draw(db, uid, seed=seed) == {'drawn': True}
+    with db._get_cursor() as cur:
+        pairs = dict(queries.load_pairs(cur, SEASON, 5))
+    assert sorted(pairs) == [1, 2, 3, 5] and sorted(pairs.values()) == [1, 2, 3, 5]
+    assert all(pairs[pairs[giver]] != giver for giver in pairs), pairs                    # взаимных нет
+    gender = {1: 'male', 2: 'female', 3: 'male', 5: 'female'}
+    assert all(gender[giver] != gender[receiver] for giver, receiver in pairs.items()), pairs

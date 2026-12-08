@@ -1,11 +1,13 @@
 """Правила «Тайного Санты». Чистая логика: ни базы, ни Flask, ни часов.
 
-Здесь шесть вещей:
+Здесь:
   * сезон игры по дате;
   * сроки отдела и стадия игры по ним (владелец 02.12.2026);
   * пожелание — чистка и проверка текста (зеркало — santaModel.js, тест сверяет);
   * подпись под условиями участия — штрихи пёрышком;
-  * выбор подопечного — кого вытянет рандомайзер;
+  * выбор подопечного — кого вытянет рандомайзер: без «1 дарит 2, а 2 — 1» и с
+    «парень — девушка», пока так складывается (владелец 08.12.2026);
+  * пол по карточке, а если там пусто — по ФИО (для «парень — девушка»);
   * пары, заданные руководителем до дня жеребьёвки (владелец 04.12.2026);
   * место в идущей жеребьёвке для вступившего после срока (владелец 07.12.2026).
 
@@ -492,7 +494,217 @@ def allowed_receivers(*, giver_id, giver_key, candidates, received):
             if uid not in received and uid != giver_id and candidates[uid] != giver_key]
 
 
-def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, rng):
+# ─────────────────────────────────────────────────────────────────────────────
+# Пол — для «парень — девушка» (владелец 08.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+MALE = 'male'
+FEMALE = 'female'
+
+# Пол берётся из карточки (users.gender), а если там пусто — по ФИО. В портале ФИО
+# пишут «Фамилия Имя Отчество». Надёжнее всего отчество — русское (-вич/-вна) и
+# казахское (-ұлы/-қызы, слитно или отдельным словом), затем фамилия (-ов/-ова,
+# -ев/-ева, -ин/-ина, -ский/-ская), в последнюю очередь имя: на -а/-я — обычно
+# женское (кроме Ильи, Никиты и подобных). Не узнали — без предпочтения: человек
+# тянет и выпадает, как раньше.
+_PATRONYMIC_WORDS = {'улы': MALE, 'ұлы': MALE, 'уулу': MALE, 'оглы': MALE, 'оғлы': MALE,
+                     'кызы': FEMALE, 'қызы': FEMALE, 'гызы': FEMALE}
+_PATRONYMIC_ENDINGS = ((('вна', 'чна', 'шна', 'кызы', 'қызы', 'гызы'), FEMALE),
+                       (('вич', 'ич', 'улы', 'ұлы', 'уулу', 'оглы', 'оғлы'), MALE))
+_SURNAME_ENDINGS = ((('ова', 'ева', 'ёва', 'ина', 'ына', 'ская', 'цкая'), FEMALE),
+                    (('ов', 'ев', 'ёв', 'ин', 'ын', 'ский', 'цкий'), MALE))
+_MALE_NAMES_ON_A = {'илья', 'никита', 'кузьма', 'фома', 'лука', 'савва', 'данила', 'гаврила', 'муса', 'мұса',
+                    'иса', 'жума', 'хамза', 'мустафа', 'миша', 'гриша', 'паша', 'вова', 'дима', 'коля'}
+_LETTERS = re.compile(r'[^a-zа-яёәғқңөұүһі\-]+')
+
+
+def _ending(word, table):
+    for endings, gender in table:
+        if any(word.endswith(ending) and len(word) > len(ending) + 1 for ending in endings):
+            return gender
+    return None
+
+
+def gender_from_name(name):
+    """'male' / 'female' по ФИО или None — не понять (корейские фамилии, «-енко»,
+    имена на согласную вроде Айгерим или Нуржан)."""
+    words = [w for w in _LETTERS.sub(' ', unicodedata.normalize('NFKC', str(name or '')).lower()).split() if w]
+    if not words:
+        return None
+    for word in words[2:]:
+        gender = _PATRONYMIC_WORDS.get(word) or _ending(word, _PATRONYMIC_ENDINGS)
+        if gender:
+            return gender
+    gender = _ending(words[0], _SURNAME_ENDINGS) if len(words) > 1 else None
+    if gender:
+        return gender
+    first = words[1] if len(words) > 1 else words[0]
+    if first.endswith(('а', 'я')) and first not in _MALE_NAMES_ON_A:
+        return FEMALE
+    return None
+
+
+def gender_of(card_gender, name):
+    """Пол участника: из карточки, а если там пусто — по ФИО (gender_from_name)."""
+    value = str(card_gender or '').strip().lower()
+    if value in (MALE, FEMALE):
+        return value
+    return gender_from_name(name)
+
+
+def prefer_other_gender(giver_id, choices, genders):
+    """«Парень — девушка» (владелец 08.12.2026: «рандомно будут падать участники, но
+    по типу парень девушка… а если уже пар прям не остаётся — просто как обычно
+    рандомом»): из choices — те, кто другого пола, чем тянущий; таких нет или пол
+    тянущего не знаем — все choices."""
+    mine = (genders or {}).get(giver_id)
+    if mine not in (MALE, FEMALE):
+        return choices
+    other = [uid for uid in choices if (genders or {}).get(uid) in (MALE, FEMALE) and genders[uid] != mine]
+    return other or choices
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Без «1 дарит 2, а 2 — 1» (владелец 08.12.2026)
+# ─────────────────────────────────────────────────────────────────────────────
+
+# «Нельзя делать замкнутый круг, то есть участник 1 дарит участнику 2 и наоборот».
+# Вытянутые пары (и заданные заранее) складываются в цепочки «кто → кому»: у
+# начала цепочки ещё нет Санты, конец ещё не тянул; кто ни с кем не связан —
+# цепочка из одного. Тянущий — всегда конец своей цепочки, а имя ему может выпасть
+# только из начал. Выпало начало другой цепочки — цепочки срастаются; начало своей —
+# цепочка замыкается в круг. Круг из двух — это и есть «1 дарит 2, а 2 — 1»; из
+# одного — подарок самому себе. Круг короче трёх замыкать нельзя, и выбор не должен
+# оставить цепочки, которые иначе не замкнуть: три и больше цепочек всегда
+# сходятся в один большой круг, две — если это не два одиночки, одна — если в ней
+# хотя бы трое.
+MIN_CIRCLE = 3
+
+
+def open_chains(candidates, edges):
+    """Незамкнутые цепочки: [(начало, конец, сколько человек)]. edges — {дарит: получает}
+    между вступившими: вытянутые пары и заданные заранее."""
+    receivers = set(edges.values())
+    chains = []
+    for start in sorted(candidates):
+        if start in receivers:
+            continue
+        node, length, seen = start, 1, {start}
+        while node in edges and edges[node] not in seen:
+            node = edges[node]
+            seen.add(node)
+            length += 1
+        chains.append((start, node, length))
+    return chains
+
+
+def chains_close(chains):
+    """Можно ли замкнуть цепочки в круги не короче MIN_CIRCLE."""
+    if len(chains) >= 3 or not chains:
+        return True
+    if len(chains) == 2:
+        return chains[0][2] + chains[1][2] >= MIN_CIRCLE
+    return chains[0][2] >= MIN_CIRCLE
+
+
+def keeps_circles_long(giver_id, receiver_id, candidates, edges):
+    """Выбор giver → receiver не замыкает круг короче трёх (не «1 дарит 2, а 2 — 1») и
+    оставляет цепочки, которые ещё можно замкнуть так же."""
+    trial = dict(edges)
+    trial[giver_id] = receiver_id
+    node, length, seen = receiver_id, 1, {receiver_id}
+    while node != giver_id and node in trial and trial[node] not in seen:
+        node = trial[node]
+        seen.add(node)
+        length += 1
+    if node == giver_id and length < MIN_CIRCLE:
+        return False
+    return chains_close(open_chains(candidates, trial))
+
+
+# Сколько пар «парень — девушка» ещё может сложиться: при немногих незамкнутых
+# цепочках — точным перебором (с правилом «круг не короче трёх» и без второй
+# учётки того же человека), при многих — подсчётом: концов-парней со стартами-
+# девушками и наоборот (там простора хватает, и подсчёт совпадает с перебором).
+EXACT_CHAINS = 7
+
+
+def _known_gender(genders, uid):
+    value = (genders or {}).get(uid)
+    return value if value in (MALE, FEMALE) else None
+
+
+def _is_cross(genders, giver_id, receiver_id):
+    a, b = _known_gender(genders, giver_id), _known_gender(genders, receiver_id)
+    return a is not None and b is not None and a != b
+
+
+def max_cross(chains, candidates, genders):
+    """Наибольшее число пар «парень — девушка» среди ещё не вытянутых, если замкнуть
+    цепочки chains в круги не короче трёх; None — замкнуть нельзя совсем."""
+    if not chains:
+        return 0
+    if len(chains) > EXACT_CHAINS:
+        ends = Counter(_known_gender(genders, end) for _start, end, _len in chains)
+        starts = Counter(_known_gender(genders, start) for start, _end, _len in chains)
+        return min(ends[MALE], starts[FEMALE]) + min(ends[FEMALE], starts[MALE])
+    n = len(chains)
+    target = [None] * n
+    taken = [False] * n
+    best = [-1]
+
+    def closes(i, j):
+        """Сколько человек в круге, если цепочка i продолжится цепочкой j (0 — круг не замкнулся)."""
+        total, k = chains[i][2], j
+        while k is not None and k != i:
+            total += chains[k][2]
+            k = target[k]
+        return total if k == i else 0
+
+    def search(i, score):
+        if score + (n - i) <= best[0]:
+            return
+        if i == n:
+            best[0] = score
+            return
+        end = chains[i][1]
+        for j in range(n):
+            start = chains[j][0]
+            if taken[j] or candidates.get(end) == candidates.get(start):
+                continue
+            circle = closes(i, j)
+            if circle and circle < MIN_CIRCLE:
+                continue
+            target[i], taken[j] = j, True
+            search(i + 1, score + _is_cross(genders, end, start))
+            target[i], taken[j] = None, False
+
+    search(0, 0)
+    return best[0] if best[0] >= 0 else None
+
+
+def best_for_gender(giver_id, choices, candidates, edges, genders):
+    """«Парень — девушка» (владелец 08.12.2026): сначала тянущему — другого пола
+    (prefer_other_gender), а из таких — те, после кого «парень — девушка» сможет
+    сложиться у наибольшего числа ещё не вытянутых: иначе в конце жеребьёвки парень
+    мог бы остаться без девушки, хотя её можно было ему оставить."""
+    preferred = prefer_other_gender(giver_id, choices, genders)
+    if len(preferred) < 2 or not any(_known_gender(genders, uid) for uid in candidates):
+        return preferred
+    scored = []
+    for uid in preferred:
+        trial = dict(edges)
+        trial[giver_id] = uid
+        best = max_cross(open_chains(candidates, trial), candidates, genders)
+        if best is not None:
+            scored.append((best, uid))
+    if not scored:
+        return preferred
+    top = max(best for best, _uid in scored)
+    return [uid for best, uid in scored if best == top]
+
+
+def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, rng, edges=None, genders=None):
     """Кого вытянет giver_id, или None — вытянуть некого.
 
     giver_key   — ключ ФИО тянущего (person_key);
@@ -502,7 +714,10 @@ def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, r
                   тянуть (тянущий здесь может быть, он отбрасывается);
     received    — множество user_id, у кого Санта уже есть;
     rng         — источник случайности с методом choice (в бою —
-                  secrets.SystemRandom, в тестах — random.Random с зерном).
+                  secrets.SystemRandom, в тестах — random.Random с зерном);
+    edges       — {дарит: получает}: вытянутые пары и заданные заранее (для
+                  правила «без 1 ↔ 2»; None — правило не проверяется);
+    genders     — {user_id: 'male' | 'female' | None} (для «парень — девушка»).
 
     Правило против тупика: выбор плох, если после него тем, кто ещё не тянул,
     уже не разойтись по свободным именам — кто-то придёт и вытянуть сможет
@@ -517,6 +732,13 @@ def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, r
     k не хватит чужих имён). Если расстановка есть до выбора, то есть и
     выбор, после которого она останется, — поэтому при постоянном составе
     цепочка замыкается при любом порядке прихода.
+
+    Среди выборов против тупика (владелец 08.12.2026): сначала те, что не дают «1
+    дарит 2, а 2 — 1» (keeps_circles_long), из них — другого пола, чем тянущий, и
+    так, чтобы «парень — девушка» сложилось у наибольшего числа остальных
+    (best_for_gender). Нет таких — правило уступает: лучше взаимная пара или пара
+    одного пола, чем человек без подопечного («если уже пар прям не остаётся — просто
+    как обычно рандомом»).
     """
     allowed = allowed_receivers(giver_id=giver_id, giver_key=giver_key,
                                 candidates=candidates, received=received)
@@ -540,8 +762,11 @@ def choose_receiver(*, giver_id, giver_key, candidates, givers_left, received, r
                 return True
         return False
 
-    good = [uid for uid in allowed if not leaves_dead_end(uid)]
-    return rng.choice(good or allowed)
+    pool = [uid for uid in allowed if not leaves_dead_end(uid)] or allowed
+    if edges is None:
+        return rng.choice(prefer_other_gender(giver_id, pool, genders))
+    pool = [uid for uid in pool if keeps_circles_long(giver_id, uid, candidates, edges)] or pool
+    return rng.choice(best_for_gender(giver_id, pool, candidates, edges, genders))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -632,17 +857,25 @@ def room_for_newcomer(user_id, *, user_key, candidates, givers_left, received, p
     return preset_gap(fixed, candidates=candidates, givers_left=givers_left, received=received) is None
 
 
-def draw_for(giver_id, *, giver_key, candidates, givers_left, received, presets, rng):
+def draw_for(giver_id, *, giver_key, candidates, givers_left, received, presets, rng, settled=None, genders=None):
     """Кого вытянет giver_id с учётом заданных главой пар, или None — некого.
 
-    Задана рабочая пара — её подопечный, без случайности. Иначе — случайно,
-    как choose_receiver, но мимо имён, заданных другим, и с правилом против
-    тупика только среди тех, кому ничего не задано.
+    Задана рабочая пара — её подопечный, без случайности: заданное заранее
+    остаётся как есть (владелец 08.12.2026: «установленные сотрудники админами
+    заранее остаются так же»). Иначе — случайно, как choose_receiver, но мимо имён,
+    заданных другим, и с правилом против тупика только среди тех, кому ничего не
+    задано; заданные пары считаются уже вытянутыми — второй из пары не вытянет
+    первого. settled — {дарит: получает} уже вытянутых пар; без него правило «без
+    1 ↔ 2» не проверяется.
     """
     fixed = effective_presets(presets, candidates=candidates, givers_left=givers_left, received=received)
     if giver_id in fixed:
         return fixed[giver_id]
+    edges = None
+    if settled is not None:
+        edges = {g: r for g, r in settled.items() if g in candidates and r in candidates}
+        edges.update(fixed)
     return choose_receiver(
         giver_id=giver_id, giver_key=giver_key, candidates=candidates,
         givers_left={uid: key for uid, key in givers_left.items() if uid not in fixed},
-        received=set(received) | set(fixed.values()), rng=rng)
+        received=set(received) | set(fixed.values()), rng=rng, edges=edges, genders=genders)

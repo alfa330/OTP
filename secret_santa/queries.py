@@ -269,7 +269,7 @@ def department_has_pairs(cursor, season, department_id):
 # ─────────────────────────────────────────────────────────────────────────────
 
 _MEMBERS_SQL = """
-SELECT u.id, u.name, u.avatar_bucket, u.avatar_blob_path, """ + _joined('u.id') + """ AS joined
+SELECT u.id, u.name, u.avatar_bucket, u.avatar_blob_path, """ + _joined('u.id') + """ AS joined, u.gender
   FROM (""" + roster_sql() + """) r
   JOIN users u ON u.id = r.user_id
  WHERE r.department_id = %(department_id)s
@@ -282,14 +282,15 @@ def load_members(cursor, season, department_id):
 
     `joined` — вступил ли в игру (принял условия и написал пожелание): только
     такие имена выпадают и только такие тянут. Остальные — в составе, но в игре
-    этого сезона не участвуют.
+    этого сезона не участвуют. `gender` — для жеребьёвки «парень — девушка»
+    (08.12.2026): из карточки, а если там пусто — по ФИО (rules.gender_of).
     """
     cursor.execute(_MEMBERS_SQL, {
         'season': int(season),
         'department_id': int(department_id),
     })
     members = {}
-    for user_id, name, bucket, blob, joined in cursor.fetchall():
+    for user_id, name, bucket, blob, joined, gender in cursor.fetchall():
         members[int(user_id)] = {
             'id': int(user_id),
             'name': name,
@@ -297,6 +298,7 @@ def load_members(cursor, season, department_id):
             'avatar_bucket': bucket,
             'avatar_blob_path': blob,
             'joined': bool(joined),
+            'gender': rules.gender_of(gender, name),
         }
     return members
 
