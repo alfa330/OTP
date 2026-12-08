@@ -538,18 +538,28 @@ def with_statuses(connector, clock, statuses):
     connector.icore_received_at = clock.now
 
 
+def checks_with_statuses(connector, clock, times, statuses):
+    """Проверки раз в минуту, перед каждой — свежая карта статусов (портал шлёт её в ответе на пачку)."""
+    for _ in range(times):
+        clock.now += queue_guard.CHECK_SECONDS
+        with_statuses(connector, clock, statuses)
+        connector.maintain_once()
+
+
 def test_auto_mode_pauses_an_operator_on_break_the_station_kept_free():
     connector, session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
     connector.guard_mode = 'auto'
-    with_statuses(connector, clock, {'6752': ('перерыв', 120), '6739': ('готов', 300)})
-    run_checks(connector, clock, 1)
+    statuses = {'6752': ('перерыв', 120), '6739': ('готов', 300)}
+    checks_with_statuses(connector, clock, 1, statuses)
+    assert pauses(fake_ami) == [], 'одна проверка — ещё не пауза: карта могла отстать от телефона'
+    checks_with_statuses(connector, clock, 1, statuses)
     assert pauses(fake_ami) == [{'Action': 'QueuePause', 'Interface': 'Local/6752@from-queue/n', 'Paused': 'true',
                                  'Reason': 'iCORE: перерыв'}], 'одна пауза на все очереди интерфейса'
     event = next(e for e in connector.queue_events if e['action'] == 'paused')
     assert event['ext'] == '6752' and 'перерыв' in event['message'] and event['name'] == 'Bayasheva_Yerkenaz'
     members = connector.queues_pending['members']
     assert {(m['queue'], m['paused']) for m in members if m['ext'] == '6752'} == {('3010', True), ('3034', True)}
-    run_checks(connector, clock, 3)
+    checks_with_statuses(connector, clock, 3, statuses)
     assert len(pauses(fake_ami)) == 1, 'пауза стоит — второй раз не ставится'
 
 
@@ -566,8 +576,7 @@ def test_pause_is_lifted_when_the_phone_is_ready_and_fop2_pauses_are_left_alone(
 def test_report_mode_only_tells_about_the_break_once():
     connector, _session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
     assert connector.guard_mode == 'report'
-    with_statuses(connector, clock, {'6752': ('перерыв', 120)})
-    run_checks(connector, clock, 3)
+    checks_with_statuses(connector, clock, 3, {'6752': ('перерыв', 120)})
     assert pauses(fake_ami) == []
     found = [e for e in connector.queue_events if e['action'] == 'found']
     assert len(found) == 1 and 'только сообщать' in found[0]['message']
@@ -592,6 +601,79 @@ def test_portal_reply_brings_the_statuses():
     session.replies.append(FakeResponse(body={'status': 'ok', 'commands': [], 'queue_guard': 'auto'}))
     connector.sync()
     assert connector.icore_statuses_raw == {'6752': ['перерыв', 45]}, 'карта без статусов не стирает прежнюю'
+
+
+# 08.12.2026: обе паузы сторожа за первые сутки — операторам, которые 11 и 4 с назад вернулись в «готов»:
+# FOP2 снял паузу сразу, а карта статусов от портала была ещё старой («перерыв»).
+
+def test_a_stale_break_right_after_the_return_to_ready_pauses_nobody():
+    items = [params('3010'), member('3010', '6726', name='Operator_6726'),
+             params('3034'), member('3034', '6726', name='Operator_6726')]
+    connector, _session, fake_ami, clock, _reads = guard_connector(items)
+    connector.guard_mode = 'auto'
+    checks_with_statuses(connector, clock, 1, {'6726': ('перерыв', 52)})
+    checks_with_statuses(connector, clock, 3, {'6726': ('готов', 60)})
+    assert pauses(fake_ami) == []
+    assert [e for e in connector.queue_events if e['action'] in ('paused', 'found', 'blocked')] == []
+
+
+def test_the_second_check_waits_for_a_map_newer_than_the_first():
+    connector, _session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    connector.guard_mode = 'auto'
+    with_statuses(connector, clock, {'6752': ('перерыв', 120)})
+    run_checks(connector, clock, 2)
+    assert pauses(fake_ami) == [], 'вторая проверка на той же карте — не подтверждение'
+    checks_with_statuses(connector, clock, 1, {'6752': ('перерыв', 240)})
+    assert len(pauses(fake_ami)) == 1
+
+
+def test_pause_watch_needs_checks_in_a_row_on_a_fresh_map():
+    row = {'interface': 'Local/6752@from-queue/n', 'ext': '6752', 'name': ''}
+    planned = [(row, 'перерыв')]
+    watch = queue_guard.PauseWatch()
+    assert watch.review(planned, 0.0, 60.0)['pause'] == []
+    assert watch.review([], 100.0, 120.0) == {'pause': [], 'capped': []}, 'расхождение пропало — счёт заново'
+    assert watch.review(planned, 170.0, 180.0)['pause'] == []
+    assert watch.review(planned, 200.0, 240.0)['pause'] == [(row, 'перерыв')]
+    fresh = queue_guard.ICORE_PAUSE_FRESH_SECONDS
+    stale = queue_guard.PauseWatch()
+    stale.review(planned, 50.0, 60.0)
+    assert stale.review(planned, 60.0 + fresh - 1, 120.0)['pause'] == [], 'карта не новее первой отметки'
+    assert stale.review(planned, 60.0 + fresh, 180.0)['pause'] == [(row, 'перерыв')]
+    cached = queue_guard.PauseWatch()
+    cached.review(planned, 55.0, 60.0)
+    assert cached.review(planned, 65.0, 120.0)['pause'] == [], \
+        'карта через 5 с после первой отметки могла прийти из кэша портала (10 с) — не новее её'
+    silent = queue_guard.PauseWatch()
+    silent.review(planned, None, 60.0)
+    assert silent.review(planned, None, 120.0)['pause'] == []
+
+
+def test_a_pause_that_keeps_being_lifted_is_not_fought_over():
+    connector, _session, fake_ami, clock, _reads = guard_connector(BREAK_LEFT_FREE)
+    connector.guard_mode = 'auto'
+    statuses = {'6752': ('перерыв', 120)}
+    limit = queue_guard.ICORE_PAUSE_MAX_PER_HOUR
+
+    def phone_lifts_the_pause():
+        for item in fake_ami.queue_items:
+            if item.get('Location') == 'Local/6752@from-queue/n':
+                item['Paused'], item['PausedReason'] = '0', ''
+
+    for number in range(1, limit + 1):
+        checks_with_statuses(connector, clock, 1, statuses)
+        assert len(pauses(fake_ami)) == number - 1, 'сняли — снова две проверки подряд, а не сразу'
+        checks_with_statuses(connector, clock, 1, statuses)
+        assert len(pauses(fake_ami)) == number
+        phone_lifts_the_pause()
+    checks_with_statuses(connector, clock, 4, statuses)
+    assert len(pauses(fake_ami)) == limit, 'паузу снимают — больше предела за час не ставит'
+    blocked = [e for e in connector.queue_events if e['action'] == 'blocked']
+    assert len(blocked) == 1 and blocked[0]['ext'] == '6752' and 'больше не ставлю' in blocked[0]['message']
+    assert blocked[0]['name'] == 'Bayasheva_Yerkenaz'
+    clock.now += 3600
+    checks_with_statuses(connector, clock, 2, statuses)
+    assert len(pauses(fake_ami)) == limit + 1, 'через час — снова можно'
 
 
 def ring_no_answer(connector, ext, queue, ring_ms='5000', name='Eshan Almas'):

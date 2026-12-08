@@ -57,6 +57,15 @@ FOP2) или восстановленный после перезапуска, �
   пауза снимается. Чужие паузы (Break, Wrapup, Training от FOP2) сторож не трогает никогда.
 Статусы от портала старше ICORE_STATUSES_MAX_AGE — портал молчит, сторож не судит.
 
+Две проверки подряд (2.2.1). 08.12.2026, первые сутки после выкладки: обе паузы сторожа (6751 в 05:13
+и 6726 в 11:28) достались операторам, которые 11 и 4 секунды назад вернулись в «готов». FOP2 снимает
+паузу сразу, а статус телефона доходит до портала и отдаётся из его кэша позже — сторож видел ещё
+«перерыв». Телефон за секунду вернул в FOP2 свой статус, звонки не пострадали, но так быть не должно:
+пауза — только если расхождение видно на проверках подряд и карта статусов на последней пришла позже
+первой отметки хотя бы на ICORE_PAUSE_FRESH_SECONDS (PauseWatch), на деле — со второй проверки. Паузу,
+которую снимают (телефон возвращает свой статус, человек на станции), сторож ставит одному номеру не
+больше ICORE_PAUSE_MAX_PER_HOUR раз в час, дальше — сообщение, а не спор.
+
 Не отвечает — убрать (2.2.0)
 ---------------------------
 Очередь со стратегией `leastrecent` отдаёт каждый звонок тому, кто дольше всех без звонка, а номер,
@@ -140,6 +149,11 @@ ICORE_PAUSE_GRACE_SECONDS = 30
 ICORE_UNPAUSE_GRACE_SECONDS = 10
 # Статусы от портала старше — портал недоступен: решать по ним нельзя.
 ICORE_STATUSES_MAX_AGE = 180
+# Пауза — когда расхождение видно и на карте статусов, пришедшей позже первой отметки хотя бы на столько:
+# кэш статусов на портале — 10 с, плюс доставка статуса с телефона. На деле — со второй проверки.
+ICORE_PAUSE_FRESH_SECONDS = 15
+# Больше пауз одному номеру за час — её снимают (телефон возвращает в FOP2 свой статус): не спорить.
+ICORE_PAUSE_MAX_PER_HOUR = 3
 # Участник в разговоре, на звонке или на удержании — паузу сторож не ставит.
 BUSY_DEVICE_STATES = frozenset((DEVICE_INUSE, DEVICE_BUSY, DEVICE_RINGING, DEVICE_RINGINUSE, DEVICE_ONHOLD))
 
@@ -491,6 +505,43 @@ def icore_pause_plan(members, statuses):
 def icore_pause_reason(status):
     """Причина паузы сторожа — по ней сторож потом узнаёт свою паузу (ICORE_PAUSE_PREFIX)."""
     return (ICORE_PAUSE_PREFIX + str(status or '?'))[:60]
+
+
+class PauseWatch:
+    """Пауза по iCORE — только подтверждённая (2.2.1): «в iCORE перерыв, а станция держит свободным»
+    видно на проверках подряд, и карта статусов на последней пришла позже первой отметки хотя бы на
+    fresh_seconds — расхождение пережило обновление карты, а не старая карта у человека, который только
+    что вернулся в «готов». Одному интерфейсу — не больше max_per_hour пауз за час: паузу снимают — не
+    спорить."""
+
+    def __init__(self, fresh_seconds=ICORE_PAUSE_FRESH_SECONDS, max_per_hour=ICORE_PAUSE_MAX_PER_HOUR):
+        self.fresh_seconds = float(fresh_seconds)
+        self.max_per_hour = int(max_per_hour)
+        self.since = {}     # интерфейс → первая отметка подряд
+        self.pauses = {}    # интерфейс → когда сторож ставил паузу, за последний час
+
+    def review(self, planned, received_at, now):
+        """planned — icore_pause_plan(...)['pause'] этой проверки; received_at — когда пришла карта
+        статусов (часы коннектора). → {'pause': подтверждённые, 'capped': упёрлись в предел часа}."""
+        keys = {row['interface'] for row, _status in planned}
+        self.since = {key: at for key, at in self.since.items() if key in keys}
+        self.pauses = {key: kept for key, kept in (
+            (key, [at for at in times if now - at < 3600]) for key, times in self.pauses.items()) if kept}
+        out = {'pause': [], 'capped': []}
+        for row, status in planned:
+            first = self.since.setdefault(row['interface'], now)
+            if received_at is None or received_at - first < self.fresh_seconds:
+                continue
+            if len(self.pauses.get(row['interface'], ())) >= self.max_per_hour:
+                out['capped'].append((row, status))
+            else:
+                out['pause'].append((row, status))
+        return out
+
+    def paused(self, interface, now):
+        """Пауза поставлена: отметки подряд — заново, пауза — в счёт предела часа."""
+        self.since.pop(interface, None)
+        self.pauses.setdefault(interface, []).append(now)
 
 
 # ── не отвечает ──────────────────────────────────────────────────────────────

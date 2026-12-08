@@ -98,7 +98,7 @@ from cdr import pbx_calls  # noqa: E402
 from cdr_bridge import ami as ami_mod, queue_guard  # noqa: E402
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'pbx/2.2.0'
+VERSION = 'pbx/2.2.1'
 log = logging.getLogger('cdr_bridge.pbx_connector')
 
 PORTAL_TIMEOUT = (10, 30)
@@ -342,6 +342,9 @@ class Connector:
         # и когда она пришла (часы коннектора). Старая карта не в счёт (queue_guard.ICORE_STATUSES_MAX_AGE).
         self.icore_statuses_raw = None
         self.icore_received_at = None
+        # Пауза — только если расхождение видно и на карте статусов новее первой отметки (на деле — со
+        # второй проверки), и не чаще предела в час одному номеру (2.2.1).
+        self.pause_watch = queue_guard.PauseWatch()
         # Не отвечает (2.2.0): счёт «звонил до конца и не взял» по интерфейсу, из событий AMI.
         self.noanswer = queue_guard.NoAnswerWatch()
         # Входящие очереди — только разрешённым (2.2.0): список от портала и когда он пришёл.
@@ -1092,7 +1095,10 @@ class Connector:
             self.queue_members = {(m['queue'], m['interface']): m for m in alive}
             self.queue_events.extend(events)
             stale = self.queues_sent_at is None or now - self.queues_sent_at >= QUEUES_REPORT_SECONDS
-            if signature != self.queues_signature or stale:
+            # Пауза сторожа в отпечаток не входит (как и пауза FOP2), но состав с ней уходит сразу:
+            # окно «Очереди» показывает её вместе с записью журнала, а не через пять минут.
+            acted = any(e['action'] in (queue_guard.ACTION_PAUSED, queue_guard.ACTION_UNPAUSED) for e in events)
+            if signature != self.queues_signature or stale or acted:
                 self.queues_signature = signature
                 self.queues_sent_at = now
                 self.queues_pending = {
@@ -1177,11 +1183,23 @@ class Connector:
         ICORE_PAUSE_GRACE_SECONDS в статусе, где входящие отбиваются, а станция держит участника
         свободным; снимает только свою паузу («iCORE: …»), когда телефон снова «готов». Режим
         «только сообщать» — без действий, событием раз в REPEAT_NOTICE_SECONDS. members меняются
-        на месте: отчёт порталу видит паузу сразу, а не через минуту."""
+        на месте: отчёт порталу видит паузу сразу, а не через минуту. Пауза — только подтверждённая
+        (2.2.1, queue_guard.PauseWatch): расхождение видно и на карте статусов, пришедшей позже первой
+        отметки, — на деле со второй проверки; одному номеру — не больше предела в час."""
         with self.lock:
             statuses = queue_guard.normalize_icore_statuses(self.icore_statuses_raw, self.icore_received_at, now)
+            received_at = self.icore_received_at
         plan = queue_guard.icore_pause_plan(members, statuses)
+        review = self.pause_watch.review(plan['pause'], received_at, now)
+        plan['pause'] = review['pause']
         events = []
+        for row, status in review['capped']:
+            if self.guard.should_notice(queue_guard.ACTION_BLOCKED, 'pause', row['interface'], now):
+                events.append(dict(queue_guard.event(
+                    queue_guard.ACTION_BLOCKED, at=moment, interface=row['interface'], ext=row['ext'],
+                    message='в iCORE «%s», а станция держит свободным; пауз сторожа за час — %d, и их '
+                            'снимают (телефон возвращает в FOP2 свой статус?) — больше не ставлю'
+                            % (status, self.pause_watch.max_per_hour)), name=row['name'][:80]))
         for kind, paused in (('pause', True), ('unpause', False)):
             for row, status in plan[kind]:
                 if paused:
@@ -1213,6 +1231,8 @@ class Connector:
                                           interface=row['interface'], ext=row['ext'])
                 event['name'] = row['name'][:80]
                 events.append(event)
+                if paused:
+                    self.pause_watch.paused(row['interface'], now)
                 log.warning('сторож очередей: %s %s (%s) — %s', 'пауза' if paused else 'снята пауза',
                             row['ext'], row['interface'], what)
                 for member in members:
