@@ -400,7 +400,8 @@ function ChatMeta({ call }) {
 }
 
 export default function CallReviewCard({ call, onSave, onSkip, onRefine, onSimilar, onInteractionChange,
-                                         canCorrectJournal = false, apiBaseUrl = '', doubtMax }) {
+                                         canCorrectJournal = false, preferQuality = false, apiBaseUrl = '',
+                                         doubtMax }) {
     const audioRef = useRef(null);
 
     const seekAudio = useCallback((startMs) => {
@@ -561,7 +562,7 @@ export default function CallReviewCard({ call, onSave, onSkip, onRefine, onSimil
                 края иначе дали бы горизонтальную полосу. */}
             <div className="thin-scroll flex min-w-0 flex-col lg:min-h-0 lg:overflow-y-auto lg:overflow-x-hidden lg:pr-1.5">
                 <CriteriaReviewPanel call={call} transcriptText={transcriptText}
-                                     canCorrectJournal={canCorrectJournal}
+                                     canCorrectJournal={canCorrectJournal} preferQuality={preferQuality}
                                      onSave={onSave} onSkip={onSkip} onRefine={onRefine}
                                      onSimilar={onSimilar} doubtMax={doubtMax}
                                      onInteractionChange={onInteractionChange} />

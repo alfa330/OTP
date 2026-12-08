@@ -474,8 +474,8 @@ function SettingRow({ label, hint, checked, onChange, disabled }) {
 }
 
 export default function CriteriaReviewPanel({
-    call, transcriptText = '', canCorrectJournal = false, onSave, onSkip, onRefine, onInteractionChange,
-    onSimilar, doubtMax = DISPUTED_CONF_MAX,
+    call, transcriptText = '', canCorrectJournal = false, preferQuality = false, onSave, onSkip, onRefine,
+    onInteractionChange, onSimilar, doubtMax = DISPUTED_CONF_MAX,
 }) {
     const criteria = useMemo(() => call?.criteria || [], [call]);
     const journal = call?.human_review || null;
@@ -486,7 +486,19 @@ export default function CriteriaReviewPanel({
     const hasTranscript = Boolean(call?.transcript?.length);
 
     const [lastSaved, setLastSaved] = useState(call?.my_review || null);
-    const [state, setState] = useState(() => stateFrom(criteria, call?.my_review));
+    /* Пришли переоценить из «Журнала оценок» (IC-361): «Учитывать в качестве» сразу
+       включён — без него оценка осталась бы сравнением с ИИ, а запрос на переоценку
+       так и висел бы невыполненным. Только там, где переключатель и так доступен:
+       шкала не менялась, своя оценка ещё не в журнале, а оценку в журнале не ставил
+       другой человек (её из карточки правят админ и глава отдела). Включённое так —
+       не правка человека: закрыть карточку, ничего не тронув, можно без вопроса о
+       несохранённом; после первого сохранения переключатель живёт как обычно. */
+    const [presetQuality, setPresetQuality] = useState(() => Boolean(preferQuality)
+        && !call?.my_review?.counted_in_quality && !call?.scale_changed
+        && !(journalByOther && !canCorrectJournal));
+    const [state, setState] = useState(() => (presetQuality
+        ? { ...stateFrom(criteria, call?.my_review), countInQuality: true }
+        : stateFrom(criteria, call?.my_review)));
     const [showComment, setShowComment] = useState(Boolean(call?.my_review?.comment));
     const [saving, setSaving] = useState(false);
     const [attempted, setAttempted] = useState(false);
@@ -543,7 +555,10 @@ export default function CriteriaReviewPanel({
     // Несохранённое — своя оценка и, пока прогон не разобран, уточнения для базы
     // знаний. Исправления, совпадающие с сохранённой оценкой, не теряются: при
     // открытии они выводятся из неё заново, и спрашивать «потерять?» было бы ложью.
-    const dirty = humanDirty || (hasTranscript && kbSignature(state.kb) !== '[]');
+    // Переключатель, включённый переходом из журнала, правкой не считается.
+    const untouched = presetQuality ? { ...baseline, countInQuality: true } : baseline;
+    const dirty = humanSignature(state) !== humanSignature(untouched)
+        || (hasTranscript && kbSignature(state.kb) !== '[]');
     // Где оценка расходится с ИИ или пуста при его вердикте — это возвращает «Как у ИИ».
     const blankAiIdx = criteria.map((c, i) => (state.scores[i] == null && verdictFromAi(c, c.ai) != null ? i : -1))
         .filter((i) => i >= 0);
@@ -670,6 +685,7 @@ export default function CriteriaReviewPanel({
             const saved = result?.state?.my_review;
             if (saved) {
                 setLastSaved(saved);
+                setPresetQuality(false);
                 setState((s) => ({ ...stateFrom(criteria, saved), kb: s.kb }));
                 setAttempted(false);
             } else if (result?.ok) {

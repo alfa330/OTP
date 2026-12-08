@@ -181,6 +181,10 @@ export default function CallQaView(props) {
     const linkTarget = useRef(typeof window === 'undefined' ? null : readEvalLink(window.location.search));
     const linkPending = useRef(Boolean(linkTarget.current));
     const adoptFor = useRef(null);
+    /* Пришли переоценить из «Журнала оценок» (IC-361, метка reeval): карточка этого
+       разговора открывается с включённым «Учитывать в качестве». Разово — закрыли
+       карточку, и следующие открываются как обычно. */
+    const [reevalFor, setReevalFor] = useState(() => (linkTarget.current?.reeval ? itemKey(linkTarget.current) : null));
 
     const [tab, setTab] = useState('queue');
     const [sectionInteraction, setSectionInteraction] = useState({ editing: false, busy: false });
@@ -687,6 +691,7 @@ export default function CallQaView(props) {
         setReviewInteraction({ dirty: false, busy: false });
         setExcludeOpen(false);
         adoptFor.current = null;
+        setReevalFor(null);
         returnFocus.current = null;
         if (queueReturn.current) return;
         window.setTimeout(() => {
@@ -1185,6 +1190,7 @@ export default function CallQaView(props) {
                                         onSave={saveReview} onRefine={refineAdjud}
                                         onSimilar={similarAdjud}
                                         canCorrectJournal={canCorrectJournal}
+                                        preferQuality={reevalFor !== null && reevalFor === itemKey(selected)}
                                         apiBaseUrl={apiBaseUrl}
                                         /* Жёлтым — критерии под порогом «Спорных»: из
                                            отбора «до 45%» открыли разговор — видно,

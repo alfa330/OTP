@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 
 import {
     AI_QA_SUBJECT_KINDS, buildEvalLink, formatEvalTarget, parseEvalTarget, readEvalLink, stripAiQaParams,
-    syncEvalLink,
+    syncEvalLink, writeEvalLink,
 } from '../src/components/call_qa/evalLink.js';
 
 /**
@@ -65,6 +65,26 @@ test('уход из раздела снимает метку', () => {
     const url = new URL('https://x/?view=ai_qa&eval=call-1&task_id=3');
     stripAiQaParams(url);
     assert.equal(url.search, '?view=ai_qa&task_id=3');
+    const reeval = new URL('https://x/?view=ai_qa&eval=call-1&reeval=1');
+    stripAiQaParams(reeval);
+    assert.equal(reeval.search, '?view=ai_qa', 'метка переоценки уходит вместе с оценкой');
+});
+
+test('переоценка из журнала (IC-361): метка reeval=1 — только при оценке и только «1»', () => {
+    assert.deepEqual(readEvalLink('?view=ai_qa&eval=imported_call-8930&reeval=1'),
+        { subject: 'imported_call', id: 8930, reeval: true });
+    // Без метки — прежний вид цели, без лишнего ключа.
+    assert.deepEqual(readEvalLink('?view=ai_qa&eval=imported_call-8930'), { subject: 'imported_call', id: 8930 });
+    assert.deepEqual(readEvalLink('?view=ai_qa&eval=imported_call-8930&reeval=0'), { subject: 'imported_call', id: 8930 });
+    assert.deepEqual(readEvalLink('?view=ai_qa&eval=imported_call-8930&reeval=true'), { subject: 'imported_call', id: 8930 });
+    assert.equal(readEvalLink('?view=ai_qa&reeval=1'), null, 'метка без оценки — не переход');
+    assert.equal(readEvalLink('?view=call_evaluation&eval=imported_call-1&reeval=1'), null);
+
+    const link = new URL(buildEvalLink({ subject: 'c2d_snapshot', id: 41 }, 'https://icorehub.kz/', { reeval: true }));
+    assert.deepEqual([...link.searchParams.entries()], [['view', 'ai_qa'], ['eval', 'c2d_snapshot-41'], ['reeval', '1']]);
+    // «Ссылка» в карточке метку не несёт: коллеге отправляют оценку, а не переоценку.
+    assert.equal(new URL(buildEvalLink({ subject: 'c2d_snapshot', id: 41 }, 'https://icorehub.kz/')).searchParams.has('reeval'), false);
+    assert.equal(buildEvalLink({ subject: 'cdr_touch', id: 1 }, 'https://x/', { reeval: true }), '');
 });
 
 const fakeWindow = (href) => {
@@ -98,14 +118,45 @@ test('адрес повторяет открытую карточку и не т
         globalThis.window = other.win;
         syncEvalLink({ subject: 'call', id: 1 });
         assert.equal(other.calls.length, 0, 'чужой раздел — адрес не трогаем');
+
+        // Метка переоценки разовая: открытая карточка её снимает, перезагрузка второй раз
+        // «Учитывать в качестве» не включит.
+        const reeval = fakeWindow('https://x/OTP/?view=ai_qa&eval=imported_call-5&reeval=1');
+        globalThis.window = reeval.win;
+        syncEvalLink({ subject: 'imported_call', id: 5 });
+        assert.equal(reeval.calls.at(-1), '/OTP/?view=ai_qa&eval=imported_call-5');
     } finally {
         globalThis.window = previous;
     }
 });
 
+test('переход из журнала: оценка — в адрес до смены раздела, метки прежнего раздела снимет App', () => {
+    const previous = globalThis.window;
+    try {
+        const { win, calls } = fakeWindow('https://x/OTP/?view=call_evaluation&v=3#top');
+        globalThis.window = win;
+        assert.equal(writeEvalLink({ subject: 'imported_call', id: 8930 }, { reeval: true }), true);
+        assert.equal(calls.at(-1), '/OTP/?view=ai_qa&eval=imported_call-8930&reeval=1#top');
+        assert.deepEqual(readEvalLink(win.location.search), { subject: 'imported_call', id: 8930, reeval: true });
+        assert.equal(win.history.state.key, 1, 'состояние записи истории не теряется');
+
+        assert.equal(writeEvalLink({ subject: 'wz_episode', id: 12 }), true);
+        assert.equal(calls.at(-1), '/OTP/?view=ai_qa&eval=wz_episode-12#top', 'без переоценки — без метки');
+
+        const before = calls.length;
+        for (const bad of [{ subject: 'cdr_touch', id: 1 }, { subject: 'call', id: 0 }, null]) {
+            assert.equal(writeEvalLink(bad, { reeval: true }), false, JSON.stringify(bad));
+        }
+        assert.equal(calls.length, before, 'битая цель адрес не трогает');
+    } finally {
+        globalThis.window = previous;
+    }
+    assert.equal(writeEvalLink({ subject: 'call', id: 1 }), false, 'без окна — перехода нет');
+});
+
 test('проводка: App снимает метку при уходе, раздел открывает и держит адрес', () => {
     const app = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
-    assert.match(app, /import \{ stripAiQaParams \} from '\.\/components\/call_qa\/evalLink';/);
+    assert.match(app, /import \{ stripAiQaParams, writeEvalLink \} from '\.\/components\/call_qa\/evalLink';/);
     assert.equal(app.match(/if \(nextView !== 'ai_qa'\) stripAiQaParams\(url\);/g)?.length, 2,
         'buildAppViewUrl и syncAppViewWithUrl');
     const view = readFileSync(new URL('../src/components/call_qa/CallQaView.jsx', import.meta.url), 'utf8');

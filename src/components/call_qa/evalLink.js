@@ -22,12 +22,20 @@
  *
  * replaceState, а не pushState — как у чатов и «Оплаты счетов»: открытые
  * карточки — не история браузера.
+ *
+ * Переоценка из «Журнала оценок» (IC-361): кнопка «В ИИ-оценке» у строки, где
+ * стоит оценка ИИ, ведёт сюда с меткой reeval=1 — ?view=ai_qa&eval=…&reeval=1.
+ * Карточка открывается с включённым «Учитывать в качестве»: человек пришёл
+ * переоценить, и оценка без него в журнал не ушла бы, а запрос на переоценку
+ * так и висел бы невыполненным. Метка разовая — открытая карточка её снимает
+ * (syncEvalLink), в скопированную ссылку она не попадает.
  */
 import { stripTechnicalQueryParams } from '../../utils/urlHygiene.js';
 
 export const AI_QA_VIEW = 'ai_qa';
 export const APP_VIEW_QUERY_PARAM = 'view';
 export const AI_QA_EVAL_QUERY_PARAM = 'eval';
+export const AI_QA_REEVAL_QUERY_PARAM = 'reeval';
 // Зеркало call_qa/config.py SUBJECT_KINDS — сверяет tests/ai_qa_eval_link.test.mjs.
 export const AI_QA_SUBJECT_KINDS = ['call', 'imported_call', 'wz_episode', 'c2d_snapshot', 'ca_episode'];
 
@@ -47,28 +55,34 @@ export const parseEvalTarget = (value) => {
     return id > 0 ? { subject: match[1], id } : null;
 };
 
-/** Оценка из строки запроса — только если адрес раздела. */
+/** Оценка из строки запроса — только если адрес раздела. reeval: true — пришли
+ * переоценить из «Журнала оценок» (ключа нет, если метки нет). */
 export const readEvalLink = (search) => {
     try {
         const params = new URLSearchParams(String(search ?? ''));
         if (params.get(APP_VIEW_QUERY_PARAM) !== AI_QA_VIEW) return null;
-        return parseEvalTarget(params.get(AI_QA_EVAL_QUERY_PARAM));
+        const target = parseEvalTarget(params.get(AI_QA_EVAL_QUERY_PARAM));
+        if (target && params.get(AI_QA_REEVAL_QUERY_PARAM) === '1') target.reeval = true;
+        return target;
     } catch (error) {
         return null;
     }
 };
 
-/** Снять метку раздела. Возвращает тот же объект URL. */
+/** Снять метки раздела. Возвращает тот же объект URL. */
 export const stripAiQaParams = (url) => {
     url.searchParams.delete(AI_QA_EVAL_QUERY_PARAM);
+    url.searchParams.delete(AI_QA_REEVAL_QUERY_PARAM);
     return url;
 };
 
 /** Ссылка, которую копируют и отправляют: только раздел и оценка. Метки,
  * оставшиеся в адресе от входа и других разделов (task_id, ticket_id, фильтры),
  * в ней не нужны — ссылка из Telegram на обращение иначе уехала бы в рабочую
- * группу вместе с оценкой. Путь (база GitHub Pages) берётся из текущего адреса. */
-export const buildEvalLink = (target, href = typeof window === 'undefined' ? '' : window.location.href) => {
+ * группу вместе с оценкой. Путь (база GitHub Pages) берётся из текущего адреса.
+ * reeval — переход переоценить из «Журнала оценок», открытого отдельной вкладкой. */
+export const buildEvalLink = (target, href = typeof window === 'undefined' ? '' : window.location.href,
+                              { reeval = false } = {}) => {
     const value = formatEvalTarget(target);
     if (!value || !href) return '';
     try {
@@ -77,22 +91,48 @@ export const buildEvalLink = (target, href = typeof window === 'undefined' ? '' 
         url.hash = '';
         url.searchParams.set(APP_VIEW_QUERY_PARAM, AI_QA_VIEW);
         url.searchParams.set(AI_QA_EVAL_QUERY_PARAM, value);
+        if (reeval) url.searchParams.set(AI_QA_REEVAL_QUERY_PARAM, '1');
         return url.toString();
     } catch (error) {
         return '';
     }
 };
 
+/** Переход в раздел к оценке из другого раздела портала («Журнал оценок»): цель
+ * пишется в адрес ДО смены раздела — раздел читает её один раз, при входе
+ * (readEvalLink). Метки прежнего раздела снимет App.jsx (syncAppViewWithUrl).
+ * false — цель битая или адресная строка недоступна: переходить некуда. */
+export const writeEvalLink = (target, { reeval = false } = {}) => {
+    if (typeof window === 'undefined') return false;
+    const value = formatEvalTarget(target);
+    if (!value) return false;
+    try {
+        const url = new URL(window.location.href);
+        stripTechnicalQueryParams(url);
+        url.searchParams.set(APP_VIEW_QUERY_PARAM, AI_QA_VIEW);
+        url.searchParams.set(AI_QA_EVAL_QUERY_PARAM, value);
+        if (reeval) url.searchParams.set(AI_QA_REEVAL_QUERY_PARAM, '1');
+        else url.searchParams.delete(AI_QA_REEVAL_QUERY_PARAM);
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+        return true;
+    } catch (error) {
+        return false;
+    }
+};
+
 /** Открытая карточка — в адресную строку; закрыли — метку убираем. Только пока
  * в строке адрес раздела: уход в другой раздел метку уже снял (App.jsx), и
  * вернуть её туда значило бы унести оценку в чужой адрес. Тот же адрес второй
- * раз не пишется: Safari разрешает не больше сотни replaceState за 30 секунд. */
+ * раз не пишется: Safari разрешает не больше сотни replaceState за 30 секунд.
+ * Метка переоценки разовая: её отработала открывшаяся карточка, и перезагрузка
+ * не должна включать «Учитывать в качестве» второй раз. */
 export const syncEvalLink = (target) => {
     if (typeof window === 'undefined') return;
     try {
         const url = new URL(window.location.href);
         if (url.searchParams.get(APP_VIEW_QUERY_PARAM) !== AI_QA_VIEW) return;
         stripTechnicalQueryParams(url);
+        url.searchParams.delete(AI_QA_REEVAL_QUERY_PARAM);
         const value = formatEvalTarget(target);
         if (value) url.searchParams.set(AI_QA_EVAL_QUERY_PARAM, value);
         else url.searchParams.delete(AI_QA_EVAL_QUERY_PARAM);

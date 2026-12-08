@@ -9,6 +9,7 @@ import { absolutizeSnapshotMedia } from '../components/c2d_eval/syntonyMedia';
 import { CALL_KIND_ANY, CALL_KIND_OPTIONS, callKindFlags } from './randomCallKind';
 import { criticalDeficiencyPenalty, journalTotalScore } from './journalScore';
 import { aiReevaluationTooltip, journalStatusMeta } from './journalStatus';
+import { aiQaTargetOf, openInAiQa, requestAwaitsAiQaReevaluation } from './aiQaLink';
 import { cachedAudioUrl, isLocalAudioUrl, rememberAudioUrl } from './audioLinks';
 import EvaluationAudio from './EvaluationAudio';
 import {
@@ -1247,7 +1248,19 @@ const getReevaluationRequestOutcomeMeta = (call) => {
     return getReevaluationRequestStatusMeta(call);
 };
 
-const SvRequestButton = ({ call, userId, userRole, isAdminRole = false, fetchEvaluations, onReevaluate, onUpdated, pendingAdminMode = 'default' }) => {
+// «В ИИ-оценке» (IC-361): тот же разговор в разделе «ИИ-оценка» — переоценить его там,
+// рядом с транскриптом и разбором ИИ, не разыскивая звонок вручную (aiQaLink.js).
+const AiQaReevaluateButton = ({ target }) => (
+    <button
+        className="btn btn-secondary btn-sm"
+        title="Открыть разговор в «ИИ-оценке» и переоценить там — оценка ляжет в журнал вместо оценки ИИ"
+        onClick={e => { e.stopPropagation(); openInAiQa(target); }}
+    >
+        <FaIcon className="fas fa-robot" /> В ИИ-оценке
+    </button>
+);
+
+const SvRequestButton = ({ call, userId, userRole, isAdminRole = false, fetchEvaluations, onReevaluate, onUpdated, pendingAdminMode = 'default', aiQaTarget = null }) => {
     const [showModal, setShowModal] = useState(false);
     const [showRejectModal, setShowRejectModal] = useState(false);
     const [showApproveModal, setShowApproveModal] = useState(false);
@@ -1456,6 +1469,8 @@ const SvRequestButton = ({ call, userId, userRole, isAdminRole = false, fetchEva
                         <FaIcon className="fas fa-info-circle" style={{ color: 'var(--green)', cursor: 'pointer' }} />
                     </HoverTooltip>
                     <button className="btn btn-primary btn-sm" onClick={e => { e.stopPropagation(); onReevaluate(); }}>Переоценить</button>
+                    {/* Админу и главе отдела — рядом с их собственным «Переоценить» в строке. */}
+                    {aiQaTarget && !isAdmin ? <AiQaReevaluateButton target={aiQaTarget} /> : null}
                 </div>
             );
         }
@@ -4719,6 +4734,9 @@ const App = ({ user, initialSelection }) => {
        супервайзер, глава отдела. Повторяет серверный _can_manage_checkpoints;
        разъехаться им нельзя, иначе вкладка нарисуется и отдаст 403. */
     const canUseCheckpoints = isAdminRole || isSupervisorRole || isDepartmentHead;
+    /* «В ИИ-оценке» (IC-361) — тем, кому открыт раздел «ИИ-оценка»: флаг считает портал
+       (canAccessAiQaForUser в src/App.jsx), сам журнал правил раздела не знает. */
+    const canOpenAiQa = Boolean(user?.ai_qa_access);
     const [calls, setCalls] = useState([]);
     const [directions, setDirections] = useState([]);
     const [operators, setOperators] = useState([]);
@@ -4993,6 +5011,8 @@ const App = ({ user, initialSelection }) => {
         // Оценку ИИ переоценил человек: балл и счёт уже его, а метка ИИ остаётся (journalStatus.js).
         aiOrigin: Boolean(ev.is_ai || ev.ai_origin),
         aiScore: ev.ai_score ?? null,
+        // Разговор оценки ИИ в «ИИ-оценке» — для «В ИИ-оценке» (IC-361); null, если балл уже не ИИ.
+        aiQaTarget: aiQaTargetOf(ev),
         _rawEvaluation: ev
     }), []);
 
@@ -7237,13 +7257,16 @@ const App = ({ user, initialSelection }) => {
                                                                     </button>
                                                                 )}
                                                                 {!(isAdminRole && !call.isDraft && getReevaluationRequestStatus(call) === 'pending') && (
-                                                                    <SvRequestButton call={call} userId={userId} userRole={isSupervisorRole ? 'sv' : userRole} isAdminRole={isAdminRole} fetchEvaluations={fetchEvaluations} onUpdated={handleRequestsUpdated} onReevaluate={() => { setEvalModalMode('journal'); setEditingEval({...call,isReevaluation:true}); setShowEvalModal(true); }} />
+                                                                    <SvRequestButton call={call} userId={userId} userRole={isSupervisorRole ? 'sv' : userRole} isAdminRole={isAdminRole} fetchEvaluations={fetchEvaluations} onUpdated={handleRequestsUpdated} onReevaluate={() => { setEvalModalMode('journal'); setEditingEval({...call,isReevaluation:true}); setShowEvalModal(true); }} aiQaTarget={canOpenAiQa ? call.aiQaTarget : null} />
                                                                 )}
                                                                 {isAdminRole && !call.isDraft && (
                                                                     <>
                                                                         <button className="btn btn-secondary btn-sm" onClick={() => { setEvalModalMode('journal'); setEditingEval({...call,isReevaluation:true}); setShowEvalModal(true); }}>
                                                                             <FaIcon className="fas fa-redo" /> Переоценить
                                                                         </button>
+                                                                        {canOpenAiQa && call.aiQaTarget && (
+                                                                            <AiQaReevaluateButton target={call.aiQaTarget} />
+                                                                        )}
                                                                         {call.isCorrection && (
                                                                             <button className="btn btn-secondary btn-sm" onClick={async () => {
                                                                                 try {
@@ -7605,6 +7628,9 @@ const App = ({ user, initialSelection }) => {
                                             const outcomeToneStyle = outcomeMeta.label === 'Переоценено'
                                                 ? { background: 'var(--accent-light)', color: 'var(--accent)' }
                                                 : statusToneStyle;
+                                            // «В ИИ-оценке» (IC-361) — у одобренного запроса, пока переоценки нет.
+                                            const aiQaTarget = canOpenAiQa && requestAwaitsAiQaReevaluation(requestItem)
+                                                ? aiQaTargetOf(requestItem) : null;
                                             return (
                                                 <React.Fragment key={requestItem.id}>
                                                     <tr
@@ -7655,6 +7681,7 @@ const App = ({ user, initialSelection }) => {
                                                                             onUpdated={handleRequestsUpdated}
                                                                         />
                                                                     ) : null}
+                                                                    {aiQaTarget && <AiQaReevaluateButton target={aiQaTarget} />}
                                                                     <button
                                                                         className="btn btn-secondary btn-sm"
                                                                         onClick={() => openRequestInJournal(requestItem)}

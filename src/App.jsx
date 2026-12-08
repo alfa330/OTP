@@ -205,7 +205,8 @@ import { stripBaigaParams } from './components/baiga/baigaMeta';
 // Метки адреса «Оплаты счетов» — из модуля адреса: сам раздел грузится lazy.
 import { stripPaymentsParams } from './components/payments/paymentsLink';
 // И метка открытой оценки «ИИ-оценки» — по той же причине.
-import { stripAiQaParams } from './components/call_qa/evalLink';
+import { stripAiQaParams, writeEvalLink } from './components/call_qa/evalLink';
+import { OPEN_AI_QA_MESSAGE } from './call_evaluation/aiQaLink';
 import { parseUserAgent, addressWord, personWord, plural as pluralRu, sessionWord } from './components/sessions/userAgent';
 import lazyWithRetry from './utils/lazyWithRetry';
 import { AUCTION_DEPARTMENTS, auctionDirectionForDepartment, storeAuctionDirection } from './components/resources/shiftAuctionDirectionMemory';
@@ -46859,6 +46860,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             }, [isSyntonyView, user?.id]);
             const callEvaluationFrameRef = useRef(null);
             const callEvaluationActivatedRef = useRef(false);
+            // Окно фрейма журнала, приславшее READY: им проверяем, что фрейм уже загружен.
+            const callEvaluationReadyWindowRef = useRef(null);
             // Images and state for dev letter modal
             const devLetterImages = [
                 { src: `${APP_BASE_URL}assets/1.jpg`, caption: 'Золотая молодежь' },
@@ -50497,17 +50500,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     name: user.name,
                     department_id: user.department_id ?? user.departmentId ?? null,
                     department_code: user.department_code ?? user.departmentCode ?? null,
-                    headed_department_id: user.headed_department_id ?? user.headedDepartmentId ?? null
+                    headed_department_id: user.headed_department_id ?? user.headedDepartmentId ?? null,
+                    // «В ИИ-оценке» у строк журнала (IC-361) — только тем, кому раздел открыт.
+                    ai_qa_access: canAccessAiQaSection
                 } : null,
                 initialSelection: callEvaluationContext || null,
                 auth: getAuthSnapshotForEmbeddedFrame()
-            }), [user, callEvaluationContext]);
+            }), [user, callEvaluationContext, canAccessAiQaSection]);
 
             useEffect(() => {
                 const onMessage = (event) => {
                     if (event.origin !== window.location.origin) return;
                     if (event.data?.type === 'CALL_EVALUATION_READY') {
                         setCallEvaluationFrameReady(true);
+                        callEvaluationReadyWindowRef.current = event.source || null;
                         const frameWindow = callEvaluationFrameRef.current?.contentWindow;
                         if (!frameWindow) return;
                         frameWindow.postMessage(callEvaluationInitPayload, window.location.origin);
@@ -50516,12 +50522,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         if (['analytics', 'journal', 'requests', 'calibration', 'checkpoints'].includes(sectionId)) {
                             setCallEvalActiveTab(sectionId);
                         }
+                    } else if (event.data?.type === OPEN_AI_QA_MESSAGE) {
+                        /* «В ИИ-оценке» у строки журнала (IC-361): разговор — в адрес раздела
+                           (evalLink.js, с меткой переоценки), потом сам раздел; карточку
+                           «ИИ-оценка» откроет сама, прочитав адрес при входе. */
+                        if (!canAccessAiQaSection) return;
+                        if (!writeEvalLink({ subject: event.data.subject, id: Number(event.data.id) }, { reeval: true })) return;
+                        navigateToView('ai_qa');
                     }
                 };
 
                 window.addEventListener('message', onMessage);
                 return () => window.removeEventListener('message', onMessage);
-            }, [callEvaluationInitPayload]);
+            }, [callEvaluationInitPayload, canAccessAiQaSection, navigateToView]);
 
             useEffect(() => {
                 if (view !== 'call_evaluation' || !callEvaluationFrameReady) return;
@@ -50533,6 +50546,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
                 callEvaluationActivatedRef.current = true;
             }, [view, callEvaluationFrameReady, callEvaluationInitPayload]);
+
+            /* Возврат в уже загруженный журнал — освежить его строки. Фрейм живёт скрытым до
+               выхода, второго READY от него не бывает, а пункт меню и ссылки «Оценки»
+               (openCallEvaluationSection) сбрасывают готовность — и эффект выше молча не слал
+               ни INIT, ни FOCUS: журнал показывал то, что было до ухода. Переоценку,
+               сделанную в «ИИ-оценке» по кнопке «В ИИ-оценке» (IC-361), было не видно до
+               перезагрузки страницы. Здесь — только FOCUS (данные), вкладка и оператор
+               остаются, как человек их оставил. Тот же фрейм, что прислал READY: новый
+               (после смены учётки) ещё грузится и получит INIT сам. */
+            useEffect(() => {
+                if (view !== 'call_evaluation' || callEvaluationFrameReady) return;
+                const frameWindow = callEvaluationFrameRef.current?.contentWindow;
+                if (!frameWindow || frameWindow !== callEvaluationReadyWindowRef.current) return;
+                frameWindow.postMessage({ type: 'CALL_EVALUATION_FOCUS' }, window.location.origin);
+            }, [view, callEvaluationFrameReady]);
             
             // Persist and restore calculatorType (for salary view)
             useEffect(() => {
@@ -53920,7 +53948,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 name: user.name,
                                 department_id: user.department_id ?? user.departmentId ?? null,
                                 department_code: user.department_code ?? user.departmentCode ?? null,
-                                headed_department_id: user.headed_department_id ?? user.headedDepartmentId ?? null
+                                headed_department_id: user.headed_department_id ?? user.headedDepartmentId ?? null,
+                                ai_qa_access: canAccessAiQaForUser(user)
                             } : null,
                             initialSelection: nextSelection
                         };

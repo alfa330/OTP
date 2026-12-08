@@ -2216,7 +2216,8 @@ class CallsMixin:
                 TO_CHAR(corr.created_at, 'YYYY-MM-DD HH24:MI') AS correction_created_at,
                 c.sv_request_approve_comment,
                 c.call_end_party,
-                c.ai_subject_kind
+                c.ai_subject_kind,
+                c.ai_subject_id
             FROM calls c
             JOIN users op ON op.id = c.operator_id
             LEFT JOIN users sv ON sv.id = op.supervisor_id
@@ -2313,6 +2314,10 @@ class CallsMixin:
                     "sv_request_approve_comment": row[32],
                     "call_end_party": row[33],
                     "is_ai": row[34] is not None,
+                    # Разговор оспоренной оценки ИИ в «ИИ-оценке» (IC-361): кнопка «В ИИ-оценке»
+                    # у одобренного запроса открывает его карточку, не разыскивая звонок.
+                    "ai_subject_kind": row[34],
+                    "ai_subject_id": row[35] if row[34] is not None else None,
                 }
             )
 
