@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import {
     DIRECTIONS, TABS, TAB_KEYS, absolutizeMessages, chatBanner, cleanDirections, cleanTab, dayLabel, deliveryStatus,
     directionLabel, emptyText, initials, listQuery, listTime, ownerLabel, phoneText, pickDirection, readDirection,
-    readSeen, replyPhones, seenKey, sinceText, statusTone, tabAlert, threadItems, writeDirection, writeSeen,
+    onShift, readSeen, replyPhones, seenKey, shiftView, tabAlert, threadItems, writeDirection, writeSeen,
 } from '../src/components/syntony/inboxRules.js';
 
 test('вкладки — как у оператора Syntony, плюс «Уведомления», и сервер знает каждую', () => {
@@ -34,8 +34,6 @@ test('время строки: сегодня — часы, вчера — «в�
     assert.equal(listTime('2026-12-01T10:00:00', now), '01.12');
     assert.equal(listTime('2025-12-31T10:00:00', '2026-01-01T09:00:00'), 'вчера');
     assert.equal(listTime('', now), '');
-    assert.equal(sinceText('2026-12-04T17:05:00', now), '1 ч 15 мин');
-    assert.equal(sinceText('2026-12-04T18:08:00', now), '12 мин');
 });
 
 test('имя, номер и подпись «кто ведёт»', () => {
@@ -96,8 +94,6 @@ test('отметка «уведомления просмотрены» — св�
     assert.equal(seenKey(7), 'syntony-inbox-seen:7');
     store.set(seenKey(9), 'мусор');
     assert.equal(readSeen(9, storage), '');
-    assert.equal(statusTone('available'), 'bg-emerald-500');
-    assert.equal(statusTone(''), 'bg-slate-300');
 });
 
 // Лента в виде «Архивных чатов» (владелец 07.12.2026: «сделай чат в таком стиле»).
@@ -240,4 +236,34 @@ test('сайдбар: «Чаты Syntony» с двумя направления�
     const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
     assert.match(view, /direction=\{inboxDirection\}/);
     assert.match(view, /inboxDirection === 'szov'/, 'у СЗоВ нет «Аналитики» ОП');
+});
+
+// Статус чат-менеджера слева вверху раздела (владелец 08.12.2026).
+test('статус на кнопке: поставленный в iCORE, а поменяли в самой Syntony позже — тот', () => {
+    const statuses = [{ key: 'available', label: 'Активный', tone: 'work' }, { key: 'busy', label: 'Закрытие чатов', tone: 'closing' }];
+    const ours = { key: 'busy', label: 'Закрытие чатов', tone: 'closing', since: '2026-12-08T14:15:00', elapsedSeconds: 60 };
+    assert.equal(shiftView({ ours, syntony: null, statuses }), ours);
+    // Syntony приняла наш же статус (тот же момент) — показываем наш.
+    assert.equal(shiftView({ ours, syntony: { key: 'busy', since: '2026-12-08T14:15:00' }, syntonyAt: '2026-12-08T14:20:00', statuses }), ours);
+    const later = shiftView({ ours, syntony: { key: 'available', label: 'Онлайн', since: '2026-12-08T14:30:00' },
+        syntonyAt: '2026-12-08T14:42:00', statuses });
+    assert.deepEqual(later, { key: 'available', label: 'Активный', tone: 'work', since: '2026-12-08T14:30:00',
+        elapsedSeconds: 720, fromSyntony: true });
+    assert.equal(shiftView({ ours: null, syntony: null }), null);
+    assert.equal(onShift({ key: 'available' }), true);
+    assert.equal(onShift({ key: 'offline' }), false);
+    assert.equal(onShift(null), false);
+});
+
+test('строка раздела: статус слева рядом с названием, окно Syntony справа без статуса', () => {
+    const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
+    const title = view.indexOf('{section.title}');
+    const control = view.indexOf('<ShiftControl shift={shift}');
+    const windowButton = view.indexOf('<WindowButton onClick=');
+    assert.ok(title > 0 && control > title && windowButton > control, 'статус — сразу после названия, до кнопок справа');
+    assert.match(view, /logoutLabel="Завершить смену"/);
+    assert.match(view, /\/api\/syntony\/inbox\/status/);
+    const menu = fs.readFileSync(new URL('../src/components/wazzup/ShiftStatusMenu.jsx', import.meta.url), 'utf8');
+    assert.match(menu, /export function ShiftStatusButton/);
+    assert.match(menu, /return <ShiftStatusButton statuses=\{statuses\}/, '«Архивные чаты» — та же кнопка');
 });

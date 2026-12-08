@@ -1248,7 +1248,7 @@ def _get_user_payload(user):
     # «Переписка в Syntony» в карточке водителя «Чатов ОП»). Границу держат ручки syntony_window.
     syntony_access, syntony_window_open = _syntony_flags_for(user_id)
     # «Чаты Syntony» своим экраном (IC-358) — пока пилот: только учёткам syntony_inbox.rules
-    # (владелец 04.12.2026: «мне и Сабыр Азане»), остальным раздел — прежнее окно Syntony.
+    # (владелец портала и СВ СЗоВ, с 08.12.2026 — и два чат-менеджера СЗоВ), остальным раздел — прежнее окно Syntony.
     syntony_inbox = bool(syntony_access) and _syntony_inbox_enabled_for(user_id)
     # Чьи чаты на этом экране (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ»): ['szov'] —
     # отдел СЗоВ, ['op'] — ОП, оба — супер-админу (выбор — подменю пункта сайдбара). Правило — то же,
@@ -13802,6 +13802,10 @@ def logout():
             db.revoke_user_session(session_id=session_id, user_id=user_id)
         elif session_id:
             db.revoke_user_session(session_id=session_id)
+        # «Чаты Syntony»: выход из iCORE — «Не в сети» в Syntony, если статус ставился здесь
+        # (владелец 08.12.2026). Не из «Посмотреть как» и не из окна CRM: это не выход человека.
+        if user_id and _token_scope(_get_bearer_access_token() or '') is None:
+            _syntony_status_on_logout(user_id)
 
         response = jsonify({"status": "success"})
         # Вкладка «Посмотреть как» закрывает только свой сеанс: куки рядом — вход суперадмина.
@@ -13823,6 +13827,7 @@ def logout_all():
         if not user_id:
             return jsonify({"error": "Unauthorized"}), 401
         db.revoke_all_user_sessions(user_id=user_id)
+        _syntony_status_on_logout(user_id)
         response = jsonify({"status": "success"})
         _clear_auth_cookies(response)
         return response, 200
@@ -57346,6 +57351,17 @@ try:
 except Exception:
     logging.exception("Чаты Syntony: забор из API НЕ запущен")
 
+# Статусы чат-менеджеров, поставленные в «Чатах Syntony» iCORE, уходят в Syntony (владелец 08.12.2026):
+# каждое изменение отправляется сразу, а что не ушло (сеть, 429, 503) и «Не в сети» при выходе —
+# доставляет этот поток раз в 30 секунд (syntony_inbox/status.py).
+try:
+    from syntony_inbox import status as syntony_status_push  # noqa: E402
+
+    if ROLE_RUNS_BACKGROUND and syntony_status_push.start_worker(db):
+        logging.info("Чаты Syntony: доставка статусов в Syntony запущена — раз в 30 секунд")
+except Exception:
+    logging.exception("Чаты Syntony: доставка статусов в Syntony НЕ запущена")
+
 # Новые сотрудники ОП и СЗоВ попадают в список окна Syntony сами (владелец, 20.11.2026:
 # «автоматом новые добавлялись»): сторож раз в 15 минут, своим потоком (syntony_window/autogrant.py).
 try:
@@ -57390,6 +57406,16 @@ def _syntony_inbox_enabled_for(user_id):
     except Exception:
         logging.exception("Чаты Syntony: не удалось определить пилот для пользователя %s", user_id)
         return False
+
+
+def _syntony_status_on_logout(user_id):
+    """Выход из iCORE → «Не в сети» в Syntony (syntony_inbox/status.py): запись в очередь, отправит
+    поток доставки. Сбой здесь выход не ломает."""
+    try:
+        from syntony_inbox import status as syntony_status
+        syntony_status.on_logout(db, user_id)
+    except Exception:
+        logging.exception("Чаты Syntony: «Не в сети» при выходе учётки %s не записан", user_id)
 
 
 def _syntony_inbox_directions_for(role, department_code, headed_codes):

@@ -12,12 +12,25 @@ import { clearWorkspaceStatusError, setWorkspaceStatus, useWorkspace } from './w
  * поэтому учёт часов читает их без отдельных правил.
  *
  * Меню рисуется в портал с fixed-позицией, как IosMenu: шапка раздела лежит
- * рядом с карточкой с overflow-hidden, и вложенное меню она бы обрезала. */
+ * рядом с карточкой с overflow-hidden, и вложенное меню она бы обрезала.
+ *
+ * Сама кнопка с меню — ShiftStatusButton: всё получает параметрами, поэтому её
+ * же берёт статус чат-менеджера в «Чатах Syntony» (syntony/SyntonyView.jsx,
+ * 08.12.2026). Здесь — обёртка над хранилищем рабочего места «Чатов ОП». */
 
 const MENU_WIDTH = 232;
 
 export default function ShiftStatusMenu() {
     const { statuses, logoutKey, current, receivedAt, pending, statusError } = useWorkspace();
+    return <ShiftStatusButton statuses={statuses} logoutKey={logoutKey} current={current} receivedAt={receivedAt}
+        pending={pending} statusError={statusError} onPick={setWorkspaceStatus}
+        onClearError={clearWorkspaceStatusError} />;
+}
+
+export function ShiftStatusButton({
+    statuses = [], logoutKey = '', logoutLabel = 'Закончить смену', current = null, receivedAt = 0,
+    pending = false, statusError = '', onPick, onClearError, menuId = 'wazzup-shift-menu', align = 'right',
+}) {
     const [open, setOpen] = useState(false);
     const [coords, setCoords] = useState(null);
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -28,11 +41,14 @@ export default function ShiftStatusMenu() {
     const recompute = useCallback(() => {
         const rect = btnRef.current?.getBoundingClientRect();
         if (!rect) return;
+        // Меню — под кнопкой, по её правому краю (шапка «Чатов ОП») или по левому (слева вверху
+        // «Чатов Syntony»), и всегда в пределах окна.
+        const anchor = align === 'left' ? Math.round(rect.left) : Math.round(rect.right - MENU_WIDTH);
         setCoords({
             top: Math.round(rect.bottom + 6),
-            left: Math.max(8, Math.min(window.innerWidth - MENU_WIDTH - 8, Math.round(rect.right - MENU_WIDTH))),
+            left: Math.max(8, Math.min(window.innerWidth - MENU_WIDTH - 8, anchor)),
         });
-    }, []);
+    }, [align]);
 
     useLayoutEffect(() => { if (open) recompute(); }, [open, recompute]);
     useLayoutEffect(() => {
@@ -74,15 +90,15 @@ export default function ShiftStatusMenu() {
     }, [timed, receivedAt]);
 
     useEffect(() => {
-        if (!statusError) return undefined;
-        const timer = setTimeout(clearWorkspaceStatusError, 8000);
+        if (!statusError || !onClearError) return undefined;
+        const timer = setTimeout(onClearError, 8000);
         return () => clearTimeout(timer);
-    }, [statusError]);
+    }, [statusError, onClearError]);
 
     const pick = (key) => {
         setOpen(false);
         btnRef.current?.focus();
-        if (key !== current?.key) setWorkspaceStatus(key);
+        if (key !== current?.key) onPick?.(key);
     };
 
     const onMenuKey = (event) => {
@@ -108,7 +124,7 @@ export default function ShiftStatusMenu() {
                 </span>
             )}
             <button ref={btnRef} type="button" disabled={pending}
-                aria-haspopup="menu" aria-expanded={open} aria-controls={open ? 'wazzup-shift-menu' : undefined}
+                aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
                 aria-label={`Статус: ${current?.label || ''}`}
                 onKeyDown={(event) => {
                     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); setOpen(true); }
@@ -124,7 +140,7 @@ export default function ShiftStatusMenu() {
                 <ChevronDown size={14} className={`text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
             </button>
             {open && coords && createPortal(
-                <div ref={popRef} id="wazzup-shift-menu" role="menu" aria-label="Статус смены" onKeyDown={onMenuKey}
+                <div ref={popRef} id={menuId} role="menu" aria-label="Статус смены" onKeyDown={onMenuKey}
                     style={{ position: 'fixed', top: coords.top, left: coords.left, width: MENU_WIDTH,
                         zIndex: 99999, fontFamily: APPLE_FONT }}
                     className="overflow-hidden rounded-2xl bg-white/95 p-1.5 shadow-[0_14px_40px_rgba(15,23,42,0.18)] ring-1 ring-slate-200/80 backdrop-blur-xl animate-[fadeIn_.12s_ease]">
@@ -143,7 +159,7 @@ export default function ShiftStatusMenu() {
                         <div className="my-1.5 h-px bg-slate-200/70" />
                         <button type="button" role="menuitem" onClick={() => pick(logoutKey)} className={itemClass}>
                             <LogOut size={15} className="text-slate-400" />
-                            <span className="min-w-0 flex-1 truncate">Закончить смену</span>
+                            <span className="min-w-0 flex-1 truncate">{logoutLabel}</span>
                         </button>
                     </>}
                 </div>,

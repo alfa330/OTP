@@ -272,6 +272,26 @@ _STATEMENTS = [
         updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
     )
     """,
+    # Статус чат-менеджера, поставленный в iCORE («Чаты Syntony», владелец 08.12.2026): строка на
+    # каждое изменение — и журнал, и очередь отправки в Syntony (POST /v1/operator-statuses,
+    # syntony_inbox/status.py). sent_at пусто — ещё не доставлено; next_attempt_at — когда повторить.
+    """
+    CREATE TABLE IF NOT EXISTS syntony_status_events (
+        id               BIGSERIAL PRIMARY KEY,
+        user_id          INTEGER NOT NULL,
+        status           TEXT NOT NULL,
+        at               TIMESTAMPTZ NOT NULL,
+        source           TEXT NOT NULL,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        sent_at          TIMESTAMPTZ,
+        result           TEXT,
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at  TIMESTAMPTZ
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_syntony_status_events_user ON syntony_status_events (user_id, at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_syntony_status_events_pending "
+    "ON syntony_status_events (next_attempt_at) WHERE sent_at IS NULL",
 ]
 
 

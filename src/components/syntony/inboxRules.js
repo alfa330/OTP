@@ -80,18 +80,6 @@ export const clockTime = (iso) => {
     return at ? `${pad(at.hh)}:${pad(at.mm)}` : '';
 };
 
-/* Сколько человек в статусе: «12 мин», «1 ч 05 мин». */
-export const sinceText = (iso, nowIso) => {
-    const at = parseLocal(iso);
-    const now = parseLocal(nowIso);
-    if (!at || !now) return '';
-    const minutes = Math.max(0, Math.round(
-        (Date.UTC(now.y, now.m - 1, now.d, now.hh, now.mm) - Date.UTC(at.y, at.m - 1, at.d, at.hh, at.mm)) / 60000));
-    if (minutes < 60) return `${minutes} мин`;
-    const hours = Math.floor(minutes / 60);
-    return `${hours} ч ${pad(minutes % 60)} мин`;
-};
-
 export const initials = (name) => {
     const words = String(name ?? '').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter(Boolean);
     if (!words.length) return '?';
@@ -118,14 +106,6 @@ export const ownerLabel = (chat, myIds = []) => {
     }
     if (chat.handoff === 'open') return 'Ждёт оператора';
     return 'ИИ';
-};
-
-/* Тон точки статуса Syntony: онлайн — зелёный, закрытие чатов — янтарный, остальное — серый. */
-export const statusTone = (key) => {
-    if (key === 'available') return 'bg-emerald-500';
-    if (key === 'busy') return 'bg-amber-400';
-    if (!key) return 'bg-slate-300';
-    return 'bg-slate-400';
 };
 
 /* Полоса состояния над перепиской: кто ведёт чат и что от оператора нужно. */
@@ -171,7 +151,7 @@ export const absolutizeMessages = (messages, apiBaseUrl) => (messages || []).map
 
 /*
  * ОП и чат-менеджеры СЗоВ (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ, чтобы
- * сейчас отображались только чаты чат менеджеров СЗоВ, у Сабыр Азаны»). Какие направления
+ * сейчас отображались только чаты чат менеджеров СЗоВ» — у СВ СЗоВ). Какие направления
  * человеку открыты, решает сервер (флаг профиля syntony_inbox_directions: СЗоВ — отделу СЗоВ,
  * ОП — отделу продаж, оба — супер-админу); при двух выбор — подменю пункта сайдбара, и он
  * помнится в этом браузере у каждой учётки.
@@ -344,3 +324,37 @@ export const threadItems = (messages) => {
     });
     return items;
 };
+
+/*
+ * Статус чат-менеджера на кнопке слева вверху раздела (владелец 08.12.2026: «он будет в левом
+ * верхнем углу на сайте, а не в окне Syntony»). Ставится в iCORE и уходит в Syntony
+ * (syntony_inbox/status.py); сервер отдаёт последний поставленный здесь — с моментом и
+ * прошедшими секундами. Поменяли статус в самом окне Syntony позже — показываем тот: его приносит
+ * список (me.status: ключ и «с какого момента», стенные часы Алматы).
+ */
+const minutesOf = (iso) => {
+    const at = parseLocal(iso);
+    return at ? Date.UTC(at.y, at.m - 1, at.d, at.hh, at.mm) / 60000 : null;
+};
+
+export const shiftView = ({ ours = null, syntony = null, syntonyAt = '', statuses = [] } = {}) => {
+    const known = (key) => statuses.find((item) => item.key === key);
+    let fromSyntony = null;
+    if (syntony && syntony.key && syntony.since) {
+        const start = minutesOf(syntony.since);
+        const now = minutesOf(syntonyAt);
+        fromSyntony = {
+            key: syntony.key,
+            label: known(syntony.key)?.label || syntony.label || syntony.key,
+            tone: known(syntony.key)?.tone || 'other',
+            since: syntony.since,
+            elapsedSeconds: start !== null && now !== null ? Math.max(0, (now - start) * 60) : null,
+            fromSyntony: true,
+        };
+    }
+    if (ours && (!fromSyntony || String(ours.since || '') >= String(fromSyntony.since))) return ours;
+    return fromSyntony || ours || null;
+};
+
+/* На смене — есть статус и он не «Не в сети». */
+export const onShift = (current, offlineKey = 'offline') => Boolean(current && current.key && current.key !== offlineKey);

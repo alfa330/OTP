@@ -136,7 +136,7 @@ def test_notifications_merge_newest_first_and_count_unseen():
 
 
 def test_pilot_is_owner_and_sabyr_azana_unless_environment_says_otherwise():
-    assert rules.PILOT_USER_IDS == frozenset({448, 55})
+    assert rules.PILOT_USER_IDS == frozenset({448, 55, 37, 227})
     assert rules.enabled_for(448, {}) and rules.enabled_for('55', {})
     assert not rules.enabled_for(4, {}) and not rules.enabled_for(None, {})
     assert rules.enabled_for(4, {rules.ENV_USERS: '4, 7'}) and not rules.enabled_for(448, {rules.ENV_USERS: '4,7'})
@@ -284,13 +284,37 @@ def app(monkeypatch):
         resolve_requester=resolve, sensitive_access_granted=lambda user_id: state['qr'],
         media_secret='test-secret', store=store, now=lambda: NOW,
         load_history_config=lambda: object(), file_link=file_link, stale_minutes=lambda cursor: None,
-        szov_channels=lambda: SZOV_CHANNELS)
+        szov_channels=lambda: SZOV_CHANNELS, shift=FakeShift(state))
     flask_app = Flask(__name__)
     flask_app.register_blueprint(bp)
     return flask_app.test_client(), state, store, links
 
 
 DESKTOP = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'}
+
+
+class FakeShift:
+    """Модуль статусов без базы и без Syntony: справочник и подписи — настоящие (status.py),
+    журнал — в памяти, итог Syntony задаёт тест (state['syntony'])."""
+
+    def __init__(self, state):
+        from syntony_inbox import status as real
+        self.real, self.state, self.rows = real, state, {}
+        self.STATUSES, self.START, self.OFFLINE, self.Outcome = real.STATUSES, real.START, real.OFFLINE, real.Outcome
+        self.clean_status, self.view = real.clean_status, real.view
+
+    def current(self, cursor, user_id):
+        return self.rows.get(user_id)
+
+    def set_status(self, db, user_id, key, now=None):
+        reply = self.state.get('syntony', 'applied')
+        row = {'id': len(self.rows) + 1, 'user_id': user_id, 'status': key, 'at': now, 'source': 'user',
+               'sent_at': now if reply in self.real.FINAL_RESULTS else None,
+               'result': reply, 'attempts': 1}
+        self.rows[user_id] = row
+        outcome = self.real.Outcome(results=[reply]) if reply in self.real.FINAL_RESULTS else \
+            self.real.Outcome(retry_after=60, code=reply)
+        return row, outcome
 
 
 def test_list_returns_counts_chats_me_and_filters(app):
@@ -467,3 +491,43 @@ def test_super_admin_chooses_the_direction(app):
     assert dict(store.scopes)['list'] == ('only', ['ch-szov-1', 'ch-szov-2'])
     # Чаты обоих направлений ему открыты.
     assert client.get('/api/syntony/inbox/conv-1', headers=DESKTOP).status_code == 200
+
+
+
+# ── Статус чат-менеджера из iCORE (владелец 08.12.2026) ──────────────────────
+
+def test_status_starts_empty_and_is_set_here(app):
+    client, state, _store, _links = app
+    state['user'] = 5
+    data = client.get('/api/syntony/inbox/status', headers=DESKTOP).json
+    assert data['current'] is None and data['linked'] is True and data['problem'] == ''
+    assert [item['label'] for item in data['statuses']] == [
+        'Активный', 'Закрытие чатов', 'Перерыв', 'Тренинг', 'Тех. причина', 'Офлайн работа']
+    assert data['start'] == 'available' and data['offline'] == 'offline'
+    data = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP).json
+    assert data['current']['key'] == 'available' and data['current']['label'] == 'Активный'
+    assert data['current']['delivered'] is True and data['problem'] == ''
+    # «Завершить смену» — тот же вызов с offline.
+    data = client.post('/api/syntony/inbox/status', json={'status': 'offline'}, headers=DESKTOP).json
+    assert data['current']['label'] == 'Не в сети'
+    response = client.post('/api/syntony/inbox/status', json={'status': 'lunch'}, headers=DESKTOP)
+    assert response.status_code == 400 and response.json['code'] == 'SYNTONY_STATUS_UNKNOWN'
+
+
+def test_status_problems_are_said_in_words(app):
+    client, state, _store, _links = app
+    state['user'] = 6
+    state['syntony'] = 'operator_not_linked'
+    data = client.post('/api/syntony/inbox/status', json={'status': 'break'}, headers=DESKTOP).json
+    assert data['linked'] is False and 'не связала' in data['problem']
+    state['syntony'] = 'operator_status_unavailable'
+    data = client.post('/api/syntony/inbox/status', json={'status': 'busy'}, headers=DESKTOP).json
+    assert data['current']['delivered'] is False and 'отправим' in data['problem']
+    assert 'отправим' in client.get('/api/syntony/inbox/status', headers=DESKTOP).json['problem']
+
+
+def test_status_is_behind_the_same_gates(app):
+    client, state, _store, _links = app
+    state['user'], state['qr'] = 1, False
+    response = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP)
+    assert response.status_code == 403 and response.json['code'] == 'SYNTONY_INBOX_QR_REQUIRED'

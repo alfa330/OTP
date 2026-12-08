@@ -3,6 +3,8 @@
     GET  /                      вкладки со счётчиками, чаты вкладки, «Уведомления», мой статус
     GET  /<conversation_id>     карточка диалога и его переписка
     GET  /media/<message_id>    вложение — по подписанной ссылке (её выдаёт переписка)
+    GET  /status, POST /status  мой статус чат-менеджера: ставится здесь и уходит в Syntony
+                                (status.py, владелец 08.12.2026)
     POST /assist                черновик: перевод на русский, на казахский, перефраз — тот же
                                 ИИ и те же проверки, что в бывших «Чатах ОП» (wazzup/assist.py)
 
@@ -41,6 +43,7 @@ from syntony_window import access
 from syntony_window import queries as access_queries
 
 from . import queries, rules
+from . import status as shift_status
 
 logger = logging.getLogger(__name__)
 
@@ -210,10 +213,10 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
                                   resolve_requester, sensitive_access_granted, media_secret,
                                   store=queries, now=None, load_history_config=history_client.load_config,
                                   file_link=history_client.file_link, stale_minutes=media.stale_minutes,
-                                  szov_channels=szov.channel_ids):
+                                  szov_channels=szov.channel_ids, shift=shift_status):
     """Собирает Blueprint. sensitive_access_granted и media_secret — обязательные: забытая
     зависимость роняет сборку на старте, а не открывает экран без QR или вложения без подписи.
-    store, now, load_history_config, file_link, stale_minutes, szov_channels — швы для тестов."""
+    store, now, load_history_config, file_link, stale_minutes, szov_channels, shift — швы для тестов."""
     bp = Blueprint('syntony_inbox', __name__, url_prefix='/api/syntony/inbox')
     clock = now or (lambda: datetime.now(timezone.utc))
     media_key = media.media_key(media_secret, salt=MEDIA_SALT)
@@ -407,6 +410,49 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
         response.headers['Cache-Control'] = 'no-store'
         response.headers['Referrer-Policy'] = 'no-referrer'
         return response
+
+    # Статус чат-менеджера (владелец 08.12.2026): ставится здесь, на сайте, а не в окне Syntony, и
+    # уходит в Syntony (status.py). Итог Syntony — словами для человека: не связан, нет связи.
+    def _status_payload(ctx, row, outcome):
+        result = (row or {}).get('result') or ''
+        problem = ''
+        if row and not row.get('sent_at'):
+            if outcome is None:
+                problem = 'Статус сохранён в iCORE, но не отправлен: на сервере нет ключа Syntony'
+            elif outcome.final:
+                problem = 'Syntony не приняла статус. Попробуйте ещё раз'
+            else:
+                problem = 'Syntony сейчас не отвечает — статус отправим, как появится связь'
+        elif result == 'operator_not_linked':
+            problem = 'Syntony не связала вашу учётку с сотрудником Syntony — статус там не сменился'
+        elif result == 'unknown_status':
+            problem = 'Syntony не знает этот статус'
+        elif result == 'stale':
+            problem = 'Syntony уже получила более свежий статус'
+        return {
+            'status': 'success',
+            'statuses': [dict(item) for item in shift.STATUSES],
+            'start': shift.START,
+            'offline': shift.OFFLINE,
+            'current': shift.view(row, clock()),
+            'linked': str(ctx.get('link_state') or '') == 'linked',
+            'problem': problem,
+        }
+
+    @inbox_route('/status', methods=('GET', 'POST'))
+    def syntony_inbox_status(ctx):
+        if request.method == 'POST':
+            body = request.get_json(silent=True) or {}
+            key = shift.clean_status(body.get('status') if isinstance(body, dict) else None)
+            if not key:
+                return _refusal('Такого статуса нет', 'SYNTONY_STATUS_UNKNOWN', 400)
+            row, outcome = shift.set_status(db, ctx['user_id'], key, now=clock())
+            logger.info('syntony_inbox: статус %s учётки %s → %s', key, ctx['user_id'],
+                        (row or {}).get('result') or 'в очереди')
+            return jsonify(_status_payload(ctx, row, outcome)), 200
+        with db._get_cursor() as cursor:
+            row = shift.current(cursor, ctx['user_id'])
+        return jsonify(_status_payload(ctx, row, None if not row or row.get('sent_at') else shift.Outcome(retry_after=1))), 200
 
     # Перевод и перефраз черновика — те же ручка и проверки, что у «Чатов ОП»: ИИ только правит
     # текст в поле, ничего не отправляет (числа, телефоны и ссылки обязаны остаться как были).

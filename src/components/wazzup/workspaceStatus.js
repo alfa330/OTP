@@ -8,6 +8,8 @@
    янтарный, тренинг синий, техническая пауза фиолетовая. Незнакомый тон — серый. */
 export const STATUS_DOT_CLASS = {
     work: 'bg-emerald-500',
+    // «Закрытие чатов» чат-менеджера Syntony (syntony_inbox/status.py): в системе, новых чатов не берёт.
+    closing: 'bg-blue-500',
     break: 'bg-amber-500',
     training: 'bg-sky-500',
     tech: 'bg-violet-500',
@@ -20,7 +22,9 @@ export const statusDotClass = (tone) => STATUS_DOT_CLASS[tone] || STATUS_DOT_CLA
 /* Счётчик времени на кнопке нужен только паузам: сколько идёт перерыв, человек
    следит сам, а «Активный · 3 ч 12 мин» был бы числом, на которое никто не
    смотрит. */
-export const statusShowsTimer = (tone) => tone === 'break' || tone === 'training' || tone === 'tech';
+/* «Закрытие чатов» — тоже со счётчиком: дольше 10 минут оно уходит на подтверждение СВ. */
+export const statusShowsTimer = (tone) => tone === 'break' || tone === 'training' || tone === 'tech'
+    || tone === 'closing';
 
 /* null — «неизвестно», а не ноль: Number(null) дал бы 0 и «меньше минуты». */
 const toNumberOrNull = (value) => (

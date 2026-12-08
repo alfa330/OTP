@@ -1,13 +1,15 @@
 import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
-import { BarChart3, ExternalLink, Loader2, Palette, RotateCw, Users } from 'lucide-react';
+import axios from 'axios';
+import { BarChart3, ExternalLink, Loader2, Palette, Play, RotateCw, Users } from 'lucide-react';
 import lazyWithRetry from '../../utils/lazyWithRetry';
 import { IosModal } from '../ui/ios';
 import { DEFAULT_CHAT_THEME, chatThemeStyle, useChatTheme, usePortalDark, useThemeMenus, wallpaperAllowed } from '../wazzup/chatThemes';
 import { useChatWallpaper } from '../wazzup/chatWallpaper';
+import { ShiftStatusButton } from '../wazzup/ShiftStatusMenu';
 import SyntonyAccessSheet from './SyntonyAccessSheet';
 import SyntonyWindow from './SyntonyWindow';
 import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS } from './syntonyRules';
-import { directionLabel, sinceText, statusTone } from './inboxRules';
+import { directionLabel, onShift, shiftView } from './inboxRules';
 import './syntony.css';
 
 /* «Аналитика» (IC-3) — свой код, грузится при первом открытии: оператору окна он не нужен. */
@@ -17,7 +19,8 @@ const ANALYTICS_SECTION = 'syntony_chats';
 /* «Чаты Syntony» — свой экран iCORE (IC-358, владелец 04.12.2026: «свой экран + ответ окном
    Syntony»): список, вкладки, переписка и перевод — наши, ответ — окном Syntony этого чата,
    листом поверх экрана. Пока пилот — только учёткам с флагом syntony_inbox из профиля
-   (владелец: «мне и Сабыр Азане»), остальным — прежнее окно. «Заявки Syntony» — всегда окно. */
+   (владелец портала и СВ СЗоВ, с 08.12.2026 — и два чат-менеджера СЗоВ), остальным — прежнее окно.
+   «Заявки Syntony» — всегда окно. */
 const NATIVE_SECTION = 'syntony_chats';
 const SyntonyInbox = lazyWithRetry(() => import('./SyntonyInbox.jsx'));
 /* «Кастомизация» — то же окно, что в «Архивных чатах» (владелец 07.12.2026: «можно ли добавить
@@ -45,8 +48,9 @@ const ChatCustomizeSheet = lazyWithRetry(loadCustomizeSheet);
  *
  * Над окном — одна тонкая строка: название раздела, «Открыть заново» (ТЗ, задача 5:
  * окно само пишет «Откройте окно заново» через 8 часов и когда связь сняли), «Аналитика»
- * и, у супер-админа, «Доступ». У своего экрана чатов вместо «Открыть заново» — статус Syntony
- * и «Кастомизация» (тема и обои окна, как в «Архивных чатах», 07.12.2026).
+ * и, у супер-админа, «Доступ». У своего экрана чатов вместо «Открыть заново» — слева статус
+ * чат-менеджера (ставится здесь и уходит в Syntony, 08.12.2026), справа «Окно Syntony» и
+ * «Кастомизация» (тема и обои окна, как в «Архивных чатах», 07.12.2026).
  *
  * «АНАЛИТИКА» (IC-3, владелец 02.12.2026: «в разделе чаты синтони, слева от кнопки доступ
  * сделать кнопку аналитика, она будет для ОП… доступы пусть будут как и были с аналитикой в
@@ -68,23 +72,54 @@ const barSelected = 'bg-blue-50 text-blue-700 ring-1 ring-blue-200';
 /* Мой статус в Syntony — в строке раздела, как у оператора в самой Syntony. Менять его можно
    только в Syntony (ключ iCORE статусы читает, но не ставит), поэтому нажатие открывает окно
    Syntony целиком — там переключатель статуса. Пока статуса не знаем — просто «Окно Syntony». */
-const StatusChip = ({ me, nowIso, onClick }) => {
-    const status = me?.status || null;
-    const label = status ? status.label : (me?.linked ? 'Не в сети' : 'Окно Syntony');
+/* Окно Syntony целиком — чаты и заявки так, как в самой Syntony. Статус с 08.12.2026 меняется не
+   здесь, а кнопкой слева вверху раздела (ShiftControl). */
+const WindowButton = ({ onClick }) => (
+    <button type="button" onClick={onClick} data-testid="syntony-window-button"
+        title="Открыть окно Syntony: чаты и заявки, как в самой Syntony"
+        className={`${barButton} text-slate-600 hover:bg-slate-100`}>
+        <ExternalLink size={14} aria-hidden="true" />
+        <span className="hidden sm:inline">Окно Syntony</span>
+    </button>
+);
+
+/*
+ * Статус чат-менеджера — слева вверху раздела, на сайте, а не в окне Syntony (владелец
+ * 08.12.2026: «он будет в левом верхнем углу на сайте а не в окне синтони, чтобы не перегружать
+ * айфрейм»). Не на смене — «Начать смену» (ставит «Активный»); на смене — та же кнопка с меню,
+ * что у «Чатов ОП» (ShiftStatusButton): статусы Syntony и «Завершить смену» («Не в сети»). Каждый
+ * выбор сервер записывает и отправляет в Syntony (syntony_inbox/status.py).
+ */
+const ShiftControl = ({ shift, current, onChoose, onClearError }) => {
+    if (onShift(current, shift.offline)) {
+        return (
+            <ShiftStatusButton statuses={shift.statuses} logoutKey={shift.offline} logoutLabel="Завершить смену"
+                current={current} receivedAt={shift.receivedAt} pending={shift.pending}
+                statusError={shift.error} onPick={onChoose} onClearError={onClearError}
+                menuId="syntony-shift-menu" align="left" />
+        );
+    }
     return (
-        <button type="button" onClick={onClick} data-testid="syntony-status-chip"
-            title="Открыть окно Syntony: статус, чаты, заявки"
-            className={`${barButton} text-slate-600 hover:bg-slate-100`}>
-            {status || me?.linked
-                ? <span className={`h-2 w-2 shrink-0 rounded-full ${statusTone(status?.key)}`} aria-hidden="true" />
-                : <ExternalLink size={14} aria-hidden="true" />}
-            <span className="hidden sm:inline">{label}</span>
-            {status?.since && nowIso && (
-                <span className="hidden font-medium tabular-nums text-slate-400 lg:inline">{sinceText(status.since, nowIso)}</span>
+        <>
+            <button type="button" onClick={() => onChoose(shift.start)} disabled={shift.pending || !shift.loaded}
+                data-testid="syntony-shift-start"
+                className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-blue-500 px-3.5 text-[12.5px] font-semibold text-white shadow-sm transition hover:bg-blue-600 active:scale-[0.97] disabled:opacity-60">
+                {shift.pending ? <Loader2 size={13} className="animate-spin" aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
+                Начать смену
+            </button>
+            {shift.error && (
+                <span role="alert" className="hidden max-w-[300px] truncate text-[12.5px] text-rose-600 md:inline" title={shift.error}>
+                    {shift.error}
+                </span>
             )}
-        </button>
+        </>
     );
 };
+
+const SHIFT_IDLE = Object.freeze({
+    loaded: false, statuses: [], start: 'available', offline: 'offline', current: null, receivedAt: 0,
+    pending: false, error: '',
+});
 
 const inboxFallback = (
     <div className="flex h-full min-h-[240px] items-center justify-center gap-2 text-sm text-slate-500">
@@ -114,6 +149,42 @@ const SyntonySection = ({
     const [me, setMe] = useState(null);
     const [meAt, setMeAt] = useState(null);
     const rememberMe = useCallback((value, at) => { setMe(value); setMeAt(at); }, []);
+
+    // Статус чат-менеджера (ShiftControl): с сервера при каждом возвращении в раздел и по выбору.
+    const shiftOn = native && canWindow;
+    const [shift, setShift] = useState(SHIFT_IDLE);
+    const shiftUrl = `${apiBaseUrl}/api/syntony/inbox/status`;
+    const applyShift = useCallback((data, { error = '' } = {}) => setShift({
+        loaded: true,
+        statuses: Array.isArray(data?.statuses) ? data.statuses : [],
+        start: data?.start || 'available',
+        offline: data?.offline || 'offline',
+        current: data?.current || null,
+        receivedAt: Date.now(),
+        pending: false,
+        error: error || data?.problem || '',
+    }), []);
+    useEffect(() => {
+        if (!shiftOn || hidden) return undefined;
+        let alive = true;
+        axios.get(shiftUrl, { headers: withAccessTokenHeader ? withAccessTokenHeader() : {}, timeout: 20000 })
+            .then(({ data }) => { if (alive) applyShift(data, { error: '' }); })
+            .catch(() => { if (alive) setShift((value) => ({ ...value, loaded: true })); });
+        return () => { alive = false; };
+    }, [shiftOn, hidden, shiftUrl, withAccessTokenHeader, applyShift]);
+    const chooseShift = useCallback(async (key) => {
+        setShift((value) => ({ ...value, pending: true, error: '' }));
+        try {
+            const { data } = await axios.post(shiftUrl, { status: key },
+                { headers: withAccessTokenHeader ? withAccessTokenHeader() : {}, timeout: 20000 });
+            applyShift(data);
+        } catch (failure) {
+            setShift((value) => ({ ...value, pending: false,
+                error: failure?.response?.data?.error || 'Не удалось сменить статус. Попробуйте ещё раз.' }));
+        }
+    }, [shiftUrl, withAccessTokenHeader, applyShift]);
+    const clearShiftError = useCallback(() => setShift((value) => ({ ...value, error: '' })), []);
+    const shiftCurrent = shiftView({ ours: shift.current, syntony: me?.status, syntonyAt: meAt, statuses: shift.statuses });
     const windowRef = useRef(null);
     useEffect(() => {
         if (!canWindow) return undefined;
@@ -171,15 +242,20 @@ const SyntonySection = ({
             {/* Слева на компьютере — запас под кнопку сворачивания сайдбара: она выступает
                 за его край на 16 px и легла бы на название. */}
             <header className="syntony-bar flex h-12 shrink-0 items-center justify-between gap-3 border-b border-slate-200/70 bg-white px-4 sm:pl-8">
-                <h1 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">
-                    {section.title}
-                    {variant && <span className="font-medium text-slate-400"> · {variant}</span>}
-                </h1>
+                <div className="flex min-w-0 items-center gap-3">
+                    <h1 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">
+                        {section.title}
+                        {variant && <span className="font-medium text-slate-400"> · {variant}</span>}
+                    </h1>
+                    {shiftOn && (
+                        <ShiftControl shift={shift} current={shiftCurrent} onChoose={chooseShift}
+                            onClearError={clearShiftError} />
+                    )}
+                </div>
                 <div className="flex shrink-0 items-center gap-1">
                     {canWindow && native && !showAnalytics && (
-                        <StatusChip me={me} nowIso={meAt}
-                            onClick={() => onOpenWindow?.({ phones: [], title: 'Окно Syntony',
-                                subtitle: 'Статус, чаты и заявки — как в самой Syntony' })} />
+                        <WindowButton onClick={() => onOpenWindow?.({ phones: [], title: 'Окно Syntony',
+                            subtitle: 'Чаты и заявки — как в самой Syntony' })} />
                     )}
                     {customizable && (
                         <button type="button" onClick={openCustomize}
