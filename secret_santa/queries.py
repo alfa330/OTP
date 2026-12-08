@@ -132,6 +132,7 @@ def roster_sql(season='%(season)s', user=None, removed=False):
                AND lower(sv.role) = ANY({sv_roles}) AND {sv_code}{op}{extra}) c
       JOIN departments d ON d.id = c.department_id AND d.is_active
       JOIN users u ON u.id = c.user_id AND u.status = ANY({statuses})
+                  AND lower(COALESCE(u.role, '')) <> ALL({not_playing})
       LEFT JOIN secret_santa_departments s ON s.season = {season} AND s.department_id = c.department_id
      WHERE {removed}EXISTS (SELECT 1 FROM secret_santa_exclusions x
                              WHERE x.season = {season} AND x.user_id = c.user_id)
@@ -146,7 +147,8 @@ def roster_sql(season='%(season)s', user=None, removed=False):
              WHERE TRUE%s''' % (_extra_members_sql(), only('xm.user_id'))) if _extra_members_sql() else '',
                whole_code=_roster_code_sql('wd'), head_code=_roster_code_sql('hd'), sv_code=_roster_code_sql('sd'),
                season=season, sv_roles=_text_array(rules.SUPERVISOR_ROLES), team_roles=_text_array(rules.TEAM_ROLES),
-               statuses=_text_array(rules.PLAYING_STATUSES), removed='' if removed else 'NOT ')
+               statuses=_text_array(rules.PLAYING_STATUSES), not_playing=_text_array(rules.NOT_PLAYING_ROLES),
+               removed='' if removed else 'NOT ')
 
 
 # ─────────────────────────────────────────────────────────────────────────────

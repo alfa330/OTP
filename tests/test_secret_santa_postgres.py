@@ -46,12 +46,12 @@ BASE_DDL = '''
     INSERT INTO departments (id, code, name, head_user_id) VALUES
         (5, 'szov', 'СЗоВ', 4), (6, 'op', 'Отдел продаж', NULL), (7, 'old', 'Закрытый', NULL);
     UPDATE departments SET is_active = FALSE WHERE id = 7;
-    -- Состав игры (07.12.2026): руководитель, СВ отдела, их операторы и стажёры.
+    -- Состав игры (07.12.2026): руководитель, СВ отдела и их операторы; стажёры не играют (08.12.2026).
     -- В СЗоВ руководитель 4 — он же СВ, остальные — его группа.
     INSERT INTO users (id, name, role, status, department_id, supervisor_id, telegram_id) VALUES
         (1, 'Арманова Айгерим', 'operator', 'working', 5, 4, 9001),
         (2, 'Бекова Дана', 'operator', 'working', 5, 4, 9002),
-        (3, 'Ветров Илья', 'trainee', 'working', 5, 4, NULL),
+        (3, 'Ветров Илья', 'operator', 'working', 5, 4, NULL),
         (4, 'Глава Отдела', 'sv', 'working', 5, NULL, 9004),
         (5, 'Не Вступивший', 'operator', 'working', 5, 4, 9005),
         (6, 'Уволенный Сотрудник', 'operator', 'fired', 5, 4, 9006),
@@ -803,7 +803,7 @@ def _roster_db(db):
 
 def test_szov_plays_as_head_supervisors_and_their_team(db):
     """Владелец 07.12.2026: «в составе людей, так должны быть руководитель
-    отдела, супервайзеры, и операторы данных супервайзеров» (и стажёры) — «убери
+    отдела, супервайзеры, и операторы данных супервайзеров» (стажёров с 08.12 нет) — «убери
     вот этих лишних из сзов». Тренер, админ и супер-админ СЗоВ, оператор без СВ —
     не в игре; группа СВ в «Б/С» играет без него; оператор СВ СЗоВ играет здесь,
     даже если в карточке другой отдел (тот не в игре)."""
@@ -847,8 +847,8 @@ def test_other_departments_play_whole(db):
     with db._get_cursor() as cur:
         tez = queries.load_members(cur, SEASON, 8)
         overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
-    assert sorted(tez) == [27, 28, 30, 31]                         # тренер и оператор без СВ — тоже
-    assert (overview[8]['people'], overview[8]['composition']) == (4, False)
+    assert sorted(tez) == [27, 30, 31]                             # тренер и оператор без СВ — тоже, стажёр 28 — нет
+    assert (overview[8]['people'], overview[8]['composition']) == (3, False)
     assert (overview[6]['people'], overview[6]['composition']) == (3, False)   # 8, 12, 26; 25 — в СЗоВ
     with db._get_cursor() as cur:                                  # глава Теза из продаж — не в Тезе
         cur.execute('UPDATE departments SET head_user_id = 26 WHERE id = 8')
@@ -859,6 +859,31 @@ def test_other_departments_play_whole(db):
     with db._get_cursor() as cur:                                  # в карточке СЗоВ, а СВ — из Теза: ни там, ни там
         cur.execute('UPDATE users SET supervisor_id = 27 WHERE id = 22')
     assert _ctx(db, 22)['in_roster'] is False
+
+
+def test_trainees_do_not_play(db):
+    """Владелец 08.12.2026: «Стажеры попали во все разделы куда только могут попасть операторы… Они сейчас даже
+    в тайном санте есть». Стажёр не играет нигде: ни в отделе целиком (Тез, продажи), ни в составе СЗоВ, даже с СВ
+    из состава; вступить не может, в учёте и счётчиках его нет. Вышел на линию (учётка стала операторской) — играет."""
+    _roster_db(db)
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role, status, department_id, supervisor_id) VALUES "
+                    "(40, 'Стажёр СЗоВ', 'trainee', 'working', 5, 4), (41, 'Стажёр Продаж', 'trainee', 'working', 6, NULL)")
+        queries.set_department_enabled(cur, SEASON, 6, True, 9)
+        members = {dept: queries.load_members(cur, SEASON, dept) for dept in (5, 6, 8)}
+        overview = {row['id']: row for row in queries.settings_overview(cur, SEASON)}
+    assert 40 not in members[5] and 41 not in members[6] and 28 not in members[8]
+    assert overview[5]['people'] == len(members[5]) and overview[6]['people'] == len(members[6])
+    for trainee in (40, 41, 28):
+        me = _ctx(db, trainee)
+        assert me['in_roster'] is False and not access.plays(me), trainee
+    _schedule(db)
+    with pytest.raises(service.SantaError) as error:
+        _join(db, 40)
+    assert error.value.code == 'SANTA_NOT_IN_GAME'
+    with db._get_cursor() as cur:                                   # вышел на линию — в составе СЗоВ
+        cur.execute("UPDATE users SET role = 'operator' WHERE id = 40")
+        assert 40 in queries.load_members(cur, SEASON, 5)
 
 
 def test_one_person_plays_in_one_department(db):
