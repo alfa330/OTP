@@ -236,7 +236,8 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
         """None — пускаем; иначе ответ-отказ."""
         if not ctx:
             return _refusal('Пользователь не найден', 'SYNTONY_INBOX_NO_USER', 404)
-        if not access.is_working(ctx) or not access.can_open_section(ctx):
+        # Раздел «Чаты Syntony» — по правилу разделов окна: оператору СЗоВ, кроме чат-менеджеров, закрыт.
+        if not access.is_working(ctx) or not access.can_open_chats(ctx):
             return _refusal(NO_ACCESS_MESSAGE, 'SYNTONY_INBOX_NO_ACCESS', 403)
         if not rules.enabled_for(ctx['user_id']):
             return _refusal(NOT_ENABLED_MESSAGE, 'SYNTONY_INBOX_NOT_ENABLED', 403)
@@ -376,7 +377,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
         try:
             with db._get_cursor() as cursor:
                 ctx = access_queries.load_access_context(cursor, user_id)
-                person_ok = (bool(ctx) and access.is_working(ctx) and access.can_open_section(ctx)
+                person_ok = (bool(ctx) and access.is_working(ctx) and access.can_open_chats(ctx)
                              and rules.enabled_for(user_id))
                 if person_ok:
                     directions, ids = _directions(cursor, ctx), szov_channels()
@@ -431,6 +432,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             problem = 'Syntony уже получила более свежий статус'
         return {
             'status': 'success',
+            'enabled': True,
             'statuses': [dict(item) for item in shift.STATUSES],
             'start': shift.START,
             'offline': shift.OFFLINE,
@@ -441,6 +443,13 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
 
     @inbox_route('/status', methods=('GET', 'POST'))
     def syntony_inbox_status(ctx):
+        # Кнопка статуса — пока только у отмеченных владельцем чат-менеджеров (status.enabled_for):
+        # остальным GET говорит «не нужна», а сменить статус нельзя — их Syntony мы не трогаем.
+        if not shift.enabled_for(ctx['user_id']):
+            if request.method == 'POST':
+                return _refusal('Статус здесь пока ставят только чат-менеджеры пилота',
+                                'SYNTONY_STATUS_NOT_ENABLED', 403)
+            return jsonify({'status': 'success', 'enabled': False}), 200
         if request.method == 'POST':
             body = request.get_json(silent=True) or {}
             key = shift.clean_status(body.get('status') if isinstance(body, dict) else None)

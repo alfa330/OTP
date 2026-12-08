@@ -262,6 +262,13 @@ test('строка раздела: статус слева рядом с наз�
     const windowButton = view.indexOf('<WindowButton onClick=');
     assert.ok(title > 0 && control > title && windowButton > control, 'статус — сразу после названия, до кнопок справа');
     assert.match(view, /logoutLabel="Завершить смену"/);
+    // Кнопка — только когда сервер сказал, что она нужна этой учётке (пока — отмеченным чат-менеджерам).
+    assert.match(view, /\{shiftOn && shift\.enabled && \(\s*<ShiftControl/);
+    assert.match(view, /enabled: data\?\.enabled !== false/);
+    // «Заявки» — и по своему флагу: чат-менеджерам СЗоВ их нет (08.12.2026).
+    assert.match(view, /\(canWindow && \(key !== 'syntony_leads' \|\| canLeads\)\)/);
+    const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+    assert.match(app, /canLeads=\{canAccessSyntonyLeads\}/);
     assert.match(view, /\/api\/syntony\/inbox\/status/);
     const menu = fs.readFileSync(new URL('../src/components/wazzup/ShiftStatusMenu.jsx', import.meta.url), 'utf8');
     assert.match(menu, /export function ShiftStatusButton/);

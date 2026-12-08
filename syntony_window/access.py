@@ -59,6 +59,41 @@ def can_open_section(ctx):
     return can_manage(ctx) or can_request_window(ctx)
 
 
+# Разделы окна по людям (владелец 08.12.2026: чат-менеджерам — «убери у них раздел «Заявки Syntony»,
+# так же у операторов в СЗоВ, именно операторов, без супервайзеров, им нужно отключить разделы «Чаты
+# Syntony» и «Заявки»»). Оператору СЗоВ — ни «Чатов», ни «Заявок»; его чат-менеджеру (направление с
+# моделью расчёта chat_manager — в СЗоВ «Чат менеджер») — только «Чаты». Супервайзерам, руководителям,
+# стажёрам и всем прочим из списка — как было. Список доступа при этом не трогается: связь учётки с
+# сотрудником Syntony (статусы, окно по номеру водителя в карточке и CRM) остаётся.
+SZOV_DEPARTMENT_CODE = 'szov'
+CHAT_MANAGER_MODEL = 'chat_manager'
+
+
+def is_szov_operator(ctx):
+    return (normalize_role(ctx.get('role')) == 'operator'
+            and str(ctx.get('department_code') or '').strip().lower() == SZOV_DEPARTMENT_CODE)
+
+
+def is_chat_manager(ctx):
+    return str(ctx.get('direction_model') or '').strip().lower() == CHAT_MANAGER_MODEL
+
+
+def can_open_chats(ctx):
+    """Раздел «Чаты Syntony» (свой экран или окно чатов)."""
+    if not can_open_section(ctx):
+        return False
+    if is_szov_operator(ctx) and not is_super_admin(ctx):
+        return is_chat_manager(ctx)
+    return True
+
+
+def can_open_leads(ctx):
+    """Раздел «Заявки Syntony»."""
+    if not can_open_section(ctx):
+        return False
+    return is_super_admin(ctx) or not is_szov_operator(ctx)
+
+
 def requires_qr(ctx):
     """Нужно ли подтвердить сессию QR, прежде чем окно откроется."""
     if ctx.get('is_head'):

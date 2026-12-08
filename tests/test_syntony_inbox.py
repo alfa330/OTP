@@ -136,7 +136,7 @@ def test_notifications_merge_newest_first_and_count_unseen():
 
 
 def test_pilot_is_owner_and_sabyr_azana_unless_environment_says_otherwise():
-    assert rules.PILOT_USER_IDS == frozenset({448, 55, 37, 227})
+    assert rules.PILOT_USER_IDS == frozenset({448, 55, 37, 227, 388, 225, 159, 13, 170, 134, 184, 188})
     assert rules.enabled_for(448, {}) and rules.enabled_for('55', {})
     assert not rules.enabled_for(4, {}) and not rules.enabled_for(None, {})
     assert rules.enabled_for(4, {rules.ENV_USERS: '4, 7'}) and not rules.enabled_for(448, {rules.ENV_USERS: '4,7'})
@@ -301,7 +301,7 @@ class FakeShift:
         from syntony_inbox import status as real
         self.real, self.state, self.rows = real, state, {}
         self.STATUSES, self.START, self.OFFLINE, self.Outcome = real.STATUSES, real.START, real.OFFLINE, real.Outcome
-        self.clean_status, self.view = real.clean_status, real.view
+        self.clean_status, self.view, self.enabled_for = real.clean_status, real.view, real.enabled_for
 
     def current(self, cursor, user_id):
         return self.rows.get(user_id)
@@ -496,10 +496,28 @@ def test_super_admin_chooses_the_direction(app):
 
 # ── Статус чат-менеджера из iCORE (владелец 08.12.2026) ──────────────────────
 
-def test_status_starts_empty_and_is_set_here(app):
+def test_status_is_only_for_the_marked_chat_managers(app, monkeypatch):
+    """Владелец 08.12.2026: статусы пока не нужны ему и СВ — только отмеченным чат-менеджерам."""
+    from syntony_inbox import status as real
+    assert real.STATUS_USER_IDS == frozenset({37, 227, 388, 225, 159, 13, 170, 134, 184, 188})
+    assert real.STATUS_USER_IDS <= rules.PILOT_USER_IDS, 'кнопка статуса — только у тех, кому открыт экран'
+    assert real.enabled_for(37) and real.enabled_for(227) and real.enabled_for(388)
+    assert not real.enabled_for(448) and not real.enabled_for(55)
+    assert real.enabled_for(448, {real.ENV_USERS: 'all'}) and real.enabled_for(5, {real.ENV_USERS: '5, 6'})
+    client, state, store, _links = app
+    monkeypatch.delenv(real.ENV_USERS, raising=False)
+    state['user'] = 5
+    assert client.get('/api/syntony/inbox/status', headers=DESKTOP).json == {'status': 'success', 'enabled': False}
+    response = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP)
+    assert response.status_code == 403 and response.json['code'] == 'SYNTONY_STATUS_NOT_ENABLED'
+
+
+def test_status_starts_empty_and_is_set_here(app, monkeypatch):
     client, state, _store, _links = app
+    monkeypatch.setenv('SYNTONY_STATUS_USERS', '5,6,1')
     state['user'] = 5
     data = client.get('/api/syntony/inbox/status', headers=DESKTOP).json
+    assert data['enabled'] is True
     assert data['current'] is None and data['linked'] is True and data['problem'] == ''
     assert [item['label'] for item in data['statuses']] == [
         'Активный', 'Закрытие чатов', 'Перерыв', 'Тренинг', 'Тех. причина', 'Офлайн работа']
@@ -514,8 +532,9 @@ def test_status_starts_empty_and_is_set_here(app):
     assert response.status_code == 400 and response.json['code'] == 'SYNTONY_STATUS_UNKNOWN'
 
 
-def test_status_problems_are_said_in_words(app):
+def test_status_problems_are_said_in_words(app, monkeypatch):
     client, state, _store, _links = app
+    monkeypatch.setenv('SYNTONY_STATUS_USERS', '5,6,1')
     state['user'] = 6
     state['syntony'] = 'operator_not_linked'
     data = client.post('/api/syntony/inbox/status', json={'status': 'break'}, headers=DESKTOP).json
@@ -526,8 +545,9 @@ def test_status_problems_are_said_in_words(app):
     assert 'отправим' in client.get('/api/syntony/inbox/status', headers=DESKTOP).json['problem']
 
 
-def test_status_is_behind_the_same_gates(app):
+def test_status_is_behind_the_same_gates(app, monkeypatch):
     client, state, _store, _links = app
+    monkeypatch.setenv('SYNTONY_STATUS_USERS', '5,6,1')
     state['user'], state['qr'] = 1, False
     response = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP)
     assert response.status_code == 403 and response.json['code'] == 'SYNTONY_INBOX_QR_REQUIRED'

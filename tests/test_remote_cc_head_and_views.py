@@ -987,7 +987,7 @@ class ProfileCarriesHeadedDepartmentsTests(unittest.TestCase):
             '_hr_office_flags_for': lambda _user_id, _role=None, _headed=None: (False, False),
             '_hr_office_features_for': lambda _user_id, _role=None: False,
             # Флаги окна Syntony (разделы и само окно, список доступа в разделе) — тоже часть профиля.
-            '_syntony_flags_for': lambda _user_id: (False, False),
+            '_syntony_section_flags_for': lambda _user_id: {'chats': False, 'leads': False, 'window': False},
             # Флаг раздела «Почта» (#417) — тоже часть профиля.
             '_mail_section_open_for': lambda _user_id, _role=None: False,
             # Флаг раздела «Основные средства» (ACC-1) — тоже часть профиля.

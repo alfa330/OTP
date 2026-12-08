@@ -30,9 +30,14 @@ BASE_DDL = '''
     CREATE TABLE departments (id integer PRIMARY KEY, code text UNIQUE, name text NOT NULL,
                               head_user_id integer, is_active boolean DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, login text, role text NOT NULL,
-                        status text DEFAULT 'working', department_id integer, email varchar(255));
+                        status text DEFAULT 'working', department_id integer, email varchar(255),
+                        direction_id integer);
+    CREATE TABLE directions (id integer PRIMARY KEY, name text NOT NULL, calculation_model_code text);
+    INSERT INTO directions (id, name, calculation_model_code) VALUES (69, 'Чат менеджер', 'chat_manager'),
+        (70, 'Линия', 'operator');
     INSERT INTO departments (id, code, name, head_user_id, is_active) VALUES
-        (1, 'op', 'Отдел продаж', 10, TRUE), (2, 'old', 'Закрытый отдел', 40, FALSE);
+        (1, 'op', 'Отдел продаж', 10, TRUE), (2, 'old', 'Закрытый отдел', 40, FALSE),
+        (3, 'SZOV', 'Служба заботы о водителях', NULL, TRUE);
     INSERT INTO users (id, name, login, role, status, department_id, email) VALUES
         (1, 'Супер Админов', 'super', 'super_admin', 'working', NULL, 'super@icore.kz'),
         (10, 'Глава Продаж', 'head', 'operator', 'working', 1, NULL),
@@ -106,7 +111,8 @@ def test_context_knows_role_list_and_head_of_an_active_department(db):
         ex_head = queries.load_access_context(cur, EX_HEAD)
         nobody = queries.load_access_context(cur, 999)
     assert anna == {'user_id': ANNA, 'name': 'Анна Верификатор', 'role': 'operator', 'status': None,
-                    'is_head': False, 'granted': True, 'email': 'anna@syntony.kz', 'link_state': 'unknown'}
+                    'is_head': False, 'granted': True, 'email': 'anna@syntony.kz', 'link_state': 'unknown',
+                    'department_code': 'op', 'direction_model': ''}
     assert access.can_request_window(anna) and access.requires_qr(anna)
     assert head['is_head'] and not head['granted'] and not access.requires_qr(head)
     # Глава закрытого отдела — рядовой: QR у него спрашивают.
@@ -448,3 +454,21 @@ def test_autogrant_asks_again_about_not_linked_once_a_day_over_real_sql(db):
     assert states == {HEAD: 'not_linked', SV: 'not_linked', ANNA: 'linked', BORIS: 'not_linked'}
     assert boris_stamped, 'прежний ответ тоже отмечает время проверки'
     assert run()['rechecked'] == {} and len(calls) == 2
+
+
+def test_context_knows_department_and_chat_manager_direction(db):
+    """Разделы окна по людям (08.12.2026): контекст несёт код отдела и модель расчёта направления."""
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET department_id = 3, direction_id = 69 WHERE id = %s", (BORIS,))
+        cur.execute("UPDATE users SET department_id = 3, direction_id = 70 WHERE id = %s", (ANNA,))
+        queries.grant(cur, BORIS, '', SUPER)
+        queries.grant(cur, ANNA, '', SUPER)
+    with db._get_cursor() as cur:
+        boris = queries.load_access_context(cur, BORIS)
+        anna = queries.load_access_context(cur, ANNA)
+        sv = queries.load_access_context(cur, SV)
+    assert (boris['department_code'], boris['direction_model']) == ('szov', 'chat_manager')
+    assert access.can_open_chats(boris) and not access.can_open_leads(boris)
+    assert (anna['department_code'], anna['direction_model']) == ('szov', 'operator')
+    assert not access.can_open_chats(anna) and not access.can_open_leads(anna)
+    assert sv['direction_model'] == '' and sv['department_code'] == 'op'

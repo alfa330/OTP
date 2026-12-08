@@ -1248,10 +1248,15 @@ def _get_user_payload(user):
     # добавил в список доступа в самом разделе (пункты меню — по syntony_access,
     # canAccessSyntonyForUser); само окно — только людям из списка (syntony_window: кнопка
     # «Переписка в Syntony» в карточке водителя «Чатов ОП»). Границу держат ручки syntony_window.
-    syntony_access, syntony_window_open = _syntony_flags_for(user_id)
+    syntony_flags = _syntony_section_flags_for(user_id)
+    syntony_window_open = syntony_flags['window']
+    # Пункты меню: syntony_access — хоть один из двух разделов; по разделу — свой флаг (08.12.2026:
+    # оператору СЗоВ ни «Чатов», ни «Заявок», чат-менеджеру — без «Заявок»).
+    syntony_chats_access, syntony_leads_access = syntony_flags['chats'], syntony_flags['leads']
+    syntony_access = syntony_chats_access or syntony_leads_access
     # «Чаты Syntony» своим экраном (IC-358) — пока пилот: только учёткам syntony_inbox.rules
     # (владелец портала и СВ СЗоВ, с 08.12.2026 — и два чат-менеджера СЗоВ), остальным раздел — прежнее окно Syntony.
-    syntony_inbox = bool(syntony_access) and _syntony_inbox_enabled_for(user_id)
+    syntony_inbox = bool(syntony_chats_access) and _syntony_inbox_enabled_for(user_id)
     # Чьи чаты на этом экране (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ»): ['szov'] —
     # отдел СЗоВ, ['op'] — ОП, оба — супер-админу (выбор — подменю пункта сайдбара). Правило — то же,
     # что у ручек экрана (syntony_inbox.rules.directions_for): свой отдел и отделы, где он глава.
@@ -1310,6 +1315,8 @@ def _get_user_payload(user):
         "syntony_access": syntony_access,
         "syntony_window": syntony_window_open,
         "syntony_inbox": syntony_inbox,
+        "syntony_chats_access": syntony_chats_access,
+        "syntony_leads_access": syntony_leads_access,
         "syntony_inbox_directions": syntony_inbox_directions,
         "marketing_grants": marketing_grants,
         "client_cards_access": client_cards_access,
@@ -9176,8 +9183,8 @@ def _syntony_inbox_appearance_user():
     user_id = getattr(g, 'user_id', None)
     if user_id is None:
         return None
-    sections_open, _window_open = _syntony_flags_for(user_id)
-    return user_id if sections_open and _syntony_inbox_enabled_for(user_id) else None
+    chats_open = _syntony_section_flags_for(user_id)['chats']
+    return user_id if chats_open and _syntony_inbox_enabled_for(user_id) else None
 
 
 app.register_blueprint(wazzup_appearance.build_appearance_blueprint(
@@ -57547,21 +57554,23 @@ def _syntony_inbox_directions_for(role, department_code, headed_codes):
         return []
 
 
-def _syntony_flags_for(user_id):
+def _syntony_section_flags_for(user_id):
     """Что человеку открыто в окне Syntony — те же правила, что у его ручек
-    (syntony_window/access.py). Пара (разделы, окно):
+    (syntony_window/access.py): {'chats', 'leads', 'window'}.
 
-    * разделы — пункты меню «Чаты Syntony» и «Заявки Syntony»: супер-админ (ведёт список
-      доступа) и те, кто в списке;
-    * окно — само окно Syntony, только тем, кто в списке: по нему портал рисует кнопку
+    * chats / leads — разделы «Чаты Syntony» и «Заявки Syntony»: супер-админ (ведёт список
+      доступа) и те, кто в списке, — кроме операторов СЗоВ: им ни того, ни другого, а их
+      чат-менеджерам — только «Чаты» (владелец 08.12.2026);
+    * window — само окно Syntony, только тем, кто в списке: по нему портал рисует кнопку
       «Переписка в Syntony» в карточке водителя «Чатов ОП».
 
     Список правят в самом разделе, поэтому экран рисует пункты и кнопку только по этим
     флагам. Отказ базы вход не роняет: без флагов их просто не будет, а границу держит
     каждый роут.
     """
+    closed = {'chats': False, 'leads': False, 'window': False}
     if user_id is None:
-        return False, False
+        return closed
     try:
         from syntony_window import access as syntony_access
         from syntony_window import queries as syntony_queries
@@ -57569,11 +57578,12 @@ def _syntony_flags_for(user_id):
         with db._get_cursor() as cursor:
             ctx = syntony_queries.load_access_context(cursor, user_id)
         if not ctx:
-            return False, False
-        return bool(syntony_access.can_open_section(ctx)), bool(syntony_access.can_request_window(ctx))
+            return closed
+        return {'chats': bool(syntony_access.can_open_chats(ctx)), 'leads': bool(syntony_access.can_open_leads(ctx)),
+                'window': bool(syntony_access.can_request_window(ctx))}
     except Exception:
         logging.exception("Не удалось определить доступ к окну Syntony пользователя %s", user_id)
-        return False, False
+        return closed
 
 
 # ── «Мои данные» в «Профиле» оператора (задача #357) ─────────────────────────

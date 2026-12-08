@@ -282,6 +282,8 @@ class ClientTests(unittest.TestCase):
 # ── Ручки ─────────────────────────────────────────────────────────────────────
 
 SUPER, ADMIN, SV, OPERATOR, TRAINEE, FIRED, HEAD, NEWBIE = 1, 2, 30, 40, 41, 42, 50, 60
+# Оператор СЗоВ и чат-менеджер СЗоВ (направление с моделью chat_manager) — разделы окна по людям.
+SZOV_OP, CHAT_MANAGER = 70, 71
 
 
 class FakeStore:
@@ -297,6 +299,10 @@ class FakeStore:
             FIRED: {'name': 'Уволенный Глеб', 'role': 'operator', 'status': 'fired', 'card_email': 'gleb@icore.kz'},
             HEAD: {'name': 'Глава Отдела', 'role': 'operator', 'status': 'working', 'card_email': '', 'is_head': True},
             NEWBIE: {'name': 'Новый Оператор', 'role': 'operator', 'status': 'working', 'card_email': 'not an email'},
+            SZOV_OP: {'name': 'Оператор Линии', 'role': 'operator', 'status': 'working', 'card_email': '',
+                      'department_code': 'szov'},
+            CHAT_MANAGER: {'name': 'Чат Менеджер', 'role': 'operator', 'status': 'working', 'card_email': '',
+                           'department_code': 'szov', 'direction_model': 'chat_manager'},
         }
         self.access = {}
         self.journal = []
@@ -314,7 +320,8 @@ class FakeStore:
         row = self.access.get(user_id)
         return {'user_id': user_id, 'name': user['name'], 'role': user['role'], 'status': user['status'],
                 'is_head': bool(user.get('is_head')), 'granted': row is not None,
-                'email': row['email'] if row else '', 'link_state': row['link_state'] if row else ''}
+                'email': row['email'] if row else '', 'link_state': row['link_state'] if row else '',
+                'department_code': user.get('department_code', ''), 'direction_model': user.get('direction_model', '')}
 
     def get_item(self, cursor, user_id):
         row = self.access.get(user_id)
@@ -479,6 +486,40 @@ class WindowRouteTests(unittest.TestCase):
         self.assertEqual(portal.as_user(OPERATOR).window().status_code, 200)
         self.assertEqual(portal.as_user(TRAINEE).window().status_code, 403)
         self.assertEqual(len(portal.asked), 1)
+
+    def test_szov_operators_lose_the_section_windows_and_chat_managers_keep_chats(self):
+        """Владелец 08.12.2026: операторам СЗоВ — ни «Чатов Syntony», ни «Заявок»; чат-менеджерам —
+        без «Заявок». Окно по номеру водителя (карточка водителя, CRM) им остаётся."""
+        portal = Portal()
+        for user_id in (SZOV_OP, CHAT_MANAGER):
+            portal.store.add(user_id, 'u%d@icore.kz' % user_id)
+            portal.qr_confirmed.add(user_id)
+        for scope in ('inbox', 'leads'):
+            response = portal.as_user(SZOV_OP).window({'scope': scope})
+            self.assertEqual((response.status_code, rules.error_code(response.get_json())), (403, rules.CODE_NO_ACCESS))
+        response = portal.as_user(CHAT_MANAGER).window({'scope': 'leads'})
+        self.assertEqual((response.status_code, rules.error_code(response.get_json())), (403, rules.CODE_NO_ACCESS))
+        self.assertEqual(portal.asked, [])
+        self.assertEqual(portal.as_user(CHAT_MANAGER).window({'scope': 'inbox'}).status_code, 200)
+        for user_id in (SZOV_OP, CHAT_MANAGER):
+            response = portal.as_user(user_id).window({'scope': 'phone', 'phones': ['+7 701 000 00 10']})
+            self.assertEqual(response.status_code, 200, user_id)
+        self.assertEqual([body['scope'] for body in portal.asked], ['inbox', 'phone', 'phone'])
+
+    def test_section_rules_by_role_department_and_direction(self):
+        base = {'role': 'operator', 'status': 'working', 'granted': True, 'department_code': 'szov'}
+        cases = [
+            (base, False, False),
+            (dict(base, direction_model='chat_manager'), True, False),
+            (dict(base, role='supervisor'), True, True),
+            (dict(base, role='trainee'), True, True),
+            (dict(base, department_code='op'), True, True),
+            (dict(base, role='super_admin', granted=False), True, True),
+            ({'role': 'operator', 'status': 'working', 'granted': True}, True, True),   # старый контекст
+            (dict(base, granted=False, direction_model='chat_manager'), False, False),
+        ]
+        for ctx_value, chats, leads in cases:
+            self.assertEqual((access.can_open_chats(ctx_value), access.can_open_leads(ctx_value)), (chats, leads), ctx_value)
 
     def test_head_of_department_and_managers_need_no_qr(self):
         portal = Portal()
@@ -722,18 +763,23 @@ class WiringTests(unittest.TestCase):
         self.assertIn('sensitive_access_granted=_sensitive_access_granted_for_user', block)
         self.assertIn('require_api_key=require_api_key', block)
 
-    def test_profile_carries_two_flags_counted_by_the_section_rules(self):
-        # Пункты меню — по syntony_access (ведущий список или человек из списка); кнопка
-        # «Переписка в Syntony» в карточке водителя — по syntony_window (только из списка).
+    def test_profile_carries_section_flags_counted_by_the_section_rules(self):
+        # Пункты меню — по syntony_access (хоть один из разделов) и по флагу своего раздела
+        # (08.12.2026: оператору СЗоВ ни «Чатов», ни «Заявок», чат-менеджеру — без «Заявок»);
+        # кнопка «Переписка в Syntony» в карточке водителя — по syntony_window (только из списка).
         self.assertIn('"syntony_access": syntony_access', self.monolith)
         self.assertIn('"syntony_window": syntony_window_open', self.monolith)
-        self.assertIn('syntony_access, syntony_window_open = _syntony_flags_for(user_id)', self.monolith)
-        helper = self.monolith[self.monolith.index('def _syntony_flags_for(user_id):'):]
+        self.assertIn('"syntony_chats_access": syntony_chats_access', self.monolith)
+        self.assertIn('"syntony_leads_access": syntony_leads_access', self.monolith)
+        self.assertIn('syntony_flags = _syntony_section_flags_for(user_id)', self.monolith)
+        self.assertIn('syntony_access = syntony_chats_access or syntony_leads_access', self.monolith)
+        helper = self.monolith[self.monolith.index('def _syntony_section_flags_for(user_id):'):]
         helper = helper[:helper.index('\n\n\n')]
-        self.assertIn('syntony_access.can_open_section(ctx)', helper)
+        self.assertIn('syntony_access.can_open_chats(ctx)', helper)
+        self.assertIn('syntony_access.can_open_leads(ctx)', helper)
         self.assertIn('syntony_access.can_request_window(ctx)', helper)
-        # База недоступна или учётки нет — оба флага сняты, вход не падает.
-        self.assertEqual(helper.count('return False, False'), 3)
+        # База недоступна или учётки нет — все флаги сняты, вход не падает.
+        self.assertEqual(helper.count('return closed'), 3)
 
     def test_profile_flags_follow_the_list(self):
         # Сама функция профиля, исполненная на подставном складе: настоящие правила, без базы.
@@ -747,7 +793,7 @@ class WiringTests(unittest.TestCase):
 
         import sys
         import types
-        helper = self.monolith[self.monolith.index('def _syntony_flags_for(user_id):'):]
+        helper = self.monolith[self.monolith.index('def _syntony_section_flags_for(user_id):'):]
         helper = helper[:helper.index('\n\n\n')]
         fake_package = types.ModuleType('syntony_window')
         fake_package.access = access
@@ -758,19 +804,26 @@ class WiringTests(unittest.TestCase):
         try:
             namespace['db'] = FakeDb()
             exec(helper, namespace)
-            flags = namespace['_syntony_flags_for']
-            self.assertEqual(flags(SUPER), (True, False))      # ведёт список, но окна нет: сам не в списке
-            self.assertEqual(flags(SV), (True, True))          # в списке
-            self.assertEqual(flags(OPERATOR), (False, False))  # не в списке
-            self.assertEqual(flags(FIRED), (False, False))     # уволен, хотя строка осталась
-            self.assertEqual(flags(999), (False, False))       # учётки нет
-            self.assertEqual(flags(None), (False, False))
+            flags = namespace['_syntony_section_flags_for']
+            closed = {'chats': False, 'leads': False, 'window': False}
+            # Ведёт список, но окна нет: сам не в списке.
+            self.assertEqual(flags(SUPER), {'chats': True, 'leads': True, 'window': False})
+            self.assertEqual(flags(SV), {'chats': True, 'leads': True, 'window': True})    # в списке
+            self.assertEqual(flags(OPERATOR), closed)  # не в списке
+            self.assertEqual(flags(FIRED), closed)     # уволен, хотя строка осталась
+            self.assertEqual(flags(999), closed)       # учётки нет
+            self.assertEqual(flags(None), closed)
+            # Оператор СЗоВ в списке: разделов нет, окно по номеру водителя (карточка, CRM) — есть.
+            store.add(SZOV_OP, '')
+            store.add(CHAT_MANAGER, '')
+            self.assertEqual(flags(SZOV_OP), {'chats': False, 'leads': False, 'window': True})
+            self.assertEqual(flags(CHAT_MANAGER), {'chats': True, 'leads': False, 'window': True})
 
             def broken(cursor, user_id):
                 raise RuntimeError('база недоступна')
             _Queries.load_access_context = staticmethod(broken)
             with self.assertLogs(level='ERROR'):
-                self.assertEqual(flags(SV), (False, False))
+                self.assertEqual(flags(SV), closed)
         finally:
             for name, module in saved.items():
                 if module is None:
@@ -796,14 +849,22 @@ class WiringTests(unittest.TestCase):
         self.assertIn("|| view === 'syntony_chats' || view === 'syntony_leads'\n", app.replace('\r\n', '\n'))
         # Замок — всем, кому портал выдаёт QR; двойник syntony_window/access.py: requires_qr.
         self.assertIn('const syntonyLocked = sensitiveQrAvailableFor(user) && !sensitiveAccess.granted;', app)
+        # Разделы по людям (08.12.2026): сервер шлёт syntony_chats_access и syntony_leads_access —
+        # оператору СЗоВ оба false, чат-менеджеру СЗоВ — только «Чаты»; сервер без флагов — как было.
+        self.assertIn('const canAccessSyntonyChats = canAccessSyntonySection'
+                      ' && user?.syntony_chats_access !== false;', app)
+        self.assertIn('const canAccessSyntonyLeads = canAccessSyntonySection'
+                      ' && user?.syntony_leads_access !== false;', app)
+        self.assertIn('{canAccessSyntonyLeads && (', app)            # пункт меню «Заявки Syntony»
+        self.assertIn('canLeads={canAccessSyntonyLeads}', app)       # «Заявки» в окне раздела
         # Человека без доступа ссылка на раздел не оставляет на пустом экране. «Чаты Syntony» открыты
         # и кругу «Аналитики» «Чатов ОП» (IC-3, 02.12.2026) — им без окна; «Заявки» — только списку.
-        self.assertIn("const canOpenSyntonyChats = canAccessSyntonySection || canAccessSyntonyOpAnalytics;", app)
+        self.assertIn("const canOpenSyntonyChats = canAccessSyntonyChats || canAccessSyntonyOpAnalytics;", app)
         self.assertIn("if ((view === 'syntony_chats' && !canOpenSyntonyChats)\n"
-                      "                        || (view === 'syntony_leads' && !canAccessSyntonySection)) {",
+                      "                        || (view === 'syntony_leads' && !canAccessSyntonyLeads)) {",
                       app.replace('\r\n', '\n'))
         self.assertIn("if ((view === 'syntony_chats' && canOpenSyntonyChats)\n"
-                      "                        || (view === 'syntony_leads' && canAccessSyntonySection)) return;",
+                      "                        || (view === 'syntony_leads' && canAccessSyntonyLeads)) return;",
                       app.replace('\r\n', '\n'))
         # Открытое окно не переходит к другой учётке.
         self.assertIn('key={`syntony:${user?.id}`}', app)

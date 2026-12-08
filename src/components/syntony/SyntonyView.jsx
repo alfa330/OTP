@@ -116,9 +116,11 @@ const ShiftControl = ({ shift, current, onChoose, onClearError }) => {
     );
 };
 
+/* enabled — кнопка нужна этой учётке: пока только отмеченным владельцем чат-менеджерам
+   (syntony_inbox/status.py, enabled_for). До ответа сервера её нет — у остальных она не мелькает. */
 const SHIFT_IDLE = Object.freeze({
-    loaded: false, statuses: [], start: 'available', offline: 'offline', current: null, receivedAt: 0,
-    pending: false, error: '',
+    loaded: false, enabled: false, statuses: [], start: 'available', offline: 'offline', current: null,
+    receivedAt: 0, pending: false, error: '',
 });
 
 const inboxFallback = (
@@ -156,6 +158,8 @@ const SyntonySection = ({
     const shiftUrl = `${apiBaseUrl}/api/syntony/inbox/status`;
     const applyShift = useCallback((data, { error = '' } = {}) => setShift({
         loaded: true,
+        // Сервер без этого поля (до 08.12.2026) отдавал кнопку всем учёткам экрана.
+        enabled: data?.enabled !== false,
         statuses: Array.isArray(data?.statuses) ? data.statuses : [],
         start: data?.start || 'available',
         offline: data?.offline || 'offline',
@@ -179,8 +183,9 @@ const SyntonySection = ({
                 { headers: withAccessTokenHeader ? withAccessTokenHeader() : {}, timeout: 20000 });
             applyShift(data);
         } catch (failure) {
-            setShift((value) => ({ ...value, pending: false,
-                error: failure?.response?.data?.error || 'Не удалось сменить статус. Попробуйте ещё раз.' }));
+            const closed = failure?.response?.data?.code === 'SYNTONY_STATUS_NOT_ENABLED';
+            setShift((value) => ({ ...value, pending: false, enabled: closed ? false : value.enabled,
+                error: closed ? '' : failure?.response?.data?.error || 'Не удалось сменить статус. Попробуйте ещё раз.' }));
         }
     }, [shiftUrl, withAccessTokenHeader, applyShift]);
     const clearShiftError = useCallback(() => setShift((value) => ({ ...value, error: '' })), []);
@@ -247,7 +252,7 @@ const SyntonySection = ({
                         {section.title}
                         {variant && <span className="font-medium text-slate-400"> · {variant}</span>}
                     </h1>
-                    {shiftOn && (
+                    {shiftOn && shift.enabled && (
                         <ShiftControl shift={shift} current={shiftCurrent} onChoose={chooseShift}
                             onClearError={clearShiftError} />
                     )}
@@ -369,10 +374,13 @@ const SyntonySection = ({
 const SyntonyView = ({
     active = null, apiBaseUrl, withAccessTokenHeader, showToast, canManage = false, currentUserId = null,
     canWindow = true, canAnalytics = false, canInbox = false, isAdmin = false, userName = '', inboxDirection = '',
+    canLeads = true,
 }) => {
-    // Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
-    const allowed = useCallback((key) => Boolean(SECTIONS[key]) && (canWindow || key === ANALYTICS_SECTION),
-        [canWindow]);
+    /* Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
+       «Заявки» — ещё и по своему флагу (08.12.2026: чат-менеджерам СЗоВ их нет). */
+    const allowed = useCallback((key) => Boolean(SECTIONS[key])
+        && ((canWindow && (key !== 'syntony_leads' || canLeads)) || key === ANALYTICS_SECTION),
+    [canWindow, canLeads]);
     const current = allowed(active) ? active : null;
     // Какие окна уже открывали: они остаются жить, пока человек в портале.
     const [opened, setOpened] = useState(() => (current ? [current] : []));

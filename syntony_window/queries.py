@@ -14,11 +14,16 @@ _WORKING = "COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')"
 _IS_HEAD = """EXISTS (SELECT 1 FROM departments hd
                       WHERE hd.head_user_id = u.id AND COALESCE(hd.is_active, TRUE))"""
 
+# Отдел и модель расчёта направления — для разделов окна (access.can_open_chats / can_open_leads):
+# оператору СЗоВ разделов нет, его чат-менеджеру (модель chat_manager) — только «Чаты».
 _ACCESS_CONTEXT_SQL = """
     SELECT u.name, u.role, u.status, {is_head},
-           (a.user_id IS NOT NULL), COALESCE(a.email, ''), COALESCE(a.link_state, '')
+           (a.user_id IS NOT NULL), COALESCE(a.email, ''), COALESCE(a.link_state, ''),
+           lower(COALESCE(d.code, '')), lower(COALESCE(dr.calculation_model_code, ''))
       FROM users u
       LEFT JOIN syntony_window_access a ON a.user_id = u.id
+      LEFT JOIN departments d ON d.id = u.department_id
+      LEFT JOIN directions dr ON dr.id = u.direction_id
      WHERE u.id = %s
 """.format(is_head=_IS_HEAD)
 
@@ -38,6 +43,8 @@ def load_access_context(cursor, user_id):
         'granted': bool(row[4]),
         'email': row[5] or '',
         'link_state': row[6] or '',
+        'department_code': (row[7] if len(row) > 7 else '') or '',
+        'direction_model': (row[8] if len(row) > 8 else '') or '',
     }
 
 

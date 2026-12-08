@@ -185,6 +185,13 @@ def build_syntony_window_blueprint(*, db, require_api_key, build_cors_preflight_
         window, error = rules.clean_window_request(request.get_json(silent=True))
         if error:
             return jsonify(error), 400
+        # Окна разделов — по правилу разделов (access.can_open_chats / can_open_leads, 08.12.2026):
+        # оператору СЗоВ — ни «Чатов», ни «Заявок», чат-менеджеру — без «Заявок». Окно по номеру
+        # водителя (карточка водителя, CRM, ответ из своего экрана) — как было.
+        if window['scope'] == rules.SCOPE_LEADS and not access.can_open_leads(ctx):
+            return _window_error(rules.CODE_NO_ACCESS, 'Раздел «Заявки Syntony» вам не открыт.', 403)
+        if window['scope'] == rules.SCOPE_INBOX and not access.can_open_chats(ctx):
+            return _window_error(rules.CODE_NO_ACCESS, 'Раздел «Чаты Syntony» вам не открыт.', 403)
         reply = _ask(window, user_id=user_id, name=ctx['name'], email=ctx['email'])
         if reply is None:
             reply = client.not_configured_reply()

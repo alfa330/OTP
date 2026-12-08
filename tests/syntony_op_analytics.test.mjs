@@ -154,11 +154,14 @@ test('аналитика «Чатов Syntony» открыта тому же к�
 });
 
 test('«Чаты Syntony» видит и круг аналитики, «Заявки» — только список доступа', () => {
-    assert.match(app, /const canOpenSyntonyChats = canAccessSyntonySection \|\| canAccessSyntonyOpAnalytics;/);
+    // С 08.12.2026 у разделов свои флаги: оператору СЗоВ — ни «Чатов», ни «Заявок», чат-менеджеру — без «Заявок».
+    assert.match(app, /const canAccessSyntonyChats = canAccessSyntonySection && user\?\.syntony_chats_access !== false;/);
+    assert.match(app, /const canAccessSyntonyLeads = canAccessSyntonySection && user\?\.syntony_leads_access !== false;/);
+    assert.match(app, /const canOpenSyntonyChats = canAccessSyntonyChats \|\| canAccessSyntonyOpAnalytics;/);
     // С 07.12.2026 у пункта есть подменю «ОП / СЗоВ» (два направления своего экрана) — <li> с ref.
     assert.match(app, /\{canOpenSyntonyChats && \(\s*<li[^>]*>[\s\S]{0,700}'syntony_chats'\)/);
-    assert.match(app, /\{canAccessSyntonySection && \(\s*<li>\s*<button[\s\S]{0,200}'syntony_leads'\)/);
-    assert.match(app, /\(view === 'syntony_chats' && !canOpenSyntonyChats\)\s*\|\| \(view === 'syntony_leads' && !canAccessSyntonySection\)/);
+    assert.match(app, /\{canAccessSyntonyLeads && \(\s*<li>\s*<button[\s\S]{0,200}'syntony_leads'\)/);
+    assert.match(app, /\(view === 'syntony_chats' && !canOpenSyntonyChats\)\s*\|\| \(view === 'syntony_leads' && !canAccessSyntonyLeads\)/);
     assert.match(app, /canWindow=\{syntonyWindowReady\}\s*canAnalytics=\{canAccessSyntonyOpAnalytics\}/);
 });
 

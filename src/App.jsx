@@ -46203,10 +46203,15 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessProductionSection = canAccessProductionForUser(user) && personalViewsAllow(user, 'production');
             const canAccessTwofaSection = canAccessTwofaSectionForUser(user);
             const canAccessSyntonySection = canAccessSyntonyForUser(user);
+            /* Разделы окна по людям (владелец 08.12.2026): оператору СЗоВ — ни «Чатов», ни «Заявок»
+               (тогда снят и syntony_access), чат-менеджеру — без «Заявок». Сервер без этих флагов (до
+               выкладки) — оба раздела по общему флагу, как было. */
+            const canAccessSyntonyChats = canAccessSyntonySection && user?.syntony_chats_access !== false;
+            const canAccessSyntonyLeads = canAccessSyntonySection && user?.syntony_leads_access !== false;
             /* «Чаты Syntony» открыты и тем, у кого из всего раздела только «Аналитика» (IC-3):
                окно — списку доступа, показатели — кругу «Аналитики» «Чатов ОП». «Заявки» — как были. */
             const canAccessSyntonyOpAnalytics = canAccessOpChatAnalyticsForUser(user);
-            const canOpenSyntonyChats = canAccessSyntonySection || canAccessSyntonyOpAnalytics;
+            const canOpenSyntonyChats = canAccessSyntonyChats || canAccessSyntonyOpAnalytics;
             const canAccessRentalSection = canAccessRentalSectionForUser(user);
             const canAccessHiringSection = canAccessHiringSectionForUser(user);
             const canAccessClientCardsSection = canAccessClientCardsForUser(user);
@@ -50159,7 +50164,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     (requestedViewFromUrl !== 'production' || canAccessProductionSection) &&
                     (requestedViewFromUrl !== 'twofa' || canAccessTwofaSection) &&
                     (requestedViewFromUrl !== 'syntony_chats' || canOpenSyntonyChats) &&
-                    (requestedViewFromUrl !== 'syntony_leads' || canAccessSyntonySection) &&
+                    (requestedViewFromUrl !== 'syntony_leads' || canAccessSyntonyLeads) &&
                     (requestedViewFromUrl !== 'rental' || canAccessRentalSection) &&
                     // «Воронка найма»: ссылка из колокола и Telegram ведёт на ?view=hiring&card=<id>.
                     (requestedViewFromUrl !== 'hiring' || canAccessHiringSection) &&
@@ -50198,7 +50203,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
                 else if (isSupervisorRole(user?.role)) redirectToView('operators');
                 else redirectToView('hours');
-            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
+            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
 
             useEffect(() => {
                 if (!user?.id || requestedViewFromLocation !== 'tasks') return;
@@ -50362,7 +50367,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // от коллеги или снятый доступ оставляли бы пустой экран. «Чаты Syntony» открыты и
                 // кругу «Аналитики» (IC-3) — им без окна.
                 if ((view === 'syntony_chats' && !canOpenSyntonyChats)
-                        || (view === 'syntony_leads' && !canAccessSyntonySection)) {
+                        || (view === 'syntony_leads' && !canAccessSyntonyLeads)) {
                     if (isAdminLikeRole) redirectToView('sv_list');
                     else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
                     else if (isSupervisorRole(user?.role)) redirectToView('operators');
@@ -50450,7 +50455,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else if (isPlainTrainer) redirectToView('surveys');
                     else redirectToView('hours');
                 }
-            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isSuperAdmin, canAccessFourYouSection]);
+            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isSuperAdmin, canAccessFourYouSection]);
 
             useEffect(() => {
                 // Only mirror `view` into the URL after authentication has
@@ -56595,7 +56600,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // Окно Syntony — свой круг (список доступа в разделе): без этой строки проверка
                 // ниже выбросила бы из раздела сотрудника отдела с набором разделов.
                 if ((view === 'syntony_chats' && canOpenSyntonyChats)
-                        || (view === 'syntony_leads' && canAccessSyntonySection)) return;
+                        || (view === 'syntony_leads' && canAccessSyntonyLeads)) return;
                 // «Аренда авто» — свой круг (ООЗ, продажи, аренда), а у ООЗ и продаж есть allowlist:
                 // без этой строки проверка ниже выбросила бы ночную смену и операторов ОП из раздела.
                 if (view === 'rental' && canAccessRentalSection) return;
@@ -56681,7 +56686,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // Перенаправляем на первый разрешённый раздел роли (для sv это manage_operators, для оператора — salary).
                 const fallback = firstAllowedView(user, []) || 'salary';
                 if (fallback && fallback !== view) redirectToView(fallback);
-            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
+            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
 
             /* Временный просмотр всех графиков сняли (WORK_SCHEDULE_VIEW_ONLY_USER_IDS), а
                адрес раздела остался в ссылке или истории — уводим в «Графики работы» роли
@@ -58278,7 +58283,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         )}
                                     </li>
                                     )}
-                                    {canAccessSyntonySection && (
+                                    {canAccessSyntonyLeads && (
                                     <li>
                                         <button
                                             type="button"
@@ -60681,6 +60686,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     canWindow={syntonyWindowReady}
                                     canAnalytics={canAccessSyntonyOpAnalytics}
                                     canInbox={user?.syntony_inbox === true}
+                                    canLeads={canAccessSyntonyLeads}
                                     isAdmin={isAdminLikeRoleFn(user?.role)}
                                     userName={user?.name || ''}
                                     inboxDirection={syntonyInboxDirection}

@@ -77,6 +77,30 @@ FINAL_RESULTS = frozenset({RESULT_APPLIED, RESULT_UNCHANGED, 'stale', 'operator_
 
 ENV_ENABLED = 'SYNTONY_STATUS_PUSH_ENABLED'
 
+# Кому кнопка статуса (владелец 08.12.2026: «на данный момент в аккаунте [СВ] и на моём аккаунте
+# статусы не нужны, только у тех операторов, кого я отметил»): чат-менеджеры СЗоВ пилота — двое, затем
+# ещё восемь («поставь новое обновление для чат менеджеров», 08.12.2026); у остальных экран без кнопки,
+# их статус в Syntony iCORE не трогает. SYNTONY_STATUS_USERS в окружении сервера — свой список id через
+# запятую или «all», чтобы расширить без выкладки.
+STATUS_USER_IDS = frozenset({37, 227, 388, 225, 159, 13, 170, 134, 184, 188})
+ENV_USERS = 'SYNTONY_STATUS_USERS'
+
+
+def enabled_for(user_id, environ=None):
+    """Ставит ли эта учётка статус в iCORE (кнопка слева вверху «Чатов Syntony»)."""
+    environ = os.environ if environ is None else environ
+    raw = str(environ.get(ENV_USERS) or '').strip().lower()
+    if raw in ('all', '*'):
+        return True
+    try:
+        user = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    if raw:
+        ids = {int(part) for part in raw.replace(';', ',').replace(' ', ',').split(',') if part.strip().isdigit()}
+        return user in ids
+    return user in STATUS_USER_IDS
+
 
 def is_enabled(environ=None):
     environ = os.environ if environ is None else environ
