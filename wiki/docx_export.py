@@ -258,7 +258,7 @@ STEP_INDENT = 360000                # 1,0 см
 
 _WS_RE = re.compile(r'[ \t\r\n\f]+')
 _DATA_URI_RE = re.compile(r'^data:(image/[a-z0-9.+-]+)?(;[^,]*)?,(.*)$', re.I | re.S)
-_ARTICLE_HREF_RE = re.compile(r'^\?view=wiki&article=([^&#]+)', re.I)
+_ARTICLE_HREF_RE = re.compile(r'^\?view=wiki&article=([^&#]+)(?:&heading=([^&#]+))?', re.I)
 _ABS_HREF_RE = re.compile(r'^(https?://|mailto:|tel:)', re.I)
 _PORTAL_RE = re.compile(r'^https?://[^\s?#]+$', re.I)
 _HEX_RE = re.compile(r'^#?([0-9a-f]{3}|[0-9a-f]{6})$', re.I)
@@ -1457,10 +1457,15 @@ class _Builder:
             body.remove(children.pop())
 
     # ── Ссылки ──────────────────────────────────────────────────────────
-    def _article_url(self, slug):
+    def _article_url(self, slug, heading=None):
         if not self.portal_url or not slug:
             return ''
-        return '%s?view=wiki&article=%s' % (self.portal_url, quote(str(slug), safe=''))
+        url = '%s?view=wiki&article=%s' % (self.portal_url, quote(str(slug), safe=''))
+        # Ссылка на заголовок статьи (src/components/wiki/headingAnchor.js) —
+        # и в документе ведёт на тот же заголовок, а не в начало статьи.
+        if heading:
+            url += '&heading=%s' % quote(str(heading), safe='')
+        return url
 
     def _resolve_href(self, href):
         """Абсолютный адрес для гиперссылки или '' — тогда остаётся текст."""
@@ -1471,7 +1476,7 @@ class _Builder:
             return value
         match = _ARTICLE_HREF_RE.match(value)
         if match:
-            return self._article_url(match.group(1))
+            return self._article_url(match.group(1), match.group(2))
         return ''
 
     def _hyperlink(self, paragraph, url, pieces):

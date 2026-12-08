@@ -443,9 +443,15 @@ def register(bp, wiki_route, db, log_ip, gcs):
                 details={'slug': article['slug'], 'reason': permissions['_reason']},
                 ip_address=log_ip())
 
-        wiki_articles.register_view(cursor, article['id'], ctx['user_id'], log_ip(),
-                                    department_id=ctx.get('department_id'),
-                                    role=ctx.get('otp_role'))
+        # purpose=link — окно «Ссылка на статью» в редакторе берёт тело ради
+        # списка заголовков (08.12.2026). Это не чтение: засчитай его — у
+        # статьи рос бы счётчик просмотров, а у автора ссылки в «Недавнем» на
+        # главной оседали бы статьи, которых он не открывал. Права и периметр
+        # те же: признак снимает только учёт просмотра.
+        if request.args.get('purpose') != 'link':
+            wiki_articles.register_view(cursor, article['id'], ctx['user_id'], log_ip(),
+                                        department_id=ctx.get('department_id'),
+                                        role=ctx.get('otp_role'))
 
         article['permissions'] = wiki_access.permissions_only(permissions)
         article['why'] = permissions['_reason']

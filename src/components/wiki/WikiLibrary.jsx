@@ -15,7 +15,7 @@ import { EMPTY_FILTERS, filtersKey, searchParams } from './searchFilters';
 import { AskAssistantEmpty, AskAssistantRow } from './WikiAskAssistant';
 import { DirectoryRow, directoryKey, directoryTab, openableDirectory } from './searchDirectory';
 import useStableCallback from './useStableCallback';
-import { syncArticleDeepLink } from './articleLink';
+import { readArticleSlugFromSearch, readHeadingFromSearch, syncArticleDeepLink } from './articleLink';
 import { openTrail, popTrail, pushTrail, trailBack, trailTop } from './articleTrail';
 import { portalScrollTop, scrollPortalTo } from './scrollContainer';
 import { fetchArticleIndex } from './articleIndex';
@@ -47,6 +47,18 @@ const WikiEditor = lazyWithRetry(() => import('./WikiEditor'));
  */
 
 const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
+
+/* Заголовок из присланной ссылки (?article=…&heading=…). Статью снаружи
+   открывает не только адрес, но и колокол — поэтому заголовок берём, только
+   если адрес указывает на ЭТУ же статью: иначе метка, оставшаяся от прежней,
+   увела бы новую статью к чужому якорю. */
+const linkedHeading = (slug) => {
+    if (!slug || typeof window === 'undefined') return null;
+    const { search } = window.location;
+    if (readArticleSlugFromSearch(search) !== slug) return null;
+    const heading = readHeadingFromSearch(search);
+    return heading ? { heading } : null;
+};
 
 /* Сколько статей забираем за раз. Совпадает со значением по умолчанию на
    сервере, но объявлено здесь: строка «Найдено: N» упирается ровно в это число,
@@ -265,9 +277,10 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
        заготовка классификатора живут в записи цепочки, а не рядом с ней: они
        принадлежат КОНКРЕТНОЙ статье, и при возврате должны вернуться вместе
        с ней. */
-    const [trail, setTrail] = useState(() => openTrail(initialSlug || null));
+    const [trail, setTrail] = useState(() => openTrail(initialSlug || null, linkedHeading(initialSlug)));
     const openEntry = trailTop(trail);
     const openSlug = openEntry?.slug || null;
+    const openHeading = openEntry?.heading || null;
     const openHighlight = openEntry?.highlight || null;
     const openPrefill = openEntry?.prefill || null;
     const backEntry = trailBack(trail);
@@ -364,7 +377,7 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
            парка, меняли бы адресную строку, не меняя экрана. */
         setOpenParkSlug(null);
         setDoor(null);            // ссылка из чата — вход снаружи, вкладки-источника нет
-        setTrail(openTrail(initialSlug));
+        setTrail(openTrail(initialSlug, linkedHeading(initialSlug)));
         consumeInitialSlug();
     }, [initialSlug, consumeInitialSlug]);
 
@@ -403,9 +416,15 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
        Метку снимаем при закрытии статьи и при уходе с вкладки: иначе она
        осталась бы в адресе показывать то, чего на экране нет. */
     useEffect(() => {
-        syncArticleDeepLink(openSlug);
+        syncArticleDeepLink(openSlug, openHeading);
         return () => syncArticleDeepLink(null);
-    }, [openSlug]);
+    }, [openSlug, openHeading]);
+
+    /* Переход к заголовку внутри открытой статьи («Содержание», ссылка на свой
+       же заголовок) — в адрес, как в Google Docs: оттуда ссылку на раздел и
+       берут. В цепочку не пишем: запись цепочки — куда статью ОТКРЫЛИ, а
+       повторный прыжок к заголовку при каждом таком клике был бы лишним. */
+    const showHeading = useCallback((id) => syncArticleDeepLink(openSlug, id), [openSlug]);
 
     /* «Новая статья» и заголовок раздела живут в шапке, а состояние, которым они
        управляют, — здесь.
@@ -498,7 +517,9 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
        прокрутка через мгновение схлопнется под карточку «Открываем статью…». */
     const openLinkedArticle = useCallback((slug, from = null) => {
         const leaving = { title: from?.title || null, scrollTop: portalScrollTop() };
-        setTrail((prev) => pushTrail(prev, slug, leaving));
+        // Ссылка на заголовок другой статьи — она откроется сразу на нём.
+        const heading = from?.heading || null;
+        setTrail((prev) => pushTrail(prev, slug, leaving, heading ? { heading } : null));
     }, []);
 
     /* Возврат на шаг назад: в предыдущую статью цепочки, а когда её нет — в
@@ -935,6 +956,10 @@ export default function WikiLibrary({ base, headers, showToast, structure, catal
                    чтобы обещание на кнопке и её действие не могли разойтись. */
                 backTo={backEntry || door}
                 restoreScroll={openEntry?.scrollTop || 0}
+                /* Ссылка вела на заголовок — статья откроется на нём; переход
+                   к заголовку внутри статьи уходит в адрес. */
+                heading={openHeading}
+                onHeadingShown={showHeading}
                 onBack={closeArticle}
                 /* Путь над заголовком — по тому же дереву, что оглавление
                    справа, и через раздел, из которого статью открыли (via). */

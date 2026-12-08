@@ -398,6 +398,14 @@ class TextMarkupTests(unittest.TestCase):
         self.assertEqual(paragraph.text, 'внешняя внутренняя почта якорь файл')
         self.assertEqual(len(paragraph._p.findall(qn('w:hyperlink'))), 3)
 
+    def test_link_to_a_heading_keeps_the_heading(self):
+        """Ссылка на заголовок другой статьи (08.12.2026) и в документе ведёт
+        на тот же заголовок, а не в начало статьи."""
+        doc, _ = build('<p><a href="?view=wiki&article=tarify&heading=h-1x9k3">раздел</a></p>',
+                       portal='https://icorehub.kz/')
+        self.assertEqual(hyperlinks(doc),
+                         ['https://icorehub.kz/?view=wiki&article=tarify&heading=h-1x9k3'])
+
     def test_whitespace_collapses_like_a_browser(self):
         doc, _ = build('<p>   Один\n   два <strong> три </strong> четыре   <br>  пять  </p>')
         paragraph = body_paragraphs(doc)[0]

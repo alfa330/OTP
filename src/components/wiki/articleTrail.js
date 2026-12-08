@@ -26,7 +26,11 @@
  *                путь в шапке статьи идёт через него (articlePlace.js);
  *   title      — заголовок, известный ТОЛЬКО когда из этой статьи ушли дальше:
  *                до перехода витрина знает про статью один слаг;
- *   scrollTop  — где человек оборвал чтение, когда ушёл по ссылке.
+ *   scrollTop  — где человек оборвал чтение, когда ушёл по ссылке;
+ *   heading    — якорь заголовка, к которому вела ссылка (headingAnchor.js):
+ *                статья открывается сразу на нём. Живёт, пока статья на
+ *                вершине: уходя дальше, запись его отдаёт — прыжок уже был, и
+ *                возврат обязан вести туда, где оборвали чтение.
  */
 
 /* Потолок глубины. Цепочка — это «как я сюда попал», а не журнал чтения: два
@@ -64,12 +68,17 @@ export const openTrail = (slug, extra = null) => (
  * штатно) наматывала бы «Тарифы → Штрафы → Тарифы → Штрафы», и кнопка возврата
  * обещала бы шаг назад там, где человек уже стоит.
  */
-export const pushTrail = (trail, slug, from = null) => {
+export const pushTrail = (trail, slug, from = null, extra = null) => {
     const path = Array.isArray(trail) ? trail : [];
     if (!slug) return path;
-    if (!path.length) return openTrail(slug);
+    // Ссылка на заголовок (08.12.2026): статья откроется сразу на нём.
+    const heading = extra?.heading || null;
+    const target = heading ? { slug, heading } : { slug };
+    if (!path.length) return [target];
 
-    const top = path[path.length - 1];
+    /* Уходя, вершина отдаёт свой заголовок: прыжок к нему уже был, и возврат
+       обязан вести туда, где оборвали чтение, а не снова к заголовку. */
+    const { heading: spentHeading, ...top } = path[path.length - 1];
     const marked = path.slice(0, -1).concat({
         ...top,
         title: from?.title || top.title || null,
@@ -77,9 +86,16 @@ export const pushTrail = (trail, slug, from = null) => {
     });
 
     const seen = marked.findIndex((entry) => entry.slug === slug);
-    if (seen !== -1) return marked.slice(0, seen + 1);
+    if (seen !== -1) {
+        const cut = marked.slice(0, seen + 1);
+        if (!heading) return cut;
+        /* Ссылка на заголовок УЖЕ ПРОЙДЕННОЙ статьи: цепочка обрезается так же,
+           но статья открывается на заголовке, а не на прежней позиции чтения —
+           человек нажал ссылку именно на этот раздел. */
+        return cut.slice(0, -1).concat({ ...cut[cut.length - 1], heading, scrollTop: 0 });
+    }
 
-    const next = marked.concat({ slug });
+    const next = marked.concat(target);
     return next.length > TRAIL_LIMIT ? next.slice(next.length - TRAIL_LIMIT) : next;
 };
 

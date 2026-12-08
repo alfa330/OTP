@@ -1190,7 +1190,9 @@ body.wiki-table-dragging .wiki-prose :is(.column-resize-handle, .wiki-row-resize
     border-color: var(--wiki-accent-line);
 }
 
-/* Подсветка найденного по ?highlight= */
+/* Заголовок, к которому только что перешли: ссылка «на заголовок» или пункт
+   «Содержания» (WikiArticle: revealHeading). Одна короткая вспышка — опора
+   глазу после прыжка через пол-статьи, дальше заголовок обычный. */
 .wiki-heading-pulse {
     animation: wikiHeadingPulse 1.6s ease-out 1;
 }

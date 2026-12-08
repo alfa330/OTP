@@ -42,8 +42,9 @@ import { TRAINER_CARDS, defaultButtonLabel, findTrainer } from './trainers/regis
 import SectionTreeSelect from './SectionTreeSelect';
 import { defaultSectionFor, replaceDefaultSection, sectionPathLabel } from './sectionPicker';
 import { aiClosedSection } from './structureTree';
-import ArticlePicker from './ArticlePicker';
-import { buildRelativeArticleLink, linkAttrsForSaving } from './articleLink';
+import ArticlePicker, { articleOutline } from './ArticlePicker';
+import { buildRelativeHeadingLink, linkAttrsForSaving } from './articleLink';
+import { HEADING_ANCHOR_META, WikiHeadingAnchor, stampHeadingIds } from './WikiHeadingAnchor';
 import useStableCallback from './useStableCallback';
 import WikiAiDraft from './WikiAiDraft';
 import WikiTableMenu from './WikiTableMenu';
@@ -396,6 +397,7 @@ export default function WikiEditor({
             StarterKit.configure({ heading: { levels: [1, 2, 3, 4] } }),
             Underline,
             WikiLink.configure({ openOnClick: false, autolink: true }),
+            WikiHeadingAnchor,
             /* Картинка со своим видом узла: размер и выравнивание. Стоковое
                @tiptap/extension-image умеет только вставить <img> — см. шапку
                WikiImageNode.jsx о том, почему не подошёл и встроенный resize.
@@ -451,7 +453,13 @@ export default function WikiEditor({
         // уже загруженной статьи стоят битыми (см. fileUrls.js). Обратно они
         // сворачиваются при сохранении.
         content: absolutizeFileUrls(article?.content || '', base),
-        onUpdate: ({ editor: ed }) => {
+        /* Якоря заголовков — сразу при открытии, до правок: переименованный в
+           этой правке заголовок обязан сохранить якорь, на который уже
+           сослались (WikiHeadingAnchor.js). */
+        onCreate: ({ editor: ed }) => stampHeadingIds(ed),
+        onUpdate: ({ editor: ed, transaction }) => {
+            // Якоря — не правка текста: статья от них несохранённой не становится.
+            if (transaction?.getMeta(HEADING_ANCHOR_META)) return;
             setDirty(true);
             dropOrphanUploads(ed);
         },
@@ -564,6 +572,8 @@ export default function WikiEditor({
             showToast?.(waiting, 'error');
             return;
         }
+        // Якоря — и заголовкам, появившимся по ходу этой правки.
+        stampHeadingIds(editor);
         const payload = {
             title: title.trim(),
             summary: summary.trim() || null,
@@ -909,9 +919,11 @@ export default function WikiEditor({
      * (inclusive), и текст, набранный сразу после вставки, продолжал бы быть
      * частью ссылки. Выглядит это как «полстроки уехало в чужую статью».
      */
-    const insertArticleLink = (row) => {
+    const insertArticleLink = (row, heading = null) => {
         setPickerOpen(false);
-        const href = buildRelativeArticleLink(row?.slug);
+        // heading — заголовок статьи (окно выбора: стрелка у строки): ссылка
+        // ведёт прямо на него, а вставленный текст — его название.
+        const href = buildRelativeHeadingLink(row?.slug, heading?.id);
         if (!href) {
             showToast?.('У этой статьи неподходящий адрес', 'error');
             return;
@@ -924,13 +936,20 @@ export default function WikiEditor({
         editor.chain().focus()
             .insertContent({
                 type: 'text',
-                text: row.title,
+                text: heading?.text || row.title,
                 marks: [{ type: 'link', attrs: { href } }],
             })
             .unsetMark('link')
             .run();
         setDirty(true);
     };
+
+    /* Заголовки статьи для окна выбора ссылки — по её телу. purpose=link:
+       сервер не засчитывает это чтением (счётчик просмотров, «Недавнее» на
+       главной) — человек ставит ссылку, а не читает статью. */
+    const loadArticleHeadings = useCallback((row) => axios
+        .get(`${base}/articles/${encodeURIComponent(row.slug)}`, { headers, params: { purpose: 'link' } })
+        .then((r) => articleOutline(r.data?.content)), [base, headers]);
 
     /* Вставка кнопки тренажёра. Подпись по умолчанию содержит название
        тренажёра: кнопка «Открыть тренажёр» без уточнения в статье с двумя
@@ -1519,6 +1538,7 @@ export default function WikiEditor({
                 articles={articles}
                 currentId={article?.id || null}
                 onPick={insertArticleLink}
+                loadHeadings={loadArticleHeadings}
                 onClose={() => setPickerOpen(false)}
             />
         </div>

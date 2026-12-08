@@ -60,17 +60,17 @@ export function getHorizontalScroller(node) {
  * нужной строки, а подсвеченное слово человек не видел — и это читается как «нет
  * перехода», хотя переход состоялся.
  */
-export function scrollToElement(target, offset = 88) {
+export function scrollToElement(target, offset = 88, behavior = 'smooth') {
     if (!target) return;
     const container = getScrollContainer(target);
     if (!container) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        target.scrollIntoView({ behavior, block: 'start' });
     } else {
         const top = target.getBoundingClientRect().top
             - container.getBoundingClientRect().top
             + container.scrollTop
             - offset;
-        container.scrollTo({ top: Math.max(0, top), behavior: 'smooth' });
+        container.scrollTo({ top: Math.max(0, top), behavior });
     }
 
     const box = getHorizontalScroller(target);
@@ -83,7 +83,7 @@ export function scrollToElement(target, offset = 88) {
     // таблицы слева обычно стоит колонка-название, по которой человек и
     // ориентируется.
     const left = targetBox.left - boxBox.left + box.scrollLeft - box.clientWidth / 3;
-    box.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+    box.scrollTo({ left: Math.max(0, left), behavior });
 }
 
 /* ── Прокрутка портала без узла-подсказки ────────────────────────────────────

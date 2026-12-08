@@ -151,6 +151,7 @@ class FavoriteRouteTest(unittest.TestCase):
         db._get_cursor = _get_cursor
         context = make_context()
         self.captured = []
+        self.views = []
 
         patches = [
             (queries, 'load_access_context', lambda _c, _u: dict(context)),
@@ -160,7 +161,7 @@ class FavoriteRouteTest(unittest.TestCase):
             (wiki_perimeter, 'read_perimeter',
              lambda *a, **k: (collect_subjects(user_id=42, otp_role='admin'), {3}, {7})),
             (wiki_articles, 'get_article', lambda *a, **k: dict(ARTICLE)),
-            (wiki_articles, 'register_view', lambda *a, **k: None),
+            (wiki_articles, 'register_view', lambda _c, article_id, *a, **k: self.views.append(article_id)),
             (wiki_articles, 'backlinks', lambda *a, **k: []),
             (wiki_articles, 'is_favorite', lambda *a, **k: favorite_now),
             (wiki_articles, 'set_favorite',
@@ -205,6 +206,20 @@ class FavoriteRouteTest(unittest.TestCase):
         response = client.get('/api/wiki/articles/test')
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.get_json()['is_favorite'])
+
+    def test_reading_counts_a_view(self):
+        response = self.build().get('/api/wiki/articles/test')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.views, [ARTICLE['id']])
+
+    def test_link_picker_does_not_count_a_view(self):
+        """Окно «Ссылка на статью» берёт тело ради списка заголовков
+        (08.12.2026): это не чтение — ни счётчика просмотров, ни «Недавнего».
+        Тело и права — те же, что у чтения."""
+        response = self.build().get('/api/wiki/articles/test?purpose=link')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['content'], ARTICLE['content'])
+        self.assertEqual(self.views, [])
 
 
 if __name__ == '__main__':

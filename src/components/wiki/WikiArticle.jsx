@@ -22,7 +22,8 @@ import { getScrollContainer, scrollToElement } from './scrollContainer';
 import { backLabel } from './articleTrail';
 import { articlePlace, placeCrumbs } from './articlePlace';
 import { absolutizeFileUrls } from './fileUrls';
-import { buildArticleLink, readArticleSlugFromHref } from './articleLink';
+import { buildArticleLink, readArticleSlugFromHref, readHeadingFromHref } from './articleLink';
+import { collectAnchorHeadings } from './headingAnchor';
 import { docxFileName, downloadErrorText, portalAddress, saveBlob } from './articleDownload';
 import { mountGalleries } from './gallery';
 import { videoBoxCss } from './videoRules';
@@ -307,7 +308,14 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
                                          onOpenPlace — нажатие на звено пути;
                                          null — звенья только подписи. */
                                       placeSections = null, placeSpaces = null,
-                                      via = null, onOpenPlace = null }) {
+                                      via = null, onOpenPlace = null,
+                                      /* Заголовок, к которому вела ссылка
+                                         (якорь headingAnchor.js): статья
+                                         открывается сразу на нём. onHeadingShown —
+                                         переход к заголовку внутри статьи
+                                         («Содержание», ссылка на свой же
+                                         заголовок): витрина пишет его в адрес. */
+                                      heading = null, onHeadingShown = null }) {
     const isClassifier = slug === CLASSIFIER_SLUG;
     const [article, setArticle] = useState(null);
     const [loading, setLoading] = useState(true);
@@ -385,8 +393,31 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
        пустой функцией: блок связей на нём отдаёт клик браузеру (строка там —
        настоящая <a href>), и заглушка отняла бы у ссылки эту способность. */
     const openLinked = onOpenArticle
-        ? (target) => onOpenArticle(target, { title: article?.title || null })
+        ? (target, toHeading = null) => onOpenArticle(target, { title: article?.title || null,
+                                                               heading: toHeading || null })
         : null;
+
+    /* Переход к заголовку ЭТОЙ статьи: раскрыть свёрнутые блоки вокруг него
+       (иначе прокрутка приведёт к пустому месту), прокрутить под шапку и
+       коротко подсветить — после прыжка через пол-статьи глазу нужна опора.
+       null — заголовка с таким якорем в статье нет. */
+    const revealHeading = useCallback((id, behavior = 'smooth') => {
+        const root = bodyRef.current;
+        const node = id && root ? document.getElementById(id) : null;
+        if (!node || !root.contains(node)) return null;
+        let details = node.closest('details');
+        while (details) {
+            details.open = true;
+            details = details.parentElement?.closest('details');
+        }
+        scrollToElement(node, 88, behavior);
+        node.classList.remove('wiki-heading-pulse');
+        // Перезапуск анимации на том же узле: без чтения размера второй клик
+        // по тому же пункту «Содержания» подсветку не повторил бы.
+        void node.offsetWidth;
+        node.classList.add('wiki-heading-pulse');
+        return node;
+    }, []);
 
     /* Ссылка на другую статью внутри текста ведёт на тот же портал
        (?view=wiki&article=<slug>). Открываем её здесь же: полная перезагрузка
@@ -413,13 +444,25 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
             return;
         }
 
-        if (!openLinked) return;
         const anchor = event.target?.closest?.('a[href]');
         if (!anchor || anchor.target === '_blank') return;
-        const target = readArticleSlugFromHref(anchor.getAttribute('href'));
-        if (!target || target === slug) return;
+        const href = anchor.getAttribute('href');
+        const target = readArticleSlugFromHref(href);
+        if (!target) return;
+        const toHeading = readHeadingFromHref(href);
+        /* Ссылка на заголовок этой же статьи — прокрутка на месте, как пункт
+           «Содержания». Заголовка уже нет — тоже на месте и с объяснением:
+           перезагрузка портала ради той же статьи ничего бы не дала. */
+        if (target === slug) {
+            if (!toHeading) return;
+            event.preventDefault();
+            if (revealHeading(toHeading)) onHeadingShown?.(toHeading);
+            else showToast?.('Этого заголовка в статье уже нет', 'info');
+            return;
+        }
+        if (!openLinked) return;
         event.preventDefault();
-        openLinked(target);
+        openLinked(target, toHeading);
     };
 
     const archive = () => {
@@ -681,20 +724,20 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
         else showToast?.('Этот тренажёр больше не доступен', 'error');
     };
 
-    // Оглавление собираем после того, как контент оказался в DOM.
+    /* Оглавление собираем после того, как контент оказался в DOM. Заодно
+       заголовки получают якоря — те же, на которые ведут ссылки «на заголовок»
+       (headingAnchor.js: свой id из текста статьи или выведенный из текста
+       заголовка). Раньше id был номером по порядку (wiki-h-3) и съезжал от
+       любого нового заголовка выше — ссылаться на такой было нельзя.
+       Заголовок в ячейке таблицы — оформление текста ячейки, а не раздел
+       статьи: ни якоря, ни пункта в «Содержании» (правило там же).
+       «Содержание» — h1–h3; якорь есть и у h4. */
     useEffect(() => {
         if (!safeHtml || !bodyRef.current) { setToc([]); return; }
-        const nodes = bodyRef.current.querySelectorAll('h1, h2, h3');
         const entries = [];
-        nodes.forEach((node, index) => {
-            const text = (node.textContent || '').trim();
-            if (!text) return;
-            /* Заголовок в ячейке таблицы — это оформление текста ячейки, а не
-               раздел статьи: в «Содержании» он висел бы пунктом посреди
-               разделов, и по нему прыгали бы в середину таблицы. */
-            if (node.closest('td, th')) return;
-            if (!node.id) node.id = `wiki-h-${index}`;
-            entries.push({ id: node.id, text, level: Number(node.tagName.slice(1)) });
+        collectAnchorHeadings(bodyRef.current).forEach(({ node, id, text, level }) => {
+            if (node.id !== id) node.id = id;
+            if (level <= 3) entries.push({ id, text, level });
         });
         setToc(entries);
         setActiveId(entries[0]?.id || '');
@@ -718,6 +761,51 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
         const container = getScrollContainer(bodyRef.current);
         if (container) container.scrollTo({ top: Math.max(0, restoreScroll || 0), behavior: 'auto' });
     }, [bodyReady, slug, restoreScroll]);
+
+    /* Статья по ссылке НА ЗАГОЛОВОК — сразу на нём, без проезда через весь
+     * текст (прыжок, а не плавная прокрутка: это открытие, а не переход).
+     *
+     * Позиция чтения при возврате сильнее: цепочка отдаёт заголовок, когда из
+     * статьи уходят дальше (articleTrail.js), так что вместе они не приходят.
+     *
+     * Картинки грузятся ПОСЛЕ прыжка, и у вставленных с размером в процентах
+     * высоты заранее нет — каждая догрузившаяся выше заголовка сдвигала бы
+     * его вниз, и человек оказывался бы посреди чужого раздела. Поэтому
+     * несколько секунд догрузка картинок возвращает заголовок на место — пока
+     * человек сам не взялся за прокрутку: тянуть страницу из-под его руки
+     * нельзя. Эффект идемпотентен (монтаж → отмена → монтаж на bodyReady —
+     * см. шапку о bodyReady): отмена снимает всё, что поставила.
+     *
+     * Якоря нет (заголовок удалили) — статья открыта с начала, и это
+     * говорится словами: молчаливое «открылось не там» читается как сбой
+     * ссылки. Якоря узлы получают в эффекте оглавления — он объявлен выше и
+     * срабатывает в том же коммите раньше этого.
+     */
+    useEffect(() => {
+        if (!bodyReady || !heading || restoreScroll) return undefined;
+        const root = bodyRef.current;
+        if (!root) return undefined;
+        const node = revealHeading(heading, 'auto');
+        if (!node) {
+            showToast?.('Заголовка из ссылки в статье уже нет — открыли её с начала', 'info');
+            return undefined;
+        }
+        let held = true;
+        const release = () => { held = false; };
+        const realign = () => { if (held) scrollToElement(node, 88, 'auto'); };
+        const stopAt = setTimeout(release, 4000);
+        const intents = ['wheel', 'touchstart', 'keydown', 'mousedown'];
+        intents.forEach((name) => window.addEventListener(name, release, { passive: true }));
+        root.addEventListener('load', realign, true);
+        return () => {
+            clearTimeout(stopAt);
+            intents.forEach((name) => window.removeEventListener(name, release, { passive: true }));
+            root.removeEventListener('load', realign, true);
+            node.classList.remove('wiki-heading-pulse');
+        };
+        // showToast — проп, а не повод переходить к заголовку заново.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [bodyReady, heading, restoreScroll, revealHeading]);
 
     // Подсветка активного пункта оглавления. IntersectionObserver вместо
     // обработчика прокрутки: он не будит React на каждый кадр.
@@ -1233,7 +1321,15 @@ export default function WikiArticle({ base, headers, slug, onBack, showToast,
                                         <li key={item.id}>
                                             <button
                                                 type="button"
-                                                onClick={() => scrollToElement(document.getElementById(item.id))}
+                                                onClick={() => {
+                                                    revealHeading(item.id);
+                                                    /* Адрес получает заголовок,
+                                                       как в Google Docs: ссылку на
+                                                       раздел берут из адресной
+                                                       строки (кнопок «Ссылка» в
+                                                       вики нет с 06.10.2026). */
+                                                    onHeadingShown?.(item.id);
+                                                }}
                                                 className={`block w-full text-left text-[12.5px] leading-snug transition ${
                                                     activeId === item.id
                                                         ? 'font-medium text-indigo-600'

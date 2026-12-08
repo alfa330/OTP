@@ -12,10 +12,15 @@
  * ссылки на задачу и на обращение — см. TASK_ID_QUERY_PARAM в src/App.jsx.
  */
 import { stripTechnicalQueryParams } from '../../utils/urlHygiene.js';
+import { normalizeHeadingId } from './headingAnchor.js';
 
 export const WIKI_VIEW = 'wiki';
 export const APP_VIEW_QUERY_PARAM = 'view';
 export const WIKI_ARTICLE_QUERY_PARAM = 'article';
+/* Заголовок внутри статьи (08.12.2026, «как в гугл доксах»): якорь из
+   headingAnchor.js. Метка живёт только вместе с article — без статьи ей не на
+   что указывать. */
+export const WIKI_HEADING_QUERY_PARAM = 'heading';
 
 /* Слаг статьи задаёт сервер, и он НЕ ОБЯЗАН быть латинским: сегодняшний
    _slugify (wiki/routes_structure.py) транслитерирует, а 25 статей из 41 на
@@ -61,6 +66,17 @@ export const buildRelativeArticleLink = (slug) => {
     return `?${APP_VIEW_QUERY_PARAM}=${WIKI_VIEW}&${WIKI_ARTICLE_QUERY_PARAM}=${normalized}`;
 };
 
+/** Ссылка на ЗАГОЛОВОК статьи для текста другой статьи — по тем же правилам,
+ * что buildRelativeArticleLink: относительная, слаг и якорь сырыми. Якорь без
+ * служебных символов по построению (normalizeHeadingId). Пустой или негодный
+ * якорь — обычная ссылка на статью: лучше привести в статью, чем никуда. */
+export const buildRelativeHeadingLink = (slug, headingId) => {
+    const link = buildRelativeArticleLink(slug);
+    const heading = normalizeHeadingId(headingId);
+    if (!link || !heading) return link;
+    return `${link}&${WIKI_HEADING_QUERY_PARAM}=${heading}`;
+};
+
 /** Полный адрес статьи — тот же, что стоит в адресной строке. '' — если слаг битый. */
 export const buildArticleLink = (slug) => {
     if (typeof window === 'undefined') return '';
@@ -84,18 +100,23 @@ export const buildArticleLink = (slug) => {
  * должно уводить туда, откуда человек пришёл в портал, а не отматывать открытые
  * статьи по одной.
  */
-export const syncArticleDeepLink = (slug) => {
+export const syncArticleDeepLink = (slug, headingId = null) => {
     if (typeof window === 'undefined') return;
     try {
         const url = new URL(window.location.href);
         stripTechnicalQueryParams(url);
         const normalized = normalizeArticleSlug(slug);
+        /* Заголовок — только при статье и только переданный: другая статья или
+           закрытие снимают метку, иначе адрес вёл бы в чужой раздел текста. */
+        const heading = normalized ? normalizeHeadingId(headingId) : '';
         if (normalized) {
             url.searchParams.set(APP_VIEW_QUERY_PARAM, WIKI_VIEW);
             url.searchParams.set(WIKI_ARTICLE_QUERY_PARAM, normalized);
         } else {
             url.searchParams.delete(WIKI_ARTICLE_QUERY_PARAM);
         }
+        if (heading) url.searchParams.set(WIKI_HEADING_QUERY_PARAM, heading);
+        else url.searchParams.delete(WIKI_HEADING_QUERY_PARAM);
         window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
     } catch (error) {
         // В урезанных браузерных контекстах адресная строка недоступна — не беда.
@@ -108,6 +129,17 @@ export const readArticleSlugFromSearch = (search) => {
     try {
         const params = new URLSearchParams(String(search || ''));
         return normalizeArticleSlug(params.get(WIKI_ARTICLE_QUERY_PARAM));
+    } catch (error) {
+        return '';
+    }
+};
+
+/** Заголовок из строки запроса: якорь — только если в адресе есть и статья. */
+export const readHeadingFromSearch = (search) => {
+    try {
+        const params = new URLSearchParams(String(search || ''));
+        if (!normalizeArticleSlug(params.get(WIKI_ARTICLE_QUERY_PARAM))) return '';
+        return normalizeHeadingId(params.get(WIKI_HEADING_QUERY_PARAM));
     } catch (error) {
         return '';
     }
@@ -141,6 +173,19 @@ export const readArticleSlugFromHref = (href) => {
         const view = String(url.searchParams.get(APP_VIEW_QUERY_PARAM) || '').trim();
         if (view && view !== WIKI_VIEW) return '';
         return normalizeArticleSlug(url.searchParams.get(WIKI_ARTICLE_QUERY_PARAM));
+    } catch (error) {
+        return '';
+    }
+};
+
+/** Заголовок из ссылки на статью этого портала. '' — ссылка не своя, не на
+ * статью или без заголовка. Решение «своя ли» — то же, что у слага выше: якорь
+ * без своей статьи ничего не значит. */
+export const readHeadingFromHref = (href) => {
+    if (!readArticleSlugFromHref(href)) return '';
+    try {
+        const url = new URL(String(href), window.location.href);
+        return normalizeHeadingId(url.searchParams.get(WIKI_HEADING_QUERY_PARAM));
     } catch (error) {
         return '';
     }

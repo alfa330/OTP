@@ -128,9 +128,12 @@ class SectionTests(unittest.TestCase):
         откуда берут ссылку на статью. Метка снимается при закрытии статьи:
         иначе адрес показывал бы то, чего на экране уже нет."""
         code = ' '.join(_code(LIBRARY).split())
+        # С 08.12.2026 в адрес идёт и заголовок, к которому вела ссылка
+        # (heading=…): зависимость от него обязательна, иначе ссылка на другой
+        # заголовок той же статьи оставляла бы в адресе прежний.
         self.assertIn(
-            'useEffect(() => { syncArticleDeepLink(openSlug); '
-            'return () => syncArticleDeepLink(null); }, [openSlug]);', code)
+            'useEffect(() => { syncArticleDeepLink(openSlug, openHeading); '
+            'return () => syncArticleDeepLink(null); }, [openSlug, openHeading]);', code)
 
 
 def _code(source):

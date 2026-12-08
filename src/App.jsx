@@ -190,7 +190,7 @@ import { AUTH_REFRESH_OUTCOME, createAuthRetryingFetch, createAxiosAuthErrorHand
 import { applyDarkTheme, canUseDarkTheme, readStoredDarkTheme, storeDarkTheme } from './utils/darkTheme';
 import { startFileDownload } from './utils/fileDownload';
 import { hoursScreenModelCode } from './utils/hoursScreenModel';
-import { WIKI_ARTICLE_QUERY_PARAM, readArticleSlugFromSearch } from './components/wiki/articleLink';
+import { WIKI_ARTICLE_QUERY_PARAM, WIKI_HEADING_QUERY_PARAM, readArticleSlugFromSearch } from './components/wiki/articleLink';
 import {
     WIKI_SPACE_QUERY_PARAM, WIKI_TAB_QUERY_PARAM, readWikiTabFromSearch,
 } from './components/wiki/tabLink';
@@ -3615,6 +3615,8 @@ const buildAppViewUrl = (nextView) => {
         }
         if (nextView !== 'wiki') {
             url.searchParams.delete(WIKI_ARTICLE_QUERY_PARAM);
+            // Заголовок статьи (heading=…) живёт только вместе со статьёй.
+            url.searchParams.delete(WIKI_HEADING_QUERY_PARAM);
             /* Вкладка и пространство вики — метки того же раздела (tabLink.js):
                без снятия адрес «Задач» унёс бы с собой tab=offices, и Ctrl-клик
                по пункту меню открыл бы новую вкладку с чужой меткой. */
@@ -3695,6 +3697,7 @@ const syncAppViewWithUrl = (nextView) => {
            «задач» унёс бы с собой чужой слаг. */
         if (nextView !== 'wiki') {
             url.searchParams.delete(WIKI_ARTICLE_QUERY_PARAM);
+            url.searchParams.delete(WIKI_HEADING_QUERY_PARAM);
             // Метку вкладки ставит и снимает сам раздел (tabLink.js), уход из
             // него она уже не видит — снимаем здесь.
             url.searchParams.delete(WIKI_TAB_QUERY_PARAM);
