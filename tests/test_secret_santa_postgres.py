@@ -658,7 +658,8 @@ def test_wish_edit_on_real_sql(db):
     for who, user_id, code in ((owner, 5, 'SANTA_WISH_NOT_FOUND'), (owner, 6, 'SANTA_WISH_NOT_MEMBER'),
                                (owner, 8, 'SANTA_WISH_NOT_MEMBER'), (owner, 9, 'SANTA_WISH_NOT_MEMBER'),
                                (4, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (9, 3, 'SANTA_WISH_EDIT_FORBIDDEN'),
-                               (2, 3, 'SANTA_WISH_EDIT_FORBIDDEN')):     # 2 здесь — участница, не Руслан
+                               # 2 и 1 здесь — участницы, не Руслан и не Ару: без учёта номер правки не даёт
+                               (2, 3, 'SANTA_WISH_EDIT_FORBIDDEN'), (1, 3, 'SANTA_WISH_EDIT_FORBIDDEN')):
         with pytest.raises(service.SantaError) as error:
             _edit_wish(db, who, user_id, 'Другое')
         assert error.value.code == code, (who, user_id)

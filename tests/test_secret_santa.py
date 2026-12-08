@@ -1524,9 +1524,10 @@ class LateJoinTests(StoreTestCase):
 # ─────────────────────────────────────────────────────────────────────────────
 
 class WishEditAccessTests(unittest.TestCase):
-    def test_only_owner_and_ruslan_where_wishes_are_open_to_them(self):
-        """«Я и Руслан»: 448 — владелец портала, 2 — Ядигаров Руслан."""
-        self.assertEqual(access.WISH_EDIT_USER_IDS, (448, 2))
+    def test_only_owner_ruslan_and_aru_where_wishes_are_open_to_them(self):
+        """«Я и Руслан»: 448 — владелец портала, 2 — Ядигаров Руслан; 08.12.2026 «открой
+        доступ для Ару» — 1, руководитель СЗоВ."""
+        self.assertEqual(access.WISH_EDIT_USER_IDS, (448, 2, 1))
         for uid in access.WISH_EDIT_USER_IDS:
             self.assertTrue(access.can_edit_wish(ctx(user_id=uid, role='super_admin', department_id=None), 5))
             self.assertFalse(access.can_edit_wish(ctx(user_id=uid, role='super_admin'), None))
@@ -1542,11 +1543,13 @@ class WishEditAccessTests(unittest.TestCase):
 class WishEditTests(StoreTestCase):
     """«Нужно сделать такую возможность, чтобы я и Руслан могли поменять пожелание
     человека». Отдел 5: участники 1, 3, 4, 5 и глава 40; владелец портала и Руслан
-    (WISH_EDIT_USER_IDS) — супер-админы вне отделов, 50 — другой супер-админ."""
+    (WISH_EDIT_USER_IDS) — супер-админы вне отделов, 50 — другой супер-админ.
+    Ару (тоже в WISH_EDIT_USER_IDS, 08.12.2026) — здесь рядовая участница 1, пока её
+    не сделали главой отдела."""
 
     def setUp(self):
         super().setUp()
-        self.owner, self.ruslan = access.WISH_EDIT_USER_IDS
+        self.owner, self.ruslan, self.aru = access.WISH_EDIT_USER_IDS
         self.store.add(self.owner, department_id=None, role='super_admin', name='Владелец Портала')
         self.store.add(self.ruslan, department_id=None, role='super_admin', name='Ядигаров Руслан')
         self.store.add(5)
@@ -1618,6 +1621,21 @@ class WishEditTests(StoreTestCase):
             rows = {p['id']: p for p in self.people(who)['people']}
             self.assertEqual((rows[3]['wish'], rows[3]['wish_edited']['by_name']), ('Плед', 'Владелец Портала'))
             self.assertIsNone(rows[1]['wish_edited'])
+
+    def test_aru_changes_wishes_in_her_group_only(self):
+        """«Открой доступ для Ару» (08.12.2026): руководитель группы правит пожелания в
+        учёте своей группы; рядовой участницей (не главой) — нигде, в чужом отделе — нет."""
+        self.join_all(3, 4)
+        self.refused('SANTA_WISH_EDIT_FORBIDDEN', 403, 3, 'Плед', who=self.aru)   # пока не глава
+        self.store.departments[5]['head'] = self.aru
+        self.assertIs(self.people(self.aru)['wish_edit'], True)
+        self.edit(3, 'Тёплый плед', who=self.aru)
+        self.assertEqual(self.store.wishes[(SEASON, 3)], 'Тёплый плед')
+        self.assertEqual(self.store.wish_edits, {(SEASON, 3): self.aru})
+        self.store.add(9, department_id=6)
+        self.store.enabled.add((SEASON, 6))
+        self.join_all(9)
+        self.refused('SANTA_WISH_EDIT_FORBIDDEN', 403, 9, 'Плед', who=self.aru, department_id=6)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1793,14 +1811,16 @@ class PresetAccessTests(unittest.TestCase):
         self.assertFalse(access.can_preset(self._ctx(), 5))                           # участник СЗоВ
         self.assertFalse(access.can_preset(None, 5))
 
-    def test_portal_owner_too(self):
-        """«Добавь и мне такую возможность» — владельцу портала, в тех же отделах."""
-        owner = access.PRESET_USER_IDS[0]
-        self.assertTrue(access.can_preset(self._ctx(user_id=owner, role='super_admin', department_id=None), 5))
-        self.assertFalse(access.can_preset(self._ctx(user_id=owner, role='super_admin'), 6))   # не СЗоВ
-        self.assertFalse(access.can_preset(self._ctx(presets=(), user_id=owner, role='super_admin'), 5))
-        # Без учёта отдела (не супер-админ и не глава) задавать негде — учёт ему закрыт.
-        self.assertFalse(access.can_preset(self._ctx(user_id=owner, role='operator', department_id=6), 5))
+    def test_portal_owner_and_ruslan_too(self):
+        """«Добавь и мне такую возможность» — владельцу портала (448), в тех же отделах;
+        08.12.2026 «так же Руслану открой… как и у меня» — Руслану (2)."""
+        self.assertEqual(access.PRESET_USER_IDS, (448, 2))
+        for uid in access.PRESET_USER_IDS:
+            self.assertTrue(access.can_preset(self._ctx(user_id=uid, role='super_admin', department_id=None), 5))
+            self.assertFalse(access.can_preset(self._ctx(user_id=uid, role='super_admin'), 6))   # не СЗоВ
+            self.assertFalse(access.can_preset(self._ctx(presets=(), user_id=uid, role='super_admin'), 5))
+            # Без учёта отдела (не супер-админ и не глава) задавать негде — учёт ему закрыт.
+            self.assertFalse(access.can_preset(self._ctx(user_id=uid, role='operator', department_id=6), 5))
 
 
 class PresetServiceTests(StoreTestCase):
@@ -1850,6 +1870,23 @@ class PresetServiceTests(StoreTestCase):
         self.assertNotIn('presets', service.department_people(None, self.me(owner), season=SEASON,
                                                               department_id=6, today=TODAY))      # не СЗоВ
         self.refused('SANTA_PRESET_FORBIDDEN', 9, 41, who=owner, status=403, department_id=6)
+
+    def test_ruslan_sets_and_changes_presets_like_the_owner(self):
+        """08.12.2026: «так же Руслану открой возможность менять и ставить людей именно
+        Сант как и у меня». Руслан (2) здесь — супер-админ вне отделов, а не участник."""
+        ruslan = access.PRESET_USER_IDS[1]
+        self.store.add(ruslan, department_id=None, role='super_admin', name='Ядигаров Руслан')
+        self.join_all(1, 3, 4)
+        self.preset(1, 3, who=ruslan)                               # ставит
+        self.preset(1, 4, who=ruslan)                               # меняет
+        self.assertEqual(self.store.load_presets(None, SEASON, 5), [(1, 4)])
+        rows = {p['id']: p for p in self.people(who=ruslan)['people']}
+        self.assertEqual(rows[1]['preset']['id'], 4)
+        self.assertEqual({p['id']: p for p in self.people()['people']}[1]['preset']['id'], 4)   # видит и глава
+        self.assertNotIn('presets', service.department_people(None, self.me(ruslan), season=SEASON,
+                                                              department_id=6, today=TODAY))      # не СЗоВ
+        self.refused('SANTA_PRESET_FORBIDDEN', 9, 41, who=ruslan, status=403, department_id=6)
+        self.refused('SANTA_PRESET_CLOSED', 3, 1, who=ruslan, today=DRAW_DAY)   # с дня жеребьёвки — нет
 
     def test_window_after_dates_and_sum_until_draw_day(self):
         self.join_all(1, 2, 3)

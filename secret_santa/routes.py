@@ -18,15 +18,15 @@ bot_schedule2 сам подключает этот модуль, обратны�
     GET  /settings/departments/<id>/people        сотрудники отдела и их отметки (без пар)
     PUT  /settings/departments/<id>               включить отдел в игру или выключить (супер-админ)
     PUT  /settings/departments/<id>/schedule      сроки отдела (глава своего, супер-админ любого)
-    PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, до жеребьёвки)
+    PUT  /settings/departments/<id>/presets/<uid> кому выпадет имя у сотрудника (глава СЗоВ, владелец портала, Руслан; до жеребьёвки)
     PUT  /settings/departments/<id>/people/<uid>/late_join  открыть/закрыть вступление после срока (супер-админ)
-    PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала и Руслан)
+    PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (владелец портала, Руслан, Ару)
     PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель СЗоВ, владелец портала, Руслан)
     GET  /settings/departments/<id>/export                  учёт СЗоВ в Excel: все из учёта (руководитель, супер-админ)
 
 Участник своё пожелание не правит: ручки для этого у него нет (02.12.2026:
-«само пожелание потом не меняется»). Поменять его могут только владелец портала
-и Руслан — в учёте отдела (07.12.2026).
+«само пожелание потом не меняется»). Поменять его могут только владелец портала,
+Руслан и Ару — в учёте отдела (07–08.12.2026).
 """
 
 import logging
@@ -160,7 +160,8 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today))
 
-    # Кому кто попадётся — задаёт глава СЗоВ до дня жеребьёвки (владелец 04.12.2026).
+    # Кому кто попадётся — задаёт глава СЗоВ до дня жеребьёвки (владелец 04.12.2026), а
+    # ещё владелец портала и Руслан (04.12 и 08.12.2026).
     # receiver_id: число — подопечный, null — «Случайно». Ответ — учёт отдела заново.
     @santa_route('/settings/departments/<int:department_id>/presets/<int:giver_id>', methods=('PUT',),
                  need='settings')
@@ -191,8 +192,8 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
             return jsonify(service.department_people(cursor, ctx, season=season, department_id=department_id,
                                                      today=today))
 
-    # Поменять пожелание участника — владелец портала и Руслан (владелец 07.12.2026). Ответ —
-    # учёт отдела заново.
+    # Поменять пожелание участника — владелец портала, Руслан и Ару (владелец 07–08.12.2026).
+    # Ответ — учёт отдела заново.
     @santa_route('/settings/departments/<int:department_id>/people/<int:user_id>/wish', methods=('PUT',),
                  need='settings')
     def secret_santa_edit_wish(ctx, season, today, now, department_id, user_id):
