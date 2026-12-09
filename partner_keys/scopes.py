@@ -17,6 +17,7 @@ OLX_CHATS = 'olx_chats'
 HIRING_LEADS = 'hiring_leads'
 BINOTEL_CALLS = 'binotel_calls'
 SITE_LEADS = 'site_leads'
+OP_PHONE_STATUSES = 'op_phone_statuses'
 
 SCOPES = (
     Scope(KNOWLEDGE, 'Ручка знаний',
@@ -64,6 +65,13 @@ SCOPES = (
           'повтор того же номера склеивается. В Тильде: Webhook URL — адрес ручки, API METHOD — HEADER, имя '
           'ключа X-Api-Key. Ключ выпускается с отделом Тез КЦ.',
           ('POST /api/dial_list/external/tilda',),
+          'X-Api-Key'),
+    Scope(OP_PHONE_STATUSES, 'Статусы ОП в iCORE Phone',
+          'Статусы сотрудников отдела продаж в iCORE Phone: каждая смена статуса (Активный, '
+          'Исход, Автодозвон, перерывы, Тренинг, Офлайн, Не в сети) сразу приходит вебхуком, '
+          'текущие статусы всех — списком. Фазы звонка не передаются. Для Syntony.',
+          ('GET /api/phone-statuses', 'GET /api/phone-statuses/ping',
+           'GET|PUT|DELETE /api/phone-statuses/webhook'),
           'X-Api-Key'),
 )
 BY_CODE = {scope.code: scope for scope in SCOPES}

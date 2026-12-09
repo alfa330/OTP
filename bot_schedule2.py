@@ -24108,6 +24108,8 @@ def operator_status_event_endpoint():
             requester_id, status_key, data.get('state_note'), event_at_value,
             data.get('client_event_id'), result)
         _op_wallboard_poke_status(requester_id)
+        # Смена статуса сотрудника ОП — партнёрам (Syntony) вебхуком; тоже без права испортить ответ.
+        _phone_statuses_after_event(requester_id, status_key, data.get('state_note'), event_at_value, result)
         return jsonify({"status": "success", "result": result}), 200
     except ValueError as ve:
         return jsonify({"error": str(ve)}), 400
@@ -58152,6 +58154,51 @@ except Exception:
     logging.exception("Звонки Binotel для партнёров: вход НЕ подключён")
 
 
+# ── «Статусы ОП в iCORE Phone» для партнёров (phone_statuses, Syntony, 09.12.2026) ──────────────
+# Владелец: «нужно сделать вебхук чтобы мы отправляли изменение смен в айкорфоне по оп… мы будем им
+# передавать информацию о статусах людей»; фазы звонка — «Нет, только статусы». Смена статуса сотрудника
+# отдела продаж — событие status.changed партнёру, подписанному ключом с этой областью (доставка —
+# partner_keys/webhooks.py). Хвост — _phone_statuses_after_event: ручка телефона и обход пульса.
+_phone_statuses_service = None
+try:
+    from phone_statuses.routes import build_phone_statuses_blueprint  # noqa: E402
+    from phone_statuses.service import PhoneStatusesService  # noqa: E402
+
+    _phone_statuses_service = PhoneStatusesService(db, groups=db.get_operator_status_groups)
+    app.register_blueprint(build_phone_statuses_blueprint(db=db, service=_phone_statuses_service,
+                                                          client_ip=_client_ip))
+    logging.info("Статусы ОП для партнёров: вход подключён на /api/phone-statuses")
+except Exception:
+    _phone_statuses_service = None
+    logging.exception("Статусы ОП для партнёров: вход НЕ подключён")
+
+
+def _phone_statuses_after_event(user_id, status_key, state_note, event_at, result):
+    """Хвост записи события статуса телефона: смена статуса сотрудника ОП — партнёрам вебхуком.
+
+    Никогда не бросает: ответ телефону решает судьбу события в его очереди, а обход пульса
+    не должен спотыкаться о чужую доставку. Не ушло — следующая смена статуса и список
+    текущих (GET /api/phone-statuses) расскажут партнёру то же."""
+    service = _phone_statuses_service
+    if service is None:
+        return 0
+    try:
+        return service.on_status_event(user_id, status_key, state_note, event_at, result)
+    except Exception:
+        logging.exception("Статусы ОП для партнёров: смена статуса сотрудника %s не поставлена в очередь",
+                          user_id)
+        return 0
+
+
+def _phone_liveness_append_event(**fields):
+    """Запись события обхода пульса — та же, что у телефона, и тот же хвост для партнёров:
+    «нет связи с телефоном» и «связь восстановлена» — тоже смена статуса."""
+    result = db.append_operator_status_event(**fields)
+    _phone_statuses_after_event(fields.get('operator_id'), fields.get('status_key'),
+                                fields.get('state_note'), fields.get('event_at'), result)
+    return result
+
+
 # ── Сторож линий Binotel (line_watch, 16.11.2026) ────────────────────────────────────────────
 # Раз в минуту сверяет статус телефона оператора Тез КЦ с кабинетом и линией Binotel, а по вебхуку
 # «API Call Completed» отмечает звонки, которые очередь или группа не отдали готовому оператору.
@@ -58258,6 +58305,7 @@ try:
             db,
             department_codes=[code.strip() for code in
                               str(os.getenv('PHONE_LIVENESS_DEPARTMENTS', '*')).split(',') if code.strip()],
+            append_event=_phone_liveness_append_event,
             silence_seconds=_env_int('PHONE_LIVENESS_SILENCE_MIN', 30, minimum=10, maximum=24 * 60) * 60,
         )
         logging.info("Пульс телефона: подключён (отделы: %s, молчание %d мин)",
