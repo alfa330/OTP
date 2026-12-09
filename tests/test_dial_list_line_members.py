@@ -1048,19 +1048,30 @@ class IcorePhoneDownloadTests(unittest.TestCase):
 
         class Svc:
             @staticmethod
-            def phone_settings(user_id, member=dial_service.MEMBER_NOT_GIVEN):
+            def phone_settings(user_id, member=dial_service.MEMBER_NOT_GIVEN, phone_version=None):
                 seen["phone"].append((user_id, member))
+                seen.setdefault("versions", []).append(phone_version)
                 return {"enabled": bool(member)}
+
+        class Request:
+            headers = {dial_service.PHONE_VERSION_HEADER: '3.22.78'}
 
         current = {"member": member}
         namespace = _bot_functions(['_dial_list_line_account', '_dial_list_phone_settings'], {
             'logging': logging, 'db': Db, '_dial_list_service': Svc,
-            '_dial_list_line_member': lambda uid: current["member"]})
+            '_dial_list_line_member': lambda uid: current["member"],
+            # Версия телефона — из заголовка запроса (09.12.2026: автообзвон удалённого КЦ — телефону 3.22.78+).
+            'request': Request, 'has_request_context': lambda: True})
         account = namespace['_dial_list_line_account']('77')
         self.assertEqual(account["main"]["number"], "906")
         self.assertEqual(seen["accounts"], [(77, member)])
         self.assertEqual(namespace['_dial_list_phone_settings'](77), {"enabled": True})
         self.assertIs(seen["phone"][-1][1], member, 'блок dial_list собран не по той же привязке')
+        self.assertEqual(seen["versions"][-1], '3.22.78', 'версия телефона до блока dial_list не дошла')
+        # Вне запроса (фон, тесты) версии нет — блок собирается, как для старого телефона.
+        namespace['has_request_context'] = lambda: False
+        self.assertEqual(namespace['_dial_list_phone_settings'](77), {"enabled": True})
+        self.assertIsNone(seen["versions"][-1])
         # Привязки нет — регистрации «на линии» нет, ручка пойдёт по настройкам его отдела.
         current["member"] = None
         self.assertIsNone(namespace['_dial_list_line_account'](77))
