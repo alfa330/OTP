@@ -872,15 +872,47 @@ def line_queue_rows(cursor, since_day):
 
     Сырьё для lines.line_queues — по нему исходящему касанию достаётся парк номера,
     с которого звонили. Только входящие: у исходящего очередь — это очередь кампании
-    автообзвона, а не парка номера."""
+    автообзвона, а не парка номера. Не дошедшие до очереди — строкой с пустой очередью:
+    парка они не дают (line_queues их пропускает), а no_operator.dead_lines по ним
+    находит линии, с которых до очереди не доходит никто (владелец 09.12.2026)."""
     cursor.execute("""
         SELECT line_number, split_part(queue, ',', 1), COUNT(*)
           FROM cdr_touches
          WHERE call_day >= %s AND call_type <> 'Исходящий'
-           AND line_number <> '' AND queue <> ''
+           AND line_number <> ''
          GROUP BY 1, 2
     """, (since_day,))
-    return [(row[0], row[1], int(row[2])) for row in cursor.fetchall()]
+    return [(row[0], row[1] or '', int(row[2])) for row in cursor.fetchall()]
+
+
+def station_line_names(cursor):
+    """{наш номер: имя исходящего маршрута станции} — из последнего отчёта коннектора АТС
+    (`pbx_connector_state.lines`: префикс набора → номер и имя, cdr_bridge/pbx_connector.py).
+
+    По имени маршрута номеру без своей очереди достаётся парк соседа (lines.borrow_route_parks).
+    Коннектора нет (таблицы нет, отчёта не было) — пусто: парк такого номера просто останется
+    неназванным, как было."""
+    cursor.execute("SELECT to_regclass('public.pbx_connector_state') IS NOT NULL")
+    row = cursor.fetchone()
+    if not row or not row[0]:
+        return {}
+    cursor.execute("SELECT lines FROM pbx_connector_state WHERE id = 1")
+    row = cursor.fetchone()
+    raw = row[0] if row else None
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raw = None
+    out = {}
+    for item in (raw.values() if isinstance(raw, dict) else []):
+        if not isinstance(item, dict):
+            continue
+        number = touches_mod.norm_phone(item.get('number'))
+        name = str(item.get('name') or '').strip()
+        if number and name:
+            out[number] = name[:60]
+    return out
 
 
 # ─────────────────────────────────────────────────────────────────────────────

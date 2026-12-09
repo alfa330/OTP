@@ -59,8 +59,8 @@ from flask import Blueprint, g, jsonify, request, send_file
 
 from . import (access, agent_auth, config, directory as directory_mod, inbound_report,
                inbound_staffing, lead_queries, lead_report, leads as leads_mod, lines as lines_mod,
-               missed_config, queries, queue_facts, report, schema, staffing_queries, sync,
-               touches as touches_mod)
+               missed_config, no_operator, queries, queue_facts, report, schema, staffing_queries,
+               sync, touches as touches_mod)
 
 log = logging.getLogger(__name__)
 
@@ -159,7 +159,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
 
     # {номер: очередь} для подписи парка и момент, когда его собрали. Экземпляр портала
     # один, поэтому кэш в памяти процесса честный; перезапуск просто соберёт его заново.
-    line_parks = {'map': None, 'at': None}
+    line_parks = {'map': None, 'dead': frozenset(), 'at': None}
 
     # ── каркас пользовательского роута ───────────────────────────────────────
 
@@ -302,18 +302,36 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
             filters['park_filter'] = lines_mod.park_filter(filters['park'], _known_lines())
         return filters
 
-    def _known_lines():
-        """{наш номер: очередь парка} по входящим последних двух месяцев, из кэша."""
+    def _line_maps():
+        """({наш номер: очередь парка}, номера, с которых входящие до очереди не доходят) —
+        по входящим последних двух месяцев, из кэша.
+
+        Номеру без своей очереди парк достаётся от соседа по исходящему маршруту станции
+        (lines.borrow_route_parks): владелец 09.12.2026 — у пропущенного «парк линии всегда
+        заполнен». Тем же справочником подписываются строки и строится фильтр по парку."""
         now = queries.now_almaty()
         at = line_parks['at']
         if line_parks['map'] is not None and at is not None \
                 and now - at < timedelta(minutes=LINE_PARKS_TTL_MINUTES):
-            return line_parks['map']
+            return line_parks['map'], line_parks['dead']
         since = queries.today_almaty() - timedelta(days=LINE_PARKS_WINDOW_DAYS)
         with db._get_cursor() as cursor:
-            known = lines_mod.line_queues(queries.line_queue_rows(cursor, since))
-        line_parks.update({'map': known, 'at': now})
-        return known
+            rows = queries.line_queue_rows(cursor, since)
+        try:
+            # Своей транзакцией: имена маршрутов — подсказка парку, а не данные раздела, и сбой
+            # их чтения (таблица коннектора другой схемы) не должен ронять «Касания» целиком.
+            with db._get_cursor() as cursor:
+                route_names = queries.station_line_names(cursor)
+        except Exception:  # noqa: BLE001
+            log.exception('Касания: имена исходящих маршрутов станции не прочитались')
+            route_names = {}
+        known = lines_mod.borrow_route_parks(lines_mod.line_queues(rows), route_names)
+        dead = no_operator.dead_lines(rows)
+        line_parks.update({'map': known, 'dead': dead, 'at': now})
+        return known, dead
+
+    def _known_lines():
+        return _line_maps()[0]
 
     def _filters_note(filters):
         labels = {'call_type': 'тип', 'result': 'результат', 'ext': 'внутренний номер',
@@ -423,7 +441,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
 
         coverage = _coverage(day_from, day_to, enqueue, ctx['user_id'])
         resolve = _resolver()
-        known = _known_lines()
+        known, dead = _line_maps()
         with db._get_cursor() as cursor:
             total = queries.count_touches(cursor, day_from, day_to, filters)
             rows = queries.select_touches(cursor, day_from, day_to, filters,
@@ -434,6 +452,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         for row in rows:
             row['operator'], row['direction'] = resolve(row['ext'], row['started_at'])
             row['line_park'] = lines_mod.park(row, known)
+            row['no_operator_reason'] = no_operator.reason(row, dead)
         # Парки — по тому же правилу, что подписывает строки: фильтр не обещает парк,
         # которого в таблице не окажется.
         values['parks'] = sorted({lines_mod.park(key, known) for key in park_keys} - {''})
@@ -480,7 +499,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         day_from, day_to = _period()
         filters = _filters()
         resolve = _resolver()
-        known = _known_lines()
+        known, dead = _line_maps()
         with db._get_cursor() as cursor:
             total = queries.count_touches(cursor, day_from, day_to, filters)
             if total > MAX_EXPORT_ROWS:
@@ -501,6 +520,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
                     touch['operator'], touch['direction'] = resolve(
                         touch['ext'], touch['started_at'])
                     touch['line_park'] = lines_mod.park(touch, known)
+                    touch['no_operator_reason'] = no_operator.reason(touch, dead)
                     yield touch
 
             days_total = (day_to - day_from).days + 1

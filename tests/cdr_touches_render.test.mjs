@@ -155,3 +155,32 @@ test('TouchesTable: отсутствие pbx не мешает показать 
     }));
     assert.doesNotMatch(table, /aria-label="Позвонить"/);
 });
+
+/* Владелец 09.12.2026: «пропущенные без получателя». Под прочерком оператора — почему его нет,
+   а не «номер не определён»: станция таким звонкам не звонила никому (cdr/no_operator.py).
+   Карточка телефона повторяет ту же подпись. */
+test('TouchesTable: у входящего без оператора — причина под прочерком, а не «номер не определён»', () => {
+    const missed = {
+        ...touch, operator: '', ext: '', call_type: 'Входящий (не приняли)', result: 'Сброс без разговора',
+        talk_seconds: 0, no_operator_reason: 'Некого было звать — свободных операторов не было, ждал 58 с',
+    };
+    const before = {
+        ...missed, linkedid: 'before-queue', call_type: 'Входящий (не дошёл до очереди)',
+        result: 'Сброс до очереди', no_operator_reason: 'Положил трубку на приветствии, 9 с',
+    };
+    const html = renderTable({
+        touches: [missed, before, { ...touch, linkedid: 'with-operator' }],
+        total: 3, page: 1, pageCount: 1, onPage: () => {},
+    });
+    const table = html.match(/<table\b[\s\S]*?<\/table>/)?.[0] || '';
+    assert.match(table, />некого было звать — свободных операторов не было, ждал 58 с</);
+    assert.match(table, />положил трубку на приветствии, 9 с</);
+    assert.match(table, /title="Некого было звать — свободных операторов не было, ждал 58 с"/);
+    assert.doesNotMatch(table, /номер не определён/);
+    // У строки с оператором подпись прежняя — внутренний номер.
+    assert.match(table, />вн\. 6101</);
+    // Карточки телефона — после таблицы: та же причина.
+    const cards = html.slice(html.indexOf('</table>'));
+    assert.match(cards, />некого было звать — свободных операторов не было, ждал 58 с</);
+    assert.match(cards, />положил трубку на приветствии, 9 с</);
+});

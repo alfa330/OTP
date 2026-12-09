@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { lineCaption, prettyPhone, splitCallType } from '../src/components/cdr/touchMeta.js';
+import { lineCaption, operatorNote, prettyPhone, splitCallType } from '../src/components/cdr/touchMeta.js';
 
 /* Колонка «Линия» вместо «Очереди»: номер парка, а под ним парк и очередь.
  *
@@ -64,7 +64,10 @@ test('не дошедшие до очереди — свой тип в пере�
     const source = readFileSync(new URL('../src/components/cdr/TouchesView.jsx', import.meta.url), 'utf8');
     assert.ok(/value: TYPE_IN_BEFORE_QUEUE, label: 'До очереди'/.test(source), 'нет сегмента «До очереди»');
     assert.ok(/summary\.before_queue/.test(source), 'число не дошедших не показано рядом с «Касаний»');
-    assert.ok(/оператору не поступал/.test(source));
+    // Подпись под оператором — из touchMeta.operatorNote: без причины с сервера (старый сервер)
+    // не дошедшему по-прежнему «оператору не поступал».
+    assert.ok(/operatorNote\(touch\)/.test(source), 'подпись под оператором собирается не из operatorNote');
+    assert.equal(operatorNote({ call_type: 'Входящий (не дошёл до очереди)', ext: '' }), 'оператору не поступал');
 });
 
 test('уточнение типа уходит второй строкой — таблица помещается в раздел', () => {

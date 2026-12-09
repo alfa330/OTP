@@ -27,6 +27,8 @@
 Модуль чистый: ни сети, ни базы.
 """
 
+from collections import defaultdict
+
 from cdr import touches as touches_mod
 
 # Очередь станции → таксопарк. Названия очередей на станции техничные и местами
@@ -89,7 +91,9 @@ def line_queues(rows):
 
     Берётся очередь, куда уходило больше всего входящих на этот номер: номер могли
     перевести в другой парк, и за окно у него встречаются обе. Ничья — меньшая
-    очередь, чтобы ответ не зависел от порядка строк в выдаче базы."""
+    очередь, чтобы ответ не зависел от порядка строк в выдаче базы. Строки с пустой
+    очередью (входящие, не дошедшие до очереди) парка не дают — по ним no_operator
+    узнаёт линии, с которых до очереди не доходит никто."""
     counts = {}
     for number, queue, count in rows or []:
         number = str(number or '')
@@ -100,6 +104,40 @@ def line_queues(rows):
         bucket[queue] = bucket.get(queue, 0) + int(count or 0)
     return {number: min(bucket, key=lambda queue: (-bucket[queue], queue))
             for number, bucket in counts.items()}
+
+
+def _route_key(name):
+    """Имя маршрута для сравнения: регистр и лишние пробелы станция пишет как придётся."""
+    return ' '.join(str(name or '').lower().split())
+
+
+def borrow_route_parks(known, route_names):
+    """known, дополненный номерами, входящие с которых до очереди не доходят: им — очередь
+    соседа по исходящему маршруту станции с тем же именем.
+
+    route_names — {наш номер: имя исходящего маршрута станции} (queries.station_line_names).
+    Владелец 09.12.2026: у пропущенного звонка «парк линии всегда заполнен». А у номера, с
+    которого ни один входящий не дошёл до очереди, своей очереди нет: у 7078931501 на станции
+    нет входящего маршрута вовсе — клиент слышит «номер не обслуживается». Зато исходящий
+    маршрут у него называется «саламтакси», как у 7001551199, а та ведёт в 3038 «Салам Такси».
+
+    Только когда все знакомые соседи называются ОДНИМ парком: имена маршрутов живут своей
+    жизнью («RSS Marketing» — четыре номера четырёх парков, «itaxi almaty» ведёт в Qazaq), и
+    по спорному имени парк лучше не назвать вовсе, чем назвать чужой. Знакомый номер своё
+    не теряет никогда."""
+    groups = defaultdict(list)
+    for number, name in (route_names or {}).items():
+        key = _route_key(name)
+        if key and number:
+            groups[key].append(str(number))
+    out = dict(known or {})
+    for numbers in groups.values():
+        queues = sorted({known[number] for number in numbers if number in (known or {})})
+        if not queues or len({park_of_queue(queue) for queue in queues}) != 1:
+            continue
+        for number in numbers:
+            out.setdefault(number, queues[0])
+    return out
 
 
 def park_queue(touch, known):

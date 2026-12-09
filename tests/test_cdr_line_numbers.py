@@ -438,6 +438,9 @@ class _Queries:
         self.line_rows_since.append(since_day)
         return [('7475777778', '3010', 87), ('7470939675', '3034', 5)]
 
+    def station_line_names(self, cursor):
+        return {}
+
     def count_touches(self, cursor, day_from, day_to, filters=None):
         self.filters_seen.append(filters)
         return len(self.touches)
@@ -534,6 +537,135 @@ class PeriodRouteTests(unittest.TestCase):
         context = ' '.join(str(cell.value) for line in book['Контекст'].iter_rows()
                            for cell in line if cell.value)
         self.assertIn('таксопарк = Jana такси', context)
+
+
+# ── пропущенные без оператора: причина и парк (владелец 09.12.2026) ───────────
+
+def _missed(linkedid, **fields):
+    base = {'started_at': '2026-09-23 10:00:00', 'answered_at': '', 'phone': '7015550009',
+            'ext': '', 'call_type': 'Входящий (не приняли)', 'result': 'Сброс без разговора',
+            'talk_seconds': 0, 'dial_seconds': 0, 'queue': '3041', 'recording_url': '',
+            'has_recording': False, 'linkedid': linkedid, 'legs': 1, 'queued_at': '',
+            'ivr_seconds': None, 'wait_seconds': None, 'talk_measured_seconds': None,
+            'hangup_side': '', 'line_number': '7082364527'}
+    base.update(fields)
+    return base
+
+
+class _QueriesWithMissed(_Queries):
+    """Те же ответы плюс входящие без оператора: ждал в очереди, бросил на приветствии и
+    позвонил на линию без входящего маршрута (7078931501, исходящий «саламтакси»)."""
+
+    def __init__(self):
+        super().__init__()
+        self.touches = self.touches + [
+            _missed('2.1', wait_seconds=58),
+            _missed('2.2', call_type='Входящий (не дошёл до очереди)', result='Сброс до очереди',
+                    queue='', line_number='7470943333', dial_seconds=9, ivr_seconds=9),
+            _missed('2.3', call_type='Входящий (не дошёл до очереди)', result='Сброс до очереди',
+                    queue='', line_number='7078931501', dial_seconds=5, ivr_seconds=5),
+            _missed('2.4', ext='6764', result='Не ответил', wait_seconds=40),
+        ]
+
+    def line_queue_rows(self, cursor, since_day):
+        return super().line_queue_rows(cursor, since_day) + [
+            ('7082364527', '3041', 138), ('7470943333', '3001', 230), ('7470943333', '', 147),
+            ('7001551199', '3038', 9), ('7078931501', '', 90)]
+
+    def station_line_names(self, cursor):
+        return {'7001551199': 'саламтакси', '7078931501': 'саламтакси',
+                '7470943333': 'OP OS', '7475777778': 'Ya zakaz-252'}
+
+
+@unittest.skipIf(Flask is None, 'flask не установлен')
+class NoOperatorRouteTests(PeriodRouteTests):
+    """Наследует ручки и проверки парков: правила старых строк не должны поменяться."""
+
+    def setUp(self):
+        super().setUp()
+        self.queries = _QueriesWithMissed()
+        patcher = mock.patch.object(cdr_routes, 'queries', self.queries)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    # Старые проверки наследника считают ровно три касания — здесь их больше.
+    test_each_row_gets_its_park = None
+    test_filter_offers_only_parks_present_in_the_period = None
+    test_park_filter_reaches_sql_as_prepared_lists = None
+    test_known_lines_are_cached_between_requests = None
+    test_file_carries_the_park_of_every_row_and_names_the_filter = None
+
+    def test_screen_says_why_there_is_no_operator(self):
+        reasons = {t['linkedid']: t['no_operator_reason'] for t in self.period()['touches']}
+        self.assertEqual(reasons['2.1'], 'Некого было звать — свободных операторов не было, ждал 58 с')
+        self.assertEqual(reasons['2.2'], 'Положил трубку на приветствии, 9 с')
+        self.assertEqual(reasons['2.3'], 'Линия не доводит до очереди — проверить маршрут на станции')
+        # С оператором и у исходящего причины нет.
+        self.assertEqual(reasons['2.4'], '')
+        self.assertEqual(reasons['1.1'], '')
+
+    def test_line_without_its_own_queue_gets_the_route_neighbour_park(self):
+        parks = {t['linkedid']: t['line_park'] for t in self.period()['touches']}
+        self.assertEqual(parks['2.3'], 'Салам Такси')
+        self.assertEqual(parks['2.2'], 'iTaxi')
+        self.assertIn('Салам Такси', self.period()['filter_values']['parks'])
+
+    def test_park_filter_takes_the_borrowed_line_too(self):
+        self.period(park='Салам Такси')
+        queues, numbers, known = self.queries.filters_seen[-1]['park_filter']
+        self.assertEqual(queues, ['3038'])
+        self.assertEqual(numbers, ['7001551199', '7078931501'])
+        self.assertIn('7078931501', known)
+
+    def test_file_has_the_reason_next_to_the_name_and_a_park_on_every_missed_row(self):
+        from io import BytesIO
+        from openpyxl import load_workbook
+        response = self.client.get('/api/cdr/export', query_string={
+            'date_from': '2026-09-23', 'date_to': '2026-09-23'})
+        self.assertEqual(response.status_code, 200)
+        book = load_workbook(BytesIO(response.data))
+        sheet = book['Касания']
+        head = [cell.value for cell in sheet[1]]
+        self.assertEqual(head[head.index('Вн. номер') + 1], 'Почему без оператора')
+        rows = {r['linkedid']: r for r in (dict(zip(head, [c.value for c in line]))
+                                           for line in sheet.iter_rows(min_row=2))}
+        self.assertEqual(rows['2.1']['Почему без оператора'],
+                         'Некого было звать — свободных операторов не было, ждал 58 с')
+        self.assertEqual(rows['2.3']['Почему без оператора'],
+                         'Линия не доводит до очереди — проверить маршрут на станции')
+        self.assertIsNone(rows['2.4']['Почему без оператора'])
+        for linkedid in ('2.1', '2.2', '2.3'):
+            self.assertTrue(rows[linkedid]['Таксопарк'], linkedid)
+            self.assertTrue(rows[linkedid]['Номер парка'], linkedid)
+        context = ' '.join(str(cell.value) for line in book['Контекст'].iter_rows()
+                           for cell in line if cell.value)
+        self.assertIn('«Почему без оператора»', context)
+
+    def test_route_names_failure_leaves_the_section_working(self):
+        """Имена маршрутов — подсказка парку: без них раздел работает, как до правки."""
+        def broken(cursor):
+            raise RuntimeError('column "lines" does not exist')
+        self.queries.station_line_names = broken
+        with self.assertLogs(cdr_routes.log, level='ERROR'):
+            touches_by_id = {t['linkedid']: t for t in self.period()['touches']}
+        self.assertEqual(touches_by_id['2.3']['line_park'], '')
+        self.assertEqual(touches_by_id['2.3']['no_operator_reason'],
+                         'Линия не доводит до очереди — проверить маршрут на станции')
+        self.assertEqual(touches_by_id['2.2']['line_park'], 'iTaxi')
+
+    def test_line_maps_are_read_once_per_cache_window(self):
+        calls = []
+        original = self.queries.station_line_names
+
+        def counted(cursor):
+            calls.append(cursor)
+            return original(cursor)
+        self.queries.station_line_names = counted
+        self.period()
+        self.period()
+        self.client.get('/api/cdr/export', query_string={'date_from': '2026-09-23',
+                                                         'date_to': '2026-09-23'})
+        self.assertEqual(len(calls), 1)
 
 
 if __name__ == '__main__':

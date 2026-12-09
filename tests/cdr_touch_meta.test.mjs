@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     REPORTS, RESULT_CLIENT_HUNG_UP, RESULT_DROPPED, RESULT_TALK, amoAnsweredNote, amoMark,
-    missedFilterShown, missedHint,
+    missedFilterShown, missedHint, operatorNote,
     exportFileName, hms, hours, inboundReportFileName, percent, fullDay, prettyPhone, reportParams,
     reportState, resultTone, ringSeconds, shortDay, shortTime, silence,
 } from '../src/components/cdr/touchMeta.js';
@@ -259,4 +259,24 @@ test('фильтр «Только переданные в CRM» — только
     assert.equal(missedFilterShown(null, {}, { amoOnly: true }), true);
     assert.equal(missedFilterShown({ missed_amo: { enabled: false } }, {}, {}), false);
     assert.equal(missedFilterShown(undefined, undefined, undefined), false);
+});
+
+/* Подпись под оператором (владелец 09.12.2026, «пропущенные без получателя»): причина с сервера
+   (cdr/no_operator.py) со строчной буквы, как остальные подписи ячейки; без причины — как было. */
+test('operatorNote: причина «без оператора» — со строчной, вместо «номер не определён»', () => {
+    assert.equal(operatorNote({ call_type: 'Входящий (не приняли)', ext: '',
+        no_operator_reason: 'Некого было звать — свободных операторов не было, ждал 58 с' }),
+    'некого было звать — свободных операторов не было, ждал 58 с');
+    assert.equal(operatorNote({ call_type: 'Входящий (не дошёл до очереди)', ext: '',
+        no_operator_reason: 'Положил трубку на приветствии, 9 с' }), 'положил трубку на приветствии, 9 с');
+    assert.equal(operatorNote({ no_operator_reason: '  Очередь никому не звонила ' }), 'очередь никому не звонила');
+});
+
+test('operatorNote: без причины — внутренний номер, «оператору не поступал» или «номер не определён»', () => {
+    assert.equal(operatorNote({ call_type: 'Входящий', ext: '6101' }), 'вн. 6101');
+    assert.equal(operatorNote({ call_type: 'Входящий (не дошёл до очереди)', ext: '' }), 'оператору не поступал');
+    // Старый сервер причины не присылает — подпись та же, что до правки.
+    assert.equal(operatorNote({ call_type: 'Исходящий', ext: '' }), 'номер не определён');
+    assert.equal(operatorNote({ call_type: 'Входящий (не приняли)', ext: '6764', no_operator_reason: '' }), 'вн. 6764');
+    assert.equal(operatorNote(null), 'номер не определён');
 });

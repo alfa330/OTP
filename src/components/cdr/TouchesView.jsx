@@ -12,8 +12,8 @@ import {
 import CustomSelect from '../ui/CustomSelect';
 import { IosDateRangePicker, isoDate, rangeLabel } from '../ui/DateRangePicker';
 import {
-    amoAnsweredNote, amoMark, hms, hours, lineCaption, missedFilterShown, missedHint, percent,
-    prettyPhone, reportParams,
+    amoAnsweredNote, amoMark, hms, hours, lineCaption, missedFilterShown, missedHint, operatorNote,
+    percent, prettyPhone, reportParams,
     REPORTS, reportState, resultTone, ringSeconds, seconds, shortDay, shortTime, silence,
     splitCallType, TYPE_IN_BEFORE_QUEUE,
 } from './touchMeta';
@@ -730,9 +730,11 @@ function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
                                 </Td>
                                 <Td>
                                     <div className="truncate max-w-[200px]" title={touch.operator || undefined}>{touch.operator || '—'}</div>
-                                    <div className="text-[11.5px] text-slate-400">
-                                        {touch.call_type === TYPE_IN_BEFORE_QUEUE ? 'оператору не поступал'
-                                            : touch.ext ? `вн. ${touch.ext}` : 'номер не определён'}
+                                    {/* Причина «без оператора» — фразой в две строки, а не обрезкой:
+                                        «некого было звать — …, ждал 58 с» иначе теряла бы цифру. */}
+                                    <div className="max-w-[230px] text-[11.5px] leading-snug text-slate-400"
+                                         title={touch.no_operator_reason || undefined}>
+                                        {operatorNote(touch)}
                                         {touch.direction ? ` · ${touch.direction}` : ''}
                                     </div>
                                 </Td>
@@ -829,6 +831,9 @@ function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
                         <div className="mt-1 text-[12.5px] text-slate-500">
                             {touch.operator || '—'}{touch.ext ? ` · вн. ${touch.ext}` : ''}
                         </div>
+                        {touch.no_operator_reason ? (
+                            <div className="mt-0.5 text-[12px] text-slate-400">{operatorNote(touch)}</div>
+                        ) : null}
                         {touch.line_number || touch.line_park ? (
                             <div className="mt-0.5 text-[12px] tabular-nums text-slate-400">
                                 {[touch.line_park, touch.line_number ? prettyPhone(touch.line_number) : '']
