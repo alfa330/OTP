@@ -97,10 +97,13 @@ CITY_KEYS = ('city', 'город')
 SERVICE_KEYS = frozenset({
     'tranid', 'formid', 'formname', 'cookies', 'test', 'referer', 'payment', 'paymentid', 'paymentsystem',
     'x_api_key', 'api_key', 'apikey', 'key', 'token', 'secret', 'authorization',
+    'form_spec_comments',   # ловушка Тильды для ботов (скрытое поле form-spec-comments)
 })
 SECRET_HINTS = ('api_key', 'apikey', 'token', 'secret', 'password', 'authorization')
 
-_KEY_SPACES = re.compile(r'[\s\-]+')
+# Всё, что не буква и не цифра, — подчёркивание; по краям не остаётся. У форм Tez Driver скрытое поле называется
+# «FORM TYPE:» — с двоеточием (09.12.2026, разметка comfort-ru), в разделе «Заявки» Тильда пишет его «FORM TYPE».
+_KEY_SPACES = re.compile(r'[\W_]+')
 _TARIFF = re.compile(r'^\s*заявка\s+на\s+тариф\s+(.+?)\s*$', re.I)
 # Ответ «кто вы» анкеты Tez Driver (рус. и каз.) — коротко для карточки.
 STATUS_WORDS = {
@@ -113,8 +116,9 @@ LANG_WORDS = {'rus': 'рус.', 'ru': 'рус.', 'kaz': 'каз.', 'kz': 'каз
 
 
 def norm_key(key):
-    """Имя поля → вид для сравнения: нижний регистр, пробелы и дефисы — подчёркивание («FORM TYPE» → form_type)."""
-    return _KEY_SPACES.sub('_', str(key or '').strip().lower())
+    """Имя поля → вид для сравнения: нижний регистр, всё между буквами и цифрами — одно подчёркивание, по краям — ничего
+    («FORM TYPE:» → form_type, «tildaspec-phone-part[]» → tildaspec_phone_part)."""
+    return _KEY_SPACES.sub('_', str(key or '').strip().lower()).strip('_')
 
 
 def _text(value):
@@ -163,8 +167,12 @@ def _secret_like(name):
 
 
 def card_info(fields):
-    """Ответы анкеты коротко — для карточки оператора: «тариф Комфорт, новый водитель, каз.». Чего нет — пропускаем."""
+    """Ответы анкеты коротко — для карточки оператора: «тариф Комфорт, новый водитель, каз.». Чего нет — пропускаем.
+    Форма «Пригласите друзей» (registraciya-voditeley-tez-taxi, atyrau): телефон — номер друга, которого зовут в
+    водители, скрытые REF_Name / REF_Phone — того, кто пригласил: в карточке «приглашение друга»."""
     parts = []
+    if fields.get('ref_phone') or fields.get('ref_name'):
+        parts.append('приглашение друга')
     form_type = fields.get('form_type') or fields.get('formtype') or ''
     if form_type:
         match = _TARIFF.match(form_type)

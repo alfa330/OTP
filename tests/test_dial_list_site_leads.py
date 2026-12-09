@@ -31,11 +31,14 @@ from partner_keys import scopes as partner_scopes  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ALMATY = timezone(timedelta(hours=5))
 
-# Заявка анкеты «Комфорт» так, как её шлёт приёмщик Webhook формой (имена полей — как в форме Tez Driver).
+# Заявка анкеты «Комфорт» так, как её шлёт приёмщик Webhook формой. Имена полей — как в разметке формы comfort-ru
+# (09.12.2026): скрытое «FORM TYPE:» — с двоеточием, служебные tildaspec-* и ловушка для ботов form-spec-comments.
 TILDA_FORM = MultiDict([
-    ('Name', 'Дархан'), ('Phone', '+7 (777) 555-01-01'), ('FORM TYPE', 'Заявка на тариф Комфорт'),
-    ('LANG', 'KAZ'), ('status', 'Мен жаңа жүргізушімін'), ('tranid', '6903456:1234567890'),
-    ('formid', 'form799817288'), ('COOKIES', '_ga=GA1.2.1; TILDAUTM=utm_source%3Dig'),
+    ('tildaspec-elemid', '1725440456871'), ('FORM TYPE:', 'Заявка на тариф Комфорт'), ('LANG', 'KAZ'),
+    ('status', 'Мен жаңа жүргізушімін'), ('Name', 'Дархан'), ('tildaspec-phone-part[]-iso', 'KZ'),
+    ('tildaspec-phone-part[]', '(777) 555-01-01'), ('Phone', '+7 (777) 555-01-01'), ('form-spec-comments', ''),
+    ('tranid', '6903456:1234567890'), ('formid', 'form793934103'),
+    ('COOKIES', '_ga=GA1.2.1; TILDAUTM=utm_source%3Dig'),
 ])
 
 
@@ -43,14 +46,28 @@ class ParseTests(unittest.TestCase):
     def test_form_of_the_comfort_page(self):
         lead = SL.parse(TILDA_FORM, referer='https://tez-driver.kz/comfort-kk?fbclid=abc#form')
         self.assertEqual(lead['tranid'], '6903456:1234567890')
-        self.assertEqual(lead['form_id'], 'form799817288')
+        self.assertEqual(lead['form_id'], 'form793934103')
         self.assertEqual(lead['name'], 'Дархан')
         self.assertEqual(lead['phone_norm'], '77775550101')
         self.assertEqual(lead['page'], 'tez-driver.kz/comfort-kk')
         self.assertEqual(lead['info'], 'тариф Комфорт, новый водитель, каз.')
         self.assertFalse(lead['test'])
-        # Поля анкеты — без служебных полей Тильды (номер заявки, блок, cookies).
+        # Поля анкеты — без служебных полей Тильды (номер заявки, блок, cookies, tildaspec-*, ловушка для ботов).
         self.assertEqual(set(lead['fields']), {'name', 'phone', 'form_type', 'lang', 'status'})
+        self.assertEqual(SL.norm_key('FORM TYPE:'), 'form_type')
+        self.assertEqual(SL.norm_key('  tildaspec-phone-part[]-iso '), 'tildaspec_phone_part_iso')
+        # Ловушку заполнил бот — значение всё равно не хранится.
+        bot = SL.parse(MultiDict([('Phone', '+77775550101'), ('form-spec-comments', 'http://spam')]))
+        self.assertNotIn('form_spec_comments', bot['fields'])
+
+    def test_invite_a_friend_form(self):
+        # «Пригласите друзей»: телефон — номер друга, которого зовут в водители; REF_* — того, кто пригласил.
+        lead = SL.parse(MultiDict([('REF_Name', 'Асхат'), ('REF_Phone', '+7 (701) 555-05-05'), ('Phone', '+77475550606'),
+                                   ('LANG', 'RUS'), ('tranid', '1:9'), ('formid', 'form878941312')]),
+                        referer='https://tez-driver.kz/registraciya-voditeley-tez-taxi#form')
+        self.assertEqual((lead['phone_norm'], lead['name']), ('77475550606', ''))
+        self.assertEqual(lead['info'], 'приглашение друга, рус.')
+        self.assertEqual(lead['fields']['ref_name'], 'Асхат')
 
     def test_json_and_other_spellings(self):
         lead = SL.parse({'name': 'Ruslan', 'phone': '8 701 555 02 02', 'form_type': 'Заявка на тариф Комфорт',
