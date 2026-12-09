@@ -327,9 +327,20 @@ def test_oktell_gate_function_behaviour():
     assert gate(9, '2026-12-07') is False
 
 
+def _database_class_literal(name):
+    """Литерал атрибута класса Database — из исходника: импорт database.py подключается к базе, а в
+    CI её нет (так этот тест падал 09.12.2026 на GitHub, локально база была)."""
+    source = (ROOT / 'database.py').read_text(encoding='utf-8-sig')
+    cls = next(node for node in source_cache.parse(source).body
+               if isinstance(node, ast.ClassDef) and node.name == 'Database')
+    for node in cls.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise AssertionError('Database.%s не найден' % name)
+
+
 def test_not_in_network_is_off_shift_on_server_and_site():
-    from database import Database
-    assert 'не в сети' in Database._HOURLY_NOT_ON_SHIFT_STATUS_KEYS
+    assert 'не в сети' in _database_class_literal('_HOURLY_NOT_ON_SHIFT_STATUS_KEYS')
     block = re.search(r"PLANNER_IMPORTED_NOT_ON_SHIFT_STATUS_KEYS = new Set\(\[(.*?)\]\);", APP, re.S).group(1)
     assert "'не в сети'" in block
 
