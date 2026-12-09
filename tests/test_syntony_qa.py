@@ -227,7 +227,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual([[m['id'] for m in e] for e, _f, _s in planned], [['e', 'f']])
         self.assertEqual(closed_until, at('2026-11-22 10:02'))
         self.assertEqual(stats, {'dialogs': 1, 'ai_only': 1, 'unanswered': 0, 'outbound_only': 0,
-                                 'unattributed': 1, 'before_start': 1})
+                                 'unattributed': 1, 'other_staff': 0, 'before_start': 1})
 
     def test_episode_started_before_midnight_of_twentieth_is_not_taken(self):
         messages = [row('a', '2026-11-19 23:30'),
@@ -255,6 +255,93 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(snapshot['messages_count'], 2)
         self.assertEqual(snapshot['request_payload']['operator_share'], 1.0)
         self.assertEqual(snapshot['request_payload']['human_outbound_count'], 1)
+
+
+OP_CHANNEL = '1536ea58-756f-453b-9240-cc5a1e28d1d0'      # «Ноль такси» ОП, verifiers.VERIFIER_CHANNEL_IDS
+# Операторы ОП: верификатор (11) и «Основа» (12). Сопоставляются все, снимок — только верификатору.
+OP_PEOPLE = {'Сапарова Дана': {'id': 11, 'name': 'Сапарова Дана Ерболқызы'},
+             'Нурланов Тимур': {'id': 12, 'name': 'Нурланов Тимур Асқарұлы'}}
+OP_VERIFIERS = {11}
+
+
+def op_resolve(author):
+    return OP_PEOPLE.get(author)
+
+
+def op_display(author):
+    person = op_resolve(author)
+    return person['name'] if person else author
+
+
+class OpScopeTests(unittest.TestCase):
+    """Чаты ОП (IC-362): свой день перехода, своя отметка и свой замок прогона, снимок —
+    только эпизоду верификатора."""
+
+    def test_op_rollback_switch(self):
+        with mock.patch.object(qa.szov, 'data_enabled', return_value=True):
+            self.assertTrue(qa.op_enabled({}))
+            self.assertFalse(qa.op_enabled({'OP_CHAT_QA_SOURCE': 'wazzup'}))
+            self.assertFalse(qa.op_enabled({'OP_CHAT_QA_SOURCE': ' Wazzup '}))
+            # Откат СЗоВ чаты ОП не трогает, и наоборот.
+            self.assertTrue(qa.op_enabled({'SYNTONY_QA_SOURCE': 'chat2desk'}))
+            self.assertTrue(qa.enabled({'OP_CHAT_QA_SOURCE': 'wazzup'}))
+        with mock.patch.object(qa.szov, 'data_enabled', return_value=False):
+            self.assertFalse(qa.op_enabled({}))
+
+    def test_op_start_day_is_the_verifier_wallboard_transition(self):
+        self.assertEqual(qa.op_start_day({}), date(2026, 11, 17))
+        self.assertEqual(qa.op_start_day({'OP_CHAT_SYNTONY_FROM': '2026-11-20'}), date(2026, 11, 20))
+        self.assertEqual(qa.OP.first_moment({}),
+                         datetime(2026, 11, 16, 19, 0, tzinfo=UTC))
+        self.assertEqual(qa.SZOV.first_moment({}), qa.start_moment({}))
+
+    def test_scopes_do_not_share_marks_or_locks(self):
+        self.assertEqual(qa.SZOV.mark, qa.MARK_RUN)          # отметка СЗоВ прежняя
+        self.assertNotEqual(qa.OP.mark, qa.SZOV.mark)
+        self.assertNotEqual(qa.OP.lock, qa.SZOV.lock)
+        self.assertEqual(qa.SZOV.lock, 'syntony_qa.freeze')   # прежний ключ замка
+
+    def test_op_context_reads_verifier_numbers(self):
+        ctx = qa.OpContext(resolve=op_resolve, keep=lambda user_id: user_id in OP_VERIFIERS)
+        self.assertIn(OP_CHANNEL, ctx.channels)
+        self.assertNotIn(SZOV_CHANNEL, ctx.channels)
+        self.assertEqual(ctx.display_name('Сапарова Дана'), 'Сапарова Дана Ерболқызы')
+        self.assertEqual(ctx.display_name('Новенькая'), 'Новенькая')
+        self.assertTrue(ctx.keep(11) and not ctx.keep(12))
+
+    def test_only_verifier_episodes_are_kept(self):
+        first = qa.OP.first_moment({})
+        keep = OP_VERIFIERS.__contains__
+        messages = [
+            # 17.11 — ответила «Основа»: сопоставлен, но эпизод не верификатора.
+            row('a', '2026-11-17 10:00', channel=OP_CHANNEL),
+            row('b', '2026-11-17 10:02', 'human', author='Нурланов Тимур', channel=OP_CHANNEL),
+            # 18.11 — верификатор, в эпизоде ещё ответ «Основы»: доля честная — 2 из 3.
+            row('c', '2026-11-18 10:00', channel=OP_CHANNEL),
+            row('d', '2026-11-18 10:01', 'human', author='Сапарова Дана', channel=OP_CHANNEL),
+            row('e', '2026-11-18 10:02', 'human', author='Нурланов Тимур', channel=OP_CHANNEL),
+            row('f', '2026-11-18 10:03', 'human', author='Сапарова Дана', channel=OP_CHANNEL),
+        ]
+        planned, _until, stats = qa.plan_conversation(
+            messages, at('2026-11-19 12:00'), first, op_resolve, op_display, keep=keep)
+        self.assertEqual([[m['id'] for m in e] for e, _f, _s in planned], [['c', 'd', 'e', 'f']])
+        self.assertEqual(stats['other_staff'], 1)
+        self.assertEqual(stats['dialogs'], 1)
+        summary = planned[0][2]
+        self.assertEqual(summary['operator_id'], 11)
+        self.assertEqual(summary['operator_share'], 0.667)
+        self.assertEqual([a['name'] for a in summary['authors']],
+                         ['Сапарова Дана Ерболқызы', 'Нурланов Тимур Асқарұлы'])
+
+    def test_without_keep_everyone_attributed_is_kept(self):
+        """У СЗоВ фильтра нет — прежнее поведение."""
+        first = qa.OP.first_moment({})
+        messages = [row('a', '2026-11-17 10:00', channel=OP_CHANNEL),
+                    row('b', '2026-11-17 10:02', 'human', author='Нурланов Тимур', channel=OP_CHANNEL)]
+        planned, _until, stats = qa.plan_conversation(
+            messages, at('2026-11-18 12:00'), first, op_resolve, op_display)
+        self.assertEqual(len(planned), 1)
+        self.assertEqual(stats['other_staff'], 0)
 
 
 class MediaLinkTests(unittest.TestCase):

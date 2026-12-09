@@ -115,6 +115,11 @@ _INTRO = {config.SUBJECT_CALL: _INTRO_CALL,
 _INTRO_OUTSIDE_OP = {config.SUBJECT_CALL: _INTRO_CALL_ANY,
                      config.SUBJECT_IMPORTED_CALL: _INTRO_CALL_ANY}
 
+# Переписка ОП из снимка (эпизоды Syntony с 17.11.2026, IC-362) — тем же вступлением, что эпизод
+# Wazzup: это та же работа верификатора, по той же шкале, что оценивалась с июля. Снимок делят ОП
+# и СЗоВ, и у СЗоВ (и у ChatApp Тез КЦ) вступление прежнее, «контакт-центра», — байт-в-байт.
+_INTRO_CHAT_OF_OP = _INTRO_WZ_EPISODE
+
 # Отделы, которые работают с водителями, а не с пассажирами: владелец назвал СЗоВ
 # и ОП (02.10.2026), Тез КЦ — нет. Блок дописывается к вступлению любого субъекта
 # этих отделов — и звонка, и переписки.
@@ -149,6 +154,8 @@ def intro_for(subject_kind: str, department=None) -> str:
     code = config.normalise_department_code(department)
     if code and code != config.OP_DEPARTMENT_CODE and subject_kind in _INTRO_OUTSIDE_OP:
         intro = _INTRO_OUTSIDE_OP[subject_kind]
+    elif code == config.OP_DEPARTMENT_CODE and subject_kind in config.CHAT_SUBJECT_KINDS:
+        intro = _INTRO_CHAT_OF_OP
     else:
         intro = _INTRO.get(subject_kind, _INTRO_CALL)
     if (code or _CHAT_DEPARTMENT.get(subject_kind) or config.OP_DEPARTMENT_CODE) in _DRIVER_DEPARTMENTS:

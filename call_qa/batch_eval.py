@@ -238,7 +238,8 @@ def select_episodes(month: str, fallback_month: str | None, min_calls: int,
 
     items = q(month)
     if subject_kind == config.SUBJECT_C2D_SNAPSHOT:
-        gate = "без заявок, переданных другому оператору"
+        gate = (f"без заявок, переданных другому оператору; у эпизодов Syntony — порог доли "
+                f"ответов оператора {round(config.SYN_MIN_OPERATOR_SHARE * 100)}%")
     else:
         # Порог у ChatApp свой (CA_*) — ровно затем, чтобы ТЭЗ можно было
         # подкрутить, не задев Верификаторов. Печатать всегда WZ_* значит врать

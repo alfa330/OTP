@@ -3,15 +3,16 @@ import axios from 'axios';
 import { MessageSquare, Loader2, AlertCircle, Sparkles, Search } from 'lucide-react';
 import { iosCard, iosBtnPrimary, iosBtnSecondary, IosHint } from '../ui/ios';
 import EvaluationsList from './EvaluationsList';
-import { chatSubjectOf, SOURCE_LABEL } from './subjects';
+import { chatSourceLabel, chatSubjectOf, SUBJECT_FAMILY_CHATS } from './subjects';
 import { filtersToParams } from './filters';
 
 /* Вкладка «Чаты» раздела ИИ-оценки: пригодность переписки, подбор новой и уже
  * оценённое по дням (тот же формат, что у «Очереди ревью» и «Звонков»).
  *
- * Источник зависит от отдела: ОП — эпизоды Wazzup (Верификаторы), СЗоВ — снимки
- * чатов (до 20.11.2026 заявки Chat2Desk, с 20.11 эпизоды Syntony, SZOV-9), Тез КЦ —
- * эпизоды ChatApp. Единица у всех — чат.
+ * Источник новой переписки зависит от отдела: СЗоВ — снимки чатов (до 20.11.2026 заявки
+ * Chat2Desk, с 20.11 эпизоды Syntony, SZOV-9), ОП — с 17.11.2026 тоже снимки эпизодов Syntony
+ * (Верификаторы, IC-362; до того — эпизоды Wazzup), Тез КЦ — эпизоды ChatApp. Оценённое по
+ * дням — всё семейство чатов отдела: у ОП там и прежние оценки Wazzup. Единица у всех — чат.
  *
  * Непроверенные карточки живут в общей «Очереди ревью» вместе со звонками:
  * очередь одна, дублировать её здесь незачем.
@@ -27,7 +28,7 @@ import { filtersToParams } from './filters';
 
 const fmt = (n) => Number(n || 0).toLocaleString('ru-RU');
 
-function Eligibility({ overview }) {
+function Eligibility({ overview, department }) {
     if (!overview) return null;
     if (overview.available === false) {
         return (
@@ -54,7 +55,7 @@ function Eligibility({ overview }) {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-1 text-[12.5px] text-slate-500">
             <span className="inline-flex items-center gap-1.5 font-medium text-slate-600">
                 <MessageSquare size={14} className="text-blue-500" aria-hidden="true" />
-                {SOURCE_LABEL[overview.subject] || 'Переписка'}{directions ? ` · ${directions}` : ''}
+                {chatSourceLabel(department, overview.subject)}{directions ? ` · ${directions}` : ''}
             </span>
             <span className="tabular-nums">Диалогов {fmt(overview.dialogs)}</span>
             <span className="tabular-nums">можно оценить <b className="font-semibold text-emerald-600">{fmt(overview.evaluable)}</b></span>
@@ -146,11 +147,11 @@ export default function ChatQueue({ apiBaseUrl, withAccessTokenHeader, showToast
 
     return (
         <EvaluationsList list={list} apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
-                         onOpen={onOpen} showToast={showToast} subject={subject}
+                         onOpen={onOpen} showToast={showToast} subject={SUBJECT_FAMILY_CHATS}
                          department={department} titleId="qa-chats-day-title"
                          filters={filters} onResetFilters={onResetFilters}
                          onOpenDigest={onOpenDigest}
-                         lead={<Eligibility overview={overview} />}
+                         lead={<Eligibility overview={overview} department={department} />}
                          actions={actions} />
     );
 }

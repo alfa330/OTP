@@ -110,7 +110,7 @@ class FakeCursor:
             self.rows = [(k,) for k in params[0] if k in db.imported]
         elif s.startswith("SELECT DISTINCT COALESCE(canonical_id, id) FROM directions"):
             self.rows = [(d,) for d in db.canonical]
-        elif "FROM wazzup_episodes t" in s:
+        elif "FROM wazzup_episodes t" in s or "FROM c2d_chat_snapshots t" in s:
             db.chat_sql.append((s, params))
             self.rows = [(i,) for i in db.chat_ids[:params[-1]]]
         elif s.startswith("SELECT count(*) FROM ai_qa_daily_samples"):
@@ -319,18 +319,24 @@ class ChatSamplingTests(_DbCase):
                                 "last_error": None})
         with mock.patch.object(subjects_mod, "chat_direction_family", return_value=[71]):
             added = ds._sample_chats(DAY, "op", 3)
+        # Вчерашний эпизод Wazzup в ячейке «направление + чаты» тоже считается: добор, а не N.
         self.assertEqual(added, {71: 2})
         sql, params = self.db.chat_sql[0]
-        # Тот же пул, что «Случайный чат»: гейт атрибуции, направление и день
-        # через _pick_filters_predicate, без уже выбранных и уже оценённых этой моделью.
-        self.assertIn("t.operator_share >= %s", sql)
+        # Чаты ОП с 17.11.2026 — снимки эпизодов Syntony (IC-362). Тот же пул, что «Случайный
+        # чат»: гейт атрибуции по доле ответов из снимка, направление и день через
+        # _pick_filters_predicate, без уже выбранных и уже оценённых этой моделью.
+        self.assertIn("FROM c2d_chat_snapshots t", sql)
+        self.assertNotIn("wazzup_episodes", sql)
+        self.assertIn("t.request_payload->>'operator_share'", sql)
         self.assertIn("COALESCE(d.canonical_id, d.id) = %s", sql)
-        self.assertIn("(t.ended_at AT TIME ZONE 'Asia/Almaty')::date >= %s", sql)
+        self.assertIn("t.day >= %s", sql)
         self.assertIn("NOT EXISTS (SELECT 1 FROM ai_qa_daily_samples s", sql)
         self.assertIn("rc.model = %s", sql)
         self.assertEqual(params[-1], 2)             # добор, а не N
         self.assertIn(config.CLAUDE_MODEL, params)
+        self.assertIn("c2d_snapshot", params)
         self.assertEqual(params.count(DAY), 2)
+        self.assertEqual([x["subject_kind"] for x in self.db.samples[1:]], ["c2d_snapshot"] * 2)
 
     def test_department_without_chat_source_samples_nothing(self):
         self.use(FakeDB())

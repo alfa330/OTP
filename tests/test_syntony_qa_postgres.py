@@ -54,8 +54,9 @@ def _journal_tables(db):
         """)
         cur.execute("CREATE UNIQUE INDEX idx_syn_snapshots_episode ON c2d_chat_snapshots "
                     "(wz_channel_id, wz_chat_id, episode_start) WHERE source = 'syntony'")
+        # ai_subject_kind — строка «Оценки ИИ» в журнале (SZOV-7): «оценённым» чат она не делает.
         cur.execute("CREATE TABLE calls (id SERIAL PRIMARY KEY, c2d_snapshot_id INTEGER, "
-                    "evaluator_id INTEGER)")
+                    "evaluator_id INTEGER, ai_subject_kind TEXT)")
 
 
 def _conversation(db, cid, channel, messages, now):
@@ -163,6 +164,99 @@ def test_late_message_inside_frozen_episode_is_ignored(db):
     again = qa.freeze(db, _ctx(), now=NOW + timedelta(hours=1), environ={})
     assert again['written'] == 0
     assert _snapshots(db)[0][3] == 6
+
+
+# ── Чаты ОП (IC-362) ─────────────────────────────────────────────────────────────────────────
+VERIFIER_CHANNEL = '1536ea58-756f-453b-9240-cc5a1e28d1d0'     # из verifiers.VERIFIER_CHANNEL_IDS
+OP_PEOPLE = {'Сапарова Дана': {'id': 11, 'name': 'Сапарова Дана Ерболқызы'},
+             'Нурланов Тимур': {'id': 12, 'name': 'Нурланов Тимур Асқарұлы'}}
+OP_NOW = utc('2026-11-23T12:00:00Z')        # 17:00 по Алматы
+
+
+def _op_ctx():
+    return qa.OpContext(resolve=OP_PEOPLE.get, keep=lambda user_id: user_id == 11)
+
+
+def _seed_op(db):
+    _journal_tables(db)
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users VALUES (11, 'Сапарова Дана Ерболқызы', 367, 'working'), "
+                    "(12, 'Нурланов Тимур Асқарұлы', 367, 'working')")
+    # Чат СЗоВ на своём номере — прогон ОП его не трогает, прогон СЗоВ — не трогает чаты ОП.
+    _conversation(db, 's1', SZOV_CHANNEL, [
+        ('s1a', '2026-11-21T05:00:00Z', 'driver', None, None),
+        ('s1b', '2026-11-21T05:02:00Z', 'human', 'Бекова Динара', None),
+    ], OP_NOW)
+    _conversation(db, 'o1', VERIFIER_CHANNEL, [
+        # 16.11 (до перехода ОП, 17.11) — не берётся.
+        ('p1', '2026-11-16T05:00:00Z', 'driver', None, None),
+        ('p2', '2026-11-16T05:01:00Z', 'human', 'Сапарова Дана', None),
+        # 18.11 — верификатор, ИИ и «Основа»: снимок верификатору, доля 2 из 3.
+        ('q1', '2026-11-18T05:00:00Z', 'driver', None, None),
+        ('q2', '2026-11-18T05:01:00Z', 'ai', None, None),
+        ('q3', '2026-11-18T05:03:00Z', 'human', 'Сапарова Дана', None),
+        ('q4', '2026-11-18T05:04:00Z', 'human', 'Нурланов Тимур', None),
+        ('q5', '2026-11-18T05:05:00Z', 'human', 'Сапарова Дана', None),
+    ], OP_NOW)
+    # Отвечала только «Основа» — снимка нет (other_staff).
+    _conversation(db, 'o2', VERIFIER_CHANNEL, [
+        ('r1', '2026-11-18T07:00:00Z', 'driver', None, None),
+        ('r2', '2026-11-18T07:02:00Z', 'human', 'Нурланов Тимур', None),
+    ], OP_NOW)
+
+
+def test_op_freeze_keeps_verifier_episodes_on_verifier_numbers(db):
+    _seed_op(db)
+    totals = qa.freeze(db, _op_ctx(), now=OP_NOW, environ={}, scope=qa.OP)
+    assert totals['written'] == 1
+    assert totals['dialogs'] == 1 and totals['other_staff'] == 1 and totals['before_start'] == 1
+    assert totals['conversations'] == 2          # только номера верификаторов
+    with db._get_cursor() as cur:
+        cur.execute("""SELECT wz_channel_id, wz_chat_id, day, operator_id, c2d_operator_name,
+                              messages, request_payload
+                         FROM c2d_chat_snapshots WHERE source = 'syntony'""")
+        rows = cur.fetchall()
+        cur.execute("SELECT name FROM syntony_chat_sync_marks WHERE name LIKE 'qa_freeze%%'")
+        run_marks = {row[0] for row in cur.fetchall()}
+        cur.execute("SELECT conversation_id FROM syntony_qa_marks ORDER BY 1")
+        marked = [row[0] for row in cur.fetchall()]
+    assert len(rows) == 1
+    channel, chat_id, day, operator_id, operator_name, messages, payload = rows[0]
+    assert (channel, chat_id, day, operator_id) == (VERIFIER_CHANNEL, 'o1', date(2026, 11, 18), 11)
+    assert operator_name == 'Сапарова Дана Ерболқызы'
+    assert payload['operator_share'] == 0.667 and payload['ai_messages'] == 1
+    # Ответ «Основы» подписан её ФИО из iCORE — «ИИ-оценка» покажет его «другим сотрудником».
+    assert [m.get('author') for m in messages if m['type'] == 'to_client'] == [
+        'Сапарова Дана Ерболқызы', 'Нурланов Тимур Асқарұлы', 'Сапарова Дана Ерболқызы']
+    # Своя отметка прогона: прогон СЗоВ её не видит и наоборот.
+    assert run_marks == {qa.OP.mark}
+    assert marked == ['o1', 'o2']
+
+
+def test_szov_and_op_runs_do_not_touch_each_other(db):
+    _seed_op(db)
+    szov_totals = qa.freeze(db, _ctx(), now=OP_NOW, environ={})
+    op_totals = qa.freeze(db, _op_ctx(), now=OP_NOW, environ={}, scope=qa.OP)
+    assert szov_totals['conversations'] == 1 and op_totals['conversations'] == 2
+    assert szov_totals['written'] == 1 and op_totals['written'] == 1
+    with db._get_cursor() as cur:
+        cur.execute("""SELECT wz_channel_id, operator_id FROM c2d_chat_snapshots
+                        WHERE source = 'syntony' ORDER BY episode_start""")
+        rows = cur.fetchall()
+        cur.execute("SELECT name FROM syntony_chat_sync_marks WHERE name LIKE 'qa_freeze%%' ORDER BY 1")
+        run_marks = [row[0] for row in cur.fetchall()]
+    assert rows == [(VERIFIER_CHANNEL, 11), (SZOV_CHANNEL, 2)]
+    assert run_marks == sorted([qa.SZOV.mark, qa.OP.mark])
+    again = qa.freeze(db, _op_ctx(), now=OP_NOW + timedelta(minutes=30), environ={}, scope=qa.OP)
+    assert again['written'] == 0
+
+
+def test_op_freeze_reads_conversations_in_batches(db, monkeypatch):
+    """Первый прогон ОП разбирает три недели — пачками диалогов, итог тот же."""
+    _seed_op(db)
+    monkeypatch.setattr(qa, '_LOAD_BATCH', 1)
+    totals = qa.freeze(db, _op_ctx(), now=OP_NOW, environ={}, scope=qa.OP)
+    assert totals['conversations'] == 2 and totals['written'] == 1 and totals['other_staff'] == 1
 
 
 def test_pick_filters_like_chat2desk(db):

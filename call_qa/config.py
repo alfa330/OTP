@@ -373,7 +373,7 @@ def zai_key():
 SUBJECT_CALL = "call"                    # calls — звонок, уже оценённый человеком
 SUBJECT_WZ_EPISODE = "wz_episode"        # wazzup_episodes — переписка Верификаторов ОП
 SUBJECT_IMPORTED_CALL = "imported_call"  # imported_calls — звонок из АТС БЕЗ оценки в журнале
-SUBJECT_C2D_SNAPSHOT = "c2d_snapshot"    # c2d_chat_snapshots (chat2desk / syntony) — переписка СЗоВ
+SUBJECT_C2D_SNAPSHOT = "c2d_snapshot"    # c2d_chat_snapshots (chat2desk / syntony) — переписка СЗоВ и ОП
 SUBJECT_CA_EPISODE = "ca_episode"        # chatapp_episodes — переписка Тез КЦ
 SUBJECT_KINDS = (SUBJECT_CALL, SUBJECT_WZ_EPISODE, SUBJECT_IMPORTED_CALL,
                  SUBJECT_C2D_SNAPSHOT, SUBJECT_CA_EPISODE)
@@ -390,19 +390,48 @@ CHAT_SUBJECT_KINDS = (SUBJECT_WZ_EPISODE, SUBJECT_C2D_SNAPSHOT, SUBJECT_CA_EPISO
 # их оценки существуют, а вкладка писала «Пока ни один звонок не оценён ИИ».
 SUBJECT_FAMILIES = {"calls": AUDIO_SUBJECT_KINDS, "chats": CHAT_SUBJECT_KINDS}
 
-# Источник переписки у отдела. У каждого отдела он ровно один: ОП — Wazzup
-# (Верификаторы), СЗоВ — Chat2Desk, Тез КЦ — ChatApp. Обратная карта нужна,
-# чтобы по субъекту понять отдел, не спрашивая направление.
+# Источник переписки у отдела — откуда берётся НОВАЯ переписка на оценку (выборка дня,
+# «Оценить случайный чат», пакетный прогон). У каждого отдела он ровно один: СЗоВ — снимки
+# (Chat2Desk, с 20.11.2026 — эпизоды Syntony), Тез КЦ — ChatApp, ОП — с 17.11.2026 тоже снимки
+# эпизодов Syntony (IC-362: номера Верификаторов переехали туда из Wazzup, и ИИ с 27.11 не
+# оценивал ни одного чата ОП). Откат ОП на Wazzup — OP_CHAT_QA_SOURCE=wazzup (тогда и
+# syntony_chats/qa.py снимков ОП не пишет).
+def op_chat_subject(source) -> str:
+    """Вид переписки ОП по значению OP_CHAT_QA_SOURCE: 'wazzup' — откат на эпизоды Wazzup."""
+    return (SUBJECT_WZ_EPISODE if str(source or "").strip().lower() == "wazzup"
+            else SUBJECT_C2D_SNAPSHOT)
+
+
+OP_CHAT_SUBJECT = op_chat_subject(env("OP_CHAT_QA_SOURCE", ""))
 CHAT_SUBJECT_BY_DEPARTMENT = {
-    OP_DEPARTMENT_CODE: SUBJECT_WZ_EPISODE,
+    OP_DEPARTMENT_CODE: OP_CHAT_SUBJECT,
     SZOV_DEPARTMENT_CODE: SUBJECT_C2D_SNAPSHOT,
     TEZ_DEPARTMENT_CODE: SUBJECT_CA_EPISODE,
 }
-DEPARTMENT_BY_CHAT_SUBJECT = {v: k for k, v in CHAT_SUBJECT_BY_DEPARTMENT.items()}
+# Все виды переписки отдела — новые и прежние: прежняя переписка ОП (эпизоды Wazzup до
+# ноября 2026) остаётся в оценках и ищется «Найти чат», хотя на оценку больше не подбирается.
+CHAT_SUBJECTS_OF_DEPARTMENT = {
+    OP_DEPARTMENT_CODE: tuple(dict.fromkeys((OP_CHAT_SUBJECT, SUBJECT_WZ_EPISODE))),
+    SZOV_DEPARTMENT_CODE: (SUBJECT_C2D_SNAPSHOT,),
+    TEZ_DEPARTMENT_CODE: (SUBJECT_CA_EPISODE,),
+}
+# Отдел по виду переписки — запасной ответ, когда отдел разговора не нашёлся (у оператора нет
+# направления): блок «водители, а не пассажиры» промпта. Снимок делят СЗоВ и ОП — у обоих блок
+# один и тот же, поэтому снимку назван СЗоВ; эпизод Wazzup бывает только у ОП, ChatApp — у Тез КЦ.
+DEPARTMENT_BY_CHAT_SUBJECT = {
+    SUBJECT_WZ_EPISODE: OP_DEPARTMENT_CODE,
+    SUBJECT_C2D_SNAPSHOT: SZOV_DEPARTMENT_CODE,
+    SUBJECT_CA_EPISODE: TEZ_DEPARTMENT_CODE,
+}
 
 
 def chat_subject_kind(department_code) -> str | None:
     return CHAT_SUBJECT_BY_DEPARTMENT.get(normalise_department_code(department_code))
+
+
+def chat_subject_kinds(department_code) -> tuple:
+    """Все виды переписки отдела: нынешний источник первым, прежние — за ним."""
+    return CHAT_SUBJECTS_OF_DEPARTMENT.get(normalise_department_code(department_code), ())
 
 
 # Направление, из которого берутся КРИТЕРИИ для переписки, когда оператор
@@ -463,12 +492,13 @@ C2D_MIN_OPERATOR_MESSAGES = int(env("C2D_MIN_OPERATOR_MESSAGES",
                                     str(WZ_MIN_OPERATOR_MESSAGES)))
 C2D_SOURCE_PROVIDER = "chat2desk-snapshot"
 
-# --- Переписка Syntony (СЗоВ, с 20.11.2026, SZOV-9) ---
-# Номера СЗоВ переехали из Chat2Desk в Syntony. Субъект тот же — снимок переписки СЗоВ
-# (c2d_chat_snapshots, source='syntony', их замораживает syntony_chats/qa.py): журнал и
-# ИИ-оценка делят один снимок, как у Chat2Desk. Но единица здесь — ЭПИЗОД с автором у каждого
-# ответа, поэтому гейт честной оценки — доля ответов оператора, как у Wazzup; порог объёма —
-# тот же, что у Chat2Desk (одна шкала отдела).
+# --- Переписка Syntony (СЗоВ с 20.11.2026, SZOV-9; ОП с 17.11.2026, IC-362) ---
+# Номера СЗоВ переехали из Chat2Desk в Syntony, номера Верификаторов ОП — из Wazzup. Субъект —
+# снимок переписки (c2d_chat_snapshots, source='syntony', их замораживает syntony_chats/qa.py):
+# журнал и ИИ-оценка делят один снимок, как у Chat2Desk. Отдел снимка — по направлению
+# сотрудника, как у всех субъектов (номера СЗоВ и ОП в Syntony не пересекаются). Единица здесь —
+# ЭПИЗОД с автором у каждого ответа, поэтому гейт честной оценки — доля ответов оператора, как у
+# Wazzup; порог объёма — тот же, что у Chat2Desk.
 SYN_SNAPSHOT_SOURCE = "syntony"
 C2D_SNAPSHOT_SOURCES = ("chat2desk", SYN_SNAPSHOT_SOURCE)
 # Тот же порог читает «Случайный чат» журнала (syntony_chats.qa.min_operator_share): чат, где

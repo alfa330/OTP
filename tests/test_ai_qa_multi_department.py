@@ -57,10 +57,61 @@ class SubjectRegistryTests(unittest.TestCase):
             with self.subTest(department=code):
                 subject = config.chat_subject_kind(code)
                 self.assertIn(subject, config.CHAT_SUBJECT_KINDS)
-        # Источники не совпадают: иначе одна переписка оценивалась бы дважды,
-        # под двумя отделами.
-        subjects = [config.chat_subject_kind(c) for c in config.DEPARTMENT_CODES]
-        self.assertEqual(len(subjects), len(set(subjects)))
+                # Нынешний источник — первым в списке видов отдела.
+                self.assertEqual(config.chat_subject_kinds(code)[0], subject)
+        # Источник может быть общим только у снимка: СЗоВ и ОП (с 17.11.2026, IC-362) —
+        # эпизоды Syntony в c2d_chat_snapshots. Одна переписка не оценивается под двумя
+        # отделами потому, что отдел снимка — направление сотрудника, а пул и поиск снимков
+        # берут только направления СВОЕГО отдела (см. test_shared_snapshot_is_scoped_by_directions).
+        by_kind = {}
+        for code in config.DEPARTMENT_CODES:
+            by_kind.setdefault(config.chat_subject_kind(code), []).append(code)
+        shared = {kind for kind, codes in by_kind.items() if len(codes) > 1}
+        self.assertLessEqual(shared, {config.SUBJECT_C2D_SNAPSHOT})
+
+    def test_sales_chats_are_syntony_snapshots_and_wazzup_stays_searchable(self):
+        """IC-362: номера Верификаторов переехали из Wazzup в Syntony, и с 27.11.2026 ИИ не
+        оценивал ни одного чата ОП. Новая переписка ОП — снимки; прежние эпизоды Wazzup
+        остаются видны и ищутся."""
+        config = self.config
+        self.assertEqual(config.chat_subject_kind("op"), config.SUBJECT_C2D_SNAPSHOT)
+        self.assertEqual(config.chat_subject_kinds("op"),
+                         (config.SUBJECT_C2D_SNAPSHOT, config.SUBJECT_WZ_EPISODE))
+        self.assertEqual(config.chat_subject_kinds("szov"), (config.SUBJECT_C2D_SNAPSHOT,))
+        self.assertEqual(config.chat_subject_kinds("tez"), (config.SUBJECT_CA_EPISODE,))
+        self.assertEqual(config.chat_subject_kinds("nope"), ())
+        # Обратная карта — явная (не «последний выигрывает»): эпизод Wazzup — ОП.
+        self.assertEqual(config.DEPARTMENT_BY_CHAT_SUBJECT, {
+            config.SUBJECT_WZ_EPISODE: "op", config.SUBJECT_C2D_SNAPSHOT: "szov",
+            config.SUBJECT_CA_EPISODE: "tez"})
+
+    def test_sales_chats_roll_back_to_wazzup(self):
+        """OP_CHAT_QA_SOURCE=wazzup — прежний источник ОП; то же имя читает заморозка снимков
+        ОП (syntony_chats/qa.op_enabled), чтобы откат выключал её вместе с источником."""
+        from syntony_chats import qa as syntony_qa
+        config = self.config
+        self.assertEqual(syntony_qa.OP_ENV_SOURCE, "OP_CHAT_QA_SOURCE")
+        self.assertIn('env("OP_CHAT_QA_SOURCE"', (ROOT / "call_qa" / "config.py").read_text(
+            encoding="utf-8"))
+        self.assertEqual(config.op_chat_subject("wazzup"), config.SUBJECT_WZ_EPISODE)
+        self.assertEqual(config.op_chat_subject(" Wazzup "), config.SUBJECT_WZ_EPISODE)
+        for value in ("", None, "syntony", "chat2desk"):
+            with self.subTest(value=value):
+                self.assertEqual(config.op_chat_subject(value), config.SUBJECT_C2D_SNAPSHOT)
+
+    def test_shared_snapshot_is_scoped_by_directions(self):
+        """Снимок делят СЗоВ и ОП: каждый отбор снимков сужен направлениями отдела, иначе
+        выборка и «Случайный чат» ОП брали бы чаты СЗоВ и наоборот."""
+        import inspect
+        from call_qa import api, batch_eval
+        pool_sql, params = api._c2d_candidates([71])
+        self.assertIn("u.direction_id = ANY(%s)", pool_sql)
+        self.assertEqual(params[0], [71])
+        for source in (inspect.getsource(api._find_c2d_snapshots),
+                       inspect.getsource(batch_eval._select_c2d_snapshots)):
+            self.assertIn("u.direction_id = ANY(%s)", source)
+        counts = inspect.getsource(api._c2d_eligibility_counts)
+        self.assertIn("u.direction_id = ANY(%s)", counts)
 
     def test_every_subject_kind_has_a_loader(self):
         from call_qa import subjects
