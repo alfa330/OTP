@@ -607,13 +607,16 @@ class TasksMixin:
             raise ValueError("PROJECT_NOT_FOUND")
         return int(row[0]), row[1]
 
-    def _move_tasks_to_board_tx(self, cursor, board_code, people_ids, last_task_id, keep_codes=()):
+    def _move_tasks_to_board_tx(self, cursor, board_code, people_ids, last_task_id, keep_codes=(),
+                                only_task_ids=None):
         """Задачи людей — на доску board_code, с новыми номерами по дате создания.
 
         Разовый перенос (task_projects.DEV_BOARD_MOVE_*, владелец 01.12.2026): задачи
         с номером не больше last_task_id, где в составе исполнителей есть кто-то из
         people_ids, — любого статуса, без доски и с чужих досок, кроме досок keep_codes
-        и самой board_code. Номера выдаются подряд от next_number доски одним
+        и самой board_code. only_task_ids — только из этих номеров (второй перенос,
+        task_projects.DEV_BOARD_LATE_MOVE_*, 09.12.2026); None — без такого предела.
+        Номера выдаются подряд от next_number доски одним
         UPDATE … RETURNING, как в _take_task_project_number_tx: строка доски под замком,
         и задача, поставленная на неё в ту же секунду, номер не разделит. Дальше — как
         перенос в edit_task: прежний ключ задачи с другой доски уходит в task_key_aliases
@@ -630,18 +633,21 @@ class TasksMixin:
         if not board:
             return []
         board_id, board_code = int(board[0]), board[1]
+        listed_ids = None if only_task_ids is None else [int(task_id) for task_id in only_task_ids]
         cursor.execute("""
             SELECT t.id, t.project_id, t.project_number, p.code
               FROM tasks t
               LEFT JOIN task_projects p ON p.id = t.project_id
              WHERE t.id <= %s
+               AND (%s::int[] IS NULL OR t.id = ANY(%s::int[]))
                AND EXISTS (SELECT 1 FROM task_assignees ta
                             WHERE ta.task_id = t.id AND ta.user_id = ANY(%s::int[]))
                AND t.project_id IS DISTINCT FROM %s
                AND (p.code IS NULL OR NOT (p.code = ANY(%s::text[])))
              ORDER BY t.created_at, t.id
                FOR UPDATE OF t
-        """, (int(last_task_id), [int(person_id) for person_id in people_ids], board_id,
+        """, (int(last_task_id), listed_ids, listed_ids,
+              [int(person_id) for person_id in people_ids], board_id,
               [str(code) for code in keep_codes]))
         rows = cursor.fetchall()
         if not rows:

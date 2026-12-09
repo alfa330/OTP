@@ -4058,6 +4058,37 @@ class SchemaMixin:
                 cursor.execute("ROLLBACK TO SAVEPOINT sp_tasks_dev_board_move")
                 logging.error("tasks dev board move skipped: %s", exc, exc_info=True)
 
+            # Второй разовый перенос на IC (владелец 09.12.2026, task_projects.DEV_BOARD_LATE_MOVE_*):
+            # четыре задачи разработчикам «Без проекта» от постановщика без доски. Тот же
+            # перенос, что выше, но только из перечисленных номеров; так же — один раз и под
+            # своим SAVEPOINT вместе со строкой app_one_time_jobs.
+            try:
+                cursor.execute("SAVEPOINT sp_tasks_dev_board_late_move")
+                cursor.execute("""
+                    INSERT INTO app_one_time_jobs (job_key) VALUES (%s)
+                    ON CONFLICT (job_key) DO NOTHING RETURNING job_key
+                """, (task_projects.DEV_BOARD_LATE_MOVE_JOB_KEY,))
+                if cursor.fetchone():
+                    moved = self._move_tasks_to_board_tx(
+                        cursor,
+                        task_projects.DEV_BOARD_CODE,
+                        task_projects.DEV_BOARD_MOVE_PEOPLE_IDS,
+                        max(task_projects.DEV_BOARD_LATE_MOVE_TASK_IDS),
+                        task_projects.DEV_BOARD_MOVE_KEEP_CODES,
+                        only_task_ids=task_projects.DEV_BOARD_LATE_MOVE_TASK_IDS,
+                    )
+                    logging.info(
+                        "Задачи без доски перенесены на доску %s: %s",
+                        task_projects.DEV_BOARD_CODE,
+                        ', '.join(f'#{task_id} → {new_key}' for task_id, _old_key, new_key in moved) or 'нечего',
+                    )
+                cursor.execute("RELEASE SAVEPOINT sp_tasks_dev_board_late_move")
+            except Exception as exc:
+                if _is_schema_lock_conflict(exc):
+                    raise
+                cursor.execute("ROLLBACK TO SAVEPOINT sp_tasks_dev_board_late_move")
+                logging.error("tasks dev board late move skipped: %s", exc, exc_info=True)
+
             # Откат IC-4 (рабочий стол IT Helpdesk от Codex, владелец 02.12.2026: «Визуал просто
             # ужаснейший… можешь сделать полный откат»). Бэкенд IC-4 работал на dev и — с выкладкой
             # 57cb114e в 11:34 — на проде. Один раз:

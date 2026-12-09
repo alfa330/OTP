@@ -227,6 +227,65 @@ def test_without_the_board_nothing_moves(db):
     assert _keys(db) == before
 
 
+LATE = (541, 542, 543, 544)
+
+
+def _late_move(db):
+    return db._move_tasks_to_board_tx(db.cursor, 'IC', PEOPLE, max(LATE),
+                                      (task_projects.HELPDESK_PROJECT_CODE,), only_task_ids=LATE)
+
+
+@needs_postgres
+def test_late_move_takes_only_the_listed_tasks_that_are_still_ours(db):
+    """09.12.2026: четыре задачи разработчикам «Без проекта» от постановщика без доски.
+    Переносятся только перечисленные номера — и только пока задача у разработчиков и не на IC."""
+    db.cursor.execute("""
+        -- Постановщик уже успел перенести №543 сам: он IC-3, следующий номер IC — 4.
+        UPDATE task_projects SET next_number = 4 WHERE code = 'IC';
+        INSERT INTO tasks (id, status, created_at, project_id, project_number, section_id) VALUES
+            (542, 'assigned',    '2026-12-08 16:31', NULL, NULL, NULL),
+            (541, 'in_progress', '2026-12-08 16:26', NULL, NULL, NULL),
+            (543, 'assigned',    '2026-12-08 16:46', 6, 3, NULL),
+            (544, 'assigned',    '2026-12-08 17:01', NULL, NULL, NULL),
+            (545, 'assigned',    '2026-12-08 18:25', NULL, NULL, NULL);
+        INSERT INTO task_assignees (task_id, user_id) VALUES
+            (541, 2), (541, 448), (542, 2), (542, 448), (543, 2), (543, 448),
+            -- №544 за это время отдали другому — уже не наша
+            (544, 77),
+            -- №545 наша и без доски, но её в списке нет
+            (545, 448);
+    """)
+    before = _keys(db)
+    moved = _late_move(db)
+    # Порядок — дата создания: №541 заведена раньше №542.
+    assert moved == [(541, None, 'IC-4'), (542, None, 'IC-5')]
+    keys = _keys(db)
+    assert keys[543] == 'IC-3'                        # уже на IC — как был
+    assert keys[544] is None and keys[545] is None    # не наша и не из списка
+    # Задачи переноса 01.12, которые подходят под прежнее правило, этот перенос не берёт.
+    assert {task_id: keys[task_id] for task_id in (10, 11, 12, 20, 21, 41)} == \
+        {task_id: before[task_id] for task_id in (10, 11, 12, 20, 21, 41)}
+    db.cursor.execute("SELECT next_number FROM task_projects WHERE code = 'IC'")
+    assert db.cursor.fetchone()[0] == 6
+    db.cursor.execute("SELECT status, updated_at::text FROM tasks WHERE id = 541")
+    assert db.cursor.fetchone() == ('in_progress', '2026-11-01 10:00:00')
+    # Второй старт ничего не меняет.
+    assert _late_move(db) == []
+    assert _keys(db) == keys
+
+
+def test_late_move_settings_are_the_owners_decisions():
+    assert task_projects.DEV_BOARD_LATE_MOVE_TASK_IDS == (541, 542, 543, 544)
+    assert task_projects.DEV_BOARD_LATE_MOVE_JOB_KEY != task_projects.DEV_BOARD_MOVE_JOB_KEY
+    assert SCHEMA_SOURCE.count(task_projects.DEV_BOARD_LATE_MOVE_JOB_KEY) == 0
+    assert SCHEMA_SOURCE.count('task_projects.DEV_BOARD_LATE_MOVE_JOB_KEY') == 1
+    call = SCHEMA_SOURCE.index('only_task_ids=task_projects.DEV_BOARD_LATE_MOVE_TASK_IDS')
+    assert SCHEMA_SOURCE.rfind('SAVEPOINT sp_tasks_dev_board_late_move', 0, call) != -1
+    assert SCHEMA_SOURCE.find('ROLLBACK TO SAVEPOINT sp_tasks_dev_board_late_move', call) != -1
+    # Второй перенос идёт после первого: на чистой базе номера первого — раньше.
+    assert SCHEMA_SOURCE.index('sp_tasks_dev_board_move') < SCHEMA_SOURCE.index('sp_tasks_dev_board_late_move')
+
+
 def test_job_settings_are_the_owners_decisions():
     assert task_projects.DEV_BOARD_CODE == 'IC'
     assert task_projects.DEV_BOARD_MOVE_PEOPLE_IDS == (2, 448)
