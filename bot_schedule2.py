@@ -58483,9 +58483,14 @@ def _dial_list_phone_settings(user_id):
     if _dial_list_service is None:
         return {"enabled": False}
     try:
+        from dial_list import service as dial_list_service_mod
+        # Версия телефона (X-ICore-Phone-Version): автообзвон удалённого КЦ — только телефону, который его умеет
+        # (09.12.2026, dial_list.service.phone_runs_remote_autodial).
+        phone_version = request.headers.get(dial_list_service_mod.PHONE_VERSION_HEADER) if has_request_context() else None
         # Привязка — та же, по которой собрана регистрация: оба блока одного ответа
         # не должны разойтись (линия удалённого КЦ, а вкладки обзвона нет).
-        return _dial_list_service.phone_settings(int(user_id), member=_dial_list_line_member(user_id))
+        return _dial_list_service.phone_settings(int(user_id), member=_dial_list_line_member(user_id),
+                                                 phone_version=phone_version)
     except Exception:
         logging.exception("dial_list: не удалось собрать настройки для телефона %s", user_id)
         return {"enabled": False}

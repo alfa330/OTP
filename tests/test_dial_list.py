@@ -4330,8 +4330,9 @@ class PhoneVersionGateTests(unittest.TestCase):
         src = inspect.getsource(dial_routes.build_dial_list_blueprint)
         self.assertIn('request.headers.get(PHONE_VERSION_HEADER)', src)
         # Пятая — автоцикл Тез (POST …/auto/next, 15.10.2026): его ответ — то же состояние. Шестая — вкладки
-        # итогов (20.11.2026): номер на них — автообзвону Тез с телефоном прямого звонка.
-        self.assertEqual(src.count('phone_version=_phone_version()'), 6)
+        # итогов (20.11.2026): номер на них — автообзвону Тез с телефоном прямого звонка. Седьмая — режим телефона
+        # менеджера фронт-офиса (09.12.2026): его ответ — блок sip_settings, автообзвон удалённого КЦ в нём — по версии.
+        self.assertEqual(src.count('phone_version=_phone_version()'), 7)
         for own_rule in ('phone_guards_speech(', 'parse_phone_version(', 'SPEECH_GUARD_PHONE_VERSION',
                          'phone_has_ring_timer(', 'RING_TIMER_MIN_VERSION'):
             self.assertNotIn(own_rule, src)

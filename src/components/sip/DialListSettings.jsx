@@ -24,6 +24,10 @@ import {
     TRIPS_GOAL_DEFAULT, TRIPS_GOAL_MAX, TRIPS_GOAL_MIN, activationUploadSummary, checkWarning, reachedGoalLabel,
     validateTripsGoal,
 } from '../dial_list/driverActivation';
+import {
+    REMOTE_AUTODIAL_INFO, REMOTE_INTERVAL_INFO, REMOTE_WRAPUP_INFO, remoteAutodialForm, remoteAutodialPayload,
+    validateRemoteAutodial,
+} from '../dial_list/remoteAutodial';
 
 /*
  * Обзвон из телефона (раздел dial_list): панели настроек отдела, базы водителей
@@ -385,7 +389,7 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
             repeat_share_pct: String(settings.repeat_share_pct ?? REPEAT_SHARE_MAX),
             caller_id_for_employee: settings.caller_id_for_employee || '',
             active_period: settings.active_period || '',
-            ...(isTez ? tezSettingsForm(settings) : {}),
+            ...(isTez ? tezSettingsForm(settings) : remoteAutodialForm(settings)),
             ...(isActivation ? {
                 trips_goal: String(settings.trips_goal ?? TRIPS_GOAL_DEFAULT),
                 check_kind: checkOf(settings).kind,
@@ -422,9 +426,16 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
             // Доля повторов в пачке (30.11.2026): поле только у «Активации»; пустое — прежнее значение отдела.
             tezPayload.repeat_share_pct = repeatShareValue(form.repeat_share_pct, settings?.repeat_share_pct ?? REPEAT_SHARE_MAX);
         }
+        // Автообзвон удалённого КЦ (09.12.2026): пределы паузы и постобработки — до запроса, как у Тез.
+        const remoteAuto = tezPayload ? null : remoteAutodialPayload(form);
+        if (remoteAuto) {
+            const problem = validateRemoteAutodial(remoteAuto);
+            if (problem) { toast(problem, 'error'); return; }
+        }
         setSaving(true);
         try {
             const payload = tezPayload || {
+                ...remoteAuto,
                 enabled: form.enabled,
                 portion_size: numOr(form.portion_size, 20),
                 max_attempts: numOr(form.max_attempts, 3),
@@ -579,6 +590,27 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
                         >
                             {numberInput('repeat_share_pct', 0, REPEAT_SHARE_MAX)}
                         </Row>
+                    </div>
+                </section>
+            )}
+            {/* Автообзвон удалённого КЦ (владелец 09.12.2026): в «Активном» телефон звонит сам, подряд. */}
+            {!isTez && (
+                <section className="space-y-1.5">
+                    <div className={iosGroupLabel}>Автообзвон</div>
+                    <div className={`${iosCard} divide-y divide-slate-100`}>
+                        <Row label="Автообзвон" info={REMOTE_AUTODIAL_INFO}>
+                            <IosToggle checked={!!form.auto_dial} disabled={!canEdit} onChange={(v) => setForm((f) => ({ ...f, auto_dial: v }))} />
+                        </Row>
+                        {form.auto_dial && (
+                            <>
+                                <Row label="Пауза между звонками, с" hint={formatSeconds(form.call_interval_sec)} info={REMOTE_INTERVAL_INFO}>
+                                    {numberInput('call_interval_sec', ...LIMITS.call_interval_sec)}
+                                </Row>
+                                <Row label="Постобработка, с" hint={wrapupText(form.wrapup_sec)} info={REMOTE_WRAPUP_INFO}>
+                                    {numberInput('wrapup_sec', 0, LIMITS.wrapup_sec[1])}
+                                </Row>
+                            </>
+                        )}
                     </div>
                 </section>
             )}

@@ -92,8 +92,10 @@ class OktellLogoutFlagTests(unittest.TestCase):
         self.assertEqual(dial_service.OKTELL_LOGOUT_DEPARTMENT_CODES, ('szov',))
         # Блок уходит телефону как есть — монолит его не пересобирает.
         monolith = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8-sig')
-        self.assertIn('return _dial_list_service.phone_settings(int(user_id), member=_dial_list_line_member(user_id))',
+        # С версией телефона (09.12.2026): автообзвон удалённого КЦ — только телефону 3.22.78+.
+        self.assertIn('return _dial_list_service.phone_settings(int(user_id), member=_dial_list_line_member(user_id),',
                       monolith)
+        self.assertIn('phone_version=phone_version)', monolith)
         self.assertIn('"dial_list": _dial_list_phone_settings(requester_id),', monolith)
 
 

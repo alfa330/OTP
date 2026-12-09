@@ -549,7 +549,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         dial_list (как в /api/operator/sip_settings), после него телефон перезапускается."""
         user_id, _ = _operator()
         body = request.get_json(silent=True) or {}
-        return jsonify({"status": "success", "dial_list": svc.set_phone_mode(user_id, body.get("mode"))}), 200
+        return jsonify({"status": "success", "dial_list": svc.set_phone_mode(user_id, body.get("mode"),
+                                                                             phone_version=_phone_version())}), 200
 
     @bp.route('/api/operator/dial_list/progress', methods=['GET', 'OPTIONS'])
     @require_api_key

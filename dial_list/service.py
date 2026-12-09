@@ -289,6 +289,10 @@ DRIVER_ID_MIN_VERSION = (3, 22, 67)
 # Телефон, который на 403 qr_locked рисует QR своей сессии (замок Тез до QR, владелец 06.11.2026). Отказ
 # получают все версии — старой сервер лишь пишет «обновите телефон»: показать QR ей нечем.
 QR_LOCK_MIN_VERSION = (3, 22, 47)
+# Автообзвон удалённого КЦ (владелец 09.12.2026, is_remote_autodial): прежний телефон знал автоцикл только у профиля
+# tez. С этой версии — и у remote_cc с блоком auto: ему auto в состоянии, auto и no_active=false в sip_settings, а
+# старому — как было: звонки вручную, «Активного» нет.
+REMOTE_AUTODIAL_MIN_VERSION = (3, 22, 78)
 # Срок автосброса у прямого звонка — от первых гудков (180/183), без поправки на сообщение АТС.
 DIRECT_RING_LEAD_IN_SEC = 0
 # Код SIP конца прямого звонка → исход, как у Binotel (map_disposition): занято, не ответил, сеть не
@@ -1131,6 +1135,16 @@ def is_autodial(settings):
     return str((settings or {}).get("profile") or "").strip().lower() in AUTODIAL_PROFILES
 
 
+def is_remote_autodial(settings):
+    """Удалённый КЦ, которому руководитель включил «Автообзвон» (auto_dial; владелец 09.12.2026: «для режима Удаленный
+    КЦ по обзвону подписания тоже нужно добавить автообзвон»). Автоцикл телефона, статусы и постобработка — как у Тез;
+    правила обзвона — удалённого КЦ (это не is_autodial: ни дат у итогов, ни офферов, ни своих сроков, подписание и
+    «Рейтинг» остаются). Телефону — только 3.22.78+ (phone_runs_remote_autodial)."""
+    settings = settings or {}
+    return (str(settings.get("profile") or PROFILE_REMOTE_CC).strip().lower() == PROFILE_REMOTE_CC
+            and bool(settings.get("auto_dial")))
+
+
 def phone_profile(settings):
     """Профиль, которым отдел показывается телефону. iCORE Phone знает два: 'tez' (автообзвон: строка водителя
     driver.label, автоцикл, сроки) и 'remote_cc'. «Активация водителей» работает на движке Тез — телефону 'tez',
@@ -1571,6 +1585,13 @@ def phone_shows_outcome_groups(value):
     вкладок с group и outcome_groups; старому — только итоги главной вкладки (get_state)."""
     version = parse_phone_version(value)
     return version is not None and version >= OUTCOME_GROUPS_MIN_VERSION
+
+
+def phone_runs_remote_autodial(value):
+    """Телефон умеет автообзвон удалённого КЦ (is_remote_autodial) — версия не ниже REMOTE_AUTODIAL_MIN_VERSION
+    (3.22.78). Заголовка нет или он неразборчив — нет: старый телефон звонит вручную, как раньше."""
+    version = parse_phone_version(value)
+    return version is not None and version >= REMOTE_AUTODIAL_MIN_VERSION
 
 
 def phone_shows_driver_id(value):
@@ -4246,12 +4267,14 @@ class DialListService:
             return 0
         return max(0, min(seconds, IDLE_OFFLINE_MAX_SEC))
 
-    def phone_settings(self, user_id, operator=None, member=MEMBER_NOT_GIVEN):
+    def phone_settings(self, user_id, operator=None, member=MEMBER_NOT_GIVEN, phone_version=None):
         """Блок `dial_list` для GET /api/operator/sip_settings.
 
         Режим имеет смысл только у Binotel: звонок инициирует АТС по API. У
         локальной АТС такого API нет, и телефон не должен показывать вкладку.
-        Сидящий на линии другого отдела получает настройки отдела ЛИНИИ (dial_operator)."""
+        Сидящий на линии другого отдела получает настройки отдела ЛИНИИ (dial_operator).
+        phone_version — заголовок X-ICore-Phone-Version: автообзвон удалённого КЦ (is_remote_autodial) — только
+        телефону 3.22.78+."""
         operator = self.work_operator(user_id, operator, member=member) or {}
         department_id = operator.get("department_id")
         provider = operator.get("department_provider") or "asterisk"
@@ -4264,6 +4287,9 @@ class DialListService:
         # Правила статусов удалённого КЦ (IDLE_OFFLINE_ENV): тем, у кого обзвон включён, и не на движке автообзвона
         # (Тез, «Активация водителей»: там «Активный» — автоцикл).
         remote_cc_rules = bool(enabled and not is_autodial(dept))
+        # Автообзвон удалённого КЦ (09.12.2026): «Активный» — статус автоцикла, его в наборе не убираем; простой «Исхода»
+        # (3 мин без звонка → «Офлайн») остаётся. Телефону до 3.22.78 — как было.
+        remote_auto = bool(remote_cc_rules and is_remote_autodial(dept) and phone_runs_remote_autodial(phone_version))
         idle_offline_sec = idle_offline_seconds() if remote_cc_rules else 0
         idle_offline_warn_sec = idle_offline_warn_seconds(idle_offline_sec)
         # Автообзвон Тез (владелец 30.11.2026, TEZ_IDLE_OFFLINE_WARN_ENV): простой «Исхода» — по настройке карточки
@@ -4284,7 +4310,7 @@ class DialListService:
             # без «Активного». Ключи есть всегда: 0 и false — «правила нет».
             "idle_offline_sec": idle_offline_sec,
             "idle_offline_warn_sec": idle_offline_warn_sec,
-            "no_active": bool(remote_cc_rules and no_active_enabled()),
+            "no_active": bool(remote_cc_rules and no_active_enabled() and not remote_auto),
             "portion_size": dept["portion_size"],
             "leg_timeout_sec": LEG_TIMEOUT_SEC,
             # Телефон в этом режиме прячет номера везде: история, окно звонка,
@@ -4298,7 +4324,7 @@ class DialListService:
             # профилем 'tez' (phone_profile), что это активация — ключом goal.
             "profile": phone_profile(dept),
             **({"goal": PROFILE_ACTIVATION} if is_activation(dept) else {}),
-            "auto": bool(is_autodial(dept) and dept.get("auto_dial")),
+            "auto": bool(is_autodial(dept) and dept.get("auto_dial")) or remote_auto,
         }
 
     def _work_enabled(self, user_id, operator, dept):
@@ -4335,10 +4361,10 @@ class DialListService:
             own_code = self._own_department_code(user_id)
         return own_code in MODE_SWITCH_DEPARTMENT_CODES
 
-    def set_phone_mode(self, user_id, mode):
+    def set_phone_mode(self, user_id, mode, phone_version=None):
         """Сотрудник сам выбирает режим телефона: «remote_cc» — как у отдела линии (обзвон),
         «phone» — обычный телефон (персональное «выключено»). Возвращает новый блок dial_list
-        для телефона; телефон после ответа перезапускается в выбранном режиме."""
+        для телефона (phone_version — как у sip_settings); телефон после ответа перезапускается в выбранном режиме."""
         mode = str(mode or "").strip().lower()
         if mode not in PHONE_MODES:
             raise DialListError("Режим телефона: remote_cc или phone")
@@ -4354,7 +4380,7 @@ class DialListService:
         log.info("dial_list: сотрудник %s сам переключил телефон: %s (линия %s)", user_id,
                  "обзвон удалённого КЦ" if mode == PHONE_MODE_REMOTE_CC else "обычный телефон",
                  member.get("internal_number") if member else "—")
-        return self.phone_settings(user_id, member=member)
+        return self.phone_settings(user_id, member=member, phone_version=phone_version)
 
     # ------------------------------------------------------------ Binotel
     def _default_client(self, department_id):
@@ -7647,6 +7673,13 @@ class DialListService:
             # Телефону до 3.22.66 и роли без QR (СВ, админ: QR им не выдаётся) обоих ключей нет — звонки через АТС.
             state["qr_direct"] = {"granted": bool(qr_granted)}
             state["direct_dial"] = direct
+        if not tez and is_remote_autodial(settings) and phone_runs_remote_autodial(phone_version):
+            # Автообзвон удалённого КЦ (владелец 09.12.2026): автоцикл «Активного» и постобработка — как у Тез (те же
+            # ключи), а список, подписание, окно итога и «Рейтинг» — удалённого КЦ (profile остаётся remote_cc).
+            # Телефону до 3.22.78 блока нет — звонит вручную, как раньше.
+            state["auto"] = {"enabled": True,
+                             "interval_sec": int(settings.get("call_interval_sec") or 0),
+                             "wrapup_sec": int(settings.get("wrapup_sec") or 0)}
         if not direct:
             # Звонок через АТС: правила защиты линии (LINE_CLAIM_ENV и соседи) — телефону 3.22.59+.
             state["line_guard"] = line_guard()
@@ -9060,8 +9093,11 @@ class DialListService:
         activation_dept = is_activation(settings)
         own_number = is_tez(settings)
         direct = dials_direct(own_number, phone_version, qr_granted)
+        # Автоцикл телефона — у Тез и обзвонов СЗоК и у удалённого КЦ с автообзвоном (09.12.2026): кто начал звонок и
+        # статус оператора пишутся в попытку, звонок не в рабочем статусе — отказ. Ручной удалённый КЦ тела не шлёт.
+        cycle = tez or is_remote_autodial(settings)
         operator_status = clean_operator_status(operator_status)
-        if tez and operator_status is not None and operator_status not in OPERATOR_CALL_STATUSES:
+        if cycle and operator_status is not None and operator_status not in OPERATOR_CALL_STATUSES:
             raise DialListError(CALL_STATUS_REFUSED, 409, kind=CALL_ERROR_STATUS)
         try:
             if activation_dept:
@@ -9125,8 +9161,8 @@ class DialListService:
                     INSERT INTO dial_list_attempts (assignment_id, operator_id, internal_number, auto, operator_status,
                                                     direct)
                     VALUES (%s, %s, %s, %s, %s, %s) RETURNING id, requested_at
-                """, (assignment_id, ctx["user_id"], ctx["internal_number"], bool(auto) and tez,
-                      (operator_status or "") if tez else "", direct))
+                """, (assignment_id, ctx["user_id"], ctx["internal_number"], bool(auto) and cycle,
+                      (operator_status or "") if cycle else "", direct))
                 attempt_id, requested_at = cur.fetchone()
                 attempt_id = str(attempt_id)
                 cur.execute("UPDATE dial_list_assignments SET attempts = attempts + 1 WHERE id = %s",
@@ -12509,7 +12545,9 @@ class DialListService:
         self._settle_mode_request(user_id)
         ctx = self.operator_context(user_id)
         settings = ctx["settings"]
-        if not is_autodial(settings) or not settings.get("auto_dial"):
+        # Автообзвон удалённого КЦ (09.12.2026): тот же цикл по его пачке (своих сроков у удалённого КЦ нет — их выборка
+        # пуста), новая пачка — его «Ещё» с проверкой подписания.
+        if not (is_autodial(settings) or is_remote_autodial(settings)) or not settings.get("auto_dial"):
             raise DialListError(AUTO_NOT_ENABLED, 409, kind="auto_off")
         status = clean_operator_status(status)
         if status is not None and status != OPERATOR_STATUS_ACTIVE:
