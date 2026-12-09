@@ -172,6 +172,22 @@ _STATEMENTS = [
     "ON partner_webhook_outbox (webhook_id, created_at DESC, id DESC);",
     "CREATE INDEX IF NOT EXISTS idx_partner_webhook_outbox_completed "
     "ON partner_webhook_outbox (completed_at) WHERE completed_at IS NOT NULL;",
+    # Что партнёр уже получил из списка, который мы шлём целиком при изменении
+    # (у ручки знаний — список статей, knowledge_api/catalog.py): версия и
+    # отпечаток каждой строки. По ним сторож решает, слать ли событие, и пишет в
+    # него, что добавилось, поменялось и пропало. Строки нет или version пуст —
+    # партнёр ещё ничего не получал: следующая сверка шлёт весь список.
+    """
+    CREATE TABLE IF NOT EXISTS partner_feed_state (
+        key_id      INTEGER NOT NULL REFERENCES partner_keys(id) ON DELETE CASCADE,
+        feed        VARCHAR(64) NOT NULL,
+        version     VARCHAR(64),
+        items       JSONB NOT NULL DEFAULT '{}'::jsonb,
+        checked_at  TIMESTAMP,
+        changed_at  TIMESTAMP,
+        PRIMARY KEY (key_id, feed)
+    );
+    """,
 ]
 
 

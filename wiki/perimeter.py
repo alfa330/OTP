@@ -118,6 +118,23 @@ SELECT a.id
 """
 
 
+# Снятые с публикации статьи, которые помощник знал бы, будь они опубликованы:
+# «В архиве» и «Устарела» (archived, expired) с той же калиткой, что у пригодных,
+# кроме условия статуса. Только однажды выпущенные (published_at): черновик,
+# убранный в архив, читателю не открывался ни разу, и его названия наружу не
+# отдаём — партнёру он ничего не говорит, а «тест» и дубли в списке — шум.
+_AI_WITHDRAWN_SQL = """
+SELECT a.id
+  FROM wiki_articles a
+ WHERE a.id = ANY(%(candidates)s)
+   AND a.status IN ('archived', 'expired')
+   AND a.published_at IS NOT NULL
+   AND NOT a.strict_mode
+   AND NOT a.ai_opt_out
+   AND """ + AI_SECTION_GATE_SQL + """
+"""
+
+
 def read_perimeter(cursor, ctx, *, master_key=True, space_id=None):
     """Субъекты, разрешённые разделы и видимые статьи — за один проход.
 
@@ -217,3 +234,26 @@ def assistant_perimeter(cursor, ctx, space_id=None):
         'read_count': len(visible),
         'hash': perimeter_hash(eligible),
     }
+
+
+def withdrawn_article_ids(cursor, ctx, space_id=None):
+    """Статьи, которые помощник знал бы, будь они опубликованы, а они сняты.
+
+    Для списка статей партнёра (knowledge_api/catalog.py): по нему выбирают тему
+    чата и ссылку на инструкцию, и статья, ушедшая в архив, обязана остаться в
+    списке с этим статусом, а не пропасть молча — тогда «убрали в архив» не
+    отличить от «закрыли доступ». Видимость — тот же запрос, что у чтения, без
+    условия статуса (articles.visible_article_ids(any_status=True)); мастер-ключа
+    нет, как у assistant_perimeter, и сужение до пространства — то же.
+    """
+    subjects = ctx['subjects']
+    sections = queries.allowed_section_ids(cursor, ctx, subjects, master_key=False)
+    visible = wiki_articles.visible_article_ids(cursor, ctx, subjects, sections,
+                                               master_key=False, any_status=True)
+    if space_id:
+        visible = queries.articles_of_space(cursor, visible, space_id)
+    candidates = sorted(int(x) for x in visible)
+    if not candidates:
+        return frozenset()
+    cursor.execute(_AI_WITHDRAWN_SQL, {'candidates': candidates})
+    return frozenset(row[0] for row in cursor.fetchall())

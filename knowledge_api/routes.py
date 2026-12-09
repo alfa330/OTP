@@ -1,9 +1,19 @@
 # -*- coding: utf-8 -*-
 """Внешний вход ручки знаний: ключ, вопрос, пределы, журнал.
 
-    GET  /api/knowledge/ping          ключ принят? чьи права, какие пределы
-    GET  /api/knowledge/parks         парки, по которым можно спрашивать
-    POST /api/knowledge/search        {"park_id": 5, "question": "…", "limit": 8}
+    GET    /api/knowledge/ping                 ключ принят? чьи права, какие пределы
+    GET    /api/knowledge/parks                парки, по которым можно спрашивать
+    POST   /api/knowledge/search               {"park_id": 5, "question": "…", "limit": 8}
+    GET    /api/knowledge/articles             список статей (ETag; If-None-Match → 304)
+    GET    /api/knowledge/webhook              подписка на событие articles.changed
+    PUT    /api/knowledge/webhook              {"url", "secret"?, "events"?}
+    DELETE /api/knowledge/webhook              снять подписку
+    GET    /api/knowledge/webhook/deliveries   последние доставки
+    POST   /api/knowledge/webhook/test         прислать событие ping
+
+Список статей и событие о его изменении — knowledge_api/catalog.py: партнёр не
+опрашивает список по расписанию, а получает его целиком вебхуком, когда он
+изменился (запрос Syntony и решение владельца 09.12.2026).
 
 Сотрудником партнёрский сервис не является: нет ни учётки, ни сессии, ни QR —
 вместо них ключ партнёра в заголовке X-Api-Key (partner_keys) с областью
@@ -29,6 +39,9 @@
   операторов» отдела ключа (wiki/questions.py: escalate_external) — как отказ
   помощника вики. Повтор того же вопроса в открытой очереди не плодит строк,
   а считается в asked_count.
+
+* **Список и подписка — свой предел** (LIGHT_PER_MINUTE): опрос списка не
+  должен съедать вызовы поиска, которыми ИИ партнёра отвечает водителям.
 """
 
 import logging
@@ -37,14 +50,16 @@ import threading
 import time
 import uuid
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, current_app, jsonify, request
 
 from partner_keys import auth as partner_auth
 from partner_keys import journal as partner_journal
 from partner_keys import scopes as partner_scopes
+from partner_keys import webhooks as partner_webhooks
 from partner_keys.limits import RateLimiter  # noqa: F401 — общий ограничитель ключей партнёров
 from wiki import questions as wiki_questions
 
+from . import catalog as knowledge_catalog
 from . import perimeter
 from . import search as knowledge_search
 
@@ -55,6 +70,9 @@ MAX_LANES = 16
 MAX_QUESTION_CHARS = 1000
 MAX_BODY_BYTES = 16 * 1024
 RETRY_AFTER_BUSY_SEC = 2
+# Список статей и подписка: вызываются редко (подписка раз, список — при старте
+# и для сверки), предел — свой и маленький.
+LIGHT_PER_MINUTE = 30
 
 STATUSES = ('ok', 'no_data')
 
@@ -66,13 +84,40 @@ def _setting(environ, name, default, ceiling):
     return max(1, min(int(raw), ceiling))
 
 
+# Метку сжатого ответа общий слой сжатия (common/http_compression.py) дописывает
+# суффиксом: сжатое тело — другое представление. Клиент с gzip — а это почти любой
+# HTTP-клиент — присылает в If-None-Match именно её.
+GZIP_ETAG_SUFFIX = '-gzip'
+
+
+def etag_matches(header, version):
+    """Метка из If-None-Match, совпавшая с версией списка (без кавычек), или None.
+
+    Слабые (W/) и «*» — тоже; метка сжатого ответа (версия + «-gzip») — тоже:
+    без неё клиент с gzip не получил бы 304 ни разу."""
+    for part in str(header or '').split(','):
+        tag = part.strip()
+        if tag == '*':
+            return version
+        if tag.startswith('W/'):
+            tag = tag[2:]
+        value = tag.strip('"')
+        if value and value in (version, version + GZIP_ETAG_SUFFIX):
+            return value
+    return None
+
+
 def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
-                              per_minute=None, lanes=None, escalate=None):
+                              per_minute=None, lanes=None, escalate=None, portal_url=None,
+                              catalog=None, light_per_minute=None):
     """Фабрика: зависимости аргументами, bot_schedule2 не импортируется.
 
     search(cursor, key=, question=, park_id=, park=, limit=) — подменяется в тестах;
     escalate(cursor, **fields) — запись «Вопроса операторов», по умолчанию
-    wiki.questions.escalate_external.
+    wiki.questions.escalate_external;
+    portal_url — адрес портала для ссылок на статьи (TASK_WEB_APP_BASE_URL);
+    catalog — модуль списка статей (knowledge_api.catalog) или двойник с build,
+    forget и sync.
     """
     bp = Blueprint('knowledge_api', __name__, url_prefix='/api/knowledge')
     environ = environ if environ is not None else os.environ
@@ -80,9 +125,11 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                                         DEFAULT_PER_MINUTE, MAX_PER_MINUTE)
     lanes = lanes or _setting(environ, 'KNOWLEDGE_API_LANES', DEFAULT_LANES, MAX_LANES)
     limiter = RateLimiter(per_minute)
+    light_limiter = RateLimiter(light_per_minute or LIGHT_PER_MINUTE)
     slots = threading.BoundedSemaphore(lanes)
     run_search = search or knowledge_search.run
     run_escalate = escalate or wiki_questions.escalate_external
+    catalog = catalog or knowledge_catalog
 
     def _ip():
         try:
@@ -99,7 +146,9 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
 
     @bp.after_request
     def _never_cache(response):
-        response.headers['Cache-Control'] = 'no-store'
+        # Список статей сам ставит «private, no-cache» рядом с ETag: сверяться
+        # можно, хранить у посредников нельзя. Остальное не кешируется вовсе.
+        response.headers.setdefault('Cache-Control', 'no-store')
         return response
 
     # ── Ключ ─────────────────────────────────────────────────────────────────
@@ -327,5 +376,224 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
 
     def _elapsed(started):
         return int((time.monotonic() - started) * 1000)
+
+    # ── Список статей и подписка на его изменения ────────────────────────────
+    def _record(key, *, outcome, status, summary, started, details=None):
+        partner_journal.record(
+            db, key, scope=partner_scopes.KNOWLEDGE, endpoint=request.path, outcome=outcome,
+            http_status=status, latency_ms=_elapsed(started), summary=summary, details=details,
+            ip=_ip(), user_agent=request.headers.get('User-Agent'))
+
+    def _light(key, started):
+        """Предел списка и подписки: None — можно, иначе готовый ответ 429."""
+        allowed, retry_after = light_limiter.allow(key['id'])
+        if allowed:
+            return None
+        _record(key, outcome='limit', status=429, summary='%s: предел вызовов' % request.path,
+                started=started)
+        response = _refuse(429, 'KNOWLEDGE_API_LIMIT', 'Слишком много вызовов за минуту — подождите',
+                           retry_after=retry_after)
+        response.headers['Retry-After'] = str(retry_after)
+        return response
+
+    def _failure(key, started, summary):
+        logging.exception('knowledge_api: %s (ключ %s)', summary, key.get('mark'))
+        _record(key, outcome='error', status=500, summary=summary, started=started)
+        return _refuse(500, 'KNOWLEDGE_API_FAILED', 'Внутренняя ошибка — повторите запрос позже')
+
+    @bp.route('/articles', methods=['GET'])
+    def knowledge_articles():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        refusal = _light(key, started)
+        if refusal is not None:
+            return refusal
+        try:
+            with db._get_cursor() as cursor:
+                document = catalog.build(cursor, key=key, portal_url=portal_url)
+        except Exception:                                # noqa: BLE001
+            return _failure(key, started, 'список статей не собран')
+        details = {'version': document['version'], 'count': document['count']}
+        matched = etag_matches(request.headers.get('If-None-Match'), document['version'])
+        if matched:
+            # 304 не сжимается, и метку он несёт ту, что у клиента на руках, —
+            # со сжатым представлением она с суффиксом.
+            response = current_app.response_class(status=304)
+            response.headers['ETag'] = '"%s"' % matched
+            _record(key, outcome='not_modified', status=304, started=started, details=details,
+                    summary='список статей: без изменений')
+        else:
+            response = jsonify(document)
+            # Сжатие (после всех обработчиков) сменит её на «…-gzip», если сожмёт.
+            response.headers['ETag'] = '"%s"' % document['version']
+            _record(key, outcome='ok', status=200, started=started, details=details,
+                    summary='список статей: %d' % document['count'])
+        response.headers['Cache-Control'] = 'private, no-cache'
+        return response
+
+    def _subscription_public(item, stats=None):
+        if not item:
+            return None
+        public = {field: item.get(field) for field in (
+            'url', 'events', 'enabled', 'created_at', 'updated_at', 'last_delivered_at',
+            'last_error', 'last_error_at', 'failures_in_row')}
+        public['events'] = item.get('events') or list(catalog.EVENTS)
+        if stats is not None:
+            public['deliveries'] = stats
+        return public
+
+    def _signature_help():
+        return {'header': partner_webhooks.SIGNATURE_HEADER,
+                'timestamp_header': partner_webhooks.TIMESTAMP_HEADER,
+                'scheme': 'sha256=hex(hmac_sha256(secret, timestamp + "." + body))',
+                'event_header': partner_webhooks.EVENT_HEADER,
+                'delivery_header': partner_webhooks.DELIVERY_HEADER}
+
+    def _subscription(key_id):
+        with db._get_cursor() as cursor:
+            item = partner_webhooks.get_subscription(cursor, key_id, partner_scopes.KNOWLEDGE)
+            stats = partner_webhooks.delivery_stats(cursor, item['id']) if item else None
+        return item, stats
+
+    def _int_arg(name, default, low, high):
+        raw = (request.args.get(name) or '').strip()
+        if not raw:
+            return default
+        try:
+            return max(low, min(int(raw), high))
+        except ValueError:
+            return default
+
+    @bp.route('/webhook', methods=['GET'])
+    def knowledge_webhook_get():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        refusal = _light(key, time.monotonic())
+        if refusal is not None:
+            return refusal
+        item, stats = _subscription(key['id'])
+        return jsonify({'subscription': _subscription_public(item, stats),
+                        'events': list(catalog.EVENTS), 'signature': _signature_help()})
+
+    @bp.route('/webhook', methods=['PUT'])
+    def knowledge_webhook_put():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        refusal = _light(key, started)
+        if refusal is not None:
+            return refusal
+        body, problem = _read_body()
+        if problem:
+            return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
+        url, problem = partner_webhooks.validate_url(body.get('url'))
+        if problem:
+            return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
+        secret, problem = partner_webhooks.normalize_secret(body.get('secret'))
+        if problem:
+            return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
+        events, problem = partner_webhooks.normalize_events(body.get('events'), catalog.EVENTS)
+        if problem:
+            return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
+        generated = secret is None
+        if generated:
+            secret = partner_webhooks.generate_secret()
+        try:
+            with db._get_cursor() as cursor:
+                item = partner_webhooks.upsert_subscription(
+                    cursor, key['id'], partner_scopes.KNOWLEDGE, url=url, secret=secret, events=events)
+                # У нового или переписанного приёмника прежнего списка нет: забываем,
+                # что ключ получал, — первым событием придёт весь список.
+                catalog.forget(cursor, key['id'])
+        except Exception:                                # noqa: BLE001
+            return _failure(key, started, 'подписка не сохранена')
+        # Весь список — сразу, не дожидаясь сторожа: отдельной транзакцией после
+        # записи подписки. Не вышло — подписка уже сохранена, и сторож пришлёт
+        # список в течение минуты (отметка «что получал» уже стёрта).
+        queued = 0
+        try:
+            with db._get_cursor() as cursor:
+                queued = catalog.sync(cursor, key, portal_url=portal_url)
+        except Exception:                                # noqa: BLE001
+            logging.exception('knowledge_api: список статей ключа %s не отправлен при подписке — '
+                              'пришлёт сторож', key.get('mark'))
+        if queued:
+            partner_webhooks.wake()
+        _record(key, outcome='ok', status=200, started=started,
+                summary='подписка на события: %s' % url,
+                details={'url': url, 'events': events or list(catalog.EVENTS),
+                         'first_list_queued': bool(queued)})
+        payload = {'status': 'saved', 'subscription': _subscription_public(item),
+                   'signature': _signature_help()}
+        if generated:
+            # Секрет выпустили мы — показывается один раз, дальше его нигде не прочитать.
+            payload['secret'] = secret
+        return jsonify(payload)
+
+    @bp.route('/webhook', methods=['DELETE'])
+    def knowledge_webhook_delete():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        refusal = _light(key, started)
+        if refusal is not None:
+            return refusal
+        try:
+            with db._get_cursor() as cursor:
+                deleted = partner_webhooks.delete_subscription(cursor, key['id'],
+                                                               partner_scopes.KNOWLEDGE)
+        except Exception:                                # noqa: BLE001
+            return _failure(key, started, 'подписка не снята')
+        _record(key, outcome='ok' if deleted else 'bad_request', status=200 if deleted else 404,
+                summary='подписка снята' if deleted else 'подписки не было', started=started)
+        if not deleted:
+            return _refuse(404, 'KNOWLEDGE_API_NO_SUBSCRIPTION', 'Подписки нет')
+        return jsonify({'status': 'deleted'})
+
+    @bp.route('/webhook/deliveries', methods=['GET'])
+    def knowledge_webhook_deliveries():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        refusal = _light(key, time.monotonic())
+        if refusal is not None:
+            return refusal
+        with db._get_cursor() as cursor:
+            item = partner_webhooks.get_subscription(cursor, key['id'], partner_scopes.KNOWLEDGE)
+            items = partner_webhooks.recent_deliveries(cursor, item['id'], _int_arg('limit', 50, 1, 200)) \
+                if item else None
+        if items is None:
+            return _refuse(404, 'KNOWLEDGE_API_NO_SUBSCRIPTION', 'Подписки нет')
+        return jsonify({'deliveries': items})
+
+    @bp.route('/webhook/test', methods=['POST'])
+    def knowledge_webhook_test():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        refusal = _light(key, started)
+        if refusal is not None:
+            return refusal
+        item, _stats = _subscription(key['id'])
+        if not item:
+            return _refuse(404, 'KNOWLEDGE_API_NO_SUBSCRIPTION',
+                           'Подписки нет — сначала PUT /api/knowledge/webhook')
+        queued = partner_webhooks.publish(
+            db, partner_scopes.KNOWLEDGE, partner_webhooks.PING_EVENT,
+            {'key': key['name'], 'message': 'Проверка приёмника событий ручки знаний'},
+            key_id=key['id'])
+        _record(key, outcome='ok' if queued else 'error', status=200 if queued else 409,
+                summary='проверка приёмника: %s' % ('поставлена в очередь' if queued else 'не поставлена'),
+                started=started)
+        if not queued:
+            return _refuse(409, 'KNOWLEDGE_API_SUBSCRIPTION_DISABLED',
+                           'Подписка выключена или ключу закрыта ручка знаний — событие не отправлено')
+        return jsonify({'status': 'queued', 'event': partner_webhooks.PING_EVENT})
 
     return bp

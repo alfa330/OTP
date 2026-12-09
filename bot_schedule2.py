@@ -57524,11 +57524,13 @@ except Exception:
 # Партнёр присылает таксопарк и вопрос, получает фрагменты вики в правах
 # оператора СЗоВ (knowledge_api/). Сотрудником он не является: вход по ключу
 # партнёра в заголовке X-Api-Key (partner_keys, область «Ручка знаний»),
-# require_api_key сюда не передаётся.
+# require_api_key сюда не передаётся. Список статей (09.12.2026) даёт ссылки на
+# статьи в портале — от TASK_WEB_APP_BASE_URL.
 try:
     from knowledge_api.routes import build_knowledge_blueprint  # noqa: E402
 
-    app.register_blueprint(build_knowledge_blueprint(db=db, client_ip=_client_ip))
+    app.register_blueprint(build_knowledge_blueprint(db=db, client_ip=_client_ip,
+                                                     portal_url=TASK_WEB_APP_BASE_URL))
     logging.info("Ручка знаний: внешний вход подключён на /api/knowledge")
 except Exception:
     logging.exception("Ручка знаний: внешний вход НЕ подключён")
@@ -61494,6 +61496,23 @@ async def run_partner_keys_retention_async():
         logging.exception("partner keys retention failed")
 
 
+def _knowledge_catalog_watch():
+    """Список статей ручки знаний (knowledge_api/catalog.py): ключам, подписанным на
+    articles.changed, — весь список вебхуком, если он изменился с прошлой отправки.
+    Партнёр не опрашивает список по расписанию (Syntony, 09.12.2026)."""
+    from knowledge_api import catalog as knowledge_catalog
+
+    return knowledge_catalog.watch(db, portal_url=TASK_WEB_APP_BASE_URL)
+
+
+async def run_knowledge_catalog_watch_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(executor_pool, _knowledge_catalog_watch)
+    except Exception:
+        logging.exception("knowledge catalog watch failed")
+
+
 def oktell_guard_patrol_job(hours_back: int = 2):
     """Сверка «кто пересидел в «Перезвоне», а выброса нет».
 
@@ -63026,6 +63045,18 @@ if __name__ == '__main__':
         CronTrigger(hour=3, minute=25, timezone=ZoneInfo('Asia/Almaty')),
         id='partner_keys_calls_retention_daily',
         misfire_grace_time=3600,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Список статей ручки знаний — сверка каждую минуту: изменился — подписанному
+    # партнёру весь список вебхуком. Без подписок — один SELECT; сверка ключа —
+    # десяток запросов периметра, те же, что у поиска.
+    scheduler.add_job(
+        run_knowledge_catalog_watch_async,
+        CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
+        id='knowledge_catalog_watch',
+        misfire_grace_time=120,
         max_instances=1,
         coalesce=True
     )
