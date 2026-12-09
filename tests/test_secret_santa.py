@@ -3453,6 +3453,13 @@ class WiringTests(unittest.TestCase):
         self.assertIn("const myWishCard = screen.joined && screen.wish && phase !== 'list' && (", game)
         for name in ('SantaSettings.jsx', 'SantaGame.jsx', 'SecretSantaView.jsx', 'SantaLog.jsx', 'santaModel.js'):
             self.assertNotIn('/no_draw', _read(ROOT / 'src' / 'components' / 'secret_santa' / name), name)
+        # Владелец 09.12.2026: «слишком длинный… разложить по экрану, сделать столбцами и строками» —
+        # на широком экране колонка игры шириной с настройки, участники — колонками; телефон — списком.
+        self.assertIn("phase === 'list' ? 'santa-list-wrap' : 'max-w-[600px]'", game)
+        css = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'santa.css')
+        wide = css[css.index('.santa-list-wrap { max-width: 1080px; }'):]
+        wide = wide[wide.index('@container santa (min-width: 700px) {'):]
+        self.assertIn('.santa-wl { display: block; column-width: 290px; column-gap: 14px; }', wide[:wide.index('\n}\n')])
         route = _read(ROOT / 'secret_santa' / 'routes.py')
         self.assertIn("@santa_route('/settings/departments/<int:department_id>/no_draw', methods=('POST',), need='settings')",
                       route)

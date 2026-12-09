@@ -173,29 +173,36 @@ const SEARCH_FROM = 8;
 /* Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «жеребьёвки нет, сотрудник будет
    видеть весь список участвующих и их пожелания»): все вступившие отдела — ФИО и
    пожелание. Он сам — первым, с пометкой «Вы»: его пожелание не меняется, под ним —
-   подписанные условия (отдельной карточки «Ваше пожелание» в этой игре нет). */
+   подписанные условия (отдельной карточки «Ваше пожелание» в этой игре нет).
+   На широком экране — карточками в колонки по всей ширине (владелец 09.12.2026: «слишком
+   длинный… разложить по экрану, сделать столбцами и строками», santa.css), поиск — в
+   строке заголовка; на телефоне — списком. */
 function ParticipantsCard({ people, onAgreement }) {
     const [query, setQuery] = useState('');
     const shown = useMemo(() => participantsView(people, query), [people, query]);
     return (
         <SantaCard seed={29} className="px-4 pb-4 sm:px-6 sm:pb-6 santa-rise">
-            <CardTitle icon={Users} className="text-[18px]">
-                Участники и их пожелания
-                <InfoHint side="left" className="ml-1.5 align-middle"
-                          text="Жеребьёвки в отделе нет: здесь все, кто вступил в игру, и их пожелания." />
-            </CardTitle>
-            <p className="santa-muted mt-1 text-[13px] tabular-nums">
-                {people.length} {plural(people.length, 'участник', 'участника', 'участников')}
-            </p>
-            {people.length > SEARCH_FROM && (
-                <label className="santa-wl-search mt-3">
-                    <Search size={16} strokeWidth={2.2} aria-hidden="true" />
-                    <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
-                           placeholder="Найти по ФИО или пожеланию" aria-label="Найти участника"
-                           className="santa-input" />
-                </label>
-            )}
-            <ul className="santa-wl mt-3">
+            <div className="santa-wl-head">
+                <div className="min-w-0">
+                    <CardTitle icon={Users} className="text-[18px]">
+                        Участники и их пожелания
+                        <InfoHint side="left" className="ml-1.5 align-middle"
+                                  text="Жеребьёвки в отделе нет: здесь все, кто вступил в игру, и их пожелания." />
+                    </CardTitle>
+                    <p className="santa-muted mt-1 text-[13px] tabular-nums">
+                        {people.length} {plural(people.length, 'участник', 'участника', 'участников')}
+                    </p>
+                </div>
+                {people.length > SEARCH_FROM && (
+                    <label className="santa-wl-search">
+                        <Search size={16} strokeWidth={2.2} aria-hidden="true" />
+                        <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
+                               placeholder="Найти по ФИО или пожеланию" aria-label="Найти участника"
+                               className="santa-input" />
+                    </label>
+                )}
+            </div>
+            <ul className="santa-wl mt-4">
                 {shown.map((person) => (
                     <li key={person.id} className={`santa-wl-item ${person.me ? 'is-me' : ''}`}>
                         <ParticipantAvatar person={person} />
@@ -867,7 +874,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
             {closedCard}
 
             {!letterPhase && phase !== 'closed' && (
-                <div className="relative mx-auto mt-4 w-full max-w-[600px] space-y-10">
+                <div className={`relative mx-auto mt-4 w-full space-y-10 ${phase === 'list' ? 'santa-list-wrap' : 'max-w-[600px]'}`}>
                     {ringStage}
                     {waitingCard}
                     {drawCard}

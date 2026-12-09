@@ -627,6 +627,36 @@ html[data-otp-theme="dark"] .santa-root .santa-input:focus {
 .santa-wl-own .santa-btn-ghost { padding: 4px 10px; font-size: 12.5px; }
 .santa-wl-empty { padding: 16px 4px 6px; text-align: center; font-size: 13.5px; color: #64748b; }
 
+/* На широком экране (владелец 09.12.2026: «слишком длинный сейчас… разложить по экрану,
+   сделать столбцами и строками») — колонка игры шириной с настройки, участники —
+   карточками в плотные колонки: число колонок — от ширины блока, длинное пожелание не
+   растягивает соседей и не оставляет дыр; порядок — по колонкам, как в справочнике.
+   Поиск — в строке заголовка. Телефон — прежним списком. */
+.santa-list-wrap { max-width: 1080px; }
+.santa-wl-head { display: grid; gap: 12px; }
+@container santa (min-width: 700px) {
+    .santa-wl-head { grid-template-columns: minmax(0, 1fr) minmax(240px, 340px); align-items: end; }
+    .santa-wl { display: block; column-width: 290px; column-gap: 14px; }
+    .santa-wl-item,
+    .santa-wl-item.is-me {
+        break-inside: avoid;
+        margin: 0 0 14px;
+        padding: 14px 16px;
+        border: 1px solid #e6edf6;
+        border-radius: 16px;
+        background: #ffffff;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .santa-wl-item + .santa-wl-item,
+    .santa-wl-item.is-me + .santa-wl-item { border-top-color: #e6edf6; }
+    /* Свой — мягкой голубой подложкой, как выбранное в портале. */
+    .santa-wl-item.is-me { background: #f3f7ff; border-color: #d6e4ff; }
+    .santa-wl-avatar { width: 40px; height: 40px; font-size: 14px; }
+    .santa-wl-name { font-size: 15.5px; }
+    .santa-wl-wish { margin-top: 3px; font-size: 14.5px; line-height: 1.55; }
+    .santa-wl-empty { column-span: all; }
+}
+
 /* Получатель: олень (или фото) в розовом круге с блёстками и метка. */
 .santa-badge {
     position: relative;
