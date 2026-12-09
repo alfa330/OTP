@@ -812,11 +812,13 @@ const TripCheckCard = ({ check }) => {
    обработано. Под названием — что дала загрузка; справа — сколько осталось и цель отдела. Полоса: зелёное — цель,
    синее — остальные обработанные. Пока отмечены другие файлы, неотмеченный приглушён: его водителей операторы не
    получают. Нажатие по всей строке — отметить или снять (только обзваниваемый месяц и с правом правки). */
-const BatchRow = ({ batch, isTez, goalText = '', mark, paused, busy, onToggle }) => {
+const BatchRow = ({ batch, isTez, goalText = '', mark, paused, busy, onToggle, always = false }) => {
     const pr = batchProgress(batch);
-    const upload = [fmtDate(batch.created_at), `строк ${batch.rows_total ?? 0}`];
+    // «Заявки с сайта» (09.12.2026): строки — это заявки, они приходят сами и всегда в работе.
+    const upload = [fmtDate(batch.created_at), always ? `заявок ${batch.rows_total ?? 0}` : `строк ${batch.rows_total ?? 0}`];
     if (batch.rows_new) upload.push(`новых ${batch.rows_new}`);
     if (batch.rows_duplicate) upload.push(`повтор ${batch.rows_duplicate}`);
+    if (always) upload.push('всегда в работе');
     const problems = [
         batch.rows_bad_iin > 0 ? `без ИИН ${batch.rows_bad_iin}` : '',
         batch.rows_invalid > 0 ? `без номера ${batch.rows_invalid}` : '',
@@ -1236,6 +1238,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                                 goalText={isActivation ? (isProviderCheck(summary) ? 'перешли' : 'добрали') : ''}
                                 mark={row.mark}
                                 paused={row.paused}
+                                always={row.always}
                                 busy={focusBusy}
                                 onToggle={row.toggle ? (id) => saveFocus(toggledFocus(batches, id)) : null}
                             />

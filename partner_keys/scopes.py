@@ -16,6 +16,7 @@ CRM_EMBED = 'crm_embed'
 OLX_CHATS = 'olx_chats'
 HIRING_LEADS = 'hiring_leads'
 BINOTEL_CALLS = 'binotel_calls'
+SITE_LEADS = 'site_leads'
 
 SCOPES = (
     Scope(KNOWLEDGE, 'Ручка знаний',
@@ -56,6 +57,13 @@ SCOPES = (
           'история звонков, ссылка на запись и кто на какой линии. Для CRM.',
           ('GET /api/calls', 'GET /api/calls/{id}', 'GET /api/calls/{id}/recording',
            'GET /api/calls/operators', 'GET|PUT|DELETE /api/calls/webhook'),
+          'X-Api-Key'),
+    Scope(SITE_LEADS, 'Заявки водителей с сайта',
+          'Формы сайта на Тильде (tez-driver.kz) присылают заявки водителей приёмщиком «Webhook»: имя, телефон и '
+          'ответы анкеты. Заявка встаёт в базу автообзвона Тез КЦ и первой уходит следующему свободному оператору; '
+          'повтор того же номера склеивается. В Тильде: Webhook URL — адрес ручки, API METHOD — HEADER, имя '
+          'ключа X-Api-Key. Ключ выпускается с отделом Тез КЦ.',
+          ('POST /api/dial_list/external/tilda',),
           'X-Api-Key'),
 )
 BY_CODE = {scope.code: scope for scope in SCOPES}

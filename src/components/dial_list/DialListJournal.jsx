@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Ban, CalendarClock, CarFront, Check, ChevronRight, CirclePause, Clock3, FileCheck2, FileClock, Hourglass, Loader2, MessageSquareText,
+    Ban, CalendarClock, CarFront, Check, ChevronRight, CirclePause, Clock3, FileCheck2, FileClock, Globe, Hourglass, Loader2, MessageSquareText,
     PhoneCall, PhoneMissed, PhoneOff, PhoneOutgoing, Play, Plus, RefreshCw, Search, SlidersHorizontal, StickyNote, TriangleAlert,
     Undo2, X,
 } from 'lucide-react';
@@ -706,6 +706,8 @@ const EVENT_META = {
     note: { label: 'Заметка', Icon: StickyNote },
     // #469, п. 6: оператор записал из iCORE Phone, что было без звонка (переписка, согласие, решённый вопрос).
     comment: { label: 'Комментарий без звонка', Icon: MessageSquareText },
+    // 09.12.2026: водитель оставил заявку на сайте (Тильда) — ответы анкеты и страница формы.
+    site: { label: 'Заявка с сайта', Icon: Globe },
 };
 
 const EventItem = ({ event, last = false }) => {

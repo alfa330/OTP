@@ -53,6 +53,8 @@ oktell_guard. Порядок внутри: CREATE TABLE → ALTER → CREATE IND
                                    и чем кончилась последняя отправка.
     dial_list_report_roster        состав этого отчёта: список водителей месяца
                                    (СМЗ-ИП), загруженный кнопкой «Города по ИИН».
+    dial_list_site_leads           заявки водителей с сайта (Тильда, site_leads.py): журнал,
+                                   пишется до раскладки в базу месяца отдела.
 
 Профиль отдела (dial_list_department_settings.profile, 15.10.2026): 'remote_cc' —
 удалённый КЦ, как было; 'tez' — автообзвон Тез КЦ на том же движке: база без ИИН,
@@ -764,6 +766,51 @@ DDL = [
         added_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
     )
     """,
+    # Заявки водителей с сайта (владелец 09.12.2026: «нужно сделать так что бы лиды падали оттуда [Тильда, проект Tez
+    # Driver] к нам… и сделать возможность их обработки как базы тез кц приоритетом»; правила — site_leads.py). Строка
+    # журнала пишется до раскладки в базу: Тильда ждёт ответа 5 секунд, заявка не должна потеряться на сбое раскладки.
+    #   tranid               номер заявки Тильды — повторная отправка той же заявки не задваивается
+    #   key_id / key_department_id  ключ партнёра, которым пришла, и его отдел (куда класть)
+    #   info                 ответы анкеты коротко («тариф Комфорт, новый водитель, каз.») — телефон и журнал
+    #   fields               поля анкеты как пришли, без служебных полей Тильды и ключей доступа
+    #   status               pending → loaded / repeat / reopened / kept / invalid; error — добор повторит (tries)
+    #   department_id, period, lead_id  куда легла: водитель базы месяца (без FK — журнал переживёт удаление базы)
+    #   mirrored_at          легла в базу успешек (tez_leads); mirror_claimed_at — её сейчас кладут (поток или добор)
+    """
+    CREATE TABLE IF NOT EXISTS dial_list_site_leads (
+        id BIGSERIAL PRIMARY KEY,
+        source VARCHAR(16) NOT NULL DEFAULT 'tilda',
+        tranid VARCHAR(64) NOT NULL DEFAULT '',
+        form_id VARCHAR(64) NOT NULL DEFAULT '',
+        page_url TEXT NOT NULL DEFAULT '',
+        received_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        key_id INTEGER,
+        key_department_id INTEGER,
+        phone_norm VARCHAR(16) NOT NULL DEFAULT '',
+        full_name TEXT NOT NULL DEFAULT '',
+        city VARCHAR(64) NOT NULL DEFAULT '',
+        info VARCHAR(200) NOT NULL DEFAULT '',
+        fields JSONB NOT NULL DEFAULT '{}'::jsonb,
+        status VARCHAR(16) NOT NULL DEFAULT 'pending',
+        error TEXT NOT NULL DEFAULT '',
+        tries SMALLINT NOT NULL DEFAULT 0,
+        department_id INTEGER,
+        period DATE,
+        lead_id UUID,
+        processed_at TIMESTAMP WITH TIME ZONE,
+        mirrored_at TIMESTAMP WITH TIME ZONE,
+        mirror_claimed_at TIMESTAMP WITH TIME ZONE,
+        mirror_tries SMALLINT NOT NULL DEFAULT 0,
+        mirror_error TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    # Водитель с заявкой с сайта: когда пришла последняя заявка и ответы её анкеты. Горячая заявка — пока после неё нет
+    # разговора (site_leads.hot_sql): автоцикл и «Ещё» дают её первой. NULL — заявок с сайта не было.
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS site_lead_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS site_info VARCHAR(200) NOT NULL DEFAULT ''",
+    # Откуда загрузка базы: '' — файл руководителя, 'site' — «Заявки с сайта» месяца (один на отдел и месяц, всегда в
+    # работе — отметкой «в работу» не отмечается).
+    "ALTER TABLE dial_list_lead_batches ADD COLUMN IF NOT EXISTS source VARCHAR(16) NOT NULL DEFAULT ''",
     # Индексов по отметкам проверок (sign_checked_at, trip_checked_at) нет НАМЕРЕННО.
     # Отметку пишет каждая проверка подписи и поездок — у каждого неподписавшего раз в
     # час-три, ~100 тыс. обновлений в сутки. Пока отметка стояла в индексе, обновление было
@@ -919,6 +966,17 @@ DDL = [
     # Дополнительный номер — у одного водителя отдела; водителя ищут по основному номеру.
     "CREATE UNIQUE INDEX IF NOT EXISTS uq_dial_list_driver_phones_extra ON dial_list_driver_phones(department_id, extra_phone)",
     "CREATE INDEX IF NOT EXISTS idx_dial_list_driver_phones_main ON dial_list_driver_phones(department_id, phone_norm)",
+    # Заявки с сайта (site_leads.py): повторная отправка той же заявки — по номеру заявки Тильды; заявки водителя —
+    # история журнала; добор — по времени прихода; горячие заявки базы месяца — подзапросом пула; файл «Заявки с
+    # сайта» — один на отдел и месяц.
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_dial_list_site_leads_tranid ON dial_list_site_leads(source, tranid)"
+    " WHERE tranid <> ''",
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_site_leads_lead ON dial_list_site_leads(lead_id, received_at)",
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_site_leads_received ON dial_list_site_leads(received_at)",
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_leads_site ON dial_list_leads(department_id, period, site_lead_at)"
+    " WHERE site_lead_at IS NOT NULL",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_dial_list_lead_batches_site ON dial_list_lead_batches(department_id, period)"
+    " WHERE source = 'site'",
 ]
 
 

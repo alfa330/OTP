@@ -57980,6 +57980,12 @@ def _dial_list_wa_employee_refresh():
     return _chatapp_automatch_authors()
 
 
+def _dial_list_tez_site_mirror(department_id, year, month, phone_norm, full_name, city):
+    """Заявка водителя с сайта (dial_list/site_leads.py, 09.12.2026) — в «Базу лидов ОП TEZ» того же месяца, что и база
+    автообзвона: там считаются успешки. Одна загрузка «Заявки с сайта» на отдел и месяц (db/tez.add_tez_site_lead)."""
+    return db.add_tez_site_lead(department_id, year, month, phone_norm, full_name=full_name, city=city)
+
+
 def _dial_list_tez_leads_mirror(department_id, requester_id, file_name, raw_bytes, file_ext, period):
     """Файл базы автообзвона Тез КЦ — ещё и в «Базу лидов ОП TEZ» того же месяца: там считаются
     успешки и зарплата ОП (одна загрузка на обе базы, владелец 15.10.2026). Файл, который её
@@ -58099,6 +58105,31 @@ try:
         logging.info("Воронка найма: наблюдатель вебхука Binotel подключён")
 except Exception:
     logging.exception("Раздел «Удаленный КЦ»: Blueprint НЕ подключён")
+
+
+# ── Заявки водителей с сайта (Тильда, tez-driver.kz) → база автообзвона Тез КЦ, первыми в очереди (09.12.2026) ──
+# Тильда шлёт заявку приёмщиком «Webhook» с ключом партнёра (область «Заявки водителей с сайта»); правила —
+# dial_list/site_leads.py. Сотрудником Тильда не является: require_api_key сюда не передаётся.
+try:
+    if _dial_list_service is not None:
+        from dial_list.site_leads import SiteLeadsIntake, build_site_leads_blueprint  # noqa: E402
+        from partner_keys import auth as _site_partner_auth  # noqa: E402
+        from partner_keys import journal as _site_partner_journal  # noqa: E402
+        from partner_keys import scopes as _site_partner_scopes  # noqa: E402
+        from partner_keys.limits import RateLimiter as _SiteRateLimiter  # noqa: E402
+
+        _dial_list_service.site_leads = SiteLeadsIntake(_dial_list_service, mirror=_dial_list_tez_site_mirror)
+        app.register_blueprint(build_site_leads_blueprint(
+            db=db,
+            intake=_dial_list_service.site_leads,
+            partner_auth=_site_partner_auth,
+            partner_scopes=_site_partner_scopes,
+            partner_journal=_site_partner_journal,
+            rate_limiter=_SiteRateLimiter(60),
+        ))
+        logging.info("Заявки с сайта: ручка /api/dial_list/external/tilda подключена")
+except Exception:
+    logging.exception("Заявки с сайта: ручка НЕ подключена")
 
 
 # ── «Звонки Binotel» для CRM (calls_api, область ключа «Звонки Binotel», 05.11.2026) ──────────
@@ -62779,6 +62810,16 @@ if __name__ == '__main__':
         except Exception as e:
             logging.exception(f"Error scheduling dial_list trips check: {e}")
 
+    async def dial_list_site_leads_job():
+        # Заявки водителей с сайта (09.12.2026, dial_list/site_leads.py): не разложенные сразу (сбой, замок) и не
+        # легшие в базу успешек — добор своим потоком. Заявок нет — проход пустой.
+        try:
+            intake = getattr(_dial_list_service, 'site_leads', None) if _dial_list_service is not None else None
+            if intake is not None:
+                intake.request_sweep('планировщик')
+        except Exception as e:
+            logging.exception(f"Error scheduling dial_list site leads sweep: {e}")
+
     async def dial_list_wa_names_job():
         # Автообзвон Тез (#469, п. 7): ФИО водителя — именем чата в ChatApp у тех, кому уходил шаблон, а имени ещё
         # нет (отправки до правки) или поставить не удалось. Своим потоком, вторая доводка поверх первой не идёт.
@@ -62961,6 +63002,16 @@ if __name__ == '__main__':
         CronTrigger(minute='27,57', timezone=ZoneInfo('Asia/Almaty')),
         id='dial_list_trips_check',
         misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Заявки с сайта (09.12.2026): добор не разложенных и не легших в базу успешек — каждые 5 минут.
+    scheduler.add_job(
+        dial_list_site_leads_job,
+        CronTrigger(minute='1-59/5', timezone=ZoneInfo('Asia/Almaty')),
+        id='dial_list_site_leads',
+        misfire_grace_time=240,
         max_instances=1,
         coalesce=True
     )

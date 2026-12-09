@@ -80,7 +80,9 @@ class BatchFocusSqlTests(unittest.TestCase):
         # Обещанный водителю звонок (перезвон, «дожать» у Тез) не пропадает из-за снятого файла: ни у своего
         # оператора, ни общим пулом после его окна (ревью 17.11.2026).
         self.assertNotIn('dial_list_lead_batches', S._AUTO_OWN_DUE_SQL)
-        self.assertIn("OR (l.due_kind IN ('callback', 'online') AND l.owner_call_at IS NOT NULL))", IN_WORK)
+        self.assertIn("OR (l.due_kind IN ('callback', 'online') AND l.owner_call_at IS NOT NULL)", IN_WORK)
+        # Заявки с сайта (09.12.2026, site_leads.py) — всегда в работе: водитель сам ждёт звонка.
+        self.assertTrue(IN_WORK.endswith(" OR l.site_lead_at IS NOT NULL)"), IN_WORK[-80:])
 
     def test_file_membership_is_every_file_the_driver_was_in(self):
         # Третья загрузка не уводит водителя из отмеченного «среднего» файла: принадлежность — first ∪ last ∪

@@ -587,6 +587,90 @@ class TezMixin:
             )
         return counts
 
+    TEZ_SITE_BATCH_FILE = 'Заявки с сайта'
+
+    def add_tez_site_lead(self, department_id, year, month, phone_norm, full_name='', city=''):
+        """Заявка водителя с сайта (dial_list/site_leads.py, 09.12.2026) — в помесячную базу успешек тем же путём, что
+        строка файла: так звонок оператора по заявке и первая поездка дают успешку по обычным правилам.
+
+        Загрузка «Заявки с сайта» — одна на отдел и месяц (без автора; заводится первой заявкой месяца, проверка «кто
+        уже работает» ей не нужна — первые поездки месяца спросит ночная сверка). Повтор номера в месяце — upload_count
+        + 1 и строка истории, как у повторной загрузки. Счётчики загрузки прибавляются, а не переписываются:
+        import_tez_lead_rows пишет их целиком за файл. Тот же порядок замков, что у загрузки: замок месяца, затем
+        строка загрузки. Возвращает (lead_id, inserted)."""
+        year, month = int(year), int(month)
+        clean_name = str(full_name or '').strip()[:255]
+        city = str(city or '').strip()[:64]
+        with self._get_cursor() as cursor:
+            self._lock_tez_lead_period_tx(cursor, year, month)
+            cursor.execute(
+                """
+                SELECT id FROM tez_lead_batches
+                WHERE year = %s AND month = %s AND file_name = %s AND uploaded_by IS NULL AND deleted_at IS NULL
+                  AND department_id IS NOT DISTINCT FROM %s
+                ORDER BY created_at LIMIT 1
+                FOR UPDATE
+                """,
+                (year, month, self.TEZ_SITE_BATCH_FILE,
+                 int(department_id) if department_id is not None else None),
+            )
+            row = cursor.fetchone()
+            if row:
+                batch_id = str(row[0])
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO tez_lead_batches
+                        (department_id, year, month, uploaded_by, file_name, check_status)
+                    VALUES (%s, %s, %s, NULL, %s, 'done')
+                    RETURNING id
+                    """,
+                    (int(department_id) if department_id is not None else None, year, month,
+                     self.TEZ_SITE_BATCH_FILE),
+                )
+                batch_id = str(cursor.fetchone()[0])
+            cursor.execute(
+                "INSERT INTO tez_drivers (phone_norm) VALUES (%s) ON CONFLICT (phone_norm) DO NOTHING",
+                (phone_norm,)
+            )
+            cursor.execute(
+                """
+                INSERT INTO tez_leads
+                    (year, month, phone_norm, full_name, first_batch_id, last_batch_id, upload_count, city)
+                VALUES (%s, %s, %s, %s, %s, %s, 1, %s)
+                ON CONFLICT (year, month, phone_norm) DO UPDATE SET
+                    upload_count = tez_leads.upload_count + 1,
+                    last_batch_id = EXCLUDED.last_batch_id,
+                    full_name = CASE
+                        WHEN tez_leads.full_name = '' THEN EXCLUDED.full_name
+                        ELSE tez_leads.full_name
+                    END,
+                    city = CASE WHEN tez_leads.city = '' THEN EXCLUDED.city ELSE tez_leads.city END,
+                    updated_at = CURRENT_TIMESTAMP
+                RETURNING id, (xmax = 0) AS inserted
+                """,
+                (year, month, phone_norm, clean_name, batch_id, batch_id, city)
+            )
+            lead_id, inserted = cursor.fetchone()
+            cursor.execute(
+                """
+                INSERT INTO tez_lead_batch_rows
+                    (batch_id, row_number, raw_full_name, raw_phone, phone_norm, lead_id, row_status)
+                SELECT %s, rows_total + 1, %s, %s, %s, %s, %s FROM tez_lead_batches WHERE id = %s
+                """,
+                (batch_id, clean_name, str(phone_norm)[:64], phone_norm, lead_id,
+                 'new' if inserted else 'duplicate', batch_id)
+            )
+            cursor.execute(
+                """
+                UPDATE tez_lead_batches
+                SET rows_total = rows_total + 1, rows_new = rows_new + %s, rows_duplicate = rows_duplicate + %s
+                WHERE id = %s
+                """,
+                (1 if inserted else 0, 0 if inserted else 1, batch_id)
+            )
+        return str(lead_id), bool(inserted)
+
     def set_tez_lead_batch_check_state(self, batch_id, check_status, error=None, already_working=None):
         """Отмечает стадию фоновой проверки базы на «уже работающих»."""
         with self._get_cursor() as cursor:

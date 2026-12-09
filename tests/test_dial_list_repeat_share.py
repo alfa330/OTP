@@ -17,8 +17,10 @@ from dial_list import service as S  # noqa: E402
 T0 = datetime(2026, 11, 24, 6, 0, tzinfo=timezone.utc)
 
 
-def row(lead_id, pinned=None, attempts=0, last=None, created=T0):
-    return (lead_id, pinned, attempts, last, created)
+def row(lead_id, pinned=None, attempts=0, last=None, created=T0, site=None):
+    # site — горячая заявка с сайта (шестая колонка _POOL_KEY_COLUMNS, 09.12.2026); None — строка из пяти колонок.
+    base = (lead_id, pinned, attempts, last, created)
+    return base if site is None else base + (site,)
 
 
 class RepeatQuotaTests(unittest.TestCase):
@@ -110,19 +112,28 @@ class ComposePortionTests(unittest.TestCase):
         self.assertEqual([r[0] for r in chosen], [f'n{i}' for i in range(4)] + [f'r{i}' for i in range(6)])
 
     def test_order_key_mirrors_pool_sql(self):
-        # ORDER BY COALESCE(pinned = оператор) DESC, attempts ASC, last_attempt ASC NULLS FIRST, created ASC.
+        # ORDER BY COALESCE(pinned = оператор) DESC, горячая заявка с сайта DESC, attempts ASC,
+        # last_attempt ASC NULLS FIRST, created ASC.
         rows = [row('late', attempts=0, last=T0, created=T0 - timedelta(days=9)),
                 row('never-new', attempts=0, last=None, created=T0),
                 row('never-old', attempts=0, last=None, created=T0 - timedelta(days=1)),
                 row('two', attempts=2, last=T0 - timedelta(days=5)),
                 row('one', attempts=1, last=T0 - timedelta(days=5)),
                 row('mine', pinned=7, attempts=2, last=T0),
-                row('foreign-pin', pinned=8, attempts=0, last=None)]
+                row('foreign-pin', pinned=8, attempts=0, last=None),
+                # Заявка с сайта (09.12.2026): горячая — сразу после своих закреплённых, даже с попыткой и загруженная
+                # позже всех; остывшая (разговор после заявки был) — как обычная строка.
+                row('site-hot', attempts=1, last=T0 - timedelta(hours=2), created=T0 + timedelta(days=1), site=True),
+                row('site-cold', attempts=1, last=T0 - timedelta(days=6), created=T0, site=False)]
         got = [r[0] for r in sorted(rows, key=lambda r: S.pool_order_key(r, 7))]
-        self.assertEqual(got, ['mine', 'never-old', 'foreign-pin', 'never-new', 'late', 'one', 'two'])
+        self.assertEqual(got, ['mine', 'site-hot', 'never-old', 'foreign-pin', 'never-new', 'late', 'site-cold',
+                               'one', 'two'])
         self.assertIn("ORDER BY COALESCE(l.pinned_operator_id = %s, FALSE) DESC,\n"
+                      "                 " + S.site_leads.hot_sql('l') + " DESC,\n"
                       "                 l.attempts_total ASC, l.last_attempt_at ASC NULLS FIRST, l.created_at ASC",
                       S.DialListService._POOL_SQL)
+        # Колонки порядка выборок с долей повторов — те же шесть: горячая заявка шестой (pool_order_key читает row[5]).
+        self.assertTrue(S.DialListService._POOL_KEY_COLUMNS.endswith(', ' + S.site_leads.hot_sql('l')))
 
 
 class PoolSplitSqlTests(unittest.TestCase):

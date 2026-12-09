@@ -10,7 +10,7 @@ import test from 'node:test';
 
 import {
     PARKED_STAGE, batchProgress, batchRowState, focusErrorText, focusHint, focusStateText, focusSubtitleNote,
-    focusWaitingText, focusedIds, goalLabel, plural, summaryMatchesScope, toggledFocus, uploadFocusNote,
+    focusWaitingText, focusedIds, goalLabel, isSiteBatch, plural, summaryMatchesScope, toggledFocus, uploadFocusNote,
     withFocusDraft,
 } from '../src/components/dial_list/batchFocus.js';
 import { TEZ_STAGES, TEZ_STAGE_ROW_LABEL } from '../src/components/dial_list/tezAutodial.js';
@@ -39,16 +39,34 @@ test('строка файла: кружок только у обзванивае
     const on = { focused: true };
     const off = { focused: false };
     assert.deepEqual(batchRowState(on, { focusShown: true, focusOn: true, canEdit: true }),
-        { mark: true, paused: false, toggle: true });
+        { mark: true, paused: false, toggle: true, always: false });
     assert.deepEqual(batchRowState(off, { focusShown: true, focusOn: true, canEdit: true }),
-        { mark: false, paused: true, toggle: true });
+        { mark: false, paused: true, toggle: true, always: false });
     // Ничего не отмечено — никто не приглушён; без права правки — состояние видно, нажать нельзя.
     assert.deepEqual(batchRowState(off, { focusShown: true, focusOn: false, canEdit: false }),
-        { mark: false, paused: false, toggle: false });
+        { mark: false, paused: false, toggle: false, always: false });
     // Месяц не обзванивается (или сервер отметок не знает) — ни кружка, ни нажатия.
     assert.deepEqual(batchRowState(on, { focusShown: false, focusOn: false, canEdit: true }),
-        { mark: null, paused: false, toggle: false });
-    assert.deepEqual(batchRowState(off), { mark: null, paused: false, toggle: false });
+        { mark: null, paused: false, toggle: false, always: false });
+    assert.deepEqual(batchRowState(off), { mark: null, paused: false, toggle: false, always: false });
+});
+
+test('«Заявки с сайта» (09.12.2026): всегда в работе — без кружка, не приглушены, в счёт файлов не идут', () => {
+    const site = { id: 's', source: 'site', focused: false };
+    assert.equal(isSiteBatch(site), true);
+    assert.equal(isSiteBatch({ source: '' }), false);
+    assert.equal(isSiteBatch(null), false);
+    // Отмечены другие файлы — заявки всё равно не на паузе, и отметить их нельзя.
+    assert.deepEqual(batchRowState(site, { focusShown: true, focusOn: true, canEdit: true }),
+        { mark: null, paused: false, toggle: false, always: true });
+    const files = [site, { id: 'a', focused: true }, { id: 'b', focused: false }];
+    assert.equal(focusStateText(files), 'В работе 1 из 2');
+    assert.equal(focusStateText([site, { id: 'b', focused: false }]), 'Обзванивается вся база');
+    assert.equal(focusSubtitleNote({ batches: files, is_active_period: true }), 'в работе 1 из 2 файлов');
+    // Строка файла пишет «заявок N … всегда в работе», а не «строк N», и кружка у неё нет.
+    const settings = read('src/components/sip/DialListSettings.jsx');
+    assert.match(settings, /always \? `заявок \$\{batch\.rows_total \?\? 0\}`/);
+    assert.match(settings, /always=\{row\.always\}/);
 });
 
 test('ответ на отметку применяется только к своему отделу и месяцу', () => {

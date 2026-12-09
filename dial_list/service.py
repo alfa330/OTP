@@ -148,6 +148,7 @@ from . import pay
 from . import pins
 from . import sign_report
 from . import signing
+from . import site_leads
 from . import driver_accounts
 from .activation_check import TRIPS_RECHECK_MINUTES, ActivationChecker
 from .sign_check import IN_FLIGHT_STATES, SignChecker
@@ -1874,12 +1875,14 @@ def repeat_quota(size, others, share_pct):
 
 
 def pool_order_key(row, operator_id):
-    """Ключ порядка пула для строки (id, pinned_operator_id, attempts_total, last_attempt_at, created_at, …) —
-    зеркало ORDER BY в _POOL_SQL: свои закреплённые первыми, меньше попыток, давно не звонили (никогда — первыми),
-    раньше загружен. operator_id None — «свои первыми» не действует (Тез КЦ, DialListService._pool_order_operator)."""
+    """Ключ порядка пула для строки (id, pinned_operator_id, attempts_total, last_attempt_at, created_at, site_hot, …) —
+    зеркало ORDER BY в _POOL_SQL: свои закреплённые первыми, горячие заявки с сайта (site_leads.hot_sql, 09.12.2026),
+    меньше попыток, давно не звонили (никогда — первыми), раньше загружен. operator_id None — «свои первыми» не
+    действует (Тез КЦ, DialListService._pool_order_operator). Строка из пяти колонок — без заявки с сайта."""
     _id, pinned_to, attempts_total, last_attempt_at, created_at = row[:5]
+    site_hot = bool(row[5]) if len(row) > 5 else False
     own = operator_id is not None and pinned_to is not None and int(pinned_to) == int(operator_id)
-    return (not own, int(attempts_total or 0), last_attempt_at is not None,
+    return (not own, not site_hot, int(attempts_total or 0), last_attempt_at is not None,
             last_attempt_at or created_at, created_at, str(_id))
 
 
@@ -4861,7 +4864,7 @@ class DialListService:
             # предел BATCHES_SHOWN_MAX их не отрезал; на экран — от новых к старым.
             cur.execute("""
                 SELECT id, file_name, rows_total, rows_new, rows_duplicate, rows_invalid, created_at,
-                       rows_bad_iin, focused, focused_at
+                       rows_bad_iin, focused, focused_at, source
                 FROM dial_list_lead_batches WHERE department_id = %s AND period = %s
                 ORDER BY focused DESC, created_at DESC LIMIT %s
             """, (department_id, period, BATCHES_SHOWN_MAX))
@@ -4880,6 +4883,8 @@ class DialListService:
                 "rows_duplicate": r[4], "rows_invalid": r[5], "created_at": _iso(r[6]),
                 "rows_bad_iin": int(r[7] or 0),
                 "focused": bool(r[8]), "focused_at": _iso(r[9]),
+                # '' — файл руководителя; 'site' — «Заявки с сайта» месяца: всегда в работе, без отметки (09.12.2026).
+                "source": r[10] or "",
                 "progress": progress.get(_sid(r[0])) or {"total": 0, "goal": 0, "open": 0, "ready": 0},
             } for r in batch_rows]
             # Точечная обработка: отмечено ли что-то и сколько водителей можно было бы выдать из неотмеченных
@@ -5026,11 +5031,16 @@ class DialListService:
             raise DialListError(f"Отметить можно не больше {BATCH_FOCUS_MAX} файлов")
         with self.db._get_cursor() as cur:
             cur.execute("""
-                SELECT id, focused FROM dial_list_lead_batches
+                SELECT id, focused, source FROM dial_list_lead_batches
                 WHERE department_id = %s AND period = %s
                 FOR NO KEY UPDATE
             """, (department_id, period))
-            current = {_sid(r[0]): bool(r[1]) for r in cur.fetchall()}
+            batches = cur.fetchall()
+            # «Заявки с сайта» (09.12.2026) всегда в работе и отметкой не отмечаются: отметка поставила бы на паузу все
+            # остальные файлы месяца, а заявки и так идут мимо отметок (batch_focus.in_work_sql).
+            site = {_sid(r[0]) for r in batches if (r[2] or "") == site_leads.BATCH_SOURCE}
+            current = {_sid(r[0]): bool(r[1]) for r in batches if _sid(r[0]) not in site}
+            wanted -= site
             if any(b not in current for b in wanted):
                 raise DialListError(BATCH_FOCUS_UNKNOWN, 404)
             turn_on = sorted(b for b in wanted if not current[b])
@@ -6450,6 +6460,13 @@ class DialListService:
             """, (lead_id,))
             events += [{"id": "c-" + _sid(r[0]), "kind": "comment", "note": r[1] or "", "at": _iso(r[2]),
                         "actor": {"id": r[3], "name": r[4]}} for r in cur.fetchall()]
+            # Заявки с сайта (09.12.2026, site_leads.py) — строками истории: когда, ответы анкеты, страница формы.
+            cur.execute("SAVEPOINT site_events")
+            try:
+                events += site_leads.SiteLeadsIntake.lead_events(cur, lead_id)
+                cur.execute("RELEASE SAVEPOINT site_events")
+            except psycopg2.errors.UndefinedTable:
+                cur.execute("ROLLBACK TO SAVEPOINT site_events")
             events.sort(key=lambda e: e["at"] or "", reverse=True)
             cur.execute("""
                 SELECT a.id, a.created_at, a.state, a.result, a.done_at, a.operator_id, COALESCE(u.name, ''),
@@ -7068,6 +7085,7 @@ class DialListService:
           AND (l.next_call_at IS NULL OR l.next_call_at <= CURRENT_TIMESTAMP)
           AND l.attempts_total < %s
           AND """ + _PROVIDER_CHECKED_SQL
+    # Горячая заявка с сайта (09.12.2026, site_leads.py) — сразу после своих закреплённых: водитель сам ждёт звонка.
     _POOL_SQL = """
         SELECT l.id
         FROM dial_list_leads l
@@ -7076,6 +7094,7 @@ class DialListService:
           AND""" + _POOL_READY_SQL + """
           AND """ + pins.pool_sql("l", "%s") + """
         ORDER BY COALESCE(l.pinned_operator_id = %s, FALSE) DESC,
+                 """ + site_leads.hot_sql("l") + """ DESC,
                  l.attempts_total ASC, l.last_attempt_at ASC NULLS FIRST, l.created_at ASC
         LIMIT %s {lock}
     """
@@ -7121,7 +7140,8 @@ class DialListService:
     # ещё не говорили ({answered} = NULL), и повторы ({answered} = NOT NULL), каждая в порядке пула и со своим
     # пределом; пачку из них собирает compose_portion. Колонки порядка (pool_order_key) — первыми, {extra} — что
     # ещё нужно вызывающему (проверке подписания — ИИН и отметки), {lock} — как у _POOL_SQL.
-    _POOL_KEY_COLUMNS = "l.id, l.pinned_operator_id, l.attempts_total, l.last_attempt_at, l.created_at"
+    _POOL_KEY_COLUMNS = ("l.id, l.pinned_operator_id, l.attempts_total, l.last_attempt_at, l.created_at, "
+                         + site_leads.hot_sql("l"))
     _POOL_SPLIT_SQL = _POOL_SQL.replace("SELECT l.id", "SELECT " + _POOL_KEY_COLUMNS + "{extra}", 1).replace(
         "        ORDER BY", "          AND l.answered_at IS {answered}\n        ORDER BY", 1)
     _PRECHECK_EXTRA_COLUMNS = ", l.iin, l.period, l.sign_checked_at, l.sign_error"
@@ -7564,6 +7584,9 @@ class DialListService:
                 # Пачка целиком из прошлой базы месяца (_dial_base) — на экране её нет: оператор
                 # видит пустой список и берёт «Ещё» из обзваниваемой базы.
                 portion = None
+            if items and is_tez(settings):
+                # Заявка с сайта (09.12.2026): «Заявка с сайта сегодня, 15:58 · тариф Комфорт…» — подписью строки.
+                self._attach_site_labels(cur, items, today)
             active = self._active_attempt(cur, user_id, include_ended=not guarded)
             if active:
                 # Что оператор записал по этому водителю раньше — в карточку звонка.
@@ -7572,6 +7595,8 @@ class DialListService:
                 if tez and active.get("lead_id"):
                     active.update(self._tez_lead_fields(cur, active["lead_id"], user_id, goal=goal,
                                                         driver_id_in_label=id_in_label, check=check))
+                    if is_tez(settings):
+                        self._attach_site_labels(cur, [active], today)
                     if own_number:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
                         self._attach_extra_phones(cur, [active])
@@ -8920,7 +8945,8 @@ class DialListService:
         repeats = self._pool_part(cur, ctx, True, limit, extra=extra)
         rows = compose_portion(others, repeats, limit, share, self._pool_order_operator(ctx))
         head = {str(r[0]) for r in compose_portion(others, repeats, size, share, self._pool_order_operator(ctx))}
-        return [tuple(r[:1]) + tuple(r[5:9]) for r in rows], head
+        # Колонки порядка (_POOL_KEY_COLUMNS) — шесть, за ними extra: ИИН, месяц и отметки проверки.
+        return [tuple(r[:1]) + tuple(r[6:10]) for r in rows], head
 
     def recall_lead(self, user_id, lead_id, phone_version=None, qr_granted=None):
         """«Позвонить ещё раз» (владелец, 12.10.2026; с 11.10.2026 это был «Перезвонить»
@@ -11912,6 +11938,31 @@ class DialListService:
         return {"lead_id": lead_id,
                 "phones": self._extra_phone_rows(rows, masked, viewer_id=actor_id if operator else None)}
 
+    def _attach_site_labels(self, cur, items, today):
+        """Заявка с сайта (09.12.2026, site_leads.py) — подписью срока строк телефона Тез (очередь, идущий звонок):
+        due_label «Заявка с сайта сегодня, 15:58 · тариф Комфорт, новый водитель, каз.», пока заявка горячая (после неё
+        не было разговора). Телефон показывает due_label в строке очереди и первым в карточке звонка, больше ничего с ним
+        не делает — выпуск телефона не нужен. Свой срок оператора (перезвон, дожим) важнее: его подпись не трогаем.
+        Один запрос на все строки, по lead_id; колонок нет (стенд без схемы раздела) — без подписей."""
+        leads = sorted({str(item.get("lead_id")) for item in items if item.get("lead_id")})
+        if not leads:
+            return items
+        cur.execute("SAVEPOINT site_labels")
+        try:
+            cur.execute("SELECT l.id, l.site_lead_at, l.site_info FROM dial_list_leads l "
+                        "WHERE l.id = ANY(%s::uuid[]) AND " + site_leads.hot_sql("l"), (leads,))
+            rows = cur.fetchall()
+            cur.execute("RELEASE SAVEPOINT site_labels")
+        except (psycopg2.errors.UndefinedColumn, psycopg2.errors.UndefinedTable):
+            cur.execute("ROLLBACK TO SAVEPOINT site_labels")
+            rows = []
+        labels = {str(r[0]): site_leads.site_label(r[1], r[2] or "", today) for r in rows if r[1] is not None}
+        for item in items:
+            label = labels.get(str(item.get("lead_id") or ""))
+            if label and not item.get("due_label"):
+                item["due_label"] = label
+        return items
+
     def _attach_extra_phones(self, cur, items):
         """Дополнительные номера водителей — в строки телефона Тез с номерами (очередь, вкладки итогов, идущий звонок):
         extra_phones ["+7 705 …"] у строк, где они есть. Один запрос на все строки, по lead_id. Таблицы нет (стенд без
@@ -12504,15 +12555,39 @@ class DialListService:
         LIMIT %(limit)s
         FOR UPDATE OF l SKIP LOCKED
     """
+    # r[6] — у водителя строки горячая заявка с сайта (09.12.2026): среди строк без звонков такие — первыми.
     _AUTO_ROWS_SQL = """
         SELECT a.id, a.lead_id, l.full_name, a.position,
                (SELECT MAX(t.requested_at) FROM dial_list_attempts t WHERE t.assignment_id = a.id),
                (SELECT t.state FROM dial_list_attempts t WHERE t.assignment_id = a.id
-                ORDER BY t.requested_at DESC LIMIT 1)
+                ORDER BY t.requested_at DESC LIMIT 1),
+               """ + site_leads.hot_sql("l") + """
         FROM dial_list_assignments a
         JOIN dial_list_leads l ON l.id = a.lead_id
         WHERE a.portion_id = %s AND a.state = 'issued'
         ORDER BY a.position
+    """
+    # Горячая заявка с сайта (09.12.2026, site_leads.py: «обработка как базы тез кц приоритетом») — следующему свободному
+    # оператору, сразу после его наступивших сроков: из пула месяца, которую можно выдать прямо сейчас (те же условия,
+    # что у _POOL_READY_SQL), общая или закреплённая за ним. Старшая заявка — первой; своя закреплённая — раньше общей.
+    # Отметки файлов «в работу» заявку не держат (batch_focus.in_work_sql).
+    _AUTO_SITE_HOT_SQL = """
+        SELECT l.id
+        FROM dial_list_leads l
+        WHERE l.department_id = %(department_id)s AND l.period = %(period)s
+          AND l.site_lead_at IS NOT NULL
+          AND """ + site_leads.hot_sql("l") + """
+          AND l.status IN ('new', 'in_progress')
+          AND l.signed_at IS NULL AND l.sign_status <> 'processing'
+          AND l.attempts_total < %(max_attempts)s
+          AND (l.next_call_at IS NULL OR l.next_call_at <= CURRENT_TIMESTAMP)
+          AND (l.last_attempt_at IS NULL
+               OR l.last_attempt_at < CURRENT_TIMESTAMP - make_interval(hours => %(retry_hours)s))
+          AND NOT EXISTS (SELECT 1 FROM dial_list_assignments a WHERE a.lead_id = l.id AND a.state = 'issued')
+          AND """ + site_leads.free_or_mine_sql("l", "%(me)s") + """
+        ORDER BY COALESCE(l.pinned_operator_id = %(me)s, FALSE) DESC, l.site_lead_at ASC
+        LIMIT 1
+        FOR UPDATE OF l SKIP LOCKED
     """
 
     @staticmethod
@@ -12535,9 +12610,12 @@ class DialListService:
         """Автоцикл Тез (POST …/auto/next): кому звонить следующим. qr_granted — флаг QR сессии телефона, как у
         get_state: обзвонам СЗоВ по QR состояние ответа — с прямым звонком (06.12.2026). Под замком оператора, без сети:
           1. свой срок (перезвон, дожим), который уже наступил, — строкой в последней выдаче;
+          1б. у Тез — горячая заявка с сайта (09.12.2026, site_leads.py): общая или своя закреплённая, которую можно
+             выдать сейчас, — тоже строкой в последней выдаче (_AUTO_SITE_HOT_SQL, kind 'site');
           2. строка открытой выдачи: сначала без попыток вовсе (не по a.attempts — отмена до ответа
              откатывает счётчик, и такая строка выглядела бы новой, а цикл звонил бы тому же
-             водителю по кругу), по порядку; потом с попытками старше AUTO_RETRY_GAP_SEC;
+             водителю по кругу), по порядку, горячие заявки с сайта — первыми; потом с попытками старше
+             AUTO_RETRY_GAP_SEC;
           3. строки есть, но ждут исхода АТС или паузы — reason 'wait' и retry_after_sec;
           4. выдача обработана — новая пачка (issue_next_portion: перед ней — проверка поездок);
              пул пуст — reason 'empty'.
@@ -12589,6 +12667,22 @@ class DialListService:
                         chosen, kind = None, ""
                 if chosen is not None:
                     break
+            if chosen is None and is_tez(settings):
+                # Горячая заявка с сайта (09.12.2026) — строкой в его выдаче, звоним сейчас же.
+                cur.execute(self._AUTO_SITE_HOT_SQL, {
+                    "department_id": ctx["department_id"], "period": settings["_period"], "me": ctx["user_id"],
+                    "max_attempts": settings["max_attempts"], "retry_hours": settings["retry_after_hours"]})
+                hot = cur.fetchone()
+                if hot:
+                    cur.execute("SAVEPOINT dial_auto_site")
+                    try:
+                        chosen, _how = self._recall_row(cur, ctx, str(hot[0]))
+                        kind = "site"
+                        cur.execute("RELEASE SAVEPOINT dial_auto_site")
+                    except psycopg2.errors.UniqueViolation:
+                        # Водителя только что выдали другому оператору — дальше по очереди.
+                        cur.execute("ROLLBACK TO SAVEPOINT dial_auto_site")
+                        chosen, kind = None, ""
             if chosen is None:
                 kind = "queue"
                 portion = self._open_portion(cur, ctx["user_id"], ctx["department_id"])
@@ -12596,7 +12690,8 @@ class DialListService:
                 if portion:
                     cur.execute(self._AUTO_ROWS_SQL, (portion["id"],))
                     rows = cur.fetchall()
-                fresh = [r for r in rows if r[4] is None]
+                # Без звонков — по порядку выдачи, но горячие заявки с сайта первыми (sort устойчивый).
+                fresh = sorted((r for r in rows if r[4] is None), key=lambda r: not (len(r) > 6 and r[6]))
                 if fresh:
                     chosen = str(fresh[0][0])
                 else:

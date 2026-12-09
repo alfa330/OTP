@@ -33,8 +33,9 @@ file_members_sql (именованные %(department_id)s и %(period)s) и in_
 def in_work_sql(alias="l"):
     """SQL-условие «водителя строки `alias` (dial_list_leads) сейчас можно выдавать по отметкам файлов»:
     в его месяце отдела не отмечен ни один файл, или отмечен один из его файлов, или у него обещанный звонок
-    (свой срок оператора у Тез). Месяц и отдел — самой строки, поэтому условие годится и для выборки по всем
-    месяцам (журнал «Все месяцы»).
+    (свой срок оператора у Тез), или он оставил заявку на сайте (site_leads.py, 09.12.2026: заявки с сайта
+    всегда в работе — водитель сам ждёт звонка). Месяц и отдел — самой строки, поэтому условие годится и для
+    выборки по всем месяцам (журнал «Все месяцы»).
 
     Всегда TRUE или FALSE, не NULL (водитель без файла при отметках — FALSE): журнал берёт NOT от условия.
     «Отмечен один из его файлов» — IN по НЕкоррелированным подзапросам: Postgres строит хэш отмеченных файлов
@@ -51,7 +52,8 @@ def in_work_sql(alias="l"):
         f" WHERE bf_last.focused), FALSE)"
         f" OR {alias}.id IN (SELECT bf_m.lead_id FROM dial_list_batch_leads bf_m"
         f" JOIN dial_list_lead_batches bf_mb ON bf_mb.id = bf_m.batch_id WHERE bf_mb.focused)"
-        f" OR ({alias}.due_kind IN ('callback', 'online') AND {alias}.owner_call_at IS NOT NULL))"
+        f" OR ({alias}.due_kind IN ('callback', 'online') AND {alias}.owner_call_at IS NOT NULL)"
+        f" OR {alias}.site_lead_at IS NOT NULL)"
     )
 
 

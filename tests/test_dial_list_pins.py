@@ -19,6 +19,7 @@ from dial_list import pins  # noqa: E402
 from dial_list import routes as dial_routes  # noqa: E402
 from dial_list import schema as dial_schema  # noqa: E402
 from dial_list import service as dial_service  # noqa: E402
+from dial_list import site_leads  # noqa: E402
 
 S = dial_service.DialListService
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -85,8 +86,9 @@ class PinSqlTests(unittest.TestCase):
     def test_pool_of_an_operator(self):
         pool = S._POOL_SQL
         self.assertIn('AND ' + pins.pool_sql('l', '%s'), pool)
-        # Свои — первыми, дальше прежний порядок.
+        # Свои — первыми, за ними горячие заявки с сайта (09.12.2026, site_leads.py), дальше прежний порядок.
         self.assertIn('ORDER BY COALESCE(l.pinned_operator_id = %s, FALSE) DESC,\n'
+                      '                 ' + site_leads.hot_sql('l') + ' DESC,\n'
                       '                 l.attempts_total ASC, l.last_attempt_at ASC NULLS FIRST, l.created_at ASC', pool)
         self.assertLess(pool.index(pins.pool_sql('l', '%s')), pool.index('ORDER BY'))
         self.assertIn(pins.pool_sql('l', '%s'), S._POOL_CANDIDATES_SQL)

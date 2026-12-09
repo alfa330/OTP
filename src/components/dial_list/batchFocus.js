@@ -60,14 +60,25 @@ export const batchProgress = (batch) => {
 };
 
 /**
- * Строка файла: mark — кружок отметки (null — кружков нет: месяц не обзванивается или сервер отметок не знает),
- * paused — приглушить (отмечены другие файлы, этот операторы не получают), toggle — нажатие меняет отметку.
+ * «Заявки с сайта» месяца (09.12.2026, сервер — dial_list/site_leads.py, batches[].source 'site'): заявки приходят сами
+ * и всегда в работе — отметкой «в работу» файл не отмечается (отметка поставила бы на паузу все остальные файлы).
  */
-export const batchRowState = (batch, { focusShown = false, focusOn = false, canEdit = false } = {}) => ({
-    mark: focusShown ? Boolean(batch?.focused) : null,
-    paused: Boolean(focusOn && !batch?.focused),
-    toggle: Boolean(focusShown && canEdit),
-});
+export const isSiteBatch = (batch) => String(batch?.source || '') === 'site';
+
+/**
+ * Строка файла: mark — кружок отметки (null — кружков нет: месяц не обзванивается или сервер отметок не знает),
+ * paused — приглушить (отмечены другие файлы, этот операторы не получают), toggle — нажатие меняет отметку,
+ * always — файл всегда в работе (заявки с сайта): без кружка и не приглушается.
+ */
+export const batchRowState = (batch, { focusShown = false, focusOn = false, canEdit = false } = {}) => (
+    isSiteBatch(batch)
+        ? { mark: null, paused: false, toggle: false, always: true }
+        : {
+            mark: focusShown ? Boolean(batch?.focused) : null,
+            paused: Boolean(focusOn && !batch?.focused),
+            toggle: Boolean(focusShown && canEdit),
+            always: false,
+        });
 
 /**
  * Сводка из ответа на отметку — того ли отдела и месяца, что сейчас на экране (scope.period '' — обзваниваемый
@@ -91,7 +102,7 @@ export const focusErrorText = (error) => {
 
 /** Метка в шапке отдела, пока отбор включён: «в работе 2 из 16 файлов» (только обзваниваемый месяц). */
 export const focusSubtitleNote = (summary) => {
-    const files = Array.isArray(summary?.batches) ? summary.batches : [];
+    const files = (Array.isArray(summary?.batches) ? summary.batches : []).filter((b) => !isSiteBatch(b));
     const on = focusedIds(files).length;
     if (!on || summary?.is_active_period === false) return '';
     return `в работе ${on} из ${files.length} ${plural(files.length, 'файла', 'файлов', 'файлов')}`;
@@ -119,7 +130,7 @@ export const withFocusDraft = (batches, draft) => {
 
 /** Справа над списком: «В работе 2 из 5» — отмечено хоть что-то; иначе — что обзванивается вся база. */
 export const focusStateText = (batches) => {
-    const list = Array.isArray(batches) ? batches : [];
+    const list = (Array.isArray(batches) ? batches : []).filter((b) => !isSiteBatch(b));
     const on = focusedIds(list).length;
     if (!on) return 'Обзванивается вся база';
     return `В работе ${on} из ${list.length}`;
