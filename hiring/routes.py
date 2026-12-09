@@ -518,6 +518,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             if not card or not service.visible(ctx, card):
                 return _bad('Карточка не найдена', 'HIRING_NOT_FOUND', 404)
             queries.mark_card_seen(cursor, ctx['user_id'], card_id, now)
+            # Вернулась в пул — почему и от кого (владелец 09.12.2026), как пометка на доске.
+            queries.attach_pool_returns(cursor, [card])
             payload = {
                 'card': public_card(card, ctx),
                 'touches': _json(queries.card_touches(cursor, card_id)),

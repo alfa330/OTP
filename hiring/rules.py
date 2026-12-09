@@ -180,6 +180,10 @@ def wa_repeat_allowed(closed_at, message_at):
     return message_at >= closed_at + timedelta(hours=WA_REPEAT_AFTER_HOURS)
 # В пул руководитель возвращает и карточку из «Не отвечает»: её закрепление то же, что «В работе».
 RELEASABLE_STAGES = ASSIGNED_STAGES + (NO_RESPONSE,)
+# Как взятая карточка возвращается в пул (hiring_assignments.reason): руководитель вручную, «без касаний» по сроку,
+# отключение рекрутера. Такая карточка в пуле помечена «вернулась» — почему и от кого (владелец 09.12.2026: вернувшиеся
+# при отключении рекрутера карточки приняли за новые отклики со старой датой).
+POOL_RETURN_REASONS = ('release', 'auto_timeout', 'recruiter_off')
 # Этапы, по которым строится воронка дашборда (ТЗ 8.1, блок 2), в порядке ТЗ; «Отработал 10 дней» — за 7 днями.
 FUNNEL_STAGES = (IN_WORK, 'dialed', INVITED_OFFICE, ONLINE_INTERVIEW, INVITED_TRAINING, ON_TRAINING, ON_LINE, HIRED, HIRED_10)
 FUNNEL_LABELS = dict(STAGES, dialed='Дозвон (хотя бы один успешный)', **{HIRED_10: HIRED_10_LABEL})
