@@ -1001,7 +1001,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             if modes is not None:
                 holder = line.get("icore_user") or {}
                 if holder.get("id") is None:
-                    line["mode"], line["mode_unit"] = None, None
+                    line["mode"], line["mode_unit"], line["mode_request"] = None, None, None
                     continue
                 # Обзвоны (05.12.2026): mode_unit — в каком обзвоне оператор (None — на своей линии). mode — как раньше:
                 # 'activation' — в обзвоне этой вкладки (у отдела линий — в любом), 'host' — на своей линии, 'other' — во
@@ -1012,6 +1012,11 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                     line["mode"] = "activation"
                 else:
                     line["mode"] = "other" if unit is not None else "host"
+                # Переключат «после итога» (09.12.2026): занят разговором или итогом — куда, когда освободится
+                # (unit_id: обзвон, None — своя линия); нет просьбы — None.
+                requests = modes.get("requests") or {}
+                line["mode_request"] = ({"unit_id": requests[str(holder["id"])]}
+                                        if str(holder["id"]) in requests else None)
         return jsonify({
             "status": "success",
             "sip_server": svc.department_sip_server(lines_department),

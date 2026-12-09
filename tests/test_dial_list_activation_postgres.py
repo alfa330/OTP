@@ -1178,9 +1178,12 @@ def test_long_call_and_its_missing_outcome_hold_the_mode(hosted):
     hosted.poll_now()
     svc.get_state(RCC_OWN, phone_version=GUARDED)
     assert svc.set_line_modes(RCC, 'activation', user_ids=[RCC_OWN], changed_by=1)["changed"] == 0
+    assert svc.operator_mode(RCC_OWN) is None
     outcome = str(hosted.one("SELECT id FROM dial_list_outcomes WHERE department_id = %s", (RCC,))[0])
     svc.set_attempt_outcome(RCC_OWN, attempt["attempt_id"], outcome)
-    assert svc.set_line_modes(RCC, 'activation', user_ids=[RCC_OWN], changed_by=1)["changed"] == 1
+    # Итог поставлен — просьба руководителя исполнена сама (09.12.2026), повторно переключать некого.
+    assert svc.operator_mode(RCC_OWN) == (SZOV, RCC)
+    assert svc.set_line_modes(RCC, 'activation', user_ids=[RCC_OWN], changed_by=1)["changed"] == 0
 
 
 def test_release_and_reseat_keep_the_mode_while_the_outcome_is_owed(hosted):

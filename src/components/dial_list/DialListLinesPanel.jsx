@@ -6,7 +6,8 @@ import {
 import CustomSelect from '../ui/CustomSelect';
 import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine } from './linePicker';
 import {
-    MODE_HOST, allModeOptions, lineModeOptions, lineModeValue, modeCounts, modeCountsText, modeRequest, modeResultToast,
+    MODE_HOST, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, modeCounts, modeCountsText, modeRequest,
+    modeResultToast,
 } from './lineModes';
 import { ALL_DEPARTMENTS, departmentOptions, filterActive, filterLines, shownOperatorIds } from './linesFilter';
 
@@ -132,7 +133,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         // других обзвонов (их видно в строках).
         if (narrowed) {
             if (!shownIds.length) return;
-            if (!window.confirm(`Перевести показанные линии (${shownIds.length}) в режим «${name}»? Переключатся операторы этих линий, в том числе из других обзвонов. Кто сейчас в разговоре или не поставил итог, останется в прежнем режиме.`)) return;
+            if (!window.confirm(`Перевести показанные линии (${shownIds.length}) в режим «${name}»? Переключатся операторы этих линий, в том числе из других обзвонов. Кто сейчас в разговоре или не поставил итог, переключится сам, как только освободится.`)) return;
             switchMode({ ...modeRequest(value), user_ids: shownIds }, 'all');
             return;
         }
@@ -141,7 +142,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         const scope = modes?.hosted
             ? (value === MODE_HOST ? 'Операторы этого обзвона вернутся на свои линии.' : 'Переключатся те, кто сейчас на своей линии; операторы других обзвонов останутся там.')
             : 'Переключатся все занятые линии.';
-        if (!window.confirm(`Перевести линии в режим «${name}»? ${scope} Кто сейчас в разговоре или не поставил итог, останется в прежнем режиме.`)) return;
+        if (!window.confirm(`Перевести линии в режим «${name}»? ${scope} Кто сейчас в разговоре или не поставил итог, переключится сам, как только освободится.`)) return;
         switchMode({ ...modeRequest(value), all: true }, 'all');
     };
 
@@ -206,7 +207,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                 <section className="space-y-1.5">
                     <div className="flex items-center gap-1.5 px-1">
                         <span className={iosGroupLabel}>Режим линий</span>
-                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, остальные — обзвоны раздела «Обзвон СЗоК» со своей базой и проверкой. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. Кто сейчас в разговоре или не поставил итог, переключается после этого. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
+                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, остальные — обзвоны раздела «Обзвон СЗоК» со своей базой и проверкой. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. Кто сейчас в разговоре или не поставил итог прошлого разговора, переключится сам, как только освободится: у его линии видно, куда. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
                     </div>
                     <div className={`${iosCard} flex flex-wrap items-center justify-between gap-3 px-4 py-3`}>
                         <div className="text-[13px] text-slate-600">
@@ -345,6 +346,13 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                                                 <span className="text-slate-400">никому в iCORE не назначена</span>
                                             )}
                                         </div>
+                                        {/* Занят разговором или итогом — сервер переключит сам, когда освободится (09.12.2026). */}
+                                        {lineModes && line.icore_user && lineModeRequestText(line, lineModes) && (
+                                            <div className="mt-0.5 flex items-center gap-1 text-[12px] text-amber-700">
+                                                <FaIcon className="fas fa-hourglass-half" />
+                                                {lineModeRequestText(line, lineModes)}
+                                            </div>
+                                        )}
                                     </div>
                                     {lineModes && line.icore_user && (modeOptions.length <= 3 ? (
                                         <IosSegmented

@@ -3004,6 +3004,9 @@ class SignedDriversNeverIssuedTests(unittest.TestCase):
         svc = dial_service.DialListService(db=db, sign_checker=checker)
         svc.operator_context = self._ctx
         svc.get_state = lambda uid, phone_version=None: {"portion": "новая"}
+        # Переключение режима «после итога» (09.12.2026) — своё чтение до operator_context; здесь его нет
+        # (просьб нет), его проверяет test_dial_list_mode_requests_postgres.py.
+        svc._settle_mode_request = lambda uid: False
         return svc, cur, db, checker
 
     def test_refusals_come_before_sapar(self):

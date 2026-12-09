@@ -75,12 +75,14 @@ export const modeCounts = (lines = [], lineModes = null) => {
     return { taken: taken.length, activation: inUnits, byUnit };
 };
 
-/** Сводка режима строкой: во вкладке обзвона — «в этом обзвоне N из M», у отдела линий — по каждому обзвону. */
+/** Сводка режима строкой: во вкладке обзвона — «в этом обзвоне N из M» и сколько в других обзвонах (их «Всем» отсюда
+ *  не трогает, 09.12.2026), у отдела линий — по каждому обзвону. */
 export const modeCountsText = (counts, lineModes) => {
     const units = lineUnits(lineModes);
     if (lineModes?.hosted) {
         const own = counts.byUnit[Number(lineModes?.container?.id)] || 0;
-        return `В этом обзвоне — ${own} из ${counts.taken} занятых линий`;
+        const others = (counts.activation || 0) - own;
+        return `В этом обзвоне — ${own} из ${counts.taken} занятых линий${others > 0 ? ` · в других обзвонах — ${others}` : ''}`;
     }
     const parts = units.map((u) => `«${u.name}» ${counts.byUnit[u.id] || 0}`);
     return `${parts.length ? `В обзвонах: ${parts.join(' · ')}` : 'Обзвонов нет'} — из ${counts.taken} занятых линий`;
@@ -92,20 +94,41 @@ const modeName = (result, lineModes) => {
     return unit ? unit.name : 'Обзвон';
 };
 
-/** Тост по ответу переключения: сколько переключено и куда, кого пропустили и почему, сколько строк вернули. */
+/** Подпись строки, которую переключат «после итога» (09.12.2026): оператор в разговоре или не поставил итог — сервер
+ *  запомнил, куда его перевести, и переключит сам (line.mode_request {unit_id}: обзвон, null — своя линия). Нет
+ *  просьбы — ''. */
+export const lineModeRequestText = (line, lineModes) => {
+    const request = line?.mode_request;
+    if (!request || typeof request !== 'object') return '';
+    const unitId = request.unit_id;
+    const name = unitId == null
+        ? hostLabel(lineModes)
+        : (lineUnits(lineModes).find((u) => u.id === Number(unitId))?.name || 'обзвон');
+    return `Переключится в «${name}», как только освободится`;
+};
+
+/** Тост по ответу переключения: сколько переключено и куда, кого переключат после разговора или итога (deferred,
+ *  сервер 09.12.2026; старый — «не переключены»), сколько строк вернули, сколько осталось в других обзвонах (others_kept:
+ *  «Всем» во вкладке обзвона их не трогает). */
 export const modeResultToast = (result, lineModes) => {
     const mode = modeName(result, lineModes);
     const changed = Number(result?.changed) || 0;
     const skipped = Array.isArray(result?.skipped) ? result.skipped : [];
     const released = Number(result?.released_rows) || 0;
+    const others = Number(result?.others_kept) || 0;
+    const deferred = skipped.length > 0 && skipped.every((s) => s && s.deferred === true);
     const parts = [];
     if (changed) parts.push(`${changed === 1 ? 'Линия переведена' : `Линий переведено: ${changed}`} в режим «${mode}»`);
-    else if (!skipped.length) parts.push(`Уже в режиме «${mode}»`);
+    else if (!skipped.length) parts.push(others ? 'В этом обзвоне переключать некого' : `Уже в режиме «${mode}»`);
     if (released) parts.push(`водителей вернули в общий список: ${released}`);
     if (skipped.length) {
         const names = skipped.slice(0, 3).map((s) => s.name || `#${s.user_id}`).join(', ');
-        parts.push(`не переключены (идёт звонок или не поставлен итог): ${names}${skipped.length > 3 ? '…' : ''}`);
+        const more = skipped.length > 3 ? '…' : '';
+        parts.push(deferred
+            ? `${skipped.length === 1 ? 'переключится' : 'переключатся'} в «${mode}», как только закончат разговор и поставят итог: ${names}${more}`
+            : `не переключены (идёт звонок или не поставлен итог): ${names}${more}`);
     }
+    if (others) parts.push(`в других обзвонах остались: ${others} — их переключают во вкладке их обзвона или в «${hostLabel(lineModes)}»`);
     const cap = (t) => (t ? t[0].toUpperCase() + t.slice(1) : t);
-    return { text: parts.map(cap).join('. '), kind: skipped.length && !changed ? 'error' : 'success' };
+    return { text: parts.map(cap).join('. '), kind: skipped.length && !changed && !deferred ? 'error' : 'success' };
 };

@@ -3513,7 +3513,7 @@ class DialListService:
     # (профиль 'tez' у «Активации» — без перезапуска), автоцикл «Активного» — со следующим обновлением настроек.
     MODE_ACTIVATION = "activation"
     MODE_HOST = "host"
-    MODE_BUSY = "Идёт звонок или не поставлен итог прошлого разговора — переключите после"
+    MODE_BUSY = "Идёт звонок или не поставлен итог прошлого разговора — переключится, как только освободится"
 
     # Обзвоны на линиях отдела (05.12.2026): их может быть несколько — «Активация», «Провайдер» и новые. Архивный обзвон
     # в режимах не участвует (в архив он уходит только без операторов — update_campaign).
@@ -3574,6 +3574,7 @@ class DialListService:
             cur.execute("SELECT name FROM departments WHERE id = %s", (host,))
             row = cur.fetchone()
             unit_modes = self._unit_modes(cur, host, [u for u, _n in units])
+            requests = self._mode_requests(cur, host)
         names = dict(units)
         if hosted and container not in names:
             # Обзвон вкладки в архиве — его операторов не показываем, а сама вкладка работает.
@@ -3584,7 +3585,87 @@ class DialListService:
                 "hosted": hosted,
                 "modes": modes,
                 "units": [{"id": unit, "name": name} for unit, name in units],
-                "unit_modes": {str(uid): unit for uid, unit in unit_modes.items()}}
+                "unit_modes": {str(uid): unit for uid, unit in unit_modes.items()},
+                # Кого переключат «после итога» (09.12.2026) и куда: id обзвона или None — на свою линию.
+                "requests": {str(uid): unit for uid, unit in requests.items()}}
+
+    @staticmethod
+    def _mode_requests(cur, host_id):
+        """{id сотрудника: id обзвона или None} — просьбы переключить режим «после итога» на линиях отдела host_id."""
+        cur.execute("SELECT user_id, department_id FROM dial_list_operator_mode_requests WHERE host_department_id = %s",
+                    (int(host_id),))
+        return {int(r[0]): (int(r[1]) if r[1] is not None else None) for r in cur.fetchall()}
+
+    @staticmethod
+    def _save_mode_request(cur, user_id, target, host_id, changed_by):
+        """Запомнить просьбу переключить занятого оператора, когда освободится (_settle_mode_request): target — обзвон,
+        None — своя линия. Новая просьба заменяет прежнюю."""
+        cur.execute("""
+            INSERT INTO dial_list_operator_mode_requests (user_id, department_id, host_department_id, set_by, set_at)
+            VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (user_id) DO UPDATE SET department_id = EXCLUDED.department_id,
+                host_department_id = EXCLUDED.host_department_id, set_by = EXCLUDED.set_by, set_at = EXCLUDED.set_at
+        """, (int(user_id), target, int(host_id), changed_by))
+
+    @staticmethod
+    def _drop_mode_request(cur, user_id):
+        cur.execute("DELETE FROM dial_list_operator_mode_requests WHERE user_id = %s", (int(user_id),))
+
+    def _switch_mode_tx(self, cur, user_id, now, target, host_id, changed_by):
+        """Переключить режим оператора в транзакции вызывающего — замок оператора взят, он не занят (_operator_busy):
+        target — обзвон, None — своя линия. Выданные ему водители прежнего обзвона (now; None — своей линии, host_id),
+        по которым звонок не идёт, — в общий список; просьба «после итога» исполнена. Возвращает, сколько строк
+        вернули."""
+        if target is not None:
+            cur.execute("""
+                INSERT INTO dial_list_operator_modes (user_id, department_id, host_department_id, set_by, set_at)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (user_id) DO UPDATE SET department_id = EXCLUDED.department_id,
+                    host_department_id = EXCLUDED.host_department_id, set_by = EXCLUDED.set_by,
+                    set_at = EXCLUDED.set_at
+            """, (int(user_id), int(target), int(host_id), changed_by))
+        else:
+            cur.execute("DELETE FROM dial_list_operator_modes WHERE user_id = %s", (int(user_id),))
+        self._drop_mode_request(cur, user_id)
+        return self._release_operator_rows(cur, user_id, now if now is not None else host_id)
+
+    def _settle_mode_request(self, user_id):
+        """Просьба руководителя переключить режим «после итога» (09.12.2026, dial_list_operator_mode_requests):
+        оператор свободен — звонка нет, итог поставлен — исполняем. Зовут ручки телефона до operator_context
+        (состояние, «Ещё», автоцикл — телефон сразу видит новый режим) и итог — после записи. Обзвона, куда просили,
+        на этих линиях больше нет (архив) или оператор уже там — просьба снимается. Нет просьбы — один запрос по ключу.
+        Сбой — в журнал: работа телефона из-за надстройки не встаёт."""
+        try:
+            with self.db._get_cursor() as cur:
+                cur.execute("SELECT 1 FROM dial_list_operator_mode_requests WHERE user_id = %s", (int(user_id),))
+                if not cur.fetchone():
+                    return False
+                self._lock_operator(cur, user_id)
+                cur.execute("""
+                    SELECT department_id, host_department_id, set_by FROM dial_list_operator_mode_requests
+                    WHERE user_id = %s FOR UPDATE
+                """, (int(user_id),))
+                row = cur.fetchone()
+                if not row or self._operator_busy(cur, user_id):
+                    return False
+                target = int(row[0]) if row[0] is not None else None
+                host, set_by = int(row[1]), row[2]
+                units = dict(self._host_units(cur, host))
+                now = self._unit_modes(cur, host, list(units)).get(int(user_id))
+                if (target is not None and target not in units) or now == target:
+                    self._drop_mode_request(cur, user_id)
+                    log.info("dial_list: просьба переключить сотрудника %s в %s снята: %s", user_id,
+                             f"обзвон {target}" if target is not None else "свою линию",
+                             "он уже там" if now == target else "обзвона на линиях нет")
+                    return False
+                released = self._switch_mode_tx(cur, user_id, now, target, host, set_by)
+            log.info("dial_list: сотрудник %s освободился — режим линий отдела %s → %s (просьба руководителя %s), "
+                     "строк вернули в общий список %d", user_id, host,
+                     f"обзвон {target}" if target is not None else "своя линия", set_by, released)
+            return True
+        except Exception:
+            log.exception("dial_list: просьба переключить режим сотрудника %s не исполнена", user_id)
+            return False
 
     def clear_operator_mode(self, user_id):
         """Снять режим оператора (посадка на линию, снятие с неё). Пока у него звонок или не поставлен итог
@@ -3606,6 +3687,8 @@ class DialListService:
                 cur.execute("DELETE FROM dial_list_operator_modes WHERE user_id = %s RETURNING department_id",
                             (int(user_id),))
                 row = cur.fetchone()
+                # Просьба «после итога» с прежней линии — тоже: посадка решает заново.
+                self._drop_mode_request(cur, user_id)
             if row:
                 log.info("dial_list: у сотрудника %s снят режим линии (обзвон отдела %s)", user_id, row[0])
         except Exception:
@@ -3667,10 +3750,13 @@ class DialListService:
     def set_line_modes(self, department_id, mode, user_ids=None, all_lines=False, changed_by=None, unit_id=None):
         """Переключить режим операторам линий (вкладка «Линии» удалённого КЦ или обзвона): mode 'activation' — работать
         в обзвоне unit_id (из вкладки обзвона — в нём, у отдела линий с одним обзвоном — в нём), 'host' — в обзвоне своей
-        линии. user_ids — кому; all_lines — всем, кто сидит на линиях (из вкладки обзвона «все в обзвон» — только тем, кто
-        на своей линии: операторов другого обзвона не забираем; «все на линию» — только операторам этого обзвона).
-        Занятого звонком или итогом не переключаем (skipped с причиной). Выданные ему строки прежнего обзвона, по
-        которым звонок не идёт, возвращаются в общий список. Возвращает {mode, unit_id, changed, skipped, released_rows,
+        линии. user_ids — кому: их переключаем, в каком бы обзвоне они ни были (09.12.2026: из вкладки «Провайдера»
+        «Удаленный КЦ» у оператора «Активации» молча не делал ничего); all_lines — всем, кто сидит на линиях (из вкладки
+        обзвона «все в обзвон» — только тем, кто на своей линии: операторов другого обзвона не забираем; «все на линию» —
+        только операторам этого обзвона, others_kept — сколько осталось в других).
+        Занятого звонком или итогом сразу не переключаем: просьба ждёт и исполняется, когда он освободится
+        (_settle_mode_request; skipped с причиной и deferred). Выданные ему строки прежнего обзвона, по которым звонок не
+        идёт, возвращаются в общий список. Возвращает {mode, unit_id, changed, skipped, released_rows, others_kept,
         line_modes}."""
         mode = str(mode or "").strip().lower()
         if mode == PROFILE_REMOTE_CC:
@@ -3715,38 +3801,46 @@ class DialListService:
                     wanted.append(uid)
             if not wanted:
                 raise DialListError("Укажите, кому переключить режим")
-        changed, skipped, released = [], [], 0
+        changed, skipped, released, others_kept, settled = [], [], 0, 0, []
+        if all_lines and hosted and target is None:
+            # «Все на свои линии» из вкладки обзвона: и просьбы перевести кого-то В этот обзвон «после итога» снимаются.
+            with self.db._get_cursor() as cur:
+                cur.execute("DELETE FROM dial_list_operator_mode_requests WHERE host_department_id = %s "
+                            "AND department_id = %s", (host, container))
         for uid in wanted:
             now = current.get(uid)
-            if target is not None:
-                if now == target or (all_lines and hosted and now is not None):
+            if all_lines and hosted:
+                # Вкладка обзвона «всем» трогает только своих: «в обзвон» — тех, кто на своей линии (и уже в нём),
+                # «на свои линии» — операторов этого обзвона.
+                mine = (now is None or now == target) if target is not None else now == container
+                if not mine:
+                    others_kept += 1 if now is not None and now != container else 0
                     continue
-            elif now is None or (hosted and now != container):
+            if now == target:
+                # Уже там: прежняя просьба «после итога» (переключить в другое место) этим решением отменена.
+                settled.append(uid)
                 continue
             with self.db._get_cursor() as cur:
                 self._lock_operator(cur, uid)
                 if self._operator_busy(cur, uid):
-                    skipped.append({"user_id": uid, "name": operators[uid].get("name") or "", "reason": self.MODE_BUSY})
+                    # Итог разговора ставят из справочника его обзвона — переключим, как только освободится.
+                    self._save_mode_request(cur, uid, target, host, changed_by)
+                    skipped.append({"user_id": uid, "name": operators[uid].get("name") or "", "reason": self.MODE_BUSY,
+                                    "deferred": True})
                     continue
-                if target is not None:
-                    cur.execute("""
-                        INSERT INTO dial_list_operator_modes (user_id, department_id, host_department_id, set_by, set_at)
-                        VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-                        ON CONFLICT (user_id) DO UPDATE SET department_id = EXCLUDED.department_id,
-                            host_department_id = EXCLUDED.host_department_id, set_by = EXCLUDED.set_by,
-                            set_at = EXCLUDED.set_at
-                    """, (uid, target, host, changed_by))
-                else:
-                    cur.execute("DELETE FROM dial_list_operator_modes WHERE user_id = %s", (uid,))
                 # Водители прежнего обзвона (своей линии или другого обзвона), по которым звонок не идёт, — в общий список.
-                released += self._release_operator_rows(cur, uid, now if now is not None else host)
+                released += self._switch_mode_tx(cur, uid, now, target, host, changed_by)
             changed.append(uid)
+        if settled:
+            with self.db._get_cursor() as cur:
+                cur.execute("DELETE FROM dial_list_operator_mode_requests WHERE user_id = ANY(%s)", (settled,))
         if changed or skipped:
-            log.info("dial_list: режим линий отдела %s → %s%s: переключено %d (%s), занятых пропущено %d, строк вернули "
-                     "в общий список %d, руководитель %s", host, mode, f" (обзвон {target})" if target else "",
-                     len(changed), ", ".join(str(u) for u in changed), len(skipped), released, changed_by)
+            log.info("dial_list: режим линий отдела %s → %s%s: переключено %d (%s), занятых — после итога %d (%s), "
+                     "строк вернули в общий список %d, руководитель %s", host, mode,
+                     f" (обзвон {target})" if target else "", len(changed), ", ".join(str(u) for u in changed),
+                     len(skipped), ", ".join(str(s["user_id"]) for s in skipped), released, changed_by)
         return {"mode": mode, "unit_id": target, "changed": len(changed), "skipped": skipped, "released_rows": released,
-                "line_modes": self.line_modes_block(department_id)}
+                "others_kept": others_kept, "line_modes": self.line_modes_block(department_id)}
 
     # ------------------------------------------------------------ «Сбросить список» (04.12.2026)
     # Владелец, 04.12.2026: «я подключил им декабрь, но список всё ещё ноябрьский… надо добавить возможность сбросить
@@ -5613,6 +5707,9 @@ class DialListService:
         log.info("dial_list: оператор %s указал итог %s%s по попытке %s%s", ctx["user_id"], outcome[1],
                  f" · {subtype[1]}" if subtype else "", attempt_id,
                  f", срок {due_moment.isoformat()}" if due_moment else "")
+        # Итог поставлен — просьба руководителя переключить режим «после итога» (09.12.2026) исполняется сейчас:
+        # следующий звонок телефон берёт уже в новом режиме.
+        self._settle_mode_request(ctx["user_id"])
         result = {"attempt_id": attempt_id,
                   "outcome": {"id": _sid(outcome[0]), "name": outcome[1], "color": outcome[2],
                               "requeue": bool(outcome[3]),
@@ -7408,6 +7505,8 @@ class DialListService:
         Удалённому КЦ и обзвонам СЗоВ на его линиях (06.12.2026) с телефоном 3.22.66+ — блок qr_direct {granted}, если
         роль показывает QR (qr_granted не None): True — сессия телефона подтверждена сканом QR, тогда и direct_dial
         (номер придёт только в ответе на «Позвонить», dials_direct); False — не подтверждена, телефон рисует кнопку QR."""
+        # Просьба руководителя переключить режим «после итога» (09.12.2026): свободен — переключаем до состояния.
+        self._settle_mode_request(user_id)
         ctx = self.operator_context(user_id)
         self.reconcile(ctx)
         # Строки без обработки 8 ч — в общий список (24.11.2026); не чаще раза в IDLE_ROW_SWEEP_SEC на отдел.
@@ -8499,6 +8598,7 @@ class DialListService:
         опроса запирали одно и то же навстречу друг другу, и база обрывала одного взаимной
         блокировкой (40P01): телефону — 500 на «Ещё» или на опрос состояния. На случай иной
         такой встречи транзакция выдачи повторяется один раз."""
+        self._settle_mode_request(user_id)
         ctx = self.operator_context(user_id)
         settings = ctx["settings"]
         with self.db._get_cursor() as cur:
@@ -12406,6 +12506,7 @@ class DialListService:
           4. выдача обработана — новая пачка (issue_next_portion: перед ней — проверка поездок);
              пул пуст — reason 'empty'.
         Ответ — состояние телефона и next {assignment_id, lead_id, full_name, kind} или null."""
+        self._settle_mode_request(user_id)
         ctx = self.operator_context(user_id)
         settings = ctx["settings"]
         if not is_autodial(settings) or not settings.get("auto_dial"):

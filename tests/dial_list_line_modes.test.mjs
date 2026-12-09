@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    MODE_ACTIVATION, MODE_HOST, allModeOptions, lineModeOptions, lineModeValue, lineUnits, modeCounts, modeCountsText,
-    modeRequest, modeResultToast,
+    MODE_ACTIVATION, MODE_HOST, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, lineUnits, modeCounts,
+    modeCountsText, modeRequest, modeResultToast,
 } from '../src/components/dial_list/lineModes.js';
 
 const HOST = { id: 1954, name: 'Удаленный КЦ' };
@@ -54,8 +54,44 @@ test('счёт: только занятые линии, по обзвонам', 
     const counts = modeCounts(lines, AT_HOST);
     assert.deepEqual(counts, { taken: 3, activation: 2, byUnit: { 1: 1, 1000000: 1 } });
     assert.equal(modeCountsText(counts, AT_HOST), 'В обзвонах: «Активация» 1 · «Провайдер» 1 — из 3 занятых линий');
-    assert.equal(modeCountsText(counts, IN_PROVIDER), 'В этом обзвоне — 1 из 3 занятых линий');
+    // Во вкладке обзвона видно и тех, кто в других обзвонах: их «Всем» отсюда не трогает (09.12.2026).
+    assert.equal(modeCountsText(counts, IN_PROVIDER), 'В этом обзвоне — 1 из 3 занятых линий · в других обзвонах — 1');
+    assert.equal(modeCountsText({ taken: 3, activation: 1, byUnit: { 1000000: 1 } }, IN_PROVIDER),
+        'В этом обзвоне — 1 из 3 занятых линий');
     assert.deepEqual(modeCounts(undefined), { taken: 0, activation: 0, byUnit: {} });
+});
+
+test('переключение «после итога» (09.12.2026): тост зелёный, у строки — куда переключится', () => {
+    const one = modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [{ user_id: 7, name: 'Айгерим', deferred: true }] },
+        AT_HOST);
+    assert.deepEqual(one, {
+        text: 'Переключится в «Удаленный КЦ», как только закончат разговор и поставят итог: Айгерим', kind: 'success',
+    });
+    const many = modeResultToast({
+        mode: MODE_ACTIVATION, unit_id: 1, changed: 2,
+        skipped: [1, 2].map((i) => ({ user_id: i, name: `Оператор ${i}`, deferred: true })),
+    }, AT_HOST);
+    assert.equal(many.text, 'Линий переведено: 2 в режим «Активация». '
+        + 'Переключатся в «Активация», как только закончат разговор и поставят итог: Оператор 1, Оператор 2');
+    assert.equal(many.kind, 'success');
+    assert.equal(lineModeRequestText({ mode_request: { unit_id: null } }, AT_HOST),
+        'Переключится в «Удаленный КЦ», как только освободится');
+    assert.equal(lineModeRequestText({ mode_request: { unit_id: 1000000 } }, IN_PROVIDER),
+        'Переключится в «Провайдер», как только освободится');
+    assert.equal(lineModeRequestText({ mode_request: null }, AT_HOST), '');
+    assert.equal(lineModeRequestText({}, AT_HOST), '');
+});
+
+test('«Всем» во вкладке обзвона, когда его операторов нет, — не «Уже в режиме», а сколько в других (прод 09.12)', () => {
+    const toast = modeResultToast({ mode: MODE_HOST, changed: 0, skipped: [], others_kept: 55 }, IN_PROVIDER);
+    assert.deepEqual(toast, {
+        text: 'В этом обзвоне переключать некого. '
+            + 'В других обзвонах остались: 55 — их переключают во вкладке их обзвона или в «Удаленный КЦ»',
+        kind: 'success',
+    });
+    assert.equal(modeResultToast({ mode: MODE_HOST, changed: 18, skipped: [], others_kept: 55 }, IN_PROVIDER).text,
+        'Линий переведено: 18 в режим «Удаленный КЦ». '
+        + 'В других обзвонах остались: 55 — их переключают во вкладке их обзвона или в «Удаленный КЦ»');
 });
 
 test('итог переключения словами: куда — по имени обзвона', () => {
@@ -86,4 +122,7 @@ test('проводка: панель линий шлёт тело modeRequest и
     assert.match(panel, /switchMode\(\{ \.\.\.modeRequest\(value\), all: true \}, 'all'\)/);
     assert.match(panel, /value=\{lineModeValue\(line, lineModes\)\}/);
     assert.match(panel, /allModeOptions\(lineModes\)\.map/);
+    // Строка занятого — куда переключится; подтверждения не обещают «останется в прежнем режиме».
+    assert.match(panel, /\{lineModeRequestText\(line, lineModes\)\}/);
+    assert.doesNotMatch(panel, /останется в прежнем режиме/);
 });
