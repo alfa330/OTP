@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """«Чаты водителей» на Syntony (25.11.2026) — без базы: правила ленты, поиск водителя по хвосту,
-подпись ссылок на вложения, ручки поиска, «Передан», «открыл», контекста и вложений.
+подпись ссылок на вложения, ручки поиска, «Передан», «открыл», контекста и вложений; «Передан»
+внутренним комментарием в сам чат Syntony (POST /v1/notes, 09.12.2026).
 
 SQL на настоящем Postgres — tests/test_driver_chats_syntony_postgres.py. Номера и люди выдуманы.
 """
@@ -22,8 +23,9 @@ try:
 except ImportError:  # pragma: no cover
     Flask = None
 
-from driver_chats import chat2desk, queries, syntony  # noqa: E402
+from driver_chats import chat2desk, queries, syntony, syntony_notes  # noqa: E402
 from syntony_chats import client as syntony_client  # noqa: E402
+from syntony_window import client as window_client  # noqa: E402
 
 if Flask is not None:
     from driver_chats.routes import build_driver_chats_blueprint  # noqa: E402
@@ -49,6 +51,21 @@ def row(mid, *, direction='inbound', sender='contact', author=None, content='tex
 
 def build_media(message_id):
     return '/api/driver_chats/media/%s?s=x' % message_id
+
+
+class FakeResponse:
+    """Ответ requests для POST /v1/notes."""
+
+    def __init__(self, status_code, payload=None, headers=None, raw=None):
+        self.status_code = status_code
+        self._payload = payload
+        self.headers = headers or {}
+        self.content = raw if raw is not None else (b'{}' if payload is not None else b'')
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError('не JSON')
+        return self._payload
 
 
 class SourceTests(unittest.TestCase):
@@ -282,14 +299,15 @@ class FileLinkClientTests(unittest.TestCase):
 class SyntonyRoutesTests(unittest.TestCase):
     """Ручки раздела целиком при DRIVER_CHATS_SOURCE=syntony."""
 
-    def build(self, *, found=('77011234567', 'Асхат'), rows=(), notes=(), used=0, extra=0,
-              role='operator', stale=None, has_channel=True, person_status='working',
-              media_ok=True):
+    def build(self, *, found=('77011234567', 'Асхат'), rows=(), notes=(), note_ids=(), used=0,
+              extra=0, role='operator', stale=None, has_channel=True, person_status='working',
+              media_ok=True, notes_key=False, syntony_reply=None):
         context = {'user_id': 7, 'name': 'Оператор СЗоВ', 'role': role,
                    'department_id': 1, 'department_code': 'szov', 'direction_model': 'operator',
                    'status': person_status,
                    'headed_department_ids': [], 'headed_department_codes': []}
-        seen = {'logged': [], 'vendor': [], 'comment': [], 'file_link': []}
+        seen = {'logged': [], 'vendor': [], 'comment': [], 'file_link': [], 'queued': [],
+                'notes_posted': [], 'settled': []}
         cursor = MagicMock()
         db = MagicMock()
 
@@ -313,15 +331,41 @@ class SyntonyRoutesTests(unittest.TestCase):
         _patch(queries, 'log_event', _log)
         _patch(syntony, 'find_contact', lambda *_a, **_k: found)
         _patch(syntony, 'window_rows', lambda *_a, **_k: (list(rows), False))
-        _patch(syntony, 'handoff_messages', lambda *_a, **_k: list(notes))
+        _patch(syntony, 'handoff_marks', lambda *_a, **_k: (list(notes), set(note_ids)))
         _patch(syntony, 'stale_minutes', lambda *_a, **_k: stale)
-        _patch(syntony, 'contact_has_channel', lambda *_a, **_k: has_channel)
+        _patch(syntony, 'contact_conversation', lambda *_a, **_k: 'conv-9' if has_channel else None)
         _patch(syntony, 'media_allowed', lambda *_a, **_k: media_ok)
         _patch(chat2desk, 'find_client', lambda phone: seen['vendor'].append(phone))
         _patch(chat2desk, 'send_internal_comment',
                lambda *a: seen['comment'].append(a) or {'message_id': 1})
         _patch(syntony_client, 'load_config', lambda *_a, **_k: syntony_client.Config(
             url='https://app.syntony.kz/api/chats-api/v1', key='sck_' + 'a' * 32))
+
+        # Ключ окна Syntony (на нём право notes:write): без него «Передан» — только отметка.
+        # notes_key='env' — настоящий load_config: ключ и выключатель — из окружения теста.
+        if notes_key != 'env':
+            _patch(syntony_notes, 'load_config', lambda *_a, **_k: window_client.Config(
+                url='https://app.syntony.kz/v1/iframe', key='sk_live_' + 'b' * 32) if notes_key else None)
+
+        def _create(_c, event_id, _now):
+            seen['queued'].append(event_id)
+            return {'event_id': event_id, 'idempotency_key': 'icore-dch-test', 'state': 'pending',
+                    'result': None, 'note_id': None, 'attempts': 0}
+
+        def _post(url, **kwargs):
+            seen['notes_posted'].append(dict(kwargs, url=url))
+            reply = syntony_reply or (200, {'noteId': 'note-1', 'conversationId': 'conv-9',
+                                            'isDuplicate': False})
+            if isinstance(reply, Exception):
+                raise reply
+            return FakeResponse(*reply)
+
+        def _settle(_c, event_id, outcome, _now):
+            seen['settled'].append((event_id, outcome.note_id, outcome.final, outcome.code))
+
+        _patch(syntony_notes, 'create', _create)
+        _patch(syntony_notes, 'settle', _settle)
+        _patch(syntony_notes.requests, 'post', _post)
 
         def _file_link(_config, message_id, **_k):
             seen['file_link'].append(message_id)
@@ -397,16 +441,19 @@ class SyntonyRoutesTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()
         self.assertFalse(payload['delivered_to_chat'])
+        self.assertIsNone(payload['syntony'], 'без ключа окна комментарий в Syntony не уходит')
         self.assertEqual(payload['message']['id'], 'dch-41')
         self.assertEqual(payload['message']['type'], 'comment')
         self.assertEqual(payload['message']['channelId'], SZOV)
         logged, = seen['logged']
+        # Диалог — тот, где водитель пишет этому парку, по базе, а не присланный экраном.
         self.assertEqual((logged['kind'], logged['source'], logged['syntony_channel_id'],
                           logged['syntony_conversation_id'], logged['phone']),
-                         ('handoff', 'syntony', SZOV, 'conv-1', '77011234567'))
+                         ('handoff', 'syntony', SZOV, 'conv-9', '77011234567'))
         self.assertEqual(logged['comment_text'],
                          'Комментарий от оператора Оператор СЗоВ: просит перезвонить')
         self.assertEqual(seen['comment'], [], 'в Chat2Desk заметка не уходит')
+        self.assertEqual((seen['queued'], seen['notes_posted']), ([], []))
 
     def test_handoff_refuses_foreign_numbers_and_foreign_chats(self):
         client, seen = self.build()
@@ -415,11 +462,11 @@ class SyntonyRoutesTests(unittest.TestCase):
                 response = client.post('/api/driver_chats/handoff', json={
                     'phone': '77011234567', 'channel_id': channel})
                 self.assertEqual(response.get_json()['code'], 'BAD_TARGET')
-        client, seen = self.build(has_channel=False)
+        client, seen = self.build(has_channel=False, notes_key=True)
         response = client.post('/api/driver_chats/handoff', json={
             'phone': '77011234567', 'channel_id': SZOV})
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(seen['logged'], [])
+        self.assertEqual((seen['logged'], seen['queued'], seen['notes_posted']), ([], [], []))
 
     def test_open_keeps_syntony_ids_in_their_own_columns(self):
         client, seen = self.build()
@@ -435,6 +482,91 @@ class SyntonyRoutesTests(unittest.TestCase):
         client, _ = self.build()
         payload = client.get('/api/driver_chats/context').get_json()
         self.assertEqual((payload['source'], payload['handoff_to_chat']), ('syntony', False))
+        client, _ = self.build(notes_key=True)
+        payload = client.get('/api/driver_chats/context').get_json()
+        self.assertEqual((payload['source'], payload['handoff_to_chat']), ('syntony', True))
+
+    HANDOFF = {'phone': '77011234567', 'client_id': None, 'channel_id': SZOV,
+               'dialog_id': 'conv-1', 'channel_name': 'Ноль такси', 'note': 'просит перезвонить'}
+
+    def test_handoff_goes_into_the_syntony_chat_as_an_internal_comment(self):
+        client, seen = self.build(notes_key=True)
+        response = client.post('/api/driver_chats/handoff', json=self.HANDOFF)
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()
+        self.assertTrue(payload['delivered_to_chat'])
+        self.assertEqual(payload['syntony'], {'state': 'delivered', 'result': 'created', 'message': ''})
+        self.assertEqual(payload['message']['id'], 'dch-41', 'отметка в ленте раздела — как раньше')
+        logged, = seen['logged']
+        self.assertEqual((logged['kind'], logged['syntony_conversation_id']), ('handoff', 'conv-9'))
+        self.assertEqual(seen['queued'], [41])
+        posted, = seen['notes_posted']
+        self.assertEqual(posted['url'], 'https://app.syntony.kz/v1/notes')
+        # Адрес — диалог парка, а не номер: Syntony принимает что-то одно.
+        self.assertEqual(posted['json'], {
+            'conversationId': 'conv-9', 'partnerUserId': '7',
+            'text': 'Комментарий от оператора Оператор СЗоВ: просит перезвонить',
+            'idempotencyKey': 'icore-dch-test'})
+        self.assertEqual(posted['headers']['Authorization'], 'Bearer sk_live_' + 'b' * 32)
+        self.assertIs(posted['allow_redirects'], False)
+        self.assertEqual(seen['settled'], [(41, 'note-1', None, 'created')])
+
+    def test_refusal_keeps_the_mark_and_tells_why(self):
+        client, seen = self.build(notes_key=True, syntony_reply=(
+            409, {'error': {'code': 'operator_not_linked', 'message': 'not linked'}}))
+        payload = client.post('/api/driver_chats/handoff', json=self.HANDOFF).get_json()
+        self.assertFalse(payload['delivered_to_chat'])
+        self.assertEqual((payload['syntony']['state'], payload['syntony']['result']),
+                         ('failed', 'operator_not_linked'))
+        self.assertIn('не связана с сотрудником Syntony', payload['syntony']['message'])
+        self.assertEqual(payload['message']['id'], 'dch-41')
+        self.assertEqual(len(seen['logged']), 1, 'отметка в журнале при любом ответе Syntony')
+        self.assertEqual(seen['settled'], [(41, None, 'operator_not_linked', 'operator_not_linked')])
+
+    def test_syntony_down_leaves_the_comment_to_the_delivery_thread(self):
+        for reply in ((503, {'error': {'code': 'operator_lookup_unavailable'}}),
+                      syntony_notes.requests.ConnectionError('нет сети')):
+            with self.subTest(reply=reply):
+                client, seen = self.build(notes_key=True, syntony_reply=reply)
+                payload = client.post('/api/driver_chats/handoff', json=self.HANDOFF).get_json()
+                self.assertFalse(payload['delivered_to_chat'])
+                self.assertEqual(payload['syntony']['state'], 'pending')
+                self.assertEqual(payload['syntony']['message'], syntony_notes.PENDING_MESSAGE)
+                (_event, note_id, final, _code), = seen['settled']
+                self.assertEqual((note_id, final), (None, None), 'строка ждёт повтора')
+
+    def test_a_crash_after_the_journal_is_not_a_500(self):
+        client, seen = self.build(notes_key=True, syntony_reply=ValueError('сбой'))
+        response = client.post('/api/driver_chats/handoff', json=self.HANDOFF)
+        self.assertEqual(response.status_code, 200, '500 позвал бы нажать «Передан» второй раз')
+        self.assertEqual(response.get_json()['syntony']['state'], 'pending')
+        self.assertEqual(len(seen['logged']), 1)
+
+    def test_switch_turns_the_comment_off(self):
+        env = {window_client.ENV_KEY: 'sk_live_' + 'b' * 32}
+        for switch, delivered in (('false', False), ('true', True)):
+            with self.subTest(switch=switch):
+                client, seen = self.build(notes_key='env')
+                with mock.patch.dict(os.environ, dict(env, DRIVER_CHATS_SYNTONY_NOTES=switch)):
+                    payload = client.post('/api/driver_chats/handoff', json=self.HANDOFF).get_json()
+                    ctx = client.get('/api/driver_chats/context').get_json()
+                self.assertEqual((payload['delivered_to_chat'], ctx['handoff_to_chat']),
+                                 (delivered, delivered))
+                self.assertEqual(len(seen['notes_posted']), int(delivered))
+                self.assertEqual(payload['syntony'] is None, not delivered)
+
+    def test_the_comment_returned_by_syntony_is_not_a_second_message(self):
+        client, _ = self.build(rows=[
+            row('m1'),
+            row('note-1', direction='outbound', sender='human', author='Оператор СЗоВ',
+                created='2026-11-25T05:04:00Z', text='Комментарий от оператора'),
+        ], notes=[syntony.handoff_message(event_id=40, text='Комментарий от оператора', created=
+                                          '2026-11-25T10:04:00', channel_id=SZOV)],
+            note_ids={'note-1'})
+        payload = client.get('/api/driver_chats/search?phone=87011234567').get_json()
+        chat, = payload['chats']
+        self.assertEqual([(m['id'], m['type']) for m in chat['messages']],
+                         [('m1', 'from_client'), ('dch-40', 'comment')])
 
     def _signed(self, message_id='p1', user_id=7):
         key = syntony.media_key('секрет сервера')
@@ -495,6 +627,16 @@ class ScreenContractTests(unittest.TestCase):
 
     def test_autoreply_label_comes_from_the_message(self):
         self.assertIn("{m.label || 'Автоответ'}", self.thread)
+
+    def test_handoff_toast_follows_what_syntony_answered(self):
+        send = self.view.split('const sendHandoff = useCallback(')[1].split('const snapshot =')[0]
+        self.assertIn('handoffToast(data, context?.handoff_to_chat)', send)
+        self.assertIn('toast(outcome.text, outcome.kind)', send)
+        self.assertNotIn("toast(texts.sent, 'success')", send, 'не «отправлено» вслепую')
+
+    def test_journal_row_says_when_the_comment_did_not_reach_syntony(self):
+        row = self.view.split('const JournalRow = ')[1].split('const Stat = ')[0]
+        self.assertIn("syntonyNoteLabel(item.syntony_note)", row)
 
 
 if __name__ == '__main__':

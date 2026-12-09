@@ -4,8 +4,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    absolutizeMediaLinks, driverKeyOf, handoffTexts,
+    absolutizeMediaLinks, driverKeyOf, handoffTexts, handoffToast,
 } from '../src/components/driver_chats/chatSource.js';
+import { syntonyNoteLabel } from '../src/components/driver_chats/journalMeta.js';
 
 test('ссылки ручки /media получают адрес API, чужие полные адреса не трогаются', () => {
     const chats = [{
@@ -45,7 +46,7 @@ test('водитель — клиент Chat2Desk, а без него — ном
         driverKeyOf({ clientId: null, phone: '77017654321' }));
 });
 
-test('у Syntony «Передан» не обещает заметку в чате', () => {
+test('без отправки в чат «Передан» не обещает заметку в чате', () => {
     const syntony = handoffTexts(false);
     assert.match(syntony.subtitle, /журнале раздела/);
     assert.doesNotMatch(syntony.subtitle + syntony.sent + syntony.failed, /уйдёт внутренний комментарий/);
@@ -53,4 +54,64 @@ test('у Syntony «Передан» не обещает заметку в чат
     assert.match(chat2desk.subtitle, /В чат уйдёт внутренний комментарий/);
     // Пока /context не ответил — осторожная формулировка, как у Syntony.
     assert.deepEqual(handoffTexts(undefined), syntony);
+});
+
+// С 09.12.2026 «Передан» у Syntony уходит в чат комментарием (/v1/notes): тост — по ответу сервера.
+test('комментарий встал в чат Syntony — зелёное «отправлено»', () => {
+    const toast = handoffToast({
+        delivered_to_chat: true,
+        syntony: { state: 'delivered', result: 'created', message: '' },
+    }, true);
+    assert.deepEqual(toast, { text: handoffTexts(true).sent, kind: 'success' });
+});
+
+test('не встал — красным с причиной от сервера, ждёт повтора — синим', () => {
+    const notLinked = 'Отметка сохранена в журнале, но в Syntony не ушла: ваша учётка не связана с сотрудником Syntony';
+    assert.deepEqual(handoffToast({
+        delivered_to_chat: false,
+        syntony: { state: 'failed', result: 'operator_not_linked', message: notLinked },
+    }, true), { text: notLinked, kind: 'error' });
+    const pending = handoffToast({
+        delivered_to_chat: false,
+        syntony: { state: 'pending', result: 'network', message: 'Syntony сейчас не отвечает' },
+    }, true);
+    assert.deepEqual(pending, { text: 'Syntony сейчас не отвечает', kind: 'info' });
+    // Сервер без текста — всё равно не «отправлено».
+    const bare = handoffToast({ delivered_to_chat: false, syntony: { state: 'failed' } }, true);
+    assert.deepEqual(bare, { text: handoffTexts(false).sent, kind: 'error' });
+});
+
+test('тосты — только видов, которые портал рисует (success, info, error)', () => {
+    const kinds = [
+        handoffToast({ syntony: { state: 'delivered' }, delivered_to_chat: true }, true),
+        handoffToast({ syntony: { state: 'pending', message: 'x' } }, true),
+        handoffToast({ syntony: { state: 'failed', message: 'x' } }, true),
+        handoffToast({ syntony: null, delivered_to_chat: false }, false),
+    ].map((toast) => toast.kind);
+    kinds.forEach((kind) => assert.ok(['success', 'info', 'error'].includes(kind), kind));
+});
+
+test('без ключа Syntony и у Chat2Desk — прежние тексты', () => {
+    // Сервер без ключа окна: отметка только в журнале.
+    assert.deepEqual(handoffToast({ delivered_to_chat: false, syntony: null }, false),
+        { text: handoffTexts(false).sent, kind: 'success' });
+    // Chat2Desk поля delivered_to_chat не присылает — решает /context.
+    assert.deepEqual(handoffToast({ sent: { message_id: 1 } }, true),
+        { text: handoffTexts(true).sent, kind: 'success' });
+    assert.deepEqual(handoffToast(undefined, undefined),
+        { text: handoffTexts(false).sent, kind: 'success' });
+});
+
+test('журнал: строка про Syntony — только у не дошедшего комментария', () => {
+    assert.equal(syntonyNoteLabel(null), null, 'Chat2Desk и прочие действия — без строки');
+    assert.equal(syntonyNoteLabel({ state: 'delivered', result: 'created' }), null, 'норма — без строки');
+    assert.equal(syntonyNoteLabel({ state: 'pending', result: 'network' }).tone, 'pending');
+    const notLinked = syntonyNoteLabel({ state: 'failed', result: 'operator_not_linked' });
+    assert.equal(notLinked.tone, 'failed');
+    assert.match(notLinked.text, /не связана с сотрудником Syntony/);
+    assert.match(syntonyNoteLabel({ state: 'failed', result: 'conversation_not_found' }).text,
+        /нет этой переписки/);
+    assert.match(syntonyNoteLabel({ state: 'failed', result: 'expired' }).text, /сутки/);
+    assert.match(syntonyNoteLabel({ state: 'failed', result: 'invalid_request' }).text,
+        /не приняла/);
 });

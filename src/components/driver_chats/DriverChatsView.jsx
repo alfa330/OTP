@@ -15,10 +15,10 @@ import {
 import {
     kindLabel, roleLabel, formatPhone, formatTime, formatDayShort, formatDayFull,
     dayKeyOf, exportFileName, pluralChats, pluralDays, rangeDays, shiftDaysBack,
-    todayISO, EXPORT_MAX_DAYS, KIND_TONE,
+    todayISO, EXPORT_MAX_DAYS, KIND_TONE, syntonyNoteLabel,
 } from './journalMeta';
 import { recallTabs, rememberTabs, sectionTabs } from './settingsMeta';
-import { absolutizeMediaLinks, driverKeyOf, handoffTexts } from './chatSource';
+import { absolutizeMediaLinks, driverKeyOf, handoffTexts, handoffToast } from './chatSource';
 
 /* Раздел «Чаты водителей» (задача #271).
  *
@@ -26,9 +26,10 @@ import { absolutizeMediaLinks, driverKeyOf, handoffTexts } from './chatSource';
  * суток, открывает нужный чат, снимает скриншот средствами системы и жмёт
  * «Передан». Пока переписка шла из Chat2Desk, в этот же чат уходил внутренний
  * комментарий, который водитель не видит, а чат-менеджер видит у себя. С
- * 25.11.2026 переписка — из Syntony (номера СЗоВ переехали туда 16–23.11), а у
- * её API внутренних заметок нет: «Передан» остаётся отметкой в журнале и в
- * ленте раздела (handoff_to_chat в /context, тексты — chatSource.js).
+ * 25.11.2026 переписка — из Syntony (номера СЗоВ переехали туда 16–23.11); с
+ * 09.12.2026 «Передан» снова уходит и в сам чат — внутренним комментарием
+ * Syntony от имени оператора, а отметка, как и раньше, — в журнал и ленту
+ * раздела (handoff_to_chat в /context, тексты и итог — chatSource.js).
  *
  * ЧЕГО ЗДЕСЬ НАМЕРЕННО НЕТ:
  *
@@ -349,9 +350,8 @@ const DriverChatsView = ({ apiBaseUrl, withAccessTokenHeader, showToast, userId 
                 }),
             });
             const data = await response.json().catch(() => ({}));
-            const texts = handoffTexts(context?.handoff_to_chat);
             if (!response.ok) {
-                toast(data.error || texts.failed, 'error');
+                toast(data.error || handoffTexts(context?.handoff_to_chat).failed, 'error');
                 return;
             }
             setHandedOff((prev) => ({ ...prev, [chatKey(activeChat)]: true }));
@@ -368,7 +368,10 @@ const DriverChatsView = ({ apiBaseUrl, withAccessTokenHeader, showToast, userId 
                         ? prev
                         : [...prev, { driver: driverKeyOf(result), message: data.message }]));
             }
-            toast(texts.sent, 'success');
+            /* Отметка есть всегда; не встал комментарий в Syntony (учётка не связана) —
+               красный тост с причиной от сервера, Syntony не отвечает — синий: дошлёт сервер. */
+            const outcome = handoffToast(data, context?.handoff_to_chat);
+            toast(outcome.text, outcome.kind);
         } catch {
             toast(context?.handoff_to_chat === true
                 ? 'Сеть недоступна. Комментарий не отправлен'
@@ -588,8 +591,9 @@ const SEARCH_STEPS = [
     },
     {
         title: 'Передайте чат-менеджеру',
-        /* У Syntony «Передан» остаётся отметкой в журнале раздела — в API нет внутренних
-           заметок; у Chat2Desk уходил в чат (textToChat, handoff_to_chat в /context). */
+        /* text — когда «Передан» остаётся только отметкой в журнале раздела (у Syntony без
+           ключа окна на сервере); textToChat — когда уходит в чат внутренним комментарием
+           (Chat2Desk, Syntony с 09.12.2026; handoff_to_chat в /context). */
         text: 'Снимите экран средствами системы и нажмите «Передан» — отметка с вашим комментарием сохранится в журнале раздела.',
         textToChat: 'Снимите экран средствами системы и нажмите «Передан» — в чат уйдёт внутренний комментарий, водитель его не увидит.',
     },
@@ -1407,6 +1411,7 @@ const JournalPanel = ({ apiBaseUrl, headers, toast }) => {
    систему и не отзывается. «Искал» и «Открыл» нейтральные, их не красим. */
 const JournalRow = ({ item }) => {
     const Icon = KIND_ICONS[item.kind] || Eye;
+    const syntonyNote = item.kind === 'handoff' ? syntonyNoteLabel(item.syntony_note) : null;
     return (
         <tr className="border-b border-slate-100 last:border-0">
             <td className="whitespace-nowrap px-4 py-2.5 tabular-nums text-slate-500">
@@ -1442,6 +1447,13 @@ const JournalRow = ({ item }) => {
                 {item.kind === 'handoff' && item.request_id ? (
                     <div className="mt-0.5 text-[11px] tabular-nums text-slate-400">
                         обращение № {item.request_id}
+                    </div>
+                ) : null}
+                {/* Комментарий не встал в чат Syntony — строка только у таких: принятый — норма. */}
+                {syntonyNote ? (
+                    <div className={`mt-0.5 text-[11px] ${
+                        syntonyNote.tone === 'failed' ? 'text-amber-600' : 'text-slate-400'}`}>
+                        {syntonyNote.text}
                     </div>
                 ) : null}
             </td>

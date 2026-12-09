@@ -1,5 +1,5 @@
-"""Схема раздела «Чаты водителей». Таблицы dch_events, dch_message_cache и
-dch_search_grants.
+"""Схема раздела «Чаты водителей». Таблицы dch_events, dch_message_cache,
+dch_search_grants и dch_syntony_notes.
 
 Идемпотентно: CREATE TABLE / INDEX IF NOT EXISTS. Разворачивается один раз при
 старте из Database._init_db через init_driver_chats_schema(cursor).
@@ -114,6 +114,34 @@ DDL = (
     "ALTER TABLE dch_events ADD COLUMN IF NOT EXISTS source TEXT",
     "ALTER TABLE dch_events ADD COLUMN IF NOT EXISTS syntony_channel_id TEXT",
     "ALTER TABLE dch_events ADD COLUMN IF NOT EXISTS syntony_conversation_id TEXT",
+
+    # ── «Передан» в сам чат Syntony (09.12.2026) ─────────────────────────────
+    #
+    # С 09.12.2026 отметка «Передан» на Syntony уходит и в чат — внутренним комментарием
+    # (метод Syntony POST /v1/notes, driver_chats/syntony_notes.py). Строка на отметку журнала —
+    # и очередь отправки, и её итог. Своя таблица, а не колонки журнала: отправка есть только у
+    # «Передан», а журнал — лента всех действий; поток доставки спрашивает ждущие частичным
+    # индексом, не читая журнал. Текст, автор и адрес чата — в строке журнала, здесь не дублируются.
+    #
+    # idempotency_key — ключ повтора у Syntony: повтор той же отправки вернёт тот же комментарий,
+    # второго не будет. Случайный, а не номер строки журнала: у стенда своя база с теми же
+    # номерами, и его «dch-41» Syntony вернула бы комментарием прода как дубль.
+    # state: pending (ждёт отправки) | delivered | failed; result — код последней попытки.
+    """
+    CREATE TABLE IF NOT EXISTS dch_syntony_notes (
+        event_id         BIGINT PRIMARY KEY REFERENCES dch_events(id) ON DELETE CASCADE,
+        idempotency_key  TEXT NOT NULL,
+        state            TEXT NOT NULL DEFAULT 'pending',
+        result           TEXT,
+        note_id          TEXT,
+        attempts         INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at  TIMESTAMPTZ,
+        settled_at       TIMESTAMPTZ,
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dch_syntony_notes_pending "
+    "ON dch_syntony_notes (next_attempt_at) WHERE state = 'pending'",
 
     # ── Кеш переписки ────────────────────────────────────────────────────────
     #

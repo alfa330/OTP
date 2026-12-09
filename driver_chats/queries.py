@@ -802,12 +802,15 @@ _JOURNAL_WHERE = """
        AND (%(phone)s IS NULL OR e.phone = %(phone)s)
 """
 
+# n.* — что стало с комментарием «Передан» в самом Syntony (с 09.12.2026, syntony_notes.py):
+# у остальных строк и у «Передан» эпохи Chat2Desk пусто.
 _JOURNAL_PAGE_SQL = """
     SELECT e.id, e.kind, e.user_id, e.user_name, e.user_role, e.phone,
            e.client_id, e.channel_id, e.dialog_id, e.request_id, e.channel_name,
            e.comment_text, e.c2d_message_id, e.messages_count,
-           e.ip_address, e.created_at
+           e.ip_address, e.created_at, n.state, n.result
       FROM dch_events e
+      LEFT JOIN dch_syntony_notes n ON n.event_id = e.id
 """ + _JOURNAL_WHERE + """
      ORDER BY e.created_at DESC, e.id DESC
      LIMIT %(limit)s OFFSET %(offset)s
@@ -855,6 +858,9 @@ def _event_row(row):
         'messages_count': row[13],
         'ip_address': row[14],
         'created_at': row[15].isoformat() if row[15] else None,
+        # Комментарий в Syntony: {state: pending | delivered | failed, result: код} или None.
+        'syntony_note': ({'state': row[16], 'result': row[17]}
+                         if len(row) > 17 and row[16] else None),
     }
 
 

@@ -18,10 +18,10 @@ Syntony.
 /api/driver_chats/media/<id>, подписанный на 2–3 часа (HMAC от JWT_SECRET, привязан к сообщению и
 человеку); ручка проверяет подпись и доступ, берёт у Syntony свежую ссылку и переадресует на неё.
 
-«ПЕРЕДАН». В API истории внутренних заметок нет — он только читает, отправка в чат — партнёрский
-API, отдельным документом. Поэтому отметка «Передан» живёт в журнале раздела (kind='handoff',
-source='syntony') и показывается в ленте раздела внутренним комментарием своего чата, а в сам
-Syntony НЕ уходит — экран так и говорит.
+«ПЕРЕДАН». Отметка живёт в журнале раздела (kind='handoff', source='syntony') и показывается в
+ленте раздела внутренним комментарием своего чата. С 09.12.2026 она уходит и в сам чат Syntony —
+внутренним комментарием от имени оператора (метод Syntony POST /v1/notes, syntony_notes.py); до
+того API Syntony только читал, и отметка оставалась в разделе.
 
 ОТКАТ. DRIVER_CHATS_SOURCE=chat2desk — прежний путь целиком (routes.py).
 """
@@ -212,12 +212,15 @@ message_from_row = thread.message_from_row
 # «Передан» — отметки журнала в ленте
 # ─────────────────────────────────────────────────────────────────────────────
 
+# note_id — комментарий, который отметка создала в самом Syntony (с 09.12.2026, syntony_notes.py).
 _HANDOFFS_SQL = """
-    SELECT id, comment_text, syntony_channel_id, syntony_conversation_id, created_at
-      FROM dch_events
-     WHERE kind = 'handoff' AND source = %(source)s AND phone = %(phone)s
-       AND created_at >= %(start)s AND created_at < %(end)s
-     ORDER BY created_at, id
+    SELECT e.id, e.comment_text, e.syntony_channel_id, e.syntony_conversation_id, e.created_at,
+           n.note_id
+      FROM dch_events e
+      LEFT JOIN dch_syntony_notes n ON n.event_id = e.id
+     WHERE e.kind = 'handoff' AND e.source = %(source)s AND e.phone = %(phone)s
+       AND e.created_at >= %(start)s AND e.created_at < %(end)s
+     ORDER BY e.created_at, e.id
 """
 
 
@@ -241,33 +244,49 @@ def handoff_message(*, event_id, text, created, channel_id, conversation_id=None
     }
 
 
-def handoff_messages(cursor, phone, window_from, window_to):
+def handoff_marks(cursor, phone, window_from, window_to):
     """Отметки «Передан» этого водителя за окно — из журнала. created_at журнала — стенные
-    часы Алматы без пояса, поэтому и границы окна — такие же."""
+    часы Алматы без пояса, поэтому и границы окна — такие же.
+
+    → (сообщения ленты, id комментариев, которые отметки создали в Syntony). Второе — чтобы тот
+    же комментарий, если Syntony вернёт его и в переписке, не встал в ленту второй раз."""
     cursor.execute(_HANDOFFS_SQL, {
         'source': SOURCE_SYNTONY, 'phone': str(phone),
         'start': datetime.combine(window_from, dtime(0, 0)),
         'end': datetime.combine(window_to + timedelta(days=1), dtime(0, 0))})
-    return [handoff_message(event_id=row[0], text=row[1], created=row[4].isoformat()
-                            if hasattr(row[4], 'isoformat') else row[4],
-                            channel_id=row[2], conversation_id=row[3])
-            for row in cursor.fetchall() if row and row[2]]
+    messages, note_ids = [], set()
+    for row in cursor.fetchall():
+        if not row or not row[2]:
+            continue
+        messages.append(handoff_message(
+            event_id=row[0], text=row[1],
+            created=row[4].isoformat() if hasattr(row[4], 'isoformat') else row[4],
+            channel_id=row[2], conversation_id=row[3]))
+        if len(row) > 5 and row[5]:
+            note_ids.add(str(row[5]))
+    return messages, note_ids
 
 
-_CONTACT_CHANNEL_SQL = r"""
-    SELECT 1 FROM syntony_chat_conversations c
+# Диалог водителя на номере этого парка — открытый, иначе последний: туда и встаёт комментарий
+# «Передан» (syntony_notes.py). Тот же порядок, что у Syntony при выборе по номеру, только внутри
+# одного парка — чат раздела.
+_CONTACT_CONVERSATION_SQL = r"""
+    SELECT c.id FROM syntony_chat_conversations c
      WHERE right(regexp_replace(c.contact_phone, '\D', '', 'g'), 9) = %(tail)s
        AND c.contact_phone = %(phone)s AND c.channel_id = %(channel)s
+     ORDER BY (coalesce(c.status, '') = 'closed'), c.last_message_at DESC NULLS LAST, c.id
      LIMIT 1
 """
 
 
-def contact_has_channel(cursor, phone, channel_id):
-    """Есть ли у этого водителя переписка с этим номером — отметку ставят только на свой чат."""
-    cursor.execute(_CONTACT_CHANNEL_SQL, {
+def contact_conversation(cursor, phone, channel_id):
+    """Диалог этого водителя на этом номере СЗоВ → id или None. None — чат не его: отметку
+    ставят только на свой чат."""
+    cursor.execute(_CONTACT_CONVERSATION_SQL, {
         'tail': _digits(phone)[-chat2desk.PHONE_TAIL_DIGITS:], 'phone': str(phone),
         'channel': str(channel_id)})
-    return cursor.fetchone() is not None
+    row = cursor.fetchone()
+    return str(row[0]) if row and row[0] else None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

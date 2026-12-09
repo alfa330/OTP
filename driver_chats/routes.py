@@ -13,6 +13,7 @@ OPTIONS и первым делом отдаётся preflight, авториза�
     access.py     кто что может
     chat2desk.py  разговор с вендором
     syntony.py    переписка Syntony из своей базы (источник с 25.11.2026)
+    syntony_notes.py  «Передан» внутренним комментарием в чат Syntony (с 09.12.2026)
     report.py     сборка книги xlsx
     routes.py     только разбор запроса и коды ответов
 
@@ -25,14 +26,14 @@ OPTIONS и первым делом отдаётся preflight, авториза�
 """
 
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from flask import Blueprint, jsonify, redirect, request, send_file
 
 from syntony_chats import client as syntony_client
 
-from . import access, chat2desk, queries, report, schema, syntony
+from . import access, chat2desk, queries, report, schema, syntony, syntony_notes
 
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
@@ -79,6 +80,15 @@ EXPORT_ROW_CAP = 20000
 
 JOURNAL_PAGE_SIZE = 50
 JOURNAL_MAX_PAGE_SIZE = 200
+
+
+def _handoff_to_chat():
+    """Уходит ли «Передан» в сам чат: у Chat2Desk — всегда (внутренней заметкой), у Syntony —
+    внутренним комментарием, если на сервере есть ключ окна и отправка не выключена
+    (syntony_notes.py). Иначе — только отметка в журнале и ленте раздела."""
+    if syntony.source() == syntony.SOURCE_CHAT2DESK:
+        return True
+    return syntony_notes.load_config() is not None
 
 
 def plural_searches(count):
@@ -304,9 +314,10 @@ def build_driver_chats_blueprint(*, db, require_api_key, build_cors_preflight_re
             'comment_max_length': chat2desk.MAX_COMMENT_LENGTH,
             'me': {'user_id': ctx['user_id'], 'name': ctx.get('name')},
             # Откуда переписка и уходит ли «Передан» в сам чат: у Chat2Desk — внутренней
-            # заметкой, у Syntony — только отметкой в журнале и ленте раздела (syntony.py).
+            # заметкой; у Syntony — внутренним комментарием (с 09.12.2026, syntony_notes.py),
+            # а без ключа окна или с выключателем — только отметкой в журнале и ленте раздела.
             'source': syntony.source(),
-            'handoff_to_chat': syntony.source() == syntony.SOURCE_CHAT2DESK,
+            'handoff_to_chat': _handoff_to_chat(),
         }), 200
 
     # ── Поиск чатов водителя ─────────────────────────────────────────────────
@@ -354,7 +365,11 @@ def build_driver_chats_blueprint(*, db, require_api_key, build_cors_preflight_re
                 }), 200
             number, client_name = found
             rows, truncated = syntony.window_rows(cursor, number, channels, start, end)
-            notes = syntony.handoff_messages(cursor, number, window_from, window_to)
+            notes, note_ids = syntony.handoff_marks(cursor, number, window_from, window_to)
+            # Комментарий «Передан», вернувшийся от Syntony в переписке, — это та же отметка
+            # журнала: в ленте она одна (своя, по центру), в счёте сообщений водителя её нет.
+            if note_ids:
+                rows = [row for row in rows if str(row[0]) not in note_ids]
             stale = syntony.stale_minutes(cursor)
             # Журнал — под номером, как он лежит у Syntony: под ним же лягут «открыл» и
             # «Передан», и выгрузка по водителю соберёт их вместе.
@@ -678,11 +693,14 @@ def build_driver_chats_blueprint(*, db, require_api_key, build_cors_preflight_re
     # ── «Передан»: заметка в чат + журнал ────────────────────────────────────
 
     def _handoff_syntony(ctx, data):
-        """«Передан» на Syntony: отметка в журнале раздела, в ленту своего чата — сразу.
+        """«Передан» на Syntony: отметка в журнале раздела и в ленте своего чата — сразу, и
+        внутренний комментарий в сам чат Syntony от имени оператора (с 09.12.2026,
+        syntony_notes.py).
 
-        В сам Syntony отметка не уходит: в API истории внутренних заметок нет (он только
-        читает), отправка в чат — партнёрский API. Экран так и говорит (handoff_to_chat=false
-        в /context), а ответ несёт delivered_to_chat=false."""
+        Отметка пишется первой и остаётся при любом ответе Syntony. Комментарий встаёт в диалог
+        водителя на номере этого парка; не дошёл по связи — дошлёт поток тем же ключом повтора.
+        Ответ несёт delivered_to_chat и syntony — итог отправки с текстом для оператора. Без
+        ключа окна или с выключателем комментария нет (syntony — null), как до 09.12.2026."""
         phone = chat2desk.normalize_phone(data.get('phone'))
         channel = syntony.clean_id(data.get('channel_id'))
         if not phone or not channel or channel not in set(syntony.channel_ids()):
@@ -694,10 +712,12 @@ def build_driver_chats_blueprint(*, db, require_api_key, build_cors_preflight_re
                 "code": "COMMENT_TOO_LONG",
             }), 400
         text = chat2desk.build_handoff_text(ctx.get('name'), note)
-        conversation = syntony.clean_id(data.get('dialog_id'))
+        config = syntony_notes.load_config()
         with db._get_cursor() as cursor:
-            # Отметку ставят только на свой чат: номер СЗоВ, где этот водитель писал.
-            if not syntony.contact_has_channel(cursor, phone, channel):
+            # Отметку ставят только на свой чат: номер СЗоВ, где этот водитель писал. Диалог —
+            # тот, куда встанет комментарий; его и пишем в журнал, а не присланный экраном.
+            conversation = syntony.contact_conversation(cursor, phone, channel)
+            if not conversation:
                 return jsonify({"error": "Этого чата у водителя нет", "code": "BAD_TARGET"}), 400
             event = queries.log_event(
                 cursor, ctx, 'handoff', phone=phone,
@@ -705,9 +725,26 @@ def build_driver_chats_blueprint(*, db, require_api_key, build_cors_preflight_re
                 comment_text=text, source=syntony.SOURCE_SYNTONY,
                 syntony_channel_id=channel, syntony_conversation_id=conversation,
                 ip_address=_ip(), user_agent=_ua())
+            queued = (syntony_notes.create(cursor, event['id'], datetime.now(timezone.utc))
+                      if config is not None else None)
+        # К Syntony — уже без соединения с базой: отметка записана, что бы она ни ответила.
+        outcome = None
+        if queued:
+            try:
+                outcome = syntony_notes.send(db, {
+                    'event_id': event['id'], 'idempotency_key': queued['idempotency_key'],
+                    'user_id': ctx['user_id'], 'text': text, 'conversation_id': conversation,
+                    'phone': phone}, config)
+            except Exception:  # noqa: BLE001
+                # Отметка уже в журнале: 500 позвал бы нажать «Передан» ещё раз — второй
+                # отметкой и вторым комментарием. Строка очереди ждёт — её дошлёт поток.
+                logging.exception('driver_chats: комментарий в Syntony не отправлен сразу')
+                outcome = syntony_notes.Outcome(retry_after=syntony_notes.RETRY_SECONDS,
+                                                code='error')
         return jsonify({
             'status': 'ok', 'sent': None, 'text': text, 'event': event,
-            'delivered_to_chat': False,
+            'delivered_to_chat': bool(outcome and outcome.delivered),
+            'syntony': syntony_notes.view(outcome) if outcome else None,
             'message': syntony.handoff_message(
                 event_id=event['id'], text=text, created=event.get('created_at'),
                 channel_id=channel, conversation_id=conversation),

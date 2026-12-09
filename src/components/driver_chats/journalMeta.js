@@ -40,6 +40,27 @@ export const KIND_TONE = {
 export const kindLabel = (kind) => KIND_LABELS[kind] || kind || '—';
 export const roleLabel = (role) => ROLE_LABELS[role] || role || '—';
 
+/* «Передан» в самом Syntony (с 09.12.2026: комментарий уходит в чат методом /v1/notes,
+ * driver_chats/syntony_notes.py). Под комментарием в журнале — только когда он НЕ встал в чат:
+ * принятый — норма и строки не стоит, а не дошедший СВ должен видеть — чат-менеджер этот
+ * комментарий не получил. failed — предупреждение (amber), pending — серым: сервер дошлёт сам. */
+const SYNTONY_NOTE_FAILED = {
+    operator_not_linked: 'В Syntony не ушло: учётка не связана с сотрудником Syntony',
+    conversation_not_found: 'В Syntony не ушло: у учётки в Syntony нет этой переписки',
+    expired: 'В Syntony не ушло: Syntony не отвечала сутки',
+};
+
+export const syntonyNoteLabel = (note) => {
+    if (!note || !note.state || note.state === 'delivered') return null;
+    if (note.state === 'pending') {
+        return { text: 'В Syntony ещё не ушло — сервер отправит, как она ответит', tone: 'pending' };
+    }
+    return {
+        text: SYNTONY_NOTE_FAILED[note.result] || 'В Syntony не ушло: Syntony не приняла комментарий',
+        tone: 'failed',
+    };
+};
+
 /* Коды стран, которые реально встречаются в переписках водителей: Узбекистан,
  * Киргизия, Таджикистан, Украина, Беларусь, Азербайджан, Грузия, Туркмения,
  * Турция, Великобритания, Германия, Польша, Китай, Корея, США. Список нужен

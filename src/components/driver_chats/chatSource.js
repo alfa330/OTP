@@ -8,8 +8,10 @@
  * * водитель у Syntony — номер, а не клиент Chat2Desk (client_id пуст): свою только что
  *   поставленную отметку «Передан» экран привязывает к номеру, иначе она показалась бы в чате
  *   следующего найденного водителя того же парка;
- * * «Передан» у Syntony не уходит в сам чат (в API истории нет внутренних заметок) — только
- *   отметкой в журнале и ленте раздела, и тексты экрана говорят ровно это.
+ * * «Передан» у Syntony с 09.12.2026 уходит в сам чат внутренним комментарием (метод Syntony
+ *   /v1/notes, driver_chats/syntony_notes.py), если на сервере есть ключ окна; иначе — только
+ *   отметкой в журнале и ленте раздела. Что обещать, экран узнаёт из handoff_to_chat в /context,
+ *   а что вышло — из ответа «Передан» (handoffToast).
  *
  * Без React — чтобы правила проверялись `node --test` (tests/driver_chats_source.test.mjs).
  */
@@ -51,7 +53,7 @@ export function driverKeyOf(result) {
 }
 
 /* Тексты про «Передан» — по тому, уходит ли отметка в сам чат (handoff_to_chat из /context).
-   Пока /context не ответил, говорим осторожно: как у Syntony, — пообещать заметку в чате,
+   Пока /context не ответил, говорим осторожно — как без отправки: пообещать заметку в чате,
    которой не будет, хуже, чем не пообещать. */
 export function handoffTexts(handoffToChat) {
     if (handoffToChat === true) {
@@ -66,4 +68,24 @@ export function handoffTexts(handoffToChat) {
         sent: 'Отметка «Передан» сохранена — она уже в ленте',
         failed: 'Не удалось сохранить отметку',
     };
+}
+
+/* Тост после «Передан» — по ответу сервера. У Syntony отметка в журнале есть всегда, а
+   комментарий в чате — нет: учётка оператора может быть не связана с сотрудником Syntony, а
+   сама Syntony — не отвечать. Не встал (failed) — красным: чат-менеджер комментарий не получит;
+   ждёт повтора (pending) — синим: сервер дошлёт сам, оператору делать ничего не нужно. Текст —
+   от сервера (syntony.message). Жёлтого тоста у портала нет (ToastContainer: success, info,
+   error). Chat2Desk поля syntony не присылает: у него «Передан» без заметки в чате не бывает. */
+export function handoffToast(data, handoffToChat) {
+    const syntony = data && data.syntony;
+    if (syntony && syntony.state !== 'delivered') {
+        return {
+            text: syntony.message || handoffTexts(false).sent,
+            kind: syntony.state === 'pending' ? 'info' : 'error',
+        };
+    }
+    const toChat = data && typeof data.delivered_to_chat === 'boolean'
+        ? data.delivered_to_chat
+        : handoffToChat === true;
+    return { text: handoffTexts(toChat).sent, kind: 'success' };
 }
