@@ -36429,38 +36429,83 @@ async def run_syntony_verifier_hours_async():
         logging.exception("Часы верификаторов по Syntony: прогон упал")
 
 
-def syntony_qa_freeze_job(now=None):
-    """Проверка качества чатов СЗоВ по Syntony (SZOV-9): закрытые эпизоды чатов с дня перехода
-    (20.11.2026) — в снимки для «Случайного чата» журнала и «ИИ-оценки» (syntony_chats/qa.py).
+def _op_syntony_qa_context():
+    """Кто сотрудник ОП для снимков чатов ОП по Syntony (IC-362, 09.12.2026).
 
-    Переписка Syntony живёт в базе 30 дней, снимок — 180: без заморозки чаты 20.11 пропали бы
-    из проверки 20.12. Раз в час, чтобы ночная выборка ИИ-оценки (05:10) видела вчерашние чаты.
-    Справочник чатников — тот же, что у табло, биллинга и «Учёта часов»."""
-    if not syntony_chats_qa.enabled():
+    ФИО автора сопоставляется среди операторов и стажёров ОП тем же правилом, что у «Аналитики»
+    «Чатов Syntony» (сначала работающие, потом все; _op_chat_syntony_matcher), — ответы «Основы»
+    в чате верификатора подписаны в снимке своим ФИО и честно уменьшают его долю. Снимок пишется,
+    только если эпизод достался сотруднику направления с чатовой шкалой — у ОП это «Верификатор»
+    (call_qa.subjects.chat_direction_family, то же правило, что у «ИИ-оценки»): у «Основы», «ЯР»
+    и «Потока» шкалы звонковые, их чаты в оценку не шли и при Wazzup."""
+    from call_qa import subjects as qa_subjects
+    from syntony_chats import op_analytics as syntony_op_analytics
+    with db._get_cursor() as cursor:
+        people = syntony_op_analytics.load_people(cursor, AI_QA_OP_DEPARTMENT_ID)
+        chat_directions = set(qa_subjects.chat_direction_family(cursor, 'op'))
+    if not chat_directions:
+        raise RuntimeError("у ОП не нашлось направлений с чатовой шкалой («Верификатор»)")
+    match = syntony_op_analytics.make_resolver(people, _op_chat_syntony_matcher)
+
+    def resolve(author):
+        user_id = match(author)
+        person = people.get(user_id) if user_id is not None else None
+        return {'id': int(user_id), 'name': person['name']} if person else None
+
+    def keep(user_id):
+        person = people.get(int(user_id)) if user_id is not None else None
+        return bool(person and person.get('direction_id') in chat_directions)
+
+    return syntony_chats_qa.OpContext(resolve=resolve, keep=keep,
+                                      is_test_sql=_op_chat_test_is_test_sql)
+
+
+def _syntony_qa_freeze_scope(scope, build_context, now, label):
+    """Один отдел заморозки снимков чатов Syntony → счётчики прогона или None (упал)."""
+    try:
+        ctx = build_context()
+    except Exception:
+        logging.exception("Снимки чатов Syntony (%s): справочник сотрудников не собрался", label)
         return None
     try:
-        ctx = _szov_syntony_context()
+        totals = syntony_chats_qa.freeze(db, ctx, now=now, scope=scope)
     except Exception:
-        logging.exception("Снимки чатов Syntony: справочник чатников не собрался")
-        return None
-    try:
-        totals = syntony_chats_qa.freeze(db, ctx, now=now)
-    except Exception:
-        logging.exception("Снимки чатов Syntony: прогон упал")
+        logging.exception("Снимки чатов Syntony (%s): прогон упал", label)
         return None
     if totals.get('written') or totals.get('unattributed'):
         logging.info(
-            "Снимки чатов Syntony: записано %s (диалогов %s, без привязки к чатнику %s, "
-            "только ИИ %s, без ответа %s) по %s диалогам",
+            "Снимки чатов Syntony (%s): записано %s (диалогов %s, без привязки к сотруднику %s, "
+            "других направлений %s, только ИИ %s, без ответа %s) по %s диалогам", label,
             totals.get('written'), totals.get('dialogs'), totals.get('unattributed'),
-            totals.get('ai_only'), totals.get('unanswered'), totals.get('conversations'))
+            totals.get('other_staff'), totals.get('ai_only'), totals.get('unanswered'),
+            totals.get('conversations'))
     return totals
+
+
+def syntony_qa_freeze_job(now=None):
+    """Проверка качества чатов по Syntony: закрытые эпизоды чатов с дня перехода — в снимки для
+    «Случайного чата» журнала и «ИИ-оценки» (syntony_chats/qa.py). СЗоВ (SZOV-9) — с 20.11.2026,
+    справочник чатников тот же, что у табло, биллинга и «Учёта часов»; ОП (IC-362) — номера
+    верификаторов с 17.11.2026, эпизоды верификаторов (_op_syntony_qa_context).
+
+    Переписка Syntony живёт в базе 30 дней, снимок — 180: без заморозки чаты 20.11 пропали бы
+    из проверки 20.12. Раз в час, чтобы ночная выборка ИИ-оценки (05:10) видела вчерашние чаты.
+    Отделы независимы: упавший прогон одного не оставляет без снимков другой."""
+    results = {}
+    if syntony_chats_qa.enabled():
+        results['szov'] = _syntony_qa_freeze_scope(
+            syntony_chats_qa.SZOV, _szov_syntony_context, now, 'СЗоВ')
+    if syntony_chats_qa.op_enabled():
+        results['op'] = _syntony_qa_freeze_scope(
+            syntony_chats_qa.OP, _op_syntony_qa_context, now, 'ОП')
+    return results or None
 
 
 async def run_syntony_qa_freeze_async():
     loop = asyncio.get_event_loop()
     try:
-        # Только база — общий пул; первый прогон (все чаты с 20.11) — секунды.
+        # Только база — общий пул. Обычный прогон — секунды; первый прогон ОП разбирает переписку
+        # с 17.11 (три недели) пачками диалогов — десятки секунд одного потока.
         return await loop.run_in_executor(executor_pool, syntony_qa_freeze_job)
     except Exception:
         logging.exception("Снимки чатов Syntony: прогон упал")
@@ -63453,9 +63498,9 @@ if __name__ == '__main__':
         next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=5)
     )
 
-    # Проверка качества чатов СЗоВ по Syntony (SZOV-9): закрытые эпизоды — в снимки журнала и
-    # «ИИ-оценки». Раз в час в :05 — до ночной выборки ИИ-оценки (05:10) и её добора (08:10);
-    # первый прогон через 6 минут после старта, после первого забора чатов сторожем.
+    # Проверка качества чатов СЗоВ (SZOV-9) и ОП (IC-362) по Syntony: закрытые эпизоды — в снимки
+    # журнала и «ИИ-оценки». Раз в час в :05 — до ночной выборки ИИ-оценки (05:10) и её добора
+    # (08:10); первый прогон через 6 минут после старта, после первого забора чатов сторожем.
     scheduler.add_job(
         run_syntony_qa_freeze_async,
         CronTrigger(minute=5, timezone=ZoneInfo('Asia/Almaty')),

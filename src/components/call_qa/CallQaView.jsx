@@ -11,7 +11,7 @@ import { isDepartmentHead, normalizeRole } from '../../utils/roles';
 /* Высота открытой карточки — счётом до низа видимой области, а не константой
    `calc(100vh-N)`: арифметика общая с «Обращениями» и «Лидами OLX». */
 import { fitHeight, measureShell } from '../crm/layout';
-import { canPullCalls, chatSubjectOf, SUBJECT_FAMILY_CALLS, SUBJECT_FAMILY_CHATS } from './subjects';
+import { canPullCalls, SUBJECT_FAMILY_CALLS, SUBJECT_FAMILY_CHATS } from './subjects';
 import CallReviewCard from './CallReviewCard';
 import { adjudicationSummary } from './SimilarRules';
 import QaDashboard from './QaDashboard';
@@ -215,8 +215,10 @@ export default function CallQaView(props) {
      * вернуться человек должен на тот же экран дня (и в ту же переписку с ИИ). */
     const callsList = useDayList({ apiBaseUrl, headers, department, filters,
                                    subject: SUBJECT_FAMILY_CALLS, enabled: tab === 'evals' });
+    /* «Чаты» — семейство, а не источник отдела: у ОП с 17.11.2026 переписка — снимки Syntony,
+       а оценки прежних эпизодов Wazzup никуда не делись (IC-362). Отдел решает сервер. */
     const chatsList = useDayList({ apiBaseUrl, headers, department, filters,
-                                   subject: chatSubjectOf(department), enabled: tab === 'chats' });
+                                   subject: SUBJECT_FAMILY_CHATS, enabled: tab === 'chats' });
     /* Период раздела (#389) отдельно от остального отбора: «Обзору» без модуля
        маркетинга, «Сводке» и «Базе разборов» уходит только он — сотрудник или
        балл ИИ, выставленные во «Звонках», к ним не относятся. */

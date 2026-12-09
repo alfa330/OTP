@@ -31,6 +31,16 @@ ChatApp); эпизод длиннее 48 часов или 200 сообщени�
 
 ОТКАТ. SYNTONY_QA_SOURCE=chat2desk — журнал и выборка снова только на Chat2Desk, снимки не
 пишутся. Без переписки Syntony в базе (szov.data_enabled) — то же самое.
+
+ОТДЕЛ ПРОДАЖ (IC-362, 09.12.2026). Номера верификаторов ОП переехали из Wazzup в Syntony в
+середине ноября (verifiers.py), и «ИИ-оценка» чатов ОП, бравшая эпизоды Wazzup, с 14.11 оценивала
+единицы, а с 27.11 — ни одного. Чаты ОП замораживаются тем же прогоном и в те же снимки, со своими
+отметкой и замком (Scope): номера — верификаторов (verifiers.channel_ids), с дня, когда табло
+верификаторов перешло на Syntony (verifiers.first_day, 17.11.2026). Авторов сопоставляет вызывающий
+среди всех операторов ОП (как «Аналитика» чатов ОП), а снимок пишется, только если эпизод достался
+сотруднику с чатовой шкалой (OpContext.keep — у ОП это «Верификатор»): у «Основы», «ЯР» и «Потока»
+шкалы звонковые, и их ответы в чатах в оценку не шли и при Wazzup. Откат — OP_CHAT_QA_SOURCE=wazzup:
+снимки ОП не пишутся, «ИИ-оценка» ОП снова читает эпизоды Wazzup (call_qa.config).
 """
 
 import hashlib
@@ -39,12 +49,13 @@ import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from urllib.parse import quote, unquote, urlencode
 
 from psycopg2.extras import Json, execute_values
 
-from . import billing, client, store, szov, thread
+from . import billing, client, store, szov, thread, verifiers
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +77,12 @@ RESCAN = FORCE_SPAN + GAP + timedelta(hours=1)
 # чистка (30 дней), и вернуться к ней нечем.
 MARKS_KEEP = timedelta(days=40)
 MARK_RUN = 'qa_freeze'
-_FREEZE_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtext('syntony_qa.freeze'))"
+MARK_RUN_OP = 'qa_freeze_op'
+# Прогоны отделов — каждый под своим замком: прогон СЗоВ не должен ждать и не должен выпускать ОП.
+_FREEZE_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtext(%s))"
+
+# Откат чатов ОП на Wazzup — то же имя читает call_qa.config (вид субъекта чатов ОП).
+OP_ENV_SOURCE = 'OP_CHAT_QA_SOURCE'
 
 # Вложение в снимке: метка вместо ссылки (ссылка Syntony живёт 5 минут).
 MEDIA_SCHEME = 'syntony-file:'
@@ -118,6 +134,51 @@ def start_day(environ=None):
 def start_moment(environ=None):
     """Начало дня перехода — полночь Алматы с поясом."""
     return szov.local_day_bounds(start_day(environ))[0]
+
+
+def op_enabled(environ=None):
+    """Чаты ОП замораживаются: переписка Syntony идёт в базу и откат не включён
+    (OP_CHAT_QA_SOURCE=wazzup)."""
+    environ = os.environ if environ is None else environ
+    if str(environ.get(OP_ENV_SOURCE) or '').strip().lower() == 'wazzup':
+        return False
+    return szov.data_enabled(environ)
+
+
+def op_start_day(environ=None):
+    """С какого дня (Алматы) чаты ОП — Syntony: тот же день, что у табло верификаторов
+    (OP_CHAT_SYNTONY_FROM, иначе 17.11.2026): с него переписка Syntony в базе полная."""
+    return verifiers.first_day(environ)
+
+
+@dataclass(frozen=True)
+class Scope:
+    """Чьи чаты замораживает прогон: отдел, отметка прошлого удачного прогона (в
+    syntony_chat_sync_marks), ключ замка и день перехода (environ → date)."""
+    department: str
+    mark: str
+    lock: str
+    first_day: object
+
+    def first_moment(self, environ=None):
+        return szov.local_day_bounds(self.first_day(environ))[0]
+
+
+SZOV = Scope('szov', MARK_RUN, 'syntony_qa.freeze', start_day)
+OP = Scope('op', MARK_RUN_OP, 'syntony_qa.freeze.op', op_start_day)
+
+
+class OpContext(szov.Context):
+    """Сотрудники ОП для заморозки (IC-362) — то, что прогону нужно сверх базы.
+
+    resolve(имя автора) → {'id', 'name'} или None — сопоставление среди всех операторов ОП;
+    keep(id сотрудника) → писать ли снимок эпизода, который ему достался (у ОП — только
+    верификаторам: чатовая шкала есть только у них); channels — номера верификаторов."""
+
+    def __init__(self, *, resolve, keep, is_test_sql=None, channels=None):
+        super().__init__(resolve=resolve, roster=(), is_test_sql=is_test_sql,
+                         channels=channels if channels is not None else verifiers.channel_ids())
+        self.keep = keep
 
 
 def min_operator_share(environ=None):
@@ -343,19 +404,39 @@ def snapshot_message(row, display_name=None):
 # Заморозка закрытых эпизодов
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Неразобранная переписка: с floor, по номерам отдела, позже отметки разбора диалога, без
+# отозванных и без тестовых номеров. Сначала — какие диалоги, потом они сами пачками по
+# _LOAD_BATCH: первый прогон ОП разбирает три недели (~165 тыс. сообщений), и целиком в память
+# рабочего пода это не идёт. Пачка читается по индексу (conversation_id, created_at).
+_PENDING_WHERE = """
+     WHERE m.created_at >= %(floor)s
+       AND c.channel_id = ANY(%(channels)s)
+       AND (k.closed_until IS NULL OR m.created_at > k.closed_until)
+       AND COALESCE(m.delete_scope, '') <> 'unsent'
+       AND NOT {is_test}
+"""
+
+_CONVERSATIONS_SQL = """
+    SELECT DISTINCT m.conversation_id
+      FROM syntony_chat_messages m
+      JOIN syntony_chat_conversations c ON c.id = m.conversation_id
+      LEFT JOIN syntony_qa_marks k ON k.conversation_id = m.conversation_id
+""" + _PENDING_WHERE + """
+     ORDER BY m.conversation_id
+"""
+
 _LOAD_SQL = """
     SELECT m.id, m.conversation_id, m.direction, m.sender_type, m.author_name,
            m.content_type, m.text, m.media, m.created_at, m.delete_scope, c.channel_id
       FROM syntony_chat_messages m
       JOIN syntony_chat_conversations c ON c.id = m.conversation_id
       LEFT JOIN syntony_qa_marks k ON k.conversation_id = m.conversation_id
-     WHERE m.created_at >= %(floor)s
-       AND c.channel_id = ANY(%(channels)s)
-       AND (k.closed_until IS NULL OR m.created_at > k.closed_until)
-       AND COALESCE(m.delete_scope, '') <> 'unsent'
-       AND NOT {is_test}
+""" + _PENDING_WHERE + """
+       AND m.conversation_id = ANY(%(ids)s)
      ORDER BY m.conversation_id, m.created_at, m.id
 """
+
+_LOAD_BATCH = 300
 
 _ROW_KEYS = ('id', 'conversation_id', 'direction', 'sender_type', 'author_name', 'content_type',
              'text', 'media', 'created_at', 'delete_scope', 'channel_id')
@@ -410,13 +491,14 @@ def episode_snapshot(episode, forced, summary, detail, display_name=None):
     }
 
 
-def plan_conversation(rows, now, first_moment, resolve, display_name=None):
+def plan_conversation(rows, now, first_moment, resolve, display_name=None, keep=None):
     """Разбор одного диалога: (снимки к записи, докуда разобран, счётчики) — без базы.
 
     Эпизоды до дня перехода разбираются (чтобы граница следующего встала правильно), но не
-    пишутся; пишутся только диалоги, приписанные сотруднику."""
+    пишутся; пишутся только диалоги, приписанные сотруднику, а при keep — только тем, кого
+    keep(id) пропускает (у ОП — верификаторам; эпизод «Основы» считается в other_staff)."""
     stats = {'dialogs': 0, 'ai_only': 0, 'unanswered': 0, 'outbound_only': 0,
-             'unattributed': 0, 'before_start': 0}
+             'unattributed': 0, 'other_staff': 0, 'before_start': 0}
     snapshots, closed_until = [], None
     for episode, forced in closed_episodes(rows, now):
         closed_until = episode[-1]['created_at']
@@ -430,72 +512,90 @@ def plan_conversation(rows, now, first_moment, resolve, display_name=None):
         if summary['operator_id'] is None:
             stats['unattributed'] += 1
             continue
+        if keep is not None and not keep(summary['operator_id']):
+            stats['other_staff'] += 1
+            continue
         stats['dialogs'] += 1
         snapshots.append((episode, forced, summary))
     return snapshots, closed_until, stats
 
 
-def freeze(db, ctx, *, now=None, environ=None):
-    """Заморозить закрытые эпизоды СЗоВ с дня перехода → счётчики прогона.
+def freeze(db, ctx, *, now=None, environ=None, scope=SZOV):
+    """Заморозить закрытые эпизоды отдела (scope: СЗоВ или ОП) с дня перехода → счётчики прогона.
 
     Читает переписку от прошлого удачного прогона минус RESCAN (первый прогон — с дня перехода
     минус 48 часов: эпизод, начатый до полуночи 20.11, должен получить свою, а не обрезанную
-    границу), только по номерам СЗоВ и без тестовых номеров. Два прогона сразу (выкладка, два
-    процесса) не идут: второй видит лок и выходит."""
+    границу), только по номерам отдела (ctx.channels) и без тестовых номеров. Два прогона одного
+    отдела сразу (выкладка, два процесса) не идут: второй видит лок и выходит."""
     now = now or datetime.now(timezone.utc)
-    first_moment = start_moment(environ)
+    first_moment = scope.first_moment(environ)
+    keep = getattr(ctx, 'keep', None)
     totals = {'conversations': 0, 'written': 0, 'dialogs': 0, 'ai_only': 0, 'unanswered': 0,
-              'outbound_only': 0, 'unattributed': 0, 'before_start': 0, 'locked': False}
+              'outbound_only': 0, 'unattributed': 0, 'other_staff': 0, 'before_start': 0,
+              'locked': False}
     is_test = ctx.is_test_sql('c.contact_phone') if ctx.is_test_sql else 'FALSE'
     with db._get_cursor() as cursor:
-        cursor.execute(_FREEZE_LOCK_SQL)
+        cursor.execute(_FREEZE_LOCK_SQL, (scope.lock,))
         if not cursor.fetchone()[0]:
             totals['locked'] = True
             return totals
-        last_run = store.get_marks(cursor).get(MARK_RUN)
+        last_run = store.get_marks(cursor).get(scope.mark)
         floor = first_moment - FORCE_SPAN
         if last_run is not None and last_run - RESCAN > floor:
             floor = last_run - RESCAN
-        cursor.execute(_LOAD_SQL.format(is_test=is_test),
-                       {'floor': floor, 'channels': sorted(ctx.channels)})
-        by_conversation = {}
-        for row in cursor.fetchall():
-            item = dict(zip(_ROW_KEYS, row))
-            by_conversation.setdefault(item['conversation_id'], []).append(item)
-        details = billing._details(cursor, by_conversation.keys())
-        rows, marks = [], []
-        for conversation_id, messages in by_conversation.items():
-            planned, closed_until, stats = plan_conversation(
-                messages, now, first_moment, ctx.resolve, ctx.display_name)
-            for key, value in stats.items():
-                totals[key] += value
-            detail = details.get(conversation_id) or {}
-            for episode, forced, summary in planned:
-                rows.append(episode_snapshot(episode, forced, summary, detail, ctx.display_name))
-            if closed_until is not None:
-                marks.append((conversation_id, closed_until))
-        totals['conversations'] = len(by_conversation)
-        if rows:
-            # RETURNING через все страницы (fetch=True): rowcount знает только последнюю.
-            inserted = execute_values(cursor, """
-                INSERT INTO c2d_chat_snapshots ({columns}) VALUES %s
-                ON CONFLICT (wz_channel_id, wz_chat_id, episode_start) WHERE source = 'syntony'
-                DO NOTHING
-                RETURNING id
-            """.format(columns=', '.join(_SNAPSHOT_COLUMNS)),
-                [tuple(Json(row[name]) if name in ('messages', 'request_payload') else row[name]
-                       for name in _SNAPSHOT_COLUMNS) for row in rows], page_size=200, fetch=True)
-            totals['written'] = len(inserted or [])
-        if marks:
-            execute_values(cursor, """
-                INSERT INTO syntony_qa_marks (conversation_id, closed_until) VALUES %s
-                ON CONFLICT (conversation_id) DO UPDATE
-                   SET closed_until = GREATEST(syntony_qa_marks.closed_until, EXCLUDED.closed_until),
-                       updated_at = now()
-            """, marks, page_size=500)
+        params = {'floor': floor, 'channels': sorted(ctx.channels)}
+        cursor.execute(_CONVERSATIONS_SQL.format(is_test=is_test), params)
+        conversation_ids = [row[0] for row in cursor.fetchall()]
+        totals['conversations'] = len(conversation_ids)
+        for start in range(0, len(conversation_ids), _LOAD_BATCH):
+            batch = conversation_ids[start:start + _LOAD_BATCH]
+            totals['written'] += _freeze_batch(cursor, ctx, batch, params, is_test, now,
+                                               first_moment, keep, totals)
         cursor.execute('DELETE FROM syntony_qa_marks WHERE closed_until < %s', (now - MARKS_KEEP,))
-        store.set_mark(cursor, MARK_RUN, now)
+        store.set_mark(cursor, scope.mark, now)
     return totals
+
+
+def _freeze_batch(cursor, ctx, conversation_ids, params, is_test, now, first_moment, keep, totals):
+    """Пачка диалогов: переписка → эпизоды → снимки и отметки разбора. → сколько снимков записано
+    (счётчики эпизодов прибавляются в totals)."""
+    cursor.execute(_LOAD_SQL.format(is_test=is_test), dict(params, ids=list(conversation_ids)))
+    by_conversation = {}
+    for row in cursor.fetchall():
+        item = dict(zip(_ROW_KEYS, row))
+        by_conversation.setdefault(item['conversation_id'], []).append(item)
+    details = billing._details(cursor, by_conversation.keys())
+    rows, marks = [], []
+    for conversation_id, messages in by_conversation.items():
+        planned, closed_until, stats = plan_conversation(
+            messages, now, first_moment, ctx.resolve, ctx.display_name, keep=keep)
+        for key, value in stats.items():
+            totals[key] += value
+        detail = details.get(conversation_id) or {}
+        for episode, forced, summary in planned:
+            rows.append(episode_snapshot(episode, forced, summary, detail, ctx.display_name))
+        if closed_until is not None:
+            marks.append((conversation_id, closed_until))
+    written = 0
+    if rows:
+        # RETURNING через все страницы (fetch=True): rowcount знает только последнюю.
+        inserted = execute_values(cursor, """
+            INSERT INTO c2d_chat_snapshots ({columns}) VALUES %s
+            ON CONFLICT (wz_channel_id, wz_chat_id, episode_start) WHERE source = 'syntony'
+            DO NOTHING
+            RETURNING id
+        """.format(columns=', '.join(_SNAPSHOT_COLUMNS)),
+            [tuple(Json(row[name]) if name in ('messages', 'request_payload') else row[name]
+                   for name in _SNAPSHOT_COLUMNS) for row in rows], page_size=200, fetch=True)
+        written = len(inserted or [])
+    if marks:
+        execute_values(cursor, """
+            INSERT INTO syntony_qa_marks (conversation_id, closed_until) VALUES %s
+            ON CONFLICT (conversation_id) DO UPDATE
+               SET closed_until = GREATEST(syntony_qa_marks.closed_until, EXCLUDED.closed_until),
+                   updated_at = now()
+        """, marks, page_size=500)
+    return written
 
 
 # ─────────────────────────────────────────────────────────────────────────────

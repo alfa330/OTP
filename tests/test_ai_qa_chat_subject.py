@@ -576,6 +576,28 @@ class SubjectPromptTests(unittest.TestCase):
         self.assertIn("[голосовое, расшифровка:", chat)
         self.assertIn("получен автоматическим распознаванием речи", chat)
 
+    def test_sales_snapshot_chat_reads_like_a_sales_chat(self):
+        """IC-362: чаты ОП с 17.11.2026 — снимки Syntony (тот же вид, что у СЗоВ). Вступление
+        у них — «отдела продаж», как у эпизода Wazzup; у СЗоВ и Тез КЦ — прежнее, байт-в-байт."""
+        from call_qa.evaluation import evaluator
+        op_snapshot = evaluator.build_system(self.crits, config.SUBJECT_C2D_SNAPSHOT, "op")
+        op_wazzup = evaluator.build_system(self.crits, config.SUBJECT_WZ_EPISODE, "op")
+        self.assertEqual(op_snapshot, op_wazzup)
+        self.assertIn("контролёр качества переписок отдела продаж", op_snapshot)
+        self.assertIn("ОТДЕЛ РАБОТАЕТ С ВОДИТЕЛЯМИ", op_snapshot)
+        # Эпизод Wazzup без отдела — как и был.
+        self.assertEqual(evaluator.build_system(self.crits, config.SUBJECT_WZ_EPISODE), op_wazzup)
+        szov = evaluator.build_system(self.crits, config.SUBJECT_C2D_SNAPSHOT, "szov")
+        self.assertIn("контролёр качества переписок контакт-центра", szov)
+        self.assertIn("ОТДЕЛ РАБОТАЕТ С ВОДИТЕЛЯМИ", szov)
+        self.assertEqual(evaluator.intro_for(config.SUBJECT_C2D_SNAPSHOT, "szov"),
+                         evaluator._INTRO_CHAT_ANY + evaluator._DRIVERS_NOT_PASSENGERS)
+        self.assertEqual(evaluator.intro_for(config.SUBJECT_CA_EPISODE, "tez"),
+                         evaluator._INTRO_CHAT_ANY)
+        # Звонок ОП не тронут.
+        self.assertEqual(evaluator.intro_for(config.SUBJECT_CALL, "op"),
+                         evaluator._INTRO_CALL + evaluator._DRIVERS_NOT_PASSENGERS)
+
     def test_transcript_label_matches_the_subject(self):
         from call_qa.evaluation import evaluator
         direction = {"id": 71, "name": "Верификатор", "criteria": self.crits,
@@ -649,11 +671,16 @@ class QueueRowTests(unittest.TestCase):
         # `imported_call` у СЗоВ и Тез КЦ, и литерал "call" оставлял их вкладку
         # пустой при живых оценках (см. SubjectFamilyTests).
         self.assertIn("subject={SUBJECT_FAMILY_CALLS}", view)
-        # Источник переписки зависит от отдела (Wazzup у ОП, Chat2Desk у СЗоВ,
-        # ChatApp у Тез КЦ), поэтому вкладка передаёт вид субъекта переменной, а
-        # не литералом. Литерал здесь снова сделал бы вкладку однооотдельной.
+        # «Чаты» — тоже семейство, а не вид источника отдела: у ОП новая переписка — снимки
+        # Syntony, а оценки прежних эпизодов Wazzup остаются в той же вкладке (IC-362). Отдел
+        # список режет на сервере, по направлениям. Литерал одного вида снова спрятал бы
+        # половину чатов ОП.
+        self.assertIn("subject={SUBJECT_FAMILY_CHATS}", chat)
+        self.assertIn("subject: SUBJECT_FAMILY_CHATS, enabled: tab === 'chats'", view)
+        self.assertNotIn("subject={subject}", chat)
+        # Подбор новой переписки и подпись источника — по отделу.
         self.assertIn("const subject = chatSubjectOf(department);", chat)
-        self.assertIn("subject={subject}", chat)
+        self.assertIn("chatSourceLabel(department, overview.subject)", chat)
 
 
 class ScoreBreakdownTests(unittest.TestCase):

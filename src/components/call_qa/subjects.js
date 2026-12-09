@@ -27,15 +27,31 @@ export const CALL_SUBJECTS = [SUBJECT_CALL, SUBJECT_IMPORTED_CALL];
 export const SUBJECT_FAMILY_CALLS = 'calls';
 export const SUBJECT_FAMILY_CHATS = 'chats';
 
-/** Источник переписки у отдела. Пусто — у отдела нет чатов в разделе. */
+/** Источник НОВОЙ переписки у отдела (выборка, «Оценить случайный чат»). Пусто — у отдела
+ * нет чатов в разделе. ОП с 17.11.2026 — снимки эпизодов Syntony, как у СЗоВ (IC-362): номера
+ * Верификаторов переехали туда из Wazzup. Прежние оценки ОП по Wazzup остаются во вкладке
+ * «Чаты» — она просит всё семейство чатов отдела (SUBJECT_FAMILY_CHATS), а не один вид. */
 export const CHAT_SUBJECT_BY_DEPARTMENT = {
-    op: SUBJECT_WZ_EPISODE,
+    op: SUBJECT_C2D_SNAPSHOT,
     szov: SUBJECT_C2D_SNAPSHOT,
     tez: SUBJECT_CA_EPISODE,
 };
 
 export const chatSubjectOf = (department) => (
-    CHAT_SUBJECT_BY_DEPARTMENT[String(department || '').toLowerCase()] || SUBJECT_WZ_EPISODE
+    CHAT_SUBJECT_BY_DEPARTMENT[String(department || '').toLowerCase()] || SUBJECT_C2D_SNAPSHOT
+);
+
+/** Откуда переписка отдела — подпись над счётчиками вкладки «Чаты». Снимок у СЗоВ — это и
+ * заявки Chat2Desk (до 20.11.2026), и эпизоды Syntony; у ОП — только Syntony. */
+const CHAT_SOURCE_LABEL_BY_DEPARTMENT = {
+    op: 'Syntony',
+    szov: 'Chat2Desk · Syntony',
+    tez: 'ChatApp',
+};
+
+export const chatSourceLabel = (department, subject) => (
+    CHAT_SOURCE_LABEL_BY_DEPARTMENT[String(department || '').toLowerCase()]
+    || SOURCE_LABEL[subject] || 'Переписка'
 );
 
 export const isChat = (subject) => (

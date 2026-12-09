@@ -5855,16 +5855,22 @@ def _find_episodes(cur, kind, family, suffix, operator_id, date_from, date_to, l
 
 
 def _find_c2d_snapshots(cur, family, suffix, operator_id, date_from, date_to, limit):
-    """Заявки Chat2Desk (СЗоВ): сырых сообщений локально нет, субъект — снапшот."""
+    """Снимки переписки: заявки Chat2Desk (СЗоВ) и эпизоды Syntony (СЗоВ и ОП). Сырых
+    сообщений Chat2Desk локально нет, субъект — снапшот. У эпизода Syntony есть начало и доля
+    ответов оператора — их и показываем (у заявки — только день)."""
     where, params = _find_predicates(
         phone_col=_DIGITS_SQL.format(col="cs.client_phone"), operator_col="cs.operator_id",
         day_expr="cs.day", suffix=suffix, operator_id=operator_id,
         date_from=date_from, date_to=date_to)
+    started = "(cs.episode_start AT TIME ZONE 'Asia/Almaty')"
     cur.execute(
         f"""SELECT cs.id, COALESCE(u.name, cs.c2d_operator_name), cs.operator_id, d.name,
-                   TO_CHAR(cs.day, 'DD.MM.YYYY'), cs.day::timestamp AS ts,
+                   COALESCE(TO_CHAR({started}, 'DD.MM.YYYY HH24:MI'), TO_CHAR(cs.day, 'DD.MM.YYYY')),
+                   COALESCE({started}, cs.day::timestamp) AS ts,
                    cs.client_phone, cs.client_name, cs.messages_count, hs.score, ai.ai,
-                   cs.request_id
+                   cs.request_id,
+                   CASE WHEN cs.source = 'syntony'
+                        THEN (cs.request_payload->>'operator_share')::float END
               FROM c2d_chat_snapshots cs
               LEFT JOIN users u ON u.id = cs.operator_id
               LEFT JOIN directions d ON d.id = u.direction_id
@@ -5882,6 +5888,7 @@ def _find_c2d_snapshots(cur, family, suffix, operator_id, date_from, date_to, li
              "operator_id": r[2], "direction": r[3] or "—", "datetime": r[4], "_ts": r[5],
              "phone": r[6], "contact": r[7], "messages_count": r[8],
              "human_score": r[9], "ai_score": _score_int(r[10]), "request_id": r[11],
+             "operator_share": round(float(r[12]) * 100) if r[12] is not None else None,
              "in_journal": r[9] is not None}
             for r in cur.fetchall()]
 
@@ -5922,11 +5929,13 @@ def find_subjects(*, family, department=None, allowed_direction_ids=None, phone=
             if code == config.OP_DEPARTMENT_CODE:
                 items += _find_cdr_touches(*args)
         else:
-            kind = config.chat_subject_kind(code)
-            if kind == config.SUBJECT_C2D_SNAPSHOT:
-                items += _find_c2d_snapshots(*args)
-            elif kind:
-                items += _find_episodes(cur, kind, *args[1:])
+            # Все виды переписки отдела: у ОП — снимки Syntony и прежние эпизоды Wazzup
+            # (переписку до перехода тоже ищут — оценить или открыть оценку).
+            for kind in config.chat_subject_kinds(code):
+                if kind == config.SUBJECT_C2D_SNAPSHOT:
+                    items += _find_c2d_snapshots(*args)
+                else:
+                    items += _find_episodes(cur, kind, *args[1:])
         # Исключённый разговор поиск находит — его ищут, чтобы вернуть, — но
         # помечает: иначе человек оценивал бы заново то, что уже признали ненужным.
         excluded = excluded_keys(cur, [(item.get("subject"), item.get("id")) for item in items])
@@ -5953,9 +5962,10 @@ def find_subjects(*, family, department=None, allowed_direction_ids=None, phone=
 def random_chat_episode(allowed_direction_ids=None, department=None, filters=None) -> dict:
     """Случайная переписка, пригодная для оценки, из источника выбранного отдела.
 
-    Источник у отдела ровно один (config.CHAT_SUBJECT_BY_DEPARTMENT): ОП —
-    эпизоды Wazzup (Верификаторы), Тез КЦ — эпизоды ChatApp, СЗоВ — заявки
-    Chat2Desk. «Пригодная» у эпизодных источников значит атрибуцию одному
+    Источник у отдела ровно один (config.CHAT_SUBJECT_BY_DEPARTMENT): Тез КЦ —
+    эпизоды ChatApp, СЗоВ и ОП (Верификаторы, с 17.11.2026, IC-362) — снимки
+    эпизодов Syntony (у СЗоВ до 20.11 — заявки Chat2Desk; у ОП до ноября были
+    эпизоды Wazzup). «Пригодная» у эпизодных источников значит атрибуцию одному
     оператору не ниже порога доли ответов; у Chat2Desk доли ответов не бывает
     (заявка закреплена за одним оператором), и вместо неё отсекается ручная
     передача чата посреди заявки — см. subjects._c2d_eligibility.
@@ -6091,16 +6101,21 @@ def _ca_candidates(family):
 
 
 def _c2d_candidates(family):
-    """Кандидаты-заявки Chat2Desk (СЗоВ) — только уже скачанные снапшоты.
+    """Кандидаты-снимки: заявки Chat2Desk (СЗоВ) и эпизоды Syntony (СЗоВ, ОП) —
+    только уже снятые снапшоты; отдел — по направлению сотрудника (family).
 
     Сырых сообщений Chat2Desk локально нет, а месячная квота их API почти
     выедена, поэтому пул это готовые снапшоты БЕЗ оценки в журнале (на проде
     07.09.2026 — 1841 штука). Отсекаем заявки, которые вели несколько человек:
     признак — ответ оператора ДО системной строки «Чат передан…»; строку
     автоназначения передачей не считаем, это первичная выдача заявки.
-    Тот же гейт повторён в subjects._c2d_eligibility (там он объясняет отказ)."""
+    Тот же гейт повторён в subjects._c2d_eligibility (там он объясняет отказ).
+    У эпизода Syntony — начало и доля ответов оператора, как у эпизода Wazzup."""
     return ("""SELECT t.id, d.name, COALESCE(u.name, t.c2d_operator_name),
-                      TO_CHAR(t.day,'DD.MM.YYYY'), NULL::double precision,
+                      COALESCE(TO_CHAR(t.episode_start AT TIME ZONE 'Asia/Almaty', 'DD.MM HH24:MI'),
+                               TO_CHAR(t.day,'DD.MM.YYYY')),
+                      CASE WHEN t.source = 'syntony'
+                           THEN (t.request_payload->>'operator_share')::double precision END,
                       """ + _C2D_OPERATOR_MESSAGES_SQL + """::int
                  FROM c2d_chat_snapshots t
                  JOIN users u ON u.id = t.operator_id
