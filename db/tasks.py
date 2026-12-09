@@ -538,31 +538,6 @@ class TasksMixin:
                 )
         return ordered
 
-    def _task_creator_has_boards_tx(self, cursor, requester_id, requester_role):
-        """Есть ли доска, куда человек вправе ставить задачи (can_create в get_task_projects).
-
-        Админ раздела ставит в любую живую доску, остальные — в живую доску, где
-        они в составе. Есть такая — задача без проекта не ставится (PROJECT_REQUIRED):
-        форма требует проект по тому же правилу, а сервер закрывает старые
-        вкладки, CLI и любой клиент мимо формы (владелец 30.11.2026).
-
-        Личная доска (IC-8) в счёт не идёт: она есть у каждого, а поручить с неё
-        можно только себе, — с ней правило отняло бы «без проекта» у всех, кому
-        больше не на что ставить задачи другим.
-        """
-        if self._task_projects_admin(requester_role):
-            cursor.execute("SELECT 1 FROM task_projects WHERE NOT is_archived AND board_type <> 'personal' LIMIT 1")
-        else:
-            cursor.execute("""
-                SELECT 1
-                  FROM task_project_members pm
-                  JOIN task_projects p ON p.id = pm.project_id
-                 WHERE pm.user_id = %s
-                   AND NOT p.is_archived
-                 LIMIT 1
-            """, (int(requester_id),))
-        return cursor.fetchone() is not None
-
     def _require_task_project_tx(self, cursor, project_id, requester_id, requester_role):
         """Поставить задачу в проект можно, если проект жив и у человека есть доступ к доске.
 
@@ -1946,9 +1921,15 @@ class TasksMixin:
         production_brief_norm = self._normalize_task_production_brief(
             tag_norm, production_brief, description_norm
         )
-        # Проект-доска (задача #401). Без проекта задачу ставит только тот, у кого
-        # нет ни одной доски, — то же правило, что у формы (владелец 30.11.2026).
+        # Проект-доска (задача #401). Без проекта задачу не ставит никто (владелец
+        # 09.12.2026: «по логике нельзя ставить задачи с исполнителями, если не
+        # выбран проект»): задача другому — на доску проекта, себе — на свою личную
+        # доску (IC-8). До этого без проекта ставил тот, у кого нет ни одной доски
+        # (30.11.2026), — так задачи разработчикам приходили без ключа. Форма держит
+        # то же правило (requiresProjectChoice), сервер закрывает старые вкладки и CLI.
         project_id_norm = self._normalize_task_project_id(project_id)
+        if project_id_norm is None:
+            raise ValueError("PROJECT_REQUIRED")
         watcher_ids_norm = self._normalize_task_watchers(watcher_ids) or []
         section_id_norm = self._normalize_task_section_id(section_id)
 
@@ -1957,10 +1938,7 @@ class TasksMixin:
                 self._require_task_production_assignee_tx(cursor, assignee_ids_norm)
             project_number = None
             project_code = None
-            if project_id_norm is not None:
-                self._require_task_project_tx(cursor, project_id_norm, created_by_id or 0, requester_role)
-            elif self._task_creator_has_boards_tx(cursor, created_by_id or 0, requester_role):
-                raise ValueError("PROJECT_REQUIRED")
+            self._require_task_project_tx(cursor, project_id_norm, created_by_id or 0, requester_role)
             # Исполнители доски и потолок состава (владелец 24.11.2026) — до номера:
             # отказ не должен держать заблокированной строку проекта. Наблюдатели —
             # туда же: с 01.12 их сверяют с разделом, а не с доской, и без проекта тоже.
@@ -2324,6 +2302,11 @@ class TasksMixin:
                 assignee_ids_new = list(current_assignee_ids)
             if not assignee_ids_new:
                 raise ValueError("ASSIGNEE_REQUIRED")
+            # Задача без проекта (поставлена до 09.12.2026) правится как была, но
+            # исполнителей у неё меняют только вместе с выбором проекта — то же
+            # правило, что у новой задачи: без проекта задачи никому не ставят.
+            if project_id_new is None and set(assignee_ids_new) != set(current_assignee_ids):
+                raise ValueError("PROJECT_REQUIRED")
             assigned_to_new = assignee_ids_new[0]
             # Исполнители доски и потолок состава (владелец 24.11.2026): новых в
             # составе — против исполнителей доски, а перенесённую на другую доску

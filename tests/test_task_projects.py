@@ -87,7 +87,6 @@ NAMES = [
     "_normalize_task_watchers",
     "_require_task_watchers_tx",
     "_require_task_project_tx",
-    "_task_creator_has_boards_tx",
     "_task_observable_tx",
     "_task_assignee_tuples",
     "_task_visible_for_requester",
@@ -814,42 +813,43 @@ class ProjectFrontendContractTests(unittest.TestCase):
 
 
 class ProjectRequiredTests(unittest.TestCase):
-    """Владелец 30.11.2026: у кого есть доска, тот без проекта задачу не ставит —
-    сервер проверяет то же, что форма (старые вкладки, CLI, быстрая форма закреплённой)."""
+    """Владелец 09.12.2026: «по логике нельзя ставить задачи с исполнителями, если не выбран
+    проект». С 30.11 проект требовался лишь у того, у кого есть доска, — и человек без досок
+    ставил разработчикам задачи без ключа. Теперь без проекта не ставит никто: другому — на
+    доску проекта, себе — на личную доску; сервер проверяет то же, что форма."""
 
-    def setUp(self):
-        self.db = FakeDatabase()
-
-    def test_member_of_a_live_board_must_choose_a_project(self):
-        cursor = _RowCursor((1,))
-        self.assertTrue(self.db._task_creator_has_boards_tx(cursor, VIEWER, "operator"))
-        sql, params = cursor.queries[0]
-        self.assertIn("FROM task_project_members pm", sql)
-        self.assertIn("AND NOT p.is_archived", sql)
-        self.assertEqual(params, (VIEWER,))
-
-    def test_without_boards_a_task_without_project_is_allowed(self):
-        self.assertFalse(self.db._task_creator_has_boards_tx(_RowCursor(None), VIEWER, "operator"))
-
-    def test_section_admin_needs_a_project_while_any_live_board_exists(self):
-        cursor = _RowCursor((1,))
-        self.assertTrue(self.db._task_creator_has_boards_tx(cursor, VIEWER, "admin"))
-        # Личная доска (IC-8) в счёт не идёт: она есть у каждого, а поручить с неё можно только себе.
-        self.assertEqual(cursor.queries[0][0],
-                         "SELECT 1 FROM task_projects WHERE NOT is_archived AND board_type <> 'personal' LIMIT 1")
-        self.assertFalse(self.db._task_creator_has_boards_tx(_RowCursor(None), VIEWER, "super_admin"))
-
-    def test_create_refuses_a_task_without_project_and_says_why(self):
+    def test_create_refuses_a_task_without_project_from_anyone(self):
         source = _method_source("create_task")
         self.assertRegex(
             source,
-            r"elif self\._task_creator_has_boards_tx\(cursor, created_by_id or 0, requester_role\):\s*\n"
+            r"project_id_norm = self\._normalize_task_project_id\(project_id\)\s*\n"
+            r"\s+if project_id_norm is None:\s*\n"
             r"\s+raise ValueError\(\"PROJECT_REQUIRED\"\)",
         )
+        # Исключения «у кого нет досок» больше нет — и самой проверки досок постановщика.
+        self.assertNotIn("_task_creator_has_boards_tx", source)
+        self.assertNotIn("def _task_creator_has_boards_tx", DATABASE_SOURCE)
         self.assertEqual(task_projects.error_message("PROJECT_REQUIRED"), "Выберите проект — задача попадёт на его доску")
         # Быстрая форма закреплённой задачи поля проекта не имеет — подсказывает, где он.
         view = _read(TASKS_DIR / "TasksView.jsx")
         self.assertIn("error?.response?.data?.code === 'PROJECT_REQUIRED'", view)
+
+    def test_old_task_without_project_changes_people_only_with_a_project(self):
+        source = _method_source("edit_task")
+        self.assertRegex(
+            source,
+            r"if project_id_new is None and set\(assignee_ids_new\) != set\(current_assignee_ids\):\s*\n"
+            r"\s+raise ValueError\(\"PROJECT_REQUIRED\"\)",
+        )
+        view = _read(TASKS_DIR / "TasksView.jsx")
+        self.assertIn("&& !sameIdSet(editForm.assigneeIds, editModal.initialAssigneeIds)", view)
+        self.assertIn("'Выберите проект — без него исполнителей не поменять'", view)
+
+    def test_form_has_no_without_project_choice(self):
+        view = _read(TASKS_DIR / "TasksView.jsx")
+        form = view[view.index("const TaskComposerForm = ("):view.index("const boardRows = (")]
+        self.assertNotIn("'Без проекта'", form)
+        self.assertIn("const personalOnly = useMemo(() => onlyOwnPersonalBoard(projects), [projects]);", form)
 
 
 class CliProjectTests(unittest.TestCase):

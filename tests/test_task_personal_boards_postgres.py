@@ -9,7 +9,7 @@
   только свою задачу; руководитель только смотрит;
 - в переключателе чужая личная доска — только когда на ней есть видимые задачи;
 - ни настроек, ни состава, ни заявок у личной доски нет;
-- личная доска не делает проект обязательным тому, у кого других досок нет;
+- без проекта задачу не ставит никто (09.12.2026): у кого других досок нет — ставит себе на личную;
 - под доской проекта — фильтр «Личные доски» её людей (07.12.2026): суперадмин видит всех,
   руководитель — только своих по иерархии, рядовой фильтра не получает;
 - чужую личную задачу никто, кроме её участников, не меняет и не удаляет — и суперадмин тоже.
@@ -159,11 +159,29 @@ def observer_flag(login, task_id):
     return data['tasks'][0]['viewer_is_observer']
 result['observer'] = {'root': observer_flag('root', task), 'owner': observer_flag('owner', task),
                       'head_as_requester': observer_flag('head', asked)}
-# Кому, кроме личной, ставить некуда — без проекта ставит, как раньше.
-projects('loner')
-result['loner_without_project'] = isinstance(
-    db.create_task('Без доски', None, 'task', None, U['loner'], assignee_ids=[U['loner']],
-                   requester_role='sv')['id'], int)
+# Без проекта задачу не ставит никто (владелец 09.12.2026: «по логике нельзя ставить задачи
+# с исполнителями, если не выбран проект»): кому, кроме личной, ставить некуда — ставит себе
+# на личную доску, другому — никак (до 09.12 ставил без проекта, без ключа).
+loner_board = projects('loner')['personal_board_id']
+result['loner_without_project'] = attempt(lambda: db.create_task(
+    'Без доски', None, 'task', None, U['loner'], assignee_ids=[U['loner']], requester_role='sv')['id'])
+result['loner_for_colleague'] = attempt(lambda: db.create_task(
+    'Коллеге без доски', None, 'task', None, U['loner'], assignee_ids=[U['colleague']], requester_role='sv')['id'])
+result['loner_on_personal_board'] = db.get_task_key(db.create_task(
+    'Себе на личную', None, 'task', None, U['loner'], assignee_ids=[U['loner']], project_id=loner_board,
+    requester_role='sv')['id']) == 'P%s-1' % U['loner']
+# Старая задача без проекта (до 09.12): правится как была, людей меняют только вместе с проектом.
+legacy = sql("""INSERT INTO tasks (subject, assigned_to, created_by, status, created_at, updated_at)
+                VALUES ('Старая без проекта', %s, %s, 'assigned', now(), now()) RETURNING id""",
+             (U['colleague'], U['loner']), 'one')[0]
+sql("INSERT INTO task_assignees (task_id, user_id) VALUES (%s, %s)", (legacy, U['colleague']))
+result['legacy_subject'] = attempt(lambda: db.edit_task(legacy, U['loner'], 'sv', subject='Старая — правка') is not None)
+result['legacy_same_people'] = attempt(
+    lambda: db.edit_task(legacy, U['loner'], 'sv', assignee_ids=[U['colleague']]) is not None)
+result['legacy_other_people'] = attempt(lambda: db.edit_task(legacy, U['loner'], 'sv', assignee_ids=[U['loner']]))
+result['legacy_people_with_project'] = attempt(lambda: db.edit_task(
+    legacy, U['loner'], 'sv', assignee_ids=[U['loner']], project_id=loner_board) is not None)
+result['legacy_key'] = db.get_task_key(legacy) == 'P%s-2' % U['loner']
 print('RESULT ' + json.dumps(result, ensure_ascii=False))
 '''
 
@@ -232,8 +250,20 @@ class PersonalBoardScenarioTest(unittest.TestCase):
         self.assertEqual(self.result['update_locked'], 'PermissionError:PERSONAL_BOARD_LOCKED')
         self.assertEqual(self.result['join_locked'], 'ValueError:PERSONAL_BOARD_LOCKED')
 
-    def test_personal_board_does_not_make_a_project_required(self):
-        self.assertTrue(self.result['loner_without_project'])
+    def test_nobody_creates_a_task_without_project(self):
+        # Владелец 09.12.2026: без проекта задачу не ставит никто — ни себе, ни другому.
+        self.assertEqual(self.result['loner_without_project'], 'ValueError:PROJECT_REQUIRED')
+        self.assertEqual(self.result['loner_for_colleague'], 'ValueError:PROJECT_REQUIRED')
+        # Себе — на свою личную доску, с ключом P<id>.
+        self.assertTrue(self.result['loner_on_personal_board'])
+
+    def test_old_task_without_project_changes_people_only_with_a_project(self):
+        self.assertTrue(self.result['legacy_subject'])
+        self.assertTrue(self.result['legacy_same_people'])
+        self.assertEqual(self.result['legacy_other_people'], 'ValueError:PROJECT_REQUIRED')
+        # Вместе с проектом — можно: задача встаёт на доску со своим ключом.
+        self.assertTrue(self.result['legacy_people_with_project'])
+        self.assertTrue(self.result['legacy_key'])
 
     def test_project_personal_view_follows_hierarchy(self):
         self.assertEqual(self.result['can_view_personal'],

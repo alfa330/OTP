@@ -1377,9 +1377,9 @@ def cmd_note_del(client, args):
 def _resolve_project_id(client, value):
     """Проект задачи из --project: ключ доски (HR) или её номер; None — флага нет.
 
-    С 30.11.2026 сервер не примет задачу без проекта от того, у кого есть доска
-    (PROJECT_REQUIRED, то же правило, что у формы раздела), — админу раздела
-    доступны все доски, поэтому из CLI проект указывают почти всегда.
+    С 09.12.2026 сервер не примет задачу без проекта ни от кого (PROJECT_REQUIRED,
+    то же правило, что у формы раздела): задача другому — на доску проекта, себе —
+    на свою личную доску (её ключ — P<номер учётки>, напр. P448).
     """
     raw = str(value or '').strip()
     if not raw:
@@ -1780,7 +1780,7 @@ def build_parser():
 
     create = sub.add_parser('create', help='создать задачу (по умолчанию сразу на доску)')
     create.add_argument('subject')
-    create.add_argument('--project', help='доска задачи: ключ (HR, IT) или номер; у кого есть доска — обязательно')
+    create.add_argument('--project', help='доска задачи: ключ (HR, IT, личная — P<id>) или номер; обязательно')
     create.add_argument('--assignee', type=int, action='append',
                         help='id исполнителя (см. recipients); повторите флаг, чтобы поручить нескольким')
     create.add_argument('--self', dest='self_assign', action='store_true', help='поставить задачу себе')
@@ -1801,7 +1801,7 @@ def build_parser():
 
     log = sub.add_parser('log', help='записать уже сделанную работу: создать себе задачу и сразу закрыть отчётом')
     log.add_argument('subject')
-    log.add_argument('--project', help='доска задачи: ключ (HR, IT) или номер; у кого есть доска — обязательно')
+    log.add_argument('--project', help='доска задачи: ключ (HR, IT, личная — P<id>) или номер; обязательно')
     log.add_argument('--report', required=True, help='отчёт о проделанной работе')
     log.add_argument('--spent', help='затрачено времени: 3h, 90m, 1d2h')
     log.add_argument('--description', default='')

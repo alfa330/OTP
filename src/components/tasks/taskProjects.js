@@ -169,26 +169,36 @@ export const creatableProjects = (projects) => {
 };
 
 /**
- * Обязателен ли проект в форме: есть доска, куда можно ставить задачи, кроме
- * личной. Личная доска есть у каждого, а поручить с неё можно только себе — с ней
- * правило отняло бы «без проекта» у всех, кому больше не на что ставить задачи
- * другим. Сервер держит то же правило (_task_creator_has_boards_tx).
+ * Обязателен ли проект в форме: да, когда выбирать есть из чего — а своя личная
+ * доска (IC-8) есть у каждого. Владелец 09.12.2026: «по логике нельзя ставить
+ * задачи с исполнителями, если не выбран проект» — задача другому идёт на доску
+ * проекта, себе — на личную доску; «Без проекта» новых задач больше нет. До этого
+ * проект был обязателен лишь у того, у кого есть доска, кроме личной (30.11.2026),
+ * и человек без досок ставил задачи кому угодно без ключа. Сервер держит то же
+ * правило (create_task → PROJECT_REQUIRED). Пустой список (доски ещё не пришли) —
+ * требовать не из чего: ответит сервер.
  */
-export const requiresProjectChoice = (projects) => creatableProjects(projects)
-  .some((project) => !isPersonalBoard(project));
+export const requiresProjectChoice = (projects) => creatableProjects(projects).length > 0;
+
+/** Ставить задачи человек может только на свою личную доску: другому — некуда. */
+export const onlyOwnPersonalBoard = (projects) => {
+  const list = creatableProjects(projects);
+  return list.length > 0 && list.every(isOwnPersonalBoard);
+};
 
 /**
  * Проект, который форма подставит сама: открытая доска → последний, куда
- * ставили → доска своего отдела. Пусто — человек выберет сам (поле обязательное,
- * когда выбирать есть из чего).
+ * ставили → доска своего отдела → единственная доступная (у кого, кроме личной,
+ * досок нет, — личная). Пусто — человек выберет сам: поле обязательное.
  */
 export const resolveComposerProject = (projects, { boardValue, lastUsed, defaultProjectId } = {}) => {
-  const allowed = new Set(creatableProjects(projects).map((project) => String(project.id)));
+  const creatable = creatableProjects(projects);
+  const allowed = new Set(creatable.map((project) => String(project.id)));
   for (const candidate of [boardValue, lastUsed, defaultProjectId]) {
     const value = String(candidate ?? '').trim();
     if (value && allowed.has(value)) return value;
   }
-  return '';
+  return creatable.length === 1 ? String(creatable[0].id) : '';
 };
 
 export const findProject = (projects, projectId) => {

@@ -111,6 +111,7 @@ import {
   projectQueryParams,
   projectStorageKey,
   requiresProjectChoice,
+  onlyOwnPersonalBoard,
   resolveComposerProject,
   resolveInitialProject,
   resolveSectionFilter,
@@ -6522,13 +6523,15 @@ const TaskComposerForm = ({
     const list = creatableProjects(projects);
     const current = findProject(projects, values.projectId);
     if (current && !list.some((project) => String(project.id) === String(current.id))) list.push(current);
-    const options = list.map((project) => ({ value: String(project.id), label: projectLabel(project) }));
-    /* Кому, кроме личной доски, ставить задачи не на что, проект не обязателен:
-       «Без проекта» — вариантом списка, к нему можно вернуться (IC-8). */
-    return options.length && !requiresProjectChoice(projects)
-      ? [{ value: '', label: 'Без проекта' }, ...options]
-      : options;
+    /* «Без проекта» в списке нет (владелец 09.12.2026: «по логике нельзя ставить
+       задачи с исполнителями, если не выбран проект»): задача другому — на доску
+       проекта, себе — на личную доску. Старая задача без проекта в правке
+       показывает пустое поле — менять его не обязательно, пока не меняют людей. */
+    return list.map((project) => ({ value: String(project.id), label: projectLabel(project) }));
   }, [projects, values.projectId]);
+  /* У кого, кроме своей личной доски, ставить некуда: другому человеку задачу не
+     поручить — под «i» у поля сказано, где взять доску проекта. */
+  const personalOnly = useMemo(() => onlyOwnPersonalBoard(projects), [projects]);
   const selectedProject = findProject(projects, values.projectId);
   /* Личная доска (IC-8): исполнитель — только её владелец, выбора людей нет. */
   const personalBoard = isPersonalBoard(selectedProject);
@@ -6787,8 +6790,8 @@ const TaskComposerForm = ({
   const boardRows = (
     <>
       {/* Проект — доска, на которую попадёт задача (задача #401). Строка есть,
-          только когда выбирать есть из чего: без доступа к доскам задача
-          ставится как раньше, без проекта. */}
+          когда доски пришли; поле обязательное (09.12.2026): у кого, кроме своей
+          личной, досок нет, — подставлена личная, задача ставится себе. */}
       {projectOptions.length > 0 && (
         <div
           className={`tv-composer-assignee tv-composer-project${projectIssue ? ' is-invalid' : ''}`}
@@ -6850,7 +6853,9 @@ const TaskComposerForm = ({
               />
               <InfoHint
                 side="left"
-                text="На личной доске исполнитель — только её владелец. Чтобы поручить задачу другому, выберите другую доску."
+                text={personalOnly
+                  ? 'На личной доске исполнитель — только её владелец. Поручить задачу другому можно только на доске проекта, а у вас её пока нет: доступ просят в выборе проекта над задачами — «Попросить доступ к доске…».'
+                  : 'На личной доске исполнитель — только её владелец. Чтобы поручить задачу другому, выберите другую доску.'}
               />
             </div>
           )}
@@ -11180,9 +11185,9 @@ const TasksView = ({
       })
       : []
   ), [recipients, projects]);
-  /* Проект обязателен, когда выбирать есть из чего: задача без доски у
-     человека с досками — это задача, которую никто из отдела не увидит. Личная
-     доска (IC-8) сама проект обязательным не делает — нужна доска, кроме неё. */
+  /* Проект обязателен (владелец 09.12.2026: «по логике нельзя ставить задачи с
+     исполнителями, если не выбран проект»): задача другому — на доску проекта,
+     себе — на личную доску (IC-8). Требовать не из чего, только пока доски не пришли. */
   const composerNeedsProject = useMemo(() => requiresProjectChoice(projects), [projects]);
   /* Заявка в IT (владелец 27.11.2026): доска IT Helpdesk в форме — это заявка.
      Своих пунктов «чего не хватает» у неё два: описание и обязательные поля,
@@ -11194,7 +11199,15 @@ const TasksView = ({
       : []),
     ...formIssues(form),
   ]), [createIsHelpdesk, composerNeedsProject, formIssues, form, selectedFiles]);
-  const editBaseIssues = useMemo(() => formIssues(editForm, editModal), [formIssues, editForm, editModal]);
+  /* Задача без проекта (поставлена до 09.12.2026) правится как была, но людей у неё
+     меняют только вместе с проектом — сервер без него откажет (PROJECT_REQUIRED). */
+  const editBaseIssues = useMemo(() => [
+    ...(editModal.open && !editForm.projectId
+      && !sameIdSet(editForm.assigneeIds, editModal.initialAssigneeIds)
+      ? [{ key: 'project', text: 'Выберите проект — без него исполнителей не поменять' }]
+      : []),
+    ...formIssues(editForm, editModal),
+  ], [formIssues, editForm, editModal]);
   /* Срок в прошлом сверяется с часами на каждой отрисовке и ещё раз при
      сохранении, а не запоминается вместе с формой: форму со сроком «сегодня,
      18:00», открытую в 17:50, могут сохранить и в 18:10. */

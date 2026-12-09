@@ -9,6 +9,7 @@ import {
   hasProjectBoards,
   isOwnPersonalBoard,
   isPersonalBoard,
+  onlyOwnPersonalBoard,
   requiresProjectChoice,
   sortPersonalBoards,
   boardLeadLabel,
@@ -349,15 +350,33 @@ test('форма: своя личная доска — первой среди �
     ['P40', 'ACC', 'HR']);
   // Подставляется открытая доска — и своя личная тоже.
   assert.equal(resolveComposerProject([HR_BOARD, OWN_PERSONAL], { boardValue: '90' }), '90');
-  assert.equal(resolveComposerProject([HR_BOARD, ZAREMA_PERSONAL], { boardValue: '91' }), '');
+  // Чужая личная не подставляется — подставляется единственная доступная (09.12.2026).
+  assert.equal(resolveComposerProject([HR_BOARD, ZAREMA_PERSONAL], { boardValue: '91' }), '1');
+  assert.equal(resolveComposerProject([HR_BOARD, ACC_BOARD, ZAREMA_PERSONAL], { boardValue: '91' }), '');
 });
 
-test('проект обязателен, только когда есть доска, кроме личной', () => {
-  assert.equal(requiresProjectChoice([OWN_PERSONAL]), false);
-  assert.equal(requiresProjectChoice([OWN_PERSONAL, ZAREMA_PERSONAL]), false);
+/* Владелец 09.12.2026: «по логике нельзя ставить задачи с исполнителями, если не выбран
+   проект». Раньше (30.11) проект требовался лишь у того, у кого есть доска, кроме личной, —
+   и человек без досок ставил разработчикам задачи без ключа. */
+test('проект обязателен всегда, когда есть куда ставить: своя личная доска — тоже доска', () => {
+  assert.equal(requiresProjectChoice([OWN_PERSONAL]), true);
+  assert.equal(requiresProjectChoice([OWN_PERSONAL, ZAREMA_PERSONAL]), true);
   assert.equal(requiresProjectChoice([OWN_PERSONAL, HR_BOARD]), true);
-  assert.equal(requiresProjectChoice([OWN_PERSONAL, { ...HR_BOARD, can_create: false }]), false);
+  assert.equal(requiresProjectChoice([OWN_PERSONAL, { ...HR_BOARD, can_create: false }]), true);
+  // Ставить некуда (доски не пришли) — требовать не из чего, ответит сервер.
+  assert.equal(requiresProjectChoice([ZAREMA_PERSONAL]), false);
   assert.equal(requiresProjectChoice([]), false);
+});
+
+test('кроме своей личной доски ставить некуда: форма сама подставляет личную', () => {
+  assert.equal(onlyOwnPersonalBoard([OWN_PERSONAL]), true);
+  assert.equal(onlyOwnPersonalBoard([OWN_PERSONAL, ZAREMA_PERSONAL]), true);
+  assert.equal(onlyOwnPersonalBoard([OWN_PERSONAL, { ...HR_BOARD, can_create: false }]), true);
+  assert.equal(onlyOwnPersonalBoard([OWN_PERSONAL, HR_BOARD]), false);
+  assert.equal(onlyOwnPersonalBoard([HR_BOARD]), false);
+  assert.equal(onlyOwnPersonalBoard([]), false);
+  assert.equal(resolveComposerProject([OWN_PERSONAL, ZAREMA_PERSONAL], {}), '90');
+  assert.equal(resolveComposerProject([OWN_PERSONAL, HR_BOARD], {}), '');
 });
 
 test('у кого из досок только своя личная, тому переключатель проектов не нужен', () => {
