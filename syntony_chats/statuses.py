@@ -348,6 +348,37 @@ def label_of(interval):
     return interval.label or STATUS_LABELS.get(interval.key) or interval.key or 'Статус'
 
 
+def label_for(key):
+    """Подпись по одному ключу — когда интервала Syntony с этим статусом под рукой нет."""
+    if key == CLOSING_STATUS:
+        return CLOSING_LABEL
+    return STATUS_LABELS.get(key) or key or 'Статус'
+
+
+# ── Статусы, которые iCORE сам отправил в Syntony ─────────────────────────────────────────
+# Кнопка чат-менеджера в «Чатах Syntony» и меню у чатника на табло СЗоВ «Чат» (09.12.2026) шлют
+# статус в Syntony (syntony_inbox/status.py, журнал syntony_status_events). Сторож перечитает его
+# из Syntony только следующим прогоном (раз в 3 минуты) — до тех пор табло показывает принятый
+# Syntony (applied) статус, а не прежний: свежее известное главнее, как у кнопки чат-менеджера
+# (shiftView). Старше PUSHED_FRESH — сторож его уже перечитал: верим Syntony.
+PUSHED_FRESH = timedelta(minutes=15)
+PUSHED_OFFLINE = 'offline'                # «Не в сети»: открытого интервала у Syntony больше нет
+PUSHED_APPLIED = 'applied'
+
+
+def load_pushed(cursor, user_ids, since):
+    """{id сотрудника: (ключ, момент)} — последний статус каждого из user_ids, который iCORE
+    отправил в Syntony и она его применила, не старше since."""
+    ids = sorted({int(item) for item in user_ids or ()})
+    if not ids:
+        return {}
+    cursor.execute(
+        'SELECT DISTINCT ON (user_id) user_id, status, at FROM syntony_status_events '
+        'WHERE user_id = ANY(%s) AND at >= %s AND result = %s '
+        'ORDER BY user_id, at DESC, id DESC', (ids, since, PUSHED_APPLIED))
+    return {int(user_id): (key, at) for user_id, key, at in cursor.fetchall()}
+
+
 def matcher(roster, resolve):
     """→ match(интервал) → сотрудник iCORE {'id', 'name', 'status'} или None (не чатник СЗоВ).
 

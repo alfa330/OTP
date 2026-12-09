@@ -142,7 +142,8 @@ def test_a_final_refusal_stops_and_a_day_old_status_is_given_up(db):
 
 
 @pg
-def test_logout_sets_offline_only_after_a_status_from_icore(db):
+def test_logout_sets_offline_only_after_a_status_from_icore(db, monkeypatch):
+    monkeypatch.setenv(status.ENV_USERS, '7')                       # 7 — статус ведёт iCORE
     assert status.on_logout(db, 7, now=NOW) is None                 # статусов из iCORE не было
     status.set_status(db, 7, 'available', config=CONFIG, now=NOW,
                       post=Post(Reply(200, {'results': [{'partnerUserId': '7', 'result': 'applied'}]})))
@@ -155,3 +156,44 @@ def test_logout_sets_offline_only_after_a_status_from_icore(db):
     assert status.deliver(db, config=CONFIG, now=NOW + timedelta(hours=8, seconds=5), post=post) == 1
     assert post.calls[0]['json']['statuses'] == [
         {'partnerUserId': '7', 'status': 'offline', 'at': '2026-12-08T17:15:00Z'}]
+
+
+@pg
+def test_status_set_from_the_wallboard_keeps_who_and_does_not_arm_the_logout(db, monkeypatch):
+    """Табло СЗоВ «Чат» (09.12.2026): СВ ставит статус чат-менеджеру — та же отправка, кто поменял
+    — в actor_id. Смену этого чат-менеджера iCORE не ведёт (нет кнопки), и его выход из iCORE
+    Syntony не трогает: «Не в сети» он поставит себе в самой Syntony."""
+    monkeypatch.setenv(status.ENV_USERS, '7')                       # кнопка — только у 7
+    post = Post(Reply(200, {'results': [{'partnerUserId': '8', 'result': 'applied'}]}))
+    row, outcome = status.set_status(db, 8, 'break', source=status.SOURCE_WALLBOARD, actor_id=55,
+                                     config=CONFIG, now=NOW, post=post)
+    assert outcome.results == ['applied'] and row['result'] == 'applied'
+    assert post.calls[0]['json']['statuses'] == [{'partnerUserId': '8', 'status': 'break', 'at': '2026-12-08T09:15:00Z'}]
+    with db._get_cursor() as cur:
+        cur.execute('SELECT user_id, status, source, actor_id FROM syntony_status_events ORDER BY id')
+        assert cur.fetchall() == [(8, 'break', 'wallboard', 55)]
+    assert status.on_logout(db, 8, now=NOW + timedelta(hours=1)) is None
+    # Свой статус человек ставит без actor_id — колонка пустая.
+    status.set_status(db, 7, 'available', config=CONFIG, now=NOW,
+                      post=Post(Reply(200, {'results': [{'partnerUserId': '7', 'result': 'applied'}]})))
+    with db._get_cursor() as cur:
+        cur.execute('SELECT actor_id FROM syntony_status_events WHERE user_id = 7')
+        assert cur.fetchall() == [(None,)]
+    # Чат-менеджеру с кнопкой СВ тоже может поставить статус — и его выход тогда «Не в сети».
+    status.set_status(db, 7, 'training', source=status.SOURCE_WALLBOARD, actor_id=55, config=CONFIG,
+                      now=NOW + timedelta(minutes=5),
+                      post=Post(Reply(200, {'results': [{'partnerUserId': '7', 'result': 'applied'}]})))
+    assert status.on_logout(db, 7, now=NOW + timedelta(hours=2))['status'] == 'offline'
+
+
+def test_problem_says_whose_account_is_not_linked():
+    linked_no = {'status': 'busy', 'sent_at': NOW, 'result': 'operator_not_linked'}
+    assert status.problem(linked_no, None) == (
+        'Syntony не связала вашу учётку с сотрудником Syntony — статус там не сменился')
+    assert status.problem(linked_no, None, whose='учётку этого чат-менеджера') == (
+        'Syntony не связала учётку этого чат-менеджера с сотрудником Syntony — статус там не сменился')
+    assert status.problem({'status': 'busy', 'sent_at': NOW, 'result': 'applied'}, None) == ''
+    assert status.problem({'status': 'busy', 'sent_at': NOW, 'result': 'unchanged'}, None) == ''
+    waiting = {'status': 'busy', 'sent_at': None, 'result': 'network'}
+    assert 'отправим' in status.problem(waiting, status.Outcome(retry_after=60))
+    assert 'нет ключа' in status.problem(waiting, None)

@@ -9,6 +9,7 @@ from database import db
 from datetime import date as dt_date
 from datetime import datetime
 from datetime import timedelta
+from datetime import timezone
 from io import BytesIO
 from openpyxl import Workbook
 from openpyxl.styles import Alignment
@@ -25,6 +26,11 @@ import math
 import os
 import re
 import requests
+
+from syntony_chats import statuses as syntony_statuses
+from syntony_chats import szov as syntony_szov
+from syntony_inbox import status as shift_status
+from syntony_window import client as syntony_window_client
 
 
 def _szov_broadcast_is_personal_only():
@@ -457,6 +463,57 @@ def build_szov_wallboard_blueprint(
     имени в момент запроса, как резолверы отделов выше."""
         check = monolith_namespace.get('_szov_chat_source_is_syntony')
         return bool(check()) if check is not None else False
+
+    # ── Статус чат-менеджера с табло (09.12.2026) ───────────────────────────────────────────
+    # Владелец: «в разделе табло сзов - чат, сделай так чтобы можно было управлять статусами чат
+    # менеджера, то есть нужно использовать вебхуки которые мы кидаем синтони». Статус уходит в
+    # Syntony тем же путём, что у кнопки чат-менеджера в «Чатах Syntony» (syntony_inbox/status.py:
+    # журнал-очередь и POST /v1/operator-statuses), с пометкой, кто поменял. Менять может тот, кому
+    # открыто табло (_szov_wallboard_guard: админы, глава и СВ СЗоВ), и только чатникам СЗоВ с табло.
+
+    def _szov_chat_status_control():
+        """Справочник для меню статуса на табло или None — менять нельзя: отправка статусов в
+    Syntony выключена или у сервера нет ключа окна Syntony."""
+        if not shift_status.is_enabled() or not syntony_window_client.is_configured():
+            return None
+        return {
+            'statuses': [dict(item) for item in shift_status.STATUSES],
+            'offline': shift_status.OFFLINE,
+            'offline_label': shift_status.OFFLINE_LABEL,
+        }
+
+    def _szov_chat_status_roster_ids():
+        """id чатников СЗоВ табло, кроме уволенных: только им табло меняет статус."""
+        context = monolith_namespace.get('_szov_syntony_context')
+        ids = set()
+        for operator in (context().roster if context is not None else []):
+            if str(operator.get('status') or '') in ('fired', 'dismissal'):
+                continue
+            try:
+                ids.add(int(operator['id']))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return ids
+
+    def _szov_chat_with_pushed_statuses(snapshot):
+        """Снимок табло со статусами, которые iCORE отправил в Syntony и она приняла, а сторож их
+    ещё не перечитал (раз в 3 минуты): поставленное на табло видно сразу и у всех зрителей.
+    Снимок из кэша не трогается — накладывается на каждый ответ (syntony_chats/szov.apply_pushed)."""
+        block = snapshot.get('now') or {}
+        ids = {item.get('operator_id')
+               for item in list(block.get('operators') or []) + list(block.get('offline_operators') or [])}
+        ids.discard(None)
+        if not ids:
+            return snapshot
+        moment = datetime.now(timezone.utc)
+        try:
+            with db._get_cursor() as cursor:
+                pushed = syntony_statuses.load_pushed(cursor, ids, moment - syntony_statuses.PUSHED_FRESH)
+            return syntony_szov.apply_pushed(snapshot, pushed, now=moment)
+        except Exception:
+            # Табло важнее: без наложения оно покажет статус Syntony на момент забора.
+            logging.exception("Табло СЗоВ (чат): статусы, поставленные в iCORE, не наложились на снимок")
+            return snapshot
 
     def _szov_chat_export_period(date_from, date_to, today):
         """Дни периода по возрастанию. ValueError — если период не разобрался или слишком велик.
@@ -1344,7 +1401,7 @@ def build_szov_wallboard_blueprint(
         if not syntony and not _chat2desk_authorization_header():
             return jsonify({"error": "Интеграция с Chat2Desk недоступна: CHAT2DESK_API_TOKEN не задан"}), 503
         try:
-            return jsonify(_szov_chat_wallboard_snapshot())
+            snapshot = _szov_chat_wallboard_snapshot()
         except Exception as exc:
             reason = str(exc)
             if syntony and reason.startswith('Syntony'):
@@ -1355,6 +1412,55 @@ def build_szov_wallboard_blueprint(
             logging.error("Табло СЗоВ (чат): снимок недоступен: %s", exc, exc_info=True)
             return jsonify({"error": "%s не отвечает" % ('Syntony' if syntony else 'Chat2Desk'),
                             "detail": reason[:300]}), 503
+        # Статусы Syntony забираются — у чатника на табло меню статуса (status_control), и то, что
+        # в нём выбрали, видно сразу. Без статусов (онлайн по ответам) менять нечего.
+        if syntony and snapshot.get('statuses') and snapshot.get('source') == syntony_szov.SOURCE:
+            snapshot = _szov_chat_with_pushed_statuses(snapshot)
+            control = _szov_chat_status_control()
+            if control is not None:
+                snapshot = dict(snapshot, status_control=control)
+        return jsonify(snapshot)
+
+    @bp.route('/szov_wallboard/chat_status', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    def api_szov_wallboard_chat_status():
+        """Табло СЗоВ «Чат»: поставить чат-менеджеру статус — он уходит в Syntony.
+
+    {operator_id, status} → {status: 'success', current, problem}. problem — словами, если
+    Syntony статус не применила (учётка не связана, нет связи — тогда его доставит поток)."""
+        if request.method == 'OPTIONS':
+            return _build_cors_preflight_response()
+        requester_id, err = _szov_wallboard_guard()
+        if err:
+            return err
+        if not _szov_chat_syntony_source():
+            return jsonify({"error": "Статус меняется только у чатов Syntony"}), 409
+        if _szov_chat_status_control() is None:
+            return jsonify({"error": "Отправка статусов в Syntony выключена"}), 503
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        key = shift_status.clean_status(body.get('status'))
+        if not key:
+            return jsonify({"error": "Такого статуса нет"}), 400
+        try:
+            operator_id = int(body.get('operator_id'))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Не указан чат-менеджер"}), 400
+        try:
+            if operator_id not in _szov_chat_status_roster_ids():
+                return jsonify({"error": "Это не чат-менеджер СЗоВ"}), 404
+            row, outcome = shift_status.set_status(db, operator_id, key, source=shift_status.SOURCE_WALLBOARD,
+                                                   actor_id=requester_id)
+        except Exception:
+            logging.exception("Табло СЗоВ (чат): статус учётки %s не поставлен", operator_id)
+            return jsonify({"error": "Не удалось сменить статус. Попробуйте ещё раз"}), 500
+        logging.info("Табло СЗоВ (чат): статус %s учётке %s поставил %s → %s", key, operator_id,
+                     requester_id, (row or {}).get('result') or 'в очереди')
+        return jsonify({
+            'status': 'success',
+            'current': shift_status.view(row),
+            'problem': shift_status.problem(row, outcome, whose='учётку этого чат-менеджера'),
+        })
 
     @bp.route('/szov_wallboard/chat_export', methods=['GET', 'OPTIONS'])
     @require_api_key

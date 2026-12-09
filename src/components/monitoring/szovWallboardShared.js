@@ -710,6 +710,8 @@ export function createSnapshotFeed({ path, pollIntervalMs, pollGapMs = null }) {
         timer: null,
         controller: null,
         inFlight: false,
+        // Обещание идущего запроса: его дожидается fetchFresh.
+        running: null,
         lastFetchAt: 0,
         subscribers: 0,
     };
@@ -727,6 +729,8 @@ export function createSnapshotFeed({ path, pollIntervalMs, pollGapMs = null }) {
         const { apiBaseUrl, buildHeaders } = store.source;
         if (!apiBaseUrl) return;
         store.inFlight = true;
+        let settle = () => {};
+        store.running = new Promise((resolve) => { settle = resolve; });
         const controller = typeof AbortController === 'function' ? new AbortController() : null;
         store.controller = controller;
         if (!silent) patchState({ loading: true });
@@ -757,7 +761,18 @@ export function createSnapshotFeed({ path, pollIntervalMs, pollGapMs = null }) {
             store.inFlight = false;
             store.controller = null;
             if (store.state.loading) patchState({ loading: false });
+            settle();
         }
+    }
+
+    /*
+     * Снимок, запрошенный ПОСЛЕ вызова. Нужен тому, кто только что поменял данные на сервере
+     * (статус чатника с табло СЗоВ «Чат»): идущий опрос ушёл раньше и изменения может не видеть —
+     * его дожидаемся и спрашиваем ещё раз. Обещание исполняется, когда свежий снимок на экране.
+     */
+    async function fetchFresh() {
+        while (store.inFlight && store.running) await store.running;
+        await fetchSnapshot({ silent: true });
     }
 
     const handleWake = () => {
@@ -800,19 +815,24 @@ export function createSnapshotFeed({ path, pollIntervalMs, pollGapMs = null }) {
     };
 
     /**
-     * Снимок: {snapshot, error, loading, refresh, receivedAt} — receivedAt: когда снимок пришёл
-     * (Date.now()), общий для всех подписчиков; по нему тикают часы табло.
+     * Снимок: {snapshot, error, loading, refresh, reload, receivedAt} — receivedAt: когда снимок
+     * пришёл (Date.now()), общий для всех подписчиков; по нему тикают часы табло. reload() —
+     * обещание свежего снимка после своего изменения на сервере (fetchFresh).
      *
      * Источник (адрес API и сборщик заголовков) обновляем в рендере, а не в эффекте: первый
      * запрос уходит из subscribe, то есть ДО эффектов, и без адреса он бы просто не состоялся.
      */
-    return function useSnapshot({ apiBaseUrl, withAccessTokenHeader }) {
+    function useSnapshot({ apiBaseUrl, withAccessTokenHeader }) {
         store.source = { apiBaseUrl, buildHeaders: withAccessTokenHeader };
         const state = useSyncExternalStore(subscribeSnapshot, getStoreState, getStoreState);
         const refresh = useCallback(() => { fetchSnapshot({ silent: true }); }, []);
-        return { snapshot: state.snapshot, error: state.error, loading: state.loading, refresh,
+        const reload = useCallback(() => fetchFresh(), []);
+        return { snapshot: state.snapshot, error: state.error, loading: state.loading, refresh, reload,
                  receivedAt: state.receivedAt };
-    };
+    }
+    // Шов для node-теста без React: опрос и «снимок после изменения» на подставном fetch.
+    useSnapshot.feed = { store, fetchSnapshot, fetchFresh };
+    return useSnapshot;
 }
 
 export const useSzovWallboardSnapshot = createSnapshotFeed({

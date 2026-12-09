@@ -289,6 +289,9 @@ _STATEMENTS = [
         next_attempt_at  TIMESTAMPTZ
     )
     """,
+    # Кто поставил статус за другого (табло СЗоВ «Чат», 09.12.2026: СВ и руководитель меняют статус
+    # чат-менеджера): id учётки; пусто — статус ставил сам человек или выход из iCORE.
+    "ALTER TABLE syntony_status_events ADD COLUMN IF NOT EXISTS actor_id INTEGER",
     "CREATE INDEX IF NOT EXISTS idx_syntony_status_events_user ON syntony_status_events (user_id, at DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS idx_syntony_status_events_pending "
     "ON syntony_status_events (next_attempt_at) WHERE sent_at IS NULL",

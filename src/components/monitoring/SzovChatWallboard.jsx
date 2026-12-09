@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { ChevronDown, Loader2, LogOut } from 'lucide-react';
 import {
     Bar,
     CartesianGrid,
@@ -12,7 +13,8 @@ import {
     XAxis,
     YAxis,
 } from 'recharts';
-import { APPLE_FONT, IosSegmented, iosCard } from '../ui/ios';
+import { APPLE_FONT, IosMenuPopover, IosSegmented, iosCard } from '../ui/ios';
+import { statusDotClass } from '../wazzup/workspaceStatus';
 import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboardTiles';
 import {
     CHAT_STATUS_STYLE,
@@ -62,25 +64,108 @@ const CHART_COLORS = {
 };
 
 /*
+ * Статус чат-менеджера с табло (владелец 09.12.2026: «сделай так чтобы можно было управлять
+ * статусами чат менеджера, то есть нужно использовать вебхуки которые мы кидаем синтони»). Чип
+ * статуса у человека — кнопка: под ней статусы Syntony (те же, что у кнопки самого чат-менеджера
+ * в «Чатах Syntony») и «Завершить смену»; выбор сервер отправляет в Syntony. Меню есть, только
+ * когда его прислал сервер (status_control: статусы Syntony забираются и отправка включена) — иначе
+ * чип остаётся подписью, как раньше. Стрелка у чипа — только под курсором: на стене она шумела бы
+ * у каждой строки.
+ */
+const STATUS_DOTS = {};
+const statusDot = (tone) => {
+    if (!STATUS_DOTS[tone]) {
+        STATUS_DOTS[tone] = function StatusDot() {
+            return <span aria-hidden="true" className={`mx-[3.5px] h-2 w-2 shrink-0 rounded-full ${statusDotClass(tone)}`} />;
+        };
+    }
+    return STATUS_DOTS[tone];
+};
+
+/* Пункты меню: статусы с точкой их цвета, у того, кто на смене, — ещё «Завершить смену» («Не в
+   сети» в Syntony). current — ключ Syntony нынешнего статуса (у вышедшего его нет). */
+export const statusMenuItems = (control, current, onPick) => {
+    const items = (control?.statuses || []).map((item) => ({
+        key: item.key,
+        label: item.label,
+        icon: statusDot(item.tone),
+        checked: Boolean(current) && item.key === current,
+        onSelect: () => { if (item.key !== current) onPick(item.key); },
+    }));
+    if (current && control?.offline) {
+        items.push({ key: control.offline, label: 'Завершить смену', icon: LogOut, separatorBefore: true,
+            onSelect: () => onPick(control.offline) });
+    }
+    return items;
+};
+
+const CHIP = 'mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[12px] font-medium';
+
+const isPending = (pendingIds, id) => Boolean(pendingIds && id != null && pendingIds.has(id));
+
+const StatusChip = ({ name, label, chipClass, control, current = null, pending = false, onStatus,
+                      className = '' }) => {
+    const [anchor, setAnchor] = useState(null);
+    if (!control || !onStatus) {
+        return <span className={[CHIP, chipClass, className].filter(Boolean).join(' ')}>{label}</span>;
+    }
+    const items = statusMenuItems(control, current, (key) => onStatus(key));
+    return (
+        <>
+            <button type="button" disabled={pending} aria-haspopup="menu" aria-expanded={Boolean(anchor)}
+                aria-label={`${name}: ${label}. Сменить статус`} title="Сменить статус"
+                onClick={(event) => setAnchor(anchor ? null : event.currentTarget)}
+                className={['group/chip inline-flex items-center gap-1', CHIP, chipClass,
+                    'cursor-pointer transition hover:brightness-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400/60 disabled:cursor-default disabled:opacity-70',
+                    className].filter(Boolean).join(' ')}>
+                {pending ? <Loader2 size={11} className="animate-spin" aria-hidden="true" /> : null}
+                <span>{label}</span>
+                <ChevronDown size={12} aria-hidden="true"
+                    className="-mr-0.5 opacity-0 transition-opacity group-hover/chip:opacity-60 group-focus-visible/chip:opacity-60 group-aria-expanded/chip:opacity-60" />
+            </button>
+            <IosMenuPopover open={Boolean(anchor)} anchor={anchor} items={items} align="right"
+                label={`Статус: ${name}`}
+                onClose={(reason) => {
+                    const trigger = anchor;
+                    setAnchor(null);
+                    if (reason === 'escape') trigger?.focus?.();
+                }} />
+        </>
+    );
+};
+
+/*
  * Страница «Не в системе»: кто из чатников вышел и с какого момента. Свежие выходы сверху —
  * порядок задаёт сервер. Статус-чип здесь не нужен: он был бы у всех один и тот же, а страница
- * и так называется «Не в системе».
+ * и так называется «Не в системе». Чтобы поставить статус вышедшему, чип появляется под курсором
+ * (и при фокусе с клавиатуры) — со стены его не видно.
  */
-const OfflinePeopleList = ({ items, day, nameSize }) => (
+const OfflinePeopleList = ({ items, day, nameSize, control, pendingIds, onStatus }) => (
     items.length === 0 ? (
         <div className="py-1.5 text-[15px] text-slate-400">Никого</div>
     ) : (
         <ul className="min-h-0 divide-y divide-slate-100 overflow-y-auto">
             {items.map((item) => {
                 const since = formatOfflineSince(item.since, day);
+                const pending = isPending(pendingIds, item.operator_id);
                 return (
-                    <li key={`${item.operator_id ?? item.name}`} className="py-3">
-                        <div className="leading-snug text-slate-800" style={{ fontSize: nameSize }}>
-                            {item.name}
+                    <li key={`${item.operator_id ?? item.name}`} className="group/row py-3">
+                        <div className="flex items-start gap-2">
+                            <div className="min-w-0 flex-1">
+                                <div className="leading-snug text-slate-800" style={{ fontSize: nameSize }}>
+                                    {item.name}
+                                </div>
+                                {since ? (
+                                    <div className="mt-0.5 text-[14px] font-medium tabular-nums text-slate-400">{since}</div>
+                                ) : null}
+                            </div>
+                            {control && onStatus && item.operator_id != null ? (
+                                <StatusChip name={item.name} label={CHAT_STATUS_STYLE.offline.label}
+                                    chipClass={CHAT_STATUS_STYLE.offline.chip} control={control} pending={pending}
+                                    onStatus={(key) => onStatus(item, key)}
+                                    className={pending ? '' : 'opacity-0 focus-visible:opacity-100 aria-expanded:opacity-100 group-hover/row:opacity-100'} />
+                            ) : null}
                         </div>
-                        {since ? (
-                            <div className="mt-0.5 text-[14px] font-medium tabular-nums text-slate-400">{since}</div>
-                        ) : null}
                     </li>
                 );
             })}
@@ -101,7 +186,7 @@ const OfflinePeopleList = ({ items, day, nameSize }) => (
  * управляет тело табло (`page`/`onPageChange`): её открывает и плитка «Не в системе» слева.
  */
 export const ChatPeopleColumn = ({ people, offlinePeople, day, targetSeconds, scale = 1, page, onPageChange,
-                                   openChats = true }) => {
+                                   openChats = true, statusControl = null, pendingIds = null, onStatus = null }) => {
     const items = Array.isArray(people) ? people : [];
     const offlineItems = Array.isArray(offlinePeople) ? offlinePeople : [];
     const nameSize = `clamp(1rem, ${(1.25 * scale).toFixed(2)}vw, ${(1.375 * scale).toFixed(3)}rem)`;
@@ -119,7 +204,8 @@ export const ChatPeopleColumn = ({ people, offlinePeople, day, targetSeconds, sc
                 ]}
             />
             {page === 'offline' ? (
-                <OfflinePeopleList items={offlineItems} day={day} nameSize={nameSize} />
+                <OfflinePeopleList items={offlineItems} day={day} nameSize={nameSize} control={statusControl}
+                    pendingIds={pendingIds} onStatus={onStatus} />
             ) : items.length === 0 ? (
                 <div className="py-1.5 text-[15px] text-slate-400">Никого</div>
             ) : (
@@ -134,11 +220,14 @@ export const ChatPeopleColumn = ({ people, offlinePeople, day, targetSeconds, sc
                                     </span>
                                     {/* Статус стоит у каждого, включая «Онлайн» (запрос владельца):
                                         со стены должно быть видно, кто держит линию, а кто нет,
-                                        без вычитания из соседних плиток. */}
-                                    <span className={`mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[12px] font-medium ${
-                                        (style || CHAT_STATUS_STYLE.offline).chip}`}>
-                                        {item.status}
-                                    </span>
+                                        без вычитания из соседних плиток. Он же — кнопка смены
+                                        статуса (StatusChip), если сервер прислал меню. */}
+                                    <StatusChip name={item.name} label={item.status}
+                                        chipClass={(style || CHAT_STATUS_STYLE.offline).chip}
+                                        control={item.syntony_status && item.operator_id != null ? statusControl : null}
+                                        current={item.syntony_status || null}
+                                        pending={isPending(pendingIds, item.operator_id)}
+                                        onStatus={onStatus ? (key) => onStatus(item, key) : null} />
                                 </div>
                                 {/* flex-wrap + whitespace-nowrap обязательны в паре: без них
                                     строка не переносится ЦЕЛИКОМ, а сжимает каждый кусок по
@@ -414,8 +503,9 @@ const HourlyChart = ({ rows, targetSeconds, scale = 1, tooltipMode = 'metrics' }
     );
 };
 
-/** Тело табло по чатам. Отдельный компонент, чтобы встроенный и полноэкранный режим шли одной разметкой. */
-export default function SzovChatWallboardBody({ snapshot, scale = 1 }) {
+/** Тело табло по чатам. Отдельный компонент, чтобы встроенный и полноэкранный режим шли одной разметкой.
+    onStatus(человек, ключ) — сменить статус чатнику (меню у чипа), pendingIds — чьи статусы сейчас уходят. */
+export default function SzovChatWallboardBody({ snapshot, scale = 1, pendingIds = null, onStatus = null }) {
     // Режим подсказки графика — состояние экрана, а не данных: в снимке ему делать нечего, а
     // полноэкранный режим и встроенный переключаются каждый сам за себя.
     const [tooltipMode, setTooltipMode] = useState(HOURLY_TOOLTIP_MODES[0].key);
@@ -434,6 +524,9 @@ export default function SzovChatWallboardBody({ snapshot, scale = 1 }) {
     // статусов нет, пока Syntony не отдаёт их методом (`statuses: false`).
     const syntony = snapshot?.source === 'syntony' || snapshot?.statuses === false;
     const statuses = snapshot?.statuses !== false;
+    // Меню статуса у чатника — только при статусах Syntony и если его прислал сервер.
+    const statusControl = statuses && syntony && Array.isArray(snapshot?.status_control?.statuses)
+        ? snapshot.status_control : null;
 
     // Статусы без своей плитки показываем приглушённой строкой и только когда есть кого
     // показывать — как тренинг и тех.причину на «Линии».
@@ -545,7 +638,8 @@ export default function SzovChatWallboardBody({ snapshot, scale = 1 }) {
 
             <ChatPeopleColumn people={now.operators} offlinePeople={now.offline_operators} day={snapshot?.day}
                               targetSeconds={targetSeconds} scale={scale} openChats={!syntony}
-                              page={peoplePage} onPageChange={setPeoplePage} />
+                              page={peoplePage} onPageChange={setPeoplePage}
+                              statusControl={statusControl} pendingIds={pendingIds} onStatus={onStatus} />
         </div>
     );
 }

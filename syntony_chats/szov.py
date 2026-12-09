@@ -467,6 +467,97 @@ def wallboard_snapshot(db, ctx, *, now=None, target_seconds=120):
     }
 
 
+def _parse_stamp(text):
+    """«ГГГГ-ММ-ДД ЧЧ:ММ:СС» стенных часов Алматы (_stamp) → момент с поясом или None."""
+    try:
+        return datetime.strptime(str(text or ''), '%Y-%m-%d %H:%M:%S').replace(tzinfo=LOCAL_TZ)
+    except ValueError:
+        return None
+
+
+def _offline_order(items):
+    """Порядок «Не в системе» — как в _status_people: свежие выходы сверху, без момента — в конце."""
+    def moment(item):
+        since = _parse_stamp(item.get('since'))
+        return since.timestamp() if since is not None else float('-inf')
+
+    items.sort(key=lambda item: item.get('name') or '')
+    items.sort(key=moment, reverse=True)
+
+
+def apply_pushed(snapshot, pushed, *, now):
+    """Снимок табло с теми статусами, которые iCORE отправил в Syntony позже, чем их видел снимок.
+
+    pushed — statuses.load_pushed: {id: (ключ, момент)}. Снимок собран из интервалов Syntony
+    (сторож раз в 3 минуты, снимок живёт минуту), а статус, поставленный на табло или кнопкой
+    чат-менеджера, Syntony уже применила: свежее известное главнее. Статус не новее того, что
+    снимок знает о человеке, — снимок прав (Syntony уже отдала его или что-то новее).
+    Снимок из кэша общий для всех зрителей — его не трогаем, возвращаем новый.
+    """
+    if (not pushed or not snapshot or snapshot.get('source') != SOURCE
+            or not snapshot.get('statuses')):
+        return snapshot
+    block = snapshot.get('now') or {}
+    people = [dict(item) for item in block.get('operators') or []]
+    offline = [dict(item) for item in block.get('offline_operators') or []]
+    on_shift = {item.get('operator_id'): item for item in people}
+    gone = {item.get('operator_id'): item for item in offline}
+    # Подпись статуса — та, что Syntony даёт ему сегодня у других, чтобы чип не сменил слово,
+    # когда сторож перечитает интервал.
+    labels = {item.get('syntony_status'): item.get('status') for item in people if item.get('syntony_status')}
+    day_people = {item.get('name'): item for item in (snapshot.get('today') or {}).get('operators_day') or []}
+    moment = now.astimezone(LOCAL_TZ)
+    changed = False
+    for operator_id, (key, at) in pushed.items():
+        held, away = on_shift.get(operator_id), gone.get(operator_id)
+        if held is None and away is None:
+            continue                       # не чатник СЗоВ на табло
+        at = _local(at).replace(microsecond=0)   # Syntony знает момент с точностью до секунды
+        known = _parse_stamp((held or away).get('since'))
+        if known is not None and at <= known:
+            continue
+        changed = True
+        if key == statuses.PUSHED_OFFLINE:
+            if held is not None:
+                people.remove(held)
+                del on_shift[operator_id]
+                away = {'operator_id': operator_id, 'name': held.get('name') or ''}
+                offline.append(away)
+                gone[operator_id] = away
+            away['since'] = _stamp(at)
+            continue
+        if held is None:
+            offline.remove(away)
+            del gone[operator_id]
+            own = day_people.get(away.get('name')) or {}
+            held = {'operator_id': operator_id, 'name': away.get('name') or '', 'open_chats': None,
+                    'chats': int(own.get('chats') or 0),
+                    'first_reply_seconds': metrics.average(own, 'first'),
+                    'inner_reply_seconds': metrics.average(own, 'inner')}
+            people.append(held)
+            on_shift[operator_id] = held
+        held.update({
+            'status': labels.get(key) or statuses.label_for(key),
+            'status_key': STATUS_STYLE.get(key, 'busy'),
+            'syntony_status': key,
+            'since': _stamp(at),
+            'seconds': int(max(0.0, (moment - at).total_seconds())),
+        })
+    if not changed:
+        return snapshot
+    people.sort(key=lambda item: (DISPLAY_RANK.get(item.get('syntony_status'), len(DISPLAY_RANK)),
+                                  -int(item.get('chats') or 0), item.get('name') or ''))
+    _offline_order(offline)
+    counts = {'online': 0, 'holiday': 0, 'training': 0, 'break': 0, 'other': 0}
+    for item in people:
+        counts[STATUS_BUCKET.get(item.get('syntony_status'), 'other')] += 1
+    return dict(snapshot, now=dict(
+        block, operators=people, offline_operators=offline,
+        operators_online=counts['online'], operators_on_break=counts['break'],
+        operators_on_holiday=counts['holiday'], operators_on_training=counts['training'],
+        operators_other=counts['other'], operators_offline=len(offline)))
+
+
 def day_block(db, ctx, day, *, now=None):
     """Прошедшие сутки для выгрузки: (часы, итоги, ошибка) в форме _szov_chat_export_finish_day.
 

@@ -302,6 +302,7 @@ class FakeShift:
         self.real, self.state, self.rows = real, state, {}
         self.STATUSES, self.START, self.OFFLINE, self.Outcome = real.STATUSES, real.START, real.OFFLINE, real.Outcome
         self.clean_status, self.view, self.enabled_for = real.clean_status, real.view, real.enabled_for
+        self.problem = real.problem
 
     def current(self, cursor, user_id):
         return self.rows.get(user_id)

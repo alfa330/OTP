@@ -50,7 +50,7 @@ async function bundle() {
     return import(pathToFileURL(outPath).href + `?t=${Date.now()}`);
 }
 
-const { default: SzovChatWallboardBody, ChatPeopleColumn } = await bundle();
+const { default: SzovChatWallboardBody, ChatPeopleColumn, statusMenuItems } = await bundle();
 
 const ON_SHIFT = [
     { operator_id: 235, name: 'Тестова Алия Тестовна', status: 'Онлайн', status_key: 'online',
@@ -244,3 +244,93 @@ test('Syntony со статусами: у человека статус Syntony,
     assert.match(html, /bg-amber-100 text-amber-700[^>]*>Закрытие чатов</);
 });
 
+// Статус чатника с табло (владелец 09.12.2026: «сделай так чтобы можно было управлять статусами
+// чат менеджера»): чип статуса — кнопка с меню, если сервер прислал меню (status_control: статусы
+// Syntony забираются и отправка включена). Без меню чип — прежняя подпись.
+const STATUS_CONTROL = {
+    statuses: [
+        { key: 'available', label: 'Активный', tone: 'work' },
+        { key: 'busy', label: 'Закрытие чатов', tone: 'closing' },
+        { key: 'break', label: 'Перерыв', tone: 'break' },
+        { key: 'training', label: 'Тренинг', tone: 'training' },
+        { key: 'technical', label: 'Тех. причина', tone: 'tech' },
+        { key: 'offline_work', label: 'Офлайн работа', tone: 'other' },
+    ],
+    offline: 'offline',
+    offline_label: 'Не в сети',
+};
+const MANAGED_SNAPSHOT = {
+    ...SYNTONY_STATUS_SNAPSHOT,
+    status_control: STATUS_CONTROL,
+    now: {
+        ...SYNTONY_STATUS_SNAPSHOT.now,
+        operators: SYNTONY_STATUS_SNAPSHOT.now.operators.map((item, index) => ({
+            ...item, syntony_status: ['available', 'break', 'busy'][index] })),
+    },
+};
+const menuButtons = (html) => [...html.matchAll(/<button[^>]*aria-haspopup="menu"[^>]*aria-label="([^"]*)"/g)]
+    .map(([, label]) => label);
+
+test('статус с табло: чип у человека на смене — кнопка с меню', () => {
+    const html = renderToStaticMarkup(React.createElement(SzovChatWallboardBody, {
+        snapshot: MANAGED_SNAPSHOT, onStatus: () => {} }));
+    assert.deepEqual(menuButtons(html), [
+        'Тестова Алия Тестовна: Онлайн. Сменить статус',
+        'Перерывова Дана: Перерыв. Сменить статус',
+        'Закрывающая Алия: Закрытие чатов. Сменить статус',
+    ]);
+    // Цвет чипа прежний: кнопка — тот же янтарный чип закрытия чатов.
+    assert.match(html, /<button[^>]*class="[^"]*bg-amber-100 text-amber-700[^"]*"[^>]*><span>Закрытие чатов<\/span>/);
+});
+
+test('статус с табло: без меню от сервера, без статусов или без обработчика — просто подпись', () => {
+    const cases = [
+        { snapshot: SYNTONY_STATUS_SNAPSHOT, onStatus: () => {} },                         // сервер меню не прислал
+        { snapshot: { ...MANAGED_SNAPSHOT, statuses: false }, onStatus: () => {} },          // онлайн по ответам
+        { snapshot: MANAGED_SNAPSHOT },                                                     // смотрят без права
+    ];
+    for (const props of cases) {
+        const html = renderToStaticMarkup(React.createElement(SzovChatWallboardBody, props));
+        assert.deepEqual(menuButtons(html), []);
+    }
+    const plain = renderToStaticMarkup(React.createElement(SzovChatWallboardBody, { snapshot: SYNTONY_STATUS_SNAPSHOT }));
+    assert.match(plain, /<span class="[^"]*bg-amber-100 text-amber-700">Закрытие чатов<\/span>/);
+});
+
+test('статус с табло: у вышедшего чип появляется под курсором, со стены его не видно', () => {
+    const html = column('offline', { statusControl: STATUS_CONTROL, onStatus: () => {} });
+    assert.deepEqual(menuButtons(html), OFFLINE.map((item) => `${item.name}: Не в системе. Сменить статус`));
+    assert.match(html, /<button[^>]*class="[^"]*opacity-0[^"]*group-hover\/row:opacity-100/);
+    // Пока статус уходит — у этой строки крутится значок, и чип виден.
+    const busy = column('offline', { statusControl: STATUS_CONTROL, onStatus: () => {}, pendingIds: new Set([18]) });
+    const row = busy.slice(busy.indexOf('Ночная Дана Сменовна'), busy.indexOf('Примеров Бекзат'));
+    assert.match(row, /<button[^>]*disabled=""/);
+    const buttonClass = row.match(/<button[^>]*class="([^"]*)"/)[1];
+    assert.doesNotMatch(buttonClass, /(^| )opacity-0( |$)/);
+    assert.match(row, /animate-spin/);
+    // Отправка у одного не мешает поставить статус другому.
+    const other = busy.slice(busy.indexOf('Примеров Бекзат'));
+    assert.doesNotMatch(other.slice(0, other.indexOf('</li>')), /disabled=""/);
+});
+
+test('меню статуса: на смене — статусы и «Завершить смену», у вышедшего — только статусы', () => {
+    const picked = [];
+    const items = statusMenuItems(STATUS_CONTROL, 'break', (key) => picked.push(key));
+    assert.deepEqual(items.map((item) => [item.key, item.label, item.checked ?? null, Boolean(item.separatorBefore)]), [
+        ['available', 'Активный', false, false],
+        ['busy', 'Закрытие чатов', false, false],
+        ['break', 'Перерыв', true, false],
+        ['training', 'Тренинг', false, false],
+        ['technical', 'Тех. причина', false, false],
+        ['offline_work', 'Офлайн работа', false, false],
+        ['offline', 'Завершить смену', null, true],
+    ]);
+    items[2].onSelect();                  // нынешний статус — ничего не отправляем
+    items[0].onSelect();
+    items[6].onSelect();
+    assert.deepEqual(picked, ['available', 'offline']);
+    const away = statusMenuItems(STATUS_CONTROL, null, () => {});
+    assert.deepEqual(away.map((item) => item.key), ['available', 'busy', 'break', 'training', 'technical', 'offline_work']);
+    assert.ok(away.every((item) => item.checked === false));
+    assert.deepEqual(statusMenuItems(null, 'break', () => {}), []);
+});

@@ -1847,9 +1847,11 @@ class SzovBroadcastWiringTests(unittest.TestCase):
         self.assertIn("@app.route('/api/szov_wallboard/broadcast_preview', methods=['GET', 'OPTIONS'])", self.api)
         # журнал нарушений перерывов смотрят те же, кто смотрит табло, — гейт табло
         self.assertIn("@app.route('/api/szov_wallboard/break_violations', methods=['GET', 'OPTIONS'])", self.api)
-        # оба табло (линия и чаты), выгрузка показателей чатов и журнал перерывов — на своём
-        # гейте, вся отбивка (настройка, предпросмотр, отправка) — на строгом
-        self.assertEqual(self.api.count("requester_id, err = _szov_wallboard_guard()"), 4)
+        # статус чатника с табло (09.12.2026) меняют те же, кто смотрит табло, — гейт табло
+        self.assertIn("@app.route('/api/szov_wallboard/chat_status', methods=['POST', 'OPTIONS'])", self.api)
+        # оба табло (линия и чаты), выгрузка показателей чатов, журнал перерывов и статус чатника —
+        # на своём гейте, вся отбивка (настройка, предпросмотр, отправка) — на строгом
+        self.assertEqual(self.api.count("requester_id, err = _szov_wallboard_guard()"), 5)
         self.assertEqual(self.api.count("requester_id, err = _szov_broadcast_guard()"), 3)
 
     def test_preview_never_sends_anything(self):

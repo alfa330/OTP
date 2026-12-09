@@ -22,6 +22,10 @@ applied, unchanged, stale, operator_not_linked, unknown_status. Ошибки: 40
 доставит поток раз в 30 секунд. Запрос к Syntony идёт при закрытом соединении с базой. Ключ —
 ключ окна (syntony_window/client.py), в журнал не пишутся ни ключ, ни тело — только коды и число
 записей.
+
+С 09.12.2026 статус чат-менеджера СЗоВ меняют и с табло СЗоВ «Чат» (владелец: «сделай так чтобы
+можно было управлять статусами чат менеджера, то есть нужно использовать вебхуки которые мы кидаем
+синтони»): та же запись и та же отправка, source='wallboard', actor_id — кто поменял.
 """
 
 import logging
@@ -59,6 +63,8 @@ KEYS = frozenset(_BY_KEY) | {OFFLINE}
 
 SOURCE_USER = 'user'
 SOURCE_LOGOUT = 'logout'
+# Поставил СВ или руководитель с табло СЗоВ «Чат» (кто — в actor_id).
+SOURCE_WALLBOARD = 'wallboard'
 
 BATCH = 200
 INTERVAL_SECONDS = 30
@@ -208,10 +214,17 @@ def _row(row):
     return dict(zip(('id', 'user_id', 'status', 'at', 'source', 'sent_at', 'result', 'attempts'), row)) if row else None
 
 
-def record(cursor, user_id, status, at, source):
-    cursor.execute(
-        'INSERT INTO syntony_status_events (user_id, status, at, source) VALUES (%s, %s, %s, %s) '
-        'RETURNING ' + _COLUMNS, (int(user_id), status, _utc(at), source))
+def record(cursor, user_id, status, at, source, actor_id=None):
+    """actor_id — кто поставил статус за человека (табло СЗоВ «Чат»); свой статус — без него."""
+    if actor_id is None:
+        cursor.execute(
+            'INSERT INTO syntony_status_events (user_id, status, at, source) VALUES (%s, %s, %s, %s) '
+            'RETURNING ' + _COLUMNS, (int(user_id), status, _utc(at), source))
+    else:
+        cursor.execute(
+            'INSERT INTO syntony_status_events (user_id, status, at, source, actor_id) '
+            'VALUES (%s, %s, %s, %s, %s) RETURNING ' + _COLUMNS,
+            (int(user_id), status, _utc(at), source, int(actor_id)))
     return _row(cursor.fetchone())
 
 
@@ -304,12 +317,32 @@ def view(row, now=None):
     }
 
 
-def set_status(db, user_id, status, *, source=SOURCE_USER, config=None, now=None, post=None):
+def problem(row, outcome, *, whose='вашу учётку'):
+    """Итог отправки словами для человека; '' — Syntony статус приняла (или он у неё уже был).
+    whose — чья учётка: «вашу учётку» у своей кнопки, «учётку этого чат-менеджера» на табло."""
+    result = (row or {}).get('result') or ''
+    if row and not row.get('sent_at'):
+        if outcome is None:
+            return 'Статус сохранён в iCORE, но не отправлен: на сервере нет ключа Syntony'
+        if outcome.final:
+            return 'Syntony не приняла статус. Попробуйте ещё раз'
+        return 'Syntony сейчас не отвечает — статус отправим, как появится связь'
+    if result == 'operator_not_linked':
+        return 'Syntony не связала %s с сотрудником Syntony — статус там не сменился' % whose
+    if result == 'unknown_status':
+        return 'Syntony не знает этот статус'
+    if result == 'stale':
+        return 'Syntony уже получила более свежий статус'
+    return ''
+
+
+def set_status(db, user_id, status, *, source=SOURCE_USER, actor_id=None, config=None, now=None, post=None):
     """Записать статус и сразу попробовать отправить. → (строка журнала после отправки, Outcome|None).
-    Ключа окна нет — строка ждёт в очереди: отправит поток, когда ключ появится."""
+    Ключа окна нет — строка ждёт в очереди: отправит поток, когда ключ появится.
+    actor_id — кто поставил статус за человека (табло СЗоВ «Чат»)."""
     moment = now or datetime.now(timezone.utc)
     with db._get_cursor() as cursor:
-        row = record(cursor, user_id, status, moment, source)
+        row = record(cursor, user_id, status, moment, source, actor_id=actor_id)
     config = config or window_client.load_config()
     outcome = None
     if config is not None and is_enabled():
@@ -322,8 +355,12 @@ def set_status(db, user_id, status, *, source=SOURCE_USER, config=None, now=None
 
 def on_logout(db, user_id, *, now=None):
     """Выход из iCORE: стоит статус из iCORE, и он не «Не в сети» — ставим «Не в сети». Отправку
-    делает поток (выход ждать Syntony не должен). → строка журнала или None."""
-    if user_id is None:
+    делает поток (выход ждать Syntony не должен). → строка журнала или None.
+
+    Только тем, чей статус ведёт iCORE (кнопка «Чатов Syntony», enabled_for): статус остальным
+    чат-менеджерам СВ ставит с табло СЗоВ (09.12.2026), а смену они держат в самой Syntony —
+    их выход из iCORE её не заканчивает."""
+    if user_id is None or not enabled_for(user_id):
         return None
     moment = now or datetime.now(timezone.utc)
     with db._get_cursor() as cursor:

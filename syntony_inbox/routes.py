@@ -415,21 +415,6 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
     # Статус чат-менеджера (владелец 08.12.2026): ставится здесь, на сайте, а не в окне Syntony, и
     # уходит в Syntony (status.py). Итог Syntony — словами для человека: не связан, нет связи.
     def _status_payload(ctx, row, outcome):
-        result = (row or {}).get('result') or ''
-        problem = ''
-        if row and not row.get('sent_at'):
-            if outcome is None:
-                problem = 'Статус сохранён в iCORE, но не отправлен: на сервере нет ключа Syntony'
-            elif outcome.final:
-                problem = 'Syntony не приняла статус. Попробуйте ещё раз'
-            else:
-                problem = 'Syntony сейчас не отвечает — статус отправим, как появится связь'
-        elif result == 'operator_not_linked':
-            problem = 'Syntony не связала вашу учётку с сотрудником Syntony — статус там не сменился'
-        elif result == 'unknown_status':
-            problem = 'Syntony не знает этот статус'
-        elif result == 'stale':
-            problem = 'Syntony уже получила более свежий статус'
         return {
             'status': 'success',
             'enabled': True,
@@ -438,7 +423,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             'offline': shift.OFFLINE,
             'current': shift.view(row, clock()),
             'linked': str(ctx.get('link_state') or '') == 'linked',
-            'problem': problem,
+            'problem': shift.problem(row, outcome),
         }
 
     @inbox_route('/status', methods=('GET', 'POST'))
