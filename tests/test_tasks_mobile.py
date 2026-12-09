@@ -101,6 +101,37 @@ class HeaderAndListTests(unittest.TestCase):
         self.assertIn('flex-wrap: nowrap !important', body)
         self.assertIn('overflow-x: auto', body)
 
+    def test_boards_gear_is_on_the_phone_next_to_the_view_switch(self):
+        """Шестерёнку «Доски» телефон не показывал вовсе (`&& !isMobileShell`):
+        у суперадмина и руководителя доски рядом с «Проектная | Личные» было
+        пусто (владелец 09.12.2026). Теперь — у правого края этого ряда, а без
+        переключателя — строки проекта, которая уступает ей место."""
+        gear = block(VIEW, '{(projectsMeta.canManage || projectsMeta.canManageMembers)', '</button>')
+        self.assertNotIn('isMobileShell', gear)
+        self.assertIn('className="tv-icon-btn tv-boards-btn"', gear)
+        body = rule_exact(CSS, 'body.mobile-shell .tv-root .tv-topbar-lead > .tv-boards-btn')
+        self.assertIn('grid-column: 2', body)
+        self.assertIn('justify-self: end', body)
+        self.assertIn('background: var(--ios-fill)', body)
+        lone = rule_exact(
+            CSS,
+            'body.mobile-shell .tv-root .tv-topbar:not(:has(.tv-board-view)) .tv-topbar-lead > .tv-boards-btn',
+        )
+        self.assertIn('grid-row: 2', lone)
+        narrow = rule_exact(
+            CSS,
+            'body.mobile-shell .tv-root .tv-topbar:has(.tv-boards-btn):not(:has(.tv-board-view)) .tv-project-select',
+        )
+        self.assertIn('width: calc(100% - 48px)', narrow)
+
+    def test_join_request_buttons_go_under_the_name_on_a_phone(self):
+        """В одну строку с «Отклонить / Принять» от имени просящего на телефоне
+        оставалось «Тимуров …» — решающий не видел, кто просится."""
+        sheet = (TASKS / 'TaskProjectsSheet.jsx').read_text(encoding='utf-8')
+        row = block(sheet, 'className="tb-join-request', '</li>')
+        self.assertIn('className="min-w-0 grow basis-0 sm:flex sm:items-center sm:gap-3"', row)
+        self.assertIn('className="mt-1.5 flex items-center gap-1.5 sm:mt-0 sm:shrink-0"', row)
+
     def test_inbox_is_a_bottom_sheet_with_a_back_step(self):
         """Выпадашка «Ждут вас» уезжала за левый край экрана на 215 px."""
         inbox = block(VIEW, 'const TaskInbox = (', '/* ─── Skeleton loading')

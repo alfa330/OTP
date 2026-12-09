@@ -116,6 +116,42 @@ body.mobile-shell .tv-root .tv-section-select {
     min-width: 0;
 }
 
+/* Шестерёнка «Доски» (настройка досок, состав и заявки) — на телефоне тоже
+   (владелец 09.12.2026: «не видно шестерёнки рядом с проектная/личные»). Стоит у
+   правого края ряда «Проектная | Личные», в правой колонке сетки — под кнопками
+   шапки: переключатель в левой колонке ставится сеткой сам, шестерёнка за ним в
+   разметке и встаёт в ту же строку. Круг 38 px в серой системной заливке — как на
+   компьютере и как сегменты переключателя рядом. */
+body.mobile-shell .tv-root .tv-topbar-lead > .tv-boards-btn {
+    grid-column: 2;
+    justify-self: end;
+    width: 38px;
+    height: 38px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--ios-fill);
+    color: var(--ink-2);
+}
+
+body.mobile-shell .tv-root .tv-topbar-lead > .tv-boards-btn:active {
+    background: var(--ios-fill-strong);
+}
+
+body.mobile-shell .tv-root .tv-topbar-lead > .tv-boards-btn svg {
+    width: 17px;
+    height: 17px;
+}
+
+/* Переключателя нет («Все проекты», доска без людей, «Процессы») — шестерёнка
+   у правого края строки проекта, а переключатель проектов уступает ей место. */
+body.mobile-shell .tv-root .tv-topbar:not(:has(.tv-board-view)) .tv-topbar-lead > .tv-boards-btn {
+    grid-row: 2;
+}
+
+body.mobile-shell .tv-root .tv-topbar:has(.tv-boards-btn):not(:has(.tv-board-view)) .tv-project-select {
+    width: calc(100% - 48px);
+}
+
 body.mobile-shell .main-content .tv-root .tv-topbar-actions {
     grid-column: 2;
     grid-row: 1;

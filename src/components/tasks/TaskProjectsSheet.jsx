@@ -259,30 +259,35 @@ const JoinRequestsBlock = ({ requests, busyKey, onDecide, roleLabels }) => (
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-full bg-slate-100 text-[11px] font-semibold text-slate-500">
               {initials(request.user?.name)}
             </span>
-            <span className="min-w-0 grow basis-0">
-              <span className="block truncate text-[13.5px] font-medium text-slate-800">{request.user?.name || 'Сотрудник'}</span>
-              <span className="block truncate text-[12px] text-slate-500">{facts.join(' · ')}</span>
-            </span>
-            <span className="flex shrink-0 items-center gap-1.5">
-              <button
-                type="button"
-                className={`${iosBtnSecondary} ${smallBtn}`}
-                disabled={Boolean(busyKey)}
-                onClick={() => onDecide(request, 'decline')}
-                aria-label={`Отклонить заявку: ${request.user?.name || ''}`}
-              >
-                Отклонить
-              </button>
-              <button
-                type="button"
-                className={`${iosBtnPrimary} ${smallBtn}`}
-                disabled={Boolean(busyKey)}
-                onClick={() => onDecide(request, 'approve')}
-                aria-label={`Принять заявку: ${request.user?.name || ''}`}
-              >
-                {busy ? '…' : 'Принять'}
-              </button>
-            </span>
+            {/* На телефоне кнопки — строкой под именем, как роль в строке состава:
+                в одну строку с ними от имени оставалось «Тимуров …», и решающий
+                не видел, кто просится (09.12.2026). С 640 px — прежний ряд. */}
+            <div className="min-w-0 grow basis-0 sm:flex sm:items-center sm:gap-3">
+              <span className="block min-w-0 sm:grow sm:basis-0">
+                <span className="block truncate text-[13.5px] font-medium text-slate-800">{request.user?.name || 'Сотрудник'}</span>
+                <span className="block truncate text-[12px] text-slate-500">{facts.join(' · ')}</span>
+              </span>
+              <span className="mt-1.5 flex items-center gap-1.5 sm:mt-0 sm:shrink-0">
+                <button
+                  type="button"
+                  className={`${iosBtnSecondary} ${smallBtn}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => onDecide(request, 'decline')}
+                  aria-label={`Отклонить заявку: ${request.user?.name || ''}`}
+                >
+                  Отклонить
+                </button>
+                <button
+                  type="button"
+                  className={`${iosBtnPrimary} ${smallBtn}`}
+                  disabled={Boolean(busyKey)}
+                  onClick={() => onDecide(request, 'approve')}
+                  aria-label={`Принять заявку: ${request.user?.name || ''}`}
+                >
+                  {busy ? '…' : 'Принять'}
+                </button>
+              </span>
+            </div>
           </li>
         );
       })}
