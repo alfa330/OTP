@@ -444,7 +444,7 @@ SIGN_LINKS_API_LANES=4              # одновременных обращен�
 
 | Область | Что открывает | Ручки |
 |---|---|---|
-| Ручка знаний | материал помощника вики в правах оператора СЗоВ: парк + вопрос → куски статей, куда регистрировать водителя, карточка парка с акциями, офисы, комиссии; для ИИ Syntony (`knowledge_api/`, инструкция партнёру — `docs/SYNTONY_KNOWLEDGE_API.md`) | `POST /api/knowledge/search`, `GET /api/knowledge/parks`, `GET /api/knowledge/ping` |
+| Ручка знаний | материал помощника вики в правах оператора СЗоВ: парк + вопрос → куски статей, куда регистрировать водителя, карточка парка с акциями, офисы, комиссии; список статей со ссылками для выбора темы чата — целиком и вебхуком `articles.changed` при каждом его изменении; для ИИ Syntony (`knowledge_api/`, инструкция партнёру — `docs/SYNTONY_KNOWLEDGE_API.md`) | `POST /api/knowledge/search`, `GET /api/knowledge/parks`, `GET /api/knowledge/ping`, `GET /api/knowledge/articles`, `GET|PUT|DELETE /api/knowledge/webhook` |
 | Ссылки на подписание | внешний вход раздела «Ссылка на подписание»: ссылки eGov по списку ИИН; открыта и ключу Syntony — их ИИ выдаёт ссылку водителю в чате (инструкция партнёру — `docs/SYNTONY_SIGN_LINKS_API.md`) | `POST /api/sign_links/external/links` |
 | Окно «Чатов ОП» в CRM | сервер CRM получает ссылку на окно чатов для своего пользователя (принимается и `Authorization: Bearer`); с `window: "syntony"` — одноразовую ссылку на окно Syntony за его учётку iCORE (из списка доступа окна Syntony, без QR; `phone` — переписка водителя, `scope: "leads"` — «Заявки») | `POST /api/wazzup/embed/launch` |
 | Чаты OLX | чаты девяти кабинетов OLX: кабинеты, список чатов, переписка живьём, ответ кандидату, журнал откликов робота и подписка на события вебхуком (`olx_amo/partner_routes.py`, инструкция партнёру — `docs/OLX_PARTNER_API.md`) | `GET /api/olx/cabinets`, `GET /api/olx/threads…`, `POST /api/olx/threads/{cabinet}/{thread}/messages`, `GET /api/olx/journal`, `GET|PUT|DELETE /api/olx/webhook` |
@@ -491,8 +491,20 @@ Syntony повторяет события до суток. Подпись чуж
 no_data`, а вопрос ложится в «Вопросы операторов» отдела ключа — супервайзеры
 допишут статью.
 
+Список статей (`knowledge_api/catalog.py`, 09.12.2026) — те же статьи, что у
+поиска, плюс снятые с публикации («В архиве», «Устарела») со своим статусом и без
+ссылки; у каждой — места в разделах, открытых оператору, ссылка в портал
+(`TASK_WEB_APP_BASE_URL`), дата правки, пометка `historical`. `GET
+/api/knowledge/articles` отдаёт его целиком с версией в `ETag` (`If-None-Match` →
+`304`); по расписанию его не опрашивают: сторож `knowledge_catalog_watch` (каждую
+минуту, роль worker) сверяет список подписанного ключа с последним отправленным
+(`partner_feed_state`) и при изменении шлёт его целиком событием `articles.changed`
+с перечнем добавленного, изменённого и пропавшего. Подписка (`PUT
+/api/knowledge/webhook`) сразу ставит в очередь весь список.
+
 **События партнёрам.** У OLX вебхуков нет — новое в чатах узнаёт наш опрос раз в
-30 секунд, и события партнёру шлём мы сами (`partner_keys/webhooks.py`): партнёр
+30 секунд, и события партнёру шлём мы сами (`partner_keys/webhooks.py`; так же —
+звонки Binotel и список статей ручки знаний): партнёр
 через `PUT /api/olx/webhook` задаёт адрес (только https), секрет и список
 событий; каждая доставка подписана `X-Partner-Signature: sha256=hmac(secret,
 timestamp + "." + body)`, несёт `Idempotency-Key` и повторяется при сбоях с

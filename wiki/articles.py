@@ -206,16 +206,26 @@ def _reader_types(ctx):
     return list(types) if types else None
 
 
-def visible_article_ids(cursor, ctx, subjects, allowed_sections, *, master_key=True):
+def visible_article_ids(cursor, ctx, subjects, allowed_sections, *, master_key=True,
+                        any_status=False):
     """Множество статей, которые пользователь вправе прочитать.
 
     master_key=False считает ЛИЧНЫЙ периметр: мастер-ключ администратора вики
     (can_manage_access) и обход строгого режима super_admin не применяются, и
     остаются только правила разделов и статей, авторство и гостевой доступ.
     Так считают витрины чтения — см. allowed_section_ids с тем же флагом.
+
+    any_status=True снимает только условие СТАТУСА: те же правила, границы и
+    запреты, но черновик и архив не отсекаются — «видел бы, будь статья
+    опубликована». Нужно списку статей партнёра (wiki/perimeter.py:
+    withdrawn_article_ids), чтобы снятую с публикации статью отличить от статьи,
+    которой человеку не видно вовсе; второй копии этого запроса не заводится.
     """
-    cursor.execute(_VISIBLE_ARTICLES_SQL,
-                   _subject_params(ctx, subjects, allowed_sections, master_key))
+    params = _subject_params(ctx, subjects, allowed_sections, master_key)
+    if any_status:
+        params['can_see_drafts'] = True
+        params['can_see_archived'] = True
+    cursor.execute(_VISIBLE_ARTICLES_SQL, params)
     return {row[0] for row in cursor.fetchall()}
 
 
