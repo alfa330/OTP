@@ -15,6 +15,10 @@
 автофильтр, «Вступил» — настоящей датой (сортируется), длинное пожелание
 переносится внутри ячейки. Пары, заданные руководителем заранее, в файл не идут
 (service.export_people): в «Дарит подарок» — кого человек вытянул.
+
+Игра без жеребьёвки (09.12.2026, СЗоВ: «в таблице должно остаться сотрудник,
+вступление, пожелание и отметка, что человек принёс подарок») — те же четыре
+колонки, что в учёте (NO_DRAW_COLUMNS): пар нет, «Принёс подарок» — у вступившего.
 """
 
 import re
@@ -37,6 +41,14 @@ COLUMNS = (
     ('Пожелание', 60),
     ('Дарит подарок', 34),
     ('Его Санта', 34),
+    ('Принёс подарок', 16),
+)
+
+# Игра без жеребьёвки (09.12.2026): пар нет — четыре колонки, как в учёте.
+NO_DRAW_COLUMNS = (
+    ('Сотрудник', 34),
+    ('Вступил', 13),
+    ('Пожелание', 60),
     ('Принёс подарок', 16),
 )
 
@@ -96,10 +108,15 @@ def _joined_cell(person):
     return LATE_JOIN_OPEN if person.get('late_join') else NONE
 
 
-def row_values(person):
-    """Значения строки сотрудника по COLUMNS (без форматов) — их же проверяет тест."""
+def row_values(person, no_draw=False):
+    """Значения строки сотрудника по COLUMNS (без форматов) — их же проверяет тест;
+    no_draw — по NO_DRAW_COLUMNS: отметка подарка — у вступившего."""
+    columns = NO_DRAW_COLUMNS if no_draw else COLUMNS
     if person.get('removed'):
-        return [_text(person.get('name')), REMOVED] + [NONE] * (len(COLUMNS) - 2)
+        return [_text(person.get('name')), REMOVED] + [NONE] * (len(columns) - 2)
+    if no_draw:
+        brought = (BROUGHT if person.get('gift') else NOT_BROUGHT) if person.get('joined') else NONE
+        return [_text(person.get('name')), _joined_cell(person), _text(person.get('wish')) or NONE, brought]
     receiver = person.get('receiver')
     if not receiver:
         brought = NONE
@@ -115,13 +132,15 @@ def row_values(person):
     ]
 
 
-def build_workbook(people):
+def build_workbook(people, no_draw=False):
     """Книга xlsx: строки — сотрудники учёта (service.export_people), вступили они
-    или нет. Возвращает BytesIO, готовый к send_file."""
+    или нет; no_draw — игра без жеребьёвки, колонки NO_DRAW_COLUMNS. Возвращает
+    BytesIO, готовый к send_file."""
+    columns = NO_DRAW_COLUMNS if no_draw else COLUMNS
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = SHEET_TITLE
-    for index, (title, width) in enumerate(COLUMNS, start=1):
+    for index, (title, width) in enumerate(columns, start=1):
         cell = sheet.cell(row=1, column=index, value=title)
         cell.fill = HEADER_FILL
         cell.font = HEADER_FONT
@@ -129,7 +148,7 @@ def build_workbook(people):
         sheet.column_dimensions[get_column_letter(index)].width = width
     sheet.row_dimensions[1].height = 22
     for row_index, person in enumerate(people, start=2):
-        for column, value in enumerate(row_values(person), start=1):
+        for column, value in enumerate(row_values(person, no_draw=no_draw), start=1):
             cell = sheet.cell(row=row_index, column=column, value=value)
             if column == 2:
                 # По центру: дата (число) и «—» (текст) иначе встали бы к разным краям.
@@ -137,11 +156,11 @@ def build_workbook(people):
                 cell.alignment = CENTER_TOP
             elif column == 3:
                 cell.alignment = WRAP_TOP
-            elif column == 6:
+            elif column == len(columns):
                 cell.alignment = CENTER_TOP
             else:
                 cell.alignment = TOP
-    last_column = get_column_letter(len(COLUMNS))
+    last_column = get_column_letter(len(columns))
     sheet.freeze_panes = 'A2'
     sheet.auto_filter.ref = 'A1:%s%d' % (last_column, max(1, len(people) + 1))
     stream = BytesIO()

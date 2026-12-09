@@ -24,6 +24,7 @@ bot_schedule2 сам подключает этот модуль, обратны�
     PUT  /settings/departments/<id>/people/<uid>/wish       поменять пожелание участника (руководитель группы, владелец портала, Руслан)
     PUT  /settings/departments/<id>/people/<uid>/gift       «Принёс подарок» — отметить или снять (руководитель группы, владелец портала, Руслан)
     PUT  /settings/departments/<id>/people/<uid>/excluded   убрать из игры этого года или вернуть (руководитель группы, владелец портала, Руслан)
+    POST /settings/departments/<id>/no_draw                 игра отдела без жеребьёвки: стереть пары, дальше — список участников (владелец портала, Руслан)
     GET  /settings/departments/<id>/export                  учёт отдела в Excel: все из учёта (руководитель, супер-админ)
     GET  /settings/log                                      журнал изменений (владелец портала и Руслан — всех отделов, руководитель — своей группы)
 
@@ -255,6 +256,14 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     # Журнал изменений (владелец 08.12.2026): ?department_id= — один отдел, ?kind=leaders|players —
     # действия ведущих или участников, ?before=<id> — следующая страница.
+    @santa_route('/settings/departments/<int:department_id>/no_draw', methods=('POST',), need='settings')
+    def secret_santa_stop_draw(ctx, season, today, now, department_id):
+        # Владелец 09.12.2026 (СЗоВ): «сделай так чтобы сейчас у всех сбросились выборы
+        # тайной санты»; сброс — «один раз сейчас», кнопки на экране нет.
+        with db._get_cursor() as cursor:
+            summary = service.stop_draw(cursor, ctx, season=season, department_id=department_id)
+        return jsonify(summary)
+
     @santa_route('/settings/log', need='settings')
     def secret_santa_log(ctx, season, today, now):
         args = request.args
@@ -276,7 +285,7 @@ def build_secret_santa_blueprint(*, db, require_api_key, build_cors_preflight_re
     def secret_santa_export(ctx, season, today, now, department_id):
         with db._get_cursor() as cursor:
             data = service.export_people(cursor, ctx, season=season, department_id=department_id)
-        workbook = report.build_workbook(data['people'])
+        workbook = report.build_workbook(data['people'], no_draw=data.get('no_draw', False))
         log.info('Тайный Санта: выгрузка учёта отдела %s (%d в учёте), собрал %s',
                  department_id, len(data['people']), ctx.get('user_id'))
         return send_file(workbook, mimetype=report.XLSX_MIME, as_attachment=True,

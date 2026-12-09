@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { CalendarClock, FileSignature, Gift, Lock, Mail, Send, Snowflake } from 'lucide-react';
+import { CalendarClock, FileSignature, Gift, Lock, Mail, Search, Send, Snowflake, Users } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import { prefersReducedMotion } from '../ui/ios';
 import RingFallback from './RingFallback';
@@ -10,7 +10,7 @@ import { SantaCard, Sparkles } from './SantaDecor';
 import { createSantaScene, webglAvailable } from './santaScene';
 import {
     LETTER_COLORS, WISH_MAX_LENGTH, almatyMoment, blockedText, counterVisible, errorText, formatDay, formatMoney, formatWhen,
-    phaseAfterRefresh,
+    participantsView, phaseAfterRefresh, plural,
     stageOf, wishLength, wishProblem,
 } from './santaModel';
 import envelopeImage from './assets/envelope.webp';
@@ -49,7 +49,10 @@ import reindeerImage from './assets/reindeer.webp';
  *              открывается, конфетти, письмо выезжает — и вырастает в
  *              карточку подопечного, как карточка пожелания из письма;
  *   result   — кому вы дарите и его пожелание (или пометка «ещё не внесено»)
- *              и обратный отсчёт до дня подарков.
+ *              и обратный отсчёт до дня подарков;
+ *   list     — игра отдела без жеребьёвки (владелец 09.12.2026, СЗоВ: «жеребьёвки
+ *              нет, сотрудник будет видеть весь список участвующих и их
+ *              пожелания»): отсчёт до дня подарков и все вступившие с пожеланиями.
  *
  * Имён в хороводе нет и в браузер они не приходят: сервер отдаёт только своего
  * подопечного, когда он вытянут.
@@ -147,6 +150,77 @@ function CardTitle({ icon: Icon = Gift, center = false, className = '', children
             <span className="santa-chip" aria-hidden="true"><Icon size={18} strokeWidth={2.2} /></span>
             <span className={center ? 'min-w-0' : 'min-w-0 flex-1'}>{children}</span>
         </h2>
+    );
+}
+
+/* Участник списка: фото из профиля, без фото — инициалы. */
+function ParticipantAvatar({ person }) {
+    const [broken, setBroken] = useState(false);
+    const initials = String(person?.name || '').split(/\s+/).filter(Boolean).slice(0, 2)
+        .map((word) => Array.from(word)[0] || '').join('').toLocaleUpperCase('ru');
+    return (
+        <span className="santa-wl-avatar" aria-hidden="true">
+            {person?.avatar_url && !broken
+                ? <img src={person.avatar_url} alt="" loading="lazy" onError={() => setBroken(true)} />
+                : initials}
+        </span>
+    );
+}
+
+// Поиск над списком — когда людей больше, чем видно с одного взгляда.
+const SEARCH_FROM = 8;
+
+/* Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «жеребьёвки нет, сотрудник будет
+   видеть весь список участвующих и их пожелания»): все вступившие отдела — ФИО и
+   пожелание. Он сам — первым, с пометкой «Вы»: его пожелание не меняется, под ним —
+   подписанные условия (отдельной карточки «Ваше пожелание» в этой игре нет). */
+function ParticipantsCard({ people, onAgreement }) {
+    const [query, setQuery] = useState('');
+    const shown = useMemo(() => participantsView(people, query), [people, query]);
+    return (
+        <SantaCard seed={29} className="px-4 pb-4 sm:px-6 sm:pb-6 santa-rise">
+            <CardTitle icon={Users} className="text-[18px]">
+                Участники и их пожелания
+                <InfoHint side="left" className="ml-1.5 align-middle"
+                          text="Жеребьёвки в отделе нет: здесь все, кто вступил в игру, и их пожелания." />
+            </CardTitle>
+            <p className="santa-muted mt-1 text-[13px] tabular-nums">
+                {people.length} {plural(people.length, 'участник', 'участника', 'участников')}
+            </p>
+            {people.length > SEARCH_FROM && (
+                <label className="santa-wl-search mt-3">
+                    <Search size={16} strokeWidth={2.2} aria-hidden="true" />
+                    <input type="search" value={query} onChange={(event) => setQuery(event.target.value)}
+                           placeholder="Найти по ФИО или пожеланию" aria-label="Найти участника"
+                           className="santa-input" />
+                </label>
+            )}
+            <ul className="santa-wl mt-3">
+                {shown.map((person) => (
+                    <li key={person.id} className={`santa-wl-item ${person.me ? 'is-me' : ''}`}>
+                        <ParticipantAvatar person={person} />
+                        <div className="min-w-0 flex-1">
+                            <div className="santa-wl-name">
+                                <span className="min-w-0 break-words">{person.name}</span>
+                                {person.me && <span className="santa-wl-me">Вы</span>}
+                            </div>
+                            <p className="santa-text santa-wl-wish">{person.wish}</p>
+                            {person.me && (
+                                <div className="santa-wl-own">
+                                    <span className="santa-final-badge"><Lock size={12} strokeWidth={2.6} aria-hidden="true" /> не меняется</span>
+                                    {onAgreement && (
+                                        <button type="button" className="santa-btn-ghost" onClick={onAgreement}>
+                                            <FileSignature size={14} aria-hidden="true" /> Условия участия
+                                        </button>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    </li>
+                ))}
+                {!shown.length && <li className="santa-wl-empty">Никого не нашли</li>}
+            </ul>
+        </SantaCard>
     );
 }
 
@@ -571,7 +645,9 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     <span className="whitespace-nowrap">
                         в подарок?
                         <InfoHint side="left" className="ml-1.5 align-middle"
-                                  text="Пожелание увидят тот, кто вытянет ваше имя, и руководитель группы, который ведёт игру. Кто ваш Санта — тайна до самого праздника." />
+                                  text={screen.mode === 'list'
+                                      ? 'Жеребьёвки в отделе нет: пожелание увидят все участники игры и руководитель группы, который её ведёт.'
+                                      : 'Пожелание увидят тот, кто вытянет ваше имя, и руководитель группы, который ведёт игру. Кто ваш Санта — тайна до самого праздника.'} />
                     </span>
                 </CardTitle>
                 {(joinDeadline || giftLimit) && (
@@ -595,7 +671,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
 
     /* Своё пожелание — только для чтения (02.12.2026: «само пожелание потом не
        меняется»). Под ним — подписанные условия: открыть и посмотреть свою подпись. */
-    const myWishCard = screen.joined && screen.wish && (
+    const myWishCard = screen.joined && screen.wish && phase !== 'list' && (
         <SantaCard seed={23} className="px-4 pb-4 sm:px-5 sm:pb-5">
             <div className="flex items-center justify-between gap-3">
                 <div className="santa-h2 flex items-center gap-2.5 text-[14.5px]">
@@ -656,8 +732,10 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
         </SantaCard>
     );
 
-    /* После жеребьёвки — отсчёт до дня подарков (владелец 02.12.2026). */
-    const giftCard = phase === 'result' && giftDay && (
+    /* После жеребьёвки — отсчёт до дня подарков (владелец 02.12.2026); в игре без
+       жеребьёвки (09.12.2026) — над списком участников. */
+    const noDraw = phase === 'list';
+    const giftCard = (phase === 'result' || noDraw) && giftDay && (
         <SantaCard seed={59} className="px-5 pb-6 text-center sm:px-8">
             {giftDayCome ? (
                 <>
@@ -666,7 +744,8 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     </CardTitle>
                     <p className="santa-muted mx-auto mt-1.5 max-w-[440px] text-[13.5px]">
                         {giftDay === screen.today
-                            ? 'Не забудьте вручить подарок подопечному — и с наступающим Новым годом!'
+                            ? (noDraw ? 'Не забудьте принести подарок — и с наступающим Новым годом!'
+                                : 'Не забудьте вручить подарок подопечному — и с наступающим Новым годом!')
                             : `Подарки дарили ${formatWhen(giftDay, giftTime)}. С наступающим Новым годом!`}
                     </p>
                 </>
@@ -674,7 +753,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                 <SantaCountdown day={giftDay} time={giftTime} serverNow={screen.server_now}
                                 title={giftTime ? 'До вручения подарков' : 'До дня подарков'}
                                 onDone={onCountdownDone}
-                                caption={`Подарок подопечному — ${formatWhen(giftDay, giftTime)}${limitText ? ` · ${limitText}` : ''}`} />
+                                caption={`${noDraw ? 'Подарок' : 'Подарок подопечному'} — ${formatWhen(giftDay, giftTime)}${limitText ? ` · ${limitText}` : ''}`} />
             )}
         </SantaCard>
     );
@@ -754,6 +833,11 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
         </SantaCard>
     );
 
+    const listCard = noDraw && (
+        <ParticipantsCard people={screen.participants || []}
+                          onAgreement={screen.agreement ? () => setAgreement('view') : null} />
+    );
+
     const blockedCard = phase === 'blocked' && (
         <SantaCard seed={53} className="px-5 pb-6 text-center sm:px-6 santa-rise">
             <h2 className="santa-h2 text-[18px]">{blocked.title}</h2>
@@ -789,6 +873,7 @@ export default function SantaGame({ screen, api, toast, onScreen, reload, stageE
                     {drawCard}
                     {resultCard}
                     {giftCard}
+                    {listCard}
                     {blockedCard}
                     <div className="santa-rise-late">{myWishCard}</div>
                 </div>

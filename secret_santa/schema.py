@@ -53,6 +53,17 @@
   именно этому подопечному. Человек вытянул другое имя (прежний подопечный
   ушёл) — строка пары новая, и отметки на ней нет.
 
+* **Игра без жеребьёвки — отметкой у сроков отдела** (no_draw в
+  secret_santa_schedules, владелец 09.12.2026, СЗоВ: «сделай так чтобы сейчас у
+  всех сбросились выборы тайной санты»; на вопрос — «жеребьёвки нет, сотрудник
+  будет видеть весь список участвующих и их пожелания», сброс — «один раз
+  сейчас»). Ставит её один запрос (service.stop_draw): пары и заданные пары
+  отдела стираются, отметки «Принёс подарок» переходят с пар на самих
+  участников. Отметка — на сезон, как и сроки: со следующего сезона отдел снова
+  тянет имена. «Принёс подарок» в такой игре — у пожелания участника
+  (gift_marked_at и gift_marked_by в secret_santa_wishes): пар нет, отметка —
+  о человеке.
+
 * **Убран из игры — по строке на человека в сезоне** (secret_santa_exclusions,
   владелец 08.12.2026: «чтобы я и Руслан могли удалять некоторых сотрудников,
   чтобы в будущем они не участвовали в жеребьёвке»; на вопрос — «только этот
@@ -96,6 +107,8 @@ _STATEMENTS = [
         created_at  TIMESTAMP NOT NULL DEFAULT %s,
         updated_at  TIMESTAMP NOT NULL DEFAULT %s,
         updated_by  INTEGER,
+        gift_marked_at  TIMESTAMP,
+        gift_marked_by  INTEGER,
         PRIMARY KEY (season, user_id)
     )
     """ % (_NOW, _NOW),
@@ -126,6 +139,7 @@ _STATEMENTS = [
         set_by            INTEGER REFERENCES users(id) ON DELETE SET NULL,
         set_at            TIMESTAMP NOT NULL DEFAULT %s,
         draw_notified_at  TIMESTAMP,
+        no_draw           BOOLEAN NOT NULL DEFAULT FALSE,
         PRIMARY KEY (season, department_id),
         CONSTRAINT secret_santa_schedules_order
             CHECK (wish_deadline <= draw_from AND draw_from <= gift_day),
@@ -271,13 +285,15 @@ _STATEMENTS = [
                 AFTER INSERT OR DELETE ON secret_santa_pairs
                 FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
         END IF;
-        -- Триггер до 08.12.2026 не следил за временем жеребьёвки и подарков —
-        -- пересобирается один раз, когда в его колонках нет draw_time.
+        -- Триггер до 08.12.2026 не следил за временем жеребьёвки и подарков, до
+        -- 09.12.2026 — за игрой без жеребьёвки (no_draw: строка «пора выбрать
+        -- подопечного» гаснет у всего отдела сразу) — пересобирается один раз, когда
+        -- в его колонках нет no_draw.
         IF EXISTS (SELECT 1 FROM pg_trigger t
                     WHERE t.tgname = 'trg_secret_santa_bell_schedules'
                       AND t.tgrelid = 'secret_santa_schedules'::regclass
                       AND NOT EXISTS (SELECT 1 FROM pg_attribute a
-                                       WHERE a.attrelid = t.tgrelid AND a.attname = 'draw_time'
+                                       WHERE a.attrelid = t.tgrelid AND a.attname = 'no_draw'
                                          AND a.attnum = ANY (t.tgattr::int2[]))) THEN
             DROP TRIGGER trg_secret_santa_bell_schedules ON secret_santa_schedules;
         END IF;
@@ -285,7 +301,7 @@ _STATEMENTS = [
                         WHERE tgname = 'trg_secret_santa_bell_schedules'
                           AND tgrelid = 'secret_santa_schedules'::regclass) THEN
             CREATE TRIGGER trg_secret_santa_bell_schedules
-                AFTER INSERT OR UPDATE OF wish_deadline, draw_from, draw_time, gift_day, gift_time
+                AFTER INSERT OR UPDATE OF wish_deadline, draw_from, draw_time, gift_day, gift_time, no_draw
                 ON secret_santa_schedules
                 FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify();
         END IF;
@@ -390,6 +406,12 @@ _MIGRATIONS = [
     # точное время нужно задавать, могут менять суперадмины»). NULL — с начала дня, как было.
     "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS draw_time TIME",
     "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS gift_time TIME",
+    # Игра без жеребьёвки (владелец 09.12.2026, СЗоВ): FALSE — отдел тянет имена, как
+    # было. «Принёс подарок» в такой игре — у пожелания участника; без внешнего ключа на
+    # users — по той же причине, что updated_by.
+    "ALTER TABLE secret_santa_schedules ADD COLUMN IF NOT EXISTS no_draw BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE secret_santa_wishes ADD COLUMN IF NOT EXISTS gift_marked_at TIMESTAMP",
+    "ALTER TABLE secret_santa_wishes ADD COLUMN IF NOT EXISTS gift_marked_by INTEGER",
     # Жеребьёвка в последний день приёма писем — с точным временем (08.12.2026): порядок
     # дат допускает тот же день. Прежнее строгое «<» пересобирается один раз.
     """

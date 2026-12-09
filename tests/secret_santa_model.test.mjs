@@ -11,8 +11,8 @@ import {
     SIGNATURE_HEIGHT, SIGNATURE_MAX_POINTS, SIGNATURE_MAX_STROKES, SIGNATURE_WIDTH, WISH_MAX_LENGTH, almatyMidnight,
     almatyMoment, formatWhen,
     blobErrorText, blockedText, cleanWish, clockOffset, countdownParts, counterVisible, easeOutCubic, exportFileName,
-    formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, phaseAfterRefresh,
-    planStop, plural,
+    formatDay, formatMoney, giftCounts, giftLimitProblem, groupDigits, normalizeStrokes, parseMoney, participantsView,
+    phaseAfterRefresh, planStop, plural,
     ringFront, signatureFits, signatureReady, spinDistance, stageOf, stopPosition, snowCapLayout, strokesLength,
     wishLength, wishProblem,
 } from '../src/components/secret_santa/santaModel.js';
@@ -255,4 +255,46 @@ test('момент по Алматы и подпись — с точным вр�
     assert.equal(formatWhen('2026-12-25', '17:30'), '25 декабря в 17:30');
     assert.equal(formatWhen('2026-12-25', null), '25 декабря');
     assert.equal(formatWhen('', '17:30'), '');
+});
+
+// ─────────────────────────────────────────────────────────────────────────
+// Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «жеребьёвки нет, сотрудник будет
+// видеть весь список участвующих и их пожелания»)
+// ─────────────────────────────────────────────────────────────────────────
+
+test('без жеребьёвки: вступил — список, не вступил — письмо или «приём закрыт», хоровода нет', () => {
+    const base = { capabilities: { plays: true }, mode: 'list', phase: 'draw', draw: { available: false, reason: 'no_draw' } };
+    assert.equal(stageOf({ ...base, joined: true, participants: [] }), 'list');
+    // Пара, оставшаяся от старого сервера, стадию не меняет: жеребьёвки нет.
+    assert.equal(stageOf({ ...base, joined: true, pair: { state: 'active', receiver: { id: 2 } } }), 'list');
+    assert.equal(stageOf({ ...base, joined: false, can_join: false }), 'closed');
+    assert.equal(stageOf({ ...base, joined: false, can_join: true }), 'intro');
+    assert.equal(stageOf({ ...base, joined: false, can_join: true }, { introSeen: true }), 'letter');
+    assert.equal(phaseAfterRefresh('list', { ...base, joined: true }), 'list');
+    // Обычная игра — как была.
+    assert.equal(stageOf({ ...base, mode: 'draw', joined: true, draw: { available: true } }), 'draw');
+});
+
+test('без жеребьёвки: «подарки принесли N из M» — из вступивших, пар не нужно', () => {
+    const people = [
+        { id: 1, joined: true, receiver: null, gift: { at: '2026-12-19T10:00:00' } },
+        { id: 2, joined: true, receiver: null, gift: null },
+        { id: 3, joined: false, receiver: null, gift: null },
+    ];
+    assert.deepEqual(giftCounts(people, { noDraw: true }), { brought: 1, of: 2 });
+    assert.deepEqual(giftCounts(people), { brought: 0, of: 0 });                 // в обычной игре отметка — на паре
+});
+
+test('список участников: он сам — первым, остальные — как прислал сервер; поиск по ФИО и пожеланию', () => {
+    const people = [
+        { id: 1, name: 'Арманова Айгерим', wish: 'Плед', me: false },
+        { id: 2, name: 'Бекова Дана', wish: 'Настольную игру', me: true },
+        { id: 3, name: 'Ветров Илья', wish: 'Книгу про космос', me: false },
+    ];
+    assert.deepEqual(participantsView(people).map((p) => p.id), [2, 1, 3]);
+    assert.deepEqual(participantsView(people, '  ветров ').map((p) => p.id), [3]);
+    assert.deepEqual(participantsView(people, 'ИГРУ').map((p) => p.id), [2]);
+    assert.deepEqual(participantsView(people, 'Дана Настольную').map((p) => p.id), []);   // имя и пожелание не склеиваются
+    assert.deepEqual(participantsView(people, 'самолёт'), []);
+    assert.deepEqual(participantsView(undefined), []);
 });

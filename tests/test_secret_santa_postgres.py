@@ -1001,7 +1001,7 @@ def test_time_columns_and_trigger_appear_on_live_base(db):
               FROM pg_trigger t JOIN pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = ANY (t.tgattr::int2[])
              WHERE t.tgname = 'trg_secret_santa_bell_schedules'
         """)
-        assert cur.fetchone()[0] == ['draw_from', 'draw_time', 'gift_day', 'gift_time', 'wish_deadline']
+        assert cur.fetchone()[0] == ['draw_from', 'draw_time', 'gift_day', 'gift_time', 'no_draw', 'wish_deadline']
         cur.execute("SELECT count(*) FROM pg_trigger WHERE tgname = 'trg_secret_santa_bell_schedules'")
         assert cur.fetchone()[0] == 1
 
@@ -1369,3 +1369,354 @@ def test_two_recruiters_play_in_szov(db):
     with db._get_cursor() as cur:
         assert 521 not in queries.load_members(cur, SEASON, 5)
         assert [p['id'] for p in queries.removed_people(cur, SEASON, 5)] == [521]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «сделай так чтобы сейчас у всех
+# сбросились выборы тайной санты»; на вопрос — «жеребьёвки нет, сотрудник будет видеть
+# весь список участвующих и их пожелания», сброс — «один раз сейчас»)
+# ─────────────────────────────────────────────────────────────────────────────
+
+NOON = datetime(2026, 12, 15, 12, 0)
+
+
+def _stop_draw(db, who):
+    with db._get_cursor() as cur:
+        return service.stop_draw(cur, _ctx(db, who), season=SEASON, department_id=5)
+
+
+def _screen(db, uid, when=NOON):
+    with db._get_cursor() as cur:
+        return service.screen(cur, _ctx(db, uid), season=SEASON, today=when.date(), now=when)
+
+
+def _enable_sales(db):
+    """Отдел продаж (6) в игре со своими парами — сброс СЗоВ его не задевает."""
+    with db._get_cursor() as cur:
+        cur.execute('INSERT INTO secret_santa_departments (season, department_id) VALUES (%s, 6)', (SEASON,))
+    _schedule(db, department_id=6, actor=12)
+    _join(db, 8, 12)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 6, 8, 12)
+        queries.mark_gift(cur, SEASON, 6, 8, True, 12)
+
+
+def test_stop_draw_resets_pairs_and_keeps_the_rest(db):
+    """Один запрос владельца портала: вытянутые и заданные заранее пары СЗоВ стёрты,
+    отметка «Принёс подарок» перешла на дарящего, вступления, пожелания (и правка
+    руководителя), сроки и сумма — на месте, у сроков — no_draw; в журнале одна строка.
+    Повтор ничего не меняет. Отдел продаж со своими парами не задет. Руководитель группы
+    и остальные супер-админы сбросить не могут."""
+    owner = _owner(db)
+    _enable_sales(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2, 3, 4)
+    _preset(db, 3, 1)
+    _preset(db, 4, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        queries.insert_pair(cur, SEASON, 5, 2, 4)
+        queries.mark_gift(cur, SEASON, 5, 1, True, 4)
+        service.edit_wish(cur, _ctx(db, owner), season=SEASON, department_id=5, user_id=2, wish='Тёплый плед')
+    for who in (4, 9, 1):                                   # руководитель, другой супер-админ, участник
+        with pytest.raises(service.SantaError) as error:
+            _stop_draw(db, who)
+        assert error.value.code == 'SANTA_STOP_DRAW_FORBIDDEN', who
+    assert _stop_draw(db, owner) == {'pairs': 2, 'presets': 2, 'gifts': 1}
+    with db._get_cursor() as cur:
+        assert queries.load_pairs(cur, SEASON, 5) == [] and queries.load_presets(cur, SEASON, 5) == []
+        assert queries.load_pairs(cur, SEASON, 6) == [(8, 12)]                    # другой отдел — как был
+        cur.execute('SELECT count(*) FROM secret_santa_pairs WHERE department_id = 6 AND gift_marked_at IS NOT NULL')
+        assert cur.fetchone()[0] == 1
+        schedule = queries.get_schedule(cur, SEASON, 5)
+        assert (schedule['no_draw'], schedule['gift_limit'], schedule['draw_from']) == (True, 7000, DRAW_DAY)
+        assert queries.get_schedule(cur, SEASON, 6)['no_draw'] is False
+        cur.execute('SELECT user_id, gift_marked_by FROM secret_santa_wishes '
+                    'WHERE gift_marked_at IS NOT NULL ORDER BY user_id')
+        assert cur.fetchall() == [(1, 4)]
+        members = queries.load_members(cur, SEASON, 5)
+        assert sorted(uid for uid, m in members.items() if m['joined']) == [1, 2, 3, 4]
+        assert queries.get_wish(cur, SEASON, 2)['text'] == 'Тёплый плед'
+        cur.execute("SELECT actor_id, user_id, target_id, details FROM secret_santa_log WHERE action = 'draw_off'")
+        assert cur.fetchall() == [(owner, None, None, {'pairs': 2, 'presets': 2, 'gifts': 1})]
+    assert _stop_draw(db, owner) == {'pairs': 0, 'presets': 0, 'gifts': 0}       # повтор — ничего
+    with db._get_cursor() as cur:
+        cur.execute("SELECT count(*) FROM secret_santa_log WHERE action = 'draw_off'")
+        assert cur.fetchone()[0] == 1
+
+
+def test_stop_draw_needs_a_schedule_and_a_department_in_game(db):
+    owner = _owner(db)
+    for department_id, code in ((5, 'SANTA_STOP_DRAW_NO_SCHEDULE'), (6, 'SANTA_DEPARTMENT_DISABLED')):
+        with pytest.raises(service.SantaError) as error:
+            with db._get_cursor() as cur:
+                service.stop_draw(cur, _ctx(db, owner), season=SEASON, department_id=department_id)
+        assert error.value.code == code
+
+
+def test_no_draw_screen_lists_everyone_who_joined(db):
+    """Вступивший видит всех вступивших отдела — ФИО и пожелание, себя с пометкой; не
+    вступивший — без списка; убранного из игры в списке нет. Имя не тянется, пары не
+    задаются и не меняются; колокол и Telegram о жеребьёвке молчат."""
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_wish(cur, SEASON, 5, 'Пожелание без подписи')             # не вступил: условий нет
+    _stop_draw(db, owner)
+    screen = _screen(db, 2)
+    assert (screen['mode'], screen['pair'], screen['draw']) == ('list', None, {'available': False, 'reason': 'no_draw'})
+    assert screen['schedule']['no_draw'] is True
+    assert [(p['id'], p['name'], p['wish'], p['me']) for p in screen['participants']] == [
+        (1, 'Арманова Айгерим', 'Пожелание 1', False),
+        (2, 'Бекова Дана', 'Пожелание 2', True),
+        (3, 'Ветров Илья', 'Пожелание 3', False),
+    ]
+    assert set(screen['participants'][0]) == {'id', 'name', 'avatar_url', 'wish', 'me'}
+    outsider = _screen(db, 5)                                                    # не вступил
+    assert (outsider['mode'], outsider['joined'], outsider['draw']['reason']) == ('list', False, 'not_joined')
+    assert 'participants' not in outsider
+    _exclude(db, owner, 3, today=DRAW_DAY)
+    assert [p['id'] for p in _screen(db, 1)['participants']] == [1, 2]
+    def draw_before_its_day():
+        with db._get_cursor() as cur:
+            service.draw(cur, _ctx(db, 1), season=SEASON, today=TODAY, rng=random.Random(1))
+
+    for action, code in ((lambda: _draw(db, 1), 'SANTA_NO_DRAW'),
+                         (draw_before_its_day, 'SANTA_NO_DRAW'),          # и до дня жеребьёвки — «её нет», а не «скоро»
+                         (lambda: _preset(db, 1, 2, today=DRAW_DAY), 'SANTA_NO_DRAW'),
+                         (lambda: _change(db, 1, 2), 'SANTA_NO_DRAW')):
+        with pytest.raises(service.SantaError) as error:
+            action()
+        assert error.value.code == code
+    with db._get_cursor() as cur:
+        assert queries.load_pairs(cur, SEASON, 5) == []
+        assert queries.draw_reminder_state(cur, SEASON, 1) is None
+        assert service.bell_reminder(cur, 1, today=DRAW_DAY, now=NOON) is None
+        assert queries.claim_draw_announcements(cur, SEASON, NOON) == []
+        cur.execute('SELECT MIN(moment) FROM (%s) AS m(moment)' % queries.next_draw_day_sql(),
+                    {'user_id': 1, 'now': datetime(2026, 12, 14, 23, 0), 'santa_season': SEASON})
+        assert cur.fetchone()[0] is None
+    sent = []
+    assert notify.announce_draws(db, lambda chat, text: sent.append(chat), now=NOON) == (0, 0) and sent == []
+
+
+def test_no_draw_people_gifts_and_export(db):
+    """Учёт без жеребьёвки: флаг no_draw, ни пар, ни заданных пар; «Принёс подарок» — у
+    вступившего (не вступившему — отказ), повторная отметка не сдвигает автора; журнал —
+    без «кому»; выгрузка — четыре колонки."""
+    from secret_santa import report
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2, 3)
+    _stop_draw(db, owner)
+    with db._get_cursor() as cur:
+        head = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=DRAW_DAY, now=NOON)
+    assert head['no_draw'] is True and 'presets' not in head and head['counts']['drawn'] == 0
+    assert head['gifts'] == {'can_mark': True} and head['export'] is True
+    assert all(p['receiver'] is None and p['santa'] is None and p['pair'] == 'none' for p in head['people'])
+    first = _mark(db, 4, 2)
+    assert first['gift']['by_name'] == 'Глава Отдела' and _mark(db, 4, 2) == first
+    assert _mark(db, owner, 3)['gift']['by_name'] == 'Владелец Портала'
+    with db._get_cursor() as cur:
+        queries.insert_wish(cur, SEASON, 4, 'Пожелание без подписи')             # не вступил: условий нет
+    for who, user_id, code in ((4, 5, 'SANTA_GIFT_NOT_JOINED'), (4, 4, 'SANTA_GIFT_NOT_JOINED'),
+                               (4, 6, 'SANTA_GIFT_NOT_MEMBER'),
+                               (9, 2, 'SANTA_GIFT_FORBIDDEN'), (1, 2, 'SANTA_GIFT_FORBIDDEN')):
+        with pytest.raises(service.SantaError) as error:
+            _mark(db, who, user_id)
+        assert error.value.code == code, (who, user_id)
+    assert _mark(db, 4, 3, brought=False) == {'id': 3, 'gift': None}
+    with db._get_cursor() as cur:
+        rows = {p['id']: p for p in service.department_people(cur, _ctx(db, 9), season=SEASON, department_id=5,
+                                                              today=DRAW_DAY, now=NOON)['people']}
+        cur.execute("SELECT action, actor_id, user_id, target_id FROM secret_santa_log "
+                    "WHERE action LIKE 'gift%%' ORDER BY id")
+        log = cur.fetchall()
+        export = service.export_people(cur, _ctx(db, 9), season=SEASON, department_id=5)
+    assert rows[2]['gift'] == first['gift'] and rows[1]['gift'] is None and rows[5]['gift'] is None
+    assert rows[4]['gift'] is None                                               # пожелание без подписи — без отметки
+    assert log == [('gift_mark', 4, 2, None), ('gift_mark', owner, 3, None), ('gift_unmark', 4, 3, None)]
+    assert export['no_draw'] is True
+    values = [report.row_values(p, no_draw=True) for p in export['people']]
+    assert [(v[0], v[3]) for v in values] == [('Арманова Айгерим', 'Нет'), ('Бекова Дана', 'Да'),
+                                              ('Ветров Илья', 'Нет'), ('Глава Отдела', '—'),
+                                              ('Не Вступивший', '—')]
+
+
+def test_no_draw_late_join_and_restore_need_no_room(db):
+    """Без жеребьёвки место для новичка есть всегда: при жеребьёвке, где все имена
+    разобраны, вступление после срока не открылось бы, а без неё открывается — и человек
+    сразу в списке; вернуть убранного тоже можно."""
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        for giver, receiver in ((1, 2), (2, 3), (3, 1)):
+            queries.insert_pair(cur, SEASON, 5, giver, receiver)
+    admin = _ctx(db, 9)
+    with pytest.raises(service.SantaError) as error:
+        with db._get_cursor() as cur:
+            service.set_late_join(cur, admin, season=SEASON, today=DRAW_DAY, department_id=5, user_id=5,
+                                  opened=True, now=NOON)
+    assert error.value.code == 'SANTA_LATE_NO_PAIR'
+    _stop_draw(db, owner)
+    with db._get_cursor() as cur:
+        service.set_late_join(cur, admin, season=SEASON, today=DRAW_DAY, department_id=5, user_id=5,
+                              opened=True, now=NOON)
+    screen = _screen(db, 5)
+    assert (screen['mode'], screen['can_join'], screen['late_join']) == ('list', True, 'open')
+    with db._get_cursor() as cur:
+        service.join(cur, _ctx(db, 5), season=SEASON, today=DRAW_DAY, wish='Книга', signature_json=SIGNATURE,
+                     now=NOON)
+    assert [p['id'] for p in _screen(db, 5)['participants']] == [1, 2, 3, 5]
+    _exclude(db, owner, 2, today=DRAW_DAY)
+    _exclude(db, owner, 2, excluded=False, today=DRAW_DAY)
+    assert [p['id'] for p in _screen(db, 1)['participants']] == [1, 2, 3, 5]
+
+
+def test_no_draw_settings_and_schedule(db):
+    """В обзоре отделов — no_draw вместо вытянувших, сроки после дня жеребьёвки закрыты так
+    же, как при парах: меняется только день подарков; сохранение сроков отметку не снимает."""
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2)
+    _stop_draw(db, owner)
+    with db._get_cursor() as cur:
+        overview = service.settings(cur, _ctx(db, owner), season=SEASON, today=DRAW_DAY, now=NOON)
+    department = next(d for d in overview['departments'] if d['id'] == 5)
+    assert (department['no_draw'], department['dates_locked'], department['drawn']) == (True, True, 0)
+    assert department['schedule']['no_draw'] is True
+    raw = {key: value.isoformat() for key, value in DAYS.items()}
+    with pytest.raises(service.SantaError) as error:
+        with db._get_cursor() as cur:
+            service.set_schedule(cur, _ctx(db, 4), season=SEASON, today=DRAW_DAY, department_id=5,
+                                 raw=dict(raw, wish_deadline='2026-12-16', draw_from='2026-12-17', gift_limit=7000),
+                                 now=NOON)
+    assert error.value.code == 'SANTA_DATES_LOCKED'
+    with db._get_cursor() as cur:
+        service.set_schedule(cur, _ctx(db, 4), season=SEASON, today=DRAW_DAY, department_id=5,
+                             raw=dict(raw, gift_day='2026-12-26', gift_limit=7000), now=NOON)
+        schedule = queries.get_schedule(cur, SEASON, 5)
+    assert (schedule['gift_day'], schedule['no_draw']) == (date(2026, 12, 26), True)
+
+
+def test_no_draw_switch_wakes_the_department_bell(db):
+    """Сброс гасит «пора выбрать подопечного» у всего отдела сразу: триггер сроков следит и
+    за no_draw."""
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2)
+    listener = db.connect()
+    listener.autocommit = True
+    try:
+        with listener.cursor() as cur:
+            cur.execute('LISTEN bell_events')
+        _stop_draw(db, owner)
+        woken = set()
+        deadline = time.time() + 3
+        while time.time() < deadline and not {1, 2, 3, 4, 5}.issubset(woken):
+            if select.select([listener], [], [], 0.5) == ([], [], []):
+                continue
+            listener.poll()
+            while listener.notifies:
+                woken.update(json.loads(listener.notifies.pop(0).payload)['u'])
+        assert {1, 2, 3, 4, 5}.issubset(woken)
+    finally:
+        listener.close()
+
+
+def test_no_draw_columns_appear_on_live_base(db):
+    """Живая база до 09.12.2026: у сроков нет no_draw, у пожеланий — отметки подарка, триггер
+    сроков за no_draw не следит. Старт добавляет колонки (отделы тянут имена, как было) и один
+    раз пересобирает триггер."""
+    _schedule(db)
+    _join(db, 1)
+    with db._get_cursor() as cur:
+        cur.execute('DROP TRIGGER trg_secret_santa_bell_schedules ON secret_santa_schedules')
+        cur.execute('ALTER TABLE secret_santa_schedules DROP COLUMN no_draw')
+        cur.execute('ALTER TABLE secret_santa_wishes DROP COLUMN gift_marked_at, DROP COLUMN gift_marked_by')
+        cur.execute('CREATE TRIGGER trg_secret_santa_bell_schedules '
+                    'AFTER INSERT OR UPDATE OF wish_deadline, draw_from, draw_time, gift_day, gift_time '
+                    'ON secret_santa_schedules FOR EACH ROW EXECUTE FUNCTION secret_santa_bell_notify()')
+        schema.init_secret_santa_schema(cur)
+        schema.init_secret_santa_schema(cur)                                     # повторный старт — без ошибок
+        assert queries.get_schedule(cur, SEASON, 5)['no_draw'] is False
+        rows = {p['id']: p for p in queries.department_people(cur, SEASON, 5, details=True, no_draw=True)}
+        assert rows[1]['gift'] is None and rows[1]['joined'] is True
+        cur.execute("""
+            SELECT array_agg(a.attname ORDER BY a.attname)
+              FROM pg_trigger t JOIN pg_attribute a ON a.attrelid = t.tgrelid AND a.attnum = ANY (t.tgattr::int2[])
+             WHERE t.tgname = 'trg_secret_santa_bell_schedules' AND t.tgrelid = 'secret_santa_schedules'::regclass
+        """)
+        assert cur.fetchone()[0] == ['draw_from', 'draw_time', 'gift_day', 'gift_time', 'no_draw', 'wish_deadline']
+
+
+def test_no_draw_route_on_real_sql(db):
+    """POST /settings/departments/<id>/no_draw — владельцу портала 200 и сводка, руководителю
+    группы — 403; после — экран участника со списком."""
+    flask = pytest.importorskip('flask')
+    from secret_santa import routes
+    owner = _owner(db)
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+    viewer = {'id': 4}
+    app = flask.Flask(__name__)
+    app.register_blueprint(routes.build_secret_santa_blueprint(
+        db=db, require_api_key=lambda f: f, build_cors_preflight_response=lambda: ('', 204),
+        resolve_requester=lambda: (viewer['id'], None, None), clock=lambda: NOON))
+    client = app.test_client()
+    response = client.post('/api/secret_santa/settings/departments/5/no_draw')
+    assert (response.status_code, response.get_json()['code']) == (403, 'SANTA_STOP_DRAW_FORBIDDEN')
+    viewer['id'] = owner
+    response = client.post('/api/secret_santa/settings/departments/5/no_draw')
+    assert (response.status_code, response.get_json()) == (200, {'pairs': 1, 'presets': 0, 'gifts': 0})
+    viewer['id'] = 1
+    screen = client.get('/api/secret_santa').get_json()
+    assert screen['mode'] == 'list' and [p['id'] for p in screen['participants']] == [1, 2]
+
+
+def test_reset_wins_over_a_draw_waiting_for_the_lock(db):
+    """Гонка: человек нажал «Вытянуть имя» (или ведущий меняет пару) ровно во время сброса —
+    его запрос ждёт замок отдела, а сброс за это время прошёл. Пара после сброса не
+    пишется: отказ «жеребьёвки нет». Здесь сброс случается «внутри» замка."""
+    from unittest import mock
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2, 3)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 2, 3)
+    real_lock = queries.lock_department
+
+    def lock_then_reset(cursor, department_id):
+        real_lock(cursor, department_id)
+        cursor.execute('UPDATE secret_santa_schedules SET no_draw = TRUE WHERE season = %s AND department_id = %s',
+                       (SEASON, department_id))
+
+    actions = ((lambda: _draw(db, 1), 'SANTA_NO_DRAW'),
+               (lambda: _preset(db, 1, 2, today=DRAW_DAY), 'SANTA_NO_DRAW'),
+               (lambda: _change(db, 2, 1), 'SANTA_NO_DRAW'))
+    with mock.patch.object(queries, 'lock_department', lock_then_reset):
+        for action, code in actions:
+            with pytest.raises(service.SantaError) as error:
+                action()
+            assert error.value.code == code
+    with db._get_cursor() as cur:
+        assert queries.load_pairs(cur, SEASON, 5) == [(2, 3)] and queries.load_presets(cur, SEASON, 5) == []
+        assert queries.get_schedule(cur, SEASON, 5)['no_draw'] is False      # отказ откатил и «сброс» теста
+
+
+def test_no_draw_people_never_show_pairs(db):
+    """Без жеребьёвки учёт пар не показывает, даже если строка пары откуда-то осталась:
+    ни «вытянул», ни «его Санта», и вытянувшим её не считают."""
+    _schedule(db, gift_limit=7000)
+    _join(db, 1, 2)
+    with db._get_cursor() as cur:
+        queries.insert_pair(cur, SEASON, 5, 1, 2)
+        cur.execute('UPDATE secret_santa_schedules SET no_draw = TRUE WHERE season = %s AND department_id = 5',
+                    (SEASON,))
+        view = service.department_people(cur, _ctx(db, 4), season=SEASON, department_id=5, today=DRAW_DAY, now=NOON)
+    rows = {p['id']: p for p in view['people']}
+    assert (rows[1]['pair'], rows[1]['receiver'], rows[2]['santa'], rows[2]['has_santa']) == ('none', None, None, False)
+    assert view['counts']['drawn'] == 0 and view['counts']['with_santa'] == 0

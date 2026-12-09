@@ -727,8 +727,11 @@ class FakeStore:
                                            gift_time=schedule.get('gift_time')) if schedule else None)})
         return rows
 
-    def department_people(self, cursor, season, department_id, details=False):
-        """Как _PEOPLE_SQL: работающие сотрудники отдела; пары и пожелания — только с details."""
+    def department_people(self, cursor, season, department_id, details=False, no_draw=False):
+        """Как _PEOPLE_SQL: работающие сотрудники отдела; пары и пожелания — только с details.
+        Игру без жеребьёвки (no_draw) фейк не ведёт — она на настоящем SQL
+        (tests/test_secret_santa_postgres.py)."""
+        assert not no_draw, 'игру без жеребьёвки фейк не ведёт'
         people = []
         for uid, u in sorted(self.users.items(), key=lambda item: (item[1]['name'], item[0])):
             if not self._plays_in(season, uid, department_id):
@@ -1837,6 +1840,34 @@ class WishEditAccessTests(unittest.TestCase):
         self.assertFalse(access.can_edit_wish(ctx(user_id=50, role='super_admin'), 5))       # другой супер-админ
         self.assertFalse(access.can_edit_wish(ctx(), 5))                                     # участник
         self.assertFalse(access.can_edit_wish(None, 5))
+
+
+class NoDrawAccessTests(unittest.TestCase):
+    def test_only_portal_owner_and_ruslan_stop_the_draw(self):
+        """Владелец 09.12.2026 (СЗоВ): «сделай так чтобы сейчас у всех сбросились выборы тайной
+        санты» — сброс пар и игра без жеребьёвки: владелец портала и Руслан там, где им открыт
+        учёт отдела; руководитель группы, другие супер-админы и участники — нет."""
+        for uid in access.LEAD_USER_IDS:
+            self.assertTrue(access.can_stop_draw(ctx(user_id=uid, role='super_admin', department_id=None), 5))
+            self.assertFalse(access.can_stop_draw(ctx(user_id=uid, role='super_admin'), None))
+            self.assertFalse(access.can_stop_draw(ctx(user_id=uid, department_id=6), 5))
+        self.assertFalse(access.can_stop_draw(ctx(user_id=40, role='sv', headed=(5,), headed_enabled=(5,)), 5))
+        self.assertFalse(access.can_stop_draw(ctx(user_id=50, role='super_admin'), 5))
+        self.assertFalse(access.can_stop_draw(ctx(), 5))
+        self.assertFalse(access.can_stop_draw(None, 5))
+
+    def test_rule_reads_the_schedule_mark(self):
+        self.assertTrue(rules.no_draw({'no_draw': True}))
+        for schedule in (None, {}, {'no_draw': False}, dict(SCHEDULE)):
+            self.assertFalse(rules.no_draw(schedule))
+
+    def test_newcomer_needs_room_only_while_names_are_drawn(self):
+        """Место среди пар новичку (вступление после срока, возврат в игру) ищут, только пока
+        идёт жеребьёвка; без жеребьёвки (09.12.2026) пар нет — искать нечего."""
+        drawing = datetime.combine(SCHEDULE['draw_from'], time(12, 0))
+        self.assertTrue(service._pairs_matter(dict(SCHEDULE), drawing))
+        self.assertFalse(service._pairs_matter(dict(SCHEDULE, no_draw=True), drawing))
+        self.assertFalse(service._pairs_matter(dict(SCHEDULE), datetime.combine(SCHEDULE['wish_deadline'], time(9, 0))))
 
 
 class WishEditTests(StoreTestCase):
@@ -3121,6 +3152,28 @@ class GiftReportTests(unittest.TestCase):
                          ['Петров Пётр — ушёл(ла) из игры, тянет заново', 'Сидорова Анна — ушёл(ла) из игры', 'Нет'])
         self.assertEqual(report.row_values(dict(self.PERSON, wish='\x07 Плед\x00 '))[2], 'Плед')
 
+    def test_no_draw_rows_have_four_columns(self):
+        """Игра без жеребьёвки (09.12.2026): «сотрудник, вступление, пожелание и отметка, что
+        человек принёс подарок» — без пар; отметка — у вступившего."""
+        person = dict(self.PERSON, receiver=None, santa=None)
+        self.assertEqual(report.row_values(person, no_draw=True),
+                         ['Иванова Айгерим', date(2026, 12, 2), 'Тёплый плед и настольную игру', 'Да'])
+        self.assertEqual(report.row_values(dict(person, gift=None), no_draw=True)[3], 'Нет')
+        outsider = dict(person, joined=False, accepted_at=None, joined_at=None, wish=None, gift=None)
+        self.assertEqual(report.row_values(outsider, no_draw=True), ['Иванова Айгерим', '—', '—', '—'])
+        removed = {'id': 9, 'name': 'Убранная Сотрудница', 'removed': {'at': '2026-12-08T10:00:00', 'by_name': 'X'}}
+        self.assertEqual(report.row_values(removed, no_draw=True), ['Убранная Сотрудница', 'Убран(а) из игры', '—', '—'])
+
+    def test_no_draw_workbook_layout(self):
+        from openpyxl import load_workbook
+        person = dict(self.PERSON, receiver=None, santa=None)
+        sheet = load_workbook(report.build_workbook([person, dict(person, id=4, gift=None)], no_draw=True)).active
+        self.assertEqual([c.value for c in sheet[1]], [title for title, _width in report.NO_DRAW_COLUMNS])
+        self.assertEqual(sheet.max_column, 4)
+        self.assertEqual([c.value for c in sheet[3]][3], 'Нет')
+        self.assertEqual(sheet.auto_filter.ref, 'A1:D3')
+        self.assertEqual(sheet['D2'].alignment.horizontal, 'center')
+
     def test_workbook_layout(self):
         from openpyxl import load_workbook
         other = dict(self.PERSON, id=4, name='Ахметов Бауыржан', gift=None)
@@ -3152,6 +3205,15 @@ class GiftReportTests(unittest.TestCase):
         head = head[:head.index('</div>')]
         labels = [re.sub(r'\s+', ' ', text).strip() for text in re.findall(r'<span>\s*([^<{]+?)\s*(?:<|\{)', head)]
         self.assertEqual(labels, [title for title, _width in report.COLUMNS])
+
+    def test_no_draw_columns_are_the_screen_columns(self):
+        """Игра без жеребьёвки (09.12.2026): подписи файла — как в шапке учёта без пар."""
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        head = settings[settings.index(') : details && noDraw ? ('):]
+        head = head[head.index('<div className="santa-people-head"'):]
+        head = head[:head.index('</div>')]
+        labels = [re.sub(r'\s+', ' ', text).strip() for text in re.findall(r'<span>\s*([^<{]+?)\s*(?:<|\{)', head)]
+        self.assertEqual(labels, [title for title, _width in report.NO_DRAW_COLUMNS])
 
 
 @unittest.skipIf(Flask is None, 'нет Flask')
@@ -3372,9 +3434,28 @@ class WiringTests(unittest.TestCase):
         self.assertIn('const exportable = details && data.export === true;', settings)
         self.assertIn("api.put(`/settings/departments/${departmentId}/people/${person.id}/gift`", settings)
         self.assertIn('api.download(`/settings/departments/${departmentId}/export`)', settings)
-        self.assertIn('{gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} />}', settings)
+        self.assertIn('{gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} noDraw={noDraw} />}',
+                      settings)
         view = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SecretSantaView.jsx')
         self.assertIn("download: (path) => axios.get(url(path), { ...config(), responseType: 'blob' }),", view)
+
+    def test_no_draw_follows_server_flags_and_has_no_button(self):
+        """Игра без жеребьёвки (09.12.2026): учёт без пар рисует флаг no_draw, экран участника —
+        mode 'list' и список participants; их шлёт только сервер, который так умеет (фронт
+        выкладывается раньше бэкенда). Сброс — «один раз сейчас»: кнопки на экране нет."""
+        settings = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaSettings.jsx')
+        self.assertIn('const noDraw = data.no_draw === true;', settings)
+        self.assertIn('const presets = details && data.presets && !noDraw ? data.presets : null;', settings)
+        model = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'santaModel.js')
+        self.assertIn("if (screen.mode === 'list') {", model)
+        game = _read(ROOT / 'src' / 'components' / 'secret_santa' / 'SantaGame.jsx')
+        self.assertIn("<ParticipantsCard people={screen.participants || []}", game)
+        self.assertIn("const myWishCard = screen.joined && screen.wish && phase !== 'list' && (", game)
+        for name in ('SantaSettings.jsx', 'SantaGame.jsx', 'SecretSantaView.jsx', 'SantaLog.jsx', 'santaModel.js'):
+            self.assertNotIn('/no_draw', _read(ROOT / 'src' / 'components' / 'secret_santa' / name), name)
+        route = _read(ROOT / 'secret_santa' / 'routes.py')
+        self.assertIn("@santa_route('/settings/departments/<int:department_id>/no_draw', methods=('POST',), need='settings')",
+                      route)
 
     def test_menu_item_once_for_all_roles_and_guards(self):
         app = _read(APP_JSX)

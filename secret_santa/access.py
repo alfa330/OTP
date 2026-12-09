@@ -136,6 +136,16 @@ def can_preset(ctx, department_id):
     return can_control(ctx, department_id)
 
 
+def can_stop_draw(ctx, department_id):
+    """Убрать жеребьёвку отдела — стереть его пары и дальше играть без неё (владелец
+    09.12.2026, СЗоВ: «сделай так чтобы сейчас у всех сбросились выборы тайной санты»;
+    сброс — «один раз сейчас», без кнопки): владелец портала и Руслан там, где им открыт
+    учёт отдела с парами. Руководителю группы — нет: это не правка игры, а её правило."""
+    if not ctx or department_id is None:
+        return False
+    return int(ctx.get('user_id') or 0) in LEAD_USER_IDS and can_see_pairs(ctx, department_id)
+
+
 def can_open_late_join(ctx):
     """Открыть сотруднику вступление после срока — супер-админ (владелец
     07.12.2026: «сделай суперадминам такую возможность»). Главы отделов — нет."""

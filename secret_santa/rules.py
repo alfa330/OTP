@@ -182,6 +182,13 @@ def phase_of(schedule, when):
     return PHASE_DRAW
 
 
+def no_draw(schedule):
+    """Игра отдела без жеребьёвки (владелец 09.12.2026, СЗоВ: «жеребьёвки нет, сотрудник
+    будет видеть весь список участвующих и их пожелания»): имена не тянут, пар нет,
+    вступившие видят друг друга с пожеланиями. Отметка — у сроков отдела в сезоне."""
+    return bool(schedule and schedule.get('no_draw'))
+
+
 def can_join(schedule, today):
     """Принимаются ли ещё письма: дат нет или срок не прошёл."""
     return phase_of(schedule, today) in (PHASE_UNSCHEDULED, PHASE_REGISTRATION)

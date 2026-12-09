@@ -92,6 +92,11 @@ import {
  * Всё это — в каждом отделе игры, у руководителя группы, владельца портала и Руслана
  * (владелец 08.12.2026: «все что есть у сзов сделать и у других, доступы будут у
  * руководителей и у нас с русланом»); кто что может, решает сервер (access.can_control).
+ *
+ * Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «в таблице должно остаться сотрудник,
+ * вступление, пожелание и отметка, что человек принёс подарок»): флаг no_draw учёта —
+ * четыре колонки, без пар и заданных пар; «Принёс подарок» — у вступившего. Флаг шлёт
+ * только сервер, который так умеет.
  */
 
 function Counts({ department }) {
@@ -99,7 +104,7 @@ function Counts({ department }) {
     // число там — не весь отдел. Признак присылает сервер; без него (старый сервер) — как раньше.
     return (
         <span className="tabular-nums">
-            {department.people} {department.composition ? 'в составе' : 'в отделе'} · {department.joined} вступили · {department.drawn} вытянули
+            {department.people} {department.composition ? 'в составе' : 'в отделе'} · {department.joined} вступили · {department.no_draw ? 'без жеребьёвки' : `${department.drawn} вытянули`}
         </span>
     );
 }
@@ -112,7 +117,7 @@ function ScheduleLine({ department }) {
     }
     return (
         <span className="tabular-nums">
-            письма до {formatDay(schedule.wish_deadline)} · жеребьёвка {formatWhen(schedule.draw_from, schedule.draw_time)} · подарки {formatWhen(schedule.gift_day, schedule.gift_time)}
+            письма до {formatDay(schedule.wish_deadline)}{department.no_draw ? '' : ` · жеребьёвка ${formatWhen(schedule.draw_from, schedule.draw_time)}`} · подарки {formatWhen(schedule.gift_day, schedule.gift_time)}
             {' · '}
             {schedule.gift_limit
                 ? <>сумма до {formatMoney(schedule.gift_limit)}</>
@@ -408,16 +413,21 @@ function WishEditRow({ person, busy, error, onSave, onCancel }) {
 const GIFT_HINT = {
     mark: 'Поставьте галочку, когда сотрудник принёс подарок тому, кого вытянул. Отметки видят руководитель группы и супер-админы, участникам они не показываются.',
     view: 'Отмечают руководитель группы, владелец портала и Руслан: принёс ли сотрудник подарок тому, кого вытянул.',
+    // Без жеребьёвки (09.12.2026) пар нет — отметка о самом человеке.
+    markNoDraw: 'Поставьте галочку, когда сотрудник принёс подарок. Отметки видят руководитель группы и супер-админы, участникам они не показываются.',
+    viewNoDraw: 'Отмечают руководитель группы, владелец портала и Руслан: принёс ли сотрудник подарок.',
 };
 
 const giftTitle = (gift) => byWhen('Отметил(а)', gift, 'ведущий игры');
 
 /* «Принёс подарок»: у руководителя группы, владельца портала и Руслана —
    галочка, у остальных супер-админов — отметка без правки. Пока человек не
-   вытянул имя, отмечать нечего. */
-function GiftCell({ person, canMark, onToggle }) {
-    if (!person.receiver) {
-        return <span className="santa-person-none" title="Ещё не вытянул(а) подопечного">—</span>;
+   вытянул имя, отмечать нечего; в игре без жеребьёвки (09.12.2026) — пока не вступил. */
+function GiftCell({ person, canMark, onToggle, noDraw = false }) {
+    if (noDraw ? !person.joined : !person.receiver) {
+        return (
+            <span className="santa-person-none" title={noDraw ? 'Не вступил(а) в игру' : 'Ещё не вытянул(а) подопечного'}>—</span>
+        );
     }
     const brought = Boolean(person.gift);
     // Только что поставленная галочка ещё без времени — подсказка появится с ответом сервера.
@@ -802,8 +812,10 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
     if (!data.people.length) return <div className="santa-people-empty">В отделе нет работающих сотрудников</div>;
 
     const details = Boolean(data.details);
+    // Игра без жеребьёвки (09.12.2026): пар нет — четыре колонки; флаг шлёт сервер.
+    const noDraw = data.no_draw === true;
     // Заданные пары — у руководителя группы, владельца портала и Руслана (блок presets сервер шлёт лишь им).
-    const presets = details && data.presets ? data.presets : null;
+    const presets = details && data.presets && !noDraw ? data.presets : null;
     // Вступление после срока — блок шлёт сервер только супер-админу.
     const late = data.late_join || null;
     // Правка пожелания — флаг шлёт сервер только руководителю группы, владельцу портала и Руслану.
@@ -812,7 +824,7 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
     const gifts = details && data.gifts ? data.gifts : null;
     const canMarkGift = Boolean(gifts?.can_mark);
     const exportable = details && data.export === true;
-    const giftTotals = gifts ? giftCounts(data.people) : null;
+    const giftTotals = gifts ? giftCounts(data.people, { noDraw }) : null;
     // Убрать из игры и вернуть — флаг шлёт сервер только руководителю группы, владельцу портала и Руслану;
     // кого убрали (removed), видят все, кому открыт учёт.
     const canExclude = details && data.exclude === true;
@@ -823,17 +835,19 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
     const options = [
         { value: 'all', label: 'Все', count: count('all') },
         { value: 'not_joined', label: 'Не вступили', count: count('not_joined') },
-        { value: 'not_drawn', label: 'Не вытянули', count: count('not_drawn') },
     ];
-    if (details) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
+    if (!noDraw) options.push({ value: 'not_drawn', label: 'Не вытянули', count: count('not_drawn') });
+    if (details && !noDraw) options.push({ value: 'no_santa', label: 'Без Санты', count: count('no_santa') });
     if (removed.length) options.push({ value: 'removed', label: 'Убраны', count: removed.length });
     return (
-        <div className={`santa-people ${details ? 'is-full' : ''} ${showRemoved ? 'is-removed' : `${presets ? 'has-presets' : ''} ${gifts ? 'has-gifts' : ''}`}`}>
+        <div className={`santa-people ${details ? 'is-full' : ''} ${showRemoved ? 'is-removed' : `${presets ? 'has-presets' : ''} ${gifts ? 'has-gifts' : ''} ${noDraw ? 'is-no-draw' : ''}`}`}>
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Кого показать" options={options} />
                 <span className="flex flex-wrap items-center justify-end gap-x-3 gap-y-1.5">
                     <span className="santa-muted text-[12px] tabular-nums">
-                        Санта есть у {data.counts.with_santa} из {data.counts.joined}
+                        {noDraw
+                            ? `Вступили ${data.counts.joined} из ${data.counts.people}`
+                            : `Санта есть у ${data.counts.with_santa} из ${data.counts.joined}`}
                         {giftTotals?.of ? ` · подарки принесли ${giftTotals.brought} из ${giftTotals.of}` : ''}
                     </span>
                     {exportable && (
@@ -848,7 +862,11 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
             {details && (
                 <p className="santa-people-secret">
                     <ShieldCheck size={14} strokeWidth={2.3} aria-hidden="true" />
-                    <span>Пары, пожелания и подписи видят только руководитель группы и супер-админы — для контроля игры. Участникам они не показываются.</span>
+                    <span>
+                        {noDraw
+                            ? 'Жеребьёвки в отделе нет: участники видят друг у друга ФИО и пожелания. Подписи и отметки о подарках видят только руководитель группы и супер-админы.'
+                            : 'Пары, пожелания и подписи видят только руководитель группы и супер-админы — для контроля игры. Участникам они не показываются.'}
+                    </span>
                 </p>
             )}
             {signedError && <p className="santa-field-error mt-2" role="alert">{signedError}</p>}
@@ -857,6 +875,24 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
                     <span>Сотрудник</span>
                     <span>Кто убрал</span>
                     <span />
+                </div>
+            ) : details && noDraw ? (
+                <div className="santa-people-head" aria-hidden={late?.can_open || wishEdit || gifts ? undefined : 'true'}>
+                    <span>Сотрудник</span>
+                    <span>
+                        Вступил
+                        {late?.can_open && <InfoHint side="right" className="ml-1 align-middle" text={LATE_HINT} />}
+                    </span>
+                    <span>
+                        Пожелание
+                        {wishEdit && <InfoHint side="right" className="ml-1 align-middle" text={WISH_HINT} />}
+                    </span>
+                    {gifts && (
+                        <span>
+                            Принёс подарок
+                            <InfoHint side="left" className="ml-1 align-middle" text={canMarkGift ? GIFT_HINT.markNoDraw : GIFT_HINT.viewNoDraw} />
+                        </span>
+                    )}
                 </div>
             ) : details ? (
                 <div className="santa-people-head" aria-hidden={presets || late?.can_open || wishEdit || gifts ? undefined : 'true'}>
@@ -929,7 +965,7 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
                                 </span>
                                 <WishCell person={person} editable={wishEdit && Boolean(person.wish)}
                                           editing={wishEditing === person.id} onEdit={editWish} />
-                                {presets ? (
+                                {noDraw ? null : presets ? (
                                     <GiverCell person={person} people={data.people} mode={presets.mode}
                                                busy={presetBusy === person.id || (changeBusy && changing?.giverId === person.id)}
                                                error={presetErrors[person.id] || ''}
@@ -938,13 +974,13 @@ function DepartmentPeople({ api, departmentId, version, toast, onRosterChanged }
                                     <PairCell person={person.receiver}
                                               gone={person.receiver && !person.receiver.in_game ? 'ушёл(ла) из игры — тянет заново' : ''} />
                                 )}
-                                {presets && !person.santa && person.preset_santa ? (
+                                {noDraw ? null : presets && !person.santa && person.preset_santa ? (
                                     <PlannedCell name={person.preset_santa.name} title="Задано заранее — выпадет, когда коллега вытянет конверт" />
                                 ) : (
                                     <PairCell person={person.santa} pinned={Boolean(presets) && person.preset_santa?.id === person.santa?.id}
                                               gone={person.santa && !person.santa.in_game ? 'Санта ушёл(ла) из игры' : ''} />
                                 )}
-                                {gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} />}
+                                {gifts && <GiftCell person={person} canMark={canMarkGift} onToggle={toggleGift} noDraw={noDraw} />}
                                 {wishEdit && wishEditing === person.id && person.wish && (
                                     <WishEditRow person={person} busy={wishBusy} error={wishError}
                                                  onSave={saveWish} onCancel={closeWish} />
@@ -1104,6 +1140,9 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast, c
         gift_day: form.draw_from || today,
     };
     const disabledField = (key) => locked && key !== 'gift_day';
+    // Игра без жеребьёвки (09.12.2026): дня жеребьёвки на экране нет — он больше ничего не решает.
+    const noDraw = department.no_draw === true;
+    const fields = noDraw ? DATE_FIELDS.filter(({ key }) => key !== 'draw_from') : DATE_FIELDS;
     const limitMissing = missing.includes('gift_limit');
     return (
         <div className="santa-schedule">
@@ -1112,8 +1151,8 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast, c
                 <InfoHint side="left" className="ml-1 align-middle"
                           text="До срока каждый, кто хочет играть, подписывает условия и пишет пожелание. После — состав игры закрыт: вступившие ждут жеребьёвку с обратным отсчётом, в её день им придёт уведомление." />
             </div>
-            <div className="santa-schedule-grid">
-                {DATE_FIELDS.map(({ key, time, label, hint }) => (
+            <div className={`santa-schedule-grid ${noDraw ? 'is-no-draw' : ''}`}>
+                {fields.map(({ key, time, label, hint }) => (
                     <div key={key} className={`santa-field ${missing.includes(key) ? 'is-missing' : ''}`}>
                         <span className="santa-field-label">{label}</span>
                         <div className="santa-when">
@@ -1156,7 +1195,8 @@ function ScheduleForm({ api, department, today, seasonLastDay, onSaved, toast, c
             </div>
             {locked && (
                 <p className="santa-muted mt-2 text-[12px]">
-                    Жеребьёвка уже идёт: срок писем и начало жеребьёвки не меняются — только {canTime ? 'день и время подарков' : 'день подарков'}.
+                    {noDraw ? 'Жеребьёвки в отделе нет: срок писем не меняется' : 'Жеребьёвка уже идёт: срок писем и начало жеребьёвки не меняются'}
+                    {' — только '}{canTime ? 'день и время подарков' : 'день подарков'}.
                 </p>
             )}
             {limitLocked && (

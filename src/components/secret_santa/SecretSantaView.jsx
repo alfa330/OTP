@@ -38,6 +38,13 @@ const RULES = [
     'Подарите подарок в день подарков. Кто ваш Санта, вы не узнаете до самого праздника.',
 ];
 
+// Игра отдела без жеребьёвки (владелец 09.12.2026, СЗоВ): участники видят друг друга с пожеланиями.
+const RULES_NO_DRAW = [
+    'До срока напишите, что хотели бы получить, и подпишите условия участия. Пожелание потом не меняется.',
+    'Жеребьёвки нет: в разделе — все участники игры вашего отдела и их пожелания.',
+    'Принесите подарок в день подарков.',
+];
+
 function createSantaApi(apiBaseUrl, headersRef) {
     const url = (path) => `${apiBaseUrl}/api/secret_santa${path}`;
     const config = () => ({ headers: headersRef.current ? headersRef.current() : {} });
@@ -177,7 +184,7 @@ export default function SecretSantaView({ apiBaseUrl, withAccessTokenHeader, sho
                                 {plays && !showSettings && (
                                     <InfoHint side="left" className="ml-2 align-middle" title="Как играть">
                                         <ol className="list-decimal space-y-1 pl-4">
-                                            {RULES.map((rule) => <li key={rule}>{rule}</li>)}
+                                            {(screen?.mode === 'list' ? RULES_NO_DRAW : RULES).map((rule) => <li key={rule}>{rule}</li>)}
                                         </ol>
                                     </InfoHint>
                                 )}

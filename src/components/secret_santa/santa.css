@@ -557,6 +557,76 @@ html[data-otp-theme="dark"] .santa-root .santa-input:focus {
 
 .santa-btn-ghost:hover { background: #fff0f2; }
 
+/* Игра без жеребьёвки (09.12.2026): участники и их пожелания — строками в карточке. */
+.santa-wl-search { position: relative; display: block; }
+.santa-wl-search svg {
+    position: absolute;
+    left: 14px;
+    top: 50%;
+    transform: translateY(-50%);
+    color: #94a3b8;
+    pointer-events: none;
+}
+.santa-wl-search .santa-input { padding: 10px 14px 10px 40px; font-size: 14.5px; }
+.santa-wl { display: grid; }
+.santa-wl-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    padding: 12px 4px;
+}
+.santa-wl-item + .santa-wl-item { border-top: 1px solid #e8eef7; }
+/* Свой ряд — первым и мягкой подложкой, без лишнего цвета. */
+.santa-wl-item.is-me {
+    margin: 0 -10px;
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: #f5f8fc;
+}
+.santa-wl-item.is-me + .santa-wl-item { border-top-color: transparent; }
+.santa-wl-avatar {
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    width: 36px;
+    height: 36px;
+    overflow: hidden;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 700;
+    color: #c81d34;
+    background: #fff0f2;
+    box-shadow: inset 0 0 0 1px #ffd3da;
+}
+.santa-wl-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.santa-wl-name {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #0f172a;
+}
+.santa-wl-me {
+    border-radius: 999px;
+    padding: 1px 8px;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #2563eb;
+    background: #e8f0fe;
+}
+.santa-wl-wish {
+    margin-top: 2px;
+    font-size: 14px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}
+.santa-wl-own { margin-top: 6px; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.santa-wl-own .santa-btn-ghost { padding: 4px 10px; font-size: 12.5px; }
+.santa-wl-empty { padding: 16px 4px 6px; text-align: center; font-size: 13.5px; color: #64748b; }
+
 /* Получатель: олень (или фото) в розовом круге с блёстками и метка. */
 .santa-badge {
     position: relative;
@@ -1056,6 +1126,8 @@ html[data-otp-theme="dark"] .santa-root .santa-time-input:focus { background: #f
 }
 @container santa (min-width: 1000px) {
     .santa-schedule-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    /* Без жеребьёвки (09.12.2026) полей три: письма, день подарков, сумма. */
+    .santa-schedule-grid.is-no-draw { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 
 /* Сумма подарка: поле как кнопка календаря рядом; закреплённая — с замком. */
@@ -1290,6 +1362,21 @@ html[data-otp-theme="dark"] .santa-root .santa-money input { color: #0f172a !imp
 /* С шестой колонкой первая уже (в окне настроек — до своих 150 px): длинное ФИО
    переносится, как имена в «Дарит подарок» и «Его Санта», а не обрезается. */
 .santa-people.is-full.has-gifts .santa-person-name { white-space: normal; overflow-wrap: break-word; }
+/* Игра без жеребьёвки (09.12.2026): пар нет — «Сотрудник», «Вступил», «Пожелание» и
+   «Принёс подарок»; пожелание забирает освободившееся место. */
+.santa-people.is-full.is-no-draw .santa-people-head,
+.santa-people.is-full.is-no-draw .santa-person {
+    grid-template-columns: minmax(170px, 1.1fr) 116px minmax(220px, 2.6fr);
+}
+.santa-people.is-full.is-no-draw.has-gifts .santa-people-head,
+.santa-people.is-full.is-no-draw.has-gifts .santa-person {
+    grid-template-columns: minmax(170px, 1.1fr) 116px minmax(220px, 2.6fr) 124px;
+}
+/* Сумма минимумов колонок с отступами: 560 px, с подарками — 684; уже — прокрутка вбок. */
+.santa-people.is-full.is-no-draw .santa-people-head,
+.santa-people.is-full.is-no-draw .santa-people-list { min-width: 560px; }
+.santa-people.is-full.is-no-draw.has-gifts .santa-people-head,
+.santa-people.is-full.is-no-draw.has-gifts .santa-people-list { min-width: 684px; }
 /* Отметка без правки (супер-админы) — у левого края колонки, как заголовок и «—» (в
    коротком учёте отметки по центру своих узких колонок). */
 .santa-people.is-full .santa-person > .santa-mark { justify-self: start; }

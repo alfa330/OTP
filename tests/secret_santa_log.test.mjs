@@ -178,3 +178,18 @@ test('подтверждение: свободное имя — прежний �
         'Сотрудник 2 снова выпадет в жеребьёвке.']);
     assert.deepEqual(pairChangeNotes(people, 2, 3), { notes: [], blocked: '', swapWith: null });   // 2 ещё не тянул
 });
+
+test('без жеребьёвки (09.12.2026): сброс — одной строкой со счётом, отметка подарка — без «кому»', () => {
+    const off = logEntryView(entry('draw_off', { user_id: null, details: { pairs: 81, presets: 9, gifts: 0 } }), PEOPLE);
+    assert.equal(off.text, 'Владелец Портала убрал(а) жеребьёвку: пары сброшены, участники видят список пожеланий');
+    assert.equal(off.detail, 'сброшено пар: 81 · заданных заранее: 9');
+    const carried = logEntryView(entry('draw_off', { user_id: null, details: { pairs: 2, presets: 0, gifts: 1 } }), PEOPLE);
+    assert.equal(carried.detail, 'сброшено пар: 2 · отметки «Принёс подарок» остались у участников: 1');
+    const mark = logEntryView(entry('gift_mark', { target_id: null }), PEOPLE);
+    assert.equal(mark.text, 'Владелец Портала отметил(а) «Принёс подарок»: Иванов Иван');
+    assert.deepEqual(mark.line, [{ text: 'Владелец Портала отметил(а) «Принёс подарок»: ' }, { name: 'Иванов Иван' }]);
+    assert.equal(logEntryView(entry('gift_unmark', { target_id: null }), PEOPLE).text,
+        'Владелец Портала снял(а) отметку «Принёс подарок»: Иванов Иван');
+    assert.equal(logEntryView(entry('gift_mark', { target_id: 7 }), PEOPLE).text,
+        'Владелец Портала отметил(а) «Принёс подарок»: Иванов Иван → Петрова Анна');
+});

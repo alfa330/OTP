@@ -17,6 +17,14 @@ db._get_cursor()`, поэтому всё, что функция успела з�
 срока вступившие ждут день жеребьёвки с обратным отсчётом → в день жеребьёвки
 им приходит уведомление, и они тянут подопечных → у вытянувших — отсчёт до
 дня подарков.
+
+Игра без жеребьёвки (владелец 09.12.2026, СЗоВ: «сделай так чтобы сейчас у всех
+сбросились выборы тайной санты… в таблице должно остаться сотрудник, вступление,
+пожелание и отметка, что человек принёс подарок»; на вопрос — «жеребьёвки нет,
+сотрудник будет видеть весь список участвующих и их пожелания», сброс — «один раз
+сейчас»): stop_draw стирает пары отдела и ставит отметку у его сроков. Дальше
+вступивший видит список всех вступивших с пожеланиями и отсчёт до дня подарков,
+имя не тянут, «Принёс подарок» отмечают у самого участника.
 """
 
 import secrets
@@ -63,6 +71,22 @@ def _iso_day(day):
     return day.isoformat() if day else None
 
 
+# Как идёт игра отдела: тянут имена или (09.12.2026) жеребьёвки нет — список.
+MODE_DRAW = 'draw'
+MODE_LIST = 'list'
+
+NO_DRAW_TEXT = 'В вашем отделе жеребьёвки нет — участники и их пожелания видны списком в разделе'
+NO_DRAW_PAIRS_TEXT = 'В этом отделе жеребьёвки нет — пар в игре нет'
+
+
+def _refuse_without_draw(cursor, season, department_id, text):
+    """Отказ, если в отделе жеребьёвки нет (09.12.2026). Звать ПОСЛЕ замка отдела: сброс
+    (stop_draw) идёт под тем же замком, и пара, задуманная до него, после него не
+    запишется."""
+    if rules.no_draw(queries.get_schedule(cursor, season, department_id)):
+        raise SantaError(text, 'SANTA_NO_DRAW')
+
+
 def schedule_view(schedule):
     """Даты отдела для экрана: ISO-дни и кто их поставил."""
     if not schedule:
@@ -78,6 +102,8 @@ def schedule_view(schedule):
         'set_at': set_at.isoformat() if isinstance(set_at, datetime) else set_at,
         'set_by_name': schedule.get('set_by_name'),
         'gift_limit': schedule.get('gift_limit'),
+        # Игра без жеребьёвки (09.12.2026).
+        'no_draw': bool(schedule.get('no_draw')),
     }
 
 
@@ -160,9 +186,15 @@ def _late_join_state(cursor, season, department_id, user_id, schedule, when):
     grant = queries.get_late_join(cursor, season, user_id)
     if not grant or grant['department_id'] != department_id:
         return None
-    if rules.phase_of(schedule, when) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+    if _pairs_matter(schedule, when) and not _room_for(cursor, season, department_id, user_id):
         return LATE_NO_PAIR
     return LATE_OPEN
+
+
+def _pairs_matter(schedule, when):
+    """Идёт жеребьёвка: новичку нужно место среди пар. В игре без жеребьёвки
+    (09.12.2026) пар нет — место есть всегда."""
+    return rules.phase_of(schedule, when) == rules.PHASE_DRAW and not rules.no_draw(schedule)
 
 
 def _pair_view(cursor, season, department_id, own, avatar_url_for):
@@ -227,6 +259,8 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
         'wish': None,
         'pair': None,
         'draw': {'available': False, 'reason': None},
+        # 'list' — игра отдела без жеребьёвки (09.12.2026): вступившему — participants.
+        'mode': MODE_DRAW,
     }
     if not capabilities['plays']:
         return payload
@@ -253,6 +287,16 @@ def screen(cursor, ctx, *, season, today, now, avatar_url_for=None):
                       if agreement else None),
         'wish': wish,
     })
+    if rules.no_draw(schedule):
+        # Жеребьёвки нет (владелец 09.12.2026: «сотрудник будет видеть весь список
+        # участвующих и их пожелания»): вступившему — все вступившие отдела, и он сам.
+        payload['mode'] = MODE_LIST
+        payload['draw'] = {'available': False, 'reason': 'no_draw' if joined else 'not_joined'}
+        if joined:
+            payload['participants'] = [
+                dict(_card(person, avatar_url_for), wish=person['wish'], me=person['id'] == me)
+                for person in queries.participants(cursor, season, department_id)]
+        return payload
     if not joined:
         payload['draw'] = {'available': False, 'reason': 'not_joined'}
         return payload
@@ -299,7 +343,7 @@ def join(cursor, ctx, *, season, today, wish, signature_json, now=None):
                              % rules.format_moment(schedule['wish_deadline'],
                                                    schedule.get('draw_time') if schedule['draw_from'] == schedule['wish_deadline']
                                                    else None), 'SANTA_REGISTRATION_CLOSED')
-        if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW:
+        if _pairs_matter(schedule, now or today):
             queries.lock_department(cursor, department_id)
             if not (queries.get_agreement(cursor, season, me) and queries.get_wish(cursor, season, me)) \
                     and not _room_for(cursor, season, department_id, me):
@@ -334,6 +378,8 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None, now=None):
         raise SantaError('Вы не вступили в игру: условия и пожелание не отправлены до срока',
                          'SANTA_NOT_JOINED')
     schedule = queries.get_schedule(cursor, season, department_id)
+    if rules.no_draw(schedule):
+        raise SantaError(NO_DRAW_TEXT, 'SANTA_NO_DRAW')
     if rules.phase_of(schedule, now or today) != rules.PHASE_DRAW:
         if schedule:
             raise SantaError('Жеребьёвка начнётся %s' % rules.format_moment(schedule['draw_from'],
@@ -343,6 +389,7 @@ def draw(cursor, ctx, *, season, today, replace=False, rng=None, now=None):
                          'SANTA_DRAW_NOT_YET')
 
     queries.lock_department(cursor, department_id)
+    _refuse_without_draw(cursor, season, department_id, NO_DRAW_TEXT)
     members = queries.load_members(cursor, season, department_id)
     if me not in members:
         raise _not_in_game(None)
@@ -409,7 +456,10 @@ def settings(cursor, ctx, *, season, today, now=None):
         department['can_schedule'] = department['enabled'] and access.can_schedule(ctx, department['id'])
         # Подсказка экрану: после первой пары сроки приёма и жеребьёвки не двигаются
         # (точно решает set_schedule по самим парам).
-        department['dates_locked'] = department['phase'] == rules.PHASE_DRAW and department['drawn'] > 0
+        no_draw = rules.no_draw(schedule)
+        department['dates_locked'] = department['phase'] == rules.PHASE_DRAW and (department['drawn'] > 0 or no_draw)
+        # Игра без жеребьёвки (09.12.2026): вместо «вытянули» — «без жеребьёвки».
+        department['no_draw'] = no_draw
     return {
         'season': season,
         'new_year': rules.new_year_of(season),
@@ -443,8 +493,10 @@ def set_schedule(cursor, ctx, *, season, today, department_id, raw, now=None):
     # Блокирует только идущая жеребьёвка: её день по срокам настал и имена уже
     # тянут. Пары, вытянутые до того, как даты вообще появились (стенды, первые
     # дни раздела), сроки поставить и поправить не мешают.
+    # Игра без жеребьёвки (09.12.2026) после её дня — так же: сроки уже сложились, а пар
+    # больше нет.
     locked = (current is not None and rules.phase_of(current, now or today) == rules.PHASE_DRAW
-              and queries.department_has_pairs(cursor, season, department_id))
+              and (rules.no_draw(current) or queries.department_has_pairs(cursor, season, department_id)))
     try:
         days = rules.validate_schedule(raw, today=today, season=season, current=current, locked=locked, now=now,
                                        can_time=access.can_manage(ctx))
@@ -490,7 +542,9 @@ def department_people(cursor, ctx, *, season, department_id, today=None, now=Non
         raise SantaError('Учёт отдела видят его руководитель и супер-админ', 'SANTA_SCHEDULE_FORBIDDEN', 403)
     department = _department_or_404(cursor, department_id)
     details = access.can_see_pairs(ctx, department_id)
-    people = queries.department_people(cursor, season, department_id, details=details)
+    schedule = queries.get_schedule(cursor, season, department_id)
+    no_draw = rules.no_draw(schedule)
+    people = queries.department_people(cursor, season, department_id, details=details, no_draw=no_draw)
     # Кому открыто вступление после срока (07.12.2026): видно всем, кто ведёт игру
     # группы; открывать и закрывать — только супер-админу (блок late_join ниже).
     late_ids = queries.late_join_ids(cursor, season, department_id)
@@ -509,13 +563,17 @@ def department_people(cursor, ctx, *, season, department_id, today=None, now=Non
             'with_santa': sum(1 for p in joined if p['has_santa']),
         },
     }
-    if access.can_preset(ctx, department_id):
+    if no_draw:
+        # Игра без жеребьёвки (владелец 09.12.2026: «в таблице должно остаться сотрудник,
+        # вступление, пожелание и отметка, что человек принёс подарок»): пар и заданных пар
+        # нет — экран рисует четыре колонки.
+        payload['no_draw'] = True
+    elif access.can_preset(ctx, department_id):
         payload['presets'] = _preset_view(cursor, season, department_id, now or today or queries.now_almaty(), people)
     if access.can_open_late_join(ctx):
         # Кнопка «Открыть» у не вступивших — когда приём писем уже закрыт: до срока
         # человек вступает сам.
-        phase = rules.phase_of(queries.get_schedule(cursor, season, department_id),
-                               now or today or queries.now_almaty())
+        phase = rules.phase_of(schedule, now or today or queries.now_almaty())
         payload['late_join'] = {'can_open': phase in (rules.PHASE_WAITING, rules.PHASE_DRAW)}
     if access.can_edit_wish(ctx, department_id):
         # Правка пожелания — у руководителя группы, владельца портала и Руслана (08.12.2026):
@@ -554,6 +612,15 @@ def mark_gift(cursor, ctx, *, season, department_id, user_id, brought):
         raise SantaError('Подарки отмечают руководитель группы, владелец портала и Руслан', 'SANTA_GIFT_FORBIDDEN', 403)
     if not queries.in_department_roster(cursor, season, user_id, department_id):
         raise SantaError('Сотрудник не в игре этого отдела', 'SANTA_GIFT_NOT_MEMBER', 404)
+    if rules.no_draw(queries.get_schedule(cursor, season, department_id)):
+        # Без жеребьёвки (09.12.2026) пар нет — отметка у самого участника, если он вступил.
+        if not (queries.get_agreement(cursor, season, user_id) and queries.get_wish(cursor, season, user_id)):
+            raise SantaError('Сотрудник не вступил в игру — отмечать нечего', 'SANTA_GIFT_NOT_JOINED')
+        result = queries.mark_wish_gift(cursor, season, user_id, brought, ctx['user_id'])
+        if result['changed']:
+            queries.log_event(cursor, season, department_id, 'gift_mark' if brought else 'gift_unmark',
+                              actor_id=ctx['user_id'], user_id=user_id)
+        return {'id': int(user_id), 'gift': result['gift']}
     result = queries.mark_gift(cursor, season, department_id, user_id, brought, ctx['user_id'])
     if result is False:
         raise SantaError('Сотрудник ещё не вытянул подопечного — отмечать нечего', 'SANTA_GIFT_NO_PAIR')
@@ -579,13 +646,15 @@ def export_people(cursor, ctx, *, season, department_id):
     department = _department_or_404(cursor, department_id)
     if not access.can_see_gifts(ctx, department):
         raise SantaError('Выгрузка учёта — у руководителя группы и супер-админов', 'SANTA_EXPORT_FORBIDDEN', 403)
-    people = queries.department_people(cursor, season, department_id, details=True)
+    no_draw = rules.no_draw(queries.get_schedule(cursor, season, department_id))
+    people = queries.department_people(cursor, season, department_id, details=True, no_draw=no_draw)
     late_ids = queries.late_join_ids(cursor, season, department_id)
     for person in people:
         person['late_join'] = person['id'] in late_ids
     people.extend(queries.removed_people(cursor, season, department_id))
+    # Игра без жеребьёвки (09.12.2026): в файле те же четыре колонки, что в учёте.
     return {'season': season, 'department': {'id': department['id'], 'name': department['name']},
-            'people': people}
+            'people': people, 'no_draw': no_draw}
 
 
 def edit_wish(cursor, ctx, *, season, department_id, user_id, wish):
@@ -646,7 +715,7 @@ def set_late_join(cursor, ctx, *, season, today, department_id, user_id, opened,
     schedule = queries.get_schedule(cursor, season, department_id)
     if rules.can_join(schedule, now or today):
         raise SantaError('Приём писем ещё идёт — сотрудник может вступить сам', 'SANTA_LATE_NOT_NEEDED')
-    if rules.phase_of(schedule, now or today) == rules.PHASE_DRAW and not _room_for(cursor, season, department_id, user_id):
+    if _pairs_matter(schedule, now or today) and not _room_for(cursor, season, department_id, user_id):
         raise SantaError('Все коллеги уже вытянули имена — вступив, сотрудник остался бы без пары',
                          'SANTA_LATE_NO_PAIR')
     grant = queries.get_late_join(cursor, season, user_id)
@@ -759,6 +828,7 @@ def set_preset(cursor, ctx, *, season, today, department_id, giver_id, receiver_
                          'SANTA_PRESET_NOT_YET')
 
     queries.lock_department(cursor, department_id)
+    _refuse_without_draw(cursor, season, department_id, NO_DRAW_PAIRS_TEXT)
     members = queries.load_members(cursor, season, department_id)
     giver = members.get(giver_id)
     if not giver or not giver['joined']:
@@ -834,6 +904,7 @@ def change_pair(cursor, ctx, *, season, today, department_id, giver_id, receiver
         raise SantaError('Жеребьёвка ещё не началась — задайте пару заранее', 'SANTA_PAIR_NOT_YET')
 
     queries.lock_department(cursor, department_id)
+    _refuse_without_draw(cursor, season, department_id, NO_DRAW_PAIRS_TEXT)
     members = queries.load_members(cursor, season, department_id)
     pairs = queries.load_pairs(cursor, season, department_id)
     settled = settled_pairs(members, pairs)
@@ -917,6 +988,33 @@ def set_department(cursor, ctx, *, season, department_id, enabled):
                           actor_id=ctx['user_id'])
 
 
+def stop_draw(cursor, ctx, *, season, department_id):
+    """Игра отдела без жеребьёвки (владелец 09.12.2026, СЗоВ: «сделай так чтобы сейчас у
+    всех сбросились выборы тайной санты»; на вопрос — «жеребьёвки нет, сотрудник будет
+    видеть весь список участвующих и их пожелания», сброс — «один раз сейчас», без кнопки):
+    вытянутые и заданные заранее пары отдела стираются, отметки «Принёс подарок» переходят
+    на самих дарящих, у сроков ставится отметка — дальше имя в отделе не тянут.
+
+    Вступления, подписи, пожелания (и их правки), убранные из игры, вступление после срока,
+    сроки и сумма — на месте. Владелец портала и Руслан (access.can_stop_draw); отдел в
+    игре и со сроками. Под замком отдела, как жеребьёвка. В журнал — одна строка: сколько
+    пар стёрто. Повторно — ничего не меняет. Возвращает {'pairs', 'presets', 'gifts'} —
+    сколько стёрто и перенесено."""
+    if not access.can_stop_draw(ctx, department_id):
+        raise SantaError('Убрать жеребьёвку отдела могут владелец портала и Руслан', 'SANTA_STOP_DRAW_FORBIDDEN', 403)
+    _department_or_404(cursor, department_id)
+    if not queries.department_enabled(cursor, season, department_id):
+        raise SantaError('Отдел не участвует в игре: включить его может супер-админ', 'SANTA_DEPARTMENT_DISABLED')
+    queries.lock_department(cursor, department_id)
+    result = queries.stop_draw(cursor, season, department_id)
+    if result is None:
+        raise SantaError('У отдела ещё нет сроков игры', 'SANTA_STOP_DRAW_NO_SCHEDULE')
+    summary = {'pairs': len(result['pairs']), 'presets': len(result['presets']), 'gifts': result['gifts']}
+    if result['changed'] or result['pairs'] or result['presets']:
+        queries.log_event(cursor, season, department_id, 'draw_off', actor_id=ctx['user_id'], details=summary)
+    return summary
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Убрать из игры (владелец 08.12.2026: «чтобы я и Руслан могли удалять некоторых
 # сотрудников, чтобы в будущем они не участвовали в жеребьёвке и т. д.»)
@@ -969,7 +1067,7 @@ def set_excluded(cursor, ctx, *, season, today, department_id, user_id, excluded
         return
     if not queries.removed_from_department(cursor, season, user_id, department_id):
         raise SantaError('Сотрудник не убран из игры этого отдела', 'SANTA_EXCLUDE_NOT_REMOVED', 404)
-    draw_going = rules.phase_of(queries.get_schedule(cursor, season, department_id), now or today) == rules.PHASE_DRAW
+    draw_going = _pairs_matter(queries.get_schedule(cursor, season, department_id), now or today)
     if draw_going:
         presets = queries.load_presets(cursor, season, department_id)
         pairs = queries.load_pairs(cursor, season, department_id)

@@ -68,11 +68,19 @@ export const counterVisible = (value, max = WISH_MAX_LENGTH) => wishLength(value
  *   draw        — день жеребьёвки настал: можно тянуть;
  *   blocked     — тянуть не из кого (один в отделе / всех разобрали);
  *   result      — подопечный есть (и отсчёт до дня подарков);
- *   gone        — подопечный больше не играет: тянем другое имя.
+ *   gone        — подопечный больше не играет: тянем другое имя;
+ *   list        — игра отдела без жеребьёвки (владелец 09.12.2026: «жеребьёвки нет,
+ *                 сотрудник будет видеть весь список участвующих и их пожелания»):
+ *                 вступил — список участников и отсчёт до дня подарков.
  */
 export const stageOf = (screen, { introSeen = false } = {}) => {
     if (!screen) return 'loading';
     if (!screen.capabilities?.plays) return 'manage_only';
+    if (screen.mode === 'list') {
+        if (screen.joined) return 'list';
+        if (!screen.can_join) return 'closed';
+        return introSeen || screen.wish ? 'letter' : 'intro';
+    }
     const pair = screen.pair;
     if (pair?.state === 'active') return 'result';
     if (pair?.state === 'gone') return 'gone';
@@ -283,11 +291,21 @@ export const blobErrorText = async (error, fallback = 'Не получилось
 // ─────────────────────────────────────────────────────────────────────────
 
 /* Сколько вытянувших принесли подарок: of — у кого есть подопечный (отметка
-   живёт на паре, без неё отмечать нечего), brought — у кого отмечено. */
-export const giftCounts = (people = []) => people.reduce((acc, person) => {
-    if (!person?.receiver) return acc;
+   живёт на паре, без неё отмечать нечего), brought — у кого отмечено. В игре без
+   жеребьёвки (09.12.2026) пар нет — of — вступившие, отметка у самого участника. */
+export const giftCounts = (people = [], { noDraw = false } = {}) => people.reduce((acc, person) => {
+    if (noDraw ? !person?.joined : !person?.receiver) return acc;
     return { brought: acc.brought + (person.gift ? 1 : 0), of: acc.of + 1 };
 }, { brought: 0, of: 0 });
+
+/* Список участника в игре без жеребьёвки: он сам — первым (видно, что его пожелание
+   в списке), дальше — по ФИО, как прислал сервер; query — поиск по ФИО и пожеланию. */
+export const participantsView = (people = [], query = '') => {
+    const needle = String(query || '').trim().toLocaleLowerCase('ru');
+    const ordered = [...people.filter((person) => person?.me), ...people.filter((person) => !person?.me)];
+    if (!needle) return ordered;
+    return ordered.filter((person) => `${person?.name || ''}\n${person?.wish || ''}`.toLocaleLowerCase('ru').includes(needle));
+};
 
 /* Имя файла выгрузки — как у сервера (report_filename в secret_santa/report.py):
    «Тайный Санта 2026 — СЗоВ — 07.12.2026.xlsx». Знаки, которых не любят
@@ -443,12 +461,22 @@ export const logEntryView = (entry, people = {}) => {
     case 'late_close':
         line = by('закрыл(а) вступление после срока: ', { name: user });
         break;
+    // Без жеребьёвки (09.12.2026) пар нет — отметка у человека, без «кому».
     case 'gift_mark':
-        line = by('отметил(а) «Принёс подарок»: ', ...pair(user, target));
+        line = by('отметил(а) «Принёс подарок»: ', ...(entry?.target_id == null ? [{ name: user }] : pair(user, target)));
         break;
     case 'gift_unmark':
-        line = by('снял(а) отметку «Принёс подарок»: ', ...pair(user, target));
+        line = by('снял(а) отметку «Принёс подарок»: ', ...(entry?.target_id == null ? [{ name: user }] : pair(user, target)));
         break;
+    case 'draw_off': {
+        // Владелец 09.12.2026 (СЗоВ): «сделай так чтобы сейчас у всех сбросились выборы тайной санты».
+        line = by('убрал(а) жеребьёвку: пары сброшены, участники видят список пожеланий');
+        const notes = [`сброшено пар: ${details.pairs ?? 0}`];
+        if (details.presets) notes.push(`заданных заранее: ${details.presets}`);
+        if (details.gifts) notes.push(`отметки «Принёс подарок» остались у участников: ${details.gifts}`);
+        detail = notes.join(' · ');
+        break;
+    }
     case 'schedule': {
         line = by(details.before ? 'изменил(а) сроки игры' : 'назначил(а) сроки игры');
         detail = scheduleText(details.after);
