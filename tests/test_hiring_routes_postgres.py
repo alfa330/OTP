@@ -909,6 +909,31 @@ def test_board_invited_days_through_routes(client):
     assert {c['id'] for c in desk['tasks']['office']} == {sooner, later}
 
 
+def test_pool_return_through_routes(client):
+    """Владелец 09.12.2026: вернувшаяся в пул карточка — с пометкой «почему и от кого» и на доске, и в самой карточке;
+    свежий отклик — без неё."""
+    rec = as_user(REC1)
+    manual = next(s for s in client.get('/api/hiring', headers=rec).get_json()['dictionaries']['sources'] if s['code'] == 'manual')
+
+    def response(phone):
+        return client.post('/api/hiring/cards', json={'phone': phone, 'source_id': manual['id']}, headers=rec).get_json()['card']['id']
+
+    left, fresh = response('8 705 555 41 01'), response('8 705 555 41 02')
+    assert client.post('/api/hiring/cards/%s/take' % left, headers=rec).status_code == 200
+    removed = client.delete('/api/hiring/people/%s' % REC1, headers=as_user(HR_HEAD))
+    assert removed.status_code == 200 and removed.get_json()['returned_to_pool'] == 1
+
+    card = client.get('/api/hiring/cards/%s' % left, headers=as_user(HR_HEAD)).get_json()['card']
+    mark = card['pool_return']
+    assert card['stage'] == 'responses'
+    assert (mark['reason'], mark['by_name'], mark['comment'], mark['recruiter_name']) == ('recruiter_off', 'Глава HR', None, 'Первый Рекрутер')
+    assert datetime.fromisoformat(mark['at']) <= rules.now_almaty() and len(mark['at']) == 19      # время Алматы, до секунд
+    pool = {c['id']: c for c in next(column for column in client.get('/api/hiring/board', headers=as_user(HR_HEAD)).get_json()['columns']
+                                     if column['stage'] == 'responses')['cards']}
+    assert pool[left]['pool_return'] == mark and pool[fresh]['pool_return'] is None
+    assert client.get('/api/hiring/cards/%s' % fresh, headers=as_user(HR_HEAD)).get_json()['card']['pool_return'] is None
+
+
 def test_reschedule_through_routes(client):
     """Владелец 24.11.2026: перенос даты визита или обучения с причиной («форс-мажор, поменялись планы, учёба, другое с
     комментом»). Причины приходят в мете раздела; ручка переносит, лента карточки отдаёт строку переноса; дату визита правкой

@@ -1088,6 +1088,48 @@ def test_reassign_release_and_deactivate(world):
     assert not service.context(REC2)['grant']
 
 
+def test_pool_return_says_why_and_whose(world):
+    """Владелец 09.12.2026: карточки, вернувшиеся в пул при отключении рекрутера, рекрутеры приняли за новые отклики со
+    старой датой. Карточка пула, вернувшаяся от рекрутера, несёт pool_return: почему (отключение рекрутера, руководитель
+    вручную, «без касаний» по сроку) и у кого была — у последнего, а не у первого. Свежий отклик и снова взятая карточка —
+    без пометки. Доска — одним запросом на порцию, карточка — той же функцией."""
+    service, clock = world['service'], world['clock']
+    lead = ctx_of(world, LEAD_GRANT)
+    _outcome, fresh = add_response(world, REC1, '8 705 555 24 01')
+    idle = take_and_touch(world, REC2, '8 705 555 24 02')
+    clock.now = NOW + timedelta(days=31)
+    assert service.auto_return() == 1
+    released = take_and_touch(world, REC1, '8 705 555 24 03')
+    service.reassign(lead, released['id'], REC2, 'перераспределение')
+    service.reassign(lead, released['id'], None, 'кандидат просил позже')
+    retaken = take_and_touch(world, REC1, '8 705 555 24 04')
+    service.reassign(lead, retaken['id'], None, 'в пул')
+    service.take(ctx_of(world, REC2), retaken['id'])
+    clock.now = NOW + timedelta(days=32, hours=3)
+    left = take_and_touch(world, REC1, '8 705 555 24 05')
+    assert service.deactivate_person(lead, REC1) == 1
+
+    with world['db']._get_cursor() as cur:
+        columns, _counts, _by_source = queries.board(cur, {'lead': True}, LEAD_GRANT, {})
+        single = queries.attach_pool_returns(cur, [queries.get_card(cur, left['id'])])[0]
+    marks = {card['id']: card['pool_return'] for card in columns['responses']}
+    assert set(marks) == {fresh['id'], idle['id'], released['id'], left['id']}
+    assert marks[fresh['id']] is None
+    assert marks[idle['id']] == {'reason': 'auto_timeout', 'at': NOW + timedelta(days=31), 'by_name': 'Система',
+                                 'comment': 'Без касаний %s дней' % rules.IDLE_RETURN_DAYS, 'recruiter_name': 'Второй Рекрутер'}
+    assert marks[released['id']] == {'reason': 'release', 'at': NOW + timedelta(days=31), 'by_name': 'Выданный Руководитель',
+                                     'comment': 'кандидат просил позже', 'recruiter_name': 'Второй Рекрутер'}
+    assert marks[left['id']] == {'reason': 'recruiter_off', 'at': NOW + timedelta(days=32, hours=3),
+                                 'by_name': 'Выданный Руководитель', 'comment': None, 'recruiter_name': 'Первый Рекрутер'}
+    assert single['pool_return'] == marks[left['id']]
+    # Взятая снова — в работе, пометки нет и ключа тоже: доска не спрашивает возврат у карточек вне пула.
+    again = next(card for card in columns['in_work'] if card['id'] == retaken['id'])
+    assert 'pool_return' not in again
+    with world['db']._get_cursor() as cur:
+        assert queries.pool_returns(cur, []) == {}
+        assert set(queries.pool_returns(cur, [retaken['id'], fresh['id'], left['id']])) == {left['id']}
+
+
 # ─── Планировщик (ТЗ 7.1, 8.3) ────────────────────────────────────────────────
 
 def test_auto_return_and_next_contact_notifications(world):

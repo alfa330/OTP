@@ -32,6 +32,7 @@ import {
     hhRatingNeedsWords, hhRatingChoices, hhVacancyFeedback, hhReasonGroups,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
     hhFiltersSavedText,
+    poolReturnHint, poolReturnWhy,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -1273,4 +1274,25 @@ test('reschedule: an online interview gets its time without a reason, moving it 
     assert.equal(canReschedule({ stage: 'invited_office', interview_at: '2026-12-05T10:00:00' }, true), false);
     assert.equal(canReschedule({ stage: 'invited_training', interview_at: '2026-12-05T10:00:00' }, true), true);
     assert.equal(SYSTEM_TOUCH_LABELS.interview_result, 'Итог');
+});
+
+test('pool return: why and whose — recruiter off, by hand with a comment, idle term; a fresh card has no mark (owner 09.12.2026)', () => {
+    const off = { reason: 'recruiter_off', at: '2026-12-08T15:34:46', by_name: 'Выданный Руководитель', comment: null,
+                  recruiter_name: 'Первый Рекрутер' };
+    assert.equal(poolReturnWhy(off), 'рекрутер отключён');
+    assert.equal(poolReturnHint(off),
+        'Вернулась в пул 08.12 15:34 · рекрутер отключён · прошлый рекрутер — Первый Рекрутер');
+    const byHand = { reason: 'release', at: '2026-11-20T10:05:00', by_name: 'Глава HR', comment: ' кандидат просил позже ',
+                     recruiter_name: 'Второй Рекрутер' };
+    assert.equal(poolReturnWhy(byHand), 'вернул(а) Глава HR · «кандидат просил позже»');
+    assert.equal(poolReturnWhy({ ...byHand, comment: '', by_name: null }), 'вернули вручную');
+    const idle = { reason: 'auto_timeout', at: '2026-12-01T09:00:00', by_name: 'Система', comment: 'Без касаний 30 дней',
+                   recruiter_name: null };
+    assert.equal(poolReturnWhy(idle), 'без касаний 30 дней');
+    assert.equal(poolReturnWhy({ ...idle, comment: null }), 'без касаний по сроку');
+    // Кто был до возврата, неизвестен — подсказка без него.
+    assert.equal(poolReturnHint(idle), 'Вернулась в пул 01.12 09:00 · без касаний 30 дней');
+    assert.equal(poolReturnWhy(null), '');
+    assert.equal(poolReturnHint(null), '');
+    assert.equal(poolReturnHint(undefined), '');
 });

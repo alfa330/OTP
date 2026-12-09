@@ -241,6 +241,26 @@ export const ASSIGNMENT_LABELS = {
     take: 'Взял в работу', reassign: 'Переназначена', release: 'Возвращена в пул', auto_timeout: 'Вернулась в пул по сроку',
     reactivate: 'Повторная активация', recruiter_off: 'Рекрутер отключён',
 };
+
+/* Карточка, вернувшаяся в пул (владелец 09.12.2026: вернувшиеся при отключении рекрутера карточки приняли за новые отклики
+   со старой датой): сервер отдаёт у карточки пула pool_return — {reason, at, by_name, comment, recruiter_name}, у свежей —
+   null. На доске — пометка «вернулась», в карточке — почему и от кого. */
+
+/** Почему вернулась: «рекрутер отключён», «без касаний 30 дней», «вернул(а) <кто> · «комментарий»». */
+export const poolReturnWhy = (info) => {
+    if (!info) return '';
+    const comment = String(info.comment || '').trim();
+    if (info.reason === 'recruiter_off') return 'рекрутер отключён';
+    if (info.reason === 'auto_timeout') return comment ? comment.charAt(0).toLowerCase() + comment.slice(1) : 'без касаний по сроку';
+    const who = String(info.by_name || '').trim();
+    return [who ? `вернул(а) ${who}` : 'вернули вручную', comment ? `«${comment}»` : ''].filter(Boolean).join(' · ');
+};
+
+/** Подсказка пометки на доске: когда, почему и у кого была. */
+export const poolReturnHint = (info) => (info ? [
+    `Вернулась в пул ${shortTime(info.at)}`, poolReturnWhy(info),
+    info.recruiter_name ? `прошлый рекрутер — ${info.recruiter_name}` : '',
+].filter(Boolean).join(' · ') : '');
 export const INTEGRATION_LABELS = { hh: 'HeadHunter', olx: 'OLX', webhook: 'Вебхук площадок' };
 export const INTEGRATION_STATE_LABELS = { ok: 'Работает', not_configured: 'Не настроена', error: 'Ошибка' };
 

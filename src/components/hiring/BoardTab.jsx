@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, ChevronRight, ChevronsLeft, ChevronsRight, Phone, Plus, RefreshCw, Repeat, Search, X } from 'lucide-react';
+import { CalendarClock, ChevronRight, ChevronsLeft, ChevronsRight, Phone, Plus, RefreshCw, Repeat, Search, Undo2, X } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker from '../ui/DateRangePicker';
 import { IosHint, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
@@ -8,7 +8,7 @@ import {
     ARCHIVE_STAGE, DATED_STAGES, HH_AUTO_RESPONSE_HINTS, PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_TAKEN, POOL_STAGES, STAGE_TONES,
     SUBSTAGE_LABELS, SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince,
     errorOf, groupCards, groupKey, hhAutoResponseLabel, initials, isPastDay, meetingLine, openDaysFrom, openICorePhoneCall,
-    periodBasisFrom, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
+    periodBasisFrom, poolReturnHint, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
 } from './hiringMeta';
 import { FIELD, FiltersRow, FiltersToggle, HOVER_REVEAL, ICON_BTN, Label, Loading, Pill, SourcePill, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY } from './hiringUi';
 
@@ -160,6 +160,8 @@ const CardTile = ({
                     <Pill tone="amber" title={HH_AUTO_RESPONSE_HINTS[card.hh_auto_response]}>{hhAutoResponseLabel(card.hh_auto_response)}</Pill>
                 )}
                 {card.substage && <Pill tone={SUBSTAGE_TONES[card.substage]}>{SUBSTAGE_LABELS[card.substage]}</Pill>}
+                {/* Вернулась в пул от рекрутера (владелец 09.12.2026) — не новый отклик: почему и от кого — в подсказке и в карточке. */}
+                {inPool && card.pool_return && <Pill title={poolReturnHint(card.pool_return)}><Undo2 size={11} /> вернулась</Pill>}
                 {card.repeat_of_card_id && <Pill tone="blue" title="Повторное обращение"><Repeat size={11} /> повторно</Pill>}
                 {card.no_answer_suggest && <Pill tone="amber">3 недозвона</Pill>}
                 {overdue && <Pill tone="red">просрочено</Pill>}

@@ -834,6 +834,38 @@ def last_cycle_restart(cursor, card_id):
     return cursor.fetchone()[0]
 
 
+def pool_returns(cursor, card_ids):
+    """Как карточки вернулись в пул: {card_id: {reason, at, by_name, comment, recruiter_name}} — по последней строке
+    закреплений, если это возврат (rules.POOL_RETURN_REASONS: руководитель, срок «без касаний», отключение рекрутера);
+    recruiter_name — у кого карточка была до возврата. Свежий отклик, которого ещё не брали, и взятая снова карточка сюда
+    не попадают. Одним запросом на всю порцию доски."""
+    ids = sorted({int(card_id) for card_id in card_ids if card_id})
+    if not ids:
+        return {}
+    cursor.execute("""
+        SELECT a.card_id, a.reason, a.assigned_at, a.by_user_name, a.comment, u.name AS recruiter_name
+          FROM (SELECT DISTINCT ON (card_id) id, card_id, reason, assigned_at, by_user_name, comment
+                  FROM hiring_assignments WHERE card_id = ANY(%s) ORDER BY card_id, id DESC) a
+          LEFT JOIN LATERAL (SELECT recruiter_id FROM hiring_assignments
+                              WHERE card_id = a.card_id AND id < a.id AND recruiter_id IS NOT NULL
+                              ORDER BY id DESC LIMIT 1) p ON TRUE
+          LEFT JOIN users u ON u.id = p.recruiter_id
+         WHERE a.reason = ANY(%s)
+    """, (ids, list(rules.POOL_RETURN_REASONS)))
+    return {int(card_id): {'reason': reason, 'at': at, 'by_name': by_name, 'comment': comment, 'recruiter_name': recruiter}
+            for card_id, reason, at, by_name, comment, recruiter in cursor.fetchall()}
+
+
+def attach_pool_returns(cursor, cards):
+    """Карточкам пула (открытым, в «Контактах» и «Откликах») — pool_return: вернулась ли она туда и как (pool_returns),
+    None — свежая. Остальные карточки не трогает."""
+    pooled = [card for card in cards if card and card.get('stage') in rules.POOL_STAGES and not card.get('is_closed')]
+    returns = pool_returns(cursor, [card['id'] for card in pooled])
+    for card in pooled:
+        card['pool_return'] = returns.get(int(card['id']))
+    return cards
+
+
 def release_assignments(cursor, card_id, now):
     cursor.execute("UPDATE hiring_assignments SET released_at = %s WHERE card_id = %s AND released_at IS NULL", (now, int(card_id)))
 
@@ -2293,6 +2325,8 @@ def board(cursor, caps, user_id, filters, per_column=60, expand_sources=(), expa
                         responses_open is None, _ids((responses_open or ((), False))[0]),
                         bool(responses_open and responses_open[1])] + day_opened_params)
     rows = _all(cursor)
+    # Карточка пула, вернувшаяся от рекрутера, помечена — почему и от кого (владелец 09.12.2026): одним запросом на порцию.
+    attach_pool_returns(cursor, rows)
     columns = {stage: [] for stage in rules.STAGE_CODES}
     for row in rows:
         row.pop('rn', None)

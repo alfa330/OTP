@@ -15,7 +15,7 @@ import {
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
     HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
-    joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, reasonKindFor, rescheduleBody,
+    joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, poolReturnWhy, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeRenameReady,
     traineeStepReady, trainingDay, TRAINEE_STAGES,
@@ -1516,7 +1516,17 @@ const CardSheet = ({
 
                                     <Section title="Закрепление и воронка">
                                         <InfoRow label="Рекрутер">{card.recruiter_name || <span className="text-slate-400">в общем пуле</span>}</InfoRow>
-                                        {card.taken_at && <InfoRow label="В работе с">{longTime(card.taken_at)}</InfoRow>}
+                                        {/* Вернулась в пул от рекрутера (владелец 09.12.2026) — не новый отклик: когда, почему и у кого была. */}
+                                        {card.pool_return && POOL_STAGES.includes(card.stage) && (
+                                            <>
+                                                <InfoRow label="Вернулась в пул">
+                                                    {[longTime(card.pool_return.at), poolReturnWhy(card.pool_return)].filter(Boolean).join(' · ')}
+                                                </InfoRow>
+                                                {card.pool_return.recruiter_name && <InfoRow label="Прошлый рекрутер">{card.pool_return.recruiter_name}</InfoRow>}
+                                            </>
+                                        )}
+                                        {/* В пуле «В работе с» — от прошлого круга и спорит с «в общем пуле»: у вернувшейся карточки не показываем. */}
+                                        {card.taken_at && !POOL_STAGES.includes(card.stage) && <InfoRow label="В работе с">{longTime(card.taken_at)}</InfoRow>}
                                         {card.next_contact_at && !card.is_closed && <InfoRow label="Следующий контакт">{longTime(card.next_contact_at)}</InfoRow>}
                                         {/* Время встречи, которой ждут, уже стоит в шаге над разделами — здесь не повторяется. */}
                                         {card.office_visit_at && !(flow?.step === 'waiting' && card.stage === 'invited_office') && (
