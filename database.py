@@ -564,6 +564,8 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
     # «Без телефона» (Oktell State 7) — вошёл в Oktell, но веб-телефон не подключил:
     # ещё до смены или не вышел после неё. Звонков не принимает, поэтому в факт смены
     # не идёт (задача #380).
+    # «Не в сети» — промежуток без статуса Syntony в сутках верификатора ОП
+    # (syntony_chats/verifier_hours.py, с 08.12.2026): человека в системе нет.
     _HOURLY_NOT_ON_SHIFT_STATUS_KEYS = {
         'нет статуса', 'отключен', 'отключена', 'отключено',
         'logout', 'выход', 'выход из системы', 'отключение',
@@ -571,6 +573,7 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         'inactive', 'неактивен',
         'офлайн',
         'без телефона',
+        'не в сети',
     }
     # Сколько минут часа оператор должен пробыть на смене, чтобы час ему зачёлся.
     _HOURLY_FACT_MIN_MINUTES = 30

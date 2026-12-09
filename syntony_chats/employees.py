@@ -363,14 +363,16 @@ def _rank(interval):
             interval.started_at, interval.id or '')
 
 
-def flatten(intervals, begin, end):
+def flatten(intervals, begin, end, key_of=None):
     """Интервалы одного человека → [(начало, конец, ключ iCORE)] без наложений внутри [begin, end).
 
     Где интервалы разных парков сети перекрываются, берётся более «рабочий» статус
     (statuses.STATUS_RANK — онлайн в одном парке значит, что человек на линии), при равном —
     начавшийся раньше: то же правило, что у текущего статуса на табло. Открытый интервал тянется
-    до end. Соседние куски с одним ключом сливаются.
+    до end. Соседние куски с одним ключом сливаются. key_of — ключ iCORE для интервала: у чатников
+    status_key, у верификаторов свой (verifier_hours.status_key).
     """
+    key_of = key_of or status_key
     clipped = []
     points = {begin, end}
     for interval in intervals:
@@ -388,7 +390,7 @@ def flatten(intervals, begin, end):
         active = [interval for start, stop, interval in clipped if start <= left and stop >= right]
         if not active:
             continue
-        key = status_key(min(active, key=_rank))
+        key = key_of(min(active, key=_rank))
         if pieces and pieces[-1][1] == left and pieces[-1][2] == key:
             pieces[-1] = (pieces[-1][0], right, key)
         else:
@@ -396,8 +398,12 @@ def flatten(intervals, begin, end):
     return [piece for piece in pieces if piece[1] - piece[0] >= MIN_PIECE]
 
 
-def day_segments(intervals, match, day, roster):
-    """{id чатника: [(начало, конец, ключ)]} суток day стенным временем Алматы."""
+def day_segments(intervals, match, day, roster, pieces_of=None):
+    """{id чатника: [(начало, конец, ключ)]} суток day стенным временем Алматы.
+
+    pieces_of(интервалы человека, сутки) → его отрезки суток; по умолчанию — flatten с ключами
+    чатников (у верификаторов свои ключи и «не в сети» на промежутках, verifier_hours.day_pieces).
+    """
     start, end = szov.local_day_bounds(day)
     by_person = {}
     for interval in intervals:
@@ -410,7 +416,10 @@ def day_segments(intervals, match, day, roster):
         by_person.setdefault(operator_id, []).append(interval)
     out = {}
     for operator_id, items in by_person.items():
-        pieces = [(_wall(left), _wall(right), key) for left, right, key in flatten(items, start, end)]
+        if pieces_of is None:
+            pieces = [(_wall(left), _wall(right), key) for left, right, key in flatten(items, start, end)]
+        else:
+            pieces = pieces_of(items, day)
         if pieces:
             out[operator_id] = pieces
     return out

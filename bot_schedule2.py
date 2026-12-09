@@ -49,6 +49,9 @@ from syntony_chats import billing as syntony_chats_billing
 # Показатели чатников СЗоВ в «Учёте часов» по Syntony (SZOV-11, 25.11.2026): чаты, время
 # ответа и статусы с 18.11 вместо Chat2Desk. Без побочных действий на импорте.
 from syntony_chats import employees as syntony_chats_employees
+# Часы верификаторов ОП по статусам Syntony в «Учёте часов» и «Графиках работы» (09.12.2026, с
+# 08.12) вместо кнопки смены «Архивных чатов». Без побочных действий на импорте.
+from syntony_chats import verifier_hours as syntony_verifier_hours
 # Проверка качества чатов СЗоВ по Syntony (SZOV-9, 26.11.2026): снимки закрытых эпизодов с
 # 20.11 для «Случайного чата» журнала и «ИИ-оценки». Без побочных действий на импорте.
 from syntony_chats import qa as syntony_chats_qa
@@ -29942,6 +29945,15 @@ def sync_oktell_operator_statuses(day=None, date_from=None, date_to=None, trigge
             range_from, range_to, all_op_ids
         )
         operator_lookup = _status_import_build_operator_lookup(restrict_to_ids=operator_model_op_ids)
+        # Сутки верификаторов, которые пишет Syntony (с 08.12.2026, syntony_chats/verifier_hours.py),
+        # выгрузка не трогает: заменила бы их своими событиями, а прогон Syntony — обратно.
+        syntony_owned = _syntony_verifier_owned_days(target_days)
+
+        def _oktell_operator_day(operator_id, day_iso):
+            if not is_operator_model_day(operator_id, day_iso):
+                return False
+            return int(operator_id) not in syntony_owned.get(day_iso, ())
+
         rows, pages = _oktell_fetch_status_rows(range_from, range_to)
 
         def _oktell_row_iter():
@@ -29961,7 +29973,7 @@ def sync_oktell_operator_statuses(day=None, date_from=None, date_to=None, trigge
             _oktell_row_iter(),
             operator_lookup,
             invalid_rows_preview_limit=STATUS_IMPORT_INVALID_ROWS_PREVIEW_LIMIT,
-            operator_day_filter=is_operator_model_day,
+            operator_day_filter=_oktell_operator_day,
         )
         events_for_save = parsed.get('events') or []
         save_summary = {
@@ -36358,6 +36370,61 @@ async def run_syntony_chat_billing_refresh_async():
         return await loop.run_in_executor(executor_pool, syntony_chat_billing_refresh_job)
     except Exception:
         logging.exception("Биллинг чата по Syntony: прогон упал")
+
+
+# ── Часы верификаторов ОП по статусам Syntony (09.12.2026) ─────────────────────────────────────
+# Владелец 09.12.2026: «сделать чтобы у верификаторов подтягивались часы из синтони по их статусам
+# в учете часов и графике работы» — с 08.12, в часы только «Онлайн». Правила —
+# syntony_chats/verifier_hours.py; здесь — кто верификатор (состав табло ОП «Чат») и сопоставление
+# ФИО Syntony среди верификаторов (_op_chat_syntony_matcher). День перехода —
+# OP_VERIFIER_HOURS_SYNTONY_FROM (ГГГГ-ММ-ДД).
+
+def _syntony_verifier_hours_args():
+    from op_wallboard.routes import load_chat_verifier_days
+    return {'roster_by_day': load_chat_verifier_days, 'name_matcher': _op_chat_syntony_matcher,
+            'first_day': syntony_verifier_hours.first_day()}
+
+
+def _syntony_verifier_owned_days(days):
+    """{'ГГГГ-ММ-ДД': id верификаторов, чьи сутки пишет Syntony} — их выгрузка Oktell не трогает.
+    Не вышло — пустой словарь: выгрузка пишет всех, как раньше, а прогон Syntony потом перепишет
+    свои сутки обратно."""
+    if not syntony_chats_szov.data_enabled():
+        return {}
+    try:
+        owned = syntony_verifier_hours.owned_days(db, days, **_syntony_verifier_hours_args())
+    except Exception:
+        logging.exception("Часы верификаторов по Syntony: не понять, чьи сутки пишет Syntony")
+        return {}
+    return {day.isoformat(): people for day, people in owned.items()}
+
+
+def syntony_verifier_hours_job(now=None):
+    """Статусы Syntony верификаторов ОП → отрезки статусов закрытых суток («Учёт часов», «Графики
+    работы»), syntony_chats/verifier_hours.py. Раз в 10 минут, только база: интервалы в неё кладёт
+    сторож статусов."""
+    if not syntony_chats_szov.data_enabled():
+        return None
+    try:
+        results = syntony_verifier_hours.refresh(
+            db, now=(now or datetime.now(timezone.utc)), **_syntony_verifier_hours_args())
+    except Exception:
+        logging.exception("Часы верификаторов по Syntony: прогон упал")
+        return None
+    if results:
+        logging.info("Часы верификаторов по Syntony: %s", ', '.join(
+            '%s: %s/%s%s' % (item['day'], item.get('replaced', 0), item.get('restored', 0),
+                             ' (ошибка)' if item.get('error') else '')
+            for item in results))
+    return results
+
+
+async def run_syntony_verifier_hours_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(executor_pool, syntony_verifier_hours_job)
+    except Exception:
+        logging.exception("Часы верификаторов по Syntony: прогон упал")
 
 
 def syntony_qa_freeze_job(now=None):
@@ -63224,6 +63291,19 @@ if __name__ == '__main__':
         max_instances=1,
         coalesce=True,
         next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=4)
+    )
+
+    # Часы верификаторов ОП по статусам Syntony (с 08.12.2026): закрытые сутки — в отрезки
+    # статусов раз в 10 минут, со сдвигом на 5 минут от биллинга чата; первый прогон — через
+    # 5 минут после старта, когда сторож уже дочитал статусы.
+    scheduler.add_job(
+        run_syntony_verifier_hours_async,
+        CronTrigger(minute='5-59/10', timezone=ZoneInfo('Asia/Almaty')),
+        id='syntony_verifier_hours',
+        misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=5)
     )
 
     # Проверка качества чатов СЗоВ по Syntony (SZOV-9): закрытые эпизоды — в снимки журнала и
