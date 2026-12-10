@@ -1,9 +1,9 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import jsQR from 'jsqr';
 import {
     AlertCircle, Camera, CameraOff, CheckCircle2, Flashlight, FlashlightOff,
-    Keyboard, Loader2, MessagesSquare, QrCode, Send, ShieldCheck, UserRound,
+    Keyboard, Loader2, MapPin, MessagesSquare, QrCode, Send, Settings, ShieldCheck, Smartphone, UserRound,
 } from 'lucide-react';
 import { APPLE_FONT, IosModal, iosBtnPrimary, iosBtnSecondary, iosCard, iosInput } from '../ui/ios';
 import useIsMobileShell from '../common/useIsMobileShell';
@@ -11,6 +11,15 @@ import {
     CHAT_ACCESS_CODE_DIGITS, cleanAccessCode, formatCountdown, isChatAccessQr,
 } from '../wazzup/workspaceStatus';
 import './qr-access.css';
+
+/* «Зоны» — где действует доступ по QR (10.12.2026). Отдельный кусок сборки: открывает их один
+   суперадмин из сотни сканирующих. */
+const QrZonesView = lazy(() => import('./QrZonesView'));
+
+/* Где действует доступ — строкой на экране подтверждения: «в зоне «Офис на Абая»». */
+const zonesLine = (names) => (names.length === 1
+    ? `Действует только в зоне «${names[0]}» — вне её доступ закроется.`
+    : `Действует только в зонах ${names.map((name) => `«${name}»`).join(', ')} — вне их доступ закроется.`);
 
 /**
  * Раздел «QR доступ» — сканер, открывающий сотруднику закрытые разделы.
@@ -199,9 +208,17 @@ const OPENS_FOR_TRAINEE = 'Откроются «Вики» с тренажёра
 
 /* audience='trainees' — сканер тренера: он открывает доступ только стажёрам
    (08.12.2026), и подпись под заголовком говорит о них, а не о всех сотрудниках. */
-const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '', audience = '' }) => {
+const QrAccessView = ({
+    user, apiBaseUrl, withAccessTokenHeader, scopeHint = '', audience = '', canManageZones = false, showToast = null,
+}) => {
     const forTrainees = audience === 'trainees';
     const isNarrow = useIsMobileShell();
+    /* «Зоны» открыты — на месте сканера, шапка раздела остаётся (как «Настройки» в «Кадрах»:
+       шестерёнка в углу, владелец 19.11.2026). При входе в раздел всегда сначала сканер, «Зоны» —
+       только переключением (владелец 10.12.2026: «сначала открывается сам сканер, дальше уже
+       переключением — настройки для суперадминов»), поэтому в адрес их состояние не пишется. */
+    const [zonesShown, setZonesShown] = useState(false);
+    const zonesGuard = useRef(null);
 
     const videoRef = useRef(null);
     /* Кадр целиком: от его размеров считается место кода на экране. */
@@ -581,7 +598,8 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
        неожиданность. На телефоне сканер и есть весь раздел, спрашивает сам
        браузер, и лишнее нажатие «Запустить» здесь ничего не охраняет. */
     useEffect(() => {
-        if (autoStartedRef.current) return undefined;
+        // В «Зонах» сканера на экране нет — камера ждёт возврата к нему.
+        if (autoStartedRef.current || zonesShown) return undefined;
         autoStartedRef.current = true;
         let cancelled = false;
         (async () => {
@@ -589,7 +607,30 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
             if (!cancelled && allowed) startScanner();
         })();
         return () => { cancelled = true; };
-    }, [isNarrow, startScanner]);
+    }, [isNarrow, startScanner, zonesShown]);
+
+    /* Шестерёнка «Зоны»: туда — камера гаснет (сканер с экрана уходит), обратно — включается по
+       тем же правилам, что при входе в раздел. Несохранённую правку зоны молча не теряем. */
+    const toggleZones = useCallback(() => {
+        const go = () => {
+            const next = !zonesShown;
+            if (next) {
+                stopScanner();
+                setCandidate(null);
+                setFailure('');
+                setGranted(null);
+                setChecking(false);
+                setManualOpen(false);
+            } else {
+                autoStartedRef.current = false;
+                caughtRef.current = false;
+                setLock(null);
+            }
+            setZonesShown(next);
+        };
+        if (zonesShown && zonesGuard.current) zonesGuard.current(go);
+        else go();
+    }, [zonesShown, stopScanner]);
 
     /* Экран «Доступ открыт» гаснет сам: следующего сотрудника подтверждают
        сразу за первым, и лишнее нажатие в очереди из десяти человек — десять
@@ -625,7 +666,8 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
         const observer = new ResizeObserver(read);
         observer.observe(host);
         return () => observer.disconnect();
-    }, []);
+        // zonesShown: вернулись из «Зон» — кадр новый, следить надо за ним.
+    }, [zonesShown]);
 
     const submitManual = useCallback((event) => {
         event?.preventDefault?.();
@@ -667,7 +709,73 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
     const chatCandidate = candidate?.scope === 'wazzup_chats';
     const needsCode = chatCandidate && !candidate.already_granted;
 
-    return (
+    /* Шестерёнка «Зоны» — в углу шапки, как «Настройки» в «Кадрах» (владелец 19.11.2026): круглая,
+       нажата — мягко-голубая; сами зоны — на месте сканера, шапка раздела остаётся. Видна только
+       суперадмину (canManageZones). */
+    const zonesButton = canManageZones ? (
+        <button type="button" onClick={toggleZones} title="Зоны доступа" aria-label="Зоны доступа"
+                aria-pressed={zonesShown} data-qr-zones-button
+                className={`grid h-9 w-9 shrink-0 place-items-center rounded-full transition active:scale-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60 ${
+                    zonesShown ? 'bg-blue-50 text-blue-600 ring-1 ring-blue-200' : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-800'}`}>
+            <Settings size={17} />
+        </button>
+    ) : null;
+
+    const header = (
+        <div className="mb-4 flex items-start gap-3" data-qr-access-header>
+            <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-blue-600/10 text-blue-600">
+                <QrCode size={20} strokeWidth={1.9} />
+            </div>
+            {/* basis-0: на телефоне ряды с gap переносятся, когда не влезают (mobile-shell.css), и
+                подпись во всю длину строки уводила шестерёнку на отдельную строку. */}
+            <div className="min-w-0 grow basis-0">
+                <h2 className="text-[19px] font-semibold leading-tight text-slate-900">QR доступ</h2>
+                {/* На телефоне подпись — одна строка. Полный список того,
+                    что откроется, стоит на экране подтверждения, прямо над
+                    кнопкой: там он и нужен, а здесь три абзаца отодвигали
+                    видоискатель на треть экрана вниз. */}
+                <p className="mt-1 text-[13px] leading-relaxed text-slate-500">
+                    {zonesShown ? 'Зоны — где действует доступ, открытый по QR.' : (
+                        <>
+                            {forTrainees ? 'Наведите камеру на код стажёра.' : 'Наведите камеру на код сотрудника.'}
+                            {!isNarrow && (forTrainees
+                                ? ' Подтверждение открывает ему «Вики» с тренажёрами, «Тренажёр», «Списки Байги»'
+                                    + ' и «Термокороба». Только в текущей сессии этого человека.'
+                                : ' Подтверждение открывает ему «Обращения», «Вики» и «Посылки»,'
+                                    + ' а в оценках — полный номер и записи разговоров. Только в текущей'
+                                    + ' сессии этого человека.')}
+                            {scopeHint ? ` ${scopeHint}` : ''}
+                        </>
+                    )}
+                </p>
+            </div>
+            {zonesButton}
+        </div>
+    );
+
+    /* Полотно с шапкой во всю ширину: у администратора на компьютере и в «Зонах» везде. Шапка в нём
+       стоит на одном месте и у сканера, и у «Зон» — переключение её не двигает. Сканер под ней —
+       прежней колонкой по центру экрана. */
+    const wideShell = canManageZones && (zonesShown || !isNarrow);
+
+    if (zonesShown) {
+        return (
+            <div className="mx-auto w-full max-w-[1800px] px-4 pb-6 md:px-0" style={{ fontFamily: APPLE_FONT }}
+                 data-qr-zones-shell>
+                {header}
+                <Suspense fallback={(
+                    <div className="flex min-h-[240px] items-center justify-center gap-2 text-[13.5px] text-slate-500">
+                        <Loader2 size={16} className="animate-spin" /> Загружаем зоны…
+                    </div>
+                )}>
+                    <QrZonesView apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
+                                 userId={user?.id} toast={showToast} guardRef={zonesGuard} />
+                </Suspense>
+            </div>
+        );
+    }
+
+    const stage = (
         /* Внешняя обёртка только двигает колонку в центр ЭКРАНА мимо сайдбара
            и бокового бара — вся вёрстка внутри (см. .qr-access-stage). */
         <div className="qr-access-stage">
@@ -678,28 +786,7 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
             className={`mx-auto w-full max-w-2xl ${isNarrow ? 'flex min-h-0 flex-1 flex-col px-4 pb-4' : ''}`}
             style={{ fontFamily: APPLE_FONT }}
         >
-            <div className="mb-4 flex items-start gap-3">
-                <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl bg-blue-600/10 text-blue-600">
-                    <QrCode size={20} strokeWidth={1.9} />
-                </div>
-                <div className="min-w-0">
-                    <h2 className="text-[19px] font-semibold leading-tight text-slate-900">QR доступ</h2>
-                    {/* На телефоне подпись — одна строка. Полный список того,
-                        что откроется, стоит на экране подтверждения, прямо над
-                        кнопкой: там он и нужен, а здесь три абзаца отодвигали
-                        видоискатель на треть экрана вниз. */}
-                    <p className="mt-1 text-[13px] leading-relaxed text-slate-500">
-                        {forTrainees ? 'Наведите камеру на код стажёра.' : 'Наведите камеру на код сотрудника.'}
-                        {!isNarrow && (forTrainees
-                            ? ' Подтверждение открывает ему «Вики» с тренажёрами, «Тренажёр», «Списки Байги»'
-                                + ' и «Термокороба». Только в текущей сессии этого человека.'
-                            : ' Подтверждение открывает ему «Обращения», «Вики» и «Посылки»,'
-                                + ' а в оценках — полный номер и записи разговоров. Только в текущей'
-                                + ' сессии этого человека.')}
-                        {scopeHint ? ` ${scopeHint}` : ''}
-                    </p>
-                </div>
-            </div>
+            {!wideShell && header}
 
             {/* Видоискатель */}
             <div
@@ -1001,6 +1088,22 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
                                     и после повторного входа его снова придётся подтвердить.
                                 </p>
                             </div>
+                            {/* Где доступ будет действовать (зоны, 10.12.2026) — до нажатия, а не после. */}
+                            {!chatCandidate && candidate.geo_zones?.length > 0 && (
+                                <div className="flex items-start gap-3 px-3.5 py-3" data-qr-candidate-zones>
+                                    <MapPin size={17} className="mt-0.5 shrink-0 text-blue-600" />
+                                    <p className="text-[13px] leading-relaxed text-slate-600">{zonesLine(candidate.geo_zones)}</p>
+                                </div>
+                            )}
+                            {/* С какого устройства просят доступ: сверить с телефоном в руках. */}
+                            {candidate.device_label && (
+                                <div className="flex items-start gap-3 px-3.5 py-3" data-qr-candidate-device>
+                                    <Smartphone size={17} className="mt-0.5 shrink-0 text-slate-400" />
+                                    <p className="text-[13px] leading-relaxed text-slate-600">
+                                        Устройство: <span className="font-medium text-slate-800">{candidate.device_label}</span>
+                                    </p>
+                                </div>
+                            )}
                         </div>
 
                         {needsCode && (
@@ -1061,6 +1164,14 @@ const QrAccessView = ({ user, apiBaseUrl, withAccessTokenHeader, scopeHint = '',
                 </div>
             </IosModal>
         </div>
+        </div>
+    );
+
+    if (!wideShell) return stage;
+    return (
+        <div className="mx-auto w-full max-w-[1800px] px-4 md:px-0" style={{ fontFamily: APPLE_FONT }}>
+            {header}
+            {stage}
         </div>
     );
 };

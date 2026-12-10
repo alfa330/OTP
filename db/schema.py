@@ -6480,6 +6480,7 @@ class SchemaMixin:
             self._init_leave_requests_schema_tx(cursor)
             self._init_water_schema_tx(cursor)
             self._init_thermoboxes_schema_tx(cursor)
+            self._init_qr_geo_schema_tx(cursor)
             self._init_honor_board_schema_tx(cursor)
             self._init_oktell_live_schema_tx(cursor)
             self._init_test_numbers_schema_tx(cursor)
@@ -9408,6 +9409,30 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT thermoboxes_schema")
+
+    def _init_qr_geo_schema_tx(self, cursor):
+        """Зоны доступа по месту («QR доступ» → «Зоны», 10.12.2026) — своим SAVEPOINT'ом.
+
+        DDL живёт в пакете qr_geo/schema.py; импорт локальный, иначе цикл. Внешние ключи — на
+        users и user_sessions, обе созданы выше. Не развернулась — замок QR работает как до
+        зон (qr_geo/gate.py), остальное приложение стартует штатно.
+        """
+        import logging
+
+        cursor.execute("SAVEPOINT qr_geo_schema")
+        try:
+            from qr_geo.schema import init_qr_geo_schema
+            init_qr_geo_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT qr_geo_schema")
+            logging.exception(
+                "Схема зон доступа не применилась — замок QR работает без проверки места, "
+                "остальное приложение работает штатно"
+            )
+        else:
+            cursor.execute("RELEASE SAVEPOINT qr_geo_schema")
 
     def _init_oktell_live_schema_tx(self, cursor):
         """Общая очередь запросов к Oktell (oktell_live/shared.py) — своим SAVEPOINT'ом.
