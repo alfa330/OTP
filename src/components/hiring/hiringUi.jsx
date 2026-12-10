@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { ChevronLeft, ChevronRight, CircleAlert, Loader2, SlidersHorizontal } from 'lucide-react';
 import { IosHint, IosModal, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
-import { monthLabel, shiftMonth, sourceTone, traineeName } from './hiringMeta';
+import { holdLeft, monthLabel, shiftMonth, sourceTone, traineeName } from './hiringMeta';
 
 /*
  * Общие детали интерфейса раздела «Воронка найма» — одни на все вкладки.
@@ -183,17 +183,44 @@ export const FiltersRow = ({ open, count = 0, onReset, children }) => (open ? (
 ) : null);
 
 /* Подтверждение в стиле раздела — вместо системного window.confirm, который рисует ОС. */
-export const ConfirmDialog = ({ open, onClose, title, text, confirmLabel = 'Подтвердить', danger = false, busy = false, onConfirm }) => (
-    <IosModal open={open} onClose={onClose} title={title} maxWidth="max-w-md"
-              footer={(
-                  <div className="flex justify-end gap-2">
-                      <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
-                      <button type="button" className={danger ? DANGER_BTN : iosBtnPrimary} onClick={onConfirm} disabled={busy}>{confirmLabel}</button>
-                  </div>
-              )}>
-        <div className="text-[13.5px] leading-relaxed text-slate-700">{text}</div>
-    </IosModal>
-);
+/* Ожидание перед подтверждением (holdSeconds): кнопка оживает через столько секунд после открытия окна, на ней — отсчёт
+   (владелец 10.12.2026 об удалении учётки стажёра: «обязательно с подтверждением с ожиданием 5 сек»). Каждое открытие —
+   новый отсчёт. */
+const useHold = (open, seconds) => {
+    const [openedAt, setOpenedAt] = useState(null);
+    const [now, setNow] = useState(() => Date.now());
+    useEffect(() => {
+        if (!open || !seconds) { setOpenedAt(null); return undefined; }
+        const started = Date.now();
+        setOpenedAt(started);
+        setNow(started);
+        const timer = setInterval(() => {
+            const moment = Date.now();
+            setNow(moment);
+            if (holdLeft(started, seconds, moment) <= 0) clearInterval(timer);
+        }, 250);
+        return () => clearInterval(timer);
+    }, [open, seconds]);
+    return open && seconds ? (openedAt === null ? Number(seconds) : holdLeft(openedAt, seconds, now)) : 0;
+};
+
+export const ConfirmDialog = ({ open, onClose, title, text, confirmLabel = 'Подтвердить', danger = false, busy = false, onConfirm, holdSeconds = 0 }) => {
+    const left = useHold(open, holdSeconds);
+    return (
+        <IosModal open={open} onClose={onClose} title={title} maxWidth="max-w-md"
+                  footer={(
+                      <div className="flex justify-end gap-2">
+                          <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
+                          <button type="button" className={`${danger ? DANGER_BTN : iosBtnPrimary} ${holdSeconds ? 'min-w-[124px]' : ''}`}
+                                  onClick={onConfirm} disabled={busy || left > 0} aria-live={holdSeconds ? 'polite' : undefined}>
+                              {left > 0 ? <>{confirmLabel} · <span className="tabular-nums">{left}</span></> : confirmLabel}
+                          </button>
+                      </div>
+                  )}>
+            <div className="text-[13.5px] leading-relaxed text-slate-700">{text}</div>
+        </IosModal>
+    );
+};
 
 /* Окно с одним обязательным текстом (причина) — вместо window.prompt. onSubmit(text) может быть
    асинхронным: окно закрывается после успешного ответа. */

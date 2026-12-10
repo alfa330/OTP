@@ -58,7 +58,9 @@ Blueprint собирается фабрикой и получает зависи
     POST   /groups/<id>/transfer             перевести стажёра из журнала: забрать в эту группу или отдать в другую,
                                              со всеми отметками журнала (тренер группы и руководитель)
     GET    /groups/<id>/journal/search?q=    поиск стажёра из журнала по другим группам (ФИО, телефон, № кандидата)
+    PUT    /groups/<id>/attestation          аттестация стажёра «Сдал / Не сдал» или снять (тренер группы и руководитель)
     PUT    /cards/<id>/name                  ФИО стажёра: тренер его группы, закреплённый рекрутер, руководитель
+    POST   /cards/<id>/account/delete        удалить (деактивировать) стажёрскую учётку: тренер группы и руководитель
     GET    /whatsapp, POST /whatsapp/command номер WhatsApp найма: состояние, QR, «Подключить / Возобновить / Отвязать»
     PUT    /whatsapp/settings                кто отвечает с телефона (его первый ответ берёт карточку в работу)
     GET    /cards/<id>/whatsapp              переписка карточки с номером найма
@@ -625,6 +627,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         card = service.account_to_operator(ctx, card_id)
         return jsonify({'card': public_card(card, ctx), 'account': service.account_brief(ctx, card)})
 
+    # Удалить учётку стажёра (владелец 10.12.2026): деактивировать — вход закрыт; тренер группы и руководитель.
+    @hiring_route('/cards/<int:card_id>/account/delete', methods=('POST',))
+    def hiring_account_delete(card_id, ctx):
+        card = service.delete_trainee_account(ctx, card_id)
+        return jsonify({'card': public_card(card, ctx), 'account': service.account_brief(ctx, card)})
+
     @hiring_route('/cards/<int:card_id>/reschedule', methods=('POST',))
     def hiring_reschedule(card_id, ctx):
         # Перенос даты визита или обучения с причиной (владелец 24.11.2026) — HiringService.reschedule.
@@ -1079,6 +1087,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/groups/<int:group_id>/attendance', methods=('PUT',))
     def hiring_group_attendance(group_id, ctx):
         return jsonify({'journal': _json(service.mark_attendance(ctx, group_id, _body()))})
+
+    # Аттестация стажёра (владелец 10.12.2026): {card_id, result: 'passed' | 'failed' | null}. Ответ — журнал целиком.
+    @hiring_route('/groups/<int:group_id>/attestation', methods=('PUT',))
+    def hiring_group_attestation(group_id, ctx):
+        return jsonify({'journal': _json(service.set_attestation(ctx, group_id, _body()))})
 
     # Перевод стажёра между группами из журнала (владелец 07.12.2026): {card_id, to_group_id} — забрать в эту группу или
     # отдать в другую; отметки едут вместе с ним. Ответ — журнал этой группы.

@@ -9,7 +9,8 @@ import IosTimePicker from '../ui/TimePicker';
 import { copyText } from '../call_qa/evalLink';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
-    ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
+    ACCOUNT_DELETE_HOLD, ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
+    attestationLabel, attestationOf,
     HELD_SUBSTAGES, MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso, birthDateOptional,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
@@ -1325,6 +1326,23 @@ const CardSheet = ({
             toast(errorOf(requestError, 'Учётка не переведена'), 'error');
         }
     };
+    // «Удалить учётку» стажёра (владелец 10.12.2026) — тренер группы и руководитель; подтверждение ждёт пять секунд.
+    const [deletingAccount, setDeletingAccount] = useState(false);
+    const [deleteBusy, setDeleteBusy] = useState(false);
+    useEffect(() => { setDeletingAccount(false); }, [cardId]);
+    const deleteAccount = async () => {
+        setDeleteBusy(true);
+        try {
+            await api.post(`/cards/${card.id}/account/delete`);
+            setDeletingAccount(false);
+            toast('Учётка стажёра удалена', 'success');
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Учётка не удалена'), 'error');
+        } finally {
+            setDeleteBusy(false);
+        }
+    };
     // «Не пришел» — с подтверждением: карточка уходит в «Не отвечает звонок/чат» до активности кандидата.
     const [noShowBusy, setNoShowBusy] = useState(false);
     const confirmNoShow = async () => {
@@ -1546,6 +1564,13 @@ const CardSheet = ({
                                         {card.group_name && <InfoRow label="Группа">{card.group_name}{card.group_start_date ? ` · с ${fullDate(card.group_start_date)}` : ''}</InfoRow>}
                                         {/* Отметки тренера в журнале группы: в скольких днях обучения стажёр был. */}
                                         {attendanceSummary(data.attendance) && <InfoRow label="Был на обучении">{attendanceSummary(data.attendance)}</InfoRow>}
+                                        {/* Аттестация — отметка тренера в журнале группы (владелец 10.12.2026). */}
+                                        {attestationOf(card) && (
+                                            <InfoRow label="Аттестация">
+                                                <span className={attestationOf(card) === 'passed' ? 'text-emerald-700' : 'text-rose-700'}>{attestationLabel(attestationOf(card))}</span>
+                                                {card.attestation_at ? <span className="text-slate-500"> · {longTime(card.attestation_at)}</span> : null}
+                                            </InfoRow>
+                                        )}
                                         {/* Стажёрская учётка: создаётся переводом на обучение; пароль выдают заново отсюда же. */}
                                         {data.account && (
                                             <InfoRow label="Учётка">
@@ -1554,6 +1579,7 @@ const CardSheet = ({
                                                     <IosMenu label="Действия с учёткой" trigger={{ className: ACCOUNT_MENU_BTN, icon: <MoreHorizontal size={15} /> }} items={[
                                                         data.account.can_password && { key: 'password', label: 'Новый пароль', onSelect: () => setResetting(true) },
                                                         data.account.can_operator && { key: 'operator', label: 'Перевести в операторы', onSelect: toOperator },
+                                                        data.account.can_delete && { key: 'delete', label: 'Удалить учётку', danger: true, onSelect: () => setDeletingAccount(true) },
                                                     ]} />
                                                 </span>
                                             </InfoRow>
@@ -1658,6 +1684,10 @@ const CardSheet = ({
             {card && <RescheduleDialog open={rescheduling} onClose={() => setRescheduling(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             <ConfirmDialog open={resetting} onClose={() => setResetting(false)} title="Новый пароль" confirmLabel="Выдать" busy={resetBusy}
                            onConfirm={newPassword} text="Прежний пароль перестанет действовать — стажёру придётся войти заново." />
+            <ConfirmDialog open={deletingAccount} onClose={() => setDeletingAccount(false)} danger busy={deleteBusy} holdSeconds={ACCOUNT_DELETE_HOLD}
+                           title="Удалить учётку стажёра?" confirmLabel="Удалить" onConfirm={deleteAccount}
+                           text={`${card?.full_name || 'Стажёр'} больше не сможет войти в портал: учётка закроется и пропадёт из «Стажёров» в «Учёте `
+                               + 'сотрудников». Карточка кандидата и отметки журнала останутся.'} />
             <CredentialsDialog issued={issued} onClose={() => setIssued(null)} toast={toast} />
             {card && <EditDialog open={editing} onClose={() => setEditing(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && trainerRenames && (

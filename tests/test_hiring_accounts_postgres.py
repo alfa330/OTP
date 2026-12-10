@@ -124,9 +124,11 @@ def test_account_is_created_and_attached_on_the_move_to_training(portal):
                        'phone': None, 'birth_date': date(2001, 3, 12), 'department_id': 367, 'hire_date': date(2026, 10, 20)}
     assert moved['employee_name'] == 'Ахметова Асель Сериковна'
     assert account_notes(portal, card['id']) == ['Создана учётка стажёра: %s' % issued['login']]
-    # Учёткой распоряжаются закреплённый рекрутер, руководитель и тренер группы; чужой рекрутер её не видит.
+    # Учёткой распоряжаются закреплённый рекрутер, руководитель и тренер группы; чужой рекрутер её не видит. Удалить её
+    # (10.12.2026) — тренер группы и руководитель, рекрутер — нет.
     brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True, 'can_operator': False}
-    assert service.account_brief(me, moved) == service.account_brief(lead, moved) == service.account_brief(trainer, moved) == brief
+    assert service.account_brief(lead, moved) == service.account_brief(trainer, moved) == dict(brief, can_delete=True)
+    assert service.account_brief(me, moved) == dict(brief, can_delete=False)
     assert service.account_brief(other, moved) is None
     with pytest.raises(HiringError) as caught:
         service.account_password(other, card['id'])
@@ -354,6 +356,63 @@ def test_trainer_rename_follows_to_the_trainee_account(portal):
     with portal['db']._get_cursor() as cur:
         assert queries.get_card(cur, card['id'])['full_name'] == 'Оспанова Улжан'
     assert user(portal, account_id)['name'] == 'Оспанова Улжан'
+
+
+def test_trainer_deletes_trainee_account(portal):
+    """Владелец 10.12.2026: «у тренера должна быть возможность в любой момент удалить аккаунт стажера деактивировав его
+    (обязательно с подтверждением с ожиданием 5 сек)». Удаление — деактивация: вход закрыт, открытые входы гаснут, строка
+    в ленте; карточка, группа и отметки журнала остаются. Удаляют тренер группы и руководитель — рекрутер, тренер чужой
+    группы и чужой рекрутер нет; удалённую второй раз — отказ; учётку сотрудника — отказ. Журнал показывает состояние
+    учётки строки; выход на линию открывает удалённую учётку снова — уже операторской."""
+    service, clock = portal['service'], portal['clock']
+    me, lead, trainer, other = ctx_of(portal, REC1), ctx_of(portal, LEAD_GRANT), ctx_of(portal, TRAINER), ctx_of(portal, REC2)
+    with portal['db']._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES (21, 'Новый Тренер', 'trainer', 'working', 1)")
+        alien = queries.create_group(cur, 'Чужая', date(2026, 10, 22), 21, 367, portal['vacancy_id'], LEAD_GRANT,
+                                     datetime(2026, 10, 15, 12, 0), capacity=5)
+    stranger = ctx_of(portal, 21)
+    assert alien
+    card = ready_for_training(portal, REC1, '8 705 890 00 01')
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Сапарова Дана'))
+    account_id = card['employee_user_id']
+    rows = {row['card_id']: row for row in service.group_journal(trainer, portal['group_id'])['rows']}
+    assert rows[card['id']]['account'] == 'trainee'
+    for ctx, code in ((me, 'HIRING_FORBIDDEN'), (stranger, 'HIRING_FORBIDDEN'), (other, 'HIRING_NOT_FOUND')):
+        with pytest.raises(HiringError) as caught:
+            service.delete_trainee_account(ctx, card['id'])
+        assert caught.value.code == code
+    assert user(portal, account_id)['status'] == 'working'
+
+    clock.now = datetime(2026, 10, 20, 12, 0)
+    service.mark_attendance(trainer, portal['group_id'], {'card_id': card['id'], 'day': '2026-10-20', 'present': True})
+    deleted = service.delete_trainee_account(trainer, card['id'])
+    assert (deleted['stage'], deleted['group_id'], deleted['employee_user_id']) == ('on_training', portal['group_id'], account_id)
+    assert user(portal, account_id)['status'] == 'fired' and portal['portal'].revoked == [account_id]
+    login = user(portal, account_id)['login']
+    assert account_notes(portal, card['id'])[-1] == 'Учётка стажёра удалена: %s — вход закрыт' % login
+    with portal['db']._get_cursor() as cur:
+        touch = [t for t in queries.card_touches(cur, card['id']) if t['result'] == rules.TOUCH_ACCOUNT][-1]
+    assert touch['author_id'] == TRAINER
+    row = {row['card_id']: row for row in service.group_journal(trainer, portal['group_id'])['rows']}[card['id']]
+    assert (row['account'], row['marks']) == ('closed', {'2026-10-20': True})
+    assert service.account_brief(lead, deleted) == {'login': login, 'state': 'closed', 'can_password': False,
+                                                    'can_operator': False, 'can_delete': False}
+    with pytest.raises(HiringError) as caught:
+        service.delete_trainee_account(lead, card['id'])
+    assert (caught.value.code, caught.value.status) == ('HIRING_ACCOUNT_CLOSED', 409)
+
+    # Вышел на линию — удалённая учётка становится операторской и открывается; её трогать отсюда больше нельзя.
+    service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-25'})
+    assert (user(portal, account_id)['role'], user(portal, account_id)['status']) == ('operator', 'working')
+    with pytest.raises(HiringError) as caught:
+        service.delete_trainee_account(lead, card['id'])
+    assert caught.value.code == 'HIRING_ACCOUNT_NOT_TRAINEE'
+    # У карточки без учётки удалять нечего.
+    bare = ready_for_training(portal, REC1, '8 705 890 00 02')
+    with pytest.raises(HiringError) as caught:
+        service.delete_trainee_account(lead, bare['id'])
+    assert caught.value.code == 'HIRING_NO_ACCOUNT'
+    clock.now = datetime(2026, 10, 15, 12, 0)
 
 
 def test_without_accounts_the_funnel_works_as_before(world):

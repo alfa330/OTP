@@ -2564,6 +2564,10 @@ class HiringService:
             'search_elsewhere': True,
             # ФИО стажёра меняет и тренер группы — «Изменить ФИО» в строке (07.12.2026).
             'rename': True,
+            # Отметка аттестации «Сдал / Не сдал» (10.12.2026): страница без этой отметки плашку «Аттестация» не рисует.
+            'attestation': True,
+            # «Удалить учётку» стажёра в строке (10.12.2026) — тренер группы и руководитель.
+            'account_delete': True,
             'days': [{'day': day, 'start': day == group['start_date'],
                       'present': sum(1 for _c, at, present in marks if at == day and present),
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
@@ -2576,9 +2580,21 @@ class HiringService:
                       'moved_to': card['group_name'] if card['group_id'] != group['id'] else None,
                       'marks': by_card.get(card['id'], {}),
                       'vacancy_id': card.get('vacancy_id'),
+                      # Аттестацию отмечают в группе, где стажёр сейчас, и только вышедшему на обучение.
+                      'attestation': card.get('attestation'),
+                      'attestable': card['stage'] in rules.ATTESTATION_STAGES and card['group_id'] == group['id'],
+                      # Состояние прикреплённой учётки (accounts.state): trainee — стажёрская, её можно удалить; closed —
+                      # вход закрыт; operator / other — учётка сотрудника. Нет учётки — None.
+                      'account': HiringService._journal_account(card),
                       **HiringService._journal_phones(card, ctx)}
                      for card in queries.group_trainees(cursor, group['id'], rules.SEAT_STAGES)],
         }
+
+    @staticmethod
+    def _journal_account(card):
+        if not card.get('employee_user_id'):
+            return None
+        return accounts.state({'role': card.get('account_role') or '', 'status': card.get('account_status') or 'working'})
 
     @staticmethod
     def _journal_phones(card, ctx):
@@ -2661,6 +2677,33 @@ class HiringService:
                 raise HiringError('HIRING_DAY_BEFORE_START', 'Это день до старта группы: отметки в нём есть только у переведённых '
                                                              'из другой группы', 409)
             self._mark(cursor, ctx, group, card, day, present, now)
+            return self._journal(cursor, group, now.date(), ctx)
+
+    def set_attestation(self, ctx, group_id, payload):
+        """Отметка аттестации стажёра в журнале группы (владелец 10.12.2026: «отметить сдал не сдал (с возможностью в
+        дальнейшем поменять)»): result — rules.ATTESTATION_PASSED / ATTESTATION_FAILED, None — снять. Ставят тренер группы
+        и руководитель рекрутинга, стажёру этой группы, который вышел на обучение (rules.ATTESTATION_STAGES); поменять или
+        снять можно в любой момент, в том числе после выхода на линию или отсева. Смена — строка ленты карточки; та же
+        отметка ничего не пишет. Карточку отметка никуда не переводит. Возвращает журнал."""
+        payload = payload or {}
+        result = payload.get('result')
+        if result not in (rules.ATTESTATION_PASSED, rules.ATTESTATION_FAILED, None):
+            raise HiringError('HIRING_BAD_ATTESTATION', 'Отметка аттестации — «сдал», «не сдал» или пусто')
+        now = self._now()
+        with self._cursor() as cursor:
+            group = self._journal_group(cursor, ctx, group_id)
+            card = queries.get_card(cursor, _int(payload.get('card_id')) or 0, lock=True)
+            if not card or card.get('group_id') != group['id']:
+                raise HiringError('HIRING_NOT_FOUND', 'Стажёра нет в этой группе', 404)
+            if card['stage'] not in rules.ATTESTATION_STAGES:
+                raise HiringError('HIRING_ATTESTATION_EARLY', 'Аттестацию отмечают стажёру, который вышел на обучение', 409)
+            before = card.get('attestation')
+            if before != result:
+                queries.update_card(cursor, card['id'], attestation=result, attestation_at=now if result else None,
+                                    attestation_by=ctx['user_id'] if result else None, updated_at=now)
+                queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_ATTESTATION,
+                                  rules.attestation_text(before, result), ctx['user_id'], ctx['name'], now,
+                                  meta={'from': before, 'to': result, 'group_id': group['id']})
             return self._journal(cursor, group, now.date(), ctx)
 
     def rename_trainee(self, ctx, card_id, payload):
@@ -2978,7 +3021,40 @@ class HiringService:
             return None
         trainee = state == 'trainee' and not card.get('is_closed')
         return {'login': account['login'], 'state': state, 'can_password': trainee,
-                'can_operator': trainee and card['stage'] in (rules.ON_LINE, rules.HIRED)}
+                'can_operator': trainee and card['stage'] in (rules.ON_LINE, rules.HIRED),
+                'can_delete': state == 'trainee' and self._deletes_account(ctx, card)}
+
+    def _deletes_account(self, ctx, card):
+        """Удалить учётку стажёра могут тренер группы карточки и руководитель рекрутинга (владелец 10.12.2026: «у тренера
+        должна быть возможность…»)."""
+        kinds = rules.actor_kinds(self._caps(ctx), card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
+        return bool(kinds & {'lead', 'trainer'})
+
+    def delete_trainee_account(self, ctx, card_id):
+        """Удалить учётку стажёра (владелец 10.12.2026: «у тренера должна быть возможность в любой момент удалить аккаунт
+        стажера деактивировав его (обязательно с подтверждением с ожиданием 5 сек)»; подтверждение с ожиданием — на
+        экране). Учётка деактивируется: вход закрыт, открытые входы гаснут, в «Учёте сотрудников» её больше нет среди
+        действующих. Запись учётки с её историей остаётся, карточка кандидата, группа и отметки журнала не меняются;
+        повторное приглашение на обучение или выход на линию откроют вход снова, как после отказа. Удаляют тренер группы
+        карточки и руководитель — на любом этапе, только стажёрскую учётку: операторскую ведут в «Учёте сотрудников».
+        Возвращает карточку."""
+        now = self._now()
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id)
+        if not self._deletes_account(ctx, card):
+            raise _forbidden('Учётку стажёра удаляют тренер его группы и руководитель рекрутинга')
+        if self._accounts is None or not card.get('employee_user_id'):
+            raise HiringError('HIRING_NO_ACCOUNT', 'У карточки нет стажёрской учётки', 409)
+        account = self._accounts.get(card['employee_user_id'])
+        state = accounts.state(account)
+        if state == 'closed':
+            raise HiringError('HIRING_ACCOUNT_CLOSED', 'Учётка уже удалена — вход закрыт', 409)
+        if state != 'trainee':
+            raise HiringError('HIRING_ACCOUNT_NOT_TRAINEE', 'Учётка уже не стажёрская — её ведут в «Учёте сотрудников»', 409)
+        if self._accounts.close(account['id'], ctx['user_id']):
+            self._account_note(card['id'], ctx, 'Учётка стажёра удалена: %s — вход закрыт' % account['login'], now)
+        with self._cursor() as cursor:
+            return queries.get_card(cursor, card['id'])
 
     def _account_card(self, ctx, card_id):
         with self._cursor() as cursor:

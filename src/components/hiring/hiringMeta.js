@@ -1089,6 +1089,8 @@ export const SYSTEM_TOUCH_LABELS = {
     thinking: 'Решение', thinking_undone: 'Решение',
     // Перевод в другую группу из журнала (07.12.2026); ФИО стажёра поменяли отдельно — и тренер (07.12.2026).
     group_moved: 'Группа', renamed: 'ФИО',
+    // Отметка аттестации в журнале группы (10.12.2026).
+    attestation: 'Аттестация',
 };
 
 /*
@@ -1383,7 +1385,7 @@ export const attendanceLine = (marks) => {
 };
 
 /** Подпись под ФИО в журнале — только у тех, кто уже не учится здесь: перенесён в другую группу, вышел на линию или
- *  выбыл. */
+ *  выбыл; у того, кто учится, — если его учётку удалили (10.12.2026): без неё стажёр в портал не войдёт. */
 export const journalRowNote = (row) => {
     if (!row) return '';
     // Перенос в другую группу (владелец 05.12.2026): строка остаётся в журнале прежней группы ради её отметок.
@@ -1391,7 +1393,60 @@ export const journalRowNote = (row) => {
     if (row.stage === 'refused') return 'отказ';
     if (row.stage === 'dropped') return 'отсев';
     if (row.stage === 'on_line' || row.stage === 'hired') return 'на линии';
+    if (row.account === 'closed') return 'учётка удалена';
     return '';
+};
+
+/*
+ * Аттестация стажёра в журнале группы (владелец 10.12.2026: «Надо добавить возможность отметить сдал не сдал (с
+ * возможностью в дальнейшем поменять)»). Сервер, который её ведёт, говорит об этом отметкой journal.attestation; строка
+ * несёт attestation ('passed' / 'failed' / null) и attestable — отметку можно ставить (стажёр этой группы вышел на
+ * обучение). Нажатие на выбранную отметку её снимает — как у «Был / Не был».
+ */
+export const ATTESTATION_LABELS = { passed: 'Сдал', failed: 'Не сдал' };
+export const journalAttestationReady = (journal) => Boolean(journal?.attestation);
+export const attestationOf = (row) => (row?.attestation === 'passed' || row?.attestation === 'failed' ? row.attestation : null);
+export const attestationLabel = (value) => ATTESTATION_LABELS[value] || 'Не отмечено';
+
+/** Итог аттестации группы: «сдали 5 · не сдали 1 · не отмечено 2» — без нулевых частей; считаются только те, кому отметку
+ *  ставят (attestable) или она уже стоит. Отмечать некого — ''. */
+export const attestationCounts = (rows) => {
+    const counts = { passed: 0, failed: 0, unmarked: 0 };
+    (rows || []).forEach((row) => {
+        const value = attestationOf(row);
+        if (value) counts[value] += 1;
+        else if (row?.attestable) counts.unmarked += 1;
+    });
+    return counts;
+};
+export const attestationLine = (rows) => {
+    const counts = attestationCounts(rows);
+    return [counts.passed && `сдали ${counts.passed}`, counts.failed && `не сдали ${counts.failed}`,
+        counts.unmarked && `не отмечено ${counts.unmarked}`].filter(Boolean).join(' · ');
+};
+
+/** Журнал после отметки аттестации, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
+export const withAttestation = (journal, cardId, value) => (journal ? {
+    ...journal,
+    rows: (journal.rows || []).map((row) => (Number(row.card_id) === Number(cardId)
+        ? { ...row, attestation: value === 'passed' || value === 'failed' ? value : null } : row)),
+} : journal);
+
+/*
+ * «Удалить учётку» стажёра (владелец 10.12.2026: «у тренера должна быть возможность в любой момент удалить аккаунт стажера
+ * деактивировав его (обязательно с подтверждением с ожиданием 5 сек)»). В журнале — у строки со стажёрской учёткой
+ * (account === 'trainee'), если сервер это умеет (journal.account_delete); в карточке — по account.can_delete. Кнопка
+ * подтверждения оживает через ACCOUNT_DELETE_HOLD секунд.
+ */
+export const ACCOUNT_DELETE_HOLD = 5;
+export const canDeleteAccountRow = (row, journal) => Boolean(journal?.account_delete) && row?.account === 'trainee' && !row?.moved_to;
+
+/** Сколько целых секунд ещё ждать кнопку подтверждения: окно открыли в openedAt (мс), ждать seconds. */
+export const holdLeft = (openedAt, seconds, now) => {
+    const total = Number(seconds) || 0;
+    if (total <= 0 || openedAt === null || openedAt === undefined || !Number.isFinite(Number(openedAt))
+        || !Number.isFinite(Number(now))) return 0;
+    return Math.min(total, Math.max(0, Math.ceil(total - (Number(now) - Number(openedAt)) / 1000)));
 };
 
 /*

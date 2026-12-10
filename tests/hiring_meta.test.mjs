@@ -33,6 +33,8 @@ import {
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
     hhFiltersSavedText,
     poolReturnHint, poolReturnWhy,
+    ATTESTATION_LABELS, ACCOUNT_DELETE_HOLD, attestationCounts, attestationLabel, attestationLine, attestationOf, canDeleteAccountRow,
+    holdLeft, journalAttestationReady, withAttestation,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -1295,4 +1297,62 @@ test('pool return: why and whose — recruiter off, by hand with a comment, idle
     assert.equal(poolReturnWhy(null), '');
     assert.equal(poolReturnHint(null), '');
     assert.equal(poolReturnHint(undefined), '');
+});
+
+test('attestation in the group journal: passed / failed / cleared, counts and the line (owner 10.12.2026)', () => {
+    assert.deepEqual(ATTESTATION_LABELS, { passed: 'Сдал', failed: 'Не сдал' });
+    assert.equal(journalAttestationReady({ attestation: true }), true);
+    assert.equal(journalAttestationReady({}), false);
+    assert.equal(journalAttestationReady(null), false);
+    assert.equal(attestationOf({ attestation: 'passed' }), 'passed');
+    assert.equal(attestationOf({ attestation: 'failed' }), 'failed');
+    assert.equal(attestationOf({ attestation: 'yes' }), null);
+    assert.equal(attestationOf(null), null);
+    assert.deepEqual(['passed', 'failed', null, 'x'].map(attestationLabel), ['Сдал', 'Не сдал', 'Не отмечено', 'Не отмечено']);
+    const rows = [
+        { card_id: 1, attestation: 'passed', attestable: true },
+        { card_id: 2, attestation: 'failed', attestable: true },
+        { card_id: 3, attestation: null, attestable: true },
+        // Не вышел на обучение — отмечать нечего, в «не отмечено» не считается.
+        { card_id: 4, attestation: null, attestable: false },
+        // Отметка стоит, хотя стажёр уже в другой группе — считается.
+        { card_id: 5, attestation: 'passed', attestable: false },
+    ];
+    assert.deepEqual(attestationCounts(rows), { passed: 2, failed: 1, unmarked: 1 });
+    assert.equal(attestationLine(rows), 'сдали 2 · не сдали 1 · не отмечено 1');
+    assert.equal(attestationLine([{ attestable: true }]), 'не отмечено 1');
+    assert.equal(attestationLine([{ attestable: false }]), '');
+    assert.equal(attestationLine(null), '');
+    const journal = { attestation: true, rows };
+    const next = withAttestation(journal, '3', 'failed');
+    assert.equal(next.rows[2].attestation, 'failed');
+    assert.equal(next.rows[0], rows[0]);
+    assert.equal(withAttestation(journal, 1, null).rows[0].attestation, null);
+    assert.equal(withAttestation(journal, 1, 'bogus').rows[0].attestation, null);
+    assert.equal(withAttestation(null, 1, 'passed'), null);
+});
+
+test('delete trainee account: only an active trainee account, only on a server that can; the hold counts down 5 seconds (owner 10.12.2026)', () => {
+    const journal = { account_delete: true };
+    assert.equal(canDeleteAccountRow({ account: 'trainee' }, journal), true);
+    assert.equal(canDeleteAccountRow({ account: 'closed' }, journal), false);
+    assert.equal(canDeleteAccountRow({ account: 'operator' }, journal), false);
+    assert.equal(canDeleteAccountRow({ account: null }, journal), false);
+    assert.equal(canDeleteAccountRow({ account: 'trainee', moved_to: 'ОАК 15:00' }, journal), false);
+    assert.equal(canDeleteAccountRow({ account: 'trainee' }, {}), false);
+    assert.equal(canDeleteAccountRow({ account: 'trainee' }, null), false);
+    // Учётку удалили — у того, кто ещё учится, подпись под ФИО; у выбывших — их подпись.
+    assert.equal(journalRowNote({ stage: 'on_training', account: 'closed' }), 'учётка удалена');
+    assert.equal(journalRowNote({ stage: 'refused', account: 'closed' }), 'отказ');
+    assert.equal(journalRowNote({ stage: 'on_training', account: 'trainee' }), '');
+    assert.equal(ACCOUNT_DELETE_HOLD, 5);
+    const opened = 1_000_000;
+    assert.deepEqual([0, 1, 999, 1000, 1001, 4000, 4001, 5000, 9000].map((ms) => holdLeft(opened, 5, opened + ms)),
+        [5, 5, 5, 4, 4, 1, 1, 0, 0]);
+    // Часы ушли назад — ждать не дольше заданного; без ожидания и без времени открытия — сразу.
+    assert.equal(holdLeft(opened, 5, opened - 3000), 5);
+    assert.equal(holdLeft(opened, 0, opened), 0);
+    assert.equal(holdLeft(null, 5, opened), 0);
+    assert.equal(holdLeft(undefined, 5, opened), 0);
+    assert.equal(holdLeft(opened, 5, NaN), 0);
 });

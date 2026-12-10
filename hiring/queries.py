@@ -533,12 +533,16 @@ def trainees_in_other_groups(cursor, group_id, stages):
 def group_trainees(cursor, group_id, seat_stages):
     """Стажёры журнала группы: кто занимает в ней место (seat_stages), и те, у кого в ней остались отметки, — отпавшие и
     перенесённые в другую группу (владелец 05.12.2026): их строки остаются в журнале. group_id и group_name — нынешняя
-    группа карточки. Телефон и WhatsApp — для поиска в журнале (владелец 07.12.2026). По фамилии."""
+    группа карточки. Телефон и WhatsApp — для поиска в журнале (владелец 07.12.2026). Отметка аттестации и роль со статусом
+    прикреплённой учётки (10.12.2026: «Сдал / Не сдал» и «Удалить учётку» в журнале) — тем же запросом. По фамилии."""
     cursor.execute("""
         SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
-               c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp, c.vacancy_id
+               c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp, c.vacancy_id,
+               c.attestation, c.employee_user_id,
+               lower(COALESCE(eu.role, '')) AS account_role, lower(COALESCE(eu.status, 'working')) AS account_status
           FROM hiring_cards c
           LEFT JOIN hiring_groups g ON g.id = c.group_id
+          LEFT JOIN users eu ON eu.id = c.employee_user_id
          WHERE c.group_id IS NOT NULL
            AND c.id IN (SELECT seat.id FROM hiring_cards seat WHERE seat.group_id = %(group)s AND seat.stage = ANY(%(seats)s)
                         UNION SELECT a.card_id FROM hiring_attendance a WHERE a.group_id = %(group)s)
@@ -656,6 +660,7 @@ _CARD_COLUMNS = """
     c.close_initiator, c.close_reason_id, c.close_reason_text, c.close_stage, c.close_day, c.close_comment,
     c.is_closed, c.closed_at, c.repeat_of_card_id, c.reactivations, c.comment, c.created_by, c.created_at, c.updated_at,
     c.online_at, c.interview_id, c.interview_at, c.interview_result, c.birth_date, c.training_by_journal,
+    c.attestation, c.attestation_at,
     c.employee_user_id, e.name AS employee_name,
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
@@ -730,7 +735,7 @@ def update_card(cursor, card_id, **fields):
                'close_reason_text', 'close_stage', 'close_day', 'close_comment', 'is_closed', 'closed_at',
                'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at',
                'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result', 'birth_date',
-               'training_by_journal')
+               'training_by_journal', 'attestation', 'attestation_at', 'attestation_by')
     return _update('hiring_cards', card_id, fields, allowed=allowed, cursor=cursor)
 
 

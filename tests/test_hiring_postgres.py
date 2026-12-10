@@ -2816,6 +2816,80 @@ def test_transfer_trainee_between_groups_from_the_journal(world):
     clock.now = NOW
 
 
+def test_trainer_marks_attestation_in_the_journal(world):
+    """Владелец 10.12.2026 (к отчёту по источникам): «Надо добавить возможность отметить сдал не сдал (с возможностью в
+    дальнейшем поменять)». Отметку в журнале группы ставят её тренер и руководитель — стажёру этой группы, который вышел на
+    обучение; приглашённому, но не пришедшему — нет. Поменять и снять можно в любой момент, и после выхода на линию, и после
+    отсева. Каждая смена — строка ленты «Аттестация: …», та же отметка ничего не пишет. Карточку отметка не переводит."""
+    service, clock = world['service'], world['clock']
+    _add_trainer(world)
+    trainer, lead, rec, stranger = (ctx_of(world, TRAINER), ctx_of(world, LEAD_GRANT), ctx_of(world, REC1),
+                                    ctx_of(world, NEW_TRAINER))
+    group = world['group_id']                                           # «Группа 1», старт 20.10, тренер TRAINER
+    a = _invite(world, REC1, '8 705 880 30 01', group)
+    b = _invite(world, REC1, '8 705 880 30 02', group)
+    clock.now = datetime(2026, 10, 20, 12, 0)
+    service.mark_attendance(trainer, group, {'card_id': a['id'], 'day': '2026-10-20', 'present': True})
+    journal = service.group_journal(trainer, group)
+    rows = {row['card_id']: row for row in journal['rows']}
+    assert journal['attestation'] is True and journal['account_delete'] is True
+    assert (rows[a['id']]['attestation'], rows[a['id']]['attestable']) == (None, True)
+    # Кто не пришёл на обучение — аттестации у него не было.
+    assert rows[b['id']]['attestable'] is False
+    with pytest.raises(HiringError) as caught:
+        service.set_attestation(trainer, group, {'card_id': b['id'], 'result': 'passed'})
+    assert (caught.value.code, caught.value.status) == ('HIRING_ATTESTATION_EARLY', 409)
+
+    # «Сдал», потом «Не сдал», потом снять: строки ленты с прежним значением, автор — тот, кто отметил.
+    journal = service.set_attestation(trainer, group, {'card_id': a['id'], 'result': 'passed'})
+    assert {row['card_id']: row['attestation'] for row in journal['rows']}[a['id']] == 'passed'
+    with world['db']._get_cursor() as cur:
+        card = queries.get_card(cur, a['id'])
+        touch = queries.card_touches(cur, a['id'])[-1]
+        cur.execute("SELECT attestation_by FROM hiring_cards WHERE id = %s", (a['id'],))
+        by = cur.fetchone()[0]
+    assert (card['attestation'], card['attestation_at'], by, card['stage']) == ('passed', clock.now, TRAINER, 'on_training')
+    assert (touch['kind'], touch['result'], touch['author_id'], touch['body']) == ('system', 'attestation', TRAINER, 'Аттестация: сдал')
+    assert (touch['meta']['from'], touch['meta']['to'], touch['meta']['group_id']) == (None, 'passed', group)
+    # Та же отметка ещё раз — ни строки, ни новой даты.
+    clock.now = datetime(2026, 10, 20, 13, 0)
+    service.set_attestation(trainer, group, {'card_id': a['id'], 'result': 'passed'})
+    with world['db']._get_cursor() as cur:
+        assert queries.card_touches(cur, a['id'])[-1]['id'] == touch['id']
+        assert queries.get_card(cur, a['id'])['attestation_at'] == datetime(2026, 10, 20, 12, 0)
+    service.set_attestation(lead, group, {'card_id': a['id'], 'result': 'failed'})
+    journal = service.set_attestation(trainer, group, {'card_id': a['id'], 'result': None})
+    assert {row['card_id']: row['attestation'] for row in journal['rows']}[a['id']] is None
+    with world['db']._get_cursor() as cur:
+        bodies = [t['body'] for t in queries.card_touches(cur, a['id']) if t['result'] == 'attestation']
+        cur.execute("SELECT attestation, attestation_at, attestation_by FROM hiring_cards WHERE id = %s", (a['id'],))
+        assert cur.fetchone() == (None, None, None)
+    assert bodies == ['Аттестация: сдал', 'Аттестация: не сдал (было: сдал)', 'Отметка аттестации снята (было: не сдал)']
+
+    # Рекрутер журнала не ведёт, тренер чужой группы — тоже; чужая группа и неверное значение — отказ.
+    for ctx in (rec, stranger):
+        with pytest.raises(HiringError) as caught:
+            service.set_attestation(ctx, group, {'card_id': a['id'], 'result': 'passed'})
+        assert caught.value.code == 'HIRING_FORBIDDEN'
+    with world['db']._get_cursor() as cur:
+        other = queries.create_group(cur, 'Вечер', date(2026, 10, 22), TRAINER, 367, world['vacancy_id'], SUPER, NOW, capacity=5)
+    with pytest.raises(HiringError) as caught:
+        service.set_attestation(trainer, other, {'card_id': a['id'], 'result': 'passed'})
+    assert (caught.value.code, caught.value.status) == ('HIRING_NOT_FOUND', 404)
+    with pytest.raises(HiringError) as caught:
+        service.set_attestation(trainer, group, {'card_id': a['id'], 'result': 'yes'})
+    assert caught.value.code == 'HIRING_BAD_ATTESTATION'
+
+    # После отсева отметку по-прежнему можно поменять: «не сдал» и отсев — частый случай.
+    with world['db']._get_cursor() as cur:
+        reason = queries.reason_by_name(cur, 'drop_we', 'Не сдал аттестацию')
+    service.move(trainer, a['id'], 'dropped', {'initiator': 'we', 'reason_id': reason['id'], 'day': 3})
+    journal = service.set_attestation(trainer, group, {'card_id': a['id'], 'result': 'failed'})
+    row = {row['card_id']: row for row in journal['rows']}[a['id']]
+    assert (row['attestation'], row['attestable'], row['markable']) == ('failed', True, False)
+    clock.now = NOW
+
+
 def test_trainer_renames_trainee_of_own_group(world):
     """Владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера (поскольку до обновления все стажеры
     записались как кандидат просто)»; IC-341: «Предоставить тренеру доступ к редактированию информации (Фамилия Имя)».

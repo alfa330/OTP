@@ -1033,6 +1033,13 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hiring_nl_events_candidate ON hiring_nl_events (candidate_id, id) WHERE candidate_id IS NOT NULL",
     # Тема hh, ставшая резюме нелинейной вакансии: резюме и письмо отклика хранятся у неё, как у карточки.
     "ALTER TABLE hiring_hh_topics ADD COLUMN IF NOT EXISTS nl_candidate_id INTEGER",
+
+    # Аттестация стажёра (владелец 10.12.2026: «отметить сдал не сдал (с возможностью в дальнейшем поменять)»): отметка
+    # тренера в журнале группы — rules.ATTESTATION_RESULTS, NULL — не отмечено; когда и кем поставлена нынешняя. По ней
+    # отчёт «По источникам» считает «Завершили обучение» и «Прошли обучение и аттестацию».
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation VARCHAR(8)",
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation_at TIMESTAMP",
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation_by INTEGER",
 ]
 
 

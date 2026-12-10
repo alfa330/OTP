@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Search, Settings2, X } from 'lucide-react';
+import { Check, GraduationCap, Search, Settings2, X } from 'lucide-react';
 import IosDatePicker from '../ui/DatePicker';
 import { IosHint, IosMenu, IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import {
-    addDays, attendanceLine, canRenameRow, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalDayCounts, journalDayHead, journalDayLine,
-    journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote, journalSearch, journalSearchElsewhere, markLabel, markOf,
-    withMark,
+    ACCOUNT_DELETE_HOLD, addDays, attendanceLine, attestationCounts, attestationLabel, attestationLine, attestationOf, canDeleteAccountRow,
+    canRenameRow, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalAttestationReady, journalDayCounts, journalDayHead,
+    journalDayLine, journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote, journalSearch, journalSearchElsewhere,
+    markLabel, markOf, withAttestation, withMark,
 } from './hiringMeta';
 import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN, TraineeNameDialog } from './hiringUi';
 import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
@@ -21,6 +22,11 @@ import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
  * другую группу» (владелец 07.12.2026: «удобно переводить стажеров между группами… со всеми отметками»): отметки журнала
  * едут вместе с ним. Поиск находит стажёра и в других группах — с кнопкой «Перевести сюда» (тот же перевод). «Изменить
  * ФИО» в том же меню — тренеру тоже (до 04.12.2026 многих стажёров записали ником или «Кандидатом»).
+ *
+ * Аттестация (владелец 10.12.2026: «отметить сдал не сдал (с возможностью в дальнейшем поменять)») — плашка справа на
+ * полосе дней: выбрали её — у стажёров вместо «Был / Не был» отметка «Сдал / Не сдал», для тех, кто вышел на обучение.
+ * «Удалить учётку» в меню строки (владелец 10.12.2026: «удалить аккаунт стажера деактивировав его (обязательно с
+ * подтверждением с ожиданием 5 сек)») — кнопка подтверждения оживает через пять секунд.
  */
 
 const DAY_CHIP = 'flex h-[50px] min-w-[56px] shrink-0 flex-col items-center justify-center rounded-xl px-2 transition active:scale-[0.97] '
@@ -47,16 +53,23 @@ const DayChip = ({ item, selected, today, onSelect }) => {
 };
 
 /* Отметка дня у стажёра — словами, двумя кнопками одного контрола; нажатие на выбранную её снимает. Ширина кнопок
-   постоянная: значок у выбранной не раздвигает контрол, и строки списка стоят ровно. */
+   постоянная: значок у выбранной не раздвигает контрол, и строки списка стоят ровно. Аттестация — тот же контрол со
+   своими словами «Сдал / Не сдал». */
+const ACTIVE_GOOD = 'bg-white text-emerald-700 shadow-[0_1px_3px_rgba(15,23,42,0.12)]';
+const ACTIVE_BAD = 'bg-white text-rose-700 shadow-[0_1px_3px_rgba(15,23,42,0.12)]';
 const MARKS = [
-    { mark: true, label: 'Был', icon: Check, width: 'w-[66px]', active: 'bg-white text-emerald-700 shadow-[0_1px_3px_rgba(15,23,42,0.12)]' },
-    { mark: false, label: 'Не был', icon: X, width: 'w-[84px]', active: 'bg-white text-rose-700 shadow-[0_1px_3px_rgba(15,23,42,0.12)]' },
+    { mark: true, label: 'Был', icon: Check, width: 'w-[66px]', active: ACTIVE_GOOD },
+    { mark: false, label: 'Не был', icon: X, width: 'w-[84px]', active: ACTIVE_BAD },
+];
+const ATTEST_MARKS = [
+    { mark: 'passed', label: 'Сдал', icon: Check, width: 'w-[66px]', active: ACTIVE_GOOD },
+    { mark: 'failed', label: 'Не сдал', icon: X, width: 'w-[84px]', active: ACTIVE_BAD },
 ];
 // Ширина всего контрола — её же занимает подпись отметки у выбывшего стажёра и в день, который ещё не наступил.
 const MARK_WIDTH = 'w-[159px]';
-const MarkToggle = ({ value, onChange, disabled, name }) => (
-    <div role="group" aria-label={`Отметка: ${name}`} className={`inline-flex ${MARK_WIDTH} shrink-0 gap-[3px] rounded-[10px] bg-slate-200/70 p-[3px]`}>
-        {MARKS.map((option) => {
+const MarkToggle = ({ value, onChange, disabled, name, options = MARKS, what = 'Отметка' }) => (
+    <div role="group" aria-label={`${what}: ${name}`} className={`inline-flex ${MARK_WIDTH} shrink-0 gap-[3px] rounded-[10px] bg-slate-200/70 p-[3px]`}>
+        {options.map((option) => {
             const active = value === option.mark;
             const Icon = option.icon;
             return (
@@ -86,6 +99,21 @@ const HistoryDots = ({ row, days, day, name }) => (
         })}
     </span>
 );
+
+/* Плашка «Аттестация» справа на полосе дней — того же вида, что день: сверху подпись, снизу сколько отмечено из тех, кому
+   отметку ставят. Выбрана — у стажёров отметка «Сдал / Не сдал». */
+const AttestationChip = ({ selected, rows, onSelect }) => {
+    const counts = attestationCounts(rows);
+    const marked = counts.passed + counts.failed;
+    const total = marked + counts.unmarked;
+    return (
+        <button type="button" aria-pressed={selected} onClick={onSelect} title={attestationLine(rows) || 'Отмечать пока некого'}
+                className={`${DAY_CHIP} ${selected ? 'bg-white text-slate-900 shadow-[0_1px_3px_rgba(15,23,42,0.12)]' : 'text-slate-500 hover:bg-white/70'}`}>
+            <span className="inline-flex items-center gap-1 text-[11px] leading-none"><GraduationCap size={12} strokeWidth={2.2} /> Аттестация</span>
+            <span className="mt-1 text-[13.5px] font-semibold leading-none tabular-nums">{total ? `${marked} из ${total}` : '—'}</span>
+        </button>
+    );
+};
 
 const traineeName = (row) => row?.full_name || `Кандидат №${row?.candidate_no || row?.card_id}`;
 
@@ -130,6 +158,10 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const [pulling, setPulling] = useState(null);
     // Стажёр, которому меняют ФИО.
     const [renaming, setRenaming] = useState(null);
+    // Стажёр, чью учётку удаляют (окно подтверждения с ожиданием).
+    const [deleting, setDeleting] = useState(null);
+    // Что отмечают: дни обучения или аттестацию (плашка «Аттестация» на полосе дней).
+    const [attesting, setAttesting] = useState(false);
     const [searchStamp, setSearchStamp] = useState(0);
     const groupId = group?.id || null;
 
@@ -159,6 +191,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setElsewhere(null);
         setPulling(null);
         setRenaming(null);
+        setDeleting(null);
+        setAttesting(false);
     }, [open, groupId]);
     // Карточку стажёра могли изменить в её окне (отказ, отсев) — журнал перечитывается вместе с разделом.
     useEffect(() => { if (open && groupId) load(); }, [open, groupId, load, version]);
@@ -210,6 +244,35 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
             setBusy(null);
         }
     };
+    const attest = async (row, value) => {
+        if (busy) return;
+        setBusy(row.card_id);
+        setJournal((prev) => withAttestation(prev, row.card_id, value));
+        try {
+            const { data } = await api.put(`/groups/${groupId}/attestation`, { card_id: row.card_id, result: value });
+            accept(data, groupId);
+        } catch (requestError) {
+            fail(requestError, 'Отметка аттестации не сохранилась');
+        } finally {
+            setBusy(null);
+        }
+    };
+    const deleteAccount = async () => {
+        const row = deleting;
+        if (!row || busy) return;
+        setBusy('account');
+        try {
+            await api.post(`/cards/${row.card_id}/account/delete`);
+            setDeleting(null);
+            toast(`Учётка удалена: ${traineeName(row)}`, 'success');
+            await load();
+            onChanged?.();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Учётка не удалена'), 'error');
+        } finally {
+            setBusy(null);
+        }
+    };
     const markAll = async () => {
         if (busy) return;
         setBusy('all');
@@ -224,11 +287,12 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     };
     const addDay = async (value) => {
         if (!value || busy) return;
-        if (days.some((item) => item.day === value)) { setDay(value); return; }
+        if (days.some((item) => item.day === value)) { setAttesting(false); setDay(value); return; }
         setBusy('days');
         try {
             const { data } = await api.post(`/groups/${groupId}/days`, { day: value });
             accept(data, groupId);
+            setAttesting(false);
             setDay(value);
         } catch (requestError) {
             fail(requestError, 'День не добавлен');
@@ -301,9 +365,13 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     };
 
     const start = journal?.group?.start_date || group?.start_date || '';
-    const selected = days.find((item) => item.day === current);
+    // Аттестация — когда сервер её ведёт и плашку выбрали.
+    const attestReady = journalAttestationReady(journal);
+    const attestMode = attestReady && attesting;
+    const selected = attestMode ? null : days.find((item) => item.day === current);
     const counts = journalDayCounts(rows, current, start);
-    const dayOpen = Boolean(current) && current <= today;
+    const dayOpen = !attestMode && Boolean(current) && current <= today;
+    const pickDay = (value) => { setAttesting(false); setDay(value); };
     const todayMissing = Boolean(today) && Boolean(start) && today > start && !days.some((item) => item.day === today);
     const subtitle = group ? [groupWhen(group), group.trainer_name, group.vacancy_name].filter(Boolean).join(' · ') : '';
 
@@ -323,24 +391,39 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                 {!journal && !error && <Loading text="Открываем журнал…" />}
                 {journal && (
                     <div className="space-y-3">
-                        <div ref={stripRef} role="tablist" aria-label="Дни обучения"
-                             className="thin-scroll flex items-center gap-1 overflow-x-auto rounded-2xl bg-slate-100 p-1">
-                            {days.map((item) => <DayChip key={item.day} item={item} selected={item.day === current} today={today} onSelect={setDay} />)}
-                            {todayMissing && (
-                                <button type="button" className={`${ADD_CHIP} text-blue-600`} onClick={() => addDay(today)} disabled={Boolean(busy)}>
-                                    + Сегодня
-                                </button>
+                        <div className="flex items-center gap-1 rounded-2xl bg-slate-100 p-1">
+                            <div ref={stripRef} role="tablist" aria-label="Дни обучения" className="thin-scroll flex min-w-0 grow items-center gap-1 overflow-x-auto">
+                                {days.map((item) => <DayChip key={item.day} item={item} selected={!attestMode && item.day === current} today={today} onSelect={pickDay} />)}
+                                {todayMissing && (
+                                    <button type="button" className={`${ADD_CHIP} text-blue-600`} onClick={() => addDay(today)} disabled={Boolean(busy)}>
+                                        + Сегодня
+                                    </button>
+                                )}
+                                <IosDatePicker value="" onChange={addDay} min={start ? addDays(start, 1) : undefined}
+                                               max={start ? addDays(start, DAYS_SPAN) : undefined} placeholder="Добавить день"
+                                               triggerClassName={ADD_DAY_TRIGGER} ariaLabel="Добавить день обучения" disabled={Boolean(busy)} />
+                            </div>
+                            {attestReady && (
+                                <>
+                                    <span aria-hidden="true" className="h-8 w-px shrink-0 bg-slate-300/70" />
+                                    <AttestationChip selected={attestMode} rows={rows} onSelect={() => setAttesting(true)} />
+                                </>
                             )}
-                            <IosDatePicker value="" onChange={addDay} min={start ? addDays(start, 1) : undefined}
-                                           max={start ? addDays(start, DAYS_SPAN) : undefined} placeholder="Добавить день"
-                                           triggerClassName={ADD_DAY_TRIGGER} ariaLabel="Добавить день обучения" disabled={Boolean(busy)} />
                         </div>
                         <div className="flex min-h-[36px] flex-wrap items-center gap-2">
-                            <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">
-                                <span className="truncate">{journalDayLine(rows, current, today, start) || 'Отметок пока нет'}</span>
-                                <IosHint label="Как работают отметки"
-                                         text="Первый «Был» сам переводит карточку стажёра в «Вышел на обучение». Нажатие на выбранную отметку её снимает." />
-                            </span>
+                            {attestMode ? (
+                                <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">
+                                    <span className="truncate">{attestationLine(rows) || 'Отмечать пока некого — сначала отметьте «Был»'}</span>
+                                    <IosHint label="Как отмечать аттестацию"
+                                             text="Отметку ставят стажёрам, которые вышли на обучение. Поменять её можно в любой момент; нажатие на выбранную снимает." />
+                                </span>
+                            ) : (
+                                <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">
+                                    <span className="truncate">{journalDayLine(rows, current, today, start) || 'Отметок пока нет'}</span>
+                                    <IosHint label="Как работают отметки"
+                                             text="Первый «Был» сам переводит карточку стажёра в «Вышел на обучение». Нажатие на выбранную отметку её снимает." />
+                                </span>
+                            )}
                             {dayOpen && counts.unmarked > 0 && !searching && (
                                 <button type="button" className={TOOLBAR_BTN} onClick={markAll} disabled={Boolean(busy)}>
                                     <Check size={14} /> Все были
@@ -405,8 +488,18 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     </span>
                                                 )}
                                             </button>
-                                            <HistoryDots row={row} days={days.filter((item) => item.day <= today)} day={current} name={name} />
-                                            {cellMarkable(row, current, today, start) ? (
+                                            <HistoryDots row={row} days={days.filter((item) => item.day <= today)} day={attestMode ? null : current} name={name} />
+                                            {attestMode ? (
+                                                row.attestable ? (
+                                                    <MarkToggle value={attestationOf(row)} name={name} options={ATTEST_MARKS} what="Аттестация"
+                                                                disabled={busy === row.card_id || busy === 'account'} onChange={(next) => attest(row, next)} />
+                                                ) : (
+                                                    <span className={`${MARK_WIDTH} shrink-0 pr-2 text-right text-[12.5px] text-slate-400`}
+                                                          title={attestationOf(row) ? '' : 'Аттестацию отмечают тем, кто вышел на обучение'}>
+                                                        {attestationOf(row) ? attestationLabel(attestationOf(row)) : '—'}
+                                                    </span>
+                                                )
+                                            ) : cellMarkable(row, current, today, start) ? (
                                                 <MarkToggle value={value} name={name} disabled={busy === row.card_id || busy === 'all' || busy === 'days'}
                                                             onChange={(next) => mark(row, next)} />
                                             ) : (
@@ -414,11 +507,12 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     {value === null ? '—' : markLabel(value)}
                                                 </span>
                                             )}
-                                            {canTransferRow(row, journal) || canRenameRow(row, journal) ? (
+                                            {canTransferRow(row, journal) || canRenameRow(row, journal) || canDeleteAccountRow(row, journal) ? (
                                                 <IosMenu label={`Действия: ${name}`} disabled={Boolean(busy)}
                                                          items={[
                                                              canTransferRow(row, journal) && { key: 'transfer', label: 'Перевести в другую группу', onSelect: () => setTransferring(row) },
                                                              canRenameRow(row, journal) && { key: 'rename', label: 'Изменить ФИО', onSelect: () => setRenaming(row) },
+                                                             canDeleteAccountRow(row, journal) && { key: 'account', label: 'Удалить учётку', danger: true, onSelect: () => setDeleting(row) },
                                                          ]} />
                                             ) : journal.transfer ? <span aria-hidden="true" className="w-8 shrink-0" /> : null}
                                         </li>
@@ -463,6 +557,10 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
             <TraineeNameDialog open={Boolean(renaming)} onClose={() => setRenaming(null)} initial={renaming?.full_name || ''} onSubmit={rename} />
             <TransferDialog open={Boolean(transferring)} row={transferring} group={group} api={api} boot={boot} busy={busy === 'transfer'}
                             onClose={() => setTransferring(null)} onConfirm={transfer} />
+            <ConfirmDialog open={Boolean(deleting)} onClose={() => setDeleting(null)} danger busy={busy === 'account'}
+                           holdSeconds={ACCOUNT_DELETE_HOLD} title="Удалить учётку стажёра?" confirmLabel="Удалить" onConfirm={deleteAccount}
+                           text={deleting ? `${traineeName(deleting)} больше не сможет войти в портал: учётка закроется и пропадёт из «Стажёров» в «Учёте `
+                               + 'сотрудников». Карточка кандидата и отметки журнала останутся.' : ''} />
             <ConfirmDialog open={Boolean(removing)} onClose={() => setRemoving(null)} danger busy={busy === 'days'}
                            title={removing ? `Убрать день ${journalDayHead(removing.day).date}?` : ''}
                            text={removing ? `${removing.text}. Они будут сняты вместе с днём.` : ''}
