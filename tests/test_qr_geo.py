@@ -159,6 +159,27 @@ class PilotTest(unittest.TestCase):
         self.assertFalse(gate.geo_applies(57))
         self.assertFalse(gate.geo_applies(None))
 
+    def test_pilot_also_covers_trainees(self):
+        """«так же данное гео включить для стажерских аккаунтов» (10.12.2026) — роль читается курсором вызывающего."""
+        from qr_geo import gate
+        self.assertEqual(gate.PILOT_ROLES, frozenset({'trainee'}))
+
+        class Cursor:
+            def __init__(self, role):
+                self.role = role
+
+            def execute(self, sql, params):
+                self.params = params
+
+            def fetchone(self):
+                return (self.role,)
+
+        gate._ROLE_CACHE.clear()
+        self.assertTrue(gate.geo_applies(900001, Cursor('trainee')))
+        self.assertFalse(gate.geo_applies(900002, Cursor('operator')))
+        self.assertTrue(gate._known_outside_pilot(900002))
+        self.assertFalse(gate._known_outside_pilot(56))
+
 
 class QrLockWiringTest(unittest.TestCase):
     """Место встроено в ОДИН замок, которым пользуются все разделы за QR."""

@@ -235,6 +235,19 @@ export function zonesSummary(zones = []) {
     return `${zones.length} ${plural(zones.length, ['зона', 'зоны', 'зон'])} в ${cities} ${plural(cities, ['городе', 'городах', 'городах'])}`;
 }
 
+const PILOT_ROLE_WORDS = { trainee: 'всех стажёров' };
+
+/** Строка «Пилот» над списком зон: у кого место проверяется сейчас (qr_geo/gate.PILOT_USER_IDS и PILOT_ROLES). */
+export function pilotText(people = [], roles = []) {
+    const parts = roles.map((role) => PILOT_ROLE_WORDS[role] || role);
+    if (people.length) {
+        const who = people.map((item) => item.name).join(', ');
+        parts.push(people.length === 1 ? `сотрудника ${who}` : `сотрудников: ${who}`);
+    }
+    const list = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} и ${parts[parts.length - 1]}` : parts[0];
+    return `Пилот: место сейчас проверяется только у ${list} — если они в зоне. Остальным в зонах, как и раньше, хватает QR.`;
+}
+
 /** Форма зоны из сохранённой (или пустая для новой). */
 export function zoneForm(zone, defaults = {}) {
     if (!zone) {

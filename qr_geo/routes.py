@@ -151,9 +151,12 @@ def build_board(cursor, qr_roles):
         names = dict(cursor.fetchall())
         pilot = [{'id': ident, 'name': names.get(ident) or f'учётка №{ident}'} for ident in ids]
 
+    pilot_roles = sorted(gate.PILOT_ROLES) if gate.PILOT_USER_IDS is not None else []
     return {
-        # Пилот: место проверяется только у этих людей (gate.PILOT_USER_IDS); None — у всех, кого касаются зоны.
+        # Пилот: место проверяется только у этих людей (gate.PILOT_USER_IDS) и ролей (gate.PILOT_ROLES);
+        # None — у всех, кого касаются зоны.
         'pilot': pilot,
+        'pilot_roles': pilot_roles,
         'zones': [{
             'id': zone['id'], 'name': zone['name'], 'city': zone['city'],
             'lat': float(zone['lat']), 'lng': float(zone['lng']), 'radius_m': int(zone['radius_m']),

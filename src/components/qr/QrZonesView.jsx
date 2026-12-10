@@ -15,7 +15,7 @@ import GeoZoneMap from './GeoZoneMap';
 import {
     CITY_CENTERS, SUBJECT_TYPES, catalogMember, comparableMembers, comparableZone, eventText, formatDistance,
     memberMeta, memberOptions, membersBody, metersToSlider, nearestCity, peopleText, sliderToMeters, subjectKey,
-    typeTitle, zoneBody, zoneForm, zonesByCity, zonesSummary,
+    pilotText, typeTitle, zoneBody, zoneForm, zonesByCity, zonesSummary,
 } from './qrZones';
 
 /*
@@ -749,15 +749,11 @@ export default function QrZonesView({ apiBaseUrl, withAccessTokenHeader, userId,
             </div>
             {/* Пилот (владелец 10.12.2026): место проверяется только у названных учёток — без этой строки
                 счётчики зон читались бы как «у 89 человек уже проверяется место». */}
-            {data?.pilot?.length > 0 && (
+            {(data?.pilot?.length > 0 || data?.pilot_roles?.length > 0) && (
                 <div className="flex items-start gap-2.5 rounded-xl bg-blue-50 px-3.5 py-2.5 text-[13px] leading-relaxed text-blue-900 ring-1 ring-blue-100"
                      data-qr-zones-pilot>
                     <FlaskConical size={16} className="mt-0.5 shrink-0 text-blue-600" />
-                    <span>
-                        Пилот: место сейчас проверяется только у {data.pilot.length === 1
-                            ? 'одного сотрудника' : `${data.pilot.length} сотрудников`} — {data.pilot.map((item) => item.name).join(', ')}.
-                        Остальным в зонах, как и раньше, хватает QR.
-                    </span>
+                    <span>{pilotText(data.pilot || [], data.pilot_roles || [])}</span>
                 </div>
             )}
             {narrow ? (editor || list) : (

@@ -22,16 +22,64 @@ GEO_ACTOR_ROLE = 'geo_zone'
 # суперадмин, а место на сайте проверяется ТОЛЬКО у этих учёток; остальным, даже в зоне, хватает одного QR, как до
 # зон. iCORE Phone — без проверки у всех (queries.PHONE_UA_PATTERN). Конец пилота — PILOT_USER_IDS = None.
 PILOT_USER_IDS = frozenset({56})   # 56 — Абдуганиев Бекзат Бахрамұлы (bekzzat), оператор СЗоК
+# И все стажёрские учётки (владелец 10.12.2026: «так же данное гео включить для стажерских аккаунтов») — если они
+# в зоне (своим отделом, группой или поимённо). Конец пилота — PILOT_USER_IDS = None (тогда и роли не важны).
+PILOT_ROLES = frozenset({'trainee'})
+
+# Роль человека для пилота — на минуту в памяти процесса: замок спрашивает её на каждом запросе к закрытому разделу,
+# а должность меняется редко.
+_ROLE_CACHE = {}
+_ROLE_TTL_SECONDS = 60
 
 
-def geo_applies(user_id):
-    """Проверяется ли место у этого человека вообще (пилот). None в PILOT_USER_IDS — у всех, кого касаются зоны."""
+def _role_of(cursor, user_id):
+    import time
+
+    now = time.monotonic()
+    cached = _ROLE_CACHE.get(user_id)
+    if cached and cached[1] > now:
+        return cached[0]
+    cursor.execute("SELECT lower(trim(role)) FROM users WHERE id = %(id)s", {'id': user_id})
+    row = cursor.fetchone()
+    role = row[0] if row else ''
+    if len(_ROLE_CACHE) > 5000:
+        _ROLE_CACHE.clear()
+    _ROLE_CACHE[user_id] = (role, now + _ROLE_TTL_SECONDS)
+    return role
+
+
+def _known_outside_pilot(user_id):
+    """Человек точно вне пилота — по id и по роли из памяти процесса: замку незачем идти в базу."""
+    import time
+
+    if PILOT_USER_IDS is None:
+        return False
+    try:
+        user_id = int(user_id)
+    except (TypeError, ValueError):
+        return True
+    if user_id in PILOT_USER_IDS:
+        return False
+    if not PILOT_ROLES:
+        return True
+    cached = _ROLE_CACHE.get(user_id)
+    return bool(cached and cached[1] > time.monotonic() and cached[0] not in PILOT_ROLES)
+
+
+def geo_applies(user_id, cursor=None):
+    """Проверяется ли место у этого человека вообще (пилот): учётки PILOT_USER_IDS и роли PILOT_ROLES. None в
+    PILOT_USER_IDS — у всех, кого касаются зоны. Роль читается курсором вызывающего (без курсора — только по id)."""
     if PILOT_USER_IDS is None:
         return True
     try:
-        return int(user_id) in PILOT_USER_IDS
+        user_id = int(user_id)
     except (TypeError, ValueError):
         return False
+    if user_id in PILOT_USER_IDS:
+        return True
+    if not PILOT_ROLES or cursor is None:
+        return False
+    return _role_of(cursor, user_id) in PILOT_ROLES
 
 
 def _valid_session(session_id):
@@ -42,7 +90,7 @@ def _valid_session(session_id):
 
 
 def _gate_on(cursor, user_id, session_id):
-    if not geo_applies(user_id) or not schema.schema_is_ready(cursor):
+    if not schema.schema_is_ready(cursor) or not geo_applies(user_id, cursor):
         return True
     zoned, inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
     return (not zoned) or inside
@@ -56,7 +104,7 @@ def session_geo_ok(db, user_id, session_id, cursor=None):
     запрос на нём идёт под SAVEPOINT: сбой проверки места не должен обрывать чужую транзакцию.
     """
     session_id = _valid_session(session_id)
-    if not user_id or not session_id:
+    if not user_id or not session_id or _known_outside_pilot(user_id):
         return True
     try:
         if cursor is None:
@@ -86,7 +134,7 @@ def status_on(cursor, user_id, session_id, qr_granted):
     closed — когда и из какой зоны доступ этой сессии закрылся из-за выхода (пока он закрыт).
     """
     session_id = _valid_session(session_id)
-    if not session_id or not geo_applies(user_id) or not schema.schema_is_ready(cursor):
+    if not session_id or not schema.schema_is_ready(cursor) or not geo_applies(user_id, cursor):
         return {'required': False}
     # Не проверяется — нет зон, или это сессия iCORE Phone (queries.PHONE_UA_PATTERN).
     zoned, inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
@@ -209,11 +257,11 @@ def session_geo_states(db, user_id, sessions):
         session_id = _valid_session(item.get('session_id'))
         if session_id:
             agents[session_id] = item.get('user_agent') or ''
-    if not agents or not geo_applies(user_id):
+    if not agents:
         return {}
     try:
         with db._get_cursor() as cursor:
-            if not schema.schema_is_ready(cursor):
+            if not schema.schema_is_ready(cursor) or not geo_applies(user_id, cursor):
                 return {}
             zones = queries.person_zones(cursor, user_id)
             if not zones:
@@ -257,11 +305,9 @@ def session_geo_states(db, user_id, sessions):
 
 def zone_names(db, user_id):
     """Зоны, по которым проверяется человек, — подписью для экрана подтверждения QR (вне пилота — ничего)."""
-    if not geo_applies(user_id):
-        return []
     try:
         with db._get_cursor() as cursor:
-            if not schema.schema_is_ready(cursor):
+            if not schema.schema_is_ready(cursor) or not geo_applies(user_id, cursor):
                 return []
             return [zone['name'] for zone in queries.person_zones(cursor, user_id)]
     except Exception:  # noqa: BLE001
@@ -306,7 +352,7 @@ def process_fix(db, *, user_id, user_name, session_id, payload, client_ip=None, 
         if info:
             queries.save_device(cursor, session_id, info)
         # Сессия iCORE Phone и человек вне пилота место не проверяют — их точки не пишем и доступ по ним не закрываем.
-        zoned = geo_applies(user_id) and queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)[0]
+        zoned = geo_applies(user_id, cursor) and queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)[0]
         zones = queries.person_zones(cursor, user_id) if zoned else []
         unlocked = queries.session_unlocked(cursor, session_id, user_id)
         if zones and unlocked:

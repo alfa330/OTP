@@ -321,6 +321,27 @@ def test_pilot_checks_only_listed_accounts(world, monkeypatch):
     assert gate.zone_names(db, ATYRAU_ONLY) == ['Офис Атырау']
 
 
+def test_pilot_covers_trainee_accounts(world, monkeypatch):
+    """Владелец 10.12.2026: «так же данное гео включить для стажерских аккаунтов» — стажёр в зоне проверяется по месту,
+    оператор той же зоны — нет (только QR), пока пилот не закончен."""
+    db, zones = world
+    monkeypatch.setattr(gate, 'PILOT_USER_IDS', frozenset())
+    monkeypatch.setattr(gate, 'PILOT_ROLES', frozenset({'trainee'}))
+    gate._ROLE_CACHE.clear()
+    _rule(db, zones['abaya'], 'department', TEZ)
+    trainee = _session(db, TRAINEE)
+    operator = _session(db, OFFICE)
+    assert gate.session_geo_ok(db, TRAINEE, trainee) is False
+    with db._get_cursor() as cursor:
+        assert gate.status_on(cursor, TRAINEE, trainee, True)['required'] is True
+        assert gate.status_on(cursor, OFFICE, operator, True) == {'required': False}
+    assert gate.session_geo_ok(db, OFFICE, operator) is True
+    assert gate.zone_names(db, TRAINEE) == ['Офис на Абая']
+    # Роль оператора уже в памяти — следующий запрос к замку не идёт в базу вовсе.
+    assert gate._known_outside_pilot(OFFICE) is True
+    assert gate._known_outside_pilot(TRAINEE) is False
+
+
 def test_people_without_zones_pass(world):
     db, _zones = world
     sid = _session(db, TRAINEE)
@@ -504,13 +525,15 @@ def client(world):
 def test_board_names_the_pilot(client, monkeypatch):
     http, _db, _zones, _who = client
     monkeypatch.setattr(gate, 'PILOT_USER_IDS', frozenset({OFFICE}))
-    assert http.get('/api/qr-geo/zones').get_json()['pilot'] == [{'id': OFFICE, 'name': 'Офисова Алия'}]
+    board = http.get('/api/qr-geo/zones').get_json()
+    assert board['pilot'] == [{'id': OFFICE, 'name': 'Офисова Алия'}]
+    assert board['pilot_roles'] == sorted(gate.PILOT_ROLES)
 
 
 def test_board_counts_people_by_the_rule(client):
     http, _db, zones, _who = client
     board = http.get('/api/qr-geo/zones').get_json()
-    assert board['pilot'] is None
+    assert board['pilot'] is None and board['pilot_roles'] == []
     by_id = {zone['id']: zone for zone in board['zones']}
     assert by_id[zones['abaya']]['people'] == 2        # Офисова и Ушедшев; закрытый отдел не в счёт
     assert by_id[zones['atyrau']]['people'] == 2       # Атырауов и Двухгруппов

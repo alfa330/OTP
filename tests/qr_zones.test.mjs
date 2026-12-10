@@ -11,7 +11,7 @@ import { readFileSync } from 'node:fs';
 import {
     CITY_CENTERS, CITY_NAMES, comparableZone, distanceM, eventText, fitZoom, formatDistance, memberMeta,
     memberOptions, metersPerPixel, metersToSlider, nearestCity, peopleText, project, sliderToMeters, snapRadius,
-    unproject, zoneBody, zoneForm, zonesByCity, zonesSummary,
+    unproject, zoneBody, zoneForm, zonesByCity, zonesSummary, pilotText,
 } from '../src/components/qr/qrZones.js';
 import {
     FIX_TIMING, agoText, beatDelay, closedNotice, geoGateState, sessionGeoSummary, shouldSendFix, zonesPhrase,
@@ -251,5 +251,11 @@ test('sessions card: where the device is and whether access is open', () => {
         { tone: 'green', text: 'Открыт' }, 'iCORE Phone — по одному QR');
     assert.equal(sessionGeoSummary(null, true, now), null);
     assert.equal(agoText('2026-12-10T08:30:00Z', now).startsWith('в '), true);
+});
+
+test('pilot line names trainees and the test account', () => {
+    assert.equal(pilotText([{ id: 56, name: 'Абдуганиев Бекзат Бахрамұлы' }], ['trainee']),
+        'Пилот: место сейчас проверяется только у всех стажёров и сотрудника Абдуганиев Бекзат Бахрамұлы — если они в зоне. Остальным в зонах, как и раньше, хватает QR.');
+    assert.match(pilotText([], ['trainee']), /только у всех стажёров — если они в зоне/);
 });
 
