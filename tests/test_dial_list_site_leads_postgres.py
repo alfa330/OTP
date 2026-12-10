@@ -329,8 +329,8 @@ def test_autocycle_gives_the_application_to_the_next_free_operator(env):
     env.receive(SITE[0])
     nxt = env.auto(A)["next"]
     assert nxt["kind"] == 'site' and env.phone_of(nxt["lead_id"]) == SITE[0]
-    # Строкой в выдаче А, закреплена за ним (у Тез — до увольнения).
-    assert env.one("SELECT pinned_operator_id FROM dial_list_leads WHERE phone_norm = %s", (SITE[0],))[0] == A
+    # Строкой в выдаче А; за ним водителя закрепит только разговор (у Тез с 10.12.2026 выдача не закрепляет).
+    assert env.one("SELECT pinned_operator_id FROM dial_list_leads WHERE phone_norm = %s", (SITE[0],))[0] is None
     items = {i["lead_id"]: i for i in env.svc.get_state(A, phone_version=GUARDED)["portion"]["items"]}
     label = items[nxt["lead_id"]]["due_label"]
     assert label.startswith('Заявка с сайта сегодня, ') and label.endswith(' · каз.')

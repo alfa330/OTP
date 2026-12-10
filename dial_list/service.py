@@ -1840,9 +1840,9 @@ def recall_refusal(verdict, tez=False):
 def tez_recall_verdict(columns, operator_id, pinned_to_me):
     """«Позвонить ещё раз» у Тез КЦ (владелец, 05.12.2026: «…что бы он мог смотреть на какие типы он распределил своих
     же водителей и если что перезванивать с любого типа если это ещё не успешка»): свой водитель — закреплённый за
-    оператором (pins.py; у Тез его закрепляет выдача) — можно с любой вкладки, кто бы ни звонил ему последним. Отказы —
-    как у recall_verdict: вышел на линию (успешка или сам), исключён, в списке у другого оператора. Незакреплённый за
-    ним — по recall_verdict (свой — кому последним звонил этот оператор)."""
+    оператором (pins.py; у Тез его закрепляет разговор, 10.12.2026) — можно с любой вкладки, кто бы ни звонил ему
+    последним. Отказы — как у recall_verdict: вышел на линию (успешка или сам), исключён, в списке у другого оператора.
+    Незакреплённый за ним — по recall_verdict (свой — кому последним звонил этот оператор)."""
     verdict = recall_verdict(columns, operator_id)
     if pinned_to_me and verdict in ("not_own", "taken"):
         return RECALL_OK
@@ -6583,8 +6583,8 @@ class DialListService:
             return False
         if active_in_department is not None and not self._active_member(cur, last[2], active_in_department):
             return False
-        # Водитель закреплён за другим оператором, и тот работает (pins.py; у Тез — за тем, кому его выдали,
-        # 05.12.2026): прежнему оператору строку не открываем — пул выдаст водителя своему.
+        # Водитель закреплён за другим оператором, и тот работает (pins.py; у Тез — за тем, кто с ним поговорил,
+        # 10.12.2026): прежнему оператору строку не открываем — пул выдаст водителя своему.
         cur.execute("SELECT l.department_id, l.pinned_operator_id, " + pins.pinned_sql("l")
                     + " FROM dial_list_leads l WHERE l.id = %s", (str(lead_id),))
         pin = cur.fetchone()
@@ -6597,10 +6597,8 @@ class DialListService:
         latest = cur.fetchone()
         if not latest or str(latest[0]) != str(last[1]):
             return False
+        # У Тез строка снова у оператора, но водителя это не закрепляет: закрепит разговор (_pin_talker_tez, 10.12.2026).
         self._reopen_row(cur, last[0], last[1])
-        if pin and self._department_profile(cur, pin[0]) == PROFILE_TEZ:
-            # Тез: строка снова у оператора — он получил водителя, водитель за ним (_pin_issued_tez).
-            self._pin_issued(cur, pin[0], last[2], [lead_id])
         log.info("dial_list: водитель %s возвращён в список — строка снова у оператора %s", lead_id, last[2])
         return True
 
@@ -8211,7 +8209,7 @@ class DialListService:
     _RECALL_COLUMNS = """(l.signed_at IS NOT NULL OR l.sign_status = 'processing'), l.status = 'excluded',
                ri.issued_id, ri.issued_to, rc.owner_id, rc.owner_requeue, rc.taken_after"""
     # row[8] — база месяца водителя: из прошлой базы «Позвонить ещё раз» нельзя (_dial_base). row[9] — водитель
-    # закреплён за этим оператором (у Тез — тот, кому его выдали: tez_recall_verdict).
+    # закреплён за этим оператором (у Тез — тот, кто с ним поговорил: tez_recall_verdict).
     _RECALL_LEAD_SQL = """
         SELECT l.id, """ + _RECALL_COLUMNS + """, l.period, COALESCE(l.pinned_operator_id = %(operator_id)s, FALSE)
         FROM dial_list_leads l
@@ -8245,7 +8243,8 @@ class DialListService:
     # Тез КЦ (владелец, 05.12.2026: «когда оператор получает каких то водителей они закреплялись за ним и внутри
     # телефона распределялись на типы которые он отмечает что бы он мог смотреть на какие типы он распределил своих же
     # водителей и если что перезванивать с любого типа если это ещё не успешка, и успешки должны как тип отображаться у
-    # него»): на вкладках — все водители, закреплённые за оператором (pins.py; у Тез закрепляет выдача), за любой месяц,
+    # него»): на вкладках — все водители, закреплённые за оператором (pins.py; у Тез закрепляет разговор — с 10.12.2026
+    # недозвон водителя не закрепляет и на вкладки не попадает: он в общем списке), за любой месяц,
     # и его успешки. По каждому — строка, по которой видно, что с водителем сейчас: своя открытая (он в очереди),
     # иначе последняя строка со звонком — чьей бы она ни была (водителя, которого получал и другой, оператор видит с
     # тем итогом, что у водителя сейчас), иначе последняя.
@@ -8438,7 +8437,7 @@ class DialListService:
         какие типы он распределил своих же водителей и если что перезванивать с любого типа если это ещё не успешка, и
         успешки должны как тип отображаться у него»). Ответ — как у operator_worked, отличия:
 
-          * водители — все закреплённые за оператором (за любой месяц; закрепляет выдача — _pin_issued_tez) и его
+          * водители — все закреплённые за оператором (за любой месяц; закрепляет разговор — _pin_talker_tez) и его
             успешки (_WORKED_TEZ_SQL), а не только отработанные им в этом месяце;
           * вкладка — по тому, что с водителем сейчас: итог последнего звонка, чей бы он ни был (водителя, которого
             звонил и другой оператор, — с итогом, что у водителя стоит), недозвон — «Не дозвонились»; успешка этого
@@ -8730,8 +8729,8 @@ class DialListService:
                     for position, assignment_id in enumerate(carried, start=len(lead_ids) + 1):
                         cur.execute("UPDATE dial_list_assignments SET portion_id = %s, position = %s WHERE id = %s",
                                     (portion_id, position, assignment_id))
-                    # Тез КЦ (05.12.2026): кому выдали — за тем водитель и закреплён, до увольнения.
-                    self._pin_issued_tez(cur, ctx, lead_ids)
+                    # Выдача у Тез КЦ водителя не закрепляет (владелец, 10.12.2026): закрепляет разговор
+                    # (_pin_talker_tez), недозвон уходит в общий список любому свободному.
                 break
             except psycopg2.errors.DeadlockDetected:
                 if round_no == 2:
@@ -8826,47 +8825,78 @@ class DialListService:
             log.exception("dial_list: строки без обработки отдела %s не вернулись в список", department_id)
             return 0
 
-    # ------------------------------------------------------------ доля повторов в пачке (24.11.2026)
-    # Закрепление выдачей (Тез КЦ, владелец, 05.12.2026): водители, которых оператор сейчас получил, — за ним, и тот же
-    # номер в базах других месяцев отдела — тоже (иначе база следующего месяца отдала бы его другому). Уже закреплённого
-    # за другим, пока тот работает в отделе (pins.free_sql — нет), не трогаем: пул такого не выдаст, «Позвонить ещё раз»
-    # откажет. Закреплённого за уволенным — перезакрепляем: «до увольнения». pinned_by NULL — закрепила выдача.
-    _PIN_ISSUED_SQL = """
+    # ------------------------------------------------------------ закрепление разговором (Тез КЦ, 10.12.2026)
+    # Водитель Тез КЦ — за оператором, который с ним ПОГОВОРИЛ (владелец, 10.12.2026: «закреплять после разговора»:
+    # недозвон возвращается в общий список, его получит любой свободный; с кем поговорили — за тем до увольнения). С 05.12
+    # закрепляла сама выдача, и недозвоны копились за теми, кому их выдали: 10.12 у троих звонящих список опустел, а 596
+    # водителей ждали четверых, одной из которых в тот день не было. Тот же номер в базах других месяцев отдела — тоже за
+    # ним (иначе база следующего месяца отдала бы его другому). Уже закреплённого за другим, пока тот работает в отделе
+    # (pins.free_sql — нет), не трогаем; закреплённого за уволенным — перезакрепляем: «до увольнения». pinned_by NULL —
+    # закрепил разговор, а не руководитель.
+    _PIN_TALKER_SQL = """
         UPDATE dial_list_leads l
         SET pinned_operator_id = %(operator_id)s, pinned_at = CURRENT_TIMESTAMP, pinned_by = NULL
         WHERE l.department_id = %(department_id)s
-          AND l.phone_norm IN (SELECT x.phone_norm FROM dial_list_leads x
-                               WHERE x.id = ANY(%(lead_ids)s::uuid[]) AND x.department_id = %(department_id)s)
+          AND l.phone_norm = (SELECT x.phone_norm FROM dial_list_leads x
+                              WHERE x.id = %(lead_id)s AND x.department_id = %(department_id)s)
           AND l.pinned_operator_id IS DISTINCT FROM %(operator_id)s
           AND """ + pins.free_sql("l") + """
     """
+    # Разговор сняли (сообщение сети, _unanswer_attempt), а с водителем — тем же номером в любом месяце отдела — не
+    # говорил никто: закрепление разговором снимается, водитель снова общий. Закрепление руководителя (pinned_by) — нет.
+    _UNPIN_UNTALKED_SQL = """
+        UPDATE dial_list_leads l
+        SET pinned_operator_id = NULL, pinned_at = NULL, pinned_by = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE l.department_id = %(department_id)s AND l.phone_norm = %(phone)s
+          AND l.pinned_operator_id IS NOT NULL AND l.pinned_by IS NULL
+          AND NOT EXISTS (SELECT 1 FROM dial_list_leads y
+                          WHERE y.department_id = %(department_id)s AND y.phone_norm = %(phone)s
+                            AND y.answered_at IS NOT NULL)
+    """
 
-    def _pin_issued(self, cur, department_id, operator_id, lead_ids):
-        """_PIN_ISSUED_SQL в транзакции вызывающего — без проверки профиля (её делает вызывающий). Сколько строк
-        водителей закрепили."""
-        ids = [str(i) for i in lead_ids or [] if i]
-        if not ids:
+    def _pin_talker_tez(self, cur, assignment_id):
+        """Разговор по строке выдачи засчитан (answered_at): водитель — за оператором этой строки, только у Тез КЦ
+        (_PIN_TALKER_SQL). Зовут все места, где разговор засчитывается: исход АТС (_close_assignment; _touch_lead уже
+        закрытой строки в _finish_attempt), поздний ответ поверх провизорного исхода, возврат отменённой попытки
+        (_uncancel_attempt) и разговор по уточнённой длительности (_reanswer_attempt). Профиль — одним запросом со строкой:
+        у других отделов ничего не пишется. В транзакции вызывающего; сколько строк водителя закрепили."""
+        cur.execute("""
+            SELECT pa.lead_id, pa.operator_id, pl.department_id
+            FROM dial_list_assignments pa
+            JOIN dial_list_leads pl ON pl.id = pa.lead_id
+            JOIN dial_list_department_settings ps ON ps.department_id = pl.department_id
+            WHERE pa.id = %s AND ps.profile = %s
+        """, (str(assignment_id), PROFILE_TEZ))
+        row = cur.fetchone()
+        if not row or row[1] is None:
             return 0
-        cur.execute(self._PIN_ISSUED_SQL, {"operator_id": int(operator_id), "department_id": int(department_id),
-                                           "lead_ids": ids})
+        cur.execute(self._PIN_TALKER_SQL, {"operator_id": int(row[1]), "department_id": int(row[2]),
+                                           "lead_id": str(row[0])})
         return cur.rowcount
 
-    def _pin_issued_tez(self, cur, ctx, lead_ids):
-        """Закрепить за оператором водителей, которых он сейчас получил (выдача «Ещё», «Позвонить ещё раз», свой срок
-        перезвона), — только у Тез КЦ (владелец, 05.12.2026: «когда оператор получает каких то водителей они
-        закреплялись за ним»; «Распределение другому оператору надо отключить. Именно в тез КЦ»). У других профилей —
-        ничего. В транзакции вызывающего; сколько строк водителей закрепили."""
-        if not is_tez(ctx.get("settings") or {}):
+    def _unpin_untalked_tez(self, cur, lead_id):
+        """Разговор с водителем сняли (_unanswer_attempt): если с ним не говорил никто — закрепление разговором снимается
+        (_UNPIN_UNTALKED_SQL), только у Тез КЦ. В транзакции вызывающего; сколько строк водителя освободили."""
+        cur.execute("""
+            SELECT ul.department_id, ul.phone_norm
+            FROM dial_list_leads ul
+            JOIN dial_list_department_settings us ON us.department_id = ul.department_id
+            WHERE ul.id = %s AND us.profile = %s
+        """, (str(lead_id), PROFILE_TEZ))
+        row = cur.fetchone()
+        if not row:
             return 0
-        return self._pin_issued(cur, ctx["department_id"], ctx["user_id"], lead_ids)
+        cur.execute(self._UNPIN_UNTALKED_SQL, {"department_id": int(row[0]), "phone": row[1]})
+        return cur.rowcount
 
+    # ------------------------------------------------------------ доля повторов в пачке (24.11.2026)
     @staticmethod
     def _pool_order_operator(ctx):
         """Чьи закреплённые водители встают в пуле первыми (второй оператор в параметрах _POOL_SQL — его ORDER BY, и
         pool_order_key): у удалённого КЦ — свои закреплённые первыми (владелец, 18.11.2026: «сначала свои, потом общий
-        список»). У Тез КЦ водителя закрепляет сама выдача (05.12.2026, _pin_issued_tez): «свои» там — все прошлые
-        недозвоны оператора, и первыми они отодвинули бы новых водителей. Порядок у Тез прежний — меньше попыток,
-        давно не звонили (никогда — первыми): None."""
+        список»). У Тез КЦ порядок прежний — меньше попыток, давно не звонили (никогда — первыми): None. Свои там —
+        водители, с которыми оператор говорил (закрепляет разговор, 10.12.2026), и их перезвоны ведёт свой срок
+        (_AUTO_OWN_DUE_SQL), а не место в пуле: первыми в пуле они отодвинули бы новых водителей."""
         return None if is_tez(ctx.get("settings") or {}) else ctx["user_id"]
 
     @staticmethod
@@ -9022,10 +9052,8 @@ class DialListService:
         «Мой прогресс» от него не зависят — они считают сами попытки. «Вернуть в список»
         руководителя (_reopen_in_latest_portion) счётчик не трогает.
 
-        Тез КЦ (05.12.2026): водитель, которого оператор так получил, — за ним (_pin_issued_tez): свой срок перезвона
-        или «Позвонить ещё раз» незакреплённому (звонил ему последним) — тоже получение."""
+        Тез КЦ (10.12.2026): строка водителя не закрепляет — закрепляет разговор по ней (_pin_talker_tez)."""
         user_id = ctx["user_id"]
-        self._pin_issued_tez(cur, ctx, [lead_id])
         portion = self._last_portion(cur, user_id, ctx["department_id"])
         if not portion:
             cur.execute("""
@@ -9777,6 +9805,8 @@ class DialListService:
             WHERE l.id = %s
         """, (DEFAULT_MAX_ATTEMPTS, attempt_id, attempt_id, attempt_id, str(a[2]), attempt_id, ANSWERED_SQL,
               str(a[2])))
+        # Тез КЦ (10.12.2026): водителя закрепил этот «разговор» — не говорил с ним никто, закрепление снимается.
+        self._unpin_untalked_tez(cur, a[2])
         log.info("dial_list: попытка %s — сообщение сети, а Binotel успел закрыть её ответом: дозвон снят",
                  attempt_id)
         return True
@@ -9952,6 +9982,7 @@ class DialListService:
                         FROM dial_list_assignments a
                         WHERE a.id = %s AND l.id = a.lead_id
                     """, (str(late[0]),))
+                    self._pin_talker_tez(cur, str(late[0]))
                 return True
             assignment_id = str(row[0])
             # Оператор сам положил трубку, а водитель так и не ответил: попытка
@@ -10006,6 +10037,8 @@ class DialListService:
                 # Строка уже закрыта прошлой попыткой — лид всё равно учитывает звонок.
                 self._touch_lead(cur, str(a[0]), answered=(result == "answered"), count_attempt=True,
                                  requeue=requeue, requeue_counts=requeue_counts)
+                if result == "answered":
+                    self._pin_talker_tez(cur, assignment_id)
         return True
 
     @staticmethod
@@ -10032,6 +10065,9 @@ class DialListService:
         row = cur.fetchone()
         self._touch_lead(cur, lead_id, answered=answered, count_attempt=count_attempt, requeue=requeue,
                          requeue_counts=requeue_counts)
+        if answered:
+            # Тез КЦ (10.12.2026): поговорил — водитель за оператором строки; недозвон водителя не закрепляет.
+            self._pin_talker_tez(cur, assignment_id)
         if row:
             portion_id = str(row[0])
             cur.execute("""
@@ -10178,6 +10214,7 @@ class DialListService:
             self._close_assignment(cur, str(assignment_id), str(a[0]), "answered", answered=True, count_attempt=True)
         elif a:
             self._touch_lead(cur, str(a[0]), answered=True, count_attempt=True)
+            self._pin_talker_tez(cur, str(assignment_id))
         log.info("dial_list: попытка %s снова в счёте — Binotel подтвердил ответ водителя", attempt_id)
         return True
 
@@ -10240,6 +10277,7 @@ class DialListService:
             FROM dial_list_assignments a
             WHERE a.id = %s AND l.id = a.lead_id
         """, (str(assignment_id),))
+        self._pin_talker_tez(cur, str(assignment_id))
         log.info("dial_list: попытка %s — с полной длительностью это разговор: дозвон засчитан", attempt_id)
 
     def _outcome_decision(self, cur, attempt_id):
@@ -12548,7 +12586,7 @@ class DialListService:
           AND l.signed_at IS NULL AND l.sign_status <> 'processing'
           AND NOT EXISTS (SELECT 1 FROM dial_list_assignments a
                           WHERE a.lead_id = l.id AND a.state = 'issued' AND a.operator_id <> %(me)s)
-          -- Водитель закреплён за другим оператором (pins.py; у Тез — с 05.12.2026 за тем, кому его выдали): свой срок
+          -- Водитель закреплён за другим оператором (pins.py; у Тез — за тем, кто с ним поговорил): свой срок
           -- прежнего оператора его не возвращает.
           AND (l.pinned_operator_id = %(me)s OR """ + pins.free_sql("l") + """)
         ORDER BY l.owner_call_at ASC
