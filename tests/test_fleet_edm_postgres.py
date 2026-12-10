@@ -158,3 +158,38 @@ def test_old_rows_without_attempt_start_count_from_the_job_start(cur):
     assert queries.orphan_jobs(cur, ME)['resume'] == [job]
     assert queries.claim_job(cur, job, ME) == 15
     assert _row(cur, job)[3] == 0
+
+
+A_ID, B_ID, C_ID, D_ID = 'a' * 32, 'b' * 32, 'c' * 32, 'd' * 32
+
+
+def test_card_cache_keeps_the_provider_change_date(cur):
+    """IC-371: дата смены провайдера из карточки живёт в кеше рядом с провайдером. Пустая дата при
+    changed_at_read — тоже ответ («в карточке даты нет»); строка без даты (три поля) кешем как
+    подтверждение не отдаётся — для файла это не ответ."""
+    queries.save_card_providers(cur, [(A_ID, 'p1', 'Sapar', '2026-12-05'), (B_ID, 'p1', 'Sapar', ''),
+                                      (C_ID, 'p1', 'Sapar')])
+    assert queries.load_card_providers(cur, [A_ID, B_ID, C_ID]) == {
+        A_ID: {'provider_name': 'Sapar', 'provider_changed_at': '2026-12-05'},
+        B_ID: {'provider_name': 'Sapar', 'provider_changed_at': ''},
+    }
+    known = queries.load_known_providers(cur, [A_ID, C_ID], max_age_days=35)
+    assert (known[A_ID]['provider_changed_at'], known[C_ID]['provider_changed_at']) == ('2026-12-05', '')
+    # Новая карточка переписывает и провайдера, и дату — в том числе на пустую.
+    queries.save_card_providers(cur, [(A_ID, None, 'Payda', '')])
+    assert queries.load_card_providers(cur, [A_ID]) == {A_ID: {'provider_name': 'Payda', 'provider_changed_at': ''}}
+
+
+def test_cache_rows_from_before_the_date_are_asked_again(cur):
+    """Строка кеша, записанная до IC-371, после выкладки — не подтверждение: иначе первая выгрузка после
+    выкладки взяла бы большую часть строк из вчерашнего кеша с пустой датой. Прежним провайдером
+    (SOURCE_PRIOR) она остаётся."""
+    cur.execute('ALTER TABLE fleet_edm_card_providers DROP COLUMN provider_changed_at, DROP COLUMN changed_at_read')
+    cur.execute("INSERT INTO fleet_edm_card_providers (contractor_id, park_id, provider_name) VALUES (%s, 'p1', 'Sapar')",
+                (D_ID,))
+    cur.execute(FLEET_EDM_SCHEMA_SQL)                 # выкладка: схема раздела применяется заново
+    assert queries.load_card_providers(cur, [D_ID]) == {}
+    assert queries.load_known_providers(cur, [D_ID], max_age_days=35)[D_ID]['provider_name'] == 'Sapar'
+    queries.save_card_providers(cur, [(D_ID, 'p1', 'Sapar', '2026-11-01')])
+    assert queries.load_card_providers(cur, [D_ID]) == {D_ID: {'provider_name': 'Sapar',
+                                                                'provider_changed_at': '2026-11-01'}}

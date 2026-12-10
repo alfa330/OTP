@@ -32,8 +32,10 @@
 
 import json
 import logging
+import re
 import threading
 import time
+from datetime import date
 from urllib.parse import urlsplit
 
 import requests
@@ -46,6 +48,15 @@ PATH_PROFILE = '/api/fleet/ui/v1/parks/users/profile'
 PATH_PROVIDERS = '/api/fleet/contractor-profiles-manager/v1/edm-providers'
 PATH_LIST = '/api/fleet/contractor-profiles-manager/v2/contractors/list'
 PATH_CARD = '/api/fleet/router/v1/cards/driver/details'
+
+# ДАТА СМЕНЫ ПРОВАЙДЕРА (IC-371, 10.12.2026). Кабинет завёл её в карточке водителя:
+# driver.driver_profile.edm_provider_changed_at — под полем «Провайдер ЭДО» он пишет
+# «Выбран 5 декабря 2026». Имя поля взято из кода самого кабинета (fleet.yandex.kz,
+# чанки profile-* и driver-form-*): значение он читает Temporal.PlainDate.from, то
+# есть показывает дату как она записана, без перевода часового пояса. Так же и мы —
+# берём ГГГГ-ММ-ДД из начала строки и ничего не пересчитываем.
+CARD_PROVIDER_CHANGED_AT = 'edm_provider_changed_at'
+_CARD_DATE = re.compile(r'\s*(\d{4})-(\d{2})-(\d{2})(?![\d])')
 
 # Больше сотни в ОТВЕТЕ сервер не отдаёт: limit 300 и 1000 возвращают ошибку.
 # Это ограничение страницы, а не запроса — см. MAX_FILTER_IDS.
@@ -666,6 +677,23 @@ class FleetClient:
         if not profile:
             return ''
         return str(profile.get('edm_provider') or '').strip()
+
+    @staticmethod
+    def card_provider_changed_at(profile):
+        """Дата смены провайдера из карточки — «ГГГГ-ММ-ДД» или пустая строка.
+
+        Пусто — «в карточке даты нет» (у сотрудника парка поля ЭДО нет вовсе, и
+        кабинет ставит дату не каждому). Не дата (мусор, 31 февраля) — тоже пусто:
+        лучше честная пустая ячейка, чем выдуманная дата в файле заказчицы.
+        """
+        value = (profile or {}).get(CARD_PROVIDER_CHANGED_AT)
+        match = _CARD_DATE.match(value) if isinstance(value, str) else None
+        if not match:
+            return ''
+        try:
+            return date(*(int(part) for part in match.groups())).isoformat()
+        except ValueError:
+            return ''
 
     def check(self):
         """Жива ли сессия. Возвращает {account, parks_count} либо кидает

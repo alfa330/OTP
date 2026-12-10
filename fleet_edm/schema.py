@@ -160,6 +160,15 @@ CREATE TABLE IF NOT EXISTS fleet_edm_card_providers (
 CREATE INDEX IF NOT EXISTS fleet_edm_card_providers_checked_idx
     ON fleet_edm_card_providers (checked_at);
 
+-- Дата смены провайдера из той же карточки (IC-371, 10.12.2026, client.CARD_PROVIDER_CHANGED_AT).
+-- changed_at_read — «дату из карточки читали», и пустая дата при нём — ответ («в карточке
+-- даты нет»). Записи до выкладки его не имеют: кеш такие не отдаёт, и карточку спрашивают
+-- заново — иначе первая же выгрузка после выкладки подтвердила бы большую часть строк
+-- вчерашним кешем, и колонка даты в файле осталась бы пустой.
+ALTER TABLE fleet_edm_card_providers ADD COLUMN IF NOT EXISTS provider_changed_at DATE;
+ALTER TABLE fleet_edm_card_providers
+    ADD COLUMN IF NOT EXISTS changed_at_read BOOLEAN NOT NULL DEFAULT FALSE;
+
 CREATE TABLE IF NOT EXISTS fleet_edm_session (
     id           INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     cookies      TEXT NOT NULL,

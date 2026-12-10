@@ -133,13 +133,17 @@ class FakeClient:
         else:
             name = {'paperdo': 'Бумажный документооборот', '2KZSP': 'Sapar',
                     '2KZVZ': 'Vezunchik.Pro'}[driver['provider']]
-        return {
+        card = {
             'edm_provider': name,
             'full_name': driver.get('full_name', 'Водитель ' + driver_id[:4]),
             'phone': driver.get('phone', '+77000000000'),
             'work_status': driver.get('work_status', 'working'),
             'employment_type': kind,
         }
+        # Дата смены провайдера (IC-371) — только у тех, кому кабинет её ставит.
+        if driver.get('changed_at') is not None:
+            card['edm_provider_changed_at'] = driver['changed_at']
+        return card
 
 
 def _xlsx(rows, headers=('Название парка', 'ID парка', 'Contractor ID', 'ФИО', 'телефон')):
@@ -490,15 +494,18 @@ class VerifyByCardTest(unittest.TestCase):
             self.assertEqual(entry['source'], engine.SOURCE_VERIFIED)
 
     class _Cache:
+        """Кеш карточек как в базе (IC-371): put — (ID, парк, провайдер, дата смены),
+        get — {ID: {'provider_name', 'provider_changed_at'}}."""
+
         def __init__(self):
             self.store = {}
 
         def get(self, ids):
-            return {cid: self.store[cid] for cid in ids if cid in self.store}
+            return {cid: dict(self.store[cid]) for cid in ids if cid in self.store}
 
         def put(self, entries):
-            for cid, _park, name in entries:
-                self.store[cid] = name
+            for cid, _park, name, changed_at in entries:
+                self.store[cid] = {'provider_name': name, 'provider_changed_at': changed_at}
 
     def test_cache_confirms_without_asking_again(self):
         # Повтор того же дня: карточку спросили утром, она совпала со списком — днём
@@ -549,7 +556,7 @@ class VerifyByCardTest(unittest.TestCase):
         rows = _park_rows(drivers)
         cache = self._Cache()
         engine.resolve(rows, self.LyingClient(drivers), control_sample=0, card_cache=cache)
-        self.assertEqual(set(cache.store.values()), {'Sapar'})
+        self.assertEqual({item['provider_name'] for item in cache.store.values()}, {'Sapar'})
 
         client = FakeClient(drivers)                  # сегодня карточка снова «Бумажный»
         second = engine.resolve(rows, client, control_sample=0, card_cache=cache)
@@ -2025,7 +2032,7 @@ class PriorKnownTest(unittest.TestCase):
 
     def test_card_answers_feed_the_cache(self):
         _rows, _client, cache, _resolution, sapar, paper = self._setup()
-        cached = {cid for cid, _park, _name in cache.put_rows}
+        cached = {row[0] for row in cache.put_rows}
         self.assertIn(paper, cached)
         self.assertNotIn(sapar, cached)                    # его не спрашивали
         self.assertEqual(len(cached), 23)
@@ -3123,6 +3130,210 @@ class HelpersTest(unittest.TestCase):
         as_list = FleetClient._normalize_cookies([{'name': 'Session_id', 'value': 'x'}])
         as_dict = FleetClient._normalize_cookies({'Session_id': 'x'})
         self.assertEqual(as_list, as_dict)
+
+
+# ── дата смены провайдера (IC-371) ───────────────────────────────────────────
+
+class ProviderChangedAtTest(unittest.TestCase):
+    """IC-371 (10.12.2026): кабинет завёл в карточке водителя дату выбора провайдера —
+    driver_profile.edm_provider_changed_at, под провайдером он пишет «Выбран 5 декабря
+    2026». Робот берёт её из каждой карточки, которую спрашивает, и кладёт в файл
+    колонкой «Дата смены провайдера» сразу после «Провайдера ЭДО»."""
+
+    def _drivers(self):
+        return {
+            _driver_id(1): {'park': PARK_A, 'provider': '2KZSP', 'changed_at': '2026-12-05'},
+            # Кабинет читает поле Temporal.PlainDate.from — дата как записана, без пояса.
+            _driver_id(2): {'park': PARK_A, 'provider': 'paperdo',
+                            'changed_at': '2026-11-30T23:30:00-05:00'},
+            _driver_id(3): {'park': PARK_A, 'provider': '2KZVZ'},          # даты в карточке нет
+            _driver_id(4): {'park': PARK_A, 'provider': 'paperdo',
+                            'employment_type': 'park_employee'},
+        }
+
+    def _sheet(self, rows, resolution):
+        workbook = load_workbook(report.build_workbook(rows, resolution, source_name='вход.xlsx'))
+        sheet = workbook['Водители']
+        headers = [cell.value for cell in sheet[1]]
+        id_column = headers.index('ID водителя') + 1
+        date_column = headers.index('Дата смены провайдера') + 1
+        cells = {sheet.cell(row=index, column=id_column).value:
+                 sheet.cell(row=index, column=date_column)
+                 for index in range(2, sheet.max_row + 1)}
+        context = {row[0]: row[1] for row in workbook['Контекст'].iter_rows(values_only=True)}
+        return headers, cells, context
+
+    def test_card_date_is_read_as_the_cabinet_shows_it(self):
+        day = FleetClient.card_provider_changed_at
+        self.assertEqual(day({'edm_provider_changed_at': '2026-12-05'}), '2026-12-05')
+        self.assertEqual(day({'edm_provider_changed_at': '2026-12-05T10:11:12+03:00'}), '2026-12-05')
+        self.assertEqual(day({'edm_provider_changed_at': '2026-12-05T23:30:00-05:00'}), '2026-12-05')
+        self.assertEqual(day({'edm_provider_changed_at': ' 2026-12-05 '}), '2026-12-05')
+        # Нет даты или не дата — честная пустота, а не выдуманное число.
+        for value in (None, '', 'вчера', '2026-02-31', '20261205', '2026-12-051', 20261205,
+                      {'value': '2026-12-05'}):
+            self.assertEqual(day({'edm_provider_changed_at': value}), '', value)
+        self.assertEqual(day({}), '')
+        self.assertEqual(day(None), '')
+
+    def test_every_checked_row_carries_the_card_date_into_the_file(self):
+        import json
+        drivers = self._drivers()
+        rows = _park_rows(drivers)
+        result = engine.resolve(rows, FakeClient(drivers), control_sample=0)
+        dates = {cid: entry.get('provider_changed_at') for cid, entry in result['results'].items()}
+        self.assertEqual(dates, {_driver_id(1): '2026-12-05', _driver_id(2): '2026-11-30',
+                                 _driver_id(3): '', _driver_id(4): ''})
+        json.dumps(result['results'])         # строка уезжает в контрольную точку (JSONB)
+
+        headers, cells, context = self._sheet(rows, result)
+        self.assertEqual(headers[headers.index('Провайдер ЭДО') + 1], 'Дата смены провайдера')
+        first = cells[_driver_id(1)]
+        self.assertEqual(first.value, datetime(2026, 12, 5))      # настоящая дата, не текст
+        self.assertEqual(first.number_format, 'dd.mm.yyyy')
+        self.assertEqual(cells[_driver_id(2)].value, datetime(2026, 11, 30))
+        self.assertIsNone(cells[_driver_id(3)].value)
+        self.assertIsNone(cells[_driver_id(4)].value)
+        self.assertEqual(context['Дата смены провайдера'], 'есть у 2 строк — из карточки водителя')
+        self.assertIn('Дата смены провайдера — из карточки водителя.', context)
+
+    def test_rows_added_by_card_lookup_carry_the_date(self):
+        # Мелкий парк (меньше CARDS_CHEAPER_BELOW строк) спрашивается карточкой сразу.
+        drivers = {_driver_id(9): {'park': PARK_B, 'provider': '2KZSP', 'changed_at': '2026-12-01'}}
+        result = engine.resolve(_park_rows(drivers), FakeClient(drivers), control_sample=0)
+        entry = result['results'][_driver_id(9)]
+        self.assertEqual((entry['source'], entry['provider_changed_at']), ('карточка', '2026-12-01'))
+
+    def test_control_check_rows_carry_the_date(self):
+        # «Карточкой только Бумажный» — остальные строки остаются ответом фильтра и
+        # получают дату из контрольной сверки.
+        drivers = {_driver_id(i): {'park': PARK_A, 'provider': '2KZSP', 'changed_at': '2026-10-0%d' % i}
+                   for i in range(1, 5)}
+        result = engine.resolve(_park_rows(drivers), FakeClient(drivers), control_sample=10,
+                                verify_providers=('paperdo',))
+        self.assertEqual(result['check']['checked'], 4)
+        for i in range(1, 5):
+            self.assertEqual(result['results'][_driver_id(i)]['provider_changed_at'],
+                             '2026-10-0%d' % i)
+
+    def test_card_cache_keeps_the_date_for_rows_confirmed_without_a_card(self):
+        # Только ИП: сотрудника парка обход добирает карточкой мимо суточного кеша —
+        # так было и до IC-371, тест про кеш подтверждений.
+        drivers = {cid: info for cid, info in self._drivers().items() if cid != _driver_id(4)}
+        rows = _park_rows(drivers)
+        cache = VerifyByCardTest._Cache()
+        engine.resolve(rows, FakeClient(drivers), control_sample=0, card_cache=cache)
+        self.assertEqual(cache.store[_driver_id(1)],
+                         {'provider_name': 'Sapar', 'provider_changed_at': '2026-12-05'})
+        self.assertEqual(cache.store[_driver_id(3)]['provider_changed_at'], '')
+
+        client = FakeClient(drivers)
+        second = engine.resolve(rows, client, control_sample=0, card_cache=cache)
+        self.assertEqual(client.card_calls, [])
+        self.assertEqual(second['verify']['from_cache'], 3)
+        self.assertEqual(second['results'][_driver_id(1)]['provider_changed_at'], '2026-12-05')
+        self.assertEqual(second['results'][_driver_id(2)]['provider_changed_at'], '2026-11-30')
+
+    def test_prior_rows_take_the_date_from_the_same_card(self):
+        drivers = {_driver_id(i): {'park': PARK_A, 'provider': '2KZSP'} for i in range(1, 25)}
+        known = {_driver_id(1): {'provider_name': 'Sapar', 'park_id': PARK_A,
+                                 'checked_at': datetime(2026, 12, 1, tzinfo=timezone.utc),
+                                 'provider_changed_at': '2026-09-15'}}
+        resolution = engine.resolve(_park_rows(drivers), FakeClient(drivers, provider_filter_broken=True),
+                                    control_sample=0, card_cache=PriorKnownTest._Cache(known),
+                                    verify_providers=('paperdo',))
+        entry = resolution['results'][_driver_id(1)]
+        self.assertEqual((entry['source'], entry['provider_changed_at']),
+                         (engine.SOURCE_PRIOR, '2026-09-15'))
+
+    def test_report_leaves_a_broken_date_empty(self):
+        cid = _driver_id(5)
+        rows = [{'contractor_id': cid, 'park_id': PARK_A}]
+        resolution = {'results': {cid: {'contractor_id': cid, 'park_id': PARK_A, 'provider_id': '2KZSP',
+                                        'provider_name': 'Sapar', 'provider_changed_at': 'вчера',
+                                        'source': engine.SOURCE_VERIFIED}},
+                      'providers': PROVIDERS, 'park_names': {}}
+        _headers, cells, context = self._sheet(rows, resolution)
+        self.assertIsNone(cells[cid].value)
+        self.assertEqual(context['Дата смены провайдера'], 'есть у 0 строк — из карточки водителя')
+
+    def test_rows_checked_before_the_date_are_named_not_hidden(self):
+        """Выгрузка шла во время выкладки и продолжилась с контрольной точки: у строк,
+        проверенных карточкой ДО IC-371, поля даты нет вовсе. Пустая ячейка у них — не «в
+        карточке даты нет», и «Контекст» говорит это числом с подсказкой «Собрать заново»;
+        строка, где дату спросили и её нет, в это число не входит."""
+        old, asked, listed = _driver_id(6), _driver_id(7), _driver_id(8)
+        rows = [{'contractor_id': cid, 'park_id': PARK_A} for cid in (old, asked, listed)]
+        base = {'park_id': PARK_A, 'provider_id': '2KZSP', 'provider_name': 'Sapar'}
+        resolution = {'results': {
+            old: dict(base, contractor_id=old, source=engine.SOURCE_VERIFIED),
+            asked: dict(base, contractor_id=asked, source=engine.SOURCE_VERIFIED, provider_changed_at=''),
+            listed: dict(base, contractor_id=listed, source='список'),  # карточка молчала — своя строка
+        }, 'providers': PROVIDERS, 'park_names': {}}
+        _headers, _cells, context = self._sheet(rows, resolution)
+        self.assertTrue(context['ДАТУ СМЕНЫ ПРОВАЙДЕРА НЕ СПРАШИВАЛИ'].startswith('1 строк:'))
+        self.assertIn('«Собрать заново»', context['ДАТУ СМЕНЫ ПРОВАЙДЕРА НЕ СПРАШИВАЛИ'])
+
+        resolution['results'][old]['provider_changed_at'] = '2026-12-02'
+        _headers, _cells, context = self._sheet(rows, resolution)
+        self.assertNotIn('ДАТУ СМЕНЫ ПРОВАЙДЕРА НЕ СПРАШИВАЛИ', context)
+
+
+class CardCacheQueriesTest(unittest.TestCase):
+    """Кеш карточек в базе (fleet_edm.queries) без базы: что пишется и что читается."""
+
+    class _Cursor:
+        def __init__(self, rows=()):
+            self.rows = list(rows)
+            self.sql = []
+
+        def execute(self, sql, params=None):
+            self.sql.append(sql)
+
+        def fetchall(self):
+            return list(self.rows)
+
+    def test_save_marks_rows_whose_date_was_read(self):
+        from unittest import mock
+        from fleet_edm import queries
+        seen = {}
+
+        def fake_execute_values(cursor, sql, values, template=None, page_size=100):
+            seen.update(sql=sql, values=values, template=template)
+
+        with mock.patch.object(queries, 'execute_values', fake_execute_values):
+            queries.save_card_providers(object(), [
+                ('a' * 32, PARK_A, 'Sapar', '2026-12-05'),
+                ('b' * 32, PARK_A, 'Sapar', ''),          # дату читали — в карточке её нет
+                ('c' * 32, None, 'Sapar'),                # без даты — не подтверждение для файла
+            ])
+        self.assertEqual(seen['values'], [
+            ('a' * 32, PARK_A, 'Sapar', '2026-12-05', True),
+            ('b' * 32, PARK_A, 'Sapar', None, True),
+            ('c' * 32, None, 'Sapar', None, False),
+        ])
+        self.assertIn('%s::date', seen['template'])
+        self.assertIn('changed_at_read = EXCLUDED.changed_at_read', seen['sql'])
+
+    def test_cache_gives_only_rows_with_the_date_read(self):
+        from datetime import date
+        from fleet_edm import queries
+        cursor = self._Cursor([('a' * 32, 'Sapar', date(2026, 12, 5)), ('b' * 32, 'Sapar', None)])
+        known = queries.load_card_providers(cursor, ['a' * 32, 'b' * 32])
+        self.assertIn('AND changed_at_read', cursor.sql[0])
+        self.assertEqual(known, {
+            'a' * 32: {'provider_name': 'Sapar', 'provider_changed_at': '2026-12-05'},
+            'b' * 32: {'provider_name': 'Sapar', 'provider_changed_at': ''},
+        })
+
+    def test_known_providers_bring_the_date_as_text(self):
+        from datetime import date
+        from fleet_edm import queries
+        checked = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        cursor = self._Cursor([('a' * 32, 'Sapar', PARK_A, checked, date(2026, 9, 15))])
+        known = queries.load_known_providers(cursor, ['a' * 32], max_age_days=35)
+        self.assertEqual(known['a' * 32]['provider_changed_at'], '2026-09-15')
+        self.assertEqual(known['a' * 32]['checked_at'], checked)
 
 
 if __name__ == '__main__':

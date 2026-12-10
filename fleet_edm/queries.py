@@ -42,6 +42,12 @@ def _row_to_dict(cursor, row):
     return dict(zip(_columns(cursor), row))
 
 
+def _day(value):
+    """DATE из базы → «ГГГГ-ММ-ДД», NULL → '': строка результата обхода уезжает
+    в контрольную точку (JSONB), а date модуль json не сериализует."""
+    return value.isoformat() if hasattr(value, 'isoformat') else str(value or '')
+
+
 # ── Задания ──────────────────────────────────────────────────────────────────
 
 def create_job(cursor, *, user_id, user_name, source_name, source_bytes,
@@ -519,66 +525,87 @@ def load_known_providers(cursor, contractor_ids, max_age_days):
     В отличие от load_card_providers, отдаёт и дату: вызывающий сам решает, чему
     из этого верить (настоящему провайдеру — да, «бумажному» — нет; срок и
     правило — engine.KNOWN_PROVIDER_DAYS), а дата уходит в комментарий строки
-    отчёта. Возвращает {contractor_id: {'provider_name', 'park_id', 'checked_at'}}.
+    отчёта. Возвращает {contractor_id: {'provider_name', 'park_id', 'checked_at',
+    'provider_changed_at'}}; дата смены провайдера — «ГГГГ-ММ-ДД» или ''.
     """
     ids = [str(cid) for cid in (contractor_ids or []) if cid]
     if not ids:
         return {}
     cursor.execute(
         """
-        SELECT contractor_id, provider_name, park_id, checked_at
+        SELECT contractor_id, provider_name, park_id, checked_at, provider_changed_at
           FROM fleet_edm_card_providers
          WHERE contractor_id = ANY(%s)
            AND checked_at > NOW() - (%s || ' days')::INTERVAL
         """,
         (ids, str(int(max_age_days))),
     )
-    return {row[0]: {'provider_name': row[1], 'park_id': row[2], 'checked_at': row[3]}
+    return {row[0]: {'provider_name': row[1], 'park_id': row[2], 'checked_at': row[3],
+                     'provider_changed_at': _day(row[4])}
             for row in cursor.fetchall()}
 
 
 def load_card_providers(cursor, contractor_ids, max_age_days=CARD_CACHE_DAYS):
     """Что карточка говорила про этих людей и не протухло ли это.
 
-    Возвращает {contractor_id: provider_name}. Строки старше срока не отдаём
-    вовсе: провайдера меняют, и подтверждение двухнедельной давности — это уже
-    не подтверждение, а прошлогодний снимок.
+    Возвращает {contractor_id: {'provider_name', 'provider_changed_at'}}; дата
+    смены провайдера — «ГГГГ-ММ-ДД» или '' («в карточке даты нет»). Строки старше
+    срока не отдаём вовсе: провайдера меняют, и подтверждение двухнедельной
+    давности — это уже не подтверждение, а прошлогодний снимок. И записи, где дату
+    из карточки не читали (до IC-371), тоже не отдаём: для файла это не ответ, и
+    карточку спросят заново.
     """
     ids = [str(cid) for cid in (contractor_ids or []) if cid]
     if not ids:
         return {}
     cursor.execute(
         """
-        SELECT contractor_id, provider_name
+        SELECT contractor_id, provider_name, provider_changed_at
           FROM fleet_edm_card_providers
          WHERE contractor_id = ANY(%s)
            AND checked_at > NOW() - (%s || ' days')::INTERVAL
+           AND changed_at_read
         """,
         (ids, str(int(max_age_days))),
     )
-    return {row[0]: row[1] for row in cursor.fetchall()}
+    return {row[0]: {'provider_name': row[1], 'provider_changed_at': _day(row[2])}
+            for row in cursor.fetchall()}
 
 
 def save_card_providers(cursor, rows):
-    """rows: [(contractor_id, park_id, provider_name), …].
+    """rows: [(contractor_id, park_id, provider_name, provider_changed_at), …];
+    дата — «ГГГГ-ММ-ДД» или '' («в карточке даты нет»).
 
     Пишем и совпавшие, и расходящиеся: смысл кеша в том, чтобы НЕ спрашивать
     второй раз, а совпавших как раз большинство. checked_at обновляем всегда —
     иначе строка протухнет по первой записи и её спросят заново.
+
+    Строка из трёх полей (без даты) — ответ без даты: пишется с changed_at_read =
+    FALSE, и кеш её как подтверждение не отдаст (см. load_card_providers).
     """
     if not rows:
         return 0
+    values = []
+    for row in rows:
+        cid, park, name = row[0], row[1], row[2]
+        read = len(row) > 3
+        changed_at = str(row[3] or '').strip()[:10] if read else ''
+        values.append((str(cid), (park or None), str(name or ''), changed_at or None, read))
     execute_values(
         cursor,
         """
-        INSERT INTO fleet_edm_card_providers (contractor_id, park_id, provider_name)
+        INSERT INTO fleet_edm_card_providers (contractor_id, park_id, provider_name,
+                                              provider_changed_at, changed_at_read)
         VALUES %s
         ON CONFLICT (contractor_id) DO UPDATE
             SET park_id = COALESCE(EXCLUDED.park_id, fleet_edm_card_providers.park_id),
                 provider_name = EXCLUDED.provider_name,
+                provider_changed_at = EXCLUDED.provider_changed_at,
+                changed_at_read = EXCLUDED.changed_at_read,
                 checked_at = NOW()
         """,
-        [(str(cid), (park or None), str(name or '')) for cid, park, name in rows],
+        values,
+        template='(%s, %s, %s, %s::date, %s)',
         page_size=500,
     )
     return len(rows)

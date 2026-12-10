@@ -680,10 +680,21 @@ def _pace_note(started_at, done, total):
     return ', ~{:.0f}/мин, осталось ~{}'.format(per_minute, left_text)
 
 
-def _entry_prior(contractor_id, park_id, provider_name, provider_id, info, known_at):
+def _day_text(value):
+    """Дата смены провайдера для строки результата: «ГГГГ-ММ-ДД» или ''.
+
+    Строкой, а не date: строка результата уезжает в контрольную точку (JSONB), а
+    date модуль json не сериализует — упала бы запись прогресса посреди обхода."""
+    if hasattr(value, 'isoformat'):
+        return value.isoformat()[:10]
+    return str(value or '').strip()[:10]
+
+
+def _entry_prior(contractor_id, park_id, provider_name, provider_id, info, known_at,
+                 changed_at=''):
     """Строка, чей провайдер взят из прежней выгрузки (см. SOURCE_PRIOR). ФИО,
     телефон и статус — сегодняшние, из разбора остатка; дата в комментарии —
-    когда провайдер был записан."""
+    когда провайдер был записан; дата смены провайдера — из той же карточки."""
     stamp = known_at.strftime('%d.%m.%Y') if hasattr(known_at, 'strftime') \
         else str(known_at or '')[:10]
     return {
@@ -691,6 +702,7 @@ def _entry_prior(contractor_id, park_id, provider_name, provider_id, info, known
         'park_id': park_id,
         'provider_id': provider_id,
         'provider_name': provider_name,
+        'provider_changed_at': _day_text(changed_at),
         'full_name': str(info.get('full_name') or '').strip(),
         'phone': str(info.get('phone') or '').strip(),
         'work_status': str(info.get('work_status') or '').strip(),
@@ -715,8 +727,10 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
     у вызывающего.
 
     helpers — другие учётки того же кабинета, только для карточек (CardPool).
-    card_cache — объект с get/put (подтверждения «бумажных», неделя) и, если
-    есть, get_known (всё известное за KNOWN_PROVIDER_DAYS, с датой).
+    card_cache — объект с get/put и, если есть, get_known (всё известное за
+    KNOWN_PROVIDER_DAYS, с датой). get — ответы карточек за сутки:
+    {ID: {'provider_name', 'provider_changed_at'}}; put принимает строки
+    (ID, парк, провайдер, дата смены провайдера «ГГГГ-ММ-ДД» или '').
     parks — диспетчерские основной учётки, если их уже спросили (выбор учётки,
     см. accounts.choose): второй раз тот же запрос не шлём.
     on_helper_retire(клиент, ошибка) — помощница выбыла до конца прогона (вход
@@ -987,7 +1001,7 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
                 continue
             entry = _entry_prior(contractor_id, park_id or item.get('park_id') or '',
                                  provider_name, by_name.get(provider_name, ''), info,
-                                 item.get('checked_at'))
+                                 item.get('checked_at'), item.get('provider_changed_at'))
             results[contractor_id] = entry
             prior_rows.append((contractor_id, entry['park_id'], entry))
         if prior_rows:
@@ -1066,7 +1080,8 @@ def resolve(rows, client: FleetClient, *, progress=None, control_sample=CONTROL_
                 save(rows=[(entry['contractor_id'], entry.get('park_id'), entry)])
                 if entry.get('source') == 'карточка':
                     fresh_cards.append((entry['contractor_id'], entry.get('park_id'),
-                                        entry.get('provider_name') or ''))
+                                        entry.get('provider_name') or '',
+                                        entry.get('provider_changed_at') or ''))
             if done % PROGRESS_EVERY == 0 or done == total:
                 if card_cache is not None and fresh_cards:
                     card_cache.put(list(fresh_cards))
@@ -1263,10 +1278,13 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
                           'Подтверждение «{}»'.format(label)))
     before = client.requests_count
 
-    def apply(contractor_id, card_value):
+    def apply(contractor_id, card_value, changed_at=''):
         """Кладёт ответ карточки в строку. Возвращает True, если значение
         пришлось поправить."""
         entry = results[contractor_id]
+        # Дата смены провайдера — часть того же ответа карточки (IC-371). Пустая —
+        # тоже ответ: «в карточке даты нет».
+        entry['provider_changed_at'] = _day_text(changed_at)
         if not card_value:
             # Пусто в карточке — «поле не про него». Списку тут верить не в чем,
             # но и переписывать нечем: оставляем как есть и считаем. Отметка — в
@@ -1309,16 +1327,17 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
         known = cache.get(pending) or {}
         if known:
             rows = []
-            for contractor_id, card_value in known.items():
+            for contractor_id, card in known.items():
                 entry = results.get(contractor_id)
                 if entry is None:
                     continue
-                if (card_value or '') != (entry.get('provider_name') or ''):
+                card_value = (card or {}).get('provider_name') or ''
+                if card_value != (entry.get('provider_name') or ''):
                     # Прежняя карточка расходится с сегодняшним списком: кто прав —
                     # неизвестно (провайдера меняют), значит спрашиваем карточку заново,
                     # а не переписываем сегодняшний ответ вчерашним.
                     continue
-                apply(contractor_id, card_value)
+                apply(contractor_id, card_value, (card or {}).get('provider_changed_at'))
                 outcome['from_cache'] += 1
                 rows.append((contractor_id, entry.get('park_id'), entry))
             save(rows=rows)
@@ -1345,15 +1364,16 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
         except FleetError as error:
             logging.warning('Провайдер ЭДО: карточка %s… не ответила при '
                             'подтверждении (%s)', contractor_id[:8], str(error)[:80])
-            return contractor_id, None
+            return contractor_id, None, ''
         if profile is None:
-            return contractor_id, None
-        return contractor_id, FleetClient.card_provider(profile)
+            return contractor_id, None, ''
+        return (contractor_id, FleetClient.card_provider(profile),
+                FleetClient.card_provider_changed_at(profile))
 
     fresh = []
 
     def tick(result, done, total):
-        contractor_id, card_value = result
+        contractor_id, card_value, changed_at = result
         if card_value is None:
             # Не спросили — значение списка остаётся, но ярлык НЕ меняем: пусть
             # следующая попытка вернётся к этой строке. Раньше здесь стоял
@@ -1364,10 +1384,10 @@ def _verify_by_card(client, results, providers, verify_providers, progress,
             outcome['silent'] += 1
         else:
             outcome['checked'] += 1
-            apply(contractor_id, card_value)
+            apply(contractor_id, card_value, changed_at)
             entry = results[contractor_id]
             save(rows=[(contractor_id, entry.get('park_id'), entry)])
-            fresh.append((contractor_id, entry.get('park_id'), card_value))
+            fresh.append((contractor_id, entry.get('park_id'), card_value, changed_at))
         if done % PROGRESS_EVERY == 0 or done == total:
             if cache is not None and fresh:
                 # Кеш пополняем по ходу, а не в конце: прогон на тысячи строк
@@ -1450,17 +1470,18 @@ def _control_check(cards, results, providers, control_sample, progress, rng, *,
             except FleetError as error:
                 logging.warning('Провайдер ЭДО: карточка %s… не ответила при контрольной '
                                 'сверке (%s)', contractor_id[:8], str(error)[:80])
-                return contractor_id, kind, False, False, ''
+                return contractor_id, kind, False, False, '', ''
             if profile is None:
-                return contractor_id, kind, True, False, ''
-            return contractor_id, kind, True, True, FleetClient.card_provider(profile)
+                return contractor_id, kind, True, False, '', ''
+            return (contractor_id, kind, True, True, FleetClient.card_provider(profile),
+                    FleetClient.card_provider_changed_at(profile))
 
         fresh = []
         fixed = [0]
         started = time.time()
 
         def tick(outcome, done_count, total):
-            contractor_id, kind, answered, found, card_value = outcome
+            contractor_id, kind, answered, found, card_value, changed_at = outcome
             if not answered:
                 # Не спросили — строка остаётся непроверенной и может попасть в
                 # выборку следующей попытки.
@@ -1470,6 +1491,9 @@ def _control_check(cards, results, providers, control_sample, progress, rng, *,
                 listed = entry.get('provider_name') or ''
                 entry['control'] = {'kind': kind, 'listed': listed, 'found': found,
                                     'card': card_value}
+                if found:
+                    # Карточку спросили — дата смены провайдера из неё (IC-371).
+                    entry['provider_changed_at'] = _day_text(changed_at)
                 if found and card_value and card_value != listed:
                     fixed[0] += 1
                     entry['was_provider_name'] = listed
@@ -1484,7 +1508,7 @@ def _control_check(cards, results, providers, control_sample, progress, rng, *,
                     entry['comment'] = 'Контрольная сверка: карточка подтвердила'
                 save(rows=[(contractor_id, entry.get('park_id'), entry)])
                 if found:
-                    fresh.append((contractor_id, entry.get('park_id'), card_value))
+                    fresh.append((contractor_id, entry.get('park_id'), card_value, changed_at))
             if done_count % PROGRESS_EVERY == 0 or done_count == total:
                 if cache is not None and fresh:
                     cache.put(list(fresh))
@@ -2166,6 +2190,7 @@ def _card_lookup(client, contractor_id, park_id, parks, allow_scan=True):
             'contractor_id': contractor_id,
             'provider_id': '',
             'provider_name': FleetClient.card_provider(profile),
+            'provider_changed_at': FleetClient.card_provider_changed_at(profile),
             'full_name': str(profile.get('full_name') or '').strip() or _card_name(profile),
             'phone': _card_phone(profile),
             'work_status': str(profile.get('work_status') or '').strip(),

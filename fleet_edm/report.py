@@ -22,7 +22,7 @@ openpyxl держит в памяти каждую ячейку, и сборка
 """
 
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 from zoneinfo import ZoneInfo
@@ -48,12 +48,21 @@ COLUMNS = (
     ('work_status', 'Статус в Fleet', 16),
     ('employment_type', 'Тип сотрудничества', 20),
     ('provider_name', 'Провайдер ЭДО', 26),
+    # IC-371: та же дата, что кабинет пишет под провайдером в карточке водителя
+    # («Выбран 5 декабря 2026»). Ячейка — настоящая дата Excel: фильтр и сортировка
+    # по ней работают, а не по тексту.
+    ('provider_changed_at', 'Дата смены провайдера', 22),
     ('source', 'Источник', 12),
     ('comment', 'Комментарий', 40),
 )
 
 # Колонки, которые обязаны остаться текстом (см. шапку модуля).
 TEXT_COLUMNS = ('park_id', 'contractor_id', 'phone')
+
+# Колонки-даты и их вид. Формат строчными: заглавное 'DD' Quick Look на Маке читает
+# как «день года» (336.12.2026).
+DATE_COLUMNS = ('provider_changed_at',)
+DATE_FORMAT = 'dd.mm.yyyy'
 
 NOT_FOUND = 'не найден'
 
@@ -191,7 +200,7 @@ def _rows_for_sheet(rows, results, park_names, no_access_parks=()):
 
 
 def _iter_rows_for_sheet(rows, results, park_names, no_access_parks=()):
-    from .engine import (EMPLOYMENT_LABELS, PARK_EMPLOYEE, SOURCE_NO_ACCESS,
+    from .engine import (CARD_SOURCES, EMPLOYMENT_LABELS, PARK_EMPLOYEE, SOURCE_NO_ACCESS,
                          SOURCE_NO_PROVIDER, WORK_STATUS_LABELS)
 
     # Есть закрытые диспетчерские — «ни в одной» превращается в неправду: туда мы
@@ -236,6 +245,12 @@ def _iter_rows_for_sheet(rows, results, park_names, no_access_parks=()):
                                                      entry.get('employment_type') or ''),
             'provider_name': entry.get('provider_name') or (
                 NOT_FOUND if not entry else NO_ACCESS if no_access else ''),
+            'provider_changed_at': _card_day(entry.get('provider_changed_at')),
+            # Карточку спросили до IC-371 (выгрузка шла во время выкладки и продолжилась
+            # уже с датой): поля в строке нет вовсе. Пустая ячейка тут не «в карточке даты
+            # нет», а «не спрашивали» — «Контекст» говорит это числом.
+            'date_unasked': bool(entry.get('provider_name')) and entry.get('source') in CARD_SOURCES
+                            and 'provider_changed_at' not in entry,
             # Источника у такой строки нет — мы ничего не получили; ответ стоит в
             # колонке провайдера, как у «не найден».
             'source': '' if no_access else (entry.get('source') or ''),
@@ -243,13 +258,27 @@ def _iter_rows_for_sheet(rows, results, park_names, no_access_parks=()):
         }
 
 
+def _card_day(value):
+    """«ГГГГ-ММ-ДД» из строки обхода → date для ячейки; не дата → '' (пустая ячейка,
+    а не текст, который Excel не отфильтрует как дату)."""
+    try:
+        return date.fromisoformat(str(value or '').strip()[:10])
+    except ValueError:
+        return ''
+
+
 def _summarize(table):
     """Итоги листа за один проход: сколько строк, свод по провайдерам и по
-    паркам, сколько определено / не найдено / без доступа."""
+    паркам, сколько определено / не найдено / без доступа и у скольких есть
+    дата смены провайдера."""
     counts, parks = {}, {}
-    total = resolved = not_found = no_access = 0
+    total = resolved = not_found = no_access = dated = date_unasked = 0
     for row in table:
         total += 1
+        if row.get('provider_changed_at'):
+            dated += 1
+        elif row.get('date_unasked'):
+            date_unasked += 1
         provider = row['provider_name']
         name = provider or 'не указан'
         counts[name] = counts.get(name, 0) + 1
@@ -265,6 +294,7 @@ def _summarize(table):
             resolved += 1
     return {
         'total': total, 'resolved': resolved, 'not_found': not_found, 'no_access': no_access,
+        'dated': dated, 'date_unasked': date_unasked,
         'counts': dict(sorted(counts.items(), key=lambda item: -item[1])),
         'by_park': dict(sorted(parks.items(), key=lambda item: -item[1]['total'])),
     }
@@ -387,6 +417,8 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         ('Строк в файле', total),
         ('Провайдер определён', '{} ({:.3f}%)'.format(
             resolved, (resolved / total * 100) if total else 0)),
+        ('Дата смены провайдера', 'есть у {} строк — из карточки водителя'.format(
+            summary['dated'])),
         ('Не найдено в кабинете', summary['not_found']),
         ('Запросов в кабинет', resolution.get('requests') or 0),
         ('', None),
@@ -398,6 +430,9 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         ('«Бумажный документооборот» — это выбранный провайдер, а не пропуск.',
          'Не путать с «не найден»: там водителя нет в кабинете.'),
         ('Провайдера можно сменить.', 'Значение верно на дату сборки, выше.'),
+        ('Дата смены провайдера — из карточки водителя.',
+         'Та же, что кабинет пишет под провайдером («Выбран …»). Пусто — в карточке '
+         'даты нет или карточку спросить не удалось.'),
         ('Пустой провайдер у сотрудника парка — норма.',
          'Поле ЭДО есть только у ИП и самозанятых.'),
         ('Соединение по ID водителя, а не по ФИО.', 'Совпадение точное.'),
@@ -407,6 +442,11 @@ def _fill_context(sheet, summary, resolution, source_name, generated_at):
         lines.append(('Поправлено по карточке',
                       '{}: список «{}», карточка «{}»'.format(
                           fixed['contractor_id'], fixed['list'], fixed['card'])))
+    if summary.get('date_unasked'):
+        lines.append(('ДАТУ СМЕНЫ ПРОВАЙДЕРА НЕ СПРАШИВАЛИ',
+                      '{} строк: их карточку проверили до того, как выгрузка стала брать '
+                      'дату (выгрузка шла во время обновления раздела). «Собрать заново» в '
+                      'истории выгрузок даст дату и им'.format(summary['date_unasked'])))
     if stats.get('unverified'):
         lines.append(('НЕ СМОГЛИ ПРОВЕРИТЬ',
                       '{} строк: диспетчерские не ответили на запрос карточки. Это '
@@ -474,6 +514,7 @@ def _fill_drivers(sheet, table, total):
     sheet.append([_styled(sheet, title, font=HEADER_FONT, fill=HEADER_FILL, alignment=centered)
                   for _key, title, _width in COLUMNS])
     text_keys = frozenset(TEXT_COLUMNS)
+    date_keys = frozenset(DATE_COLUMNS)
     for row in table:
         values = []
         for key, _title, _width in COLUMNS:
@@ -481,6 +522,8 @@ def _fill_drivers(sheet, table, total):
             if key in text_keys:
                 # Текстом всегда, даже если значение пришло числом (см. шапку модуля).
                 value = _styled(sheet, '' if value is None else str(value), number_format='@')
+            elif key in date_keys and value:
+                value = _styled(sheet, value, number_format=DATE_FORMAT)
             values.append(value)
         sheet.append(values)
 
