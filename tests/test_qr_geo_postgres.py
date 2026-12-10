@@ -271,6 +271,31 @@ def test_gate_needs_a_fresh_point_inside_own_zone(world):
     assert _gate(db, OFFICE, sid) == (True, False)
 
 
+def test_icore_phone_session_is_not_checked(world):
+    """Владелец 10.12.2026: «по айкорфону такое наложение делать не нужно, только по сайту». Телефон входит
+    своим HTTP-клиентом («iCORE Phone»), и место у его сессии не проверяется вовсе — ни замком, ни точками."""
+    db, zones = world
+    phone = _session(db, OFFICE)
+    site = _session(db, OFFICE)
+    with db._get_cursor() as cursor:
+        cursor.execute("UPDATE user_sessions SET user_agent = 'iCORE Phone' WHERE session_id = %s", (phone,))
+    assert _gate(db, OFFICE, phone) == (False, False)
+    assert gate.session_geo_ok(db, OFFICE, phone) is True
+    with db._get_cursor() as cursor:
+        assert gate.status_on(cursor, OFFICE, phone, True) == {'required': False}
+    far = _far_from_abaya()
+    for _ in range(2):
+        body, _ = gate.process_fix(db, user_id=OFFICE, user_name='Офисова Алия', session_id=phone,
+                                   payload={'lat': far[0], 'lng': far[1], 'accuracy': 25})
+        assert body['closed_now'] is False and body['qr_granted'] is True and body['granted'] is True
+    with db._get_cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM qr_geo_session_state WHERE session_id = %s", (phone,))
+        assert cursor.fetchone() == (0,)
+    # Сайт того же человека — по-прежнему с проверкой места.
+    assert _gate(db, OFFICE, site) == (True, False)
+    assert gate.session_geo_ok(db, OFFICE, site) is False
+
+
 def test_people_without_zones_pass(world):
     db, _zones = world
     sid = _session(db, TRAINEE)

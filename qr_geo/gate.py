@@ -72,11 +72,12 @@ def status_on(cursor, user_id, session_id, qr_granted):
     session_id = _valid_session(session_id)
     if not session_id or not schema.schema_is_ready(cursor):
         return {'required': False}
-    zones = queries.person_zones(cursor, user_id)
+    # Не проверяется — нет зон, или это сессия iCORE Phone (queries.PHONE_UA_PATTERN).
+    zoned, inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
+    zones = queries.person_zones(cursor, user_id) if zoned else []
     if not zones:
         return {'required': False}
     state = queries.session_state(cursor, session_id, geometry.FRESH_SECONDS)
-    _zoned, inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
     payload = {
         'required': True,
         'ok': bool(inside),
@@ -221,7 +222,9 @@ def process_fix(db, *, user_id, user_name, session_id, payload, client_ip=None, 
             return {'status': 'success', 'qr_granted': None, 'geo': {'required': False}}, 200
         if info:
             queries.save_device(cursor, session_id, info)
-        zones = queries.person_zones(cursor, user_id)
+        # Сессия iCORE Phone место не проверяет — её точки не пишем и доступ по ним не закрываем.
+        zoned, _inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
+        zones = queries.person_zones(cursor, user_id) if zoned else []
         unlocked = queries.session_unlocked(cursor, session_id, user_id)
         if zones and unlocked:
             result = geometry.verdict_for(zones, lat, lng, accuracy)

@@ -56,8 +56,17 @@ top AS (SELECT MAX(level) AS level FROM matched),
 eff AS (SELECT m.zone_id FROM matched m JOIN top ON m.level = top.level)
 """
 
+# Сессия iCORE Phone: телефон входит своим HTTP-клиентом с подписью «iCORE Phone» (WinHttpOpen в
+# iCoreAuth.cpp), и она остаётся у сессии навсегда — по ней и отличаем. Владелец 10.12.2026: «на данный
+# момент по айкорфону такое наложение делать не нужно, только по сайту» — место у таких сессий не проверяется.
+PHONE_UA_PATTERN = 'iCORE Phone%'
+
 _GATE_SQL = _PERSON_RULES + """
-SELECT EXISTS (SELECT 1 FROM eff WHERE zone_id IS NOT NULL),
+SELECT EXISTS (SELECT 1 FROM eff WHERE zone_id IS NOT NULL)
+       AND NOT EXISTS (
+           SELECT 1 FROM user_sessions us
+            WHERE us.session_id = %(session_id)s AND us.user_agent ILIKE %(phone_ua)s
+       ),
        EXISTS (
            SELECT 1
              FROM qr_geo_session_state s
@@ -75,10 +84,11 @@ SELECT EXISTS (SELECT 1 FROM eff WHERE zone_id IS NOT NULL),
 def gate(cursor, user_id, session_id, fresh_seconds):
     """(проверяется ли место, есть ли свежее «в зоне» по одной из его зон) — одним запросом.
 
-    Это горячий путь: замок QR зовёт его на каждом запросе к закрытому разделу.
+    Это горячий путь: замок QR зовёт его на каждом запросе к закрытому разделу. Сессия iCORE Phone место
+    не проверяет (PHONE_UA_PATTERN) — для неё первое значение всегда False.
     """
     cursor.execute(_GATE_SQL, {'user_id': int(user_id), 'session_id': str(session_id),
-                               'fresh': int(fresh_seconds)})
+                               'fresh': int(fresh_seconds), 'phone_ua': PHONE_UA_PATTERN})
     zoned, inside = cursor.fetchone()
     return bool(zoned), bool(inside)
 
