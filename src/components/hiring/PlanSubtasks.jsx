@@ -18,7 +18,7 @@ const todayIso = () => {
     return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 };
 
-const SubtaskForm = ({ initial, people, adding, busy, error, fields, onCancel, onSubmit }) => {
+const SubtaskForm = ({ initial, people, adding, busy, saving, error, fields, onCancel, onSubmit }) => {
     const [form, setForm] = useState(initial);
     const pickKind = (kind) => {
         const item = SUBTASK_KINDS.find((entry) => entry.value === kind);
@@ -50,7 +50,7 @@ const SubtaskForm = ({ initial, people, adding, busy, error, fields, onCancel, o
             <div className="flex justify-end gap-2">
                 <button type="button" className={iosBtnSecondary} onClick={onCancel} disabled={busy}>Отмена</button>
                 <button type="button" className={iosBtnPrimary} onClick={() => onSubmit(form)} disabled={busy}>
-                    {busy && <Loader2 size={15} className="animate-spin" />} {adding ? 'Добавить' : 'Сохранить'}
+                    {saving && <Loader2 size={15} className="animate-spin" />} {adding ? 'Добавить' : 'Сохранить'}
                 </button>
             </div>
         </div>
@@ -67,20 +67,28 @@ export default function PlanSubtasks({ plan, api, toast, onPlan }) {
     const manage = Boolean(plan.can_manage_subtasks);
     const people = plan.subtask_people || [];
 
+    /* Форма закрывается и показывает ошибки только своего запроса ('form'): отметка или отмена соседней строки не
+       сбрасывает набранное в открытой форме, а их ошибки — тостом. */
     const run = async (key, request, done) => {
+        const own = key === 'form';
         setBusy(key);
-        setError('');
+        if (own) setError('');
         try {
             const { data } = await request();
             onPlan(data);
-            setEditing(null);
-            setFields({});
+            if (own) {
+                setEditing(null);
+                setFields({});
+            }
             setConfirmCancel(null);
             if (done) toast(done, 'success');
         } catch (requestError) {
-            setFields(errorFields(requestError));
-            setError(errorText(requestError, 'Не сохранилось'));
-            if (!editing) toast(errorText(requestError, 'Не сохранилось'), 'error');
+            if (own) {
+                setFields(errorFields(requestError));
+                setError(errorText(requestError, 'Не сохранилось'));
+            } else {
+                toast(errorText(requestError, 'Не сохранилось'), 'error');
+            }
         } finally {
             setBusy('');
         }
@@ -112,7 +120,7 @@ export default function PlanSubtasks({ plan, api, toast, onPlan }) {
             ) : null}>Подзадачи</GroupTitle>
             <div className="space-y-2">
                 {editing === 'new' && (
-                    <SubtaskForm initial={newForm} people={people} adding busy={busy === 'form'} error={error} fields={fields}
+                    <SubtaskForm initial={newForm} people={people} adding busy={Boolean(busy)} saving={busy === 'form'} error={error} fields={fields}
                                  onCancel={close} onSubmit={add} />
                 )}
                 {items.length > 0 && (
@@ -120,7 +128,7 @@ export default function PlanSubtasks({ plan, api, toast, onPlan }) {
                         {items.map((item) => (editing === item.id ? (
                             <div key={item.id} className="p-2">
                                 <SubtaskForm initial={{ kind: item.kind, title: item.title, due_date: item.due_date || '', assignee_id: item.assignee_id }}
-                                             people={people} busy={busy === 'form'} error={error} fields={fields} onCancel={close}
+                                             people={people} busy={Boolean(busy)} saving={busy === 'form'} error={error} fields={fields} onCancel={close}
                                              onSubmit={(form) => save(item, form)} />
                             </div>
                         ) : (

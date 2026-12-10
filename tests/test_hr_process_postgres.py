@@ -996,6 +996,11 @@ def test_heads_keep_portrait_templates_of_own_positions(api, db, monkeypatch):
     # ТЗ 8.2: журнал справочника — кто и что поменял.
     audit = db.all("SELECT kind, actor_id FROM hrp_audit WHERE entity = 'position' AND entity_id = %s ORDER BY id", (linear,))
     assert audit[-1] == ('portrait_saved', OP_HEAD)
+    # HR сохраняет условия должности из окна, где портрет не трогали (поле не прислано), — шаблон главы остаётся.
+    conditions = {key: value for key, value in LINEAR_POSITION.items() if key != 'portrait'}
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear, dict(conditions, salary=320000)))
+    row = db.one("SELECT salary, portrait FROM hiring_vacancies WHERE id = %s", (linear,))
+    assert float(row[0]) == 320000 and row[1] == template
     # Пилот: главам отделов шаблоны не открыты, как и сама вкладка.
     monkeypatch.setattr(access, 'PILOT', True)
     assert api.as_(OP_HEAD).get('/requests/portraits').status_code == 403
@@ -1089,14 +1094,20 @@ def test_internal_or_former_employee_closes_fte(api, db):
     plan_id = card['plan']['id']
     _add_user(db, 70, 'Иванова Айгерим Сериковна', department_id=OP)
     _former_employee(db, 71, 'Петров Ербол Нурланович')
+    rid = card['id']
     # ТЗ 3.3: сотрудник — поиск по первым буквам ФИО; внутренний ресурс — работающие, бывший — и уволенные.
-    found = _ok(api.as_(HR_MGR).get('/requests/employees', q='иван айг', variant='internal'))['items']
+    found = _ok(api.as_(HR_MGR).get('/requests/employees', q='иван айг', variant='internal', request_id=rid))['items']
     assert [person['id'] for person in found] == [70]
-    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='Пет', variant='internal'))['items'] == []
-    former = _ok(api.as_(HR_MGR).get('/requests/employees', q='ербол', variant='former'))['items']
+    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='Пет', variant='internal', request_id=rid))['items'] == []
+    former = _ok(api.as_(HR_MGR).get('/requests/employees', q='ербол', variant='former', request_id=rid))['items']
     assert [(person['id'], person['fired']) for person in former] == [(71, True)]
-    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='и', variant='internal'))['items'] == []
-    assert api.as_(OP_HEAD).get('/requests/employees', q='иван').status_code == 403
+    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='и', variant='internal', request_id=rid))['items'] == []
+    # Знаки шаблона LIKE — буквально: «___» не «любые три буквы», «%ан» не «содержит ан».
+    for pattern in ('___', '%ан', 'ив%'):
+        assert _ok(api.as_(HR_MGR).get('/requests/employees', q=pattern, variant='former', request_id=rid))['items'] == []
+    # Список штата и уволенных — только под закрытие FTE конкретной заявки и только тем, кто вправе её закрыть.
+    assert api.as_(HR_MGR).get('/requests/employees', q='иван').status_code == 400
+    assert api.as_(OP_HEAD).get('/requests/employees', q='иван', request_id=rid).status_code == 403
     # Заявитель FTE не закрывает; уволенного внутренним ресурсом не отметить; без варианта — нельзя.
     assert 'close_internal' not in _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))['actions']
     assert api.as_(OP_HEAD).post('/requests/%s/internal' % card['id'],
@@ -1118,6 +1129,14 @@ def test_internal_or_former_employee_closes_fte(api, db):
     # Рекрутер задачи закрывает вторую FTE бывшим сотрудником — заявка и задача закрываются сразу, без ночной сверки.
     _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
     assert 'close_internal' in _ok(api.as_(REC).get('/requests/%s' % card['id']))['actions']
+    assert _ok(api.as_(REC).get('/requests/employees', q='ербол', variant='former', request_id=rid))['items']
+    # Другой рекрутер заявку видит (она в плане найма), но искать по ней сотрудников не может.
+    _add_user(db, 11, 'Второй Рекрутер')
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO hiring_people (user_id, kind, is_active, granted_at, updated_at) "
+                    "VALUES (11, 'staff', TRUE, now(), now())")
+    assert api.as_(11).get('/requests/%s' % rid).status_code == 200
+    assert api.as_(11).get('/requests/employees', q='ербол', variant='former', request_id=rid).status_code == 403
     card = _ok(api.as_(REC).post('/requests/%s/internal' % card['id'], {'variant': 'former', 'employee_id': 71}))
     assert card['status'] == 'closed' and {f['status'] for f in card['fte']} == {'occupied'}
     assert db.one("SELECT status, status_reason FROM hiring_plans WHERE id = %s", (plan_id,)) == ('closed', 'План выполнен')
@@ -1282,3 +1301,111 @@ def test_hr_keeps_directories_of_hiring_and_dismissal(api, db):
     with db._get_cursor() as cur:
         schema.init_hr_process_schema(cur)
     assert len(_ok(api.as_(HR_MGR).get('/requests/directories'))['offboarding_steps']) == 8
+
+
+def test_offboarding_contract_order_is_not_a_change(api, db):
+    # Договоры шага — множество: засев пишет их по порядку, а пересохранение в другом порядке — не правка для журнала.
+    steps = _ok(api.as_(HR_MGR).get('/requests/directories'))['offboarding_steps']
+    assert all(step['contract_types'] == sorted(step['contract_types']) for step in steps)
+    step = [row for row in steps if len(row['contract_types']) > 1][0]
+    _ok(api.as_(HR_MGR).put('/requests/directories/offboarding/%s' % step['id'], {
+        'title': step['title'], 'executor': step['executor'], 'department_id': step['department_id'],
+        'executor_label': step.get('executor_label') or '', 'offset_days': step['offset_days'],
+        'contract_types': list(reversed(step['contract_types'])), 'required': step['required'], 'is_active': True}))
+    payload = db.one("SELECT payload FROM hrp_audit WHERE entity = 'offboarding_step' AND entity_id = %s "
+                     "ORDER BY id DESC LIMIT 1", (step['id'],))[0]
+    assert 'contract_types' not in {change['field'] for change in payload['changes']}
+
+
+def test_one_employee_takes_one_place_across_requests(api, db):
+    first = _approved(api, _position(api, LINEAR_POSITION))                       # 2 FTE
+    second = _approved(api, _position(api, dict(LINEAR_POSITION, name='Старший менеджер')), fte_count=1)
+    assert first['plan']['id'] != second['plan']['id']
+    _add_user(db, 70, 'Иванова Айгерим Сериковна', department_id=OP)
+    first = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % first['id'], {'variant': 'internal', 'employee_id': 70}))
+    assert first['status'] == 'approved'
+    # Сотрудник уже занял место в другой действующей заявке — второе закрытие задвоило бы факт.
+    duplicate = api.as_(HR_MGR).post('/requests/%s/internal' % second['id'], {'variant': 'internal', 'employee_id': 70})
+    assert duplicate.status_code == 409 and 'employee_id' in duplicate.get_json()['fields']
+    # Ошибочное закрытие отменили — сотрудник свободен для другой заявки.
+    _ok(api.as_(HR_MGR).post('/requests/%s/internal/%s/cancel' % (first['id'], first['closures'][0]['id']),
+                             {'reason': 'Не та заявка'}))
+    second = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % second['id'], {'variant': 'internal', 'employee_id': 70}))
+    assert second['status'] == 'closed'
+
+
+def test_bell_skips_people_who_left(api, db):
+    _add_user(db, 73, 'Ушедший Сотрудник')
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET status = 'fired' WHERE id = 73")
+    with db._get_cursor() as cur:
+        assert api.hr._reachable(cur, [REC, 73, None]) == [REC]
+        assert api.hr._reachable(cur, []) == []
+
+
+def test_settings_save_keeps_a_responsible_who_left_hr(api, db):
+    _ok(api.as_(HR_HEAD).put('/requests/settings', {'monitoring_hr_id': HR_MGR}))
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET department_id = %s WHERE id = %s", (OP, HR_MGR))
+    settings = _ok(api.as_(HR_HEAD).get('/requests/settings'))
+    assert settings['settings']['monitoring_hr_id'] == HR_MGR and settings['monitoring_hr_name'] == 'Кадровик Кадровиков'
+    assert HR_MGR not in {person['id'] for person in settings['hr_people']}
+    # Форма присылает прежнего ответственного вместе со сроками — сроки сохраняются (система его и так пропускает).
+    assert _ok(api.as_(HR_HEAD).put('/requests/settings', {'monitoring_hr_id': HR_MGR, 'approval_days': 4}))[
+        'settings']['approval_days'] == 4
+    # Новый выбор — только сотрудник HR; «HRD» (пусто) — можно.
+    assert api.as_(HR_HEAD).put('/requests/settings', {'monitoring_hr_id': OP_HEAD}).status_code == 400
+    assert _ok(api.as_(HR_HEAD).put('/requests/settings', {'monitoring_hr_id': None}))['settings']['monitoring_hr_id'] is None
+
+
+def test_open_subtasks_follow_the_new_recruiter_and_the_carry(api, db, clock):
+    card = _approved(api, _position(api, LINEAR_POSITION))                         # 2 FTE, задача декабря
+    plan_id = card['plan']['id']
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    search = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'search'}), 201)['subtasks'][0]
+    offer = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'offer', 'assignee_id': HR_HEAD}),
+                201)['subtasks'][1]
+    done = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'other', 'title': 'Созвон с отделом'}),
+               201)['subtasks'][2]
+    _ok(api.as_(REC).patch('/plans/%s/subtasks/%s' % (plan_id, done['id']), {'status': 'done'}))
+    # Сменили рекрутера: его открытые подзадачи — новому (прежний задачу больше не откроет), чужие и выполненные — как были.
+    _add_user(db, 11, 'Второй Рекрутер')
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO hiring_people (user_id, kind, is_active, granted_at, updated_at) "
+                    "VALUES (11, 'staff', TRUE, now(), now())")
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': 11}))
+    assert dict(db.all("SELECT id, assignee_id FROM hrp_plan_subtasks")) == {
+        search['id']: 11, offer['id']: HR_HEAD, done['id']: REC}
+    assert api.as_(REC).get('/plans/%s/card' % plan_id).status_code == 200      # его выполненная подзадача — в задаче
+    assert {row['id']: row['assignee_id'] for row in _ok(api.as_(11).get('/plans/%s/card' % plan_id))['subtasks']}[
+        search['id']] == 11
+    # Перенос остатка (ФТ-7): открытые подзадачи едут в задачу января, выполненная остаётся в декабре.
+    clock.moment = datetime(2027, 1, 1, 0, 30)
+    assert api.hr.carry_over()[0]['fte'] == 2
+    january = db.one("SELECT id FROM hiring_plans WHERE month = %s", (date(2027, 1, 1),))[0]
+    assert dict(db.all("SELECT id, plan_id FROM hrp_plan_subtasks")) == {
+        search['id']: january, offer['id']: january, done['id']: plan_id}
+    assert [row['id'] for row in _ok(api.as_(11).get('/plans/%s/card' % january))['subtasks']] == [search['id'], offer['id']]
+
+
+def test_overdue_runs_recheck_each_row_under_lock(api, db, clock, monkeypatch):
+    from hr_process import queries as hr_queries
+    position_id = _position(api, LINEAR_POSITION)
+    # Согласование: выборка нашла заявку, а шаг к замку уже свежий (утвердили, новый круг) — о нём рано.
+    _ok(api.as_(HR_MGR).put('/requests/settings', {'approval_days': 2}))
+    waiting = _linear_request(api, position_id)
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % waiting['id']))              # шаг начат 03.12, 10:00
+    monkeypatch.setattr(hr_queries, 'approval_overdue', lambda cursor, cutoff: [waiting['id']])
+    # Подзадача: выборка нашла её, а срок к замку — сегодня (перенесли) — не просрочена.
+    plan_id = _approved(api, position_id)['plan']['id']
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    search = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'search', 'due_date': '2026-12-05'}),
+                 201)['subtasks'][0]
+    monkeypatch.setattr(hr_queries, 'subtasks_overdue', lambda cursor, today: [search['id']])
+    clock.moment = datetime(2026, 12, 5, 9, 10)
+    api.telegram.clear()
+    assert api.hr.sla_overdue() == 0 and api.telegram == []
+    assert db.one("SELECT step_notified_at FROM hrp_requests WHERE id = %s", (waiting['id'],))[0] is None
+    assert db.one("SELECT overdue_notified_at FROM hrp_plan_subtasks WHERE id = %s", (search['id'],))[0] is None
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications "
+                  "WHERE kind IN ('hrp_approval_overdue', 'hrp_subtask_overdue')")[0] == 0

@@ -392,7 +392,7 @@ def seed_directories(cursor):
                 INSERT INTO hrp_offboarding_steps (title, executor, department_id, executor_label, offset_days,
                                                    contract_types, position)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
-            """, (title, executor, department_id, label or None, offset, list(contracts), position))
+            """, (title, executor, department_id, label or None, offset, sorted(contracts), position))
     for position, (code, name, initiator) in enumerate(rules.SEED_DISMISSAL_REASONS):
         cursor.execute("""
             INSERT INTO hrp_dismissal_reasons (code, name, initiator, position) VALUES (%s, %s, %s, %s)

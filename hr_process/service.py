@@ -88,12 +88,15 @@ class HrProcessService:
 
     @staticmethod
     def _reachable(cursor, user_ids):
-        """Кому уведомление дойдёт по делу: пока идёт пилот (access.PILOT) вкладка «Заявки» открыта только
-        суперадминам и HR — руководителю отдела колокол со ссылкой, которая не открывается, не шлём."""
+        """Кому уведомление дойдёт по делу: только работающим (уволенному ссылка не откроется, а сведения о найме ему не
+        положены); пока идёт пилот (access.PILOT), ещё и только суперадминам и HR."""
         ids = [user_id for user_id in (user_ids or ()) if user_id]
-        if not access.PILOT or not ids:
+        if not ids:
             return ids
-        return queries.pilot_user_ids(cursor, ids)
+        if access.PILOT:
+            return queries.pilot_user_ids(cursor, ids)
+        working = queries.working_user_ids(cursor, ids)
+        return [user_id for user_id in ids if int(user_id) in working]
 
     def _push(self, cursor, user_ids, kind, title, body, request_id, now, **kwargs):
         return queries.push(cursor, self._reachable(cursor, user_ids), kind, title, body, request_id, now, **kwargs)
@@ -605,12 +608,17 @@ class HrProcessService:
 
     # ─── Закрытие без нового кандидата (ФТ-47) ───────────────────────────────
 
-    def employees(self, ctx, query, variant):
-        """Поиск сотрудника «по первым буквам ФИО» для закрытия FTE: внутренний ресурс — работающие, бывший — любые."""
-        if not (access.can_see_requests(ctx) and (access.is_hr(ctx) or access.is_recruiter(ctx))):
-            raise _forbidden()
+    def employees(self, ctx, query, variant, request_id=None):
+        """Поиск сотрудника «по первым буквам ФИО» для закрытия FTE конкретной заявки: искать может только тот, кто вправе
+        её закрыть (HR, рекрутер её задачи) — иначе это был бы список штата и уволенных для любого рекрутера.
+        Внутренний ресурс — работающие, бывший — любые."""
+        if not request_id:
+            raise HrpError('Не указана заявка', code='HRP_BAD_REQUEST')
         words = rules.employee_search_words(query)
         with self._cursor() as cursor:
+            request, _current = self._load(cursor, ctx, request_id)
+            if not access.can_close_internally(ctx, request):
+                raise _forbidden()
             return queries.employees_search(cursor, words, working_only=variant != rules.CLOSE_FORMER)
 
     def _lock_request_with_plan(self, cursor, ctx, request_id):
@@ -652,9 +660,11 @@ class HrProcessService:
             if variant == rules.CLOSE_INTERNAL and person['fired']:
                 raise HrpError('Сотрудник уволен — отметьте его как бывшего сотрудника', code='HRP_BAD_EMPLOYEE',
                                fields={'employee_id': 'Уволен'})
-            if queries.employee_closes_request(cursor, request_id, employee_id):
-                raise HrpError('Этот сотрудник уже закрыл FTE этой заявки', code='HRP_DUPLICATE', status=409,
-                               fields={'employee_id': 'Уже закрыл FTE'})
+            # Один человек — одно место: уже закрыл FTE в этой задаче (любой её заявки) или в другой действующей заявке —
+            # второе закрытие задвоило бы факт задачи.
+            if queries.employee_closes_active(cursor, request.get('plan_id'), employee_id):
+                raise HrpError('Этот сотрудник уже закрыл место в этой или другой действующей заявке', code='HRP_DUPLICATE',
+                               status=409, fields={'employee_id': 'Уже закрыл место'})
             fte_id = queries.take_open_fte(cursor, request_id, employee_id, now)
             if not fte_id:
                 raise HrpError('Свободных штатных единиц у заявки нет', code='HRP_NO_OPEN_FTE', status=409)
@@ -871,6 +881,10 @@ class HrProcessService:
         if not access.can_manage_settings(ctx):
             raise _forbidden('Справочники ведёт HR')
         fields = rules.clean_position(data)
+        # Шаблон портрета ведут и главы отделов («Шаблоны портретов»): форма HR, где портрет не трогали, его не присылает —
+        # и сохранение не откатывает то, что глава сохранил, пока у HR было открыто окно.
+        if vacancy_id and isinstance(data, dict) and 'portrait' not in data:
+            fields.pop('portrait', None)
         # Ролевой чек-лист должности (ТЗ 3.1) — если форма его прислала; иначе прежний остаётся.
         checklists = rules.clean_checklists(data.get('checklists')) if isinstance(data, dict) and 'checklists' in data else None
         now = self._now()
@@ -988,6 +1002,9 @@ class HrProcessService:
             before = queries.offboarding_step(cursor, step_id) if step_id else None
             if step_id and not before:
                 raise HrpError('Шаг не найден', code='HRP_NOT_FOUND', status=404)
+            if before:
+                # Договоры шага — множество: порядок в базе не «изменение» для неизменяемого журнала.
+                before = dict(before, contract_types=sorted(before.get('contract_types') or []))
             saved_id = queries.save_offboarding_step(cursor, step_id, fields, ctx['user_id'], now)
             queries.add_audit(cursor, 'offboarding_step', saved_id, 'saved' if before else 'created', ctx['user_id'],
                               ctx.get('name'), {'changes': _changes(before or {}, fields, tuple(fields))}, now)
@@ -1050,12 +1067,15 @@ class HrProcessService:
                                        maximum=rules.MAX_APPROVAL_DAYS)
                 queries.save_setting(cursor, 'approval_days', days, ctx['user_id'], now)
             if 'monitoring_hr_id' in data:
-                # Пусто — ответственным за мониторинг система ставит HRD (ТЗ 3.3).
+                # Пусто — ответственным за мониторинг система ставит HRD (ТЗ 3.3). Проверяем только новый выбор: прежний
+                # ответственный мог уйти из HR — сохранение сроков и маршрута из-за него не должно падать (система его и так
+                # пропускает: _monitoring_responsible берёт только работающих в HR).
                 user_id = rules.clean_int(data.get('monitoring_hr_id'), label='Ответственный за мониторинг ЗП')
-                if user_id and user_id not in queries.hr_user_ids(cursor):
-                    raise HrpError('Ответственным за мониторинг ЗП может быть только сотрудник HR',
-                                   code='HRP_BAD_RESPONSIBLE')
-                queries.save_setting(cursor, 'monitoring_hr_id', user_id, ctx['user_id'], now)
+                if user_id != settings_before.get('monitoring_hr_id'):
+                    if user_id and user_id not in queries.hr_user_ids(cursor):
+                        raise HrpError('Ответственным за мониторинг ЗП может быть только сотрудник HR',
+                                       code='HRP_BAD_RESPONSIBLE', fields={'monitoring_hr_id': 'Выберите сотрудника HR'})
+                    queries.save_setting(cursor, 'monitoring_hr_id', user_id, ctx['user_id'], now)
             for key, label in (('default_approver_id', 'Согласующий по умолчанию'),
                                ('individual_approver_id', 'Согласующий индивидуальных условий')):
                 if key in data:
@@ -1285,6 +1305,9 @@ class HrProcessService:
                     subtask = queries.plan_subtask(cursor, subtask_id, for_update=True)
                     if not subtask or subtask['status'] != rules.SUB_OPEN or subtask.get('overdue_notified_at'):
                         continue
+                    # Срок могли перенести, пока шёл прогон, — о новом сроке рано.
+                    if not subtask.get('due_date') or subtask['due_date'] >= today:
+                        continue
                     queries.update_subtask(cursor, subtask_id, {'overdue_notified_at': now})
                     row = queries.plan(cursor, subtask['plan_id'])
                     if not row or (row.get('status') or rules.M_OPEN) in (rules.M_CLOSED, rules.M_CANCELLED):
@@ -1310,6 +1333,9 @@ class HrProcessService:
         row = queries.plan(cursor, plan_id)
         if not row or not row.get('recruiter_id'):
             return 0
+        if previous_recruiter_id and int(previous_recruiter_id) != int(row['recruiter_id']):
+            # ФТ-8: исполнитель подзадач — рекрутер задачи; прежний её больше не откроет, его открытые шаги — новому.
+            queries.reassign_open_subtasks(cursor, plan_id, previous_recruiter_id, row['recruiter_id'], now)
         if int(previous_recruiter_id or 0) != int(row['recruiter_id']):
             for request in queries.plan_requests(cursor, plan_id, active_only=True):
                 queries.add_event(cursor, request['id'], 'recruiter_set', actor_id, actor_name, now,
@@ -1538,6 +1564,8 @@ class HrProcessService:
             queries.add_event(cursor, request_id, 'monthly_carried', None, 'Система', now,
                               payload={'from_plan_id': plan_id, 'to_plan_id': new_plan['id'], 'fte': left,
                                        'month': target_month})
+        # Открытые подзадачи едут с остатком: в закрытой задаче их не поменять и о просрочке никто бы не узнал.
+        queries.move_open_subtasks(cursor, plan_id, new_plan['id'], now)
         rest = remainder - carried_requests
         if rest > 0:
             # Остаток без заявки (перенос прошлых месяцев, задача руками) — одной строкой.
@@ -1607,6 +1635,9 @@ class HrProcessService:
                         continue
                     approver = self._current_approver(cursor, request)
                     started = request.get('step_at') or request.get('monitoring_done_at') or request.get('submitted_at')
+                    # Между выборкой и замком шаг могли утвердить — у нового шага свой отсчёт, о нём рано.
+                    if not started or started >= cutoff:
+                        continue
                     queries.update_request(cursor, request_id, {'step_notified_at': now})
                     recipients = self._reachable(cursor, [approver, queries.hrd_user_id(cursor)])
                     title = request_title(request)

@@ -10,7 +10,7 @@ import PlanSubtasks from './PlanSubtasks';
 import {
     CHECKLIST_EVENTS, INTERVIEW_STAGES_LABEL, ITEM_KIND_LABELS, MONTHLY_MOVE_LABELS, MONTHLY_MOVE_NEEDS_REASON, MONTHLY_STATUS_LABELS,
     MONTHLY_STATUS_TONE, SELECTION_FLAGS, STAFF_TYPES, STATUS_LABELS, WORK_FORMATS, dayText, errorFields, errorText, fteText,
-    contractOptions, monthName, offsetText, portraitFields,
+    contractOptions, monthName, offsetText, parseOffset, portraitFields,
 } from './requestsMeta';
 
 /*
@@ -30,6 +30,18 @@ const YES_NO = [{ value: 'yes', label: 'Да' }, { value: 'no', label: 'Нет' 
 const HintLabel = ({ text, hint }) => (
     <span className="inline-flex items-center gap-1">{text}<IosHint text={hint} /></span>
 );
+
+/* «Мониторинг ЗП»: «HRD» (пусто) и сотрудники HR; ответственный, ушедший из HR, остаётся видимым с пометкой — его
+   можно заменить, а система его и так пропускает. */
+const monitoringOptions = (data) => {
+    const people = data?.hr_people || [];
+    const options = [{ value: '', label: 'HRD — глава отдела HR' }, ...people.map((person) => ({ value: String(person.id), label: person.name }))];
+    const current = data?.settings?.monitoring_hr_id;
+    if (current && !people.some((person) => person.id === current)) {
+        options.push({ value: String(current), label: `${data.monitoring_hr_name || 'Сотрудник'} · не в HR` });
+    }
+    return options;
+};
 
 const usePeople = (api) => {
     const [people, setPeople] = useState([]);
@@ -101,10 +113,10 @@ export const ApprovalSection = ({ api, toast }) => {
                                           onChange={(value) => setDraft((prev) => ({ ...prev, individual_approver_id: value }))}
                                           placeholder="Тот же, что по умолчанию" />
                         </Field>
-                        <Field label={<HintLabel text="Мониторинг ЗП" hint="Кому система поручает мониторинг зарплат нелинейной заявки. Сменить ответственного у конкретной заявки можно в её карточке. Пусто — HRD." />}>
-                            <PersonSelect people={data.hr_people || []} value={draft.monitoring_hr_id}
-                                          onChange={(value) => setDraft((prev) => ({ ...prev, monitoring_hr_id: value }))}
-                                          placeholder="HRD — глава отдела HR" />
+                        <Field label={<HintLabel text="Мониторинг ЗП" hint="Кому система поручает мониторинг зарплат нелинейной заявки. Сменить ответственного у конкретной заявки можно в её карточке. «HRD» — глава отдела HR." />}>
+                            <FormSelect value={draft.monitoring_hr_id ? String(draft.monitoring_hr_id) : ''} searchable searchPlaceholder="Фамилия…"
+                                        onChange={(value) => setDraft((prev) => ({ ...prev, monitoring_hr_id: value ? Number(value) : null }))}
+                                        options={monitoringOptions(data)} />
                         </Field>
                     </div>
                 </Group>
@@ -169,7 +181,7 @@ const checklistForm = (checklists) => Object.fromEntries(CHECKLIST_EVENTS.map((e
 const checklistBody = (checklists) => Object.fromEntries(CHECKLIST_EVENTS.map((event) => [event.value,
     ((checklists || {})[event.value] || []).filter((item) => item.text.trim()).map((item) => ({
         department_id: item.department_id || null, text: item.text.trim(),
-        offset_days: item.offset_days === '' || item.offset_days === '-' ? 0 : Number(item.offset_days), required: item.required,
+        offset_days: parseOffset(item.offset_days) ?? 0, required: item.required,
     }))]));
 const positionForm = (row) => ({
     name: row?.name || '', department_id: row?.department_id || null, staff_type: row?.staff_type || null,
@@ -181,6 +193,7 @@ const positionForm = (row) => ({
 
 export const PositionSheet = ({ open, row, api, toast, departments = [], contractTypes = [], onClose, onSaved }) => {
     const [form, setForm] = useState(() => positionForm(row));
+    const [initialForm] = useState(() => positionForm(row));
     const [tab, setTab] = useState('main');
     const [checklistEvent, setChecklistEvent] = useState('hire');
     const [fields, setFields] = useState({});
@@ -191,12 +204,24 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
     const setItems = (next) => setForm((prev) => ({ ...prev, checklists: { ...prev.checklists, [checklistEvent]: next } }));
     const setItem = (index, key, value) => setItems(items.map((item, position) => (position === index ? { ...item, [key]: value } : item)));
     const save = async () => {
+        const badOffset = CHECKLIST_EVENTS.find((event) => (form.checklists[event.value] || [])
+            .some((item) => item.text.trim() && parseOffset(item.offset_days) === null));
+        if (badOffset) {
+            setChecklistEvent(badOffset.value);
+            setTab('checklists');
+            setError('Срок пункта чек-листа — целое число дней: −1, 0, 2');
+            return;
+        }
         setSaving(true);
         setError('');
         try {
             const body = { ...form, salary: form.salary === '' ? null : form.salary, salary_min: form.salary_min === '' ? null : form.salary_min,
                 salary_max: form.salary_max === '' ? null : form.salary_max, probation_days: form.probation ? form.probation_days || null : null,
                 checklists: checklistBody(form.checklists) };
+            // Портрет ведут и главы отделов («Шаблоны портретов»), чек-лист — только здесь, но окно могло быть открыто
+            // давно: чего в этом окне не правили, то не отправляем — сохранение не откатит чужую правку.
+            if (row?.id && JSON.stringify(form.portrait) === JSON.stringify(initialForm.portrait)) delete body.portrait;
+            if (row?.id && JSON.stringify(form.checklists) === JSON.stringify(initialForm.checklists)) delete body.checklists;
             const { data } = row?.id ? await api.put(`/requests/positions/${row.id}`, body) : await api.post('/requests/positions', body);
             toast('Должность сохранена', 'success');
             onSaved?.(data);
@@ -334,7 +359,8 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
                                         <FormSelect value={item.department_id ? String(item.department_id) : ''} searchable placeholder="Отдел-исполнитель"
                                                     onChange={(value) => setItem(index, 'department_id', value ? Number(value) : null)}
                                                     options={departments.map((department) => ({ value: String(department.id), label: department.name }))} />
-                                        <input className={FIELD} inputMode="numeric" value={item.offset_days} aria-label="Срок, дней"
+                                        <input className={`${FIELD} ${parseOffset(item.offset_days) === null ? FIELD_INVALID : ''}`} inputMode="text"
+                                               value={item.offset_days} aria-label="Срок, дней"
                                                title={offsetText(item.offset_days)} placeholder="0"
                                                onChange={(event) => setItem(index, 'offset_days', event.target.value.replace(/[^\d−-]/g, '').replace('−', '-'))} />
                                         <label className="flex items-center gap-2 text-[13px] text-slate-600">
@@ -342,7 +368,9 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
                                             обяз.
                                         </label>
                                     </div>
-                                    <div className="px-1 text-[12px] text-slate-500">Срок: {offsetText(item.offset_days)}</div>
+                                    <div className={`px-1 text-[12px] ${parseOffset(item.offset_days) === null ? 'text-rose-600' : 'text-slate-500'}`}>
+                                        {parseOffset(item.offset_days) === null ? 'Срок — целое число дней: −1, 0, 2' : `Срок: ${offsetText(item.offset_days)}`}
+                                    </div>
                                 </div>
                             ))}
                             <button type="button" className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-semibold text-blue-600 transition hover:bg-blue-50"

@@ -78,11 +78,12 @@ const TaskRow = ({ card, onOpen, onCall, onWhatsapp }) => {
 
 const DeskTab = ({ api, toast, boot, caps, onOpenCard, onOpenChat, onOpenRequest, version }) => {
     const [month, setMonth] = useState(currentMonth);
-    // Месячная задача из заявок на найм (HR-процесс): рекрутер ведёт подбор, руководитель — статус и рекрутера.
+    // Месячная задача: рекрутер ведёт подбор и подзадачи (ФТ-8 — у любой задачи, не только из заявок), руководитель —
+    // ещё статус и рекрутера. Сервер открывает её HR и её рекрутеру.
     const [openPlan, setOpenPlan] = useState(null);
     const [planVersion, setPlanVersion] = useState(0);
     const myId = boot?.me?.id;
-    const canOpenPlan = (plan) => Boolean(plan.from_requests && (caps.manage || (plan.recruiter_id && plan.recruiter_id === myId)));
+    const canOpenPlan = (plan) => Boolean(caps.manage || (plan.recruiter_id && myId && Number(plan.recruiter_id) === Number(myId)));
     const [recruiterId, setRecruiterId] = useState('');
     // Фильтры рабочего стола (ТЗ 3): вакансия, город, источник, этап — на задачи и воронку.
     const [filters, setFilters] = useState(EMPTY_FILTERS);

@@ -3,7 +3,7 @@ import { ChevronRight, Loader2, Plus } from 'lucide-react';
 import { IosModal, IosSegmented, IosToggle, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import { Loading } from '../hr_office/hrUi';
 import { ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, FormSelect, Group, GroupTitle, StatusWord } from '../fixed_assets/fixedAssetsUi';
-import { EXECUTOR_KINDS, INITIATORS, errorFields, errorText, executorText, offsetText } from './requestsMeta';
+import { EXECUTOR_KINDS, INITIATORS, errorFields, errorText, executorText, offsetText, parseOffset } from './requestsMeta';
 
 /*
  * «Настройки → Справочники» HR-процесса (ТЗ 3.1): типы договоров, сроки увольнения (шаги offboarding по типу договора,
@@ -65,10 +65,17 @@ export default function RequestDirectories({ api, toast }) {
             reason: row ? ['put', `/requests/directories/reasons/${row.id}`] : ['post', '/requests/directories/reasons'],
         };
         const [method, path] = paths[kind];
+        // «−2», «-2», «2», пусто — ноль; иное — ошибка у поля, не тихий ноль и не NaN на сервере.
+        const offset = kind === 'step' ? parseOffset(form.offset_days) : 0;
+        if (offset === null) {
+            setFields({ offset_days: 'Целое число дней: −2, 0, 3' });
+            setFormError('');
+            return;
+        }
         setSaving(true);
         setFormError('');
         try {
-            const body = kind === 'step' ? { ...form, offset_days: form.offset_days === '' ? 0 : Number(form.offset_days) } : form;
+            const body = kind === 'step' ? { ...form, offset_days: offset } : form;
             const { data: payload } = await api[method](path, body);
             setData(payload);
             setEdit(null);
@@ -189,8 +196,10 @@ export default function RequestDirectories({ api, toast }) {
                         </Field>
                     )}
                     <Field label="Срок, дней от последнего рабочего дня" error={fields.offset_days || ''}>
-                        <input className={FIELD} inputMode="numeric" value={edit.form.offset_days} placeholder="0 — в день, −2 — за два дня до"
-                               onChange={(event) => set('offset_days', event.target.value.replace(/[^\d−-]/g, '').replace('−', '-'))} />
+                        {/* Обычная клавиатура: у цифровой на iPhone нет минуса, а «за два дня до» — это −2. */}
+                        <input className={`${FIELD} ${fields.offset_days ? FIELD_INVALID : ''}`} inputMode="text" value={edit.form.offset_days}
+                               placeholder="0 — в день, −2 — за два дня до"
+                               onChange={(event) => { set('offset_days', event.target.value); if (fields.offset_days) setFields((prev) => ({ ...prev, offset_days: '' })); }} />
                     </Field>
                     <Field label="Для договоров" required error={fields.contract_types || ''}>
                         <div className="flex flex-wrap gap-2">

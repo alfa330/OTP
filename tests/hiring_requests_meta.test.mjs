@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import {
     CLOSURE_VARIANTS, EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, employeeSearchReady, eventNote,
     CHECKLIST_EVENTS, EXECUTOR_KINDS, INITIATORS, SUBTASK_KINDS, contractOptions, executorText, filledPortraitCount, fteText,
-    formFromCard, hireOffsetText, moneyInput, offsetText, subtaskMeta,
+    formFromCard, hireOffsetText, moneyInput, offsetText, parseOffset, subtaskMeta,
     monthName, money, portraitFields, portraitGroups, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems,
     trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
@@ -161,6 +161,16 @@ test('HR directories: lists like hr_process/rules.py, offsets in words, active c
     assert.equal(offsetText(1), 'через 1 дн. после');
     assert.equal(hireOffsetText(-1), 'за 1 дн. до выхода');
     assert.equal(hireOffsetText(0), 'в день выхода');
+    // Срок в днях из поля: типографский минус и обычный, пусто — ноль; иное — null (ошибка у поля, не тихий ноль).
+    assert.equal(parseOffset('−2'), -2);
+    assert.equal(parseOffset(' -1 '), -1);
+    assert.equal(parseOffset('3'), 3);
+    assert.equal(parseOffset(''), 0);
+    assert.equal(parseOffset('-'), 0);
+    assert.equal(parseOffset(undefined), 0);
+    assert.equal(parseOffset(5), 5);
+    assert.equal(parseOffset('+2'), 2);
+    for (const bad of ['2.5', '1-', '--1', 'abc', '1000', '+-1']) assert.equal(parseOffset(bad), null, bad);
     assert.equal(executorText({ executor: 'department', department_name: 'IT' }), 'IT');
     assert.equal(executorText({ executor: 'department', executor_label: 'Бухгалтерия' }), 'Бухгалтерия');
     assert.equal(executorText({ executor: 'manager' }), 'Руководитель сотрудника');

@@ -1,30 +1,38 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Loader2 } from 'lucide-react';
-import { Footnote, Group, SearchField, StatusWord, useDebounced } from '../fixed_assets/fixedAssetsUi';
-import { employeeSearchReady } from './requestsMeta';
+import { ErrorNote, Footnote, Group, SearchField, StatusWord, useDebounced } from '../fixed_assets/fixedAssetsUi';
+import { employeeSearchReady, errorText } from './requestsMeta';
 
 /*
  * Выбор сотрудника «по первым буквам ФИО» (ТЗ 3.3, закрытие FTE без нового кандидата). Список ищет сервер
- * (/requests/employees): во всём штате, а у бывшего сотрудника — и среди уволенных; держать их всех в браузере незачем.
- * variant — internal | former: при смене варианта прежний выбор сбрасывает родитель.
+ * (/requests/employees) — для этой заявки и тому, кто вправе её закрыть: во всём штате, у бывшего сотрудника — и
+ * среди уволенных. variant — internal | former: при смене варианта прежний выбор сбрасывает родитель.
  */
-export default function EmployeePicker({ api, variant, value, onChange, invalid = false }) {
+export default function EmployeePicker({ api, requestId, variant, value, onChange, invalid = false }) {
     const [text, setText] = useState('');
     const query = useDebounced(text.trim());
     const [items, setItems] = useState([]);
     const [loading, setLoading] = useState(false);
+    const [failed, setFailed] = useState('');
     const ticket = useRef(0);
 
     useEffect(() => {
-        if (!employeeSearchReady(query)) { setItems([]); setLoading(false); return; }
+        // Каждый новый запрос (и пустое поле) делает прежние ответы устаревшими: опоздавший ответ на «Ив» не подставит
+        // людей под стёртое до «И» поле.
         const mine = ticket.current + 1;
         ticket.current = mine;
+        setFailed('');
+        if (!employeeSearchReady(query)) { setItems([]); setLoading(false); return; }
         setLoading(true);
-        api.get('/requests/employees', { q: query, variant })
+        api.get('/requests/employees', { q: query, variant, request_id: requestId })
             .then(({ data }) => { if (ticket.current === mine) setItems(data.items || []); })
-            .catch(() => { if (ticket.current === mine) setItems([]); })
+            .catch((error) => {
+                if (ticket.current !== mine) return;
+                setItems([]);
+                setFailed(errorText(error, 'Поиск не удался — попробуйте ещё раз'));
+            })
             .finally(() => { if (ticket.current === mine) setLoading(false); });
-    }, [api, query, variant]);
+    }, [api, query, variant, requestId]);
 
     return (
         <div className="space-y-2">
@@ -43,7 +51,8 @@ export default function EmployeePicker({ api, variant, value, onChange, invalid 
                 </Group>
             )}
             {loading && <div className="flex items-center gap-2 px-1 text-[12.5px] text-slate-500"><Loader2 size={14} className="animate-spin" /> Ищем…</div>}
-            {!loading && employeeSearchReady(query) && !items.length && (
+            <ErrorNote text={failed} />
+            {!loading && !failed && employeeSearchReady(query) && !items.length && (
                 <Footnote>{variant === 'former' ? 'Никого не нашли — проверьте написание.' : 'Среди работающих никого не нашли.'}</Footnote>
             )}
         </div>

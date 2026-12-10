@@ -250,7 +250,7 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                             <IosSegmented stretch value={internal.variant} options={CLOSURE_VARIANTS} ariaLabel="Чем закрыта FTE"
                                           onChange={(value) => setInternal((prev) => ({ ...prev, variant: value, employee: null }))} />
                             <Field label="Сотрудник" required error={fields.employee_id || fields.variant || ''}>
-                                <EmployeePicker api={api} variant={internal.variant} value={internal.employee} invalid={Boolean(fields.employee_id)}
+                                <EmployeePicker api={api} requestId={card.id} variant={internal.variant} value={internal.employee} invalid={Boolean(fields.employee_id)}
                                                 onChange={(person) => setInternal((prev) => ({ ...prev, employee: person }))} />
                             </Field>
                             <Field label="Комментарий">

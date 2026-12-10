@@ -870,7 +870,10 @@ def employees_search(cursor, words, *, working_only, limit=rules.EMPLOYEE_SEARCH
     where = ["u.name IS NOT NULL"]
     params = []
     for word in words:
-        where.append("(replace(lower(u.name), 'ё', 'е') LIKE %s OR replace(lower(u.name), 'ё', 'е') LIKE %s)")
+        # Знаки шаблона LIKE в запросе — буквально: «%а» не должно искать «содержит а», «__» — кого угодно.
+        word = word.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        where.append("(replace(lower(u.name), 'ё', 'е') LIKE %s ESCAPE '\\' "
+                     "OR replace(lower(u.name), 'ё', 'е') LIKE %s ESCAPE '\\')")
         params.extend([word + '%', '% ' + word + '%'])
     if working_only:
         where.append("COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')")
@@ -951,11 +954,14 @@ def request_closures(cursor, request_id):
     return _all(cursor)
 
 
-def employee_closes_request(cursor, request_id, employee_id):
+def employee_closes_active(cursor, plan_id, employee_id):
+    """Сотрудник уже закрыл место: в этой месячной задаче (любой её заявки) или в другой действующей заявке."""
     cursor.execute("""
-        SELECT 1 FROM hrp_internal_closures
-         WHERE request_id = %s AND employee_user_id = %s AND cancelled_at IS NULL LIMIT 1
-    """, (int(request_id), int(employee_id)))
+        SELECT 1 FROM hrp_internal_closures c JOIN hrp_requests q ON q.id = c.request_id
+         WHERE c.employee_user_id = %s AND c.cancelled_at IS NULL
+           AND (c.plan_id = %s OR q.status IN ('approved', 'in_work'))
+         LIMIT 1
+    """, (int(employee_id), plan_id))
     return cursor.fetchone() is not None
 
 
@@ -1200,6 +1206,23 @@ def is_plan_subtask_assignee(cursor, plan_id, user_id):
     cursor.execute("SELECT 1 FROM hrp_plan_subtasks WHERE plan_id = %s AND assignee_id = %s AND status <> 'cancelled' LIMIT 1",
                    (int(plan_id), int(user_id)))
     return cursor.fetchone() is not None
+
+
+def move_open_subtasks(cursor, from_plan_id, to_plan_id, now):
+    """Перенос остатка (ФТ-7): открытые подзадачи — в задачу следующего месяца вместе с ним."""
+    cursor.execute("""
+        UPDATE hrp_plan_subtasks SET plan_id = %s, updated_at = %s WHERE plan_id = %s AND status = 'open'
+    """, (int(to_plan_id), now, int(from_plan_id)))
+    return cursor.rowcount
+
+
+def reassign_open_subtasks(cursor, plan_id, from_user_id, to_user_id, now):
+    """Сменили рекрутера задачи — его открытые подзадачи переходят новому (прежний задачу больше не откроет)."""
+    cursor.execute("""
+        UPDATE hrp_plan_subtasks SET assignee_id = %s, overdue_notified_at = NULL, updated_at = %s
+         WHERE plan_id = %s AND assignee_id = %s AND status = 'open'
+    """, (int(to_user_id), now, int(plan_id), int(from_user_id)))
+    return cursor.rowcount
 
 
 def subtasks_overdue(cursor, today):

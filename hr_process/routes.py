@@ -13,7 +13,7 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     POST   /requests/<id>/submit               отправить на согласование
     POST   /requests/<id>/monitoring           мониторинг ЗП: файл + диапазон (multipart: payload, file)
     POST   /requests/<id>/monitoring/assign    другой ответственный за мониторинг ЗП (HR): {user_id}
-    GET    /requests/employees?q=&variant=     сотрудники по первым буквам ФИО (закрытие без нового кандидата)
+    GET    /requests/employees?request_id=&q=&variant=  сотрудники по первым буквам ФИО — тому, кто вправе закрыть FTE заявки
     POST   /requests/<id>/internal             FTE закрыта внутренним ресурсом / бывшим сотрудником (ФТ-47)
     POST   /requests/<id>/internal/<cid>/cancel  отменить ошибочное закрытие (HR, с причиной)
     POST   /requests/<id>/decision             решение согласующего: approve / return / reject + comment
@@ -156,7 +156,8 @@ def register_routes(route, *, hr_service):
     @route('/requests/employees')
     @guarded
     def hrp_employees(ctx):
-        return _ok({'items': hr_service.employees(ctx, (request.args.get('q') or '')[:80], request.args.get('variant'))})
+        return _ok({'items': hr_service.employees(ctx, (request.args.get('q') or '')[:80], request.args.get('variant'),
+                                                  _int_arg('request_id'))})
 
     @route('/requests/<int:request_id>/internal', methods=('POST',))
     @guarded

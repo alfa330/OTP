@@ -324,6 +324,14 @@ export const EXECUTOR_KINDS = [
 ];
 export const INITIATORS = [{ value: 'employee', label: 'Сотрудник' }, { value: 'company', label: 'Компания' }];
 
+/** Срок в днях из поля: «−1», «-1», «2»; пусто или один минус — 0 (в день события); иное — null: ошибка у поля, а не
+ *  тихий ноль на сервере. */
+export const parseOffset = (text) => {
+    const value = String(text ?? '').trim().replace(/−/g, '-');
+    if (value === '' || value === '-' || value === '+') return 0;
+    return /^[-+]?\d{1,3}$/.test(value) ? Number(value) : null;
+};
+
 /** Срок шага относительно события: «за 2 дн. до», «в день события», «через 1 дн. после» — как rules.offset_text. */
 export const offsetText = (days) => {
     const value = Number(days) || 0;
