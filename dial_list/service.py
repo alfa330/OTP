@@ -4878,6 +4878,22 @@ class DialListService:
                 for batch_id, total, goal, still_open, ready in cur.fetchall():
                     progress[_sid(batch_id)] = {"total": int(total), "goal": int(goal), "open": int(still_open),
                                                 "ready": int(ready)}
+            # Кому звонить сейчас (10.12.2026, _QUEUE_LEADS_SQL): только у обзваниваемого месяца — из других пул не
+            # выдаёт никого. queue отдела и каждого файла; у другого месяца — None (экран разбивку не рисует).
+            queue, batch_queues = None, {}
+            if period == active:
+                queue_params = {
+                    "department_id": department_id, "period": period,
+                    "retry_hours": settings["retry_after_hours"], "max_attempts": settings["max_attempts"],
+                    "early_gap": EARLY_RETRY_MIN_GAP_MIN if self._early_retry({"settings": settings}) else None}
+                cur.execute(self._QUEUE_SUMMARY_SQL, queue_params)
+                queue = self._queue_of(cur.fetchall())
+                if batch_rows:
+                    cur.execute(self._BATCH_QUEUE_SQL, queue_params)
+                    by_batch = {}
+                    for batch_id, state, n, at in cur.fetchall():
+                        by_batch.setdefault(_sid(batch_id), []).append((state, n, at))
+                    batch_queues = {bid: self._queue_of(rows) for bid, rows in by_batch.items()}
             batches = [{
                 "id": _sid(r[0]), "file_name": r[1], "rows_total": r[2], "rows_new": r[3],
                 "rows_duplicate": r[4], "rows_invalid": r[5], "created_at": _iso(r[6]),
@@ -4886,6 +4902,8 @@ class DialListService:
                 # '' — файл руководителя; 'site' — «Заявки с сайта» месяца: всегда в работе, без отметки (09.12.2026).
                 "source": r[10] or "",
                 "progress": progress.get(_sid(r[0])) or {"total": 0, "goal": 0, "open": 0, "ready": 0},
+                # Кому из «осталось» файла звонить сейчас (10.12.2026): у другого месяца — None.
+                "queue": (batch_queues.get(_sid(r[0])) or self._queue_of([])) if queue is not None else None,
             } for r in batch_rows]
             # Точечная обработка: отмечено ли что-то и сколько водителей можно было бы выдать из неотмеченных
             # файлов — экран предупредит, что операторы стоят, а звонить есть кому (только обзваниваемый месяц).
@@ -4932,6 +4950,10 @@ class DialListService:
             # files — сколько отмечено, paused_ready — сколько водителей неотмеченных файлов можно было бы
             # выдать прямо сейчас (0, если месяц не обзванивается или отметок нет).
             "focus": {"active": focus_files > 0, "files": focus_files, "paused_ready": paused_ready},
+            # Кому звонить сейчас (10.12.2026, _QUEUE_LEADS_SQL): все, кто ещё в обзвоне, по состояниям — можно звонить,
+            # в списках у операторов, ждут повтора (и с какого времени), перезвоны по времени, ждут проверки ЭДО, на
+            # паузе. Только у обзваниваемого месяца; иначе None.
+            "queue": queue,
             "periods": periods,
         }
         if is_tez(settings):
@@ -7129,6 +7151,76 @@ class DialListService:
         WHERE """ + month_base.in_month_base_sql("l") + """
         GROUP BY m.batch_id
     """
+    # Кому звонить сейчас (владелец, 10.12.2026: «Надо в отображении визуально отображать такие моменты. Исправь во
+    # всех разделах которые занимаются обзвоном» — у файла было «осталось 372», а телефон писал, что звонить некому:
+    # остаток ждал третьего звонка). Каждый водитель базы, который ещё в обзвоне (как «осталось» у файла), — в одном
+    # состоянии, по тем же правилам, что у выдачи (_POOL_READY_SQL, pins, batch_focus, свой срок _AUTO_OWN_DUE_SQL):
+    #   in_list  — в открытом списке оператора: его звонит он;
+    #   callback — с ним говорили, свой срок оператора (перезвон, «дожать») ещё не наступил;
+    #   waiting  — ждёт интервала повтора: next_call_at впереди или прошлый звонок ближе retry_after_hours;
+    #   checking — провайдер ЭДО ещё не показан карточкой Fleet (обзвон «провайдер»): без неё не выдают;
+    #   paused   — файл водителя не отмечен «в работу», а другие отмечены, и водитель не закреплён;
+    #   now      — можно звонить сейчас: пул выдаст его своему или любому оператору, или свой срок наступил.
+    # У «Активации» (EARLY_RETRY_PROFILES) недозвон без разговора, которому звонили не ближе %(early_gap)s минут назад, —
+    # now: такого пул выдаёт раньше срока, когда новых не хватает (_POOL_EARLY_SQL). ready_at — когда ждущий станет
+    # «можно звонить» (waiting) или наступит свой срок (callback). Параметры по именам: department_id, period,
+    # retry_hours, max_attempts, early_gap (NULL — раньше срока не выдают).
+    _QUEUE_EARLY_SQL = ("(%(early_gap)s::int IS NOT NULL AND l.answered_at IS NULL AND l.last_attempt_at IS NOT NULL"
+                        " AND l.last_attempt_at < CURRENT_TIMESTAMP - make_interval(mins => %(early_gap)s::int))")
+    _QUEUE_LEADS_SQL = """
+        SELECT l.id,
+               CASE
+                 WHEN EXISTS (SELECT 1 FROM dial_list_assignments qa WHERE qa.lead_id = l.id AND qa.state = 'issued')
+                   THEN 'in_list'
+                 WHEN l.owner_call_at > CURRENT_TIMESTAMP THEN 'callback'
+                 WHEN l.owner_call_at IS NOT NULL THEN 'now'
+                 -- Как этапы журнала (_JOURNAL_BASE_SQL): пауза файла — раньше ожидания повтора: водителя файла не «в
+                 -- работе» не выдадут и после срока.
+                 WHEN NOT """ + pins.department_pool_sql("l") + """ THEN 'paused'
+                 WHEN ((l.next_call_at IS NOT NULL AND l.next_call_at > CURRENT_TIMESTAMP)
+                       OR (l.last_attempt_at IS NOT NULL
+                           AND l.last_attempt_at >= CURRENT_TIMESTAMP - make_interval(hours => %(retry_hours)s)))
+                      AND NOT """ + _QUEUE_EARLY_SQL + """ THEN 'waiting'
+                 WHEN NOT """ + _PROVIDER_CHECKED_SQL + """ THEN 'checking'
+                 ELSE 'now'
+               END AS state,
+               CASE WHEN l.owner_call_at > CURRENT_TIMESTAMP THEN l.owner_call_at
+                    ELSE LEAST(GREATEST(l.next_call_at, l.last_attempt_at + make_interval(hours => %(retry_hours)s)),
+                               CASE WHEN %(early_gap)s::int IS NOT NULL AND l.answered_at IS NULL
+                                    THEN l.last_attempt_at + make_interval(mins => %(early_gap)s::int) END)
+               END AS ready_at
+        FROM dial_list_leads l
+        WHERE l.department_id = %(department_id)s AND l.period = %(period)s
+          AND l.status IN ('new', 'in_progress') AND l.signed_at IS NULL AND l.sign_status <> 'processing'
+          AND l.attempts_total < %(max_attempts)s
+          AND """ + month_base.in_month_base_sql("l") + """
+    """
+    # Сводка отдела: состояние → сколько водителей и ближайший ready_at.
+    _QUEUE_SUMMARY_SQL = "SELECT q.state, COUNT(*), MIN(q.ready_at) FROM (" + _QUEUE_LEADS_SQL + ") q GROUP BY q.state"
+    # То же по файлам месяца (batch_focus.file_members_sql — как у прогресса файла).
+    _BATCH_QUEUE_SQL = (
+        "WITH members AS (" + batch_focus.file_members_sql() + ") "
+        "SELECT m.batch_id, q.state, COUNT(*), MIN(q.ready_at) FROM members m JOIN (" + _QUEUE_LEADS_SQL + ") q "
+        "ON q.id = m.lead_id GROUP BY m.batch_id, q.state")
+    # Ключи ответа (queue у сводки и у файла) по состояниям _QUEUE_LEADS_SQL.
+    QUEUE_KEYS = {"now": "now", "in_list": "in_lists", "waiting": "waiting", "callback": "callbacks",
+                  "checking": "checking", "paused": "paused"}
+
+    @classmethod
+    def _queue_of(cls, rows):
+        """Строки (состояние, водителей, ближайший ready_at) → queue ответа: сколько водителей в каждом состоянии,
+        waiting_from — когда первый из ждущих станет «можно звонить», callbacks_from — ближайший свой срок."""
+        queue = {key: 0 for key in cls.QUEUE_KEYS.values()}
+        queue.update(waiting_from=None, callbacks_from=None)
+        for state, n, at in rows:
+            key = cls.QUEUE_KEYS.get(state)
+            if key is None:
+                continue
+            queue[key] += int(n or 0)
+            if at is not None and state in ("waiting", "callback"):
+                queue[f"{key}_from"] = _iso(at)
+        return queue
+
     # Кандидаты проверки подписания перед выдачей (_precheck_signatures): тот же пул —
     # те же условия и порядок, — только с тем, что нужно проверке, и без блокировки.
     # ИИН нужен лишь запросу в Sapar и из сервера не уходит.

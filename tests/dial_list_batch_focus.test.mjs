@@ -190,7 +190,8 @@ test('проводка: отметки — PUT ручки раздела, отв
     // Строки «звонить некому» в файле нет: о ней говорит плашка над списком.
     assert.doesNotMatch(panel, /остальные ждут повтора/);
     const view = read('src/components/dial_list/DialListView.jsx');
-    assert.match(view, /\? \(focusWaitingText\(dept\.summary\)/);
+    // Пустая вкладка «Операторы»: сначала — почему звонить некому (10.12.2026, queueState.js), затем — отметки файлов.
+    assert.match(view, /\? \(queueEmptyText\(dept\.summary\) \|\| \(focusWaitingText\(dept\.summary\)/);
     assert.match(view, /\$\{focusNote \? `, \$\{focusNote\}` : ''\}/);
     assert.match(panel, /if \(my !== loadSeq\.current\) return;\s*setSettings/);
     // Отметки — только у обзваниваемого месяца и только у сервера, который их знает.
