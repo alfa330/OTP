@@ -13,7 +13,9 @@ import {
     memberOptions, metersPerPixel, metersToSlider, nearestCity, peopleText, project, sliderToMeters, snapRadius,
     unproject, zoneBody, zoneForm, zonesByCity, zonesSummary,
 } from '../src/components/qr/qrZones.js';
-import { closedNotice, geoGateState, zonesPhrase } from '../src/components/qr/qrGeoGate.js';
+import {
+    FIX_TIMING, beatDelay, closedNotice, geoGateState, shouldSendFix, zonesPhrase,
+} from '../src/components/qr/qrGeoGate.js';
 
 const readLf = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 
@@ -149,7 +151,11 @@ test('section screen: one reason at a time, and nothing when the place does not 
     assert.equal(ask.action, 'Разрешить геопозицию');
     assert.match(ask.text, /в зоне «Офис на Абая»/);
 
-    assert.equal(geoGateState({ ...base, permission: 'denied' }).kind, 'denied');
+    const denied = geoGateState({ ...base, permission: 'denied' });
+    assert.equal(denied.kind, 'denied');
+    // Включили геопозицию в настройках — проверка без перезагрузки страницы.
+    assert.equal(denied.action, 'Проверить снова');
+    assert.doesNotMatch(denied.text, /обновите страницу/);
     assert.equal(geoGateState({ ...base, permission: 'unsupported' }).kind, 'unsupported');
     assert.equal(geoGateState({ ...base, permission: 'granted', watching: true }).kind, 'locating');
     assert.equal(geoGateState({ ...base, permission: 'granted', watching: true, error: 'timeout' }).kind, 'no_fix');
@@ -190,3 +196,32 @@ test('wiring: the shared gate reads the place from context, App feeds it, QR clo
     assert.match(view, /const \[zonesShown, setZonesShown\] = useState\(false\);/);
     assert.doesNotMatch(view, /qr_tab/);
 });
+
+test('fixes: often until «inside» is confirmed, then once a minute; a sharper GPS fix goes at once', () => {
+    const at = 1_000_000;
+    const here = { lat: 43.2383, lng: 76.9453, accuracy: 900 };
+    assert.equal(shouldSendFix(null, here, at), true, 'первая точка — всегда');
+    const vague = { at, lat: here.lat, lng: here.lng, accuracy: 900, verdict: 'uncertain' };
+    assert.equal(shouldSendFix(vague, { ...here, accuracy: 850 }, at + 2000), false, 'та же грубая — ждём 4 с');
+    assert.equal(shouldSendFix(vague, { ...here, accuracy: 25 }, at + 1500), true, 'GPS уточнился — сразу');
+    assert.equal(shouldSendFix(vague, { ...here, accuracy: 850 }, at + FIX_TIMING.fastGapMs), true);
+    const inside = { ...vague, accuracy: 20, verdict: 'inside' };
+    assert.equal(shouldSendFix(inside, { ...here, accuracy: 10 }, at + 30000), false, 'в зоне — раз в 50 с');
+    assert.equal(shouldSendFix(inside, { ...here, accuracy: 10 }, at + FIX_TIMING.settledGapMs), true);
+    assert.equal(shouldSendFix(inside, { ...here, lat: here.lat + 0.0005 }, at + 1000), true, 'сдвинулся на 55 м');
+    assert.equal(shouldSendFix(inside, here, at + 1000, true), true, 'сердцебиение — всегда');
+    assert.equal(beatDelay('inside'), FIX_TIMING.settledBeatMs);
+    assert.equal(beatDelay('outside'), FIX_TIMING.fastBeatMs);
+    assert.equal(beatDelay(''), FIX_TIMING.fastBeatMs);
+});
+
+test('wiring: geolocation is asked right after QR, and «Мои оценки» reload when the place is confirmed', () => {
+    const hook = readLf('src/components/qr/useQrGeoWatch.js');
+    assert.match(hook, /if \(state !== 'granted'\)|setPermission\(state\);\n        start\(\);/);
+    assert.match(hook, /maximumAge: 0/);
+    const app = readLf('src/App.jsx');
+    assert.match(app, /const opened = !!data\.granted && !sensitiveGrantedRef\.current;/);
+    assert.match(app, /if \(opened && viewRef\.current === 'evaluation'\) fetchOperatorDataRef\.current\?\.\(\);/);
+    assert.match(app, /if \(data\.granted && viewRef\.current === 'evaluation'\) fetchOperatorData\(\);/);
+});
+

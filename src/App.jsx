@@ -56496,8 +56496,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             setShowSensitiveQrModal(false);
                             // Оценки перечитываем только в самих «Моих оценках»: тем же
                             // ключом теперь открываются «Обращения» и «Вики», и запрос
-                            // за оценками оттуда был бы лишним.
-                            if (viewRef.current === 'evaluation') fetchOperatorData();
+                            // за оценками оттуда был бы лишним. И только если доступ
+                            // открылся: когда держит место (зоны), перечитает applyGeoResult,
+                            // как только место подтвердится.
+                            if (data.granted && viewRef.current === 'evaluation') fetchOperatorData();
                         }
                     } else {
                         setSensitiveAccess(prev => ({ ...prev, loading: false, checked: true }));
@@ -56511,8 +56513,18 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
             /* Зоны доступа: пока QR открыт и место проверяется, браузер сообщает его серверу
                (qr/useQrGeoWatch.js). Ответ на точку — тот же статус, что у /sensitive-access/status. */
+            // Свежие значения для applyGeoResult: он живёт одним экземпляром (useCallback без зависимостей).
+            const sensitiveGrantedRef = useRef(false);
+            sensitiveGrantedRef.current = !!sensitiveAccess.granted;
+            const fetchOperatorDataRef = useRef(null);
+            fetchOperatorDataRef.current = fetchOperatorData;
             const applyGeoResult = useCallback((data) => {
                 if (!data || data.status !== 'success') return;
+                /* Место подтвердилось — раздел открывается сам, без перезагрузки (владелец 10.12.2026): экраны за
+                   замком перерисовываются по granted, а «Мои оценки» перечитываются — до этого сервер отдал их
+                   закрытыми (номера под звёздочками, без записей). */
+                const opened = !!data.granted && !sensitiveGrantedRef.current;
+                if (opened && viewRef.current === 'evaluation') fetchOperatorDataRef.current?.();
                 setSensitiveAccess(prev => ({
                     ...prev,
                     granted: !!data.granted,

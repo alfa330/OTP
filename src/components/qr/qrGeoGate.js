@@ -4,7 +4,33 @@
  * Чистая функция: её сверяет tests/qr_zones.test.mjs, а рисует SensitiveSectionGate. Одна причина —
  * один экран: «разрешите геопозицию», «определяем место», «вы вне зоны», «место неточное».
  */
-import { formatDistance } from './qrZones.js';
+import { distanceM, formatDistance } from './qrZones.js';
+
+/* Как часто телефон сообщает место. Пока «в зоне» не подтверждено (только что открыли QR, первая точка грубая,
+   человек вне зоны) — часто: раздел должен открыться сам, как только место подтвердится, а не через минуту или
+   после перезагрузки (владелец 10.12.2026: «каждый раз перезагружать нужно чтобы открыть раздел»). Подтверждено —
+   раз в минуту: свежесть на сервере — 3 минуты. */
+export const FIX_TIMING = {
+    settledGapMs: 50000,   // «в зоне» — не чаще раза в 50 с, если человек стоит
+    fastGapMs: 4000,       // пока не подтверждено — каждые 4 с
+    moveM: 40,             // сдвинулся на 40 м — сразу
+    settledBeatMs: 55000,  // сердцебиение «в зоне»: watchPosition молчит, пока человек стоит
+    fastBeatMs: 8000,      // сердцебиение, пока не подтверждено
+};
+
+/** Слать ли новую точку. prev — {at, lat, lng, accuracy, verdict} последней отправленной; fix — {lat, lng, accuracy}. */
+export function shouldSendFix(prev, fix, now, force = false) {
+    if (force || !prev || !prev.at) return true;
+    const settled = prev.verdict === 'inside';
+    if (now - prev.at >= (settled ? FIX_TIMING.settledGapMs : FIX_TIMING.fastGapMs)) return true;
+    const moved = prev.lat == null ? Infinity : distanceM(prev.lat, prev.lng, fix.lat, fix.lng);
+    if (moved >= FIX_TIMING.moveM) return true;
+    // GPS уточнился после первой грубой точки — не ждать даже 4 с.
+    return !settled && prev.accuracy != null && fix.accuracy < prev.accuracy * 0.75 && now - prev.at >= 1000;
+}
+
+/** Через сколько спросить место снова, если watchPosition молчит. */
+export const beatDelay = (verdict) => (verdict === 'inside' ? FIX_TIMING.settledBeatMs : FIX_TIMING.fastBeatMs);
 
 export function zonesPhrase(zones = []) {
     const names = zones.map((zone) => `«${zone.name}»`);
@@ -31,7 +57,8 @@ export function geoGateState({ geo, qrGranted, granted, permission, watching, er
         return {
             kind: 'denied',
             title: 'Геопозиция запрещена',
-            text: `Доступ по QR действует только ${where}. Разрешите сайту определять место — в Chrome: значок слева от адреса → «Геоданные»; на iPhone: «Настройки» → «Safari» → «Геопозиция». Затем обновите страницу.`,
+            text: `Доступ по QR действует только ${where}. Разрешите сайту определять место — в Chrome: значок слева от адреса → «Геоданные»; на iPhone: «Настройки» → «Safari» → «Геопозиция». Раздел откроется сам.`,
+            action: 'Проверить снова',
         };
     }
     if (!watching && permission !== 'granted') {
