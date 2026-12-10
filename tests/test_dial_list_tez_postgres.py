@@ -1028,16 +1028,27 @@ def test_whatsapp_template_with_a_picture_needs_a_file_and_sends_it(env):
 def test_worked_tabs_show_the_driver_number_to_a_direct_dial_phone(env, settle_now):
     """20.11.2026: «надо добавить номера водителей в категориях, куда распределяются водители, для Тез КЦ».
     На вкладке итога у строки — номер водителя, как в строке пачки: телефону с прямым звонком (3.22.46+); старому
-    телефону — нет (у него номер в звонок не ходит вовсе). На «Не дозвонились» — тоже."""
+    телефону — нет (у него номер в звонок не ходит вовсе). На «Не дозвонились» — тоже: свой водитель (с ним говорили),
+    последний звонок которому — недозвон. Водитель, до которого не дозвонились ни разу, на вкладках не стоит: с
+    10.12.2026 недозвон за оператором не закрепляет — водитель в общем списке, его получит любой свободный."""
     env.enroll()
-    leads = env.leads(2)
+    leads = env.leads(3)
     nxt = env.svc.auto_next(OPERATOR, status='active', phone_version=GUARDED)["next"]
     call = env.svc.start_call(OPERATOR, nxt["assignment_id"], auto=True, operator_status='active')
     env.finish(call, 'ANSWER', 30)
     env.svc.set_attempt_outcome(OPERATOR, call["attempt_id"], env.outcome('Отказ'), '')
     nxt2 = env.svc.auto_next(OPERATOR, status='active', phone_version=GUARDED)["next"]
     call2 = env.svc.start_call(OPERATOR, nxt2["assignment_id"], auto=True, operator_status='active')
-    env.finish(call2, 'NOANSWER')
+    env.finish(call2, 'ANSWER', 30)
+    env.svc.set_attempt_outcome(OPERATOR, call2["attempt_id"], env.outcome('Отказ'), '')
+    # Своему водителю — ещё раз, и не дозвонились.
+    again = env.svc.recall_lead(OPERATOR, nxt2["lead_id"], phone_version=GUARDED)
+    call3 = env.svc.start_call(OPERATOR, again["assignment_id"], operator_status='active')
+    env.finish(call3, 'NOANSWER')
+    # Третьему не дозвонились ни разу.
+    nxt3 = env.svc.auto_next(OPERATOR, status='active', phone_version=GUARDED)["next"]
+    call4 = env.svc.start_call(OPERATOR, nxt3["assignment_id"], auto=True, operator_status='active')
+    env.finish(call4, 'NOANSWER')
 
     def by_lead(worked):
         return {i["lead_id"]: i for i in worked["items"]}
@@ -1047,6 +1058,7 @@ def test_worked_tabs_show_the_driver_number_to_a_direct_dial_phone(env, settle_n
     assert {lead_id: (i["tab"], i.get("phone")) for lead_id, i in direct.items()} == {
         nxt["lead_id"]: (env.outcome('Отказ'), dial_service.phone_display(phones[nxt["lead_id"]])),
         nxt2["lead_id"]: (dial_service.WORKED_NO_ANSWER, dial_service.phone_display(phones[nxt2["lead_id"]]))}
+    assert env.one("SELECT pinned_operator_id FROM dial_list_leads WHERE id = %s", (nxt3["lead_id"],)) == (None,)
     old = by_lead(env.svc.operator_worked(OPERATOR, phone_version=GUARDED))
     assert all('phone' not in i for i in old.values()) and len(old) == 2
     assert all('phone' not in i for i in env.svc.operator_worked(OPERATOR)["items"])

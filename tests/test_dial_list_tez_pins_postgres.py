@@ -1,18 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Тез КЦ: водитель закреплён за тем, кому его выдали (владелец, 05.12.2026), на настоящем PostgreSQL.
+"""Тез КЦ: водитель закреплён за тем, кто с ним поговорил (владелец, 10.12.2026), на настоящем PostgreSQL.
 
-Просьба владельца: «Контакты операторов, после распределения по операторам не должны дублироваться больше никому. Даже
-если позже останется контакт не обработанный, это нужно, чтобы не было путаницы по успешкам. (до увольнения)»; «когда
-оператор получает каких то водителей они закреплялись за ним и внутри телефона распределялись на типы которые он
-отмечает что бы он мог смотреть на какие типы он распределил своих же водителей и если что перезванивать с любого типа
-если это ещё не успешка, и успешки должны как тип отображаться у него»; «Распределение другому оператору надо
-отключить. Именно в тез КЦ».
+С 05.12.2026 водителя закрепляла сама выдача (просьба владельца: «Контакты операторов, после распределения по операторам
+не должны дублироваться больше никому… (до увольнения)»), и недозвоны копились за теми, кому их выдали: 10.12 у троих
+звонящих список опустел («контактов не осталось»), а остаток базы ждал четверых, одной из которых в тот день не было.
+Решение владельца 10.12.2026 — «закреплять после разговора»: недозвон возвращается в общий список, его получит любой
+свободный; водитель, с которым поговорили, остаётся за оператором до увольнения, как было.
 
-Что проверяется: выдача закрепляет; недозвон, перезвон и «Вернуть в список» возвращают водителя только своему; другим
-— никогда, пока свой не уволен (БС и чужая линия не снимают); порядок пула у Тез прежний (новые первыми); вкладки
-итогов — все свои водители с тем итогом, что у водителя сейчас, и «Успешки»; «Позвонить ещё раз» — своему с любой
-вкладки, кроме успешки; свой срок прежнего оператора закреплённого за другим не возвращает; база следующего месяца
-наследует закрепление того же номера; удалённый КЦ выдачей не закрепляет.
+Что проверяется: выдача, «Позвонить ещё раз» и «Вернуть в список» не закрепляют, недозвон — любому свободному; разговор
+закрепляет — исходом АТС, поздним ответом поверх провизорного исхода, уточнённой длительностью — и тот же номер в базе
+другого месяца; «сообщение сети» вместо разговора закрепление снимает, если с водителем не говорил никто; закреплённого
+разговором — только своему, пока свой не уволен (БС и чужая линия не снимают); порядок пула у Тез прежний (новые
+первыми); вкладки итогов — водители, с которыми оператор говорил, с тем итогом, что у водителя сейчас, и «Успешки»;
+«Позвонить ещё раз» — своему с любой вкладки, кроме успешки; свой срок прежнего оператора закреплённого за другим не
+возвращает; база следующего месяца наследует закрепление того же номера; удалённый КЦ не закрепляет ни выдачей, ни
+разговором.
 
 Ни боевых учёток, ни импорта приложения: только 127.0.0.1, своя схема со случайным именем, в конце она удаляется.
 Binotel и TEZ APP подменены. Запуск: DIAL_LIST_TEST_PORT=<порт> python -m pytest tests/test_dial_list_tez_pins_postgres.py
@@ -247,45 +249,133 @@ def env():
 PHONES = ['77010000001', '77010000002', '77010000003', '77010000004', '77010000005', '77010000006']
 
 
-def test_the_driver_stays_with_whoever_received_him_first(env):
+def _attempt(env, operator, phone):
+    """Попытка по открытой строке оператора, плечо идёт (исход от АТС ещё не пришёл) → (id попытки, id строки)."""
+    (asg, _lead), = env._open_rows(operator, phone)
+    attempt = env.one("INSERT INTO dial_list_attempts (assignment_id, operator_id, state, requested_at) "
+                      "VALUES (%s, %s, 'leg_answered', CURRENT_TIMESTAMP - INTERVAL '5 minutes') RETURNING id",
+                      (asg, operator))[0]
+    return str(attempt), str(asg)
+
+
+def test_issue_does_not_pin_and_a_no_answer_goes_to_anyone_free(env):
     env.upload(PHONES[:4])
-    got_a = env.issue(A)
-    assert got_a == PHONES[:2]
-    # Выдача закрепила: за тем, кому выдали, — без руководителя (pinned_by пуст).
-    assert env.q("SELECT phone_norm, pinned_operator_id, pinned_by, pinned_at IS NOT NULL FROM dial_list_leads "
-                 "ORDER BY phone_norm")[:2] == [(PHONES[0], A, None, True), (PHONES[1], A, None, True)]
-    env.no_answer(A)
-    # Недозвоны А готовы к повтору, но Б их не получит никогда — ему только новые.
-    got_b = env.issue(B)
-    assert got_b == PHONES[2:4]
-    assert [env.pinned(p) for p in PHONES[:4]] == [A, A, B, B]
-    env.no_answer(B)
-    # Новых больше нет — третьему оператору список пуст, хотя четыре водителя ждут повтора.
-    assert env.refused(env.svc.issue_next_portion, C, phone_version=GUARDED) == (
-        "Список пуст: водителей для обзвона сейчас нет", 404)
-    assert env.svc.get_state(C, phone_version=GUARDED)["pool_available"] == 0
-    # Свои — снова своим.
     assert env.issue(A) == PHONES[:2]
+    # Выдача не закрепляет (10.12.2026): закрепит только разговор.
+    assert [env.pinned(p) for p in PHONES[:4]] == [None] * 4
+    env.no_answer(A)
+    assert [env.pinned(p) for p in PHONES[:2]] == [None, None]
+    # Б — сначала новые, как всегда.
     assert env.issue(B) == PHONES[2:4]
-    # Сводка отдела: закреплённые в силе — в «доступно» (их выдадут своему).
-    assert env.svc.leads_summary(TEZ)["pool_available"] == 0
+    env.no_answer(B)
+    # Новых больше нет — третьему достаются недозвоны А и Б, а не «Список пуст» (так было 10.12 у троих звонящих).
+    assert env.svc.get_state(C, phone_version=GUARDED)["pool_available"] == 4
+    got_c = env.issue(C)
+    assert len(got_c) == 2 and set(got_c) <= set(PHONES[:4])
+    assert env.svc.leads_summary(TEZ)["pool_available"] == 2
+    assert [env.pinned(p) for p in PHONES[:4]] == [None] * 4
 
 
-def test_new_drivers_still_come_first_and_own_retries_after_them(env):
+def test_new_drivers_still_come_first_and_retries_after_them(env):
     env.upload(PHONES[:2])
     assert env.issue(A) == PHONES[:2]
     env.no_answer(A)
     env.upload(PHONES[2:4], file_name='tez-2.xlsx')
-    # У Тез порядок пула прежний: ни разу не звонённые — раньше своих повторов (у удалённого КЦ свои — первыми).
+    # У Тез порядок пула прежний: ни разу не звонённые — раньше повторов (у удалённого КЦ свои — первыми).
     assert env.issue(A) == PHONES[2:4]
     env.no_answer(A)
     assert env.issue(A) == PHONES[:2]
 
 
-def test_until_dismissal_bs_and_another_line_keep_the_driver(env):
+def test_a_talk_pins_the_driver_and_his_number_in_another_month(env):
+    env.upload(PHONES[:2])
+    env.upload(PHONES[:1], period=env.next_month, file_name='декабрь.xlsx')
+    assert env.issue(A) == PHONES[:2]
+    env.talk(A, PHONES[0], 'Отказ')
+    env.no_answer(A)
+    # Поговорил — водитель за А (закрепил разговор, не руководитель), и тот же номер в базе другого месяца; недозвон — общий.
+    assert (env.pinned(PHONES[0]), env.pinned(PHONES[0], env.next_month), env.pinned(PHONES[1])) == (A, A, None)
+    assert env.one("SELECT pinned_by FROM dial_list_leads WHERE phone_norm = %s AND period = %s",
+                   (PHONES[0], env.month)) == (None,)
+    assert env.issue(B) == PHONES[1:2]
+
+
+def test_binotel_finals_pin_only_a_talk_and_a_network_message_unpins(env):
+    env.upload(PHONES[:4])
+    assert env.issue(A) == PHONES[:2]
+    talk, talk_row = _attempt(env, A, PHONES[0])
+    silent, _ = _attempt(env, A, PHONES[1])
+    env.svc._finish_attempt(talk, 'ANSWER', 35, 4, 'webhook')
+    env.svc._finish_attempt(silent, 'NOANSWER', 0, 25, 'webhook')
+    assert (env.pinned(PHONES[0]), env.pinned(PHONES[1])) == (A, None)
+    # Телефон: это было сообщение сети, а не разговор — дозвон снят, и закрепление тоже: с водителем не говорил никто.
+    env.q("UPDATE dial_list_attempts SET auto_hangup = 'announcement' WHERE id = %s", (talk,))
+    with env.db._get_cursor() as cur:
+        assert env.svc._unanswer_attempt(cur, talk, talk_row) is True
+    assert env.one("SELECT answered_at, pinned_operator_id FROM dial_list_leads WHERE phone_norm = %s",
+                   (PHONES[0],)) == (None, None)
+    # Поздний финал Binotel поверх провизорного исхода (таймаут): разговор — закрепляет.
+    assert env.issue(B) == PHONES[2:4]
+    late, _ = _attempt(env, B, PHONES[2])
+    env.svc._finish_attempt(late, 'UNKNOWN', 0, 0, 'timeout')
+    assert env.pinned(PHONES[2]) is None
+    env.svc._finish_attempt(late, 'ANSWER', 40, 3, 'webhook')
+    assert env.pinned(PHONES[2]) == B
+    # Ответ без разговора (0 с, телефон разговора не слышал) — недозвон; уточнённая длительность — разговор, закрепляет.
+    short, _ = _attempt(env, B, PHONES[3])
+    env.q("UPDATE dial_list_attempts SET talk_detected = FALSE WHERE id = %s", (short,))
+    env.svc._finish_attempt(short, 'ANSWER', 0, 5, 'poll')
+    assert env.pinned(PHONES[3]) is None
+    env.svc._finish_attempt(short, 'ANSWER', 12, 5, 'webhook')
+    assert env.pinned(PHONES[3]) == B
+    # С водителем уже говорили — снятый «разговор» другой попытки закрепление не снимает.
+    with env.db._get_cursor() as cur:
+        assert env.svc._unpin_untalked_tez(cur, env.lead(PHONES[2])) == 0
+    assert env.pinned(PHONES[2]) == B
+    # Две попытки одной строки: первая закрыла строку недозвоном, финал второй — разговор (строка уже закрыта).
+    env.upload(PHONES[4:6], file_name='tez-2.xlsx')
+    assert env.issue(C) == PHONES[4:6]
+    first, _ = _attempt(env, C, PHONES[4])
+    second, _ = _attempt(env, C, PHONES[4])
+    env.svc._finish_attempt(first, 'NOANSWER', 0, 25, 'webhook')
+    assert env.pinned(PHONES[4]) is None
+    env.svc._finish_attempt(second, 'ANSWER', 20, 3, 'webhook')
+    assert env.pinned(PHONES[4]) == C
+    # Отбой оператора до исхода — попытка отменена; позже Binotel: водитель ответил — разговор, закрепляет.
+    hung, _ = _attempt(env, C, PHONES[5])
+    env.q("UPDATE dial_list_attempts SET operator_hangup_at = CURRENT_TIMESTAMP WHERE id = %s", (hung,))
+    env.svc._finish_attempt(hung, 'UNKNOWN', 0, 0, 'timeout')
+    assert (env.one("SELECT cancelled FROM dial_list_attempts WHERE id = %s", (hung,)), env.pinned(PHONES[5])) == (
+        (True,), None)
+    env.svc._finish_attempt(hung, 'ANSWER', 30, 3, 'webhook')
+    assert env.pinned(PHONES[5]) == C
+
+
+def test_a_cancelled_attempt_confirmed_after_its_row_was_closed_pins_too(env):
+    env.upload(PHONES[:1])
+    assert env.issue(A) == PHONES[:1]
+    # Отбой оператора до исхода АТС — попытка отменена, строка в работе.
+    hung, _ = _attempt(env, A, PHONES[0])
+    env.q("UPDATE dial_list_attempts SET operator_hangup_at = CURRENT_TIMESTAMP WHERE id = %s", (hung,))
+    env.svc._finish_attempt(hung, 'UNKNOWN', 0, 0, 'timeout')
+    # Вторая попытка закрыла строку недозвоном.
+    other, _ = _attempt(env, A, PHONES[0])
+    env.svc._finish_attempt(other, 'NOANSWER', 0, 25, 'webhook')
+    assert env.pinned(PHONES[0]) is None
+    # Binotel: по первой водитель ответил — разговор засчитан уже закрытой строке, водитель за А.
+    env.svc._finish_attempt(hung, 'ANSWER', 30, 3, 'webhook')
+    assert env.one("SELECT cancelled FROM dial_list_attempts WHERE id = %s", (hung,)) == (False,)
+    assert env.pinned(PHONES[0]) == A
+
+
+def test_until_dismissal_bs_and_another_line_keep_the_talked_driver(env):
     env.upload(PHONES[:2])
     assert env.issue(A) == PHONES[:2]
-    env.no_answer(A)
+    env.talk(A, PHONES[0], 'Подумает')
+    env.talk(A, PHONES[1], 'Подумает')
+    # Водители снова в обзвоне (как перезвон, срок которого наступил) — они за А.
+    env.q("UPDATE dial_list_leads SET status = 'in_progress', next_call_at = NULL, "
+          "last_attempt_at = CURRENT_TIMESTAMP - INTERVAL '3 hours'")
     # БС (без сохранения), больничный — не увольнение: водители ждут своего.
     env.q("UPDATE users SET status = 'bs' WHERE id = %s", (A,))
     assert env.refused(env.svc.issue_next_portion, B, phone_version=GUARDED)[1] == 404
@@ -298,15 +388,14 @@ def test_until_dismissal_bs_and_another_line_keep_the_driver(env):
     assert env.refused(env.svc.issue_next_portion, B, phone_version=GUARDED)[1] == 404
     journal = {i["id"]: i for i in env.svc.leads_journal(TEZ)["items"]}
     assert journal[env.lead(PHONES[0])]["pinned_operator"] == {"id": A, "name": 'Ашимова Айгерим'}
-    # Уволили — водители свободны: их получит другой и они закрепятся за ним.
+    # Уволили — водители свободны: их получит другой, а за ним закрепит только разговор.
     env.q("UPDATE dial_list_line_members SET released_at = CURRENT_TIMESTAMP")
     env.q("UPDATE users SET status = 'fired' WHERE id = %s", (A,))
     assert env.issue(B) == PHONES[:2]
-    assert [env.pinned(p) for p in PHONES[:2]] == [B, B]
-    # Вернули на работу — водители уже у Б.
-    env.q("UPDATE users SET status = 'working' WHERE id = %s", (A,))
+    env.talk(B, PHONES[0], 'Отказ')
     env.no_answer(B)
-    assert env.refused(env.svc.issue_next_portion, A, phone_version=GUARDED)[1] == 404
+    assert env.pinned(PHONES[0]) == B
+    assert env.svc.get_state(C, phone_version=GUARDED)["pool_available"] == 1
 
 
 def test_tabs_show_own_drivers_with_their_status_now_and_successes(env):
@@ -355,13 +444,13 @@ def test_tabs_show_own_drivers_with_their_status_now_and_successes(env):
     assert (other["tab"], other["can_call_again"], other["call_again_block"]) == (
         tab_key["Перезвонить"], True, '')
     assert 'phone' not in other
-    # Водители Б у А не видны; у Б — свои: «Согласен» и недозвон; водителя А, которого он звонил, у него нет.
+    # Водители Б у А не видны; у Б — тот, с кем он поговорил («Согласен»). Недозвон Б не закреплён — он в общем
+    # списке, на вкладках Б его нет; водителя А, которого Б звонил, у Б тоже нет.
     assert set(by_lead) == {env.lead(PHONES[0]), env.lead(PHONES[1])}
     worked_b = env.worked(B)
     tabs_b = {t["key"]: t for t in worked_b["tabs"]}
-    assert {i["lead_id"]: i["tab"] for i in worked_b["items"]} == {
-        env.lead(PHONES[2]): tab_key["Согласен выйти на линию"], env.lead(PHONES[3]): 'no_answer'}
-    assert tabs_b['success']["count"] == 0
+    assert {i["lead_id"]: i["tab"] for i in worked_b["items"]} == {env.lead(PHONES[2]): tab_key["Согласен выйти на линию"]}
+    assert (tabs_b['success']["count"], tabs_b['no_answer']["count"]) == (0, 0)
     # Телефон с прямым звонком: номер на строке и поиск по номеру.
     direct = env.worked(A, phone_version=DIRECT, q='0000002')
     assert [(i["lead_id"], i["phone"]) for i in direct["items"]] == [
@@ -391,6 +480,9 @@ def test_call_again_from_any_tab_only_to_ones_own_driver(env):
     res = env.svc.recall_lead(A, lead, phone_version=GUARDED)
     assert env.one("SELECT operator_id, state FROM dial_list_assignments WHERE id = %s", (res["assignment_id"],)) == (
         A, 'issued')
+    # Свой недозвон (последним звонил А) — тоже можно; водителя это не закрепляет.
+    env.svc.recall_lead(A, env.lead(PHONES[1]), phone_version=GUARDED)
+    assert env.pinned(PHONES[1]) is None
     # Вышел на линию — ни ему, ни другим.
     env.q("UPDATE dial_list_assignments SET state = 'done', result = 'other' WHERE state = 'issued'")
     env.q("UPDATE dial_list_leads SET signed_at = CURRENT_TIMESTAMP, sign_status = 'online' WHERE id = %s", (lead,))
@@ -417,20 +509,26 @@ def test_old_callback_of_another_operator_does_not_take_the_driver(env, monkeypa
     assert (res["next"]["kind"], res["next"]["lead_id"]) == ('callback', lead)
 
 
-def test_next_month_base_keeps_the_driver_with_his_operator(env):
-    env.upload(PHONES[:3])
+def test_next_month_base_keeps_the_talked_driver_with_his_operator(env):
+    env.upload(PHONES[:4])
     assert env.issue(A) == PHONES[:2]
-    assert env.issue(B) == PHONES[2:3]
+    env.talk(A, PHONES[0], 'Отказ')
+    env.talk(A, PHONES[1], 'Отказ')
+    assert env.issue(B) == PHONES[2:4]
+    env.talk(B, PHONES[2], 'Отказ')
+    env.no_answer(B, ready=False)
     env.q("UPDATE users SET status = 'fired' WHERE id = %s", (B,))
     counts = env.upload(PHONES[:5], period=env.next_month, file_name='декабрь.xlsx')
-    # Номера, закреплённые в прошлом месяце за работающим, — за ним же; уволенного — свободны; новые — свободны.
+    # С кем говорил работающий — за ним; с кем говорил уволенный, недозвон и новые — свободны.
     assert counts["rows_pinned"] == 2
     assert [env.pinned(p, env.next_month) for p in PHONES[:5]] == [A, A, None, None, None]
-    # Наоборот: база следующего месяца уже загружена, а водителя выдали в этом — закрепляется и там.
+    # Наоборот: база следующего месяца уже загружена, а поговорили с водителем в этом — закрепляется и там.
     env.upload(PHONES[5:6], period=env.next_month, file_name='декабрь-2.xlsx')
     env.upload(PHONES[5:6], file_name='ноябрь-2.xlsx')
     env.q("UPDATE users SET status = 'working' WHERE id = %s", (B,))
     assert env.issue(C) == [PHONES[5]]
+    assert (env.pinned(PHONES[5]), env.pinned(PHONES[5], env.next_month)) == (None, None)
+    env.talk(C, PHONES[5], 'Отказ')
     assert (env.pinned(PHONES[5]), env.pinned(PHONES[5], env.next_month)) == (C, C)
     # Закреплённого за другим, пока тот работает, соседний месяц не перезакрепляет.
     assert env.pinned(PHONES[2], env.next_month) is None
@@ -479,24 +577,29 @@ def test_manager_requeue_does_not_hand_the_driver_to_another_operator(env):
     assert env.issue(A) == PHONES[:1]
 
 
-def test_drivers_issued_before_the_change_are_pinned_when_the_operator_gets_them_again(env):
+def test_call_again_and_manager_requeue_do_not_pin_only_a_talk_does(env):
     env.upload(PHONES[:2])
     assert env.issue(A) == PHONES[:2]
-    env.talk(A, PHONES[0], 'Отказ')
-    env.talk(A, PHONES[1], 'Отказ')
-    # Выдали до правки — закрепления нет.
-    env.q("UPDATE dial_list_leads SET pinned_operator_id = NULL, pinned_at = NULL")
-    # «Позвонить ещё раз» (последним звонил А) — водитель снова у А и закреплён за ним.
+    env.no_answer(A, ready=False)
+    # «Позвонить ещё раз» своему недозвону (последним звонил А) — строка снова у А, водитель не закреплён.
     env.svc.recall_lead(A, env.lead(PHONES[0]), phone_version=GUARDED)
-    assert (env.pinned(PHONES[0]), env.pinned(PHONES[1])) == (A, None)
-    # «Вернуть в список» руководителя: строка А в его последней выдаче снова открыта — и водитель за А.
+    assert env.pinned(PHONES[0]) is None
+    # «Вернуть в список» руководителя: строка А в его последней выдаче снова открыта — закрепления тоже нет.
     card = env.svc.requeue_lead(env.lead(PHONES[1]), actor_id=1)
     assert card["reopened_for_operator"] is True
-    assert env.pinned(PHONES[1]) == A
+    assert env.pinned(PHONES[1]) is None
+    # Поговорил — водитель за ним.
+    env.talk(A, PHONES[1], 'Отказ')
+    assert (env.pinned(PHONES[0]), env.pinned(PHONES[1])) == (None, A)
 
 
-def test_remote_cc_is_not_pinned_by_issue(env):
+def test_remote_cc_is_pinned_neither_by_issue_nor_by_talk(env):
     env.upload(['77020000001', '77020000002'], department=RCC, period=env.svc.department_settings(RCC)["_period"])
     items = env.svc.issue_next_portion(RCC_OP, phone_version=GUARDED)["portion"]["items"]
     assert len(items) == 2
+    (asg, lead), *_ = env._open_rows(RCC_OP)
+    with env.db._get_cursor() as cur:
+        cur.execute("INSERT INTO dial_list_attempts (assignment_id, operator_id, state, disposition, billsec) "
+                    "VALUES (%s, %s, 'finished', 'ANSWER', 40)", (asg, RCC_OP))
+        env.svc._close_assignment(cur, str(asg), str(lead), 'answered', answered=True, count_attempt=True)
     assert env.q("SELECT pinned_operator_id FROM dial_list_leads WHERE department_id = 1954") == [(None,), (None,)]
