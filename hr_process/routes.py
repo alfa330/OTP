@@ -24,6 +24,10 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     GET    /requests/positions                 должности (вакансии воронки) со всеми полями ФТ-2
     POST   /requests/positions                 новая должность
     PUT    /requests/positions/<id>            правка должности
+    GET    /requests/directories               справочники ТЗ 3.1: типы договоров, сроки и причины увольнения (HR)
+    POST|PUT /requests/directories/contract_types[/<code>]   тип договора
+    POST|PUT /requests/directories/offboarding[/<id>]         шаг увольнения: исполнитель, срок, договоры
+    POST|PUT /requests/directories/reasons[/<id>]             причина увольнения и инициатор
     GET    /requests/portraits                 шаблоны портретов, которые ведёт человек (HR — все, глава — своих отделов)
     PUT    /requests/positions/<id>/portrait   шаблон портрета должности (глава отдела должности или HR)
     GET    /plans/<id>/card                    месячная задача: план, структура, факт, заявки, переходы
@@ -208,6 +212,41 @@ def register_routes(route, *, hr_service):
     @guarded
     def hrp_position_save(vacancy_id, ctx):
         return _ok(hr_service.save_position(ctx, vacancy_id, _body()))
+
+    @route('/requests/directories')
+    @guarded
+    def hrp_directories(ctx):
+        return _ok(hr_service.directories(ctx))
+
+    @route('/requests/directories/contract_types', methods=('POST',))
+    @guarded
+    def hrp_contract_add(ctx):
+        return _ok(hr_service.save_contract_type(ctx, None, _body()), 201)
+
+    @route('/requests/directories/contract_types/<code>', methods=('PUT',))
+    @guarded
+    def hrp_contract_save(code, ctx):
+        return _ok(hr_service.save_contract_type(ctx, code, _body()))
+
+    @route('/requests/directories/offboarding', methods=('POST',))
+    @guarded
+    def hrp_offboarding_add(ctx):
+        return _ok(hr_service.save_offboarding_step(ctx, None, _body()), 201)
+
+    @route('/requests/directories/offboarding/<int:step_id>', methods=('PUT',))
+    @guarded
+    def hrp_offboarding_save(step_id, ctx):
+        return _ok(hr_service.save_offboarding_step(ctx, step_id, _body()))
+
+    @route('/requests/directories/reasons', methods=('POST',))
+    @guarded
+    def hrp_reason_add(ctx):
+        return _ok(hr_service.save_dismissal_reason(ctx, None, _body()), 201)
+
+    @route('/requests/directories/reasons/<int:reason_id>', methods=('PUT',))
+    @guarded
+    def hrp_reason_save(reason_id, ctx):
+        return _ok(hr_service.save_dismissal_reason(ctx, reason_id, _body()))
 
     @route('/requests/portraits')
     @guarded

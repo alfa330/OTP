@@ -164,8 +164,8 @@ class HrProcessService:
                 'departments': [dict(d, can_create=d['id'] in creatable) for d in departments],
                 'positions': positions,
                 'companies': queries.companies(cursor),
-                'contract_types': [{'code': code, 'short': short, 'name': name}
-                                   for code, short, name in rules.DEFAULT_CONTRACT_TYPES],
+                # Типы договоров — справочник HR (ТЗ 3.1); выключенные — только для подписи старых заявок.
+                'contract_types': queries.contract_types(cursor),
                 'sla_days': settings['sla_days'],
                 'hrd_id': queries.hrd_user_id(cursor),
                 'me': {'id': ctx['user_id'], 'name': ctx.get('name') or ''},
@@ -328,6 +328,10 @@ class HrProcessService:
             'approval_overdue': bool(approval_due and approval_due < self._now().date()),
             # Кого можно назначить ответственным за мониторинг — только тому, кто назначает.
             'monitoring_people': queries.hr_people(cursor) if 'assign_monitoring' in actions else [],
+            # ФТ-2: чек-лист приёма приходит из должности — что получат отделы, когда кандидат выйдет (очередь 2).
+            'hire_checklist': [dict(item, offset_text=rules.offset_text(item['offset_days'])) for item in
+                               queries.position_checklists(cursor, [request.get('vacancy_id')]).get(
+                                   int(request['vacancy_id']), {}).get('hire', [])] if request.get('vacancy_id') else [],
         })
         return view
 
@@ -436,6 +440,10 @@ class HrProcessService:
         if not vacancy or not vacancy.get('is_active'):
             raise HrpError('Должность больше не действует — выберите другую', code='HRP_BAD_POSITION',
                            fields={'vacancy_id': 'Должность снята'})
+        active_contracts = {row['code'] for row in queries.contract_types(cursor) if row['is_active']}
+        if request.get('contract_type') not in active_contracts:
+            raise HrpError('Такого типа договора в справочнике нет — выберите другой', code='HRP_INCOMPLETE',
+                           fields={'contract_type': 'Выберите тип договора'})
         settings = queries.load_settings(cursor)
         route_map = queries.routes(cursor)
         approvers = {step: queries.approver_for(settings, route_map, request, step)
@@ -852,12 +860,19 @@ class HrProcessService:
         with self._cursor() as cursor:
             if not access.can_manage_settings(ctx):
                 raise _forbidden('Справочники ведёт HR')
-            return queries.positions(cursor)
+            rows = queries.positions(cursor)
+            checklists = queries.position_checklists(cursor, [row['id'] for row in rows])
+            empty = {code: [] for code in rules.CHECKLIST_EVENT_CODES}
+            for row in rows:
+                row['checklists'] = checklists.get(int(row['id']), empty)
+            return rows
 
     def save_position(self, ctx, vacancy_id, data):
         if not access.can_manage_settings(ctx):
             raise _forbidden('Справочники ведёт HR')
         fields = rules.clean_position(data)
+        # Ролевой чек-лист должности (ТЗ 3.1) — если форма его прислала; иначе прежний остаётся.
+        checklists = rules.clean_checklists(data.get('checklists')) if isinstance(data, dict) and 'checklists' in data else None
         now = self._now()
         with self._cursor() as cursor:
             before = None
@@ -868,9 +883,17 @@ class HrProcessService:
                 queries.update_position(cursor, vacancy_id, fields, now)
             else:
                 vacancy_id = queries.create_position(cursor, fields, ctx['user_id'], now)
+            old_checklists = queries.position_checklists(cursor, [vacancy_id]).get(int(vacancy_id), {})
+            if checklists is not None:
+                queries.replace_position_checklists(cursor, vacancy_id, checklists)
             after = queries.position(cursor, vacancy_id)
+            new_checklists = queries.position_checklists(cursor, [vacancy_id]).get(int(vacancy_id), {})
+            after['checklists'] = new_checklists or {code: [] for code in rules.CHECKLIST_EVENT_CODES}
             # ТЗ 8.2: журнал справочника — кто, когда, было → стало.
             changes = _changes(before or {}, after, _POSITION_TRACKED)
+            if queries.plain(old_checklists) != queries.plain(new_checklists):
+                changes.append({'field': 'checklists', 'old': queries.plain(old_checklists),
+                                'new': queries.plain(new_checklists)})
             if changes or before is None:
                 queries.add_audit(cursor, 'position', vacancy_id, 'created' if before is None else 'saved',
                                   ctx['user_id'], ctx.get('name'), {'changes': changes}, now)
@@ -912,6 +935,77 @@ class HrProcessService:
                 queries.add_audit(cursor, 'position', vacancy_id, 'portrait_saved', ctx['user_id'], ctx.get('name'),
                                   {'changes': changes}, now)
             return self._portrait_item(after)
+
+    # ─── Справочники ТЗ 3.1: договоры, сроки и причины увольнения ────────────
+
+    def directories(self, ctx):
+        if not access.can_manage_settings(ctx):
+            raise _forbidden('Справочники ведёт HR')
+        with self._cursor() as cursor:
+            steps = queries.offboarding_steps(cursor)
+            for step in steps:
+                step['offset_text'] = rules.offset_text(step['offset_days'])
+            return {
+                'contract_types': queries.contract_types(cursor),
+                'offboarding_steps': steps,
+                'dismissal_reasons': queries.dismissal_reasons(cursor),
+                'departments': [{'id': row['id'], 'name': row['name']} for row in queries.departments(cursor)],
+            }
+
+    def save_contract_type(self, ctx, code, data):
+        if not access.can_manage_settings(ctx):
+            raise _forbidden('Справочники ведёт HR')
+        now = self._now()
+        with self._cursor() as cursor:
+            existing = {row['code']: row for row in queries.contract_types(cursor)}
+            if code and code not in existing:
+                raise HrpError('Тип договора не найден', code='HRP_NOT_FOUND', status=404)
+            fields = rules.clean_contract_type(data, existing_code=code)
+            if not fields['code']:
+                fields['code'] = 'c%d' % (len(existing) + 1)
+                while fields['code'] in existing:
+                    fields['code'] += '_'
+            elif not code and fields['code'] in existing:
+                raise HrpError('Такой код уже есть', code='HRP_CODE_TAKEN', fields={'code': 'Код занят'})
+            queries.save_contract_type(cursor, fields, ctx['user_id'], now)
+            before = existing.get(fields['code']) or {}
+            queries.add_audit(cursor, 'contract_type', None, 'saved' if before else 'created', ctx['user_id'],
+                              ctx.get('name'), {'code': fields['code'], 'changes': _changes(
+                                  {'short_name': before.get('short'), 'name': before.get('name'),
+                                   'is_active': before.get('is_active')}, fields, ('short_name', 'name', 'is_active'))}, now)
+        return self.directories(ctx)
+
+    def save_offboarding_step(self, ctx, step_id, data):
+        if not access.can_manage_settings(ctx):
+            raise _forbidden('Справочники ведёт HR')
+        fields = rules.clean_offboarding_step(data)
+        now = self._now()
+        with self._cursor() as cursor:
+            known = {row['code'] for row in queries.contract_types(cursor)}
+            unknown = [code for code in fields['contract_types'] if code not in known]
+            if unknown:
+                raise HrpError('Неизвестный тип договора', code='HRP_BAD_CONTRACT', fields={'contract_types': 'Нет в справочнике'})
+            before = queries.offboarding_step(cursor, step_id) if step_id else None
+            if step_id and not before:
+                raise HrpError('Шаг не найден', code='HRP_NOT_FOUND', status=404)
+            saved_id = queries.save_offboarding_step(cursor, step_id, fields, ctx['user_id'], now)
+            queries.add_audit(cursor, 'offboarding_step', saved_id, 'saved' if before else 'created', ctx['user_id'],
+                              ctx.get('name'), {'changes': _changes(before or {}, fields, tuple(fields))}, now)
+        return self.directories(ctx)
+
+    def save_dismissal_reason(self, ctx, reason_id, data):
+        if not access.can_manage_settings(ctx):
+            raise _forbidden('Справочники ведёт HR')
+        fields = rules.clean_dismissal_reason(data)
+        now = self._now()
+        with self._cursor() as cursor:
+            before = queries.dismissal_reason(cursor, reason_id) if reason_id else None
+            if reason_id and not before:
+                raise HrpError('Причина не найдена', code='HRP_NOT_FOUND', status=404)
+            saved_id = queries.save_dismissal_reason(cursor, reason_id, fields, ctx['user_id'], now)
+            queries.add_audit(cursor, 'dismissal_reason', saved_id, 'saved' if before else 'created', ctx['user_id'],
+                              ctx.get('name'), {'changes': _changes(before or {}, fields, tuple(fields))}, now)
+        return self.directories(ctx)
 
     def settings(self, ctx):
         with self._cursor() as cursor:

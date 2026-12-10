@@ -233,6 +233,62 @@ _STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_hrp_plan_subtasks_plan ON hrp_plan_subtasks (plan_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_hrp_plan_subtasks_due ON hrp_plan_subtasks (due_date) WHERE status = 'open'",
 
+    # Справочники ТЗ 3.1 для приёма и увольнения (очереди 2–3): типы договоров (код — тот же, что users.employment_type
+    # у ТД/ГПХ/СМЗ; «иные» HR заводит сам), ролевые чек-листы должности, сроки offboarding, причины увольнения.
+    # Удаления нет — выключатель is_active (ТЗ 8.2: сущности не удаляются).
+    """
+    CREATE TABLE IF NOT EXISTS hrp_contract_types (
+        code         VARCHAR(16) PRIMARY KEY,
+        short_name   VARCHAR(16) NOT NULL,
+        name         VARCHAR(120) NOT NULL,
+        is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+        position     INTEGER NOT NULL DEFAULT 0,
+        updated_by   INTEGER,
+        updated_at   TIMESTAMP NOT NULL DEFAULT %(now)s
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hrp_position_checklists (
+        id             SERIAL PRIMARY KEY,
+        vacancy_id     INTEGER NOT NULL,
+        event          VARCHAR(16) NOT NULL,
+        department_id  INTEGER,
+        text           VARCHAR(300) NOT NULL,
+        offset_days    INTEGER NOT NULL DEFAULT 0,
+        required       BOOLEAN NOT NULL DEFAULT TRUE,
+        position       INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hrp_position_checklists_vacancy ON hrp_position_checklists (vacancy_id, event, position)",
+    """
+    CREATE TABLE IF NOT EXISTS hrp_offboarding_steps (
+        id              SERIAL PRIMARY KEY,
+        title           VARCHAR(200) NOT NULL,
+        executor        VARCHAR(16) NOT NULL,
+        department_id   INTEGER,
+        executor_label  VARCHAR(80),
+        offset_days     INTEGER NOT NULL DEFAULT 0,
+        contract_types  VARCHAR(16)[] NOT NULL DEFAULT '{}',
+        required        BOOLEAN NOT NULL DEFAULT TRUE,
+        is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+        position        INTEGER NOT NULL DEFAULT 0,
+        updated_by      INTEGER,
+        updated_at      TIMESTAMP NOT NULL DEFAULT %(now)s
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS hrp_dismissal_reasons (
+        id          SERIAL PRIMARY KEY,
+        code        VARCHAR(32) UNIQUE,
+        name        VARCHAR(200) NOT NULL,
+        initiator   VARCHAR(16) NOT NULL,
+        is_active   BOOLEAN NOT NULL DEFAULT TRUE,
+        position    INTEGER NOT NULL DEFAULT 0,
+        updated_by  INTEGER,
+        updated_at  TIMESTAMP NOT NULL DEFAULT %(now)s
+    )
+    """,
+
     # Журнал справочников (ТЗ 8.2): должности, сроки, согласующие и маршрут — кто, когда, было → стало.
     """
     CREATE TABLE IF NOT EXISTS hrp_audit (
@@ -312,6 +368,41 @@ def seed(cursor):
     return True
 
 
+def seed_directories(cursor):
+    """Справочники ТЗ 3.1 — значениями ТЗ, один раз (метка directories_seeded): дальше их ведёт HR, и старт пода не
+    возвращает выключенное. Отдел шага увольнения — по коду, если такой отдел есть; нет — HR выберет сам."""
+    cursor.execute("SELECT 1 FROM hrp_settings WHERE key = 'directories_seeded'")
+    if cursor.fetchone() is not None:
+        return False
+    for position, (code, short, name) in enumerate(rules.DEFAULT_CONTRACT_TYPES):
+        cursor.execute("""
+            INSERT INTO hrp_contract_types (code, short_name, name, position) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (code) DO NOTHING
+        """, (code, short, name, position))
+    cursor.execute("SELECT COUNT(*) FROM hrp_offboarding_steps")
+    if not cursor.fetchone()[0]:
+        for position, (title, executor, label, department_code, offset, contracts) in enumerate(rules.SEED_OFFBOARDING):
+            department_id = None
+            if department_code:
+                cursor.execute("SELECT id FROM departments WHERE lower(code) = %s AND COALESCE(is_active, TRUE) "
+                               "ORDER BY id LIMIT 1", (department_code,))
+                row = cursor.fetchone()
+                department_id = int(row[0]) if row else None
+            cursor.execute("""
+                INSERT INTO hrp_offboarding_steps (title, executor, department_id, executor_label, offset_days,
+                                                   contract_types, position)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (title, executor, department_id, label or None, offset, list(contracts), position))
+    for position, (code, name, initiator) in enumerate(rules.SEED_DISMISSAL_REASONS):
+        cursor.execute("""
+            INSERT INTO hrp_dismissal_reasons (code, name, initiator, position) VALUES (%s, %s, %s, %s)
+            ON CONFLICT (code) DO NOTHING
+        """, (code, name, initiator, position))
+    cursor.execute("INSERT INTO hrp_settings (key, value) VALUES ('directories_seeded', 'true'::jsonb) "
+                   "ON CONFLICT (key) DO NOTHING")
+    return True
+
+
 def init_hr_process_schema(cursor):
     # Два пода, стартующие разом, не задвоят засев: схема и засев — по очереди до конца транзакции.
     cursor.execute("SELECT pg_advisory_xact_lock(hashtext('hr_process_schema'))")
@@ -320,3 +411,5 @@ def init_hr_process_schema(cursor):
     _install_immutable_journal(cursor)
     if seed(cursor):
         log.info('HR-процесс: справочник согласующих и сроки заполнены значениями ТЗ')
+    if seed_directories(cursor):
+        log.info('HR-процесс: справочники договоров, сроков и причин увольнения заполнены значениями ТЗ')

@@ -13,6 +13,7 @@ import {
 import { HhIntegration } from './HhIntegration';
 import { WhatsAppIntegration } from './WhatsAppPanel';
 import { ApprovalSection, PlanSheet, PositionSheet, positionSummary } from './RequestSettings';
+import RequestDirectories from './RequestDirectories';
 import { ITEM_KIND_LABELS, MONTHLY_STATUS_LABELS, MONTHLY_STATUS_TONE, fteText } from './requestsMeta';
 
 /*
@@ -792,9 +793,11 @@ const IntegrationsSection = ({ api, toast, boot }) => {
 const SettingsTab = ({ api, toast, boot, reloadBoot, onOpenRequest }) => {
     const [section, setSection] = useState('people');
     const shared = { api, toast, boot, reloadBoot };
-    // «Согласование» (HR-процесс): маршрут согласования роста, согласующие и SLA — тем, кто ведёт справочники HR.
+    // «Согласование» и «Справочники» (HR-процесс): маршрут, согласующие, SLA, договоры, сроки и причины увольнения —
+    // тем, кто ведёт справочники HR.
     const sections = boot.capabilities?.requests_settings
-        ? [...SECTIONS.slice(0, 5), { value: 'approval', label: 'Согласование' }, ...SECTIONS.slice(5)] : SECTIONS;
+        ? [...SECTIONS.slice(0, 5), { value: 'approval', label: 'Согласование' }, { value: 'directories', label: 'Справочники' },
+            ...SECTIONS.slice(5)] : SECTIONS;
     return (
         <div className="space-y-3">
             <div className="-mx-1 max-w-full overflow-x-auto px-1 [scrollbar-width:none]">
@@ -806,6 +809,7 @@ const SettingsTab = ({ api, toast, boot, reloadBoot, onOpenRequest }) => {
             {section === 'reasons' && <ReasonsSection {...shared} />}
             {section === 'plans' && <PlansSection {...shared} onOpenRequest={onOpenRequest} />}
             {section === 'approval' && boot.capabilities?.requests_settings && <ApprovalSection api={api} toast={toast} />}
+            {section === 'directories' && boot.capabilities?.requests_settings && <RequestDirectories api={api} toast={toast} />}
             {section === 'integrations' && <IntegrationsSection {...shared} />}
         </div>
     );

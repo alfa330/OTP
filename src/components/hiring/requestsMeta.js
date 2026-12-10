@@ -310,6 +310,48 @@ export const subtaskMeta = (item) => {
     return [item.assignee_name, item.due_date ? `до ${dayText(item.due_date).slice(0, 5)}` : null].filter(Boolean).join(' · ');
 };
 
+// Справочники ТЗ 3.1 (как hr_process/rules.py): события ролевого чек-листа, исполнители шагов увольнения, инициаторы.
+export const CHECKLIST_EVENTS = [
+    { value: 'hire', label: 'Приём' },
+    { value: 'dismissal', label: 'Увольнение' },
+    { value: 'change', label: 'Изменение условий' },
+];
+export const EXECUTOR_KINDS = [
+    { value: 'department', label: 'Отдел', short: 'Отдел' },
+    { value: 'manager', label: 'Руководитель сотрудника', short: 'Руководитель' },
+    { value: 'contract_owner', label: 'Ответственный за договор', short: 'За договор' },
+    { value: 'hr', label: 'HR', short: 'HR' },
+];
+export const INITIATORS = [{ value: 'employee', label: 'Сотрудник' }, { value: 'company', label: 'Компания' }];
+
+/** Срок шага относительно события: «за 2 дн. до», «в день события», «через 1 дн. после» — как rules.offset_text. */
+export const offsetText = (days) => {
+    const value = Number(days) || 0;
+    if (value < 0) return `за ${-value} дн. до`;
+    if (value > 0) return `через ${value} дн. после`;
+    return 'в день события';
+};
+
+/** Срок пункта чек-листа приёма — от даты выхода сотрудника. */
+export const hireOffsetText = (days) => {
+    const value = Number(days) || 0;
+    if (value < 0) return `за ${-value} дн. до выхода`;
+    if (value > 0) return `через ${value} дн. после выхода`;
+    return 'в день выхода';
+};
+
+/** Кто исполняет шаг увольнения: выбранный отдел (или подсказка из ТЗ, пока отдел не выбран) либо роль. */
+export const executorText = (step) => {
+    if (!step) return '';
+    if (step.executor === 'department') return step.department_name || step.executor_label || 'Отдел не выбран';
+    return (EXECUTOR_KINDS.find((item) => item.value === step.executor) || {}).label || step.executor;
+};
+
+/** Типы договоров для выбора: действующие и уже выбранный (выключенный не пропадает из старой карточки). */
+export const contractOptions = (types = [], current = null) => types
+    .filter((item) => item.is_active !== false || item.code === current)
+    .map((item) => ({ value: item.code, label: item.short }));
+
 /** Поиск сотрудника «по первым буквам ФИО» стоит запускать: две буквы и больше (как сервер). */
 export const employeeSearchReady = (text) => String(text || '').replace(/\s+/g, '').length >= 2;
 

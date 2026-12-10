@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronRight, Loader2 } from 'lucide-react';
+import { ChevronRight, Loader2, Plus, X } from 'lucide-react';
 import { IosHint, IosModal, IosSegmented, IosToggle, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import { Loading } from '../hr_office/hrUi';
 import {
@@ -8,9 +8,9 @@ import {
 } from '../fixed_assets/fixedAssetsUi';
 import PlanSubtasks from './PlanSubtasks';
 import {
-    INTERVIEW_STAGES_LABEL, ITEM_KIND_LABELS, MONTHLY_MOVE_LABELS, MONTHLY_MOVE_NEEDS_REASON, MONTHLY_STATUS_LABELS,
+    CHECKLIST_EVENTS, INTERVIEW_STAGES_LABEL, ITEM_KIND_LABELS, MONTHLY_MOVE_LABELS, MONTHLY_MOVE_NEEDS_REASON, MONTHLY_STATUS_LABELS,
     MONTHLY_STATUS_TONE, SELECTION_FLAGS, STAFF_TYPES, STATUS_LABELS, WORK_FORMATS, dayText, errorFields, errorText, fteText,
-    monthName, portraitFields,
+    contractOptions, monthName, offsetText, portraitFields,
 } from './requestsMeta';
 
 /*
@@ -160,28 +160,43 @@ const POSITION_TABS = [
     { value: 'conditions', label: 'Условия' },
     { value: 'portrait', label: 'Портрет' },
     { value: 'selection', label: 'Отбор' },
+    { value: 'checklists', label: 'Чек-листы' },
 ];
+/* Ролевой чек-лист (ТЗ 3.1): пункты по событию — отдел-исполнитель, что сделать, срок относительно даты события. */
+const checklistForm = (checklists) => Object.fromEntries(CHECKLIST_EVENTS.map((event) => [event.value,
+    ((checklists || {})[event.value] || []).map((item) => ({ department_id: item.department_id || null, text: item.text || '',
+        offset_days: String(item.offset_days ?? 0), required: item.required !== false }))]));
+const checklistBody = (checklists) => Object.fromEntries(CHECKLIST_EVENTS.map((event) => [event.value,
+    ((checklists || {})[event.value] || []).filter((item) => item.text.trim()).map((item) => ({
+        department_id: item.department_id || null, text: item.text.trim(),
+        offset_days: item.offset_days === '' || item.offset_days === '-' ? 0 : Number(item.offset_days), required: item.required,
+    }))]));
 const positionForm = (row) => ({
     name: row?.name || '', department_id: row?.department_id || null, staff_type: row?.staff_type || null,
     salary: row?.salary ?? '', salary_min: row?.salary_min ?? '', salary_max: row?.salary_max ?? '', motivation: row?.motivation || '',
     contract_type: row?.contract_type || null, schedule: row?.schedule || '', work_format: row?.work_format || null,
     probation: row?.probation ?? null, probation_days: row?.probation_days ?? '', portrait: { ...(row?.portrait || {}) },
-    selection: { ...(row?.selection || {}) }, is_active: row?.is_active ?? true,
+    selection: { ...(row?.selection || {}) }, is_active: row?.is_active ?? true, checklists: checklistForm(row?.checklists),
 });
 
 export const PositionSheet = ({ open, row, api, toast, departments = [], contractTypes = [], onClose, onSaved }) => {
     const [form, setForm] = useState(() => positionForm(row));
     const [tab, setTab] = useState('main');
+    const [checklistEvent, setChecklistEvent] = useState('hire');
     const [fields, setFields] = useState({});
     const [error, setError] = useState('');
     const [saving, setSaving] = useState(false);
     const set = (key, value) => setForm((prev) => ({ ...prev, [key]: value }));
+    const items = form.checklists[checklistEvent] || [];
+    const setItems = (next) => setForm((prev) => ({ ...prev, checklists: { ...prev.checklists, [checklistEvent]: next } }));
+    const setItem = (index, key, value) => setItems(items.map((item, position) => (position === index ? { ...item, [key]: value } : item)));
     const save = async () => {
         setSaving(true);
         setError('');
         try {
             const body = { ...form, salary: form.salary === '' ? null : form.salary, salary_min: form.salary_min === '' ? null : form.salary_min,
-                salary_max: form.salary_max === '' ? null : form.salary_max, probation_days: form.probation ? form.probation_days || null : null };
+                salary_max: form.salary_max === '' ? null : form.salary_max, probation_days: form.probation ? form.probation_days || null : null,
+                checklists: checklistBody(form.checklists) };
             const { data } = row?.id ? await api.put(`/requests/positions/${row.id}`, body) : await api.post('/requests/positions', body);
             toast('Должность сохранена', 'success');
             onSaved?.(data);
@@ -236,7 +251,7 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
                         <div className="space-y-3">
                             <Field label="Тип договора">
                                 <IosSegmented stretch value={form.contract_type || ''} onChange={(value) => set('contract_type', value)} ariaLabel="Тип договора"
-                                              options={contractTypes.map((item) => ({ value: item.code, label: item.short }))} />
+                                              options={contractOptions(contractTypes, form.contract_type)} />
                             </Field>
                             <div style={ROW2}>
                                 <Field label="Типовой оклад, ₸"><input className={FIELD} inputMode="decimal" value={form.salary} onChange={(event) => set('salary', event.target.value)} /></Field>
@@ -302,6 +317,39 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
                                     );
                                 })}
                             </Group>
+                        </div>
+                    )}
+                    {tab === 'checklists' && (
+                        <div className="space-y-3">
+                            <IosSegmented stretch value={checklistEvent} onChange={setChecklistEvent} options={CHECKLIST_EVENTS} ariaLabel="Событие" />
+                            {items.map((item, index) => (
+                                <div key={index} className="space-y-2 rounded-2xl bg-white p-3 ring-1 ring-slate-200/70">
+                                    <div className="grid items-center gap-2" style={{ gridTemplateColumns: 'minmax(0, 1fr) auto' }}>
+                                        <input className={FIELD} value={item.text} placeholder="Что сделать: учётки и доступы, пропуск, приказ…"
+                                               aria-label="Пункт чек-листа" onChange={(event) => setItem(index, 'text', event.target.value)} />
+                                        <button type="button" aria-label="Убрать пункт" onClick={() => setItems(items.filter((_item, position) => position !== index))}
+                                                className="rounded-full p-1.5 text-slate-300 transition hover:bg-slate-100 hover:text-slate-500"><X size={16} /></button>
+                                    </div>
+                                    <div className="grid items-center gap-2" style={{ gridTemplateColumns: 'minmax(0, 1fr) 88px auto' }}>
+                                        <FormSelect value={item.department_id ? String(item.department_id) : ''} searchable placeholder="Отдел-исполнитель"
+                                                    onChange={(value) => setItem(index, 'department_id', value ? Number(value) : null)}
+                                                    options={departments.map((department) => ({ value: String(department.id), label: department.name }))} />
+                                        <input className={FIELD} inputMode="numeric" value={item.offset_days} aria-label="Срок, дней"
+                                               title={offsetText(item.offset_days)} placeholder="0"
+                                               onChange={(event) => setItem(index, 'offset_days', event.target.value.replace(/[^\d−-]/g, '').replace('−', '-'))} />
+                                        <label className="flex items-center gap-2 text-[13px] text-slate-600">
+                                            <IosToggle checked={item.required} onChange={() => setItem(index, 'required', !item.required)} ariaLabel="Обязательный пункт" />
+                                            обяз.
+                                        </label>
+                                    </div>
+                                    <div className="px-1 text-[12px] text-slate-500">Срок: {offsetText(item.offset_days)}</div>
+                                </div>
+                            ))}
+                            <button type="button" className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[13px] font-semibold text-blue-600 transition hover:bg-blue-50"
+                                    onClick={() => setItems([...items, { department_id: null, text: '', offset_days: '0', required: true }])}>
+                                <Plus size={14} strokeWidth={2.4} /> Пункт
+                            </button>
+                            <Footnote>Срок — в днях от даты события: −1 — за день до, 0 — в день, 2 — через два дня. Пункты получат отделы при приёме, увольнении или изменении условий сотрудника на этой должности.</Footnote>
                         </div>
                     )}
                 </div>

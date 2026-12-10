@@ -1226,3 +1226,59 @@ def test_recruiter_keeps_subtasks_of_the_monthly_task(api, db, clock):
     # В закрытую задачу подзадачи не добавить.
     _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'cancelled', 'reason': 'Набор отменили'}))
     assert api.as_(HR_MGR).post('/plans/%s/subtasks' % plan_id, {'kind': 'search'}).status_code == 409
+
+
+def test_hr_keeps_directories_of_hiring_and_dismissal(api, db):
+    # Засев ТЗ 3.1 и 5.6: договоры ТД/ГПХ/СМЗ, семь шагов увольнения (IT — отдел по коду), две причины увольнения.
+    data = _ok(api.as_(HR_MGR).get('/requests/directories'))
+    assert [row['short'] for row in data['contract_types']] == ['ТД', 'ГПХ', 'СМЗ']
+    steps = data['offboarding_steps']
+    assert len(steps) == 7 and steps[0]['department_id'] == IT and steps[0]['offset_text'] == 'в день события'
+    handover = [step for step in steps if step['executor'] == 'manager'][0]
+    assert handover['title'] == 'Передача дел' and handover['offset_text'] == 'за 1 дн. до'
+    assert {row['code'] for row in data['dismissal_reasons']} == {'own_wish', 'probation_failed'}
+    assert api.as_(OP_HEAD).get('/requests/directories').status_code == 403
+    # «Иной» тип договора заводит HR (код — латиницей); выключенный в новую заявку не попадёт.
+    assert api.as_(HR_MGR).post('/requests/directories/contract_types',
+                                {'code': 'Подряд', 'short_name': 'ДП', 'name': 'Договор подряда'}).status_code == 400
+    data = _ok(api.as_(HR_MGR).post('/requests/directories/contract_types',
+                                    {'code': 'podryad', 'short_name': 'ДП', 'name': 'Договор подряда'}), 201)
+    assert 'podryad' in {row['code'] for row in data['contract_types']}
+    assert 'podryad' in {row['code'] for row in _ok(api.as_(OP_HEAD).get('/requests/meta'))['contract_types']}
+    _ok(api.as_(HR_MGR).put('/requests/directories/contract_types/gph',
+                            {'short_name': 'ГПХ', 'name': 'Договор ГПХ', 'is_active': False}))
+    position_id = _position(api, LINEAR_POSITION)                       # у должности договор ГПХ
+    card = _linear_request(api, position_id)
+    refused = api.as_(OP_HEAD).post('/requests/%s/submit' % card['id'])
+    assert refused.status_code == 400 and 'contract_type' in refused.get_json()['fields']
+    # Шаг увольнения: исполнитель, срок относительно последнего дня, договоры (без договора — нельзя).
+    assert api.as_(HR_MGR).post('/requests/directories/offboarding',
+                                {'title': 'Сдать пропуск', 'executor': 'hr', 'contract_types': []}).status_code == 400
+    data = _ok(api.as_(HR_MGR).post('/requests/directories/offboarding', {
+        'title': 'Сдать пропуск', 'executor': 'department', 'department_id': HR, 'offset_days': -2,
+        'contract_types': ['podryad', 'of']}), 201)
+    step = data['offboarding_steps'][-1]
+    assert step['offset_text'] == 'за 2 дн. до' and step['contract_types'] == ['of', 'podryad'] and step['department_id'] == HR
+    # Причина увольнения: инициатор обязателен.
+    assert api.as_(HR_MGR).post('/requests/directories/reasons', {'name': 'Переезд'}).status_code == 400
+    data = _ok(api.as_(HR_MGR).post('/requests/directories/reasons', {'name': 'Переезд', 'initiator': 'employee'}), 201)
+    assert data['dismissal_reasons'][-1]['name'] == 'Переезд'
+    # Ролевой чек-лист должности (ТЗ 3.1): пустые строки отбрасываются; в заявке — чек-лист приёма из должности.
+    position = _ok(api.as_(HR_MGR).put('/requests/positions/%s' % position_id, dict(LINEAR_POSITION, checklists={
+        'hire': [{'department_id': IT, 'text': 'Учётки и доступы', 'offset_days': -1}, {'text': '   '}],
+        'dismissal': [{'department_id': IT, 'text': 'Забрать технику', 'offset_days': 0, 'required': False}]})))
+    assert [item['text'] for item in position['checklists']['hire']] == ['Учётки и доступы']
+    assert position['checklists']['dismissal'][0]['required'] is False
+    card = _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))
+    assert card['hire_checklist'][0]['offset_text'] == 'за 1 дн. до' and card['hire_checklist'][0]['department_name'] == 'IT'
+    # Правка должности без чек-листа его не стирает.
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % position_id, dict(LINEAR_POSITION, salary=310000)))
+    assert len(_ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))['hire_checklist']) == 1
+    # ТЗ 8.2: журнал справочников; повторный разворот схемы засев не повторяет.
+    kinds = {(row[0], row[1]) for row in db.all("SELECT entity, kind FROM hrp_audit")}
+    assert {('contract_type', 'created'), ('contract_type', 'saved'), ('offboarding_step', 'created'),
+            ('dismissal_reason', 'created')} <= kinds
+    assert db.one("SELECT COUNT(*) FROM hrp_audit WHERE entity = 'position' AND strpos(payload::text, 'checklists') > 0")[0] == 1
+    with db._get_cursor() as cur:
+        schema.init_hr_process_schema(cur)
+    assert len(_ok(api.as_(HR_MGR).get('/requests/directories'))['offboarding_steps']) == 8

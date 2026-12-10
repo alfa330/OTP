@@ -119,6 +119,129 @@ DEFAULT_CONTRACT_TYPES = (
     ('smz', 'СМЗ', 'Самозанятый'),
 )
 
+# ─── Справочники ТЗ 3.1: чек-листы, сроки увольнения, причины увольнения ─────
+# Ролевой чек-лист должности: по событию — подзадачи отделам с текстом и сроком относительно даты события
+# (−N — за N дней до, 0 — в день, +N — после). Нужен очередям 2–3 (приём, увольнение, перевод); ведёт HR.
+CHECKLIST_EVENTS = (('hire', 'Приём'), ('dismissal', 'Увольнение'), ('change', 'Изменение условий'))
+CHECKLIST_EVENT_CODES = tuple(code for code, _label in CHECKLIST_EVENTS)
+MAX_CHECKLIST_ITEMS = 30
+MAX_OFFSET_DAYS = 90
+# Исполнитель шага увольнения (ТЗ 5.6): отдел портала или роль по отношению к увольняемому.
+EXECUTOR_KINDS = (('department', 'Отдел'), ('manager', 'Руководитель сотрудника'),
+                  ('contract_owner', 'Ответственный за договор'), ('hr', 'HR'))
+EXECUTOR_CODES = tuple(code for code, _label in EXECUTOR_KINDS)
+INITIATORS = (('employee', 'Сотрудник'), ('company', 'Компания'))
+INITIATOR_CODES = tuple(code for code, _label in INITIATORS)
+# Засев сроков увольнения — таблица ТЗ 5.6 («сроки заменяются регламентными после передачи таблицы»).
+SEED_OFFBOARDING = (
+    # title, executor, executor_label, department_code, offset_days, contract_types
+    ('Удаление доступов, приём оборудования', 'department', 'IT', 'it', 0, ('of', 'gph')),
+    ('Приказ, табель', 'department', 'Отдел кадров', None, 0, ('of',)),
+    ('Закрытие договора ГПХ', 'contract_owner', '', None, 0, ('gph',)),
+    ('Расчёт отпуска и выплаты', 'department', 'Бухгалтерия', 'accounting', 0, ('of',)),
+    ('Бонусная часть', 'department', 'Фин. отдел', 'finance', 0, ('of', 'gph')),
+    ('Передача дел', 'manager', '', None, -1, ('of', 'gph')),
+    ('Контроль закрытия offboarding', 'hr', '', None, 1, ('of', 'gph')),
+)
+# Причины увольнения из ТЗ: «Не прошёл ИС» названа в ФТ-26; остальные HR заводит сам.
+SEED_DISMISSAL_REASONS = (
+    ('own_wish', 'По собственному желанию', 'employee'),
+    ('probation_failed', 'Не прошёл испытательный срок', 'company'),
+)
+
+
+def clean_offset(value, label='Срок, дней'):
+    """Смещение срока относительно события: −90…+90 дней (0 — в день события)."""
+    if value in (None, ''):
+        return 0
+    if isinstance(value, bool):
+        raise HrpError('Поле «%s»: ожидается число' % label)
+    try:
+        number = int(str(value).strip().replace('−', '-'))
+    except (TypeError, ValueError):
+        raise HrpError('Поле «%s»: ожидается целое число' % label) from None
+    if abs(number) > MAX_OFFSET_DAYS:
+        raise HrpError('Поле «%s»: от −%d до +%d' % (label, MAX_OFFSET_DAYS, MAX_OFFSET_DAYS))
+    return number
+
+
+def offset_text(days):
+    """«за 2 дн. до», «в день», «через 1 дн. после» — срок шага по-человечески."""
+    days = int(days or 0)
+    if days < 0:
+        return 'за %d дн. до' % -days
+    if days > 0:
+        return 'через %d дн. после' % days
+    return 'в день события'
+
+
+def clean_checklists(data):
+    """Ролевые чек-листы должности: {событие: [{department_id, text, offset_days, required}]}."""
+    data = data if isinstance(data, dict) else {}
+    result = {}
+    for event in CHECKLIST_EVENT_CODES:
+        rows = data.get(event) or []
+        if not isinstance(rows, list):
+            raise HrpError('Чек-лист: ожидается список')
+        items = []
+        for row in rows:
+            row = row if isinstance(row, dict) else {}
+            text = clean_text(row.get('text'), 300, label='Пункт чек-листа')
+            if not text:
+                continue
+            items.append({'department_id': clean_int(row.get('department_id'), label='Отдел-исполнитель'), 'text': text,
+                          'offset_days': clean_offset(row.get('offset_days')),
+                          'required': True if row.get('required') is None else clean_bool(row.get('required'))})
+        if len(items) > MAX_CHECKLIST_ITEMS:
+            raise HrpError('Пунктов чек-листа — не больше %d' % MAX_CHECKLIST_ITEMS)
+        result[event] = items
+    return result
+
+
+CONTRACT_CODE_RE = re.compile(r'^[a-z][a-z0-9_]{1,15}$')
+
+
+def clean_contract_type(data, *, existing_code=None):
+    data = data if isinstance(data, dict) else {}
+    short = clean_text(data.get('short_name'), 16, label='Кратко', required=True)
+    name = clean_text(data.get('name'), 120, label='Название', required=True)
+    code = existing_code
+    if not code:
+        code = clean_text(data.get('code'), 16, label='Код')
+        if code and not CONTRACT_CODE_RE.match(code):
+            raise HrpError('Код — латиницей, от 2 до 16 знаков', code='HRP_BAD_CODE', fields={'code': 'Латиница и цифры'})
+    return {'code': code, 'short_name': short, 'name': name,
+            'is_active': True if data.get('is_active') is None else clean_bool(data.get('is_active'))}
+
+
+def clean_offboarding_step(data):
+    data = data if isinstance(data, dict) else {}
+    executor = clean_choice(data.get('executor'), EXECUTOR_CODES, label='Исполнитель') or 'department'
+    department_id = clean_int(data.get('department_id'), label='Отдел') if executor == 'department' else None
+    contract_types = data.get('contract_types') or []
+    if not isinstance(contract_types, list) or not contract_types:
+        raise HrpError('Отметьте хотя бы один тип договора', code='HRP_FIELD_REQUIRED',
+                       fields={'contract_types': 'Для какого договора шаг'})
+    return {
+        'title': clean_text(data.get('title'), 200, label='Шаг', required=True),
+        'executor': executor, 'department_id': department_id,
+        'executor_label': clean_text(data.get('executor_label'), 80, label='Исполнитель') if executor == 'department' else None,
+        'offset_days': clean_offset(data.get('offset_days')),
+        'contract_types': sorted({clean_text(code, 16, label='Тип договора') for code in contract_types if code}),
+        'required': True if data.get('required') is None else clean_bool(data.get('required')),
+        'is_active': True if data.get('is_active') is None else clean_bool(data.get('is_active')),
+    }
+
+
+def clean_dismissal_reason(data):
+    data = data if isinstance(data, dict) else {}
+    initiator = clean_choice(data.get('initiator'), INITIATOR_CODES, label='Инициатор')
+    if not initiator:
+        raise HrpError('Выберите инициатора', code='HRP_FIELD_REQUIRED', fields={'initiator': 'Сотрудник или компания'})
+    return {'name': clean_text(data.get('name'), 200, label='Причина', required=True), 'initiator': initiator,
+            'is_active': True if data.get('is_active') is None else clean_bool(data.get('is_active'))}
+
+
 # ─── Портрет кандидата и процесс отбора (ТЗ 3.3) ────────────────────────────
 # Поле: ключ, подпись, длина, для кого показывается, для кого обязательно при отправке.
 # Линейному персоналу портрет приходит из шаблона должности (ФТ-2): «по шаблону».

@@ -12,7 +12,7 @@ import {
 import {
     CLOSURE_VARIANTS, MONTHLY_STATUS_LABELS, PORTRAIT_FIELDS, REASON_LABELS, SALARY_CHECK, SELECTION_FLAGS, STAFF_TYPE_LABELS, STATUS_TONE,
     WORK_FORMAT_LABELS, INTERVIEW_STAGES_LABEL, changedFieldsText, dateTimeText, dayText, errorFields, errorText, eventNote, fteText,
-    money, monthName, rangeText, statusText, trackSteps,
+    hireOffsetText, money, monthName, rangeText, statusText, trackSteps,
 } from './requestsMeta';
 
 /*
@@ -417,6 +417,22 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                         })}
                                     </Group>
                                 </div>
+                                {/* ФТ-2: чек-лист приёма приходит из должности — что сделают отделы к выходу сотрудника. */}
+                                {(card.hire_checklist || []).length > 0 && (
+                                    <div>
+                                        <GroupTitle>Чек-лист приёма · из должности</GroupTitle>
+                                        <Group>
+                                            {card.hire_checklist.map((item) => (
+                                                <div key={`${item.text}-${item.department_id}-${item.offset_days}`} className="px-4 py-2.5">
+                                                    <div className="text-[14px] text-slate-900">{item.text}</div>
+                                                    <div className="text-[12.5px] text-slate-500">
+                                                        {[item.department_name, hireOffsetText(item.offset_days), item.required ? null : 'необязательно'].filter(Boolean).join(' · ')}
+                                                    </div>
+                                                </div>
+                                            ))}
+                                        </Group>
+                                    </div>
+                                )}
                             </div>
                         )}
 

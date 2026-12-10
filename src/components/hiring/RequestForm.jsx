@@ -6,8 +6,8 @@ import {
 } from '../fixed_assets/fixedAssetsUi';
 import {
     EMPTY_FORM, FORM_TABS, INTERVIEW_STAGES_LABEL, REMOTE_CITY, SELECTION_FLAGS, STAFF_TYPES, STAFF_TYPE_LABELS, WORK_FORMATS,
-    applyPosition, errorFields, errorText, formFromCard, moneyInput, portraitFields, positionsFor, requestBody, tabOfField,
-    tabsWithProblems,
+    applyPosition, contractOptions, errorFields, errorText, formFromCard, moneyInput, portraitFields, positionsFor, requestBody,
+    tabOfField, tabsWithProblems,
 } from './requestsMeta';
 
 /*
@@ -207,7 +207,7 @@ export default function RequestForm({ open, card, showProblems = false, api, toa
                         <div key="conditions" className="space-y-3 motion-safe:animate-fade-in-soft">
                             <Field label="Тип договора" required error={fieldError('contract_type')}>
                                 <IosSegmented stretch value={form.contract_type || ''} onChange={(value) => set('contract_type', value)} ariaLabel="Тип договора"
-                                              options={(meta.contract_types || []).map((item) => ({ value: item.code, label: item.short }))} />
+                                              options={contractOptions(meta.contract_types, form.contract_type)} />
                             </Field>
                             <Group>
                                 <div className="flex min-h-[48px] items-center justify-between gap-4 px-4 py-2">

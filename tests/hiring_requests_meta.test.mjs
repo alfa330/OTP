@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 
 import {
     CLOSURE_VARIANTS, EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, employeeSearchReady, eventNote,
-    SUBTASK_KINDS, filledPortraitCount, fteText, formFromCard, moneyInput, subtaskMeta,
+    CHECKLIST_EVENTS, EXECUTOR_KINDS, INITIATORS, SUBTASK_KINDS, contractOptions, executorText, filledPortraitCount, fteText,
+    formFromCard, hireOffsetText, moneyInput, offsetText, subtaskMeta,
     monthName, money, portraitFields, portraitGroups, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems,
     trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
@@ -149,6 +150,24 @@ test('monthly task subtasks: kinds like hr_process/rules.py and one line under t
     assert.equal(subtaskMeta({ status: 'done', done_by_name: 'Ким В.' }), 'Выполнено · Ким В.');
     assert.equal(subtaskMeta({ status: 'cancelled' }), 'Отменена');
     assert.equal(subtaskMeta(null), '');
+});
+
+test('HR directories: lists like hr_process/rules.py, offsets in words, active contract types only', () => {
+    assert.deepEqual(CHECKLIST_EVENTS.map((item) => item.value), ['hire', 'dismissal', 'change']);
+    assert.deepEqual(EXECUTOR_KINDS.map((item) => item.value), ['department', 'manager', 'contract_owner', 'hr']);
+    assert.deepEqual(INITIATORS.map((item) => item.value), ['employee', 'company']);
+    assert.equal(offsetText(-2), 'за 2 дн. до');
+    assert.equal(offsetText('0'), 'в день события');
+    assert.equal(offsetText(1), 'через 1 дн. после');
+    assert.equal(hireOffsetText(-1), 'за 1 дн. до выхода');
+    assert.equal(hireOffsetText(0), 'в день выхода');
+    assert.equal(executorText({ executor: 'department', department_name: 'IT' }), 'IT');
+    assert.equal(executorText({ executor: 'department', executor_label: 'Бухгалтерия' }), 'Бухгалтерия');
+    assert.equal(executorText({ executor: 'manager' }), 'Руководитель сотрудника');
+    const types = [{ code: 'of', short: 'ТД', is_active: true }, { code: 'gph', short: 'ГПХ', is_active: false }];
+    assert.deepEqual(contractOptions(types).map((item) => item.value), ['of']);
+    // Выключенный тип у старой карточки не пропадает из выбора.
+    assert.deepEqual(contractOptions(types, 'gph').map((item) => item.value), ['of', 'gph']);
 });
 
 test('requests tab sits before the board, and request-only people see just it', () => {

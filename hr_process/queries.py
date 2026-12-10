@@ -353,6 +353,113 @@ def create_position(cursor, fields, by, now):
     return vacancy_id
 
 
+# ─── Справочники ТЗ 3.1: договоры, чек-листы, сроки и причины увольнения ─────
+
+def contract_types(cursor):
+    """Типы договоров (и выключенные — чтобы старые заявки показывали название, а не код)."""
+    cursor.execute("""
+        SELECT code, short_name AS short, name, is_active FROM hrp_contract_types ORDER BY position, code
+    """)
+    return _all(cursor)
+
+
+def save_contract_type(cursor, fields, by, now):
+    cursor.execute("""
+        INSERT INTO hrp_contract_types (code, short_name, name, is_active, position, updated_by, updated_at)
+        VALUES (%s, %s, %s, %s, COALESCE((SELECT MAX(position) + 1 FROM hrp_contract_types), 0), %s, %s)
+        ON CONFLICT (code) DO UPDATE SET short_name = EXCLUDED.short_name, name = EXCLUDED.name,
+                                         is_active = EXCLUDED.is_active, updated_by = EXCLUDED.updated_by,
+                                         updated_at = EXCLUDED.updated_at
+    """, (fields['code'], fields['short_name'], fields['name'], fields['is_active'], by, now))
+
+
+def position_checklists(cursor, vacancy_ids):
+    """{vacancy_id: {событие: [пункты]}} — ролевые чек-листы должностей."""
+    ids = _ids(vacancy_ids)
+    if not ids:
+        return {}
+    cursor.execute("""
+        SELECT c.vacancy_id, c.event, c.department_id, d.name AS department_name, c.text, c.offset_days, c.required
+          FROM hrp_position_checklists c LEFT JOIN departments d ON d.id = c.department_id
+         WHERE c.vacancy_id = ANY(%s) ORDER BY c.vacancy_id, c.event, c.position, c.id
+    """, (ids,))
+    result = {}
+    for row in _all(cursor):
+        events = result.setdefault(int(row.pop('vacancy_id')), {code: [] for code in rules.CHECKLIST_EVENT_CODES})
+        events.setdefault(row.pop('event'), []).append(row)
+    return result
+
+
+def replace_position_checklists(cursor, vacancy_id, checklists):
+    cursor.execute("DELETE FROM hrp_position_checklists WHERE vacancy_id = %s", (int(vacancy_id),))
+    for event, items in (checklists or {}).items():
+        for position, item in enumerate(items):
+            cursor.execute("""
+                INSERT INTO hrp_position_checklists (vacancy_id, event, department_id, text, offset_days, required, position)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """, (int(vacancy_id), event, item.get('department_id'), item['text'], item['offset_days'], item['required'],
+                  position))
+
+
+def offboarding_steps(cursor):
+    cursor.execute("""
+        SELECT s.id, s.title, s.executor, s.department_id, d.name AS department_name, s.executor_label, s.offset_days,
+               s.contract_types, s.required, s.is_active
+          FROM hrp_offboarding_steps s LEFT JOIN departments d ON d.id = s.department_id
+         ORDER BY s.position, s.id
+    """)
+    return _all(cursor)
+
+
+def offboarding_step(cursor, step_id):
+    cursor.execute("SELECT id, title, executor, department_id, executor_label, offset_days, contract_types, required, "
+                   "is_active FROM hrp_offboarding_steps WHERE id = %s", (int(step_id),))
+    return _one(cursor)
+
+
+def save_offboarding_step(cursor, step_id, fields, by, now):
+    values = (fields['title'], fields['executor'], fields['department_id'], fields['executor_label'], fields['offset_days'],
+              list(fields['contract_types']), fields['required'], fields['is_active'], by, now)
+    if step_id:
+        cursor.execute("""
+            UPDATE hrp_offboarding_steps SET title = %s, executor = %s, department_id = %s, executor_label = %s,
+                   offset_days = %s, contract_types = %s, required = %s, is_active = %s, updated_by = %s, updated_at = %s
+             WHERE id = %s
+        """, values + (int(step_id),))
+        return int(step_id)
+    cursor.execute("""
+        INSERT INTO hrp_offboarding_steps (title, executor, department_id, executor_label, offset_days, contract_types,
+                                           required, is_active, updated_by, updated_at, position)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, COALESCE((SELECT MAX(position) + 1 FROM hrp_offboarding_steps), 0))
+        RETURNING id
+    """, values)
+    return int(cursor.fetchone()[0])
+
+
+def dismissal_reasons(cursor):
+    cursor.execute("SELECT id, code, name, initiator, is_active FROM hrp_dismissal_reasons ORDER BY position, id")
+    return _all(cursor)
+
+
+def dismissal_reason(cursor, reason_id):
+    cursor.execute("SELECT id, code, name, initiator, is_active FROM hrp_dismissal_reasons WHERE id = %s", (int(reason_id),))
+    return _one(cursor)
+
+
+def save_dismissal_reason(cursor, reason_id, fields, by, now):
+    if reason_id:
+        cursor.execute("""
+            UPDATE hrp_dismissal_reasons SET name = %s, initiator = %s, is_active = %s, updated_by = %s, updated_at = %s
+             WHERE id = %s
+        """, (fields['name'], fields['initiator'], fields['is_active'], by, now, int(reason_id)))
+        return int(reason_id)
+    cursor.execute("""
+        INSERT INTO hrp_dismissal_reasons (name, initiator, is_active, updated_by, updated_at, position)
+        VALUES (%s, %s, %s, %s, %s, COALESCE((SELECT MAX(position) + 1 FROM hrp_dismissal_reasons), 0)) RETURNING id
+    """, (fields['name'], fields['initiator'], fields['is_active'], by, now))
+    return int(cursor.fetchone()[0])
+
+
 # ─── Заявки ──────────────────────────────────────────────────────────────────
 
 REQUEST_COLUMNS = (
