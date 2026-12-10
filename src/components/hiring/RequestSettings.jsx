@@ -6,6 +6,7 @@ import {
     ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, FormSelect, Group, GroupRow, GroupTitle, PersonSelect, SHEET_BODY, SheetTabs,
     StatusWord,
 } from '../fixed_assets/fixedAssetsUi';
+import PlanSubtasks from './PlanSubtasks';
 import {
     INTERVIEW_STAGES_LABEL, ITEM_KIND_LABELS, MONTHLY_MOVE_LABELS, MONTHLY_MOVE_NEEDS_REASON, MONTHLY_STATUS_LABELS,
     MONTHLY_STATUS_TONE, SELECTION_FLAGS, STAFF_TYPES, STATUS_LABELS, WORK_FORMATS, dayText, errorFields, errorText, fteText,
@@ -430,6 +431,7 @@ export const PlanSheet = ({ open, planId, api, toast, recruiters = [], canManage
                                         options={recruiterOptions} placeholder="Общий план" disabled={busy === 'recruiter'} />
                         ) : <div className="px-1 text-[14px] text-slate-900">{plan.recruiter_name || 'Общий план'}</div>}
                     </Field>
+                    <PlanSubtasks plan={plan} api={api} toast={toast} onPlan={(data) => { setPlan(data); onChanged?.(); }} />
                     {(plan.requests || []).length > 0 && (
                         <div>
                             <GroupTitle>Заявки на найм</GroupTitle>

@@ -1171,3 +1171,58 @@ def test_hr_undoes_a_mistaken_internal_closure_of_this_month_only(api, db, clock
     assert 'undo_internal' not in card['actions'] and card['closures'][-1]['undoable'] is False
     assert api.as_(HR_MGR).post('/requests/%s/internal/%s/cancel' % (card['id'], december),
                                 {'reason': 'x'}).status_code == 409
+
+
+def test_recruiter_keeps_subtasks_of_the_monthly_task(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _approved(api, position_id)                                  # срок задачи 17.12
+    plan_id = card['plan']['id']
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    assert api.as_(OP_HEAD).post('/plans/%s/subtasks' % plan_id, {'kind': 'search'}).status_code == 403
+    # ФТ-8: рекрутер заводит «Поиск» — название по виду, срок — срок задачи, исполнитель — он сам.
+    plan = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'search'}), 201)
+    search = plan['subtasks'][0]
+    assert (search['title'], search['due_date'], search['assignee_id'], search['status']) == (
+        'Поиск кандидатов', '2026-12-17', REC, 'open')
+    assert plan['can_manage_subtasks'] is True and {p['id'] for p in plan['subtask_people']} >= {REC, HR_HEAD, HR_MGR}
+    # «Другое» без названия и срок в прошлом — нельзя.
+    assert api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'other'}).status_code == 400
+    assert api.as_(REC).post('/plans/%s/subtasks' % plan_id, {'kind': 'offer', 'due_date': '2026-12-01'}).status_code == 400
+    # Поручить можно рекрутеру задачи и HR — у них задача открывается; чужому рекрутеру — нет.
+    _add_user(db, 11, 'Второй Рекрутер')
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO hiring_people (user_id, kind, is_active, granted_at, updated_at) "
+                    "VALUES (11, 'staff', TRUE, now(), now())")
+    assert api.as_(HR_MGR).post('/plans/%s/subtasks' % plan_id, {'kind': 'offer', 'assignee_id': 11}).status_code == 400
+    assert api.as_(11).get('/plans/%s/card' % plan_id).status_code == 403
+    plan = _ok(api.as_(REC).post('/plans/%s/subtasks' % plan_id,
+                                 {'kind': 'offer', 'due_date': '2026-12-10', 'assignee_id': HR_HEAD}), 201)
+    offer = plan['subtasks'][1]
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications WHERE user_id = %s AND kind = 'hrp_subtask'",
+                  (HR_HEAD,))[0] == 1
+    # Чужой подзадачу не отмечает; HR — отмечает; срок меняют только рекрутер задачи и HR.
+    assert api.as_(11).patch('/plans/%s/subtasks/%s' % (plan_id, offer['id']), {'status': 'done'}).status_code == 403
+    plan = _ok(api.as_(HR_HEAD).patch('/plans/%s/subtasks/%s' % (plan_id, offer['id']), {'status': 'done'}))
+    assert plan['subtasks'][1]['status'] == 'done' and plan['subtasks'][1]['done_by_name'] == 'Глава Кадрова'
+    assert api.as_(11).patch('/plans/%s/subtasks/%s' % (plan_id, search['id']), {'due_date': '2026-12-20'}).status_code == 403
+    # Просрочка «Поиска» — исполнителю колокол и Telegram, один раз; новый срок снимает отметку.
+    clock.moment = datetime(2026, 12, 18, 9, 10)
+    api.telegram.clear()
+    api.hr.sla_overdue()
+    assert any(chat == 777010 and 'Просрочена подзадача найма' in text for chat, text, _m in api.telegram)
+    assert db.one("SELECT COUNT(*) FROM hiring_notifications WHERE user_id = %s AND kind = 'hrp_subtask_overdue'",
+                  (REC,))[0] == 1
+    api.telegram.clear()
+    api.hr.sla_overdue()
+    assert not any('Просрочена подзадача' in text for _chat, text, _m in api.telegram)
+    plan = _ok(api.as_(REC).patch('/plans/%s/subtasks/%s' % (plan_id, search['id']), {'due_date': '2026-12-22'}))
+    assert plan['subtasks'][0]['overdue'] is False
+    assert db.one("SELECT overdue_notified_at FROM hrp_plan_subtasks WHERE id = %s", (search['id'],))[0] is None
+    # Отменённая подзадача назад не открывается; журнал справочников — кто и что делал.
+    _ok(api.as_(REC).patch('/plans/%s/subtasks/%s' % (plan_id, search['id']), {'status': 'cancelled'}))
+    assert api.as_(REC).patch('/plans/%s/subtasks/%s' % (plan_id, search['id']), {'status': 'open'}).status_code == 409
+    kinds = [row[0] for row in db.all("SELECT kind FROM hrp_audit WHERE entity = 'plan_subtask' ORDER BY id")]
+    assert kinds == ['created', 'created', 'done', 'saved', 'cancelled']
+    # В закрытую задачу подзадачи не добавить.
+    _ok(api.as_(HR_MGR).post('/plans/%s/status' % plan_id, {'status': 'cancelled', 'reason': 'Набор отменили'}))
+    assert api.as_(HR_MGR).post('/plans/%s/subtasks' % plan_id, {'kind': 'search'}).status_code == 409

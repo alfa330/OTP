@@ -268,6 +268,20 @@ def can_move_plan(ctx, plan, target):
     return False
 
 
+def can_manage_subtasks(ctx, plan):
+    """ФТ-8: «рекрутер создаёт подзадачи» месячной задачи — он и HR (ведёт задачу): заводят, правят, отменяют."""
+    recruiter_id = plan.get('recruiter_id')
+    return is_hr(ctx) or (bool(recruiter_id) and int(recruiter_id) == int(ctx['user_id']))
+
+
+def can_toggle_subtask(ctx, plan, subtask):
+    """Отметить подзадачу выполненной (или вернуть) — ещё и её исполнитель."""
+    if can_manage_subtasks(ctx, plan):
+        return True
+    assignee = subtask.get('assignee_id')
+    return bool(assignee) and int(assignee) == int(ctx['user_id'])
+
+
 # ─── Справочники ─────────────────────────────────────────────────────────────
 
 def can_manage_settings(ctx):

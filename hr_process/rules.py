@@ -187,6 +187,34 @@ RECRUITER_MOVES = {M_OPEN: (M_SELECTION,), M_SELECTION: (M_OFFER,)}
 PAUSABLE = (M_OPEN, M_SELECTION)
 CANCELLABLE = (M_OPEN, M_SELECTION)
 
+# Подзадачи месячной задачи (ТЗ 3.4, ФТ-8: «рекрутер создаёт подзадачи — поиск, собеседования, оффер»). Вид задаёт
+# название по умолчанию; «Другое» — своё название.
+SUBTASK_KINDS = (('search', 'Поиск кандидатов'), ('interview', 'Собеседования'), ('offer', 'Оффер'), ('other', 'Другое'))
+SUBTASK_KIND_CODES = tuple(code for code, _label in SUBTASK_KINDS)
+SUBTASK_KIND_LABELS = dict(SUBTASK_KINDS)
+SUB_OPEN = 'open'
+SUB_DONE = 'done'
+SUB_CANCELLED = 'cancelled'
+SUBTASK_STATUSES = (SUB_OPEN, SUB_DONE, SUB_CANCELLED)
+MAX_SUBTASKS = 30
+
+
+def clean_subtask(data, *, today, default_due=None):
+    """Подзадача из формы: вид, название (у «Другое» — обязательно), срок (по умолчанию — срок задачи), исполнитель."""
+    data = data if isinstance(data, dict) else {}
+    kind = clean_choice(data.get('kind'), SUBTASK_KIND_CODES, label='Вид подзадачи') or 'other'
+    title = clean_text(data.get('title'), 200, label='Название')
+    if not title:
+        if kind == 'other':
+            raise HrpError('Напишите, что сделать', code='HRP_FIELD_REQUIRED', fields={'title': 'Название обязательно'})
+        title = SUBTASK_KIND_LABELS[kind]
+    due = clean_date(data.get('due_date'), label='срок подзадачи') or default_due
+    if due and due < today:
+        raise HrpError('Срок подзадачи уже прошёл', code='HRP_BAD_DATE', fields={'due_date': 'Не раньше сегодня'})
+    return {'kind': kind, 'title': title, 'due_date': due,
+            'assignee_id': clean_int(data.get('assignee_id'), label='Исполнитель')}
+
+
 # Структура плана: из чего сложен план FTE.
 ITEM_GROWTH = 'growth'
 ITEM_REPLACEMENT = 'replacement'

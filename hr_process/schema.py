@@ -10,6 +10,7 @@
     hrp_settings         настройки процесса: SLA по типу персонала, сроки, согласующие по умолчанию
     hrp_files            файлы заявок: итоговый файл мониторинга ЗП (ФТ-41)
     hrp_internal_closures  FTE, закрытые внутренним ресурсом или бывшим сотрудником (ФТ-47)
+    hrp_plan_subtasks    подзадачи месячной задачи: поиск, собеседования, оффер (ФТ-8)
 
 Решения, которые видны в DDL:
 
@@ -209,6 +210,28 @@ _STATEMENTS = [
     """,
     "CREATE INDEX IF NOT EXISTS idx_hrp_internal_closures_request ON hrp_internal_closures (request_id)",
     "CREATE INDEX IF NOT EXISTS idx_hrp_internal_closures_plan ON hrp_internal_closures (plan_id) WHERE cancelled_at IS NULL",
+
+    # ФТ-8: подзадачи месячной задачи (поиск, собеседования, оффер): исполнитель, срок, статус. Отменённая остаётся в
+    # истории (ТЗ 8.2); просрочку сообщают один раз (overdue_notified_at), новый срок снимает отметку.
+    """
+    CREATE TABLE IF NOT EXISTS hrp_plan_subtasks (
+        id                   SERIAL PRIMARY KEY,
+        plan_id              INTEGER NOT NULL,
+        kind                 VARCHAR(16) NOT NULL,
+        title                VARCHAR(200) NOT NULL,
+        assignee_id          INTEGER,
+        due_date             DATE,
+        status               VARCHAR(16) NOT NULL DEFAULT 'open',
+        done_at              TIMESTAMP,
+        done_by              INTEGER,
+        created_by           INTEGER NOT NULL,
+        created_at           TIMESTAMP NOT NULL DEFAULT %(now)s,
+        updated_at           TIMESTAMP NOT NULL DEFAULT %(now)s,
+        overdue_notified_at  TIMESTAMP
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hrp_plan_subtasks_plan ON hrp_plan_subtasks (plan_id, id)",
+    "CREATE INDEX IF NOT EXISTS idx_hrp_plan_subtasks_due ON hrp_plan_subtasks (due_date) WHERE status = 'open'",
 
     # Журнал справочников (ТЗ 8.2): должности, сроки, согласующие и маршрут — кто, когда, было → стало.
     """

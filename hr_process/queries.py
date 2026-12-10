@@ -1027,6 +1027,84 @@ def plans_summary(cursor, plan_ids):
     return result
 
 
+# ─── Подзадачи месячной задачи (ФТ-8) ────────────────────────────────────────
+
+_SUBTASK_SELECT = """
+    SELECT s.id, s.plan_id, s.kind, s.title, s.assignee_id, a.name AS assignee_name, s.due_date, s.status, s.done_at,
+           d.name AS done_by_name, s.created_by, s.created_at, s.overdue_notified_at
+      FROM hrp_plan_subtasks s
+      LEFT JOIN users a ON a.id = s.assignee_id
+      LEFT JOIN users d ON d.id = s.done_by
+"""
+
+
+def plan_subtasks(cursor, plan_id):
+    cursor.execute(_SUBTASK_SELECT + " WHERE s.plan_id = %s ORDER BY s.id", (int(plan_id),))
+    return _all(cursor)
+
+
+def plan_subtask(cursor, subtask_id, for_update=False):
+    if for_update:
+        cursor.execute("SELECT id FROM hrp_plan_subtasks WHERE id = %s FOR UPDATE", (int(subtask_id),))
+        if cursor.fetchone() is None:
+            return None
+    cursor.execute(_SUBTASK_SELECT + " WHERE s.id = %s", (int(subtask_id),))
+    return _one(cursor)
+
+
+def count_subtasks(cursor, plan_id):
+    cursor.execute("SELECT COUNT(*) FROM hrp_plan_subtasks WHERE plan_id = %s", (int(plan_id),))
+    return int(cursor.fetchone()[0])
+
+
+def add_subtask(cursor, plan_id, fields, by, now):
+    cursor.execute("""
+        INSERT INTO hrp_plan_subtasks (plan_id, kind, title, assignee_id, due_date, status, created_by, created_at,
+                                       updated_at)
+        VALUES (%s, %s, %s, %s, %s, 'open', %s, %s, %s) RETURNING id
+    """, (int(plan_id), fields['kind'], fields['title'], fields.get('assignee_id'), fields.get('due_date'), int(by),
+          now, now))
+    return int(cursor.fetchone()[0])
+
+
+def update_subtask(cursor, subtask_id, fields):
+    allowed = ('title', 'assignee_id', 'due_date', 'status', 'done_at', 'done_by', 'updated_at', 'overdue_notified_at')
+    pairs = [('%s = %%s' % key, fields[key]) for key in allowed if key in fields]
+    if not pairs:
+        return 0
+    cursor.execute("UPDATE hrp_plan_subtasks SET %s WHERE id = %%s" % ', '.join(pair for pair, _value in pairs),
+                   [value for _pair, value in pairs] + [int(subtask_id)])
+    return cursor.rowcount
+
+
+def subtask_people(cursor, recruiter_id=None):
+    """Кому поручают подзадачи месячной задачи: её рекрутеру и сотрудникам HR — у них задача открывается (рабочий стол,
+    «Настройки → План найма»). Чужой рекрутер свою подзадачу в чужой задаче не нашёл бы."""
+    ids = hr_user_ids(cursor) + ([int(recruiter_id)] if recruiter_id else [])
+    cursor.execute("""
+        SELECT u.id, u.name FROM users u
+         WHERE u.id = ANY(%s) AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+         ORDER BY u.name
+    """, (ids,))
+    return _all(cursor)
+
+
+def is_plan_subtask_assignee(cursor, plan_id, user_id):
+    cursor.execute("SELECT 1 FROM hrp_plan_subtasks WHERE plan_id = %s AND assignee_id = %s AND status <> 'cancelled' LIMIT 1",
+                   (int(plan_id), int(user_id)))
+    return cursor.fetchone() is not None
+
+
+def subtasks_overdue(cursor, today):
+    """Открытые подзадачи с прошедшим сроком, о которых исполнителю ещё не напоминали (ТЗ 6)."""
+    cursor.execute("""
+        SELECT s.id FROM hrp_plan_subtasks s
+         WHERE s.status = 'open' AND s.due_date < %s AND s.overdue_notified_at IS NULL AND s.assignee_id IS NOT NULL
+         ORDER BY s.id
+    """, (today,))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
 # ─── Колокол (hiring_notifications) ──────────────────────────────────────────
 
 def push(cursor, user_ids, kind, title, body, request_id, now, tone='default', dedupe_key=None):

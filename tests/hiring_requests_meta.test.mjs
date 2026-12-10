@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 
 import {
     CLOSURE_VARIANTS, EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, employeeSearchReady, eventNote,
-    filledPortraitCount, fteText, formFromCard, moneyInput,
+    SUBTASK_KINDS, filledPortraitCount, fteText, formFromCard, moneyInput, subtaskMeta,
     monthName, money, portraitFields, portraitGroups, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems,
     trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
@@ -140,6 +140,15 @@ test('closing an FTE without a new candidate: variants, search threshold and jou
         'Иванова А. · бывший сотрудник');
     assert.equal(eventNote({ kind: 'internal_undone', payload: { employee_name: 'Иванова А.', variant: 'internal' } }),
         'Иванова А. · внутренний ресурс');
+});
+
+test('monthly task subtasks: kinds like hr_process/rules.py and one line under the title', () => {
+    assert.deepEqual(SUBTASK_KINDS.map((item) => item.value), ['search', 'interview', 'offer', 'other']);
+    assert.equal(SUBTASK_KINDS[0].label, 'Поиск кандидатов');
+    assert.equal(subtaskMeta({ status: 'open', assignee_name: 'Жумабаева А.', due_date: '2026-12-17' }), 'Жумабаева А. · до 17.12');
+    assert.equal(subtaskMeta({ status: 'done', done_by_name: 'Ким В.' }), 'Выполнено · Ким В.');
+    assert.equal(subtaskMeta({ status: 'cancelled' }), 'Отменена');
+    assert.equal(subtaskMeta(null), '');
 });
 
 test('requests tab sits before the board, and request-only people see just it', () => {

@@ -28,6 +28,8 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     PUT    /requests/positions/<id>/portrait   шаблон портрета должности (глава отдела должности или HR)
     GET    /plans/<id>/card                    месячная задача: план, структура, факт, заявки, переходы
     POST   /plans/<id>/status                  статус месячной задачи (рекрутер — ход подбора, HR — пауза/отмена)
+    POST   /plans/<id>/subtasks                подзадача месячной задачи (ФТ-8): вид, название, срок, исполнитель
+    PATCH  /plans/<id>/subtasks/<sid>          выполнена / вернуть / отменить, срок, исполнитель, название
 """
 
 import json
@@ -227,3 +229,13 @@ def register_routes(route, *, hr_service):
     def hrp_plan_status(plan_id, ctx):
         body = _body()
         return _ok(hr_service.move_plan(ctx, plan_id, str(body.get('status') or ''), body.get('reason')))
+
+    @route('/plans/<int:plan_id>/subtasks', methods=('POST',))
+    @guarded
+    def hrp_subtask_add(plan_id, ctx):
+        return _ok(hr_service.add_subtask(ctx, plan_id, _body()), 201)
+
+    @route('/plans/<int:plan_id>/subtasks/<int:subtask_id>', methods=('PATCH',))
+    @guarded
+    def hrp_subtask_save(plan_id, subtask_id, ctx):
+        return _ok(hr_service.update_subtask(ctx, plan_id, subtask_id, _body()))

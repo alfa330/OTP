@@ -295,6 +295,21 @@ export const eventNote = (event) => {
     return '';
 };
 
+// Подзадачи месячной задачи (ФТ-8): тот же список, что hr_process/rules.py SUBTASK_KINDS. Вид задаёт название.
+export const SUBTASK_KINDS = [
+    { value: 'search', label: 'Поиск кандидатов', short: 'Поиск' },
+    { value: 'interview', label: 'Собеседования', short: 'Собеседования' },
+    { value: 'offer', label: 'Оффер', short: 'Оффер' },
+    { value: 'other', label: 'Другое', short: 'Другое' },
+];
+/** Подзадача строкой под названием: кто и до какого дня; выполненная — кто отметил. */
+export const subtaskMeta = (item) => {
+    if (!item) return '';
+    if (item.status === 'done') return ['Выполнено', item.done_by_name].filter(Boolean).join(' · ');
+    if (item.status === 'cancelled') return 'Отменена';
+    return [item.assignee_name, item.due_date ? `до ${dayText(item.due_date).slice(0, 5)}` : null].filter(Boolean).join(' · ');
+};
+
 /** Поиск сотрудника «по первым буквам ФИО» стоит запускать: две буквы и больше (как сервер). */
 export const employeeSearchReady = (text) => String(text || '').replace(/\s+/g, '').length >= 2;
 

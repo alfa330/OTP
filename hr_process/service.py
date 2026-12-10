@@ -1013,8 +1013,12 @@ class HrProcessService:
             row = queries.plan(cursor, plan_id)
             if not row:
                 raise HrpError('План не найден', code='HRP_NOT_FOUND', status=404)
-            if not (access.is_hr(ctx) or (row.get('recruiter_id') and int(row['recruiter_id']) == int(ctx['user_id']))):
+            # Задачу открывают HR, её рекрутер и тот, кому поручена её подзадача (ФТ-8).
+            if not (access.is_hr(ctx) or (row.get('recruiter_id') and int(row['recruiter_id']) == int(ctx['user_id']))
+                    or queries.is_plan_subtask_assignee(cursor, plan_id, ctx['user_id'])):
                 raise _forbidden()
+            subtasks = self._subtasks_view(cursor, ctx, row)
+            manage_subtasks = access.can_manage_subtasks(ctx, row)
             items = queries.plan_items(cursor, [row['id']]).get(row['id'], [])
             fact = queries.plan_fact(cursor, row)
             numbers = rules.monthly_numbers(items, fact)
@@ -1026,7 +1030,10 @@ class HrProcessService:
                         remainder=max(float(row['plan_fte'] or 0) - fact, 0),
                         overdue=rules.monthly_overdue(dict(row, status=status), self._now().date())
                         and float(row['plan_fte'] or 0) > fact,
-                        requests=queries.plan_requests(cursor, row['id']), moves=moves)
+                        requests=queries.plan_requests(cursor, row['id']), moves=moves,
+                        subtasks=subtasks, can_manage_subtasks=manage_subtasks and status not in (rules.M_CLOSED,
+                                                                                                  rules.M_CANCELLED),
+                        subtask_people=queries.subtask_people(cursor, row.get('recruiter_id')) if manage_subtasks else [])
 
     def move_plan(self, ctx, plan_id, target, reason=None):
         """Статус месячной задачи: рекрутер ведёт подбор, HR приостанавливает и отменяет с причиной."""
@@ -1052,6 +1059,155 @@ class HrProcessService:
                 # Возобновили задачу с рекрутером — её утверждённые заявки «В работе» (как при назначении).
                 self._promote(cursor, dict(row, status=target), ctx['user_id'], ctx.get('name'), now)
         return self.plan_card(ctx, plan_id)
+
+    # ─── Подзадачи месячной задачи (ФТ-8) ────────────────────────────────────
+
+    @staticmethod
+    def _plan_title(row):
+        return ' · '.join(part for part in (row.get('vacancy_name'), row.get('department_name')) if part) or 'План найма'
+
+    @staticmethod
+    def _plan_request_id(cursor, plan_id):
+        """Куда ведёт колокол о подзадаче: действующая заявка задачи (у ручной задачи заявок нет — в раздел)."""
+        requests = queries.plan_requests(cursor, plan_id, active_only=True)
+        return requests[0]['id'] if requests else None
+
+    def _subtasks_view(self, cursor, ctx, row):
+        today = self._now().date()
+        items = queries.plan_subtasks(cursor, row['id'])
+        for item in items:
+            item['kind_label'] = rules.SUBTASK_KIND_LABELS.get(item['kind'], item['kind'])
+            item['overdue'] = bool(item['status'] == rules.SUB_OPEN and item.get('due_date') and item['due_date'] < today)
+            item['can_toggle'] = item['status'] != rules.SUB_CANCELLED and access.can_toggle_subtask(ctx, row, item)
+        return items
+
+    def _check_assignee(self, cursor, row, user_id, actor_id):
+        if user_id and int(user_id) != int(actor_id) and \
+                int(user_id) not in {person['id'] for person in queries.subtask_people(cursor, row.get('recruiter_id'))}:
+            raise HrpError('Поручить подзадачу можно рекрутеру задачи или сотруднику HR', code='HRP_BAD_ASSIGNEE',
+                           fields={'assignee_id': 'Выберите рекрутера задачи или HR'})
+
+    def _notify_subtask(self, cursor, row, subtask_id, title, due, assignee_id, actor_id, now):
+        if not assignee_id or int(assignee_id) == int(actor_id):
+            return
+        body = self._plan_title(row) + (' · до %s' % due.strftime('%d.%m.%Y') if due else '')
+        self._push(cursor, [assignee_id], 'hrp_subtask', 'Подзадача: %s' % title, body,
+                   self._plan_request_id(cursor, row['id']), now,
+                   dedupe_key='hrp:subtask:%s:to:%s:%s' % (subtask_id, assignee_id, now.isoformat()))
+
+    def add_subtask(self, ctx, plan_id, data):
+        """ФТ-8: подзадача месячной задачи — поиск, собеседования, оффер или своя. Срок по умолчанию — срок задачи,
+        исполнитель — рекрутер задачи; поручили другому — ему колокол."""
+        now = self._now()
+        today = now.date()
+        with self._cursor() as cursor:
+            row = queries.plan(cursor, plan_id, for_update=True)
+            if not row:
+                raise HrpError('План не найден', code='HRP_NOT_FOUND', status=404)
+            if not access.can_manage_subtasks(ctx, row):
+                raise _forbidden('Подзадачи ведут рекрутер задачи и HR')
+            if (row.get('status') or rules.M_OPEN) in (rules.M_CLOSED, rules.M_CANCELLED):
+                raise HrpError('Задача закрыта — подзадачи в неё не добавить', code='HRP_PLAN_CLOSED', status=409)
+            if queries.count_subtasks(cursor, plan_id) >= rules.MAX_SUBTASKS:
+                raise HrpError('Подзадач у задачи — не больше %d' % rules.MAX_SUBTASKS, code='HRP_TOO_MANY')
+            planned = row.get('planned_date')
+            fields = rules.clean_subtask(data, today=today, default_due=planned if planned and planned >= today else None)
+            fields['assignee_id'] = fields.get('assignee_id') or row.get('recruiter_id') or ctx['user_id']
+            self._check_assignee(cursor, row, fields['assignee_id'], ctx['user_id'])
+            subtask_id = queries.add_subtask(cursor, plan_id, fields, ctx['user_id'], now)
+            queries.add_audit(cursor, 'plan_subtask', subtask_id, 'created', ctx['user_id'], ctx.get('name'),
+                              {'plan_id': plan_id, 'title': fields['title'], 'assignee_id': fields['assignee_id'],
+                               'due_date': fields['due_date']}, now)
+            self._notify_subtask(cursor, row, subtask_id, fields['title'], fields['due_date'], fields['assignee_id'],
+                                 ctx['user_id'], now)
+        return self.plan_card(ctx, plan_id)
+
+    def update_subtask(self, ctx, plan_id, subtask_id, data):
+        """Отметить выполненной или вернуть (исполнитель, рекрутер, HR), отменить, сменить срок, исполнителя или название
+        (рекрутер, HR). Каждое изменение — в журнал справочников (ТЗ 8.2: создание и закрытие подзадач)."""
+        data = data if isinstance(data, dict) else {}
+        now = self._now()
+        today = now.date()
+        with self._cursor() as cursor:
+            row = queries.plan(cursor, plan_id)
+            subtask = queries.plan_subtask(cursor, subtask_id, for_update=True)
+            if not row or not subtask or int(subtask['plan_id']) != int(plan_id):
+                raise HrpError('Подзадача не найдена', code='HRP_NOT_FOUND', status=404)
+            manage = access.can_manage_subtasks(ctx, row)
+            fields = {}
+            if 'status' in data:
+                status = rules.clean_choice(data.get('status'), rules.SUBTASK_STATUSES, label='Статус')
+                allowed = manage if status == rules.SUB_CANCELLED else access.can_toggle_subtask(ctx, row, subtask)
+                if not status or not allowed:
+                    raise _forbidden('Отметить подзадачу может её исполнитель, рекрутер задачи или HR')
+                if subtask['status'] == rules.SUB_CANCELLED and status != rules.SUB_CANCELLED:
+                    raise HrpError('Подзадача отменена', code='HRP_SUBTASK_CANCELLED', status=409)
+                if status != subtask['status']:
+                    fields.update({'status': status, 'done_at': now if status == rules.SUB_DONE else None,
+                                   'done_by': ctx['user_id'] if status == rules.SUB_DONE else None})
+            edits = [key for key in ('title', 'due_date', 'assignee_id') if key in data]
+            if edits:
+                if not manage:
+                    raise _forbidden('Срок и исполнителя подзадачи меняют рекрутер задачи и HR')
+                if subtask['status'] != rules.SUB_OPEN:
+                    raise HrpError('Править можно открытую подзадачу', code='HRP_SUBTASK_CLOSED', status=409)
+            if 'title' in data:
+                fields['title'] = rules.clean_text(data.get('title'), 200, label='Название', required=True)
+            if 'due_date' in data:
+                due = rules.clean_date(data.get('due_date'), label='срок подзадачи')
+                if due != subtask.get('due_date'):
+                    if due and due < today:
+                        raise HrpError('Срок подзадачи уже прошёл', code='HRP_BAD_DATE',
+                                       fields={'due_date': 'Не раньше сегодня'})
+                    fields.update({'due_date': due, 'overdue_notified_at': None})
+            if 'assignee_id' in data:
+                assignee = rules.clean_int(data.get('assignee_id'), label='Исполнитель', required=True)
+                if assignee != subtask.get('assignee_id'):
+                    self._check_assignee(cursor, row, assignee, ctx['user_id'])
+                    fields.update({'assignee_id': assignee, 'overdue_notified_at': None})
+            if fields:
+                fields['updated_at'] = now
+                queries.update_subtask(cursor, subtask_id, fields)
+                changes = _changes(subtask, dict(subtask, **fields), ('title', 'due_date', 'assignee_id', 'status'))
+                kind = {rules.SUB_DONE: 'done', rules.SUB_OPEN: 'reopened', rules.SUB_CANCELLED: 'cancelled'}.get(
+                    fields.get('status'), 'saved')
+                queries.add_audit(cursor, 'plan_subtask', subtask_id, kind, ctx['user_id'], ctx.get('name'),
+                                  {'plan_id': plan_id, 'changes': changes}, now)
+                if 'assignee_id' in fields:
+                    self._notify_subtask(cursor, row, subtask_id, fields.get('title') or subtask['title'],
+                                         fields.get('due_date', subtask.get('due_date')), fields['assignee_id'],
+                                         ctx['user_id'], now)
+        return self.plan_card(ctx, plan_id)
+
+    def _subtasks_overdue(self, today, now):
+        """ТЗ 6: просрочка подзадачи — колокол и Telegram её исполнителю, один раз на срок (новый срок снимает отметку).
+        Подзадачи закрытой или отменённой задачи не тревожат."""
+        outbox = []
+        with self._cursor() as cursor:
+            subtask_ids = queries.subtasks_overdue(cursor, today)
+        for subtask_id in subtask_ids:
+            try:
+                with self._cursor() as cursor:
+                    subtask = queries.plan_subtask(cursor, subtask_id, for_update=True)
+                    if not subtask or subtask['status'] != rules.SUB_OPEN or subtask.get('overdue_notified_at'):
+                        continue
+                    queries.update_subtask(cursor, subtask_id, {'overdue_notified_at': now})
+                    row = queries.plan(cursor, subtask['plan_id'])
+                    if not row or (row.get('status') or rules.M_OPEN) in (rules.M_CLOSED, rules.M_CANCELLED):
+                        continue
+                    recipients = self._reachable(cursor, [subtask['assignee_id']])
+                    request_id = self._plan_request_id(cursor, row['id'])
+                    title = self._plan_title(row)
+                    body = '«%s» — срок был %s' % (subtask['title'], subtask['due_date'].strftime('%d.%m.%Y'))
+                    queries.push(cursor, recipients, 'hrp_subtask_overdue', 'Просрочена подзадача: %s' % title, body,
+                                 request_id, now, tone='warning',
+                                 dedupe_key='hrp:subtask:%s:overdue:%s' % (subtask_id, subtask['due_date'].isoformat()))
+                    outbox.append((queries.telegram_chats(cursor, recipients),
+                                   '<b>Просрочена подзадача найма</b>\n%s\n%s' % (_html(title), _html(body)),
+                                   self._link(request_id) if request_id else None))
+            except Exception:  # noqa: BLE001
+                log.exception('HR-процесс: просрочка подзадачи %s не обработана', subtask_id)
+        return outbox
 
     def on_recruiter_set(self, cursor, plan_id, actor_id, actor_name, now, previous_recruiter_id=None):
         """HR назначил рекрутера на месячную задачу (настройки воронки): смена — в журнал каждой действующей
@@ -1333,6 +1489,7 @@ class HrProcessService:
                 log.exception('HR-процесс: просрочка SLA плана %s не обработана', plan_id)
         outbox.extend(self._monitoring_overdue(today, now))
         outbox.extend(self._approval_overdue(today, now))
+        outbox.extend(self._subtasks_overdue(today, now))
         # Telegram — после коммита каждой задачи: сеть не держит соединение с базой и замок строки плана.
         return sum(self._telegram(chats, text, link) for chats, text, link in outbox)
 
