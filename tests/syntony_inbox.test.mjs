@@ -264,8 +264,9 @@ test('свой экран выключен: в разделе окно Syntony, 
     assert.match(app, /const syntonyNativeInbox = SYNTONY_NATIVE_INBOX && user\?\.syntony_inbox === true;/);
     assert.match(app, /const syntonyInboxDirectionsKey = syntonyNativeInbox\n/);
     assert.match(app, /canInbox=\{syntonyNativeInbox\}/);
-    // Кнопка статуса — по флагу пилота, а не по своему экрану; нужна ли она учётке, решает сервер.
-    assert.match(app, /canShift=\{user\?\.syntony_inbox === true\}/);
+    // Кнопка статуса — по флагу пилота или флагу кнопки (с 10.12.2026 — и верификаторы ОП), а не по
+    // своему экрану; нужна ли она учётке, решает сервер.
+    assert.match(app, /canShift=\{user\?\.syntony_inbox === true \|\| user\?\.syntony_status === true\}/);
     const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
     assert.match(view, /const shiftOn = sectionKey === NATIVE_SECTION && canShift && canWindow;/);
     assert.match(view, /canShift=\{canShift\}/);

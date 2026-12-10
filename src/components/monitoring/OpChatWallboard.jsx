@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react';
+import { Loader2 } from 'lucide-react';
 import {
     Bar,
     CartesianGrid,
@@ -13,11 +14,12 @@ import {
     YAxis,
 } from 'recharts';
 import FaIcon from '../common/FaIcon';
-import { APPLE_FONT } from '../ui/ios';
+import { APPLE_FONT, IosMenuPopover } from '../ui/ios';
 import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboardTiles';
 import { WALLBOARD_TONE_TEXT, chatReplyTone, formatInt, formatMinutes, pluralRu } from './szovWallboardShared';
 import { opEntryTime } from './opWallboardGroups';
 import { OP_CHAT_METRIC_MAP, formatCount, formatSeconds, opMetricHint, opStatusChip, readOpMetric } from './opWallboardShared';
+import { statusMenuItems } from './chatStatusMenu';
 
 /*
  * «Табло ОП» · «Чат» — чаты верификаторов (задача #367): с 26.11.2026 в Syntony, раньше в Wazzup.
@@ -30,6 +32,10 @@ import { OP_CHAT_METRIC_MAP, formatCount, formatSeconds, opMetricHint, opStatusC
  * клиенту за последние 15 минут, плиток людей тогда нет. Журнала смен у статусов Syntony нет.
  * У Wazzup статус ставил сам верификатор кнопкой смены в «Чатах ОП», и по нажатию на ФИО
  * открывался журнал.
+ *
+ * С 10.12.2026 статус верификатора у статусов Syntony — ещё и кнопка (владелец: «обновить табло оп
+ * чат, добавить контрол смен как и у чат менеджеров»): под ней статусы Syntony и «Завершить смену»,
+ * выбор уходит в Syntony, как с табло СЗоВ «Чат» (VerifierStatusButton).
  *
  * Цвет — только у времени ответа и только относительно нормы из снимка (первый ответ — минута,
  * внутри чата — четыре, решение владельца) и у статусов людей (те же цвета, что у «Линии»).
@@ -96,13 +102,57 @@ const PeopleNow = ({ now, scale }) => {
 };
 
 /*
+ * Статус верификатора — кнопка меню, как статус у чат-менеджера на табло СЗоВ «Чат»: статусы Syntony
+ * (подписи присылает сервер: «Занят» у верификаторов — «Занят») и у того, кто на смене, «Завершить
+ * смену». Вид — тот же чип, что у «Линии» с меню iCORE Phone: обводка под курсором, без стрелки — на
+ * стене она шумела бы у каждой строки. Пока статус уходит — значок загрузки в чипе.
+ */
+const VerifierStatusButton = ({ row, chip, control, pending = false, onPick }) => {
+    const [anchor, setAnchor] = useState(null);
+    const items = statusMenuItems(control, row.syntony_status || null, onPick);
+    return (
+        <>
+            <button
+                type="button"
+                disabled={pending}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(anchor)}
+                aria-label={`${row.name}: ${chip.label}. Сменить статус`}
+                title="Сменить статус в Syntony"
+                onClick={(event) => {
+                    event.stopPropagation();
+                    setAnchor(anchor ? null : event.currentTarget);
+                }}
+                className={`inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium transition hover:ring-2 hover:ring-slate-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 disabled:cursor-default disabled:opacity-70 ${chip.className}`}
+            >
+                {pending ? <Loader2 size={11} className="animate-spin" aria-hidden="true" /> : null}
+                {chip.label}
+                {row.status_seconds ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(row.status_seconds)}</span> : null}
+            </button>
+            <IosMenuPopover
+                open={Boolean(anchor)}
+                anchor={anchor}
+                items={items}
+                label={`Статус: ${row.name}`}
+                onClose={(reason) => {
+                    const trigger = anchor;
+                    setAnchor(null);
+                    if (reason === 'escape') trigger?.focus?.();
+                }}
+            />
+        </>
+    );
+};
+
+/*
  * Поимённый список — та же таблица, что «Сотрудники» у «Линии»: статус смены с временем в нём,
  * время входа, строка с журналом нажимается целиком, порядок — по разряду статуса (его ставит
  * сервер). Дальше — счётчики чатов. Чат, где писали двое, засчитан обоим — поэтому сумма «Чатов
  * за сутки» по людям больше плитки дня, и это не ошибка (так же считают «Чаты ОП» и «Воронка ОП»).
  * Время ответа — в минутах, цвет — по норме из снимка; прочерк — отвечать сегодня было не на что.
  */
-export const VerifiersTable = ({ snapshot, firstTarget, innerTarget, scale = 1, selectedId = null, onOpenJournal = null }) => {
+export const VerifiersTable = ({ snapshot, firstTarget, innerTarget, scale = 1, selectedId = null, onOpenJournal = null,
+                                 statusControl = null, pendingIds = null, onStatus = null }) => {
     const [showIdle, setShowIdle] = useState(false);
     const rows = snapshot?.now?.operators || [];
     if (!rows.length) {
@@ -190,10 +240,16 @@ export const VerifiersTable = ({ snapshot, firstTarget, innerTarget, scale = 1, 
                                         ) : <span className="font-medium">{row.name}</span>}
                                     </td>
                                     <td className="px-3 py-2.5">
-                                        <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium ${chip.className}`}>
-                                            {chip.label}
-                                            {row.status_seconds ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(row.status_seconds)}</span> : null}
-                                        </span>
+                                        {statusControl && onStatus && row.id != null ? (
+                                            <VerifierStatusButton row={row} chip={chip} control={statusControl}
+                                                pending={Boolean(pendingIds?.has(row.id))}
+                                                onPick={(key) => onStatus({ operator_id: row.id, name: row.name }, key)} />
+                                        ) : (
+                                            <span className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 py-0.5 text-[0.92em] font-medium ${chip.className}`}>
+                                                {chip.label}
+                                                {row.status_seconds ? <span className="font-normal tabular-nums opacity-70">{formatSeconds(row.status_seconds)}</span> : null}
+                                            </span>
+                                        )}
                                     </td>
                                     <td className={`px-3 py-2.5 tabular-nums ${entry.time === '—' ? 'text-slate-300' : ''}`}>
                                         {entry.time}
@@ -368,12 +424,17 @@ const HourlyChart = ({ rows, targetSeconds, scale = 1, tooltipMode = 'metrics' }
     );
 };
 
-/** Тело табло «Чат». Одна разметка для страницы и для стены — различается только масштабом. */
-export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = null, onOpenJournal = null }) {
+/** Тело табло «Чат». Одна разметка для страницы и для стены — различается только масштабом.
+    onStatus(человек, ключ) — сменить статус верификатору (меню у статуса), pendingIds — чьи статусы
+    сейчас уходят. Меню — только когда его прислал сервер (status_control) и статусы — Syntony. */
+export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = null, onOpenJournal = null,
+                                             pendingIds = null, onStatus = null }) {
     const [tooltipMode, setTooltipMode] = useState(OP_CHAT_TOOLTIP_MODES[0].key);
     const today = snapshot?.today || {};
     const firstTarget = Number(snapshot?.first_target_seconds) || 60;
     const innerTarget = Number(snapshot?.inner_target_seconds) || 240;
+    const statusControl = syntonyStatuses(snapshot) && Array.isArray(snapshot?.status_control?.statuses)
+        ? snapshot.status_control : null;
 
     return (
         <div className="space-y-4" style={{ fontFamily: APPLE_FONT }}>
@@ -429,7 +490,8 @@ export default function OpChatWallboardBody({ snapshot, scale = 1, selectedId = 
                          </span>
                      )}>
                 <VerifiersTable snapshot={snapshot} firstTarget={firstTarget} innerTarget={innerTarget}
-                                scale={scale} selectedId={selectedId} onOpenJournal={onOpenJournal} />
+                                scale={scale} selectedId={selectedId} onOpenJournal={onOpenJournal}
+                                statusControl={statusControl} pendingIds={pendingIds} onStatus={onStatus} />
             </Section>
         </div>
     );

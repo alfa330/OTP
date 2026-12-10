@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, Loader2, LogOut } from 'lucide-react';
+import { ChevronDown, Loader2 } from 'lucide-react';
 import {
     Bar,
     CartesianGrid,
@@ -14,7 +14,7 @@ import {
     YAxis,
 } from 'recharts';
 import { APPLE_FONT, IosMenuPopover, IosSegmented, iosCard } from '../ui/ios';
-import { statusDotClass } from '../wazzup/workspaceStatus';
+import { statusMenuItems } from './chatStatusMenu';
 import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboardTiles';
 import {
     CHAT_STATUS_STYLE,
@@ -70,34 +70,9 @@ const CHART_COLORS = {
  * в «Чатах Syntony») и «Завершить смену»; выбор сервер отправляет в Syntony. Меню есть, только
  * когда его прислал сервер (status_control: статусы Syntony забираются и отправка включена) — иначе
  * чип остаётся подписью, как раньше. Стрелка у чипа — только под курсором: на стене она шумела бы
- * у каждой строки.
+ * у каждой строки. Пункты меню — общие с «Табло ОП» · «Чат» (chatStatusMenu.jsx).
  */
-const STATUS_DOTS = {};
-const statusDot = (tone) => {
-    if (!STATUS_DOTS[tone]) {
-        STATUS_DOTS[tone] = function StatusDot() {
-            return <span aria-hidden="true" className={`mx-[3.5px] h-2 w-2 shrink-0 rounded-full ${statusDotClass(tone)}`} />;
-        };
-    }
-    return STATUS_DOTS[tone];
-};
-
-/* Пункты меню: статусы с точкой их цвета, у того, кто на смене, — ещё «Завершить смену» («Не в
-   сети» в Syntony). current — ключ Syntony нынешнего статуса (у вышедшего его нет). */
-export const statusMenuItems = (control, current, onPick) => {
-    const items = (control?.statuses || []).map((item) => ({
-        key: item.key,
-        label: item.label,
-        icon: statusDot(item.tone),
-        checked: Boolean(current) && item.key === current,
-        onSelect: () => { if (item.key !== current) onPick(item.key); },
-    }));
-    if (current && control?.offline) {
-        items.push({ key: control.offline, label: 'Завершить смену', icon: LogOut, separatorBefore: true,
-            onSelect: () => onPick(control.offline) });
-    }
-    return items;
-};
+export { statusMenuItems };
 
 const CHIP = 'mt-0.5 shrink-0 rounded-md px-2 py-0.5 text-[12px] font-medium';
 

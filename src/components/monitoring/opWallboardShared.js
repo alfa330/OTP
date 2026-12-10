@@ -486,6 +486,9 @@ export const OP_CHAT_POLL_INTERVAL_MS = 10000;
 
 export const OP_CHAT_SNAPSHOT_PATH = '/api/op_wallboard/chat_snapshot';
 
+// Статус верификатора со стены «Чата» (10.12.2026): выбор в меню у человека уходит в Syntony.
+export const OP_CHAT_STATUS_PATH = '/api/op_wallboard/chat_status';
+
 export const useOpChatWallboardSnapshot = createSnapshotFeed({
     path: OP_CHAT_SNAPSHOT_PATH,
     pollIntervalMs: OP_CHAT_POLL_INTERVAL_MS,

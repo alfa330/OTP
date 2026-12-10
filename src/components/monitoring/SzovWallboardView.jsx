@@ -24,6 +24,7 @@ import {
     WALLBOARD_DIRECTION_LIST,
 } from './szovWallboardShared';
 import SzovChatWallboardBody from './SzovChatWallboard';
+import { useChatStatusControl } from './chatStatusMenu';
 import { IosDateRangeCalendar, isoDate, rangeLabel } from '../ui/DateRangePicker';
 import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboardTiles';
 
@@ -1212,48 +1213,17 @@ export const ChatExportControls = ({ apiBaseUrl, withAccessTokenHeader, showToas
 
 /*
  * Статус чатника с табло (владелец 09.12.2026): POST /api/szov_wallboard/chat_status — сервер
- * записывает его и отправляет в Syntony тем же путём, что кнопка самого чат-менеджера. Пока статус
- * уходит, у чипа крутится значок; снят он, когда на экране свежий снимок (reload) — иначе чип
- * мигнул бы прежним статусом. Не принят Syntony (учётка не связана, нет связи) — тостом словами.
+ * записывает его и отправляет в Syntony тем же путём, что кнопка самого чат-менеджера. Сама отправка
+ * — общая с «Табло ОП» · «Чат» (chatStatusMenu.jsx, useChatStatusControl).
  */
-const useChatStatusControl = ({ apiBaseUrl, withAccessTokenHeader, showToast, reload }) => {
-    // Чьи статусы сейчас уходят: у разных людей отправки независимы, у одного — по одной.
-    const [pendingIds, setPendingIds] = useState(() => new Set());
-    const busyRef = useRef(new Set());
-    const setStatus = useCallback(async (person, key) => {
-        const id = person?.operator_id;
-        if (id == null || busyRef.current.has(id)) return;
-        busyRef.current.add(id);
-        setPendingIds(new Set(busyRef.current));
-        try {
-            const headers = withAccessTokenHeader
-                ? withAccessTokenHeader({ Accept: 'application/json' }) : { Accept: 'application/json' };
-            headers['Content-Type'] = 'application/json';
-            const response = await fetch(`${apiBaseUrl}/api/szov_wallboard/chat_status`, {
-                method: 'POST',
-                headers,
-                credentials: 'include',
-                body: JSON.stringify({ operator_id: person.operator_id, status: key }),
-            });
-            const data = await response.json().catch(() => ({}));
-            if (!response.ok) throw new Error(data?.error || `Сервер ответил ${response.status}`);
-            if (data?.problem) showToast?.(`${person.name}: ${data.problem}`, 'error');
-            await reload?.();
-        } catch (failure) {
-            showToast?.(failure?.message || 'Не удалось сменить статус', 'error');
-        } finally {
-            busyRef.current.delete(id);
-            setPendingIds(new Set(busyRef.current));
-        }
-    }, [apiBaseUrl, withAccessTokenHeader, showToast, reload]);
-    return { pendingIds, setStatus };
-};
+const SZOV_CHAT_STATUS_PATH = '/api/szov_wallboard/chat_status';
 
 /** Направление «Чат»: Syntony (SZOV-12), при откате на сервере — Chat2Desk. */
 const ChatWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast,
                         direction, onDirectionChange, widgetOpen, onToggleWidget }) => {
     const { snapshot, error, loading, refresh, reload } = useSzovChatWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
-    const { pendingIds, setStatus } = useChatStatusControl({ apiBaseUrl, withAccessTokenHeader, showToast, reload });
+    const { pendingIds, setStatus } = useChatStatusControl({ apiBaseUrl, withAccessTokenHeader, showToast, reload,
+        path: SZOV_CHAT_STATUS_PATH });
     const [fullscreen, setFullscreen] = useState(false);
 
     // Источник называет сам снимок: Syntony или (откатом) Chat2Desk.

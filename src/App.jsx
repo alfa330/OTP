@@ -2855,7 +2855,8 @@ const canAccessSyntonyForUser = (userLike) => userLike?.syntony_access === true;
    всех — окно Syntony во всю высоту, как у учёток вне пилота; вместе со своим экраном уходят подменю
    «ОП / СЗоВ» в сайдбаре и «Кастомизация». Статус чат-менеджера остаётся слева в строке раздела,
    над окном («пусть статусы у чат менеджеров останется») — по флагу пилота syntony_inbox, его сервер
-   шлёт по-прежнему. Вернуть экран — поставить true. */
+   шлёт по-прежнему, и по флагу syntony_status (10.12.2026: та же кнопка у верификаторов ОП, без пилота
+   экрана; сервер до этой правки флага не шлёт). Вернуть экран — поставить true. */
 const SYNTONY_NATIVE_INBOX = false;
 
 /* «Аренда авто»: ночной отчёт по арендным машинам (#398) — ООЗ, сотрудники и глава отдела;
@@ -60900,7 +60901,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     canWindow={syntonyWindowReady}
                                     canAnalytics={canAccessSyntonyOpAnalytics}
                                     canInbox={syntonyNativeInbox}
-                                    canShift={user?.syntony_inbox === true}
+                                    canShift={user?.syntony_inbox === true || user?.syntony_status === true}
                                     canLeads={canAccessSyntonyLeads}
                                     isAdmin={isAdminLikeRoleFn(user?.role)}
                                     userName={user?.name || ''}

@@ -7,6 +7,7 @@
     GET /api/op_wallboard/chat_snapshot  направление «Чат»: чаты верификаторов (#367) — с 26.11.2026
                                          в Syntony (syntony_chats/verifiers.py), раньше — Wazzup
     GET /api/op_wallboard/chat_export    то же за период файлом .xlsx (?date_from=&date_to=)
+    POST /api/op_wallboard/chat_status   «Чат»: статус верификатора — уходит в Syntony (10.12.2026)
     GET /api/op_wallboard/live           SSE «сейчас» в реальном времени (коннектор АТС, 22.10.2026)
 
 Доступ — как у табло Тез КЦ и СЗоВ: глобальные админы, глава отдела продаж и его
@@ -43,7 +44,10 @@ from zoneinfo import ZoneInfo
 from flask import Blueprint, Response, jsonify, request, send_file
 
 from cdr import directory as directory_mod, leads as cdr_leads_mod, queries, touches as touches_mod
+from syntony_chats import statuses as syntony_statuses_mod
 from syntony_chats import verifiers as verifiers_mod
+from syntony_inbox import status as status_push_mod
+from syntony_window import client as syntony_window_client
 from test_numbers import keys as test_keys
 from . import (chat as chat_mod, chat_export as chat_export_mod, lead_speed as lead_speed_mod,
                snapshot as snapshot_mod)
@@ -336,6 +340,19 @@ def load_syntony_status_state(cursor):
     return verifiers_mod.load_status_state(cursor)
 
 
+def load_pushed_statuses(cursor, user_ids, since):
+    """{id: (ключ, момент)} — статусы, которые iCORE отправил в Syntony и она их применила, не старше
+    since (кнопка верификатора и меню на стене, 10.12.2026): стена видит их до перечитки сторожем."""
+    return syntony_statuses_mod.load_pushed(cursor, user_ids, since)
+
+
+def load_user_working(cursor, user_id):
+    """Работает ли сотрудник: уволенному стена статус в Syntony не ставит."""
+    cursor.execute("SELECT COALESCE(status, 'working') FROM users WHERE id = %s", (int(user_id),))
+    row = cursor.fetchone()
+    return bool(row) and str(row[0] or 'working').strip().lower() not in ('fired', 'dismissal')
+
+
 def load_chat_verifiers(cursor, day_from, day_to=None):
     """{user_id: ФИО} — верификаторы: состоят в группе модели op_verificator.
 
@@ -426,14 +443,19 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
                                  chat_settings=None, chat_export_max_days=chat_export_mod.MAX_DAYS,
                                  chat_syntony=None,
                                  lead_ttl_seconds=60, listen_connect=None, live_stream_limit=10,
-                                 live_hub=None, live_loader=None):
+                                 live_hub=None, live_loader=None,
+                                 status_push=status_push_mod,
+                                 status_push_configured=syntony_window_client.is_configured):
     """`live_loader()` → (идущие звонки станции, на связи ли коннектор) для сборки снимка;
     по умолчанию — из таблиц раздела «АТС» (pbx/). Подменяется в тестах.
 
     `chat_syntony` — чаты верификаторов по Syntony (26.11.2026): {'matcher': ФИО {id: имя} →
     resolve(имя автора Syntony) → id | None, 'is_test_sql': условие «номер тестовый»,
     'covers': сутки → считать ли по Syntony (по умолчанию verifiers.covers), 'channels': () →
-    каналы верификаторов}. Без matcher — Wazzup, как до переезда."""
+    каналы верификаторов}. Без matcher — Wazzup, как до переезда.
+
+    `status_push` — статусы в Syntony (syntony_inbox/status.py), `status_push_configured()` — есть ли
+    у сервера ключ окна Syntony: меню статуса верификатора на стене «Чата» (10.12.2026)."""
     bp = Blueprint('op_wallboard', __name__, url_prefix='/api/op_wallboard')
     cache = {'ts': 0.0, 'payload': None}
     lock = threading.Lock()
@@ -1081,6 +1103,8 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         if by_statuses:
             verifiers_mod.apply_entries(payload['now']['operators'], verifiers_mod.status_entries(
                 intervals, match, names, day, now, gap_hours=snapshot_mod.SESSION_GAP_HOURS))
+            # Ключ статуса Syntony — меню статуса на стене (10.12.2026): галочка и «Завершить смену».
+            verifiers_mod.mark_syntony_status(payload['now']['operators'], live)
             counts = verifiers_mod.status_breakdown(live, names)
             payload['now'].update(
                 verifiers_online=counts['online'],
@@ -1197,6 +1221,42 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
     bp.chat_day = _chat_day
     bp.chat_settings = settings
 
+    # ── Статус верификатора со стены (10.12.2026) ──
+    # Владелец: «обновить табло оп чат, добавить контрол смен как и у чат менеджеров». Как у табло СЗоВ
+    # «Чат» (szov_wallboard/routes.py): статус у человека — меню, выбор уходит в Syntony тем же путём,
+    # что кнопка верификатора в «Чатах Syntony» (syntony_inbox/status.py: журнал-очередь и
+    # POST /v1/operator-statuses), с пометкой, кто поменял. Менять может тот, кому открыта стена
+    # (guard: админы, глава и СВ ОП), и только верификаторам из её состава.
+
+    def _chat_status_control():
+        """Справочник меню статуса на стене или None — менять нельзя: отправка статусов в Syntony
+        выключена или у сервера нет ключа окна Syntony."""
+        if not status_push.is_enabled() or not status_push_configured():
+            return None
+        return {
+            'statuses': status_push.menu(status_push.VERIFIER_LABELS),
+            'offline': status_push.OFFLINE,
+            'offline_label': status_push.OFFLINE_LABEL,
+        }
+
+    def _chat_with_pushed_statuses(payload):
+        """Снимок со статусами, которые iCORE отправил в Syntony и она приняла, а сторож их ещё не
+        перечитал (раз в 3 минуты): поставленное видно сразу и у всех зрителей. Снимок из кэша не
+        трогается — накладывается на каждый ответ (verifiers.apply_pushed)."""
+        ids = {row.get('id') for row in (payload.get('now') or {}).get('operators') or []}
+        ids.discard(None)
+        if not ids:
+            return payload
+        moment = datetime.now(_ALMATY)
+        try:
+            with db._get_cursor() as cursor:
+                pushed = load_pushed_statuses(cursor, ids, moment - syntony_statuses_mod.PUSHED_FRESH)
+            return verifiers_mod.apply_pushed(payload, pushed, now=moment.replace(tzinfo=None))
+        except Exception:  # noqa: BLE001
+            # Стена важнее: без наложения она покажет статус Syntony на момент забора.
+            log.exception('%s: статусы, поставленные в iCORE, не наложились на снимок', chat_label)
+            return payload
+
     @bp.route('/chat_snapshot', methods=['GET', 'OPTIONS'])
     @require_api_key
     def api_chat_snapshot():
@@ -1210,7 +1270,59 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         except Exception as exc:  # noqa: BLE001
             log.warning('%s: снимок недоступен: %s', chat_label, exc)
             return jsonify({"error": str(exc)[:200]}), 503
+        # Статусы Syntony забираются — у верификатора меню статуса (status_control), и то, что в нём
+        # выбрали, видно сразу. Без статусов (онлайн по ответам) менять нечего.
+        if payload.get('source') == verifiers_mod.SOURCE and payload.get('statuses_source') == 'syntony':
+            payload = _chat_with_pushed_statuses(payload)
+            control = _chat_status_control()
+            if control is not None:
+                payload = dict(payload, status_control=control)
         return jsonify(payload)
+
+    @bp.route('/chat_status', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    def api_chat_status():
+        """Стена «Чат»: поставить верификатору статус — он уходит в Syntony.
+
+        {operator_id, status} → {status: 'success', current, problem}. problem — словами, если Syntony
+        статус не применила (учётка не связана, нет связи — тогда его доставит поток)."""
+        if request.method == 'OPTIONS':
+            return build_cors_preflight_response()
+        requester_id, refusal = guard()
+        if refusal is not None:
+            return refusal
+        day = datetime.now(_ALMATY).date()
+        if not _syntony_covers(day):
+            return jsonify({"error": "Статус меняется только у чатов Syntony"}), 409
+        if _chat_status_control() is None:
+            return jsonify({"error": "Отправка статусов в Syntony выключена"}), 503
+        body = request.get_json(silent=True)
+        body = body if isinstance(body, dict) else {}
+        key = status_push.clean_status(body.get('status'))
+        if not key:
+            return jsonify({"error": "Такого статуса нет"}), 400
+        try:
+            operator_id = int(body.get('operator_id'))
+        except (TypeError, ValueError):
+            return jsonify({"error": "Не указан верификатор"}), 400
+        try:
+            with db._get_cursor() as cursor:
+                verifier = (operator_id in load_chat_verifiers(cursor, day)
+                            and load_user_working(cursor, operator_id))
+            if not verifier:
+                return jsonify({"error": "Это не верификатор"}), 404
+            row, outcome = status_push.set_status(db, operator_id, key, source=status_push.SOURCE_WALLBOARD,
+                                                  actor_id=requester_id)
+        except Exception:  # noqa: BLE001
+            log.exception('%s: статус учётки %s не поставлен', chat_label, operator_id)
+            return jsonify({"error": "Не удалось сменить статус. Попробуйте ещё раз"}), 500
+        log.info('%s: статус %s учётке %s поставил %s → %s', chat_label, key, operator_id, requester_id,
+                 (row or {}).get('result') or 'в очереди')
+        return jsonify({
+            'status': 'success',
+            'current': status_push.view(row, labels=status_push.VERIFIER_LABELS),
+            'problem': status_push.problem(row, outcome, whose='учётку этого верификатора'),
+        })
 
     @bp.route('/chat_export', methods=['GET', 'OPTIONS'])
     @require_api_key

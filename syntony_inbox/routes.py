@@ -4,7 +4,8 @@
     GET  /<conversation_id>     карточка диалога и его переписка
     GET  /media/<message_id>    вложение — по подписанной ссылке (её выдаёт переписка)
     GET  /status, POST /status  мой статус чат-менеджера: ставится здесь и уходит в Syntony
-                                (status.py, владелец 08.12.2026)
+                                (status.py, владелец 08.12.2026); с 10.12.2026 — и верификатора ОП:
+                                ему эта ручка открыта без пилота экрана (кнопка над окном Syntony)
     POST /assist                черновик: перевод на русский, на казахский, перефраз — тот же
                                 ИИ и те же проверки, что в бывших «Чатах ОП» (wazzup/assist.py)
 
@@ -213,33 +214,48 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
                                   resolve_requester, sensitive_access_granted, media_secret,
                                   store=queries, now=None, load_history_config=history_client.load_config,
                                   file_link=history_client.file_link, stale_minutes=media.stale_minutes,
-                                  szov_channels=szov.channel_ids, shift=shift_status):
+                                  szov_channels=szov.channel_ids, shift=shift_status, is_verifier=None):
     """Собирает Blueprint. sensitive_access_granted и media_secret — обязательные: забытая
     зависимость роняет сборку на старте, а не открывает экран без QR или вложения без подписи.
-    store, now, load_history_config, file_link, stale_minutes, szov_channels, shift — швы для тестов."""
+    store, now, load_history_config, file_link, stale_minutes, szov_channels, shift — швы для тестов.
+    is_verifier(cursor, user_id) — верификатор ли ОП (status.is_verifier): кнопка статуса ему — и без
+    пилота экрана (10.12.2026). Не передан — верификаторов нет (тесты экрана)."""
     bp = Blueprint('syntony_inbox', __name__, url_prefix='/api/syntony/inbox')
     clock = now or (lambda: datetime.now(timezone.utc))
     media_key = media.media_key(media_secret, salt=MEDIA_SALT)
     filters_cache = _TtlCache(FILTERS_TTL_SECONDS)
     me_cache = _TtlCache(ME_TTL_SECONDS)
-    # Отдел человека меняется редко — направления помним, как «я в Syntony».
+    # Отдел человека меняется редко — направления помним, как «я в Syntony». Группу (верификатор
+    # ли) — так же: кнопка статуса опрашивает ручку раз в 30 секунд.
     directions_cache = _TtlCache(ME_TTL_SECONDS)
+    verifier_cache = _TtlCache(ME_TTL_SECONDS)
 
     def _directions(cursor, ctx):
         return directions_cache.get(('directions', ctx['user_id']), lambda: rules.directions_for(
             ctx.get('role'), store.department_codes(cursor, ctx['user_id'])))
 
+    def _verifier(cursor, ctx):
+        if is_verifier is None:
+            return False
+        return verifier_cache.get(('verifier', ctx['user_id']),
+                                  lambda: bool(is_verifier(cursor, ctx['user_id'])))
+
+    def _status_button(ctx):
+        """Кнопка статуса этой учётке: чат-менеджеры пилота (status.enabled_for) и верификаторы ОП."""
+        return bool(shift.enabled_for(ctx['user_id']) or ctx.get('verifier'))
+
     def _refusal(message, code, status):
         return jsonify({"error": message, "code": code}), status
 
-    def _gate(ctx):
-        """None — пускаем; иначе ответ-отказ."""
+    def _gate(ctx, status_route=False):
+        """None — пускаем; иначе ответ-отказ. status_route — ручка статуса: её кнопка не зависит от
+        пилота экрана (верификаторам — над окном Syntony, 10.12.2026), остальные замки те же."""
         if not ctx:
             return _refusal('Пользователь не найден', 'SYNTONY_INBOX_NO_USER', 404)
         # Раздел «Чаты Syntony» — по правилу разделов окна: оператору СЗоВ, кроме чат-менеджеров, закрыт.
         if not access.is_working(ctx) or not access.can_open_chats(ctx):
             return _refusal(NO_ACCESS_MESSAGE, 'SYNTONY_INBOX_NO_ACCESS', 403)
-        if not rules.enabled_for(ctx['user_id']):
+        if not rules.enabled_for(ctx['user_id']) and not (status_route and _status_button(ctx)):
             return _refusal(NOT_ENABLED_MESSAGE, 'SYNTONY_INBOX_NOT_ENABLED', 403)
         if access.requires_qr(ctx):
             if from_phone(request.headers):
@@ -248,7 +264,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
                 return _refusal(QR_MESSAGE, 'SYNTONY_INBOX_QR_REQUIRED', 403)
         return None
 
-    def _context():
+    def _context(status_route=False):
         """(ctx, отказ): человек из сессии и все гейты раздела."""
         requester_id, _requester, error = resolve_requester()
         if error:
@@ -258,10 +274,12 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             ctx = access_queries.load_access_context(cursor, requester_id)
             if ctx:
                 ctx = dict(ctx, directions=_directions(cursor, ctx))
-        refusal = _gate(ctx)
+                if status_route:
+                    ctx['verifier'] = _verifier(cursor, ctx)
+        refusal = _gate(ctx, status_route=status_route)
         return (None, refusal) if refusal else (ctx, None)
 
-    def inbox_route(rule, methods=('GET',)):
+    def inbox_route(rule, methods=('GET',), status_route=False):
         all_methods = tuple(methods) + ('OPTIONS',)
 
         def decorator(handler):
@@ -272,7 +290,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
                 if request.method == 'OPTIONS':
                     return build_cors_preflight_response()
                 try:
-                    ctx, refusal = _context()
+                    ctx, refusal = _context(status_route)
                     if refusal:
                         return refusal
                     return handler(*args, ctx=ctx, **kwargs)
@@ -414,27 +432,31 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
 
     # Статус чат-менеджера (владелец 08.12.2026): ставится здесь, на сайте, а не в окне Syntony, и
     # уходит в Syntony (status.py). Итог Syntony — словами для человека: не связан, нет связи.
-    def _status_payload(ctx, row, outcome):
+    def _status_payload(ctx, row, outcome, labels=None):
         return {
             'status': 'success',
             'enabled': True,
-            'statuses': [dict(item) for item in shift.STATUSES],
+            'statuses': [dict(item, label=(labels or {}).get(item['key'], item['label']))
+                         for item in shift.STATUSES],
             'start': shift.START,
             'offline': shift.OFFLINE,
-            'current': shift.view(row, clock()),
+            'current': shift.view(row, clock(), labels=labels),
             'linked': str(ctx.get('link_state') or '') == 'linked',
             'problem': shift.problem(row, outcome),
         }
 
-    @inbox_route('/status', methods=('GET', 'POST'))
+    @inbox_route('/status', methods=('GET', 'POST'), status_route=True)
     def syntony_inbox_status(ctx):
-        # Кнопка статуса — пока только у отмеченных владельцем чат-менеджеров (status.enabled_for):
-        # остальным GET говорит «не нужна», а сменить статус нельзя — их Syntony мы не трогаем.
-        if not shift.enabled_for(ctx['user_id']):
+        # Кнопка статуса — у отмеченных владельцем чат-менеджеров (status.enabled_for) и с 10.12.2026 у
+        # верификаторов ОП: остальным GET говорит «не нужна», а сменить статус нельзя — их Syntony мы
+        # не трогаем.
+        if not _status_button(ctx):
             if request.method == 'POST':
-                return _refusal('Статус здесь пока ставят только чат-менеджеры пилота',
+                return _refusal('Статус здесь пока ставят только чат-менеджеры пилота и верификаторы',
                                 'SYNTONY_STATUS_NOT_ENABLED', 403)
             return jsonify({'status': 'success', 'enabled': False}), 200
+        # «Занят» у верификатора — «Занят», а не «Закрытие чатов» чатников СЗоВ.
+        labels = shift_status.VERIFIER_LABELS if ctx.get('verifier') else None
         if request.method == 'POST':
             body = request.get_json(silent=True) or {}
             key = shift.clean_status(body.get('status') if isinstance(body, dict) else None)
@@ -443,7 +465,7 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             row, outcome = shift.set_status(db, ctx['user_id'], key, now=clock())
             logger.info('syntony_inbox: статус %s учётки %s → %s', key, ctx['user_id'],
                         (row or {}).get('result') or 'в очереди')
-            return jsonify(_status_payload(ctx, row, outcome)), 200
+            return jsonify(_status_payload(ctx, row, outcome, labels)), 200
         moment = clock()
         since, _day_start = rules.window_bounds(moment)
         with db._get_cursor() as cursor:
@@ -452,7 +474,8 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             # статус меняют и там: поменяли позже — кнопка показывает тот (inboxRules.shiftView), как
             # раньше по «я» из списка чатов.
             mine = store.my_status(cursor, _me(cursor, ctx, since))
-        payload = _status_payload(ctx, row, None if not row or row.get('sent_at') else shift.Outcome(retry_after=1))
+        payload = _status_payload(ctx, row, None if not row or row.get('sent_at') else shift.Outcome(retry_after=1),
+                                  labels)
         payload.update(syntony=mine, generated_at=rules.local_iso(moment))
         return jsonify(payload), 200
 

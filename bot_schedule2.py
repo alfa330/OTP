@@ -1260,6 +1260,9 @@ def _get_user_payload(user):
     # «Чаты Syntony» своим экраном (IC-358) — пока пилот: только учёткам syntony_inbox.rules
     # (владелец портала и СВ СЗоВ, с 08.12.2026 — и два чат-менеджера СЗоВ), остальным раздел — прежнее окно Syntony.
     syntony_inbox = bool(syntony_chats_access) and _syntony_inbox_enabled_for(user_id)
+    # Кнопка статуса Syntony над окном «Чатов Syntony» (08.12.2026 — чат-менеджеры пилота, 10.12.2026 —
+    # и верификаторы ОП): не зависит от пилота своего экрана; нужна ли она, сервер скажет и ручкой статуса.
+    syntony_status = bool(syntony_chats_access) and _syntony_status_enabled_for(user_id)
     # Чьи чаты на этом экране (владелец 07.12.2026: «разделение ОП и чат менеджеров СЗоВ»): ['szov'] —
     # отдел СЗоВ, ['op'] — ОП, оба — супер-админу (выбор — подменю пункта сайдбара). Правило — то же,
     # что у ручек экрана (syntony_inbox.rules.directions_for): свой отдел и отделы, где он глава.
@@ -1318,6 +1321,7 @@ def _get_user_payload(user):
         "syntony_access": syntony_access,
         "syntony_window": syntony_window_open,
         "syntony_inbox": syntony_inbox,
+        "syntony_status": syntony_status,
         "syntony_chats_access": syntony_chats_access,
         "syntony_leads_access": syntony_leads_access,
         "syntony_inbox_directions": syntony_inbox_directions,
@@ -57702,6 +57706,7 @@ except Exception:
 # (syntony_chat_*); ответ уходит окном Syntony этого чата. Круг и QR — те же, что у окна.
 try:
     from syntony_inbox.routes import build_syntony_inbox_blueprint  # noqa: E402
+    from syntony_inbox import status as syntony_inbox_status  # noqa: E402
 
     app.register_blueprint(build_syntony_inbox_blueprint(
         db=db,
@@ -57710,6 +57715,8 @@ try:
         resolve_requester=_resolve_requester,
         sensitive_access_granted=_sensitive_access_granted_for_user,
         media_secret=JWT_SECRET,
+        # Кнопка статуса Syntony — и верификаторам ОП (10.12.2026), без пилота своего экрана.
+        is_verifier=syntony_inbox_status.is_verifier,
     ))
     logging.info("Чаты Syntony: Blueprint подключён на /api/syntony/inbox")
 except Exception:
@@ -57808,12 +57815,34 @@ def _syntony_inbox_enabled_for(user_id):
 
 def _syntony_status_on_logout(user_id):
     """Выход из iCORE → «Не в сети» в Syntony (syntony_inbox/status.py): запись в очередь, отправит
-    поток доставки. Сбой здесь выход не ломает."""
+    поток доставки. Сбой здесь выход не ломает. Верификатору ОП — тоже (10.12.2026: у него та же
+    кнопка статуса, что у чат-менеджера)."""
     try:
         from syntony_inbox import status as syntony_status
-        syntony_status.on_logout(db, user_id)
+        verifier = False
+        if user_id is not None and not syntony_status.enabled_for(user_id):
+            with db._get_cursor() as cursor:
+                verifier = syntony_status.is_verifier(cursor, user_id)
+        syntony_status.on_logout(db, user_id, verifier=verifier)
     except Exception:
         logging.exception("Чаты Syntony: «Не в сети» при выходе учётки %s не записан", user_id)
+
+
+def _syntony_status_enabled_for(user_id):
+    """Кнопка статуса Syntony над окном «Чатов Syntony» этой учётке (флаг syntony_status профиля):
+    чат-менеджеры пилота (syntony_inbox.status.enabled_for) и с 10.12.2026 верификаторы ОП — то же
+    правило, что у ручки /api/syntony/inbox/status. Сбой базы — кнопки нет, вход не падает."""
+    if user_id is None:
+        return False
+    try:
+        from syntony_inbox import status as syntony_status
+        if syntony_status.enabled_for(user_id):
+            return True
+        with db._get_cursor() as cursor:
+            return bool(syntony_status.is_verifier(cursor, user_id))
+    except Exception:
+        logging.exception("Чаты Syntony: не удалось определить кнопку статуса пользователя %s", user_id)
+        return False
 
 
 def _syntony_inbox_directions_for(role, department_code, headed_codes):

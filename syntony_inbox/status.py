@@ -26,6 +26,12 @@ applied, unchanged, stale, operator_not_linked, unknown_status. Ошибки: 40
 С 09.12.2026 статус чат-менеджера СЗоВ меняют и с табло СЗоВ «Чат» (владелец: «сделай так чтобы
 можно было управлять статусами чат менеджера, то есть нужно использовать вебхуки которые мы кидаем
 синтони»): та же запись и та же отправка, source='wallboard', actor_id — кто поменял.
+
+С 10.12.2026 та же кнопка — у верификаторов ОП (владелец: «верификаторам добавить кнопку статуса
+синтони вебхуком как у чат менеджеров»), а их статус меняют и с «Табло ОП → Чат». Верификатор —
+участник группы модели op_verificator на сегодня (is_verifier: тот же состав, что у табло). Подписи —
+те же, кроме «Занят»: «Закрытие чатов» — слово только чатников СЗоВ (27.11.2026), а у верификаторов
+статус так и называется, как его подписывают Syntony и их табло (VERIFIER_LABELS).
 """
 
 import logging
@@ -91,6 +97,36 @@ ENV_ENABLED = 'SYNTONY_STATUS_PUSH_ENABLED'
 STATUS_USER_IDS = frozenset({37, 227, 388, 225, 159, 13, 170, 134, 184, 188})
 ENV_USERS = 'SYNTONY_STATUS_USERS'
 
+# Верификаторы ОП (10.12.2026): кнопка — каждому из группы этой модели, без списка id. Модель — та
+# же, что у состава «Табло ОП → Чат» (op_wallboard/chat.VERIFIER_GROUP_MODEL).
+VERIFIER_GROUP_MODEL = 'op_verificator'
+# Подписи верификатору поверх STATUSES: «Занят» у них — просто «Занят».
+VERIFIER_LABELS = {'busy': 'Занят'}
+
+# Группа человека на дату — членство с самым поздним началом среди действующих, как у состава
+# табло (op_wallboard/routes.load_chat_verifier_days: DISTINCT ON … ORDER BY start_date DESC, id DESC).
+_GROUP_MODEL_SQL = """
+    SELECT LOWER(COALESCE(g.calculation_model_code, ''))
+      FROM group_operator_memberships m
+      JOIN groups g ON g.id = m.group_id
+     WHERE m.operator_id = %s
+       AND m.start_date <= %s AND (m.end_date IS NULL OR m.end_date >= %s)
+     ORDER BY m.start_date DESC, m.id DESC
+     LIMIT 1
+"""
+
+
+def is_verifier(cursor, user_id, day=None):
+    """Верификатор ОП на дату (по умолчанию — сегодня по Алматы): его статус ведёт кнопка iCORE."""
+    try:
+        user = int(user_id)
+    except (TypeError, ValueError):
+        return False
+    day = day or datetime.now(LOCAL_TZ).date()
+    cursor.execute(_GROUP_MODEL_SQL, (user, day, day))
+    row = cursor.fetchone()
+    return bool(row) and str(row[0] or '') == VERIFIER_GROUP_MODEL
+
 
 def enabled_for(user_id, environ=None):
     """Ставит ли эта учётка статус в iCORE (кнопка слева вверху «Чатов Syntony»)."""
@@ -113,10 +149,16 @@ def is_enabled(environ=None):
     return str(environ.get(ENV_ENABLED, 'true')).strip().lower() not in ('0', 'false', 'off', 'no')
 
 
-def label_of(key):
+def label_of(key, labels=None):
+    """Подпись статуса; labels — свои подписи поверх STATUSES (VERIFIER_LABELS у верификатора)."""
     if key == OFFLINE:
         return OFFLINE_LABEL
-    return (_BY_KEY.get(key) or {}).get('label') or str(key or '')
+    return (labels or {}).get(key) or (_BY_KEY.get(key) or {}).get('label') or str(key or '')
+
+
+def menu(labels=None):
+    """Статусы для меню — копии STATUSES, подписи поверх — labels."""
+    return [dict(item, label=label_of(item['key'], labels)) for item in STATUSES]
 
 
 def tone_of(key):
@@ -301,14 +343,14 @@ def deliver(db, *, config=None, now=None, post=None):
     return sent
 
 
-def view(row, now=None):
+def view(row, now=None, labels=None):
     """Статус для экрана: ключ, подпись, тон, с какого момента и сколько секунд в нём."""
     if not row:
         return None
     moment = now or datetime.now(timezone.utc)
     return {
         'key': row['status'],
-        'label': label_of(row['status']),
+        'label': label_of(row['status'], labels),
         'tone': tone_of(row['status']),
         'since': local_iso(row['at']),
         'elapsedSeconds': max(0, int((_utc(moment) - _utc(row['at'])).total_seconds())),
@@ -353,14 +395,15 @@ def set_status(db, user_id, status, *, source=SOURCE_USER, actor_id=None, config
     return row, outcome
 
 
-def on_logout(db, user_id, *, now=None):
+def on_logout(db, user_id, *, now=None, verifier=False):
     """Выход из iCORE: стоит статус из iCORE, и он не «Не в сети» — ставим «Не в сети». Отправку
     делает поток (выход ждать Syntony не должен). → строка журнала или None.
 
-    Только тем, чей статус ведёт iCORE (кнопка «Чатов Syntony», enabled_for): статус остальным
+    Только тем, чей статус ведёт iCORE (кнопка «Чатов Syntony»: enabled_for, с 10.12.2026 — и
+    верификаторы, verifier=True — так решил вызывающий по is_verifier): статус остальным
     чат-менеджерам СВ ставит с табло СЗоВ (09.12.2026), а смену они держат в самой Syntony —
     их выход из iCORE её не заканчивает."""
-    if user_id is None or not enabled_for(user_id):
+    if user_id is None or not (enabled_for(user_id) or verifier):
         return None
     moment = now or datetime.now(timezone.utc)
     with db._get_cursor() as cursor:

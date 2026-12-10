@@ -119,8 +119,9 @@ const ShiftControl = ({ shift, current, onChoose, onClearError }) => {
     );
 };
 
-/* enabled — кнопка нужна этой учётке: пока только отмеченным владельцем чат-менеджерам
-   (syntony_inbox/status.py, enabled_for). До ответа сервера её нет — у остальных она не мелькает. */
+/* enabled — кнопка нужна этой учётке: отмеченным владельцем чат-менеджерам (syntony_inbox/status.py,
+   enabled_for) и с 10.12.2026 верификаторам ОП (у них «Занят» так и подписан — подписи присылает
+   сервер). До ответа сервера её нет — у остальных она не мелькает. */
 const SHIFT_IDLE = Object.freeze({
     loaded: false, enabled: false, statuses: [], start: 'available', offline: 'offline', current: null,
     receivedAt: 0, pending: false, error: '', syntony: null, syntonyAt: '',

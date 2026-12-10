@@ -9,11 +9,13 @@ import { Grid, KeyTile, Section, SegmentedSwitch, StatTile } from './SzovWallboa
 import { BroadcastControls, ChatExportControls, WidgetButton } from './SzovWallboardView';
 import OpStatusJournalPanel from './OpStatusJournal';
 import OpChatWallboardBody from './OpChatWallboard';
+import { useChatStatusControl } from './chatStatusMenu';
 import PhoneControlMenu from '../phone_control/PhoneControlMenu';
 import usePhoneControlMenu from '../phone_control/usePhoneControlMenu';
 import { OP_GROUP_ALL, opEntryTime, opGroupOptions, opGroupView, opHourRange, opSelectedGroup } from './opWallboardGroups';
 import { opStatusElapsed } from './opWallboardLive';
 import {
+    OP_CHAT_STATUS_PATH,
     OP_METRIC_MAP,
     OP_WALLBOARD_VIEWS,
     formatCount,
@@ -575,7 +577,11 @@ function OpChatBoard({
     apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast = false,
     canPersonalChatBroadcast = false, widgetOpen, onToggleWidget, directionSwitch = null, reportButton = null,
 }) {
-    const { snapshot, error, loading, refresh } = useOpChatWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
+    const { snapshot, error, loading, refresh, reload } = useOpChatWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
+    // Статус верификатора — меню у статуса в таблице (10.12.2026, как у чат-менеджеров на табло СЗоВ):
+    // выбор уходит в Syntony, экран перечитывает снимок, не дожидаясь своего опроса.
+    const { pendingIds, setStatus } = useChatStatusControl({ apiBaseUrl, withAccessTokenHeader, showToast, reload,
+        path: OP_CHAT_STATUS_PATH });
     const [fullscreen, setFullscreen] = useState(false);
     const [journalOperatorId, setJournalOperatorId] = useState(null);
     const notice = useMemo(
@@ -668,7 +674,8 @@ function OpChatBoard({
         <div className="space-y-5" style={{ fontFamily: APPLE_FONT }}>
             {header}
             <OpChatWallboardBody snapshot={snapshot} scale={1}
-                                 selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} />
+                                 selectedId={journalRow?.id ?? null} onOpenJournal={openJournal}
+                                 pendingIds={pendingIds} onStatus={setStatus} />
             {fullscreen ? createPortal(
                 <FullscreenSheet
                     open
@@ -682,7 +689,8 @@ function OpChatBoard({
                     onClose={() => setFullscreen(false)}
                 >
                     <OpChatWallboardBody snapshot={snapshot} scale={1.35}
-                                         selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} />
+                                         selectedId={journalRow?.id ?? null} onOpenJournal={openJournal}
+                                         pendingIds={pendingIds} onStatus={setStatus} />
                 </FullscreenSheet>,
                 document.body,
             ) : null}

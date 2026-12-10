@@ -639,29 +639,44 @@ def status_presence(intervals, match, roster_ids, now, *, lookback_hours=PRESENC
     return live
 
 
-def status_breakdown(live, roster_ids):
-    """Плиткам табло: {'online', 'on_break', 'offline', 'other': [{key, label, count}]}.
-
-    «Не в системе» — весь состав без открытого статуса, и ушедшие, и не начинавшие смену; прочие
-    статусы — по подписи, в порядке строк табло."""
+def _breakdown(people):
+    """people — (ключ Syntony открытого статуса или None, его подпись) у каждого из состава."""
     counts = {'online': 0, 'on_break': 0, 'offline': 0}
     other = {}
-    for user_id in {int(value) for value in roster_ids or ()}:
-        entry = (live or {}).get(user_id) or {}
-        key = entry.get('syntony_key')
-        if not entry.get('open'):
+    for key, label in people:
+        if not key:
             counts['offline'] += 1
         elif key == STATUS_ONLINE:
             counts['online'] += 1
         elif key == STATUS_BREAK:
             counts['on_break'] += 1
         else:
-            slot = (key, entry.get('label') or '')
+            slot = (key, label or '')
             other[slot] = other.get(slot, 0) + 1
     order = lambda item: (SYNTONY_STATUS_STYLE.get(item[0][0], _SYNTONY_OTHER_STYLE)[1], item[0][1])
     counts['other'] = [{'key': key, 'label': label, 'count': count}
                        for (key, label), count in sorted(other.items(), key=order)]
     return counts
+
+
+def status_breakdown(live, roster_ids):
+    """Плиткам табло: {'online', 'on_break', 'offline', 'other': [{key, label, count}]}.
+
+    «Не в системе» — весь состав без открытого статуса, и ушедшие, и не начинавшие смену; прочие
+    статусы — по подписи, в порядке строк табло."""
+    people = []
+    for user_id in {int(value) for value in roster_ids or ()}:
+        entry = (live or {}).get(user_id) or {}
+        people.append((entry.get('syntony_key') if entry.get('open') else None, entry.get('label') or ''))
+    return _breakdown(people)
+
+
+def mark_syntony_status(rows, live):
+    """Ключ Syntony открытого статуса строке табло (syntony_status, None — статуса нет): по нему меню
+    статуса на табло ставит галочку и «Завершить смену», а apply_pushed пересчитывает плитки."""
+    for row in rows or ():
+        entry = (live or {}).get(row.get('id')) or {}
+        row['syntony_status'] = entry.get('syntony_key') if entry.get('open') else None
 
 
 def status_entries(intervals, match, roster_ids, day, now, *, gap_hours=STATUS_ENTRY_GAP_HOURS):
@@ -711,3 +726,66 @@ def replied_without_status(replies_live, live, names):
     return sorted((names or {}).get(user_id) or str(user_id)
                   for user_id, entry in (replies_live or {}).items()
                   if entry.get('status_key') == ONLINE_KEY and not ((live or {}).get(user_id) or {}).get('open'))
+
+
+# ── Статус, поставленный в iCORE (10.12.2026) ─────────────────────────────────────────────
+# Владелец: «верификаторам добавить кнопку статуса синтони вебхуком как у чат менеджеров» и «обновить
+# табло оп чат, добавить контрол смен как и у чат менеджеров». Кнопка верификатора над окном «Чатов
+# Syntony» и меню у человека на табло шлют статус в Syntony (syntony_inbox/status.py). Сторож
+# перечитает его только следующим прогоном (раз в 3 минуты) — до тех пор табло показывает принятый
+# Syntony статус (statuses.load_pushed), а не прежний: свежее известное главнее, как у табло СЗоВ
+# (szov.apply_pushed).
+
+def _parse_stamp(text):
+    """«ГГГГ-ММ-ДДTЧЧ:ММ:СС» (_stamp) → наивное время Алматы или None."""
+    try:
+        return datetime.strptime(str(text or ''), '%Y-%m-%dT%H:%M:%S')
+    except ValueError:
+        return None
+
+
+def apply_pushed(snapshot, pushed, *, now):
+    """Снимок табло со статусами, которые iCORE отправил в Syntony позже, чем их видел снимок.
+
+    pushed — statuses.load_pushed: {id: (ключ, момент)}; now — наивное время Алматы. Статус не новее
+    того, что снимок знает о человеке (status_at), — снимок прав: Syntony уже отдала его или что-то
+    новее. Смену, начатую с табло, у того, кто сегодня её не начинал, — и время входа. Снимок из
+    кэша общий для всех зрителей — его не трогаем, возвращаем новый."""
+    if (not pushed or not snapshot or snapshot.get('source') != SOURCE
+            or snapshot.get('statuses_source') != 'syntony'):
+        return snapshot
+    block = snapshot.get('now') or {}
+    rows = [dict(row) for row in block.get('operators') or []]
+    # Подпись статуса — та, что Syntony даёт ему сегодня у других: чип не сменит слово, когда сторож
+    # перечитает интервал.
+    labels = {row['syntony_status']: row.get('status_label') for row in rows if row.get('syntony_status')}
+    changed = False
+    for row in rows:
+        hit = pushed.get(row.get('id'))
+        if hit is None:
+            continue
+        key, at = hit
+        at = _local(at).replace(microsecond=0)     # Syntony знает момент с точностью до секунды
+        known = _parse_stamp(row.get('status_at'))
+        if known is not None and at <= known:
+            continue
+        changed = True
+        if key == statuses.PUSHED_OFFLINE:
+            label, style, weight = _STATUS_CATALOG[OFFLINE_KEY]
+            key = None
+        else:
+            label = labels.get(key) or SYNTONY_STATUS_LABELS.get(key) or key
+            style, weight = SYNTONY_STATUS_STYLE.get(key, _SYNTONY_OTHER_STYLE)
+            if not row.get('entry_at'):
+                row['entry_at'] = _stamp(at)
+        row.update(status_label=label, status_key=style, status_weight=weight, status_at=_stamp(at),
+                   status_seconds=int(max(0.0, (now - at).total_seconds())), syntony_status=key)
+    if not changed:
+        return snapshot
+    rows.sort(key=lambda item: (item.get('status_weight') or 0, item.get('name') or ''))
+    # Строки табло — весь состав верификаторов (chat.assemble): плитки считаются по ним так же, как
+    # status_breakdown по живым статусам.
+    counts = _breakdown((row.get('syntony_status'), row.get('status_label')) for row in rows)
+    return dict(snapshot, now=dict(
+        block, operators=rows, verifiers_online=counts['online'], verifiers_on_break=counts['on_break'],
+        verifiers_offline=counts['offline'], verifiers_other=counts['other']))

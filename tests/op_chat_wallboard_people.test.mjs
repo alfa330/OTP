@@ -216,3 +216,64 @@ test('таблица при статусах Syntony: подпись Syntony, «
     assert.match(html, /Показать не начинавших смену<span class="tabular-nums text-slate-400">1<\/span>/);
     assert.ok(!html.includes('title="Журнал статусов"'));
 });
+
+// Владелец 10.12.2026: «обновить табло оп чат, добавить контрол смен как и у чат менеджеров». Статус у
+// верификатора — кнопка с меню статусов Syntony (меню присылает сервер — status_control), как у
+// чат-менеджера на табло СЗоВ «Чат»; без меню или без обработчика — подпись, как было.
+const STATUS_CONTROL = {
+    statuses: [
+        { key: 'available', label: 'Активный', tone: 'work' },
+        { key: 'busy', label: 'Занят', tone: 'closing' },
+        { key: 'break', label: 'Перерыв', tone: 'break' },
+    ],
+    offline: 'offline',
+    offline_label: 'Не в сети',
+};
+
+const statusPeople = () => [
+    person({ id: 1, user_id: 1, name: 'Иванова Айгерим', status_key: 'free', status_label: 'Онлайн',
+        status_weight: 20, status_seconds: 600, entry_at: '2026-12-10T09:00:00', chats: 5, syntony_status: 'available' }),
+    person({ id: 2, user_id: 2, name: 'Петров Данияр', status_key: 'offline', status_label: 'Не в системе',
+        status_weight: 70, status_seconds: 60, entry_at: '2026-12-10T08:00:00', chats: 3, syntony_status: null }),
+];
+
+const rowOf = (html, name) => html.split('<tr').find((piece) => piece.includes(`>${name}<`));
+
+test('статус верификатора — кнопка меню, когда сервер прислал меню (10.12.2026)', () => {
+    const html = render(statusPeople(), { snapshot: { day: '2026-12-10', statuses_source: 'syntony', journal: false,
+        now: { operators: statusPeople() } }, statusControl: STATUS_CONTROL, onStatus: () => {},
+        pendingIds: new Set([2]) });
+    assert.equal((html.match(/aria-haspopup="menu"/g) || []).length, 2, 'у каждого из состава, и у вышедшего');
+    assert.match(html, /aria-label="Иванова Айгерим: Онлайн\. Сменить статус"/);
+    assert.match(html, /title="Сменить статус в Syntony"/);
+    // Вид — тот же чип, что подпись: цвет статуса и время в нём; обводка — только под курсором.
+    assert.deepEqual(cells(html, 'Иванова Айгерим').slice(1, 3), ['Онлайн10:00', '09:00']);
+    assert.match(rowOf(html, 'Иванова Айгерим'), /<button[^>]*hover:ring-2[^>]*>/);
+    assert.doesNotMatch(rowOf(html, 'Иванова Айгерим'), /disabled=""|animate-spin/);
+    // Статус Петрова сейчас уходит: кнопка занята, крутится значок.
+    assert.match(rowOf(html, 'Петров Данияр'), /<button[^>]*disabled=""/);
+    assert.match(rowOf(html, 'Петров Данияр'), /animate-spin/);
+    // Меню закрыто, пока не нажали: на стене никаких списков.
+    assert.doesNotMatch(html, /role="menu"/);
+});
+
+test('без меню от сервера или без обработчика статус остаётся подписью', () => {
+    const plain = (extra) => render(statusPeople(), { snapshot: { day: '2026-12-10', statuses_source: 'syntony',
+        journal: false, now: { operators: statusPeople() } }, ...extra });
+    assert.doesNotMatch(plain({}), /aria-haspopup/);
+    assert.doesNotMatch(plain({ statusControl: STATUS_CONTROL }), /aria-haspopup/);
+    assert.doesNotMatch(plain({ onStatus: () => {} }), /aria-haspopup/);
+    assert.deepEqual(cells(plain({}), 'Иванова Айгерим').slice(1, 2), ['Онлайн10:00']);
+});
+
+test('тело табло: меню — только у статусов Syntony и только с status_control в снимке', () => {
+    const snapshot = { day: '2026-12-10', statuses_source: 'syntony', journal: false, status_control: STATUS_CONTROL,
+        now: { chats_in_work: 2, operators: statusPeople(), verifiers_online: 1, verifiers_on_break: 0,
+            verifiers_offline: 1, verifiers_other: [] }, today: { chats: 8 } };
+    const menus = (props) => (renderBody(props).match(/aria-haspopup="menu"/g) || []).length;
+    assert.equal(menus({ snapshot, onStatus: () => {} }), 2);
+    assert.equal(menus({ snapshot: { ...snapshot, statuses_source: 'replies' }, onStatus: () => {} }), 0);
+    assert.equal(menus({ snapshot: { ...snapshot, status_control: undefined }, onStatus: () => {} }), 0);
+    assert.equal(menus({ snapshot: { ...snapshot, status_control: { offline: 'offline' } }, onStatus: () => {} }), 0);
+    assert.equal(menus({ snapshot }), 0, 'без обработчика (виджет, чужой экран) — подпись');
+});
