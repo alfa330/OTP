@@ -9,6 +9,9 @@
     наставник «Тренажёра» отдают одно и то же;
   * двери вики без статей (помощник, справочники, новости, правка) стажёру закрыты
     перечнем TRAINERS_ONLY_ROUTES, а не исключениями;
+  * с 10.12.2026 закрыты и статьи: «в вики заходят, а там только тренажёры, описание
+    и запуск» — витрина тренажёров живёт в коде портала, и стажёру в вики открыты
+    только вход (/ping, /me) и учёт прохождения;
   * замок QR спрашивает стажёра в любом отделе;
   * /ping говорит интерфейсу trainers_only — тем же правилом.
 """
@@ -94,28 +97,38 @@ class DoorListTest(unittest.TestCase):
         for door in wiki_access.TRAINERS_ONLY_ROUTES:
             self.assertIn(door, self.declared, door)
 
-    def test_reading_and_the_trainer_itself_are_open(self):
-        for door in (('/ping', 'GET'), ('/home', 'GET'), ('/structure', 'GET'), ('/articles/<slug>', 'GET'),
-                     ('/search', 'GET'), ('/file/<file_id>/url', 'GET'), ('/trainers/runs', 'POST'),
-                     ('/trainers/runs/<int:run_id>', 'POST')):
-            self.assertTrue(wiki_access.trainers_only_route_allowed(*door), door)
+    def test_only_the_entrance_and_the_trainer_record_are_open(self):
+        """Витрина стажёра — тренажёры из кода: серверу остаётся пустить в раздел и
+        записать прохождение (владелец 10.12.2026)."""
+        self.assertEqual(wiki_access.TRAINERS_ONLY_ROUTES, frozenset({
+            ('/ping', 'GET'), ('/me', 'GET'),
+            ('/trainers/runs', 'POST'), ('/trainers/runs/<int:run_id>', 'POST'),
+        }))
+
+    def test_articles_search_files_ack_and_favorites_are_closed(self):
+        for door in (('/home', 'GET'), ('/structure', 'GET'), ('/articles', 'GET'),
+                     ('/articles/<slug>', 'GET'), ('/search', 'GET'), ('/suggest', 'GET'),
+                     ('/file/<file_id>/url', 'GET'), ('/videos/<file_id>', 'GET'), ('/ack/my', 'GET'),
+                     ('/articles/<int:article_id>/ack/confirm', 'POST'),
+                     ('/articles/<int:article_id>/favorite', 'POST'),
+                     ('/trainers', 'GET'), ('/trainers/stats', 'GET')):
+            self.assertIn(door, self.declared, door)
+            self.assertFalse(wiki_access.trainers_only_route_allowed(*door), door)
 
     def test_assistant_directories_news_and_editing_are_closed(self):
         closed = [door for door in self.declared if door not in wiki_access.TRAINERS_ONLY_ROUTES]
         for rule in ('/ai/chats/<int:chat_id>/ask', '/ai/search', '/parks', '/offices', '/cities',
                      '/questions', '/catalog', '/audit', '/analytics', '/classifier', '/guests'):
             self.assertIn(rule, {door[0] for door in closed}, rule)
-        # Ни одной двери правки, кроме учёта тренажёра, ознакомления и избранного.
+        # Ни одной двери записи, кроме учёта тренажёра.
         writes = {door for door in wiki_access.TRAINERS_ONLY_ROUTES if door[1] != 'GET'}
-        self.assertEqual({door[0] for door in writes}, {
-            '/trainers/runs', '/trainers/runs/<int:run_id>', '/articles/<int:article_id>/ack/read',
-            '/articles/<int:article_id>/ack/confirm', '/articles/<int:article_id>/favorite'})
+        self.assertEqual({door[0] for door in writes}, {'/trainers/runs', '/trainers/runs/<int:run_id>'})
         self.assertFalse(wiki_access.trainers_only_route_allowed('/articles', 'POST'))
         self.assertFalse(wiki_access.trainers_only_route_allowed('/articles/<int:article_id>', 'PATCH'))
 
     def test_method_and_rule_are_read_as_written(self):
-        self.assertTrue(wiki_access.trainers_only_route_allowed('/home', 'get'))
-        self.assertFalse(wiki_access.trainers_only_route_allowed('/home/', 'GET'))
+        self.assertTrue(wiki_access.trainers_only_route_allowed('/ping', 'get'))
+        self.assertFalse(wiki_access.trainers_only_route_allowed('/ping/', 'GET'))
         self.assertFalse(wiki_access.trainers_only_route_allowed(None, None))
 
 
@@ -125,7 +138,8 @@ class RouteTest(_RouteHarness, unittest.TestCase):
     def test_trainee_is_turned_away_from_doors_without_trainers(self):
         client, _cursor = self.build(make_context('trainee'))
         for path in ('/api/wiki/parks', '/api/wiki/offices', '/api/wiki/cities', '/api/wiki/questions',
-                     '/api/wiki/ai/chats', '/api/wiki/catalog'):
+                     '/api/wiki/ai/chats', '/api/wiki/catalog', '/api/wiki/home', '/api/wiki/structure',
+                     '/api/wiki/articles', '/api/wiki/articles/kak-podpisat', '/api/wiki/search?q=avr'):
             response = client.get(path)
             self.assertEqual(response.status_code, 403, path)
             self.assertEqual(response.get_json()['code'], 'WIKI_TRAINERS_ONLY', path)

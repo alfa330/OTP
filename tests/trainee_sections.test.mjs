@@ -26,6 +26,8 @@ import {
 } from '../src/utils/departmentViews.js';
 import { effectiveFeatures, FEATURE_KEYS } from '../src/components/wiki/spaceFeatures.js';
 import { circleSections, circleSummary, slotTitle } from '../src/components/baiga/baigaAccess.js';
+import { shelfCardWidth, shelfLayout } from '../src/components/wiki/trainers/shelfLayout.js';
+import { TRAINERS } from '../src/components/wiki/trainers/registry.js';
 
 const readLf = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const appSource = readLf('src/App.jsx');
@@ -116,7 +118,8 @@ test('вики стажёра: одна главная — ни помощник
     assert.deepEqual(effectiveFeatures(space, {}), plain);
     // Признак — по должности из профиля и по ответу /ping.
     const view = readLf('src/components/wiki/WikiView.jsx');
-    assert.ok(view.includes('const trainersOnly = isRestrictedTrainee(user) || Boolean(state?.trainers_only);'));
+    assert.ok(view.includes('const traineeUser = isRestrictedTrainee(user);'));
+    assert.ok(view.includes('const trainersOnly = traineeUser || Boolean(state?.trainers_only);'));
     assert.ok(view.includes('effectiveFeatures(activeSpace, { trainersOnly })'));
 });
 
@@ -210,10 +213,60 @@ test('окно QR, «История» и обложка вики говорят 
     // «История» статьи — по признаку сервера: стажёру её дверь закрыта.
     const article = readLf('src/components/wiki/WikiArticle.jsx');
     assert.ok(article.includes('{!article.guest_access && article.can_view_history !== false && ('));
-    // Обложка главной: «Тренажёры для обучения», а не «Все статьи вики».
-    const library = readLf('src/components/wiki/WikiLibrary.jsx');
-    assert.ok(library.includes('trainersOnly = false,'));
-    assert.ok(library.includes("{isEditor ? 'Режим редактора' : trainersOnly ? 'Тренажёры' : 'База знаний компании'}"));
-    assert.ok(library.includes('<>Тренажёры<br className="hidden sm:block" /> для обучения.</>'));
-    assert.ok(readLf('src/components/wiki/WikiView.jsx').includes('trainersOnly={trainersOnly}'));
+    // Шапка вики: «Тренажёры для обучения», а не «База знаний компании».
+    const view = readLf('src/components/wiki/WikiView.jsx');
+    assert.ok(view.includes("{trainersOnly ? 'Тренажёры для обучения' : 'База знаний компании'}"));
+});
+
+/* 10.12.2026, владелец: «в вики заходят, а там только тренажёры, описание и запуск». */
+test('вики стажёра — витрина тренажёров вместо статей: ни поиска, ни пространств, ни дерева', () => {
+    const view = readLf('src/components/wiki/WikiView.jsx');
+    assert.ok(view.includes("{tab === 'library' && trainersOnly && !error && (\n"
+        + '                    <WikiTrainerShelf base={base} headers={headers} />'));
+    assert.ok(view.includes("{tab === 'library' && !trainersOnly && (\n                    <WikiLibrary"));
+    // Поиск с «Обновить» и переключатель пространств — не стажёру.
+    assert.ok(view.includes('{spaces.length > 0 && !trainersOnly && (\n                        <WikiSpaceSwitch'));
+    const tools = view.split('{!trainersOnly && (\n                        <div className={`flex w-full flex-wrap')[1];
+    assert.ok(tools, 'группа поиска не под признаком стажёра');
+    assert.ok(tools.split('</header>')[0].includes('<WikiSearch'));
+    assert.ok(view.includes('{!ready && loading && !trainersOnly && <TabsSkeleton />}'));
+    // Дерево разделов стажёру не запрашивается: дверь /structure ему закрыта.
+    assert.ok(view.includes('if (traineeUser) return Promise.resolve();'));
+    // Ссылка на статью гасится, а не висит до выхода из раздела.
+    assert.ok(view.includes('if (initialArticleSlug) onInitialArticleConsumed?.();'));
+    // Обложка библиотеки больше о стажёре не знает.
+    assert.ok(!readLf('src/components/wiki/WikiLibrary.jsx').includes('trainersOnly'));
+
+    // Витрина: тренажёры из реестра, карточка — общая с iCORE Phone, запись — как из вкладки редактора.
+    const shelf = readLf('src/components/wiki/WikiTrainerShelf.jsx');
+    assert.ok(shelf.includes("import { TRAINERS } from './trainers/registry';"));
+    assert.ok(shelf.includes('<TrainerLaunchCard scenario={scenario} onOpen={setOpen} className="w-full" />'));
+    assert.ok(shelf.includes("record={{ base, headers, articleId: null, source: 'catalog' }}"));
+    assert.ok(readLf('src/trainers_embed/TrainersEmbed.jsx')
+        .includes('<TrainerLaunchCard key={scenario.key} scenario={scenario} onOpen={openTrainer} />'));
+    const card = readLf('src/components/wiki/trainers/TrainerLaunchCard.jsx');
+    assert.ok(card.includes('<PlayCircle size={16} /> Пройти тренажёр'));
+    assert.ok(card.includes('`Что внутри · ${steps.length}`'));
+});
+
+test('витрина тренажёров: колонки от ширины и числа карточек, ряды ровные и по центру', () => {
+    const rows = (count, width) => shelfLayout(count, width).rows;
+    // Окно владельца (≈1400 px блока): семь — 4 + 3, а не 4 + 3 в сетке на 4 с дырой.
+    assert.deepEqual(shelfLayout(7, 1400), { columns: 4, rows: [4, 3] });
+    // Три колонки — 3 + 2 + 2, а не 3 + 3 + 1 с карточкой-сиротой.
+    assert.deepEqual(shelfLayout(7, 1000), { columns: 3, rows: [3, 2, 2] });
+    assert.deepEqual(shelfLayout(7, 700), { columns: 2, rows: [2, 2, 2, 1] });
+    // Телефон — по одной; ширина ещё не измерена — тоже одна.
+    assert.deepEqual(rows(7, 358), [1, 1, 1, 1, 1, 1, 1]);
+    assert.deepEqual(rows(3, 0), [1, 1, 1]);
+    // Мало карточек — не растягиваем на лишние колонки; больше четырёх колонок не бывает.
+    assert.deepEqual(shelfLayout(2, 1400), { columns: 2, rows: [2] });
+    assert.deepEqual(shelfLayout(9, 3000), { columns: 3, rows: [3, 3, 3] });
+    assert.deepEqual(shelfLayout(0, 1400), { columns: 1, rows: [] });
+    // Все тренажёры реестра встают на витрину, ни один не теряется.
+    for (const width of [0, 358, 700, 1000, 1400, 2000]) {
+        assert.equal(rows(TRAINERS.length, width).reduce((a, b) => a + b, 0), TRAINERS.length, String(width));
+    }
+    assert.equal(shelfCardWidth(1), '100%');
+    assert.equal(shelfCardWidth(4), 'calc((100% - 36px) / 4)');
 });

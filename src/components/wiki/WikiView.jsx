@@ -20,6 +20,7 @@ import WikiParks from './WikiParks';
 import WikiOffices from './WikiOffices';
 import WikiStructure from './WikiStructure';
 import WikiTrainers from './WikiTrainers';
+import WikiTrainerShelf from './WikiTrainerShelf';
 import WikiGuests from './WikiGuests';
 import WikiGuestBanner from './WikiGuestBanner';
 import WikiMigration from './WikiMigration';
@@ -448,7 +449,8 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
        рельсом парков одновременно с /ping, и стажёр получил бы отказ раньше, чем
        узнал бы, что рельса у него нет. Сервер считает то же правило
        (trainers_only в ответе /ping) — оба источника складываются. */
-    const trainersOnly = isRestrictedTrainee(user) || Boolean(state?.trainers_only);
+    const traineeUser = isRestrictedTrainee(user);
+    const trainersOnly = traineeUser || Boolean(state?.trainers_only);
     const features = useMemo(() => effectiveFeatures(activeSpace, { trainersOnly }),
         [activeSpace, trainersOnly]);
 
@@ -527,13 +529,19 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
             .finally(() => { setLoading(false); setSettled(true); });
     }, [base, headers, pingKey, toast]);
 
+    /* Стажёру дерево не нужно: у него вместо витрины статей — витрина
+       тренажёров из кода (WikiTrainerShelf), и сервер эту дверь ему не
+       открывает. Признак — по профилю (traineeUser), а не trainersOnly: тот
+       дополняется ответом /ping, и смена зависимости перезапустила бы эффект
+       ниже вместе со вторым /ping. */
     const loadStructure = useCallback(() => {
+        if (traineeUser) return Promise.resolve();
         setStructureLoading(true);
         return axios.get(`${base}/structure`, { headers })
             .then((r) => setStructure(r.data))
             .catch(() => setStructure(null))
             .finally(() => setStructureLoading(false));
-    }, [base, headers]);
+    }, [base, headers, traineeUser]);
 
     /* Каталог грузим только редактору: и вкладка, и счётчики на главной
        принадлежат ему одному, а сервер читателю всё равно ответит 403. */
@@ -1010,6 +1018,15 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
         if (initialArticleSlug) setTab('library');
     }, [initialArticleSlug]);
 
+    /* Стажёру статей не открываем: ссылка на статью (колокол, переход из
+       «Тренажёра», адрес) приводит на витрину тренажёров, а просьба гасится —
+       иначе она висела бы до выхода из раздела. */
+    useEffect(() => {
+        if (!trainersOnly) return;
+        if (initialArticleSlug) onInitialArticleConsumed?.();
+        setSearchTarget((prev) => (prev ? null : prev));
+    }, [trainersOnly, initialArticleSlug, searchTarget, onInitialArticleConsumed]);
+
     const refresh = () => {
         setRefreshing(true);
         Promise.all([loadPing(), loadStructure(), loadCatalog()])
@@ -1113,14 +1130,18 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                             <h1 className="text-[22px] font-semibold leading-tight tracking-[-0.01em] text-slate-900">
                                 Вики
                             </h1>
-                            <p className="text-[13px] text-slate-500">База знаний компании</p>
+                            <p className="text-[13px] text-slate-500">
+                                {trainersOnly ? 'Тренажёры для обучения' : 'База знаний компании'}
+                            </p>
                         </div>
                     </div>
 
                     {/* Переключатель пространств — сразу за названием раздела:
                         он отвечает на вопрос «чья это вика», и ответ обязан
                         стоять рядом с самим заголовком, а не в настройках. */}
-                    {spaces.length > 0 && (
+                    {/* Стажёру — ни пространств, ни поиска, ни «Обновить»: у него
+                        одна витрина тренажёров, и она от сервера не зависит. */}
+                    {spaces.length > 0 && !trainersOnly && (
                         <WikiSpaceSwitch
                             spaces={spaces}
                             value={activeSpace?.id}
@@ -1147,106 +1168,108 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                         пространства — по всем сразу. Только до ПЕРВОГО
                         ответа: при отказе группа видна («Обновить» там —
                         способ выбраться) и на повторный запрос уже не гаснет. */}
-                    <div className={`flex w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto ${
-                        ready || settled ? '' : 'invisible'}`}
-                    >
-                        {/* Поиск живёт прямо в шапке: поле растёт при фокусе, выдача
-                            выпадает под ним. Так он доступен с любой вкладки раздела. */}
-                        <WikiSearch
-                            base={base}
-                            headers={headers}
-                            spaceId={activeSpace?.id || null}
-                            /* Пока группа не видна, ⌘K ничего не открывает:
-                               фокус в невидимое поле не встаёт, а поиск
-                               оставался бы «раскрытым» без курсора. */
-                            asleep={!ready && !settled}
-                            /* Поиск открывается с ЛЮБОЙ вкладки, поэтому дверь
-                               возврата — та вкладка, где человек сейчас стоит.
-                               С главной двери нет: возвращаться и так в неё. */
-                            onOpenArticle={(slug, highlight) => {
-                                const from = returnDoor(tab, catalogMode);
-                                setTab('library');
-                                setSearchTarget({ slug, highlight, from });
-                            }}
-                            onOpenClassifier={(prefill) => {
-                                // Классификатор — теперь статья этой же вики,
-                                // поэтому никуда из раздела не уходим.
-                                const from = returnDoor(tab, catalogMode);
-                                setTab('library');
-                                setSearchTarget({ slug: CLASSIFIER_SLUG, prefill, from });
-                            }}
-                            onAskAssistant={canAskAssistant ? askAssistant : null}
-                            onOpenOffice={canOpenOffices ? openDirectory : null}
-                            onOpenCity={canOpenCities ? openDirectory : null}
-                        />
-
-                        <button
-                            type="button"
-                            onClick={refresh}
-                            disabled={refreshing}
-                            aria-busy={refreshing}
-                            className={iosBtnSecondary}
+                    {!trainersOnly && (
+                        <div className={`flex w-full flex-wrap items-center gap-2 sm:ml-auto sm:w-auto ${
+                            ready || settled ? '' : 'invisible'}`}
                         >
-                            {/* Значок крутится, пока идёт обновление: раньше на
-                                это время над вкладкой вставала заглушка и
-                                сдвигала всё содержимое вниз и обратно. У кого
-                                движение в системе уменьшено, знак работы —
-                                приглушённая кнопка: она же не даёт нажать
-                                второй раз, пока идёт первый. */}
-                            <RefreshCw
-                                size={15}
-                                className={refreshing ? 'animate-spin motion-reduce:animate-none' : ''}
-                            /> Обновить
-                        </button>
+                            {/* Поиск живёт прямо в шапке: поле растёт при фокусе, выдача
+                                выпадает под ним. Так он доступен с любой вкладки раздела. */}
+                            <WikiSearch
+                                base={base}
+                                headers={headers}
+                                spaceId={activeSpace?.id || null}
+                                /* Пока группа не видна, ⌘K ничего не открывает:
+                                   фокус в невидимое поле не встаёт, а поиск
+                                   оставался бы «раскрытым» без курсора. */
+                                asleep={!ready && !settled}
+                                /* Поиск открывается с ЛЮБОЙ вкладки, поэтому дверь
+                                   возврата — та вкладка, где человек сейчас стоит.
+                                   С главной двери нет: возвращаться и так в неё. */
+                                onOpenArticle={(slug, highlight) => {
+                                    const from = returnDoor(tab, catalogMode);
+                                    setTab('library');
+                                    setSearchTarget({ slug, highlight, from });
+                                }}
+                                onOpenClassifier={(prefill) => {
+                                    // Классификатор — теперь статья этой же вики,
+                                    // поэтому никуда из раздела не уходим.
+                                    const from = returnDoor(tab, catalogMode);
+                                    setTab('library');
+                                    setSearchTarget({ slug: CLASSIFIER_SLUG, prefill, from });
+                                }}
+                                onAskAssistant={canAskAssistant ? askAssistant : null}
+                                onOpenOffice={canOpenOffices ? openDirectory : null}
+                                onOpenCity={canOpenCities ? openDirectory : null}
+                            />
 
-                        {/* Действие вкладки со статьями — в шапке рядом с «Обновить»,
-                            как в макете.
-                            Показываем на ДВУХ вкладках: на главной и в каталоге.
-                            Каталог — рабочее место того, кто ведёт базу знаний:
-                            он разбирает там разделы и черновики, и «создать
-                            статью» ему нужно ровно оттуда, а не после
-                            возвращения на главную. Место у кнопки при этом одно
-                            и то же — на другие вкладки она не выходит, потому
-                            что редактор принадлежит витрине статей. */}
-                        {/* В ГОСТЕВОМ пространстве кнопки нет. Способность
-                            can_create приходит от должности (тренер, СВ и выше)
-                            и отдела не знает, а гостя позвали ПРОЧИТАТЬ один
-                            раздел: правил на запись у него там нет, и сервер
-                            ответит «нет права создавать статьи в …». Кнопка,
-                            которая всегда отказывает, — это и есть мёртвая
-                            кнопка. */}
-                        {capabilities.can_create && !activeSpace?.guest_only
-                            && (tab === 'library'
-                                || (tab === 'catalog' && catalogMode === 'catalog')) && (
                             <button
                                 type="button"
-                                onClick={() => { setTab('library'); setCreateRequest({}); }}
-                                className={iosBtnPrimary}
-                            >
-                                <Plus size={15} /> Новая статья
-                            </button>
-                        )}
-
-                        {/* Импорт из базы знаний Яндекс Про — вторичной кнопкой
-                            рядом: главное действие шапки одно, и это «Новая
-                            статья». Гейт тот же, что у неё: импорт создаёт
-                            статьи, и в гостевом пространстве отказал бы сервер.
-                            Показываем и в половине «Перенос»: приехавшее оттуда
-                            живёт в её очереди, и следующую страницу человек
-                            переносит с того же экрана. */}
-                        {capabilities.can_create && !activeSpace?.guest_only
-                            && (tab === 'library'
-                                || (tab === 'catalog'
-                                    && (catalogMode === 'catalog' || catalogMode === 'migration'))) && (
-                            <button
-                                type="button"
-                                onClick={() => setYandexImport({})}
+                                onClick={refresh}
+                                disabled={refreshing}
+                                aria-busy={refreshing}
                                 className={iosBtnSecondary}
                             >
-                                <ArrowDownToLine size={15} /> Из Яндекс Про
+                                {/* Значок крутится, пока идёт обновление: раньше на
+                                    это время над вкладкой вставала заглушка и
+                                    сдвигала всё содержимое вниз и обратно. У кого
+                                    движение в системе уменьшено, знак работы —
+                                    приглушённая кнопка: она же не даёт нажать
+                                    второй раз, пока идёт первый. */}
+                                <RefreshCw
+                                    size={15}
+                                    className={refreshing ? 'animate-spin motion-reduce:animate-none' : ''}
+                                /> Обновить
                             </button>
-                        )}
-                    </div>
+
+                            {/* Действие вкладки со статьями — в шапке рядом с «Обновить»,
+                                как в макете.
+                                Показываем на ДВУХ вкладках: на главной и в каталоге.
+                                Каталог — рабочее место того, кто ведёт базу знаний:
+                                он разбирает там разделы и черновики, и «создать
+                                статью» ему нужно ровно оттуда, а не после
+                                возвращения на главную. Место у кнопки при этом одно
+                                и то же — на другие вкладки она не выходит, потому
+                                что редактор принадлежит витрине статей. */}
+                            {/* В ГОСТЕВОМ пространстве кнопки нет. Способность
+                                can_create приходит от должности (тренер, СВ и выше)
+                                и отдела не знает, а гостя позвали ПРОЧИТАТЬ один
+                                раздел: правил на запись у него там нет, и сервер
+                                ответит «нет права создавать статьи в …». Кнопка,
+                                которая всегда отказывает, — это и есть мёртвая
+                                кнопка. */}
+                            {capabilities.can_create && !activeSpace?.guest_only
+                                && (tab === 'library'
+                                    || (tab === 'catalog' && catalogMode === 'catalog')) && (
+                                <button
+                                    type="button"
+                                    onClick={() => { setTab('library'); setCreateRequest({}); }}
+                                    className={iosBtnPrimary}
+                                >
+                                    <Plus size={15} /> Новая статья
+                                </button>
+                            )}
+
+                            {/* Импорт из базы знаний Яндекс Про — вторичной кнопкой
+                                рядом: главное действие шапки одно, и это «Новая
+                                статья». Гейт тот же, что у неё: импорт создаёт
+                                статьи, и в гостевом пространстве отказал бы сервер.
+                                Показываем и в половине «Перенос»: приехавшее оттуда
+                                живёт в её очереди, и следующую страницу человек
+                                переносит с того же экрана. */}
+                            {capabilities.can_create && !activeSpace?.guest_only
+                                && (tab === 'library'
+                                    || (tab === 'catalog'
+                                        && (catalogMode === 'catalog' || catalogMode === 'migration'))) && (
+                                <button
+                                    type="button"
+                                    onClick={() => setYandexImport({})}
+                                    className={iosBtnSecondary}
+                                >
+                                    <ArrowDownToLine size={15} /> Из Яндекс Про
+                                </button>
+                            )}
+                        </div>
+                    )}
                 </header>
 
                 {/* Свой срок человек видит РАНЬШЕ вкладок и независимо от них:
@@ -1255,7 +1278,7 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                     той вкладке, куда он, может быть, и не зайдёт. */}
                 <WikiGuestBanner grants={guestGrants} />
 
-                {!ready && loading && <TabsSkeleton />}
+                {!ready && loading && !trainersOnly && <TabsSkeleton />}
 
                 {tabs.length > 1 && (
                     <div className="flex gap-1 overflow-x-auto rounded-2xl bg-slate-100 p-1">
@@ -1416,12 +1439,18 @@ export default function WikiView({ apiBaseUrl, withAccessTokenHeader, showToast,
                     </>
                 )}
 
-                {tab === 'library' && (
+                {/* Стажёр — витрина тренажёров вместо статей: описание и запуск.
+                    Рисуется сразу, не дожидаясь /ping, — тренажёры в коде, а
+                    отказ /ping покажет карточка «Раздел недоступен» выше. */}
+                {tab === 'library' && trainersOnly && !error && (
+                    <WikiTrainerShelf base={base} headers={headers} />
+                )}
+
+                {tab === 'library' && !trainersOnly && (
                     <WikiLibrary
                         base={base}
                         headers={headers}
                         showToast={showToast}
-                        trainersOnly={trainersOnly}
                         structure={scopedStructure}
                         catalog={catalog}
                         features={features}

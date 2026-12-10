@@ -95,36 +95,25 @@ WIKI_QR_FREE_DEPARTMENT_CODES = frozenset({'development'})
 # мешает: тренажёр вне периметра стажёра так и останется ему закрытым.
 # Главу отдела не касается — как и замок QR ниже. Зеркало во фронте —
 # isRestrictedTrainee (src/utils/departmentViews.js); тест сверяет оба места.
+# С 10.12.2026 статей стажёр в вики не открывает вовсе (двери ниже), периметр
+# остался для наставника «Тренажёра» — тот читает статьи-тренажёры сам.
 TRAINERS_ONLY_ROLES = frozenset({'trainee'})
 TRAINER_ARTICLE_TYPES = ('trainer',)
 
-# Двери вики, открытые стажёру: чтение витрины и статьи, поиск по ним, файлы и
-# ролики внутри статей, прохождение тренажёра (его учёт), ознакомление и
-# избранное. Остальное — помощник, справочники, новости, вопросы, правка,
-# выгрузки — отвечает WIKI_TRAINERS_ONLY: перечень, а не исключения, чтобы новая
-# дверь вики не открылась стажёру молча. Пара — шаблон пути, как он объявлен в
+# Двери вики, открытые стажёру: вход в раздел (/ping, /me) и учёт прохождения
+# тренажёра. Больше ему не нужно ничего: в вики у него одна витрина тренажёров
+# с описанием и запуском (владелец 10.12.2026: «в вики заходят, а там только
+# тренажёры, описание и запуск»), а сами тренажёры живут в коде портала
+# (src/components/wiki/trainers/registry.js), не в статьях. Статьи, поиск,
+# файлы, ознакомление, избранное, помощник, справочники, новости, правка —
+# отвечают WIKI_TRAINERS_ONLY: перечень, а не исключения, чтобы новая дверь
+# вики не открылась стажёру молча. Пара — шаблон пути, как он объявлен в
 # wiki_route, и метод.
 TRAINERS_ONLY_ROUTES = frozenset({
     ('/ping', 'GET'),
     ('/me', 'GET'),
-    ('/structure', 'GET'),
-    ('/home', 'GET'),
-    ('/articles', 'GET'),
-    ('/articles/<slug>', 'GET'),
-    ('/search', 'GET'),
-    ('/search/authors', 'GET'),
-    ('/suggest', 'GET'),
-    ('/file/<file_id>', 'GET'),
-    ('/file/<file_id>/url', 'GET'),
-    ('/videos/<file_id>', 'GET'),
     ('/trainers/runs', 'POST'),
     ('/trainers/runs/<int:run_id>', 'POST'),
-    ('/ack/my', 'GET'),
-    ('/articles/<int:article_id>/ack', 'GET'),
-    ('/articles/<int:article_id>/ack/read', 'POST'),
-    ('/articles/<int:article_id>/ack/confirm', 'POST'),
-    ('/articles/<int:article_id>/favorite', 'POST'),
-    ('/articles/<int:article_id>/favorite', 'DELETE'),
 })
 
 

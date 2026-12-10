@@ -175,9 +175,9 @@ def build_wiki_blueprint(*, db, require_api_key, build_cors_preflight_response,
                             }), 403
 
                         # Стажёру — только тренажёры (решение владельца
-                        # 08.12.2026): статьи сужает периметр чтения, а двери
-                        # без статей (помощник, справочники, новости, правка)
-                        # закрыты перечнем — wiki/access.py: TRAINERS_ONLY_ROUTES.
+                        # 08.12.2026, витрина без статей — 10.12.2026): открыты
+                        # вход в раздел и учёт прохождения, остальное закрыто
+                        # перечнем — wiki/access.py: TRAINERS_ONLY_ROUTES.
                         if wiki_access.trainers_only(
                                 context['otp_role'],
                                 is_department_head=bool(context['headed_department_ids']),
