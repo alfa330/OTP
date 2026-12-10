@@ -12,7 +12,10 @@ import { sessionGeoSummary } from '../qr/qrGeoGate';
  * точка на карте двигается, вид карты при этом не прыгает.
  */
 
-const GeoZoneMap = lazy(() => import('../qr/GeoZoneMap'));
+const loadMap = () => import('../qr/GeoZoneMap');
+const GeoZoneMap = lazy(loadMap);
+// Карта — отдельный кусок сборки: тянем его вместе с окном карточки, а не когда до карты дошла очередь.
+loadMap().catch(() => {});
 
 const TONE = {
     green: 'text-emerald-700',

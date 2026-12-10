@@ -19,14 +19,35 @@ import {
  * С клавиатуры: стрелки двигают карту, «+» и «−» приближают.
  */
 
+/* ОТКУДА ТАЙЛЫ — СНАЧАЛА 2ГИС НАПРЯМУЮ (владелец 10.12.2026: «нужно ускорить прогрузку самой карты, приходится
+   ждать»). Замер в Chrome: 12 тайлов разом через наш прокси — 1,0–1,3 с (он отдаёт их по очереди из базы), напрямую
+   у 2ГИС — 0,2–0,5 с. Карта здесь одна и тайлов на ней 10–15 — пачку в десятки картинок, которую 2ГИС режет (из-за
+   неё у мини-карт офисов вики первым стоит прокси, wiki/OfficeMap.jsx), она не набирает. Не отдал 2ГИС —
+   наш прокси, за ним второй хост 2ГИС. */
 const tileSources = (base, z, x, y) => [
-    `${base}/map/tile/${z}/${x}/${y}.png`,
     `https://tile${(x + y) % 4}.maps.2gis.com/tiles?x=${x}&y=${y}&z=${z}&v=1`,
+    `${base}/map/tile/${z}/${x}/${y}.png`,
     `https://tile${(x + y + 2) % 4}.maps.2gis.com/tiles?x=${x}&y=${y}&z=${z}&v=1`,
 ];
 
+/* Соединения с четырьмя хостами тайлов открываем заранее, как только модуль карты загружен: первая картинка с
+   каждого хоста не ждёт DNS и TLS. */
+let preconnected = false;
+function preconnectTiles() {
+    if (preconnected || typeof document === 'undefined') return;
+    preconnected = true;
+    for (let i = 0; i < 4; i += 1) {
+        const link = document.createElement('link');
+        link.rel = 'preconnect';
+        link.href = `https://tile${i}.maps.2gis.com`;
+        link.crossOrigin = 'anonymous';
+        document.head.appendChild(link);
+    }
+}
+preconnectTiles();
+
 /* Тайл проявляется, когда загрузился: при смене зума новые картинки не выскакивают по одной. */
-const Tile = memo(({ base, x, y, z, left, top }) => {
+const Tile = memo(({ base, x, y, z, left, top, size = TILE }) => {
     const [attempt, setAttempt] = useState(0);
     const [loaded, setLoaded] = useState(false);
     const sources = tileSources(base, z, x, y);
@@ -37,15 +58,19 @@ const Tile = memo(({ base, x, y, z, left, top }) => {
             alt=""
             aria-hidden="true"
             draggable={false}
-            width={TILE}
-            height={TILE}
+            decoding="async"
+            width={size}
+            height={size}
             onLoad={() => setLoaded(true)}
             onError={() => setAttempt((n) => n + 1)}
-            className="pointer-events-none absolute max-w-none select-none transition-opacity duration-200"
-            style={{ left, top, opacity: loaded ? 1 : 0 }}
+            className="pointer-events-none absolute max-w-none select-none transition-opacity duration-150"
+            style={{ left, top, width: size, height: size, opacity: loaded ? 1 : 0 }}
         />
     );
 });
+
+/* Сколько держать прежний слой под новым после смены зума: новые тайлы 2ГИС приходят за 0,2–0,5 с. */
+const GHOST_MS = 1200;
 
 // Насколько сдвинулся палец, чтобы это было перетаскивание, а не нажатие.
 const TAP_SLOP = 6;
@@ -75,6 +100,10 @@ export default function GeoZoneMap({
     viewRef.current = view;
     const gesture = useRef(null);
     const pointers = useRef(new Map());
+    /* Прежний слой тайлов после смены зума — растянутый или сжатый под новый, пока новый грузится: без него карта
+       на полсекунды становилась серой (так делают «Карты» iPhone). */
+    const [ghost, setGhost] = useState(null);
+    const ghostTimer = useRef(null);
     const wheel = useRef({ acc: 0, at: 0 });
     const [dragging, setDragging] = useState('');
 
@@ -148,6 +177,7 @@ export default function GeoZoneMap({
                     key: `${view.zoom}:${wrapped}:${y}`,
                     x: wrapped,
                     y,
+                    worldX: x,
                     left: Math.round(x * TILE - topLeft.x),
                     top: Math.round(y * TILE - topLeft.y),
                 });
@@ -155,6 +185,24 @@ export default function GeoZoneMap({
         }
         return result;
     }, [topLeft, view, size]);
+    const tilesRef = useRef(tiles);
+    tilesRef.current = tiles;
+
+    /* Призрак — тайлы прежнего зума в координатах нынешнего: сторона 256·2^(Δz), место — от мирового пикселя. */
+    const ghostTiles = useMemo(() => {
+        if (!ghost || !topLeft || ghost.zoom === view.zoom) return [];
+        const scale = 2 ** (view.zoom - ghost.zoom);
+        const side = TILE * scale;
+        return ghost.tiles.map((tile) => ({
+            ...tile,
+            key: `ghost:${tile.key}`,
+            z: ghost.zoom,
+            size: side,
+            left: Math.round(tile.worldX * side - topLeft.x),
+            top: Math.round(tile.y * side - topLeft.y),
+        })).filter((tile) => tile.left < size.w && tile.top < size.h
+            && tile.left + tile.size > 0 && tile.top + tile.size > 0);
+    }, [ghost, topLeft, view, size]);
 
     const toScreen = useCallback((lat, lng) => {
         if (!topLeft) return null;
@@ -172,7 +220,8 @@ export default function GeoZoneMap({
         return { x: event.clientX - rect.left, y: event.clientY - rect.top };
     };
 
-    /* Приблизить на шаг, оставив точку под курсором (или центр) на месте. */
+    /* Приблизить на шаг, оставив точку под курсором (или центр) на месте. Нынешние тайлы остаются призраком под
+       новым зумом, пока новые грузятся. */
     const zoomAround = useCallback((delta, point = null) => {
         const current = viewRef.current;
         if (!current) return;
@@ -182,8 +231,12 @@ export default function GeoZoneMap({
         const geo = toGeo(at.x, at.y, current);
         const p = project(geo.lat, geo.lng, zoom);
         const next = unproject(p.x - at.x + size.w / 2, p.y - at.y + size.h / 2, zoom);
+        setGhost(tilesRef.current.length ? { zoom: current.zoom, tiles: tilesRef.current } : null);
+        if (ghostTimer.current) clearTimeout(ghostTimer.current);
+        ghostTimer.current = setTimeout(() => setGhost(null), GHOST_MS);
         setView({ lat: next.lat, lng: next.lng, zoom });
     }, [size, toGeo]);
+    useEffect(() => () => { if (ghostTimer.current) clearTimeout(ghostTimer.current); }, []);
 
     useEffect(() => {
         const node = boxRef.current;
@@ -312,6 +365,10 @@ export default function GeoZoneMap({
                 dragging ? 'cursor-grabbing' : (editable ? 'cursor-crosshair' : 'cursor-grab')}`}
             style={{ height, touchAction: 'none' }}
         >
+            {ghostTiles.map((tile) => (
+                <Tile key={tile.key} base={base} x={tile.x} y={tile.y} z={tile.z} left={tile.left} top={tile.top}
+                      size={tile.size} />
+            ))}
             {tiles.map((tile) => (
                 <Tile key={tile.key} base={base} x={tile.x} y={tile.y} z={view.zoom} left={tile.left} top={tile.top} />
             ))}
