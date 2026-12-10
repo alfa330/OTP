@@ -162,8 +162,10 @@ def no_pilot(monkeypatch):
     monkeypatch.setattr(access, 'PILOT', False)
 
 
-def test_pilot_opens_requests_only_to_super_and_hr():
-    assert access.PILOT is True
+def test_pilot_opens_requests_only_to_super_and_hr(monkeypatch):
+    # Пилот снят 10.12.2026 (вкладка открыта главам отделов); вернуть его — HR_PROCESS_PILOT=on.
+    assert access.PILOT is False
+    monkeypatch.setattr(access, 'PILOT', True)
     assert access.can_see_requests(SUPER) and access.can_see_requests(HR)
     assert not access.can_see_requests(HEAD) and not access.can_see_requests(REC)
     assert not access.can_see_requests(FIRED_HR)

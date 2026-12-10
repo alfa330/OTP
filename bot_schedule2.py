@@ -56704,12 +56704,16 @@ try:
     )
     # HR-процесс, очередь 1 (ТЗ «HR-процесс в iCore — от найма до увольнения»): вкладка «Заявки» воронки —
     # заявки на найм, согласование, штатные единицы, месячная задача из заявок. Файлы мониторинга ЗП — в тот же
-    # бакет найма. Пилот (только суперадмины и HR) снимает переменная HR_PROCESS_PILOT=off.
+    # бакет найма. Пилот снят 10.12.2026 (владелец: открыть руководителям отделов после выкладки доделок очереди 1);
+    # вернуть его — только суперадмины и HR — переменная HR_PROCESS_PILOT=on.
     _HIRING['hr_service'] = None
     try:
         from hr_process import access as _hr_process_access  # noqa: E402
         from hr_process.service import HrProcessService as _HrProcessService  # noqa: E402
-        if (os.getenv('HR_PROCESS_PILOT') or '').strip().lower() in ('off', '0', 'false', 'no'):
+        _hr_pilot_env = (os.getenv('HR_PROCESS_PILOT') or '').strip().lower()
+        if _hr_pilot_env in ('on', '1', 'true', 'yes'):
+            _hr_process_access.PILOT = True
+        elif _hr_pilot_env in ('off', '0', 'false', 'no'):
             _hr_process_access.PILOT = False
         _HIRING['hr_service'] = _HrProcessService(
             cursor_factory=db._get_cursor,

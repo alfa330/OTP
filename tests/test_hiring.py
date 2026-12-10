@@ -1144,7 +1144,14 @@ class AccessTests(unittest.TestCase):
         # Тренер группы без роли «тренер» — тоже тренер, пока группа действует.
         self.assertTrue(access.is_trainer(ctx(role='operator', trainer_group_ids=[4])))
         self.assertFalse(access.is_trainer(ctx(role='trainee')))
-        self.assertFalse(access.can_open_section(ctx(role='admin', headed_ids=[9], vacancy_department_ids=[3])))
+        # Глава отдела без вакансии в воронке: в пилоте заявок раздел закрыт, после пилота (10.12.2026) открыт ради
+        # вкладки «Заявки» — заявку на рост заводит глава любого отдела.
+        from unittest import mock
+        from hr_process import access as hr_access
+        with mock.patch.object(hr_access, 'PILOT', True):
+            self.assertFalse(access.can_open_section(ctx(role='admin', headed_ids=[9], vacancy_department_ids=[3])))
+        with mock.patch.object(hr_access, 'PILOT', False):
+            self.assertTrue(access.can_open_section(ctx(role='admin', headed_ids=[9], vacancy_department_ids=[3])))
         self.assertTrue(access.can_open_section(ctx(role='admin', headed_ids=[9], vacancy_department_ids=[9, 3])))
         self.assertFalse(access.can_see_pool(ctx(role='trainer', trainer_group_ids=[4])))
         trainer = access.capabilities(ctx(role='trainer'))
