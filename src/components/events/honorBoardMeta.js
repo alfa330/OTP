@@ -32,13 +32,14 @@ export const HONOR_ICONS = [
 /* presets — номинации ТЗ, которыми открывается первая доска направления
    (дальше каждый месяц берёт названия своего прошлого): code — прежний ключ,
    которым хранились доски до 06.11.2026. genitive — для строки «победителей
-   отдела продаж»; серверу не нужен. */
+   отдела активации клиентов»; серверу не нужен. ОАК и СЗоК — бывшие ОП и СЗоВ
+   (владелец 10.12.2026); ключи op и szov прежние. */
 export const HONOR_DEPARTMENTS = [
     {
         key: 'op',
-        label: 'ОП',
-        title: 'Отдел продаж',
-        genitive: 'отдела продаж',
+        label: 'ОАК',
+        title: 'Отдел активации клиентов',
+        genitive: 'отдела активации клиентов',
         presets: [
             { code: 'guru_sales', title: 'Гуру продаж', icon: 'TrendingUp', reason: 'за высокие результаты и профессионализм в продажах' },
             { code: 'master_yr', title: 'Мастер ЯР', icon: 'Car', reason: 'за лучшие показатели в группе Яндекс Регистрации' },
@@ -47,9 +48,9 @@ export const HONOR_DEPARTMENTS = [
     },
     {
         key: 'szov',
-        label: 'СЗоВ',
-        title: 'Служба заботы о водителях',
-        genitive: 'службы заботы о водителях',
+        label: 'СЗоК',
+        title: 'Служба заботы о клиентах',
+        genitive: 'службы заботы о клиентах',
         presets: [
             { code: 'productivity_champion', title: 'Чемпион по продуктивности', icon: 'Zap', reason: 'за высокие результаты и стабильную работу' },
             { code: 'first_class_manager', title: 'Первоклассный менеджер', icon: 'HeartHandshake', reason: 'за качество обслуживания и вовлечённость' },
@@ -135,7 +136,7 @@ export const pickDepartment = (current, boards, wanted = []) => {
     return HONOR_DEPARTMENTS.find((item) => has(item.key))?.key || current;
 };
 
-/* Направление, которое доска открывает первым: своё, если человек из ОП, СЗоВ
+/* Направление, которое доска открывает первым: своё, если человек из ОАК, СЗоК
    или Фронт-офиса, иначе — первое по списку. */
 export const defaultDepartmentKey = (user) => {
     const code = String(user?.department_code ?? user?.departmentCode ?? '').trim().toLowerCase();

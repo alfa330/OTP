@@ -116,6 +116,15 @@ class CatalogMirrorTests(unittest.TestCase):
                 server_department['key'],
             )
 
+    def test_department_names(self):
+        """Владелец 10.12.2026: «переименовать ОП на ОАК, а СЗоВ на СЗоК», полные названия — «Отдел активации
+        клиентов» и «Служба заботы о клиентах». Ключи досок и коды отделов прежние: заполненные доски на месте."""
+        self.assertEqual([(d['key'], d['code'], d['label'], d['title']) for d in catalog.DEPARTMENTS], [
+            ('op', 'op', 'ОАК', 'Отдел активации клиентов'),
+            ('szov', 'szov', 'СЗоК', 'Служба заботы о клиентах'),
+            ('front_office', 'front_office', 'Фронт-офис', 'Фронт-офис'),
+        ])
+
     def test_tz_nominations_are_presets(self):
         # ТЗ: номинации ОП и СЗоВ — заготовка первой доски; у Фронт-офиса их нет.
         self.assertEqual(catalog.DEPARTMENT_KEYS, ('op', 'szov', 'front_office'))
@@ -1123,7 +1132,7 @@ class BellSourceTests(unittest.TestCase):
         call.assert_called_once()
         self.assertEqual(total, 2)
         self.assertEqual([(i['title'], i['body'], i['target'], i['view'], i['id']) for i in items], [
-            ('Доска почёта: итоги октября', 'ОП, СЗоВ', 'honor:2026-10:op,szov', 'events', 202610),
+            ('Доска почёта: итоги октября', 'ОАК, СЗоК', 'honor:2026-10:op,szov', 'events', 202610),
             ('Доска почёта: итоги сентября', 'Фронт-офис', 'honor:2026-09:front_office', 'events', 202609),
         ])
         self.assertEqual(items[0]['at'], '2026-11-05T11:00:00')

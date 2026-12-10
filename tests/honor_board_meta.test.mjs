@@ -3,6 +3,7 @@
 // tests/test_honor_board.py): окно краснеет сразу, не дожидаясь ответа.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import {
     CUSTOM_NOMINATION, HONOR_DEPARTMENTS, HONOR_TONES, MAIN_NOMINATION, MAIN_TONE, MAX_NOMINATIONS, blankEntry,
@@ -318,6 +319,18 @@ test('одна-две свои номинации — одним рядом с �
     const alone = boardLayout(1240, 0, { viewport: 900 });
     assert.equal(alone.inline, false);
     assert.ok(Math.abs(alone.boardWidth - (alone.tileWidth * 3 + 40)) < 0.001);
+});
+
+test('направления ОАК и СЗоК (бывш. ОП и СЗоВ): подпись, полное название, родительный падеж; ключи прежние', () => {
+    // Владелец 10.12.2026: «переименовать ОП на ОАК, а СЗоВ на СЗоК».
+    assert.deepEqual(HONOR_DEPARTMENTS.map(({ key, label, title, genitive }) => [key, label, title, genitive]), [
+        ['op', 'ОАК', 'Отдел активации клиентов', 'отдела активации клиентов'],
+        ['szov', 'СЗоК', 'Служба заботы о клиентах', 'службы заботы о клиентах'],
+        ['front_office', 'Фронт-офис', 'Фронт-офис', 'фронт-офиса'],
+    ]);
+    // Пустая доска перечисляет направления текстом — теми же названиями.
+    const board = readFileSync(new URL('../src/components/events/HonorBoard.jsx', import.meta.url), 'utf8');
+    assert.match(board, /лучшие сотрудники ОАК, СЗоК и Фронт-офиса/);
 });
 
 test('Тез КЦ доску почёта не видит — свой отдел или возглавляемый; тренер и супер-админ видят', () => {
