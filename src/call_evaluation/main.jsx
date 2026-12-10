@@ -10,6 +10,7 @@ import { CALL_KIND_ANY, CALL_KIND_OPTIONS, callKindFlags } from './randomCallKin
 import { criticalDeficiencyPenalty, journalTotalScore } from './journalScore';
 import { aiReevaluationTooltip, journalStatusMeta } from './journalStatus';
 import { aiQaTargetOf, openInAiQa, requestAwaitsAiQaReevaluation } from './aiQaLink';
+import { evaluationPlanFormulaText, evaluationPlanMeta } from './evaluationPlan';
 import { cachedAudioUrl, isLocalAudioUrl, rememberAudioUrl } from './audioLinks';
 import EvaluationAudio from './EvaluationAudio';
 import {
@@ -6529,23 +6530,7 @@ const App = ({ user, initialSelection }) => {
 
     const getAnalyticsExpectedCalls = (week) => week * 5;
 
-    const getAnalyticsEvaluationPlanMeta = (op) => {
-        const target = op?.evaluation_target;
-        if (!target || typeof target !== 'object') return null;
-        const requiredCalls = Number(target?.required_calls);
-        if (!Number.isFinite(requiredCalls) || requiredCalls < 0) return null;
-        const workedHoursUsed = Number(target?.worked_hours_used ?? target?.accounted_hours ?? 0);
-        const normHours = Number(target?.full_rate_norm_hours ?? target?.norm_hours ?? 0);
-        const baseCallTarget = Number(target?.base_call_target ?? 0);
-        const requiredCallsRaw = Number(target?.required_calls_raw ?? requiredCalls);
-        return {
-            requiredCalls,
-            workedHoursUsed: Number.isFinite(workedHoursUsed) ? workedHoursUsed : 0,
-            normHours: Number.isFinite(normHours) ? normHours : 0,
-            baseCallTarget: Number.isFinite(baseCallTarget) ? baseCallTarget : 0,
-            requiredCallsRaw: Number.isFinite(requiredCallsRaw) ? requiredCallsRaw : requiredCalls,
-        };
-    };
+    const getAnalyticsEvaluationPlanMeta = (op) => evaluationPlanMeta(op?.evaluation_target);
 
     const getAnalyticsNormTone = (pct) => {
         const value = Number(pct);
@@ -6582,7 +6567,7 @@ const App = ({ user, initialSelection }) => {
         if (!meta) return <span className="analytics-plan-chip">{callCount}</span>;
         const pct = meta.requiredCalls > 0 ? (Number(callCount || 0) / meta.requiredCalls) * 100 : 100;
         const tone = getAnalyticsNormTone(pct);
-        const formula = `Расчет: (${meta.workedHoursUsed.toFixed(2)} ч / ${meta.normHours.toFixed(2)} ч полной ставки) × ${meta.baseCallTarget} = ${meta.requiredCallsRaw.toFixed(2)}, итог ${meta.requiredCalls}`;
+        const formula = evaluationPlanFormulaText(meta);
         return (
             <div className="analytics-plan">
                 <div className="analytics-plan-chip" style={tone}>{callCount} / {meta.requiredCalls}</div>

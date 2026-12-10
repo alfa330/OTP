@@ -9,6 +9,8 @@ from db.core import (  # noqa: F401
     _normalize_phone,
     _parse_datetime_raw,
     Any,
+    CALL_EVALUATION_MIN_CALLS_BY_DEPARTMENT,
+    CALL_EVALUATION_MIN_CALLS_FROM_MONTH,
     CallEvaluationConflict,
     date,
     datetime,
@@ -1593,11 +1595,13 @@ class CallsMixin:
                       AND COALESCE(ws.shift_type, 'regular') = 'office_practice'
                       AND ws.shift_date >= %s
                       AND ws.shift_date < %s
-                ), 0) AS offline_activity_hours
+                ), 0) AS offline_activity_hours,
+                dep.code AS department_code
             FROM users u
             LEFT JOIN work_hours wh
                 ON wh.operator_id = u.id
                AND wh.month = %s
+            LEFT JOIN departments dep ON dep.id = u.department_id
             WHERE u.id = %s
             LIMIT 1
         """, (
@@ -1621,6 +1625,7 @@ class CallsMixin:
                 'training_hours': 0.0,
                 'technical_issue_hours': 0.0,
                 'offline_activity_hours': 0.0,
+                'department_code': None,
             }
 
         manual_phone_training_map, _manual_phone_training_totals = self._load_phone_shift_manual_training_offline_intervals_by_operator_day_tx(
@@ -1664,7 +1669,39 @@ class CallsMixin:
             ),
             'technical_issue_hours': float(row[4] or 0.0),
             'offline_activity_hours': float(row[5] or 0.0) + float(phone_training_totals.get(int(operator_id), 0.0) or 0.0),
+            # Отдел — для нижней границы плана (IC-363); сегодняшний: истории отделов нет.
+            'department_code': row[6],
         }
+
+    @staticmethod
+    def _call_evaluation_min_calls(department_code, month_end_date, accounted_hours) -> int:
+        """Нижняя граница плана прослушки за месяц (IC-363) — 0, если её нет.
+
+        Есть только у отдела из CALL_EVALUATION_MIN_CALLS_BY_DEPARTMENT, с месяца
+        CALL_EVALUATION_MIN_CALLS_FROM_MONTH и у того, кто в месяце работал: «выходил
+        на смены, часы считались» — засчитанные часы формулы больше нуля. Не работал
+        весь месяц — плана нет, как и раньше: прослушивать нечего."""
+        if float(accounted_hours or 0.0) <= 0:
+            return 0
+        if month_end_date.strftime('%Y-%m') < CALL_EVALUATION_MIN_CALLS_FROM_MONTH:
+            return 0
+        code = str(department_code or '').strip().lower()
+        return int(CALL_EVALUATION_MIN_CALLS_BY_DEPARTMENT.get(code) or 0)
+
+    def _operator_call_evaluation_target_tx(self, cursor, operator_id: int, target_month: str):
+        """План прослушки сотрудника за месяц: источник из базы → расчёт."""
+        source = self._fetch_operator_call_evaluation_target_source(cursor, operator_id, target_month)
+        return self._build_operator_call_evaluation_target(
+            operator_id=operator_id,
+            target_month=target_month,
+            hire_date_value=source.get('hire_date_value'),
+            regular_hours=source.get('regular_hours'),
+            training_hours=source.get('training_hours'),
+            technical_issue_hours=source.get('technical_issue_hours'),
+            offline_activity_hours=source.get('offline_activity_hours'),
+            operator_norm_hours=source.get('operator_norm_hours'),
+            department_code=source.get('department_code'),
+        )
 
     def _build_operator_call_evaluation_target(
         self,
@@ -1675,7 +1712,8 @@ class CallsMixin:
         training_hours: float = 0.0,
         technical_issue_hours: float = 0.0,
         offline_activity_hours: float = 0.0,
-        operator_norm_hours: float = 0.0
+        operator_norm_hours: float = 0.0,
+        department_code=None
     ):
         month_end_date = self._get_month_end_date(target_month)
         regular_hours_value = float(regular_hours or 0.0)
@@ -1698,7 +1736,11 @@ class CallsMixin:
             accounted_hours_value / full_rate_norm_hours_value
         ) if full_rate_norm_hours_value > 0 else 0.0
         required_calls_raw = float(worked_hours_ratio) * float(base_call_target)
-        required_calls = int(math.ceil(required_calls_raw - 1e-9)) if required_calls_raw > 0 else 0
+        formula_required_calls = int(math.ceil(required_calls_raw - 1e-9)) if required_calls_raw > 0 else 0
+        # IC-363: у отдела продаж не меньше 10, если человек в месяце работал.
+        min_required_calls = self._call_evaluation_min_calls(
+            department_code, month_end_date, accounted_hours_value)
+        required_calls = max(formula_required_calls, min_required_calls)
 
         if tenure_months is None:
             tenure_bucket = 'unknown'
@@ -1728,6 +1770,10 @@ class CallsMixin:
             'norm_hours': round(float(full_rate_norm_hours_value), 2),
             'worked_hours_ratio': round(float(worked_hours_ratio), 4),
             'required_calls_raw': round(float(required_calls_raw), 2),
+            # По формуле (вверх до целого) и нижняя граница отдела (0 — её нет):
+            # итог required_calls — большее из двух, экран подписывает, откуда он.
+            'formula_required_calls': int(formula_required_calls),
+            'min_required_calls': int(min_required_calls),
             'required_calls': int(required_calls),
         }
 
@@ -1735,18 +1781,7 @@ class CallsMixin:
         target_month = str(month or datetime.now().strftime('%Y-%m'))
 
         with self._get_cursor() as cursor:
-            source = self._fetch_operator_call_evaluation_target_source(cursor, operator_id, target_month)
-
-        return self._build_operator_call_evaluation_target(
-            operator_id=operator_id,
-            target_month=target_month,
-            hire_date_value=source.get('hire_date_value'),
-            regular_hours=source.get('regular_hours'),
-            training_hours=source.get('training_hours'),
-            technical_issue_hours=source.get('technical_issue_hours'),
-            offline_activity_hours=source.get('offline_activity_hours'),
-            operator_norm_hours=source.get('operator_norm_hours')
-        )
+            return self._operator_call_evaluation_target_tx(cursor, operator_id, target_month)
 
     def get_operator_call_evaluation_targets_for_month(self, operator_ids, month: Optional[str] = None):
         target_month = str(month or datetime.now().strftime('%Y-%m'))
@@ -1769,17 +1804,7 @@ class CallsMixin:
         result = {}
         with self._get_cursor() as cursor:
             for op_id in normalized_ids:
-                source = self._fetch_operator_call_evaluation_target_source(cursor, op_id, target_month)
-                result[op_id] = self._build_operator_call_evaluation_target(
-                    operator_id=op_id,
-                    target_month=target_month,
-                    hire_date_value=source.get('hire_date_value'),
-                    regular_hours=source.get('regular_hours'),
-                    training_hours=source.get('training_hours'),
-                    technical_issue_hours=source.get('technical_issue_hours'),
-                    offline_activity_hours=source.get('offline_activity_hours'),
-                    operator_norm_hours=source.get('operator_norm_hours')
-                )
+                result[op_id] = self._operator_call_evaluation_target_tx(cursor, op_id, target_month)
 
         return result
 
@@ -2013,17 +2038,7 @@ class CallsMixin:
 
         with self._get_cursor() as cursor:
             if include_target:
-                source = self._fetch_operator_call_evaluation_target_source(cursor, operator_id, target_month)
-                evaluation_target = self._build_operator_call_evaluation_target(
-                    operator_id=operator_id,
-                    target_month=target_month,
-                    hire_date_value=source.get('hire_date_value'),
-                    regular_hours=source.get('regular_hours'),
-                    training_hours=source.get('training_hours'),
-                    technical_issue_hours=source.get('technical_issue_hours'),
-                    offline_activity_hours=source.get('offline_activity_hours'),
-                    operator_norm_hours=source.get('operator_norm_hours')
-                )
+                evaluation_target = self._operator_call_evaluation_target_tx(cursor, operator_id, target_month)
 
             cursor.execute(query, params)
             rows = cursor.fetchall()

@@ -213,6 +213,7 @@ import { stripPaymentsParams } from './components/payments/paymentsLink';
 // И метка открытой оценки «ИИ-оценки» — по той же причине.
 import { stripAiQaParams, writeEvalLink } from './components/call_qa/evalLink';
 import { OPEN_AI_QA_MESSAGE } from './call_evaluation/aiQaLink';
+import { evaluationPlanFormulaText, evaluationPlanMeta } from './call_evaluation/evaluationPlan';
 import { parseUserAgent, addressWord, personWord, plural as pluralRu, sessionWord } from './components/sessions/userAgent';
 import lazyWithRetry from './utils/lazyWithRetry';
 import { AUCTION_DEPARTMENTS, auctionDirectionForDepartment, storeAuctionDirection } from './components/resources/shiftAuctionDirectionMemory';
@@ -47615,31 +47616,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return Number.isFinite(avgScore) && avgScore > 0;
             };
 
+            // Разбор плана и подпись расчёта — общие с «Аналитикой» журнала (evaluationPlan.js).
             const getEvaluationPlanMeta = (operatorRow) => {
-            const target = operatorRow?.evaluation_target;
-            if (!target || typeof target !== 'object') return null;
-
-            const requiredCalls = Number(target?.required_calls);
-            if (!Number.isFinite(requiredCalls) || requiredCalls < 0) return null;
-
-            const workedHoursUsed = Number(target?.worked_hours_used ?? target?.accounted_hours ?? 0);
-            const normHours = Number(target?.full_rate_norm_hours ?? target?.norm_hours ?? 0);
-            const baseCallTarget = Number(target?.base_call_target ?? 0);
-            const requiredCallsRaw = Number(target?.required_calls_raw ?? requiredCalls);
-
-            return {
-                requiredCalls,
-                workedHoursUsed: Number.isFinite(workedHoursUsed) ? workedHoursUsed : 0,
-                normHours: Number.isFinite(normHours) ? normHours : 0,
-                baseCallTarget: Number.isFinite(baseCallTarget) ? baseCallTarget : 0,
-                requiredCallsRaw: Number.isFinite(requiredCallsRaw) ? requiredCallsRaw : requiredCalls,
-            };
+            return evaluationPlanMeta(operatorRow?.evaluation_target);
             };
 
             const formatEvaluationPlanFormula = (operatorRow) => {
-            const planMeta = getEvaluationPlanMeta(operatorRow);
-            if (!planMeta) return '';
-            return `Расчет: (${planMeta.workedHoursUsed.toFixed(2)} ч / ${planMeta.normHours.toFixed(2)} ч полной ставки) x ${planMeta.baseCallTarget} = ${planMeta.requiredCallsRaw.toFixed(2)}, итог ${planMeta.requiredCalls}`;
+            return evaluationPlanFormulaText(getEvaluationPlanMeta(operatorRow));
             };
 
             const renderEvaluationPlanContent = (operatorRow, callCount) => {
