@@ -20,6 +20,8 @@ const ANALYTICS_SECTION = 'syntony_chats';
    Syntony»): список, вкладки, переписка и перевод — наши, ответ — окном Syntony этого чата,
    листом поверх экрана. Пока пилот — только учёткам с флагом syntony_inbox из профиля
    (владелец портала и СВ СЗоВ, с 08.12.2026 — и два чат-менеджера СЗоВ), остальным — прежнее окно.
+   С 10.12.2026 экран выключен у всех — только окно Syntony (App.jsx: SYNTONY_NATIVE_INBOX), а
+   статус чат-менеджера остаётся над ним (canShift).
    «Заявки Syntony» — всегда окно. */
 const NATIVE_SECTION = 'syntony_chats';
 const SyntonyInbox = lazyWithRetry(() => import('./SyntonyInbox.jsx'));
@@ -48,9 +50,10 @@ const ChatCustomizeSheet = lazyWithRetry(loadCustomizeSheet);
  *
  * Над окном — одна тонкая строка: название раздела, «Открыть заново» (ТЗ, задача 5:
  * окно само пишет «Откройте окно заново» через 8 часов и когда связь сняли), «Аналитика»
- * и, у супер-админа, «Доступ». У своего экрана чатов вместо «Открыть заново» — слева статус
- * чат-менеджера (ставится здесь и уходит в Syntony, 08.12.2026), справа «Окно Syntony» и
- * «Кастомизация» (тема и обои окна, как в «Архивных чатах», 07.12.2026).
+ * и, у супер-админа, «Доступ». В «Чатах Syntony» слева, рядом с названием, — статус
+ * чат-менеджера (ставится здесь и уходит в Syntony, 08.12.2026; с 10.12.2026 и над окном).
+ * У своего экрана чатов вместо «Открыть заново» справа «Окно Syntony» и «Кастомизация»
+ * (тема и обои окна, как в «Архивных чатах», 07.12.2026).
  *
  * «АНАЛИТИКА» (IC-3, владелец 02.12.2026: «в разделе чаты синтони, слева от кнопки доступ
  * сделать кнопку аналитика, она будет для ОП… доступы пусть будут как и были с аналитикой в
@@ -120,8 +123,11 @@ const ShiftControl = ({ shift, current, onChoose, onClearError }) => {
    (syntony_inbox/status.py, enabled_for). До ответа сервера её нет — у остальных она не мелькает. */
 const SHIFT_IDLE = Object.freeze({
     loaded: false, enabled: false, statuses: [], start: 'available', offline: 'offline', current: null,
-    receivedAt: 0, pending: false, error: '',
+    receivedAt: 0, pending: false, error: '', syntony: null, syntonyAt: '',
 });
+/* Над окном Syntony статус сверяем раз в 30 секунд: его меняют и в самом окне, а списка чатов,
+   который приносил «я в Syntony» своему экрану, там нет. Тот же шаг, что у отправки статусов. */
+const SHIFT_POLL_MS = 30000;
 
 const inboxFallback = (
     <div className="flex h-full min-h-[240px] items-center justify-center gap-2 text-sm text-slate-500">
@@ -138,8 +144,8 @@ const analyticsFallback = (
 const SyntonySection = ({
     sectionKey, hidden, apiBaseUrl, withAccessTokenHeader, showToast, canManage, canWindow = true,
     analyticsOpen = false, onAnalytics, onAccess, registerReload,
-    userId = null, onOpenWindow, canInbox = false, isAdmin = false, userName = '', inboxDirection = '',
-    analyticsAllowed: analyticsGranted = false,
+    userId = null, onOpenWindow, canInbox = false, canShift = false, isAdmin = false, userName = '',
+    inboxDirection = '', analyticsAllowed: analyticsGranted = false,
 }) => {
     const section = SECTIONS[sectionKey];
     const native = sectionKey === NATIVE_SECTION && canInbox;
@@ -152,11 +158,13 @@ const SyntonySection = ({
     const [meAt, setMeAt] = useState(null);
     const rememberMe = useCallback((value, at) => { setMe(value); setMeAt(at); }, []);
 
-    // Статус чат-менеджера (ShiftControl): с сервера при каждом возвращении в раздел и по выбору.
-    const shiftOn = native && canWindow;
+    /* Статус чат-менеджера (ShiftControl): с сервера при каждом возвращении в раздел и по выбору.
+       Остаётся и над окном Syntony, когда своего экрана нет (владелец 10.12.2026: «пусть статусы у
+       чат менеджеров останется»); нужна ли кнопка учётке, решает сервер (enabled). */
+    const shiftOn = sectionKey === NATIVE_SECTION && canShift && canWindow;
     const [shift, setShift] = useState(SHIFT_IDLE);
     const shiftUrl = `${apiBaseUrl}/api/syntony/inbox/status`;
-    const applyShift = useCallback((data, { error = '' } = {}) => setShift({
+    const applyShift = useCallback((data, { error = '' } = {}) => setShift((value) => ({
         loaded: true,
         // Сервер без этого поля (до 08.12.2026) отдавал кнопку всем учёткам экрана.
         enabled: data?.enabled !== false,
@@ -167,15 +175,34 @@ const SyntonySection = ({
         receivedAt: Date.now(),
         pending: false,
         error: error || data?.problem || '',
-    }), []);
+        // Статус в самой Syntony приносит только GET (сервер с 10.12.2026); ответ на выбор — без него.
+        ...(data && typeof data === 'object' && 'syntony' in data
+            ? { syntony: data.syntony || null, syntonyAt: data.generated_at || '' }
+            : { syntony: value.syntony, syntonyAt: value.syntonyAt }),
+    })), []);
+    // Опрос — только у тех, кому кнопка нужна: остальным сервер уже ответил «не нужна».
+    const shiftEnabled = useRef(false);
+    useEffect(() => { shiftEnabled.current = shift.enabled; }, [shift.enabled]);
+    const shiftPolled = shiftOn && !native;
     useEffect(() => {
         if (!shiftOn || hidden) return undefined;
         let alive = true;
-        axios.get(shiftUrl, { headers: withAccessTokenHeader ? withAccessTokenHeader() : {}, timeout: 20000 })
+        const load = () => axios.get(shiftUrl, { headers: withAccessTokenHeader ? withAccessTokenHeader() : {}, timeout: 20000 })
             .then(({ data }) => { if (alive) applyShift(data, { error: '' }); })
             .catch(() => { if (alive) setShift((value) => ({ ...value, loaded: true })); });
-        return () => { alive = false; };
-    }, [shiftOn, hidden, shiftUrl, withAccessTokenHeader, applyShift]);
+        load();
+        if (!shiftPolled) return () => { alive = false; };
+        const again = () => {
+            if (shiftEnabled.current && document.visibilityState === 'visible') load();
+        };
+        const timer = setInterval(again, SHIFT_POLL_MS);
+        document.addEventListener('visibilitychange', again);
+        return () => {
+            alive = false;
+            clearInterval(timer);
+            document.removeEventListener('visibilitychange', again);
+        };
+    }, [shiftOn, shiftPolled, hidden, shiftUrl, withAccessTokenHeader, applyShift]);
     const chooseShift = useCallback(async (key) => {
         setShift((value) => ({ ...value, pending: true, error: '' }));
         try {
@@ -189,7 +216,9 @@ const SyntonySection = ({
         }
     }, [shiftUrl, withAccessTokenHeader, applyShift]);
     const clearShiftError = useCallback(() => setShift((value) => ({ ...value, error: '' })), []);
-    const shiftCurrent = shiftView({ ours: shift.current, syntony: me?.status, syntonyAt: meAt, statuses: shift.statuses });
+    // Статус в самой Syntony: у своего экрана — из списка чатов (раз в 15 с), над её окном — из опроса выше.
+    const shiftCurrent = shiftView({ ours: shift.current, syntony: native ? me?.status : shift.syntony,
+        syntonyAt: native ? meAt : shift.syntonyAt, statuses: shift.statuses });
     const windowRef = useRef(null);
     useEffect(() => {
         if (!canWindow) return undefined;
@@ -373,7 +402,8 @@ const SyntonySection = ({
 
 const SyntonyView = ({
     active = null, apiBaseUrl, withAccessTokenHeader, showToast, canManage = false, currentUserId = null,
-    canWindow = true, canAnalytics = false, canInbox = false, isAdmin = false, userName = '', inboxDirection = '',
+    canWindow = true, canAnalytics = false, canInbox = false, canShift = false, isAdmin = false, userName = '',
+    inboxDirection = '',
     canLeads = true,
 }) => {
     /* Без окна в разделе только аналитика «Чатов Syntony»: «Заявки» без окна были бы пустыми.
@@ -434,6 +464,7 @@ const SyntonyView = ({
                     userId={currentUserId}
                     onOpenWindow={openWindow}
                     canInbox={canInbox}
+                    canShift={canShift}
                     isAdmin={isAdmin}
                     userName={userName}
                     inboxDirection={inboxDirection}

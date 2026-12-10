@@ -2850,6 +2850,13 @@ const canAccessTwofaSectionForUser = (userLike) => userLike?.twofa_access === tr
 const SYNTONY_VIEWS = Object.freeze(['syntony_chats', 'syntony_leads']);
 const isSyntonyViewName = (viewName) => SYNTONY_VIEWS.includes(viewName);
 const canAccessSyntonyForUser = (userLike) => userLike?.syntony_access === true;
+/* Свой экран «Чатов Syntony» (IC-358) выключен — владелец 10.12.2026: «на данный момент в разделе
+   чаты синтони нужно убрать наше поверхностное окно, чтобы показывался их айфрейм и всё». Раздел у
+   всех — окно Syntony во всю высоту, как у учёток вне пилота; вместе со своим экраном уходят подменю
+   «ОП / СЗоВ» в сайдбаре и «Кастомизация». Статус чат-менеджера остаётся слева в строке раздела,
+   над окном («пусть статусы у чат менеджеров останется») — по флагу пилота syntony_inbox, его сервер
+   шлёт по-прежнему. Вернуть экран — поставить true. */
+const SYNTONY_NATIVE_INBOX = false;
 
 /* «Аренда авто»: ночной отчёт по арендным машинам (#398) — ООЗ, сотрудники и глава отдела;
    наличие авто и направления в офис (#391) — отдел продаж и отдел аренды; плюс супер-админ и
@@ -49277,7 +49284,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                сервер: СЗоВ — отделу СЗоВ, ОП — отделу продаж, оба — супер-админу). При двух выбор —
                подменю пункта сайдбара, как «Аукцион смен → СЗоВ / Тез КЦ», и он помнится в браузере
                (новая вкладка по Ctrl-клику откроется на нём же). */
-            const syntonyInboxDirectionsKey = user?.syntony_inbox === true
+            const syntonyNativeInbox = SYNTONY_NATIVE_INBOX && user?.syntony_inbox === true;
+            const syntonyInboxDirectionsKey = syntonyNativeInbox
                 ? cleanSyntonyDirections(user?.syntony_inbox_directions).join(',') : '';
             const syntonyInboxDirections = useMemo(
                 () => (syntonyInboxDirectionsKey ? syntonyInboxDirectionsKey.split(',') : []),
@@ -60862,7 +60870,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     currentUserId={user?.id}
                                     canWindow={syntonyWindowReady}
                                     canAnalytics={canAccessSyntonyOpAnalytics}
-                                    canInbox={user?.syntony_inbox === true}
+                                    canInbox={syntonyNativeInbox}
+                                    canShift={user?.syntony_inbox === true}
                                     canLeads={canAccessSyntonyLeads}
                                     isAdmin={isAdminLikeRoleFn(user?.role)}
                                     userName={user?.name || ''}

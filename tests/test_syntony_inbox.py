@@ -520,6 +520,9 @@ def test_status_starts_empty_and_is_set_here(app, monkeypatch):
     data = client.get('/api/syntony/inbox/status', headers=DESKTOP).json
     assert data['enabled'] is True
     assert data['current'] is None and data['linked'] is True and data['problem'] == ''
+    # Статус из самой Syntony и момент ответа — кнопка над её окном сверяет с ним свой (10.12.2026).
+    assert data['syntony'] == {'key': 'available', 'label': 'Онлайн', 'since': '2026-12-04T09:00:00'}
+    assert data['generated_at'] == rules.local_iso(NOW)
     assert [item['label'] for item in data['statuses']] == [
         'Активный', 'Закрытие чатов', 'Перерыв', 'Тренинг', 'Тех. причина', 'Офлайн работа']
     assert data['start'] == 'available' and data['offline'] == 'offline'

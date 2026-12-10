@@ -255,6 +255,25 @@ test('статус на кнопке: поставленный в iCORE, а по
     assert.equal(onShift(null), false);
 });
 
+// Владелец 10.12.2026: «убрать наше поверхностное окно, чтобы показывался их айфрейм» и «пусть статусы у
+// чат менеджеров останется».
+test('свой экран выключен: в разделе окно Syntony, кнопка статуса чат-менеджера — над ним', () => {
+    const app = fs.readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+    assert.match(app, /const SYNTONY_NATIVE_INBOX = false;/, 'вернуть свой экран — решение владельца');
+    // Без своего экрана нет и подменю «ОП / СЗоВ»: направления — только у него.
+    assert.match(app, /const syntonyNativeInbox = SYNTONY_NATIVE_INBOX && user\?\.syntony_inbox === true;/);
+    assert.match(app, /const syntonyInboxDirectionsKey = syntonyNativeInbox\n/);
+    assert.match(app, /canInbox=\{syntonyNativeInbox\}/);
+    // Кнопка статуса — по флагу пилота, а не по своему экрану; нужна ли она учётке, решает сервер.
+    assert.match(app, /canShift=\{user\?\.syntony_inbox === true\}/);
+    const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
+    assert.match(view, /const shiftOn = sectionKey === NATIVE_SECTION && canShift && canWindow;/);
+    assert.match(view, /canShift=\{canShift\}/);
+    // Над окном статус Syntony берётся из опроса GET /status (списка чатов там нет).
+    assert.match(view, /syntony: native \? me\?\.status : shift\.syntony/);
+    assert.match(view, /const shiftPolled = shiftOn && !native;/);
+});
+
 test('строка раздела: статус слева рядом с названием, окно Syntony справа без статуса', () => {
     const view = fs.readFileSync(new URL('../src/components/syntony/SyntonyView.jsx', import.meta.url), 'utf8');
     const title = view.indexOf('{section.title}');

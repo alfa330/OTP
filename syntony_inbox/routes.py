@@ -444,9 +444,17 @@ def build_syntony_inbox_blueprint(*, db, require_api_key, build_cors_preflight_r
             logger.info('syntony_inbox: статус %s учётки %s → %s', key, ctx['user_id'],
                         (row or {}).get('result') or 'в очереди')
             return jsonify(_status_payload(ctx, row, outcome)), 200
+        moment = clock()
+        since, _day_start = rules.window_bounds(moment)
         with db._get_cursor() as cursor:
             row = shift.current(cursor, ctx['user_id'])
-        return jsonify(_status_payload(ctx, row, None if not row or row.get('sent_at') else shift.Outcome(retry_after=1))), 200
+            # Статус в самой Syntony. С 10.12.2026 на экране раздела её окно (свой экран выключен), и
+            # статус меняют и там: поменяли позже — кнопка показывает тот (inboxRules.shiftView), как
+            # раньше по «я» из списка чатов.
+            mine = store.my_status(cursor, _me(cursor, ctx, since))
+        payload = _status_payload(ctx, row, None if not row or row.get('sent_at') else shift.Outcome(retry_after=1))
+        payload.update(syntony=mine, generated_at=rules.local_iso(moment))
+        return jsonify(payload), 200
 
     # Перевод и перефраз черновика — те же ручка и проверки, что у «Чатов ОП»: ИИ только правит
     # текст в поле, ничего не отправляет (числа, телефоны и ссылки обязаны остаться как были).
