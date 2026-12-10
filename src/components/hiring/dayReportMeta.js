@@ -3,15 +3,18 @@
  * node --test (tests/hiring_day_report.test.mjs). Цифры считает сервер (hiring/day_report.py), здесь — какой вид
  * отчёта открыть, как подписать длительность, что уходит в запрос и какую цифру можно раскрыть списком.
  */
+import { sourcesViewReady } from './sourcesReportMeta.js';
 
 /* Вид отчёта запоминается у человека: HR открывает «За день» каждый вечер, руководитель — дашборд. */
 export const REPORT_VIEW_KEY = 'hiring.reports.view';
 
 /** Виды вкладки «Отчёты» по правам: отчёт за день — тем, кто работает с откликами (рекрутер, руководитель рекрутинга);
- *  у главы отдела без выдачи рекрутера его нет — там нечего считать. */
-export const reportViews = (caps = {}) => [
+ *  у главы отдела без выдачи рекрутера его нет — там нечего считать. «Источники» (просьба HR 10.12.2026) — когда сервер
+ *  их считает (отметка в мете раздела). */
+export const reportViews = (caps = {}, boot = null) => [
     (caps.recruiter || caps.lead) && { value: 'day', label: 'За день' },
     { value: 'dashboard', label: 'Дашборд' },
+    sourcesViewReady(boot) && { value: 'sources', label: 'Источники' },
     { value: 'motivation', label: 'Мотивация' },
 ].filter(Boolean);
 

@@ -31,6 +31,8 @@ Blueprint собирается фабрикой и получает зависи
     GET    /reports/dashboard[/export]       итоговый дашборд (ТЗ 8.1), выгрузка
     GET    /reports/cards?key=               список карточек за цифрой дашборда
     GET    /reports/cards/export?day=&day_to= все карточки, поступившие за дни, — строкой на карточку (руководитель)
+    GET    /reports/sources[/export|/cards]  по источникам: воронка этапов (взяты в работу → работают сейчас), конверсия,
+                                             отказы и отсев с причинами за дни from–to, отбор sources (HR, 10.12.2026)
     GET    /reports/motivation[/export]      начисления месяца
     GET    /reports/day[/export|/cards]      отчёт за день (HR-3) и за период (day_to): воронка по каналам, по рекрутерам,
                                              эффективность
@@ -86,7 +88,8 @@ from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request
 
-from . import access, day_report, hh, hh_base, nl_routes, notices, queries, raw_export, reports, rules, wa_chat, wa_live
+from . import (access, day_report, hh, hh_base, nl_routes, notices, queries, raw_export, reports, rules, source_report, wa_chat,
+               wa_live)
 from .nonlinear import NlError
 from .service import HiringError
 
@@ -334,6 +337,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     # «Перенести обучение» переводит и в другую группу (владелец 05.12.2026): портал без этой отметки
                     # переносит только дату в прежней группе, как раньше.
                     'reschedule_group': True,
+                    # «Отчёты → Источники» (HR, 10.12.2026): страница без этой отметки вида не рисует.
+                    'reports_sources': True,
                     'no_response_hours': rules.NO_RESPONSE_HOURS,
                 },
                 'integrations': _json(queries.list_integrations(cursor)) if caps['manage'] else [],
@@ -719,6 +724,45 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             ids = reports.card_ids_for(cursor, filters, key)
             total, rows = queries.list_cards(cursor, caps, ctx['user_id'], {'ids': ids or [0]}, limit=500)
         return jsonify({'total': total, 'items': [public_card(card, ctx) for card in rows]})
+
+    # ─── Отчёт по источникам (просьба HR 10.12.2026) ─────────────────────────
+
+    def _sources_scope(ctx):
+        """Дни «с — по» (не дальше сегодня, не длиннее года), отбор источников и чей отчёт: рекрутеру — только его
+        кандидаты, как у дашборда; руководителю — все."""
+        caps = access.capabilities(ctx)
+        day_from, day_to = day_report.parse_period(request.args.get('from'), request.args.get('to'), rules.now_almaty().date())
+        sources = source_report.parse_sources(request.args.get('sources'))
+        return day_from, day_to, sources, (None if caps['reports'] else ctx['user_id'])
+
+    @hiring_route('/reports/sources')
+    def hiring_report_sources(ctx):
+        day_from, day_to, sources, recruiter = _sources_scope(ctx)
+        with db._get_cursor() as cursor:
+            data = source_report.build(cursor, day_from, day_to, sources=sources, recruiter_id=recruiter)
+        return jsonify(_json(source_report.public(data)))
+
+    @hiring_route('/reports/sources/cards')
+    def hiring_report_sources_cards(ctx):
+        caps = access.capabilities(ctx)
+        day_from, day_to, sources, recruiter = _sources_scope(ctx)
+        key = str(request.args.get('key') or '').strip()
+        if not key:
+            return _bad('Не указано, какую цифру раскрыть', 'HIRING_NEED_KEY')
+        with db._get_cursor() as cursor:
+            ids = source_report.card_ids_for(cursor, day_from, day_to, key, sources=sources, recruiter_id=recruiter)
+            total, rows = queries.list_cards(cursor, caps, ctx['user_id'], {'ids': ids or [0]}, limit=500)
+        return jsonify({'total': total, 'items': [public_card(card, ctx) for card in rows]})
+
+    @hiring_route('/reports/sources/export')
+    def hiring_report_sources_export(ctx):
+        day_from, day_to, sources, recruiter = _sources_scope(ctx)
+        with db._get_cursor() as cursor:
+            data = source_report.build(cursor, day_from, day_to, sources=sources, recruiter_id=recruiter)
+            names = {row['id']: row['name'] for row in queries.list_sources(cursor)}
+        picked = [names.get(source, 'Без источника') for source in sources]
+        period = day_from.isoformat() if day_from == day_to else '%s — %s' % (day_from.isoformat(), day_to.isoformat())
+        return _xlsx(source_report.export(data, picked), 'Воронка найма — источники %s.xlsx' % period)
 
     @hiring_route('/reports/motivation')
     def hiring_report_motivation(ctx):

@@ -5,6 +5,7 @@ import IosDatePicker from '../ui/DatePicker';
 import { IosSegmented, iosCard } from '../ui/ios';
 import DayReport from './DayReport';
 import ReportCardsModal from './ReportCardsModal';
+import SourcesReport from './SourcesReport';
 import { REPORT_VIEW_KEY, pickReportView, reportViews } from './dayReportMeta';
 import {
     FUNNEL_LABELS, FUNNEL_STAGES, MOTIVATION_LABELS, MOTIVATION_TONES, currentMonth,
@@ -67,7 +68,7 @@ const FunnelBars = ({ rows, onCell }) => {
 };
 
 const ReportsTab = ({ api, toast, boot, caps, onOpenCard, version }) => {
-    const views = useMemo(() => reportViews(caps), [caps]);
+    const views = useMemo(() => reportViews(caps, boot), [caps, boot]);
     const [storedView, setStoredView] = useState(readStoredView);
     const view = pickReportView(storedView, views);
     const setView = (next) => {
@@ -112,8 +113,8 @@ const ReportsTab = ({ api, toast, boot, caps, onOpenCard, version }) => {
     }), [month, byPeriod, periodFrom, periodTo, recruiters, sources, vacancyId, city, stage, stageFrom, stageTo]);
 
     const load = useCallback(() => {
-        // «За день» загружает себя сам (DayReport) — дашборд и мотивацию тогда не считаем.
-        if (view === 'day') return Promise.resolve();
+        // «За день» и «Источники» загружают себя сами (DayReport, SourcesReport) — дашборд и мотивацию тогда не считаем.
+        if (view === 'day' || view === 'sources') return Promise.resolve();
         setLoading(true);
         const call = view === 'dashboard' ? api.get('/reports/dashboard', filters).then(({ data: payload }) => setData(payload))
             : api.get('/reports/motivation', filters).then(({ data: payload }) => setMotivation(payload));
@@ -158,6 +159,9 @@ const ReportsTab = ({ api, toast, boot, caps, onOpenCard, version }) => {
     const switcher = <IosSegmented value={view} onChange={setView} options={views} ariaLabel="Отчёт" />;
     if (view === 'day') {
         return <DayReport api={api} toast={toast} boot={boot} caps={caps} onOpenCard={onOpenCard} version={version} switcher={switcher} />;
+    }
+    if (view === 'sources') {
+        return <SourcesReport api={api} toast={toast} boot={boot} onOpenCard={onOpenCard} version={version} switcher={switcher} />;
     }
     const activeFilters = [vacancyId, city, recruiters.length, sources.length, stage && (stageFrom || stageTo)].filter(Boolean).length;
     const resetFilters = () => { setVacancyId(''); setCity(''); setRecruiters([]); setSources([]); setStage(''); setStageFrom(''); setStageTo(''); };

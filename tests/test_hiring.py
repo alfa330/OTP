@@ -331,7 +331,7 @@ class StageTests(unittest.TestCase):
         self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
                                     rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT,
                                     rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE, rules.TOUCH_GROUP_MOVED,
-                                    rules.TOUCH_RENAMED})
+                                    rules.TOUCH_RENAMED, rules.TOUCH_ATTESTATION})
 
     def test_channels_are_gone_from_code(self):
         """Понятия «Канал» больше нет (владелец 20.11.2026): ни ручек, ни меток в карточке, ни раздела настроек."""
@@ -532,7 +532,7 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("export { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups };", self.sheet)
         self.assertIn("import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';", journal)
         # Дни до старта, счётчик и «Все были» знают старт группы.
-        for line in ('const counts = journalDayCounts(rows, current, start);', '{cellMarkable(row, current, today, start) ? (',
+        for line in ('const counts = journalDayCounts(rows, current, start);', ') : cellMarkable(row, current, today, start) ? (',
                      "journalDayLine(rows, current, today, start) || 'Отметок пока нет'"):
             self.assertIn(line, journal)
         # После перевода места в карточках групп перечитываются.
@@ -566,6 +566,45 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         # «Перевести сюда» — та же ручка перевода, без to_group_id: в эту группу.
         self.assertIn("api.post(`/groups/${groupId}/transfer`, { card_id: item.card_id })", journal)
         self.assertIn('Показаны первые 20 — уточните запрос', journal)
+
+    def test_attestation_and_account_delete_wiring(self):
+        """Владелец 10.12.2026: «Надо добавить возможность отметить сдал не сдал (с возможностью в дальнейшем поменять), так же
+        у тренера должна быть возможность в любой момент удалить аккаунт стажера деактивировав его (обязательно с подтверждением с
+        ожиданием 5 сек)». Правило строки ленты, проводка страницы к ручкам и отметки сервера, без которых страница нового не
+        рисует."""
+        self.assertEqual(rules.ATTESTATION_STAGES, ('on_training', 'on_line', 'hired', 'dropped'))
+        self.assertEqual(rules.attestation_text(None, 'passed'), 'Аттестация: сдал')
+        self.assertEqual(rules.attestation_text('passed', 'failed'), 'Аттестация: не сдал (было: сдал)')
+        self.assertEqual(rules.attestation_text('failed', None), 'Отметка аттестации снята (было: не сдал)')
+        self.assertEqual(rules.attestation_text(None, None), 'Отметка аттестации снята')
+        journal = (ROOT / 'src' / 'components' / 'hiring' / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        ui = (ROOT / 'src' / 'components' / 'hiring' / 'hiringUi.jsx').read_text(encoding='utf-8')
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        service = (ROOT / 'hiring' / 'service.py').read_text(encoding='utf-8')
+        self.assertIn("@hiring_route('/groups/<int:group_id>/attestation', methods=('PUT',))", routes_text)
+        self.assertIn("api.put(`/groups/${groupId}/attestation`, { card_id: row.card_id, result: value })", journal)
+        self.assertIn("@hiring_route('/cards/<int:card_id>/account/delete', methods=('POST',))", routes_text)
+        self.assertIn("await api.post(`/cards/${row.card_id}/account/delete`);", journal)
+        self.assertIn("await api.post(`/cards/${card.id}/account/delete`);", self.sheet)
+        # Страница рисует новое только по отметкам сервера.
+        self.assertIn("'attestation': True,", service)
+        self.assertIn("'account_delete': True,", service)
+        self.assertIn("'can_delete': state == 'trainee' and self._deletes_account(ctx, card)}", service)
+        self.assertIn('export const journalAttestationReady = (journal) => Boolean(journal?.attestation);', self.meta)
+        self.assertIn("export const canDeleteAccountRow = (row, journal) => Boolean(journal?.account_delete) && row?.account === 'trainee' && !row?.moved_to;",
+                      self.meta)
+        self.assertIn("data.account.can_delete && { key: 'delete', label: 'Удалить учётку', danger: true, onSelect: () => setDeletingAccount(true) },",
+                      self.sheet)
+        self.assertIn("canDeleteAccountRow(row, journal) && { key: 'account', label: 'Удалить учётку', danger: true, onSelect: () => setDeleting(row) },",
+                      journal)
+        # Пять секунд ожидания — и в журнале, и в карточке; кнопка недоступна, пока идёт отсчёт.
+        self.assertIn('export const ACCOUNT_DELETE_HOLD = 5;', self.meta)
+        self.assertIn('holdSeconds={ACCOUNT_DELETE_HOLD} title="Удалить учётку стажёра?"', journal)
+        self.assertIn('holdSeconds={ACCOUNT_DELETE_HOLD}' + chr(10), self.sheet)
+        self.assertIn('onClick={onConfirm} disabled={busy || left > 0}', ui)
+        # Аттестация — у тех, кому её ставит сервер; день снова выбирают — снова «Был / Не был».
+        self.assertIn('row.attestable ? (', journal)
+        self.assertIn('const pickDay = (value) => { setAttesting(false); setDay(value); };', journal)
 
     def test_trainer_rename_wiring(self):
         """Владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера». В журнале — «Изменить ФИО» в меню
@@ -607,7 +646,7 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         # Сервер: телефоны строк журнала — по правилу видимости телефона карточки.
         self.assertIn("if not access.sees_phone(ctx, card):" + chr(10) + "            return {'phone': None, 'whatsapp': None, 'phone_pretty': None}",
                       service)
-        self.assertEqual(service.count('self._journal(cursor, group, now.date(), ctx)'), 6)
+        self.assertEqual(service.count('self._journal(cursor, group, now.date(), ctx)'), 7)
         self.assertNotIn('self._journal(cursor, group, now.date())', service)
         self.assertIn("g.name AS group_name, c.phone, c.whatsapp", queries_text)
 
@@ -640,7 +679,7 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn('onClick={() => onChange(active ? null : option.mark)}', journal)
         self.assertIn("{ mark: true, label: 'Был', icon: Check,", journal)
         self.assertIn("{ mark: false, label: 'Не был', icon: X,", journal)
-        self.assertIn('{cellMarkable(row, current, today, start) ? (', journal)
+        self.assertIn(') : cellMarkable(row, current, today, start) ? (', journal)
         # «Все были» — пока день открыт и в нём есть пустые отметки; во время поиска её нет (07.12.2026).
         self.assertIn('{dayOpen && counts.unmarked > 0 && !searching && (', journal)
         # День с отметками убирают только после подтверждения.

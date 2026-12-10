@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timedelta
 from functools import wraps
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import pytest
 from flask import Flask, jsonify, request
@@ -471,6 +472,43 @@ def test_upload_reports_and_settings(client):
     assert client.post('/api/hiring/integrations/nope/run', headers=lead).status_code == 404
 
 
+def test_sources_report_through_routes(client):
+    """«Отчёты → Источники» (просьба HR 10.12.2026): руководителю — все кандидаты, рекрутеру — только его; цифра
+    раскрывается списком; выгрузка — xlsx с именем периода; страница узнаёт сервер по отметке в мете."""
+    lead, rec = as_user(HR_HEAD), as_user(REC1)
+    boot = client.get('/api/hiring', headers=lead).get_json()
+    assert boot['meta']['reports_sources'] is True
+    hh = next(s for s in boot['dictionaries']['sources'] if s['code'] == 'hh')
+    target = next(s for s in boot['dictionaries']['sources'] if s['code'] == 'target')
+    created = client.post('/api/hiring/cards', json={'phone': '8 705 910 00 01', 'full_name': 'Ким Алина', 'source_id': hh['id']},
+                          headers=rec).get_json()['card']
+    assert client.post('/api/hiring/cards/%s/take' % created['id'], headers=rec).status_code == 200
+    today = rules.now_almaty().date().isoformat()
+    query = {'from': today, 'to': today}
+    data = client.get('/api/hiring/reports/sources', query_string=query, headers=lead).get_json()
+    assert (data['from'], data['to'], 'ids' in data) == (today, today, False)
+    column = next(item for item in data['columns'] if item['source_id'] == hh['id'])
+    assert column['counts']['taken'] == 1 and column['key'] == str(hh['id'])
+    assert [row['code'] for row in data['rows']][:3] == ['taken', 'contact', 'interview']
+    cards = client.get('/api/hiring/reports/sources/cards', query_string=dict(query, key='%s:taken' % hh['id']), headers=lead).get_json()
+    assert [item['id'] for item in cards['items']] == [created['id']]
+    assert client.get('/api/hiring/reports/sources/cards', query_string=query, headers=lead).status_code == 400
+    # Отбор источников: «Таргет» — карточек нет.
+    only = client.get('/api/hiring/reports/sources', query_string=dict(query, sources=str(target['id'])), headers=lead).get_json()
+    assert only['columns'] == [] and only['total']['counts']['taken'] == 0 and only['sources'] == [target['id']]
+    # Рекрутер видит только своих: второй рекрутер — ноль.
+    assert client.get('/api/hiring/reports/sources', query_string=query, headers=rec).get_json()['total']['counts']['taken'] == 1
+    assert client.get('/api/hiring/reports/sources', query_string=query,
+                      headers=as_user(REC2)).get_json()['total']['counts']['taken'] == 0
+    export = client.get('/api/hiring/reports/sources/export', query_string=query, headers=lead)
+    assert export.status_code == 200 and export.data[:2] == b'PK'
+    assert 'filename*=UTF-8' in export.headers['Content-Disposition']
+    assert quote('источники %s.xlsx' % today) in export.headers['Content-Disposition']
+    # Будущее и мусор в датах — сервер сам берёт сегодня.
+    assert client.get('/api/hiring/reports/sources', query_string={'from': '2999-01-01', 'to': 'x'},
+                      headers=lead).get_json()['to'] == today
+
+
 def test_trainer_groups_through_routes(client):
     """Тренер (владелец 18.11.2026): раздел открыт ролью и без группы, группы с вместимостью и вакансией заводит сам,
     чужие не правит; рекрутер выбирает из действующих групп и видит свободные места, предстоящие — выше начавшихся."""
@@ -655,9 +693,12 @@ def test_trainee_account_through_routes(client):
     assert set(issued) == {'login', 'password'} and issued['login'].startswith('trainee_') and len(issued['password']) == 8
     assert 'account_issued' not in moved.get_json()['card']
     # Карточка: учётка — рекрутеру, руководителю и тренеру группы; чужому рекрутеру карточка не видна вовсе.
+    # Удалить учётку (10.12.2026) — тренер группы и руководитель; рекрутер карточки — нет.
     brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True, 'can_operator': False}
-    for who in (rec, lead, trainer):
-        assert client.get(base, headers=who).get_json()['account'] == brief
+    for who, deletes in ((rec, False), (lead, True), (trainer, True)):
+        assert client.get(base, headers=who).get_json()['account'] == dict(brief, can_delete=deletes)
+    forbidden = client.post(base + '/account/delete', headers=rec)
+    assert forbidden.status_code == 403 and forbidden.get_json()['code'] == 'HIRING_FORBIDDEN'
     assert client.get(base, headers=other).status_code == 404
     assert client.post(base + '/account/password', headers=other).status_code == 404
     assert client.post(base + '/account/password', headers=as_user(STRANGER)).status_code in (403, 404)
@@ -673,7 +714,11 @@ def test_trainee_account_through_routes(client):
     on_line = client.post(base + '/move', json={'target': 'on_line', 'line_started_at': '2026-11-10'}, headers=trainer)
     assert on_line.status_code == 200 and on_line.get_json()['account'] is None
     full = client.get(base, headers=rec).get_json()
-    assert full['account'] == {'login': issued['login'], 'state': 'operator', 'can_password': False, 'can_operator': False}
+    assert full['account'] == {'login': issued['login'], 'state': 'operator', 'can_password': False, 'can_operator': False,
+                               'can_delete': False}
+    # Операторскую учётку отсюда не удаляют — её ведут в «Учёте сотрудников».
+    operator = client.post(base + '/account/delete', headers=lead)
+    assert operator.status_code == 409 and operator.get_json()['code'] == 'HIRING_ACCOUNT_NOT_TRAINEE'
     assert [touch['body'] for touch in full['touches'] if touch['result'] == 'account'] == [
         'Создана учётка стажёра: %s' % issued['login'], 'Выдан новый пароль учётки стажёра', 'Учётка переведена в операторскую']
     done = client.post(base + '/account/operator', headers=rec)
