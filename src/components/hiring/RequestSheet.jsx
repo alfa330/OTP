@@ -5,13 +5,13 @@ import useIsMobileShell from '../common/useIsMobileShell';
 import { Loading } from '../hr_office/hrUi';
 import { saveBlob } from '../fixed_assets/fixedAssetsMeta';
 import {
-    ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, Group, GroupRow, GroupTitle, IconCircle, PersonRow, SHEET_BODY, SheetTabs,
-    StatusMark, StatusWord, Stepper,
+    ErrorNote, FIELD, FIELD_INVALID, Field, Footnote, Group, GroupRow, GroupTitle, IconCircle, PersonRow, PersonSelect, SHEET_BODY,
+    SheetTabs, StatusMark, StatusWord, Stepper,
 } from '../fixed_assets/fixedAssetsUi';
 import {
     MONTHLY_STATUS_LABELS, PORTRAIT_FIELDS, REASON_LABELS, SALARY_CHECK, SELECTION_FLAGS, STAFF_TYPE_LABELS, STATUS_TONE,
-    WORK_FORMAT_LABELS, INTERVIEW_STAGES_LABEL, changedFieldsText, dateTimeText, dayText, errorFields, errorText, fteText, money,
-    monthName, rangeText, statusText, trackSteps,
+    WORK_FORMAT_LABELS, INTERVIEW_STAGES_LABEL, changedFieldsText, dateTimeText, dayText, errorFields, errorText, eventNote, fteText,
+    money, monthName, rangeText, statusText, trackSteps,
 } from './requestsMeta';
 
 /*
@@ -27,8 +27,10 @@ const TEXTAREA = `${FIELD} min-h-[88px] resize-y leading-snug`;
 const REASON_LOOK = { growth: [TrendingUp, 'blue'], replacement: [Repeat, 'violet'] };
 const MODE_TITLES = {
     approve: 'Утвердить заявку', return: 'Вернуть на доработку', reject: 'Отклонить заявку', cancel: 'Отменить заявку',
-    monitoring: 'Мониторинг ЗП',
+    monitoring: 'Мониторинг ЗП', assign: 'Ответственный за мониторинг',
 };
+/* Кнопка-ссылка внутри строки группы («Сменить»): не спорит с главной кнопкой окна. */
+const ROW_LINK = 'shrink-0 rounded-lg px-2 py-1 text-[13px] font-semibold text-blue-600 transition hover:bg-blue-50';
 const yes = (value) => (value === true ? 'Да' : value === false ? 'Нет' : '');
 const CONTRACT_SHORT = { of: 'ТД', gph: 'ГПХ', smz: 'СМЗ' };
 
@@ -40,6 +42,7 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const [mode, setMode] = useState(null);
     const [comment, setComment] = useState('');
     const [monitoring, setMonitoring] = useState({ monitoring_min: '', monitoring_max: '', monitoring_comment: '' });
+    const [responsible, setResponsible] = useState(null);
     const [file, setFile] = useState(null);
     const [fields, setFields] = useState({});
     const [busy, setBusy] = useState('');
@@ -87,6 +90,9 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
         if (file) body.append('file', file);
         return api.post(`/requests/${requestId}/monitoring`, body, { headers: { 'Content-Type': 'multipart/form-data' } });
     }).then((data) => { if (data) toast('Мониторинг приложен — заявка ушла согласующему', 'success'); });
+    const startAssign = () => { startMode('assign'); setResponsible(card?.monitoring_hr_id || null); };
+    const assign = () => act('assign', () => api.post(`/requests/${requestId}/monitoring/assign`, { user_id: responsible }))
+        .then((data) => { if (data) toast('Ответственный назначен', 'success'); });
     const download = async (item) => {
         try {
             saveBlob(await api.blob(`/requests/${requestId}/files/${item.id}`), item.file_name);
@@ -115,6 +121,16 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                 <button type="button" className={iosBtnSecondary} onClick={back} disabled={Boolean(busy)}>Назад</button>
                 <button type="button" className={iosBtnPrimary} onClick={attachMonitoring} disabled={Boolean(busy)}>
                     {spinner('monitoring') || <Send size={15} />} Отправить согласующему
+                </button>
+            </div>
+        );
+    } else if (mode === 'assign') {
+        footer = (
+            <div className="flex justify-end gap-2">
+                <button type="button" className={iosBtnSecondary} onClick={back} disabled={Boolean(busy)}>Назад</button>
+                <button type="button" className={iosBtnPrimary} onClick={assign}
+                        disabled={Boolean(busy) || !responsible || Number(responsible) === Number(card.monitoring_hr_id)}>
+                    {spinner('assign')} Назначить
                 </button>
             </div>
         );
@@ -166,6 +182,10 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const plan = card.plan;
     const meId = meta?.me?.id;
     const approverIsMe = Boolean(meId) && Number(card.current_approver_id) === Number(meId);
+    /* У кого заявка сейчас: на мониторинге — у ответственного HR, на согласовании — у согласующего шага. */
+    const onMonitoring = card.status === 'approval' && card.approval_step === 'monitoring';
+    const holderName = onMonitoring ? card.monitoring_hr_name : card.current_approver_name;
+    const holderIsMe = onMonitoring ? Boolean(meId) && Number(card.monitoring_hr_id) === Number(meId) : approverIsMe;
     /* На телефоне у нелинейной заявки семь шагов: подписи не помещаются — подписан только текущий шаг. */
     const steps = trackSteps(card.track || []).map((step) => (narrow && !['current', 'stopped'].includes(step.state)
         ? { ...step, code: `${step.code}-x`, label: '' } : step));
@@ -177,7 +197,19 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
             {mode ? (
                 <div key={mode} className="space-y-3 motion-safe:animate-push-in">
                     <ErrorNote text={error} />
-                    {mode === 'monitoring' ? (
+                    {mode === 'assign' && (
+                        <>
+                            <Field label="Ответственный HR" required error={fields.user_id || ''}>
+                                <PersonSelect people={card.monitoring_people || []} value={responsible} onChange={setResponsible}
+                                              invalid={Boolean(fields.user_id)} ariaLabel="Ответственный HR" />
+                            </Field>
+                            <Footnote>
+                                {card.monitoring_due ? `Срок мониторинга — ${dayText(card.monitoring_due)}, он не меняется. ` : ''}
+                                Новому ответственному придёт уведомление.
+                            </Footnote>
+                        </>
+                    )}
+                    {mode === 'assign' ? null : mode === 'monitoring' ? (
                         <>
                             <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
                                 <Field label="Рекомендовано от, ₸" required error={fields.monitoring_min || ''}>
@@ -222,8 +254,8 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                             </div>
                             <div className="truncate text-[13px] text-slate-500">
                                 {[REASON_LABELS[card.reason], card.fte_count ? `${fteText(card.fte_count)} FTE` : null,
-                                    card.status === 'approval' && card.current_approver_name && !approverIsMe
-                                        ? `у ${card.current_approver_name}` : null].filter(Boolean).join(' · ')}
+                                    card.status === 'approval' && holderName && !holderIsMe
+                                        ? `у ${holderName}` : null].filter(Boolean).join(' · ')}
                             </div>
                         </div>
                     </div>
@@ -317,7 +349,11 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                     <Group>
                                         {card.steps.map((step) => {
                                             const current = card.status === 'approval' && card.approval_step === step.code;
-                                            const stateTone = step.done ? 'green' : current ? 'amber' : 'slate';
+                                            // Шаг согласующего: с какого дня ждёт; срок решения вышел — красным (ТЗ 6).
+                                            const since = current && step.code !== 'monitoring' && card.approval_since;
+                                            const late = since && card.approval_overdue;
+                                            const stateTone = step.done ? 'green' : late ? 'rose' : current ? 'amber' : 'slate';
+                                            const word = step.done ? 'Готово' : since ? `Ждёт с ${dayText(card.approval_since).slice(0, 5)}` : current ? 'Ждёт' : '';
                                             return (
                                                 <div key={step.code} className="flex items-center gap-3 px-4 py-2.5">
                                                     <StatusMark tone={stateTone} />
@@ -325,7 +361,7 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                                         <div className="text-[14px] text-slate-900">{step.label}</div>
                                                         <div className="truncate text-[12.5px] text-slate-500">{step.user_name || 'Не назначен'}</div>
                                                     </div>
-                                                    <StatusWord tone={stateTone}>{step.done ? 'Готово' : current ? 'Ждёт' : ''}</StatusWord>
+                                                    <StatusWord tone={stateTone}>{word}</StatusWord>
                                                 </div>
                                             );
                                         })}
@@ -335,7 +371,15 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                     <div>
                                         <GroupTitle>Мониторинг ЗП</GroupTitle>
                                         <Group>
-                                            <GroupRow label="Ответственный HR">{card.monitoring_hr_name}</GroupRow>
+                                            {actions.includes('assign_monitoring') ? (
+                                                <div className="flex min-h-[44px] items-center justify-between gap-3 px-4 py-2">
+                                                    <span className="shrink-0 text-[14px] text-slate-500">Ответственный HR</span>
+                                                    <span className="flex min-w-0 items-center gap-1">
+                                                        <span className="truncate text-[14px] text-slate-900">{card.monitoring_hr_name || 'Не назначен'}</span>
+                                                        <button type="button" className={ROW_LINK} onClick={startAssign}>Сменить</button>
+                                                    </span>
+                                                </div>
+                                            ) : <GroupRow label="Ответственный HR">{card.monitoring_hr_name}</GroupRow>}
                                             <GroupRow label="Срок">{card.monitoring_done_at ? '' : dayText(card.monitoring_due)}</GroupRow>
                                             <GroupRow label="Рекомендованный диапазон">{rangeText(card.monitoring_min, card.monitoring_max)}</GroupRow>
                                             {card.salary_check && (
@@ -367,6 +411,7 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                             <div className="text-[12.5px] text-slate-500">
                                                 {[dateTimeText(event.created_at), event.actor_name].filter(Boolean).join(' · ')}
                                             </div>
+                                            {eventNote(event) && <div className="mt-0.5 text-[13px] text-slate-700">{eventNote(event)}</div>}
                                             {event.comment && <div className="mt-0.5 whitespace-pre-line text-[13px] text-slate-700">{event.comment}</div>}
                                             {changedFieldsText(event.payload) && (
                                                 <div className="mt-0.5 text-[12.5px] text-slate-500">Изменено: {changedFieldsText(event.payload)}</div>

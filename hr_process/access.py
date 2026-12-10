@@ -165,6 +165,13 @@ def can_attach_monitoring(ctx, request):
             and is_hr(ctx))
 
 
+def can_assign_monitoring(ctx, request):
+    """ТЗ 3.3: «Ответственный HR — назначается при создании подзадачи», заполняет HRD (или система). Сменить его, пока
+    заявка на шаге мониторинга, может HR (роль ТЗ «HRD / HR»)."""
+    return (request.get('status') == rules.R_APPROVAL and request.get('approval_step') == rules.STEP_MONITORING
+            and is_hr(ctx))
+
+
 def can_decide(ctx, request, approver_id):
     """Утвердить / вернуть / отклонить — только согласующий текущего шага (ФТ-3)."""
     if request.get('status') != rules.R_APPROVAL:
@@ -197,6 +204,8 @@ def allowed_actions(ctx, request, approver_id=None):
         actions.append('submit')
     if can_attach_monitoring(ctx, request):
         actions.append('monitoring')
+    if can_assign_monitoring(ctx, request):
+        actions.append('assign_monitoring')
     if can_decide(ctx, request, approver_id):
         actions.extend(['approve', 'return', 'reject'])
     if can_cancel(ctx, request):
@@ -246,6 +255,22 @@ def can_manage_settings(ctx):
     return is_hr(ctx)
 
 
+def can_edit_portrait(ctx, position):
+    """ТЗ 3.1: «Шаблоны портретов кандидата создают и ведут руководители отделов по своим должностям» — глава отдела
+    должности; HR — любой (справочник должностей ведёт он). Общую должность (без отдела) — только HR."""
+    if not position or not can_see_requests(ctx):
+        return False
+    if is_hr(ctx):
+        return True
+    department_id = position.get('department_id')
+    return bool(department_id) and int(department_id) in headed_ids(ctx)
+
+
+def can_edit_portraits(ctx):
+    """Кнопка «Шаблоны портретов» во вкладке: HR и главы отделов."""
+    return can_see_requests(ctx) and (is_hr(ctx) or is_head(ctx))
+
+
 def capabilities(ctx, *, approver=False):
     return {
         'requests': can_see_requests(ctx, approver=approver),
@@ -254,4 +279,5 @@ def capabilities(ctx, *, approver=False):
         'requests_settings': can_manage_settings(ctx),
         'requests_manager': can_change_manager(ctx),
         'requests_hr': is_hr(ctx),
+        'requests_portraits': can_edit_portraits(ctx),
     }

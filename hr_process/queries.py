@@ -149,7 +149,8 @@ def companies(cursor):
 
 # ─── Настройки и маршрут ─────────────────────────────────────────────────────
 
-SETTING_KEYS = ('sla_days', 'monitoring_days', 'default_approver_id', 'individual_approver_id')
+SETTING_KEYS = ('sla_days', 'monitoring_days', 'default_approver_id', 'individual_approver_id', 'approval_days',
+                'monitoring_hr_id')
 
 
 def load_settings(cursor):
@@ -161,6 +162,9 @@ def load_settings(cursor):
         'monitoring_days': _positive(values.get('monitoring_days'), rules.DEFAULT_MONITORING_DAYS),
         'default_approver_id': _positive(values.get('default_approver_id'), None),
         'individual_approver_id': _positive(values.get('individual_approver_id'), None),
+        # Срок решения согласующего (ТЗ 6) и ответственный за мониторинг ЗП по умолчанию (ТЗ 3.3; пусто — HRD).
+        'approval_days': _positive(values.get('approval_days'), rules.DEFAULT_APPROVAL_DAYS),
+        'monitoring_hr_id': _positive(values.get('monitoring_hr_id'), None),
     }
 
 
@@ -245,6 +249,25 @@ def pending_approvals(cursor):
     return _all(cursor)
 
 
+def approval_overdue(cursor, cutoff):
+    """Шаг согласующего начался раньше cutoff (сегодня минус срок решения), а о затянувшемся шаге ещё не сообщали.
+    Начало шага — step_at; у заявок, отправленных до этого столбца, — приложенный мониторинг или отправка."""
+    cursor.execute("""
+        SELECT q.id FROM hrp_requests q
+         WHERE q.status = 'approval' AND q.approval_step IN ('department', 'individual') AND q.step_notified_at IS NULL
+           AND COALESCE(q.step_at, q.monitoring_done_at, q.submitted_at) < %s
+         ORDER BY q.id
+    """, (cutoff,))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
+def hr_people(cursor):
+    """Сотрудники HR с именами — кого можно назначить ответственным за мониторинг ЗП (то же правило, что hr_user_ids)."""
+    ids = hr_user_ids(cursor)
+    names = user_names(cursor, ids)
+    return sorted(({'id': user_id, 'name': names.get(user_id, '')} for user_id in ids), key=lambda row: row['name'])
+
+
 def monitoring_overdue(cursor, today):
     """Мониторинг ЗП, у которого прошёл срок, а HR ещё не напоминали."""
     cursor.execute("""
@@ -292,8 +315,9 @@ def position(cursor, vacancy_id):
     if not vacancy_id:
         return None
     cursor.execute("""
-        SELECT v.id, v.name, v.department_id, v.is_active, """ + ', '.join('v.%s' % c for c in POSITION_COLUMNS) + """
-          FROM hiring_vacancies v WHERE v.id = %s
+        SELECT v.id, v.name, v.department_id, d.name AS department_name, v.is_active,
+               """ + ', '.join('v.%s' % c for c in POSITION_COLUMNS) + """
+          FROM hiring_vacancies v LEFT JOIN departments d ON d.id = v.department_id WHERE v.id = %s
     """, (int(vacancy_id),))
     return _one(cursor)
 
@@ -341,7 +365,7 @@ REQUEST_COLUMNS = (
     'monitoring_file_id', 'monitoring_done_at', 'step_approvers', 'sla_days', 'plan_date', 'plan_month', 'plan_id',
     'updated_at', 'submitted_at', 'approved_at', 'in_work_at', 'closed_at', 'cancelled_at', 'cancelled_by',
     'cancel_reason', 'cancelled_from', 'returned_at', 'returned_by', 'returned_comment', 'participant_ids',
-    'monitoring_notified_at',
+    'monitoring_notified_at', 'step_at', 'step_notified_at',
 )
 _JSON_COLUMNS = ('portrait', 'selection', 'step_approvers')
 

@@ -179,7 +179,7 @@ def test_roles_after_pilot(no_pilot):
     assert access.allowed_actions(HEAD, approval) == []
     assert access.allowed_actions(SUPER, approval, approver_id=1) == ['approve', 'return', 'reject', 'cancel']
     monitoring = dict(approval, approval_step='monitoring')
-    assert access.allowed_actions(HR, monitoring) == ['monitoring', 'cancel']
+    assert access.allowed_actions(HR, monitoring) == ['monitoring', 'assign_monitoring', 'cancel']
     assert not access.can_view(REC, approval) and access.can_view(REC, dict(draft, status='approved'))
     assert access.creatable_department_ids(HEAD, [367, 1933]) == [367]
     assert access.creatable_department_ids(SUPER, [367, 1933]) == [367, 1933]
@@ -190,7 +190,7 @@ def test_monitoring_waits_for_responsible_hr_not_super_admin(no_pilot):
     other_hr = dict(HR, user_id=4)
     assert access.waits_for(HR, monitoring)                       # ответственный HR
     assert not access.waits_for(other_hr, monitoring)             # другой кадровик может, но его не ждут
-    assert access.allowed_actions(other_hr, monitoring) == ['monitoring', 'cancel']
+    assert access.allowed_actions(other_hr, monitoring) == ['monitoring', 'assign_monitoring', 'cancel']
     assert not access.waits_for(SUPER, monitoring)                # суперадмину — не в «Ждут вас»
     assert 'monitoring' in access.allowed_actions(SUPER, monitoring)
     unassigned = dict(monitoring, monitoring_hr_id=None)

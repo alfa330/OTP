@@ -5,8 +5,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, fteText, formFromCard, moneyInput, monthName, money,
-    portraitFields, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems, trackSteps,
+    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, eventNote, filledPortraitCount, fteText, formFromCard, moneyInput,
+    monthName, money, portraitFields, portraitGroups, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems,
+    trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
 import { hiringTabs } from '../src/components/hiring/hiringMeta.js';
 
@@ -103,6 +104,29 @@ test('status, track and formatting', () => {
     assert.equal(monthName('2026-12-01'), 'декабрь 2026');
     assert.equal(dayText('2026-12-17'), '17.12.2026');
     assert.equal(changedFieldsText({ changes: [{ field: 'salary' }, { field: 'portrait' }] }), 'Оклад, Портрет');
+});
+
+test('portrait templates: grouped by department, shared positions last, search by position or department', () => {
+    const items = [
+        { id: 1, name: 'Курьер', department_id: null, portrait: {} },
+        { id: 2, name: 'Оператор', department_id: 5, department_name: 'СЗоВ', portrait: { experience: 'x', special: '  ' } },
+        { id: 3, name: 'Менеджер', department_id: 4, department_name: 'Отдел продаж', portrait: {} },
+    ];
+    assert.deepEqual(portraitGroups(items).map((group) => group.title), ['Отдел продаж', 'СЗоВ', 'Общие должности']);
+    assert.deepEqual(portraitGroups(items, 'сзов').map((group) => group.items.map((item) => item.id)), [[2]]);
+    assert.deepEqual(portraitGroups(items, 'КУРЬ')[0].items.map((item) => item.id), [1]);
+    assert.deepEqual(portraitGroups(items, 'нет такой'), []);
+    // Пробелы — не заполненное поле: «Пустой» в списке, пока портрет не написан.
+    assert.equal(filledPortraitCount(items[1].portrait), 1);
+    assert.equal(filledPortraitCount(null), 0);
+});
+
+test('journal notes: who took over the salary monitoring and since when approval waits', () => {
+    assert.equal(eventNote({ kind: 'monitoring_assigned', payload: { from_name: 'Кадровик К.', to_name: 'Глава К.' } }), 'Кадровик К. → Глава К.');
+    assert.equal(eventNote({ kind: 'monitoring_assigned', payload: { to_name: 'Глава К.' } }), 'Глава К.');
+    assert.equal(eventNote({ kind: 'approval_overdue', payload: { since: '2026-12-01T12:00:00' } }), 'Ждёт решения с 01.12.2026');
+    assert.equal(eventNote({ kind: 'request_saved', payload: { changes: [] } }), '');
+    assert.equal(eventNote(null), '');
 });
 
 test('requests tab sits before the board, and request-only people see just it', () => {

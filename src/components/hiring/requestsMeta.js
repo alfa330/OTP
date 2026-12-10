@@ -95,6 +95,23 @@ export const portraitFields = (staffType) => {
     return PORTRAIT_FIELDS.filter((field) => field.shown.includes(staffType));
 };
 
+/** Сколько полей шаблона портрета заполнено — «Пустой» в списке шаблонов, когда ноль. */
+export const filledPortraitCount = (portrait) => Object.values(portrait || {}).filter((value) => String(value || '').trim()).length;
+
+/** Шаблоны портретов по отделам (общие должности — последней группой); поиск — по должности и отделу. */
+export const portraitGroups = (items = [], search = '') => {
+    const needle = String(search || '').trim().toLowerCase().replace(/ё/g, 'е');
+    const groups = new Map();
+    items.forEach((item) => {
+        const haystack = `${item.name || ''} ${item.department_name || ''}`.toLowerCase().replace(/ё/g, 'е');
+        if (needle && !haystack.includes(needle)) return;
+        const key = item.department_id ? `d${item.department_id}` : 'general';
+        if (!groups.has(key)) groups.set(key, { key, title: item.department_id ? item.department_name || 'Отдел' : 'Общие должности', items: [] });
+        groups.get(key).items.push(item);
+    });
+    return [...groups.values()].sort((a, b) => (a.key === 'general') - (b.key === 'general') || a.title.localeCompare(b.title, 'ru'));
+};
+
 // Процесс отбора: да/нет и что к ним уточнить (условная обязательность ТЗ 3.3).
 export const SELECTION_FLAGS = [
     { key: 'phone_screening', label: 'Телефонный скрининг' },
@@ -256,6 +273,16 @@ export const FIELD_LABELS = {
 export const changedFieldsText = (payload) => {
     const changes = Array.isArray(payload?.changes) ? payload.changes : [];
     return changes.map((change) => FIELD_LABELS[change.field] || change.field).join(', ');
+};
+
+/** Подробность строки журнала одной фразой — для событий, где суть в данных, а не в комментарии. */
+export const eventNote = (event) => {
+    const payload = event?.payload || {};
+    if (event?.kind === 'monitoring_assigned' && payload.to_name) {
+        return payload.from_name ? `${payload.from_name} → ${payload.to_name}` : payload.to_name;
+    }
+    if (event?.kind === 'approval_overdue' && payload.since) return `Ждёт решения с ${dayText(payload.since)}`;
+    return '';
 };
 
 /** Плитки-отборы вкладки: число и отбор сразу. «Ждут вас» — только тем, кого заявки ждут. */

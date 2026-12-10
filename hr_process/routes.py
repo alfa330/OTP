@@ -12,6 +12,7 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     PUT    /requests/<id>                      правка черновика (submit=true — сохранить и отправить)
     POST   /requests/<id>/submit               отправить на согласование
     POST   /requests/<id>/monitoring           мониторинг ЗП: файл + диапазон (multipart: payload, file)
+    POST   /requests/<id>/monitoring/assign    другой ответственный за мониторинг ЗП (HR): {user_id}
     POST   /requests/<id>/decision             решение согласующего: approve / return / reject + comment
     POST   /requests/<id>/cancel               отменить с причиной
     GET    /requests/<id>/files/<file_id>      файл заявки (итоговый файл мониторинга)
@@ -20,6 +21,8 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     GET    /requests/positions                 должности (вакансии воронки) со всеми полями ФТ-2
     POST   /requests/positions                 новая должность
     PUT    /requests/positions/<id>            правка должности
+    GET    /requests/portraits                 шаблоны портретов, которые ведёт человек (HR — все, глава — своих отделов)
+    PUT    /requests/positions/<id>/portrait   шаблон портрета должности (глава отдела должности или HR)
     GET    /plans/<id>/card                    месячная задача: план, структура, факт, заявки, переходы
     POST   /plans/<id>/status                  статус месячной задачи (рекрутер — ход подбора, HR — пауза/отмена)
 """
@@ -136,6 +139,11 @@ def register_routes(route, *, hr_service):
             file_tuple = (upload.filename, upload.read(MAX_UPLOAD_BYTES + 1), upload.mimetype)
         return _ok(hr_service.attach_monitoring(ctx, request_id, data if isinstance(data, dict) else {}, file_tuple))
 
+    @route('/requests/<int:request_id>/monitoring/assign', methods=('POST',))
+    @guarded
+    def hrp_monitoring_assign(request_id, ctx):
+        return _ok(hr_service.assign_monitoring(ctx, request_id, _body().get('user_id')))
+
     @route('/requests/<int:request_id>/decision', methods=('POST',))
     @guarded
     def hrp_decision(request_id, ctx):
@@ -180,6 +188,16 @@ def register_routes(route, *, hr_service):
     @guarded
     def hrp_position_save(vacancy_id, ctx):
         return _ok(hr_service.save_position(ctx, vacancy_id, _body()))
+
+    @route('/requests/portraits')
+    @guarded
+    def hrp_portraits(ctx):
+        return _ok({'items': hr_service.portraits(ctx)})
+
+    @route('/requests/positions/<int:vacancy_id>/portrait', methods=('PUT',))
+    @guarded
+    def hrp_portrait_save(vacancy_id, ctx):
+        return _ok(hr_service.save_portrait(ctx, vacancy_id, _body()))
 
     @route('/plans/<int:plan_id>/card')
     @guarded

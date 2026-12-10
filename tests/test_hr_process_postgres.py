@@ -967,3 +967,111 @@ def test_absorbed_manual_plan_can_drop_its_manual_part(api, db):
     assert below.status_code == 409 and below.get_json()['code'] == 'HRP_PLAN_BELOW_REQUESTS'
     _ok(api.as_(HR_MGR).patch('/plans/%s' % manual_id, {'plan_fte': 2}))
     assert float(db.one("SELECT plan_fte FROM hiring_plans WHERE id = %s", (manual_id,))[0]) == 2
+
+
+# ─── Доделки очереди 1 (10.12.2026) ──────────────────────────────────────────
+
+def test_heads_keep_portrait_templates_of_own_positions(api, db, monkeypatch):
+    linear = _position(api, LINEAR_POSITION)                                       # отдел продаж
+    general = _position(api, dict(LINEAR_POSITION, name='Курьер', department_id=None))
+    _position(api, NONLINEAR_POSITION)                                              # IT, нелинейная
+    # ТЗ 3.1: глава отдела видит и ведёт шаблоны только линейных должностей своего отдела.
+    assert _ok(api.as_(OP_HEAD).get(''))['capabilities']['requests_portraits'] is True
+    assert [item['id'] for item in _ok(api.as_(OP_HEAD).get('/requests/portraits'))['items']] == [linear]
+    template = {'experience': 'Год в продажах', 'stop_factors': 'Грубость с клиентом'}
+    saved = _ok(api.as_(OP_HEAD).put('/requests/positions/%s/portrait' % linear, {'portrait': template}))
+    assert saved['portrait'] == template and saved['department_name'] == 'Отдел продаж'
+    # Условия должности шаблон не трогает: оклад, договор и отбор — за HR.
+    row = db.one("SELECT salary, contract_type, selection FROM hiring_vacancies WHERE id = %s", (linear,))
+    assert float(row[0]) == 300000 and row[1] == 'gph' and row[2]['training_days'] == 3
+    # Чужая и общая должности — не его; рекрутер шаблонов не ведёт.
+    assert api.as_(IT_HEAD).put('/requests/positions/%s/portrait' % linear, {'portrait': {}}).status_code == 403
+    assert api.as_(OP_HEAD).put('/requests/positions/%s/portrait' % general, {'portrait': {}}).status_code == 403
+    assert api.as_(REC).get('/requests/portraits').status_code == 403
+    assert api.as_(REC).put('/requests/positions/%s/portrait' % linear, {'portrait': {}}).status_code == 403
+    # HR ведёт все линейные и общие; нелинейной в списке нет — её портрет пишет руководитель в заявке.
+    assert {item['id'] for item in _ok(api.as_(HR_MGR).get('/requests/portraits'))['items']} == {linear, general}
+    # ФТ-2: новая заявка берёт обновлённый шаблон.
+    assert _linear_request(api, linear)['portrait'] == template
+    # ТЗ 8.2: журнал справочника — кто и что поменял.
+    audit = db.all("SELECT kind, actor_id FROM hrp_audit WHERE entity = 'position' AND entity_id = %s ORDER BY id", (linear,))
+    assert audit[-1] == ('portrait_saved', OP_HEAD)
+    # Пилот: главам отделов шаблоны не открыты, как и сама вкладка.
+    monkeypatch.setattr(access, 'PILOT', True)
+    assert api.as_(OP_HEAD).get('/requests/portraits').status_code == 403
+    assert _ok(api.as_(HR_MGR).get('/requests/portraits'))['items']
+
+
+def test_hr_assigns_the_monitoring_responsible(api, db):
+    # Ответственный по умолчанию — из «Настроек» и только сотрудник HR (ТЗ 3.3); пусто — HRD.
+    assert api.as_(HR_MGR).put('/requests/settings', {'monitoring_hr_id': OP_HEAD}).status_code == 400
+    settings = _ok(api.as_(HR_MGR).put('/requests/settings', {'monitoring_hr_id': HR_MGR}))
+    assert settings['settings']['monitoring_hr_id'] == HR_MGR and settings['monitoring_hr_name'] == 'Кадровик Кадровиков'
+    assert {person['id'] for person in settings['hr_people']} == {HR_HEAD, HR_MGR}
+    position_id = _position(api, NONLINEAR_POSITION)
+    card = _ok(api.as_(IT_HEAD).post('/requests', dict(NONLINEAR_BODY, vacancy_id=position_id)), 201)
+    assert card['approval_step'] == 'monitoring' and card['monitoring_hr_id'] == HR_MGR
+    # Заявитель ответственного не меняет; HR — меняет, и только на сотрудника HR.
+    assert api.as_(IT_HEAD).post('/requests/%s/monitoring/assign' % card['id'], {'user_id': HR_HEAD}).status_code == 409
+    hr_card = _ok(api.as_(HR_MGR).get('/requests/%s' % card['id']))
+    assert 'assign_monitoring' in hr_card['actions']
+    assert {person['id'] for person in hr_card['monitoring_people']} == {HR_HEAD, HR_MGR}
+    assert _ok(api.as_(IT_HEAD).get('/requests/%s' % card['id']))['monitoring_people'] == []
+    assert api.as_(HR_MGR).post('/requests/%s/monitoring/assign' % card['id'], {'user_id': REC}).status_code == 400
+    card = _ok(api.as_(HR_MGR).post('/requests/%s/monitoring/assign' % card['id'], {'user_id': HR_HEAD}))
+    assert card['monitoring_hr_id'] == HR_HEAD and card['monitoring_hr_name'] == 'Глава Кадрова'
+    event = card['events'][-1]
+    assert event['kind'] == 'monitoring_assigned' and event['payload']['to_name'] == 'Глава Кадрова'
+    assert event['payload']['from'] == HR_MGR
+    bell = db.one("SELECT COUNT(*) FROM hiring_notifications WHERE user_id = %s AND kind = 'hrp_monitoring' AND request_id = %s",
+                  (HR_HEAD, card['id']))[0]
+    assert bell == 1
+    # «Ждут вас» — у нового ответственного, у прежнего — нет.
+    assert _ok(api.as_(HR_HEAD).get('/requests', group='waiting'))['counts']['waiting'] == 1
+    assert _ok(api.as_(HR_MGR).get('/requests', group='waiting'))['counts']['waiting'] == 0
+    # Мониторинг приложен — шаг у согласующего, назначать больше некого.
+    card = _ok(api.as_(HR_HEAD).upload('/requests/%s/monitoring' % card['id'],
+                                       {'monitoring_min': 650000, 'monitoring_max': 850000}))
+    assert card['approval_step'] == 'department' and 'assign_monitoring' not in card['actions']
+    assert api.as_(HR_MGR).post('/requests/%s/monitoring/assign' % card['id'], {'user_id': HR_MGR}).status_code == 409
+
+
+def test_slow_approval_is_told_once_per_step(api, db, clock):
+    settings = _ok(api.as_(HR_MGR).put('/requests/settings', {
+        'approval_days': 2, 'routes': [{'department_id': OP, 'approver_id': DEV_DIR}]}))
+    assert settings['settings']['approval_days'] == 2
+    assert api.as_(HR_MGR).put('/requests/settings', {'approval_days': 0}).status_code == 400
+    position_id = _position(api, LINEAR_POSITION)
+    card = _linear_request(api, position_id, individual_conditions=True)
+    card = _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % card['id']))                  # 03.12, 10:00
+    assert card['approval_step'] == 'department' and card['approval_since'] == '2026-12-03'
+    assert card['approval_due'] == '2026-12-05' and card['approval_overdue'] is False
+    # Срок ещё идёт — тишина.
+    clock.moment = datetime(2026, 12, 5, 9, 10)
+    assert api.hr.sla_overdue() == 0
+    # Срок вышел — согласующему и HRD колокол, Telegram — у кого он есть (HRD); второй раз о том же шаге — нет.
+    clock.moment = datetime(2026, 12, 6, 9, 10)
+    assert api.hr.sla_overdue() == 1
+    assert [chat for chat, _text, _markup in api.telegram] == [777002]
+    assert 'Затянулось согласование' in api.telegram[0][1] and 'hr_request=' in api.telegram[0][2]['inline_keyboard'][0][0]['url']
+    bell = sorted(row[0] for row in db.all("SELECT user_id FROM hiring_notifications WHERE kind = 'hrp_approval_overdue'"))
+    assert bell == [HR_HEAD, DEV_DIR]
+    assert api.hr.sla_overdue() == 0
+    card = _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))
+    assert card['approval_overdue'] is True and card['events'][-1]['kind'] == 'approval_overdue'
+    # Следующий шаг — свой отсчёт: директор утвердил 06.12, «Индивидуальные условия» у учредителя до 08.12.
+    card = _ok(api.as_(DEV_DIR).post('/requests/%s/decision' % card['id'], {'decision': 'approve'}))
+    assert card['approval_step'] == 'individual' and card['approval_since'] == '2026-12-06'
+    assert card['approval_overdue'] is False
+    api.telegram.clear()
+    clock.moment = datetime(2026, 12, 9, 9, 10)
+    assert api.hr.sla_overdue() == 2
+    assert sorted(chat for chat, _text, _markup in api.telegram) == [777002, 777214]
+    # Заявка, отправленная до этой доработки (без начала шага), считается от отправки.
+    second = _linear_request(api, position_id)
+    _ok(api.as_(OP_HEAD).post('/requests/%s/submit' % second['id']))                      # 09.12
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE hrp_requests SET step_at = NULL, submitted_at = %s WHERE id = %s",
+                    (datetime(2026, 12, 1, 12, 0), second['id']))
+    api.telegram.clear()
+    assert api.hr.sla_overdue() == 1 and 'ждёт решения с 01.12.2026' in api.telegram[0][1]

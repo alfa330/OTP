@@ -52,9 +52,11 @@ export const ApprovalSection = ({ api, toast }) => {
         setDraft({
             default_approver_id: payload.settings.default_approver_id || null,
             individual_approver_id: payload.settings.individual_approver_id || null,
+            monitoring_hr_id: payload.settings.monitoring_hr_id || null,
             sla_linear: String(payload.settings.sla_days.linear),
             sla_nonlinear: String(payload.settings.sla_days.nonlinear),
             monitoring_days: String(payload.settings.monitoring_days),
+            approval_days: String(payload.settings.approval_days),
             routes: Object.fromEntries(payload.routes.map((row) => [row.department_id, row.approver_id || null])),
         });
     }).catch((requestError) => setError(errorText(requestError, 'Настройки не загрузились'))), [api]);
@@ -68,7 +70,9 @@ export const ApprovalSection = ({ api, toast }) => {
         try {
             await api.put('/requests/settings', {
                 default_approver_id: draft.default_approver_id, individual_approver_id: draft.individual_approver_id,
+                monitoring_hr_id: draft.monitoring_hr_id,
                 sla_days: { linear: draft.sla_linear, nonlinear: draft.sla_nonlinear }, monitoring_days: draft.monitoring_days,
+                approval_days: draft.approval_days,
                 routes: Object.entries(draft.routes).map(([departmentId, approverId]) => ({ department_id: Number(departmentId), approver_id: approverId })),
             });
             toast('Настройки сохранены', 'success');
@@ -96,6 +100,11 @@ export const ApprovalSection = ({ api, toast }) => {
                                           onChange={(value) => setDraft((prev) => ({ ...prev, individual_approver_id: value }))}
                                           placeholder="Тот же, что по умолчанию" />
                         </Field>
+                        <Field label={<HintLabel text="Мониторинг ЗП" hint="Кому система поручает мониторинг зарплат нелинейной заявки. Сменить ответственного у конкретной заявки можно в её карточке. Пусто — HRD." />}>
+                            <PersonSelect people={data.hr_people || []} value={draft.monitoring_hr_id}
+                                          onChange={(value) => setDraft((prev) => ({ ...prev, monitoring_hr_id: value }))}
+                                          placeholder="HRD — глава отдела HR" />
+                        </Field>
                     </div>
                 </Group>
             </div>
@@ -109,6 +118,10 @@ export const ApprovalSection = ({ api, toast }) => {
                                                                     onChange={(event) => setDraft((prev) => ({ ...prev, sla_nonlinear: event.target.value.replace(/[^\d]/g, '') }))} /></Field>
                         <Field label="Мониторинг ЗП, дней"><input className={FIELD} inputMode="numeric" value={draft.monitoring_days}
                                                                   onChange={(event) => setDraft((prev) => ({ ...prev, monitoring_days: event.target.value.replace(/[^\d]/g, '') }))} /></Field>
+                        <Field label={<HintLabel text="Согласование, дней" hint="Сколько дней согласующий решает по заявке. Шаг ждёт дольше — согласующему и HRD приходит напоминание в колокол и Telegram, один раз на шаг." />}>
+                            <input className={FIELD} inputMode="numeric" value={draft.approval_days}
+                                   onChange={(event) => setDraft((prev) => ({ ...prev, approval_days: event.target.value.replace(/[^\d]/g, '') }))} />
+                        </Field>
                     </div>
                 </Group>
             </div>

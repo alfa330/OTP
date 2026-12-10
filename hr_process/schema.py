@@ -182,6 +182,10 @@ _STATEMENTS = [
     "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS participant_ids INTEGER[] NOT NULL DEFAULT '{}'",
     # Срок мониторинга ЗП прошёл — HR сообщили (один раз: ТЗ 6, нарушение срока подзадачи).
     "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS monitoring_notified_at TIMESTAMP",
+    # Когда начался текущий шаг согласования и сообщили ли, что он затянулся (ТЗ 6: нарушение срока согласования —
+    # колокол и Telegram один раз на шаг). Следующий шаг, новый круг и смена согласующего начинают отсчёт заново.
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS step_at TIMESTAMP",
+    "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS step_notified_at TIMESTAMP",
 
     # Журнал справочников (ТЗ 8.2): должности, сроки, согласующие и маршрут — кто, когда, было → стало.
     """

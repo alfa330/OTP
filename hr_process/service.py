@@ -62,7 +62,7 @@ class HrProcessService:
         return '%s/?view=hiring&hr_request=%s' % (self._base_url, int(request_id)) if self._base_url else None
 
     def _telegram(self, chats, html_text, link=None):
-        """Telegram — только нарушения сроков (ТЗ 6): просрочка SLA и мониторинга ЗП. chats — {user_id: chat_id},
+        """Telegram — только нарушения сроков (ТЗ 6): просрочка SLA, мониторинга ЗП, согласования и подзадач. chats — {user_id: chat_id},
         собранные в транзакции; шлётся ПОСЛЕ коммита: сеть не держит соединение с базой и замок строки плана.
         Отправка прода — _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=None): только
         ключами, иначе кнопка уйдёт в parse_mode и Telegram ответит 400. Ошибка отправки процесс не роняет."""
@@ -283,6 +283,14 @@ class HrProcessService:
         for event in events:
             event['label'] = rules.event_label(event['kind'])
         actions = access.allowed_actions(ctx, request, current)
+        # Шаг согласующего: с какого дня ждёт и до какого дня решение в срок (ТЗ 6: просрочка согласования).
+        approval_since = approval_due = None
+        if request['status'] == rules.R_APPROVAL and request.get('approval_step') in (rules.STEP_DEPARTMENT,
+                                                                                     rules.STEP_INDIVIDUAL):
+            started = request.get('step_at') or request.get('monitoring_done_at') or request.get('submitted_at')
+            if isinstance(started, datetime):
+                approval_since = started.date()
+                approval_due = approval_since + timedelta(days=int(settings['approval_days']))
         view = dict(request)
         view.update({
             'actions': actions,
@@ -302,6 +310,11 @@ class HrProcessService:
             'salary_check': rules.salary_vs_range(request),
             'observers': [{'id': user_id, 'name': names.get(int(user_id), '')} for user_id in request.get('observer_ids') or []],
             'problems': rules.submit_problems(request) if request['status'] == rules.R_DRAFT else {},
+            'approval_since': approval_since,
+            'approval_due': approval_due,
+            'approval_overdue': bool(approval_due and approval_due < self._now().date()),
+            # Кого можно назначить ответственным за мониторинг — только тому, кто назначает.
+            'monitoring_people': queries.hr_people(cursor) if 'assign_monitoring' in actions else [],
         })
         return view
 
@@ -423,12 +436,12 @@ class HrProcessService:
         actor_id, actor_name = self._actor(ctx)
         fields = {'status': rules.R_APPROVAL, 'approval_step': first, 'submitted_at': now, 'updated_at': now,
                   'step_approvers': {}, 'staff_type': request.get('staff_type'),
-                  # Новый круг: отметка «Вернули» снята, срок мониторинга — свой.
-                  'returned_at': None, 'returned_by': None, 'returned_comment': None, 'monitoring_notified_at': None}
+                  # Новый круг: отметка «Вернули» снята, срок мониторинга и отсчёт шага — свои.
+                  'returned_at': None, 'returned_by': None, 'returned_comment': None, 'monitoring_notified_at': None,
+                  'step_at': now, 'step_notified_at': None}
         if first == rules.STEP_MONITORING:
-            hrd = queries.hrd_user_id(cursor)
             fields.update({
-                'monitoring_hr_id': request.get('monitoring_hr_id') or hrd,
+                'monitoring_hr_id': self._monitoring_responsible(cursor, request, settings),
                 'monitoring_due': now.date() + timedelta(days=int(settings['monitoring_days'])),
             })
         queries.update_request(cursor, request['id'], fields)
@@ -436,6 +449,17 @@ class HrProcessService:
                           payload={'step': first})
         merged = dict(request, **fields)
         self._notify_step(cursor, merged, approvers, now)
+
+    @staticmethod
+    def _monitoring_responsible(cursor, request, settings):
+        """ТЗ 3.3: «Ответственный HR — назначается при создании подзадачи», заполняет HRD или система. Система берёт
+        прежнего ответственного заявки (новый круг после возврата), иначе ответственного по умолчанию из «Настроек»,
+        иначе HRD — того, кто ещё работает в HR. HR потом может назначить другого (assign_monitoring)."""
+        hr_ids = set(queries.hr_user_ids(cursor))
+        for candidate in (request.get('monitoring_hr_id'), settings.get('monitoring_hr_id'), queries.hrd_user_id(cursor)):
+            if candidate and int(candidate) in hr_ids:
+                return int(candidate)
+        return None
 
     def _notify_step(self, cursor, request, approvers, now):
         """Колокол тому, кого заявка ждёт: согласующему (А-1) или ответственному HR за мониторинг (ФТ-41)."""
@@ -500,7 +524,8 @@ class HrProcessService:
                 fields = dict(monitoring)
                 fields.update({'monitoring_file_id': file_id, 'monitoring_done_at': now, 'approval_step': nxt,
                                'monitoring_hr_id': request.get('monitoring_hr_id') or actor_id, 'updated_at': now,
-                               'participant_ids': _with_participant(request, actor_id)})
+                               'participant_ids': _with_participant(request, actor_id),
+                               'step_at': now, 'step_notified_at': None})
                 if nxt is None:
                     fields['approval_step'] = None
                 queries.update_request(cursor, request_id, fields)
@@ -527,6 +552,35 @@ class HrProcessService:
             except Exception:  # noqa: BLE001
                 log.warning('HR-процесс: не стёрт файл несостоявшейся записи %s', blob_path)
             raise
+
+    def assign_monitoring(self, ctx, request_id, user_id):
+        """ТЗ 3.3: HR назначает ответственного за мониторинг ЗП — другого сотрудника HR. Новому — колокол, в журнал —
+        кто кого сменил. Срок мониторинга тот же: он у подзадачи, не у человека."""
+        user_id = rules.clean_int(user_id, label='Ответственный HR', required=True)
+        now = self._now()
+        actor_id, actor_name = self._actor(ctx)
+        with self._cursor() as cursor:
+            request, _current = self._load(cursor, ctx, request_id, for_update=True)
+            if not access.can_assign_monitoring(ctx, request):
+                raise HrpError('Ответственного за мониторинг назначает HR, пока заявка на этом шаге',
+                               code='HRP_NOT_MONITORING', status=409)
+            if user_id not in queries.hr_user_ids(cursor):
+                raise HrpError('Ответственным может быть только сотрудник HR', code='HRP_BAD_RESPONSIBLE',
+                               fields={'user_id': 'Выберите сотрудника HR'})
+            previous = request.get('monitoring_hr_id')
+            if not previous or int(previous) != user_id:
+                queries.update_request(cursor, request_id, {'monitoring_hr_id': user_id, 'updated_at': now})
+                names = queries.user_names(cursor, [previous, user_id])
+                queries.add_event(cursor, request_id, 'monitoring_assigned', actor_id, actor_name, now,
+                                  payload={'from': previous, 'from_name': names.get(int(previous)) if previous else None,
+                                           'to': user_id, 'to_name': names.get(user_id)})
+                if user_id != int(actor_id):
+                    due = request.get('monitoring_due')
+                    self._push(cursor, [user_id], 'hrp_monitoring', 'Мониторинг ЗП: %s' % request_title(request),
+                               'Вас назначили ответственным' + (', срок — %s' % due.strftime('%d.%m.%Y') if due else ''),
+                               request_id, now, dedupe_key='hrp:%s:monitoring_to:%s:%s' % (request_id, user_id, now.isoformat()))
+            request = queries.get_request(cursor, request_id)
+            return self._card(cursor, ctx, request, self._current_approver(cursor, request))
 
     def file(self, ctx, request_id, file_id):
         with self._cursor() as cursor:
@@ -567,7 +621,7 @@ class HrProcessService:
                 queries.add_event(cursor, request_id, 'step_approved', actor_id, actor_name, now, comment=comment,
                                   payload={'step': step})
                 fields = {'step_approvers': step_approvers, 'approval_step': nxt, 'updated_at': now,
-                          'participant_ids': participants}
+                          'participant_ids': participants, 'step_at': now, 'step_notified_at': None}
                 queries.update_request(cursor, request_id, fields)
                 merged = dict(request, **fields)
                 if nxt:
@@ -714,6 +768,43 @@ class HrProcessService:
                                   ctx['user_id'], ctx.get('name'), {'changes': changes}, now)
             return after
 
+    # ─── Шаблоны портретов (ТЗ 3.1: ведут руководители отделов по своим должностям) ──
+
+    @staticmethod
+    def _portrait_item(row):
+        return {'id': row['id'], 'name': row['name'], 'department_id': row.get('department_id'),
+                'department_name': row.get('department_name'), 'staff_type': row.get('staff_type'),
+                'portrait': row.get('portrait') or {}}
+
+    def portraits(self, ctx):
+        """Должности, чей шаблон портрета человек ведёт: HR — все действующие, глава отдела — своих отделов. Нелинейные —
+        нет: у них портрет заполняет руководитель в самой заявке (ТЗ 3.3, «Шаблон портрета — линейный»)."""
+        if not access.can_edit_portraits(ctx):
+            raise _forbidden('Шаблоны портретов ведут руководители отделов и HR')
+        with self._cursor() as cursor:
+            rows = queries.positions(cursor, active_only=True,
+                                     department_ids=None if access.is_hr(ctx) else sorted(access.headed_ids(ctx)))
+        return [self._portrait_item(row) for row in rows
+                if row.get('staff_type') != rules.STAFF_NONLINEAR and access.can_edit_portrait(ctx, row)]
+
+    def save_portrait(self, ctx, vacancy_id, data):
+        """Шаблон портрета должности: только портрет — условия, договор и отбор остаются за HR."""
+        portrait = rules.clean_portrait((data if isinstance(data, dict) else {}).get('portrait'))
+        now = self._now()
+        with self._cursor() as cursor:
+            before = queries.position(cursor, vacancy_id)
+            if not before:
+                raise HrpError('Должность не найдена', code='HRP_NOT_FOUND', status=404)
+            if not access.can_edit_portrait(ctx, before):
+                raise _forbidden('Шаблон портрета этой должности ведут её отдел и HR')
+            queries.update_position(cursor, vacancy_id, {'portrait': portrait}, now)
+            after = queries.position(cursor, vacancy_id)
+            changes = _changes(before, after, ('portrait',))
+            if changes:
+                queries.add_audit(cursor, 'position', vacancy_id, 'portrait_saved', ctx['user_id'], ctx.get('name'),
+                                  {'changes': changes}, now)
+            return self._portrait_item(after)
+
     def settings(self, ctx):
         with self._cursor() as cursor:
             if not access.can_manage_settings(ctx):
@@ -721,12 +812,15 @@ class HrProcessService:
             settings = queries.load_settings(cursor)
             route_map = queries.routes(cursor)
             names = queries.user_names(cursor, list(route_map.values()) + [settings.get('default_approver_id'),
-                                                                          settings.get('individual_approver_id')])
+                                                                          settings.get('individual_approver_id'),
+                                                                          settings.get('monitoring_hr_id')])
             departments = queries.departments(cursor)
             return {
                 'settings': settings,
                 'default_approver_name': names.get(settings.get('default_approver_id') or 0),
                 'individual_approver_name': names.get(settings.get('individual_approver_id') or 0),
+                'monitoring_hr_name': names.get(settings.get('monitoring_hr_id') or 0),
+                'hr_people': queries.hr_people(cursor),
                 'routes': [{
                     'department_id': d['id'], 'department_name': d['name'], 'head_name': d['head_name'],
                     'approver_id': route_map.get(d['id']),
@@ -749,6 +843,17 @@ class HrProcessService:
                 days = rules.clean_int(data.get('monitoring_days'), label='Срок мониторинга, дней', required=True,
                                        maximum=60)
                 queries.save_setting(cursor, 'monitoring_days', days, ctx['user_id'], now)
+            if 'approval_days' in data:
+                days = rules.clean_int(data.get('approval_days'), label='Решение согласующего, дней', required=True,
+                                       maximum=rules.MAX_APPROVAL_DAYS)
+                queries.save_setting(cursor, 'approval_days', days, ctx['user_id'], now)
+            if 'monitoring_hr_id' in data:
+                # Пусто — ответственным за мониторинг система ставит HRD (ТЗ 3.3).
+                user_id = rules.clean_int(data.get('monitoring_hr_id'), label='Ответственный за мониторинг ЗП')
+                if user_id and user_id not in queries.hr_user_ids(cursor):
+                    raise HrpError('Ответственным за мониторинг ЗП может быть только сотрудник HR',
+                                   code='HRP_BAD_RESPONSIBLE')
+                queries.save_setting(cursor, 'monitoring_hr_id', user_id, ctx['user_id'], now)
             for key, label in (('default_approver_id', 'Согласующий по умолчанию'),
                                ('individual_approver_id', 'Согласующий индивидуальных условий')):
                 if key in data:
@@ -787,6 +892,8 @@ class HrProcessService:
             new = queries.approver_for(settings_after, routes_after, request, step)
             if not new or old == new:
                 continue
+            # Новый согласующий только что получил заявку: срок решения считается от сегодня.
+            queries.update_request(cursor, request['id'], {'step_at': now, 'step_notified_at': None})
             queries.add_event(cursor, request['id'], 'approver_changed', ctx['user_id'], ctx.get('name'), now,
                               payload={'step': step, 'from': old, 'to': new})
             self._notify_step(cursor, request, {step: new}, now)
@@ -1110,8 +1217,45 @@ class HrProcessService:
             except Exception:  # noqa: BLE001
                 log.exception('HR-процесс: просрочка SLA плана %s не обработана', plan_id)
         outbox.extend(self._monitoring_overdue(today, now))
+        outbox.extend(self._approval_overdue(today, now))
         # Telegram — после коммита каждой задачи: сеть не держит соединение с базой и замок строки плана.
         return sum(self._telegram(chats, text, link) for chats, text, link in outbox)
+
+    def _approval_overdue(self, today, now):
+        """ТЗ 6: затянулось согласование — шаг согласующего ждёт дольше срока из «Настроек» (approval_days): колокол и
+        Telegram согласующему шага и HRD, один раз на шаг (step_notified_at; следующий шаг, новый круг и смена
+        согласующего начинают отсчёт заново)."""
+        outbox = []
+        with self._cursor() as cursor:
+            days = int(queries.load_settings(cursor)['approval_days'])
+            cutoff = datetime.combine(today - timedelta(days=days), datetime.min.time())
+            request_ids = queries.approval_overdue(cursor, cutoff)
+        for request_id in request_ids:
+            try:
+                with self._cursor() as cursor:
+                    request = queries.get_request(cursor, request_id, for_update=True)
+                    step = (request or {}).get('approval_step')
+                    if (not request or request['status'] != rules.R_APPROVAL
+                            or step not in (rules.STEP_DEPARTMENT, rules.STEP_INDIVIDUAL)
+                            or request.get('step_notified_at')):
+                        continue
+                    approver = self._current_approver(cursor, request)
+                    started = request.get('step_at') or request.get('monitoring_done_at') or request.get('submitted_at')
+                    queries.update_request(cursor, request_id, {'step_notified_at': now})
+                    recipients = self._reachable(cursor, [approver, queries.hrd_user_id(cursor)])
+                    title = request_title(request)
+                    body = '%s ждёт решения с %s (срок — %s дн.)' % (rules.STEP_LABELS[step], started.strftime('%d.%m.%Y'), days)
+                    queries.push(cursor, recipients, 'hrp_approval_overdue', 'Затянулось согласование: %s' % title, body,
+                                 request_id, now, tone='warning',
+                                 dedupe_key='hrp:%s:approval_overdue:%s:%s' % (request_id, step, started.isoformat()))
+                    queries.add_event(cursor, request_id, 'approval_overdue', None, 'Система', now,
+                                      payload={'step': step, 'approver_id': approver, 'since': started})
+                    outbox.append((queries.telegram_chats(cursor, recipients),
+                                   '<b>Затянулось согласование заявки на найм</b>\n%s\n%s' % (_html(title), _html(body)),
+                                   self._link(request_id)))
+            except Exception:  # noqa: BLE001
+                log.exception('HR-процесс: затянувшееся согласование заявки %s не обработано', request_id)
+        return outbox
 
     def _monitoring_overdue(self, today, now):
         """ТЗ 6: просрочен срок мониторинга ЗП — колокол и Telegram ответственному HR (нет его — HR отдела) и HRD,

@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, FileText, Hourglass, Inbox, Layers, Plus, Repeat, Send, TrendingUp, Users } from 'lucide-react';
+import { CheckCircle2, FileText, Hourglass, IdCard, Inbox, Layers, Plus, Repeat, Send, TrendingUp, Users } from 'lucide-react';
 import { useSheetState } from '../hr_office/hrUi';
 import {
-    Avatar, CAPSULE_PRIMARY, CARD_GRID, CardsSkeleton, EmptyState, ErrorNote, FilterMenu, IconCircle, LEAD_ROW, SEARCH_WIDTH,
+    Avatar, CAPSULE, CAPSULE_PRIMARY, CARD_GRID, CardsSkeleton, EmptyState, ErrorNote, FilterMenu, IconCircle, LEAD_ROW, SEARCH_WIDTH,
     SURFACE, SearchField, StatTiles, StatusWord, useDebounced,
 } from '../fixed_assets/fixedAssetsUi';
 import RequestForm from './RequestForm';
+import RequestPortraits from './RequestPortraits';
 import RequestSheet from './RequestSheet';
 import { STATUS_TONE, TILE_LABELS, dayText, errorText, fteText, statusText } from './requestsMeta';
 
@@ -153,6 +154,7 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
     /* Окна: карточка заявки и форма сменяют друг друга, а не встают одно на другое. */
     const [requestId, keptRequestId, openRequestSheet, closeRequestSheet, swapRequest, requestToken] = useSheetState(null);
     const [form, keptForm, openFormSheet, closeForm, swapForm, formToken] = useSheetState(null);
+    const [portraits, keptPortraits, openPortraits, closePortraits, , portraitsToken] = useSheetState(false);
 
     useEffect(() => {
         if (!focusRequestId) return;
@@ -188,10 +190,20 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
                 {departmentOptions.length > 1 && (
                     <FilterMenu title="Отдел" allLabel="Все отделы" value={departmentId} options={departmentOptions} onChange={setDepartmentId} />
                 )}
-                {caps.requests_create && (
-                    <button type="button" className={`${CAPSULE_PRIMARY} ml-auto`} onClick={startNew} disabled={!meta}>
-                        <Plus size={17} strokeWidth={2.4} /> Новая заявка
-                    </button>
+                {(caps.requests_portraits || caps.requests_create) && (
+                    <div className="ml-auto flex flex-wrap items-center gap-2">
+                        {/* ТЗ 3.1: шаблоны портретов своих должностей ведут руководители отделов, HR — все. */}
+                        {caps.requests_portraits && (
+                            <button type="button" className={CAPSULE} onClick={() => openPortraits(true)}>
+                                <IdCard size={17} /> Шаблоны портретов
+                            </button>
+                        )}
+                        {caps.requests_create && (
+                            <button type="button" className={CAPSULE_PRIMARY} onClick={startNew} disabled={!meta}>
+                                <Plus size={17} strokeWidth={2.4} /> Новая заявка
+                            </button>
+                        )}
+                    </div>
                 )}
             </div>
 
@@ -219,6 +231,10 @@ export default function RequestsTab({ api, toast, caps, version, onChanged, focu
             {keptForm && meta && (
                 <RequestForm key={`form-${formToken}`} open={Boolean(form)} card={keptForm.card} showProblems={Boolean(keptForm.showProblems)}
                              api={api} toast={toast} meta={meta} caps={caps} people={people} onClose={closeForm} onSaved={formSaved} />
+            )}
+            {keptPortraits && (
+                <RequestPortraits key={`portraits-${portraitsToken}`} open={Boolean(portraits)} api={api} toast={toast}
+                                  onClose={() => { closePortraits(); loadMeta(); }} />
             )}
         </div>
     );
