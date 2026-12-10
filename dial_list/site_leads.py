@@ -27,13 +27,20 @@
     после заявки. Автоцикл отдаёт её следующему свободному оператору сразу после его наступивших сроков (перезвоны),
     «Ещё» — первой после его закреплённых (_POOL_SQL), отметки файлов «в работу» её не держат (batch_focus).
     Закреплённую за оператором (у Тез — до увольнения) получает только он.
-  * В iCORE Phone — подпись срока строки и карточки звонка («Заявка с сайта сегодня, 15:58 · тариф Комфорт, новый
-    водитель, каз.»): телефон её только показывает, выпуск телефона не нужен. В журнале на сайте — событие «Заявка с
-    сайта» с ответами анкеты.
+  * В iCORE Phone — подпись срока строки и карточки звонка («Заявка с сайта сегодня, 15:58 · приглашение друга,
+    рус.»): телефон её только показывает, выпуск телефона не нужен. В журнале на сайте — событие «Заявка с сайта» с
+    ответами анкеты и страницей формы.
   * В базу успешек (tez_leads, вкладка «Успешки») — тот же номер в тот же месяц, загрузкой «Заявки с сайта» (mirror):
     своим потоком, потому что замок месяца успешек держит ночная сверка, а Тильда ждёт ответа 5 секунд.
 
 Номера и имена водителей не пишутся ни в журнал вызовов ключа, ни в лог.
+
+Формы тарифа «Комфорт» (comfort-ru, comfort-kk) — НЕ в базу Тез КЦ. Владелец 10.12.2026, по карточкам IC-367 (лиды из
+форм — в ОП) и IC-368 (запросы с comfort-kk и comfort-ru — в ТП): «нужно что бы им не поступали все кроме этих форм, по
+ним есть отдельная задача»; на вопрос «в базу Тез КЦ — все формы, кроме comfort-kk и comfort-ru?» — «Да». Такая заявка
+остаётся в журнале со статусом skipped (for_tp): страница — по адресу формы (Referer, и служебным именем pageNNN.html:
+Тильда открывает ту же страницу и так), форма — по номеру блока, если адреса нет. Тильда по-прежнему шлёт её и в
+Битрикс — ТП работает там, пока IC-368 не сделана.
 """
 
 import json
@@ -78,13 +85,20 @@ REOPENED = 'reopened'    # был обработан — заявка верну
 KEPT = 'kept'            # исключён руководителем или уже вышел на линию — строку не трогали
 INVALID = 'invalid'      # номер не разобран
 ERROR = 'error'          # сбой раскладки — добор повторит
+SKIPPED = 'skipped'      # форма не для базы Тез КЦ (comfort — запросы в ТП, IC-368): осталась в журнале
 PLACED = (LOADED, REPEAT, REOPENED, KEPT)
 
 STATUS_TITLES = {
     LOADED: 'новый водитель в базе', REPEAT: 'водитель уже в базе — снова первым в очереди',
     REOPENED: 'обработанный водитель возвращён в список', KEPT: 'водитель исключён или уже на линии — без звонка',
     INVALID: 'номер не разобран', ERROR: 'не разложена — повторим', PENDING: 'ждёт раскладки',
+    SKIPPED: 'форма «Комфорт» — для ТП, в базу Тез КЦ не кладём',
 }
+
+# Страницы и формы, заявки которых не для базы Тез КЦ (владелец 10.12.2026, см. начало модуля): comfort-ru (54042157)
+# и comfort-kk (55065213) — по адресу и служебному имени страницы; их формы — номерами блоков (у страницы по две).
+TP_PAGES = frozenset({'comfort-ru', 'comfort-kk', 'page54042157.html', 'page55065213.html'})
+TP_FORMS = frozenset({'form793934103', 'form793934201', 'form799817288', 'form799817295'})
 
 # ── разбор заявки Тильды ──────────────────────────────────────────────────────────────────────────────────────────
 # Ключи — «имена переменных» полей формы: стандартные приходят с большой буквы (Name, Phone), свои — как назвал автор
@@ -200,6 +214,25 @@ def short_page(url):
         host = host[4:]
     path = (parts.path or '').rstrip('/')
     return (host + path)[:120]
+
+
+def page_slug(url):
+    """Последняя часть пути страницы, строчными, без параметров, якоря и косой черты в конце: «comfort-kk»,
+    «page54042157.html». Домен не важен (tez-driver.kz, www., tez-driver.tilda.ws). Пути нет — пусто."""
+    text = str(url or '').strip()
+    if not text:
+        return ''
+    try:
+        path = urlsplit(text if '://' in text else '//' + text).path or ''
+    except ValueError:
+        return ''
+    return path.rstrip('/').rsplit('/', 1)[-1].strip().lower()
+
+
+def for_tp(page_url, form_id=''):
+    """Заявка с формы тарифа «Комфорт» (comfort-ru, comfort-kk) — запрос для ТП, не для базы Тез КЦ (TP_PAGES,
+    TP_FORMS). Адреса нет — решает номер формы."""
+    return page_slug(page_url) in TP_PAGES or str(form_id or '').strip().lower() in TP_FORMS
 
 
 def parse(raw, referer=''):
@@ -374,13 +407,21 @@ class SiteLeadsIntake:
 
     def _process(self, raw_id):
         with self.db._get_cursor() as cur:
-            cur.execute("SELECT status, phone_norm, key_department_id FROM dial_list_site_leads WHERE id = %s",
-                        (raw_id,))
+            cur.execute("SELECT status, phone_norm, key_department_id, page_url, form_id FROM dial_list_site_leads "
+                        "WHERE id = %s", (raw_id,))
             row = cur.fetchone()
         if row is None:
             return 'missing'
         if row[0] not in (PENDING, ERROR):
             return row[0]
+        if for_tp(row[3], row[4]):
+            # Форма «Комфорт» — запрос для ТП (IC-368), не в базу Тез КЦ: заявка остаётся в журнале, водителя не трогаем.
+            with self.db._get_cursor() as cur:
+                cur.execute("UPDATE dial_list_site_leads SET status = %s, processed_at = CURRENT_TIMESTAMP, error = '' "
+                            "WHERE id = %s AND status IN (%s, %s)", (SKIPPED, raw_id, PENDING, ERROR))
+            log.info('dial_list: заявка с сайта %s (%s) — форма для ТП, в базу Тез КЦ не легла', raw_id,
+                     short_page(row[3]) or row[4] or '-')
+            return SKIPPED
         if not row[1]:
             with self.db._get_cursor() as cur:
                 cur.execute("UPDATE dial_list_site_leads SET status = %s, processed_at = CURRENT_TIMESTAMP, error = '' "
@@ -530,7 +571,7 @@ class SiteLeadsIntake:
         summary = {'due': len(due), 'placed': 0, 'errors': 0, 'mirror_due': len(mirror_due), 'mirrored': 0}
         for raw_id in due:
             status = self.process(raw_id)
-            if status in PLACED or status == INVALID:
+            if status in PLACED or status in (INVALID, SKIPPED):
                 summary['placed'] += 1
             elif status == ERROR:
                 summary['errors'] += 1
@@ -638,8 +679,8 @@ def build_site_leads_blueprint(*, db, intake, partner_auth, partner_scopes, part
         summary = ('повтор отправки' if outcome == 'duplicate' else STATUS_TITLES.get(outcome, outcome))
         partner_journal.record(
             db, key, scope=scope, endpoint=ENDPOINT,
-            outcome='ok' if outcome in PLACED or outcome == 'duplicate' else ('bad_request' if outcome == INVALID
-                                                                              else 'error'),
+            outcome='ok' if outcome in PLACED or outcome in ('duplicate', SKIPPED) else (
+                'bad_request' if outcome == INVALID else 'error'),
             http_status=200, latency_ms=int((time.monotonic() - started) * 1000),
             summary=(f'{summary} · {page}' if page else summary)[:200], ip=ip, user_agent=agent,
             details={'status': outcome, 'form_id': lead.get('form_id') or '', 'page': page,

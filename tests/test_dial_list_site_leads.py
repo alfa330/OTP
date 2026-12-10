@@ -128,6 +128,41 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(SL.short_page(''), '')
 
 
+class TpFormsTests(unittest.TestCase):
+    """Формы тарифа «Комфорт» (comfort-kk, comfort-ru) — запросы для ТП (IC-368), не для базы Тез КЦ. Владелец 10.12.2026:
+    «нужно что бы им не поступали все кроме этих форм, по ним есть отдельная задача»."""
+
+    def test_page_slug(self):
+        self.assertEqual(SL.page_slug('https://tez-driver.kz/comfort-kk?fbclid=abc#form'), 'comfort-kk')
+        self.assertEqual(SL.page_slug('http://www.tez-driver.kz/Comfort-RU/'), 'comfort-ru')
+        self.assertEqual(SL.page_slug('tez-driver.kz/page54042157.html'), 'page54042157.html')
+        self.assertEqual(SL.page_slug('https://tez-driver.kz/'), '')
+        self.assertEqual(SL.page_slug(''), '')
+
+    def test_comfort_pages_and_their_forms_are_for_tp(self):
+        for url in ('https://tez-driver.kz/comfort-kk#form', 'https://tez-driver.kz/comfort-ru',
+                    'https://tez-driver.tilda.ws/comfort-ru?utm_source=ig', 'http://www.tez-driver.kz/COMFORT-KK/',
+                    'https://tez-driver.kz/page54042157.html', 'https://tez-driver.kz/page55065213.html'):
+            self.assertTrue(SL.for_tp(url, ''), url)
+        # Адреса нет (Referer не пришёл) — решает номер формы: у страниц comfort их по две.
+        for form_id in ('form793934103', 'form793934201', 'form799817288', 'form799817295'):
+            self.assertTrue(SL.for_tp('', form_id), form_id)
+
+    def test_forms_of_the_other_pages_go_to_the_base(self):
+        # Опубликованные формы остальных страниц «Tez Driver» (разметка 10.12.2026) — в базу Тез КЦ.
+        pages = {'registraciya-voditeley-tez-taxi': ('form878941300', 'form878941312'),
+                 'voditel-tez-taxi-turkestan-zarabotok': ('form904591414',),
+                 'voditel-tez-taxi-zarabotok-kk': ('form1042049041',),
+                 'voditel-tez-taxi-zarabotok-ru': ('form1042048841',),
+                 'atyrau': ('form770530174', 'form772220756'), 'page143526893.html': ('form2299548963',)}
+        for alias, forms in pages.items():
+            for form_id in forms:
+                self.assertFalse(SL.for_tp('https://tez-driver.kz/' + alias + '#form', form_id), (alias, form_id))
+                self.assertFalse(SL.for_tp('', form_id), form_id)
+        self.assertFalse(SL.for_tp('https://tez-driver.kz/comfort-ru-old', ''))     # только точное имя страницы
+        self.assertFalse(SL.for_tp('', ''))
+
+
 class HotSqlTests(unittest.TestCase):
     def test_hot_is_no_talk_after_the_application(self):
         sql = SL.hot_sql('l')
@@ -309,6 +344,14 @@ class RouteTests(unittest.TestCase):
         client = self.build(intake=_Intake(status='duplicate'))
         self.assertEqual(self.post(client, data=TILDA_FORM).status_code, 200)
         self.assertEqual(self.journal.calls[0]['summary'], 'повтор отправки · tez-driver.kz/comfort-kk')
+
+    def test_comfort_form_left_for_tp_is_ok_in_the_key_journal(self):
+        # Заявка с формы «Комфорт» записана и осознанно не разложена — это не сбой: Тильде 200, в журнале ключа «ok».
+        client = self.build(intake=_Intake(status=SL.SKIPPED))
+        self.assertEqual(self.post(client, data=TILDA_FORM).status_code, 200)
+        (call,) = self.journal.calls
+        self.assertEqual((call['outcome'], call['details']['status']), ('ok', 'skipped'))
+        self.assertEqual(call['summary'], 'форма «Комфорт» — для ТП, в базу Тез КЦ не кладём · tez-driver.kz/comfort-kk')
 
     def test_body_limit(self):
         client = self.build()

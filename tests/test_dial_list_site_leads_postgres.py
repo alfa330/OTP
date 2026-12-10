@@ -11,7 +11,8 @@
 в список; исключённого и вышедшего на линию не трогает; строку у оператора не отнимает; закреплённого за другим отдаёт
 только ему; отметки файлов «в работу» заявку не держат, а сам файл заявок не отмечается; номер не разобран —
 invalid; сбой раскладки — error и добор; история журнала; база успешек (tez_leads) — настоящим методом
-db/tez.add_tez_site_lead.
+db/tez.add_tez_site_lead. Формы comfort-kk и comfort-ru — не в базу (владелец 10.12.2026: запросы с них — в ТП,
+IC-368): skipped, водитель, файл заявок и база успешек не трогаются.
 
 Ни боевых учёток, ни импорта приложения: только 127.0.0.1, своя схема со случайным именем, в конце она удаляется.
 Binotel и TEZ APP подменены. Запуск: DIAL_LIST_TEST_PORT=<порт> python -m pytest tests/test_dial_list_site_leads_postgres.py
@@ -40,7 +41,11 @@ TEZ, RCC = 560, 1954
 A, B = 530, 531                  # операторы Тез
 GUARDED = '3.22.36'
 KEY = {'id': 7, 'name': 'Тильда', 'department_id': TEZ}
-REFERER = 'https://tez-driver.kz/comfort-kk'
+# Заявки в базу Тез КЦ — с форм всех страниц, кроме comfort-kk и comfort-ru (владелец 10.12.2026; те — в ТП, IC-368).
+# По умолчанию — форма страницы «Заработок» (каз.), как в разметке 10.12.2026: имя, телефон, язык.
+REFERER = 'https://tez-driver.kz/voditel-tez-taxi-zarabotok-kk'
+FORM_ID = 'form1042049041'
+COMFORT = {'FORM TYPE:': 'Заявка на тариф Комфорт', 'status': 'Я уже зарегистрирован в TezDriver'}
 
 BASE_DDL = '''
     CREATE TABLE departments (id integer PRIMARY KEY, name text NOT NULL, code text,
@@ -172,10 +177,9 @@ class _Env:
         rows = self.q(sql, params)
         return rows[0] if rows else None
 
-    def receive(self, phone, tranid=None, name='Дархан', status='Мен жаңа жүргізушімін', referer=REFERER, **extra):
-        form = {'Name': name, 'Phone': phone, 'FORM TYPE': 'Заявка на тариф Комфорт', 'LANG': 'KAZ',
-                'status': status, 'tranid': tranid or ('6903456:' + uuid.uuid4().hex[:10]), 'formid': 'form799817288',
-                **extra}
+    def receive(self, phone, tranid=None, name='Дархан', referer=REFERER, form_id=FORM_ID, **extra):
+        form = {'Name': name, 'Phone': phone, 'LANG': 'KAZ', 'tranid': tranid or ('6903456:' + uuid.uuid4().hex[:10]),
+                'formid': form_id, **extra}
         return self.intake.receive(SL.parse(form, referer=referer), key=KEY)
 
     def upload(self, phones, file_name='tez.xlsx'):
@@ -275,7 +279,7 @@ def test_application_lands_as_the_site_file_of_the_month(env):
     assert result['status'] == SL.LOADED
     lead = env.one("SELECT period, status, full_name, site_info, site_lead_at IS NOT NULL, first_batch_id, "
                    "last_batch_id FROM dial_list_leads WHERE phone_norm = %s", (SITE[0],))
-    assert lead[:5] == (env.month, 'new', 'Дархан', 'тариф Комфорт, новый водитель, каз.', True)
+    assert lead[:5] == (env.month, 'new', 'Дархан', 'каз.', True)
     batch = env.one("SELECT id, file_name, source, rows_total, rows_new, rows_duplicate, focused FROM "
                     "dial_list_lead_batches WHERE department_id = 560")
     assert batch[1:] == ('Заявки с сайта', 'site', 1, 1, 0, False)
@@ -329,7 +333,7 @@ def test_autocycle_gives_the_application_to_the_next_free_operator(env):
     assert env.one("SELECT pinned_operator_id FROM dial_list_leads WHERE phone_norm = %s", (SITE[0],))[0] == A
     items = {i["lead_id"]: i for i in env.svc.get_state(A, phone_version=GUARDED)["portion"]["items"]}
     label = items[nxt["lead_id"]]["due_label"]
-    assert label.startswith('Заявка с сайта сегодня, ') and label.endswith(' · тариф Комфорт, новый водитель, каз.')
+    assert label.startswith('Заявка с сайта сегодня, ') and label.endswith(' · каз.')
     # У строк из файла подписи нет.
     assert not items[env.lead(BASE[0])]["due_label"]
     # Второй оператор эту заявку уже не получит: она у А.
@@ -439,10 +443,45 @@ def test_bad_number_and_failed_sorting_with_the_sweep(env):
 
 def test_journal_history_shows_the_applications(env):
     env.receive(SITE[0], tranid='t1')
-    env.receive(SITE[0], tranid='t2', status='Я уже зарегистрирован в TezDriver', LANG='RUS')
+    # Форма «Пригласите друзей»: телефон — номер друга (наш водитель), REF_* — пригласивший.
+    env.receive(SITE[0], tranid='t2', name='', referer='https://tez-driver.kz/registraciya-voditeley-tez-taxi#form',
+                form_id='form878941312', LANG='RUS', REF_Name='Асхат', REF_Phone='+7 (701) 555-09-09')
     card = env.svc.lead_card(env.lead(SITE[0]))
     site = [e for e in card["events"] if e["kind"] == 'site']
     assert [e["note"] for e in site] == [
-        'тариф Комфорт, уже в TezDriver, рус. · tez-driver.kz/comfort-kk',
-        'тариф Комфорт, новый водитель, каз. · tez-driver.kz/comfort-kk']
+        'приглашение друга, рус. · tez-driver.kz/registraciya-voditeley-tez-taxi',
+        'каз. · tez-driver.kz/voditel-tez-taxi-zarabotok-kk']
     assert site[0]["actor"]["name"] == 'Сайт'
+
+
+def test_comfort_forms_are_for_tp_and_stay_out_of_the_base(env):
+    # Владелец 10.12.2026: в базу Тез КЦ — все формы, кроме comfort-kk и comfort-ru (запросы с них — в ТП, IC-368).
+    env.upload(BASE[:1])
+    # Новый номер — водителя не заводим.
+    assert env.receive(SITE[0], tranid='c1', referer='https://tez-driver.kz/comfort-kk#form',
+                       form_id='form799817288', **COMFORT)['status'] == SL.SKIPPED
+    # Водитель уже в базе (из файла) — не трогаем: ни пометки, ни счётчика загрузок.
+    assert env.receive(BASE[0], tranid='c2', referer='https://tez-driver.kz/comfort-ru', form_id='form793934103',
+                       **COMFORT)['status'] == SL.SKIPPED
+    # Адреса нет (Referer не пришёл) — решает номер формы; номер не разобран — всё равно «для ТП», не «invalid».
+    assert env.receive(SITE[1], tranid='c3', referer='', form_id='form793934201', **COMFORT)['status'] == SL.SKIPPED
+    assert env.receive('+998 50 555 56 46', tranid='c4', referer='https://tez-driver.kz/comfort-ru',
+                       form_id='form793934103', **COMFORT)['status'] == SL.SKIPPED
+    assert env.q("SELECT phone_norm, status, upload_count, site_lead_at FROM dial_list_leads") == [
+        (BASE[0], 'new', 1, None)]
+    assert env.one("SELECT COUNT(*) FROM dial_list_lead_batches WHERE source = 'site'")[0] == 0
+    assert env.mirrored == []
+    assert env.one("SELECT COUNT(*) FROM tez_lead_batches WHERE file_name = 'Заявки с сайта'")[0] == 0
+    # Заявка остаётся в журнале: разобрана, без водителя и месяца.
+    assert env.q("SELECT status, lead_id, department_id, period, processed_at IS NOT NULL FROM dial_list_site_leads "
+                 "ORDER BY id") == [(SL.SKIPPED, None, None, None, True)] * 4
+    # Добор её не повторяет; не разложенная до выкладки правила (pending, error) — разбирается так же, без водителя.
+    assert env.intake.sweep()['due'] == 0
+    env.q("UPDATE dial_list_site_leads SET status = 'error', tries = 1 WHERE id = (SELECT MIN(id) FROM dial_list_site_leads)")
+    summary = env.intake.sweep()
+    assert (summary['due'], summary['placed'], summary['errors']) == (1, 1, 0)
+    assert env.one("SELECT COUNT(*) FROM dial_list_site_leads WHERE status = %s", (SL.SKIPPED,))[0] == 4
+    assert env.one("SELECT COUNT(*) FROM dial_list_leads")[0] == 1
+    # Заявка того же человека с другой страницы — в базу, как обычно.
+    assert env.receive(SITE[0], tranid='c5')['status'] == SL.LOADED
+    assert env.one("SELECT rows_total FROM dial_list_lead_batches WHERE source = 'site'")[0] == 1
