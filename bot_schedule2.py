@@ -14369,6 +14369,11 @@ def get_admin_session_user(user_id):
             return jsonify({"error": "User not found"}), 404
         from qr_geo import gate as qr_geo_gate
         device_labels = qr_geo_gate.device_labels(db, detail.get("sessions") or [])
+        # Где устройство и пускает ли его место (зоны доступа) — только суперадмину: зоны настраивает он же,
+        # а место сотрудника — не то, что видит каждый админ раздела.
+        viewer = db.get_user(id=getattr(g, 'user_id', None))
+        geo_states = (qr_geo_gate.session_geo_states(db, user_id, detail.get("sessions") or [])
+                      if viewer and _is_super_admin_role(viewer[3]) else {})
 
         user = detail["user"]
         current_session_id = _current_session_id_from_access_token()
@@ -14410,7 +14415,8 @@ def get_admin_session_user(user_id):
             "sessions": [
                 # device_label — подпись с моделью телефона, если браузер её сообщил (qr_geo, 10.12.2026).
                 {**_serialize_admin_session(item, current_session_id),
-                 "device_label": device_labels.get(item["session_id"])}
+                 "device_label": device_labels.get(item["session_id"]),
+                 "geo": geo_states.get(item["session_id"])}
                 for item in detail["sessions"]
             ],
             "access_events": [_serialize_access_event(e) for e in detail["access_events"]]

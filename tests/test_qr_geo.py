@@ -181,6 +181,12 @@ class QrLockWiringTest(unittest.TestCase):
         body = ast.unparse(_function('grant_admin_session_sensitive_access'))
         self.assertIn('qr_geo_gate.reset_session(db, session_id)', body)
 
+    def test_sessions_card_place_only_for_super_admin(self):
+        body = ast.unparse(_function('get_admin_session_user'))
+        self.assertIn("qr_geo_gate.session_geo_states(db, user_id, detail.get('sessions') or []) if viewer and "
+                      "_is_super_admin_role(viewer[3]) else {}", body)
+        self.assertIn("'geo': geo_states.get(item['session_id'])", body)
+
     def test_sessions_card_shows_the_model(self):
         body = ast.unparse(_function('get_admin_session_user'))
         self.assertIn("device_labels = qr_geo_gate.device_labels(db, detail.get('sessions') or [])", body)

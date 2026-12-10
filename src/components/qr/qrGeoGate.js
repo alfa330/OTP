@@ -110,3 +110,57 @@ export function closedNotice(geo) {
     const zone = closed.zone_name ? ` «${closed.zone_name}»` : '';
     return `Доступ закрылся${time}: вы вышли из зоны${zone}. Вернитесь в зону и покажите QR снова.`;
 }
+
+/** «только что», «5 мин назад», «в 14:32» — когда пришла точка. */
+export function agoText(iso, now = Date.now()) {
+    const at = iso ? new Date(iso) : null;
+    if (!at || Number.isNaN(at.getTime())) return '';
+    const seconds = Math.max(0, Math.round((now - at.getTime()) / 1000));
+    if (seconds < 60) return 'только что';
+    if (seconds < 3600) return `${Math.floor(seconds / 60)} мин назад`;
+    return `в ${at.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+/**
+ * Карточка «Сессий» (владелец 10.12.2026: «видеть где он и открыт ли доступ»): где устройство и пускает ли его.
+ * geo — с сервера (qr_geo/gate.session_geo_states), unlocked — подтверждён ли QR у сессии.
+ * Возвращает { place: {tone, text}, detail, access: {tone, text}, zone } — zone: зона для круга на карте.
+ * tone: 'green' | 'amber' | 'red' | 'slate'.
+ */
+export function sessionGeoSummary(geo, unlocked, now = Date.now()) {
+    if (!geo) return null;
+    const point = geo.point;
+    const zones = geo.zones || [];
+    const zone = (point && zones.find((item) => item.id === point.zone_id)) || zones[0] || null;
+    let place;
+    let detail = '';
+    if (!geo.checked) {
+        place = { tone: 'slate', text: 'iCORE Phone — место не проверяется' };
+    } else if (!point) {
+        place = { tone: 'slate', text: 'Место ещё не присылал' };
+    } else {
+        const where = point.zone_name ? `«${point.zone_name}»` : (zone ? `«${zone.name}»` : '');
+        if (point.verdict === 'inside') place = { tone: 'green', text: `В зоне ${where}`.trim() };
+        else if (point.verdict === 'outside') {
+            place = { tone: 'amber', text: `Вне зоны ${where}${point.edge_m ? ` — ${formatDistance(point.edge_m)} от границы` : ''}`.trim() };
+        } else place = { tone: 'slate', text: 'Место определено неточно' };
+        if (!point.fresh) place = { ...place, tone: 'slate' };
+        detail = [point.accuracy_m != null ? `±${formatDistance(point.accuracy_m)}` : '', agoText(point.checked_at, now)]
+            .filter(Boolean).join(' · ');
+    }
+    let access;
+    if (!unlocked) {
+        if (geo.closed) {
+            const at = agoText(geo.closed.at, now);
+            access = { tone: 'red', text: `Закрыт ${at.startsWith('в ') ? at : `(${at})`} — вышел из зоны${geo.closed.zone_name ? ` «${geo.closed.zone_name}»` : ''}` };
+        } else access = { tone: 'slate', text: 'Закрыт — QR не подтверждён' };
+    } else if (!geo.checked || geo.ok) {
+        access = { tone: 'green', text: 'Открыт' };
+    } else if (point && point.fresh && point.verdict === 'outside') {
+        access = { tone: 'amber', text: 'Закрыт — вне зоны' };
+    } else {
+        access = { tone: 'amber', text: 'Закрыт — нет свежей точки в зоне' };
+    }
+    return { place, detail, access, zone };
+}
+

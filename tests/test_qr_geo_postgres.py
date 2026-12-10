@@ -427,6 +427,40 @@ def test_poor_accuracy_never_closes(world):
     assert body['closed_now'] is False and body['qr_granted'] is True and body['granted'] is False
 
 
+def test_sessions_card_shows_place_and_access(world):
+    """Владелец 10.12.2026: «в сессиях… видеть где он и открыт ли доступ» — у каждой сессии: последняя точка с
+    вердиктом, пускает ли место, закрытие при выходе; у iCORE Phone — «не проверяется»."""
+    db, zones = world
+    site = _session(db, OFFICE)
+    phone = _session(db, OFFICE)
+    with db._get_cursor() as cursor:
+        cursor.execute("UPDATE user_sessions SET user_agent = 'iCORE Phone' WHERE session_id = %s", (phone,))
+    states = gate.session_geo_states(db, OFFICE, [{'session_id': site}, {'session_id': phone}])
+    assert states[site]['checked'] is True and states[site]['ok'] is False and states[site]['point'] is None
+    assert [zone['name'] for zone in states[site]['zones']] == ['Офис на Абая']
+    assert states[phone]['checked'] is False
+
+    gate.process_fix(db, user_id=OFFICE, user_name='Офисова Алия', session_id=site,
+                     payload={'lat': ABAYA[0], 'lng': ABAYA[1], 'accuracy': 25})
+    state = gate.session_geo_states(db, OFFICE, [{'session_id': site}])[site]
+    assert state['ok'] is True
+    assert (state['point']['verdict'], state['point']['zone_name'], state['point']['fresh']) == ('inside', 'Офис на Абая', True)
+    assert abs(state['point']['lat'] - ABAYA[0]) < 1e-9 and state['point']['accuracy_m'] == 25
+
+    far = _far_from_abaya()
+    gate.process_fix(db, user_id=OFFICE, user_name='Офисова Алия', session_id=site,
+                     payload={'lat': far[0], 'lng': far[1], 'accuracy': 25})
+    with db._get_cursor() as cursor:
+        cursor.execute("UPDATE qr_geo_session_state SET outside_since = now() - interval '31 seconds'")
+    gate.process_fix(db, user_id=OFFICE, user_name='Офисова Алия', session_id=site,
+                     payload={'lat': far[0], 'lng': far[1], 'accuracy': 25})
+    state = gate.session_geo_states(db, OFFICE, [{'session_id': site}])[site]
+    assert state['point']['verdict'] == 'outside' and state['point']['edge_m'] > 4000
+    assert state['closed']['zone_name'] == 'Офис на Абая'
+    # Людей без зон и вне пилота блок не касается вовсе.
+    assert gate.session_geo_states(db, TRAINEE, [{'session_id': _session(db, TRAINEE)}]) == {}
+
+
 def test_device_label_and_zone_names_for_the_approver(world):
     db, _zones = world
     sid = _session(db, OFFICE)

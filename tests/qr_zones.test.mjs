@@ -14,7 +14,7 @@ import {
     unproject, zoneBody, zoneForm, zonesByCity, zonesSummary,
 } from '../src/components/qr/qrZones.js';
 import {
-    FIX_TIMING, beatDelay, closedNotice, geoGateState, shouldSendFix, zonesPhrase,
+    FIX_TIMING, agoText, beatDelay, closedNotice, geoGateState, sessionGeoSummary, shouldSendFix, zonesPhrase,
 } from '../src/components/qr/qrGeoGate.js';
 
 const readLf = (name) => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8').replace(/\r\n/g, '\n');
@@ -223,5 +223,33 @@ test('wiring: geolocation is asked right after QR, and «Мои оценки» r
     assert.match(app, /const opened = !!data\.granted && !sensitiveGrantedRef\.current;/);
     assert.match(app, /if \(opened && viewRef\.current === 'evaluation'\) fetchOperatorDataRef\.current\?\.\(\);/);
     assert.match(app, /if \(data\.granted && viewRef\.current === 'evaluation'\) fetchOperatorData\(\);/);
+});
+
+test('sessions card: where the device is and whether access is open', () => {
+    const now = Date.parse('2026-12-10T10:00:00Z');
+    const zones = [{ id: 1, name: 'СзоК', lat: 43.2, lng: 76.9, radius_m: 120 }];
+    const point = (extra) => ({ lat: 43.2, lng: 76.9, accuracy_m: 25, zone_id: 1, zone_name: 'СзоК',
+        checked_at: '2026-12-10T09:59:30Z', fresh: true, ...extra });
+    const inside = sessionGeoSummary({ checked: true, ok: true, zones, point: point({ verdict: 'inside' }) }, true, now);
+    assert.deepEqual([inside.place, inside.detail, inside.access],
+        [{ tone: 'green', text: 'В зоне «СзоК»' }, '±25 м · только что', { tone: 'green', text: 'Открыт' }]);
+    assert.equal(inside.zone.id, 1);
+
+    const outside = sessionGeoSummary({ checked: true, ok: false, zones,
+        point: point({ verdict: 'outside', edge_m: 2263, checked_at: '2026-12-10T09:55:00Z' }) }, true, now);
+    assert.deepEqual([outside.place.text, outside.detail, outside.access.text],
+        ['Вне зоны «СзоК» — 2,3 км от границы', '±25 м · 5 мин назад', 'Закрыт — вне зоны']);
+
+    const closed = sessionGeoSummary({ checked: true, ok: false, zones, point: point({ verdict: 'outside', fresh: false }),
+        closed: { at: '2026-12-10T09:58:00Z', zone_name: 'СзоК' } }, false, now);
+    assert.equal(closed.place.tone, 'slate', 'старая точка — серым');
+    assert.deepEqual(closed.access, { tone: 'red', text: 'Закрыт (2 мин назад) — вышел из зоны «СзоК»' });
+
+    assert.equal(sessionGeoSummary({ checked: true, ok: false, zones, point: null }, true, now).place.text,
+        'Место ещё не присылал');
+    assert.deepEqual(sessionGeoSummary({ checked: false, ok: false, zones, point: null }, true, now).access,
+        { tone: 'green', text: 'Открыт' }, 'iCORE Phone — по одному QR');
+    assert.equal(sessionGeoSummary(null, true, now), null);
+    assert.equal(agoText('2026-12-10T08:30:00Z', now).startsWith('в '), true);
 });
 

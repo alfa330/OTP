@@ -190,6 +190,71 @@ def device_labels(db, sessions):
     return labels
 
 
+def _point_iso(value):
+    return value.isoformat() if value is not None else None
+
+
+def session_geo_states(db, user_id, sessions):
+    """{session_id: где устройство и пускает ли место} — карточке «Сессий» (владелец 10.12.2026: «в сессиях нужно
+    сделать отслеживание данного устройства, чтобы можно было видеть где он и открыт ли доступ»). Отдаёт ручка
+    только суперадмину.
+
+    checked — проверяется ли место у ЭТОЙ сессии (у iCORE Phone и вне пилота — нет); ok — есть свежая точка в зоне
+    (то же решение, что у замка); point — последняя точка с вердиктом; closed — когда и из какой зоны доступ этой
+    сессии закрылся при выходе; zones — зоны человека, для круга на карте. Пустой ответ — место человека не
+    касается вовсе. Одна сессия — одна строка состояния, одним запросом на всю карточку.
+    """
+    agents = {}
+    for item in sessions or []:
+        session_id = _valid_session(item.get('session_id'))
+        if session_id:
+            agents[session_id] = item.get('user_agent') or ''
+    if not agents or not geo_applies(user_id):
+        return {}
+    try:
+        with db._get_cursor() as cursor:
+            if not schema.schema_is_ready(cursor):
+                return {}
+            zones = queries.person_zones(cursor, user_id)
+            if not zones:
+                return {}
+            cursor.execute("""
+                SELECT s.session_id::text, s.lat, s.lng, s.accuracy_m, s.verdict, z.name, s.edge_m, s.checked_at,
+                       s.checked_at > now() - make_interval(secs => %(fresh)s), s.closed_at, s.closed_zone_name,
+                       s.zone_id
+                  FROM qr_geo_session_state s
+                  LEFT JOIN qr_geo_zones z ON z.id = s.zone_id
+                 WHERE s.session_id = ANY(%(ids)s::uuid[])
+            """, {'ids': list(agents), 'fresh': geometry.FRESH_SECONDS})
+            points = {row[0]: row for row in cursor.fetchall()}
+            result = {}
+            for session_id in agents:
+                zoned, inside = queries.gate(cursor, user_id, session_id, geometry.FRESH_SECONDS)
+                row = points.get(session_id)
+                point = None
+                closed = None
+                if row is not None:
+                    (_sid, lat, lng, accuracy, verdict, zone_name, edge_m, checked_at, fresh,
+                     closed_at, closed_zone_name, zone_id) = row
+                    if lat is not None and lng is not None:
+                        point = {'lat': float(lat), 'lng': float(lng),
+                                 'accuracy_m': None if accuracy is None else int(round(accuracy)),
+                                 'verdict': verdict, 'zone_id': zone_id, 'zone_name': zone_name, 'edge_m': edge_m,
+                                 'checked_at': _point_iso(checked_at), 'fresh': bool(fresh)}
+                    if closed_at is not None:
+                        closed = {'at': _point_iso(closed_at), 'zone_name': closed_zone_name}
+                result[session_id] = {
+                    'checked': bool(zoned), 'ok': bool(inside), 'point': point, 'closed': closed,
+                    'zones': [{'id': zone['id'], 'name': zone['name'], 'city': zone['city'], 'lat': zone['lat'],
+                               'lng': zone['lng'], 'radius_m': zone['radius_m']} for zone in zones],
+                    'fresh_seconds': geometry.FRESH_SECONDS,
+                }
+            return result
+    except Exception:  # noqa: BLE001
+        logging.exception("qr_geo: не удалось собрать место сессий для карточки")
+        return {}
+
+
 def zone_names(db, user_id):
     """Зоны, по которым проверяется человек, — подписью для экрана подтверждения QR (вне пилота — ничего)."""
     if not geo_applies(user_id):

@@ -1,7 +1,8 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, LocateFixed, Minus, Plus } from 'lucide-react';
 import {
-    MAX_ZOOM, MIN_ZOOM, TILE, clampZoom, fitZoom, formatDistance, metersPerPixel, project, snapRadius, unproject,
+    MAX_ZOOM, MIN_ZOOM, TILE, clampZoom, distanceM, fitZoom, formatDistance, metersPerPixel, project, snapRadius,
+    unproject,
 } from './qrZones';
 
 /*
@@ -52,13 +53,20 @@ const TAP_SLOP = 6;
 const WHEEL_STEP = 60;
 const WHEEL_PAUSE_MS = 170;
 
+/* Вид, в котором помещаются и круг зоны, и точка устройства (с её точностью, но не шире 500 м). */
+function bothInView(center, radius, me, size) {
+    const half = distanceM(center.lat, center.lng, me.lat, me.lng) / 2 + Math.max(radius, Math.min(me.accuracy || 0, 500));
+    const middle = { lat: (center.lat + me.lat) / 2, lng: (center.lng + me.lng) / 2 };
+    return { ...middle, zoom: fitZoom(half, middle.lat, size.w, size.h) };
+}
+
 const CONTROL = 'grid h-9 w-9 place-items-center text-slate-700 transition hover:bg-slate-50 active:bg-slate-100 '
     + 'disabled:text-slate-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60';
 
 export default function GeoZoneMap({
     base, center = null, radius = 150, fallback, onCenter = null, onRadius = null,
     limits = { min: 50, max: 3000 }, me = null, onLocate = null, locating = false,
-    height = 340, invalid = false, focusKey = '',
+    height = 340, invalid = false, focusKey = '', fitPoint = false,
 }) {
     const boxRef = useRef(null);
     const [size, setSize] = useState({ w: 0, h: 0 });
@@ -94,6 +102,11 @@ export default function GeoZoneMap({
         fitted.current = key;
         const target = center || fallback;
         if (!target) return;
+        /* fitPoint — карта «Сессий»: в кадре и круг зоны, и точка устройства, даже если оно в паре километров. */
+        if (fitPoint && center && me) {
+            setView(bothInView(center, radius, me, size));
+            return;
+        }
         setView({
             lat: target.lat,
             lng: target.lng,
@@ -101,6 +114,21 @@ export default function GeoZoneMap({
         });
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [focusKey, size.w, size.h]);
+
+    /* Устройство ушло за край кадра (карточка «Сессий» перечитывается сама) — карта подстраивается, чтобы
+       были видны и зона, и оно. Пока точка в кадре, вид не трогаем: его могли приблизить руками. */
+    useEffect(() => {
+        const current = viewRef.current;
+        if (!fitPoint || !center || !me || !current || !size.w || !size.h) return;
+        const c = project(current.lat, current.lng, current.zoom);
+        const p = project(me.lat, me.lng, current.zoom);
+        const x = p.x - (c.x - size.w / 2);
+        const y = p.y - (c.y - size.h / 2);
+        const margin = 28;
+        if (x >= margin && x <= size.w - margin && y >= margin && y <= size.h - margin) return;
+        setView(bothInView(center, radius, me, size));
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [me?.lat, me?.lng]);
 
     const topLeft = useMemo(() => {
         if (!view || !size.w) return null;
@@ -302,12 +330,17 @@ export default function GeoZoneMap({
                 )}
             </svg>
 
+            {/* Устройство — как «Я» в Картах iPhone: точка с белым кантом и мягким пульсом вокруг. */}
             {mePx && (
-                <span className="pointer-events-none absolute h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-white bg-[#0a84ff] shadow-[0_1px_4px_rgba(15,23,42,0.35)]"
-                      style={{ left: mePx.x, top: mePx.y }} />
+                <span className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2" style={{ left: mePx.x, top: mePx.y }}
+                      data-map-device title="Устройство">
+                    <span className="absolute -inset-2.5 rounded-full bg-[#0a84ff]/30 motion-safe:animate-ping" />
+                    <span className="relative block h-4 w-4 rounded-full border-[3px] border-white bg-[#0a84ff] shadow-[0_1px_4px_rgba(15,23,42,0.35)]" />
+                </span>
             )}
 
-            {centerPx && (
+            {/* Центр зоны — только там, где его двигают: на карте просмотра он путался бы с точкой устройства. */}
+            {centerPx && onCenter && (
                 <span
                     data-map-handle="center"
                     title={onCenter ? 'Перетащите, чтобы сдвинуть зону' : undefined}

@@ -45270,6 +45270,22 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return () => { cancelled = true; };
         }, [detailUserId, onFetchAdminSessionUser]);
 
+        /* Отслеживание места (зоны доступа, 10.12.2026): у сессий, которые проверяются по месту (блок geo с
+           сервера — только суперадмину), карточка перечитывается сама раз в 15 с, пока открыта и вкладка на экране:
+           видно, как двигается устройство и открыт ли у него доступ, без перезагрузки. */
+        const detailTracksPlace = Boolean(detail?.sessions?.some((session) => session.geo));
+        React.useEffect(() => {
+            if (!detailUserId || !detailTracksPlace || typeof onFetchAdminSessionUser !== 'function') return undefined;
+            let cancelled = false;
+            const timer = setInterval(() => {
+                if (document.visibilityState !== 'visible') return;
+                onFetchAdminSessionUser(detailUserId)
+                    .then((data) => { if (!cancelled && data) setDetail(data); })
+                    .catch(() => { /* следующая попытка — через 15 с */ });
+            }, 15000);
+            return () => { cancelled = true; clearInterval(timer); };
+        }, [detailUserId, detailTracksPlace, onFetchAdminSessionUser]);
+
         // Прервали одну сессию из карточки — перечитываем карточку, а не закрываем:
         // остальные сессии человека остаются на месте, и он всё ещё нужен на экране.
         const revokeSessionFromDetail = React.useCallback(async (session) => {
@@ -45408,6 +45424,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         onGrantAccess={grantAccessFromDetail}
                         grantingSessionId={grantingSessionId}
                         onViewAs={canViewAs ? openViewAs : null}
+                        apiBaseUrl={API_BASE_URL}
                     />
                 </Suspense>
         );

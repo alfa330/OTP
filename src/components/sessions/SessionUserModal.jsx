@@ -2,6 +2,7 @@ import React from 'react';
 import { IosModal, IosPager, iosCard } from '../ui/ios';
 import useIsMobileShell from '../common/useIsMobileShell';
 import { DEVICE_LABELS, parseUserAgent, roleLabel, sessionWord, sessionWordAcc } from './userAgent';
+import SessionGeo from './SessionGeo';
 import './sessions-mobile.css';
 
 /**
@@ -78,7 +79,8 @@ const SessionCard = ({
     isGranting,
     canGrantAccess,
     disabled,
-    isNarrow = false
+    isNarrow = false,
+    apiBaseUrl = ''
 }) => {
     const [uaOpen, setUaOpen] = React.useState(false);
     const device = React.useMemo(() => parseUserAgent(session.user_agent), [session.user_agent]);
@@ -156,6 +158,13 @@ const SessionCard = ({
                 {!isNarrow && actions}
             </div>
 
+            {/* Где устройство и открыт ли доступ (зоны доступа, 10.12.2026) — только у сессий, которые
+                проверяются по месту, и только суперадмину: блок присылает сервер. */}
+            {session.geo && (
+                <SessionGeo geo={session.geo} sessionId={session.session_id}
+                            unlocked={Boolean(session.sensitive_data_unlocked)} apiBaseUrl={apiBaseUrl} />
+            )}
+
             {/* Сроки на телефоне — строками «подпись — значение»: в трети экрана
                 дата с временем переносилась на вторую строку. */}
             {isNarrow ? (
@@ -229,7 +238,8 @@ const SessionUserModal = ({
     revokingSessionId,
     onGrantAccess,
     grantingSessionId,
-    onViewAs = null
+    onViewAs = null,
+    apiBaseUrl = ''
 }) => {
     const user = detail?.user || person || null;
     const sessions = detail?.sessions || [];
@@ -478,6 +488,7 @@ const SessionUserModal = ({
                                         canGrantAccess={canGrantAccess}
                                         disabled={busy}
                                         isNarrow={isNarrow}
+                                        apiBaseUrl={apiBaseUrl}
                                     />
                                 ))}
                             </div>
