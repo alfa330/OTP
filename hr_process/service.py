@@ -881,9 +881,10 @@ class HrProcessService:
         if not access.can_manage_settings(ctx):
             raise _forbidden('Справочники ведёт HR')
         fields = rules.clean_position(data)
-        # Шаблон портрета ведут и главы отделов («Шаблоны портретов»): форма HR, где портрет не трогали, его не присылает —
-        # и сохранение не откатывает то, что глава сохранил, пока у HR было открыто окно.
-        if vacancy_id and isinstance(data, dict) and 'portrait' not in data:
+        # Шаблон портрета ведут и главы отделов («Шаблоны портретов»): форма HR, где портрет не трогали, шлёт его с
+        # portrait_changed = false — сохранение не откатывает то, что глава сохранил, пока у HR было открыто окно. Сам
+        # портрет форма шлёт всегда: прежний сервер без него записал бы пустой шаблон.
+        if vacancy_id and isinstance(data, dict) and ('portrait' not in data or data.get('portrait_changed') is False):
             fields.pop('portrait', None)
         # Ролевой чек-лист должности (ТЗ 3.1) — если форма его прислала; иначе прежний остаётся.
         checklists = rules.clean_checklists(data.get('checklists')) if isinstance(data, dict) and 'checklists' in data else None

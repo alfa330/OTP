@@ -218,9 +218,10 @@ export const PositionSheet = ({ open, row, api, toast, departments = [], contrac
             const body = { ...form, salary: form.salary === '' ? null : form.salary, salary_min: form.salary_min === '' ? null : form.salary_min,
                 salary_max: form.salary_max === '' ? null : form.salary_max, probation_days: form.probation ? form.probation_days || null : null,
                 checklists: checklistBody(form.checklists) };
-            // Портрет ведут и главы отделов («Шаблоны портретов»), чек-лист — только здесь, но окно могло быть открыто
-            // давно: чего в этом окне не правили, то не отправляем — сохранение не откатит чужую правку.
-            if (row?.id && JSON.stringify(form.portrait) === JSON.stringify(initialForm.portrait)) delete body.portrait;
+            // Портрет ведут и главы отделов («Шаблоны портретов»), а окно могло быть открыто давно: «не правили» —
+            // сервер оставит сохранённый шаблон. Сам портрет шлём всегда: прежний сервер без него записал бы пустой.
+            if (row?.id) body.portrait_changed = JSON.stringify(form.portrait) !== JSON.stringify(initialForm.portrait);
+            // Чек-лист — только если его правили: без поля сервер оставляет сохранённый.
             if (row?.id && JSON.stringify(form.checklists) === JSON.stringify(initialForm.checklists)) delete body.checklists;
             const { data } = row?.id ? await api.put(`/requests/positions/${row.id}`, body) : await api.post('/requests/positions', body);
             toast('Должность сохранена', 'success');

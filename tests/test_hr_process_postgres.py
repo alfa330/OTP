@@ -996,11 +996,19 @@ def test_heads_keep_portrait_templates_of_own_positions(api, db, monkeypatch):
     # ТЗ 8.2: журнал справочника — кто и что поменял.
     audit = db.all("SELECT kind, actor_id FROM hrp_audit WHERE entity = 'position' AND entity_id = %s ORDER BY id", (linear,))
     assert audit[-1] == ('portrait_saved', OP_HEAD)
-    # HR сохраняет условия должности из окна, где портрет не трогали (поле не прислано), — шаблон главы остаётся.
-    conditions = {key: value for key, value in LINEAR_POSITION.items() if key != 'portrait'}
-    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear, dict(conditions, salary=320000)))
+    # HR сохраняет условия должности из окна, открытого до правки главы: портрет в нём прежний и не тронут
+    # (portrait_changed = false) — шаблон главы остаётся; без поля портрета — тоже.
+    stale = dict(LINEAR_POSITION, salary=320000, portrait_changed=False)
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear, stale))
     row = db.one("SELECT salary, portrait FROM hiring_vacancies WHERE id = %s", (linear,))
     assert float(row[0]) == 320000 and row[1] == template
+    conditions = {key: value for key, value in LINEAR_POSITION.items() if key != 'portrait'}
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear, dict(conditions, salary=330000)))
+    assert db.one("SELECT portrait FROM hiring_vacancies WHERE id = %s", (linear,))[0] == template
+    # Портрет правили в этом окне — пишется он.
+    own = {'experience': 'Полгода в продажах'}
+    _ok(api.as_(HR_MGR).put('/requests/positions/%s' % linear, dict(LINEAR_POSITION, portrait=own, portrait_changed=True)))
+    assert db.one("SELECT portrait FROM hiring_vacancies WHERE id = %s", (linear,))[0] == own
     # Пилот: главам отделов шаблоны не открыты, как и сама вкладка.
     monkeypatch.setattr(access, 'PILOT', True)
     assert api.as_(OP_HEAD).get('/requests/portraits').status_code == 403
