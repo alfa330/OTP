@@ -143,6 +143,16 @@ def test_answer_after_take_is_contact_and_fired_account_is_not_working(world, re
     assert _column(_build(world), target)['counts']['contact'] == 1
     _wa_answer(world, report['c'], NOW + timedelta(hours=3))
     assert _column(_build(world), target)['counts']['contact'] == 2
+    # «Переписка в WhatsApp», отмеченная руками, — тоже связь, даже без звонков и сообщений в портале.
+    service, rec = world['service'], ctx_of(world, REC1)
+    world['clock'].now = NOW
+    _outcome, g = add_response(world, REC1, '8 705 900 00 07', source_id=target)
+    service.take(rec, g['id'])
+    counts = _column(_build(world), target)['counts']
+    assert (counts['taken'], counts['contact']) == (3, 2)
+    service.set_substage(rec, g['id'], 'whatsapp')
+    assert _column(_build(world), target)['counts']['contact'] == 3
+    world['clock'].now = datetime(2026, 10, 22, 12, 0)
     # Учётку сотрудника A уволили — «Вышли на линию» остаётся, «Работают сейчас» — нет.
     with world['db']._get_cursor() as cur:
         cur.execute("UPDATE hiring_cards SET employee_user_id = 51 WHERE id = %s", (report['a']['id'],))   # 51 — уволен
