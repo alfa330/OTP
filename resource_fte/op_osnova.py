@@ -10,16 +10,23 @@
   * раздел, генератор смен, планы и аукцион — ТЕ ЖЕ, что у линии СЗоВ, и линия не
     должна измениться: этот модуль только читает её общие функции, ничего в них не меняя.
 
-Модель — та, что в файле постановщика:
-  входящие  — Erlang C: наименьшее число людей, при котором доля звонков, принятых за
-              sl_seconds, не ниже sl_target;
+Модель входящих — переключатель настроек `staffing_model` (владелец 10.12.2026: «за день как
+у СЗоВ, да 5 проц, замер нужно сделать и оставить переключатель»):
+  erlang_a  — по умолчанию, как у линии СЗоВ (forecast_engine.staffing_for_day): звонящие
+              бросают трубку, цель — на день целиком: SL за sl_seconds не ниже sl_target и
+              потерянных не больше ar_max; у каждого часа со звонками пол — SL часа 60 % и
+              занятость не выше предела. Время разговора и терпение звонящих — замер по
+              звонкам «Основы» за MEASURE_WINDOW_DAYS суток до дня (OpData.measure);
+  erlang_c  — модель файла постановщика: каждый час — наименьшее число людей, при котором
+              доля звонков, принятых за sl_seconds, не ниже sl_target; разговор — из настроек.
+Остальное у обеих моделей общее:
   исходящие — нагрузка в эрлангах = (соединённые × AHT исх. + недозвоны × время недозвона) / 3600;
-  людей в час = max(Erlang C; ⌈(нагрузка вход + нагрузка исход) / предел занятости⌉) и не
+  людей в час = max(входящим; ⌈(нагрузка вход + нагрузка исход) / предел занятости⌉) и не
               меньше минимума часа: пул общий, входящие в приоритете, исходящие заполняют
               свободное время;
   FTE часа  = люди / UR. Штат периода — FTE-часы / (часы недели × дни / 7) / усушка; это
               считает общий _build_forecast_payload линии, своей арифметики здесь нет.
-На данных файла (01–24.11.2026, исходящие всего ОП) модель повторяет его до единицы:
+На данных файла (01–24.11.2026, исходящие всего ОП) Erlang C повторяет его до единицы:
 532 агенто-часа, 560 FTE-часов, 16,5 → 17 FTE, пик 9 (tests/test_resource_op_osnova.py).
 
 Данные — «Касания» (cdr_touches): только закрытые сутки (cdr_sync_days) и без реестра
@@ -46,6 +53,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 
 from psycopg2.extras import Json
 
+from resource_fte import erlang_a
 from resource_fte.calculations import (
     _build_forecast_payload,
     _empty_incident_uplift_profile,
@@ -99,9 +107,20 @@ OUTBOUND_CONNECTED = 'Разговор'
 
 INBOUND_SOURCES = ('timesfm', 'history')
 ROUNDING_MODES = ('none', 'ceil', 'floor', 'round')
+STAFFING_MODELS = ('erlang_a', 'erlang_c')
 
-# Вводные файла постановщика («Erlang_C_.xlsx», лист «Расчет ресурсов»).
+# Erlang A «как у СЗоВ»: пол часа, окно замера и запасное терпение — те же, что у линии
+# (forecast_engine: ENGINE_SETTING_DEFAULTS['hour_sl_floor'], PARAMS_WINDOW_DAYS и
+# запасное значение staffing_for_day). Сверяет tests/test_resource_op_osnova.py.
+HOUR_SL_FLOOR = 0.60
+MEASURE_WINDOW_DAYS = 28
+FALLBACK_PATIENCE_SECONDS = 250.0
+
+# Вводные файла постановщика («Erlang_C_.xlsx», лист «Расчет ресурсов»); модель и доля
+# потерянных — решение владельца 10.12.2026.
 DEFAULT_SETTINGS: Dict[str, Any] = {
+    'staffing_model': 'erlang_a',
+    'ar_max': 0.05,
     'aht_in_seconds': 187.0,
     'aht_out_seconds': 187.0,
     'noanswer_seconds': 30.0,
@@ -126,6 +145,7 @@ _NUMERIC_BOUNDS = (
     ('noanswer_seconds', 0, 600, False, 'Время на недозвон — от 0 до 600 секунд'),
     ('sl_target', 0.5, 0.99, False, 'Цель SL — от 50 до 99 %'),
     ('sl_seconds', 5, 300, False, 'Время ответа для SL — от 5 до 300 секунд'),
+    ('ar_max', 0.005, 0.5, False, 'Потерянных не больше — от 0,5 до 50 %'),
     ('occ', 0.5, 1.0, False, 'Предел занятости — от 50 до 100 %'),
     ('ur', 0.5, 1.0, False, 'Утилизация (UR) — от 50 до 100 %'),
     ('weekly_hours_per_operator', 10, 60, False, 'Часов в неделю на ставку — от 10 до 60'),
@@ -225,6 +245,87 @@ def _staff_hour(inbound_calls: float, out_connected: float, out_noanswer: float,
     }
 
 
+# ── день целиком: Erlang A или Erlang C ─────────────────────────────────────
+
+def staff_day(inbound_by_hour: Sequence[float], connected_by_hour: Sequence[float],
+              noanswer_by_hour: Sequence[float], settings: Dict[str, Any],
+              params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Люди дня по часам моделью из настроек; params — замер (OpData.measure)."""
+    return _staff_day(inbound_by_hour, connected_by_hour, noanswer_by_hour, normalize_settings(settings), params)
+
+
+def _day_level(hours: List[Dict[str, Any]], key: str) -> Optional[float]:
+    """Показатель дня — средний по часам с весом их входящих звонков."""
+    calls = sum(row['inbound_calls'] for row in hours if row.get(key) is not None)
+    if calls <= 0:
+        return None
+    return sum(row['inbound_calls'] * row[key] for row in hours if row.get(key) is not None) / calls
+
+
+def _staff_day(inbound_by_hour: Sequence[float], connected_by_hour: Sequence[float],
+               noanswer_by_hour: Sequence[float], cfg: Dict[str, Any],
+               params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """staff_day на разобранных настройках.
+
+    Erlang C — каждый час сам по себе (_staff_hour, модель файла). Erlang A — день целиком,
+    как у линии СЗоВ: входящим — forecast_engine.staffing_for_day (тот же расчёт и тот же кэш,
+    что у линии), дальше каждый час — как в файле: не меньше нагрузки вход + исход при
+    пределе занятости и не меньше минимума часа. SL и потерянные часа — при итоговом числе
+    людей, как SL часа у Erlang C."""
+    if cfg['staffing_model'] != 'erlang_a':
+        hours = [_staff_hour(inbound_by_hour[hour], connected_by_hour[hour], noanswer_by_hour[hour], cfg)
+                 for hour in range(24)]
+        for row in hours:
+            row['ar'] = None
+        return {'model': 'erlang_c', 'hours': hours, 'aht_seconds': cfg['aht_in_seconds'],
+                'patience_seconds': None, 'measured': False,
+                'day_sl': _day_level(hours, 'sl'), 'day_ar': None}
+
+    from resource_fte import forecast_engine
+    params = params or {}
+    measured_aht = _to_float(params.get('aht_seconds'))
+    measured_patience = _to_float(params.get('patience_seconds'))
+    # Нет замера (за окно ни одного принятого или брошенного с ожиданием) — разговор из
+    # настроек, терпение — запасное линии: день считается, а экран пишет «без замера».
+    aht = measured_aht if measured_aht > 0 else float(cfg['aht_in_seconds'])
+    patience = measured_patience if measured_patience > 0 else FALLBACK_PATIENCE_SECONDS
+    inbound = [max(0.0, _to_float(value)) for value in inbound_by_hour]
+    targets = {
+        'sl_target': cfg['sl_target'], 'sl_seconds': cfg['sl_seconds'], 'ar_max': cfg['ar_max'],
+        'hour_sl_floor': HOUR_SL_FLOOR, 'max_occupancy': cfg['occ'],
+    }
+    plan = forecast_engine.staffing_for_day(inbound, {'aht_seconds': aht, 'patience_seconds': patience}, targets)
+    sl_seconds = forecast_engine.engine_settings(targets)['sl_seconds']
+    hours = []
+    for hour in range(24):
+        calls = inbound[hour] if inbound[hour] >= 0.0005 else 0.0
+        connected = max(0.0, _to_float(connected_by_hour[hour])) if cfg['include_outbound'] else 0.0
+        noanswer = max(0.0, _to_float(noanswer_by_hour[hour])) if cfg['include_outbound'] else 0.0
+        load_in = calls * aht / 3600.0
+        load_out = (connected * cfg['aht_out_seconds'] + noanswer * cfg['noanswer_seconds']) / 3600.0
+        load = load_in + load_out
+        blended = int(math.ceil(load / cfg['occ'] - 1e-9)) if load > 0 else 0
+        agents_in = int(plan['agents'][hour])
+        agents = max(agents_in, blended, int(cfg['min_agents_per_hour']))
+        metrics = erlang_a.erlang_a(calls, aht, patience, agents, sl_seconds) if calls > 0 else None
+        hours.append({
+            'inbound_calls': calls,
+            'out_connected': connected,
+            'out_noanswer': noanswer,
+            'load_in': load_in,
+            'load_out': load_out,
+            'agents_inbound': agents_in,
+            'agents': agents,
+            'fte': agents / cfg['ur'] if cfg['ur'] > 0 else float(agents),
+            'occupancy': (load / agents) if agents > 0 else 0.0,
+            'sl': metrics['sl'] if metrics else None,
+            'ar': metrics['ar'] if metrics else None,
+        })
+    return {'model': 'erlang_a', 'hours': hours, 'aht_seconds': aht, 'patience_seconds': patience,
+            'measured': measured_aht > 0 and measured_patience > 0,
+            'day_sl': _day_level(hours, 'sl'), 'day_ar': _day_level(hours, 'ar')}
+
+
 # ── settings ─────────────────────────────────────────────────────────────────
 
 def _coerce_bool(value: Any, default: bool) -> bool:
@@ -258,6 +359,8 @@ def normalize_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     result['include_outbound'] = _coerce_bool(raw.get('include_outbound'), DEFAULT_SETTINGS['include_outbound'])
     source = str(raw.get('inbound_source') or '').strip().lower()
     result['inbound_source'] = source if source in INBOUND_SOURCES else DEFAULT_SETTINGS['inbound_source']
+    model = str(raw.get('staffing_model') or '').strip().lower()
+    result['staffing_model'] = model if model in STAFFING_MODELS else DEFAULT_SETTINGS['staffing_model']
     for key in ('fte_rounding', 'shift_rounding'):
         mode = str(raw.get(key) or '').strip().lower()
         result[key] = mode if mode in ROUNDING_MODES else DEFAULT_SETTINGS[key]
@@ -288,6 +391,11 @@ def validate_settings_payload(payload: Dict[str, Any], current: Dict[str, Any]) 
         if source not in INBOUND_SOURCES:
             raise ValueError('Источник прогноза входящих — «Прогноз ОП» или «Среднее за недели»')
         merged['inbound_source'] = source
+    if 'staffing_model' in payload:
+        model = str(payload.get('staffing_model') or '').strip().lower()
+        if model not in STAFFING_MODELS:
+            raise ValueError('Модель входящих — Erlang A или Erlang C')
+        merged['staffing_model'] = model
     for key in ('fte_rounding', 'shift_rounding'):
         if key in payload:
             mode = str(payload.get(key) or '').strip().lower()
@@ -507,13 +615,18 @@ class OpData:
         if not self.complete_days:
             return
         not_test = _not_test_sql(cursor, "t.phone")
+        # Ожидание принятых и брошенных — для замера терпения (Erlang A): те же выражения,
+        # что у ночного замера ОП (forecast_engine.measure_params_from_portal).
         cursor.execute(
             f"""
             SELECT t.call_day, EXTRACT(HOUR FROM t.started_at)::int,
                    COUNT(*),
                    COUNT(*) FILTER (WHERE t.call_type = %s),
                    COUNT(*) FILTER (WHERE t.call_type = %s),
-                   COALESCE(SUM(COALESCE(t.talk_measured_seconds, t.talk_seconds)) FILTER (WHERE t.call_type = %s), 0)
+                   COALESCE(SUM(COALESCE(t.talk_measured_seconds, t.talk_seconds)) FILTER (WHERE t.call_type = %s), 0),
+                   COALESCE(SUM(t.wait_seconds) FILTER (WHERE t.call_type = %s AND t.wait_seconds IS NOT NULL), 0),
+                   COALESCE(SUM(t.wait_seconds) FILTER (WHERE t.call_type = %s AND t.wait_seconds IS NOT NULL), 0),
+                   COUNT(t.wait_seconds) FILTER (WHERE t.call_type = %s)
               FROM cdr_touches t
               JOIN cdr_sync_days d ON d.day = t.call_day AND d.status = 'done' AND d.complete
              WHERE t.call_day BETWEEN %s AND %s
@@ -521,12 +634,16 @@ class OpData:
                AND t.call_type IN %s{not_test}
              GROUP BY 1, 2
             """,
-            (INBOUND_ANSWERED, INBOUND_LOST, INBOUND_ANSWERED, date_from, date_to, INBOUND_TYPES),
+            (INBOUND_ANSWERED, INBOUND_LOST, INBOUND_ANSWERED, INBOUND_ANSWERED, INBOUND_LOST, INBOUND_LOST,
+             date_from, date_to, INBOUND_TYPES),
         )
-        for day, hour, offered, answered, lost, talk in cursor.fetchall():
+        for day, hour, offered, answered, lost, talk, wait_answered, wait_lost, lost_waited in cursor.fetchall():
             self.inbound[day][int(hour)] = {
                 'offered': float(offered or 0), 'answered': float(answered or 0),
                 'lost': float(lost or 0), 'talk_seconds': float(talk or 0),
+                'wait_answered_seconds': float(wait_answered or 0),
+                'wait_lost_seconds': float(wait_lost or 0),
+                'lost_waited': float(lost_waited or 0),
             }
         if exts:
             cursor.execute(
@@ -561,11 +678,46 @@ class OpData:
         return ([hours.get(hour, {}).get('connected', 0.0) for hour in range(24)],
                 [hours.get(hour, {}).get('noanswer', 0.0) for hour in range(24)])
 
+    def measure(self, day: date) -> Dict[str, Any]:
+        """Замер для Erlang A: средний разговор принятых и терпение звонящих за
+        MEASURE_WINDOW_DAYS суток до min(день, сегодня), только закрытые сутки. Тот же
+        замер, что ночной прогноз делает для ОП (forecast_engine.measure_params_from_portal):
+        разговор — по принятым, терпение — брошенные с ожиданием / всё время ожидания
+        (erlang_a.estimate_patience). Прошедший день видит только то, что было до него."""
+        end = min(day, self.today)
+        cache = self.__dict__.setdefault('_measures', {})
+        if end in cache:
+            return cache[end]
+        start = end - timedelta(days=MEASURE_WINDOW_DAYS)
+        days = [item for item in self.complete_days if start <= item < end]
+        answered = talk = lost = lost_waited = wait_answered = wait_lost = 0.0
+        for item in days:
+            for row in self.inbound.get(item, {}).values():
+                answered += row.get('answered', 0.0)
+                talk += row.get('talk_seconds', 0.0)
+                lost += row.get('lost', 0.0)
+                lost_waited += row.get('lost_waited', 0.0)
+                wait_answered += row.get('wait_answered_seconds', 0.0)
+                wait_lost += row.get('wait_lost_seconds', 0.0)
+        patience = erlang_a.estimate_patience(lost_waited, wait_answered, wait_lost)
+        result = {
+            'aht_seconds': round(talk / answered, 1) if answered > 0 and talk > 0 else None,
+            'patience_seconds': round(patience, 1) if patience > 0 else None,
+            'answered': int(answered),
+            'lost': int(lost),
+            'window': [days[0].isoformat(), days[-1].isoformat()] if days else None,
+            'days': len(days),
+        }
+        cache[end] = result
+        return result
+
 
 def _history_start(period_start: date, settings: Dict[str, Any]) -> date:
     # Окно каждого дня — history_weeks тех же дней недели до него; запас в неделю на
-    # пропуски (незакрытые сутки окно продлевают в прошлое).
-    return period_start - timedelta(days=7 * (int(settings['history_weeks']) + 1))
+    # пропуски (незакрытые сутки окно продлевают в прошлое). Замеру Erlang A нужны
+    # MEASURE_WINDOW_DAYS суток до дня — данных берётся не меньше.
+    weeks_days = 7 * (int(settings['history_weeks']) + 1)
+    return period_start - timedelta(days=max(weeks_days, MEASURE_WINDOW_DAYS))
 
 
 def load_data(cursor, date_from: date, date_to: date, settings: Dict[str, Any], today: date,
@@ -622,6 +774,8 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
         daily_calls = 0.0
         shares = [0.0] * 24
     calls_by_hour = [daily_calls * share for share in shares]
+    params = data.measure(forecast_date) if cfg['staffing_model'] == 'erlang_a' else None
+    day = _staff_day(calls_by_hour, connected_by_hour, noanswer_by_hour, cfg, params)
 
     hourly_profile = []
     daily_fte = 0.0
@@ -629,7 +783,7 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
     peak_agents = 0
     peak_fte = 0.0
     for hour in range(24):
-        staff = _staff_hour(calls_by_hour[hour], connected_by_hour[hour], noanswer_by_hour[hour], cfg)
+        staff = day['hours'][hour]
         daily_fte += staff['fte']
         daily_agents += staff['agents']
         peak_agents = max(peak_agents, staff['agents'])
@@ -638,7 +792,7 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
         hourly_profile.append({
             'hour': hour,
             'avg_calls': calls_by_hour[hour],
-            'aht_seconds': cfg['aht_in_seconds'],
+            'aht_seconds': day['aht_seconds'],
             'distribution': shares[hour],
             'workload_minutes': workload_minutes,
             'effective_fte_minutes': (workload_minutes / staff['fte']) if staff['fte'] > 0 else 0.0,
@@ -651,6 +805,7 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
             'op_agents': staff['agents'],
             'op_occupancy': staff['occupancy'],
             'op_sl': staff['sl'],
+            'op_ar': staff['ar'],
         })
     weekday = forecast_date.weekday()
     return {
@@ -664,8 +819,8 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
         'insufficient_history': len(window) < int(cfg['history_weeks']),
         'used_source_count': len(window),
         'avg_daily_calls': daily_calls,
-        'aht_seconds': cfg['aht_in_seconds'],
-        'forecast_aht_seconds': cfg['aht_in_seconds'],
+        'aht_seconds': day['aht_seconds'],
+        'forecast_aht_seconds': day['aht_seconds'],
         'daily_fte': daily_fte,
         # Пик часа — на карточке дня вместо «истории 2/2» линии (как у чата).
         'peak_fte': peak_fte,
@@ -681,6 +836,13 @@ def profile_for_date(data: OpData, forecast_date: date, settings: Dict[str, Any]
             'out_noanswer': sum(noanswer_by_hour) if cfg['include_outbound'] else 0.0,
             'agent_hours': daily_agents,
             'peak_agents': peak_agents,
+            'staffing_model': day['model'],
+            'aht_seconds': day['aht_seconds'],
+            'patience_seconds': day['patience_seconds'],
+            'measured': day['measured'],
+            'measure_window': params['window'] if params else None,
+            'day_sl': day['day_sl'],
+            'day_ar': day['day_ar'],
         },
     }
 
@@ -706,6 +868,9 @@ def actual_for_period(data: OpData, period_start: date, period_end: date,
         if current in data.complete_set and current < data.today:
             inbound = data.inbound.get(current, {})
             connected, noanswer = data.day_outbound(current)
+            params = data.measure(current) if cfg['staffing_model'] == 'erlang_a' else None
+            staffed = _staff_day([inbound.get(hour, {}).get('offered', 0.0) for hour in range(24)],
+                                 connected, noanswer, cfg, params)
             day = {
                 'has_actual_report': True,
                 'actual_received_calls': 0, 'actual_accepted_calls': 0, 'actual_lost_calls': 0,
@@ -716,7 +881,7 @@ def actual_for_period(data: OpData, period_start: date, period_end: date,
                 row = inbound.get(hour, {})
                 offered = row.get('offered', 0.0)
                 answered = row.get('answered', 0.0)
-                staff = _staff_hour(offered, connected[hour], noanswer[hour], cfg)
+                staff = staffed['hours'][hour]
                 workload_minutes = (staff['load_in'] + staff['load_out']) * 60.0
                 day['actual_received_calls'] += int(offered)
                 day['actual_accepted_calls'] += int(answered)
@@ -817,12 +982,26 @@ def build_forecast_tx(cursor, period_start: date, period_end: date, settings: Di
 
 def _op_model_summary(profiles: List[Dict[str, Any]], settings: Dict[str, Any]) -> Dict[str, Any]:
     engine_days = [p for p in profiles if p['op_model']['inbound_source'] == 'timesfm']
+    # Замер — самый свежий день периода: у дней впереди он один (до сегодня), у прошедших
+    # каждый день видит своё окно, и на экране — последнее.
+    latest = profiles[-1]['op_model'] if profiles else {}
+    sl_values = [p['op_model']['day_sl'] for p in profiles if p['op_model'].get('day_sl') is not None]
+    ar_values = [p['op_model']['day_ar'] for p in profiles if p['op_model'].get('day_ar') is not None]
     return {
         'days': len(profiles),
         'engine_days': len(engine_days),
         'history_weeks': settings['history_weeks'],
         'include_outbound': settings['include_outbound'],
         'inbound_source': settings['inbound_source'],
+        'staffing_model': settings['staffing_model'],
+        'aht_seconds': latest.get('aht_seconds'),
+        'patience_seconds': latest.get('patience_seconds'),
+        'measured': bool(latest.get('measured')),
+        'measure_window': latest.get('measure_window'),
+        'unmeasured_days': [p['forecast_date'] for p in profiles
+                            if p['op_model'].get('staffing_model') == 'erlang_a' and not p['op_model'].get('measured')],
+        'day_sl_min': min(sl_values) if sl_values else None,
+        'day_ar_max': max(ar_values) if ar_values else None,
         'made_on': max((p['op_model']['made_on'] or '' for p in engine_days), default='') or None,
         'agent_hours': sum(p['op_model']['agent_hours'] for p in profiles),
         'peak_agents': max((p['op_model']['peak_agents'] for p in profiles), default=0),

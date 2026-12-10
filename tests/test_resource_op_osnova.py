@@ -204,6 +204,210 @@ class ProfileTests(unittest.TestCase):
         self.assertTrue(day['hourly'][10]['has_actual_report'])
 
 
+def _week(file_data, settings, params):
+    """Неделя средних файла постановщика через staff_day."""
+    return [m.staff_day([file_data['inbound'][hour][weekday] for hour in range(24)],
+                        [file_data['out_connected'][hour][weekday] for hour in range(24)],
+                        [file_data['out_noanswer'][hour][weekday] for hour in range(24)],
+                        settings, params)
+            for weekday in range(7)]
+
+
+def _staff_total(days):
+    return _period_totals([{'daily_fte': sum(h['fte'] for h in day['hours'])} for day in days],
+                          m.normalize_settings({}), 0.0)['operators_rounded']
+
+
+class ErlangAModelTests(unittest.TestCase):
+    """Erlang A «за день, как у СЗоВ» — модель по умолчанию; Erlang C файла — переключатель
+    (владелец 10.12.2026: «за день как у сзов, да 5 проц, замер нужно сделать и оставить
+    переключатель»)."""
+
+    MEASURED = {'aht_seconds': 113.0, 'patience_seconds': 58.0}
+
+    @classmethod
+    def setUpClass(cls):
+        cls.file = _excel()
+
+    def test_default_is_erlang_a_and_erlang_c_is_still_the_file(self):
+        self.assertEqual(m.normalize_settings({})['staffing_model'], 'erlang_a')
+        days = _week(self.file, {**m.DEFAULT_SETTINGS, 'staffing_model': 'erlang_c'}, self.MEASURED)
+        self.assertEqual([sum(h['agents'] for h in day['hours']) for day in days], [78, 82, 79, 68, 74, 78, 73])
+        # Erlang C замер не читает: разговор — из настроек, как в файле.
+        self.assertTrue(all(day['model'] == 'erlang_c' and day['aht_seconds'] == 187.0 for day in days))
+        self.assertTrue(all(day['day_ar'] is None for day in days))
+
+    def test_files_talk_time_keeps_the_staff(self):
+        # Прикидка 04.12.2026 на средних файла: разговор 187 с, терпение 58 с — 527 агенто-часов,
+        # входящим 331, штат те же 17: в большинстве часов людей задают исходящие.
+        days = _week(self.file, m.DEFAULT_SETTINGS, {'aht_seconds': 187.0, 'patience_seconds': 58.0})
+        self.assertEqual(sum(sum(h['agents'] for h in day['hours']) for day in days), 527)
+        self.assertEqual(sum(sum(h['agents_inbound'] for h in day['hours']) for day in days), 331)
+        self.assertEqual(_staff_total(days), 17.0)
+
+    def test_measured_talk_time_needs_fewer_people(self):
+        days = _week(self.file, m.DEFAULT_SETTINGS, self.MEASURED)
+        self.assertEqual(sum(sum(h['agents'] for h in day['hours']) for day in days), 483)
+        self.assertEqual(sum(sum(h['agents_inbound'] for h in day['hours']) for day in days), 266)
+        self.assertEqual(_staff_total(days), 15.0)
+
+    def test_inbound_alone_meets_the_day_targets(self):
+        days = _week(self.file, {**m.DEFAULT_SETTINGS, 'include_outbound': False}, self.MEASURED)
+        for day in days:
+            self.assertGreaterEqual(day['day_sl'], 0.8)
+            self.assertLessEqual(day['day_ar'], 0.05 + 1e-9)
+            for hour in day['hours']:
+                if hour['inbound_calls'] > 0:
+                    self.assertGreaterEqual(hour['sl'], m.HOUR_SL_FLOOR - 1e-9)
+
+    def test_a_stricter_lost_calls_limit_takes_more_people(self):
+        base = {**m.DEFAULT_SETTINGS, 'include_outbound': False}
+        loose = _week(self.file, base, self.MEASURED)
+        strict = _week(self.file, {**base, 'ar_max': 0.02}, self.MEASURED)
+        self.assertGreater(sum(sum(h['agents'] for h in d['hours']) for d in strict),
+                           sum(sum(h['agents'] for h in d['hours']) for d in loose))
+        self.assertTrue(all(day['day_ar'] <= 0.02 + 1e-9 for day in strict))
+
+    def test_inbound_people_are_the_lines_staffing(self):
+        from resource_fte import forecast_engine
+        inbound = [self.file['inbound'][hour][0] for hour in range(24)]
+        zeros = [0.0] * 24
+        day = m.staff_day(inbound, zeros, zeros, m.DEFAULT_SETTINGS, self.MEASURED)
+        line = forecast_engine.staffing_for_day(inbound, self.MEASURED, {
+            'sl_target': 0.8, 'sl_seconds': 20, 'ar_max': 0.05, 'hour_sl_floor': 0.6, 'max_occupancy': 0.85})
+        self.assertEqual([h['agents_inbound'] for h in day['hours']], list(line['agents']))
+
+    def test_targets_window_and_fallback_are_the_lines(self):
+        from resource_fte import forecast_engine
+        defaults = forecast_engine.ENGINE_SETTING_DEFAULTS
+        self.assertEqual(m.HOUR_SL_FLOOR, defaults['hour_sl_floor'])
+        self.assertEqual(m.DEFAULT_SETTINGS['ar_max'], defaults['ar_max'])
+        self.assertEqual((m.DEFAULT_SETTINGS['sl_target'], m.DEFAULT_SETTINGS['sl_seconds']),
+                         (defaults['sl_target'], defaults['sl_seconds']))
+        self.assertEqual(m.DEFAULT_SETTINGS['occ'], defaults['max_occupancy'])
+        self.assertEqual(m.MEASURE_WINDOW_DAYS, forecast_engine.PARAMS_WINDOW_DAYS)
+        calls = [self.file['inbound'][hour][2] for hour in range(24)]
+        self.assertEqual(
+            forecast_engine.staffing_for_day(calls, {'aht_seconds': 113.0}, defaults)['agents'],
+            forecast_engine.staffing_for_day(calls, {'aht_seconds': 113.0, 'patience_seconds': m.FALLBACK_PATIENCE_SECONDS},
+                                             defaults)['agents'])
+
+    def test_without_a_measurement_the_day_is_counted_and_marked(self):
+        inbound = [self.file['inbound'][hour][0] for hour in range(24)]
+        zeros = [0.0] * 24
+        day = m.staff_day(inbound, zeros, zeros, m.DEFAULT_SETTINGS, {'aht_seconds': None, 'patience_seconds': None})
+        self.assertFalse(day['measured'])
+        self.assertEqual(day['aht_seconds'], 187.0)
+        self.assertEqual(day['patience_seconds'], m.FALLBACK_PATIENCE_SECONDS)
+        self.assertGreater(sum(h['agents'] for h in day['hours']), 0)
+        self.assertTrue(m.staff_day(inbound, zeros, zeros, m.DEFAULT_SETTINGS, self.MEASURED)['measured'])
+
+
+class MeasureTests(unittest.TestCase):
+    """Замер для Erlang A — за 28 закрытых суток до дня, как ночной замер ОП."""
+
+    def setUp(self):
+        self.today = date(2026, 11, 27)
+        inbound = {}
+        # 40 суток: в 10:00 девять принятых по 120 с (ждали по 6 с) и один брошенный, ждавший 30 с.
+        for back in range(1, 41):
+            inbound[self.today - timedelta(days=back)] = {10: {
+                'offered': 10.0, 'answered': 9.0, 'lost': 1.0, 'talk_seconds': 9 * 120.0,
+                'wait_answered_seconds': 9 * 6.0, 'wait_lost_seconds': 30.0, 'lost_waited': 1.0}}
+        self.data = _FakeData(self.today, inbound)
+
+    def test_window_is_28_closed_days_before_the_day(self):
+        ahead = self.data.measure(date(2026, 12, 3))
+        self.assertEqual(ahead['window'], ['2026-10-30', '2026-11-26'])
+        self.assertEqual(ahead['days'], 28)
+        self.assertEqual(ahead['aht_seconds'], 120.0)
+        # Терпение = всё ожидание / брошенные с ожиданием: (9 × 6 + 30) / 1 = 84 с.
+        self.assertEqual(ahead['patience_seconds'], 84.0)
+        # Прошедший день видит только то, что было до него.
+        self.assertEqual(self.data.measure(date(2026, 11, 20))['window'], ['2026-10-23', '2026-11-19'])
+
+    def test_open_days_stay_out(self):
+        closed = [day for day in self.data.inbound if day != date(2026, 11, 26)]
+        self.assertEqual(_FakeData(self.today, self.data.inbound, complete=closed).measure(date(2026, 12, 3))['days'], 27)
+
+    def test_no_calls_no_measurement(self):
+        empty = _FakeData(self.today, {})
+        result = empty.measure(date(2026, 12, 3))
+        self.assertIsNone(result['aht_seconds'])
+        self.assertIsNone(result['patience_seconds'])
+        self.assertIsNone(result['window'])
+
+    def test_profile_counts_with_the_measurement(self):
+        profile = m.profile_for_date(self.data, date(2026, 12, 3), {**m.DEFAULT_SETTINGS, 'inbound_source': 'history'})
+        self.assertEqual(profile['op_model']['staffing_model'], 'erlang_a')
+        self.assertTrue(profile['op_model']['measured'])
+        self.assertEqual(profile['aht_seconds'], 120.0)
+        self.assertEqual(profile['op_model']['patience_seconds'], 84.0)
+        self.assertEqual(profile['op_model']['measure_window'], ['2026-10-30', '2026-11-26'])
+        self.assertIsNotNone(profile['op_model']['day_ar'])
+        self.assertTrue(all('op_ar' in row for row in profile['hourly_profile']))
+
+    def test_erlang_c_profile_keeps_the_settings_talk_time(self):
+        settings = {**m.DEFAULT_SETTINGS, 'inbound_source': 'history', 'staffing_model': 'erlang_c'}
+        profile = m.profile_for_date(self.data, date(2026, 12, 3), settings)
+        self.assertEqual(profile['aht_seconds'], 187.0)
+        self.assertEqual(profile['op_model']['staffing_model'], 'erlang_c')
+        self.assertIsNone(profile['op_model']['measure_window'])
+
+    def test_actual_need_uses_the_same_day_model(self):
+        day = date(2026, 11, 20)
+        actual = m.actual_for_period(self.data, day, day, m.DEFAULT_SETTINGS)[day.isoformat()]
+        offered = [self.data.inbound[day].get(hour, {}).get('offered', 0.0) for hour in range(24)]
+        expected = m.staff_day(offered, [0.0] * 24, [0.0] * 24, m.DEFAULT_SETTINGS, self.data.measure(day))
+        self.assertAlmostEqual(actual['actual_report_fte'], sum(h['fte'] for h in expected['hours']), places=6)
+
+    def test_summary_carries_the_model_and_the_measurement(self):
+        settings = {**m.DEFAULT_SETTINGS, 'inbound_source': 'history'}
+        profiles = m.period_profiles(self.data, date(2026, 11, 30), date(2026, 12, 6), settings)
+        summary = m._op_model_summary(profiles, m.normalize_settings(settings))
+        self.assertEqual(summary['staffing_model'], 'erlang_a')
+        self.assertEqual((summary['aht_seconds'], summary['patience_seconds']), (120.0, 84.0))
+        self.assertTrue(summary['measured'])
+        self.assertEqual(summary['unmeasured_days'], [])
+
+    def test_data_reaches_back_far_enough_for_the_measurement(self):
+        start = date(2026, 12, 1)
+        self.assertEqual(m._history_start(start, {'history_weeks': 1}), start - timedelta(days=28))
+        self.assertEqual(m._history_start(start, {'history_weeks': 4}), start - timedelta(days=35))
+
+
+class OpDataQueryTests(unittest.TestCase):
+    def test_inbound_query_reads_the_waits_like_the_nightly_measurement(self):
+        class Cursor:
+            def __init__(self):
+                self.calls = []
+                self.rows = []
+
+            def execute(self, sql, params=None):
+                self.calls.append((sql, params))
+                if 'FROM cdr_sync_days' in sql and 'JOIN' not in sql:
+                    self.rows = [(date(2026, 11, 20),)]
+                elif "t.queue <> ''" in sql:
+                    self.rows = [(date(2026, 11, 20), 10, 10, 9, 1, 1080.0, 54.0, 30.0, 1)]
+                else:
+                    self.rows = []
+
+            def fetchall(self):
+                return self.rows
+
+        cursor = Cursor()
+        with mock.patch.object(m, '_not_test_sql', return_value=''):
+            data = m.OpData(cursor, date(2026, 11, 1), date(2026, 11, 26), ['101'], date(2026, 11, 27))
+        sql, params = next((sql, params) for sql, params in cursor.calls if "t.queue <> ''" in sql)
+        self.assertEqual(sql.count('%s'), len(params))
+        row = data.inbound[date(2026, 11, 20)][10]
+        self.assertEqual((row['wait_answered_seconds'], row['wait_lost_seconds'], row['lost_waited']), (54.0, 30.0, 1.0))
+        engine = _read('resource_fte/forecast_engine.py')
+        for expression in ("SUM(t.wait_seconds) FILTER (WHERE t.call_type = ", "COUNT(t.wait_seconds) FILTER (WHERE t.call_type = "):
+            self.assertIn(expression, sql)
+            self.assertIn(expression, engine)
+
+
 class ClockAndSavepointTests(unittest.TestCase):
     def test_today_is_almaty_not_the_utc_session(self):
         # Сессии пула в UTC: до 05:00 по Алматы закрытые вчерашние сутки считались «сегодня».
@@ -259,6 +463,17 @@ class SettingsTests(unittest.TestCase):
         merged = m.validate_settings_payload({'aht_in_seconds': '150,5', 'include_outbound': False}, current)
         self.assertEqual(merged['aht_in_seconds'], 150.5)
         self.assertFalse(merged['include_outbound'])
+
+    def test_model_and_lost_calls_limit(self):
+        cfg = m.normalize_settings({'staffing_model': 'oracle', 'ar_max': 0.9})
+        self.assertEqual((cfg['staffing_model'], cfg['ar_max']), ('erlang_a', 0.05))
+        current = m.normalize_settings({})
+        with self.assertRaisesRegex(ValueError, 'Модель входящих'):
+            m.validate_settings_payload({'staffing_model': 'x'}, current)
+        with self.assertRaisesRegex(ValueError, 'Потерянных не больше'):
+            m.validate_settings_payload({'ar_max': 0.7}, current)
+        merged = m.validate_settings_payload({'staffing_model': 'ERLANG_C', 'ar_max': '0,03'}, current)
+        self.assertEqual((merged['staffing_model'], merged['ar_max']), ('erlang_c', 0.03))
 
     def test_every_bounded_key_has_a_default(self):
         for key, low, high, integer, message in m._NUMERIC_BOUNDS:

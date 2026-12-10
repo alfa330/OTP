@@ -2315,7 +2315,7 @@ const OP_DIRECTION = {
   chartLegend: FORECAST_CHART_LEGEND_ITEMS.filter((item) => !OP_HIDDEN_DISPLAY_KEYS.has(item.key)),
   tabs: VIEW_TABS_OP,
   title: 'Расчет ресурсов · Основа ОП',
-  forecastText: 'Входящие — Erlang C под цель SL, исходящие «Основы» — нагрузкой в общий пул.',
+  forecastText: 'Входящие — Erlang A под цели дня (Erlang C — переключателем в настройках), исходящие «Основы» — нагрузкой в общий пул.',
   billing: OP_BILLING,
   hasAnswerRate: false,
   hasLosses: true,
@@ -2338,14 +2338,17 @@ const OP_DIRECTION = {
 
 // Вводные «Основы ОП» — те же, что в файле постановщика («Erlang_C_.xlsx»). Числа —
 // тем же полем, что вводные линии; выбор из двух вариантов — сегментами с «i».
+// Четвёртый элемент поля — модель, у которой оно есть: у Erlang A разговор не вводится
+// (замер), зато есть доля потерянных; у Erlang C — наоборот.
 const OP_SETTINGS_NUMBER_GROUPS = [
   {
     title: 'Входящие',
     fields: [
       ['history_weeks', 'Недель истории', '1'],
-      ['aht_in_seconds', 'AHT входа, сек', '1'],
+      ['aht_in_seconds', 'AHT входа, сек', '1', 'erlang_c'],
       ['sl_target', 'Цель SL', '0.01'],
       ['sl_seconds', 'SL, сек', '1'],
+      ['ar_max', 'Потерь, не больше', '0.01', 'erlang_a'],
     ],
   },
   {
@@ -2368,11 +2371,27 @@ const OP_SETTINGS_NUMBER_GROUPS = [
 ];
 const OP_SETTINGS_KEYS = [
   ...OP_SETTINGS_NUMBER_GROUPS.flatMap((group) => group.fields.map(([key]) => key)),
+  'staffing_model',
   'inbound_source',
   'include_outbound',
   'fte_rounding',
   'shift_rounding',
 ];
+const OP_MODEL_OPTIONS = [
+  { value: 'erlang_a', label: 'Erlang A' },
+  { value: 'erlang_c', label: 'Erlang C' },
+];
+const OP_MODEL_HINT = [
+  'Erlang A — как у линии СЗоВ: учитывает, что звонящие бросают трубку; цель — на день целиком: SL и доля потерянных; время разговора и терпение звонящих — замер по звонкам «Основы» за 28 дней',
+  'Erlang C — модель файла расчёта: каждый час под цель SL, время разговора — из настроек',
+];
+// Модель берётся только из ответа сервера: фронт выезжает раньше API, а старый сервер поля
+// не отдаёт и считает по Erlang C — экран не должен писать «Erlang A» раньше времени.
+const opModelOf = (settings = {}) => (settings?.staffing_model === 'erlang_a' ? 'erlang_a' : 'erlang_c');
+const opFieldsFor = (group, model) => group.fields.filter(([, , , only]) => !only || only === model);
+const opMeasureText = (opModel = {}) => (opModel.measured
+  ? `разговор ${formatSeconds(opModel.aht_seconds)} и терпение ${formatSeconds(opModel.patience_seconds)} по замеру`
+  : `замера нет, разговор ${formatSeconds(opModel.aht_seconds)} по умолчанию`);
 const OP_INBOUND_SOURCE_OPTIONS = [
   { value: 'timesfm', label: 'Прогноз ОП' },
   { value: 'history', label: 'Среднее за недели' },
@@ -2387,7 +2406,7 @@ const OP_OUTBOUND_OPTIONS = [
 ];
 const OP_OUTBOUND_HINT = [
   'Учитывать — соединённые звонки и недозвоны «Основы» добавляют нагрузку в общий пул; людей в час не меньше, чем нужно входящим',
-  'Не учитывать — люди только под входящие по Erlang C',
+  'Не учитывать — люди только под входящие',
 ];
 
 // Текст под заголовком прогноза: откуда звонки и как считаются люди — по фактическим
@@ -2402,10 +2421,29 @@ const describeOpForecast = (opModel = {}, settings = {}) => {
   const sl = Math.round(Number(settings.sl_target || 0.8) * 100);
   const slSeconds = Math.round(Number(settings.sl_seconds || 20));
   const occ = Math.round(Number(settings.occ || 0.85) * 100);
-  const people = settings.include_outbound === false
-    ? `Люди по часам — Erlang C под SL ${sl}/${slSeconds}.`
-    : `Люди по часам — Erlang C под SL ${sl}/${slSeconds} и исходящие «Основы» при занятости до ${occ} %.`;
-  return `${calls} ${people}`;
+  if (opModelOf(settings) === 'erlang_a') {
+    const ar = formatPreciseNumber(Number(settings.ar_max ?? 0.05) * 100, 1);
+    const outbound = settings.include_outbound === false ? '' : `; исходящие «Основы» — при занятости до ${occ} %`;
+    return `${calls} Люди по часам — Erlang A: за день SL ${sl}/${slSeconds}, потерянных до ${ar} %${outbound}.`;
+  }
+  const outbound = settings.include_outbound === false ? '' : ` и исходящие «Основы» при занятости до ${occ} %`;
+  return `${calls} Люди по часам — Erlang C под SL ${sl}/${slSeconds}${outbound}.`;
+};
+
+// Текст над почасовым FTE выбранного дня. Цели модели уже названы над периодом — здесь
+// только своё у дня: разговор и терпение, с которыми он посчитан, и что вышло за день.
+const describeOpDay = (day = {}, settings = {}) => {
+  const opModel = day.op_model || {};
+  if (opModel.staffing_model === 'erlang_a') {
+    const result = opModel.day_sl == null
+      ? ''
+      : `; за день SL ${formatPercent(opModel.day_sl, 1)}, потерянных ${formatPercent(opModel.day_ar, 1)}`;
+    return `Люди по часам — Erlang A: ${opMeasureText(opModel)}${result}.`;
+  }
+  const sl = Math.round(Number(settings.sl_target || 0.8) * 100);
+  const slSeconds = Math.round(Number(settings.sl_seconds || 20));
+  const outbound = settings.include_outbound === false ? '' : ' и исходящие «Основы»';
+  return `Люди по часам — Erlang C под SL ${sl}/${slSeconds}${outbound}, AHT входа ${formatSeconds(day.forecast_aht_seconds)}.`;
 };
 
 const OpChoice = ({ label, hintTitle, hintLines, value, options, onChange }) => {
@@ -2427,9 +2465,13 @@ const OpChoice = ({ label, hintTitle, hintLines, value, options, onChange }) => 
   );
 };
 
-const OpSettingsPanel = ({ draft, setDraft, onSave, inputClass }) => {
+const OpSettingsPanel = ({ draft, setDraft, onSave, inputClass, opModel }) => {
   if (!draft) return null;
   const setValue = (key, value) => setDraft((current) => ({ ...current, [key]: value }));
+  const model = opModelOf(draft);
+  // Замер показан только у сохранённого Erlang A: у черновика, только что переключённого
+  // с Erlang C, его ещё не считали.
+  const measured = model === 'erlang_a' && opModel?.staffing_model === 'erlang_a' ? opModel : null;
   return (
     <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
       <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-slate-900">
@@ -2437,6 +2479,14 @@ const OpSettingsPanel = ({ draft, setDraft, onSave, inputClass }) => {
         Настройки расчета
       </div>
       <div className="space-y-4">
+        <OpChoice
+          label="Модель входящих"
+          hintTitle="Как считаются люди под входящие"
+          hintLines={OP_MODEL_HINT}
+          value={model}
+          options={OP_MODEL_OPTIONS}
+          onChange={(value) => setValue('staffing_model', value)}
+        />
         <OpChoice
           label="Прогноз входящих"
           hintTitle="Откуда берётся число звонков на день"
@@ -2457,7 +2507,7 @@ const OpSettingsPanel = ({ draft, setDraft, onSave, inputClass }) => {
           <div key={group.title}>
             <div className="mb-1.5 text-xs font-semibold text-slate-700">{group.title}</div>
             <div className="grid grid-cols-2 gap-3">
-              {group.fields.map(([key, label, step]) => (
+              {opFieldsFor(group, model).map(([key, label, step]) => (
                 <label key={key} className="block">
                   <span className="text-xs font-medium text-slate-500">{label}</span>
                   <input
@@ -2470,6 +2520,13 @@ const OpSettingsPanel = ({ draft, setDraft, onSave, inputClass }) => {
                 </label>
               ))}
             </div>
+            {group.title === 'Входящие' && measured ? (
+              <p className="mt-2 text-xs text-slate-500 tabular-nums">
+                {measured.measured
+                  ? `Замер: разговор ${formatSeconds(measured.aht_seconds)}, терпение ${formatSeconds(measured.patience_seconds)}`
+                  : `Замера нет, разговор ${formatSeconds(measured.aht_seconds)} по умолчанию`}
+              </p>
+            ) : null}
           </div>
         ))}
         <div className="grid grid-cols-2 gap-3">
@@ -6766,6 +6823,17 @@ const ResourceFteView = ({
 
       {isOp && settingsDraft ? (
         <>
+          <RfPhoneGroup label="Модель входящих" hint={OP_MODEL_HINT.join('. ')}>
+            <div className="px-4 py-3">
+              <IosSegmented
+                value={opModelOf(settingsDraft)}
+                onChange={(value) => setSettingsDraft((current) => ({ ...current, staffing_model: value }))}
+                options={OP_MODEL_OPTIONS}
+                stretch
+                ariaLabel="Модель входящих"
+              />
+            </div>
+          </RfPhoneGroup>
           <RfPhoneGroup label="Прогноз входящих" hint={OP_INBOUND_SOURCE_HINT.join('. ')}>
             <div className="px-4 py-3">
               <IosSegmented
@@ -6790,7 +6858,7 @@ const ResourceFteView = ({
           </RfPhoneGroup>
           {OP_SETTINGS_NUMBER_GROUPS.map((group) => (
             <RfPhoneGroup key={group.title} label={group.title}>
-              {group.fields.map(([key, label]) => (
+              {opFieldsFor(group, opModelOf(settingsDraft)).map(([key, label]) => (
                 <RfPhoneInputRow
                   key={key}
                   label={label}
@@ -9287,7 +9355,7 @@ const ResourceFteView = ({
           )}
           {activeDashboardView === 'settings' && isOp && (
           <aside className="space-y-4">
-            <OpSettingsPanel draft={settingsDraft} setDraft={setSettingsDraft} onSave={handleSaveSettings} inputClass={inputClass} />
+            <OpSettingsPanel draft={settingsDraft} setDraft={setSettingsDraft} onSave={handleSaveSettings} inputClass={inputClass} opModel={nextWeekForecast.opModel} />
           </aside>
           )}
           {activeDashboardView === 'settings' && !isChat && !isOp && (
@@ -9798,7 +9866,7 @@ const ResourceFteView = ({
                                 {isChat
                                   ? `Час считается как чаты часа ÷ ${formatNumber(chatCapacityPerHourValue, 1)} чатов в час на человека.`
                                   : isOp
-                                    ? `Люди по часам — Erlang C под SL ${Math.round(Number(overview?.settings?.sl_target || 0.8) * 100)}/${Math.round(Number(overview?.settings?.sl_seconds || 20))}${overview?.settings?.include_outbound === false ? '' : ' и исходящие «Основы»'}, AHT входа ${formatSeconds(selectedForecastDay.forecast_aht_seconds)}.`
+                                    ? describeOpDay(selectedForecastDay, overview?.settings || {})
                                   : selectedForecastDay.engine
                                     ? `Звонки — ${selectedForecastDay.engine.method_label}; люди по часам — Erlang A под цели SL и AR, AHT ${formatSeconds(selectedForecastDay.engine.aht_seconds)}.`
                                     : `Разбивка использует AHT дня ${formatSeconds(selectedForecastDay.forecast_aht_seconds)} и единые коэффициенты.`}
