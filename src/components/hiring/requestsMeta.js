@@ -275,6 +275,13 @@ export const changedFieldsText = (payload) => {
     return changes.map((change) => FIELD_LABELS[change.field] || change.field).join(', ');
 };
 
+// Закрытие FTE без нового кандидата (ТЗ 3.3, ФТ-47): тот же список, что hr_process/rules.py CLOSURE_LABELS.
+export const CLOSURE_VARIANTS = [
+    { value: 'internal', label: 'Внутренний ресурс' },
+    { value: 'former', label: 'Бывший сотрудник' },
+];
+export const CLOSURE_LABELS = { internal: 'Внутренний ресурс', former: 'Бывший сотрудник' };
+
 /** Подробность строки журнала одной фразой — для событий, где суть в данных, а не в комментарии. */
 export const eventNote = (event) => {
     const payload = event?.payload || {};
@@ -282,8 +289,14 @@ export const eventNote = (event) => {
         return payload.from_name ? `${payload.from_name} → ${payload.to_name}` : payload.to_name;
     }
     if (event?.kind === 'approval_overdue' && payload.since) return `Ждёт решения с ${dayText(payload.since)}`;
+    if (['internal_closed', 'internal_undone'].includes(event?.kind) && payload.employee_name) {
+        return [payload.employee_name, CLOSURE_LABELS[payload.variant]?.toLowerCase()].filter(Boolean).join(' · ');
+    }
     return '';
 };
+
+/** Поиск сотрудника «по первым буквам ФИО» стоит запускать: две буквы и больше (как сервер). */
+export const employeeSearchReady = (text) => String(text || '').replace(/\s+/g, '').length >= 2;
 
 /** Плитки-отборы вкладки: число и отбор сразу. «Ждут вас» — только тем, кого заявки ждут. */
 export const TILE_KEYS = ['waiting', 'draft', 'approval', 'work', 'done'];

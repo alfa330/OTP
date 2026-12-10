@@ -283,6 +283,18 @@ class HrProcessService:
         for event in events:
             event['label'] = rules.event_label(event['kind'])
         actions = access.allowed_actions(ctx, request, current)
+        fte = queries.fte_of_request(cursor, request['id'])
+        closures = queries.request_closures(cursor, request['id'])
+        for closure in closures:
+            closure['variant_label'] = rules.CLOSURE_LABELS.get(closure['variant'], closure['variant'])
+            # Отменить можно только закрытие текущей задачи: прошлый месяц — в итогах переноса.
+            closure['undoable'] = (not closure['cancelled_at'] and closure.get('plan_id') == request.get('plan_id')
+                                   and 'undo_internal' in actions)
+        # Закрыть сотрудником — пока есть свободная штатная единица; отменять — есть что.
+        if not any(row['status'] in (rules.FTE_PLANNED, rules.FTE_OPEN) for row in fte):
+            actions = [action for action in actions if action != 'close_internal']
+        if not any(closure['undoable'] for closure in closures):
+            actions = [action for action in actions if action != 'undo_internal']
         # Шаг согласующего: с какого дня ждёт и до какого дня решение в срок (ТЗ 6: просрочка согласования).
         approval_since = approval_due = None
         if request['status'] == rules.R_APPROVAL and request.get('approval_step') in (rules.STEP_DEPARTMENT,
@@ -300,7 +312,8 @@ class HrProcessService:
             'steps': steps,
             'track': rules.track(request),
             'events': events,
-            'fte': queries.fte_of_request(cursor, request['id']),
+            'fte': fte,
+            'closures': closures,
             'plan': plan,
             'monitoring_file': monitoring_file and {
                 'id': monitoring_file['id'], 'file_name': monitoring_file['file_name'],
@@ -579,6 +592,101 @@ class HrProcessService:
                     self._push(cursor, [user_id], 'hrp_monitoring', 'Мониторинг ЗП: %s' % request_title(request),
                                'Вас назначили ответственным' + (', срок — %s' % due.strftime('%d.%m.%Y') if due else ''),
                                request_id, now, dedupe_key='hrp:%s:monitoring_to:%s:%s' % (request_id, user_id, now.isoformat()))
+            request = queries.get_request(cursor, request_id)
+            return self._card(cursor, ctx, request, self._current_approver(cursor, request))
+
+    # ─── Закрытие без нового кандидата (ФТ-47) ───────────────────────────────
+
+    def employees(self, ctx, query, variant):
+        """Поиск сотрудника «по первым буквам ФИО» для закрытия FTE: внутренний ресурс — работающие, бывший — любые."""
+        if not (access.can_see_requests(ctx) and (access.is_hr(ctx) or access.is_recruiter(ctx))):
+            raise _forbidden()
+        words = rules.employee_search_words(query)
+        with self._cursor() as cursor:
+            return queries.employees_search(cursor, words, working_only=variant != rules.CLOSE_FORMER)
+
+    def _lock_request_with_plan(self, cursor, ctx, request_id):
+        """Замки в порядке ночной сверки и решения по заявке: заявки задачи, потом сама задача — без взаимных блокировок."""
+        peek = queries.get_request(cursor, request_id)
+        if not peek:
+            raise _not_found()
+        if peek.get('plan_id'):
+            queries.lock_plan_requests(cursor, peek['plan_id'])
+        request, current = self._load(cursor, ctx, request_id, for_update=True)
+        if request.get('plan_id') != peek.get('plan_id'):
+            raise HrpError('Заявку только что перенесли в другую задачу — откройте её заново', code='HRP_RETRY', status=409)
+        plan_row = queries.plan(cursor, request['plan_id'], for_update=True) if request.get('plan_id') else None
+        return request, current, plan_row
+
+    def close_internally(self, ctx, request_id, data):
+        """ФТ-47: FTE заявки закрыта внутренним ресурсом или бывшим сотрудником — «вместо добавления нового кандидата».
+        Свободная штатная единица — «Занята» этим сотрудником, закрытие — в факте месячной задачи; сверка сразу: все FTE
+        закрыты — заявка «Закрыта», план выполнен — задача тоже."""
+        data = data if isinstance(data, dict) else {}
+        variant = rules.clean_choice(data.get('variant'), rules.CLOSURE_VARIANTS, label='Вариант')
+        if not variant:
+            raise HrpError('Выберите: внутренний ресурс или бывший сотрудник', code='HRP_FIELD_REQUIRED',
+                           fields={'variant': 'Выберите вариант'})
+        if not data.get('employee_id'):
+            raise HrpError('Выберите сотрудника', code='HRP_FIELD_REQUIRED', fields={'employee_id': 'Выберите сотрудника'})
+        employee_id = rules.clean_int(data.get('employee_id'), label='Сотрудник', required=True)
+        comment = rules.clean_text(data.get('comment'), 1000, label='Комментарий')
+        now = self._now()
+        actor_id, actor_name = self._actor(ctx)
+        with self._cursor() as cursor:
+            request, _current, plan_row = self._lock_request_with_plan(cursor, ctx, request_id)
+            if not access.can_close_internally(ctx, request):
+                raise HrpError('Закрыть FTE сотрудником могут HR и рекрутер задачи, пока заявка в работе',
+                               code='HRP_CANNOT_CLOSE', status=409)
+            person = queries.employee(cursor, employee_id)
+            if not person:
+                raise HrpError('Сотрудник не найден', code='HRP_BAD_EMPLOYEE', fields={'employee_id': 'Не найден'})
+            if variant == rules.CLOSE_INTERNAL and person['fired']:
+                raise HrpError('Сотрудник уволен — отметьте его как бывшего сотрудника', code='HRP_BAD_EMPLOYEE',
+                               fields={'employee_id': 'Уволен'})
+            if queries.employee_closes_request(cursor, request_id, employee_id):
+                raise HrpError('Этот сотрудник уже закрыл FTE этой заявки', code='HRP_DUPLICATE', status=409,
+                               fields={'employee_id': 'Уже закрыл FTE'})
+            fte_id = queries.take_open_fte(cursor, request_id, employee_id, now)
+            if not fte_id:
+                raise HrpError('Свободных штатных единиц у заявки нет', code='HRP_NO_OPEN_FTE', status=409)
+            plan_id = request.get('plan_id')
+            queries.add_internal_closure(cursor, request_id, plan_id, fte_id, variant, employee_id, comment, actor_id, now)
+            queries.update_request(cursor, request_id, {'updated_at': now})
+            queries.add_event(cursor, request_id, 'internal_closed', actor_id, actor_name, now, comment=comment,
+                              payload={'variant': variant, 'employee_id': employee_id, 'employee_name': person['name'],
+                                       'fte_id': fte_id})
+            if plan_row and not plan_row.get('carried_to') and \
+                    (plan_row.get('status') or rules.M_OPEN) in rules.ACTIVE_MONTHLY_STATUSES:
+                self._settle_one(cursor, plan_id, now)
+            request = queries.get_request(cursor, request_id)
+            return self._card(cursor, ctx, request, self._current_approver(cursor, request))
+
+    def undo_internal(self, ctx, request_id, closure_id, reason):
+        """Ошибочное закрытие сотрудником: HR отменяет с причиной, штатная единица снова «Открыта». Строка остаётся в
+        истории (ТЗ 8.2). Закрытие прошлого месяца — уже в итогах переноса, его не трогаем."""
+        reason = rules.clean_text(reason, 1000, label='Причина')
+        if not reason:
+            raise HrpError('Укажите причину', code='HRP_REASON_REQUIRED', fields={'reason': 'Причина обязательна'})
+        now = self._now()
+        actor_id, actor_name = self._actor(ctx)
+        with self._cursor() as cursor:
+            request, _current, _plan_row = self._lock_request_with_plan(cursor, ctx, request_id)
+            if not access.can_undo_internal(ctx, request):
+                raise HrpError('Отменить закрытие может HR, пока заявка в работе', code='HRP_CANNOT_UNDO', status=409)
+            closure = queries.internal_closure(cursor, closure_id, for_update=True)
+            if not closure or int(closure['request_id']) != int(request_id) or closure.get('cancelled_at'):
+                raise HrpError('Закрытие не найдено', code='HRP_NOT_FOUND', status=404)
+            if closure.get('plan_id') != request.get('plan_id'):
+                raise HrpError('Это закрытие прошлого месяца — оно уже в итогах', code='HRP_CANNOT_UNDO', status=409)
+            queries.cancel_internal_closure(cursor, closure_id, actor_id, reason, now)
+            if closure.get('fte_id'):
+                queries.free_fte(cursor, closure['fte_id'], closure['employee_user_id'], now)
+            names = queries.user_names(cursor, [closure['employee_user_id']])
+            queries.update_request(cursor, request_id, {'updated_at': now})
+            queries.add_event(cursor, request_id, 'internal_undone', actor_id, actor_name, now, comment=reason,
+                              payload={'variant': closure['variant'], 'employee_id': closure['employee_user_id'],
+                                       'employee_name': names.get(int(closure['employee_user_id']))})
             request = queries.get_request(cursor, request_id)
             return self._card(cursor, ctx, request, self._current_approver(cursor, request))
 
@@ -914,6 +1022,7 @@ class HrProcessService:
             moves = [target for target in rules.MONTHLY_STATUSES
                      if target != status and access.can_move_plan(ctx, row, target)]
             return dict(row, status=status, items=items, fact=fact, structure=numbers['structure'],
+                        internal_closed=sum(queries.internal_closures_by_request(cursor, row['id']).values()),
                         remainder=max(float(row['plan_fte'] or 0) - fact, 0),
                         overdue=rules.monthly_overdue(dict(row, status=status), self._now().date())
                         and float(row['plan_fte'] or 0) > fact,
@@ -1096,9 +1205,15 @@ class HrProcessService:
         requests = queries.plan_requests(cursor, plan_id)
         per_request, _loose = queries.request_plan_items(cursor, plan_id)
         need = {int(request['id']): per_request.get(int(request['id']), 0.0) for request in requests}
+        # ФТ-47: FTE, закрытые сотрудником, — факт именно своей заявки; найм из воронки делят остальные потребности.
+        internal = queries.internal_closures_by_request(cursor, plan_id)
+        own = {request_id: min(value, float(internal.get(request_id, 0))) for request_id, value in need.items()}
+        hires = max(float(fact or 0) - sum(internal.values()), 0.0)
         active = (rules.R_APPROVED, rules.R_IN_WORK)
         order = sorted(requests, key=lambda request: request['status'] in active)   # устойчиво: срок внутри групп
-        covered = rules.allocate_fact([(int(request['id']), need[int(request['id'])]) for request in order], fact)
+        rest = rules.allocate_fact([(int(request['id']), need[int(request['id'])] - own[int(request['id'])])
+                                    for request in order], hires)
+        covered = {request_id: own[request_id] + rest.get(request_id, 0.0) for request_id in need}
         return requests, need, covered
 
     def _settle_one(self, cursor, plan_id, now):

@@ -13,6 +13,9 @@ access.py, какие данные годятся — rules.py, SQL — queries.
     POST   /requests/<id>/submit               отправить на согласование
     POST   /requests/<id>/monitoring           мониторинг ЗП: файл + диапазон (multipart: payload, file)
     POST   /requests/<id>/monitoring/assign    другой ответственный за мониторинг ЗП (HR): {user_id}
+    GET    /requests/employees?q=&variant=     сотрудники по первым буквам ФИО (закрытие без нового кандидата)
+    POST   /requests/<id>/internal             FTE закрыта внутренним ресурсом / бывшим сотрудником (ФТ-47)
+    POST   /requests/<id>/internal/<cid>/cancel  отменить ошибочное закрытие (HR, с причиной)
     POST   /requests/<id>/decision             решение согласующего: approve / return / reject + comment
     POST   /requests/<id>/cancel               отменить с причиной
     GET    /requests/<id>/files/<file_id>      файл заявки (итоговый файл мониторинга)
@@ -143,6 +146,21 @@ def register_routes(route, *, hr_service):
     @guarded
     def hrp_monitoring_assign(request_id, ctx):
         return _ok(hr_service.assign_monitoring(ctx, request_id, _body().get('user_id')))
+
+    @route('/requests/employees')
+    @guarded
+    def hrp_employees(ctx):
+        return _ok({'items': hr_service.employees(ctx, (request.args.get('q') or '')[:80], request.args.get('variant'))})
+
+    @route('/requests/<int:request_id>/internal', methods=('POST',))
+    @guarded
+    def hrp_close_internal(request_id, ctx):
+        return _ok(hr_service.close_internally(ctx, request_id, _body()))
+
+    @route('/requests/<int:request_id>/internal/<int:closure_id>/cancel', methods=('POST',))
+    @guarded
+    def hrp_undo_internal(request_id, closure_id, ctx):
+        return _ok(hr_service.undo_internal(ctx, request_id, closure_id, _body().get('reason')))
 
     @route('/requests/<int:request_id>/decision', methods=('POST',))
     @guarded

@@ -5,7 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, eventNote, filledPortraitCount, fteText, formFromCard, moneyInput,
+    CLOSURE_VARIANTS, EMPTY_FORM, PORTRAIT_FIELDS, applyPosition, changedFieldsText, dayText, employeeSearchReady, eventNote,
+    filledPortraitCount, fteText, formFromCard, moneyInput,
     monthName, money, portraitFields, portraitGroups, positionsFor, rangeText, requestBody, statusText, tabOfField, tabsWithProblems,
     trackSteps,
 } from '../src/components/hiring/requestsMeta.js';
@@ -127,6 +128,18 @@ test('journal notes: who took over the salary monitoring and since when approval
     assert.equal(eventNote({ kind: 'approval_overdue', payload: { since: '2026-12-01T12:00:00' } }), 'Ждёт решения с 01.12.2026');
     assert.equal(eventNote({ kind: 'request_saved', payload: { changes: [] } }), '');
     assert.equal(eventNote(null), '');
+});
+
+test('closing an FTE without a new candidate: variants, search threshold and journal note', () => {
+    // Тот же список, что hr_process/rules.py CLOSURE_LABELS.
+    assert.deepEqual(CLOSURE_VARIANTS.map((item) => item.value), ['internal', 'former']);
+    assert.equal(employeeSearchReady('и'), false);
+    assert.equal(employeeSearchReady(' и в '), true);
+    assert.equal(employeeSearchReady('Ив'), true);
+    assert.equal(eventNote({ kind: 'internal_closed', payload: { employee_name: 'Иванова А.', variant: 'former' } }),
+        'Иванова А. · бывший сотрудник');
+    assert.equal(eventNote({ kind: 'internal_undone', payload: { employee_name: 'Иванова А.', variant: 'internal' } }),
+        'Иванова А. · внутренний ресурс');
 });
 
 test('requests tab sits before the board, and request-only people see just it', () => {

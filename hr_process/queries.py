@@ -753,6 +753,114 @@ def set_fte_status_for_request(cursor, request_id, status, now, only_statuses=No
     return cursor.rowcount
 
 
+# ─── Закрытие без нового кандидата (ФТ-47) ───────────────────────────────────
+
+def employees_search(cursor, words, *, working_only, limit=rules.EMPLOYEE_SEARCH_LIMIT):
+    """Сотрудники «по первым буквам ФИО»: каждое слово запроса — начало какого-нибудь слова имени (ё = е). Внутренний
+    ресурс — только работающие; бывший сотрудник — любые (уволенного могли уже вернуть в штат)."""
+    if not words:
+        return []
+    where = ["u.name IS NOT NULL"]
+    params = []
+    for word in words:
+        where.append("(replace(lower(u.name), 'ё', 'е') LIKE %s OR replace(lower(u.name), 'ё', 'е') LIKE %s)")
+        params.extend([word + '%', '% ' + word + '%'])
+    if working_only:
+        where.append("COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')")
+    cursor.execute("""
+        SELECT u.id, u.name, d.name AS department_name,
+               COALESCE(u.status, 'working') IN ('fired', 'dismissal') AS fired
+          FROM users u LEFT JOIN departments d ON d.id = u.department_id
+         WHERE """ + ' AND '.join(where) + """
+         ORDER BY (COALESCE(u.status, 'working') IN ('fired', 'dismissal')), u.name
+         LIMIT %s
+    """, params + [int(limit)])
+    return _all(cursor)
+
+
+def employee(cursor, user_id):
+    cursor.execute("""
+        SELECT u.id, u.name, COALESCE(u.status, 'working') IN ('fired', 'dismissal') AS fired
+          FROM users u WHERE u.id = %s
+    """, (int(user_id),))
+    return _one(cursor)
+
+
+def take_open_fte(cursor, request_id, employee_id, now):
+    """Свободная штатная единица заявки — «Занята» этим сотрудником. None — свободных нет."""
+    cursor.execute("""
+        UPDATE hrp_fte SET status = 'occupied', employee_user_id = %s, status_at = %s
+         WHERE id = (SELECT id FROM hrp_fte WHERE request_id = %s AND status IN ('planned', 'open')
+                      ORDER BY id LIMIT 1)
+        RETURNING id
+    """, (int(employee_id), now, int(request_id)))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
+def free_fte(cursor, fte_id, employee_id, now):
+    """Отменили закрытие сотрудником — его штатная единица снова «Открыта»."""
+    cursor.execute("""
+        UPDATE hrp_fte SET status = 'open', employee_user_id = NULL, status_at = %s
+         WHERE id = %s AND status = 'occupied' AND employee_user_id = %s
+    """, (now, int(fte_id), int(employee_id)))
+    return cursor.rowcount
+
+
+def add_internal_closure(cursor, request_id, plan_id, fte_id, variant, employee_id, comment, by, now):
+    cursor.execute("""
+        INSERT INTO hrp_internal_closures (request_id, plan_id, fte_id, variant, employee_user_id, comment, created_by,
+                                           created_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+    """, (int(request_id), plan_id, fte_id, variant, int(employee_id), comment, int(by), now))
+    return int(cursor.fetchone()[0])
+
+
+def internal_closure(cursor, closure_id, for_update=False):
+    cursor.execute("""
+        SELECT id, request_id, plan_id, fte_id, variant, employee_user_id, cancelled_at
+          FROM hrp_internal_closures WHERE id = %s""" + (" FOR UPDATE" if for_update else ""), (int(closure_id),))
+    return _one(cursor)
+
+
+def cancel_internal_closure(cursor, closure_id, by, reason, now):
+    cursor.execute("""
+        UPDATE hrp_internal_closures SET cancelled_at = %s, cancelled_by = %s, cancel_reason = %s
+         WHERE id = %s AND cancelled_at IS NULL
+    """, (now, int(by), reason, int(closure_id)))
+    return cursor.rowcount
+
+
+def request_closures(cursor, request_id):
+    """Закрытия заявки без нового кандидата — для карточки (и отменённые: история)."""
+    cursor.execute("""
+        SELECT c.id, c.variant, c.employee_user_id, e.name AS employee_name, c.comment, c.plan_id, c.created_at,
+               a.name AS created_by_name, c.cancelled_at, c.cancel_reason
+          FROM hrp_internal_closures c
+          LEFT JOIN users e ON e.id = c.employee_user_id
+          LEFT JOIN users a ON a.id = c.created_by
+         WHERE c.request_id = %s ORDER BY c.id
+    """, (int(request_id),))
+    return _all(cursor)
+
+
+def employee_closes_request(cursor, request_id, employee_id):
+    cursor.execute("""
+        SELECT 1 FROM hrp_internal_closures
+         WHERE request_id = %s AND employee_user_id = %s AND cancelled_at IS NULL LIMIT 1
+    """, (int(request_id), int(employee_id)))
+    return cursor.fetchone() is not None
+
+
+def internal_closures_by_request(cursor, plan_id):
+    """{request_id: сколько FTE заявки закрыто сотрудниками в этой задаче} — засчитываются своей заявке первыми."""
+    cursor.execute("""
+        SELECT request_id, COUNT(*) FROM hrp_internal_closures
+         WHERE plan_id = %s AND cancelled_at IS NULL GROUP BY request_id
+    """, (int(plan_id),))
+    return {int(request_id): int(count) for request_id, count in cursor.fetchall()}
+
+
 def plan(cursor, plan_id, for_update=False):
     cursor.execute("""
         SELECT p.id, p.month, p.vacancy_id, v.name AS vacancy_name, p.department_id, d.name AS department_name,
@@ -812,7 +920,13 @@ def approved_requests_of_plan(cursor, plan_id):
 
 
 def plan_fact(cursor, plan_row):
-    """Факт месячной задачи — то же правило, что у рабочего стола воронки (hiring/routes.py: desk):
+    """Факт месячной задачи: найм из воронки (plan_hires) и FTE, закрытые внутренним ресурсом или бывшим сотрудником
+    (ФТ-47: «закрытая так FTE засчитывается в факт месячной задачи»)."""
+    return plan_hires(cursor, plan_row) + sum(internal_closures_by_request(cursor, plan_row['id']).values())
+
+
+def plan_hires(cursor, plan_row):
+    """Найм из воронки — то же правило, что у рабочего стола воронки (hiring/routes.py: desk):
     кандидаты «Отработал 7 дней» месяца по вакансии, отделу и (если назначен) рекрутеру плана."""
     month = plan_row['month']
     start = datetime(month.year, month.month, 1)
@@ -892,7 +1006,9 @@ def plans_summary(cursor, plan_ids):
     items = plan_items(cursor, ids)
     cursor.execute("""
         SELECT p.id, p.status, p.status_reason, p.carried_to,
-               (SELECT COUNT(*) FROM hrp_requests q WHERE q.plan_id = p.id) AS requests
+               (SELECT COUNT(*) FROM hrp_requests q WHERE q.plan_id = p.id) AS requests,
+               (SELECT COUNT(*) FROM hrp_internal_closures c WHERE c.plan_id = p.id AND c.cancelled_at IS NULL)
+                   AS internal_closed
           FROM hiring_plans p WHERE p.id = ANY(%s)
     """, (ids,))
     result = {}
@@ -905,6 +1021,8 @@ def plans_summary(cursor, plan_ids):
             'requests': int(row['requests'] or 0),
             'structure': numbers['structure'],
             'from_requests': bool(items.get(int(row['id']))),
+            # ФТ-47: FTE, закрытые сотрудниками, — в факте задачи (рабочий стол прибавляет их к найму из воронки).
+            'internal_closed': int(row['internal_closed'] or 0),
         }
     return result
 

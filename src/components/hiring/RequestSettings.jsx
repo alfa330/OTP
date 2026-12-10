@@ -416,7 +416,9 @@ export const PlanSheet = ({ open, planId, api, toast, recruiters = [], canManage
                         <GroupRow label="Причина" stacked>{plan.status_reason}</GroupRow>
                         <GroupRow label="План, FTE">{fteText(plan.plan_fte)}</GroupRow>
                         <GroupRow label="Из чего">{structure}</GroupRow>
-                        <GroupRow label="Закрыто">{fteText(plan.fact)}</GroupRow>
+                        <GroupRow label="Закрыто">
+                            {`${fteText(plan.fact)}${plan.internal_closed ? ` · из них сотрудниками ${fteText(plan.internal_closed)}` : ''}`}
+                        </GroupRow>
                         <GroupRow label="Остаток">{fteText(plan.remainder)}</GroupRow>
                         <GroupRow label="Срок закрытия">
                             {plan.planned_date ? <span className={plan.overdue ? 'font-semibold text-rose-600' : ''}>{dayText(plan.planned_date)}{plan.overdue ? ' · просрочен' : ''}</span> : ''}

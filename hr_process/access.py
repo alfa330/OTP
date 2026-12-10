@@ -191,6 +191,22 @@ def can_cancel(ctx, request):
     return request.get('status') == rules.R_DRAFT and _is_author_side(ctx, request)
 
 
+def can_close_internally(ctx, request):
+    """ФТ-47: «вместо добавления нового кандидата» — FTE заявки закрыть внутренним ресурсом или бывшим сотрудником. Пока
+    заявка в плане найма: HR и рекрутер её месячной задачи (подбор ведёт он)."""
+    if request.get('status') not in (rules.R_APPROVED, rules.R_IN_WORK):
+        return False
+    if is_hr(ctx):
+        return True
+    recruiter_id = request.get('plan_recruiter_id')
+    return bool(recruiter_id) and int(recruiter_id) == int(ctx['user_id'])
+
+
+def can_undo_internal(ctx, request):
+    """Ошибочное закрытие сотрудником отменяет HR, пока заявка в работе: закрытую заявку назад не открываем."""
+    return request.get('status') in (rules.R_APPROVED, rules.R_IN_WORK) and is_hr(ctx)
+
+
 def can_change_manager(ctx):
     """«Руководитель: из оргструктуры; меняется только при наличии прав» — HR и суперадмин."""
     return is_hr(ctx)
@@ -208,6 +224,10 @@ def allowed_actions(ctx, request, approver_id=None):
         actions.append('assign_monitoring')
     if can_decide(ctx, request, approver_id):
         actions.extend(['approve', 'return', 'reject'])
+    if can_close_internally(ctx, request):
+        actions.append('close_internal')
+    if can_undo_internal(ctx, request):
+        actions.append('undo_internal')
     if can_cancel(ctx, request):
         actions.append('cancel')
     return actions

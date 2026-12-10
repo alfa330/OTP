@@ -9,6 +9,7 @@
     hrp_routes           маршрут согласования роста: отдел → согласующий (ТЗ 5.1)
     hrp_settings         настройки процесса: SLA по типу персонала, сроки, согласующие по умолчанию
     hrp_files            файлы заявок: итоговый файл мониторинга ЗП (ФТ-41)
+    hrp_internal_closures  FTE, закрытые внутренним ресурсом или бывшим сотрудником (ФТ-47)
 
 Решения, которые видны в DDL:
 
@@ -186,6 +187,28 @@ _STATEMENTS = [
     # колокол и Telegram один раз на шаг). Следующий шаг, новый круг и смена согласующего начинают отсчёт заново.
     "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS step_at TIMESTAMP",
     "ALTER TABLE hrp_requests ADD COLUMN IF NOT EXISTS step_notified_at TIMESTAMP",
+
+    # ФТ-47: FTE заявки закрыта внутренним ресурсом или бывшим сотрудником — вместо нового кандидата. Строка держит
+    # штатную единицу (fte_id) и месячную задачу, в факт которой она засчитана (plan_id). Ошибочную отметку HR
+    # отменяет (cancelled_*), строка остаётся в истории (ТЗ 8.2: сущности не удаляются).
+    """
+    CREATE TABLE IF NOT EXISTS hrp_internal_closures (
+        id                SERIAL PRIMARY KEY,
+        request_id        INTEGER NOT NULL,
+        plan_id           INTEGER,
+        fte_id            INTEGER,
+        variant           VARCHAR(16) NOT NULL,
+        employee_user_id  INTEGER NOT NULL,
+        comment           TEXT,
+        created_by        INTEGER NOT NULL,
+        created_at        TIMESTAMP NOT NULL DEFAULT %(now)s,
+        cancelled_at      TIMESTAMP,
+        cancelled_by      INTEGER,
+        cancel_reason     TEXT
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hrp_internal_closures_request ON hrp_internal_closures (request_id)",
+    "CREATE INDEX IF NOT EXISTS idx_hrp_internal_closures_plan ON hrp_internal_closures (plan_id) WHERE cancelled_at IS NULL",
 
     # Журнал справочников (ТЗ 8.2): должности, сроки, согласующие и маршрут — кто, когда, было → стало.
     """

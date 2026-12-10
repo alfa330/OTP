@@ -210,6 +210,16 @@ FTE_STATUS_LABELS = {
     FTE_CLOSED: 'Закрыта',
 }
 
+# ─── Закрытие без нового кандидата (ТЗ 3.3, ФТ-47) ───────────────────────────
+# «Закрыта за счёт внутренних ресурсов или бывших сотрудников»: ставится вместо добавления нового кандидата, закрытая
+# так FTE засчитывается в факт месячной задачи.
+CLOSE_INTERNAL = 'internal'
+CLOSE_FORMER = 'former'
+CLOSURE_VARIANTS = (CLOSE_INTERNAL, CLOSE_FORMER)
+CLOSURE_LABELS = {CLOSE_INTERNAL: 'Внутренний ресурс', CLOSE_FORMER: 'Бывший сотрудник'}
+EMPLOYEE_SEARCH_MIN = 2
+EMPLOYEE_SEARCH_LIMIT = 20
+
 # ─── «Участники» раздела: поимённые роли поверх отделов ──────────────────────
 # Роли ТЗ (раздел 2), которых нет в оргструктуре портала: «Права хранятся в настройках ролей
 # iCore, а не в коде» — их выдаёт HR в «Справочниках».
@@ -243,6 +253,8 @@ EVENT_LABELS = {
     'monitoring_overdue': 'Просрочен мониторинг ЗП',
     'monitoring_assigned': 'Назначен ответственный за мониторинг ЗП',
     'approval_overdue': 'Затянулось согласование',
+    'internal_closed': 'FTE закрыта без нового кандидата',
+    'internal_undone': 'Отменено закрытие без нового кандидата',
     'approver_changed': 'Сменился согласующий',
     'position_saved': 'Должность сохранена',
     'settings_saved': 'Справочник изменён',
@@ -738,6 +750,14 @@ def monthly_numbers(items, fact=0):
     plan = sum(structure.values())
     fact = int(fact or 0)
     return {'plan': plan, 'structure': structure, 'fact': fact, 'remainder': max(plan - fact, 0)}
+
+
+def employee_search_words(text):
+    """Поиск сотрудника «по первым буквам ФИО» (ТЗ 3.3): слова запроса, ё = е; слишком короткий запрос — пусто."""
+    words = [word for word in re.split(r'\s+', str(text or '').strip().lower().replace('ё', 'е')) if word]
+    if sum(len(word) for word in words) < EMPLOYEE_SEARCH_MIN:
+        return []
+    return words[:4]
 
 
 def allocate_fact(requests, fact):

@@ -1075,3 +1075,99 @@ def test_slow_approval_is_told_once_per_step(api, db, clock):
                     (datetime(2026, 12, 1, 12, 0), second['id']))
     api.telegram.clear()
     assert api.hr.sla_overdue() == 1 and 'ждёт решения с 01.12.2026' in api.telegram[0][1]
+
+
+def _former_employee(db, user_id, name):
+    with db._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES (%s, %s, 'operator', 'fired', %s)",
+                    (user_id, name, OP))
+
+
+def test_internal_or_former_employee_closes_fte(api, db):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _approved(api, position_id)                                  # 2 FTE, задача декабря, рекрутера нет
+    plan_id = card['plan']['id']
+    _add_user(db, 70, 'Иванова Айгерим Сериковна', department_id=OP)
+    _former_employee(db, 71, 'Петров Ербол Нурланович')
+    # ТЗ 3.3: сотрудник — поиск по первым буквам ФИО; внутренний ресурс — работающие, бывший — и уволенные.
+    found = _ok(api.as_(HR_MGR).get('/requests/employees', q='иван айг', variant='internal'))['items']
+    assert [person['id'] for person in found] == [70]
+    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='Пет', variant='internal'))['items'] == []
+    former = _ok(api.as_(HR_MGR).get('/requests/employees', q='ербол', variant='former'))['items']
+    assert [(person['id'], person['fired']) for person in former] == [(71, True)]
+    assert _ok(api.as_(HR_MGR).get('/requests/employees', q='и', variant='internal'))['items'] == []
+    assert api.as_(OP_HEAD).get('/requests/employees', q='иван').status_code == 403
+    # Заявитель FTE не закрывает; уволенного внутренним ресурсом не отметить; без варианта — нельзя.
+    assert 'close_internal' not in _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))['actions']
+    assert api.as_(OP_HEAD).post('/requests/%s/internal' % card['id'],
+                                 {'variant': 'internal', 'employee_id': 70}).status_code == 409
+    bad = api.as_(HR_MGR).post('/requests/%s/internal' % card['id'], {'variant': 'internal', 'employee_id': 71})
+    assert bad.status_code == 400 and 'employee_id' in bad.get_json()['fields']
+    no_variant = api.as_(HR_MGR).post('/requests/%s/internal' % card['id'], {'employee_id': 70})
+    assert no_variant.status_code == 400 and 'variant' in no_variant.get_json()['fields']
+    # HR закрывает одну FTE внутренним ресурсом: штатная единица занята им, факт задачи 1, заявка ещё в плане.
+    card = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % card['id'],
+                                    {'variant': 'internal', 'employee_id': 70, 'comment': 'Перевод из СЗоВ'}))
+    assert card['status'] == 'approved' and card['plan']['fact'] == 1
+    assert sorted((f['status'], f['employee_name'] or '') for f in card['fte']) == [
+        ('occupied', 'Иванова Айгерим Сериковна'), ('open', '')]
+    assert card['closures'][0]['variant_label'] == 'Внутренний ресурс' and card['closures'][0]['comment'] == 'Перевод из СЗоВ'
+    assert card['events'][-1]['kind'] == 'internal_closed' and card['events'][-1]['payload']['employee_name']
+    assert api.as_(HR_MGR).post('/requests/%s/internal' % card['id'],
+                                {'variant': 'internal', 'employee_id': 70}).status_code == 409
+    # Рекрутер задачи закрывает вторую FTE бывшим сотрудником — заявка и задача закрываются сразу, без ночной сверки.
+    _ok(api.as_(HR_MGR).patch('/plans/%s' % plan_id, {'recruiter_id': REC}))
+    assert 'close_internal' in _ok(api.as_(REC).get('/requests/%s' % card['id']))['actions']
+    card = _ok(api.as_(REC).post('/requests/%s/internal' % card['id'], {'variant': 'former', 'employee_id': 71}))
+    assert card['status'] == 'closed' and {f['status'] for f in card['fte']} == {'occupied'}
+    assert db.one("SELECT status, status_reason FROM hiring_plans WHERE id = %s", (plan_id,)) == ('closed', 'План выполнен')
+    plan = _ok(api.as_(HR_MGR).get('/plans/%s/card' % plan_id))
+    assert plan['fact'] == 2 and plan['internal_closed'] == 2 and plan['remainder'] == 0
+    assert 'close_internal' not in card['actions'] and 'undo_internal' not in card['actions']
+    # Рабочий стол рекрутера считает их в факте задачи.
+    desk_plan = [row for row in _ok(api.as_(REC).get('/desk', month='2026-12'))['plans'] if row['id'] == plan_id][0]
+    assert desk_plan['fact'] == 2 and desk_plan['remaining'] == 0
+
+
+def test_internal_closure_counts_for_its_own_request(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    first = _approved(api, position_id, fte_count=1)                    # срок 17.12
+    clock.moment = NOW + timedelta(days=2)
+    second = _approved(api, position_id, fte_count=1)                   # та же задача, срок 19.12
+    assert first['plan']['id'] == second['plan']['id']
+    _add_user(db, 70, 'Иванова Айгерим Сериковна', department_id=OP)
+    second = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % second['id'], {'variant': 'internal', 'employee_id': 70}))
+    # Закрыта именно вторая заявка (её сотрудник); первая, хоть срок у неё раньше, ждёт найма.
+    assert second['status'] == 'closed'
+    assert _ok(api.as_(HR_MGR).get('/requests/%s' % first['id']))['status'] == 'approved'
+    _hire(db, position_id, datetime(2026, 12, 6, 12, 0))
+    api.hr.settle_plans(datetime(2026, 12, 6, 23, 0))
+    assert _ok(api.as_(HR_MGR).get('/requests/%s' % first['id']))['status'] == 'closed'
+
+
+def test_hr_undoes_a_mistaken_internal_closure_of_this_month_only(api, db, clock):
+    position_id = _position(api, LINEAR_POSITION)
+    card = _approved(api, position_id, fte_count=3)
+    _add_user(db, 70, 'Иванова Айгерим Сериковна', department_id=OP)
+    _add_user(db, 72, 'Сидорова Мария', department_id=OP)
+    card = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % card['id'], {'variant': 'internal', 'employee_id': 70}))
+    closure_id = card['closures'][0]['id']
+    assert 'undo_internal' in card['actions'] and card['closures'][0]['undoable'] is True
+    assert 'undo_internal' not in _ok(api.as_(OP_HEAD).get('/requests/%s' % card['id']))['actions']
+    path = '/requests/%s/internal/%s/cancel' % (card['id'], closure_id)
+    assert api.as_(HR_MGR).post(path, {}).status_code == 400
+    card = _ok(api.as_(HR_MGR).post(path, {'reason': 'Не тот сотрудник'}))
+    assert {f['status'] for f in card['fte']} == {'open'} and card['plan']['fact'] == 0
+    assert card['closures'][0]['cancelled_at'] and card['closures'][0]['undoable'] is False
+    assert card['events'][-1]['kind'] == 'internal_undone' and card['events'][-1]['comment'] == 'Не тот сотрудник'
+    assert api.as_(HR_MGR).post(path, {'reason': 'ещё раз'}).status_code == 404
+    # Закрытие декабря после переноса остатка — уже в итогах месяца: отменить нельзя, в январь едут 2 FTE.
+    card = _ok(api.as_(HR_MGR).post('/requests/%s/internal' % card['id'], {'variant': 'internal', 'employee_id': 72}))
+    december = card['closures'][-1]['id']
+    clock.moment = datetime(2027, 1, 1, 0, 30)
+    assert api.hr.carry_over()[0]['fte'] == 2
+    card = _ok(api.as_(HR_MGR).get('/requests/%s' % card['id']))
+    assert card['plan']['month'] == '2027-01-01' and card['plan']['plan_fte'] == 2
+    assert 'undo_internal' not in card['actions'] and card['closures'][-1]['undoable'] is False
+    assert api.as_(HR_MGR).post('/requests/%s/internal/%s/cancel' % (card['id'], december),
+                                {'reason': 'x'}).status_code == 409

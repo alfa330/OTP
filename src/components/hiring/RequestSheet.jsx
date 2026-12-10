@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Ban, Check, Download, FileUp, Loader2, Paperclip, Pencil, Repeat, Send, TrendingUp, Undo2 } from 'lucide-react';
-import { IosModal, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
+import { Ban, Check, Download, FileUp, Loader2, Paperclip, Pencil, Repeat, Send, TrendingUp, Undo2, UserCheck } from 'lucide-react';
+import { IosModal, IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
+import EmployeePicker from './EmployeePicker';
 import useIsMobileShell from '../common/useIsMobileShell';
 import { Loading } from '../hr_office/hrUi';
 import { saveBlob } from '../fixed_assets/fixedAssetsMeta';
@@ -9,7 +10,7 @@ import {
     SheetTabs, StatusMark, StatusWord, Stepper,
 } from '../fixed_assets/fixedAssetsUi';
 import {
-    MONTHLY_STATUS_LABELS, PORTRAIT_FIELDS, REASON_LABELS, SALARY_CHECK, SELECTION_FLAGS, STAFF_TYPE_LABELS, STATUS_TONE,
+    CLOSURE_VARIANTS, MONTHLY_STATUS_LABELS, PORTRAIT_FIELDS, REASON_LABELS, SALARY_CHECK, SELECTION_FLAGS, STAFF_TYPE_LABELS, STATUS_TONE,
     WORK_FORMAT_LABELS, INTERVIEW_STAGES_LABEL, changedFieldsText, dateTimeText, dayText, errorFields, errorText, eventNote, fteText,
     money, monthName, rangeText, statusText, trackSteps,
 } from './requestsMeta';
@@ -28,6 +29,7 @@ const REASON_LOOK = { growth: [TrendingUp, 'blue'], replacement: [Repeat, 'viole
 const MODE_TITLES = {
     approve: 'Утвердить заявку', return: 'Вернуть на доработку', reject: 'Отклонить заявку', cancel: 'Отменить заявку',
     monitoring: 'Мониторинг ЗП', assign: 'Ответственный за мониторинг',
+    internal: 'Закрыть FTE сотрудником', undo_internal: 'Отменить закрытие',
 };
 /* Кнопка-ссылка внутри строки группы («Сменить»): не спорит с главной кнопкой окна. */
 const ROW_LINK = 'shrink-0 rounded-lg px-2 py-1 text-[13px] font-semibold text-blue-600 transition hover:bg-blue-50';
@@ -43,6 +45,8 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const [comment, setComment] = useState('');
     const [monitoring, setMonitoring] = useState({ monitoring_min: '', monitoring_max: '', monitoring_comment: '' });
     const [responsible, setResponsible] = useState(null);
+    const [internal, setInternal] = useState({ variant: 'internal', employee: null, comment: '' });
+    const [undoing, setUndoing] = useState(null);
     const [file, setFile] = useState(null);
     const [fields, setFields] = useState({});
     const [busy, setBusy] = useState('');
@@ -93,6 +97,16 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
     const startAssign = () => { startMode('assign'); setResponsible(card?.monitoring_hr_id || null); };
     const assign = () => act('assign', () => api.post(`/requests/${requestId}/monitoring/assign`, { user_id: responsible }))
         .then((data) => { if (data) toast('Ответственный назначен', 'success'); });
+    /* ФТ-47: FTE закрыта внутренним ресурсом или бывшим сотрудником — вместо нового кандидата. */
+    const startInternal = () => { startMode('internal'); setInternal({ variant: 'internal', employee: null, comment: '' }); };
+    const closeInternal = () => act('internal', () => api.post(`/requests/${requestId}/internal`, {
+        variant: internal.variant, employee_id: internal.employee?.id || null, comment: internal.comment,
+    })).then((data) => {
+        if (data) toast(data.status === 'closed' ? 'FTE закрыта — заявка выполнена' : 'FTE закрыта сотрудником', 'success');
+    });
+    const startUndo = (closure) => { startMode('undo_internal'); setUndoing(closure); };
+    const undoInternal = () => act('undo_internal', () => api.post(`/requests/${requestId}/internal/${undoing.id}/cancel`, { reason: comment }))
+        .then((data) => { if (data) toast('Закрытие отменено — штатная единица снова открыта', 'success'); });
     const download = async (item) => {
         try {
             saveBlob(await api.blob(`/requests/${requestId}/files/${item.id}`), item.file_name);
@@ -121,6 +135,24 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                 <button type="button" className={iosBtnSecondary} onClick={back} disabled={Boolean(busy)}>Назад</button>
                 <button type="button" className={iosBtnPrimary} onClick={attachMonitoring} disabled={Boolean(busy)}>
                     {spinner('monitoring') || <Send size={15} />} Отправить согласующему
+                </button>
+            </div>
+        );
+    } else if (mode === 'internal') {
+        footer = (
+            <div className="flex justify-end gap-2">
+                <button type="button" className={iosBtnSecondary} onClick={back} disabled={Boolean(busy)}>Назад</button>
+                <button type="button" className={iosBtnPrimary} onClick={closeInternal} disabled={Boolean(busy) || !internal.employee}>
+                    {spinner('internal') || <UserCheck size={15} />} Закрыть FTE
+                </button>
+            </div>
+        );
+    } else if (mode === 'undo_internal') {
+        footer = (
+            <div className="flex justify-end gap-2">
+                <button type="button" className={iosBtnSecondary} onClick={back} disabled={Boolean(busy)}>Назад</button>
+                <button type="button" className={`${iosBtnPrimary} !bg-rose-600 hover:!bg-rose-700`} onClick={undoInternal} disabled={Boolean(busy)}>
+                    {spinner('undo_internal')} Отменить закрытие
                 </button>
             </div>
         );
@@ -167,6 +199,10 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
         } else if (actions.includes('edit')) {
             buttons.push(<button key="edit" type="button" className={iosBtnPrimary} onClick={() => onEdit(card)}><Pencil size={15} /> Изменить</button>);
         }
+        // ФТ-47: вместо нового кандидата — свой сотрудник или бывший; пока у заявки есть свободная штатная единица.
+        if (actions.includes('close_internal')) {
+            buttons.push(<button key="internal" type="button" className={iosBtnSecondary} onClick={startInternal}><UserCheck size={15} /> Закрыть сотрудником</button>);
+        }
         footer = buttons.length ? <div className="flex flex-wrap items-center justify-end gap-2">{buttons}</div> : null;
     }
 
@@ -209,7 +245,25 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                             </Footnote>
                         </>
                     )}
-                    {mode === 'assign' ? null : mode === 'monitoring' ? (
+                    {mode === 'internal' && (
+                        <>
+                            <IosSegmented stretch value={internal.variant} options={CLOSURE_VARIANTS} ariaLabel="Чем закрыта FTE"
+                                          onChange={(value) => setInternal((prev) => ({ ...prev, variant: value, employee: null }))} />
+                            <Field label="Сотрудник" required error={fields.employee_id || fields.variant || ''}>
+                                <EmployeePicker api={api} variant={internal.variant} value={internal.employee} invalid={Boolean(fields.employee_id)}
+                                                onChange={(person) => setInternal((prev) => ({ ...prev, employee: person }))} />
+                            </Field>
+                            <Field label="Комментарий">
+                                <textarea className={TEXTAREA} value={internal.comment} placeholder="Например, перевод из другого отдела"
+                                          onChange={(event) => setInternal((prev) => ({ ...prev, comment: event.target.value }))} />
+                            </Field>
+                            <Footnote>Свободная штатная единица заявки станет занятой этим сотрудником, закрытие засчитается в план найма.</Footnote>
+                        </>
+                    )}
+                    {mode === 'undo_internal' && undoing && (
+                        <Footnote>{[undoing.employee_name, undoing.variant_label?.toLowerCase(), dayText(undoing.created_at)].filter(Boolean).join(' · ')}. Штатная единица снова станет открытой.</Footnote>
+                    )}
+                    {['assign', 'internal'].includes(mode) ? null : mode === 'monitoring' ? (
                         <>
                             <div className="grid gap-3" style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}>
                                 <Field label="Рекомендовано от, ₸" required error={fields.monitoring_min || ''}>
@@ -236,7 +290,8 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                             </Field>
                         </>
                     ) : (
-                        <Field label={mode === 'cancel' ? 'Причина отмены' : 'Комментарий'} required={mode !== 'approve'} error={fields.comment || fields.reason || ''}>
+                        <Field label={mode === 'cancel' ? 'Причина отмены' : mode === 'undo_internal' ? 'Почему отменяем' : 'Комментарий'}
+                               required={mode !== 'approve'} error={fields.comment || fields.reason || ''}>
                             <textarea autoFocus className={`${TEXTAREA} ${fields.comment || fields.reason ? FIELD_INVALID : ''}`} value={comment}
                                       onChange={(event) => setComment(event.target.value)}
                                       placeholder={mode === 'approve' ? 'Можно без комментария' : ''} />
@@ -317,6 +372,28 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                         </Group>
                                     </div>
                                 )}
+                                {(card.closures || []).length > 0 && (
+                                    <div>
+                                        <GroupTitle>Закрыто без нового кандидата</GroupTitle>
+                                        <Group>
+                                            {card.closures.map((closure) => (
+                                                <div key={closure.id} className="flex items-center gap-3 px-4 py-2.5">
+                                                    <div className={`min-w-0 flex-1 ${closure.cancelled_at ? 'opacity-60' : ''}`}>
+                                                        <div className={`truncate text-[14px] text-slate-900 ${closure.cancelled_at ? 'line-through' : ''}`}>{closure.employee_name}</div>
+                                                        <div className="truncate text-[12.5px] text-slate-500">
+                                                            {[closure.variant_label, dayText(closure.created_at),
+                                                                closure.cancelled_at ? `отменено: ${closure.cancel_reason || ''}` : closure.comment].filter(Boolean).join(' · ')}
+                                                        </div>
+                                                    </div>
+                                                    {closure.undoable && (
+                                                        <button type="button" className={ROW_LINK} onClick={() => startUndo(closure)}
+                                                                aria-label={`Отменить закрытие: ${closure.employee_name || ''}`}>Отменить</button>
+                                                    )}
+                                                </div>
+                                            ))}
+                                        </Group>
+                                    </div>
+                                )}
                             </div>
                         )}
 
@@ -376,7 +453,8 @@ export default function RequestSheet({ open, requestId, api, toast, meta, onClos
                                                     <span className="shrink-0 text-[14px] text-slate-500">Ответственный HR</span>
                                                     <span className="flex min-w-0 items-center gap-1">
                                                         <span className="truncate text-[14px] text-slate-900">{card.monitoring_hr_name || 'Не назначен'}</span>
-                                                        <button type="button" className={ROW_LINK} onClick={startAssign}>Сменить</button>
+                                                        <button type="button" className={ROW_LINK} onClick={startAssign}
+                                                                aria-label="Сменить ответственного за мониторинг">Сменить</button>
                                                     </span>
                                                 </div>
                                             ) : <GroupRow label="Ответственный HR">{card.monitoring_hr_name}</GroupRow>}

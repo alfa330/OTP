@@ -377,6 +377,12 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             plans = [plan for plan in _plans_with_process(cursor, plans)
                      if not plan.get('hidden') and plan.get('status') != 'cancelled']
             for plan in plans:
+                # ФТ-47: FTE, закрытые внутренним ресурсом или бывшим сотрудником, — тоже факт задачи.
+                if plan.get('internal_closed'):
+                    plan['fact'] += int(plan['internal_closed'])
+                    plan['remaining'] = max(0.0, float(plan['plan_fte'] or 0) - plan['fact'])
+                    plan['overdue'] = bool(plan['planned_date'] and plan['planned_date'] < today.date()
+                                           and plan['remaining'] > 0)
                 if plan.get('status') in ('paused', 'closed'):
                     plan['overdue'] = False
             tasks = queries.desk_tasks(cursor, recruiter_id or ctx['user_id'], today, today + timedelta(days=1), desk_filters)
