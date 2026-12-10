@@ -2451,8 +2451,7 @@ def _decode_legacy_sensitive_qr_token(token):
     }
 
 
-def _is_sensitive_access_qr_confirmed(user_id, session_id, cursor=None):
-    """Подтверждена ли сессия QR-кодом — сам флаг сессии, без места."""
+def _is_sensitive_access_unlocked(user_id, session_id, cursor=None):
     if not user_id or not session_id:
         return False
     try:
@@ -2461,19 +2460,6 @@ def _is_sensitive_access_qr_confirmed(user_id, session_id, cursor=None):
     except Exception as exc:
         logging.error(f"Failed to check sensitive session access: {exc}")
         return False
-
-
-def _is_sensitive_access_unlocked(user_id, session_id, cursor=None):
-    """Открыты ли закрытые разделы в этой сессии: QR подтверждён И место не мешает.
-
-    Место (зоны доступа, раздел «QR доступ» → «Зоны», 10.12.2026) только держит открытое
-    закрытым: человеку, которого проверяют по месту, нужна свежая точка в одной из его зон
-    (qr_geo/gate.py). Остальным — как раньше, по одному QR.
-    """
-    if not _is_sensitive_access_qr_confirmed(user_id, session_id, cursor=cursor):
-        return False
-    from qr_geo import gate as qr_geo_gate
-    return qr_geo_gate.session_geo_ok(db, user_id, session_id, cursor=cursor)
 
 
 def _sensitive_access_granted_for_user(user_id, cursor=None):
@@ -14367,8 +14353,6 @@ def get_admin_session_user(user_id):
         detail = db.get_active_session_user_detail(user_id)
         if not detail:
             return jsonify({"error": "User not found"}), 404
-        from qr_geo import gate as qr_geo_gate
-        device_labels = qr_geo_gate.device_labels(db, detail.get("sessions") or [])
 
         user = detail["user"]
         current_session_id = _current_session_id_from_access_token()
@@ -14408,9 +14392,7 @@ def get_admin_session_user(user_id):
                 "can_grant_sensitive_access": bool(grant_allowed)
             },
             "sessions": [
-                # device_label — подпись с моделью телефона, если браузер её сообщил (qr_geo, 10.12.2026).
-                {**_serialize_admin_session(item, current_session_id),
-                 "device_label": device_labels.get(item["session_id"])}
+                _serialize_admin_session(item, current_session_id)
                 for item in detail["sessions"]
             ],
             "access_events": [_serialize_access_event(e) for e in detail["access_events"]]
@@ -14627,9 +14609,6 @@ def grant_admin_session_sensitive_access(session_id):
         # сессию могли прервать, и «открыто» оказалось бы враньём.
         if not updated:
             return jsonify({"error": "Не удалось открыть доступ: сессия изменилась"}), 409
-        # Как при скане QR: новая выдача — новая проверка места (зоны доступа).
-        from qr_geo import gate as qr_geo_gate
-        qr_geo_gate.reset_session(db, session_id)
 
         # Всё из request и g вычислено ДО потока: он уходит из контекста Flask, и
         # обращение к ним оттуда бросает RuntimeError. Сессию и супервайзера для
@@ -14687,13 +14666,6 @@ def request_sensitive_access_qr():
         token, expires_at = _build_sensitive_qr_token(session_id=session_id, user_id=requester_id)
         qr_payload = f"{SENSITIVE_QR_PREFIX}{token}"
 
-        # Что браузер знает о своём устройстве (модель телефона на Android) — к сессии: её покажет
-        # экран подтверждения у того, кто сканирует код (qr_geo/device.py).
-        payload = request.get_json(silent=True) or {}
-        if isinstance(payload.get('device'), dict):
-            from qr_geo import gate as qr_geo_gate
-            qr_geo_gate.save_device(db, session_id, payload['device'])
-
         return jsonify({
             "status": "success",
             "qr_payload": qr_payload,
@@ -14725,23 +14697,15 @@ def get_sensitive_access_status():
         role = _normalize_user_role(requester[3])
         session_id = _current_session_id_from_access_token()
         required = role in SENSITIVE_QR_GATED_ROLES
-        geo = {"required": False}
         if required:
-            # qr_granted — сам QR; granted — то, что решает замок: QR и место (зоны доступа).
-            qr_granted = bool(_is_sensitive_access_qr_confirmed(requester_id, session_id))
-            from qr_geo import gate as qr_geo_gate
-            geo = qr_geo_gate.status(db, requester_id, session_id, qr_granted)
-            granted = qr_granted and (not geo.get("required") or bool(geo.get("ok")))
+            granted = bool(_is_sensitive_access_unlocked(requester_id, session_id))
         else:
-            qr_granted = True
             granted = True
 
         return jsonify({
             "status": "success",
             "required": required,
             "granted": granted,
-            "qr_granted": qr_granted,
-            "geo": geo,
             "session_id": session_id
         }), 200
     except Exception as e:
@@ -14928,9 +14892,6 @@ def preview_sensitive_access_qr():
         claims = context["claims"]
         department_id = db.get_user_department_id(operator[0])
         department = db.get_department_by_id(department_id) if department_id else None
-        # С какого устройства открывают доступ и где он будет действовать — подтверждающему
-        # видно до нажатия (зоны доступа, 10.12.2026).
-        from qr_geo import gate as qr_geo_gate
 
         return jsonify({
             "status": "success",
@@ -14944,11 +14905,8 @@ def preview_sensitive_access_qr():
             "operator_role": _normalize_user_role(operator[3]),
             "avatar_url": _build_avatar_signed_url(operator[15], operator[16]),
             # Код уже подтверждён этой же сессии — повторное нажатие ничего не
-            # сломает, но человеку честнее сказать заранее. Сам QR, без места: сессию,
-            # закрытую выходом из зоны, этот же флаг уже показал бы закрытой.
-            "already_granted": bool(_is_sensitive_access_qr_confirmed(operator[0], claims["session_id"])),
-            "device_label": qr_geo_gate.device_label(db, claims["session_id"]),
-            "geo_zones": qr_geo_gate.zone_names(db, operator[0]),
+            # сломает, но человеку честнее сказать заранее.
+            "already_granted": bool(_is_sensitive_access_unlocked(operator[0], claims["session_id"])),
             "session_id": claims["session_id"],
             "token_expires_at": claims["expires_at"].isoformat().replace("+00:00", "Z"),
         }), 200
@@ -14990,10 +14948,6 @@ def approve_sensitive_access():
         )
         if not updated:
             return jsonify({"error": "Failed to activate access for operator session"}), 409
-        # Новый QR — новая проверка места: прошлая точка и прошлое закрытие по выходу из зоны
-        # этой сессии больше ничего не значат.
-        from qr_geo import gate as qr_geo_gate
-        qr_geo_gate.reset_session(db, claims["session_id"])
 
         # Сессию и супервайзера для текста уведомления поток читает сам и только
         # если есть кому слать: тумблер «Уведомления о доступе» в «Сессиях» по
@@ -56512,30 +56466,6 @@ try:
     logging.info("Раздел «Термокороба»: Blueprint подключён на /api/thermoboxes")
 except Exception:
     logging.exception("Раздел «Термокороба»: Blueprint НЕ подключён")
-
-
-# ── Зоны доступа по месту («QR доступ» → «Зоны», 10.12.2026) ─────────────────
-# Доступ, открытый QR, действует только в зоне: зоны и кто где проверяется — здесь, сама проверка —
-# в замке QR (_is_sensitive_access_unlocked → qr_geo/gate.py).
-try:
-    from qr_geo.routes import build_qr_geo_blueprint  # noqa: E402
-    from wiki.offices import resolve_map_link as _wiki_resolve_map_link  # noqa: E402
-
-    app.register_blueprint(build_qr_geo_blueprint(
-        db=db,
-        require_api_key=require_api_key,
-        build_cors_preflight_response=_build_cors_preflight_response,
-        resolve_requester=_resolve_requester,
-        current_session_id=_current_session_id_from_access_token,
-        # Зоны правит только суперадмин (владелец 10.12.2026: «настройки для суперадминов»).
-        can_manage=lambda role, _user_id: _is_super_admin_role(role),
-        qr_roles=SENSITIVE_QR_GATED_ROLES,
-        client_ip=_client_ip,
-        resolve_map_link=_wiki_resolve_map_link,
-    ))
-    logging.info("Зоны доступа: Blueprint подключён на /api/qr-geo")
-except Exception:
-    logging.exception("Зоны доступа: Blueprint НЕ подключён")
 
 
 # ── Раздел «Коды 2FA» (коды Google Authenticator маркетингу, #373) ──────────────

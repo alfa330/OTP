@@ -1173,16 +1173,9 @@ class RankAndFileGatesTests(unittest.TestCase):
         # С 08.09.2026 здесь `sensitiveQrAvailableFor` — объединение замков:
         # у стажёра гейт есть только в «Чатах водителей», и на прежнем предикате
         # его окно после подтверждения снова висело бы.
-        # С 10.12.2026 (зоны доступа) окно закрывается по самому QR (qr_granted), а не по
-        # granted: когда доступ держит место, код уже подтверждён, и дальше экран раздела
-        # просит геопозицию. Старый сервер qr_granted не шлёт — тогда QR = granted.
         app = _read(APP_PATH)
         self.assertIn(
-            "const qrGranted = data.qr_granted == null ? !!data.granted : !!data.qr_granted;",
-            app,
-        )
-        self.assertIn(
-            "                        if (sensitiveQrAvailableFor(user) && qrGranted) {\n"
+            "                        if (sensitiveQrAvailableFor(user) && data.granted) {\n"
             "                            clearSensitiveQrPolling();\n"
             "                            setShowSensitiveQrModal(false);",
             app,
@@ -1216,8 +1209,8 @@ class RankAndFileGatesTests(unittest.TestCase):
             "const sensitiveSectionsLocked = sensitiveSectionQrRequiredFor(user) && !sensitiveAccess.granted;",
             # замок «Чатов водителей»
             "const driverChatsLocked = driverChatsQrRequiredFor(user) && !sensitiveAccess.granted;",
-            # закрытие окна и кнопка — по объединению (окно — по самому QR, см. выше)
-            "if (sensitiveQrAvailableFor(user) && qrGranted) {",
+            # закрытие окна и кнопка — по объединению
+            "if (sensitiveQrAvailableFor(user) && data.granted) {",
             "if (!user || !sensitiveQrAvailableFor(user)) return;",
         ):
             self.assertIn(site, app)

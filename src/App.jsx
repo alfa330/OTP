@@ -73,9 +73,6 @@ import OrazAitSplash from './components/common/OrazAitSplash';
 import ScheduleTimelineTooltip from './components/common/ScheduleTimelineTooltip';
 import { shiftHistoryCellKey, shiftHistoryTooltipLine } from './components/schedule/shiftHistoryFormat';
 import SensitiveSectionGate from './components/common/SensitiveSectionGate';
-import useQrGeoWatch, { QrGeoContext } from './components/qr/useQrGeoWatch';
-import { geoGateState } from './components/qr/qrGeoGate';
-import { collectDeviceInfo } from './utils/deviceInfo';
 import AssistantOrb from './components/assistant/AssistantOrb';
 import { baigaFocusOf, sourceDoor } from './components/assistant/sourceTarget';
 import IcoreMark from './components/common/IcoreMark';
@@ -46993,8 +46990,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [showBirthdayGreetingModal, setShowBirthdayGreetingModal] = useState(false);
             // checked — ответ сервера уже приходил. Без него закрытый раздел мигал бы
             // замком тому, кто доступ давно подтвердил: granted стартует с false.
-            /* qrGranted — сам QR; granted — то, что решает замок: QR и место (зоны доступа, geo). */
-            const [sensitiveAccess, setSensitiveAccess] = useState({ required: false, granted: false, qrGranted: false, geo: null, loading: false, checked: false });
+            const [sensitiveAccess, setSensitiveAccess] = useState({ required: false, granted: false, loading: false, checked: false });
             const [showSensitiveQrModal, setShowSensitiveQrModal] = useState(false);
             const [sensitiveQrUrl, setSensitiveQrUrl] = useState('');
             const [sensitiveQrImage, setSensitiveQrImage] = useState('');
@@ -54641,7 +54637,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
                 if (isMounted.current) {
                     clearSensitiveQrPolling();
-                    setSensitiveAccess({ required: false, granted: false, qrGranted: false, geo: null, loading: false });
+                    setSensitiveAccess({ required: false, granted: false, loading: false });
                     setShowSensitiveQrModal(false);
                     setSensitiveQrUrl('');
                     setSensitiveQrImage('');
@@ -56462,7 +56458,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
 
             const fetchSensitiveAccessStatus = useCallback(async () => {
                 if (!user) {
-                    setSensitiveAccess({ required: false, granted: false, qrGranted: false, geo: null, loading: false, checked: false });
+                    setSensitiveAccess({ required: false, granted: false, loading: false, checked: false });
                     return;
                 }
 
@@ -56474,13 +56470,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     });
                     const data = response.data || {};
                     if (data.status === 'success') {
-                        // Сервер без зон (старый) qr_granted не шлёт — тогда QR = granted.
-                        const qrGranted = data.qr_granted == null ? !!data.granted : !!data.qr_granted;
                         setSensitiveAccess({
                             required: !!data.required,
                             granted: !!data.granted,
-                            qrGranted,
-                            geo: data.geo || null,
                             loading: false,
                             checked: true
                         });
@@ -56489,9 +56481,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         // проходит. С литералом 'operator' окно сотрудника
                         // бэк-офиса оставалось висеть после подтверждения, а
                         // опрос статуса продолжал ходить на сервер.
-                        // По QR, а не по granted: когда держит место, окно с кодом
-                        // уже ни при чём — дальше экран раздела просит геопозицию.
-                        if (sensitiveQrAvailableFor(user) && qrGranted) {
+                        if (sensitiveQrAvailableFor(user) && data.granted) {
                             clearSensitiveQrPolling();
                             setShowSensitiveQrModal(false);
                             // Оценки перечитываем только в самих «Моих оценках»: тем же
@@ -56509,36 +56499,6 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 }
             }, [user, clearSensitiveQrPolling]);
 
-            /* Зоны доступа: пока QR открыт и место проверяется, браузер сообщает его серверу
-               (qr/useQrGeoWatch.js). Ответ на точку — тот же статус, что у /sensitive-access/status. */
-            const applyGeoResult = useCallback((data) => {
-                if (!data || data.status !== 'success') return;
-                setSensitiveAccess(prev => ({
-                    ...prev,
-                    granted: !!data.granted,
-                    qrGranted: data.qr_granted == null ? prev.qrGranted : !!data.qr_granted,
-                    geo: data.geo || prev.geo,
-                    checked: true
-                }));
-            }, []);
-            const qrGeoWatch = useQrGeoWatch({
-                enabled: Boolean(user?.id && sensitiveAccess.qrGranted && sensitiveAccess.geo?.required),
-                apiBaseUrl: API_BASE_URL,
-                withAccessTokenHeader,
-                userId: user?.id,
-                onResult: applyGeoResult,
-            });
-            const qrGeoValue = useMemo(() => ({
-                geo: sensitiveAccess.geo,
-                qrGranted: sensitiveAccess.qrGranted,
-                granted: sensitiveAccess.granted,
-                permission: qrGeoWatch.permission,
-                watching: qrGeoWatch.watching,
-                error: qrGeoWatch.error,
-                request: qrGeoWatch.request,
-            }), [sensitiveAccess.geo, sensitiveAccess.qrGranted, sensitiveAccess.granted,
-                qrGeoWatch.permission, qrGeoWatch.watching, qrGeoWatch.error, qrGeoWatch.request]);
-
             const closeSensitiveQrModal = useCallback(() => {
                 clearSensitiveQrPolling();
                 setShowSensitiveQrModal(false);
@@ -56553,15 +56513,6 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // 'operator': замок сотруднику бэк-офиса показывался, а кнопка в
                 // нём молча не делала ничего.
                 if (!user || !sensitiveQrAvailableFor(user)) return;
-                /* QR уже подтверждён, держит место (зоны доступа): новый код ничего не
-                   откроет. Кнопки «Сгенерировать QR» вне экрана раздела («Мои оценки»,
-                   помощник) просят геопозицию или говорят, почему закрыто. */
-                const geoState = geoGateState(qrGeoValue);
-                if (geoState) {
-                    if (geoState.action) qrGeoWatch.request();
-                    showToast(`${geoState.title}. ${geoState.text}`, geoState.kind === 'outside' ? 'error' : 'info');
-                    return;
-                }
 
                 setSensitiveQrError('');
                 setSensitiveQrUrl('');
@@ -56570,11 +56521,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 setShowSensitiveQrModal(true);
 
                 try {
-                    /* Модель устройства — к сессии: её увидит тот, кто сканирует код (зоны доступа). */
-                    const device = await collectDeviceInfo().catch(() => null);
                     const response = await axios.post(
                         `${API_BASE_URL}/api/sensitive-access/qr/request`,
-                        device ? { device } : {},
+                        {},
                         {
                             withCredentials: true,
                             headers: withAccessTokenHeader({ 'X-User-Id': user.id })
@@ -60761,9 +60710,6 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             }
 
             return (
-                /* Место для зон доступа (QR доступ → «Зоны»): экраны закрытых разделов читают его отсюда
-                   (SensitiveSectionGate), не через пропсы каждого из них. */
-                <QrGeoContext.Provider value={qrGeoValue}>
                 <div className="flex h-screen overflow-hidden">
                     {sidebarTree}
                     <div
@@ -61233,10 +61179,6 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         user={user}
                                         apiBaseUrl={API_BASE_URL}
                                         withAccessTokenHeader={withAccessTokenHeader}
-                                        /* «Зоны» — где действует доступ по QR — настраивает только
-                                           суперадмин (владелец 10.12.2026; сервер — qr_geo/routes.py). */
-                                        canManageZones={isSuperAdmin}
-                                        showToast={showToast}
                                     />
                                 </Suspense>
                             )}
@@ -64999,9 +64941,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     <div className={`${sensitiveAccess.granted ? 'text-green-700' : 'text-amber-700'}`}>
                                                         {sensitiveAccess.loading
                                                             ? 'Проверка статуса...'
-                                                            : (sensitiveAccess.granted ? 'Открыт в текущей сессии'
-                                                                // QR открыт, держит место — сказать, что именно.
-                                                                : (geoGateState(qrGeoValue)?.title || 'Закрыт, нужен QR-скан от admin/sv'))}
+                                                            : (sensitiveAccess.granted ? 'Открыт в текущей сессии' : 'Закрыт, нужен QR-скан от admin/sv')}
                                                     </div>
                                                 </div>
                                             </div>
@@ -65011,9 +64951,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     onClick={requestSensitiveQrAccess}
                                                     className="px-4 py-2 rounded-lg bg-blue-600 text-white hover:bg-blue-700 text-sm font-medium transition"
                                                 >
-                                                    {geoGateState(qrGeoValue)
-                                                        ? <><FaIcon className="fas fa-location-crosshairs mr-2"></FaIcon>{geoGateState(qrGeoValue).action || 'Почему закрыто'}</>
-                                                        : <><FaIcon className="fas fa-qrcode mr-2"></FaIcon>Сгенерировать QR</>}
+                                                    <FaIcon className="fas fa-qrcode mr-2"></FaIcon>Сгенерировать QR
                                                 </button>
                                                 )}
                                             </div>
@@ -67965,7 +67903,6 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     )}
                     <ToastContainer toasts={toasts} removeToast={removeToast} setToasts={setToasts} />
                 </div>
-                </QrGeoContext.Provider>
             );
         };
 
