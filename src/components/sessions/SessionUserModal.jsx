@@ -132,9 +132,15 @@ const SessionCard = ({
                 <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[13px] font-semibold text-slate-800">
-                            {DEVICE_LABELS[device.type] || DEVICE_LABELS.unknown}
-                            {device.os !== '—' ? ` · ${device.os}` : ''}
-                            {device.browser !== '—' ? ` · ${device.browser}` : ''}
+                            {/* Подпись с моделью телефона — с сервера, если браузер её сообщил (зоны
+                                доступа, 10.12.2026); иначе — по строке User-Agent, как раньше. */}
+                            {session.device_label || (
+                                <>
+                                    {DEVICE_LABELS[device.type] || DEVICE_LABELS.unknown}
+                                    {device.os !== '—' ? ` · ${device.os}` : ''}
+                                    {device.browser !== '—' ? ` · ${device.browser}` : ''}
+                                </>
+                            )}
                         </span>
                         {session.is_current && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 ring-1 ring-emerald-200">
@@ -418,9 +424,12 @@ const SessionUserModal = ({
                                                     {ACCESS_ACTION_LABEL[event.action] || event.action}
                                                 </div>
                                                 <div className="text-[12px] text-slate-500">
-                                                    {event.actor_name
-                                                        ? `${event.actor_name} · ${roleLabel(event.actor_role)}`
-                                                        : 'Исполнитель неизвестен'}
+                                                    {/* Закрыла зона доступа: человек вышел из неё (qr_geo, 10.12.2026). */}
+                                                    {event.actor_role === 'geo_zone'
+                                                        ? 'Автоматически — сотрудник вышел из зоны доступа'
+                                                        : event.actor_name
+                                                            ? `${event.actor_name} · ${roleLabel(event.actor_role)}`
+                                                            : 'Исполнитель неизвестен'}
                                                 </div>
                                                 <div className="text-[12px] tabular-nums text-slate-400">
                                                     {formatDate(event.created_at)}

@@ -922,17 +922,22 @@ class UsersMixin:
 
     def set_session_sensitive_access(self, session_id, user_id, unlocked=True,
                                      actor_id=None, actor_role=None,
-                                     ip_address=None, user_agent=None):
+                                     ip_address=None, user_agent=None, cursor=None):
         """Открыть/закрыть чувствительные данные в сессии.
 
         actor_* — кто выполнил действие: подтвердивший QR админ/СВ/глава отдела
-        при выдаче, сам оператор при отзыве. Пишется и в саму сессию (кто открыл
+        при выдаче, сам оператор при отзыве, зона доступа (actor_role 'geo_zone',
+        без actor_id) — при выходе из неё. Пишется и в саму сессию (кто открыл
         сейчас), и в журнал `session_access_events` (вся история выдач). Оба
         запроса идут на ОДНОМ курсоре: карточка сессии обещает, что запись в
         журнале есть ровно тогда, когда доступ реально переключился.
+
+        cursor — курсор вызывающего: закрытие по выходу из зоны пишется в одной
+        транзакции с точкой, по которой оно случилось (qr_geo/gate.py).
         """
         unlocked = bool(unlocked)
-        with self._get_cursor() as cursor:
+
+        def apply(cursor):
             cursor.execute("""
                 UPDATE user_sessions
                 SET sensitive_data_unlocked = %s,
@@ -941,7 +946,9 @@ class UsersMixin:
                         ELSE NULL
                     END,
                     sensitive_data_unlocked_by = CASE
-                        WHEN %s THEN %s
+                        -- ::integer — у закрытия зоной исполнителя нет (NULL), и без
+                        -- приведения CASE из одних NULL получал тип text.
+                        WHEN %s THEN %s::integer
                         ELSE NULL
                     END
                 WHERE session_id = %s
@@ -965,6 +972,11 @@ class UsersMixin:
                 (user_agent or None)
             ))
             return True
+
+        if cursor is not None:
+            return apply(cursor)
+        with self._get_cursor() as own_cursor:
+            return apply(own_cursor)
 
     # ── Уведомления об открытии доступа (тумблер в разделе «Сессии») ─────────
     # Владелец, 24.11.2026: сообщение «Открыт доступ к чувствительным данным»
