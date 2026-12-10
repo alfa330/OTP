@@ -28,6 +28,7 @@ import {
     REMOTE_AUTODIAL_INFO, REMOTE_INTERVAL_INFO, REMOTE_WRAPUP_INFO, remoteAutodialForm, remoteAutodialPayload,
     validateRemoteAutodial,
 } from '../dial_list/remoteAutodial';
+import { queueHeadline, queueHint, queueOf, queueParts } from '../dial_list/queueState';
 
 /*
  * Обзвон из телефона (раздел dial_list): панели настроек отдела, базы водителей
@@ -807,6 +808,58 @@ const TripCheckCard = ({ check }) => {
     );
 };
 
+/* Части остатка точками (queueState.js): «● Ждут повтора 346 с 19:35». compact — под полосой файла, мельче. */
+const QueueLegend = ({ parts, compact = false }) => (
+    <div className={`flex flex-wrap ${compact ? 'mt-1.5 gap-x-3 gap-y-0.5 text-[11.5px]' : 'gap-x-4 gap-y-1.5 text-[12.5px]'} text-slate-500`}>
+        {parts.map((p) => (
+            <span key={p.key} className="inline-flex items-center gap-1.5 tabular-nums">
+                <span className={`${compact ? 'h-1.5 w-1.5' : 'h-2 w-2'} shrink-0 rounded-full ${p.dot}`} aria-hidden="true" />
+                <span>{p.label}</span>
+                <span className="font-semibold text-slate-800">{p.count}</span>
+                {p.when && <span>{p.when}</span>}
+            </span>
+        ))}
+    </div>
+);
+
+/* «Кому звонить сейчас» (владелец, 10.12.2026: «Надо в отображении визуально отображать такие моменты»): все, кто ещё в
+   обзвоне, по частям — заголовок (есть ли кому звонить и почему нет), полоса и точки. Сервер без разбивки или не
+   обзваниваемый месяц — карточки нет. */
+const QueueCard = ({ queue, activation = false }) => {
+    const q = queueOf(queue);
+    const head = queueHeadline(q);
+    if (!q || !head) return null;
+    const parts = queueParts(q);
+    const tone = head.tone === 'blue' ? 'text-sky-700' : head.tone === 'amber' ? 'text-amber-700' : 'text-slate-700';
+    return (
+        <section className="space-y-1.5">
+            <div className="flex items-center gap-1.5 px-1">
+                <span className={iosGroupLabel}>Кому звонить сейчас</span>
+                <IosHint text={queueHint(activation)} label="Что значит «Кому звонить сейчас»" />
+            </div>
+            <div className={`${iosCard} space-y-2.5 px-4 py-3`}>
+                <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                    <div className={`text-[15px] font-semibold ${tone}`}>{head.title}</div>
+                    {q.total > 0 && <div className="text-[12px] tabular-nums text-slate-500">в обзвоне {q.total}</div>}
+                </div>
+                {head.note && <div className="text-[12.5px] text-slate-600">{head.note}</div>}
+                {parts.length > 0 && (
+                    <div
+                        className="flex h-2 gap-px overflow-hidden rounded-full bg-slate-100"
+                        role="img"
+                        aria-label={parts.map((p) => `${p.label} ${p.count}`).join(', ')}
+                    >
+                        {parts.map((p) => (
+                            <div key={p.key} className={`h-full min-w-[4px] ${p.bar}`} style={{ width: `${p.share * 100}%` }} />
+                        ))}
+                    </div>
+                )}
+                {parts.length > 0 && <QueueLegend parts={parts} />}
+            </div>
+        </section>
+    );
+};
+
 /* Строка файла в «Загрузках за месяц» (точечная обработка, владелец 17.11.2026). Слева — кружок отметки «в работе»
    (как выбор в списках iOS: пустой — не отмечен, синий с галочкой — отмечен), справа — сколько водителей файла уже
    обработано. Под названием — что дала загрузка; справа — сколько осталось и цель отдела. Полоса: зелёное — цель,
@@ -814,6 +867,8 @@ const TripCheckCard = ({ check }) => {
    получают. Нажатие по всей строке — отметить или снять (только обзваниваемый месяц и с правом правки). */
 const BatchRow = ({ batch, isTez, goalText = '', mark, paused, busy, onToggle, always = false }) => {
     const pr = batchProgress(batch);
+    // Кому из «осталось» звонить сейчас (10.12.2026, queueState.js): у обзваниваемого месяца — точками под полосой.
+    const rest = pr.open > 0 ? queueParts(batch.queue) : [];
     // «Заявки с сайта» (09.12.2026): строки — это заявки, они приходят сами и всегда в работе.
     const upload = [fmtDate(batch.created_at), always ? `заявок ${batch.rows_total ?? 0}` : `строк ${batch.rows_total ?? 0}`];
     if (batch.rows_new) upload.push(`новых ${batch.rows_new}`);
@@ -855,6 +910,7 @@ const BatchRow = ({ batch, isTez, goalText = '', mark, paused, busy, onToggle, a
                         <div className="h-full bg-blue-500" style={{ width: `${pr.restShare * 100}%` }} />
                     </div>
                 )}
+                {rest.length > 0 && <QueueLegend parts={rest} compact />}
             </div>
         </>
     );
@@ -1089,6 +1145,8 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                     </div>
                 ))}
             </div>
+
+            {isActive && <QueueCard queue={summary?.queue} activation={isActivation} />}
 
             {isActivation && <ActivationCheckCard summary={summary} />}
             {isTez && !isActivation && <TripCheckCard check={summary?.trip_check} />}

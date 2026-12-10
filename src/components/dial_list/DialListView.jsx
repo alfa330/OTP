@@ -13,6 +13,7 @@ import DialListCallsExport from './DialListCallsExport';
 import { activationCallsTitle } from './callsExport';
 import DialListInformerPanel from './DialListInformerPanel';
 import { focusSubtitleNote, focusWaitingText } from './batchFocus';
+import { queueEmptyText, queueSubtitleNote } from './queueState';
 import { heldSummary, resetAllConfirm, resetOneConfirm, resetResultText, withHeldLists } from './operatorLists';
 import ResetListButton from './ResetListButton';
 import { CampaignSwitcher, NewCampaignModal } from './DialListCampaigns';
@@ -404,8 +405,10 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     };
 
     const focusNote = focusSubtitleNote(dept.summary);
+    // Звонить некому (10.12.2026, queueState.js): почему — рядом с «доступно 0», на любой вкладке.
+    const queueNote = queueSubtitleNote(dept.summary);
     const counts = selected
-        ? `Порции по ${dept.settings?.portion_size ?? selected.portion_size}, в базе ${selected.leads_total}${dept.summary ? `, доступно ${dept.summary.pool_available}` : ''}${focusNote ? `, ${focusNote}` : ''}`
+        ? `Порции по ${dept.settings?.portion_size ?? selected.portion_size}, в базе ${selected.leads_total}${dept.summary ? `, доступно ${dept.summary.pool_available}${queueNote ? ` (${queueNote})` : ''}` : ''}${focusNote ? `, ${focusNote}` : ''}`
         : '';
     let subtitle = !selected
         ? (candidates.length ? 'Подключите отдел, чтобы начать' : 'Отделов для обзвона пока нет')
@@ -631,6 +634,13 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                     </button>
                                 </div>
                             </div>
+                            {/* Операторы звонили, а сейчас выдавать некому (10.12.2026): почему — над списком. */}
+                            {isToday && viewRows.length > 0 && (tez || enabled) && (dept.summary?.pool_available ?? 0) === 0
+                                && queueEmptyText(dept.summary) && (
+                                <div className="rounded-xl bg-amber-50 px-3 py-2 text-[12.5px] text-amber-800">
+                                    {queueEmptyText(dept.summary)}
+                                </div>
+                            )}
                             <div className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
                                 {loading && rows.length === 0 ? (
                                     <div className="px-4 py-6 text-center text-[13px] text-slate-500"><FaIcon className="fas fa-spinner fa-spin" /> Загрузка…</div>
@@ -644,10 +654,11 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                         </div>
                                         <div className="mt-1 text-[12.5px] text-slate-500">
                                             {(tez || enabled) && (dept.summary?.pool_available ?? 0) === 0
-                                                ? (focusWaitingText(dept.summary)
+                                                // Остаток есть, но звонить некому (10.12.2026): что его держит и когда первые.
+                                                ? (queueEmptyText(dept.summary) || (focusWaitingText(dept.summary)
                                                     // Точечная обработка (17.11.2026): база не пуста — пусты отмеченные файлы.
                                                     ? 'В отмеченных файлах звонить некому — отметьте другие во вкладке «База водителей» или снимите отметки.'
-                                                    : 'База пуста — загрузите список водителей во вкладке «База водителей».')
+                                                    : 'База пуста — загрузите список водителей во вкладке «База водителей».'))
                                                 : hostedLines
                                                     ? 'Переключите линии в режим «Активация» во вкладке «Линии» — в статусе «Активный» телефоны звонят сами.'
                                                 : tez
