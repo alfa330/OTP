@@ -46,16 +46,110 @@ html body {
     letter-spacing: -0.01em;
 }
 
-/* Шаги: новый вопрос мягко въезжает справа; кто выключил анимацию в системе — сразу. */
-.job-step-in {
-    animation: job-step-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
+/* ── Движение (владелец 11.12.2026: «переходы сделай более плавными и анимациями, а не такими резкими») ──────────────
+ * Шаг: старый уходит в сторону и гаснет, новый въезжает с другой стороны; «Назад» — зеркально; первый экран — снизу.
+ * Заполнение — backwards: после анимации элемент свободен, и нажатие (active:scale) снова его сжимает. */
+.job-in-fwd { animation: job-in-fwd 460ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.job-in-back { animation: job-in-back 460ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.job-in-up { animation: job-rise 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.job-out-fwd { animation: job-out-fwd 200ms cubic-bezier(0.4, 0, 1, 1) forwards; }
+.job-out-back { animation: job-out-back 200ms cubic-bezier(0.4, 0, 1, 1) forwards; }
 
-@keyframes job-step-in {
-    from { opacity: 0; transform: translateX(14px); }
+@keyframes job-in-fwd {
+    from { opacity: 0; transform: translate3d(32px, 0, 0); }
     to { opacity: 1; transform: none; }
 }
 
+@keyframes job-in-back {
+    from { opacity: 0; transform: translate3d(-32px, 0, 0); }
+    to { opacity: 1; transform: none; }
+}
+
+@keyframes job-out-fwd {
+    to { opacity: 0; transform: translate3d(-24px, 0, 0); }
+}
+
+@keyframes job-out-back {
+    to { opacity: 0; transform: translate3d(24px, 0, 0); }
+}
+
+@keyframes job-rise {
+    from { opacity: 0; transform: translate3d(0, 14px, 0); }
+    to { opacity: 1; transform: none; }
+}
+
+/* Ответы шага появляются один за другим. */
+.job-stagger > * { animation: job-rise 480ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.job-stagger > *:nth-child(1) { animation-delay: 90ms; }
+.job-stagger > *:nth-child(2) { animation-delay: 140ms; }
+.job-stagger > *:nth-child(3) { animation-delay: 190ms; }
+.job-stagger > *:nth-child(4) { animation-delay: 240ms; }
+.job-stagger > *:nth-child(5) { animation-delay: 290ms; }
+.job-stagger > *:nth-child(n + 6) { animation-delay: 340ms; }
+
+/* Выбор: отметка «щёлкает», галочка прорисовывается штрихом. */
+.job-pop { animation: job-pop 320ms cubic-bezier(0.34, 1.56, 0.64, 1); }
+
+@keyframes job-pop {
+    0% { transform: scale(0.72); }
+    100% { transform: scale(1); }
+}
+
+.job-tick {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: job-draw 300ms 60ms cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+
+@keyframes job-draw {
+    to { stroke-dashoffset: 0; }
+}
+
+/* «Спасибо»: карточка въезжает, круги паттерна — волной от угла, оранжевый круг выскакивает, кольцо расходится,
+ * галочка прорисовывается, заголовок и текст — следом. */
+.job-card-in { animation: job-card-in 620ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+
+@keyframes job-card-in {
+    from { opacity: 0; transform: translate3d(0, 28px, 0) scale(0.96); }
+    to { opacity: 1; transform: none; }
+}
+
+.job-dot-in {
+    transform-box: fill-box;
+    transform-origin: center;
+    animation: job-dot-in 620ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
+}
+
+@keyframes job-dot-in {
+    from { opacity: 0; transform: scale(0.2); }
+    to { opacity: 1; transform: none; }
+}
+
+.job-done-ring { animation: job-dot-in 620ms 260ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards; }
+
+.job-done-halo {
+    opacity: 0;
+    animation: job-halo 1000ms 640ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@keyframes job-halo {
+    from { opacity: 0.9; transform: scale(1); }
+    to { opacity: 0; transform: scale(2); }
+}
+
+.job-done-tick {
+    stroke-dasharray: 1;
+    stroke-dashoffset: 1;
+    animation: job-draw 520ms 620ms cubic-bezier(0.65, 0, 0.35, 1) forwards;
+}
+
+.job-rise-1 { animation: job-rise 560ms 760ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+.job-rise-2 { animation: job-rise 560ms 860ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+
+/* Кто выключил анимацию в системе — всё сразу на месте, галочки нарисованы. */
 @media (prefers-reduced-motion: reduce) {
-    .job-step-in { animation: none; }
+    .job-in-fwd, .job-in-back, .job-in-up, .job-out-fwd, .job-out-back, .job-stagger > *, .job-pop, .job-card-in,
+    .job-dot-in, .job-done-ring, .job-rise-1, .job-rise-2 { animation: none; }
+    .job-tick, .job-done-tick { animation: none; stroke-dashoffset: 0; }
+    .job-done-halo { animation: none; }
 }

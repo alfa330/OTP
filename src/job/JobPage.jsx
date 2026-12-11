@@ -8,13 +8,13 @@
  * на следующий шаг сам. Время смен — флажками, у каждой примерное время (владелец 11.12.2026). Логика формы и отправка —
  * useJobForm.js. */
 import React, { useEffect, useState } from 'react';
-import { Check, ChevronLeft, Loader2 } from 'lucide-react';
+import { ChevronLeft, Loader2 } from 'lucide-react';
 import logoOnBlue from './assets/igroup-logo-on-blue.webp';
 import { LANGUAGES, SHIFTS, ageValue, formatPhone, phoneDigits, toggleShift, HONEYPOT_FIELD } from './jobForm';
 import { useJobForm } from './useJobForm';
 import {
-    BRAND, BrandDot, CLOSED_TEXT, CLOSED_TITLE, CONSENT_LABEL, CONSENT_NOTE, Honeypot, PILLS, PatternGrid, Switch,
-    doneText, usePageColors,
+    BRAND, BrandDot, CLOSED_TEXT, CLOSED_TITLE, CONSENT_LABEL, CONSENT_NOTE, DoneMark, Honeypot, PILLS, PatternGrid, Switch,
+    Tick, doneText, usePageColors,
 } from './ui';
 
 const STEPS = [
@@ -34,9 +34,9 @@ const Hairline = ({ inset = 16 }) => (
 // Флажок (владелец 11.12.2026: время смен — «в виде чекбоксов»): квадрат со скруглением; отмечен — фирменный синий.
 function Checkbox({ checked }) {
     return (
-        <span aria-hidden="true" className="grid h-6 w-6 shrink-0 place-items-center rounded-[7px] transition-colors duration-150"
+        <span aria-hidden="true" className={`grid h-6 w-6 shrink-0 place-items-center rounded-[7px] transition-[background-color,box-shadow] duration-200 ${checked ? 'job-pop' : ''}`}
               style={{ backgroundColor: checked ? BRAND.blue : '#fff', boxShadow: checked ? 'none' : `inset 0 0 0 2px ${BRAND.blue200}` }}>
-            {checked && <Check size={16} strokeWidth={3} className="text-white" />}
+            {checked && <Tick size={18} />}
         </span>
     );
 }
@@ -56,12 +56,13 @@ function Progress({ step }) {
     );
 }
 
-function BlueCard({ children, tall = false }) {
+function BlueCard({ children, tall = false, animated = false }) {
     // Обложка по гайду: синее поле, белый знак, круги паттерна в углу.
     return (
         <header className={`relative overflow-hidden rounded-[28px] px-5 pb-6 pt-5 text-white ${tall ? 'min-h-[360px]' : ''}`}
                 style={{ backgroundColor: BRAND.blue }}>
-            <PatternGrid rows={3} cols={3} className="pointer-events-none absolute -right-11 -top-[102px] h-[204px] w-[204px]" />
+            <PatternGrid rows={3} cols={3} animated={animated}
+                         className="pointer-events-none absolute -right-11 -top-[102px] h-[204px] w-[204px]" />
             <img src={logoOnBlue} alt="iGroup" width="105" height="24" className="relative h-6 w-auto" />
             {children}
         </header>
@@ -74,36 +75,72 @@ function Problems({ problems }) {
     ));
 }
 
+// Переходы между шагами (владелец 11.12.2026: «переходы сделай более плавными и анимациями, а не такими резкими»): старый
+// шаг уходит в сторону и гаснет (OUT_MS), новый въезжает с другой стороны, ответы — один за другим (job.css).
+const OUT_MS = 200;
+const reducedMotion = () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
 export default function JobPage() {
-    const [step, setStep] = useState(0);
+    const [step, setStep] = useState(0);         // куда идём: прогресс, «Назад», проверка
+    const [shown, setShown] = useState(0);       // что на экране — меняется, когда старый шаг ушёл
+    const [leaving, setLeaving] = useState(false);
+    const [direction, setDirection] = useState(0);   // 1 — вперёд, -1 — назад, 0 — первое появление
     const [pending, setPending] = useState(null);
     const f = useJobForm({ reveal: (field) => { setStep(STEP_OF[field] ?? 0); setPending(field); } });
     const { form, errors } = f;
     usePageColors(BRAND.page);
 
-    // Ошибка из прошлого шага (её вернул сервер) — шаг уже переключён, фокус — после его отрисовки.
     useEffect(() => {
-        if (!pending) return;
+        if (step === shown) return undefined;
+        setDirection(step > shown ? 1 : -1);
+        if (reducedMotion()) {
+            setShown(step);
+            return undefined;
+        }
+        setLeaving(true);
+        const timer = window.setTimeout(() => {
+            setShown(step);
+            setLeaving(false);
+        }, OUT_MS);
+        return () => window.clearTimeout(timer);
+    }, [step]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // Ошибка из прошлого шага (её вернул сервер) — шаг уже переключён, фокус — когда он на экране.
+    useEffect(() => {
+        if (!pending || shown !== step || leaving) return;
         f.focusField(pending);
         setPending(null);
-    }, [pending, step]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [pending, shown, step, leaving]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    useEffect(() => { window.scrollTo({ top: 0 }); }, [step]);
+    useEffect(() => { window.scrollTo({ top: 0 }); }, [shown]);
 
-    const next = () => { if (f.checkFields(STEPS[step].fields)) setStep(step + 1); };
+    const settled = step === shown && !leaving;
+    const next = () => { if (settled && f.checkFields(STEPS[step].fields)) setStep(step + 1); };
     const labelTone = (field) => ({ color: errors[field] ? BRAND.error : BRAND.ink });
-    const current = STEPS[step];
+    const current = STEPS[shown];
+    const centered = shown > 0;      // первый экран — обложка сверху; остальные — по центру (владелец 11.12.2026)
+    const motion = leaving ? (direction > 0 ? 'job-out-fwd' : 'job-out-back')
+        : direction > 0 ? 'job-in-fwd' : direction < 0 ? 'job-in-back' : 'job-in-up';
 
     if (f.closed || f.done) {
+        // По центру экрана; карточка въезжает, круги паттерна появляются волной, галочка прорисовывается, текст — следом
+        // (владелец 11.12.2026: «сделать какую анимацию, анимацию для галочки нужно добавить»).
         return (
             <Shell>
-                <BlueCard tall>
-                    {f.done && <div className="relative mt-16"><BrandDot selected color={BRAND.orange} size={56} /></div>}
-                    <h1 className={`job-display relative text-[30px] leading-[1.1] ${f.done ? 'mt-5' : 'mt-[96px]'}`}>
-                        {f.done ? 'Спасибо' : CLOSED_TITLE}<span style={{ color: BRAND.orange }}>{f.done ? '!' : '.'}</span>
-                    </h1>
-                    <p className="relative mt-3 text-[17px] leading-relaxed text-white/85">{f.done ? doneText(f.name) : CLOSED_TEXT}</p>
-                </BlueCard>
+                <div className="flex flex-1 flex-col justify-center pb-[8dvh] pt-4">
+                    <div className="job-card-in">
+                        <BlueCard tall animated={f.done}>
+                            {f.done && <div className="relative mt-14"><DoneMark /></div>}
+                            <h1 className={`job-display job-rise-1 relative text-[30px] leading-[1.1] ${f.done ? 'mt-6' : 'mt-[96px]'}`}>
+                                {f.done ? `Спасибо${f.name ? `, ${f.name}` : ''}` : CLOSED_TITLE}
+                                <span style={{ color: BRAND.orange }}>{f.done ? '!' : '.'}</span>
+                            </h1>
+                            <p className="job-rise-2 relative mt-3 text-[17px] leading-relaxed text-white/85">
+                                {f.done ? doneText(f.already) : CLOSED_TEXT}
+                            </p>
+                        </BlueCard>
+                    </div>
+                </div>
             </Shell>
         );
     }
@@ -113,7 +150,7 @@ export default function JobPage() {
             <nav className="flex h-11 items-center">
                 <div className="w-24">
                     {step > 0 && (
-                        <button type="button" onClick={() => setStep(step - 1)}
+                        <button type="button" onClick={() => setStep(Math.max(0, step - 1))}
                                 className="-ml-1.5 flex items-center text-[17px] transition active:opacity-50" style={{ color: BRAND.blue }}>
                             <ChevronLeft size={24} strokeWidth={2.4} aria-hidden="true" /> Назад
                         </button>
@@ -123,7 +160,8 @@ export default function JobPage() {
                 <div className="w-24 text-right text-[15px] tabular-nums text-[#8E8E93]">{step + 1} из {STEPS.length}</div>
             </nav>
 
-            {step === 0 && (
+            <div key={shown} className={`${motion} flex flex-1 flex-col ${centered ? 'justify-center pb-[8dvh] pt-4' : ''}`}>
+            {shown === 0 && (
                 <div className="mt-2">
                     <BlueCard>
                         <h1 className="job-display relative mt-[72px] text-[28px] leading-[1.1]">
@@ -144,13 +182,17 @@ export default function JobPage() {
                 </div>
             )}
 
-            <form noValidate key={step} className="job-step-in pt-7"
-                  onSubmit={(event) => { event.preventDefault(); if (step < STEPS.length - 1) next(); else f.submit(); }}>
-                <h2 id={`step-${step}-title`} className="job-display text-[26px] leading-[1.15]" style={{ color: BRAND.blue }}>{current.title}</h2>
+            <form noValidate className={centered ? '' : 'pt-7'}
+                  onSubmit={(event) => {
+                      event.preventDefault();
+                      if (!settled) return;
+                      if (step < STEPS.length - 1) next(); else f.submit();
+                  }}>
+                <h2 id={`step-${shown}-title`} className="job-display text-[26px] leading-[1.15]" style={{ color: BRAND.blue }}>{current.title}</h2>
                 {current.hint && <p className="mt-2 text-[15px] leading-snug text-[#8E8E93]">{current.hint}</p>}
 
                 <div className="mt-5">
-                    {step === 0 && (
+                    {shown === 0 && (
                         <section ref={f.anchor('age')}>
                             <label htmlFor="age" className={`${CARD} flex items-baseline justify-center gap-2 py-5 ${errors.age ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                 <input id="age" ref={f.input('age')} inputMode="numeric" autoComplete="off" enterKeyHint="next"
@@ -165,15 +207,19 @@ export default function JobPage() {
                         </section>
                     )}
 
-                    {step === 1 && (
+                    {shown === 1 && (
                         <section ref={f.anchor('languages')}>
-                            <div role="radiogroup" aria-labelledby="step-1-title" aria-describedby={f.describedBy('languages')} className="space-y-2.5">
+                            <div role="radiogroup" aria-labelledby="step-1-title" aria-describedby={f.describedBy('languages')} className="job-stagger space-y-2.5">
                                 {LANGUAGES.map((item, index) => {
                                     const on = form.languages === item.code;
                                     return (
                                         <button key={item.code} type="button" role="radio" aria-checked={on}
                                                 ref={index === 0 ? f.input('languages') : undefined}
-                                                onClick={() => { f.update({ languages: item.code }); window.setTimeout(() => setStep(2), 260); }}
+                                                onClick={() => {
+                                                    f.update({ languages: item.code });
+                                                    // Отметка успевает «щёлкнуть», потом шаг уходит сам.
+                                                    window.setTimeout(() => setStep((value) => (value === 1 ? 2 : value)), 320);
+                                                }}
                                                 className={`${CARD} flex min-h-[60px] w-full items-center justify-between px-4 text-left text-[17px] transition active:scale-[0.99] ${on ? 'ring-2 ring-[#0C3BA3]' : 'ring-[#0C3BA3]/[0.08]'}`}
                                                 style={{ color: on ? BRAND.blue : BRAND.ink, backgroundColor: on ? BRAND.blue50 : '#fff' }}>
                                             <span className={on ? 'font-semibold' : undefined}>{item.label}</span>
@@ -186,11 +232,11 @@ export default function JobPage() {
                         </section>
                     )}
 
-                    {step === 2 && (
+                    {shown === 2 && (
                         <section ref={f.anchor('shifts')}>
                             {/* Флажки списком: у каждой смены — примерное время, точное рекрутер скажет на звонке. */}
                             <div role="group" aria-labelledby="step-2-title" aria-describedby={f.describedBy('shifts')}
-                                 className={`${CARD} ${errors.shifts ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
+                                 className={`${CARD} job-stagger ${errors.shifts ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                 {SHIFTS.map((item, index) => {
                                     const on = form.shifts.includes(item.code);
                                     return (
@@ -214,8 +260,8 @@ export default function JobPage() {
                         </section>
                     )}
 
-                    {step === 3 && (
-                        <div className="space-y-5">
+                    {shown === 3 && (
+                        <div className="job-stagger space-y-5">
                             <section ref={f.anchorMany(['name', 'phone'])}>
                                 <div className={`${CARD} ${errors.name || errors.phone ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                     <div className={ROW}>
@@ -253,7 +299,7 @@ export default function JobPage() {
                     )}
                 </div>
 
-                <div className="mt-7 space-y-3 pb-12">
+                <div className={`mt-7 space-y-3 ${centered ? '' : 'pb-12'}`}>
                     <button type="submit" disabled={f.sending} style={{ backgroundColor: BRAND.blue }}
                             className="flex h-14 w-full items-center justify-center gap-2 rounded-full text-[17px] font-semibold text-white shadow-[0_12px_24px_-14px_rgba(12,59,163,0.8)] transition active:scale-[0.98] active:brightness-90 disabled:opacity-80">
                         {f.sending && <Loader2 size={18} className="animate-spin" aria-hidden="true" />}
@@ -262,13 +308,14 @@ export default function JobPage() {
                     {f.notice && <p role="alert" className="text-center text-[13px]" style={{ color: BRAND.error }}>{f.notice}</p>}
                 </div>
             </form>
+            </div>
         </Shell>
     );
 }
 
 function Shell({ children }) {
     return (
-        <main className="job-root mx-auto min-h-[100dvh] w-full max-w-[480px] px-4 pt-[max(0.5rem,env(safe-area-inset-top))] sm:pt-8">
+        <main className="job-root mx-auto flex min-h-[100dvh] w-full max-w-[480px] flex-col px-4 pt-[max(0.5rem,env(safe-area-inset-top))] sm:pt-8">
             {children}
         </main>
     );

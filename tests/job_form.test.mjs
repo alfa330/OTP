@@ -5,7 +5,8 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 
 import {
-    ERRORS, HONEYPOT_FIELD, LANGUAGES, SHIFTS, ageValue, emptyForm, firstErrorField, firstName, formatPhone, payloadOf,
+    APPLIED_DAYS, ERRORS, HONEYPOT_FIELD, LANGUAGES, SHIFTS, ageValue, appliedFrom, appliedRecord, emptyForm, firstErrorField,
+    firstName, formatPhone, payloadOf,
     phoneDigits, toggleShift, validateForm,
 } from '../src/job/jobForm.js';
 import { searchRange, sha256Hex, solveChallenge } from '../src/job/pow.js';
@@ -116,3 +117,17 @@ test('the solver gives up on an unsolvable task and stops when aborted', async (
     abort.abort();
     await assert.rejects(solveChallenge(challengeFor(50_000, 60_000), { signal: abort.signal }), { name: 'AbortError' });
 });
+
+test('one application per device: remembered for 30 days, junk and future records are ignored (owner 11.12.2026)', () => {
+    const day = 24 * 60 * 60 * 1000;
+    const now = Date.UTC(2026, 11, 11, 9);
+    assert.equal(APPLIED_DAYS, 30);
+    assert.deepEqual(appliedFrom(appliedRecord('Алия', now), now), { name: 'Алия' });
+    assert.deepEqual(appliedFrom(appliedRecord('Алия', now - 29 * day), now), { name: 'Алия' });
+    assert.equal(appliedFrom(appliedRecord('Алия', now - 31 * day), now), null);         // месяц прошёл — можно снова
+    assert.equal(appliedFrom(appliedRecord('Алия', now + 3 * day), now), null);          // часы переводили — не верим
+    assert.deepEqual(appliedFrom(appliedRecord('', now), now), { name: '' });
+    assert.equal(appliedFrom(appliedRecord('я'.repeat(100), now), now).name.length, 40);
+    for (const junk of [null, '', 'не json', '{}', '{"at":"вчера"}', '[]']) assert.equal(appliedFrom(junk, now), null, junk);
+});
+

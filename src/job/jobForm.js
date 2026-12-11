@@ -97,6 +97,27 @@ export const toggleShift = (shifts, code) => {
     return SHIFTS.map((item) => item.code).filter((item) => picked.has(item));
 };
 
+// Одна анкета с устройства (владелец 11.12.2026: «чтобы заполнение было 1 раз с одного устройства, а то можно по
+// нескольку раз заполнять»): после отправки браузер помнит её APPLIED_DAYS дней и вместо формы показывает «анкета уже у
+// нас». Обойти можно (очистить данные сайта, другой браузер) — это от повторов людьми; повтор с того же телефона сервер и
+// так не множит. Запись — время отправки и имя для текста экрана.
+export const APPLIED_KEY = 'igroup-job-applied';
+export const APPLIED_DAYS = 30;
+const DAY_MS = 24 * 60 * 60 * 1000;
+export const appliedRecord = (name, now) => JSON.stringify({ at: now, name: String(name || '').slice(0, 40) });
+export const appliedFrom = (raw, now) => {
+    let data;
+    try {
+        data = JSON.parse(raw);
+    } catch {
+        return null;
+    }
+    const at = Number(data?.at);
+    // Запись из будущего (часы переводили) — не верим ей, иначе она держала бы форму закрытой сколько угодно.
+    if (!Number.isFinite(at) || at > now + DAY_MS || now - at > APPLIED_DAYS * DAY_MS) return null;
+    return { name: typeof data.name === 'string' ? data.name.slice(0, 40) : '' };
+};
+
 // Тело POST /api/hiring/apply: ответы анкеты и решение задачи на вычисление.
 export const payloadOf = (form, proof) => ({
     form: {

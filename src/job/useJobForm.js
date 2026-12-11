@@ -3,7 +3,9 @@
  * (hiring/apply.py); здесь — задача на вычисление (pow.js), которую страница решает в фоне, пока человек заполняет поля. */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { API_BASE_URL } from '../utils/apiBase';
-import { FIELD_ORDER, emptyForm, firstErrorField, firstName, payloadOf, validateForm } from './jobForm';
+import {
+    APPLIED_KEY, FIELD_ORDER, appliedFrom, appliedRecord, emptyForm, firstErrorField, firstName, payloadOf, validateForm,
+} from './jobForm';
 import { solveChallenge } from './pow';
 
 const APPLY_URL = `${API_BASE_URL}/api/hiring/apply`;
@@ -12,13 +14,30 @@ const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 const pick = (found, fields) => Object.fromEntries(Object.entries(found).filter(([field]) => fields.includes(field)));
 const clock = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 
+// Отметка «анкету с этого устройства уже отправили» (jobForm.APPLIED_KEY). Хранилище бывает закрыто (приватный режим,
+// встроенный браузер) — тогда без отметки: анкету примут, повтор отсеет сервер по телефону.
+const readApplied = () => {
+    try {
+        return appliedFrom(window.localStorage.getItem(APPLIED_KEY), Date.now());
+    } catch {
+        return null;
+    }
+};
+const rememberApplied = (name) => {
+    try {
+        window.localStorage.setItem(APPLIED_KEY, appliedRecord(name, Date.now()));
+    } catch {
+        // хранилище закрыто — см. выше
+    }
+};
+
 export const NOTICES = {
     busy: 'Сейчас очень много анкет — попробуй через 10 минут',
     offline: 'Нет связи — проверь интернет и нажми ещё раз',
     failed: 'Не получилось отправить — обнови страницу и попробуй ещё раз',
 };
 
-function useChallenge(onClosed) {
+function useChallenge(onClosed, enabled = true) {
     // Задача сервера и её решение. Решение начинается сразу после получения — человек в это время заполняет поля.
     const current = useRef(null);
     const closedRef = useRef(onClosed);
@@ -68,9 +87,10 @@ function useChallenge(onClosed) {
     }, [prepare]);
 
     useEffect(() => {
+        if (!enabled) return undefined;      // анкета с устройства уже отправлена — задача не нужна
         prepare();
         return () => current.current?.abort.abort();
-    }, [prepare]);
+    }, [prepare, enabled]);
 
     return proofFor;
 }
@@ -83,13 +103,15 @@ export function useJobForm({ reveal } = {}) {
     const [checked, setChecked] = useState([]);
     const [sending, setSending] = useState(false);
     const [notice, setNotice] = useState(null);
-    const [done, setDone] = useState(false);
+    // Уже отправляли с этого устройства — сразу экран «анкета у нас», формы нет.
+    const [applied] = useState(readApplied);
+    const [done, setDone] = useState(Boolean(applied));
     const [closed, setClosed] = useState(false);
     const anchors = useRef({});
     const inputs = useRef({});
     const revealRef = useRef(reveal);
     revealRef.current = reveal;
-    const proofFor = useChallenge(() => setClosed(true));
+    const proofFor = useChallenge(() => setClosed(true), !applied);
 
     // «Спасибо» и «Приём закрыт» — с начала страницы: отправляют снизу, и экран открылся бы на середине.
     useEffect(() => {
@@ -152,6 +174,7 @@ export function useJobForm({ reveal } = {}) {
                 // eslint-disable-next-line no-await-in-loop
                 const data = await response.json().catch(() => ({}));
                 if (response.ok && data.ok) {
+                    rememberApplied(firstName(form.name));
                     setDone(true);
                     return;
                 }
@@ -185,7 +208,8 @@ export function useJobForm({ reveal } = {}) {
 
     return {
         form, errors, sending, notice, done, closed, update, submit, checkFields, focusField,
-        name: firstName(form.name),
+        already: Boolean(applied),
+        name: applied ? applied.name : firstName(form.name),
         problemsOf: (...fields) => fields.filter((field) => errors[field]).map((field) => ({ id: `${field}-error`, text: errors[field] })),
         describedBy: (field) => (errors[field] ? `${field}-error` : undefined),
         anchor: (field) => (node) => { anchors.current[field] = node; },
