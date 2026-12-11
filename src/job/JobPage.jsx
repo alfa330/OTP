@@ -13,7 +13,7 @@ import logoOnBlue from './assets/igroup-logo-on-blue.webp';
 import { LANGUAGES, SHIFTS, ageValue, formatPhone, phoneDigits, toggleShift, HONEYPOT_FIELD } from './jobForm';
 import { useJobForm } from './useJobForm';
 import {
-    BRAND, BrandDot, DoneMark, Honeypot, PatternGrid, Switch, Tick, usePageColors,
+    AutoHeight, BRAND, BrandDot, DoneMark, Honeypot, Morph, PatternGrid, Switch, TextLang, Tick, reducedMotion, usePageColors,
 } from './ui';
 import { LANG_LABELS, LANGS, TEXTS, errorText } from './i18n';
 import { useLang } from './useLang';
@@ -92,14 +92,13 @@ function BlueCard({ children, tall = false, animated = false }) {
 
 function Problems({ problems }) {
     return problems.map((problem) => (
-        <p key={problem.id} id={problem.id} className="px-4 pt-2 text-[13px] leading-snug" style={{ color: BRAND.error }}>{problem.text}</p>
+        <p key={problem.id} id={problem.id} className="px-4 pt-2 text-[13px] leading-snug" style={{ color: BRAND.error }}><Morph text={problem.text} /></p>
     ));
 }
 
 // Переходы между шагами (владелец 11.12.2026: «переходы сделай более плавными и анимациями, а не такими резкими»): старый
 // шаг уходит в сторону и гаснет (OUT_MS), новый въезжает с другой стороны, ответы — один за другим (job.css).
 const OUT_MS = 200;
-const reducedMotion = () => typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
 export default function JobPage() {
     const [step, setStep] = useState(0);         // куда идём: прогресс, «Назад», проверка
@@ -109,6 +108,14 @@ export default function JobPage() {
     const [pending, setPending] = useState(null);
     const [lang, setLang] = useLang();
     const t = TEXTS[lang];
+    // Смена языка — со световой волной по экрану; тексты меняются под ней (ui.Morph).
+    const [sweep, setSweep] = useState(0);
+    const changeLang = (next) => {
+        if (next === lang) return;
+        if (!reducedMotion()) setSweep((value) => value + 1);
+        setLang(next);
+    };
+    const magic = sweep > 0 && <div key={sweep} aria-hidden="true" className="job-magic-sweep" />;
     const f = useJobForm({ reveal: (field) => { setStep(STEP_OF[field] ?? 0); setPending(field); } });
     const { form, errors } = f;
     usePageColors(BRAND.page);
@@ -151,61 +158,66 @@ export default function JobPage() {
         // По центру экрана; карточка въезжает, круги паттерна появляются волной, галочка прорисовывается, текст — следом
         // (владелец 11.12.2026: «сделать какую анимацию, анимацию для галочки нужно добавить»).
         return (
+            <TextLang.Provider value={lang}>
             <Shell>
-                <div className="flex h-11 items-center justify-end"><LangSwitch lang={lang} onChange={setLang} label={t.switchLabel} /></div>
+                {magic}
+                <div className="flex h-11 items-center justify-end"><LangSwitch lang={lang} onChange={changeLang} label={t.switchLabel} /></div>
                 <div className="flex flex-1 flex-col justify-center pb-[8dvh] pt-4">
-                    <div className="job-card-in">
+                    <AutoHeight className="job-card-in rounded-[28px]" style={{ backgroundColor: BRAND.blue }}>
                         <BlueCard tall animated={f.done}>
                             {f.done && <div className="relative mt-14"><DoneMark /></div>}
                             <h1 className={`job-display job-rise-1 relative text-[30px] leading-[1.1] ${f.done ? 'mt-6' : 'mt-[96px]'}`}>
-                                {f.done ? `${t.thanks}${f.name ? `, ${f.name}` : ''}` : t.closedTitle}
+                                <Morph text={f.done ? `${t.thanks}${f.name ? `, ${f.name}` : ''}` : t.closedTitle} />
                                 <span style={{ color: BRAND.orange }}>{f.done ? '!' : '.'}</span>
                             </h1>
                             <p className="job-rise-2 relative mt-3 text-[17px] leading-relaxed text-white/85">
-                                {f.done ? t.done(f.already) : t.closedText}
+                                <Morph text={f.done ? t.done(f.already) : t.closedText} />
                             </p>
                         </BlueCard>
-                    </div>
+                    </AutoHeight>
                 </div>
             </Shell>
+            </TextLang.Provider>
         );
     }
 
     return (
+        <TextLang.Provider value={lang}>
         <Shell>
+            {magic}
             <nav className="flex h-11 items-center">
                 <div className="w-24">
                     {step > 0 && (
                         <button type="button" onClick={() => setStep(Math.max(0, step - 1))}
                                 className="-ml-1.5 flex items-center text-[17px] transition active:opacity-50" style={{ color: BRAND.blue }}>
-                            <ChevronLeft size={24} strokeWidth={2.4} aria-hidden="true" /> {t.back}
+                            <ChevronLeft size={24} strokeWidth={2.4} aria-hidden="true" /> <Morph text={t.back} />
                         </button>
                     )}
                 </div>
                 <div className="flex flex-1 justify-center"><Progress step={step} label={t.progress(step + 1, STEPS.length)} /></div>
-                <div className="flex w-24 justify-end"><LangSwitch lang={lang} onChange={setLang} label={t.switchLabel} /></div>
+                <div className="flex w-24 justify-end"><LangSwitch lang={lang} onChange={changeLang} label={t.switchLabel} /></div>
             </nav>
 
             <div key={shown} className={`${motion} flex flex-1 flex-col ${centered ? 'justify-center pb-[8dvh] pt-4' : ''}`}>
             {shown === 0 && (
-                <div className="mt-2">
+                <AutoHeight className="mt-2 rounded-[28px]" style={{ backgroundColor: BRAND.blue }}>
                     <BlueCard>
                         <h1 className="job-display relative mt-[72px] text-[28px] leading-[1.1]">
-                            {t.coverTitle[0]}<br />{t.coverTitle[1]}<span style={{ color: BRAND.orange }}>.</span>
+                            <Morph text={t.coverTitle[0]} /><br /><Morph text={t.coverTitle[1]} /><span style={{ color: BRAND.orange }}>.</span>
                         </h1>
-                        <p className="relative mt-2 text-[15px] font-semibold" style={{ color: BRAND.orange }}>{t.coverLead}</p>
+                        <p className="relative mt-2 text-[15px] font-semibold" style={{ color: BRAND.orange }}><Morph text={t.coverLead} /></p>
                         <ul className="relative mt-4 flex flex-wrap gap-2">
                             {t.pills.map((text, index) => (
-                                <li key={text}
+                                <li key={index}
                                     className={`rounded-full px-3 py-[5px] text-[13px] font-semibold leading-5 ${index === 0 ? 'text-white'
                                         : index === 1 ? 'ring-1 ring-inset ring-[#FF8C19]' : 'text-white ring-1 ring-inset ring-white/55'}`}
                                     style={index === 0 ? { backgroundColor: BRAND.orange } : index === 1 ? { color: BRAND.orange } : undefined}>
-                                    {text}
+                                    <Morph text={text} />
                                 </li>
                             ))}
                         </ul>
                     </BlueCard>
-                </div>
+                </AutoHeight>
             )}
 
             <form noValidate className={centered ? '' : 'pt-7'}
@@ -214,8 +226,10 @@ export default function JobPage() {
                       if (!settled) return;
                       if (step < STEPS.length - 1) next(); else f.submit();
                   }}>
-                <h2 id={`step-${shown}-title`} className="job-display text-[26px] leading-[1.15]" style={{ color: BRAND.blue }}>{current.title}</h2>
-                {current.hint && <p className="mt-2 text-[15px] leading-snug text-[#8E8E93]">{current.hint}</p>}
+                <AutoHeight>
+                    <h2 id={`step-${shown}-title`} className="job-display text-[26px] leading-[1.15]" style={{ color: BRAND.blue }}><Morph text={current.title} /></h2>
+                    {current.hint && <p className="mt-2 text-[15px] leading-snug text-[#8E8E93]"><Morph text={current.hint} /></p>}
+                </AutoHeight>
 
                 <div className="mt-5">
                     {shown === 0 && (
@@ -227,7 +241,7 @@ export default function JobPage() {
                                        aria-invalid={Boolean(errors.age)} aria-describedby={f.describedBy('age')}
                                        className="job-display w-[88px] bg-transparent text-center text-[48px] leading-none outline-none placeholder-[#D9DDE8]"
                                        style={{ color: BRAND.blue }} />
-                                <span className="text-[20px] font-semibold text-[#8E8E93]">{t.ageUnit}</span>
+                                <Morph className="text-[20px] font-semibold text-[#8E8E93]" text={t.ageUnit} />
                             </label>
                             <Problems problems={problems('age')} />
                         </section>
@@ -248,7 +262,7 @@ export default function JobPage() {
                                                 }}
                                                 className={`${CARD} flex min-h-[60px] w-full items-center justify-between px-4 text-left text-[17px] transition active:scale-[0.99] ${on ? 'ring-2 ring-[#0C3BA3]' : 'ring-[#0C3BA3]/[0.08]'}`}
                                                 style={{ color: on ? BRAND.blue : BRAND.ink, backgroundColor: on ? BRAND.blue50 : '#fff' }}>
-                                            <span className={on ? 'font-semibold' : undefined}>{t.languages[item.code]}</span>
+                                            <Morph className={on ? 'font-semibold' : ''} text={t.languages[item.code]} />
                                             <BrandDot selected={on} />
                                         </button>
                                     );
@@ -273,9 +287,9 @@ export default function JobPage() {
                                                 style={{ backgroundColor: on ? BRAND.blue50 : undefined }}>
                                             <Checkbox checked={on} />
                                             <span className="min-w-0 flex-1">
-                                                <span className="block text-[17px] leading-snug"
-                                                      style={{ color: on ? BRAND.blue : BRAND.ink, fontWeight: on ? 600 : 400 }}>{t.shifts[item.code].label}</span>
-                                                <span className="mt-0.5 block text-[14px] tabular-nums leading-snug text-[#8E8E93]">{t.shifts[item.code].time}</span>
+                                                <Morph className="block text-[17px] leading-snug" text={t.shifts[item.code].label}
+                                                       style={{ color: on ? BRAND.blue : BRAND.ink, fontWeight: on ? 600 : 400 }} />
+                                                <Morph className="mt-0.5 block text-[14px] tabular-nums leading-snug text-[#8E8E93]" text={t.shifts[item.code].time} />
                                             </span>
                                             {index < SHIFTS.length - 1 && <Hairline inset={54} />}
                                         </button>
@@ -291,7 +305,7 @@ export default function JobPage() {
                             <section ref={f.anchorMany(['name', 'phone'])}>
                                 <div className={`${CARD} ${errors.name || errors.phone ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                     <div className={ROW}>
-                                        <label htmlFor="name" className="w-[92px] shrink-0" style={labelTone('name')}>{t.nameLabel}</label>
+                                        <label htmlFor="name" className="w-[92px] shrink-0" style={labelTone('name')}><Morph text={t.nameLabel} /></label>
                                         <input id="name" ref={f.input('name')} className={FIELD} value={form.name} placeholder={t.namePlaceholder}
                                                onChange={(event) => f.update({ name: event.target.value.slice(0, 80) })}
                                                autoComplete="given-name" autoCapitalize="words" enterKeyHint="next"
@@ -299,7 +313,7 @@ export default function JobPage() {
                                         <Hairline />
                                     </div>
                                     <div className={ROW}>
-                                        <label htmlFor="phone" className="w-[92px] shrink-0" style={labelTone('phone')}>{t.phoneLabel}</label>
+                                        <label htmlFor="phone" className="w-[92px] shrink-0" style={labelTone('phone')}><Morph text={t.phoneLabel} /></label>
                                         <span aria-hidden="true" className="-mr-1 text-[17px] tabular-nums text-[#8E8E93]">+7</span>
                                         <input id="phone" ref={f.input('phone')} type="tel" inputMode="tel" autoComplete="tel-national"
                                                className={`${FIELD} tabular-nums`} value={formatPhone(form.phone)} placeholder="777 123 45 67"
@@ -312,13 +326,13 @@ export default function JobPage() {
                             <section ref={f.anchor('consent')}>
                                 <div className={`${CARD} ${errors.consent ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                     <div className={`${ROW} justify-between`}>
-                                        <span id="consent-label" style={labelTone('consent')}>{t.consentLabel}</span>
+                                        <span id="consent-label" style={labelTone('consent')}><Morph text={t.consentLabel} /></span>
                                         <Switch checked={form.consent} buttonRef={f.input('consent')} labelledBy="consent-label"
                                                 describedBy={f.describedBy('consent')} onToggle={() => f.update({ consent: !form.consent })} />
                                     </div>
                                 </div>
                                 {errors.consent ? <Problems problems={problems('consent')} />
-                                    : <p className="px-4 pt-2 text-[13px] leading-snug text-[#8E8E93]">{t.consentNote}</p>}
+                                    : <p className="px-4 pt-2 text-[13px] leading-snug text-[#8E8E93]"><Morph text={t.consentNote} /></p>}
                             </section>
                             <Honeypot value={form[HONEYPOT_FIELD]} onChange={(value) => f.update({ [HONEYPOT_FIELD]: value })} />
                         </div>
@@ -329,13 +343,14 @@ export default function JobPage() {
                     <button type="submit" disabled={f.sending} style={{ backgroundColor: BRAND.blue }}
                             className="flex h-14 w-full items-center justify-center gap-2 rounded-full text-[17px] font-semibold text-white shadow-[0_12px_24px_-14px_rgba(12,59,163,0.8)] transition active:scale-[0.98] active:brightness-90 disabled:opacity-80">
                         {f.sending && <Loader2 size={18} className="animate-spin" aria-hidden="true" />}
-                        {step < STEPS.length - 1 ? t.next : f.sending ? t.sending : t.send}
+                        <Morph text={step < STEPS.length - 1 ? t.next : f.sending ? t.sending : t.send} />
                     </button>
-                    {f.notice && <p role="alert" className="text-center text-[13px]" style={{ color: BRAND.error }}>{t.notices[f.notice]}</p>}
+                    {f.notice && <p role="alert" className="text-center text-[13px]" style={{ color: BRAND.error }}><Morph text={t.notices[f.notice]} /></p>}
                 </div>
             </form>
             </div>
         </Shell>
+        </TextLang.Provider>
     );
 }
 

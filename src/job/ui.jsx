@@ -1,6 +1,6 @@
 /* Анкета по QR (IC-373): общие детали вида по брендбуку iGroup — цвета, паттерн из кругов, отметка-круг,
  * переключатель iOS, поле-ловушка для ботов. Страница — src/job/JobPage.jsx. */
-import React from 'react';
+import React, { createContext, useContext, useLayoutEffect, useRef, useState } from 'react';
 
 // Брендбук: основные цвета — синий и оранжевый, фон светлых страниц — #FAFAFA; дополнительная палитра — оттенки синего.
 export const BRAND = {
@@ -107,3 +107,82 @@ export function usePageColors(page) {
         };
     }, [page]);
 }
+
+// Системная настройка «уменьшить движение»: анимации выключены, всё меняется сразу.
+export const reducedMotion = () => typeof window !== 'undefined'
+    && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+/* Смена языка «как по волшебству» (владелец 11.12.2026: «более плавное переключение, типо магия, что на кз текст перевод
+ * делается»): по экрану по диагонали проходит световая волна (.job-magic-sweep), и каждый текст, когда она до него
+ * дошла, растворяется в дымке и проявляется уже на другом языке. Задержка — от места текста на экране: слева сверху
+ * раньше, справа снизу позже, — потому и выглядит волной. */
+export const MAGIC_SPREAD = 460;   // мс: насколько позже меняется текст в правом нижнем углу, чем в левом верхнем
+const MAGIC_OUT = 170;
+const MAGIC_IN = 340;
+
+// Язык, на котором написаны тексты страницы, — Morph помечает им свой текст (lang), когда тот сменился: шрифт заголовка
+// (на казахском — IBM Plex, job.css) меняется вместе с текстом, а не раньше него.
+export const TextLang = createContext('ru');
+
+export function Morph({ text, as: Tag = 'span', className = '', style }) {
+    const lang = useContext(TextLang);
+    const ref = useRef(null);
+    const [shown, setShown] = useState({ text, lang });
+    const [phase, setPhase] = useState('');
+    useLayoutEffect(() => {
+        if (text === shown.text) {
+            // Текст тот же («Телефон», время смены) или прежний язык вернули, пока текст не сменился, — без превращения.
+            if (lang !== shown.lang) setShown({ text, lang });
+            setPhase('');
+            return undefined;
+        }
+        const node = ref.current;
+        if (!node || reducedMotion()) {
+            setShown({ text, lang });
+            setPhase('');
+            return undefined;
+        }
+        const rect = node.getBoundingClientRect();
+        const share = (rect.left / Math.max(1, window.innerWidth) + rect.top / Math.max(1, window.innerHeight)) / 2;
+        const delay = Math.round(Math.min(1, Math.max(0, share)) * MAGIC_SPREAD);
+        node.style.setProperty('--magic-delay', `${delay}ms`);
+        setPhase('out');
+        const swap = window.setTimeout(() => {
+            setShown({ text, lang });
+            setPhase('in');
+        }, delay + MAGIC_OUT);
+        const settle = window.setTimeout(() => setPhase(''), delay + MAGIC_OUT + MAGIC_IN);
+        return () => {
+            window.clearTimeout(swap);
+            window.clearTimeout(settle);
+        };
+    }, [text, lang]); // eslint-disable-line react-hooks/exhaustive-deps
+    return (
+        <Tag ref={ref} lang={shown.lang} className={`${className} ${phase ? `job-magic-${phase}` : ''}`.trim() || undefined} style={style}>
+            {shown.text}
+        </Tag>
+    );
+}
+
+/* Высота, которая меняется плавно: текст на другом языке длиннее (заголовок в три строки вместо двух) — блок не
+ * прыгает, а растёт; всё, что ниже, съезжает следом. Вокруг синей карточки — с её скруглением и цветом: пока растёт,
+ * она выглядит целой, а не обрезанной снизу. */
+export function AutoHeight({ children, className, style }) {
+    const inner = useRef(null);
+    const [height, setHeight] = useState(null);
+    useLayoutEffect(() => {
+        const node = inner.current;
+        if (!node || typeof ResizeObserver === 'undefined') return undefined;
+        const observer = new ResizeObserver(() => setHeight(node.offsetHeight));
+        observer.observe(node);
+        return () => observer.disconnect();
+    }, []);
+    const animate = height !== null && !reducedMotion();
+    return (
+        <div className={className} style={{ ...style, height: height ?? 'auto', overflow: 'hidden',
+                                             transition: animate ? 'height 520ms cubic-bezier(0.45, 0, 0.25, 1)' : undefined }}>
+            <div ref={inner}>{children}</div>
+        </div>
+    );
+}
+
