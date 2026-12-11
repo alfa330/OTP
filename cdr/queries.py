@@ -528,11 +528,30 @@ def cleanup_due(cursor, hours=24):
 # Короткий сброс (IC-377) — SQL-двойник touches.is_short_drop: входящий без разговора,
 # прождавший в очереди меньше touches.SHORT_DROP_SECONDS. В базе такого типа нет — касание
 # лежит, как его прислал мост, а признак выводится при чтении из ожидания по журналу очередей
-# (поэтому он действует и на прошлые сутки). Параметры — из _params.
+# (поэтому он действует и на прошлые сутки). Параметры — SHORT_DROP_PARAMS (их берёт и _params).
 SHORT_DROP_SQL = (
     "(t.call_type IN (%(in_type)s, %(in_missed_type)s)"
     " AND NOT (t.call_type = %(in_type)s AND COALESCE(t.talk_seconds, 0) > 0)"
     " AND t.wait_seconds IS NOT NULL AND t.wait_seconds < %(short_drop_seconds)s)")
+SHORT_DROP_PARAMS = {
+    'in_type': touches_mod.TYPE_IN,
+    'in_missed_type': touches_mod.TYPE_IN_MISSED,
+    'short_drop_seconds': touches_mod.SHORT_DROP_SECONDS,
+}
+
+
+def _sql_text(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+# То же правило с подставленными значениями — для запросов с позиционными параметрами
+# («Расчёт ресурсов · Основа ОП» и ночной прогноз ОП в resource_fte): значения — постоянные
+# кода, а не ввод, поэтому их можно вписать в текст запроса.
+SHORT_DROP_LITERAL_SQL = SHORT_DROP_SQL % {
+    'in_type': _sql_text(touches_mod.TYPE_IN),
+    'in_missed_type': _sql_text(touches_mod.TYPE_IN_MISSED),
+    'short_drop_seconds': int(touches_mod.SHORT_DROP_SECONDS),
+}
 
 # Тип касания, как его показывает раздел: короткий сброс — своим типом (сегмент фильтра,
 # колонка «Тип» в таблице и в файле), остальное — как в базе. По нему же фильтр по типу:
@@ -588,9 +607,7 @@ def _params(day_from, day_to, filters):
         'park_lines': list(park[1]) if park else [],
         'park_known': list(park[2]) if park else [],
         'before_queue_type': touches_mod.TYPE_IN_BEFORE_QUEUE,
-        'in_type': touches_mod.TYPE_IN,
-        'in_missed_type': touches_mod.TYPE_IN_MISSED,
-        'short_drop_seconds': touches_mod.SHORT_DROP_SECONDS,
+        **SHORT_DROP_PARAMS,
         'short_drop_type': touches_mod.TYPE_IN_SHORT_DROP,
     }
 

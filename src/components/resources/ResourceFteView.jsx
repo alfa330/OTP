@@ -2254,6 +2254,9 @@ const OP_FORECAST_PANEL_GROUPS = FORECAST_PANEL_GROUPS
 
 // Подписи биллинга «Основы»: разговор — сам разговор оператора, без автоинформатора и очереди.
 const OP_BILLING_CAPTIONS = {
+  // Сброс в очереди раньше 5 секунд — не звонок (IC-377), как на «Табло ОП».
+  arrived: 'Дошли до очереди, кроме сбросов до 5 с',
+  lost: 'Ждали от 5 с и не дождались ответа',
   att: 'Средняя длина разговора оператора — без автоинформатора и очереди',
   talk: 'Разговоры операторов по принятым звонкам — без автоинформатора и очереди',
   total: 'Разговор и ожидание в очереди по всем звонкам, вместе с неотвеченными',
@@ -8885,9 +8888,9 @@ const ResourceFteView = ({
                   </div>
                 ) : (
                   <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-6">
-                    <StatCard icon={PhoneCall} label="Поступило" value={formatInt(billingTotals.arrived)} hint="Звонки, дошедшие до очереди" tone="blue" />
+                    <StatCard icon={PhoneCall} label="Поступило" value={formatInt(billingTotals.arrived)} hint={isOp ? OP_BILLING_CAPTIONS.arrived : 'Звонки, дошедшие до очереди'} tone="blue" />
                     <StatCard icon={CheckCircle2} label="Обслужено" value={formatInt(billingTotals.served)} hint="Отвечены оператором" tone="emerald" />
-                    <StatCard icon={PhoneMissed} label="Потеряно" value={formatInt(billingTotals.lost)} hint="Не дождались ответа" tone="rose" />
+                    <StatCard icon={PhoneMissed} label="Потеряно" value={formatInt(billingTotals.lost)} hint={isOp ? OP_BILLING_CAPTIONS.lost : 'Не дождались ответа'} tone="rose" />
                     <StatCard
                       icon={ShieldAlert}
                       label="AR"

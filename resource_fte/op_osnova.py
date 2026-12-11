@@ -35,7 +35,9 @@
     него — среднее тех же дней недели за history_weeks;
   * доля каждого часа и исходящие — среднее тех же дней недели за history_weeks, известных
     до дня (у прошедших дней — только то, что было до них);
-  * исходящие — звонки с внутренних номеров операторов «Основы ОП».
+  * исходящие — звонки с внутренних номеров операторов «Основы ОП»;
+  * короткие сбросы (клиент ушёл из очереди раньше пяти секунд, IC-377) звонками не
+    считаются ни в объёме и потерях, ни в замере для Erlang A — как на «Табло ОП».
 
 Профиль дня отдаётся в форме профиля линии (hourly_profile, daily_fte …), поэтому вкладки
 «Прогнозы» и «Графики» и генератор смен работают на нём без единой правки. Ключи engine /
@@ -615,8 +617,10 @@ class OpData:
         if not self.complete_days:
             return
         not_test = _not_test_sql(cursor, "t.phone")
+        from cdr import queries as cdr_queries
         # Ожидание принятых и брошенных — для замера терпения (Erlang A): те же выражения,
-        # что у ночного замера ОП (forecast_engine.measure_params_from_portal).
+        # что у ночного замера ОП (forecast_engine.measure_params_from_portal). Короткие
+        # сбросы (IC-377) — вне всех чисел, как и там.
         cursor.execute(
             f"""
             SELECT t.call_day, EXTRACT(HOUR FROM t.started_at)::int,
@@ -631,7 +635,8 @@ class OpData:
               JOIN cdr_sync_days d ON d.day = t.call_day AND d.status = 'done' AND d.complete
              WHERE t.call_day BETWEEN %s AND %s
                AND t.queue <> ''
-               AND t.call_type IN %s{not_test}
+               AND t.call_type IN %s
+               AND NOT {cdr_queries.SHORT_DROP_LITERAL_SQL}{not_test}
              GROUP BY 1, 2
             """,
             (INBOUND_ANSWERED, INBOUND_LOST, INBOUND_ANSWERED, INBOUND_ANSWERED, INBOUND_LOST, INBOUND_LOST,

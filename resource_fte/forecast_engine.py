@@ -307,14 +307,17 @@ def volume_sql(department: str, not_test: str = "") -> str:
     if department == "op":
         # Inbound calls that reached an ОП queue (answered or not), like the ОП wallboard.
         # Only days the bridge read after they had ended: a day read in the evening holds
-        # part of its calls, and TimesFM leans on the newest points.
+        # part of its calls, and TimesFM leans on the newest points. Short drops (the caller
+        # left the queue within 5 seconds, IC-377) are not calls here, as on the wallboard.
+        from cdr.queries import SHORT_DROP_LITERAL_SQL
         return f"""
             SELECT t.call_day,
                    COUNT(*) FILTER (WHERE t.call_type IN ('Входящий', 'Входящий (не приняли)') AND t.queue <> ''),
                    COUNT(*) FILTER (WHERE t.call_type = 'Входящий' AND t.queue <> '')
               FROM cdr_touches t
               JOIN cdr_sync_days d ON d.day = t.call_day AND d.status = 'done' AND d.complete
-             WHERE t.call_day BETWEEN %s AND %s{not_test}
+             WHERE t.call_day BETWEEN %s AND %s
+               AND NOT {SHORT_DROP_LITERAL_SQL}{not_test}
              GROUP BY t.call_day
         """
     if department == "tez":
@@ -483,6 +486,8 @@ def measure_params_from_portal(cursor, department: str, made_on: date) -> Dict[s
     Same days and numbers as the volumes: closed days, registry numbers left out."""
     date_from = made_on - timedelta(days=PARAMS_WINDOW_DAYS - 1)
     if department == "op":
+        # Short drops (IC-377) stay out of talk and patience, like out of the volumes.
+        from cdr.queries import SHORT_DROP_LITERAL_SQL
         cursor.execute(
             f"""
             SELECT COUNT(*) FILTER (WHERE t.call_type = 'Входящий'),
@@ -494,7 +499,8 @@ def measure_params_from_portal(cursor, department: str, made_on: date) -> Dict[s
               FROM cdr_touches t
               JOIN cdr_sync_days d ON d.day = t.call_day AND d.status = 'done' AND d.complete
              WHERE t.call_day BETWEEN %s AND %s AND t.queue <> ''
-               AND t.call_type IN ('Входящий', 'Входящий (не приняли)'){_not_test_sql(cursor, "t.phone")}
+               AND t.call_type IN ('Входящий', 'Входящий (не приняли)')
+               AND NOT {SHORT_DROP_LITERAL_SQL}{_not_test_sql(cursor, "t.phone")}
             """,
             (date_from, made_on),
         )

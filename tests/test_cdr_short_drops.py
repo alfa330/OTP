@@ -12,7 +12,10 @@
   * «Табло ОП» (итоги, часы, люди), «Отчёт по входу» (факт, потеряно, AR, SL) и «Количество
     звонков» отчёта по активности его не видят; «до 5 сек» в отчёте по входу — справочно;
   * «Касания» показывают его строкой со своим типом, в итоги и в «Не приняли» он не входит,
-    число — отдельным полем `short_drops`; робот пропущенных передаёт его на перезвон по-прежнему.
+    число — отдельным полем `short_drops`; робот пропущенных передаёт его на перезвон по-прежнему;
+  * «Расчёт ресурсов · Основа ОП» (владелец 11.12.2026: «расчёт ресурсов тоже исправь») — «Обзор»,
+    «Звонки», разрезы и «Детализация» «Биллинга», а также ночной прогноз ОП и замер для Erlang A
+    его тоже не видят.
 
 Postgres-часть: CDR_MISSED_TEST_PORT — порт локального кластера (как у
 tests/test_cdr_missed_syntony_postgres.py); своя схема со случайным именем, удаляется в конце.
@@ -27,6 +30,7 @@ import re
 import unittest
 import uuid
 from datetime import date, datetime
+from unittest import mock
 
 from openpyxl import Workbook
 
@@ -250,6 +254,52 @@ class ExportTests(unittest.TestCase):
         self.assertIn('41', cells)
 
 
+class ResourceOsnovaShapeTests(unittest.TestCase):
+    """«Расчёт ресурсов · Основа ОП» и ночной прогноз ОП берут то же правило — без Postgres."""
+
+    def test_literal_twin_is_the_same_rule_with_values(self):
+        literal = queries.SHORT_DROP_LITERAL_SQL
+        # Вписывается в запросы с позиционными параметрами: ни одного «%» в тексте.
+        self.assertNotIn('%', literal)
+        self.assertIn("t.call_type IN ('Входящий', 'Входящий (не приняли)')", literal)
+        self.assertIn('t.wait_seconds < 5)', literal)
+
+    def test_every_touches_query_of_the_billing_drops_them(self):
+        with open(os.path.join(ROOT, 'resource_fte', 'op_billing.py'), encoding='utf-8') as fh:
+            source = fh.read()
+        self.assertEqual(source.count('FROM cdr_touches t'), 4)
+        self.assertEqual(source.count('{_NOT_SHORT_DROP_SQL}'), source.count('FROM cdr_touches t'))
+        self.assertEqual(source.count('**_SHORT_DROP_PARAMS'), 5)   # у «Детализации» два вызова
+
+    def test_osnova_hours_and_nightly_forecast_drop_them(self):
+        from resource_fte import forecast_engine as F, op_osnova as O
+
+        class Cursor:
+            def __init__(self):
+                self.sql, self.rows = [], []
+
+            def execute(self, sql, params=None):
+                self.sql.append(sql)
+                closed = 'FROM cdr_sync_days' in sql and 'JOIN' not in sql
+                self.rows = [(date(2026, 12, 10),)] if closed else []
+
+            def fetchall(self):
+                return self.rows
+
+        cursor = Cursor()
+        with mock.patch.object(O, '_not_test_sql', return_value=''):
+            O.OpData(cursor, date(2026, 12, 1), date(2026, 12, 10), [], date(2026, 12, 11))
+        inbound = next(sql for sql in cursor.sql if "t.queue <> ''" in sql)
+        self.assertIn(queries.SHORT_DROP_LITERAL_SQL, inbound)
+        self.assertIn(queries.SHORT_DROP_LITERAL_SQL, F.volume_sql('op'))
+        self.assertNotIn(queries.SHORT_DROP_LITERAL_SQL, F.volume_sql('tez'))
+
+    def test_billing_export_says_so(self):
+        with open(os.path.join(ROOT, 'bot_schedule2.py'), encoding='utf-8') as fh:
+            source = fh.read()
+        self.assertIn('Сброс в очереди раньше 5 секунд звонком не считается', source)
+
+
 @unittest.skipUnless(PORT, 'нужен локальный PostgreSQL (CDR_MISSED_TEST_PORT)')
 class PostgresTests(unittest.TestCase):
     """Настоящие запросы раздела на своей схеме: правило в SQL совпадает с Python на тех же
@@ -285,6 +335,8 @@ class PostgresTests(unittest.TestCase):
                                           syntony_sent_at)
             VALUES ('case.0', %s, %s, %s, 'created', 'syntony', NOW())
         """, (cls.PHONE % 0, DAY, '%s 10:00:00' % DAY))
+        # «Основа ОП» и ночной прогноз читают только закрытые сутки.
+        cur.execute("INSERT INTO cdr_sync_days (day, status, complete) VALUES (%s, 'done', TRUE)", (DAY,))
 
     @classmethod
     def _insert(cls, linkedid, phone, call_type, talk, wait, ext=''):
@@ -343,6 +395,49 @@ class PostgresTests(unittest.TestCase):
         row = next(item for item in table['rows'] if item['queue'] == '3010')
         self.assertEqual((row['fact'], row['answered'], row['lost']), (4, 1, 3))
         self.assertEqual(row['drops_short'], 3)
+
+    # ── «Расчёт ресурсов · Основа ОП» и ночной прогноз ОП ─────────────────────────────────
+
+    def test_osnova_billing_cuts_skip_them(self):
+        from resource_fte import op_billing as B
+        day = date(2026, 12, 10)
+        rows = B.report_rows(self.cur, day, day, 0, 1439, 20, 'hour')
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        # До очереди дошли семь, три из них — короткие сбросы: поступило 4, обслужен 1,
+        # потеряно 3; сброс на приветствии — своей колонкой, как раньше.
+        self.assertEqual((row['arrived'], row['served'], row['served_sl'], row['greet_drop']), (4, 1, 1, 1))
+        # Ожидание потерянных — только ждавших от 5 с: 5 + 120 (у третьего ожидание неизвестно).
+        self.assertEqual(row['wait_lost_seconds'], 125)
+
+    def test_osnova_detail_and_hour_waits_skip_them(self):
+        from resource_fte import op_billing as B
+        day = date(2026, 12, 10)
+        detail = B.detail_export_rows(self.cur, day, day, 0, 1439)
+        # Сумма строк «Детализации» сходится с разрезом: 4 дошедших + 1 сброс на приветствии.
+        self.assertEqual(len(detail), 5)
+        self.assertEqual(sum(item['queue_drop'] for item in detail), 3)
+        self.assertEqual(sum(item['ivr_drop'] for item in detail), 1)
+        extras = B.day_hour_extras(self.cur, day)
+        # «Входящий» без разговора за 3 с — короткий сброс, в ожидание принятых не идёт.
+        self.assertEqual((extras[10]['wait_count'], extras[10]['greeting']), (1.0, 1.0))
+
+    def test_osnova_hours_skip_them(self):
+        from resource_fte import op_osnova as O
+        day = date(2026, 12, 10)
+        data = O.OpData(self.cur, day, day, [], date(2026, 12, 11))
+        hour = data.inbound[day][10]
+        self.assertEqual((hour['offered'], hour['answered'], hour['lost'], hour['lost_waited']),
+                         (4.0, 1.0, 3.0, 2.0))
+        self.assertEqual(hour['wait_lost_seconds'], 125.0)
+
+    def test_nightly_forecast_volume_and_measure_skip_them(self):
+        from resource_fte import forecast_engine as F
+        day = date(2026, 12, 10)
+        self.cur.execute(F.volume_sql('op', F._not_test_sql(self.cur, 't.phone')), (day, day))
+        self.assertEqual(self.cur.fetchall(), [(day, 4, 1)])
+        measured = F.measure_params_from_portal(self.cur, 'op', day)
+        self.assertEqual((measured['answered'], measured['lost']), (1, 3))
 
 
 if __name__ == '__main__':

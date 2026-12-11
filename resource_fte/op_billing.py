@@ -9,7 +9,10 @@ _oktell_billing_build_hourly_report, _oktell_billing_build_operator_report, вы
 из монолита): экран, разрезы, итоги и книги у «Основы» и у линии одни.
 
 Что чем считается (определения — как у линии, источник — «Касания»):
-  поступило    — входящие, дошедшие до очереди (принятые и непринятые);
+  поступило    — входящие, дошедшие до очереди (принятые и непринятые), кроме коротких
+                 сбросов: клиент ушёл из очереди раньше пяти секунд (IC-377) — такой звонок
+                 не поступил и не потерян ни в разрезах, ни в «Детализации», ни у оператора,
+                 как на «Табло ОП» (правило — cdr/touches.is_short_drop);
   обслужено    — принятые; SL — принятые с ожиданием в очереди не дольше порога;
   сброс в IVR  — входящие, не дошедшие до очереди (`Входящий (не дошёл до очереди)`);
   разговор     — САМ разговор оператора, без автоинформатора и очереди: у линии здесь звонок
@@ -31,7 +34,8 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from cdr import inbound_staffing, lines as lines_mod, staffing_queries, touches as touches_mod
+from cdr import inbound_staffing, lines as lines_mod, queries as cdr_queries, staffing_queries, \
+    touches as touches_mod
 from op_wallboard import activity as activity_mod
 from resource_fte import op_osnova as op
 
@@ -65,6 +69,9 @@ _STATE_KEYS = {
 _WAIT_SQL = ("COALESCE(t.wait_seconds, GREATEST(0, EXTRACT(EPOCH FROM "
              "(t.answered_at - COALESCE(t.queued_at, t.started_at))))::int, 0)")
 _TALK_SQL = 'COALESCE(t.talk_measured_seconds, t.talk_seconds, 0)'
+# Короткие сбросы (IC-377) — вне всех запросов «Биллинга»; параметры — SHORT_DROP_PARAMS.
+_NOT_SHORT_DROP_SQL = ' AND NOT ' + cdr_queries.SHORT_DROP_SQL
+_SHORT_DROP_PARAMS = cdr_queries.SHORT_DROP_PARAMS
 _MINUTE_SQL = ("(EXTRACT(HOUR FROM t.started_at)::int * 60 + EXTRACT(MINUTE FROM t.started_at)::int) "
                "BETWEEN %(minute_from)s AND %(minute_to)s")
 
@@ -104,11 +111,12 @@ def report_rows(cursor, day_from: date, day_to: date, minute_from: int, minute_t
           FROM cdr_touches t
          WHERE t.call_day BETWEEN %(day_from)s AND %(day_to)s
            AND t.call_type IN (%(answered)s, %(lost)s, %(before)s)
-           AND {_MINUTE_SQL}{_not_test(cursor)}
+           AND {_MINUTE_SQL}{_NOT_SHORT_DROP_SQL}{_not_test(cursor)}
          GROUP BY 1, 2, 3, 4
         """,
         {'answered': IN_ANSWERED, 'lost': IN_LOST, 'before': IN_BEFORE_QUEUE, 'sl': int(sl_seconds),
-         'day_from': day_from, 'day_to': day_to, 'minute_from': int(minute_from), 'minute_to': int(minute_to)},
+         'day_from': day_from, 'day_to': day_to, 'minute_from': int(minute_from), 'minute_to': int(minute_to),
+         **_SHORT_DROP_PARAMS},
     )
     raw = cursor.fetchall()
     # Почасовому разрезу («Группировка») парк не нужен — карту не читаем.
@@ -256,12 +264,13 @@ def operator_rows(cursor, day_from: date, day_to: date, minute_from: int, minute
              WHERE t.call_day BETWEEN %(day_from)s AND %(day_to)s
                AND t.ext = ANY(%(exts)s)
                AND t.call_type IN (%(answered)s, %(out)s)
-               AND {_MINUTE_SQL}{_not_test(cursor)}
+               AND {_MINUTE_SQL}{_NOT_SHORT_DROP_SQL}{_not_test(cursor)}
              GROUP BY 1, 2
             """,
             {'answered': IN_ANSWERED, 'out': OUTBOUND, 'connected': OUTBOUND_CONNECTED,
              'day_from': day_from, 'day_to': day_to,
-             'exts': exts, 'minute_from': int(minute_from), 'minute_to': int(minute_to)},
+             'exts': exts, 'minute_from': int(minute_from), 'minute_to': int(minute_to),
+             **_SHORT_DROP_PARAMS},
         )
         for day, ext, served_in, talk_in, wait_in, served_out, talk_out, whole_out in cursor.fetchall():
             operator_id = roster.operator_on_ext(ext, day)
@@ -346,14 +355,14 @@ def _detail_row(row, index: int, known: Dict[str, str]) -> Dict[str, Any]:
 
 def _detail_sql(cursor, with_snapshot: bool) -> str:
     snapshot = " AND t.started_at <= %(snapshot)s" if with_snapshot else ''
-    # Принятые и потерянные — только дошедшие до очереди, как «Поступило» и «Потеряно»
-    # разрезов: иначе сумма строк расходилась с итогами «Таксопарков».
+    # Принятые и потерянные — только дошедшие до очереди и без коротких сбросов, как
+    # «Поступило» и «Потеряно» разрезов: иначе сумма строк расходилась с итогами «Таксопарков».
     return f"""
         FROM cdr_touches t
        WHERE t.call_day BETWEEN %(day_from)s AND %(day_to)s
          AND t.call_type IN (%(answered)s, %(lost)s, %(before)s)
          AND (t.call_type = %(before)s OR t.queue <> '')
-         AND {_MINUTE_SQL}{_not_test(cursor)}{snapshot}
+         AND {_MINUTE_SQL}{_NOT_SHORT_DROP_SQL}{_not_test(cursor)}{snapshot}
     """
 
 
@@ -367,7 +376,7 @@ def detail_page(cursor, day_from: date, day_to: date, minute_from: int, minute_t
     может лишь звонок, который тогда ещё не вышел из автоинформатора."""
     params = {'answered': IN_ANSWERED, 'lost': IN_LOST, 'before': IN_BEFORE_QUEUE,
               'day_from': day_from, 'day_to': day_to,
-              'minute_from': int(minute_from), 'minute_to': int(minute_to)}
+              'minute_from': int(minute_from), 'minute_to': int(minute_to), **_SHORT_DROP_PARAMS}
     snapshot = _snapshot_moment(snapshot_id)
     if snapshot is None:
         cursor.execute("SELECT MAX(t.started_at) " + _detail_sql(cursor, False), params)
@@ -399,7 +408,7 @@ def detail_page(cursor, day_from: date, day_to: date, minute_from: int, minute_t
 def detail_export_rows(cursor, day_from: date, day_to: date, minute_from: int, minute_to: int) -> List[Dict[str, Any]]:
     params = {'answered': IN_ANSWERED, 'lost': IN_LOST, 'before': IN_BEFORE_QUEUE,
               'day_from': day_from, 'day_to': day_to,
-              'minute_from': int(minute_from), 'minute_to': int(minute_to)}
+              'minute_from': int(minute_from), 'minute_to': int(minute_to), **_SHORT_DROP_PARAMS}
     cursor.execute(
         f"SELECT t.started_at, t.queue, t.line_number, t.phone, t.call_type, {_TALK_SQL} "
         + _detail_sql(cursor, False) + " ORDER BY t.started_at DESC, t.linkedid DESC",
@@ -601,10 +610,11 @@ def day_hour_extras(cursor, day: date) -> Dict[int, Dict[str, float]]:
                COUNT(*) FILTER (WHERE t.call_type = %(answered)s AND t.queue <> ''),
                COUNT(*) FILTER (WHERE t.call_type = %(before)s)
           FROM cdr_touches t
-         WHERE t.call_day = %(day)s AND t.call_type IN (%(answered)s, %(before)s){_not_test(cursor)}
+         WHERE t.call_day = %(day)s AND t.call_type IN (%(answered)s, %(before)s)
+               {_NOT_SHORT_DROP_SQL}{_not_test(cursor)}
          GROUP BY 1
         """,
-        {'answered': IN_ANSWERED, 'before': IN_BEFORE_QUEUE, 'day': day},
+        {'answered': IN_ANSWERED, 'before': IN_BEFORE_QUEUE, 'day': day, **_SHORT_DROP_PARAMS},
     )
     return {int(hour): {'wait_sum': float(wait or 0), 'wait_count': float(count or 0), 'greeting': float(greet or 0)}
             for hour, wait, count, greet in cursor.fetchall()}
