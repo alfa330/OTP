@@ -8,7 +8,9 @@
  *     сервер не отклонит, а имя скачанного файла (его ставит сайт) — то же, что у сервера;
  *   • пресеты дают ровно те дни, что написаны на кнопках, и не уходят в будущее;
  *   • число дней считается по календарю, а не по часам (перевод часов его не сдвигает);
- *   • кнопка стоит в шапке раздела и ходит в свою ручку отдела.
+ *   • кнопка стоит в шапке раздела и ходит в свою ручку отдела;
+ *   • «Скачать детальный отчёт» (владелец, 11.12.2026) — внизу блока «Документы» «Аналитики», по месяцу, который
+ *     показан, своей ручкой; имя файла — как у сервера (sign_export.report_filename).
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -16,7 +18,7 @@ import { readFileSync } from 'node:fs';
 
 import {
     ACTIVATION_CALLS_TITLE, EXPORT_MAX_DAYS, activationCallsTitle, baseExportFileName, baseExportQuery, exportFileName,
-    exportPresets, isoDay, maxDaysLabel, rangeDays,
+    exportPresets, isoDay, maxDaysLabel, rangeDays, signExportFileName,
 } from '../src/components/dial_list/callsExport.js';
 
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8').split('\r\n').join('\n');
@@ -176,5 +178,61 @@ test('«Активация»: кнопка базы рисуется насто�
     assert.match(html, />Выгрузить в Excel</);
     assert.match(html, /lucide-file-spreadsheet/);                // FaIcon «fa-file-excel» рисует иконкой lucide
     assert.match(html, /title="Водители базы этого месяца в Excel/);
+    assert.doesNotMatch(html, /role="status"/);
+});
+
+test('детальный отчёт по подписанию: имя файла — как у сервера, месяц — показанный', () => {
+    assert.equal(signExportFileName('2026-12-01'), 'Детальный отчёт по подписанию Декабрь 2026.xlsx');
+    assert.equal(signExportFileName('2027-01'), 'Детальный отчёт по подписанию Январь 2027.xlsx');
+    assert.equal(signExportFileName(''), 'Детальный отчёт по подписанию.xlsx');
+    const server = read('../dial_list/sign_export.py');
+    assert.match(server, /REPORT_TITLE = "Детальный отчёт по подписанию"/);
+    assert.match(server, /return f"\{REPORT_TITLE\} \{month_label\(period\)\}\.xlsx"/);
+    // Прежнее имя базы «Активации» не съехало от общей подписи месяца.
+    assert.equal(baseExportFileName('2026-11-01', 'Активация'), 'Активация — водители базы Ноябрь 2026.xlsx');
+});
+
+test('детальный отчёт по подписанию: кнопка внизу блока «Документы», своя ручка и спокойное «пусто»', () => {
+    const analytics = read('../src/components/dial_list/DialListAnalytics.jsx');
+    assert.match(analytics, /import DialListSignExport from '\.\/DialListSignExport';/);
+    // Под строками блока, только когда в базе месяца кто-то есть, и по месяцу, который показан на вкладке.
+    assert.match(analytics, /\{footer && <div className="mt-1 border-t border-slate-100 pt-2">\{footer\}<\/div>\}\s*<\/>/);
+    assert.match(analytics, /<DocumentsCard[\s\S]*?footer=\{\([\s\S]*?<DialListSignExport[\s\S]*?period=\{data\.period\}/);
+    const button = read('../src/components/dial_list/DialListSignExport.jsx');
+    assert.match(button,
+        /\/api\/dial_list\/departments\/\$\{departmentId\}\/sign_report\/export\$\{baseExportQuery\(period\)\}/);
+    assert.match(button, /const EMPTY_CODE = 'DIAL_LIST_SIGN_EXPORT_EMPTY';/);
+    assert.match(button, /link\.download = signExportFileName\(period\);/);
+    assert.match(button, /'Скачать детальный отчёт'/);
+    const server = read('../dial_list/routes.py');
+    assert.match(server, /"code": "DIAL_LIST_SIGN_EXPORT_EMPTY"/);
+    assert.match(server, /'\/api\/dial_list\/departments\/<int:department_id>\/sign_report\/export'/);
+});
+
+test('детальный отчёт по подписанию: кнопка рисуется настоящим компонентом', async () => {
+    const { createRequire } = await import('node:module');
+    const { mkdirSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { fileURLToPath, pathToFileURL } = await import('node:url');
+    const require = createRequire(import.meta.url);
+    const React = require('react');
+    const { renderToStaticMarkup } = require('react-dom/server');
+    const { buildSync } = require('esbuild');
+    const dir = join(process.cwd(), 'node_modules', '.cache', 'otp-tests');
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, 'DialListSignExport.mjs');
+    buildSync({
+        entryPoints: [fileURLToPath(new URL('../src/components/dial_list/DialListSignExport.jsx', import.meta.url))],
+        bundle: true, format: 'esm', platform: 'node', target: 'node18', outfile: file,
+        loader: { '.js': 'jsx', '.jsx': 'jsx' }, jsx: 'transform',
+        external: ['react', 'react-dom', 'react-dom/*', 'lucide-react'], logLevel: 'silent',
+    });
+    const { default: DialListSignExport } = await import(pathToFileURL(file).href);
+    const html = renderToStaticMarkup(React.createElement(DialListSignExport, {
+        apiBaseUrl: '', authHeaders: () => ({}), departmentId: 1954, period: '2026-12-01',
+    }));
+    assert.match(html, />Скачать детальный отчёт</);
+    assert.match(html, /lucide-file-spreadsheet/);                // FaIcon «fa-file-excel» рисует иконкой lucide
+    assert.match(html, /title="Каждый водитель базы месяца в Excel/);
     assert.doesNotMatch(html, /role="status"/);
 });

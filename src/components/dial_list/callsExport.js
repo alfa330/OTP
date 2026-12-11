@@ -85,9 +85,15 @@ export const baseExportQuery = (period) => {
     return /^\d{4}-\d{2}$/.test(month) ? `?period=${month}` : '';
 };
 
-/** «Активация — водители базы Ноябрь 2026.xlsx» по месяцу базы ('2026-11' или '2026-11-01'); name — обзвон. */
-export const baseExportFileName = (period, name) => {
+/* « Декабрь 2026» по месяцу базы ('2026-12' или '2026-12-01'); не месяц — пусто. */
+const monthSuffix = (period) => {
     const [y, m] = String(period || '').split('-').map(Number);
-    const month = y && m >= 1 && m <= 12 ? ` ${MONTHS_RU[m - 1]} ${y}` : '';
-    return `${exportTitle(name)} — водители базы${month}.xlsx`;
+    return y && m >= 1 && m <= 12 ? ` ${MONTHS_RU[m - 1]} ${y}` : '';
 };
+
+/** «Активация — водители базы Ноябрь 2026.xlsx» по месяцу базы ('2026-11' или '2026-11-01'); name — обзвон. */
+export const baseExportFileName = (period, name) => `${exportTitle(name)} — водители базы${monthSuffix(period)}.xlsx`;
+
+/** «Детальный отчёт по подписанию Декабрь 2026.xlsx» — кнопка под блоком «Документы» «Аналитики» удалённого КЦ
+    (владелец, 11.12.2026). Двойник — sign_export.report_filename; запрос — baseExportQuery. */
+export const signExportFileName = (period) => `Детальный отчёт по подписанию${monthSuffix(period)}.xlsx`;

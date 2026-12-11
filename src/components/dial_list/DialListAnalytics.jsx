@@ -9,6 +9,7 @@ import { SIGN_BREAKDOWN, signMeta } from './signStatus';
 import { clockOffset, reloadDelay, signCycleLine } from './signCycle';
 import { availableLines, selfSignedLines } from './analyticsTiles';
 import DialListSignReport from './DialListSignReport';
+import DialListSignExport from './DialListSignExport';
 
 /*
  * Вкладка «Аналитика» раздела «Обзвон» (просьба владельца 29.09.2026: сводку
@@ -156,8 +157,9 @@ const SignCheckLine = ({ check, offsetMs }) => {
 };
 
 /* Документы: одна полоса «часть целого» + легенда-таблица с числами. Полоса без
-   подписей внутри — сегменты бывают узкими; числа всегда в легенде. */
-const DocumentsCard = ({ totals, check, onOpen }) => {
+   подписей внутри — сегменты бывают узкими; числа всегда в легенде. footer — под
+   строками: «Скачать детальный отчёт» (владелец, 11.12.2026); пустая база — без него. */
+const DocumentsCard = ({ totals, check, onOpen, footer = null }) => {
     const whole = Number(totals.leads) || 0;
     const rows = SIGN_BREAKDOWN.map((s) => ({ ...s, color: signMeta(s.key).color, value: Number(totals[s.total]) || 0 }))
         .filter((s) => s.value > 0 || s.key === 'signed');
@@ -216,6 +218,7 @@ const DocumentsCard = ({ totals, check, onOpen }) => {
                                 );
                             })}
                         </ul>
+                        {footer && <div className="mt-1 border-t border-slate-100 pt-2">{footer}</div>}
                     </>
                 )}
             </div>
@@ -496,7 +499,19 @@ const DialListAnalytics = ({
                     {/* min-w-0: иначе колонка сетки растягивается по неразрывному ряду
                         переключателей, и на телефоне карточки уезжают за край. */}
                     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 [&>*]:min-w-0">
-                        <DocumentsCard totals={t} check={check} onOpen={onOpenJournal} />
+                        <DocumentsCard
+                            totals={t}
+                            check={check}
+                            onOpen={onOpenJournal}
+                            footer={(
+                                <DialListSignExport
+                                    apiBaseUrl={apiBaseUrl}
+                                    authHeaders={authHeaders}
+                                    departmentId={departmentId}
+                                    period={data.period}
+                                />
+                            )}
+                        />
                         <ByDayCard days={data.by_day || []} />
                     </div>
 
