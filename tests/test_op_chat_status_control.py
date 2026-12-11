@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from op_wallboard import chat as C, routes as op_routes  # noqa: E402
 from syntony_chats import szov as S, verifiers as V  # noqa: E402
 from syntony_inbox import routes as inbox_routes, rules as inbox_rules, status  # noqa: E402
+from syntony_window import access as window_access  # noqa: E402
 from syntony_window.client import Config  # noqa: E402
 from tests import source_cache  # noqa: E402
 from tests import test_op_chat_syntony as base  # noqa: E402
@@ -376,7 +377,7 @@ def test_wall_survives_a_failed_overlay(wall):
 
 # ── «Чаты Syntony»: кнопка статуса верификатора ─────────────────────────────────────────
 
-VERIFIER, OPERATOR, CHAT_MANAGER = 7001, 7002, 37
+VERIFIER, OPERATOR, CHAT_MANAGER, SZOV_OPERATOR = 7001, 7002, 37, 7003
 INBOX_PEOPLE = {
     VERIFIER: {'user_id': VERIFIER, 'name': 'Верификатор Тест', 'role': 'operator', 'status': 'working',
                'is_head': False, 'granted': True, 'email': 'v@example.test', 'link_state': 'linked',
@@ -387,6 +388,9 @@ INBOX_PEOPLE = {
     CHAT_MANAGER: {'user_id': CHAT_MANAGER, 'name': 'Чат-менеджер Тест', 'role': 'operator', 'status': 'working',
                    'is_head': False, 'granted': True, 'email': 'c@example.test', 'link_state': 'linked',
                    'department_code': 'szov', 'direction_model': 'chat_manager'},
+    SZOV_OPERATOR: {'user_id': SZOV_OPERATOR, 'name': 'Оператор СЗоВ Тест', 'role': 'operator', 'status': 'working',
+                    'is_head': False, 'granted': True, 'email': 's@example.test', 'link_state': 'linked',
+                    'department_code': 'szov', 'direction_model': 'operator'},
 }
 DESKTOP = {'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'}
 PHONE = {'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148'}
@@ -397,7 +401,7 @@ class InboxStore:
         return ['u-1']
 
     def department_codes(self, cursor, user_id):
-        return ('op',) if user_id != CHAT_MANAGER else ('szov',)
+        return ('szov',) if user_id in (CHAT_MANAGER, SZOV_OPERATOR) else ('op',)
 
     def my_status(self, cursor, me_ids):
         return {'key': 'available', 'label': 'Онлайн', 'since': '2026-12-10T09:00:00'}
@@ -491,6 +495,22 @@ def test_others_outside_the_pilot_get_neither_button_nor_screen(inbox):
     assert reply.status_code == 403 and reply.get_json()['code'] == 'SYNTONY_INBOX_NOT_ENABLED'
     reply = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP)
     assert reply.status_code == 403
+
+
+def test_a_szov_operator_opens_chats_without_the_status_button(inbox):
+    """Владелец 11.12.2026: «Чаты Syntony» операторам СЗоВ открыть снова, «но им статусы давать не нужно как
+    у чатников» — раздел открыт, «Заявки» нет, кнопки статуса нет ни в ручке, ни во флаге профиля."""
+    client, box = inbox
+    person = INBOX_PEOPLE[SZOV_OPERATOR]
+    assert window_access.can_open_chats(person) and not window_access.can_open_leads(person)
+    assert not inbox_rules.enabled_for(SZOV_OPERATOR) and not status.enabled_for(SZOV_OPERATOR)
+    box['user'] = SZOV_OPERATOR
+    reply = client.get('/api/syntony/inbox/status', headers=DESKTOP)
+    assert reply.status_code == 403 and reply.get_json()['code'] == 'SYNTONY_INBOX_NOT_ENABLED'
+    reply = client.post('/api/syntony/inbox/status', json={'status': 'available'}, headers=DESKTOP)
+    assert reply.status_code == 403
+    namespace = {'logging': logging, 'db': _MonolithDb('operator')}
+    assert _monolith_function('_syntony_status_enabled_for', namespace)(SZOV_OPERATOR) is False
 
 
 def test_chat_managers_keep_their_words(inbox):

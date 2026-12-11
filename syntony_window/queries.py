@@ -14,8 +14,8 @@ _WORKING = "COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')"
 _IS_HEAD = """EXISTS (SELECT 1 FROM departments hd
                       WHERE hd.head_user_id = u.id AND COALESCE(hd.is_active, TRUE))"""
 
-# Отдел и модель расчёта направления — для разделов окна (access.can_open_chats / can_open_leads):
-# оператору СЗоВ разделов нет, его чат-менеджеру (модель chat_manager) — только «Чаты».
+# Отдел и модель расчёта направления человека. Отдел нужен разделам окна: оператору СЗоВ «Заявок
+# Syntony» нет (access.can_open_leads), «Чаты» с 11.12.2026 открыты и ему.
 _ACCESS_CONTEXT_SQL = """
     SELECT u.name, u.role, u.status, {is_head},
            (a.user_id IS NOT NULL), COALESCE(a.email, ''), COALESCE(a.link_state, ''),
