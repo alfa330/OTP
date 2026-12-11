@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { UserPlus } from 'lucide-react';
+import { Send, UserPlus } from 'lucide-react';
 import { APPLE_FONT, IosHint, IosSegmented, iosCard } from '../ui/ios';
 import BaseTab from './BaseTab';
 import BoardTab from './BoardTab';
@@ -8,6 +8,7 @@ import CardSheet from './CardSheet';
 import ChatsTab from './ChatsTab';
 import DeskTab from './DeskTab';
 import GroupsTab from './GroupsTab';
+import NotifyPanel from './NotifyPanel';
 import NonlinearTab from './NonlinearTab';
 import ReportsTab from './ReportsTab';
 import RequestsTab from './RequestsTab';
@@ -39,6 +40,13 @@ import { NL_RESUME_PARAM, NL_VACANCY_PARAM, idFromSearch } from './nonlinearMeta
  *   Загрузки       база контактов файлом и партии — руководитель рекрутинга;
  *   Настройки      рекрутеры, источники, вакансии, причины, план найма, интеграции.
  *
+ * «Уведомления» (IC-373, владелец 11.12.2026) — не вкладка, а кнопка-самолётик Telegram в углу шапки за чертой после
+ * вкладок, как шестерёнка «Кадров» (владелец 19.11.2026: настройки — «отдельной кнопкой в углу», на месте содержимого
+ * вкладки). Не колокольчик: на телефоне прямо над ней висит колокол портала, два колокола рядом путают; не шестерёнка:
+ * у руководителя рядом вкладка «Настройки» раздела.
+ * рекрутер выбирает, о новых откликах каких источников ему писать в Telegram, и смотрит или скачивает QR анкеты.
+ * Нажат — ни одна вкладка не выбрана, панель на месте её содержимого; вкладка или ещё нажатие — обратно.
+ *
  * Карточка кандидата — одно окно на весь раздел (CardSheet): открывается с доски, с рабочего
  * стола, из отчёта и по ссылке ?view=hiring&card=<id> (колокол, Telegram). Резюме «Базы hh» — по ссылке
  * ?view=hiring&hh_resume=<id> (вкладка «База hh» сразу с этим резюме).
@@ -67,6 +75,9 @@ const TAB_META = {
     upload: { label: 'Загрузки', short: 'Загрузки', subtitle: 'База контактов файлом и партии загрузок' },
     settings: { label: 'Настройки', short: 'Настройки', subtitle: 'Рекрутеры, источники, вакансии, причины, план и интеграции' },
 };
+const NOTIFY_META = { subtitle: 'Уведомления в Telegram о новых откликах и QR анкеты' };
+// Кнопка «Уведомлений» в углу шапки — круглая, как шестерёнка «Кадров».
+const CORNER_BUTTON = 'h-9 w-9 shrink-0 place-items-center rounded-full transition active:scale-95';
 
 const tabLabel = ({ label, short }, count = 0) => {
     const text = short === label ? label : (
@@ -191,6 +202,8 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
     const [openReschedule, setOpenReschedule] = useState(false);
     // Растёт после любого изменения карточки — вкладки перечитывают свои списки.
     const [version, setVersion] = useState(0);
+    // «Уведомления» открыты на месте вкладки (кнопка в углу шапки).
+    const [notifyShown, setNotifyShown] = useState(false);
 
     const reloadBoot = useCallback(() => api.get('')
         .then(({ data }) => { setBoot(data); return data; })
@@ -210,6 +223,7 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
         if (focusRequest?.requestId) {
             setRequestFocus(Number(focusRequest.requestId));
             setTab('requests');
+            setNotifyShown(false);
         }
     }, [focusRequest]);
     const requestFocusConsumed = useCallback(() => {
@@ -219,6 +233,7 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
     const openRequest = useCallback((id) => {
         setRequestFocus(Number(id) || null);
         setTab('requests');
+        setNotifyShown(false);
     }, []);
 
     useEffect(() => { writeParam(CARD_QUERY_PARAM, openCardId); }, [openCardId]);
@@ -256,9 +271,14 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
         tick();
         return () => { alive = false; clearTimeout(timer); };
     }, [api, chatsTab, version]);
-    const active = tabs.includes(tab) ? tab : tabs[0];
+    // Отбивку о новых откликах в пуле включает тот, кто пул видит (hiring/access.can_see_pool): рекрутер и руководитель.
+    const canNotify = Boolean(caps.pool);
+    const showNotify = canNotify && notifyShown;
+    // «Уведомления» открыты — ни одна вкладка не выбрана, их панель на месте содержимого вкладки.
+    const active = showNotify ? null : (tabs.includes(tab) ? tab : tabs[0]);
     const chooseTab = (value) => {
         setTab(value);
+        setNotifyShown(false);
         // Ушли с «Базы hh» — окно резюме закрылось вместе с вкладкой, его метка в адресе не нужна.
         if (value !== 'base') setOpenResumeId(null);
         // То же у «Нелинейных вакансий»: вкладка снова откроется списком.
@@ -300,7 +320,7 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
     // вкладки — в обычной ширине раздела. «Чаты» — на весь экран (23.11.2026: «убрав внешний контейнер, который создаёт
     // отдельный внешний скролл для всей страницы»): класс hiring-screen-chats снимает отступы и прокрутку страницы
     // (hiringChats.css), прокручиваются только список чатов и лента.
-    const current = tabs.includes(tab) ? tab : tabs[0];
+    const current = active;
     const wide = ['board', 'chats'].includes(current);
     const shell = (children) => (
         <div className={`relative mx-auto min-h-screen w-full ${wide ? 'max-w-none' : 'max-w-[1600px]'} bg-gray-50 px-3 py-4 sm:px-5 sm:py-6 md:min-h-0${
@@ -313,13 +333,23 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
     if (error && !boot) return shell(<div className={`${iosCard} p-6 text-center text-[13.5px] text-slate-600`}>{error}</div>);
     if (!boot) return shell(<Loading text="Открываем раздел…" />);
 
-    const meta = TAB_META[active] || TAB_META.board;
+    const meta = showNotify ? NOTIFY_META : (TAB_META[active] || TAB_META.board);
     const shared = { api, toast, boot, caps, onOpenCard: openCard, version, onChanged, reloadBoot };
     const onOpenChat = tabs.includes('chats') ? openChat : undefined;
+    // На компьютере — в правом углу за чертой после вкладок, на телефоне — в строке заголовка: в ряду вкладок он ушёл бы
+    // на свою строку или спрятал бы крайнюю вкладку за край полосы (как шестерёнка «Кадров»).
+    const notifyButton = (display) => (
+        <button type="button" onClick={() => setNotifyShown((shown) => !shown)} title="Уведомления в Telegram"
+                aria-label="Уведомления в Telegram" aria-pressed={showNotify} data-hiring-notify-button
+                className={`${display} ${CORNER_BUTTON} ${showNotify
+                    ? 'bg-blue-50 text-blue-600 ring-1 ring-blue-200' : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-800'}`}>
+            <Send size={16} />
+        </button>
+    );
     return shell(
         <>
             <header className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
-                <div className="flex min-w-0 items-center gap-3">
+                <div className="flex w-full min-w-0 items-center gap-3 sm:w-auto">
                     {/* Плитка сплошным цветом, без градиента (владелец 27.10.2026). */}
                     <span className="grid h-12 w-12 shrink-0 place-items-center rounded-[14px] bg-blue-600 text-white shadow-sm">
                         <UserPlus size={24} strokeWidth={2} />
@@ -333,15 +363,22 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
                             {meta.subtitle}{boot.me?.scope_label ? ` · ${boot.me.scope_label}` : ''}
                         </p>
                     </div>
+                    {canNotify && notifyButton('grid sm:hidden')}
                 </div>
-                {tabs.length > 1 && (
-                    <div className="hiring-tabs -mx-1 max-w-full overflow-x-auto px-1 [scrollbar-width:none]">
-                        <IosSegmented value={active} onChange={chooseTab} ariaLabel="Вкладка раздела"
-                                      options={tabs.map((value) => ({
-                                          value,
-                                          label: tabLabel(TAB_META[value], value === 'chats' ? waitingChats
-                                              : value === 'requests' ? Number(caps.requests_waiting) || 0 : 0),
-                                      }))} />
+                {(tabs.length > 1 || canNotify) && (
+                    <div className="flex min-w-0 max-w-full items-center gap-2">
+                        {tabs.length > 1 && (
+                            <div className="hiring-tabs -mx-1 min-w-0 max-w-full overflow-x-auto px-1 [scrollbar-width:none]">
+                                <IosSegmented value={active || ''} onChange={chooseTab} ariaLabel="Вкладка раздела"
+                                              options={tabs.map((value) => ({
+                                                  value,
+                                                  label: tabLabel(TAB_META[value], value === 'chats' ? waitingChats
+                                                      : value === 'requests' ? Number(caps.requests_waiting) || 0 : 0),
+                                              }))} />
+                            </div>
+                        )}
+                        {canNotify && tabs.length > 1 && <span aria-hidden="true" className="mx-1 hidden h-6 w-px bg-slate-200 sm:block" />}
+                        {canNotify && notifyButton('hidden sm:grid')}
                     </div>
                 )}
             </header>
@@ -361,6 +398,7 @@ const HiringView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest
             {active === 'reports' && <ReportsTab {...shared} />}
             {active === 'upload' && <UploadTab {...shared} />}
             {active === 'settings' && <SettingsTab {...shared} onOpenRequest={caps.requests ? openRequest : undefined} />}
+            {showNotify && <NotifyPanel api={api} toast={toast} boot={boot} />}
             <CardSheet
                 api={api}
                 toast={toast}

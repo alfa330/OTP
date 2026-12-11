@@ -189,6 +189,67 @@ def recruiter_user_ids(cursor):
     return [int(row[0]) for row in cursor.fetchall()]
 
 
+# ─── Отбивка в Telegram о новом отклике (по источникам, IC-373) ───────────────
+
+def notify_source_ids(cursor, user_id):
+    """Источники, о новых откликах которых человек включил отбивку в Telegram."""
+    cursor.execute("SELECT source_id FROM hiring_notify_sources WHERE user_id = %s ORDER BY source_id", (int(user_id),))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
+def set_notify_source(cursor, user_id, source_id, enabled, now):
+    """Включить или выключить отбивку по источнику. → изменилось ли что-то (повтор того же — не изменение)."""
+    if enabled:
+        cursor.execute("""
+            INSERT INTO hiring_notify_sources (user_id, source_id, created_at) VALUES (%s, %s, %s)
+            ON CONFLICT (user_id, source_id) DO NOTHING
+        """, (int(user_id), int(source_id), now))
+    else:
+        cursor.execute("DELETE FROM hiring_notify_sources WHERE user_id = %s AND source_id = %s",
+                       (int(user_id), int(source_id)))
+    return cursor.rowcount > 0
+
+
+def telegram_linked(cursor, user_id):
+    cursor.execute("SELECT telegram_id IS NOT NULL FROM users WHERE id = %s", (int(user_id),))
+    row = cursor.fetchone()
+    return bool(row and row[0])
+
+
+def notify_recipients(cursor, source_ids):
+    """{source_id: [(user_id, chat_id, remote)]} — кому отбивка о новом отклике источника прямо сейчас: включил её,
+    работает, Telegram привязан и пул ему по-прежнему открыт — то же, что access.is_recruiter: выдача рекрутера или
+    руководителя рекрутинга, отдел HR и его глава, суперадмин. Снятая выдача или увольнение гасят отбивку сами, без
+    чистки настроек. remote — access.is_remote: удалённому рекрутеру не пишем возраст из анкеты (как в карточке пула)."""
+    ids = _ids(source_ids)
+    if not ids:
+        return {}
+    cursor.execute("""
+        WITH people AS (
+            SELECT n.source_id, u.id AS user_id, u.telegram_id, p.kind,
+                   (lower(COALESCE(u.role, '')) = 'super_admin'
+                    OR lower(COALESCE(d.code, '')) = 'hr'
+                    OR EXISTS (SELECT 1 FROM departments h WHERE h.head_user_id = u.id AND lower(h.code) = 'hr')) AS hr_lead
+              FROM hiring_notify_sources n
+              JOIN users u ON u.id = n.user_id
+              LEFT JOIN departments d ON d.id = u.department_id
+              LEFT JOIN hiring_people p ON p.user_id = u.id AND p.is_active
+             WHERE n.source_id = ANY(%s)
+               AND u.telegram_id IS NOT NULL
+               AND u.status NOT IN ('fired', 'dismissal')
+        )
+        SELECT source_id, user_id, telegram_id, (kind = 'remote' AND NOT hr_lead) AS remote
+          FROM people
+         WHERE hr_lead OR kind IN ('lead', 'staff', 'remote')
+         ORDER BY source_id, user_id
+    """, (ids,))
+    found = {}
+    for source_id, user_id, chat_id, remote in cursor.fetchall():
+        found.setdefault(int(source_id), []).append((int(user_id), int(chat_id), bool(remote)))
+    return found
+
+
+
 # ─── Выдачи ───────────────────────────────────────────────────────────────────
 
 def list_people(cursor):

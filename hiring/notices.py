@@ -18,10 +18,12 @@
 тревоги — только с выдачей (владелец 20.11.2026). Тревога номера в колоколе одна — о нынешнем состоянии: новая гасит
 прежние, прошедшая беда гаснет сама (сторож, HiringService.wa_watchdog).
 
-В Telegram дублируются только нарушения сроков: возврат в пул по сроку и просроченные
+В Telegram дублируются нарушения сроков: возврат в пул по сроку и просроченные
 задачи (утренняя сводка), — и остановка номера WhatsApp найма: пока он стоит, отклики
-из рекламы в воронку не попадают. Остальное — колокол. Отправка живёт в bot_schedule2
-(`_send_telegram_text_message`) и приходит в сервис аргументом; здесь только тексты.
+из рекламы в воронку не попадают. Новый отклик в пуле — тоже, но только тем, кто сам
+включил отбивку по его источнику (IC-373, «Уведомления» в шапке раздела). Остальное —
+колокол. Отправка живёт в bot_schedule2 (`_send_telegram_text_message`) и приходит
+в сервис аргументом; здесь только тексты.
 """
 
 import html
@@ -202,3 +204,88 @@ def overdue_digest_html(count, base_url):
     text = ('⏰ <b>Воронка найма: просроченные задачи</b>\nКарточек с пропущенной датой контакта: <b>%d</b>.'
             % int(count))
     return text + ('\n%s/?view=hiring' % base if base else '')
+
+
+# ─── Telegram: отбивка о новом отклике (IC-373) ───────────────────────────────
+# Владелец 11.12.2026: «чтобы рекрутерам приходила отбивка что типо новое заполнение анкеты… по каждому направлению
+# можно было включить». Включает её сам человек — «Уведомления» в шапке раздела, по каждому источнику откликов; без
+# этого новый отклик — только строка колокола, как было. Уходит после коммита (HiringService._transaction).
+
+# Ответы анкеты по QR — теми же словами, что в карточке (hiringMeta.js FORM_*_LABELS, тест сверяет).
+FORM_LANGUAGE_LABELS = {'both': 'казахский и русский', 'ru': 'только русский', 'kk': 'только казахский'}
+FORM_SHIFT_LABELS = {'morning': 'утро', 'day': 'день', 'evening': 'вечер', 'night': 'ночь', 'any': 'в любое время'}
+FORM_UNFIT_LABELS = {'age': 'младше 18', 'no_kk': 'нет казахского', 'no_ru': 'нет русского'}
+# Больше стольких новых откликов одной транзакцией одному человеку (пачка моста hh, OLX, вебхука) — одна сводка, а не
+# сообщение на каждый: двадцать откликов пачкой — не двадцать сигналов телефона подряд.
+NEWS_ONE_BY_ONE = 3
+
+
+def _plural(number, one, few, many):
+    number = abs(int(number))
+    if number % 10 == 1 and number % 100 != 11:
+        return one
+    if 2 <= number % 10 <= 4 and not 12 <= number % 100 <= 14:
+        return few
+    return many
+
+
+def form_answers_line(answers, show_age=True):
+    """Ответы анкеты по QR строкой: «19 лет · казахский и русский · утро, вечер»; без анкеты — ''. show_age=False —
+    удалённому рекрутеру: возраст из анкеты ему в пуле не положен (routes.public_card), пометка «младше 18» — да."""
+    if not isinstance(answers, dict):
+        return ''
+    parts = []
+    age = answers.get('age')
+    if show_age and isinstance(age, int) and not isinstance(age, bool):
+        parts.append('%d %s' % (age, _plural(age, 'год', 'года', 'лет')))
+    if answers.get('languages') in FORM_LANGUAGE_LABELS:
+        parts.append(FORM_LANGUAGE_LABELS[answers['languages']])
+    shifts = [FORM_SHIFT_LABELS[code] for code in (answers.get('shifts') or ()) if code in FORM_SHIFT_LABELS]
+    if shifts:
+        parts.append(', '.join(shifts))
+    return ' · '.join(parts)
+
+
+def form_unfit_line(answers):
+    """«не подходит: младше 18, нет казахского» или ''."""
+    codes = (answers or {}).get('unfit') if isinstance(answers, dict) else None
+    reasons = [FORM_UNFIT_LABELS[code] for code in (codes or ()) if code in FORM_UNFIT_LABELS]
+    return ('не подходит: ' + ', '.join(reasons)) if reasons else ''
+
+
+def new_response_html(card, show_age=True):
+    """Отбивка о новом отклике в пуле. Анкета по QR — «Новая анкета» с ответами и пометкой «не подходит»; остальные
+    источники — «Новый отклик» с вакансией и городом. Телефона нет: он в карточке, а удалённому рекрутеру в пуле не
+    положен вовсе (ТЗ 2). Кнопка «Открыть карточку» — reply_markup(card_link(...))."""
+    answers = card.get('form_answers') if isinstance(card.get('form_answers'), dict) else None
+    head = 'Новая анкета' if answers else 'Новый отклик'
+    source = (card.get('source_name') or '').strip()
+    lines = ['🆕 <b>%s</b>%s' % (head, (' · ' + _esc(source)) if source else ''), '<b>%s</b>' % _esc(card_title(card))]
+    if answers:
+        details = form_answers_line(answers, show_age=show_age)
+        unfit = form_unfit_line(answers)
+    else:
+        details = ' · '.join(x for x in (card.get('vacancy_name') or card.get('vacancy_text'), card.get('city')) if x)
+        unfit = ''
+    if details:
+        lines.append(_esc(details))
+    if unfit:
+        lines.append('⚠️ ' + _esc(unfit[:1].upper() + unfit[1:]))
+    return '\n'.join(lines)
+
+
+def news_digest_html(counts):
+    """Сводка вместо пачки отбивок: counts — [(имя источника, сколько)] в порядке справочника."""
+    total = sum(int(count) for _name, count in counts)
+    lines = ['🆕 <b>Новых откликов: %d</b>' % total]
+    lines += ['%s — %d' % (_esc(name or 'Без источника'), int(count)) for name, count in counts]
+    return '\n'.join(lines)
+
+
+def board_link(base_url):
+    base = str(base_url or '').strip().rstrip('/')
+    return '%s/?view=hiring' % base if base else None
+
+
+def board_markup(link):
+    return {'inline_keyboard': [[{'text': 'Открыть воронку', 'url': link}]]} if link else None

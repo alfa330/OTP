@@ -75,6 +75,33 @@ export const sourceChoices = (card, sources) => {
     return (sources || []).filter((source) => source.kind === kind && source.is_active !== false);
 };
 
+/* ─── «Уведомления» (IC-373): отбивка в Telegram о новом отклике по источникам, QR анкеты ─── */
+
+/** Источники, о новых откликах которых можно включить отбивку: включённые источники откликов, порядок справочника.
+ *  Контакты (загруженные базы, «База HeadHunter») откликами в пул не приходят — им отбивки нет (сервер проверяет то же). */
+export const notifySourceChoices = (sources) => (sources || [])
+    .filter((source) => source?.kind === 'responses' && source.is_active !== false);
+
+/** «Открыть бота»: имя бота портала от сервера (getMe) → ссылка t.me; «@» отрезается, чужое имя — без ссылки. */
+export const botLink = (username) => {
+    const name = String(username || '').trim().replace(/^@/, '');
+    return /^[A-Za-z0-9_]{3,64}$/.test(name) ? `https://t.me/${name}` : null;
+};
+
+export const ANKETA_QR_SOURCE = 'qr_form';
+/** QR анкеты по языкам: подпись окна и имена файлов при скачивании — как у владельца в «Загрузках». Казахский код ведёт
+ *  на ?lang=kk — анкета сразу на казахском (src/job/useLang.js). */
+export const ANKETA_QR_LANGS = {
+    ru: {
+        label: 'Рус', subtitle: 'icorehub.kz/job — анкета откроется на русском',
+        cardFile: 'QR анкеты — iGroup карточка.png', codeFile: 'QR анкеты — iGroup фирменный.png',
+    },
+    kk: {
+        label: 'Қаз', subtitle: 'icorehub.kz/job?lang=kk — анкета откроется на казахском',
+        cardFile: 'QR анкеты — iGroup карточка (каз).png', codeFile: 'QR анкеты — iGroup фирменный (каз).png',
+    },
+};
+
 /** Добавить или убрать значение из списка (свёрнутые колонки и группы доски); исходный массив не меняется. */
 export const toggleInList = (list, value) => {
     const items = Array.isArray(list) ? list : [];

@@ -1068,6 +1068,19 @@ _STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hiring_apply_nonces_expires ON hiring_apply_nonces (expires)",
+    # Отбивка в Telegram о новом отклике (задача IC-373, владелец 11.12.2026: «по каждому направлению можно было включить
+    # отбивку»): строка — человек включил её для источника откликов; нет строки — только колокол, как было. Кому она
+    # уйдёт на самом деле, решается при отправке: работает, раздел открыт ему рекрутером, Telegram привязан
+    # (queries.notify_recipients) — снятая выдача гасит отбивки без чистки этой таблицы.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_notify_sources (
+        user_id     INTEGER NOT NULL,
+        source_id   INTEGER NOT NULL,
+        created_at  TIMESTAMP NOT NULL,
+        PRIMARY KEY (user_id, source_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_notify_sources_source ON hiring_notify_sources (source_id)",
 ]
 
 

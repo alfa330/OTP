@@ -9,6 +9,7 @@
 там правила дублей ТЗ 5.3 (телефон сотрудника, открытая карточка, завершённая карточка).
 """
 
+import contextlib
 import logging
 import threading
 import time
@@ -100,7 +101,11 @@ class HiringService:
         (wa_media.Storage), transcriber — (байты, тип) -> расшифровка голосового, spawn — запуск фоновой
         работы (по умолчанию свой поток; тесты делают её сразу). trainee_accounts — учётки портала для стажёров
         (accounts.TraineeAccounts) или None: без них карточка учётку не заводит."""
-        self._cursor = cursor_factory
+        # Курсор сервиса — транзакция базы плюс отбивки новых откликов в Telegram, которые уходят после её коммита
+        # (_transaction). Все методы берут его как раньше: with self._cursor() as cursor.
+        self._db_cursor = cursor_factory
+        self._cursor = self._transaction
+        self._news = threading.local()
         self._accounts = trainee_accounts
         self._send_telegram = send_telegram
         self._base_url = web_app_base_url
@@ -143,6 +148,93 @@ class HiringService:
     def context(self, user_id):
         with self._cursor() as cursor:
             return queries.load_access_context(cursor, user_id)
+
+    @contextlib.contextmanager
+    def _transaction(self):
+        """Транзакция сервиса. Новые отклики, о которых кто-то просил отбивку в Telegram (_intake_one), копятся при
+        курсоре и уходят одним фоновым заходом ПОСЛЕ коммита: запись уже видна всем, а ответ анкеты, моста hh или вебхука
+        не ждёт Telegram. Откат — отклика не было, не будет и отбивки. Своя очередь у каждого курсора: вложенная
+        транзакция коммитится сама по себе, и её отклики не ждут внешнюю."""
+        news = []
+        with self._db_cursor() as cursor:
+            pending = self._news.__dict__.setdefault('by_cursor', {})
+            pending[id(cursor)] = news
+            try:
+                yield cursor
+            finally:
+                pending.pop(id(cursor), None)
+        if news:
+            try:
+                self._spawn(self._send_news, news)
+            except Exception:  # noqa: BLE001 — отбивка не должна ронять уже записанный отклик
+                log.exception('hiring: отбивки о новых откликах не запущены')
+
+    def _queue_news(self, cursor, card, source_id, by):
+        """Новый отклик в пуле — в очередь отбивок транзакции этого курсора, если по его источнику их кто-то включил
+        (queries.notify_recipients; свой отклик — завёл сам — себе не шлём). Получатели решаются здесь, в той же
+        транзакции, одним запросом по индексу: никому не нужно — фоновой отправки нет вовсе. Курсор не из _transaction
+        (чужая транзакция) — отбивки нет: без коммита сервиса её не к чему привязать."""
+        pending = getattr(self._news, 'by_cursor', None) or {}
+        queue = pending.get(id(cursor))
+        if queue is None:
+            return
+        recipients = [person for person in queries.notify_recipients(cursor, [source_id]).get(int(source_id), ())
+                      if not (by and person[0] == int(by))]
+        if recipients:
+            queue.append((card, recipients))
+
+    def _send_news(self, news):
+        """Отбивки о новых откликах после коммита, своим потоком: news — [(карточка, [(user_id, chat_id, remote)])].
+        Больше notices.NEWS_ONE_BY_ONE одному человеку за раз — одна сводка по источникам. В базу не ходит."""
+        per_user = {}
+        for card, recipients in news:
+            for user_id, chat_id, remote in recipients:
+                per_user.setdefault((user_id, chat_id, remote), []).append(card)
+        sent = 0
+        for (_user_id, chat_id, remote), items in per_user.items():
+            if len(items) > notices.NEWS_ONE_BY_ONE:
+                counts = {}
+                for card in items:
+                    counts[card.get('source_name')] = counts.get(card.get('source_name'), 0) + 1
+                link = notices.board_link(self._base_url)
+                sent += bool(self._telegram(chat_id, notices.news_digest_html(list(counts.items())),
+                                            notices.board_markup(link)))
+                continue
+            for card in items:
+                link = notices.card_link(self._base_url, card['id'])
+                sent += bool(self._telegram(chat_id, notices.new_response_html(card, show_age=not remote),
+                                            notices.reply_markup(link)))
+        return sent
+
+    # ─── Отбивка о новых откликах: настройки человека ─────────────────────────
+
+    def notify_settings(self, ctx):
+        """«Уведомления» в шапке раздела: по каким источникам откликов человеку уходит отбивка в Telegram и привязан ли
+        Telegram — без него отбивки не дойдут. Источники рисует экран из справочника раздела."""
+        self._notify_allowed(ctx)
+        with self._cursor() as cursor:
+            return {'sources': queries.notify_source_ids(cursor, ctx['user_id']),
+                    'telegram_linked': queries.telegram_linked(cursor, ctx['user_id'])}
+
+    def set_notify(self, ctx, payload):
+        """Включить или выключить отбивку по одному источнику откликов. → notify_settings."""
+        self._notify_allowed(ctx)
+        source_id = _int(payload.get('source_id'))
+        enabled = payload.get('enabled')
+        if not source_id or not isinstance(enabled, bool):
+            raise HiringError('HIRING_BAD_NOTIFY', 'Нужны источник и «включить» или «выключить»')
+        with self._cursor() as cursor:
+            source = queries.get_source(cursor, source_id)
+            if not source or source['kind'] != rules.SOURCE_RESPONSES:
+                raise HiringError('HIRING_BAD_SOURCE', 'Отбивка бывает только по источнику откликов')
+            queries.set_notify_source(cursor, ctx['user_id'], source_id, enabled, self._now())
+        return self.notify_settings(ctx)
+
+    @staticmethod
+    def _notify_allowed(ctx):
+        """Отбивку о новых откликах в пуле включает тот, кто пул видит: рекрутер и руководитель рекрутинга."""
+        if not access.can_see_pool(ctx):
+            raise _forbidden('Отбивки о новых откликах — для рекрутеров')
 
     @staticmethod
     def _caps(ctx):
@@ -249,6 +341,7 @@ class HiringService:
         if notify and kind == rules.KIND_RESPONSE:
             card = queries.get_card(cursor, card_id)
             notices.new_response(cursor, card, now)
+            self._queue_news(cursor, card, source['id'], by)
         return 'created', card_id
 
     @staticmethod

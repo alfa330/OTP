@@ -35,6 +35,7 @@ import {
     poolReturnHint, poolReturnWhy, formAnswerRows, formUnfitLabel, formUnfitReasons,
     ATTESTATION_LABELS, ACCOUNT_DELETE_HOLD, attestationCounts, attestationLabel, attestationLine, attestationOf, canDeleteAccountRow,
     holdLeft, journalAttestationReady, withAttestation,
+    ANKETA_QR_LANGS, ANKETA_QR_SOURCE, botLink, notifySourceChoices,
 } from '../src/components/hiring/hiringMeta.js';
 
 // Справочник причин так, как его отдаёт сервер (feedback обзора «Базы hh», задача IC-5).
@@ -1386,4 +1387,38 @@ test('анкета по QR (IC-373): пометка «не подходит» и
     // Удалённому рекрутеру возраст не приходит (как дата рождения) — строки возраста нет, пометка остаётся.
     assert.deepEqual(formAnswerRows({ ...answers, age: null }).map((row) => row.label), ['Языки', 'Время смен']);
     assert.deepEqual(formAnswerRows(null), []);
+});
+
+// «Уведомления» (IC-373): отбивка в Telegram о новом отклике — по источникам откликов; ссылка на бота; QR анкеты.
+test('notifications: only switched-on response sources, in dictionary order', () => {
+    const sources = [
+        { id: 1, code: 'hh', kind: 'responses', is_active: true },
+        { id: 9, code: 'qr_form', kind: 'responses', is_active: true },
+        { id: 3, code: 'olx', kind: 'responses', is_active: false },        // выключен руководителем — отбивки нет
+        { id: 4, code: 'base_bought', kind: 'contacts', is_active: true },  // контакты откликами в пул не приходят
+        { id: 5, code: 'hh_base', kind: 'contacts', is_active: true },
+        { id: 6, code: 'manual', kind: 'responses' },                       // рекрутеру справочник приходит без is_active
+        null,
+    ];
+    assert.deepEqual(notifySourceChoices(sources).map((source) => source.code), ['hh', 'qr_form', 'manual']);
+    assert.deepEqual(notifySourceChoices(undefined), []);
+});
+
+test('notifications: «Открыть бота» leads to t.me only for a real bot name', () => {
+    assert.equal(botLink('icore_portal_bot'), 'https://t.me/icore_portal_bot');
+    assert.equal(botLink('@icore_portal_bot'), 'https://t.me/icore_portal_bot');
+    assert.equal(botLink(' icore_bot '), 'https://t.me/icore_bot');
+    for (const bad of [null, undefined, '', '@', 'ab', 'evil.com/x', 'bot?start=1', 'имя_бота', 'a'.repeat(65)]) {
+        assert.equal(botLink(bad), null, String(bad));
+    }
+});
+
+test('notifications: QR of the form in both languages keeps the owner file names', () => {
+    assert.equal(ANKETA_QR_SOURCE, 'qr_form');
+    assert.deepEqual(Object.keys(ANKETA_QR_LANGS), ['ru', 'kk']);
+    assert.deepEqual(Object.values(ANKETA_QR_LANGS).map((item) => item.label), ['Рус', 'Қаз']);
+    assert.match(ANKETA_QR_LANGS.ru.subtitle, /^icorehub\.kz\/job — /);
+    assert.match(ANKETA_QR_LANGS.kk.subtitle, /^icorehub\.kz\/job\?lang=kk — .*казахском/);
+    assert.equal(ANKETA_QR_LANGS.ru.cardFile, 'QR анкеты — iGroup карточка.png');
+    assert.equal(ANKETA_QR_LANGS.kk.codeFile, 'QR анкеты — iGroup фирменный (каз).png');
 });

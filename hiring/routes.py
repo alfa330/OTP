@@ -37,6 +37,8 @@ Blueprint собирается фабрикой и получает зависи
     GET    /reports/day[/export|/cards]      отчёт за день (HR-3) и за период (day_to): воронка по каналам, по рекрутерам,
                                              эффективность
     PUT    /reports/day/note                 «Другая работа» за день — свой текст рекрутера
+    GET    /notify, PUT /notify              «Уведомления» рекрутера (IC-373): по каким источникам откликов слать отбивку
+                                             о новом отклике в Telegram, привязан ли Telegram, имя бота для ссылки
     …/people, /sources, /vacancies, /reasons, /plans, /integrations — настройки; у источника — цвет (каналы слиты
                                              с источниками 20.11.2026, своих ручек у каналов больше нет)
     PUT    /integrations/hh/settings         вакансии hh.kz: какие отслеживать и с какой вакансией iCORE
@@ -81,6 +83,8 @@ Blueprint /api/hiring/apply без входа: GET — задача на выч�
 """
 
 import logging
+import os
+import threading
 import time
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -126,6 +130,40 @@ def _int(value):
         return int(value)
     except (TypeError, ValueError):
         return None
+
+
+def bot_username_from_env():
+    """Имя бота портала для ссылки «Открыть бота» — getMe по BOT_TOKEN, как в «Кодах 2FA». None — не узнали."""
+    token = (os.environ.get('BOT_TOKEN') or '').strip()
+    if not token:
+        return None
+    from twofa.telegram import BotApi   # лениво: клиент Bot API «Кодов 2FA» нужен только здесь
+    return BotApi(token).username()
+
+
+class BotName:
+    """Имя бота с памятью: экран «Уведомлений» не ждёт Telegram на каждом открытии. Не узнали — спросим снова не раньше
+    чем через 5 минут (как twofa.routes._BotName)."""
+
+    RETRY_SECONDS = 300
+
+    def __init__(self, fetch):
+        self._fetch = fetch
+        self._value = None
+        self._tried_at = None
+        self._lock = threading.Lock()
+
+    def get(self):
+        if self._value or (self._tried_at is not None and time.time() - self._tried_at < self.RETRY_SECONDS):
+            return self._value
+        with self._lock:
+            if not self._value and (self._tried_at is None or time.time() - self._tried_at >= self.RETRY_SECONDS):
+                self._tried_at = time.time()
+                try:
+                    self._value = (str(self._fetch() or '').strip().lstrip('@')) or None
+                except Exception:  # noqa: BLE001 — нет имени: экран покажет подсказку без ссылки
+                    self._value = None
+        return self._value
 
 
 def response_groups(cards, counts, sources):
@@ -215,7 +253,8 @@ def public_card(card, ctx):
 
 
 def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response, resolve_requester, service,
-                           dial_list=None, listen_connect=None, stream_limit=20, base_stream_limit=20, hr_service=None):
+                           dial_list=None, listen_connect=None, stream_limit=20, base_stream_limit=20, hr_service=None,
+                           bot_username=None):
     """hr_service — сервис HR-процесса (hr_process/service.py) или None: вкладка «Заявки» (заявки на найм,
     согласование, месячная задача из заявок) и её ручки /requests… живут в этом же Blueprint.
     dial_list — () -> сервис раздела «Удаленный КЦ» (dial_list.service.DialListService) или None.
@@ -223,8 +262,10 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     чтобы отклики прозванивались из iCore Phone (владелец 30.10.2026). Без него линии недоступны.
     listen_connect — () -> отдельное соединение с базой для слушателя тычков окна «Чаты» и вкладки «База hh»
     (hiring/wa_live.py), stream_limit / base_stream_limit — сколько окон «Чатов» / вкладок «Базы hh» держат живой канал
-    одновременно; без listen_connect оба живут на опросе."""
+    одновременно; без listen_connect оба живут на опросе.
+    bot_username — () -> имя бота портала для ссылки «Открыть бота» в «Уведомлениях»; по умолчанию getMe по BOT_TOKEN."""
     bp = Blueprint('hiring', __name__, url_prefix='/api/hiring')
+    bot_name = BotName(bot_username or bot_username_from_env)
 
     def _dial_list():
         try:
@@ -1019,6 +1060,16 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         with db._get_cursor() as cursor:
             rows = _people_payload(cursor)
         return jsonify({'items': rows, 'returned_to_pool': returned, 'lines_available': lines is not None})
+
+    # Отбивка о новом отклике в Telegram (IC-373, владелец 11.12.2026): человек сам выбирает источники откликов; сами
+    # источники экран берёт из справочника раздела. Без привязанного Telegram — подсказка и ссылка на бота.
+    @hiring_route('/notify')
+    def hiring_notify(ctx):
+        return jsonify(dict(service.notify_settings(ctx), bot_username=bot_name.get()))
+
+    @hiring_route('/notify', methods=('PUT',))
+    def hiring_notify_set(ctx):
+        return jsonify(dict(service.set_notify(ctx, _body()), bot_username=bot_name.get()))
 
     # Источники — с цветом (владелец 20.11.2026: каналы слиты с источниками, цвет выбирается прямо в источниках).
     @hiring_route('/sources', methods=('POST',))
