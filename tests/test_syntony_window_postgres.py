@@ -31,7 +31,7 @@ BASE_DDL = '''
                               head_user_id integer, is_active boolean DEFAULT TRUE);
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, login text, role text NOT NULL,
                         status text DEFAULT 'working', department_id integer, email varchar(255),
-                        direction_id integer);
+                        direction_id integer, job_title text);
     CREATE TABLE directions (id integer PRIMARY KEY, name text NOT NULL, calculation_model_code text);
     INSERT INTO directions (id, name, calculation_model_code) VALUES (69, 'Чат менеджер', 'chat_manager'),
         (70, 'Линия', 'operator');
@@ -470,5 +470,5 @@ def test_context_knows_department_and_chat_manager_direction(db):
     assert (boris['department_code'], boris['direction_model']) == ('szov', 'chat_manager')
     assert access.can_open_chats(boris) and not access.can_open_leads(boris)
     assert (anna['department_code'], anna['direction_model']) == ('szov', 'operator')
-    assert not access.can_open_chats(anna) and not access.can_open_leads(anna)
+    assert access.can_open_chats(anna) and not access.can_open_leads(anna)
     assert sv['direction_model'] == '' and sv['department_code'] == 'op'

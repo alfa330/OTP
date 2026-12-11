@@ -487,29 +487,28 @@ class WindowRouteTests(unittest.TestCase):
         self.assertEqual(portal.as_user(TRAINEE).window().status_code, 403)
         self.assertEqual(len(portal.asked), 1)
 
-    def test_szov_operators_lose_the_section_windows_and_chat_managers_keep_chats(self):
-        """Владелец 08.12.2026: операторам СЗоВ — ни «Чатов Syntony», ни «Заявок»; чат-менеджерам —
-        без «Заявок». Окно по номеру водителя (карточка водителя, CRM) им остаётся."""
+    def test_szov_operators_open_chats_but_not_leads(self):
+        """Владелец 08.12.2026: операторам СЗоВ и чат-менеджерам — без «Заявок Syntony». «Чаты Syntony»
+        операторам СЗоВ закрыли тогда же и открыли снова 11.12.2026. Окно по номеру водителя
+        (карточка водителя, CRM) остаётся всем."""
         portal = Portal()
         for user_id in (SZOV_OP, CHAT_MANAGER):
             portal.store.add(user_id, 'u%d@icore.kz' % user_id)
             portal.qr_confirmed.add(user_id)
-        for scope in ('inbox', 'leads'):
-            response = portal.as_user(SZOV_OP).window({'scope': scope})
-            self.assertEqual((response.status_code, rules.error_code(response.get_json())), (403, rules.CODE_NO_ACCESS))
-        response = portal.as_user(CHAT_MANAGER).window({'scope': 'leads'})
-        self.assertEqual((response.status_code, rules.error_code(response.get_json())), (403, rules.CODE_NO_ACCESS))
-        self.assertEqual(portal.asked, [])
-        self.assertEqual(portal.as_user(CHAT_MANAGER).window({'scope': 'inbox'}).status_code, 200)
         for user_id in (SZOV_OP, CHAT_MANAGER):
+            response = portal.as_user(user_id).window({'scope': 'leads'})
+            self.assertEqual((response.status_code, rules.error_code(response.get_json())), (403, rules.CODE_NO_ACCESS))
+        self.assertEqual(portal.asked, [])
+        for user_id in (SZOV_OP, CHAT_MANAGER):
+            self.assertEqual(portal.as_user(user_id).window({'scope': 'inbox'}).status_code, 200, user_id)
             response = portal.as_user(user_id).window({'scope': 'phone', 'phones': ['+7 701 000 00 10']})
             self.assertEqual(response.status_code, 200, user_id)
-        self.assertEqual([body['scope'] for body in portal.asked], ['inbox', 'phone', 'phone'])
+        self.assertEqual([body['scope'] for body in portal.asked], ['inbox', 'phone', 'inbox', 'phone'])
 
     def test_section_rules_by_role_department_and_direction(self):
         base = {'role': 'operator', 'status': 'working', 'granted': True, 'department_code': 'szov'}
         cases = [
-            (base, False, False),
+            (base, True, False),                     # оператор СЗоВ: «Чаты» снова открыты (11.12.2026)
             (dict(base, direction_model='chat_manager'), True, False),
             (dict(base, role='supervisor'), True, True),
             (dict(base, role='trainee'), True, True),
@@ -813,10 +812,10 @@ class WiringTests(unittest.TestCase):
             self.assertEqual(flags(FIRED), closed)     # уволен, хотя строка осталась
             self.assertEqual(flags(999), closed)       # учётки нет
             self.assertEqual(flags(None), closed)
-            # Оператор СЗоВ в списке: разделов нет, окно по номеру водителя (карточка, CRM) — есть.
+            # Оператор СЗоВ в списке: «Чаты» (снова с 11.12.2026) и окно по номеру водителя, «Заявок» нет.
             store.add(SZOV_OP, '')
             store.add(CHAT_MANAGER, '')
-            self.assertEqual(flags(SZOV_OP), {'chats': False, 'leads': False, 'window': True})
+            self.assertEqual(flags(SZOV_OP), {'chats': True, 'leads': False, 'window': True})
             self.assertEqual(flags(CHAT_MANAGER), {'chats': True, 'leads': False, 'window': True})
 
             def broken(cursor, user_id):
