@@ -2,7 +2,6 @@
  * переключатель iOS, поле-ловушка для ботов. Страница — src/job/JobPage.jsx. */
 import React from 'react';
 import { Check } from 'lucide-react';
-import { HONEYPOT_FIELD } from './jobForm';
 
 // Брендбук: основные цвета — синий и оранжевый, фон светлых страниц — #FAFAFA; дополнительная палитра — оттенки синего.
 export const BRAND = {
@@ -57,11 +56,13 @@ export function Switch({ checked, onToggle, buttonRef, labelledBy, describedBy, 
 
 // Ловушка для ботов: вне экрана, без фокуса и автозаполнения — человек её не видит.
 export function Honeypot({ value, onChange }) {
+    // Ключ в анкете — HONEYPOT_FIELD («website»), а у самого поля имя ни о чём и без подписи: с именем «website» и
+    // подписью «Сайт» автозаполнение контакта (Safari) могло вписать туда адрес сайта, и живую анкету сервер молча счёл
+    // бы ботом. Бота, который заполняет все поля подряд, поле ловит по-прежнему.
     return (
         <div aria-hidden="true" className="pointer-events-none absolute -left-[9999px] top-0 h-px w-px overflow-hidden">
-            <label htmlFor={HONEYPOT_FIELD}>Сайт</label>
-            <input id={HONEYPOT_FIELD} name={HONEYPOT_FIELD} tabIndex={-1} autoComplete="off" value={value}
-                   onChange={(event) => onChange(event.target.value)} />
+            <input id="job-hp" name="job-hp" tabIndex={-1} autoComplete="off" data-1p-ignore="true" data-lpignore="true"
+                   data-form-type="other" value={value} onChange={(event) => onChange(event.target.value)} />
         </div>
     );
 }
@@ -70,7 +71,9 @@ export function Honeypot({ value, onChange }) {
 export const PILLS = ['Опыт не нужен', 'Обучение 3 дня', 'Собеседование онлайн или в офисе'];
 
 // Тексты экранов после отправки и при закрытом приёме.
-export const doneText = (name) => `${name ? `${name}, анкета` : 'Анкета'} у нас. Рекрутер позвонит и позовёт на собеседование — онлайн или в офис.`;
+// Владелец 11.12.2026: в конце — «iGroup свяжется с вами»; на «ты», как вся анкета. Неразрывные пробелы — чтобы
+// предлог не висел в конце строки.
+export const doneText = (name) => `${name ? `${name}, анкета` : 'Анкета'} у нас. iGroup свяжется с\u00A0тобой и\u00A0позовёт на\u00A0собеседование\u00A0— онлайн или в\u00A0офис.`;
 export const CLOSED_TITLE = 'Приём анкет закрыт';
 export const CLOSED_TEXT = 'Сейчас мы не набираем по этой анкете. Загляни позже.';
 export const CONSENT_LABEL = 'Согласие на обработку данных';

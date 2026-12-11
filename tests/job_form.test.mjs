@@ -71,9 +71,13 @@ test('choices: one language answer, at least one shift, consent required', () =>
     assert.equal(validateForm({ ...good(), languages: null }).languages, ERRORS.languages);
     assert.deepEqual(toggleShift(['night'], 'morning'), ['morning', 'night']);
     assert.deepEqual(toggleShift(['morning', 'night'], 'morning'), ['night']);
-    assert.deepEqual(SHIFTS.map((item) => item.code), ['morning', 'day', 'evening', 'night']);
+    assert.deepEqual(SHIFTS.map((item) => item.code), ['morning', 'day', 'evening', 'night', 'any']);
+    // «В любое время» и отдельные смены взаимоисключающие (владелец 11.12.2026).
+    assert.deepEqual(toggleShift(['morning', 'night'], 'any'), ['any']);
+    assert.deepEqual(toggleShift(['any'], 'day'), ['day']);
+    assert.deepEqual(toggleShift(['any'], 'any'), []);
     // У каждой смены — примерное время под названием (владелец 11.12.2026); в ответ оно не уходит.
-    assert.deepEqual(SHIFTS.map((item) => item.time), ['10:00–14:00', '14:00–18:00', '17:00–21:00', 'после 21:00']);
+    assert.deepEqual(SHIFTS.map((item) => item.time), ['10:00–14:00', '14:00–18:00', '17:00–21:00', 'после 21:00', 'подойдёт любая смена']);
     assert.deepEqual(payloadOf({ ...good(), shifts: toggleShift(['night'], 'morning') }).form.shifts, ['morning', 'night']);
     assert.equal(validateForm({ ...good(), shifts: [] }).shifts, ERRORS.shifts);
     assert.equal(validateForm({ ...good(), consent: false }).consent, ERRORS.consent);

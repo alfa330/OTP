@@ -49,7 +49,9 @@ AGE_MIN, AGE_MAX = 14, 80
 ADULT_AGE = 18
 # Вопросы с выбором — коды и подписи, как на странице (src/job/jobForm.js, тест сверяет буквально).
 LANGUAGES = (('both', 'Да, на обоих'), ('ru', 'Только на русском'), ('kk', 'Только на казахском'))
-SHIFTS = (('morning', 'Утро'), ('day', 'День'), ('evening', 'Вечер'), ('night', 'Ночь'))
+SHIFTS = (('morning', 'Утро'), ('day', 'День'), ('evening', 'Вечер'), ('night', 'Ночь'), ('any', 'В любое время'))
+# «В любое время» (владелец 11.12.2026) покрывает все смены: рядом с ним отдельные смены — лишние, в карточку уходит оно одно.
+SHIFT_ANY = 'any'
 # Пометка «не подходит» (владелец: «класть в общий список и с пометкой») — коды по порядку показа. Подписи — у
 # интерфейса (hiringMeta.js FORM_UNFIT_LABELS).
 UNFIT_CODES = ('age', 'no_kk', 'no_ru')
@@ -135,7 +137,7 @@ def clean_form(raw):
     picked = set(shifts) if isinstance(shifts, list) and all(isinstance(item, str) for item in shifts) else set()
     codes = [code for code, _label in SHIFTS if code in picked]
     if codes and len(picked) == len(codes):
-        form['shifts'] = codes
+        form['shifts'] = [SHIFT_ANY] if SHIFT_ANY in codes else codes
     else:
         errors['shifts'] = ERRORS['shifts']
     if raw.get('consent') is True:

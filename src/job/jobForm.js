@@ -21,7 +21,10 @@ export const SHIFTS = [
     { code: 'day', label: 'День', time: '14:00–18:00' },
     { code: 'evening', label: 'Вечер', time: '17:00–21:00' },
     { code: 'night', label: 'Ночь', time: 'после 21:00' },
+    // Владелец 11.12.2026: «нужно добавить вариант времени работы, в любое время». Взаимоисключающий с остальными.
+    { code: 'any', label: 'В любое время', time: 'подойдёт любая смена' },
 ];
+export const SHIFT_ANY = 'any';
 
 // Поле-ловушка: человек его не видит, заполняет только бот (сервер отвечает «принято» и ничего не заводит).
 export const HONEYPOT_FIELD = 'website';
@@ -84,11 +87,13 @@ export const validateForm = (form) => {
 
 export const firstErrorField = (errors) => FIELD_ORDER.find((field) => errors[field]) || null;
 
-// Выбор времени смен: нажатие добавляет или снимает, порядок — как на странице.
+// Выбор времени смен: нажатие добавляет или снимает, порядок — как на странице. «В любое время» снимает отдельные
+// смены, отдельная смена — «В любое время» (сервер так же оставляет одно «в любое время»).
 export const toggleShift = (shifts, code) => {
     const picked = new Set(shifts || []);
     if (picked.has(code)) picked.delete(code);
-    else picked.add(code);
+    else if (code === SHIFT_ANY) return [SHIFT_ANY];
+    else { picked.delete(SHIFT_ANY); picked.add(code); }
     return SHIFTS.map((item) => item.code).filter((item) => picked.has(item));
 };
 

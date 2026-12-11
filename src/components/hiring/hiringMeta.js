@@ -154,7 +154,7 @@ export const hhAutoResponseLabel = (code) => (Object.prototype.hasOwnProperty.ca
  * у сервера (apply.LANGUAGES, SHIFTS, UNFIT_CODES); tests/test_hiring_apply.py сверяет.
  */
 export const FORM_LANGUAGE_LABELS = { both: 'казахский и русский', ru: 'только русский', kk: 'только казахский' };
-export const FORM_SHIFT_LABELS = { morning: 'утро', day: 'день', evening: 'вечер', night: 'ночь' };
+export const FORM_SHIFT_LABELS = { morning: 'утро', day: 'день', evening: 'вечер', night: 'ночь', any: 'в любое время' };
 export const FORM_UNFIT_LABELS = { age: 'младше 18', no_kk: 'нет казахского', no_ru: 'нет русского' };
 
 /** Почему кандидат не подходит по анкете — подписи по порядку: ['младше 18', 'нет казахского']; пусто — подходит. */

@@ -1372,6 +1372,7 @@ test('анкета по QR (IC-373): пометка «не подходит» и
         { label: 'Языки', value: 'только русский', unfit: true },
         { label: 'Время смен', value: 'утро, ночь', unfit: false },
     ]);
+    assert.deepEqual(formAnswerRows({ age: 21, languages: 'both', shifts: ['any'], unfit: [] }).at(-1).value, 'в любое время');
     assert.deepEqual(formAnswerRows({ age: 21, languages: 'both', shifts: ['day'], unfit: [] }).map((row) => row.value),
         ['21 год', 'казахский и русский', 'день']);
     // Удалённому рекрутеру возраст не приходит (как дата рождения) — строки возраста нет, пометка остаётся.

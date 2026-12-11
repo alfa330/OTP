@@ -74,6 +74,10 @@ def test_each_field_reports_its_own_error():
     assert apply.clean_form(dict(GOOD, age=True))[1] == {'age': apply.ERRORS['age']}
     assert apply.clean_form(dict(GOOD, shifts=[]))[1] == {'shifts': apply.ERRORS['shifts']}
     assert apply.clean_form(dict(GOOD, shifts='morning'))[1] == {'shifts': apply.ERRORS['shifts']}
+    # «В любое время» покрывает все смены: рядом с ним отдельные не хранятся (владелец 11.12.2026).
+    assert apply.clean_form(dict(GOOD, shifts=['any']))[0]['shifts'] == ['any']
+    assert apply.clean_form(dict(GOOD, shifts=['night', 'any', 'morning']))[0]['shifts'] == ['any']
+    assert apply.clean_form(dict(GOOD, shifts=['any', 'lunch']))[1] == {'shifts': apply.ERRORS['shifts']}
     assert apply.clean_form(dict(GOOD, phone=87771234567))[1] == {'phone': apply.ERRORS['phone']}
     assert apply.clean_form(None)[0] == {}
 
