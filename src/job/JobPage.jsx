@@ -13,15 +13,17 @@ import logoOnBlue from './assets/igroup-logo-on-blue.webp';
 import { LANGUAGES, SHIFTS, ageValue, formatPhone, phoneDigits, toggleShift, HONEYPOT_FIELD } from './jobForm';
 import { useJobForm } from './useJobForm';
 import {
-    BRAND, BrandDot, CLOSED_TEXT, CLOSED_TITLE, CONSENT_LABEL, CONSENT_NOTE, DoneMark, Honeypot, PILLS, PatternGrid, Switch,
-    Tick, doneText, usePageColors,
+    BRAND, BrandDot, DoneMark, Honeypot, PatternGrid, Switch, Tick, usePageColors,
 } from './ui';
+import { LANG_LABELS, LANGS, TEXTS, errorText } from './i18n';
+import { useLang } from './useLang';
 
+// Поля шагов; заголовки и подсказки — на выбранном языке (i18n.TEXTS[lang].steps).
 const STEPS = [
-    { title: 'Сколько тебе лет?', fields: ['age'] },
-    { title: 'Свободно говоришь на казахском и русском?', fields: ['languages'] },
-    { title: 'Когда удобно работать?', hint: 'Можно выбрать несколько. Время примерное — точное скажет рекрутер.', fields: ['shifts'] },
-    { title: 'Куда позвонить?', hint: 'Рекрутер позвонит и позовёт на собеседование — онлайн или в офис.', fields: ['name', 'phone', 'consent'] },
+    { fields: ['age'] },
+    { fields: ['languages'] },
+    { fields: ['shifts'] },
+    { fields: ['name', 'phone', 'consent'] },
 ];
 const STEP_OF = { age: 0, languages: 1, shifts: 2, name: 3, phone: 3, consent: 3 };
 const ROW = 'relative flex min-h-[56px] items-center gap-3 px-4 text-[17px]';
@@ -41,11 +43,11 @@ function Checkbox({ checked }) {
     );
 }
 
-function Progress({ step }) {
+function Progress({ step, label }) {
     return (
-        <ol aria-label={`Шаг ${step + 1} из ${STEPS.length}`} className="flex items-center gap-2">
+        <ol aria-label={label} className="flex items-center gap-2">
             {STEPS.map((item, index) => (
-                <li key={item.title} aria-hidden="true" className="rounded-full transition-all duration-200"
+                <li key={item.fields[0]} aria-hidden="true" className="rounded-full transition-all duration-200"
                     style={{
                         width: index === step ? 14 : 10, height: index === step ? 14 : 10,
                         backgroundColor: index < step ? BRAND.blue : index === step ? BRAND.orange : 'transparent',
@@ -53,6 +55,25 @@ function Progress({ step }) {
                     }} />
             ))}
         </ol>
+    );
+}
+
+// Язык анкеты «Рус | Қаз» (владелец 11.12.2026) — сегменты iOS: белая плашка переезжает под выбранный.
+function LangSwitch({ lang, onChange, label }) {
+    return (
+        <div role="radiogroup" aria-label={label} className="relative flex h-8 w-[96px] shrink-0 rounded-full p-[3px]"
+             style={{ backgroundColor: 'rgba(12,59,163,0.07)' }}>
+            <span aria-hidden="true"
+                  className="absolute bottom-[3px] left-[3px] top-[3px] w-[45px] rounded-full bg-white shadow-[0_1px_3px_rgba(12,59,163,0.18)] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                  style={{ transform: `translateX(${lang === 'kk' ? 45 : 0}px)` }} />
+            {LANGS.map((code) => (
+                <button key={code} type="button" role="radio" aria-checked={lang === code} onClick={() => onChange(code)}
+                        className="relative z-10 flex-1 rounded-full text-[13px] font-semibold transition-colors duration-200"
+                        style={{ color: lang === code ? BRAND.blue : '#8E8E93' }}>
+                    {LANG_LABELS[code]}
+                </button>
+            ))}
+        </div>
     );
 }
 
@@ -86,6 +107,8 @@ export default function JobPage() {
     const [leaving, setLeaving] = useState(false);
     const [direction, setDirection] = useState(0);   // 1 — вперёд, -1 — назад, 0 — первое появление
     const [pending, setPending] = useState(null);
+    const [lang, setLang] = useLang();
+    const t = TEXTS[lang];
     const f = useJobForm({ reveal: (field) => { setStep(STEP_OF[field] ?? 0); setPending(field); } });
     const { form, errors } = f;
     usePageColors(BRAND.page);
@@ -117,7 +140,9 @@ export default function JobPage() {
     const settled = step === shown && !leaving;
     const next = () => { if (settled && f.checkFields(STEPS[step].fields)) setStep(step + 1); };
     const labelTone = (field) => ({ color: errors[field] ? BRAND.error : BRAND.ink });
-    const current = STEPS[shown];
+    const current = t.steps[shown];
+    // Ошибки приходят по-русски (проверка страницы и сервер) — показываем на выбранном языке.
+    const problems = (...fields) => f.problemsOf(...fields).map((item) => ({ ...item, text: errorText(lang, item.text) }));
     const centered = shown > 0;      // первый экран — обложка сверху; остальные — по центру (владелец 11.12.2026)
     const motion = leaving ? (direction > 0 ? 'job-out-fwd' : 'job-out-back')
         : direction > 0 ? 'job-in-fwd' : direction < 0 ? 'job-in-back' : 'job-in-up';
@@ -127,16 +152,17 @@ export default function JobPage() {
         // (владелец 11.12.2026: «сделать какую анимацию, анимацию для галочки нужно добавить»).
         return (
             <Shell>
+                <div className="flex h-11 items-center justify-end"><LangSwitch lang={lang} onChange={setLang} label={t.switchLabel} /></div>
                 <div className="flex flex-1 flex-col justify-center pb-[8dvh] pt-4">
                     <div className="job-card-in">
                         <BlueCard tall animated={f.done}>
                             {f.done && <div className="relative mt-14"><DoneMark /></div>}
                             <h1 className={`job-display job-rise-1 relative text-[30px] leading-[1.1] ${f.done ? 'mt-6' : 'mt-[96px]'}`}>
-                                {f.done ? `Спасибо${f.name ? `, ${f.name}` : ''}` : CLOSED_TITLE}
+                                {f.done ? `${t.thanks}${f.name ? `, ${f.name}` : ''}` : t.closedTitle}
                                 <span style={{ color: BRAND.orange }}>{f.done ? '!' : '.'}</span>
                             </h1>
                             <p className="job-rise-2 relative mt-3 text-[17px] leading-relaxed text-white/85">
-                                {f.done ? doneText(f.already) : CLOSED_TEXT}
+                                {f.done ? t.done(f.already) : t.closedText}
                             </p>
                         </BlueCard>
                     </div>
@@ -152,12 +178,12 @@ export default function JobPage() {
                     {step > 0 && (
                         <button type="button" onClick={() => setStep(Math.max(0, step - 1))}
                                 className="-ml-1.5 flex items-center text-[17px] transition active:opacity-50" style={{ color: BRAND.blue }}>
-                            <ChevronLeft size={24} strokeWidth={2.4} aria-hidden="true" /> Назад
+                            <ChevronLeft size={24} strokeWidth={2.4} aria-hidden="true" /> {t.back}
                         </button>
                     )}
                 </div>
-                <div className="flex flex-1 justify-center"><Progress step={step} /></div>
-                <div className="w-24 text-right text-[15px] tabular-nums text-[#8E8E93]">{step + 1} из {STEPS.length}</div>
+                <div className="flex flex-1 justify-center"><Progress step={step} label={t.progress(step + 1, STEPS.length)} /></div>
+                <div className="flex w-24 justify-end"><LangSwitch lang={lang} onChange={setLang} label={t.switchLabel} /></div>
             </nav>
 
             <div key={shown} className={`${motion} flex flex-1 flex-col ${centered ? 'justify-center pb-[8dvh] pt-4' : ''}`}>
@@ -165,11 +191,11 @@ export default function JobPage() {
                 <div className="mt-2">
                     <BlueCard>
                         <h1 className="job-display relative mt-[72px] text-[28px] leading-[1.1]">
-                            Оператор<br />контакт-центра<span style={{ color: BRAND.orange }}>.</span>
+                            {t.coverTitle[0]}<br />{t.coverTitle[1]}<span style={{ color: BRAND.orange }}>.</span>
                         </h1>
-                        <p className="relative mt-2 text-[15px] font-semibold" style={{ color: BRAND.orange }}>3 вопроса — 1 минута</p>
+                        <p className="relative mt-2 text-[15px] font-semibold" style={{ color: BRAND.orange }}>{t.coverLead}</p>
                         <ul className="relative mt-4 flex flex-wrap gap-2">
-                            {PILLS.map((text, index) => (
+                            {t.pills.map((text, index) => (
                                 <li key={text}
                                     className={`rounded-full px-3 py-[5px] text-[13px] font-semibold leading-5 ${index === 0 ? 'text-white'
                                         : index === 1 ? 'ring-1 ring-inset ring-[#FF8C19]' : 'text-white ring-1 ring-inset ring-white/55'}`}
@@ -196,14 +222,14 @@ export default function JobPage() {
                         <section ref={f.anchor('age')}>
                             <label htmlFor="age" className={`${CARD} flex items-baseline justify-center gap-2 py-5 ${errors.age ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                 <input id="age" ref={f.input('age')} inputMode="numeric" autoComplete="off" enterKeyHint="next"
-                                       aria-label="Возраст" placeholder="19" value={form.age}
+                                       aria-label={t.ageLabel} placeholder="19" value={form.age}
                                        onChange={(event) => f.update({ age: ageValue(event.target.value) })}
                                        aria-invalid={Boolean(errors.age)} aria-describedby={f.describedBy('age')}
                                        className="job-display w-[88px] bg-transparent text-center text-[48px] leading-none outline-none placeholder-[#D9DDE8]"
                                        style={{ color: BRAND.blue }} />
-                                <span className="text-[20px] font-semibold text-[#8E8E93]">лет</span>
+                                <span className="text-[20px] font-semibold text-[#8E8E93]">{t.ageUnit}</span>
                             </label>
-                            <Problems problems={f.problemsOf('age')} />
+                            <Problems problems={problems('age')} />
                         </section>
                     )}
 
@@ -222,13 +248,13 @@ export default function JobPage() {
                                                 }}
                                                 className={`${CARD} flex min-h-[60px] w-full items-center justify-between px-4 text-left text-[17px] transition active:scale-[0.99] ${on ? 'ring-2 ring-[#0C3BA3]' : 'ring-[#0C3BA3]/[0.08]'}`}
                                                 style={{ color: on ? BRAND.blue : BRAND.ink, backgroundColor: on ? BRAND.blue50 : '#fff' }}>
-                                            <span className={on ? 'font-semibold' : undefined}>{item.label}</span>
+                                            <span className={on ? 'font-semibold' : undefined}>{t.languages[item.code]}</span>
                                             <BrandDot selected={on} />
                                         </button>
                                     );
                                 })}
                             </div>
-                            <Problems problems={f.problemsOf('languages')} />
+                            <Problems problems={problems('languages')} />
                         </section>
                     )}
 
@@ -248,15 +274,15 @@ export default function JobPage() {
                                             <Checkbox checked={on} />
                                             <span className="min-w-0 flex-1">
                                                 <span className="block text-[17px] leading-snug"
-                                                      style={{ color: on ? BRAND.blue : BRAND.ink, fontWeight: on ? 600 : 400 }}>{item.label}</span>
-                                                <span className="mt-0.5 block text-[14px] tabular-nums leading-snug text-[#8E8E93]">{item.time}</span>
+                                                      style={{ color: on ? BRAND.blue : BRAND.ink, fontWeight: on ? 600 : 400 }}>{t.shifts[item.code].label}</span>
+                                                <span className="mt-0.5 block text-[14px] tabular-nums leading-snug text-[#8E8E93]">{t.shifts[item.code].time}</span>
                                             </span>
                                             {index < SHIFTS.length - 1 && <Hairline inset={54} />}
                                         </button>
                                     );
                                 })}
                             </div>
-                            <Problems problems={f.problemsOf('shifts')} />
+                            <Problems problems={problems('shifts')} />
                         </section>
                     )}
 
@@ -265,15 +291,15 @@ export default function JobPage() {
                             <section ref={f.anchorMany(['name', 'phone'])}>
                                 <div className={`${CARD} ${errors.name || errors.phone ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                     <div className={ROW}>
-                                        <label htmlFor="name" className="w-[92px] shrink-0" style={labelTone('name')}>Имя</label>
-                                        <input id="name" ref={f.input('name')} className={FIELD} value={form.name} placeholder="Как тебя зовут"
+                                        <label htmlFor="name" className="w-[92px] shrink-0" style={labelTone('name')}>{t.nameLabel}</label>
+                                        <input id="name" ref={f.input('name')} className={FIELD} value={form.name} placeholder={t.namePlaceholder}
                                                onChange={(event) => f.update({ name: event.target.value.slice(0, 80) })}
                                                autoComplete="given-name" autoCapitalize="words" enterKeyHint="next"
                                                aria-invalid={Boolean(errors.name)} aria-describedby={f.describedBy('name')} />
                                         <Hairline />
                                     </div>
                                     <div className={ROW}>
-                                        <label htmlFor="phone" className="w-[92px] shrink-0" style={labelTone('phone')}>Телефон</label>
+                                        <label htmlFor="phone" className="w-[92px] shrink-0" style={labelTone('phone')}>{t.phoneLabel}</label>
                                         <span aria-hidden="true" className="-mr-1 text-[17px] tabular-nums text-[#8E8E93]">+7</span>
                                         <input id="phone" ref={f.input('phone')} type="tel" inputMode="tel" autoComplete="tel-national"
                                                className={`${FIELD} tabular-nums`} value={formatPhone(form.phone)} placeholder="777 123 45 67"
@@ -281,18 +307,18 @@ export default function JobPage() {
                                                aria-invalid={Boolean(errors.phone)} aria-describedby={f.describedBy('phone')} />
                                     </div>
                                 </div>
-                                <Problems problems={f.problemsOf('name', 'phone')} />
+                                <Problems problems={problems('name', 'phone')} />
                             </section>
                             <section ref={f.anchor('consent')}>
                                 <div className={`${CARD} ${errors.consent ? 'ring-[#FF3B30]/50' : 'ring-[#0C3BA3]/[0.08]'}`}>
                                     <div className={`${ROW} justify-between`}>
-                                        <span id="consent-label" style={labelTone('consent')}>{CONSENT_LABEL}</span>
+                                        <span id="consent-label" style={labelTone('consent')}>{t.consentLabel}</span>
                                         <Switch checked={form.consent} buttonRef={f.input('consent')} labelledBy="consent-label"
                                                 describedBy={f.describedBy('consent')} onToggle={() => f.update({ consent: !form.consent })} />
                                     </div>
                                 </div>
-                                {errors.consent ? <Problems problems={f.problemsOf('consent')} />
-                                    : <p className="px-4 pt-2 text-[13px] leading-snug text-[#8E8E93]">{CONSENT_NOTE}</p>}
+                                {errors.consent ? <Problems problems={problems('consent')} />
+                                    : <p className="px-4 pt-2 text-[13px] leading-snug text-[#8E8E93]">{t.consentNote}</p>}
                             </section>
                             <Honeypot value={form[HONEYPOT_FIELD]} onChange={(value) => f.update({ [HONEYPOT_FIELD]: value })} />
                         </div>
@@ -303,9 +329,9 @@ export default function JobPage() {
                     <button type="submit" disabled={f.sending} style={{ backgroundColor: BRAND.blue }}
                             className="flex h-14 w-full items-center justify-center gap-2 rounded-full text-[17px] font-semibold text-white shadow-[0_12px_24px_-14px_rgba(12,59,163,0.8)] transition active:scale-[0.98] active:brightness-90 disabled:opacity-80">
                         {f.sending && <Loader2 size={18} className="animate-spin" aria-hidden="true" />}
-                        {step < STEPS.length - 1 ? 'Далее' : f.sending ? 'Отправляем…' : 'Отправить анкету'}
+                        {step < STEPS.length - 1 ? t.next : f.sending ? t.sending : t.send}
                     </button>
-                    {f.notice && <p role="alert" className="text-center text-[13px]" style={{ color: BRAND.error }}>{f.notice}</p>}
+                    {f.notice && <p role="alert" className="text-center text-[13px]" style={{ color: BRAND.error }}>{t.notices[f.notice]}</p>}
                 </div>
             </form>
             </div>

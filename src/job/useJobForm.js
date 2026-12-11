@@ -31,11 +31,8 @@ const rememberApplied = (name) => {
     }
 };
 
-export const NOTICES = {
-    busy: 'Сейчас очень много анкет — попробуй через 10 минут',
-    offline: 'Нет связи — проверь интернет и нажми ещё раз',
-    failed: 'Не получилось отправить — обнови страницу и попробуй ещё раз',
-};
+// Уведомление под кнопкой — ключ; текст на выбранном языке — i18n.TEXTS[lang].notices.
+export const NOTICES = ['busy', 'offline', 'failed'];
 
 function useChallenge(onClosed, enabled = true) {
     // Задача сервера и её решение. Решение начинается сразу после получения — человек в это время заполняет поля.
@@ -187,20 +184,20 @@ export function useJobForm({ reveal } = {}) {
                     return;
                 }
                 if (data.code === 'APPLY_BUSY') {
-                    setNotice(NOTICES.busy);
+                    setNotice('busy');
                     return;
                 }
                 // Задача устарела (страница была открыта долго) или не сошлась — берём новую и шлём ещё раз.
                 if (data.code !== 'APPLY_EXPIRED' && data.code !== 'APPLY_BAD_PROOF') break;
             }
-            setNotice(NOTICES.failed);
+            setNotice('failed');
         } catch (error) {
             if (error?.message === 'closed') return;
             if (error?.message === 'busy') {
-                setNotice(NOTICES.busy);
+                setNotice('busy');
                 return;
             }
-            setNotice(error instanceof TypeError ? NOTICES.offline : NOTICES.failed);
+            setNotice(error instanceof TypeError ? 'offline' : 'failed');
         } finally {
             setSending(false);
         }
