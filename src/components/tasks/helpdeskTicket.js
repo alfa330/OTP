@@ -542,11 +542,10 @@ export function ticketTaskSubject(ticket) {
    по ним подвал формы листает к первому пустому. */
 export function ticketIssues(ticket, files = []) {
   const issues = [];
-  // Категория и массовость (ТЗ §2, §6) — только когда сервер прислал справочник категорий.
-  if (ticket?.typesOn) {
-    if (!ticket.requestKind) issues.push({ key: 'request-kind', text: 'Выберите категорию заявки' });
-    if (!trimmed(ticket.impact)) issues.push({ key: 'request-impact', text: 'Ответьте, сколько людей не может работать' });
-  }
+  // Категория (ТЗ §2) — только когда сервер прислал справочник категорий. «Масштаб»
+  // (сколько людей не может работать) — по желанию (владелец 11.12): без ответа сервер
+  // считает приоритет по одной категории.
+  if (ticket?.typesOn && !ticket.requestKind) issues.push({ key: 'request-kind', text: 'Выберите категорию заявки' });
   // Место — капсула «+ РМ», она в форме перед полями категории.
   if (placeRequired(ticket) && !isPlaceFilled(ticket?.place)) issues.push({ key: 'ticket-place', text: PLACE_ISSUE_TEXT });
   if (ticket?.typesOn) {

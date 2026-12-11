@@ -473,7 +473,6 @@ const HelpdeskTicketForm = ({
     || (askedMissing && field.required && !String(ticket.values?.[field.key] ?? '').trim() ? 'Без этого заявку не возьмут в работу' : '');
   const canConfigure = (meta.editable.length > 0 || meta.typesEditable) && typeof onOpenSettings === 'function';
   const kindIssue = issueFor('request-kind');
-  const impactIssue = issueFor('request-impact');
   const chooseKind = (id) => {
     const kind = (meta.requestTypes || []).find((type) => type.id === id);
     if (!kind || kind.id === ticket.requestKind) return;
@@ -498,7 +497,8 @@ const HelpdeskTicketForm = ({
     <>
       {/* Категория — первой строкой (владелец 01.12: «добавить выбор категории сразу сверху»;
           ТЗ §2: тип выбирается первым и обязателен), за ней — массовость: из неё и
-          категории система считает приоритет и срок. */}
+          категории система считает приоритет и срок. Массовость — по желанию (владелец 11.12):
+          без ответа приоритет только по категории. */}
       {ticket.typesOn && meta.requestTypes && (
         <div className="tv-hd-request">
           <div className={`tv-composer-row${kindIssue ? ' is-invalid' : ''}`} data-issue-anchor="request-kind">
@@ -517,10 +517,10 @@ const HelpdeskTicketForm = ({
               {kindIssue && <p className="tv-brief-issue">{kindIssue}</p>}
             </div>
           </div>
-          <div className={`tv-composer-row${impactIssue ? ' is-invalid' : ''}`} data-issue-anchor="request-impact">
+          <div className="tv-composer-row">
             <span className="tv-composer-row-label">
               Масштаб
-              <InfoHint side="left" text="Сколько людей не может работать. По ответу и категории система сама ставит приоритет (Low, Medium, High, Disaster) и срок решения." />
+              <InfoHint side="left" text="Сколько людей не может работать — по желанию. По ответу и категории система сама ставит приоритет (Low, Medium, High, Disaster) и срок решения; без ответа — только по категории." />
             </span>
             <div className="tv-composer-row-body">
               <CustomSelect
@@ -529,11 +529,10 @@ const HelpdeskTicketForm = ({
                 ariaLabel="Сколько людей не может работать"
                 value={ticket.impact}
                 options={meta.impactOptions.map((option) => ({ value: option, label: option }))}
-                placeholder="Сколько людей не может работать?"
+                placeholder="Сколько людей не может работать? (необязательно)"
                 disabled={locked}
                 onChange={(next) => onChange({ impact: String(next ?? '') })}
               />
-              {impactIssue && <p className="tv-brief-issue">{impactIssue}</p>}
             </div>
           </div>
         </div>

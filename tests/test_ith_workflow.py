@@ -54,8 +54,15 @@ def test_type_floors_and_pbx_scope():
     assert w.priority_for("calls", "Только я", {"pbx_scope": "Один отдел или линия"}, D) == "High"
     assert w.priority_for("calls", "Только я", {"scale": "Вся линия"}, D) == "High"
     assert w.priority_for("other", "Весь офис", {}, D) == "Disaster"
-    with pytest.raises(ValueError, match="сколько людей"):
-        w.priority_for("other", "", {}, D)
+    # «Масштаб» по желанию (владелец 11.12): без ответа — только пол категории, как «Только я».
+    for empty in ("", None, "  "):
+        assert w.priority_for("other", empty, {}, D) == "Low"
+        assert w.priority_for("hardware", empty, {}, D) == "Medium"
+        assert w.priority_for("accounts", empty, {"action": "Удалить"}, D) == "Medium"
+        assert w.priority_for("calls", empty, {"pbx_scope": "Все отделы этой АТС"}, D) == "Disaster"
+    for unknown in ("Половина", ["Весь офис"]):
+        with pytest.raises(ValueError, match="Масштаб"):
+            w.priority_for("other", unknown, {}, D)
 
 
 @pytest.mark.parametrize(

@@ -474,8 +474,14 @@ const withKind = (patch = {}) => ticket({
 });
 const issueKeys = (issues) => issues.map((issue) => issue.key);
 
-test('категория: не хватает категории и массовости — только когда сервер прислал справочник', () => {
-  assert.deepEqual(issueKeys(ticketIssues(ticket({ typesOn: true, description: 'нет звука' }))), ['request-kind', 'request-impact']);
+test('категория: не хватает категории — только когда сервер прислал справочник; «Масштаб» по желанию', () => {
+  assert.deepEqual(issueKeys(ticketIssues(ticket({ typesOn: true, description: 'нет звука' }))), ['request-kind']);
+  // Владелец 11.12: массовость необязательна — без неё заявка уходит, приоритет по категории.
+  const filled = { details: { equipment: 'Гарнитура', inventory: 'INV-1', error: 'x' }, place: at('', '', '70') };
+  assert.deepEqual(issueKeys(ticketIssues(withKind({ ...filled, impact: '' }))), []);
+  // Пустой ответ уходит пустой строкой — сервер читает её как «не указано».
+  assert.equal(ticketLogPayload(withKind({ ...filled, impact: '' })).impact, '');
+  assert.equal(ticketRequestLines(withKind({ ...filled, impact: '' })).some((line) => line.startsWith('Сколько людей')), false);
   // Старый сервер (без справочника) — прежняя форма, новых пунктов нет.
   assert.deepEqual(
     issueKeys(ticketIssues(ticket({ description: 'нет звука', requestKind: 'hardware', requestFields: HW_FIELDS }))), []);

@@ -168,8 +168,14 @@ class TicketPlanTests(unittest.TestCase):
     def test_required_fields_and_impact(self):
         with self.assertRaisesRegex(ValueError, 'Инвентарный номер'):
             _plan(_PlanDb(), {'kind': 'hardware', 'impact': 'Только я', 'details': dict(HARDWARE, inventory=' ')})
-        with self.assertRaisesRegex(ValueError, 'сколько людей'):
+        with self.assertRaisesRegex(ValueError, 'Масштаб'):
             _plan(_PlanDb(), {'kind': 'hardware', 'impact': 'Половина', 'details': HARDWARE})
+        # «Масштаб» по желанию (владелец 11.12): без ответа — приоритет по категории.
+        for meta in ({'kind': 'hardware', 'details': HARDWARE}, {'kind': 'hardware', 'impact': '', 'details': HARDWARE},
+                     {'kind': 'hardware', 'impact': None, 'details': HARDWARE}):
+            with self.subTest(meta=meta):
+                plan = _plan(_PlanDb(), meta)
+                self.assertEqual((plan['level'], plan['priority'], plan['impact']), ('Medium', 'normal', ''))
         with self.assertRaisesRegex(ValueError, 'Что не работает'):
             _plan(_PlanDb(), {'kind': 'hardware', 'impact': 'Только я', 'details': 'не словарь'})
 
@@ -217,6 +223,12 @@ class JournalTests(unittest.TestCase):
         self.assertEqual(row['fields']['Сколько людей не может работать'], 'Только я')
         self.assertEqual(row['fields']['inventory'], 'INV-1')
         self.assertEqual(row['fields']['Рабочее место'], 'РМ 3', 'поля ИИ остаются')
+
+    def test_without_impact_the_journal_has_no_impact_line(self):
+        row = self._record(_plan(_PlanDb(), {'kind': 'hardware', 'impact': '', 'details': HARDWARE}))
+        self.assertEqual(row['fields']['Категория'], 'Не работает оборудование')
+        self.assertNotIn('Сколько людей не может работать', row['fields'])
+        self.assertEqual(row['priority'], 'medium')
 
     def test_without_plan_the_journal_is_as_before(self):
         row = self._record(None)

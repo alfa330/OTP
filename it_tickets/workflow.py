@@ -1,8 +1,8 @@
 """Правила заявки в IT по ТЗ IC-4 «доработка рабочего стола IT Helpdesk».
 
 Категория заявки (тип запроса, ТЗ §2) выбирается первой и задаёт поля формы (§6) и
-приоритет по умолчанию (§3); ответ «Сколько людей не может работать?» — приоритет по
-массовости; из приоритета — срок решения по SLA (§4). Приоритет и срок ложатся в
+приоритет по умолчанию (§3); ответ «Сколько людей не может работать?» (по желанию) —
+приоритет по массовости; из приоритета — срок решения по SLA (§4). Приоритет и срок ложатся в
 обычные поля задачи на доске ITH (точка срочности и срок на карточке нашей доски).
 
 Модуль чистый (только datetime): гоняется тестами без базы. Все даты — местное время
@@ -244,8 +244,11 @@ FIELDS = {
 
 
 def priority_for(template, impact, values, today):
-    if impact not in IMPACT:
-        raise ValueError("Укажите, сколько людей не может работать")
+    # «Масштаб» (сколько людей не может работать) — по желанию (владелец 11.12.2026):
+    # без ответа приоритет — по одной категории, как при «Только я».
+    impact = str(impact or "").strip()
+    if impact and impact not in IMPACT:
+        raise ValueError("В «Масштабе» нет такого варианта — выберите заново")
     # ТЗ §3: «УЗ для сотрудника, который выходит завтра» — Medium; выход сегодня (или уже
     # вышел) ещё срочнее. Даты ISO сравниваются строкой.
     imminent_hire = values.get("action") == "Создать" and bool(
@@ -254,7 +257,7 @@ def priority_for(template, impact, values, today):
     floor = template in ("calls", "hardware", "software") or (
         template == "accounts" and (values.get("action") == "Удалить" or imminent_hire)
     )
-    rank = max(int(floor), LEVELS.index(IMPACT[impact]))
+    rank = max(int(floor), LEVELS.index(IMPACT[impact]) if impact else 0)
     if template == "calls" and (
         values.get("scale") == "Вся линия" or values.get("pbx_scope")
     ):

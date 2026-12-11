@@ -106,7 +106,7 @@ def ticket_plan(db, *, raw_meta, project_id, files, requester_id, requester_role
     attachments = [{'content_type': getattr(f, 'mimetype', '') or ''} for f in (files or [])]
     values = workflow.validate_fields(kind['template'], details, attachments)
     now = now or _local_now()
-    impact = data.get('impact')
+    impact = str(data.get('impact') or '').strip()
     level = workflow.priority_for(kind['template'], impact, values, now.date())
     if (level == 'Disaster' and not workflow.in_shift(now)
             and not db.it_ticket_night_disaster_allowed(requester_id, requester_role)):
@@ -145,8 +145,10 @@ def record_task_ticket(db, *, raw_meta, created, subject, description, requester
             # Категория и массовость — данные заявки; срочность журнала — по ТЗ, не ИИ.
             from it_tickets import workflow
 
-            fields = {'Категория': plan['kind']['name'], 'Сколько людей не может работать': str(plan['impact']),
-                      **{k: str(v)[:MAX_FIELD_VALUE] for k, v in plan['values'].items()}, **fields}
+            head = {'Категория': plan['kind']['name']}
+            if plan.get('impact'):  # «Масштаб» по желанию: без ответа строки нет
+                head['Сколько людей не может работать'] = str(plan['impact'])
+            fields = {**head, **{k: str(v)[:MAX_FIELD_VALUE] for k, v in plan['values'].items()}, **fields}
             fields = dict(list(fields.items())[:MAX_FIELDS])
             priority = workflow.LOG_PRIORITY[plan['level']]
         return db.record_it_ticket(
