@@ -250,6 +250,11 @@ TOUCH_MARK_PREFIX = 'mark_'
 TOUCH_MARKS = {'dial': 'mark_dial', 'whatsapp': 'mark_whatsapp', 'no_answer': 'mark_no_answer', THINKING: 'mark_thinking'}
 # Отметки, которые значат «кандидат ответил»: с них срок молчания считается заново.
 ANSWER_MARKS = tuple(TOUCH_MARKS[code] for code in CONTACT_SUBSTAGES)
+# Отметка «Дозвон» — дозвонились мимо линии: в «Дозвоне» дашборда и «Моей воронки» она считается, как звонок с разговором
+# (жалоба рекрутера 11.12.2026: дозвонилась до вчерашнего недозвона, отметила «Дозвон» — «в отчёте кол-во не меняется»).
+DIALED_MARK = TOUCH_MARKS['dial']
+# Подстатус «В работе», который ставит отметка статуса связи: mark_dial → dial, mark_no_answer → no_answer.
+MARK_SUBSTAGES = {mark: code for code, mark in TOUCH_MARKS.items()}
 
 
 def call_substage(current, talked):

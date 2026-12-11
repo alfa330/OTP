@@ -2029,6 +2029,44 @@ def test_dashboard_counts_no_answer_status(world):
     assert dict(rules.CALL_RESULTS)['no_answer'] == 'Недозвон'
 
 
+def test_dashboard_dial_counts_the_dial_mark(world):
+    """Жалоба рекрутера 11.12.2026: вчера не дозвонилась, сегодня дозвонилась и отметила в карточке «Дозвон» — «в отчёте
+    кол-во не меняется». «Дозвон» дашборда и «Моей воронки» — звонок с разговором или отметка «Дозвон» (кнопка статуса
+    связи, схема 04.12.2026: дозвонились мимо линии); «Переписка в WhatsApp» и «Недозвон / не ответил» — не дозвон."""
+    service = world['service']
+    me = ctx_of(world, REC1)
+
+    def taken(phone):
+        _outcome, card = add_response(world, REC1, phone)
+        return service.take(me, card['id'])
+
+    by_line = taken('8 705 555 31 01')                            # дозвон с линии — как раньше
+    service.touch(me, by_line['id'], {'kind': 'call', 'result': 'dial'})
+    by_mark = taken('8 705 555 31 02')                            # с линии не взял — дозвонились с другого телефона
+    service.touch(me, by_mark['id'], {'kind': 'call', 'result': 'no_answer'})
+    assert service.set_substage(me, by_mark['id'], 'dial')['substage'] == 'dial'
+    chat = taken('8 705 555 31 03')                               # только переписка — не дозвон
+    service.set_substage(me, chat['id'], 'whatsapp')
+    silent = taken('8 705 555 31 04')                             # «Недозвон» руками — не дозвон
+    service.set_substage(me, silent['id'], 'no_answer')
+    with world['db']._get_cursor() as cur:
+        filters = reports.parse_filters({'month': '2026-10'})
+        data = reports.dashboard(cur, filters, with_ids=True)
+        counts = {row['stage']: row['count'] for row in data['funnel']}
+        assert (counts['in_work'], counts['dialed']) == (4, 2)
+        assert reports.card_ids_for(cur, filters, 'total:dialed') == sorted([by_line['id'], by_mark['id']])
+        assert {row['id']: row for row in data['by_recruiter']}[REC1]['stages']['dialed']['count'] == 2
+        # «Моя воронка» на рабочем столе — та же цифра.
+        funnel = queries.stage_counts_for_recruiter(cur, REC1, datetime(2026, 10, 1), datetime(2026, 11, 1))
+        assert (funnel['in_work'], funnel['dialed']) == (4, 2)
+    # Дозвон и звонком, и отметкой — одна карточка, а не две.
+    service.touch(me, by_mark['id'], {'kind': 'call', 'result': 'dial'})
+    with world['db']._get_cursor() as cur:
+        data = reports.dashboard(cur, reports.parse_filters({'month': '2026-10'}))
+        assert {row['stage']: row['count'] for row in data['funnel']}['dialed'] == 2
+        assert queries.stage_counts_for_recruiter(cur, REC1, datetime(2026, 10, 1), datetime(2026, 11, 1))['dialed'] == 2
+
+
 # ─── Источники с цветом — каналы слиты с ними (владелец 20.11.2026) ────────────
 
 def test_source_colors_and_card_source(world):

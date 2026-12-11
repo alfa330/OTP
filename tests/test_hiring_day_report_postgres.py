@@ -493,6 +493,55 @@ def test_new_cycle_forgets_old_no_answer_and_linked_call_counts_once(world):
     assert (person(earlier, REC1)['done'], person(earlier, REC1)['calls']) == (0, 1)
 
 
+def test_status_marks_decide_no_answer_at_end_of_day(world):
+    """Статус связи рукой рекрутера — кнопки «Дозвон», «Переписка в WhatsApp», «Недозвон / не ответил» (схема 04.12.2026:
+    кандидату звонили или писали мимо линии) — такая же попытка связаться, как звонок: строка «из них» на конец дня — по
+    последней из них (жалоба рекрутера 11.12.2026: дозвонилась до вчерашнего недозвона — «в отчёте кол-во не меняется»).
+    Отчёт за вчера от сегодняшней отметки не меняется; отметка — не звонок в «Эффективности»."""
+    s = Day(world)
+    # M1: вчера с линии не взял трубку; сегодня дозвонились с другого телефона — «Дозвон».
+    s.add('M1', REC1, '8 705 555 41 01', 'hh', at(-1, 10))
+    s.take('M1', REC1, at(-1, 10, 1))
+    s.touch('M1', REC1, at(-1, 10, 2), 'call', 'no_answer')
+    s.substage('M1', REC1, at(0, 10), 'dial')
+    # M2: звонили с мобильного, не взял — «Недозвон / не ответил» руками, звонка с линии нет.
+    s.add('M2', REC1, '8 705 555 41 02', 'hh', at(0, 9))
+    s.take('M2', REC1, at(0, 9, 1))
+    s.substage('M2', REC1, at(0, 9, 2), 'no_answer')
+    # M3: телефония записала разговор (ответил автоответчик), рекрутер следом отметил «Недозвон / не ответил».
+    s.add('M3', REC1, '8 705 555 41 03', 'hh', at(0, 9, 10))
+    s.take('M3', REC1, at(0, 9, 11))
+    s.touch('M3', REC1, at(0, 9, 12), 'call', 'dial')
+    s.substage('M3', REC1, at(0, 9, 13), 'no_answer')
+    # M4: «Недозвон» руками, потом кандидат написал в WhatsApp — на связи.
+    s.add('M4', REC1, '8 705 555 41 04', 'hh', at(0, 9, 20))
+    s.take('M4', REC1, at(0, 9, 21))
+    s.substage('M4', REC1, at(0, 9, 22), 'no_answer')
+    s.wa_inbound('M4', at(0, 9, 40))
+    # M5: с линии не взял, договорились в WhatsApp — «Переписка в WhatsApp».
+    s.add('M5', REC1, '8 705 555 41 05', 'hh', at(0, 9, 30))
+    s.take('M5', REC1, at(0, 9, 31))
+    s.touch('M5', REC1, at(0, 9, 32), 'call', 'no_answer')
+    s.substage('M5', REC1, at(0, 9, 33), 'whatsapp')
+    silent = sorted([s.cards['M2'], s.cards['M3']])
+    with world['db']._get_cursor() as cur:
+        assert day_report.card_ids_for(cur, D, 'no_answer:all') == silent
+        assert day_report.card_ids_for(cur, D, 'in_work:all') == sorted(s.cards[name] for name in ('M1', 'M4', 'M5'))
+        assert day_report.card_ids_for(cur, D, 'rec:%d:no_answer' % REC1) == silent
+        # Вчера M1 — недозвон на конец ТОГО дня: сегодняшний «Дозвон» его не меняет.
+        assert day_report.card_ids_for(cur, D - timedelta(days=1), 'no_answer:all') == [s.cards['M1']]
+        # Строка отчёта — та же, что статус в карточке (у M4 ответ в WhatsApp тест кладёт мимо сервиса — его не сверяем).
+        for name in ('M1', 'M2', 'M3', 'M5'):
+            card = queries.get_card(cur, s.cards[name])
+            assert (card['substage'] == 'no_answer') == (card['id'] in silent), name
+    data = report(world)
+    assert (row(data, 'done')['all'], row(data, 'no_answer')['all'], row(data, 'in_work')['all']) == (5, 2, 3)
+    # Звонки дня — M3 (разговор) и M5 (недозвон); отметки статуса связи звонками не считаются — иначе двоились бы со
+    # звонком с линии, исход которого рекрутер отметил ещё и кнопкой.
+    first = person(data, REC1)
+    assert (first['calls'], first['talked'], first['no_answer'], first['in_work']) == (2, 1, 2, 3)
+
+
 def test_notes_are_one_per_person_and_day(world):
     with world['db']._get_cursor() as cur:
         saved = day_report.save_note(cur, REC1, D, '  черновик ', NOW)

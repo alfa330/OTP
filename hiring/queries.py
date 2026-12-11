@@ -2422,12 +2422,13 @@ def stage_counts_for_recruiter(cursor, user_id, period_start, period_end, filter
          WHERE s.stage IN ('invited_office', 'online_interview')
     """, cohort_params)
     reached[rules.FUNNEL_INVITED_ANY] = int(cursor.fetchone()[0])
+    # Дозвон — звонок с разговором или отметка «Дозвон» в карточке (дозвонились мимо линии), как в дашборде.
     cursor.execute("""
         WITH cohort AS (""" + cohort_sql + """)
         SELECT COUNT(DISTINCT t.card_id) FROM hiring_touches t
           JOIN cohort ON cohort.id = t.card_id
-         WHERE t.kind = 'call' AND t.result = 'dial'
-    """, cohort_params)
+         WHERE (t.kind = 'call' AND t.result = 'dial') OR (t.kind = 'system' AND t.result = %s)
+    """, cohort_params + [rules.DIALED_MARK])
     reached['dialed'] = int(cursor.fetchone()[0])
     return reached
 
