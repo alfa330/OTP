@@ -2178,6 +2178,106 @@ class CallsMixin:
 
             return evaluations
 
+    def get_call_evaluation_journal_rows(self, supervisor_ids, month, department_id=None):
+        """Строки выгрузки «Журнал строками» (IC-375): одна оценка — одна строка.
+
+        Состав — как у остальных выгрузок «Аналитики»: операторы, чей НЫНЕШНИЙ
+        супервайзер в supervisor_ids (users.supervisor_id; решение владельца
+        11.12.2026 — «СВ нынешний»), и сам супервайзер в своей группе. При
+        department_id — только операторы этого отдела.
+
+        Оценка — последняя чистовая версия по ключу журнала (оператор, номер,
+        дата обращения): переоценка не даёт второй строки, черновик не прячет
+        чистовую. Номера «Реестра тестовых номеров» не идут, как и в журнале.
+        «Тестирование знаний» не идёт: это не консультация, номера у неё нет.
+
+        is_ai — балл сейчас ИИ (SZOV-7); оценку ИИ, переоценённую человеком,
+        выгрузка считает его оценкой, как и журнал.
+        """
+        from test_numbers import keys as test_keys
+        sv_ids = sorted({int(value) for value in (supervisor_ids or []) if value is not None})
+        if not sv_ids or not month:
+            return []
+        operator_department_sql = ''
+        params = [sv_ids]
+        if department_id is not None:
+            operator_department_sql = ' AND u.department_id = %s'
+            params.append(int(department_id))
+        params.extend([sv_ids, str(month)])
+        query = """
+            WITH scope_people AS (
+                SELECT u.id, u.name, u.supervisor_id AS sv_id
+                FROM users u
+                WHERE u.role = 'operator' AND u.supervisor_id = ANY(%s)""" + operator_department_sql + """
+                UNION ALL
+                SELECT u.id, u.name, u.id AS sv_id
+                FROM users u
+                WHERE u.id = ANY(%s)
+            ),
+            ranked AS (
+                SELECT
+                    c.operator_id,
+                    c.phone_number,
+                    c.appeal_date,
+                    c.score,
+                    c.ai_subject_kind,
+                    c.survey_response_id,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY c.operator_id, c.phone_number, c.appeal_date
+                        ORDER BY c.created_at DESC NULLS LAST, c.id DESC
+                    ) AS version_rank
+                FROM calls c
+                WHERE c.month = %s
+                  AND c.is_draft = FALSE
+                  AND c.operator_id IN (SELECT id FROM scope_people)
+                  AND """ + test_keys.sql_calls_not_test('c') + """
+            )
+            SELECT
+                r.phone_number,
+                r.score,
+                r.appeal_date,
+                sp.name AS operator_name,
+                sp.sv_id,
+                sv.name AS sv_name,
+                r.ai_subject_kind IS NOT NULL AS is_ai,
+                r.operator_id
+            FROM ranked r
+            JOIN scope_people sp ON sp.id = r.operator_id
+            LEFT JOIN users sv ON sv.id = sp.sv_id
+            WHERE r.version_rank = 1
+              AND r.survey_response_id IS NULL
+        """
+        with self._get_cursor() as cursor:
+            cursor.execute(query, params)
+            fetched = cursor.fetchall()
+
+        def _name_key(value):
+            return str(value or '').strip().casefold().replace('ё', 'е')
+
+        rows = [
+            {
+                'phone_number': row[0],
+                'score': float(row[1]) if row[1] is not None else None,
+                'appeal_date': row[2],
+                'operator_name': row[3] or '',
+                'supervisor_id': row[4],
+                'supervisor_name': row[5] or '',
+                'is_ai': bool(row[6]),
+                'operator_id': row[7],
+            }
+            for row in fetched
+        ]
+        rows.sort(key=lambda item: (
+            _name_key(item['supervisor_name']),
+            int(item['supervisor_id'] or 0),
+            _name_key(item['operator_name']),
+            int(item['operator_id'] or 0),
+            item['appeal_date'] is None,
+            item['appeal_date'] or datetime.min,
+            str(item['phone_number'] or ''),
+        ))
+        return rows
+
     def get_checkpoints_by_feedback_ids(self, feedback_ids):
         """{id обратной связи: контрольная точка} — для чипа в «Журнале оценок».
 

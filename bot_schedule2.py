@@ -20836,7 +20836,9 @@ def handle_monthly_report():
             report_format = 'dates'
         if report_format in {'group', 'by_group', 'groups', 'per_operator', 'operators'}:
             report_format = 'group'
-        if report_format not in {'standard', 'dates', 'group'}:
+        if report_format in {'journal', 'journal_rows', 'rows'}:
+            report_format = 'journal'
+        if report_format not in {'standard', 'dates', 'group', 'journal'}:
             return jsonify({"error": "Invalid report format"}), 400
         
         # Validate month format
@@ -20870,7 +20872,7 @@ def handle_monthly_report():
                     return jsonify({"error": "Invalid department_id"}), 400
                 department = db.get_department_by_id(effective_department_id)
                 if not department or department.get('is_active') is False:
-                    return jsonify({"error": "Department not found"}), 404
+                    return jsonify({"error": "Отдел не найден"}), 404
                 scope_label = department.get('name') or f"Отдел {effective_department_id}"
         else:
             if role == "sv" and user[5] == "fired":
@@ -20928,7 +20930,7 @@ def handle_monthly_report():
         )
 
         if not svs:
-            return jsonify({"error": "No supervisors found"}), 404
+            return jsonify({"error": "Нет супервайзеров для выгрузки"}), 404
 
         # ── «По группе»: отдельный лист на каждого оператора выбранного СВ ──
         # (та же информация, что и в Журнале оценок)
@@ -21202,6 +21204,108 @@ def handle_monthly_report():
                 download_name=group_filename,
                 mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
             )
+
+        # ── «Журнал строками» (IC-375): кнопка «Скачать журнал» во вкладке «Журнал» ──
+        # Одна оценка — одна строка: номер водителя, балл, оператор, супервайзер, дата
+        # и время обращения. Без расчётов — исходные данные журнала за месяц по одному
+        # супервайзеру или по всем в охвате выгрузки (права и отделы — те же, что выше).
+        # Оценки ИИ (SZOV-7) — вторым листом: владелец 03.12.2026 — «не понятно, где
+        # оценка ИИ, а где оценка супера».
+        if report_format == 'journal':
+            requested_supervisor_raw = str(request.args.get('supervisor_id') or '').strip().lower()
+            journal_all_supervisors = requested_supervisor_raw in ('', 'all')
+            if journal_all_supervisors:
+                journal_svs = list(svs)
+            else:
+                try:
+                    requested_supervisor_id = int(requested_supervisor_raw)
+                except (TypeError, ValueError):
+                    return jsonify({"error": "Неверный супервайзер"}), 400
+                journal_svs = [sv for sv in svs if int(sv.get('id')) == requested_supervisor_id]
+                if not journal_svs:
+                    return jsonify({"error": "Этого супервайзера нельзя выгрузить"}), 404
+
+            journal_rows = db.get_call_evaluation_journal_rows(
+                [sv.get('id') for sv in journal_svs], month,
+                department_id=effective_department_id
+            )
+            journal_people_rows = [row for row in journal_rows if not row.get('is_ai')]
+            journal_ai_rows = [row for row in journal_rows if row.get('is_ai')]
+
+            journal_output = BytesIO()
+            journal_workbook = xlsxwriter.Workbook(journal_output, {'in_memory': True})
+            j_header_format = journal_workbook.add_format({
+                'bold': True, 'bg_color': '#D3D3D3', 'border': 1,
+                'align': 'center', 'valign': 'vcenter'
+            })
+            j_text_format = journal_workbook.add_format({'border': 1, 'valign': 'vcenter'})
+            j_score_format = journal_workbook.add_format({
+                'border': 1, 'align': 'center', 'valign': 'vcenter'
+            })
+            # Строчные dd/mm/yyyy hh:mm: просмотр файлов на Mac читает 'DD' как день года.
+            j_datetime_format = journal_workbook.add_format({
+                'border': 1, 'align': 'center', 'valign': 'vcenter',
+                'num_format': 'dd.mm.yyyy hh:mm'
+            })
+            j_note_format = journal_workbook.add_format({'font_color': '#6B7280'})
+            journal_headers = [
+                'Номер телефона водителя', 'Балл за консультацию', 'ФИО оператора',
+                'ФИО супервайзера', 'Дата и время обращения'
+            ]
+            journal_col_widths = [26, 22, 36, 36, 24]
+
+            def _write_journal_sheet(sheet_title, sheet_rows, empty_note):
+                worksheet = journal_workbook.add_worksheet(sheet_title)
+                for col, header in enumerate(journal_headers):
+                    worksheet.write(0, col, header, j_header_format)
+                    worksheet.set_column(col, col, journal_col_widths[col])
+                for row_idx, row in enumerate(sheet_rows, start=1):
+                    # Номер — текстом: число съело бы ведущие нули и ушло бы в экспоненту.
+                    worksheet.write_string(row_idx, 0, str(row.get('phone_number') or ''), j_text_format)
+                    score_value = row.get('score')
+                    if score_value is None:
+                        worksheet.write_blank(row_idx, 1, None, j_score_format)
+                    else:
+                        worksheet.write_number(row_idx, 1, float(score_value), j_score_format)
+                    worksheet.write_string(row_idx, 2, str(row.get('operator_name') or ''), j_text_format)
+                    worksheet.write_string(row_idx, 3, str(row.get('supervisor_name') or ''), j_text_format)
+                    appeal_value = row.get('appeal_date')
+                    if isinstance(appeal_value, datetime):
+                        worksheet.write_datetime(row_idx, 4, appeal_value, j_datetime_format)
+                    else:
+                        worksheet.write_blank(row_idx, 4, None, j_datetime_format)
+                worksheet.freeze_panes(1, 0)
+                if sheet_rows:
+                    worksheet.autofilter(0, 0, len(sheet_rows), len(journal_headers) - 1)
+                    # Без зелёного уголка «Число сохранено как текст» на каждом номере.
+                    worksheet.ignore_errors({'number_stored_as_text': f"A2:A{len(sheet_rows) + 1}"})
+                elif empty_note:
+                    worksheet.write(1, 0, empty_note, j_note_format)
+
+            _write_journal_sheet(
+                'Оценки', journal_people_rows,
+                'Нет оценок, кроме оценок ИИ' if journal_ai_rows else 'Нет оценок за выбранный месяц'
+            )
+            if journal_ai_rows:
+                _write_journal_sheet('Оценки ИИ', journal_ai_rows, '')
+            journal_workbook.close()
+            journal_output.seek(0)
+
+            journal_scope_name = (
+                scope_label if journal_all_supervisors
+                else (journal_svs[0].get('name') or f"СВ {journal_svs[0].get('id')}")
+            )
+            safe_journal_scope = re.sub(r'[\\/:*?"<>|]+', ' ', str(journal_scope_name)).strip() or 'журнал'
+            journal_response = send_file(
+                journal_output,
+                as_attachment=True,
+                download_name=f"Журнал оценок {month} — {safe_journal_scope}.xlsx",
+                mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+            )
+            # Портал и API — разные адреса: без Expose-Headers браузер не отдаст странице
+            # имя файла, и скачается запасное «Журнал оценок <месяц>.xlsx».
+            journal_response.headers['Access-Control-Expose-Headers'] = 'Content-Disposition'
+            return journal_response
 
         output = BytesIO()
         workbook = xlsxwriter.Workbook(output, {'in_memory': True})
@@ -21605,7 +21709,7 @@ def handle_monthly_report():
 
     except Exception as e:
         logging.error(f"Error in monthly_report: {e}")
-        return jsonify({"error": "Internal server error"}), 500
+        return jsonify({"error": "Не удалось собрать выгрузку"}), 500
 
 @app.route('/api/admin/users_report', methods=['GET'])
 @require_api_key

@@ -152,6 +152,34 @@ const writeEmbedState = ({ user = null, initialSelection = null } = {}) => {
 
 const readJsonSafe = async (r) => { try { return await r.json(); } catch { return null; } };
 
+/* Файл из ответа сервера — скачать в том же окне. Имя — из Content-Disposition:
+   filename* первым (в нём кириллица), иначе filename, иначе запасное. */
+const saveResponseFile = async (response, fallbackName) => {
+    const blob = await response.blob();
+    const contentDisposition = response.headers.get('content-disposition') || '';
+    let filename = fallbackName;
+    const utf8NameMatch = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
+    const plainNameMatch = contentDisposition.match(/filename=\"?([^\";]+)\"?/i);
+    if (utf8NameMatch?.[1]) {
+        try {
+            filename = decodeURIComponent(utf8NameMatch[1]);
+        } catch {
+            filename = utf8NameMatch[1];
+        }
+    } else if (plainNameMatch?.[1]) {
+        filename = plainNameMatch[1];
+    }
+    const url = window.URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.URL.revokeObjectURL(url);
+    return filename;
+};
+
 const resolveAvatarUrl = (value) => {
     const raw = String(value || '').trim();
     if (!raw) return '';
@@ -4726,6 +4754,10 @@ const App = ({ user, initialSelection }) => {
     const canUseCalibration = isAdminRole || isSupervisorRole;
     const canManageCalibrationRooms = isAdminRole || isSupervisorRole;
     const canUseAnalytics = isEvaluationViewer || isSupervisorRole;
+    /* «Скачать журнал» (IC-375) — тем, кого пускает выгрузка «Аналитики» на сервере
+       (handle_monthly_report): админ, глава отдела, супервайзер. Наблюдателю «Маркетинга»
+       журнал открыт только на просмотр — кнопки у него нет. */
+    const canExportJournal = isAdminRole || isSupervisorRole;
     const canManageEvaluationNotifications = isAdminRole || isDepartmentHead;
     /* Удалить оценку и вернуть её из «Недавно удалённых» — руководитель отдела (своих операторов)
        и админ (владелец 01.12.2026). Наблюдатель «Маркетинга» сюда не входит: isAdminRole.
@@ -4894,6 +4926,14 @@ const App = ({ user, initialSelection }) => {
     });
     const [analyticsReportDepartments, setAnalyticsReportDepartments] = useState([]);
     const [analyticsReportDepartmentsLoading, setAnalyticsReportDepartmentsLoading] = useState(false);
+    /* Окно «Скачать журнал» (IC-375): месяц и супервайзер берутся из фильтров журнала. */
+    const [journalExportModal, setJournalExportModal] = useState({
+        show: false,
+        month: '',
+        departmentId: '',
+        supervisorId: ''
+    });
+    const [journalExporting, setJournalExporting] = useState(false);
 
     const fmtDate = (ds) => {
         if (!ds) return '—';
@@ -6709,33 +6749,11 @@ const App = ({ user, initialSelection }) => {
                 throw new Error(d?.error || 'Ошибка генерации отчёта');
             }
 
-            const blob = await r.blob();
-            const contentDisposition = r.headers.get('content-disposition') || '';
-            let filename = normalizedFormat === 'dates'
+            await saveResponseFile(r, normalizedFormat === 'dates'
                 ? `monthly_report_dates_${reportMonth}.xlsx`
                 : normalizedFormat === 'group'
                     ? `journal_by_group_${reportMonth}.xlsx`
-                    : `monthly_report_${reportMonth}.xlsx`;
-            const utf8NameMatch = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
-            const plainNameMatch = contentDisposition.match(/filename=\"?([^\";]+)\"?/i);
-            if (utf8NameMatch?.[1]) {
-                try {
-                    filename = decodeURIComponent(utf8NameMatch[1]);
-                } catch {
-                    filename = utf8NameMatch[1];
-                }
-            } else if (plainNameMatch?.[1]) {
-                filename = plainNameMatch[1];
-            }
-
-            const url = window.URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            window.URL.revokeObjectURL(url);
+                    : `monthly_report_${reportMonth}.xlsx`);
             setAnalyticsReportModal(prev => ({ ...prev, show: false }));
             emitCallEvaluationToast('Отчёт скачан', 'success');
         } catch (e) {
@@ -6743,6 +6761,62 @@ const App = ({ user, initialSelection }) => {
         }
         finally { setAnalyticsLoading(false); }
     }, [analyticsMonth, userId, isGlobalAdminRole, openAnalyticsReportModal]);
+
+    /* «Скачать журнал» (IC-375): оценки месяца строками — номер водителя, балл, оператор,
+       супервайзер, дата и время обращения; по одному супервайзеру или по всем сразу.
+       Сервер — та же выгрузка «Аналитики», вид journal: права и отделы там. */
+    const openJournalExportModal = useCallback(() => {
+        setJournalExportModal({
+            show: true,
+            month: selectedMonth,
+            departmentId: '',
+            // Уволенного СВ сервер не выгружает — тогда по умолчанию «все».
+            supervisorId: selectedSupervisor && !selectedSupervisorIsFired ? String(selectedSupervisor) : ''
+        });
+        if (isGlobalAdminRole) {
+            loadAnalyticsReportDepartments();
+        }
+    }, [selectedMonth, selectedSupervisor, selectedSupervisorIsFired, isGlobalAdminRole, loadAnalyticsReportDepartments]);
+
+    const closeJournalExportModal = useCallback(() => {
+        if (journalExporting) return;
+        setJournalExportModal(prev => ({ ...prev, show: false }));
+    }, [journalExporting]);
+
+    const downloadJournalExport = useCallback(async () => {
+        const month = journalExportModal.month || selectedMonth;
+        setJournalExporting(true);
+        try {
+            const query = new URLSearchParams({ month, format: 'journal' });
+            if (isGlobalAdminRole && journalExportModal.departmentId) {
+                query.set('department_id', journalExportModal.departmentId);
+            }
+            if (journalExportModal.supervisorId) {
+                query.set('supervisor_id', journalExportModal.supervisorId);
+            }
+            const r = await authFetch(`${API_BASE_URL}/api/admin/monthly_report?${query.toString()}`, { headers: { 'X-User-Id': userId } });
+            if (!r.ok) {
+                const d = await readJsonSafe(r);
+                throw new Error(d?.error || 'Не удалось скачать журнал');
+            }
+            await saveResponseFile(r, `Журнал оценок ${month}.xlsx`);
+            setJournalExportModal(prev => ({ ...prev, show: false }));
+            emitCallEvaluationToast('Журнал скачан', 'success');
+        } catch (e) {
+            emitCallEvaluationToast(e.message || 'Не удалось скачать журнал', 'error');
+        } finally {
+            setJournalExporting(false);
+        }
+    }, [journalExportModal, selectedMonth, isGlobalAdminRole, userId]);
+
+    useEffect(() => {
+        if (!journalExportModal.show) return undefined;
+        const onKeyDown = (event) => {
+            if (event.key === 'Escape') closeJournalExportModal();
+        };
+        window.addEventListener('keydown', onKeyDown);
+        return () => window.removeEventListener('keydown', onKeyDown);
+    }, [journalExportModal.show, closeJournalExportModal]);
 
     const analyticsNotifySv = useCallback(async (svId, operatorName, callCount, targetCalls) => {
         setAnalyticsLoading(true);
@@ -6917,6 +6991,29 @@ const App = ({ user, initialSelection }) => {
     const hasEnabledJournalNotifications = !!evaluationNotifySetting.enabled || (
         canManageFeedbackReportSetting && !!feedbackReportSetting.enabled
     );
+    const journalExportSupervisors = orderedSupervisors.filter((sv) => {
+        if (isFiredStatus(sv?.status)) return false;
+        if (!isGlobalAdminRole || !journalExportModal.departmentId) return true;
+        if (sv.department_id == null) return true;
+        return String(sv.department_id) === String(journalExportModal.departmentId);
+    });
+    const journalExportSupervisorField = (
+        <div className="field">
+            <label className="label" htmlFor="journal-export-supervisor">Супервайзер</label>
+            <select
+                id="journal-export-supervisor"
+                className="select"
+                value={journalExportModal.supervisorId}
+                onChange={(e) => setJournalExportModal(prev => ({ ...prev, supervisorId: e.target.value }))}
+                disabled={journalExporting}
+            >
+                <option value="">{isGlobalAdminRole ? 'Все супервайзеры' : 'Все супервайзеры отдела'}</option>
+                {journalExportSupervisors.map(sv => (
+                    <option key={sv.id} value={sv.id}>{sv.name}</option>
+                ))}
+            </select>
+        </div>
+    );
 
     return (
         <div className="app">
@@ -7070,6 +7167,18 @@ const App = ({ user, initialSelection }) => {
                             const lastDay = new Date(parseInt(selectedMonth.slice(0,4)), parseInt(selectedMonth.slice(5,7)), 0).getDate();
                             return <DateRangePicker minDate={`${selectedMonth}-01`} maxDate={`${selectedMonth}-${String(lastDay).padStart(2,'0')}`} setFromDate={setFromDate} setToDate={setToDate} />;
                         })()}
+                        {canExportJournal && activeSection === 'journal' && (
+                            <button
+                                type="button"
+                                className="btn"
+                                style={{ background: 'var(--green-light)', color: 'var(--green)', borderColor: 'var(--green)' }}
+                                onClick={openJournalExportModal}
+                                disabled={journalExporting}
+                                title="Оценки за месяц строками в Excel"
+                            >
+                                <FaIcon className="fas fa-file-excel" /> Скачать журнал
+                            </button>
+                        )}
                     </div>
                 </div>
 
@@ -8935,6 +9044,88 @@ const App = ({ user, initialSelection }) => {
             )}
 
             {/* ── Analytics section ── */}
+            {journalExportModal.show && (
+                <div
+                    className="modal-backdrop"
+                    onMouseDown={(e) => {
+                        if (e.target === e.currentTarget) closeJournalExportModal();
+                    }}
+                >
+                    <div
+                        className="modal analytics-export-modal"
+                        role="dialog"
+                        aria-modal="true"
+                        aria-labelledby="journal-export-title"
+                        onMouseDown={(e) => e.stopPropagation()}
+                    >
+                        <div className="modal-header">
+                            <div>
+                                <h2 id="journal-export-title">Скачать журнал</h2>
+                                <div className="modal-header-sub">Каждая оценка — отдельной строкой</div>
+                            </div>
+                            <button
+                                type="button"
+                                className="close-btn"
+                                onClick={closeJournalExportModal}
+                                disabled={journalExporting}
+                                title="Закрыть"
+                            >
+                                <FaIcon className="fas fa-times" />
+                            </button>
+                        </div>
+                        <div className="modal-body analytics-export-body">
+                            <div className="analytics-export-grid">
+                                <div className="field">
+                                    <label className="label" htmlFor="journal-export-month">Месяц</label>
+                                    <select
+                                        id="journal-export-month"
+                                        className="select"
+                                        value={journalExportModal.month || selectedMonth}
+                                        onChange={(e) => setJournalExportModal(prev => ({ ...prev, month: e.target.value }))}
+                                        disabled={journalExporting}
+                                    >
+                                        {getAnalyticsMonthOptions(journalExportModal.month || selectedMonth)}
+                                    </select>
+                                </div>
+                                {isGlobalAdminRole ? (
+                                    <div className="field">
+                                        <label className="label" htmlFor="journal-export-department">Отдел</label>
+                                        <select
+                                            id="journal-export-department"
+                                            className="select"
+                                            value={journalExportModal.departmentId}
+                                            onChange={(e) => {
+                                                const departmentId = e.target.value;
+                                                // Выбранный СВ из другого отдела — сброс на «все».
+                                                setJournalExportModal(prev => {
+                                                    const sv = supervisors.find(item => String(item.id) === String(prev.supervisorId));
+                                                    const keepSupervisor = !departmentId || !sv || sv.department_id == null
+                                                        || String(sv.department_id) === String(departmentId);
+                                                    return { ...prev, departmentId, supervisorId: keepSupervisor ? prev.supervisorId : '' };
+                                                });
+                                            }}
+                                            disabled={journalExporting || analyticsReportDepartmentsLoading}
+                                        >
+                                            <option value="">Все отделы</option>
+                                            {analyticsReportDepartments.map((dept) => (
+                                                <option key={dept.id} value={dept.id}>{dept.name}</option>
+                                            ))}
+                                        </select>
+                                    </div>
+                                ) : journalExportSupervisorField}
+                            </div>
+                            {isGlobalAdminRole && journalExportSupervisorField}
+                        </div>
+                        <div className="modal-footer">
+                            <button className="btn btn-secondary" onClick={closeJournalExportModal} disabled={journalExporting}>Отмена</button>
+                            <button className="btn btn-primary" onClick={downloadJournalExport} disabled={journalExporting}>
+                                {journalExporting ? <><span className="spinner" /> Выгрузка...</> : <><FaIcon className="fas fa-download" /> Скачать</>}
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {activeSection === 'analytics' && canUseAnalytics && (
                 <div className="main-panel" style={{ margin: '0 0 16px' }}>
                     <div className="panel-header">
