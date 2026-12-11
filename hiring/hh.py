@@ -27,12 +27,16 @@ API hh.ru отдаёт отклики работодателю только с �
 (hiring_integrations.settings у кода hh):
 
     {"since": "2026-11-23T12:08:00",
-     "vacancies": {"139508734": {"on": false}, "139079696": {"on": true, "vacancy_id": 2},
-                   "138923446": {"on": true, "since": "2026-11-24T10:15:00"}}}
+     "vacancies": {"139508734": {"on": false}, "139079696": {"on": true, "vacancy_id": 2, "auto_responses": true},
+                   "138923446": {"on": true, "since": "2026-11-24T10:15:00", "auto_responses": false}}}
 
 Вакансия hh, которой в настройках нет, переносится без вакансии iCORE: новые вакансии hh идут сами (владелец
 23.11.2026). Какие отслеживать, руководитель выбирает тумблером (владелец 23.11.2026: «Добавь в настройки возможность
 выбрать какие вакансии отслеживать»); включённая после выключения — с минуты включения (since у вакансии). Последний доклад моста (кто вошёл, какие вакансии видит, когда был на связи) — в cursor той же строки.
+
+Автоотклики вакансии (auto_responses) переносятся, только если руководитель выбрал «Переносить» (true). Новая вакансия и
+вакансия, где выбора не было, их не переносит (владелец 11.12.2026: «Надо сделать так что бы у новых вакансий были
+отключены автоотклики дефолтно»; до этого по умолчанию переносились).
 """
 
 import re
@@ -325,18 +329,26 @@ def since(settings):
     return moment or rules.HH_SINCE_DEFAULT
 
 
+def _vacancy_rules(settings):
+    """Правила вакансий из настроек: {id вакансии hh: правило}; не словарь — пусто."""
+    rules_by_id = (settings or {}).get('vacancies') if isinstance(settings, dict) else None
+    return rules_by_id if isinstance(rules_by_id, dict) else {}
+
+
 def vacancy_rule(settings, vacancy_id):
     """{'on': отслеживать ли, 'vacancy_id': вакансия iCORE или None, 'since': с какого момента её отклики нужны, если
     её включили позже общей отсечки, иначе None, 'auto_responses': переносить ли автоотклики}. Вакансии нет в
-    настройках — отслеживается, без вакансии iCORE, автоотклики переносятся."""
-    rule = ((settings or {}).get('vacancies') or {}).get(str(vacancy_id)) or {}
+    настройках — отслеживается, без вакансии iCORE, автоотклики не переносятся. Автоотклики переносятся только по явному
+    выбору руководителя «Переносить» (владелец 11.12.2026: «у новых вакансий были отключены автоотклики дефолтно»)."""
+    rule = _vacancy_rules(settings).get(str(vacancy_id))
+    rule = rule if isinstance(rule, dict) else {}
     icore = rule.get('vacancy_id')
     on = rule.get('on') is not False
     own = parse_moment(rule.get('since')) if on else None
     return {'on': on,
             'vacancy_id': icore if isinstance(icore, int) and not isinstance(icore, bool) and icore > 0 else None,
             'since': own if own and own > since(settings) else None,
-            'auto_responses': rule.get('auto_responses') is not False}
+            'auto_responses': rule.get('auto_responses') is True}
 
 
 def vacancy_since(settings, vacancy_id):
@@ -357,7 +369,8 @@ def since_by_vacancy(settings):
 def merge_vacancy_settings(previous, cleaned, now):
     """Правка руководителя поверх прежних правил. Вакансию, которая была выключена, включили — она отслеживается с
     этой минуты: её прежние отклики в воронку не идут (как решение владельца 23.11.2026 «только новые с этой минуты»
-    для всего моста). Уже отслеживаемая сохраняет свой момент; выключенная его теряет."""
+    для всего моста). Уже отслеживаемая сохраняет свой момент; выключенная его теряет. Правка, которая об автооткликах
+    молчит, прежний выбор по ним не стирает: страница, открытая до выкладки, «Переносить» отдельным полем не присылала."""
     previous = previous if isinstance(previous, dict) else {}
     out = {}
     for key, rule in cleaned.items():
@@ -368,25 +381,39 @@ def merge_vacancy_settings(previous, cleaned, now):
                 entry['since'] = now.isoformat(timespec='seconds')
             elif before.get('since'):
                 entry['since'] = before['since']
+        if 'auto_responses' not in entry and before is not None and isinstance(before.get('auto_responses'), bool):
+            entry['auto_responses'] = before['auto_responses']
         out[key] = entry
     return out
 
 
 def off_ids(settings):
-    return sorted(key for key, rule in ((settings or {}).get('vacancies') or {}).items()
+    return sorted(key for key, rule in _vacancy_rules(settings).items()
                   if isinstance(rule, dict) and rule.get('on') is False)
 
 
-def auto_off_ids(settings):
-    """Вакансии hh, чьи автоотклики руководитель не переносит (владелец 07.12.2026: «добавить возможность выключить
-    получение авто откликов в настройках вакансии»): мост hh/1.9.0 не открывает их резюме, карточка не заводится."""
-    return sorted(key for key, rule in ((settings or {}).get('vacancies') or {}).items()
-                  if isinstance(rule, dict) and rule.get('auto_responses') is False)
+def auto_off_ids(settings, vacancy_ids=()):
+    """Вакансии hh, чьи автоотклики не переносятся (владелец 07.12.2026: «добавить возможность выключить получение авто
+    откликов в настройках вакансии»): мост hh/1.9.0 не открывает их резюме, карточка не заводится. С 11.12.2026 так — по
+    умолчанию, поэтому кроме вакансий из настроек сюда идут и те, что мост видит в кабинете (vacancy_ids), а руководитель
+    ещё не трогал: мосты до hh/1.11.0 знают только этот список."""
+    keys = {str(key) for key in _vacancy_rules(settings)}
+    keys |= {str(key) for key in (vacancy_ids or ()) if _digits(key)}
+    return sorted(key for key in keys if _digits(key) and not vacancy_rule(settings, key)['auto_responses'])
+
+
+def auto_on_ids(settings):
+    """Вакансии hh, где руководитель выбрал «Переносить» автоотклики. Мост hh/1.11.0 открывает резюме автооткликов только
+    у них: у новой вакансии, которой портал ещё не знает, — нет (владелец 11.12.2026: «у новых вакансий были отключены
+    автоотклики дефолтно»)."""
+    return sorted(str(key) for key, rule in _vacancy_rules(settings).items()
+                  if _digits(key) and isinstance(rule, dict) and rule.get('auto_responses') is True)
 
 
 def clean_vacancy_settings(raw, known_icore_ids):
-    """Правка руководителя: {id вакансии hh: {on, vacancy_id, auto_responses}} → чистый словарь (auto_responses
-    хранится, только когда автоотклики не переносятся). ValueError — с текстом для человека."""
+    """Правка руководителя: {id вакансии hh: {on, vacancy_id, auto_responses}} → чистый словарь. Выбор по автооткликам
+    хранится как есть — true («Переносить») или false («Не переносить»); нет выбора — поля нет, автоотклики не
+    переносятся (владелец 11.12.2026). ValueError — с текстом для человека."""
     if not isinstance(raw, dict):
         raise ValueError('Нужен список вакансий hh')
     out = {}
@@ -407,8 +434,8 @@ def clean_vacancy_settings(raw, known_icore_ids):
         entry = {'on': rule.get('on') is not False}
         if icore:
             entry['vacancy_id'] = icore
-        if rule.get('auto_responses') is False:
-            entry['auto_responses'] = False
+        if isinstance(rule.get('auto_responses'), bool):
+            entry['auto_responses'] = rule['auto_responses']
         out[vacancy_id] = entry
     return out
 

@@ -1653,9 +1653,11 @@ def test_hh_bridge_intake(world):
         'created', 'repeat', 'vacancy_off', 'before_since', 'no_phone', 'employee', 'invalid']
     # carried — вакансии, чьи отклики мост уже приносил (с любым исходом): мост hh/1.8.0 догоняет их пропущенное.
     # backfill — закреплённые за «Нелинейными вакансиями» вакансии hh (здесь их нет): мост hh/1.10.0 дочитывает их отклики.
+    # auto_off / auto_on — где автоотклики не переносятся и где переносятся: «Переносить» никто не выбирал, поэтому
+    # не переносятся нигде — ни у вакансии настроек, ни у тех, что мост видит в кабинете (владелец 11.12.2026).
     assert reply['settings'] == {'since': '2026-11-23T12:08:00+05:00', 'off': [HH_MARKETER], 'since_by_vacancy': {},
-                                 'auto_off': [], 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]),
-                                 'backfill': {}}
+                                 'auto_off': sorted([HH_OPERATOR, HH_MARKETER]), 'auto_on': [],
+                                 'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]), 'backfill': {}}
     assert 120 <= reply['next_poll_sec'] <= 300               # днём — случайно, 2–5 минут
     with world['db']._get_cursor() as cur:
         card = queries.open_card_by_phone(cur, '+77015550001')
@@ -1696,57 +1698,84 @@ def test_hh_bridge_intake(world):
 def test_hh_auto_response_flag_and_vacancy_switch(world):
     """Владелец 07.12.2026: «интеграция передавала признак Автоотклик» — тег hh у отклика доходит до карточки (доска и
     карточка отдают его полем hh_auto_response); повторный автоотклик открытую карточку не помечает; мусор в теге — не
-    автоотклик. «Выключить получение авто откликов в настройках вакансии»: автоотклик такой вакансии — исход auto_off,
-    карточки и повторного отклика нет, тег у темы остаётся; обычные отклики той же вакансии идут, как прежде; мост узнаёт
-    вакансию из ответа (settings.auto_off). Включили снова — автоотклики снова в воронке."""
+    автоотклик. «Выключить получение авто откликов в настройках вакансии» — выбор у вакансии, а владелец 11.12.2026: «Надо
+    сделать так что бы у новых вакансий были отключены автоотклики дефолтно» — пока «Переносить» не выбрано, автоотклик —
+    исход auto_off: карточки и повторного отклика нет, тег у темы остаётся, резюме и письмо не хранятся; обычные отклики
+    той же вакансии идут, как прежде. Мост узнаёт из ответа, где автоотклики не переносятся (auto_off — и вакансии
+    кабинета без выбора) и где переносятся (auto_on)."""
     world['clock'].now = HH_NOW
     service = world['service']
-    reply = hh_push(world, [hh_item(31, '+7 701 555 03 31', auto_response='AUTO_RESPONSE'),
+    # Оператор и супервайзер — новые вакансии (в настройках их нет): автоотклики не переносятся.
+    reply = hh_push(world, [hh_item(31, '+7 701 555 03 31', auto_response='AUTO_RESPONSE', letter='Хочу к вам',
+                                    resume={'title': 'Оператор'}),
                             hh_item(32, '+7 701 555 03 32', auto_response='AUTO_RESPONSE_HH_PRO'),
                             hh_item(33, '+7 701 555 03 33'),
                             hh_item(34, '+7 701 555 03 34', auto_response='AWAITING_REPLY'),
                             hh_item(35, '+7 701 555 03 33', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
-    assert [r['outcome'] for r in reply['results']] == ['created', 'created', 'created', 'created', 'repeat']
-    assert reply['settings']['auto_off'] == []
-    phones = ('+77015550331', '+77015550332', '+77015550333', '+77015550334')
+    assert [r['outcome'] for r in reply['results']] == ['auto_off', 'auto_off', 'created', 'created', 'auto_off']
+    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == (sorted([HH_OPERATOR, HH_MARKETER]), [])
     with world['db']._get_cursor() as cur:
-        cards = {phone: queries.open_card_by_phone(cur, phone) for phone in phones}
-        assert [cards[phone]['hh_auto_response'] for phone in phones] == ['AUTO_RESPONSE', 'AUTO_RESPONSE_HH_PRO', None, None]
-        cur.execute("SELECT topic_id, outcome, auto_response FROM hiring_hh_topics WHERE topic_id BETWEEN 31 AND 35 ORDER BY topic_id")
-        assert cur.fetchall() == [(31, 'created', 'AUTO_RESPONSE'), (32, 'created', 'AUTO_RESPONSE_HH_PRO'), (33, 'created', None),
-                                  (34, 'created', None), (35, 'repeat', 'AUTO_RESPONSE')]
+        assert [queries.open_card_by_phone(cur, phone) for phone in ('+77015550331', '+77015550332')] == [None, None]
+        plain, other = (queries.open_card_by_phone(cur, phone) for phone in ('+77015550333', '+77015550334'))
+        assert (plain['hh_auto_response'], other['hh_auto_response']) == (None, None)    # «AWAITING_REPLY» — не автоотклик
+        assert queries.card_touches(cur, plain['id']) == []                            # автоотклик 35 — не повторный отклик
+        cur.execute("SELECT topic_id, outcome, card_id, auto_response, letter IS NULL AND resume IS NULL FROM hiring_hh_topics "
+                    "WHERE topic_id BETWEEN 31 AND 35 ORDER BY topic_id")
+        assert cur.fetchall() == [
+            (31, 'auto_off', None, 'AUTO_RESPONSE', True), (32, 'auto_off', None, 'AUTO_RESPONSE_HH_PRO', True),
+            (33, 'created', plain['id'], None, True), (34, 'created', other['id'], None, True),
+            (35, 'auto_off', None, 'AUTO_RESPONSE', True)]
+        view = hh.view(queries.get_integration(cur, 'hh'), world['clock'].now)
+    assert [(v['id'], v['auto_responses']) for v in view['vacancies']] == [(HH_OPERATOR, False), (HH_MARKETER, False)]
+    # Руководитель выбрал у оператора «Переносить»: автоотклики оператора — в воронку с плашкой, супервайзера — нет.
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': True}})
+    reply = hh_push(world, [hh_item(36, '+7 701 555 03 36', auto_response='AUTO_RESPONSE'),
+                            hh_item(37, '+7 701 555 03 33', auto_response='AUTO_RESPONSE_HH_PRO'),
+                            hh_item(38, '+7 701 555 03 38', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['created', 'repeat', 'auto_off']
+    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == ([HH_MARKETER], [HH_OPERATOR])
+    with world['db']._get_cursor() as cur:
+        auto = queries.open_card_by_phone(cur, '+77015550336')
+        assert (auto['hh_auto_response'], auto['vacancy_id']) == ('AUTO_RESPONSE', world['vacancy_id'])
+        assert queries.open_card_by_phone(cur, '+77015550333')['hh_auto_response'] is None    # повтором не помечается
+        assert [t['kind'] for t in queries.card_touches(cur, plain['id'])] == ['repeat_response']
+        assert queries.open_card_by_phone(cur, '+77015550338') is None
+        assert queries.get_integration(cur, 'hh')['settings']['vacancies'][HH_OPERATOR] == {
+            'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': True}
         # Доска и список отдают признак той же карточке; взятая в работу его не теряет.
         columns, _counts, _by_source = queries.board(cur, {'lead': True}, LEAD_GRANT, {})
         flags = {card['id']: card['hh_auto_response'] for card in columns['responses']}
-        assert {phone: flags[cards[phone]['id']] for phone in phones} == dict(zip(phones, ['AUTO_RESPONSE', 'AUTO_RESPONSE_HH_PRO',
-                                                                                          None, None]))
-    service.take(ctx_of(world, REC1), cards['+77015550331']['id'])
+        assert (flags[auto['id']], flags[plain['id']]) == ('AUTO_RESPONSE', None)
+    service.take(ctx_of(world, REC1), auto['id'])
     with world['db']._get_cursor() as cur:
-        assert queries.get_card(cur, cards['+77015550331']['id'])['hh_auto_response'] == 'AUTO_RESPONSE'
-        touches_before = len(queries.card_touches(cur, cards['+77015550331']['id']))
-    # Руководитель выключил автоотклики оператора: тумблер отслеживания и связь с вакансией iCORE на месте.
+        assert queries.get_card(cur, auto['id'])['hh_auto_response'] == 'AUTO_RESPONSE'
+        touches_before = len(queries.card_touches(cur, auto['id']))
+    # Правка, которая об автооткликах молчит (страница, открытая до выкладки 11.12.2026), выбор «Переносить» не стирает.
+    service.hh_settings({HH_OPERATOR: {'on': True}})
+    reply = hh_push(world, [hh_item(39, '+7 701 555 03 39', auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['created'] and reply['settings']['auto_on'] == [HH_OPERATOR]
+    # «Не переносить»: тумблер отслеживания и связь с вакансией iCORE на месте; повторный автоотклик открытую карточку
+    # не трогает; обычный отклик — как прежде.
     service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': False}})
-    reply = hh_push(world, [hh_item(36, '+7 701 555 03 36', auto_response='AUTO_RESPONSE'),
-                            hh_item(37, '+7 701 555 03 37'),
-                            hh_item(38, '+7 701 555 03 31', auto_response='AUTO_RESPONSE_HH_PRO'),
-                            hh_item(39, '+7 701 555 03 39', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
-    assert [r['outcome'] for r in reply['results']] == ['auto_off', 'created', 'auto_off', 'created']
-    assert reply['settings']['auto_off'] == [HH_OPERATOR]
+    reply = hh_push(world, [hh_item(40, '+7 701 555 03 40', auto_response='AUTO_RESPONSE'),
+                            hh_item(41, '+7 701 555 03 36', auto_response='AUTO_RESPONSE_HH_PRO'),
+                            hh_item(42, '+7 701 555 03 42')])
+    assert [r['outcome'] for r in reply['results']] == ['auto_off', 'auto_off', 'created']
+    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == (sorted([HH_OPERATOR, HH_MARKETER]), [])
     with world['db']._get_cursor() as cur:
-        assert queries.open_card_by_phone(cur, '+77015550336') is None
-        assert queries.open_card_by_phone(cur, '+77015550337')['vacancy_id'] == world['vacancy_id']
-        assert queries.open_card_by_phone(cur, '+77015550339')['hh_auto_response'] == 'AUTO_RESPONSE'   # у другой вакансии — как было
-        assert len(queries.card_touches(cur, cards['+77015550331']['id'])) == touches_before             # без «повторного отклика»
-        cur.execute("SELECT topic_id, card_id, auto_response, letter, resume FROM hiring_hh_topics WHERE topic_id IN (36, 38) ORDER BY 1")
-        assert cur.fetchall() == [(36, None, 'AUTO_RESPONSE', None, None), (38, None, 'AUTO_RESPONSE_HH_PRO', None, None)]
+        assert queries.open_card_by_phone(cur, '+77015550340') is None
+        assert queries.open_card_by_phone(cur, '+77015550342')['vacancy_id'] == world['vacancy_id']
+        assert len(queries.card_touches(cur, auto['id'])) == touches_before                     # без «повторного отклика»
+        cur.execute("SELECT topic_id, card_id, auto_response, letter, resume FROM hiring_hh_topics WHERE topic_id IN (40, 41) ORDER BY 1")
+        assert cur.fetchall() == [(40, None, 'AUTO_RESPONSE', None, None), (41, None, 'AUTO_RESPONSE_HH_PRO', None, None)]
         row = queries.get_integration(cur, 'hh')
         assert row['settings']['vacancies'][HH_OPERATOR] == {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': False}
         view = hh.view(row, world['clock'].now)
-    assert [(v['id'], v['auto_responses']) for v in view['vacancies']] == [(HH_OPERATOR, False), (HH_MARKETER, True)]
-    # Включили снова — автоотклики оператора опять заводят карточки.
-    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']}})
-    reply = hh_push(world, [hh_item(40, '+7 701 555 03 40', auto_response='AUTO_RESPONSE')])
-    assert [r['outcome'] for r in reply['results']] == ['created'] and reply['settings']['auto_off'] == []
+    assert [(v['id'], v['auto_responses']) for v in view['vacancies']] == [(HH_OPERATOR, False), (HH_MARKETER, False)]
+    # «Переносить» снова — автоотклики оператора опять заводят карточки.
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': True}})
+    reply = hh_push(world, [hh_item(43, '+7 701 555 03 43', auto_response='AUTO_RESPONSE')])
+    assert [r['outcome'] for r in reply['results']] == ['created'] and reply['settings']['auto_on'] == [HH_OPERATOR]
 
 
 def test_hh_resume_and_letter_reach_the_card(world):

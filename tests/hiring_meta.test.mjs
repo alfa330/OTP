@@ -638,19 +638,27 @@ test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked o
         vacancies: { 7: { on: false, vacancy_id: null }, 9: { on: true, vacancy_id: null } },
     });
     assert.deepEqual(hhSettingsBody(null, null, null), { vacancies: {} });
-    // Автоотклики (владелец 07.12.2026): «не переносить» уходит полем auto_responses: false и сохраняется у вакансии, пока
-    // его не сменили; тумблер «отслеживать» и связь с вакансией iCORE выбор не сбрасывают; «переносить» — без поля.
-    const saved = { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true } };
+    // Автоотклики (владелец 07.12.2026): выбор уходит полем auto_responses — false «не переносить», true «переносить» — и
+    // сохраняется у вакансии, пока его не сменили; тумблер «отслеживать» и связь с вакансией iCORE выбор не сбрасывают.
+    // Выбора не было — поля нет: сервер такие автоотклики не переносит (владелец 11.12.2026: «у новых вакансий были
+    // отключены автоотклики дефолтно»).
+    const saved = { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true }, 9: { on: true, auto_responses: true },
+        10: { on: true, auto_responses: 'true' } };
     assert.deepEqual(hhSettingsBody(saved, '7', { on: false, vacancy_id: 1 }), {
-        vacancies: { 7: { on: false, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null } },
+        vacancies: { 7: { on: false, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null },
+            9: { on: true, vacancy_id: null, auto_responses: true }, 10: { on: true, vacancy_id: null } },
     });
-    assert.deepEqual(hhSettingsBody(saved, '7', { on: true, vacancy_id: 1, auto_responses: true }), {
-        vacancies: { 7: { on: true, vacancy_id: 1 }, 8: { on: true, vacancy_id: null } },
-    });
+    assert.deepEqual(hhSettingsBody(saved, '7', { on: true, vacancy_id: 1, auto_responses: true }).vacancies[7],
+        { on: true, vacancy_id: 1, auto_responses: true });
     assert.deepEqual(hhSettingsBody(saved, '8', { on: true, vacancy_id: null, auto_responses: false }).vacancies,
-        { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null, auto_responses: false } });
+        { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true, vacancy_id: null, auto_responses: false },
+            9: { on: true, vacancy_id: null, auto_responses: true }, 10: { on: true, vacancy_id: null } });
+    assert.deepEqual(hhSettingsBody(saved, '9', { on: true, vacancy_id: 1 }).vacancies[9], { on: true, vacancy_id: 1, auto_responses: true });
+    // Новая вакансия: связали с вакансией iCORE — выбора по автооткликам не было, поля нет.
+    assert.deepEqual(hhSettingsBody(saved, '11', { on: true, vacancy_id: 1 }).vacancies[11], { on: true, vacancy_id: 1 });
     assert.deepEqual(HH_AUTO_RESPONSE_OPTIONS.map((option) => option.value), ['on', 'off']);
     for (const option of HH_AUTO_RESPONSE_OPTIONS) assert.ok(HH_AUTO_RESPONSES_HINT.includes(`«${option.label}»`), option.label);
+    assert.ok(HH_AUTO_RESPONSES_HINT.includes('У новых вакансий по умолчанию — «Не переносить»'));
     // Подпись: город и отклики; у включённой позже — с какого момента.
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 153, on: true }), 'Алматы · откликов 153');
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 251, on: true, tracked_since: '2026-11-24T10:15' }),

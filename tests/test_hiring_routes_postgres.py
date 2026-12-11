@@ -1246,8 +1246,9 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
                   if row['code'] == 'hh')
     assert hh_row['state'] == 'ok' and hh_row['received_total'] == 1
     assert hh_row['hh']['account']['employer'] == 'Ресурс Плюс KZ' and hh_row['hh']['since'] == '2026-11-23T12:08'
-    assert [(v['id'], v['on'], v['vacancy_id']) for v in hh_row['hh']['vacancies']] == [
-        ('139079696', True, None), ('139508734', False, None)]
+    # Автоотклики у новых вакансий по умолчанию не переносятся (владелец 11.12.2026).
+    assert [(v['id'], v['on'], v['vacancy_id'], v['auto_responses']) for v in hh_row['hh']['vacancies']] == [
+        ('139079696', True, None, False), ('139508734', False, None, False)]
     assert client.post('/api/hiring/integrations/hh/run', headers=lead).status_code == 404
     # Карточка отклика несёт резюме и письмо (вкладка «Резюме»; владелец 23.11.2026) — тому, кому карточка видна.
     with client.world['db']._get_cursor() as cur:
@@ -1257,7 +1258,9 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
         ('9001', 'Хочу у вас работать', 'Оператор', ['полная занятость'])]
 
     vacancy_id = client.world['vacancy_id']
-    change = {'vacancies': {'139079696': {'on': True, 'vacancy_id': vacancy_id}, '139508734': {'on': False}}}
+    # «Переносить» автоотклики — явным выбором (true), его страница присылает полем.
+    change = {'vacancies': {'139079696': {'on': True, 'vacancy_id': vacancy_id, 'auto_responses': True},
+                            '139508734': {'on': False}}}
     assert client.put('/api/hiring/integrations/hh/settings', json=change, headers=recruiter).status_code == 403
     bad = client.put('/api/hiring/integrations/hh/settings', json={'vacancies': {'139079696': {'vacancy_id': 999999}}},
                      headers=lead)
@@ -1265,8 +1268,9 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
     saved = client.put('/api/hiring/integrations/hh/settings', json=change, headers=lead)
     assert saved.status_code == 200
     hh_row = next(row for row in saved.get_json()['items'] if row['code'] == 'hh')
-    assert [(v['id'], v['on'], v['vacancy_id']) for v in hh_row['hh']['vacancies']] == [
-        ('139079696', True, vacancy_id), ('139508734', False, None)]
+    assert [(v['id'], v['on'], v['vacancy_id'], v['auto_responses']) for v in hh_row['hh']['vacancies']] == [
+        ('139079696', True, vacancy_id, True), ('139508734', False, None, False)]
+    assert hh_row['settings']['vacancies']['139079696'] == {'on': True, 'vacancy_id': vacancy_id, 'auto_responses': True}
 
 
 def test_chats_live_stream(client, monkeypatch):

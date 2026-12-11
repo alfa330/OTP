@@ -604,8 +604,14 @@ class HiringService:
         return {'results': results,
                 'settings': {'since': since.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds'),
                              'off': hh.off_ids(settings),
-                             # Вакансии, чьи автоотклики не переносятся: мост hh/1.9.0 не открывает их резюме.
-                             'auto_off': hh.auto_off_ids(settings),
+                             # Вакансии, чьи автоотклики не переносятся: мост hh/1.9.0 не открывает их резюме. С
+                             # 11.12.2026 не переносятся по умолчанию — в списке и вакансии кабинета, которых руководитель
+                             # ещё не трогал (владелец: «у новых вакансий были отключены автоотклики дефолтно»).
+                             'auto_off': hh.auto_off_ids(settings, [item.get('id') for item in report['vacancies']
+                                                                    if isinstance(item, dict)]),
+                             # Где автоотклики переносятся — только здесь: мост hh/1.11.0 у остальных, и у новой вакансии
+                             # с первого же взгляда, резюме автоотклика не открывает. Прежний мост ключ не читает.
+                             'auto_on': hh.auto_on_ids(settings),
                              'since_by_vacancy': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
                                                   for key, moment in hh.since_by_vacancy(settings).items()},
                              'carried': carried,
@@ -633,7 +639,8 @@ class HiringService:
             outcome = 'before_since'
         elif item.get('auto_response') and not rule['auto_responses']:
             # Автоотклик вакансии, где руководитель их не переносит (владелец 07.12.2026: «добавить возможность выключить
-            # получение авто откликов в настройках вакансии»): карточки нет, ни новой, ни повторного отклика.
+            # получение авто откликов в настройках вакансии»), — и по умолчанию, пока не выбрано «Переносить» (владелец
+            # 11.12.2026: «у новых вакансий были отключены автоотклики дефолтно»): карточки нет, ни новой, ни повторного.
             outcome = 'auto_off'
         elif not phone:
             outcome = 'no_phone'

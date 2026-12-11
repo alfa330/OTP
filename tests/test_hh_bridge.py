@@ -270,6 +270,8 @@ class FakePortal:
         self.carried = None
         # Вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0); None — прежний портал, поля нет.
         self.auto_off = None
+        # Вакансии, чьи автоотклики портал переносит (портал с hh/1.11.0); None — прежний портал, поля нет.
+        self.auto_on = None
         # Закреплённые за «Нелинейными вакансиями»: с какого момента дочитать (портал с hh/1.10.0); None — поля нет.
         self.backfill = None
         self.next_poll = 180
@@ -289,6 +291,8 @@ class FakePortal:
             settings['carried'] = list(self.carried)
         if self.auto_off is not None:
             settings['auto_off'] = list(self.auto_off)
+        if self.auto_on is not None:
+            settings['auto_on'] = list(self.auto_on)
         if self.backfill is not None:
             settings['backfill'] = dict(self.backfill)
         return {'results': [{'topic_id': item['topic_id'], 'outcome': 'created'} for item in payload['items']],
@@ -708,6 +712,51 @@ class HhBridgeTests(unittest.TestCase):
         last = self.portal.payloads[-1]['items']
         self.assertEqual([(i['topic_id'], i['auto_response'], bool(i.get('resume'))) for i in last],
                          [('5000000006', 'AUTO_RESPONSE_HH_PRO', True)])
+
+    def test_auto_responses_default_off_from_first_sight(self):
+        """Владелец 11.12.2026: «Надо сделать так что бы у новых вакансий были отключены автоотклики дефолтно». Портал
+        с hh/1.11.0 называет, где автоотклики переносятся (settings.auto_on): у остальных вакансий — и у новой, которой
+        портал ещё не знает и потому не назвал в auto_off, — мост резюме автоотклика не открывает с первого же такта.
+        Обычный отклик — с резюме. Вакансия в auto_on — автоотклик с резюме. Прежний портал (auto_on нет) — как раньше:
+        не открывается только у вакансий из auto_off."""
+        self.listing = page_entities
+        self.rows[0][0]['tags'] = [{'type': 'AUTO_RESPONSE'}]                 # 5000000003 — автоотклик
+        self.portal.auto_off = []                                            # о новой вакансии портал ещё не знает
+        self.portal.auto_on = []
+        bridge = self.bridge()
+        bridge.cycle()
+        self.assertEqual((bridge.auto_on, bridge.auto_off), (set(), set()))
+        items = {i['topic_id']: i for i in self.portal.payloads[1]['items']}
+        self.assertEqual(sorted(items), ['5000000002', '5000000003'])
+        self.assertEqual((items['5000000003']['auto_response'], 'resume' in items['5000000003']), ('AUTO_RESPONSE', False))
+        self.assertEqual(items['5000000002']['resume']['title'], 'Оператор call-центра')
+        self.assertEqual([path for path, _params in self.http.calls if path.startswith('/resume/')], ['/resume/%038x' % 5000000002])
+        # Руководитель выбрал у оператора «Переносить» — новый автоотклик с резюме.
+        self.portal.auto_on = [OPERATOR]
+        bridge.cycle()                                                      # портал называет оператора
+        self.assertEqual(bridge.auto_on, {OPERATOR})
+        candidate, resume = response(5000000006, '2026-11-23T11:30:00+03:00')
+        candidate['tags'] = [{'type': 'AUTO_RESPONSE_HH_PRO'}]
+        self.rows.insert(0, (candidate, resume))
+        self.fingerprint = counts(33, 26)
+        bridge.cycle()
+        self.assertEqual([(i['topic_id'], i['auto_response'], bool(i.get('resume'))) for i in self.portal.payloads[-1]['items']],
+                         [('5000000006', 'AUTO_RESPONSE_HH_PRO', True)])
+        # Портал откатили на прежний — он списка не шлёт: действует только auto_off, как раньше.
+        self.portal.auto_on = None
+        bridge.cycle()
+        self.assertIsNone(bridge.auto_on)
+        self.assertEqual([bridge._auto_off(v) for v in (OPERATOR, MARKETER)], [False, False])
+
+    def test_auto_off_rule(self):
+        """Чьи автоотклики мост отдаёт без резюме: из auto_off — всегда; если портал назвал auto_on — всех, кого там нет."""
+        bridge = self.bridge()
+        bridge.auto_off, bridge.auto_on = {MARKETER}, None
+        self.assertEqual([bridge._auto_off(v) for v in (OPERATOR, MARKETER)], [False, True])
+        bridge.auto_on = {OPERATOR, MARKETER}
+        self.assertEqual([bridge._auto_off(v) for v in (OPERATOR, MARKETER, '1')], [False, True, True])
+        bridge.auto_off, bridge.auto_on = set(), set()
+        self.assertEqual([bridge._auto_off(v) for v in (OPERATOR, MARKETER)], [True, True])
 
     def test_resume_page_failure_still_sends_the_response(self):
         """Страница резюме не открылась (hh ответил 500) — отклик всё равно уходит: карточка важнее. Вход слетел на
