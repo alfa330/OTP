@@ -117,10 +117,9 @@ def world(monkeypatch):
     clock = Clock()
     service = HiringService(cursor_factory=db._get_cursor, now=clock.almaty)
     address = {'ip': '10.42.0.7'}   # как на проде: внутренний адрес шлюза
-    app = Flask('hiring-apply-test')
-    app.register_blueprint(routes.build_hiring_apply_blueprint(
-        service=service, secret=SECRET, is_allowed_origin=lambda origin: origin == ORIGIN,
-        build_cors_preflight_response=lambda: ('', 204), clock=clock.unix, remote_addr=lambda: address['ip']))
+    # Потолки потока процесса здесь не мешают: тесты шлют сотни задач подряд; их проверяет test_flood_*.
+    roomy = apply.FloodGuard(get=(10 ** 6, 10 ** 6), post=(10 ** 6, 10 ** 6), db_slots=64)
+    app = _apply_app(service, clock, address, roomy)
     try:
         yield {'db': db, 'service': service, 'client': app.test_client(), 'clock': clock, 'address': address}
     finally:
@@ -130,6 +129,20 @@ def world(monkeypatch):
             cur.execute('DROP SCHEMA %s CASCADE' % name)
         cleanup.commit()
         cleanup.close()
+
+
+def _apply_app(service, clock, address, guard):
+    app = Flask('hiring-apply-test')
+    app.register_blueprint(routes.build_hiring_apply_blueprint(
+        service=service, secret=SECRET, is_allowed_origin=lambda origin: origin == ORIGIN,
+        build_cors_preflight_response=lambda: ('', 204), clock=clock.unix, remote_addr=lambda: address['ip'],
+        guard=guard))
+    return app
+
+
+def strict_client(world, guard):
+    """Та же база и сервис, но со своими потолками потока."""
+    return _apply_app(world['service'], world['clock'], world['address'], guard).test_client()
 
 
 def challenge(world):
@@ -361,6 +374,67 @@ def test_difficulty_follows_the_flow(world):
     _fill_journal(world, 200)
     settle_cache(world)
     assert challenge(world)['maxnumber'] == apply.BASE_MAXNUMBER * 32
+
+
+class Ticks:
+    """Монотонные секунды для потолков потока."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_flood_of_challenge_requests_is_turned_away_before_anything_else(world):
+    ticks = Ticks()
+    client = strict_client(world, apply.FloodGuard(get=(1, 2), clock=ticks))
+    assert [client.get('/api/hiring/apply').status_code for _ in range(3)] == [200, 200, 429]
+    busy = client.get('/api/hiring/apply')
+    assert busy.get_json()['code'] == 'APPLY_BUSY' and busy.headers['Retry-After'] == str(apply.FLOOD_RETRY_AFTER)
+    ticks.now += 1                         # ведро наполняется — задачи снова выдаются
+    assert client.get('/api/hiring/apply').status_code == 200
+
+
+def test_flood_of_solved_forms_is_turned_away_without_touching_the_database(world):
+    ticks = Ticks()
+    guard = apply.FloodGuard(post=(1, 1), clock=ticks)
+    client = strict_client(world, guard)
+    assert post(world, client=client).status_code == 200
+    nonces = rows(world, 'SELECT count(*) FROM hiring_apply_nonces')[0][0]
+    proof = solved(world)
+    busy = post(world, dict(FORM, phone='+7 701 000 00 05'), proof=proof, client=client)
+    assert busy.status_code == 429 and busy.get_json()['code'] == 'APPLY_BUSY'
+    # Ни карточки, ни журнала, ни отметки задачи: поток не дошёл до базы.
+    assert len(cards(world)) == 1 and len(journal(world)) == 1
+    assert rows(world, 'SELECT count(*) FROM hiring_apply_nonces')[0][0] == nonces
+    ticks.now += 1                         # поток спал — то же решение принимается
+    assert post(world, dict(FORM, phone='+7 701 000 00 05'), proof=proof, client=client).status_code == 200
+    assert len(cards(world)) == 2
+
+
+def test_busy_database_places_turn_forms_away_and_free_up_after(world):
+    guard = apply.FloodGuard(db_slots=1)
+    client = strict_client(world, guard)
+    with guard.db_slot() as got:           # место занято другой анкетой
+        assert got
+        busy = post(world, client=client)
+        assert busy.status_code == 429 and busy.get_json()['code'] == 'APPLY_BUSY'
+        assert cards(world) == [] and journal(world) == []
+    assert post(world, client=client).status_code == 200 and len(cards(world)) == 1
+
+
+def test_flood_of_challenges_makes_each_next_challenge_harder(world):
+    ticks = Ticks()
+    guard = apply.FloodGuard(clock=ticks)
+    client = strict_client(world, guard)
+    maxnumber = lambda: client.get('/api/hiring/apply').get_json()['challenge']['maxnumber']  # noqa: E731
+    assert maxnumber() == apply.BASE_MAXNUMBER
+    for _ in range(598):                   # 600 задач за минуту на процесс — это уже поток
+        guard.issued()
+    assert maxnumber() == apply.BASE_MAXNUMBER * 32
+    ticks.now += 61                        # поток схлынул
+    assert maxnumber() == apply.BASE_MAXNUMBER
 
 
 def test_switched_off_source_closes_the_page(world):

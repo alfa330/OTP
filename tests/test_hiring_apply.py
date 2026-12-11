@@ -148,6 +148,68 @@ def test_difficulty_grows_with_the_flow():
     assert re.match(r'^[0-9a-f]{24}\.\d{10}\.\d{1,9}\.$', challenge['salt'])
 
 
+def test_difficulty_takes_the_stricter_of_the_flow_and_the_pressure():
+    base = apply.BASE_MAXNUMBER
+    assert [apply.maxnumber_for(0, n) for n in (0, 59, 60, 179, 180, 599, 600)] == [
+        base, base, base * 2, base * 2, base * 8, base * 8, base * 32]
+    assert apply.maxnumber_for(60, 60) == base * 8 and apply.maxnumber_for(20, 600) == base * 32
+
+
+# ─── Поток запросов ───────────────────────────────────────────────────────────
+
+class _Ticks:
+    def __init__(self):
+        self.now = 50.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_flood_guard_bucket_spends_burst_then_refills_at_its_rate():
+    ticks = _Ticks()
+    guard = apply.FloodGuard(get=(2, 3), post=(1, 1), clock=ticks)
+    assert [guard.allow('get') for _ in range(4)] == [True, True, True, False]
+    ticks.now += 0.5                       # 2 в секунду — за полсекунды один токен
+    assert [guard.allow('get') for _ in range(2)] == [True, False]
+    ticks.now += 100                       # долгая тишина копит не больше ёмкости
+    assert [guard.allow('get') for _ in range(4)] == [True, True, True, False]
+    # Вёдра раздельные: поток задач не съедает места анкетам.
+    assert guard.allow('post') is True and guard.allow('post') is False
+
+
+def test_flood_guard_counts_issued_challenges_for_the_last_minute():
+    ticks = _Ticks()
+    guard = apply.FloodGuard(clock=ticks)
+    assert [guard.issued() for _ in range(3)] == [1, 2, 3]
+    ticks.now += 59
+    assert guard.issued() == 4
+    ticks.now += 2                         # первые три старше минуты
+    assert guard.issued() == 2
+
+
+def test_flood_guard_database_places_are_limited_and_freed():
+    guard = apply.FloodGuard(db_slots=2)
+    with guard.db_slot() as first, guard.db_slot() as second:
+        with guard.db_slot() as third:
+            assert (first, second, third) == (True, True, False)
+    with guard.db_slot() as again:
+        assert again is True
+    with pytest.raises(RuntimeError):      # ошибка внутри — место всё равно освобождается
+        with guard.db_slot():
+            raise RuntimeError('сбой базы')
+    with guard.db_slot() as a, guard.db_slot() as b:
+        assert (a, b) == (True, True)
+
+
+def test_flood_guard_reports_rejections_once_a_minute():
+    ticks = _Ticks()
+    guard = apply.FloodGuard(clock=ticks)
+    assert [guard.rejected('get') for _ in range(3)] == [1, 0, 0]
+    assert guard.rejected('post') == 1     # у каждого вида — своя строка
+    ticks.now += 60
+    assert guard.rejected('get') == 3      # две отбитых без строки + эта
+
+
 # ─── Отпечатки ────────────────────────────────────────────────────────────────
 
 def test_fingerprints_hide_the_number_and_the_address():

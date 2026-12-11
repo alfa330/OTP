@@ -1866,14 +1866,28 @@ def build_hiring_external_blueprint(*, db, service, partner_auth, partner_scopes
 # ─── Анкета по QR (задача IC-373) ────────────────────────────────────────────
 
 def build_hiring_apply_blueprint(*, service, secret, is_allowed_origin, build_cors_preflight_response, clock=time.time,
-                                 remote_addr=None):
+                                 remote_addr=None, guard=None):
     """GET/POST /api/hiring/apply — анкета кандидата со страницы icorehub.kz/job, без входа в портал. Защита — слоями,
     см. hiring/apply.py. secret — секрет сервера, общий у всех копий API (задачу, выданную одной копией, принимает
     другая). remote_addr — () -> адрес соединения (по умолчанию request.remote_addr: его же переписывает waitress, если
-    когда-нибудь доверит прокси; левый край X-Forwarded-For пишет сам клиент — ему не верим)."""
+    когда-нибудь доверит прокси; левый край X-Forwarded-For пишет сам клиент — ему не верим). guard — потолки потока
+    процесса (apply.FloodGuard): поток на анкету не занимает потоки сервера и соединения с базой, нужные порталу."""
     bp = Blueprint('hiring_apply', __name__, url_prefix='/api/hiring/apply')
     keys = apply.Keys(secret)
     address = remote_addr or (lambda: request.remote_addr)
+    guard = guard or apply.FloodGuard()
+
+    def _flooded(kind, what):
+        count = guard.rejected(kind)
+        if count:
+            log.warning('Анкета по QR: %s — отбито без базы: %d за минуту', what, count)
+        return _busy(apply.FLOOD_RETRY_AFTER)
+
+    def _busy(retry_after):
+        # Тот же ответ, что на общем потолке анкет: страница покажет «очень много анкет — попробуй позже».
+        response = _bad('Сейчас очень много анкет — попробуй через 10 минут', 'APPLY_BUSY', 429)
+        response[0].headers['Retry-After'] = str(retry_after)
+        return response
 
     def _accepted():
         # Один ответ на всё принятое: новая карточка, повтор, сотрудник, ловушка, повтор задачи, телефон за сутки.
@@ -1887,6 +1901,8 @@ def build_hiring_apply_blueprint(*, service, secret, is_allowed_origin, build_co
         if request.method == 'OPTIONS':
             return build_cors_preflight_response()
         if request.method == 'GET':
+            if not guard.allow('get'):
+                return _flooded('get', 'поток запросов задач выше потолка процесса')
             try:
                 state = service.apply_state()
             except Exception:  # noqa: BLE001
@@ -1894,7 +1910,8 @@ def build_hiring_apply_blueprint(*, service, secret, is_allowed_origin, build_co
                 return _bad('Анкета временно недоступна — попробуй через минуту', 'APPLY_UNAVAILABLE', 503)
             if not state['open']:
                 return jsonify({'open': False})
-            challenge = apply.issue_challenge(keys, now=clock(), maxnumber=apply.maxnumber_for(state['recent']))
+            maxnumber = apply.maxnumber_for(state['recent'], guard.issued())
+            challenge = apply.issue_challenge(keys, now=clock(), maxnumber=maxnumber)
             return jsonify({'open': True, 'challenge': challenge, 'min_fill': apply.MIN_FILL_SECONDS})
         # Браузер со страницы шлёт Origin всегда; без него или с чужим — не наша страница.
         if not is_allowed_origin(request.headers.get('Origin')):
@@ -1922,20 +1939,25 @@ def build_hiring_apply_blueprint(*, service, secret, is_allowed_origin, build_co
         form, errors = apply.clean_form(form)
         if errors:
             return jsonify({'error': 'Проверь анкету', 'code': 'APPLY_INVALID', 'fields': errors}), 400
-        try:
-            outcome, _card_id = service.apply_form(
-                form, phone_key=apply.phone_key(keys, form['phone']), client_key=apply.client_key(keys, address()),
-                nonce=nonce, expires=expires)
-        except Exception:  # noqa: BLE001
-            log.exception('Анкета по QR: не принята')
-            return _bad('Не получилось отправить — попробуй ещё раз через минуту', 'APPLY_UNAVAILABLE', 503)
+        # До базы доходят только анкеты с решённой задачей и чистыми полями — и те по ведру и по местам: поток таких
+        # анкет не займёт соединения пула, нужные порталу. Решение задачи при отказе не тратится (её отметка — в базе).
+        if not guard.allow('post'):
+            return _flooded('post', 'поток анкет выше потолка процесса')
+        with guard.db_slot() as got:
+            if not got:
+                return _flooded('slots', 'все места приёма в базу заняты')
+            try:
+                outcome, _card_id = service.apply_form(
+                    form, phone_key=apply.phone_key(keys, form['phone']), client_key=apply.client_key(keys, address()),
+                    nonce=nonce, expires=expires)
+            except Exception:  # noqa: BLE001
+                log.exception('Анкета по QR: не принята')
+                return _bad('Не получилось отправить — попробуй ещё раз через минуту', 'APPLY_UNAVAILABLE', 503)
         if outcome == 'closed':
             return _closed()
         if outcome == 'limited':
             log.warning('Анкета по QR: потолок — анкета не принята')
-            response = _bad('Сейчас очень много анкет — попробуй через 10 минут', 'APPLY_BUSY', 429)
-            response[0].headers['Retry-After'] = '600'
-            return response
+            return _busy(600)
         log.info('Анкета по QR: %s', outcome)
         return _accepted()
 

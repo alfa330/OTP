@@ -32,11 +32,15 @@
 Выключить приём — выключить источник «QR-анкета» в «Настройки → Источники»: страница скажет, что приём закрыт.
 """
 
+import collections
+import contextlib
 import hashlib
 import hmac
 import ipaddress
 import re
 import secrets
+import threading
+import time
 import unicodedata
 
 # ─── Поля анкеты ──────────────────────────────────────────────────────────────
@@ -193,11 +197,16 @@ class Keys:
         self.ids = hmac.new(raw, b'hiring-apply/ids/v1', hashlib.sha256).digest()
 
 
-def maxnumber_for(recent):
-    for threshold, factor in DIFFICULTY:
-        if recent >= threshold:
-            return BASE_MAXNUMBER * factor
-    return BASE_MAXNUMBER
+def maxnumber_for(recent, per_minute=0):
+    """Сложность задачи — что строже: по анкетам за 10 минут (DIFFICULTY, из базы) или по задачам, выданным процессом за
+    минуту (PRESSURE): поток запросов сам делает каждую следующую задачу дороже."""
+    factor = 1
+    for table, value in ((DIFFICULTY, recent), (PRESSURE, per_minute)):
+        for threshold, multiplier in table:
+            if value >= threshold:
+                factor = max(factor, multiplier)
+                break
+    return BASE_MAXNUMBER * factor
 
 
 def _sign(keys, challenge):
@@ -263,6 +272,83 @@ def client_key(keys, address):
         return None
     scope = str(ipaddress.ip_network('%s/64' % ip, strict=False)) if ip.version == 6 else str(ip)
     return hmac.new(keys.ids, ('ip:' + scope).encode('ascii'), hashlib.sha256).hexdigest()[:32]
+
+
+# ─── Поток запросов: защита от DDoS на уровне приложения ──────────────────────
+# Ручка открыта всем, а живёт в том же процессе, что весь портал. Адреса посетителя приложение не видит (waitress
+# вырезает X-Forwarded-For, см. client_key), поэтому потолки здесь — на процесс, не на адрес. Их дело — чтобы поток на
+# анкету, даже с честно решёнными задачами, не занял потоки сервера и соединения с базой, на которых держится портал:
+# сверх потолка — сразу 429 «много анкет», без базы. Живой поток (показ ролика) — единицы запросов в секунду, до
+# потолков ему далеко. Объёмную атаку (забитый канал, тысячи адресов) приложение не отобьёт — это шлюз кластера и облако.
+GET_RATE, GET_BURST = 50, 100      # задач в секунду на процесс и запас рывка
+POST_RATE, POST_BURST = 5, 15      # анкет в секунду на процесс — до базы
+DB_SLOTS = 3                       # анкет одновременно в базе на процесс (пул — 40 соединений, остальное порталу)
+FLOOD_RETRY_AFTER = 60
+# Задач, выданных процессом за минуту → множитель перебора (как DIFFICULTY по анкетам за 10 минут): после показа ролика
+# живых — десятки в минуту на обе копии API; сотни в минуту на одну — это уже поток.
+PRESSURE = ((600, 32), (180, 8), (60, 2))
+
+
+class FloodGuard:
+    """Потолки потока в памяти процесса: ведро токенов на выдачу задач ('get') и на анкеты ('post'), места для приёма
+    в базу и счёт выданных за минуту задач. Потокобезопасно; clock — монотонные секунды (тесты подменяют)."""
+
+    def __init__(self, *, get=(GET_RATE, GET_BURST), post=(POST_RATE, POST_BURST), db_slots=DB_SLOTS,
+                 clock=time.monotonic):
+        self._clock = clock
+        self._lock = threading.Lock()
+        now = clock()
+        # Ведро: [токенов, когда считали, токенов в секунду, ёмкость].
+        self._buckets = {kind: [float(burst), now, float(rate), float(burst)]
+                         for kind, (rate, burst) in (('get', get), ('post', post))}
+        self._slots = threading.BoundedSemaphore(db_slots)
+        self._issued = collections.deque()
+        self._rejected = collections.Counter()
+        self._reported = {}
+
+    def allow(self, kind):
+        """Взять токен из ведра kind; пусто — False (запрос отбивается без работы)."""
+        with self._lock:
+            bucket = self._buckets[kind]
+            now = self._clock()
+            tokens = min(bucket[3], bucket[0] + max(0.0, now - bucket[1]) * bucket[2])
+            bucket[1] = now
+            if tokens < 1:
+                bucket[0] = tokens
+                return False
+            bucket[0] = tokens - 1
+            return True
+
+    def issued(self):
+        """Отметить выданную задачу → сколько выдано за последние 60 с, с ней. Очередь не растёт без меры: задачи
+        выдаются только через ведро 'get'."""
+        with self._lock:
+            now = self._clock()
+            self._issued.append(now)
+            while self._issued[0] <= now - 60:
+                self._issued.popleft()
+            return len(self._issued)
+
+    def rejected(self, kind):
+        """Отметить отбитый запрос → сколько отбито с прошлой строки в журнале, если пора писать (раз в минуту на вид),
+        иначе 0: под настоящим потоком строка на каждый запрос сама завалила бы журнал."""
+        with self._lock:
+            now = self._clock()
+            self._rejected[kind] += 1
+            if now - self._reported.get(kind, now - 60) < 60:
+                return 0
+            self._reported[kind] = now
+            return self._rejected.pop(kind)
+
+    @contextlib.contextmanager
+    def db_slot(self):
+        """with guard.db_slot() as got: место для приёма в базу; got False — все места заняты (не ждём)."""
+        got = self._slots.acquire(blocking=False)
+        try:
+            yield got
+        finally:
+            if got:
+                self._slots.release()
 
 
 # ─── Потолки и журнал ─────────────────────────────────────────────────────────

@@ -32,6 +32,8 @@ function useChallenge(onClosed) {
         entry.proof = (async () => {
             const response = await fetch(APPLY_URL, { method: 'GET', credentials: 'omit', signal: abort.signal });
             const data = await response.json().catch(() => ({}));
+            // Сервер под потоком запросов: задачу не выдал — человеку «много анкет», а не «не получилось».
+            if (response.status === 429) throw new Error('busy');
             if (response.ok && data.open === false) {
                 closedRef.current?.();
                 throw new Error('closed');
@@ -171,6 +173,10 @@ export function useJobForm({ reveal } = {}) {
             setNotice(NOTICES.failed);
         } catch (error) {
             if (error?.message === 'closed') return;
+            if (error?.message === 'busy') {
+                setNotice(NOTICES.busy);
+                return;
+            }
             setNotice(error instanceof TypeError ? NOTICES.offline : NOTICES.failed);
         } finally {
             setSending(false);
