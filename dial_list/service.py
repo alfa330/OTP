@@ -11359,6 +11359,31 @@ class DialListService:
             generated_by=generated_by, text_warning_patch=text_warning_patch, check=activation.check_spec(settings))
         return (stream, written, period) if written else (None, 0, period)
 
+    def sign_export(self, department_id, period=None, generated_by="", text_warning_patch=None):
+        """«Детальный отчёт по подписанию» из «Аналитики» удалённого КЦ (sign_export.py; владелец, 11.12.2026) →
+        (поток xlsx, водителей, месяц); водителей нет — (None, 0, месяц). Водители базы месяца — запросом журнала
+        (_JOURNAL_BASE_SQL): этап, последний звонок и успешка теми же правилами, что журнал; база — как у «Аналитики»
+        (month_base), без «Реестра тестовых номеров». Лист «По городам» — тем же запросом, что картинка в Telegram
+        (sign_report). Книга собирается, пока строки читаются одним запросом. У Тез и «Активации» подписания нет — 409."""
+        from . import calls_export, sign_export, sign_report
+        department_id = int(department_id)
+        settings = self.department_settings(department_id)
+        if is_autodial(settings):
+            raise DialListError(sign_export.NOT_REMOTE_CC, 409)
+        period = period or settings["_period"]
+        params = {"max_attempts": settings["max_attempts"], "retry_hours": settings["retry_after_hours"],
+                  "department_id": department_id, "period": period}
+        with self.db._get_cursor() as cur:
+            department = calls_export.department_name(cur, department_id)
+            has_list, outside = sign_export.roster_state(cur, department_id, period)
+            cities = sign_report.build(sign_report.collect(cur, department_id, period))
+            stream, written = sign_export.build_workbook(
+                sign_export.iter_drivers(cur, self._JOURNAL_BASE_SQL, params, seen_at=self._sign_checked_at,
+                                         has_list=has_list),
+                cities=cities, department=department, period=period, has_list=has_list, outside=outside,
+                generated_by=generated_by, text_warning_patch=text_warning_patch)
+        return (stream, written, period) if written else (None, 0, period)
+
     # Звонки из телефона по людям и дням — для «Звонков» «Учёта часов» (HOURS_CALLS_DEPARTMENT_CODES).
     # День — по Алматы, звонок — по началу попытки; границы периода — моменты, как у
     # _DAY_RESULTS_SQL (индекс по requested_at работает). Базы — любые: человек считается по своим

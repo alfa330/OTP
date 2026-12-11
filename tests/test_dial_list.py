@@ -793,8 +793,9 @@ class LeadsJournalTests(unittest.TestCase):
         routes = [chunk for chunk in journal_part.split('@bp.route(')[1:]]
         # Карточка, «вернуть», «исключить», «проверить подписание», заметка, запись, список,
         # починка автосброса (13.10.2026), детализация звонков (15.10.2026), дополнительные номера
-        # водителя — список с добавлением и удаление (#469, п. 5) — и водители базы «Активации» в Excel (30.11.2026).
-        self.assertEqual(len(routes), 12)
+        # водителя — список с добавлением и удаление (#469, п. 5), водители базы «Активации» в Excel (30.11.2026) — и
+        # детальный отчёт по подписанию (11.12.2026).
+        self.assertEqual(len(routes), 13)
         for chunk in routes:
             self.assertIn('_manager(', chunk, 'ручка журнала без проверки зоны руководителя')
             self.assertIn('@require_api_key', chunk)

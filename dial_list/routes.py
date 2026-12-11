@@ -204,6 +204,13 @@ phone_event, outcome и mode — без замка: идущий разгово�
                                                              бот, selected — выбор отдела с итогом последней
                                                              отправки; PUT {chat_ids}
     GET     /api/dial_list/departments/<id>/sign_report/preview  та же картинка на сейчас (PNG)
+    GET     /api/dial_list/departments/<id>/sign_report/export   детальный отчёт по подписанию за ?period=YYYY-MM
+                                                             (пусто — обзваниваемый месяц) — xlsx: водители базы
+                                                             месяца (статус как в «Аналитике», документы Sapar,
+                                                             подпись, успешка, звонки), «По городам» — как
+                                                             картинка; номер — маской, ИИН и ID — полностью;
+                                                             у Тез и «Активации» — 409; базы нет — 404 с кодом
+                                                             DIAL_LIST_SIGN_EXPORT_EMPTY
     POST    /api/dial_list/departments/<id>/leads/cities     список водителей месяца с городами (СМЗ-ИП):
                                                              multipart file (колонки «ИИН» и «Город», ФИО — по
                                                              желанию; без шапки ИИН — колонка, где ИИН больше
@@ -289,9 +296,12 @@ from io import BytesIO
 
 from flask import Blueprint, jsonify, request, send_file
 
+from fleet_edm.report import suppress_text_warning as stream_text_warning
+
 from . import activation_export as activation_export_report
 from . import call_journal
 from . import calls_export as calls_export_report
+from . import sign_export as sign_export_report
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
                       PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILES, SUBTYPE_NOT_SENT,
                       VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, parse_period, phone_shows_qr_lock,
@@ -1717,6 +1727,29 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         log.info("dial_list: водители базы «Активации» отдела %s за %s — %d строк", department_id, period, written)
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=activation_export_report.base_filename(period))
+
+    # Детальный отчёт по подписанию (владелец, 11.12.2026: «под аналитикой подписания нужно добавить скачивание
+    # детального отчёта по подписанию»).
+    @bp.route('/api/dial_list/departments/<int:department_id>/sign_report/export', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def sign_report_export(department_id):
+        """Водители базы ?period=YYYY-MM (пусто — обзваниваемый месяц) — xlsx (dial_list/sign_export.py): статус
+        документов как в блоке «Документы» «Аналитики», документы Sapar, когда подписал и кому успешка, звонки; лист «По
+        городам» — как картинка в Telegram. Номер — маской, ИИН и ID водителя — полностью. Уголок «Число сохранено как
+        текст» гасится потоком: база месяца — десятки тысяч строк. У Тез и «Активации» — 409; базы нет — 404 с кодом."""
+        _manager(department_id)
+        _requester_id, requester = _operator()
+        period = parse_period(request.args.get('period'))
+        stream, written, period = svc.sign_export(
+            department_id, period, generated_by=(requester[2] if len(requester) > 2 else '') or '',
+            text_warning_patch=stream_text_warning)
+        if not written:
+            return jsonify({"error": sign_export_report.BASE_EMPTY, "code": "DIAL_LIST_SIGN_EXPORT_EMPTY"}), 404
+        log.info("dial_list: детальный отчёт по подписанию отдела %s за %s — %d водителей", department_id, period,
+                 written)
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=sign_export_report.report_filename(period))
 
     @bp.route('/api/dial_list/overview', methods=['GET', 'OPTIONS'])
     @require_api_key
