@@ -13,7 +13,7 @@ parcels и call_qa.
 
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 from psycopg2.extras import Json, execute_values
 
@@ -248,14 +248,36 @@ def mark_day_error(cursor, day, error):
     """, (day, str(error)[:500]))
 
 
+# Сутки, посреди которых сменилась станция: дата → момент смены (местное время, как started_at).
+# Полный проход по таким суткам читает уже новую станцию, а в её базе нет звонков, которые
+# старая успела принять после того, как с неё сняли копию. Их касания привёз мост со старой
+# станции, пока та работала, и прежний DELETE суток стёр бы их без замены. Поэтому касания,
+# начатые до смены, проход не сносит: присланные заново обновит INSERT … ON CONFLICT, а те,
+# что знала только старая станция, остаются.
+#
+# 11.12.2026 АТС ОП переехала в облако: копию базы сняли около 00:54, старая станция принимала
+# звонки до 03:53, новая — с 04:20 (телефоны переключили на неё в 04:19). 44 касания 00:56–03:46
+# есть только у старой.
+STATION_SWITCHES = {
+    date(2026, 12, 11): datetime(2026, 12, 11, 4, 19),
+}
+
+
 def replace_day_touches(cursor, day, touches):
     """Кладёт касания суток, снеся прежние.
 
     DELETE + INSERT, а не UPSERT: у звонка мог поменяться linkedid-состав
     (станция дописала плечи), и прежняя строка осталась бы сиротой. Обе операции
     в одной транзакции вызывающего, так что пустых суток снаружи не видно.
+
+    Сутки смены станции (`STATION_SWITCHES`) сносятся только с момента смены.
     """
-    cursor.execute("DELETE FROM cdr_touches WHERE call_day = %s", (day,))
+    switched_at = STATION_SWITCHES.get(day)
+    if switched_at is None:
+        cursor.execute("DELETE FROM cdr_touches WHERE call_day = %s", (day,))
+    else:
+        cursor.execute("DELETE FROM cdr_touches WHERE call_day = %s AND started_at >= %s",
+                       (day, switched_at))
     if not touches:
         return 0
     payload = _touch_values(day, touches)
