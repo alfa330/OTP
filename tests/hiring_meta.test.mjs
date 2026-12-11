@@ -32,7 +32,7 @@ import {
     hhRatingNeedsWords, hhRatingChoices, hhVacancyFeedback, hhReasonGroups,
     hhAgeRange, hhSalaryRange, hhFilterChips, hhWithoutFilter, hhFilterDraft, hhFiltersBody, hhScreenLine, hhFloorLine,
     hhFiltersSavedText,
-    poolReturnHint, poolReturnWhy,
+    poolReturnHint, poolReturnWhy, formAnswerRows, formUnfitLabel, formUnfitReasons,
     ATTESTATION_LABELS, ACCOUNT_DELETE_HOLD, attestationCounts, attestationLabel, attestationLine, attestationOf, canDeleteAccountRow,
     holdLeft, journalAttestationReady, withAttestation,
 } from '../src/components/hiring/hiringMeta.js';
@@ -1355,4 +1355,26 @@ test('delete trainee account: only an active trainee account, only on a server t
     assert.equal(holdLeft(null, 5, opened), 0);
     assert.equal(holdLeft(undefined, 5, opened), 0);
     assert.equal(holdLeft(opened, 5, NaN), 0);
+});
+
+test('анкета по QR (IC-373): пометка «не подходит» и строки ответов в карточке', () => {
+    const answers = { age: 17, languages: 'ru', shifts: ['morning', 'night'], unfit: ['age', 'no_kk'] };
+    assert.equal(formUnfitLabel(answers), 'не подходит: младше 18, нет казахского');
+    assert.equal(formUnfitLabel({ ...answers, unfit: [] }), '');
+    assert.equal(formUnfitLabel({ unfit: ['из будущего'] }), '');      // незнакомый код — без пометки, не падение
+    assert.equal(formUnfitLabel(null), '');
+    // На узкой карточке доски — по плашке на причину.
+    assert.deepEqual(formUnfitReasons(answers), ['младше 18', 'нет казахского']);
+    assert.deepEqual(formUnfitReasons({ unfit: ['no_ru'] }), ['нет русского']);
+    assert.deepEqual(formUnfitReasons(undefined), []);
+    assert.deepEqual(formAnswerRows(answers), [
+        { label: 'Возраст', value: '17 лет', unfit: true },
+        { label: 'Языки', value: 'только русский', unfit: true },
+        { label: 'Время смен', value: 'утро, ночь', unfit: false },
+    ]);
+    assert.deepEqual(formAnswerRows({ age: 21, languages: 'both', shifts: ['day'], unfit: [] }).map((row) => row.value),
+        ['21 год', 'казахский и русский', 'день']);
+    // Удалённому рекрутеру возраст не приходит (как дата рождения) — строки возраста нет, пометка остаётся.
+    assert.deepEqual(formAnswerRows({ ...answers, age: null }).map((row) => row.label), ['Языки', 'Время смен']);
+    assert.deepEqual(formAnswerRows(null), []);
 });

@@ -239,6 +239,16 @@ test('activation drops the obsolete shell but preserves immutable chunks and for
     assert.deepEqual([...sw.stores.keys()], ['icore-shell-v2', 'icore-assets-v1', 'another-application']);
 });
 
+test('the QR application page bypasses the worker and never replaces the cached shell', async () => {
+    const sw = worker({ fetchImpl: async () => html('job page') });
+    await sw.put('icore-shell-v2', '/OTP/', html('portal shell'));
+    for (const path of ['/OTP/job', '/OTP/job.html', '/OTP/job?utm=video']) {
+        assert.equal(await sw.fetch(origin + path, { mode: 'navigate' }), undefined);
+    }
+    assert.equal(sw.calls.length, 0);
+    assert.equal(await sw.stores.get('icore-shell-v2').get(origin + '/OTP/').text(), 'portal shell');
+});
+
 test('API, foreign, and ranged requests bypass the worker', async () => {
     const sw = worker();
     for (const [url, properties] of [

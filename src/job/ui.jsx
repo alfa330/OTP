@@ -1,0 +1,91 @@
+/* Анкета по QR (IC-373): общие детали вида по брендбуку iGroup — цвета, паттерн из кругов, отметка-круг,
+ * переключатель iOS, поле-ловушка для ботов. Страница — src/job/JobPage.jsx. */
+import React from 'react';
+import { Check } from 'lucide-react';
+import { HONEYPOT_FIELD } from './jobForm';
+
+// Брендбук: основные цвета — синий и оранжевый, фон светлых страниц — #FAFAFA; дополнительная палитра — оттенки синего.
+export const BRAND = {
+    blue: '#0C3BA3',
+    orange: '#FF8C19',
+    page: '#FAFAFA',
+    blue200: '#C1D3FA',
+    blue50: '#EEF3FC',
+    ink: '#1C1C1E',
+    error: '#D70015',
+};
+
+/* Фирменный паттерн — сетка касающихся кругов (гайд, «Паттерн»): сплошных или контурных. Вид режет её краем блока. */
+export function PatternGrid({ rows = 3, cols = 3, color = BRAND.orange, outline = false, className, style }) {
+    const circles = [];
+    for (let row = 0; row < rows; row += 1) {
+        for (let col = 0; col < cols; col += 1) {
+            circles.push(<circle key={`${row}-${col}`} cx={col * 2 + 1} cy={row * 2 + 1} r={outline ? 0.97 : 1} />);
+        }
+    }
+    return (
+        <svg aria-hidden="true" className={className} style={style} viewBox={`0 0 ${cols * 2} ${rows * 2}`}
+             fill={outline ? 'none' : color} stroke={outline ? color : 'none'} strokeWidth={outline ? 0.06 : 0}>
+            {circles}
+        </svg>
+    );
+}
+
+/* Отметка ответа — круг, как в паттерне: контурный, пока не выбран; сплошной с белой галочкой — выбран. */
+export function BrandDot({ selected, color = BRAND.blue, idle = BRAND.blue200, size = 24 }) {
+    return (
+        <span aria-hidden="true" className="grid shrink-0 place-items-center rounded-full transition-colors duration-150"
+              style={{ width: size, height: size, backgroundColor: selected ? color : 'transparent',
+                       boxShadow: selected ? 'none' : `inset 0 0 0 1.5px ${idle}` }}>
+            {selected && <Check size={Math.round(size * 0.62)} strokeWidth={3} className="text-white" />}
+        </span>
+    );
+}
+
+// Переключатель iOS; цвет включённого — фирменный.
+export function Switch({ checked, onToggle, buttonRef, labelledBy, describedBy, color = BRAND.blue }) {
+    return (
+        <button type="button" role="switch" ref={buttonRef} aria-checked={checked} aria-labelledby={labelledBy}
+                aria-describedby={describedBy} onClick={onToggle}
+                className="relative h-[31px] w-[51px] shrink-0 rounded-full transition-colors duration-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2"
+                style={{ backgroundColor: checked ? color : '#E9E9EB', outlineColor: color }}>
+            <span className="absolute left-0 top-[2px] h-[27px] w-[27px] rounded-full bg-white shadow-[0_3px_8px_rgba(0,0,0,0.15),0_1px_1px_rgba(0,0,0,0.16)] transition-transform duration-200"
+                  style={{ transform: `translateX(${checked ? 22 : 2}px)` }} />
+        </button>
+    );
+}
+
+// Ловушка для ботов: вне экрана, без фокуса и автозаполнения — человек её не видит.
+export function Honeypot({ value, onChange }) {
+    return (
+        <div aria-hidden="true" className="pointer-events-none absolute -left-[9999px] top-0 h-px w-px overflow-hidden">
+            <label htmlFor={HONEYPOT_FIELD}>Сайт</label>
+            <input id={HONEYPOT_FIELD} name={HONEYPOT_FIELD} tabIndex={-1} autoComplete="off" value={value}
+                   onChange={(event) => onChange(event.target.value)} />
+        </div>
+    );
+}
+
+// Плашки — слова из ТЗ ролика (кадры 11 и 16), как плашки на макете календаря в гайде.
+export const PILLS = ['Опыт не нужен', 'Обучение 3 дня', 'Собеседование онлайн или в офисе'];
+
+// Тексты экранов после отправки и при закрытом приёме.
+export const doneText = (name) => `${name ? `${name}, анкета` : 'Анкета'} у нас. Рекрутер позвонит и позовёт на собеседование — онлайн или в офис.`;
+export const CLOSED_TITLE = 'Приём анкет закрыт';
+export const CLOSED_TEXT = 'Сейчас мы не набираем по этой анкете. Загляни позже.';
+export const CONSENT_LABEL = 'Согласие на обработку данных';
+export const CONSENT_NOTE = 'Чтобы iGroup связалась с тобой по вакансии.';
+
+/* Цвет страницы: фон body (виден при «отскоке» прокрутки на iPhone) и цвет строки браузера. */
+export function usePageColors(page) {
+    React.useEffect(() => {
+        const meta = document.querySelector('meta[name="theme-color"]');
+        const before = { body: document.body.style.backgroundColor, meta: meta?.getAttribute('content') };
+        document.body.style.backgroundColor = page;
+        meta?.setAttribute('content', page);
+        return () => {
+            document.body.style.backgroundColor = before.body;
+            if (meta && before.meta) meta.setAttribute('content', before.meta);
+        };
+    }, [page]);
+}

@@ -42,7 +42,7 @@ const SECTIONS = [
     { value: 'integrations', label: 'Интеграции' },
 ];
 
-const PLATFORM_LABELS = { webhook: 'вебхук', hh: 'мост hh.kz', olx: 'робот OLX', whatsapp: 'номер WhatsApp' };
+const PLATFORM_LABELS = { webhook: 'вебхук', hh: 'мост hh.kz', olx: 'робот OLX', whatsapp: 'номер WhatsApp', form: 'анкета по QR' };
 
 const Row = ({ children, muted }) => (
     <li className={`flex items-center gap-3 px-4 py-2.5 ${muted ? 'opacity-50' : ''}`}>{children}</li>
@@ -371,6 +371,8 @@ const SourcesSection = ({ api, toast, boot, reloadBoot }) => {
                                             {row.name}
                                             {/* Владелец 09.11.2026: пришедших с таргета отмечать сами — отклик WhatsApp по рекламе приходит «Таргетом». */}
                                             {row.code === 'target' && <span className="ml-2 text-[11.5px] text-slate-400">ставится сам откликам WhatsApp с рекламы</span>}
+                                            {/* Анкета по QR (IC-373): выключенный источник закрывает приём на странице — так её останавливают. */}
+                                            {row.code === 'qr_form' && <span className="ml-2 text-[11.5px] text-slate-400">icorehub.kz/job · выключите — анкета закроет приём</span>}
                                         </span>
                                     </button>
                                     {row.platform && <Pill>{PLATFORM_LABELS[row.platform] || row.platform}</Pill>}

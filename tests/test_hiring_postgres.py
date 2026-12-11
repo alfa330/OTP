@@ -218,7 +218,9 @@ def test_seed_and_context(world):
         # Номер WhatsApp найма появился после выкладки: долит в заполненный справочник один раз,
         # последним из откликов (схема разворачивается дважды — рестарт прода).
         assert codes.count('whatsapp') == 1
-        assert [s['code'] for s in sources if s['kind'] == 'responses'][-1] == 'whatsapp'
+        # «QR-анкета» (IC-373) долита так же, ещё позже.
+        assert codes.count('qr_form') == 1
+        assert [s['code'] for s in sources if s['kind'] == 'responses'][-2:] == ['whatsapp', 'qr_form']
         assert {row['code'] for row in queries.list_integrations(cur)} == {'hh', 'olx', 'webhook', 'whatsapp'}
     ctx = ctx_of(world, HR_HEAD)
     assert ctx['headed_codes'] == ['hr'] and ctx['grant'] is None

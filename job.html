@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ru" translate="no" class="notranslate">
+  <head>
+    <meta charset="UTF-8" />
+    <!--
+      Анкета кандидата по QR из рекламного ролика вакансии оператора контакт-центра
+      (задача IC-373): icorehub.kz/job — GitHub Pages отдаёт этот файл и без «.html».
+      Без входа в портал: ответы становятся карточкой в «Воронке найма» с источником
+      «QR-анкета». Поисковикам страницу не показываем: анкету находят по QR и ссылке
+      в рассылке, а формы из поиска — первое, что находят спам-боты. Сторонних
+      скриптов и счётчиков здесь нет. См. src/job/ и hiring/apply.py.
+    -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <!-- См. index.html: перевод страницы браузером ломает React (removeChild). -->
+    <meta name="google" content="notranslate" />
+    <meta name="robots" content="noindex, nofollow" />
+    <meta name="theme-color" content="#FAFAFA" />
+    <meta name="format-detection" content="telephone=no" />
+    <title>Анкета — оператор контакт-центра iGroup</title>
+    <meta name="description" content="3 вопроса — 1 минута. Позовём на собеседование онлайн или в офис." />
+    <!-- Превью ссылки в WhatsApp и Telegram. -->
+    <meta property="og:title" content="Оператор контакт-центра iGroup — анкета" />
+    <meta property="og:description" content="3 вопроса — 1 минута. Позовём на собеседование онлайн или в офис." />
+    <meta property="og:type" content="website" />
+    <link rel="icon" type="image/x-icon" href="favicon.ico" />
+  </head>
+  <body class="antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/job/main.jsx"></script>
+  </body>
+</html>

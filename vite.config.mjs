@@ -36,7 +36,9 @@ export default defineConfig({
         // «Карточка клиента» для iCORE Phone (WebView2), см. src/client_card_embed/.
         clientCard: resolve(rootDir, 'client_card.html'),
         // «Журнал звонков» Тез КЦ для iCORE Phone (WebView2, #469 п. 2), см. src/tez_calls_embed/.
-        tezCalls: resolve(rootDir, 'tez_calls.html')
+        tezCalls: resolve(rootDir, 'tez_calls.html'),
+        // Анкета кандидата по QR из ролика вакансии (IC-373): icorehub.kz/job без входа, см. src/job/.
+        job: resolve(rootDir, 'job.html')
       },
       output: {
         // Сюда — только то, что нужно при КАЖДОМ запуске: группа грузится

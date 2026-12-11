@@ -16,8 +16,9 @@ import uuid
 from datetime import datetime, timedelta
 
 import psycopg2
+from psycopg2.extras import Json
 
-from . import access, accounts, calls, hh, hh_ai, hh_base, notices, queries, rules, upload, wa_chat, wa_media, whatsapp
+from . import access, accounts, apply, calls, hh, hh_ai, hh_base, notices, queries, rules, upload, wa_chat, wa_media, whatsapp
 from . import nonlinear as nl
 from .nl_service import NonlinearService
 
@@ -110,6 +111,10 @@ class HiringService:
         self._spawn = spawn or _spawn_thread
         self._pull_lock = threading.Lock()
         self._calls_lock = threading.Lock()
+        # Анкета по QR: открыта ли и сколько анкет за 10 минут — кэш процесса на apply.STATE_CACHE_SECONDS, чтобы поток
+        # запросов задач не ходил в базу (apply_state).
+        self._apply_lock = threading.Lock()
+        self._apply_cache = None
         # Когда последний раз открывали окно «Чаты»: пока в нём работают, шлюз опрашивает чаще (ответ уходит за
         # секунды, а не за 10 с опроса). В памяти процесса — подсказка скорости, не состояние.
         self._wa_ui_seen = 0.0
@@ -195,17 +200,18 @@ class HiringService:
 
     def _intake_one(self, cursor, *, phone, kind, source, now, by=None, by_name=None, full_name='', city=None,
                     vacancy_id=None, vacancy_text=None, platform_ref=None, campaign=None, referred_by=None,
-                    received_at=None, comment=None, batch_id=None, whatsapp=None, notify=True):
+                    received_at=None, comment=None, batch_id=None, whatsapp=None, notify=True, form=None):
         """Одна запись из любого источника. Возвращает (исход, card_id):
         created — новая карточка в пуле; repeat — повторный отклик по открытой карточке;
         employee — телефон действующего сотрудника, карточки нет (ТЗ 5.3).
-        Источник решает вызывающий: отклик WhatsApp по рекламе приходит уже «Таргетом» (_wa_message)."""
+        Источник решает вызывающий: отклик WhatsApp по рекламе приходит уже «Таргетом» (_wa_message).
+        form — ответы анкеты по QR (apply.card_answers): в новую карточку, а у открытой заменяют прежние."""
         employee = queries.employee_by_phone_key(cursor, phone[-10:])
         if employee and str(employee['status'] or '').lower() not in ('fired', 'dismissal'):
             return 'employee', None
         open_card = queries.open_card_by_phone(cursor, phone, lock=True)
         if open_card:
-            self._repeat(cursor, open_card, source, received_at or now, now, platform_ref, vacancy_text)
+            self._repeat(cursor, open_card, source, received_at or now, now, platform_ref, vacancy_text, form)
             self._target_over_plain_source(cursor, open_card, source)
             return 'repeat', open_card['id']
         closed = queries.last_closed_card_by_phone(cursor, phone)
@@ -217,6 +223,7 @@ class HiringService:
             'referred_by': _text(referred_by, 200), 'received_at': received_at or now,
             'stage': rules.pool_stage_for(kind), 'repeat_of_card_id': closed['id'] if closed else None,
             'comment': _text(comment, 4000), 'created_by': by, 'created_at': now, 'updated_at': now,
+            'form_answers': Json(form) if form else None,
         }
         cursor.execute("SAVEPOINT hiring_intake")
         try:
@@ -225,7 +232,7 @@ class HiringService:
             cursor.execute("ROLLBACK TO SAVEPOINT hiring_intake")
             open_card = queries.open_card_by_phone(cursor, phone, lock=True)
             if open_card:
-                self._repeat(cursor, open_card, source, received_at or now, now, platform_ref, vacancy_text)
+                self._repeat(cursor, open_card, source, received_at or now, now, platform_ref, vacancy_text, form)
                 self._target_over_plain_source(cursor, open_card, source)
                 return 'repeat', open_card['id']
             raise
@@ -254,14 +261,16 @@ class HiringService:
             return 0
         return queries.switch_card_source(cursor, card['id'], card['source_id'], source['id'])
 
-    def _repeat(self, cursor, card, source, received_at, now, platform_ref=None, vacancy_text=None):
+    def _repeat(self, cursor, card, source, received_at, now, platform_ref=None, vacancy_text=None, form=None):
         body = 'Повторный отклик · %s' % (source.get('name') or '')
         if vacancy_text:
             body += ' · ' + str(vacancy_text)[:120]
         queries.add_touch(cursor, card['id'], rules.TOUCH_REPEAT, source.get('code'), body, None, None, now,
                           meta={'source_id': source['id'], 'received_at': received_at.isoformat(timespec='minutes'),
                                 'platform_ref': platform_ref})
-        queries.update_card(cursor, card['id'], updated_at=now)
+        # Анкета по QR заменяет ответы прежней (или ставит их карточке из другого источника): последние ответы — самые
+        # точные, рекрутер видит их в карточке.
+        queries.update_card(cursor, card['id'], updated_at=now, **({'form_answers': Json(form)} if form else {}))
         if card.get('stage') == rules.NO_RESPONSE:
             # Молчавший кандидат откликнулся снова — он на связи: снова «В работе» (владелец 20.11.2026). Отклик пришёл
             # сообщением на номер найма (wa:…) — значит, переписка.
@@ -412,6 +421,55 @@ class HiringService:
             queries.set_integration(cursor, 'webhook', now, state='ok', ok=True, error=None,
                                     received=sum(1 for r in results if r['status'] in ('created', 'repeat')))
         return results
+
+    # ─── Анкета по QR (задача IC-373, hiring/apply.py) ───────────────────────
+
+    def apply_state(self):
+        """{'open': источник «QR-анкета» включён, 'recent': анкет за 10 минут — по нему сложность задачи}. Кэш процесса
+        на apply.STATE_CACHE_SECONDS: страница берёт задачу при каждом открытии, а база от этого не должна зависеть."""
+        moment = time.monotonic()
+        with self._apply_lock:
+            if self._apply_cache and self._apply_cache[0] > moment:
+                return self._apply_cache[1]
+        with self._cursor() as cursor:
+            source = queries.source_by_code(cursor, rules.SOURCE_QR_FORM)
+            state = {'open': bool(source and source['is_active']), 'recent': apply.recent_count(cursor, self._now())}
+        with self._apply_lock:
+            self._apply_cache = (moment + apply.STATE_CACHE_SECONDS, state)
+        return state
+
+    def apply_form(self, form, *, phone_key, client_key, nonce, expires):
+        """Анкета, прошедшая проверки страницы (apply.check_solution, ловушка, apply.clean_form), — одной транзакцией:
+        одноразовость задачи, потолки, телефон за сутки, приём в пул. → (исход, card_id): created / repeat / employee —
+        как у любого отклика; quiet — с этого телефона анкету за сутки уже приняли, карточку и рекрутера не трогаем;
+        replay — решение этой задачи уже приносили; closed — источник выключен; limited — общий потолок или потолок адреса.
+        Наружу ручка отвечает одинаково на всё, кроме closed и limited."""
+        now = self._now()
+        with self._cursor() as cursor:
+            source = queries.source_by_code(cursor, rules.SOURCE_QR_FORM)
+            if not source or not source['is_active']:
+                return 'closed', None
+            # Один телефон — по очереди: две одновременные анкеты с одного номера не проскочат проверку «за сутки» обе.
+            cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ('hiring_apply:' + phone_key,))
+            # Потолок — до отметки задачи: на потолке база не пишет ничего, а решение годно, когда приём откроется.
+            if apply.over_limit(cursor, now, client_key):
+                return 'limited', None
+            if not apply.claim_nonce(cursor, nonce, expires):
+                return 'replay', None
+            if apply.phone_recent(cursor, phone_key, now):
+                apply.journal(cursor, now, 'quiet', phone_key, client_key, None)
+                return 'quiet', None
+            outcome, card_id = self._intake_one(
+                cursor, phone=form['phone'], kind=rules.KIND_RESPONSE, source=source, now=now, by=None,
+                by_name=apply.ACTOR, full_name=form['name'], vacancy_text=apply.VACANCY_TEXT,
+                form=apply.card_answers(form))
+            apply.journal(cursor, now, outcome, phone_key, client_key, card_id)
+        return outcome, card_id
+
+    def apply_cleanup(self):
+        """Ночью: журнал анкет старше apply.LOG_KEEP_DAYS и отжившие задачи. → (строк журнала, задач)."""
+        with self._cursor() as cursor:
+            return apply.cleanup(cursor, self._now(), time.time())
 
     # ─── Опрос площадок (планировщик) ────────────────────────────────────────
 

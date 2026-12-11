@@ -1,0 +1,61 @@
+/* Анкета по QR (IC-373) по брендбуку iGroup (igroupguide.pdf, 10.12.2026): заголовки — Bounded, текст — IBM Plex Sans,
+   цвета — синий #0C3BA3 и оранжевый #FF8C19, светлый фон #FAFAFA, как у светлых страниц гайда. Шрифты — свои
+   подмножества (кириллица с казахскими буквами, латиница, ₸ и №) под OFL 1.1, см. fonts/OFL.txt; swap — текст виден
+   сразу, фирменный шрифт подменяет системный, как только скачается. */
+@font-face {
+    font-family: 'iGroup Text';
+    src: url('./fonts/igroup-text-400.woff2') format('woff2');
+    font-weight: 400;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'iGroup Text';
+    src: url('./fonts/igroup-text-600.woff2') format('woff2');
+    font-weight: 600;
+    font-style: normal;
+    font-display: swap;
+}
+
+@font-face {
+    font-family: 'iGroup Display';
+    src: url('./fonts/igroup-display-700.woff2') format('woff2');
+    font-weight: 700;
+    font-style: normal;
+    font-display: swap;
+}
+
+/* У портала в фоне по центру — знак с внешнего хостинга (body в src/styles.css). Кандидату он ни к чему: лишний
+   рисунок под формой и лишний запрос в чужой сервис с адресом человека. Снятая картинка браузером не скачивается. */
+html body {
+    background-color: #FAFAFA;
+    background-image: none;
+}
+
+.job-root {
+    font-family: 'iGroup Text', -apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif;
+    color: #1C1C1E;
+    -webkit-tap-highlight-color: transparent;
+}
+
+/* Заголовки — Bounded; казахских букв в нём нет, их браузер возьмёт из текстового шрифта. */
+.job-display {
+    font-family: 'iGroup Display', 'iGroup Text', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+}
+
+/* Шаги: новый вопрос мягко въезжает справа; кто выключил анимацию в системе — сразу. */
+.job-step-in {
+    animation: job-step-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes job-step-in {
+    from { opacity: 0; transform: translateX(14px); }
+    to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .job-step-in { animation: none; }
+}

@@ -661,7 +661,7 @@ _CARD_COLUMNS = """
     c.is_closed, c.closed_at, c.repeat_of_card_id, c.reactivations, c.comment, c.created_by, c.created_at, c.updated_at,
     c.online_at, c.interview_id, c.interview_at, c.interview_result, c.birth_date, c.training_by_journal,
     c.attestation, c.attestation_at,
-    c.employee_user_id, e.name AS employee_name,
+    c.employee_user_id, e.name AS employee_name, c.form_answers,
     v.name AS vacancy_name, COALESCE(v.department_id, g.department_id) AS department_id,
     s.name AS source_name, s.code AS source_code, r.name AS recruiter_name, g.name AS group_name,
     g.start_date AS group_start_date, g.trainer_id AS trainer_id, tr.name AS trainer_name, b.file_name AS batch_file,
@@ -720,7 +720,7 @@ def insert_card(cursor, fields):
     psycopg2.errors.UniqueViolation, вызывающий ловит её под SAVEPOINT."""
     columns = ('kind', 'full_name', 'phone', 'whatsapp', 'city', 'vacancy_id', 'vacancy_text', 'source_id', 'batch_id',
                'platform_ref', 'campaign', 'referred_by', 'received_at', 'stage', 'repeat_of_card_id', 'comment',
-               'created_by', 'created_at', 'updated_at')
+               'created_by', 'created_at', 'updated_at', 'form_answers')
     cursor.execute(
         "INSERT INTO hiring_cards (%s) VALUES (%s) RETURNING id" % (", ".join(columns), ", ".join(['%s'] * len(columns))),
         [fields.get(column) for column in columns])
@@ -735,7 +735,7 @@ def update_card(cursor, card_id, **fields):
                'close_reason_text', 'close_stage', 'close_day', 'close_comment', 'is_closed', 'closed_at',
                'reactivations', 'comment', 'updated_at', 'candidate_no', 'employee_user_id', 'hired10_at',
                'online_at', 'online_notified', 'interview_id', 'interview_at', 'interview_result', 'birth_date',
-               'training_by_journal', 'attestation', 'attestation_at', 'attestation_by')
+               'training_by_journal', 'attestation', 'attestation_at', 'attestation_by', 'form_answers')
     return _update('hiring_cards', card_id, fields, allowed=allowed, cursor=cursor)
 
 

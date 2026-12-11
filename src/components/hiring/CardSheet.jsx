@@ -15,7 +15,7 @@ import {
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso, birthDateOptional,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
     codeOf, errorOf, flowHeadline, flowReady, fmtDuration, fullDate, groupDirection, groupPickSections, groupSeats, hhResumeSummary,
-    HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel,
+    HH_AUTO_RESPONSE_HINTS, hhAutoResponseLabel, formAnswerRows, formUnfitLabel,
     joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, poolReturnWhy, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeRenameReady,
@@ -1447,6 +1447,8 @@ const CardSheet = ({
                                 <Pill tone="amber" title={HH_AUTO_RESPONSE_HINTS[card.hh_auto_response]}>{hhAutoResponseLabel(card.hh_auto_response)}</Pill>
                             )}
                             {card.repeat_of_card_id && <Pill tone="blue"><Repeat size={11} /> повторное обращение</Pill>}
+                            {/* Анкета по QR (IC-373): не подходит по возрасту или языку — пометкой, карточка в общем пуле. */}
+                            {formUnfitLabel(card.form_answers) && <Pill tone="amber">{formUnfitLabel(card.form_answers)}</Pill>}
                             {card.no_answer_suggest && <Pill tone="amber">3 недозвона подряд — предложить «Отказ: не выходит на связь»</Pill>}
                             <div className="ml-auto flex flex-wrap items-center gap-2">
                                 {POOL_STAGES.includes(card.stage) && caps.take && !card.is_closed && (
@@ -1501,6 +1503,12 @@ const CardSheet = ({
                                         </InfoRow>
                                         {card.whatsapp && card.whatsapp !== card.phone && <InfoRow label="WhatsApp"><span className="tabular-nums">{card.whatsapp}</span></InfoRow>}
                                         {card.birth_date && <InfoRow label="Дата рождения">{fullDate(card.birth_date)} · {ageText(card.birth_date)}</InfoRow>}
+                                        {/* Ответы анкеты по QR: то, по чему кандидат не подходит, — красным. */}
+                                        {formAnswerRows(card.form_answers).map((row) => (
+                                            <InfoRow key={row.label} label={row.label}>
+                                                <span className={row.unfit ? 'text-rose-600' : undefined}>{row.value}</span>
+                                            </InfoRow>
+                                        ))}
                                         <InfoRow label="Город">{card.city}</InfoRow>
                                         <InfoRow label="Вакансия">{card.vacancy_name || card.vacancy_text}</InfoRow>
                                         <InfoRow label="Тип">{card.kind === 'contact' ? 'Контакт' : 'Отклик'}</InfoRow>

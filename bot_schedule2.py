@@ -56747,6 +56747,16 @@ try:
         partner_journal=_hiring_partner_journal,
         rate_limiter=_HiringRateLimiter(30),
     ))
+    # Анкета по QR из рекламного ролика (задача IC-373): страница icorehub.kz/job без входа — карточкой в пул воронки.
+    # Задачи на вычисление подписаны ключом из JWT_SECRET: он общий у всех копий API, нового секрета не нужно. Своим
+    # try: не подключилась анкета — мосты WhatsApp и hh ниже подключаются как прежде.
+    try:
+        from hiring.routes import build_hiring_apply_blueprint  # noqa: E402
+        app.register_blueprint(build_hiring_apply_blueprint(
+            service=_HIRING['service'], secret=JWT_SECRET, is_allowed_origin=_is_allowed_origin,
+            build_cors_preflight_response=_build_cors_preflight_response))
+    except Exception:
+        logging.exception("Воронка найма: анкета по QR (/api/hiring/apply) НЕ подключена")
     # Номер WhatsApp найма (владелец 06.11.2026): сервис на шлюзе (wa_bridge/) приносит сообщения
     # по подписи моста — первое входящее чата становится откликом в пуле.
     from hiring.routes import build_hiring_wa_agent_blueprint  # noqa: E402
@@ -56793,7 +56803,7 @@ def _hiring_section_open_for(user_id):
 
 def _hiring_job(name):
     """Задача планировщика раздела «Воронка найма» по имени: olx, hh (сторож моста hh.kz), next_contacts, online_due,
-    auto_return, overdue."""
+    auto_return, overdue, apply_cleanup (журнал анкеты по QR)."""
     service = _HIRING.get('service')
     if service is None:
         logging.warning("Воронка найма: задача %s пропущена — раздел не подключён", name)
@@ -56812,6 +56822,8 @@ def _hiring_job(name):
             return service.notify_online_due()
         if name == 'auto_return':
             return service.auto_return()
+        if name == 'apply_cleanup':
+            return service.apply_cleanup()
         if name == 'overdue':
             return service.overdue_digest()
         if name == 'calls_sync':
@@ -64280,6 +64292,8 @@ if __name__ == '__main__':
         # минуту — один короткий запрос по индексу времени.
         ('online_due', CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty'))),
         ('auto_return', CronTrigger(hour=3, minute=20, timezone=ZoneInfo('Asia/Almaty'))),
+        # Анкета по QR (IC-373): журнал приёма старше 30 дней и отжившие задачи на вычисление.
+        ('apply_cleanup', CronTrigger(hour=3, minute=40, timezone=ZoneInfo('Asia/Almaty'))),
         ('overdue', CronTrigger(hour=9, minute=5, timezone=ZoneInfo('Asia/Almaty'))),
         # Добор звонков линий рекрутеров из истории Binotel — вебхук мог не дойти (перезапуск).
         ('calls_sync', CronTrigger(minute='6,16,26,36,46,56', timezone=ZoneInfo('Asia/Almaty'))),

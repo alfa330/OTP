@@ -74,7 +74,8 @@ Blueprint собирается фабрикой и получает зависи
     …/wa/templates                           общие шаблоны ответов команды найма
 
 Внешний вход откликов (Kaspi, таргет, любой интегратор) — отдельный Blueprint
-/api/hiring/external/responses по ключу партнёра с областью «Отклики в воронку найма». Отклики hh.kz приносит мост
+/api/hiring/external/responses по ключу партнёра с областью «Отклики в воронку найма». Анкета по QR (IC-373) — отдельный
+Blueprint /api/hiring/apply без входа: GET — задача на вычисление, POST — анкета (hiring/apply.py). Отклики hh.kz приносит мост
 на шлюзе — POST /api/hiring/hh/agent/push по подписи шлюза (build_hiring_hh_agent_blueprint); задания поиска по базе
 резюме он забирает длинным опросом POST /api/hiring/hh/agent/tasks.
 """
@@ -88,8 +89,8 @@ from urllib.parse import quote
 
 from flask import Blueprint, Response, jsonify, request
 
-from . import (access, day_report, hh, hh_base, nl_routes, notices, queries, raw_export, reports, rules, source_report, wa_chat,
-               wa_live)
+from . import (access, apply, day_report, hh, hh_base, nl_routes, notices, queries, raw_export, reports, rules,
+               source_report, wa_chat, wa_live)
 from .nonlinear import NlError
 from .service import HiringError
 
@@ -197,8 +198,11 @@ def public_card(card, ctx):
         data['phone'] = None
         data['whatsapp'] = None
         data['phone_hidden'] = True
-        # Дата рождения — личные данные того же круга, что и телефон.
+        # Дата рождения — личные данные того же круга, что и телефон; возраст из анкеты по QR — тоже (пометка «младше
+        # 18» остаётся: по ней рекрутер решает, брать ли карточку).
         data['birth_date'] = None
+        if isinstance(data.get('form_answers'), dict):
+            data['form_answers'] = dict(data['form_answers'], age=None)
     else:
         data['phone_pretty'] = rules.pretty_phone(card.get('phone'))
         data['whatsapp_link'] = rules.whatsapp_link(card.get('whatsapp') or card.get('phone'))
@@ -1855,5 +1859,84 @@ def build_hiring_external_blueprint(*, db, service, partner_auth, partner_scopes
         public = [{'status': 'accepted' if row['status'] in ('created', 'repeat', 'employee') else 'invalid',
                    'phone': row.get('phone')} for row in results]
         return jsonify({'results': public, 'accepted': sum(1 for row in public if row['status'] == 'accepted')})
+
+    return bp
+
+
+# ─── Анкета по QR (задача IC-373) ────────────────────────────────────────────
+
+def build_hiring_apply_blueprint(*, service, secret, is_allowed_origin, build_cors_preflight_response, clock=time.time,
+                                 remote_addr=None):
+    """GET/POST /api/hiring/apply — анкета кандидата со страницы icorehub.kz/job, без входа в портал. Защита — слоями,
+    см. hiring/apply.py. secret — секрет сервера, общий у всех копий API (задачу, выданную одной копией, принимает
+    другая). remote_addr — () -> адрес соединения (по умолчанию request.remote_addr: его же переписывает waitress, если
+    когда-нибудь доверит прокси; левый край X-Forwarded-For пишет сам клиент — ему не верим)."""
+    bp = Blueprint('hiring_apply', __name__, url_prefix='/api/hiring/apply')
+    keys = apply.Keys(secret)
+    address = remote_addr or (lambda: request.remote_addr)
+
+    def _accepted():
+        # Один ответ на всё принятое: новая карточка, повтор, сотрудник, ловушка, повтор задачи, телефон за сутки.
+        return jsonify({'ok': True})
+
+    def _closed():
+        return jsonify({'open': False, 'error': 'Приём анкет сейчас закрыт', 'code': 'APPLY_CLOSED'}), 410
+
+    @bp.route('', methods=['GET', 'POST', 'OPTIONS'], strict_slashes=False, endpoint='hiring_apply')
+    def hiring_apply():
+        if request.method == 'OPTIONS':
+            return build_cors_preflight_response()
+        if request.method == 'GET':
+            try:
+                state = service.apply_state()
+            except Exception:  # noqa: BLE001
+                log.exception('Анкета по QR: состояние не прочитано')
+                return _bad('Анкета временно недоступна — попробуй через минуту', 'APPLY_UNAVAILABLE', 503)
+            if not state['open']:
+                return jsonify({'open': False})
+            challenge = apply.issue_challenge(keys, now=clock(), maxnumber=apply.maxnumber_for(state['recent']))
+            return jsonify({'open': True, 'challenge': challenge, 'min_fill': apply.MIN_FILL_SECONDS})
+        # Браузер со страницы шлёт Origin всегда; без него или с чужим — не наша страница.
+        if not is_allowed_origin(request.headers.get('Origin')):
+            return _bad('Отправка возможна только со страницы анкеты', 'APPLY_ORIGIN', 403)
+        # Длина — обязательно: страница шлёт её всегда, а тело частями без длины прочиталось бы целиком.
+        if request.content_length is None or request.content_length > apply.MAX_BODY:
+            return _bad('Слишком большая анкета', 'APPLY_TOO_BIG', 413)
+        try:
+            body = request.get_json(silent=True)
+        except Exception:  # noqa: BLE001 — вложенность глубже стека разбора: не ValueError, silent её не ловит
+            body = None
+        if not isinstance(body, dict):
+            return _bad('Ожидается анкета', 'APPLY_BAD_REQUEST')
+        verdict, nonce, expires = apply.check_solution(keys, body.get('proof'), now=clock())
+        if verdict == 'expired':
+            return _bad('Страница была открыта слишком долго — отправляем заново', 'APPLY_EXPIRED', 409)
+        if verdict == 'bad':
+            return _bad('Не получилось отправить — обнови страницу', 'APPLY_BAD_PROOF')
+        form = body.get('form') if isinstance(body.get('form'), dict) else {}
+        if verdict == 'too_fast' or str(form.get(apply.HONEYPOT_FIELD) or '').strip():
+            # Скрипт: страница сама так быстро не шлёт и поле-ловушку человек не видит. Отвечаем как принятой — бот не
+            # узнает, что его отсекли, и не станет подстраиваться.
+            log.info('Анкета по QR: отсечён бот (%s)', 'рано' if verdict == 'too_fast' else 'ловушка')
+            return _accepted()
+        form, errors = apply.clean_form(form)
+        if errors:
+            return jsonify({'error': 'Проверь анкету', 'code': 'APPLY_INVALID', 'fields': errors}), 400
+        try:
+            outcome, _card_id = service.apply_form(
+                form, phone_key=apply.phone_key(keys, form['phone']), client_key=apply.client_key(keys, address()),
+                nonce=nonce, expires=expires)
+        except Exception:  # noqa: BLE001
+            log.exception('Анкета по QR: не принята')
+            return _bad('Не получилось отправить — попробуй ещё раз через минуту', 'APPLY_UNAVAILABLE', 503)
+        if outcome == 'closed':
+            return _closed()
+        if outcome == 'limited':
+            log.warning('Анкета по QR: потолок — анкета не принята')
+            response = _bad('Сейчас очень много анкет — попробуй через 10 минут', 'APPLY_BUSY', 429)
+            response[0].headers['Retry-After'] = '600'
+            return response
+        log.info('Анкета по QR: %s', outcome)
+        return _accepted()
 
     return bp

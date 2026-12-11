@@ -148,6 +148,42 @@ export const HH_AUTO_RESPONSE_HINTS = {
 export const hhAutoResponseLabel = (code) => (Object.prototype.hasOwnProperty.call(HH_AUTO_RESPONSE_LABELS, code || '')
     ? HH_AUTO_RESPONSE_LABELS[code] : '');
 
+/*
+ * Анкета по QR (задача IC-373, hiring/apply.py): ответы кандидата в карточке (form_answers) — возраст, языки, удобное
+ * время смен — и пометка «не подходит» (владелец 10.12.2026: «класть в общий список и с пометкой»). Коды — те же, что
+ * у сервера (apply.LANGUAGES, SHIFTS, UNFIT_CODES); tests/test_hiring_apply.py сверяет.
+ */
+export const FORM_LANGUAGE_LABELS = { both: 'казахский и русский', ru: 'только русский', kk: 'только казахский' };
+export const FORM_SHIFT_LABELS = { morning: 'утро', day: 'день', evening: 'вечер', night: 'ночь' };
+export const FORM_UNFIT_LABELS = { age: 'младше 18', no_kk: 'нет казахского', no_ru: 'нет русского' };
+
+/** Почему кандидат не подходит по анкете — подписи по порядку: ['младше 18', 'нет казахского']; пусто — подходит. */
+export const formUnfitReasons = (answers) => (Array.isArray(answers?.unfit) ? answers.unfit : [])
+    .map((code) => FORM_UNFIT_LABELS[code]).filter(Boolean);
+
+/** Пометка в карточке: «не подходит: младше 18, нет казахского» или '' — подходит или анкеты нет. На узкой карточке
+ *  доски целиком не помещается — там причины отдельными плашками (formUnfitReasons). */
+export const formUnfitLabel = (answers) => {
+    const reasons = formUnfitReasons(answers);
+    return reasons.length ? `не подходит: ${reasons.join(', ')}` : '';
+};
+
+/** Строки ответов для карточки: [{ label, value, unfit }]; возраст удалённому рекрутеру не приходит (как дата рождения). */
+export const formAnswerRows = (answers) => {
+    if (!answers || typeof answers !== 'object') return [];
+    const unfit = new Set(Array.isArray(answers.unfit) ? answers.unfit : []);
+    const rows = [];
+    if (Number.isInteger(answers.age)) {
+        rows.push({ label: 'Возраст', value: `${answers.age} ${plural(answers.age, 'год', 'года', 'лет')}`, unfit: unfit.has('age') });
+    }
+    if (FORM_LANGUAGE_LABELS[answers.languages]) {
+        rows.push({ label: 'Языки', value: FORM_LANGUAGE_LABELS[answers.languages], unfit: unfit.has('no_kk') || unfit.has('no_ru') });
+    }
+    const shifts = (Array.isArray(answers.shifts) ? answers.shifts : []).map((code) => FORM_SHIFT_LABELS[code]).filter(Boolean);
+    if (shifts.length) rows.push({ label: 'Время смен', value: shifts.join(', '), unfit: false });
+    return rows;
+};
+
 /** Основа периода, как её запомнил браузер: чужое и пустое — «по взятию», как без выбора. */
 export const periodBasisFrom = (value) => (value === PERIOD_BY_RECEIVED ? PERIOD_BY_RECEIVED : PERIOD_BY_TAKEN);
 

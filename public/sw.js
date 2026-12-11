@@ -287,6 +287,10 @@ self.addEventListener('fetch', (event) => {
     if (url.origin !== self.location.origin) return;
     if (!url.pathname.startsWith(SCOPE_PATH)) return;
     if (url.pathname.startsWith(SCOPE_PATH + 'api/')) return;
+    /* Анкета кандидата по QR (job.html, IC-373) — отдельная страница, не оболочка портала: её ответ
+       handleNavigation положил бы в кэш под ключом оболочки, и на медленной сети вместо портала
+       открывалась бы анкета. Мимо воркера, как будто его нет. */
+    if (url.pathname === SCOPE_PATH + 'job' || url.pathname === SCOPE_PATH + 'job.html') return;
 
     if (request.mode === 'navigate') {
         event.respondWith(handleNavigation(event));

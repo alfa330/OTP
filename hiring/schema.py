@@ -1040,6 +1040,34 @@ _STATEMENTS = [
     "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation VARCHAR(8)",
     "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation_at TIMESTAMP",
     "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS attestation_by INTEGER",
+    # Анкета по QR (задача IC-373, hiring/apply.py). Ответы анкеты в карточке: возраст, языки, удобное время смен и
+    # пометка «не подходит» (unfit) — {"age": 19, "languages": "both", "shifts": ["morning"], "unfit": []}. Повторная
+    # анкета по открытой карточке заменяет ответы последними.
+    "ALTER TABLE hiring_cards ADD COLUMN IF NOT EXISTS form_answers JSONB",
+    # Журнал приёма анкет — для потолков (общий за час, адреса за 10 минут, телефона за сутки) и сложности задачи. Ни
+    # номера, ни адреса: только их HMAC-отпечатки (apply.phone_key / client_key); строки старше 30 дней — ночью прочь.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_apply_log (
+        id          BIGSERIAL PRIMARY KEY,
+        at          TIMESTAMP NOT NULL,
+        outcome     VARCHAR(16) NOT NULL,
+        phone_key   VARCHAR(32),
+        client_key  VARCHAR(32),
+        card_id     INTEGER
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_apply_log_at ON hiring_apply_log (at)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_apply_log_phone ON hiring_apply_log (phone_key, at)",
+    "CREATE INDEX IF NOT EXISTS idx_hiring_apply_log_client ON hiring_apply_log (client_key, at) WHERE client_key IS NOT NULL",
+    # Решённые задачи анкеты: одна задача — одна отправка. expires — unix-время конца жизни задачи, после него она и так
+    # не принимается, строка уходит ночной уборкой.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_apply_nonces (
+        nonce       VARCHAR(64) PRIMARY KEY,
+        expires     BIGINT NOT NULL
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_hiring_apply_nonces_expires ON hiring_apply_nonces (expires)",
 ]
 
 
