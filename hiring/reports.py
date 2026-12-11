@@ -6,7 +6,8 @@
 * когорта — карточки, взятые в работу в отчётном месяце (первый вход в «В работе»);
   их дальнейшее движение считается на дату просмотра;
 * карточка достигла этапа, если ХОТЬ РАЗ была в этой колонке (hiring_card_stages),
-  а не только находится в ней сейчас; «Дозвон» — хотя бы один звонок с результатом «дозвон»;
+  а не только находится в ней сейчас; «Дозвон» — хотя бы один звонок с результатом «дозвон» или отметка «Дозвон»
+  в карточке (кнопка статуса связи, схема 04.12.2026: кандидату дозвонились мимо линии — с другого телефона);
   «Отработал 10 дней» — тоже строка истории (категория тренера, SZOV-10): такой кандидат есть и в «7 днях»;
   «Недозвон / не ответил» — кто из когорты СЕЙЧАС в этом подстатусе «В работе» (как и потери);
 * конверсия этапа = достигли ÷ достигли предыдущего; сквозная = достигли ÷ взято в работу; «Приглашен в офис» и
@@ -172,9 +173,12 @@ def _reached(cursor, ids):
     """, (ids,))
     for card_id, stage, moment in cursor.fetchall():
         reached[int(card_id)][stage] = moment
+    # Дозвон — звонок с разговором или отметка «Дозвон» рукой рекрутера (rules.DIALED_MARK): звонили мимо линии.
     cursor.execute("""
-        SELECT card_id, MIN(at) FROM hiring_touches WHERE card_id = ANY(%s) AND kind = 'call' AND result = 'dial' GROUP BY card_id
-    """, (ids,))
+        SELECT card_id, MIN(at) FROM hiring_touches
+         WHERE card_id = ANY(%s) AND ((kind = 'call' AND result = 'dial') OR (kind = 'system' AND result = %s))
+         GROUP BY card_id
+    """, (ids, rules.DIALED_MARK))
     for card_id, moment in cursor.fetchall():
         reached[int(card_id)]['dialed'] = moment
     for card_id, stages in reached.items():
