@@ -108,6 +108,11 @@ hh (код страницы «Отклики», 07.12). Мост отдаёт п
 называет такие вакансии (settings.auto_off); их автоотклики мост отдаёт без резюме (страницу не открывает — на hh
 отклик остаётся непросмотренным), а портал карточку из них не заводит.
 
+Владелец 11.12.2026: «Надо сделать так что бы у новых вакансий были отключены автоотклики дефолтно» — портал переносит
+автоотклики только у вакансий, где руководитель выбрал «Переносить», и с hh/1.11.0 называет именно их (settings.auto_on).
+Пока портал этот список присылает, резюме автоотклика мост открывает только у вакансий из него: у новой вакансии, которой
+портал ещё не видел, — тоже нет, с первого же взгляда на неё. Прежний портал списка не шлёт — действует auto_off.
+
 Прежние отклики закреплённой вакансии (hh/1.10.0)
 --------------------------------------------------
 Владелец 07.12.2026: «Нелинейные вакансии» воронки найма закрепляются за вакансией hh, и её отклики, пришедшие до
@@ -182,7 +187,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.10.0'
+VERSION = 'hh/1.11.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -1084,6 +1089,7 @@ class HhBridge:
         self.vacancy_since = {}        # вакансии, включённые позже общей отсечки: id → с какого момента
         self.off = set()
         self.auto_off = set()          # вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0)
+        self.auto_on = None            # вакансии, чьи автоотклики портал переносит (портал с hh/1.11.0); None — не сказал
         self.portal_carried = set()    # вакансии, чьи отклики портал от моста уже получал (портал с hh/1.8.0)
         self.backfill = {}             # вакансия → с какого момента дочитать её прежние отклики (портал с hh/1.10.0)
         self.account = None
@@ -1266,6 +1272,19 @@ class HhBridge:
             if auto_off != self.auto_off:
                 log.info('портал: автоотклики не переносятся у вакансий %s', ', '.join(sorted(auto_off)) or '—')
             self.auto_off = auto_off
+        # Где автоотклики переносятся (портал с hh/1.11.0, владелец 11.12.2026: «у новых вакансий были отключены
+        # автоотклики дефолтно»): у всех остальных, и у новой вакансии, резюме автоотклика мост не открывает.
+        auto_on = settings.get('auto_on')
+        if isinstance(auto_on, list):
+            auto_on = {str(x) for x in auto_on}
+            if auto_on != self.auto_on:
+                log.info('портал: автоотклики переносятся только у вакансий %s', ', '.join(sorted(auto_on)) or '—')
+            self.auto_on = auto_on
+        elif settings and self.auto_on is not None:
+            # Портал ответил настройками без списка — он старше hh/1.11.0 (откат): автоотклики не переносятся только у
+            # вакансий из auto_off, как раньше.
+            log.info('портал не называет, где автоотклики переносятся, — действует только auto_off')
+            self.auto_on = None
         if 'next_poll_sec' in reply:
             self.interval = _clamp_interval(reply.get('next_poll_sec'), self.interval)
         for row in reply.get('results') or []:
@@ -1439,7 +1458,7 @@ class HhBridge:
                 if item['topic_id'] not in queued:
                     # Автоотклик вакансии, где их не переносят, в воронку не пойдёт — его резюме не открываем, чтобы на hh
                     # отклик остался непросмотренным.
-                    if not (item.get('auto_response') and vacancy['id'] in self.auto_off):
+                    if not (item.get('auto_response') and self._auto_off(vacancy['id'])):
                         self._attach_resume(item)
                     self.pending.append(item)
                     queued.add(item['topic_id'])
@@ -1451,6 +1470,11 @@ class HhBridge:
         self.state['read_ok_at'] = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
         self.state.pop('no_access_at', None)
         self.site.save_session()
+
+    def _auto_off(self, vacancy_id):
+        """Автоотклики вакансии портал не переносит: она в его списке auto_off или — если портал называет, где они
+        переносятся (auto_on, портал с hh/1.11.0), — её в этом списке нет."""
+        return vacancy_id in self.auto_off or (self.auto_on is not None and vacancy_id not in self.auto_on)
 
     def _attach_resume(self, item):
         """Резюме и письмо нового отклика (владелец 23.11.2026 выбрал «Полное резюме и письмо»). Страница не открылась —
