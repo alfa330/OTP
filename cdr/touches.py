@@ -81,6 +81,24 @@ TYPE_IN_MISSED = "Входящий (не приняли)"
 # ни на «Табло ОП», ни в режиме «Сделки» не считаются: работы оператора в них нет.
 TYPE_IN_BEFORE_QUEUE = "Входящий (не дошёл до очереди)"
 
+# Короткий сброс (IC-377, СВ отдела продаж 11.12.2026; решение владельца в тот же день —
+# «и из AR, и из SL»): клиент дошёл до очереди и положил трубку, прождав в ней меньше
+# SHORT_DROP_SECONDS. Пропущенным такой звонок не считается нигде: ни поступившим, ни
+# потерянным на «Табло ОП», в его отбивке и в «Отчёте по входу» — значит, AR и SL он не
+# двигает, — ни непринятым в итогах «Касаний», ни звонком оператора. Ровно пять секунд —
+# уже не короткий («до 5» и «от 5» владельца, как в «Отчёте по входу» с 12.11.2026).
+#
+# В базе касание хранится как пришло от моста («Входящий (не приняли)»): признак выводится
+# при чтении из ожидания по журналу очередей станции (`wait_seconds`). Поэтому он сразу
+# действует и на прошлые сутки, а мост и перечитка станции не нужны. Ожидание неизвестно
+# (сутки до 22.09.2026, журнал не прочитался) — коротким сбросом звонок не считается.
+# Робот пропущенных (cdr/missed.py) такие звонки по-прежнему передаёт на перезвон: это
+# работа с клиентом, а не отчётность (решение владельца 11.12.2026).
+SHORT_DROP_SECONDS = 5
+# Под этим типом короткий сброс показывают строки, сегмент и выгрузка «Касаний». В базе
+# такого типа нет: SQL-двойник правила — queries.SHORT_DROP_SQL.
+TYPE_IN_SHORT_DROP = "Входящий (сброс до %d с)" % SHORT_DROP_SECONDS
+
 RESULT_TALK = "Разговор"
 RESULT_DROPPED = "Сброс без разговора"
 RESULT_NO_ANSWER = "Не ответил"
@@ -100,6 +118,27 @@ _DISPOSITION_RESULT = {
     "BUSY": RESULT_BUSY,
     "FAILED": RESULT_FAILED,
 }
+
+
+def is_short_drop(touch):
+    """Короткий сброс (см. SHORT_DROP_SECONDS): входящий без разговора, прождавший в очереди
+    меньше пяти секунд. Одно правило на табло, «Отчёт по входу», отчёт по активности и
+    сводку «Касаний»; в SQL — queries.SHORT_DROP_SQL, тест сверяет их на одних примерах.
+
+    «Без разговора» — как у табло (snapshot.aggregate): принят только «Входящий» с
+    разговором; у принятого `wait_seconds` — ожидание до ответа, и коротким он не бывает."""
+    call_type = touch.get("call_type")
+    if call_type not in (TYPE_IN, TYPE_IN_MISSED):
+        return False
+    if call_type == TYPE_IN and int(touch.get("talk_seconds") or 0) > 0:
+        return False
+    wait = touch.get("wait_seconds")
+    if wait is None or wait == "":
+        return False
+    try:
+        return int(wait) < SHORT_DROP_SECONDS
+    except (TypeError, ValueError):
+        return False
 
 
 def norm_phone(value):
@@ -644,12 +683,16 @@ def learn_prefix_lines(seen):
 def summarize(touches):
     """Сводка по списку касаний — то, что показывается карточками над таблицей.
 
-    Двойник queries.summary: не дошедшие до очереди в итоги не входят, их число — отдельно."""
+    Двойник queries.summary: не дошедшие до очереди и короткие сбросы в итоги не входят,
+    их числа — отдельно."""
     before_queue = sum(1 for t in touches if t["call_type"] == TYPE_IN_BEFORE_QUEUE)
-    touches = [t for t in touches if t["call_type"] != TYPE_IN_BEFORE_QUEUE]
+    short_drops = sum(1 for t in touches if is_short_drop(t))
+    touches = [t for t in touches
+               if t["call_type"] != TYPE_IN_BEFORE_QUEUE and not is_short_drop(t)]
     talk = [t for t in touches if t["talk_seconds"] > 0]
     return {
         "before_queue": before_queue,
+        "short_drops": short_drops,
         "total": len(touches),
         "talks": len(talk),
         "outgoing": sum(1 for t in touches if t["call_type"] == TYPE_OUT),

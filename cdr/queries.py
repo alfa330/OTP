@@ -503,11 +503,26 @@ def cleanup_due(cursor, hours=24):
 # Чтение касаний
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Короткий сброс (IC-377) — SQL-двойник touches.is_short_drop: входящий без разговора,
+# прождавший в очереди меньше touches.SHORT_DROP_SECONDS. В базе такого типа нет — касание
+# лежит, как его прислал мост, а признак выводится при чтении из ожидания по журналу очередей
+# (поэтому он действует и на прошлые сутки). Параметры — из _params.
+SHORT_DROP_SQL = (
+    "(t.call_type IN (%(in_type)s, %(in_missed_type)s)"
+    " AND NOT (t.call_type = %(in_type)s AND COALESCE(t.talk_seconds, 0) > 0)"
+    " AND t.wait_seconds IS NOT NULL AND t.wait_seconds < %(short_drop_seconds)s)")
+
+# Тип касания, как его показывает раздел: короткий сброс — своим типом (сегмент фильтра,
+# колонка «Тип» в таблице и в файле), остальное — как в базе. По нему же фильтр по типу:
+# «Не приняли» коротких сбросов не показывает — непринятыми они не считаются.
+CALL_TYPE_SQL = ("(CASE WHEN " + SHORT_DROP_SQL + " THEN %(short_drop_type)s"
+                 " ELSE t.call_type END)")
+
 _FILTER_SQL = """
   FROM cdr_touches t
   LEFT JOIN cdr_missed_leads ml ON ml.linkedid = t.linkedid AND ml.phone = t.phone
  WHERE t.call_day BETWEEN %(day_from)s AND %(day_to)s
-   AND (%(call_type)s IS NULL OR t.call_type = %(call_type)s)
+   AND (%(call_type)s IS NULL OR """ + CALL_TYPE_SQL + """ = %(call_type)s)
    AND (%(result)s    IS NULL OR t.result    = %(result)s)
    AND (%(ext)s       IS NULL OR t.ext       = %(ext)s)
    AND (%(queue)s     IS NULL OR t.queue LIKE '%%' || %(queue)s || '%%')
@@ -551,13 +566,18 @@ def _params(day_from, day_to, filters):
         'park_lines': list(park[1]) if park else [],
         'park_known': list(park[2]) if park else [],
         'before_queue_type': touches_mod.TYPE_IN_BEFORE_QUEUE,
+        'in_type': touches_mod.TYPE_IN,
+        'in_missed_type': touches_mod.TYPE_IN_MISSED,
+        'short_drop_seconds': touches_mod.SHORT_DROP_SECONDS,
+        'short_drop_type': touches_mod.TYPE_IN_SHORT_DROP,
     }
 
 
-# Звонки, не дошедшие до очереди, видны строками таблицы и в файле, но ни в один итог
-# не входят: оператора в них нет, и «Касаний», «Операторы», «По дням» остаются теми же,
-# что до появления этих строк. Условие дописывается к _FILTER_SQL в каждом итоге.
-COUNTED_SQL = " AND t.call_type <> %(before_queue_type)s"
+# Звонки, не дошедшие до очереди, и короткие сбросы (IC-377) видны строками таблицы и в
+# файле, но ни в один итог не входят: оператору они не поступали или клиент положил трубку
+# раньше, чем его могли взять. «Касаний», «Операторы», «По дням» и разрезы их не видят.
+# Условие дописывается к _FILTER_SQL в каждом итоге.
+COUNTED_SQL = " AND t.call_type <> %(before_queue_type)s AND NOT " + SHORT_DROP_SQL
 
 
 # Разговор: точное значение со станции (плечо агента), а без него — billsec строки,
@@ -567,7 +587,8 @@ COUNTED_SQL = " AND t.call_type <> %(before_queue_type)s"
 TALK_SQL = "COALESCE(t.talk_measured_seconds, t.talk_seconds)"
 
 
-_COLUMNS = ("t.started_at, t.answered_at, t.phone, t.ext, t.call_type, t.result, "
+# Тип — CALL_TYPE_SQL: у короткого сброса строка таблицы и файла называет его сама.
+_COLUMNS = ("t.started_at, t.answered_at, t.phone, t.ext, " + CALL_TYPE_SQL + ", t.result, "
             + TALK_SQL + ", t.dial_seconds, t.queue, t.recording_url, "
             "t.linkedid, t.legs, t.queued_at, t.wait_seconds, t.talk_measured_seconds, "
             "t.hangup_side, t.line_number, t.ring_ms")
@@ -689,24 +710,28 @@ def iter_touches(cursor, day_from, day_to, filters=None, chunk=5000):
 def summary(cursor, day_from, day_to, filters=None):
     """Сводка периода одним запросом — карточки над таблицей.
 
-    Не дошедшие до очереди в «Касаний» и «Клиентов» не входят (разговора, оператора и
-    записи у них нет, так что остальные счётчики их не видят и так) — их число отдельно,
-    `before_queue`. Двойник на Python — touches.summarize."""
+    Не дошедшие до очереди и короткие сбросы (IC-377) в «Касаний», «Входящих», «не
+    приняли», «Клиентов» и внутренние номера не входят — их числа отдельно, `before_queue` и
+    `short_drops`. Разговора и записи у них нет, так что остальные счётчики их не видят и
+    так. Переданные роботом пропущенных считаются со всеми: короткий сброс робот передаёт
+    на перезвон, как и раньше. Двойник на Python — touches.summarize."""
+    counted = "t.call_type <> %(before_queue_type)s AND NOT " + SHORT_DROP_SQL
     cursor.execute("""
-        SELECT COUNT(*) FILTER (WHERE t.call_type <> %(before_queue_type)s),
+        SELECT COUNT(*) FILTER (WHERE """ + counted + """),
                COUNT(*) FILTER (WHERE t.talk_seconds > 0),
                COUNT(*) FILTER (WHERE t.call_type = 'Исходящий'),
-               COUNT(*) FILTER (WHERE t.call_type = 'Входящий'),
-               COUNT(*) FILTER (WHERE t.call_type = 'Входящий (не приняли)'),
+               COUNT(*) FILTER (WHERE t.call_type = 'Входящий' AND NOT """ + SHORT_DROP_SQL + """),
+               COUNT(*) FILTER (WHERE t.call_type = 'Входящий (не приняли)' AND NOT """ + SHORT_DROP_SQL + """),
                COALESCE(SUM(""" + TALK_SQL + """), 0),
-               COUNT(DISTINCT t.ext) FILTER (WHERE t.ext <> ''),
-               COUNT(DISTINCT t.phone) FILTER (WHERE t.call_type <> %(before_queue_type)s),
+               COUNT(DISTINCT t.ext) FILTER (WHERE t.ext <> '' AND NOT """ + SHORT_DROP_SQL + """),
+               COUNT(DISTINCT t.phone) FILTER (WHERE """ + counted + """),
                COUNT(*) FILTER (WHERE t.recording_url IS NOT NULL),
                COUNT(*) FILTER (WHERE t.call_type = %(before_queue_type)s),
                COUNT(*) FILTER (WHERE ml.amo_lead_id IS NOT NULL),
-               COUNT(*) FILTER (WHERE ml.amo_lead_id IS NULL AND ml.syntony_sent_at IS NOT NULL)
+               COUNT(*) FILTER (WHERE ml.amo_lead_id IS NULL AND ml.syntony_sent_at IS NOT NULL),
+               COUNT(*) FILTER (WHERE """ + SHORT_DROP_SQL + """)
     """ + _FILTER_SQL, _params(day_from, day_to, filters))
-    row = tuple(cursor.fetchone() or ()) + (0,) * 12
+    row = tuple(cursor.fetchone() or ()) + (0,) * 13
     return {
         'total': int(row[0]), 'talks': int(row[1]), 'outgoing': int(row[2]),
         'incoming': int(row[3]), 'incoming_missed': int(row[4]),
@@ -717,6 +742,7 @@ def summary(cursor, day_from, day_to, filters=None):
         # в Syntony (SALES-4). В периоде, захватившем переезд, бывают обе.
         'amo_transferred': int(row[10] or 0),
         'syntony_transferred': int(row[11] or 0),
+        'short_drops': int(row[12] or 0),
     }
 
 

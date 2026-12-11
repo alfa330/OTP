@@ -86,7 +86,10 @@ def reason(touch, dead=frozenset()):
 
     dead — номера линий, с которых входящие до очереди не доходят (dead_lines)."""
     call_type = touch.get('call_type')
+    # Сброс до 5 с (IC-377) — тот же непринятый, только раздел называет его своим типом
+    # (queries.CALL_TYPE_SQL): причина «без оператора» у него та же.
     if touch.get('ext') or call_type not in (touches_mod.TYPE_IN_MISSED,
+                                             touches_mod.TYPE_IN_SHORT_DROP,
                                              touches_mod.TYPE_IN_BEFORE_QUEUE):
         return ''
     if call_type == touches_mod.TYPE_IN_BEFORE_QUEUE:

@@ -157,7 +157,7 @@ def load_touches(cursor, exts, day_from, day_to):
         return []
     cursor.execute("""
         SELECT started_at, answered_at, ext, call_type, result, talk_seconds,
-               dial_seconds, queue, talk_measured_seconds
+               dial_seconds, queue, talk_measured_seconds, wait_seconds
           FROM cdr_touches
          WHERE call_day BETWEEN %s AND %s
            AND ext = ANY(%s)
@@ -169,6 +169,8 @@ def load_touches(cursor, exts, day_from, day_to):
         'ext': row[2] or '', 'call_type': row[3] or '', 'result': row[4] or '',
         'talk_seconds': int(row[5] or 0), 'dial_seconds': int(row[6] or 0), 'queue': row[7] or '',
         'talk_measured_seconds': None if row[8] is None else int(row[8]),
+        # Ожидание в очереди — по нему узнаётся короткий сброс (touches.is_short_drop).
+        'wait_seconds': None if row[9] is None else int(row[9]),
     } for row in cursor.fetchall()]
 
 

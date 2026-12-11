@@ -15,7 +15,7 @@ import {
     amoAnsweredNote, amoMark, hms, hours, lineCaption, missedFilterShown, missedHint, operatorNote,
     percent, prettyPhone, reportParams,
     REPORTS, reportState, resultTone, ringSeconds, seconds, shortDay, shortTime, silence,
-    splitCallType, TYPE_IN_BEFORE_QUEUE,
+    splitCallType, TYPE_IN_BEFORE_QUEUE, TYPE_IN_SHORT_DROP,
 } from './touchMeta';
 import DealsView from './DealsView';
 import LivePanel, { CallButton, usePbxLive } from './LivePanel';
@@ -72,6 +72,9 @@ const TYPE_SEGMENTS = [
     { value: 'Исходящий', label: 'Исходящие', icon: <PhoneOutgoing size={13} /> },
     { value: 'Входящий', label: 'Входящие', icon: <PhoneIncoming size={13} /> },
     { value: 'Входящий (не приняли)', label: 'Не приняли', icon: <PhoneMissed size={13} /> },
+    /* Короткий сброс (IC-377): дошёл до очереди и положил трубку раньше 5 секунд — непринятым
+       не считается, поэтому в «Не приняли» его нет, а найти его можно здесь. */
+    { value: TYPE_IN_SHORT_DROP, label: 'Сброс до 5 с', icon: <PhoneMissed size={13} /> },
     { value: TYPE_IN_BEFORE_QUEUE, label: 'До очереди', icon: <PhoneOff size={13} /> },
 ];
 
@@ -571,7 +574,7 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
             <div className="mt-4 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                 <IosSegmented value={tab} options={TABS} onChange={setTab} ariaLabel="Что показывать" />
                 {tab === 'touches' ? (
-                    /* Пять сегментов на телефоне в ширину не помещаются — прокрутка, а не перенос. */
+                    /* Шесть сегментов на телефоне в ширину не помещаются — прокрутка, а не перенос. */
                     <div className="-mx-1 max-w-full overflow-x-auto px-1">
                         <IosSegmented value={callType} options={TYPE_SEGMENTS} onChange={applyCallType}
                                       ariaLabel="Тип звонка" />

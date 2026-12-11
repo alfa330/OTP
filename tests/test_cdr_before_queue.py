@@ -134,16 +134,27 @@ class QueryTests(unittest.TestCase):
     def test_every_aggregate_leaves_them_out(self):
         for name in ('operator_stats', 'daily_stats', 'breakdown'):
             self.assertIn('COUNTED_SQL', inspect.getsource(getattr(queries, name)), name)
-        self.assertEqual(queries.COUNTED_SQL.strip(), 'AND t.call_type <> %(before_queue_type)s')
+        # Следом за ними из итогов уходят и сбросы до 5 с (IC-377, tests/test_cdr_short_drops.py).
+        self.assertTrue(queries.COUNTED_SQL.strip().startswith(
+            'AND t.call_type <> %(before_queue_type)s AND NOT '), queries.COUNTED_SQL)
 
     def test_summary_counts_them_separately(self):
-        source = ' '.join(inspect.getsource(queries.summary).split())
-        self.assertIn('SELECT COUNT(*) FILTER (WHERE t.call_type <> %(before_queue_type)s)', source)
-        self.assertIn('COUNT(DISTINCT t.phone) FILTER (WHERE t.call_type <> %(before_queue_type)s)',
-                      source)
-        self.assertIn("'before_queue': int(row[9])", source)
-        params = queries._params(date(2026, 9, 24), date(2026, 9, 24), {})
-        self.assertEqual(params['before_queue_type'], T.TYPE_IN_BEFORE_QUEUE)
+        class Cursor:
+            def execute(self, sql, params):
+                self.sql, self.params = ' '.join(sql.split()), params
+
+            def fetchone(self):
+                return None
+        cursor = Cursor()
+        summary = queries.summary(cursor, date(2026, 9, 24), date(2026, 9, 24))
+        self.assertIn('SELECT COUNT(*) FILTER (WHERE t.call_type <> %(before_queue_type)s AND NOT ',
+                      cursor.sql)
+        self.assertIn('COUNT(DISTINCT t.phone) FILTER (WHERE t.call_type <> %(before_queue_type)s '
+                      'AND NOT ', cursor.sql)
+        self.assertIn('COUNT(*) FILTER (WHERE t.call_type = %(before_queue_type)s)', cursor.sql)
+        self.assertIn("'before_queue': int(row[9])", inspect.getsource(queries.summary))
+        self.assertEqual(summary['before_queue'], 0)
+        self.assertEqual(cursor.params['before_queue_type'], T.TYPE_IN_BEFORE_QUEUE)
 
     def test_wallboard_does_not_see_them(self):
         source = ' '.join(inspect.getsource(queries.day_touches_compact).split())

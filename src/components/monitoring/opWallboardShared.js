@@ -276,7 +276,8 @@ export const opMeasuredNote = (snapshot) => {
 export const OP_METRICS = [
     {
         key: 'op_arrived', group: 'day', label: 'Входящих',
-        hint: 'Дошли до линии за сегодня',
+        // Сброс до 5 с ожидания (IC-377) входящим не считается — ни здесь, ни в AR и SL.
+        hint: 'Дошли до линии за сегодня, кроме сбросов до 5 с',
         read: (s) => ({ value: formatCount(s.totals?.arrived) }),
     },
     {
@@ -289,7 +290,7 @@ export const OP_METRICS = [
         // занято, нет ответа. Очередь станции сама «отвечает» звонок (в CDR он ANSWERED),
         // поэтому в отчёте FreePBX такие звонки пропущенными не считаются — а здесь считаются.
         key: 'op_missed', group: 'day', label: 'Потеряно',
-        hint: 'Дошли до линии, разговора с сотрудником не было',
+        hint: 'Ждали на линии от 5 с, разговора с сотрудником не было',
         read: (s) => ({
             value: formatCount(s.totals?.missed),
             tone: (s.totals?.missed || 0) > 0 ? 'warn' : 'neutral',

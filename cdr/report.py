@@ -48,6 +48,8 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from cdr import touches as touches_mod
+
 ALMATY = ZoneInfo('Asia/Almaty')
 
 # Стили — модульные константы. Создавать их в цикле нельзя, см. шапку.
@@ -336,6 +338,8 @@ def _fill_context(sheet, period_from, period_to, summary, generated_at,
             summary.get('outgoing', 0), summary.get('incoming', 0),
             summary.get('incoming_missed', 0))),
         ('Не дошли до очереди (в счёт касаний не входят)', summary.get('before_queue', 0)),
+        ('Сбросили в очереди раньше %d с (в счёт касаний не входят)'
+         % touches_mod.SHORT_DROP_SECONDS, summary.get('short_drops', 0)),
         ('Внутренних номеров', summary.get('operators', 0)),
         ('Уникальных номеров клиентов', summary.get('phones', 0)),
         ('Общее время разговоров', hms(summary.get('talk_seconds', 0))),
@@ -467,6 +471,8 @@ def _fill_summary(sheet, summary, by_type, by_result, operators):
     block('ГЛАВНОЕ', [
         ('Касаний', total),
         ('Не дошли до очереди (не входят в касания)', summary.get('before_queue', 0)),
+        ('Сбросили в очереди раньше %d с (не входят в касания)'
+         % touches_mod.SHORT_DROP_SECONDS, summary.get('short_drops', 0)),
         ('Закончились разговором', summary.get('talks', 0)),
         ('Дозваниваемость, %', _percent(summary.get('talks'), total)),
         ('Общее время разговоров, ч', _hours(summary.get('talk_seconds', 0))),

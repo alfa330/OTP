@@ -196,7 +196,10 @@ class DayTablesTests(unittest.TestCase):
         self.assertEqual(R.drops(touches), (2, 2))
         table = R.day_tables(touches, date(2026, 11, 2), date(2026, 11, 2))[0]
         jana = row_of(table, '3034')
-        self.assertEqual((jana['fact'], jana['answered'], jana['lost']), (6, 1, 5))
+        # Два сброса до 5 с (IC-377) — не звонки: в «Факт звонки» и «Потеряно» их нет, AR —
+        # по оставшимся четырём; ожидание неизвестно — звонок считается, как раньше.
+        self.assertEqual((jana['fact'], jana['answered'], jana['lost']), (4, 1, 3))
+        self.assertAlmostEqual(jana['ar'], 3 / 4)
         self.assertEqual((jana['drops_short'], jana['drops_long']), (2, 2))
         self.assertEqual((table['total']['drops_short'], table['total']['drops_long']), (2, 2))
 
@@ -205,7 +208,8 @@ class DayTablesTests(unittest.TestCase):
         self.assertEqual((itaxi['lost'], itaxi['drops_short'], itaxi['drops_long']), (0, 0, 0))
         jana = row_of(self.monday, '3034')
         self.assertEqual((jana['drops_short'], jana['drops_long']), (0, 1))
-        self.assertEqual(jana['lost'], jana['drops_short'] + jana['drops_long'])
+        # «Потеряно» — сбросы от 5 с; сбросы до 5 с в него не входят (IC-377).
+        self.assertEqual(jana['lost'], jana['drops_long'])
 
     def test_plan_is_the_same_weekday_a_week_before(self):
         jana = row_of(self.monday, '3034')
@@ -486,8 +490,11 @@ class WorkbookTests(unittest.TestCase):
         self.assertIn('÷ всё их время на линии за день', text)
         self.assertIn('Потеряно|Факт звонки − Принято', text)
         self.assertIn('AR%|Потеряно ÷ Факт звонки.', text)
-        self.assertIn('Сбросы на ожидании|Звонки из «Потеряно»', text)
-        self.assertIn('меньше 5 секунд и 5 секунд и больше', text)
+        self.assertIn('Сбросы на ожидании|Брошенные звонки', text)
+        # Короткий сброс (IC-377) звонком не считается — так и написано рядом с «Факт звонки».
+        self.assertIn('Меньше 5 секунд — короткие сбросы: звонками они не считаются', text)
+        self.assertIn('5 секунд и больше — часть «Потеряно»', text)
+        self.assertIn('короткие сбросы (клиент ушёл из очереди, прождав меньше 5 секунд)', text)
         self.assertIn('Вписать вручную|«План часов» — портал его не заполняет', text)
         self.assertIn('Факт часов ÷ План часов', text)
         self.assertNotIn('Нет данных станции', text)

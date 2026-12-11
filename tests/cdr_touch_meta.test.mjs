@@ -251,6 +251,13 @@ test('подпись под «Входящих»: сколько ушло в к�
     assert.equal(missedHint(null), 'не приняли 0');
 });
 
+test('подпись под «Входящих»: сбросы до 5 с — отдельно от «не приняли» (IC-377)', () => {
+    // Робот передаёт на перезвон и их, поэтому число стоит перед передачами в CRM.
+    assert.equal(missedHint({ incoming_missed: 30, short_drops: 12, syntony_transferred: 35 }),
+                 'не приняли 30 · до 5 с сбросили 12 · в Syntony 35');
+    assert.equal(missedHint({ incoming_missed: 30, short_drops: 0 }), 'не приняли 30');
+});
+
 test('фильтр «Только переданные в CRM» — только там, где он может что-то найти', () => {
     assert.equal(missedFilterShown({ missed_amo: { enabled: true } }, {}, {}), true);
     assert.equal(missedFilterShown({}, { amo_transferred: 2 }, {}), true);

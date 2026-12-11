@@ -16,6 +16,11 @@ export const TYPE_IN_MISSED = 'Входящий (не приняли)';
 /* Клиент положил трубку на приветствии — до очереди и оператора звонок не дошёл.
    Строкой в таблице виден, в итоги не входит (cdr/touches.py, cdr/queries.py). */
 export const TYPE_IN_BEFORE_QUEUE = 'Входящий (не дошёл до очереди)';
+/* Короткий сброс (IC-377): клиент дошёл до очереди и положил трубку, прождав меньше 5 секунд.
+   Непринятым не считается и в итоги не входит — как и на «Табло ОП». Такого типа в базе нет:
+   сервер называет так строку при чтении (cdr/queries.py: CALL_TYPE_SQL, cdr/touches.py:
+   TYPE_IN_SHORT_DROP — тест сверяет строки). */
+export const TYPE_IN_SHORT_DROP = 'Входящий (сброс до 5 с)';
 
 export const RESULT_TALK = 'Разговор';
 export const RESULT_DROPPED = 'Сброс без разговора';
@@ -196,10 +201,14 @@ export const amoAnsweredNote = (touch) => (
         ? `В ${missedCrmName(touch)} не передан: ${touch.amo_note.charAt(0).toLowerCase()}${touch.amo_note.slice(1)}`
         : '');
 
-/** Подпись под «Входящих»: сколько не приняли и сколько из них ушло на перезвон в CRM.
+/** Подпись под «Входящих»: сколько не приняли, сколько сбросили до 5 с (IC-377: это не
+ *  «не приняли», но на перезвон робот передаёт и их) и сколько ушло на перезвон в CRM.
  *  В периоде, захватившем переезд в Syntony (SALES-4), бывают обе CRM — тогда обе. */
 export const missedHint = (summary) => {
     const parts = [`не приняли ${(summary?.incoming_missed || 0).toLocaleString('ru-RU')}`];
+    if (summary?.short_drops) {
+        parts.push(`до 5 с сбросили ${summary.short_drops.toLocaleString('ru-RU')}`);
+    }
     if (summary?.syntony_transferred) {
         parts.push(`в Syntony ${summary.syntony_transferred.toLocaleString('ru-RU')}`);
     }
@@ -280,7 +289,8 @@ export const REPORTS = [
         text: 'Входящая линия по дням и очередям: план и факт звонков, принято, потеряно, AR, '
             + 'сбросы на ожидании до и от 5 секунд, AHT и SL за 20 секунд; за день — ОСС, факт часов и CR% '
             + '(смены «Основы» по графику против времени на линии). Считаются звонки клиентов, '
-            + 'дошедшие до очереди, — без автообзвона. План часов вписывается в файл вручную.',
+            + 'дошедшие до очереди, — без автообзвона и без сбросов до 5 секунд. План часов '
+            + 'вписывается в файл вручную.',
         path: '/reports/inbound',
         filtered: false,
         fileName: inboundReportFileName,
