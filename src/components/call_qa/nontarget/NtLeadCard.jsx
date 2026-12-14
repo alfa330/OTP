@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import {
-    Bot, Check, ChevronLeft, Copy, Link2, Loader2, Minus, Mic, PhoneIncoming, PhoneOutgoing, RotateCcw, X,
+    Bot, Check, ChevronLeft, Copy, Link2, Loader2, Minus, Mic, PhoneIncoming, PhoneOutgoing, RotateCcw, Scale, Undo2, X,
 } from 'lucide-react';
 import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput, IosHint, IosSegmented } from '../../ui/ios';
 import { buildNtLink, copyText } from '../evalLink';
-import { Clamp, ErrorCard, Field, Spinner, VerdictBadge } from './ntParts';
+import { plural } from '../queueDayRules';
+import { Clamp, ErrorCard, Field, ReactionMark, Spinner, VERDICT_ICONS, VerdictBadge, VerdictIcon } from './ntParts';
 import {
     CHANNEL_LABELS, CRITERIA_STATUS, fmtClock, fmtDateTime, fmtDuration, fmtMinutes, fmtTime, PHONE_SOURCES,
     REACTION_VIA, REACTIONS, reasonShort, TONE, URGENT_VERDICTS, VERDICT_ORDER, VERDICTS,
@@ -202,13 +203,17 @@ function ReviewBlock({ lead, canReview, onSave }) {
                                   options={[{ value: 'agree', label: 'ИИ прав' }, { value: 'other', label: 'Другой вердикт' }]} />
                     {mode === 'other' && (
                         <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                            {VERDICT_ORDER.filter((code) => code !== lead.verdict).map((code) => (
-                                <button key={code} type="button" onClick={() => setVerdict(code)} aria-pressed={verdict === code}
-                                        className={`flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
-                                            verdict === code ? 'bg-blue-50 text-blue-800 ring-1 ring-blue-200' : 'bg-slate-50 text-slate-700 hover:bg-slate-100'}`}>
-                                    <span aria-hidden="true">{VERDICTS[code].emoji}</span>{VERDICTS[code].label}
-                                </button>
-                            ))}
+                            {VERDICT_ORDER.filter((code) => code !== lead.verdict).map((code) => {
+                                const Icon = VERDICT_ICONS[code];
+                                return (
+                                    <button key={code} type="button" onClick={() => setVerdict(code)} aria-pressed={verdict === code}
+                                            className={`flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[12.5px] transition ${
+                                                verdict === code ? 'bg-blue-50 text-blue-800 ring-1 ring-blue-200' : 'bg-slate-50 text-slate-700 hover:bg-slate-100'}`}>
+                                        <Icon size={14} strokeWidth={2.2} aria-hidden="true" className={`shrink-0 ${TONE[VERDICTS[code].tone].text}`} />
+                                        {VERDICTS[code].label}
+                                    </button>
+                                );
+                            })}
                         </div>
                     )}
                     <textarea value={comment} onChange={(e) => setComment(e.target.value)} rows={2} maxLength={1000}
@@ -241,11 +246,11 @@ function ReactionBlock({ lead, canReact, onReact }) {
         if (ok) { setEditing(false); setComment(''); }
     };
     return (
-        <Section title="Реакция отдела продаж" hint="Заявку 🔴 ОП возвращает в работу или оспаривает — кнопками в отбивке Telegram или здесь.">
+        <Section title="Реакция отдела продаж" hint="Отдел продаж отмечает, что вернул заявку в работу или оспаривает вердикт, — кнопками в отбивке Telegram или здесь.">
             {reaction && !editing ? (
                 <div className="flex items-start justify-between gap-3 py-1.5">
                     <div className="min-w-0 text-[13px]">
-                        <p className="font-medium text-slate-800">{reaction.emoji} {reaction.label}</p>
+                        <ReactionMark code={lead.reaction} className="font-medium text-slate-800" />
                         {lead.reaction_comment && <p className="mt-1 text-slate-600">{lead.reaction_comment}</p>}
                         <p className="mt-1 text-[12px] text-slate-400">
                             {[lead.reaction_name, fmtDateTime(lead.reaction_at), REACTION_VIA[lead.reaction_via]].filter(Boolean).join(', ')}
@@ -259,10 +264,12 @@ function ReactionBlock({ lead, canReact, onReact }) {
                               placeholder="Комментарий — например, почему оспариваете" className={`${iosInput} resize-none`} />
                     <div className="grid grid-cols-2 gap-2">
                         <button type="button" disabled={Boolean(busy)} onClick={() => send('returned')} className={iosBtnPrimary}>
-                            {busy === 'returned' && <Loader2 size={14} className="animate-spin" />}✅ Вернули в работу
+                            {busy === 'returned' ? <Loader2 size={14} className="animate-spin" /> : <Undo2 size={14} aria-hidden="true" />}
+                            Вернули в работу
                         </button>
                         <button type="button" disabled={Boolean(busy)} onClick={() => send('disputed')} className={iosBtnSecondary}>
-                            {busy === 'disputed' && <Loader2 size={14} className="animate-spin" />}⚖️ Оспорить
+                            {busy === 'disputed' ? <Loader2 size={14} className="animate-spin" /> : <Scale size={14} aria-hidden="true" />}
+                            Оспорить
                         </button>
                     </div>
                     {reaction && <button type="button" onClick={() => setEditing(false)} className={`${iosBtnGhost} w-full`}>Отмена</button>}
@@ -398,8 +405,8 @@ export default function NtLeadCard({ apiBaseUrl, headers, leadId, onClose, showT
                     <div className={`${iosCard} space-y-3 p-4`}>
                         {lead.state === 'done' && verdict ? (
                             <>
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-[20px]" aria-hidden="true">{verdict.emoji}</span>
+                                <div className="flex flex-wrap items-center gap-2.5">
+                                    <VerdictIcon code={lead.verdict} />
                                     <span className="text-[17px] font-semibold text-slate-900">{verdict.label}</span>
                                     {lead.driver_registered && (
                                         <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11.5px] font-medium text-emerald-700 ring-1 ring-emerald-100">
@@ -435,7 +442,8 @@ export default function NtLeadCard({ apiBaseUrl, headers, leadId, onClose, showT
                     <div className="flex items-center justify-between px-1">
                         <span className={iosGroupLabel}>Общение с клиентом</span>
                         <span className="text-[12px] tabular-nums text-slate-400">
-                            {facts.calls || 0} зв. · {facts.messages || 0} сообщ.
+                            {facts.calls || 0} {plural(facts.calls || 0, 'звонок', 'звонка', 'звонков')}
+                            {' · '}{facts.messages || 0} {plural(facts.messages || 0, 'сообщение', 'сообщения', 'сообщений')}
                         </span>
                     </div>
                     <div className={`${iosCard} p-3 sm:p-4`}>

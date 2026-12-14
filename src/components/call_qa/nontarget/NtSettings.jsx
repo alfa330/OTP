@@ -218,7 +218,7 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                             <IosTimePicker value={sla.night_deadline} allowEmpty={false} disabled={disabled} ariaLabel="Срок для ночных заявок"
                                            onChange={(v) => set(['sla', 'night_deadline'], v)} />
                         </Row>
-                        <Row label="Попыток дозвона, если контакта не было" hint="Меньше — «🔴 Закрыт без контакта».">
+                        <Row label="Попыток дозвона, если контакта не было" hint="Меньше — вердикт «Закрыт без контакта».">
                             <NumberField value={sla.min_attempts} min={1} max={20} disabled={disabled} label="Попыток дозвона"
                                          onChange={(v) => set(['sla', 'min_attempts'], v)} />
                         </Row>
@@ -315,17 +315,17 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                                 <span className="text-[13px] text-slate-700">{notify.chat_title || 'не выбран'}</span>
                             )}
                         </Row>
-                        <Row label="Сводка дня" hint="Одно сообщение за отчётные сутки: вердикты, топ нарушений и причин, менеджеры, 🔴 со ссылками.">
+                        <Row label="Сводка дня" hint="Одно сообщение за отчётные сутки: вердикты, топ нарушений и причин, менеджеры, заявки «Вернуть в работу» со ссылками.">
                             <IosToggle checked={notify.summary} disabled={disabled} onChange={(v) => set(['notify', 'summary'], v)} ariaLabel="Сводка дня" />
                         </Row>
-                        <Row label="Срочные по 🔴 с кнопками" hint="Отдельное сообщение на каждую заявку «вернуть в работу» — с упоминанием менеджера и кнопками «Вернули в работу» и «Оспорить».">
+                        <Row label="Срочные с кнопками" hint="Отдельное сообщение на каждую заявку «вернуть в работу» — с упоминанием менеджера и кнопками «Вернули в работу» и «Оспорить».">
                             <IosToggle checked={notify.urgent} disabled={disabled} onChange={(v) => set(['notify', 'urgent'], v)} ariaLabel="Срочные отбивки" />
                         </Row>
                         <Row label="Время отправки">
                             <IosTimePicker value={notify.send_time} allowEmpty={false} disabled={disabled} ariaLabel="Время отправки"
                                            onChange={(v) => set(['notify', 'send_time'], v)} />
                         </Row>
-                        <Row label="Реагировать на 🔴 до">
+                        <Row label="Реагировать на срочные до">
                             <IosTimePicker value={notify.react_until} allowEmpty={false} disabled={disabled} ariaLabel="Срок реакции"
                                            onChange={(v) => set(['notify', 'react_until'], v)} />
                         </Row>

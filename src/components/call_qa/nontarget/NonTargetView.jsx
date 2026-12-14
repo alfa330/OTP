@@ -15,7 +15,7 @@ import { addDays, fmtDateTime, isoDay, redCount, weekOf } from './ntRules';
 /* Вкладка «Маркетинг» раздела «ИИ-оценка»: ежедневный разбор нецелевых заявок Syntony
  * (IC-365, БФТ Сейтақын Т.). Каждое утро сервер сам разбирает заявки, закрытые вчера как
  * нецелевые: звонки с расшифровкой, переписку, чек-лист SLA и вердикт — и шлёт сводку и
- * срочные по 🔴 в Telegram. Здесь — то же глазами человека:
+ * срочные по «вернуть в работу» в Telegram. Здесь — то же глазами человека:
  *
  *   Дни       дни по месяцам, как «Очередь ревью»: сколько нецелевых и из чего состоит день;
  *   День      плитки вердиктов (они же фильтр), разбивки и список заявок;
@@ -154,7 +154,7 @@ export default function NonTargetView({ apiBaseUrl, withAccessTokenHeader, showT
         setSending(true);
         axios.post(`${apiBaseUrl}/api/ai-qa/nontarget/send-summary`, { day }, { headers: headers() })
             .then((r) => {
-                showToast?.(`Сводка отправлена${r.data?.urgent_sent ? `, срочных по 🔴 — ${r.data.urgent_sent}` : ''}`, 'success');
+                showToast?.(`Сводка отправлена${r.data?.urgent_sent ? `, срочных — ${r.data.urgent_sent}` : ''}`, 'success');
                 loadDay(day);
             })
             .catch((e) => showToast?.(e?.response?.data?.error || 'Сводка не ушла', 'error'))
@@ -236,7 +236,7 @@ export default function NonTargetView({ apiBaseUrl, withAccessTokenHeader, showT
         <div className="flex items-start gap-2.5 rounded-2xl bg-amber-50 px-4 py-3 text-[13px] text-amber-800 ring-1 ring-amber-100">
             <AlertTriangle size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
             <span>
-                Чат для отбивок не выбран — сводка и срочные по 🔴 никуда не уходят.{' '}
+                Чат для отбивок не выбран — сводка и срочные никуда не уходят.{' '}
                 <button type="button" onClick={() => setSettingsOpen(true)} className="font-medium underline">Выбрать чат</button>
             </span>
         </div>

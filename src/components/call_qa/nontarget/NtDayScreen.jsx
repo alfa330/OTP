@@ -1,29 +1,36 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Clock3, Loader2, Send } from 'lucide-react';
-import { iosBtnGhost, iosCard, iosGroupLabel, IosHint, IosSegmented } from '../../ui/ios';
+import { CheckCircle2, Clock3, Loader2, Send, X } from 'lucide-react';
+import { iosBtnGhost, iosCard, iosGroupLabel, IosHint } from '../../ui/ios';
 import { DayHeader, RowChevron } from '../dayKit';
 import { plural } from '../queueDayRules';
-import { ErrorCard, Spinner, Stat, VerdictDot } from './ntParts';
+import { ErrorCard, ReactionMark, Spinner, Stat, ToneDot, VerdictDot } from './ntParts';
 import {
-    CHANNEL_LABELS, fmtTime, matchesFilter, pct, reactionOverdue, REACTIONS, reasonShort, redCount, VERDICTS,
+    capitalize, CHANNEL_LABELS, fmtTime, matchesFilter, pct, reactionOverdue, REACTIONS, reasonShort, redCount, VERDICTS,
 } from './ntRules';
 
 /* Экран дня: сколько закрыли нецелевыми и что из этого вышло, кто и где нарушает, список заявок.
  *
  * Плитки вердиктов — они же фильтр списка (нажатие сужает список, повторное — снимает): так
  * от «3 вернуть в работу» до самих трёх заявок — одно касание, без второй панели фильтров.
+ * Выбранный вердикт виден плашкой над списком с крестиком «показать все».
  * Разбивки (нарушения, причины, менеджеры, каналы) — компактными списками «что — сколько»;
  * доли — только с явным знаменателем «из N закрытых».
  */
 
-const FILTERS = [
-    { value: 'all', label: 'Все' },
-    { value: 'red', label: '🔴 Вернуть' },
-    { value: 'wrong_reason', label: '🟠' },
-    { value: 'sla_violation', label: '🟡' },
-    { value: 'confirmed', label: '🟢' },
-    { value: 'no_data', label: '⚪' },
-];
+/* «Вернуть в работу» и «с нарушением SLA» у менеджера — точкой тона и числом; нули не пишем. */
+function ToneCounts({ items }) {
+    const shown = items.filter((item) => item.value > 0);
+    if (!shown.length) return null;
+    return (
+        <span className="inline-flex items-center gap-2" aria-label={shown.map((item) => `${item.label} ${item.value}`).join(', ')}>
+            {shown.map((item) => (
+                <span key={item.tone} className="inline-flex items-center gap-1" title={item.label}>
+                    <ToneDot tone={item.tone} className="h-1.5 w-1.5" />{item.value}
+                </span>
+            ))}
+        </span>
+    );
+}
 
 function TopList({ title, hint, items, render, empty }) {
     return (
@@ -96,7 +103,7 @@ function LeadRow({ row, day, reactUntil, onOpen }) {
             <div className="flex shrink-0 flex-col items-end gap-1 pt-0.5">
                 <span className="text-[12px] tabular-nums text-slate-400">{fmtTime(row.closed_at)}</span>
                 {reaction ? (
-                    <span className="text-[11.5px] text-slate-500">{reaction.emoji} {reaction.label}</span>
+                    <ReactionMark code={row.reaction} className="text-[11.5px] text-slate-500" />
                 ) : overdue ? (
                     <span className="text-[11.5px] font-medium text-rose-600">нет реакции</span>
                 ) : null}
@@ -145,6 +152,7 @@ export default function NtDayScreen({ day, data, error, loading, earlier, later,
         { key: 'confirmed', label: 'Подтверждён', value: stats.by_verdict.confirmed, tone: 'green' },
         { key: 'no_data', label: 'Нет данных', value: stats.by_verdict.no_data, tone: 'gray' },
     ];
+    const activeTile = filter !== 'all' ? tiles.find((tile) => tile.key === filter) || null : null;
     const channels = (stats.channels || []).slice(0, 5);
     const managers = (stats.managers || []).slice(0, 6);
     return (
@@ -169,23 +177,26 @@ export default function NtDayScreen({ day, data, error, loading, earlier, later,
             <div className={`${iosCard} grid grid-cols-2 gap-px overflow-hidden bg-slate-100 sm:grid-cols-3 lg:grid-cols-6`}>
                 {tiles.map((tile) => (
                     <Stat key={tile.key} label={tile.label} value={tile.value} sub={tile.sub} tone={tile.tone}
-                          active={filter === tile.key}
+                          active={filter !== 'all' && filter === tile.key}
                           onClick={() => setFilter((current) => (current === tile.key || tile.key === 'all' ? 'all' : tile.key))} />
                 ))}
             </div>
 
             <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-4">
                 <TopList title="Нарушения SLA" items={(stats.violations || []).slice(0, 5)} empty="Нарушений нет"
-                         render={(item) => <CountRow key={item.code} label={item.label} count={item.count} />} />
+                         render={(item) => <CountRow key={item.code} label={capitalize(item.label)} count={item.count} />} />
                 <TopList title="Фактические причины" items={(stats.actual_reasons || []).slice(0, 5)}
                          hint="Причина по разговору — её определяет ИИ по справочнику причин из настроек."
                          empty="Ещё нет разобранных разговоров"
                          render={(item) => <CountRow key={item.reason} label={reasonShort(item.reason)} count={item.count} />} />
                 <TopList title="Менеджеры" items={managers} empty="—"
-                         hint="Нецелевых у менеджера / из них «вернуть в работу» 🔴 / с нарушением SLA 🟡."
+                         hint="Нецелевых у менеджера, а рядом — сколько из них «Вернуть в работу» (красная точка) и «С нарушением SLA» (жёлтая)."
                          render={(item) => (
                              <CountRow key={item.name} label={item.name} count={item.total}
-                                       sub={`🔴 ${item.red} · 🟡 ${item.yellow}`} />
+                                       sub={<ToneCounts items={[
+                                           { tone: 'red', value: item.red, label: 'Вернуть в работу' },
+                                           { tone: 'yellow', value: item.yellow, label: 'С нарушением SLA' },
+                                       ]} />} />
                          )} />
                 <TopList title="Каналы" items={channels} empty="—"
                          hint="Нецелевых из закрытых за день по каналу заявки. Доля — только у каналов, где закрытий не меньше пяти."
@@ -197,12 +208,20 @@ export default function NtDayScreen({ day, data, error, loading, earlier, later,
             </div>
 
             <section className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div className="flex min-h-[28px] flex-wrap items-center justify-between gap-2 px-1">
                     <h3 className="text-[16px] font-semibold text-slate-900">
                         Заявки <span className="text-slate-400 tabular-nums">{rows.length}</span>
                     </h3>
-                    <IosSegmented size="xs" value={filter} onChange={setFilter} ariaLabel="Фильтр по вердикту"
-                                  options={FILTERS} />
+                    {activeTile && (
+                        <button type="button" onClick={() => setFilter('all')}
+                                title="Показать все заявки дня"
+                                className="inline-flex items-center gap-1.5 rounded-full bg-white py-1 pl-2.5 pr-2 text-[12.5px] font-medium text-slate-700 shadow-sm ring-1 ring-slate-200/70 transition hover:bg-slate-50 active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/60">
+                            <ToneDot tone={activeTile.tone} />
+                            {activeTile.label}
+                            <X size={13} className="text-slate-400" aria-hidden="true" />
+                            <span className="sr-only">— показать все</span>
+                        </button>
+                    )}
                 </div>
                 <div className={`${iosCard} overflow-hidden`}>
                     {rows.length ? (

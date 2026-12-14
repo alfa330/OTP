@@ -385,6 +385,20 @@ def test_front_codes_match_server():
         assert "label: '%s'" % info['label'] in text, code
 
 
+def test_section_ui_has_no_emoji():
+    """Во вкладке «Маркетинг» статус — точкой тона или плашкой со значком lucide, как во всём
+    портале. Эмодзи-кружки (🔴🟠🟡🟢⚪, ✅, ⚖️) владелец снял 14.12.2026: «маркеры в виде эмодзи…
+    выбиваются из общего стиля». Они остаются только в отбивках Telegram — их задал БФТ."""
+    emoji = re.compile('[\U0001F300-\U0001FAFF☀-➿⬀-⯿️]')
+    folder = ROOT / 'src' / 'components' / 'call_qa' / 'nontarget'
+    found = []
+    for path in sorted(folder.glob('*.js*')):
+        for number, line in enumerate(path.read_text(encoding='utf-8').splitlines(), 1):
+            if emoji.search(line):
+                found.append('%s:%d' % (path.name, number))
+    assert not found, found
+
+
 # ── Когда уходит сводка ──────────────────────────────────────────────────────
 
 def test_summary_due_next_day_and_weekend_hold():

@@ -2,12 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { iosCard, iosGroupLabel, IosHint } from '../../ui/ios';
 import { dayTitle } from '../queueDayRules';
-import { ErrorCard, Spinner, Stat } from './ntParts';
-import { BAR_GROUPS, barSegments, CHANNEL_LABELS, pct, reasonShort, redCount, TONE, weekTitle } from './ntRules';
+import { ErrorCard, Spinner, Stat, ToneDot } from './ntParts';
+import {
+    BAR_GROUPS, barGroup, barSegments, capitalize, CHANNEL_LABELS, pct, reasonShort, redCount, TONE, weekTitle,
+} from './ntRules';
 
 /* Неделя (БФТ, раздел 9: «еженедельный срез»): динамика вердиктов по дням, нарушения по
  * менеджерам, нецелевые по каналам и кампаниям с долей из закрытых, и эффект — сколько
- * возвращённых 🔴 дошли до регистрации.
+ * возвращённых в работу заявок дошли до регистрации.
  *
  * График — столбики по дням, сложенные по вердиктам. Оба красных статуса — одним сегментом
  * «Вернуть в работу»: по цвету их не различить, а смысл у них один. Зазор 2 px между
@@ -16,6 +18,16 @@ import { BAR_GROUPS, barSegments, CHANNEL_LABELS, pct, reasonShort, redCount, TO
  */
 
 const WEEKDAY = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
+
+/* Заголовок столбца вердикта: точка тона и короткое слово, полное название — в подсказке. */
+function VerdictHead({ group: key }) {
+    const group = barGroup(key);
+    return (
+        <span className="inline-flex items-center gap-1" title={group.label}>
+            <ToneDot tone={group.tone} className="h-1.5 w-1.5" />{group.column}
+        </span>
+    );
+}
 
 function WeekChart({ days, onOpenDay }) {
     const [hover, setHover] = useState(null);
@@ -65,7 +77,10 @@ function WeekChart({ days, onOpenDay }) {
                                         <div className="font-semibold">{dayTitle(day.day).date} · {day.total}</div>
                                         {parts.map((part) => (
                                             <div key={part.key} className="mt-0.5 flex justify-between gap-2">
-                                                <span>{part.emoji} {part.label}</span><span className="tabular-nums">{part.count}</span>
+                                                <span className="inline-flex items-center gap-1.5">
+                                                    <ToneDot tone={part.tone} />{part.label}
+                                                </span>
+                                                <span className="tabular-nums">{part.count}</span>
                                             </div>
                                         ))}
                                         {day.closed_total ? (
@@ -167,7 +182,9 @@ export default function NtWeek({ range, data, error, loading, onPrev, onNext, ca
                     <WeekChart days={days} onOpenDay={onOpenDay} />
                 </div>
             </section>
-            <Table title="Дни" head={['День', 'Нецелевых', '🔴', '🟠', '🟡', '🟢', '⚪', 'Из закрытых']}
+            <Table title="Дни" head={['День', 'Нецелевых', <VerdictHead group="red" />, <VerdictHead group="orange" />,
+                                       <VerdictHead group="yellow" />, <VerdictHead group="green" />, <VerdictHead group="gray" />,
+                                       'Из закрытых']}
                    empty="Разборов за неделю нет"
                    rows={days.filter((day) => day.total || day.closed_total).map((day) => ({
                        key: day.day,
@@ -176,11 +193,12 @@ export default function NtWeek({ range, data, error, loading, onPrev, onNext, ca
                            day.closed_total ? `${day.total} из ${day.closed_total}` : '—'],
                    }))} />
             <div className="grid gap-4 xl:grid-cols-2">
-                <Table title="Менеджеры" head={['Менеджер', 'Нецелевых', '🔴', '🟠', '🟡']} empty="—"
-                       hint="Сколько нецелевых закрыл менеджер за неделю и сколько из них вернуть в работу (🔴), с неверной причиной (🟠) и с нарушением SLA (🟡)."
+                <Table title="Менеджеры" empty="—"
+                       head={['Менеджер', 'Нецелевых', <VerdictHead group="red" />, <VerdictHead group="orange" />, <VerdictHead group="yellow" />]}
+                       hint="Сколько нецелевых закрыл менеджер за неделю и сколько из них «Вернуть в работу», с неверной причиной и с нарушением SLA."
                        rows={managers.map((item) => ({ key: item.name, cells: [item.name, item.total, item.red, item.orange, item.yellow] }))} />
                 <Table title="Нарушения SLA" head={['Нарушение', 'Заявок']} empty="Нарушений нет"
-                       rows={(stats.violations || []).map((item) => ({ key: item.code, cells: [item.label, item.count] }))} />
+                       rows={(stats.violations || []).map((item) => ({ key: item.code, cells: [capitalize(item.label), item.count] }))} />
                 <Table title="Каналы" head={['Канал', 'Нецелевых', 'Из закрытых', 'Доля']} empty="—"
                        hint="Доля — нецелевых из всех закрытых за неделю заявок этого канала."
                        rows={channels.map((item) => ({ key: item.value,

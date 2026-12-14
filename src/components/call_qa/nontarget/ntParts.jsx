@@ -1,25 +1,76 @@
 import React, { useState } from 'react';
-import { AlertCircle, Loader2 } from 'lucide-react';
+import {
+    AlertCircle, AlertTriangle, CheckCircle2, CircleHelp, Loader2, PhoneMissed, Scale, Tag, Undo2, UserCheck,
+} from 'lucide-react';
 import { iosBtnSecondary, iosCard } from '../../ui/ios';
-import { barSegments, toneOf, TONE, verdictInfo } from './ntRules';
+import { barSegments, REACTIONS, toneOf, TONE, verdictInfo } from './ntRules';
 
-/* Общие кирпичи вкладки «Маркетинг»: бейдж вердикта, полоса состава дня, состояния загрузки. */
+/* Общие кирпичи вкладки «Маркетинг»: значок и плашка вердикта, точка тона, отметка реакции,
+ * полоса состава дня, состояния загрузки.
+ *
+ * Статус здесь — как в остальных разделах портала (плашка IosBadge «тон + значок lucide +
+ * слово», точка тона в списках), а не эмодзи-кружки: те рисуются шрифтом системы, объёмными
+ * шариками, и выбиваются из интерфейса (владелец 14.12.2026).
+ */
 
-/* Вердикт — значок и слово; цвет только у точки, текст — чернилами текста (цвет один
-   ничего не значит: два красных статуса различаются словом). */
+/* Значок вердикта: два красных различаются им и словом — клиент на деле целевой (человек с
+   галочкой) и закрыт без контакта (пропущенный звонок). */
+export const VERDICT_ICONS = {
+    wrong_nontarget: UserCheck,
+    no_contact: PhoneMissed,
+    wrong_reason: Tag,
+    sla_violation: AlertTriangle,
+    confirmed: CheckCircle2,
+    no_data: CircleHelp,
+};
+
+/* Реакция отдела продаж: вернули в работу — стрелка возврата, оспорили — весы. */
+export const REACTION_ICONS = { returned: Undo2, disputed: Scale };
+
+export function ToneDot({ tone, className = 'h-2 w-2' }) {
+    return <span aria-hidden="true" className={`inline-block shrink-0 rounded-full ${(TONE[tone] || TONE.gray).dot} ${className}`} />;
+}
+
+/* Вердикт плашкой: тон, значок и слово — как статусы в «Базе разборов». */
 export function VerdictBadge({ code, short = false, className = '' }) {
     const info = verdictInfo(code);
     if (!info) return null;
+    const Icon = VERDICT_ICONS[code];
     return (
-        <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[12px] font-medium ${toneOf(code).badge} ${className}`}>
-            <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${toneOf(code).dot}`} />
+        <span className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[12px] font-medium ${toneOf(code).badge} ${className}`}>
+            {Icon && <Icon size={12} strokeWidth={2.2} aria-hidden="true" />}
             {short ? info.short : info.label}
+        </span>
+    );
+}
+
+/* Значок вердикта в мягком круге его тона — заголовок карточки заявки. */
+export function VerdictIcon({ code, size = 'h-8 w-8', iconSize = 16 }) {
+    const Icon = VERDICT_ICONS[code];
+    if (!Icon) return null;
+    return (
+        <span aria-hidden="true" className={`grid shrink-0 place-items-center rounded-full ${toneOf(code).soft} ${size}`}>
+            <Icon size={iconSize} strokeWidth={2.2} />
         </span>
     );
 }
 
 export function VerdictDot({ code, className = '' }) {
     return <span aria-hidden="true" className={`inline-block h-2.5 w-2.5 shrink-0 rounded-full ${toneOf(code).dot} ${className}`} />;
+}
+
+/* Отметка реакции ОП: значок и слово, цветом — только «вернули» (дело сделано). */
+export function ReactionMark({ code, className = '' }) {
+    const info = REACTIONS[code];
+    if (!info) return null;
+    const Icon = REACTION_ICONS[code];
+    return (
+        <span className={`inline-flex items-center gap-1 ${className}`}>
+            {Icon && <Icon size={12} strokeWidth={2.2} aria-hidden="true"
+                           className={code === 'returned' ? 'text-emerald-500' : 'text-slate-400'} />}
+            {info.label}
+        </span>
+    );
 }
 
 /* Тонкая полоса «из чего состоит день» — сегменты по вердиктам с зазором 2 px, без подписей
@@ -35,7 +86,7 @@ export function SegmentBar({ verdicts, total, className = '', height = 'h-2' }) 
         <div className={`flex ${height} w-full gap-[2px] overflow-hidden rounded-full ${className}`}
              role="img" aria-label={label || 'Разбора нет'}>
             {parts.map((part) => (
-                <div key={part.key} title={`${part.emoji} ${part.label} — ${part.count}`}
+                <div key={part.key} title={`${part.label} — ${part.count}`}
                      className={`${TONE[part.tone].dot} min-w-[4px]`}
                      style={{ flexGrow: part.count, flexBasis: 0 }} />
             ))}
