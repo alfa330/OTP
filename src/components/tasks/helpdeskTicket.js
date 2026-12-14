@@ -477,10 +477,19 @@ export function ticketDescriptionAddendum(ticket) {
   return description === trimmed(ticket?.composedDescription) ? '' : description;
 }
 
-/* Поле категории показано сейчас: без условия или условие выполнено
-   («Кому передать почту» — только при «Удалить»). */
-export const requestFieldShown = (field, details) => !field?.when
-  || field.when.slice(1).includes((details || {})[field.when[0]]);
+/* Поле категории показано сейчас: условия выполнены (как field_shown на сервере).
+   when — значение другого поля («Доступы как у» — при «Создать» и «Изменить доступы»),
+   when_checked — отмеченный пункт списка со словом в названии: «Кому передать почту» —
+   при «Удалить», только если в «Системах» отмечена почта («Почта», «Корпоративная почта»,
+   «Gmail»: справочник правит IT). */
+export const requestFieldShown = (field, details) => {
+  const values = details || {};
+  if (field?.when && !field.when.slice(1).includes(values[field.when[0]])) return false;
+  const checked = field?.when_checked;
+  if (!checked) return true;
+  const chosen = String(values[checked[0]] ?? '').toLowerCase();
+  return checked.slice(1).some((word) => chosen.includes(String(word).toLowerCase()));
+};
 
 /* Дата и время полей заявки в тексте задачи — как везде в портале: «20.12.2026»,
    «01.12.2026 10:30», а не ISO с латинской «T». Остальные значения — как есть. */

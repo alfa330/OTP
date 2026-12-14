@@ -507,6 +507,48 @@ test('категория: обязательные поля — с учётом 
   assert.equal(requestFieldShown(HW_FIELDS[0], {}), true);
 });
 
+/* Владелец 14.12.2026: «зачем поля: доступ как у и кому передать почту и данные?» — при
+   «Удалить» копировать доступы некуда, а передавать почту — только когда она у человека есть,
+   и то по желанию. */
+test('учётные записи: «Доступы как у» — при «Создать»/«Изменить доступы», «Кому передать» — при «Удалить» с почтой', () => {
+  const model = { key: 'model_employee', label: 'Доступы как у', required: false, when: ['action', 'Создать', 'Изменить доступы'] };
+  const successor = {
+    key: 'successor', label: 'Кому передать почту и данные', required: false,
+    when: ['action', 'Удалить'], when_checked: ['systems', 'почт', 'mail'],
+  };
+  assert.equal(requestFieldShown(model, { action: 'Создать' }), true);
+  assert.equal(requestFieldShown(model, { action: 'Изменить доступы' }), true);
+  assert.equal(requestFieldShown(model, { action: 'Удалить' }), false);
+  assert.equal(requestFieldShown(model, {}), false, 'действие не выбрано — поле ещё не нужно');
+  assert.equal(requestFieldShown(successor, { action: 'Удалить', systems: 'iCore, СИП / телефония' }), false);
+  assert.equal(requestFieldShown(successor, { action: 'Удалить' }), false);
+  // Справочник «Системы» правит IT: переименованная почта — всё равно почта.
+  ['iCore, Почта', 'Корпоративная почта', 'Gmail'].forEach((systems) => {
+    assert.equal(requestFieldShown(successor, { action: 'Удалить', systems }), true, systems);
+    assert.equal(requestFieldShown(successor, { action: 'Создать', systems }), false, systems);
+  });
+  // «Не хватает» и строки в тексте задачи — по тем же условиям: спрятанное не требуется и не уходит.
+  const fields = [
+    { key: 'action', label: 'Действие', required: true },
+    { key: 'systems', label: 'Системы', required: true },
+    model,
+    successor,
+  ];
+  const accounts = (details) => ticket({
+    typesOn: true, description: 'увольнение', requestKind: 'accounts', requestName: 'Учётные записи',
+    requestFields: fields, details,
+  });
+  assert.deepEqual(issueKeys(ticketIssues(accounts({ action: 'Удалить', systems: 'iCore' }))), []);
+  // «Кому передать» по желанию: и с почтой заявка уходит без него.
+  assert.deepEqual(issueKeys(ticketIssues(accounts({ action: 'Удалить', systems: 'iCore, Почта' }))), []);
+  const lines = ticketRequestLines(accounts({
+    action: 'Удалить', systems: 'iCore', model_employee: 'Коллега', successor: 'Руководитель',
+  }));
+  assert.equal(lines.some((line) => /Доступы как у|Кому передать/.test(line)), false, lines.join('\n'));
+  const withMail = ticketRequestLines(accounts({ action: 'Удалить', systems: 'iCore, Почта', successor: 'Руководитель' }));
+  assert.ok(withMail.includes('Кому передать почту и данные: Руководитель'), withMail.join('\n'));
+});
+
 test('категория: строки в тексте задачи — по порядку полей, даты по-русски, вопрос без двоеточия', () => {
   const fields = [
     { key: 'equipment', label: 'Что не работает' },

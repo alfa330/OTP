@@ -69,8 +69,15 @@ def field(
     required=True,
     directory=None,
     when=None,
+    when_checked=None,
     attachment=None,
+    hint=None,
 ):
+    """Поле категории. when — [поле, *значения]: показано, только если у поля одно из
+    значений. when_checked — [поле со списком, *слова]: и только если там отмечен пункт,
+    в названии которого есть одно из слов (без учёта регистра). Условия два, а не одно
+    общее: открытая со старой формой вкладка читает только when и покажет поле шире, но
+    не спрячет нужное серверу. hint — пояснение под «i» у подписи."""
     return {
         "key": key,
         "label": label,
@@ -79,8 +86,27 @@ def field(
         "options": options or [],
         "directory": directory,
         "when": when,
+        "when_checked": when_checked,
         "attachment": attachment,
+        "hint": hint,
     }
+
+
+# Справочник «Системы» правит IT: «Корпоративная почта», «Почта Gmail», «Gmail» — тоже почта.
+MAIL_WORDS = ("почт", "mail")
+
+
+def field_shown(f, values):
+    """Поле показано в форме (и проверяется сервером) при этих ответах заявителя."""
+    cond = f["when"]
+    if cond and values.get(cond[0]) not in cond[1:]:
+        return False
+    checked = f.get("when_checked")
+    if checked:
+        chosen = values.get(checked[0])
+        chosen = chosen.casefold() if isinstance(chosen, str) else ""
+        return any(word in chosen for word in checked[1:])
+    return True
 
 
 WORKPLACE = field("workplace", "Рабочее место / кабинет", "workplace")
@@ -96,12 +122,27 @@ FIELDS = {
         field("position", "Должность", directory="positions"),
         field("employment_date", "Дата выхода или увольнения", "date"),
         field("systems", "Системы", "multi", directory="systems"),
-        field("model_employee", "Доступы как у", directory="people", required=False),
+        # Владелец 14.12.2026: при «Удалить» копировать доступы некуда — поле было лишним;
+        # «Кому передать» — только если у уволенного есть почта, и по желанию.
+        field(
+            "model_employee",
+            "Доступы как у",
+            directory="people",
+            required=False,
+            when=["action", "Создать", "Изменить доступы"],
+            hint="Сотрудник, у которого уже есть нужные доступы: IT скопирует его права — "
+            "перечислять папки, группы и программы не нужно.",
+        ),
         field(
             "successor",
             "Кому передать почту и данные",
             directory="people",
+            required=False,
             when=["action", "Удалить"],
+            when_checked=["systems", *MAIL_WORDS],
+            hint="Кому IT перешлёт почту уволенного и отдаст его файлы — письма не потеряются, "
+            "данные не удалятся вместе с учётной записью. Поле появляется, когда в «Системах» "
+            "отмечена почта.",
         ),
     ],
     "calls": [
@@ -333,8 +374,8 @@ def deadlines(now, level, template, values):
 def validate_fields(template, values, attachments):
     result = {}
     for f in FIELDS[template]:
-        key, cond = f["key"], f["when"]
-        if cond and values.get(cond[0]) not in cond[1:]:
+        key = f["key"]
+        if not field_shown(f, values):
             continue
         value = values.get(key)
         if not isinstance(value, str):

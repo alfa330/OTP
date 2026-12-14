@@ -31,13 +31,45 @@ def test_hr_deadlines_and_conditional_fields():
     assert w.deadlines(now, "Medium", "accounts", hire)[2] == datetime(2026, 12, 2, 21)
     assert w.deadlines(now.replace(hour=9), "Medium", "accounts", hire)[2] == datetime(2026, 12, 2, 9)
     assert w.deadlines(now, "Low", "other", {})[0] == datetime(2026, 12, 2, 13)
-    with pytest.raises(ValueError, match="Кому передать"):
-        w.validate_fields(
-            "accounts", dict(hire, action="Удалить", employee="Тест", position="IT", systems="iCore"), [])
+    # «Кому передать почту и данные» по желанию (владелец 14.12): удаление с почтой уходит и без него.
+    gone = dict(hire, action="Удалить", employee="Тест", position="IT", systems="iCore, Почта")
+    assert "successor" not in w.validate_fields("accounts", gone, [])
+    # Обязательное по условию — «СИП» у телефонии только при «Один оператор».
+    call = {"called": "+7 700 000-00-01", "caller": "+7 700 000-00-02", "scale": "Вся линия",
+            "direction": "Входящие", "fault": "Нет гудка", "first_at": "2026-12-01T10:30",
+            "example": "10:30, +7 700 000-00-02", "park": "Тест"}
+    assert w.validate_fields("calls", call, []) == call
+    with pytest.raises(ValueError, match="СИП"):
+        w.validate_fields("calls", dict(call, scale="Один оператор"), [])
     fields = {"program": "iCore", "symptom": "Ошибка", "scale": "У одного", "first_at": "2026-12-01T10:30"}
     with pytest.raises(ValueError, match="скриншот"):
         w.validate_fields("software", fields, [])
     assert w.validate_fields("software", fields, [{"content_type": "image/png"}]) == fields
+
+
+def test_account_fields_follow_action_and_mail():
+    # Владелец 14.12.2026: «Доступы как у» — только при «Создать» и «Изменить доступы»;
+    # «Кому передать почту и данные» — при «Удалить», только если в «Системах» есть почта, и по желанию.
+    base = {"employee": "Тест", "position": "IT", "employment_date": "2026-12-02"}
+    gone = dict(base, action="Удалить", systems="iCore, СИП / телефония")
+    # Без почты передавать нечего: присланное «Кому передать» не пишется.
+    assert w.validate_fields("accounts", dict(gone, model_employee="Коллега", successor="Руководитель"), []) == gone
+    # Справочник «Системы» правит IT: «Корпоративная почта» и «Gmail» — тоже почта.
+    for mail in ("iCore, Почта", "Корпоративная почта", "Gmail"):
+        assert w.validate_fields("accounts", dict(gone, systems=mail), []) == dict(gone, systems=mail)
+        kept = w.validate_fields("accounts", dict(gone, systems=mail, successor="Руководитель"), [])
+        assert kept["successor"] == "Руководитель"
+    for action in ("Создать", "Изменить доступы"):
+        made = dict(base, action=action, systems="iCore, Почта", model_employee="Коллега")
+        assert w.validate_fields("accounts", dict(made, successor="Руководитель"), []) == made
+    # Что получает форма: старая вкладка читает только when — покажет «Кому передать» при
+    # каждом «Удалить», шире, чем надо.
+    fields = {f["key"]: f for f in w.FIELDS["accounts"]}
+    assert fields["model_employee"]["when"] == ["action", "Создать", "Изменить доступы"]
+    assert fields["successor"]["when"] == ["action", "Удалить"]
+    assert fields["successor"]["when_checked"] == ["systems", "почт", "mail"]
+    assert fields["successor"]["required"] is False and fields["model_employee"]["required"] is False
+    assert "скопирует" in fields["model_employee"]["hint"] and "почту" in fields["successor"]["hint"]
 
 
 D = datetime(2026, 12, 1).date()
