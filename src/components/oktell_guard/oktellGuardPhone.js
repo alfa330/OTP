@@ -26,6 +26,60 @@ export const PHONE_THRESHOLD_MIN_S = 60;
 export const PHONE_THRESHOLD_MAX_S = 3600;
 export const PHONE_WARN_MAX_S = 600;
 
+/*
+ * Личный срок простоя (владелец 14.12.2026: «Оператору потока … время ожидания на
+ * исходе поставить 1 минуту и добавить возможность выставлять настройки по
+ * выкидыванию за какое то время»). Задаётся выбранным во вкладке «Сотрудники» и
+ * важнее порога отдела; «Как у всех» снимает его. Включено ли правило и каких
+ * групп касается — по-прежнему решают «Общие». Варианты списком плюс своё число
+ * минут: «за какое-то время» — значит, любое в границах сервера.
+ */
+export const PHONE_PERSONAL_PRESETS = [60, 120, 180, 300, 600];
+export const PHONE_PERSONAL_DEFAULT = 'default';
+export const PHONE_PERSONAL_CUSTOM = 'custom';
+
+/** Своё число минут из поля → секунды; пусто, дробь, мусор и вне 1–60 минут — null. */
+export const phonePersonalMinutes = (raw) => {
+    const text = String(raw ?? '').trim();
+    if (!/^\d{1,3}$/.test(text)) return null;
+    const seconds = Number(text) * 60;
+    if (seconds < PHONE_THRESHOLD_MIN_S || seconds > PHONE_THRESHOLD_MAX_S) return null;
+    return seconds;
+};
+
+/** Выбор в окне → значение для сервера: 'default', секунды или null (выбор не годится). */
+export const phonePersonalChoiceValue = (choice, customRaw) => {
+    if (choice === PHONE_PERSONAL_DEFAULT) return PHONE_PERSONAL_DEFAULT;
+    if (choice === PHONE_PERSONAL_CUSTOM) return phonePersonalMinutes(customRaw);
+    const seconds = Number(choice);
+    if (!Number.isInteger(seconds) || seconds < PHONE_THRESHOLD_MIN_S || seconds > PHONE_THRESHOLD_MAX_S) {
+        return null;
+    }
+    return seconds;
+};
+
+/** Тело POST /phone/employees/bulk или null, если некого или нечего сохранять. */
+export const phonePersonalPayload = (ids, value) => {
+    const userIds = [...new Set(Array.from(ids || []).map(Number))]
+        .filter((id) => Number.isInteger(id) && id > 0);
+    if (!userIds.length || value === null || value === undefined) return null;
+    return { user_ids: userIds, threshold_s: value };
+};
+
+/**
+ * Ячейка срока у сотрудника. Участвует — через сколько выкинет: личный срок
+ * синим, общий серым. Не участвует — так и сказано; заданный личный срок при этом
+ * виден отдельно (вернётся в силу, когда группа снова будет под правилом).
+ */
+export const phoneThresholdCell = (row, ruleThreshold) => {
+    const personal = Number(row?.personal_threshold_s) || 0;
+    if (!row?.participates) {
+        return { kind: 'off', text: 'не участвует', personal: personal ? fmtMinutes(personal) : null };
+    }
+    if (personal) return { kind: 'personal', text: fmtMinutes(personal), personal: fmtMinutes(personal) };
+    return { kind: 'default', text: fmtMinutes(Number(row?.threshold_s) || Number(ruleThreshold) || 300), personal: null };
+};
+
 // Запасные подписи и порядок групп, если сервер их не прислал (старый ответ).
 export const PHONE_GROUP_LABELS = { osnova: 'Основа', yar: 'ЯР', potok: 'Поток' };
 export const PHONE_IDLE_GROUPS = ['yar', 'potok'];

@@ -16,7 +16,8 @@ Blueprint, как у вики и «Обращений»: зависимости 
   `access.py`, здесь — только расстановка `manage=` по роутам.
 
 С 05.10.2026 у раздела две части: СЗоВ (Oktell, всё как было) и отдел продаж
-(выбросы iCORE Phone в «Офлайн», правило автоофлайна — `/phone/settings`).
+(выбросы iCORE Phone в «Офлайн», правило автоофлайна — `/phone/settings`, личный
+срок простоя выбранным операторам — `/phone/employees/bulk`, с 14.12.2026).
 Какую часть отдать, решает `?department=` (szov | op), сверенный с открытыми
 человеку частями; без него — первая открытая. Агентские роуты отдела продаж не
 касаются: выбросы телефона приходят событием статуса в монолит.
@@ -801,6 +802,34 @@ def build_oktell_guard_blueprint(*, db, require_api_key, build_cors_preflight_re
             return jsonify({"error": str(exc)}), 400
         return jsonify({"phone_settings": phone_settings})
 
+    @section_route('/phone/employees/bulk', methods=('POST',), gate=sees_phone_department,
+                   manage=access.can_manage_phone_settings)
+    def oktell_guard_phone_employees_bulk(requester_id, requester):
+        """Личный срок простоя «Исхода» выбранным операторам ОП (владелец 14.12.2026).
+
+        {"user_ids": [7, 8], "threshold_s": 60} — задать; "threshold_s": "default" —
+        вернуть общий срок отдела. Правят те же, кто правит правило отдела (глава ОП и
+        глобальные админы); СВ ОП только видит. Непригодный срок или список — 400 с
+        причиной; люди не из ОП не пишутся и возвращаются в skipped. Телефон забирает
+        срок вместе с настройками SIP — в течение 10 минут."""
+        department = access.normalize_department_code(request.args.get('department'))
+        if department not in ('', access.PHONE_DEPARTMENT_CODE):
+            return jsonify({"error": "Неизвестный отдел"}), 400
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify({"error": "Ожидался объект: сотрудники и срок"}), 400
+        user_ids = payload.get('user_ids')
+        if not isinstance(user_ids, list):
+            return jsonify({"error": "Сотрудники — списком id"}), 400
+        try:
+            with db._get_cursor() as cursor:
+                result = queries.set_phone_personal_thresholds(
+                    cursor, user_ids, payload.get('threshold_s'),
+                    updated_by=requester_id, department_code=access.PHONE_DEPARTMENT_CODE)
+        except phone.PhoneSettingsError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"ok": True, "changed": len(result['changed']), "skipped": result['skipped']})
+
     @section_route('/employees')
     def oktell_guard_employees(requester_id, requester):
         department, error = requested_department(requester)
@@ -829,12 +858,13 @@ def build_oktell_guard_blueprint(*, db, require_api_key, build_cors_preflight_re
         намерения, и путать их нельзя: галочка «выключить» иначе обнуляла бы
         всем персональные пороги.
         """
-        # Персональные пороги — это Oktell (oktell_guard_user_rules). У ОП правило
-        # одно на отдел, и id людей ОП здесь стали бы их «порогом Перезвона», если
-        # человека потом переведут в СЗоВ.
+        # Персональные пороги — это Oktell (oktell_guard_user_rules). Личный срок ОП
+        # живёт в своей таблице и правится своей ручкой (/phone/employees/bulk): id
+        # людей ОП здесь стали бы их «порогом Перезвона», если человека потом
+        # переведут в СЗоВ.
         department = access.normalize_department_code(request.args.get('department'))
         if department == access.PHONE_DEPARTMENT_CODE:
-            return jsonify({"error": "У отдела продаж персональных правил нет"}), 400
+            return jsonify({"error": "Личный срок отдела продаж сохраняется отдельно"}), 400
         if department not in ('', access.SECTION_DEPARTMENT_CODE):
             return jsonify({"error": "Неизвестный отдел"}), 400
         payload = request.get_json(silent=True) or {}

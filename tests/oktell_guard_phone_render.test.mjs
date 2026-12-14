@@ -75,24 +75,52 @@ const render = (props) => renderToStaticMarkup(React.createElement(OktellGuardPh
     ...props,
 }));
 
-test('«Сотрудники»: группа, участие, выбросы и цифры шапки', () => {
+test('«Сотрудники»: группа, срок, выбросы и цифры шапки', () => {
     const html = render({ tab: 'employees' });
     assert.ok(html.includes('Ерлан Яров'));
     assert.ok(html.includes('SIP 6202'));
     assert.ok(html.includes('ЯР-2'), 'название группы рядом с её видом');
-    assert.ok(html.includes('участвует'));
+    // Под правилом — через сколько выкинет: общий срок серым текстом (как у СЗоВ).
+    assert.ok(html.includes('title="Общий срок отдела">5 мин</span>'));
     assert.ok(html.includes('не участвует'), 'Основа под правило не попадает');
     assert.ok(html.includes('ЯР и Поток: «Офлайн» после 5 мин без звонков в «Исходе»'));
     assert.ok(html.includes('1 из 2'), 'под правилом — по флагу participates');
     assert.ok(html.includes('последний 05.10'), 'время последнего выброса — местное');
-    // На узком экране правых колонок нет — участие и последний выброс должны
+    // На узком экране правых колонок нет — срок и последний выброс должны
     // стоять и во второй строке под именем (sm:hidden), у каждого сотрудника.
     assert.equal((html.match(/<span class="sm:hidden">/g) || []).length, 2 + 1);
     assert.equal((html.match(/последний 05\.10/g) || []).length, 2);
     assert.equal((html.match(/не участвует/g) || []).length, 2);
-    // Ничего из Oktell: ни агента, ни личных порогов.
+    assert.equal((html.match(/title="Общий срок отдела"/g) || []).length, 2);
+    // Ничего из Oktell: ни агента. СВ только смотрит — выделять людей ему незачем.
     assert.ok(!html.includes('Скачать агента'));
-    assert.ok(!html.includes('type="checkbox"'), 'выделять людей у ОП незачем — массовой правки нет');
+    assert.ok(!html.includes('type="checkbox"'), 'у СВ нет галочек: личный срок правит глава');
+});
+
+test('«Сотрудники» у главы: галочки и личный срок синим (14.12.2026)', () => {
+    const withPersonal = [
+        { ...EMPLOYEES[0], personal_threshold_s: 60, threshold_s: 60 },
+        { ...EMPLOYEES[1], personal_threshold_s: 120, threshold_s: 120 },
+    ];
+    const html = render({
+        tab: 'employees', initialSettings: { ...SETTINGS, can_manage: true }, initialEmployees: withPersonal,
+    });
+    assert.equal((html.match(/type="checkbox"/g) || []).length, 2, 'галочка у каждой строки');
+    assert.ok(html.includes('aria-label="Выбрать: Ерлан Яров"'));
+    // Личный срок — синим, дважды (широкий экран и строка под именем).
+    assert.equal((html.match(/title="Личный срок — важнее общего"[^>]*>1 мин</g) || []).length, 2);
+    // Не под правилом — «не участвует», а личный срок — в подсказке.
+    assert.equal((html.match(/title="Личный срок 2 мин заработает, когда группа будет под правилом"/g) || []).length, 2);
+    // Полоска выбранных и окно появляются только по действию.
+    assert.ok(!html.includes('Выбрано:'));
+    assert.ok(!html.includes('Срок простоя в «Исходе»'));
+});
+
+test('«Сотрудники» у главы на старом сервере: без галочек, пока ручки личного срока нет', () => {
+    // Фронт уезжает пушем раньше сервера прода; старый сервер поля personal_threshold_s не шлёт.
+    const html = render({ tab: 'employees', initialSettings: { ...SETTINGS, can_manage: true } });
+    assert.ok(!html.includes('type="checkbox"'));
+    assert.ok(html.includes('title="Общий срок отдела">5 мин</span>'), 'срок по правилу виден и так');
 });
 
 test('«Общие» у СВ: всё погашено и объяснено', () => {

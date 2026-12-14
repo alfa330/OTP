@@ -240,6 +240,47 @@ def normalize_phone_settings(raw) -> dict:
     }
 
 
+# ── Личный срок простоя (владелец 14.12.2026) ───────────────────────────────
+# «Оператору потока … время ожидания на исходе поставить 1 минуту и добавить
+# возможность выставлять настройки по выкидыванию за какое то время». Личный срок
+# меняет только порог одного человека: включено ли правило и каких групп оно
+# касается, по-прежнему решает правило отдела — личный срок выключенное правило
+# не включает. «Как у всех» — строки личного срока нет вовсе.
+PERSONAL_THRESHOLD_DEFAULT = 'default'
+
+
+def validate_personal_threshold(value):
+    """Личный срок из запроса: целые секунды в границах порога или 'default'.
+
+    Непригодное — PhoneSettingsError, а не подрезка: «30 секунд», молча ставшие
+    минутой, — не то, что задавал руководитель.
+    """
+    if isinstance(value, str) and normalize_key(value) == PERSONAL_THRESHOLD_DEFAULT:
+        return PERSONAL_THRESHOLD_DEFAULT
+    if not _valid_seconds(value) or isinstance(value, str):
+        raise PhoneSettingsError('Срок должен быть целым числом секунд или «как у всех»')
+    number = int(value)
+    if number != value:
+        raise PhoneSettingsError('Срок должен быть целым числом секунд')
+    if not IDLE_THRESHOLD_MIN_S <= number <= IDLE_THRESHOLD_MAX_S:
+        raise PhoneSettingsError('Срок — от %d до %d минут' % (IDLE_THRESHOLD_MIN_S // 60,
+                                                               IDLE_THRESHOLD_MAX_S // 60))
+    return number
+
+
+def rule_for_person(rule, personal_threshold_s=None) -> dict:
+    """Правило отдела с личным сроком человека: порог — личный, если задан;
+    предупреждение подрезается под итоговый порог (минутному сроку — 30 с).
+
+    Включено ли правило и группы — как у отдела. Без личного срока — правило
+    отдела без изменений (в каноническом виде).
+    """
+    merged = dict(rule or {})
+    if personal_threshold_s is not None:
+        merged['threshold_s'] = personal_threshold_s
+    return normalize_phone_settings(merged)
+
+
 def is_kick_event(status_key, state_note) -> bool:
     """Событие статуса — это автоматический выброс в «Офлайн»?"""
     return (normalize_key(status_key) == KICK_STATUS_KEY

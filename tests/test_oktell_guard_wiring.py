@@ -202,10 +202,13 @@ class OktellGuardWiringTests(unittest.TestCase):
         self.assertIn("request(`/employees/bulk?${departmentQuery(OKTELL_DEPARTMENT_CODE)}`, {",
                       self.view)
         for path in ('/employees?${DEPARTMENT}', '/settings?${DEPARTMENT}',
-                     '/report?${DEPARTMENT}', '/phone/settings?${DEPARTMENT}'):
+                     '/report?${DEPARTMENT}', '/phone/settings?${DEPARTMENT}',
+                     '/phone/employees/bulk?${DEPARTMENT}'):
             self.assertIn(path, self.phone_panel, path)
-        # У ОП нет ни персональных правил, ни агента, ни версий программы.
-        for token in ('/employees/bulk', "'/download'", '/release', 'setBulkOpen', 'setUploadOpen'):
+        # Личный срок ОП (14.12.2026) — своей ручкой: личный порог Oktell (ручка СЗоВ
+        # /employees/bulk) панель ОП не трогает. Агента и версий программы у ОП нет.
+        self.assertNotIn("request(`/employees/bulk", self.phone_panel)
+        for token in ("'/download'", '/release', 'setUploadOpen'):
             self.assertNotIn(token, self.phone_panel, token)
 
     def test_department_switch_is_shown_only_when_there_is_a_choice(self):

@@ -140,6 +140,26 @@ class PhoneSchemaTest(unittest.TestCase):
         for name in ('violations_between', 'pending_violations', 'report', 'thresholds_by_sip'):
             self.assertNotIn('phone_kicks', inspect.getsource(getattr(queries, name)), name)
 
+    def test_personal_threshold_table(self):
+        """Личный срок ОП (14.12.2026) — своя таблица: строка есть только у того, кому
+        срок задан, уходит вместе с человеком; кто правил — не обязателен."""
+        ddl = self.statements()[self.index_of('CREATE TABLE IF NOT EXISTS oktell_guard_phone_user_rules')]
+        for fragment in ('user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE',
+                         'threshold_s INTEGER NOT NULL,',
+                         'updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL',
+                         "updated_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')"):
+            self.assertIn(fragment, ddl)
+
+    def test_personal_thresholds_of_sales_and_oktell_never_mix(self):
+        """Личный порог «Перезвона» Oktell (СЗоВ) и личный срок ОП — разные таблицы:
+        строка продавца стала бы его порогом Oktell при переводе в СЗоВ."""
+        for name in ('bulk_set_rules', 'personal_rule_by_sip', 'thresholds_by_sip', 'list_employees'):
+            self.assertNotIn('phone_user_rules', inspect.getsource(getattr(queries, name)), name)
+        for name in ('set_phone_personal_thresholds', 'get_phone_personal_threshold'):
+            source = inspect.getsource(getattr(queries, name))
+            self.assertNotIn(' oktell_guard_user_rules', source, name)
+            self.assertIn('oktell_guard_phone_user_rules', source, name)
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Правило (phone.py)
@@ -203,6 +223,39 @@ class PhoneRuleTest(unittest.TestCase):
         self.assertIsNone(phone.status_profile_payload(None))
         for profile in phone.STATUS_PROFILES.values():
             self.assertNotIn('offline', profile['statuses'])
+
+    def test_personal_threshold_is_validated_not_clamped(self):
+        """«30 секунд», молча ставшие минутой, — не то, что задавал руководитель:
+        непригодный срок — отказ с причиной, а не подрезка."""
+        self.assertEqual(phone.validate_personal_threshold(60), 60)
+        self.assertEqual(phone.validate_personal_threshold(3600), 3600)
+        self.assertEqual(phone.validate_personal_threshold(120.0), 120)
+        self.assertEqual(phone.validate_personal_threshold(' Default '), phone.PERSONAL_THRESHOLD_DEFAULT)
+        for bad in (59, 30, 0, -60, 3601, 60.5, '60', '1 мин', '', True, False, None, [60], {},
+                    float('nan'), float('inf')):
+            with self.subTest(bad=bad):
+                with self.assertRaises(phone.PhoneSettingsError) as caught:
+                    phone.validate_personal_threshold(bad)
+                self.assertRegex(str(caught.exception), '[А-Яа-я]', 'причина — по-русски')
+
+    def test_rule_for_person(self):
+        """Личный срок меняет только порог (и подрезает под него предупреждение);
+        включено ли правило и какие группы — решает отдел."""
+        rule = {'enabled': True, 'threshold_s': 300, 'warn_before_s': 60, 'groups': ['yar', 'potok'],
+                'updated_by': 5, 'updated_at': None}
+        common = {'enabled': True, 'threshold_s': 300, 'warn_before_s': 60, 'groups': ['yar', 'potok']}
+        self.assertEqual(phone.rule_for_person(rule, None), common)
+        minute = phone.rule_for_person(rule, 60)
+        self.assertEqual(minute, dict(common, threshold_s=60, warn_before_s=30))
+        self.assertEqual(phone.rule_for_person(rule, 600), dict(common, threshold_s=600))
+        self.assertEqual(rule['threshold_s'], 300, 'правило отдела не меняется на месте')
+        off = phone.rule_for_person(dict(rule, enabled=False, groups=['yar']), 60)
+        self.assertEqual((off['enabled'], off['groups'], off['threshold_s']), (False, ['yar'], 60))
+        # Телефону уходит личный срок; Основе — по-прежнему ничего.
+        self.assertEqual(phone.status_profile_payload('potok', minute)['idle_offline'],
+                         {'enabled': True, 'threshold_s': 60, 'warn_before_s': 30})
+        self.assertFalse(phone.status_profile_payload('osnova', minute)['idle_offline']['enabled'])
+        self.assertFalse(phone.status_profile_payload('potok', off)['idle_offline']['enabled'])
 
     def test_status_profile_report_connecting_flag(self):
         """Серверный выключатель фазы «Соединение» в отчёте: по умолчанию она
@@ -389,8 +442,75 @@ class PhoneKickQueryTest(unittest.TestCase):
         self.assertEqual(params['threshold_s'], 0)
 
 
+class PhonePersonalThresholdQueryTest(unittest.TestCase):
+    """Личный срок простоя (владелец 14.12.2026)."""
+
+    def test_read(self):
+        cursor = _RecordingCursor([(['threshold_s'], [(60,)])])
+        self.assertEqual(queries.get_phone_personal_threshold(cursor, '71'), 60)
+        sql, params = cursor.executed[0]
+        self.assertIn('SELECT threshold_s FROM oktell_guard_phone_user_rules WHERE user_id = %(user_id)s', sql)
+        self.assertEqual(params, {'user_id': 71})
+        self.assertIsNone(queries.get_phone_personal_threshold(_RecordingCursor([(['threshold_s'], [])]), 71))
+        self.assertIsNone(queries.get_phone_personal_threshold(_RecordingCursor([(['threshold_s'], [(None,)])]),
+                                                               71))
+
+    def test_rule_for_user(self):
+        cursor = _RecordingCursor([(SETTINGS_COLUMNS, [(True, 300, 60, ['yar', 'potok'], None, None, None)]),
+                                   (['threshold_s'], [(60,)])])
+        self.assertEqual(queries.get_phone_rule_for_user(cursor, 71), {
+            'enabled': True, 'threshold_s': 60, 'warn_before_s': 30, 'groups': ['yar', 'potok'],
+            'personal_threshold_s': 60})
+        cursor = _RecordingCursor([(SETTINGS_COLUMNS, [(True, 240, 45, ['potok'], None, None, None)]),
+                                   (['threshold_s'], [])])
+        self.assertEqual(queries.get_phone_rule_for_user(cursor, 71), {
+            'enabled': True, 'threshold_s': 240, 'warn_before_s': 45, 'groups': ['potok'],
+            'personal_threshold_s': None})
+
+    def test_set_writes_only_sales_operators_and_trainees(self):
+        cursor = _RecordingCursor([(['id'], [(71,), (72,)])])
+        result = queries.set_phone_personal_thresholds(cursor, [71, '72', 9, 71], 60, updated_by=2)
+        self.assertEqual(result, {'changed': [71, 72], 'skipped': [9]})
+        (check_sql, check_params), (write_sql, write_params) = cursor.executed
+        self.assertIn('u.id = ANY(%(ids)s)', check_sql)
+        self.assertIn("LOWER(COALESCE(u.role, '')) = ANY(%(roles)s)", check_sql)
+        self.assertIn("LOWER(COALESCE(u.status, '')) <> ALL(%(inactive)s)", check_sql)
+        self.assertEqual(check_params, {'ids': [71, 72, 9], 'roles': ['operator', 'trainee'],
+                                        'inactive': ['fired', 'dismissal'], 'department_code': 'op',
+                                        'op_department_id': 367})
+        self.assertIn('INSERT INTO oktell_guard_phone_user_rules (user_id, threshold_s, updated_by, updated_at)',
+                      write_sql)
+        self.assertIn('ON CONFLICT (user_id) DO UPDATE', write_sql)
+        # Тот же срок второй раз — не правка: «кто и когда» не переписывается.
+        self.assertIn('WHERE oktell_guard_phone_user_rules.threshold_s IS DISTINCT FROM EXCLUDED.threshold_s',
+                      write_sql)
+        self.assertEqual(write_params, {'ids': [71, 72], 'threshold_s': 60, 'updated_by': 2})
+
+    def test_default_removes_the_personal_rows(self):
+        cursor = _RecordingCursor([(['id'], [(71,)])])
+        result = queries.set_phone_personal_thresholds(cursor, [71], 'default', updated_by=2)
+        self.assertEqual(result, {'changed': [71], 'skipped': []})
+        sql, params = cursor.executed[1]
+        self.assertEqual(sql, 'DELETE FROM oktell_guard_phone_user_rules WHERE user_id = ANY(%(ids)s)')
+        self.assertEqual(params, {'ids': [71]})
+
+    def test_nobody_from_sales_means_no_write(self):
+        cursor = _RecordingCursor([(['id'], [])])
+        self.assertEqual(queries.set_phone_personal_thresholds(cursor, [9], 60), {'changed': [], 'skipped': [9]})
+        self.assertEqual(len(cursor.executed), 1)
+
+    def test_bad_input_is_refused_before_the_base(self):
+        for ids, value in (([71], 30), ([71], '60'), ([71], None), ([71], 3601), ([], 60), (None, 60),
+                           ([True], 60), (['x'], 60), ([1.5], 60), ([-3], 60)):
+            with self.subTest(ids=ids, value=value):
+                cursor = _RecordingCursor()
+                with self.assertRaises(phone.PhoneSettingsError):
+                    queries.set_phone_personal_thresholds(cursor, ids, value)
+                self.assertEqual(cursor.executed, [])
+
+
 EMPLOYEE_COLUMNS = ['id', 'name', 'role', 'sip_number', 'department_name', 'group_name',
-                    'group_model', 'direction_model', 'kicks_30d', 'last_kick_at']
+                    'group_model', 'direction_model', 'kicks_30d', 'last_kick_at', 'personal_threshold_s']
 
 
 class PhoneEmployeesQueryTest(unittest.TestCase):
@@ -405,16 +525,18 @@ class PhoneEmployeesQueryTest(unittest.TestCase):
     def test_groups_and_participation(self):
         last = datetime(2026, 10, 4, 11, 0)
         rows = [
-            (1, 'Айгерим', 'operator', '6701', 'Отдел продаж', 'Поток 1', 'op_potok', 'op_osnova', 3, last),
-            (2, 'Бекзат', 'trainee', '', 'Отдел продаж', '', '', 'op_yandex_reg', 0, None),
-            (3, 'Вера', 'operator', '6703', 'Отдел продаж', 'Основа', 'op_osnova', '', 0, None),
-            (4, 'Гульнар', 'operator', '6704', 'Отдел продаж', 'Верификатор', 'op_verificator', 'op_potok', 0, None),
+            (1, 'Айгерим', 'operator', '6701', 'Отдел продаж', 'Поток 1', 'op_potok', 'op_osnova', 3, last, None),
+            (2, 'Бекзат', 'trainee', '', 'Отдел продаж', '', '', 'op_yandex_reg', 0, None, None),
+            (3, 'Вера', 'operator', '6703', 'Отдел продаж', 'Основа', 'op_osnova', '', 0, None, None),
+            (4, 'Гульнар', 'operator', '6704', 'Отдел продаж', 'Верификатор', 'op_verificator', 'op_potok', 0, None,
+             None),
         ]
         result, _ = self.run_list(rows)
         self.assertEqual(result[0], {
             'id': 1, 'name': 'Айгерим', 'role': 'operator', 'sip_number': '6701',
             'department_name': 'Отдел продаж', 'status_group': 'potok', 'group_label': 'Поток',
             'group_name': 'Поток 1', 'participates': True, 'kicks_30d': 3, 'last_kick_at': last,
+            'personal_threshold_s': None, 'threshold_s': 300,
         })
         self.assertEqual((result[1]['status_group'], result[1]['participates']), ('yar', True))
         # Основа видна, но правило её не касается.
@@ -423,10 +545,21 @@ class PhoneEmployeesQueryTest(unittest.TestCase):
         # Действующая группа не ОП — направление не спасает.
         self.assertEqual((result[3]['status_group'], result[3]['participates']), ('', False))
 
+    def test_personal_threshold_overrides_the_rule_in_the_list(self):
+        """Личный срок (владелец 14.12.2026) виден в строке, итоговый срок — личный."""
+        rows = [(71, 'Оператор А', 'operator', '6711', 'ОП', 'Поток 1', 'op_potok', '', 0, None, 60),
+                (72, 'Оператор Б', 'operator', '6712', 'ОП', 'Поток 1', 'op_potok', '', 0, None, None)]
+        result, (sql, _params) = self.run_list(rows, rule={'enabled': True, 'threshold_s': 240,
+                                                            'groups': ['potok']})
+        self.assertEqual((result[0]['personal_threshold_s'], result[0]['threshold_s']), (60, 60))
+        self.assertEqual((result[1]['personal_threshold_s'], result[1]['threshold_s']), (None, 240))
+        self.assertIn('LEFT JOIN oktell_guard_phone_user_rules r ON r.user_id = u.id', sql)
+        self.assertIn('r.threshold_s AS personal_threshold_s', sql)
+
     def test_disabled_rule_means_nobody_participates(self):
-        rows = [(1, 'А', 'operator', '1', 'ОП', '', 'op_potok', '', 0, None)]
+        rows = [(1, 'А', 'operator', '1', 'ОП', '', 'op_potok', '', 0, None, 60)]
         result, _ = self.run_list(rows, rule={'enabled': False, 'groups': ['potok']})
-        self.assertFalse(result[0]['participates'])
+        self.assertFalse(result[0]['participates'], 'личный срок выключенное правило не включает')
 
     def test_sql_uses_the_group_ladder_and_python_date(self):
         _, (sql, params) = self.run_list([])
@@ -446,7 +579,7 @@ class PhoneEmployeesQueryTest(unittest.TestCase):
     def test_rule_is_read_when_not_given(self):
         cursor = _RecordingCursor([(SETTINGS_COLUMNS, [(True, 300, 60, ['potok'], None, None, None)]),
                                    (EMPLOYEE_COLUMNS,
-                                    [(1, 'А', 'operator', '1', 'ОП', '', 'op_yandex_reg', '', 0, None)])])
+                                    [(1, 'А', 'operator', '1', 'ОП', '', 'op_yandex_reg', '', 0, None, None)])])
         result = queries.list_phone_employees(cursor, 'op', since=date(2026, 9, 5), as_of=date(2026, 10, 5))
         self.assertFalse(result[0]['participates'], 'ЯР выключили из правила')
 
@@ -570,6 +703,9 @@ class PhoneRoutesTest(unittest.TestCase):
             ('phone_report', record('phone_report', [
                 {'day': date(2026, 10, 5), 'user_id': 7, 'name': 'Айгерим', 'kicks': 2},
                 {'day': date(2026, 10, 4), 'user_id': 8, 'name': 'Бекзат', 'kicks': 3}])),
+            ('set_phone_personal_thresholds', record(
+                'set_phone_personal_thresholds',
+                lambda ids, value, **kw: {'changed': [i for i in ids if i != 9], 'skipped': [i for i in ids if i == 9]})),
         ):
             patcher = patch.object(queries, name, replacement)
             patcher.start()
@@ -761,12 +897,71 @@ class PhoneRoutesTest(unittest.TestCase):
             self.assertEqual(self.called('bulk_set_rules'), [])
 
     def test_bulk_refuses_the_sales_department(self):
+        """Ручка СЗоВ пишет личный порог Oktell — продавцов туда не пускаем: их срок
+        живёт в своей таблице и правится своей ручкой."""
         client = self.client(ADMIN)
         response = client.post('/api/oktell_guard/employees/bulk?department=op',
                                json={'user_ids': [1], 'enabled': False})
         self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.get_json()['error'], 'У отдела продаж персональных правил нет')
+        self.assertEqual(response.get_json()['error'], 'Личный срок отдела продаж сохраняется отдельно')
         self.assertEqual(self.called('bulk_set_rules'), [])
+        self.assertEqual(self.called('set_phone_personal_thresholds'), [])
+
+    # ── личный срок ОП (14.12.2026) ─────────────────────────────────────────
+    PERSONAL_URL = '/api/oktell_guard/phone/employees/bulk'
+
+    def test_op_head_and_admin_set_the_personal_threshold(self):
+        for requester in (OP_HEAD, ADMIN):
+            client = self.client(requester)
+            response = client.post(self.PERSONAL_URL, json={'user_ids': [71, 9], 'threshold_s': 60})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json(), {'ok': True, 'changed': 1, 'skipped': [9]})
+            (_name, args, kwargs), = self.called('set_phone_personal_thresholds')
+            self.assertEqual(args, ([71, 9], 60))
+            self.assertEqual(kwargs, {'updated_by': 42, 'department_code': 'op'})
+            response = client.post(self.PERSONAL_URL + '?department=op',
+                                   json={'user_ids': [71], 'threshold_s': 'default'})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(self.called('set_phone_personal_thresholds')[-1][1], ([71], 'default'))
+            # Правило отдела этим не трогается.
+            self.assertEqual(self.called('save_phone_settings'), [])
+
+    def test_op_supervisor_cannot_set_the_personal_threshold(self):
+        for role in ('sv', 'supervisor'):
+            response = self.client(context(role)).post(self.PERSONAL_URL,
+                                                       json={'user_ids': [71], 'threshold_s': 60})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.get_json()['error'], 'Недостаточно прав')
+            self.assertEqual(self.called('set_phone_personal_thresholds'), [])
+
+    def test_szov_people_do_not_reach_the_personal_threshold(self):
+        for requester in (SZOV_HEAD, SZOV_SV, context('operator')):
+            response = self.client(requester).post(self.PERSONAL_URL,
+                                                   json={'user_ids': [71], 'threshold_s': 60})
+            self.assertEqual(response.status_code, 403)
+            self.assertEqual(response.get_json()['error'], 'Раздел вам не открыт')
+            self.assertEqual(self.called('set_phone_personal_thresholds'), [])
+
+    def test_bad_personal_threshold_request_is_400_with_the_reason(self):
+        client = self.client(OP_HEAD)
+
+        def checked(_cursor, ids, value, **_kw):
+            phone.validate_personal_threshold(value)
+            return {'changed': list(ids), 'skipped': []}
+
+        with patch.object(queries, 'set_phone_personal_thresholds', checked):
+            for body in ({'user_ids': [71], 'threshold_s': 30}, {'user_ids': [71], 'threshold_s': '1 мин'},
+                         {'user_ids': [71]}, {'user_ids': 71, 'threshold_s': 60}, {'threshold_s': 60},
+                         [71], 'минута'):
+                with self.subTest(body=body):
+                    response = client.post(self.PERSONAL_URL, json=body)
+                    self.assertEqual(response.status_code, 400)
+                    self.assertRegex(response.get_json()['error'], '[А-Яа-я]')
+            self.assertEqual(client.post(self.PERSONAL_URL, json={'user_ids': [71], 'threshold_s': 60})
+                             .status_code, 200)
+        response = client.post(self.PERSONAL_URL + '?department=szov', json={'user_ids': [71], 'threshold_s': 60})
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(self.called('set_phone_personal_thresholds'), [])
 
     def test_oktell_settings_save_refuses_the_sales_department(self):
         client = self.client(ADMIN)

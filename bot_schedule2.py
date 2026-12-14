@@ -59048,24 +59048,33 @@ def _dial_list_outgoing_routes(user_id):
 _ICORE_PHONE_PROFILE_UNKNOWN = object()
 
 
-def _icore_phone_idle_rule():
+def _icore_phone_idle_rule(user_id=None):
     """Правило автоофлайна ОП из раздела «Ограничитель Перезвона».
 
     Своя транзакция и свой fallback: набор статусов не должен пропасть у всего отдела
     из-за того, что таблица раздела недоступна (не создана, сбой).
 
+    user_id — чей телефон спрашивает: правило отдела с его личным сроком простоя
+    (владелец 14.12.2026, oktell_guard_phone_user_rules); без id — правило отдела как есть.
+
     Не прочиталось — правило уходит ВЫКЛЮЧЕННЫМ. Умолчание «включено, 5 минут» здесь
     было бы наказанием: телефон применяет правило на лету, и разовый сбой чтения
     превратил бы выключенное или смягчённое руководителем правило в пятиминутное —
-    оператора выбросило бы в неоплачиваемый «Офлайн». Выброс молчит до следующего
-    обновления настроек (10 минут). Умолчание «включено», когда строки в таблице
-    просто нет, осталось внутри get_phone_settings."""
+    оператора выбросило бы в неоплачиваемый «Офлайн». То же с личным сроком: он
+    читается в той же транзакции, и сбой его чтения выключает выброс, а не подменяет
+    личные десять минут общими пятью. Выброс молчит до следующего обновления настроек
+    (10 минут). Умолчание «включено», когда строки в таблице просто нет, осталось
+    внутри get_phone_settings."""
     from oktell_guard import phone as icore_phone_statuses
     try:
         from oktell_guard import queries as oktell_guard_queries
         with db._get_cursor() as cursor:
-            return oktell_guard_queries.get_phone_settings(
+            rule = oktell_guard_queries.get_phone_settings(
                 cursor, icore_phone_statuses.PHONE_DEPARTMENT_CODE)
+            if user_id is None:
+                return rule
+            personal = oktell_guard_queries.get_phone_personal_threshold(cursor, int(user_id))
+        return icore_phone_statuses.rule_for_person(rule, personal)
     except Exception:
         logging.exception("iCORE Phone: правило автоофлайна не прочитано — "
                           "выброс в «Офлайн» приостановлен до следующего обновления")
@@ -59107,7 +59116,7 @@ def _icore_phone_status_profile(user_id, provider):
         if not group:
             return None
         return icore_phone_statuses.status_profile_payload(
-            group, _icore_phone_idle_rule(),
+            group, _icore_phone_idle_rule(user_id),
             report_connecting=_env_bool('ICORE_PHONE_REPORT_CONNECTING', True))
     except Exception:
         logging.exception("iCORE Phone: не удалось собрать набор статусов для %s", user_id)
@@ -59242,11 +59251,13 @@ def _record_icore_phone_idle_kick(user_id, event_at, client_event_id):
         info = {}
     # Порог читаем сами, а не через _icore_phone_idle_rule: её fallback — правило с
     # умолчаниями, а в строку выброса должен попасть действовавший порог или ничего.
+    # Действовавший — личный срок человека, если он задан, иначе порог отдела.
     try:
         with db._get_cursor() as cursor:
             rule = oktell_guard_queries.get_phone_settings(
                 cursor, icore_phone_statuses.PHONE_DEPARTMENT_CODE) or {}
-        threshold_s = int(rule.get('threshold_s') or 0)
+            personal = oktell_guard_queries.get_phone_personal_threshold(cursor, user_id)
+        threshold_s = int(personal if personal is not None else (rule.get('threshold_s') or 0))
     except Exception:
         logging.exception("iCORE Phone: порог автоофлайна для выброса %s не прочитан", user_id)
         threshold_s = 0
