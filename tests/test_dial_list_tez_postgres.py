@@ -10,7 +10,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -99,14 +99,16 @@ class _Binotel:
 
 
 class _TezApp:
-    """TEZ APP /drivers/first-orders без сети: answers — номер → {'month', 'prev', 'last_before'}."""
+    """TEZ APP /drivers/first-orders без сети: answers — номер → {'month', 'prev', 'last_before'}; by_month — свои
+    ответы на месяц запроса ('YYYY-MM' → такой же словарь), иначе answers."""
 
     def __init__(self):
-        self.answers, self.asked = {}, []
+        self.answers, self.asked, self.by_month = {}, [], {}
 
     def fetch(self, phones, month, timeout=None):
         self.asked.append((sorted(phones), month, timeout))
-        return {p: self.answers[p] for p in phones if p in self.answers}
+        answers = self.by_month.get(month, self.answers)
+        return {p: answers[p] for p in phones if p in answers}
 
 
 class _ChatApp:
@@ -347,6 +349,77 @@ def test_base_without_iin_and_trip_check_takes_drivers_already_online_out(env):
     assert items[0]["driver"]["label"].startswith('Работал ')
     assert (items[0]["due_kind"], items[0]["due_label"]) == ('', '')
     assert '77010000002' not in json.dumps(state, ensure_ascii=False)
+
+
+def test_base_is_one_and_trips_are_asked_for_the_current_month_whenever_the_driver_was_loaded(env):
+    """Владелец 12.12.2026: «вообще нужно убрать закрепление базы за какой либо месяц». Водителя спрашиваем за текущий
+    месяц, пока не выйдет на линию, сколько бы месяцев он ни был в базе; поздний заказ прошлого месяца — отдельным
+    запросом, только у тех, кто был в базе в прошлом месяце и чей последний заказ — в нём."""
+    from dial_list import signing
+    env.enroll()
+    env.leads(4)
+    current = dial_service.current_period()
+    previous = signing.shift_month(current, -1)
+    prev_local = lambda day: datetime(previous.year, previous.month, day, 12, 0, tzinfo=signing.PERIOD_TZ)  # noqa: E731
+    # База началась в прошлом месяце: трое загружены тогда, четвёртый — в этом (в ту же базу).
+    env.q("UPDATE dial_list_leads SET period = %s", (previous,))
+    env.q("UPDATE dial_list_leads SET created_at = %s WHERE phone_norm <> '77010000004'", (prev_local(10),))
+    went = _now() - timedelta(minutes=5)
+    late = prev_local(25)
+    env.tez.by_month[current.strftime('%Y-%m')] = {
+        '77010000001': {'month': went, 'last_before': prev_local(20)},       # вышел в этом месяце
+        '77010000002': {'month': None, 'last_before': late},                 # заказ прошлого месяца пришёл поздно
+        '77010000003': {'month': None, 'last_before': went - timedelta(days=60)},
+        '77010000004': {'month': None, 'last_before': late}}                 # загружен в этом месяце — не ищем
+    env.tez.by_month[previous.strftime('%Y-%m')] = {
+        '77010000002': {'month': late, 'last_before': late - timedelta(days=40)},
+        '77010000004': {'month': prev_local(3), 'last_before': None}}
+    summary = env.svc.trip_checker.run(reason='тест')
+    assert (summary["checked"], summary["online"], summary["errors"], summary["reopened"]) == (4, 2, 0, 0)
+    assert [(phones, month) for phones, month, _t in env.tez.asked] == [
+        (['77010000001', '77010000002', '77010000003', '77010000004'], current.strftime('%Y-%m')),
+        (['77010000002'], previous.strftime('%Y-%m'))]
+    rows = {r[0]: r[1:] for r in env.q("SELECT phone_norm, signed_at, sign_status, month_first_order_at, "
+                                       "last_order_before_at FROM dial_list_leads")}
+    assert rows['77010000001'][:2] == (went, 'online')
+    assert rows['77010000002'] == (late, 'online', late, late - timedelta(days=40))
+    assert rows['77010000003'] == (None, '', None, went - timedelta(days=60))
+    assert rows['77010000004'] == (None, '', None, late)
+    # Месяц базы у Тез один и формой не меняется; файл ложится в неё, какой бы месяц ни пришёл.
+    settings = env.svc.save_department_settings(TEZ, {"active_period": "2099-01"}, changed_by=1)
+    assert settings["_period"] == previous
+    counts = env.svc.import_leads(TEZ, 1, 'ещё.xlsx', [(2, 'Водитель3', '87010000003', '77010000003'),
+                                                       (3, 'Новый', '87010000009', '77010000009')],
+                                  period=date(2099, 1, 1), require_iin=False)
+    assert (counts["rows_new"], counts["rows_duplicate"], counts["period"]) == (1, 1, previous.isoformat())
+    # Конверсия в «Моём прогрессе» — за текущий календарный месяц, а не за месяц базы.
+    ctx = {"user_id": OPERATOR, "department_id": TEZ, "settings": env.svc.department_settings(TEZ)}
+    assert env.svc._operator_base_counts(ctx)[0] == current
+    assert env.svc.leads_summary(TEZ)["months"][0]["period"] == current.isoformat()
+
+
+def test_driver_marked_online_by_an_order_before_the_month_of_upload_goes_back_to_the_pool(env):
+    """След месячной базы (до 12.12.2026): файлы декабря ложились в ноябрьскую базу, о них спрашивали ноябрь, и
+    ездивший в ноябре водитель выпадал из обзвона как «уже работал при загрузке». Прогон возвращает таких в обзвон и
+    спрашивает текущий месяц; вышедшего по заказу месяца загрузки не трогает."""
+    from dial_list import signing
+    env.enroll()
+    env.leads(2)
+    previous = signing.shift_month(dial_service.current_period(), -1)
+    old_order = datetime(previous.year, previous.month, 15, 12, 0, tzinfo=signing.PERIOD_TZ)
+    env.q("UPDATE dial_list_leads SET signed_at = %s, sign_status = 'online', month_first_order_at = %s, "
+          "trip_checked_at = now(), success_resolved_at = now() WHERE phone_norm = '77010000001'",
+          (old_order, old_order))
+    fresh = _now() - timedelta(minutes=1)
+    env.q("UPDATE dial_list_leads SET signed_at = %s, sign_status = 'online', month_first_order_at = %s, "
+          "trip_checked_at = now() WHERE phone_norm = '77010000002'", (fresh, fresh))
+    summary = env.svc.trip_checker.run(reason='тест')
+    assert (summary["reopened"], summary["checked"]) == (1, 1)
+    # Второй вышел по заказу месяца загрузки — остаётся вышедшим (решение по успешке прогон принял, успешки нет).
+    assert env.q("SELECT phone_norm, signed_at, sign_status, trip_checked_at IS NOT NULL, success_resolved_at IS NULL "
+                 "FROM dial_list_leads WHERE department_id = %s ORDER BY phone_norm", (TEZ,)) == [
+        ('77010000001', None, '', True, True), ('77010000002', fresh, 'online', True, False)]
+    assert env.svc.trip_checker.run(reason='тест')["reopened"] == 0
 
 
 def test_driver_card_shows_city_from_the_file_and_tez_app_account(env):

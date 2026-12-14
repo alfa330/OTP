@@ -4,7 +4,7 @@ import { Bar as RBar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAx
 import { iosCard, iosGroupLabel, iosBtnGhost, IosHint, IosSegmented } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { Bar, Metric, PagedTable, Td, Th } from '../wiki/reportKit';
-import { buildPeriodOptions, monthLabel } from './dialListPeriods';
+import { buildPeriodOptions, currentMonthIso, monthLabel } from './dialListPeriods';
 import { formatSeconds } from './tezAutodial';
 import { reachedGoalLabel } from './driverActivation';
 import TezFunnelPanel from './TezFunnelPanel';
@@ -19,8 +19,10 @@ import TezFunnelPanel from './TezFunnelPanel';
  *
  * Отдельный компонент, а не ветка внутри DialListAnalytics: у удалённого КЦ цель —
  * подпись документов (Sapar), у Тез — выход водителя на линию (TEZ APP), и у сервера
- * для профиля tez свой набор показателей. Каркас тот же: всё — по базе одного месяца,
- * плитки воронки, по дням, операторы; нажатие открывает журнал с готовым отбором.
+ * для профиля tez свой набор показателей. Каркас тот же: плитки воронки, по дням,
+ * операторы; нажатие открывает журнал с готовым отбором. У Тез КЦ база к месяцу не
+ * привязана (владелец, 12.12.2026): месяц здесь — календарный месяц событий по всей базе
+ * (сервер: analytics.tez_month_analytics), у «Активации водителей» — месяц базы, как было.
  *
  * Порядок блоков — порядок вопросов руководителя Тез:
  *   1) плитки — объём / обработано / осталось / дозвонились / согласились / вышли на
@@ -54,7 +56,7 @@ const dayLabel = (iso) => {
     return `${Number(d)}.${m}`;
 };
 
-const SUCCESS_HINT = 'Успешка — водитель вышел на линию (завершённый заказ в TEZ APP в месяце базы) после '
+const SUCCESS_HINT = 'Успешка — водитель вышел на линию (первый завершённый заказ в TEZ APP) после '
     + 'разговора с оператором не короче 10 секунд; засчитывается тому, кто говорил с ним последним до первого заказа. '
     + 'Вышел без такого разговора — «вышел сам», успешки нет.';
 
@@ -71,8 +73,8 @@ const TEZ_WORDS = {
     promisedRow: 'Обещали выйти и не вышли',
     agreementHelp: 'Водители с итогом «согласен выйти на линию» — итог с датой выхода.',
     successHint: SUCCESS_HINT,
-    byDayHint: 'Звонки, разговоры и согласия — по дню звонка; вышли на линию — по дню первого заказа водителя. Всё — по водителям базы выбранного месяца.',
-    remainingHelp: 'Ещё в обзвоне: новые и те, кому уже звонили, — пока не вышли на линию.',
+    byDayHint: 'Звонки, разговоры и согласия — по дню звонка; вышли на линию — по дню первого заказа водителя. Всё — за выбранный месяц по всей базе, когда бы водителя ни загрузили.',
+    remainingHelp: 'Сколько из этих водителей ещё в обзвоне сейчас: новые и те, кому уже звонили, — пока не вышли на линию.',
     processed: 'Обработано',
     processedHelp: 'Обзвон по водителю закончен: вышел на линию, дозвонились без перезвона, кончились попытки или руководитель исключил.',
     offersHelp: 'Сколько раз оператор отметил оффер в окне итога, сколько из этих водителей согласились выйти на линию и сколько вышли.',
@@ -404,7 +406,14 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
             {/* Плитки на белой карточке: серые плитки прямо на сером фоне страницы
                 не читаются как плитки. */}
             <div className={`${iosCard} grid grid-cols-2 gap-2 p-2 sm:grid-cols-4 lg:grid-cols-7`}>
-                <Metric label="Объём" value={num(t.leads)} hint={data?.period_label} help="Водители в базе месяца, без тестовых номеров." />
+                <Metric
+                    label="Объём"
+                    value={num(t.leads)}
+                    hint={data?.period_label}
+                    help={data?.by_month
+                        ? 'Водители в базе на конец месяца — загруженные в этом месяце и раньше, без тестовых номеров.'
+                        : 'Водители в базе месяца, без тестовых номеров.'}
+                />
                 <Metric
                     label={words.processed}
                     value={num(t.processed)}
@@ -464,7 +473,7 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
 
             <PagedTable
                 title="Операторы"
-                help="По водителям базы выбранного месяца. «Авто» — звонки, которые телефон сделал сам в статусе «Активный»; остальные оператор набрал сам в статусе «Исход». Конверсия — успешки из водителей, с которыми оператор поговорил не меньше 10 секунд. Просрочки — сколько раз не успел с итогом за постобработку. Нажмите на строку — откроется журнал этого оператора."
+                help={`${data?.by_month ? 'Звонки за выбранный месяц, успешки — вышедшие в нём.' : 'По водителям базы выбранного месяца.'} «Авто» — звонки, которые телефон сделал сам в статусе «Активный»; остальные оператор набрал сам в статусе «Исход». Конверсия — успешки из водителей, с которыми оператор поговорил не меньше 10 секунд. Просрочки — сколько раз не успел с итогом за постобработку. Нажмите на строку — откроется журнал этого оператора.`}
                 rows={operators}
                 perPage={10}
                 empty="По этой базе ещё никто не звонил."
@@ -541,7 +550,7 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
                 <section className="space-y-1.5">
                     <div className="flex items-center gap-1.5">
                         <span className={iosGroupLabel}>Звонки и сообщения</span>
-                        <IosHint text="Звонки по водителям базы месяца: автообзвоном — телефон звонил сам в статусе «Активный», вручную — оператор сам в статусе «Исход». Просрочки постобработки — оператор не успел с итогом, и телефон поставил «Офлайн». WhatsApp — сообщения по шаблонам из карточки звонка." />
+                        <IosHint text={`${data?.by_month ? 'Звонки за месяц' : 'Звонки по водителям базы месяца'}: автообзвоном — телефон звонил сам в статусе «Активный», вручную — оператор сам в статусе «Исход». Просрочки постобработки — оператор не успел с итогом, и телефон поставил «Офлайн». WhatsApp — сообщения по шаблонам из карточки звонка.`} />
                     </div>
                     <div className={`${iosCard} grid grid-cols-2 gap-2 p-2`}>
                         <Metric label="Звонков" value={num(attempts)} hint={`авто ${num(auto)} · вручную ${num(Math.max(0, attempts - auto))}`} />
@@ -557,7 +566,26 @@ export const TezAnalyticsBody = ({ data, onOpenJournal }) => {
 
 /* Разрезы вкладки (03.11.2026): «Воронка ОП» Анель — первой, это главный отчёт раздела; показатели
    самого автообзвона — вторым. Воронка считается по базе успешек и выбирает месяц у себя (06.11.2026);
-   выбор над разрезом — месяцы базы автообзвона, он только у «Автообзвона». */
+   выбор над разрезом — месяц «Автообзвона»: у Тез КЦ календарный (база к месяцу не привязана, 12.12.2026). */
+
+/* Границы месяца 'YYYY-MM-01' для «Даты звонка» журнала: с 1-го по последний день, текущий — по сегодня. */
+export const monthCallRange = (iso, today = new Date()) => {
+    const [y, m] = String(iso || '').split('-').map(Number);
+    if (!y || !m) return null;
+    const pad = (n) => String(n).padStart(2, '0');
+    const last = new Date(y, m, 0);
+    const end = last > today ? today : last;
+    return { from: `${y}-${pad(m)}-01`, to: `${end.getFullYear()}-${pad(end.getMonth() + 1)}-${pad(end.getDate())}` };
+};
+
+/* Переход из «Аналитики» Тез за месяц в журнал: отбор — тех же водителей, что в числе (12.12.2026). Успешки — вышли
+   на линию в этом месяце; итоги и оператор — кому звонили в этом месяце («Дата звонка»). */
+export const monthJournalPreset = (preset, month, today = new Date()) => {
+    if (!month || !preset) return preset;
+    if (preset.sign) return { ...preset, onlineMonth: month };
+    const range = monthCallRange(month, today);
+    return range ? { ...preset, range } : preset;
+};
 const VIEWS = [
     { value: 'funnel', label: 'Воронка ОП' },
     { value: 'dial', label: 'Автообзвон' },
@@ -600,9 +628,22 @@ const TezAutodialAnalytics = ({
     // Дашборд автообзвона тянем только на его разрезе: у воронки свой запрос.
     useEffect(() => { if (view === 'dial') load(); }, [load, view]);
 
+    // Тез КЦ — календарные месяцы (сервер: summary.months / analytics.months), иначе месяцы базы.
+    const monthView = !activationSection;
+    const months = useMemo(() => {
+        const list = (Array.isArray(data?.months) && data.months.length ? data.months : periods) || [];
+        const values = list.map((p) => p.period).filter(Boolean);
+        return values.length ? values : [currentMonthIso()];
+    }, [data?.months, periods]);
     const periodOptions = useMemo(
-        () => buildPeriodOptions(periods, { activePeriod, grouped: true }),
-        [periods, activePeriod],
+        () => (monthView
+            ? months.map((m) => ({ value: m, label: monthLabel(m) }))
+            : buildPeriodOptions(periods, { activePeriod, grouped: true })),
+        [monthView, months, periods, activePeriod],
+    );
+    const openJournal = useCallback(
+        (preset) => onOpenJournal?.(monthView && data?.by_month ? monthJournalPreset(preset, data.period) : preset),
+        [onOpenJournal, monthView, data?.by_month, data?.period],
     );
 
     // Сервер, который профиль tez ещё не знает, отдал бы аналитику удалённого КЦ
@@ -620,12 +661,12 @@ const TezAutodialAnalytics = ({
             {dial && (
                 <div className="flex items-center gap-2">
                     <CustomSelect
-                        value={shownPeriod || data?.period || activePeriod}
+                        value={shownPeriod || data?.period || (monthView ? months[0] : activePeriod)}
                         onChange={(v) => onPeriodChange?.(v)}
                         options={periodOptions}
                         variant="ios"
                         className="min-w-0 flex-1 sm:w-64 sm:flex-none"
-                        ariaLabel="Месяц базы"
+                        ariaLabel={monthView ? 'Месяц' : 'Месяц базы'}
                     />
                     <button
                         type="button"
@@ -662,7 +703,7 @@ const TezAutodialAnalytics = ({
 
             {dial && ready && (
                 <div className={`space-y-4 transition-opacity ${loading ? 'opacity-60' : ''}`}>
-                    <TezAnalyticsBody data={data} onOpenJournal={onOpenJournal} />
+                    <TezAnalyticsBody data={data} onOpenJournal={openJournal} />
                     {data.is_active_period === false && data.active_period && (
                         <div className="px-1 text-[12px] text-slate-500">
                             Сейчас обзванивается база за {monthLabel(data.active_period)}.

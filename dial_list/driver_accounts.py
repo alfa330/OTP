@@ -36,7 +36,6 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from test_numbers import keys as test_keys
-from . import signing
 
 log = logging.getLogger(__name__)
 
@@ -207,7 +206,7 @@ class AccountResolver:
             reason = "повтор после прогона"
 
     # ------------------------------------------------------------ прогон
-    # Кому пора: водители отделов tez без аккаунта, база обзваниваемого месяца (1–7 числа — и прошлого), не
+    # Кому пора: водители отделов tez без аккаунта — вся база отдела (к месяцу не привязана, 12.12.2026), не
     # исключённые и не тестовые номера; не спрашивали, или ответ «нет аккаунта» старше NOT_FOUND_RECHECK_DAYS,
     # или прошлый запрос с ошибкой старше ERROR_RECHECK_MINUTES. Сначала — в открытых строках операторов.
     _DUE_SQL = """
@@ -215,8 +214,6 @@ class AccountResolver:
         FROM dial_list_leads l
         JOIN dial_list_department_settings s ON s.department_id = l.department_id
         WHERE s.profile = %(profile)s AND l.driver_id = '' AND l.status <> 'excluded'
-          AND (l.period = COALESCE(s.active_period, %(current)s)
-               OR (%(with_previous)s AND l.period = %(previous)s))
           AND (l.tez_account_checked_at IS NULL
                OR (l.tez_account_error <> '' AND l.tez_account_checked_at < %(error_before)s)
                OR (l.tez_account_error = '' AND l.tez_account_checked_at < %(missing_before)s))
@@ -237,10 +234,7 @@ class AccountResolver:
     """
 
     def _due(self, now, priority, full=True):
-        today = now.astimezone(signing.PERIOD_TZ).date()
-        current = signing.month_start(today)
-        params = {"profile": PROFILE_TEZ, "current": current, "previous": signing.shift_month(current, -1),
-                  "with_previous": today.day <= 7, "limit": RUN_MAX_LEADS, "ids": priority,
+        params = {"profile": PROFILE_TEZ, "limit": RUN_MAX_LEADS, "ids": priority,
                   "error_before": now - timedelta(minutes=ERROR_RECHECK_MINUTES),
                   "missing_before": now - timedelta(days=NOT_FOUND_RECHECK_DAYS)}
         rows = []

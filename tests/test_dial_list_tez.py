@@ -715,14 +715,21 @@ class UploadTests(unittest.TestCase):
         def mirror(department_id, requester_id, file_name, raw_bytes, file_ext, period):
             mirrored.append((department_id, requester_id, file_name, raw_bytes, file_ext, period))
             return {"batch_id": "b-1", "rows_new": 2}
-        resp = self._upload(_client(svc, role='admin', mirror=mirror), TEZ)
+        # Месяц загрузки — «сегодня» сервера: база Тез к месяцу не привязана (12.12.2026), а база успешек помесячная —
+        # файл ложится в месяц загрузки, какой бы месяц ни пришёл с формы (и какой ни ответил бы сервис базы).
+        original = dial_routes.current_period
+        dial_routes.current_period = lambda: date(2099, 3, 1)
+        try:
+            resp = self._upload(_client(svc, role='admin', mirror=mirror), TEZ)
+        finally:
+            dial_routes.current_period = original
         self.assertEqual(resp.status_code, 200, resp.get_json())
         body = resp.get_json()
         self.assertEqual((body["mirror"], body["trip_check"]), ({"batch_id": "b-1", "rows_new": 2}, 'queued'))
         self.assertIn(('import', TEZ, 'tez.csv', 2, False, date(2026, 10, 1)), svc.calls)
         self.assertIn(('trip_check', 'загрузка базы'), svc.calls)
         self.assertNotIn('sign_check', [c[0] for c in svc.calls])
-        self.assertEqual(mirrored, [(TEZ, 7, 'tez.csv', self.CSV, '.csv', date(2026, 10, 1))])
+        self.assertEqual(mirrored, [(TEZ, 7, 'tez.csv', self.CSV, '.csv', date(2099, 3, 1))])
 
     def test_mirror_failure_does_not_undo_the_upload(self):
         svc = _Svc()

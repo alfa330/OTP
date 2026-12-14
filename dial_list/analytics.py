@@ -402,22 +402,25 @@ _TEZ_WA_SQL = """
 """
 
 
-def tez_department_analytics(cur, department_id, period, today=None):
-    """Дашборд базы месяца автообзвона Тез: totals, rates, by_outcome, by_day, operators,
-    offers, whatsapp. Номеров и ФИО водителей нет — числа и имена операторов."""
+def tez_department_analytics(cur, department_id, period, today=None, sqls=None, extra=None):
+    """Дашборд базы месяца автообзвона на движке Тез («Активация водителей»): totals, rates, by_outcome, by_day,
+    operators, offers, whatsapp. Номеров и ФИО водителей нет — числа и имена операторов. sqls/extra — запросы и их
+    параметры другого разреза (tez_month_analytics: Тез КЦ по месяцу событий)."""
     today = today or datetime.now(signing.PERIOD_TZ).date()
+    sqls = sqls or _TEZ_SQL_BY_BASE
     params = {"department_id": int(department_id), "period": period, "answered": ANSWERED_SQL,
               "min_sec": signing.SUCCESS_MIN_BILLSEC}
+    params.update(extra or {})
 
-    cur.execute(_TEZ_TOTALS_SQL, params)
+    cur.execute(sqls["totals"], params)
     r = cur.fetchone() or (0,) * len(_TEZ_TOTAL_KEYS)
     totals = {key: int(r[i] or 0) for i, key in enumerate(_TEZ_TOTAL_KEYS)}
     totals["processed"] = totals["leads"] - totals["remaining"]
-    cur.execute(_TEZ_WA_SQL, params)
+    cur.execute(sqls["wa"], params)
     w = cur.fetchone() or (0, 0)
     totals["wa_sent"] = int(w[0] or 0)
 
-    cur.execute(_TEZ_OUTCOMES_SQL, params)
+    cur.execute(sqls["outcomes"], params)
     by_outcome, index = [], {}
     for oid, name, color, sid, sname, count in cur.fetchall():
         key = str(oid)
@@ -430,7 +433,7 @@ def tez_department_analytics(cur, department_id, period, today=None):
         if sid is not None:
             entry["subtypes"].append({"id": str(sid), "name": sname or "", "count": int(count or 0)})
 
-    cur.execute(_TEZ_BY_DAY_SQL, params)
+    cur.execute(sqls["by_day"], params)
     by_day_rows = {row[0]: row for row in cur.fetchall()}
     start, end = period, min(_month_end(period), max(today, period))
     tail = [d for d in by_day_rows if d > end]
@@ -447,7 +450,7 @@ def tez_department_analytics(cur, department_id, period, today=None):
                      "successes": int(row[5] or 0) if row else 0})
         day += timedelta(days=1)
 
-    cur.execute(_TEZ_OPERATORS_SQL, params)
+    cur.execute(sqls["operators"], params)
     operators = []
     for row in cur.fetchall():
         if row[0] is None:
@@ -463,7 +466,7 @@ def tez_department_analytics(cur, department_id, period, today=None):
         })
     operators.sort(key=lambda o: (-o["successes"], -o["agreements"], -o["talked"], -o["attempts"], o["name"]))
 
-    cur.execute(_TEZ_OFFERS_SQL, params)
+    cur.execute(sqls["offers"], params)
     offers = [{"offer_id": str(row[0]), "title": row[1] or "", "is_active": bool(row[2]),
                "offered": int(row[3] or 0), "agreements": int(row[4] or 0), "successes": int(row[5] or 0)}
               for row in cur.fetchall()]
@@ -485,6 +488,199 @@ def tez_department_analytics(cur, department_id, period, today=None):
         "whatsapp": {"sent": totals["wa_sent"], "failed": int(w[1] or 0)},
         "min_billsec": signing.SUCCESS_MIN_BILLSEC,
     }
+
+
+# ── Тез КЦ по месяцу событий (владелец, 12.12.2026) ──────────────────────────────────────────────
+# «Вообще нужно убрать закрепление базы за какой либо месяц»: база Тез одна, и «Аналитика» за месяц — что за этот
+# месяц случилось с её водителями, когда бы их ни загрузили. Раньше она считала базу месяца загрузки: ноябрьская база
+# в декабре показывала только ноябрьские выходы, а вкладка «Успешки» за декабрь — декабрьские (99 против 89, 11.12).
+#   Объём                      — водители, загруженные до конца месяца;
+#   звонки, разговоры, согласия, перезвоны, офферы, просрочки — по звонкам месяца;
+#   итоги                      — водители, которым звонили в месяце, по итогу их последнего звонка (как журнал с
+#                                отбором «Дата звонка» за месяц: число в строке = строкам журнала);
+#   вышли на линию, успешки    — по первому заказу в месяце (signed_at), после загрузки;
+#   уже работали при загрузке  — загруженные в этом месяце, у кого заказ был до загрузки;
+#   обещали и не вышли         — срок выхода в месяце уже прошёл, а водитель не вышел;
+#   осталось                   — сколько из этих водителей ещё в обзвоне сейчас.
+_TEZ_MONTH_CTE = """
+    leads AS (
+        SELECT l.id, l.status, l.signed_at, l.created_at, l.success_attempt_id, l.success_operator_id,
+               l.promised_online_at
+        FROM dial_list_leads l
+        WHERE l.department_id = %(department_id)s AND l.created_at < %(end)s
+          AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """
+    ),
+    att AS (
+        SELECT a.lead_id, t.id AS attempt_id, t.operator_id, t.requested_at, t.cancelled, t.auto,
+               t.wrapup_expired_at, t.outcome_id, t.outcome_subtype_id, t.outcome_at, t.phone_ended_at,
+               COALESCE(o.due_kind, '') AS due_kind,
+               (t.state = 'finished' AND UPPER(t.disposition) IN %(answered)s
+                AND t.auto_hangup <> 'announcement'
+                AND (t.talk_detected IS NOT FALSE OR t.billsec >= 1)) AS answered,
+               (t.state = 'finished' AND UPPER(t.disposition) IN %(answered)s
+                AND t.auto_hangup <> 'announcement'
+                AND t.billsec >= %(min_sec)s) AS talked,
+               CASE WHEN t.state = 'finished' AND t.auto_hangup <> 'announcement'
+                    THEN t.billsec ELSE 0 END AS talk_sec
+        FROM leads l
+        JOIN dial_list_assignments a ON a.lead_id = l.id
+        JOIN dial_list_attempts t ON t.assignment_id = a.id
+        LEFT JOIN dial_list_outcomes o ON o.id = t.outcome_id
+        WHERE t.requested_at >= %(start)s AND t.requested_at < %(end)s
+    ),
+    went AS (
+        SELECT l.id, l.signed_at, l.success_attempt_id, l.success_operator_id
+        FROM leads l
+        WHERE l.signed_at >= %(start)s AND l.signed_at < %(end)s AND l.signed_at > l.created_at
+    )
+"""
+
+_TEZ_MONTH_TOTALS_SQL = "WITH " + _TEZ_MONTH_CTE + """,
+    per_lead AS (
+        SELECT lead_id,
+               COUNT(*) FILTER (WHERE NOT cancelled) AS attempts,
+               COUNT(*) FILTER (WHERE auto AND NOT cancelled) AS auto_attempts,
+               BOOL_OR(answered) AS answered,
+               BOOL_OR(talked) AS talked,
+               BOOL_OR(due_kind = 'online') AS agreed,
+               BOOL_OR(due_kind = 'callback') AS callback,
+               COUNT(*) FILTER (WHERE wrapup_expired_at IS NOT NULL) AS wrapup_expired
+        FROM att GROUP BY lead_id
+    )
+    SELECT
+        COUNT(*),
+        COUNT(*) FILTER (WHERE l.created_at >= %(start)s AND l.signed_at IS NOT NULL AND l.signed_at <= l.created_at),
+        COUNT(*) FILTER (WHERE COALESCE(p.attempts, 0) > 0),
+        COUNT(*) FILTER (WHERE p.answered),
+        COUNT(*) FILTER (WHERE p.talked),
+        COUNT(*) FILTER (WHERE p.agreed),
+        COUNT(*) FILTER (WHERE p.callback),
+        (SELECT COUNT(*) FROM went),
+        (SELECT COUNT(*) FROM went WHERE success_attempt_id IS NOT NULL),
+        COUNT(*) FILTER (WHERE l.promised_online_at >= %(start)s
+                           AND l.promised_online_at < LEAST(%(end)s, CURRENT_TIMESTAMP)
+                           AND l.signed_at IS NULL),
+        COUNT(*) FILTER (WHERE l.status IN ('new', 'in_progress') AND l.signed_at IS NULL),
+        COUNT(*) FILTER (WHERE l.status = 'excluded' AND l.signed_at IS NULL),
+        COALESCE(SUM(p.attempts), 0),
+        COALESCE(SUM(p.auto_attempts), 0),
+        COALESCE(SUM(p.wrapup_expired), 0)
+    FROM leads l
+    LEFT JOIN per_lead p ON p.lead_id = l.id
+"""
+
+# Итог водителя — итог его ПОСЛЕДНЕГО звонка вообще (как у фильтра журнала по итогу), у водителей, которым звонили
+# в месяце: журнал с этим итогом и «Датой звонка» за месяц показывает ровно столько же строк.
+_TEZ_MONTH_OUTCOMES_SQL = "WITH " + _TEZ_MONTH_CTE + """,
+    last AS (
+        SELECT DISTINCT ON (a.lead_id) a.lead_id, t.outcome_id, t.outcome_subtype_id
+        FROM dial_list_assignments a
+        JOIN dial_list_attempts t ON t.assignment_id = a.id
+        WHERE a.lead_id IN (SELECT DISTINCT lead_id FROM att)
+        ORDER BY a.lead_id, t.requested_at DESC
+    )
+    SELECT o.id, o.name, o.color, s.id, s.name, COUNT(*)
+    FROM last
+    JOIN dial_list_outcomes o ON o.id = last.outcome_id
+    LEFT JOIN dial_list_outcome_subtypes s ON s.id = last.outcome_subtype_id
+    GROUP BY o.id, o.name, o.color, o.position, s.id, s.name, s.position
+    ORDER BY o.position, s.position NULLS FIRST
+"""
+
+_TEZ_MONTH_BY_DAY_SQL = "WITH " + _TEZ_MONTH_CTE + """
+    SELECT day, SUM(attempts), SUM(talked), SUM(agreements), SUM(went_online), SUM(successes)
+    FROM (
+        SELECT (requested_at AT TIME ZONE 'Asia/Almaty')::date AS day,
+               COUNT(*) FILTER (WHERE NOT cancelled) AS attempts,
+               COUNT(*) FILTER (WHERE talked) AS talked,
+               COUNT(*) FILTER (WHERE due_kind = 'online') AS agreements,
+               0 AS went_online, 0 AS successes
+        FROM att GROUP BY 1
+        UNION ALL
+        SELECT (signed_at AT TIME ZONE 'Asia/Almaty')::date, 0, 0, 0,
+               COUNT(*), COUNT(*) FILTER (WHERE success_attempt_id IS NOT NULL)
+        FROM went GROUP BY 1
+    ) x
+    GROUP BY day ORDER BY day
+"""
+
+_TEZ_MONTH_OPERATORS_SQL = "WITH " + _TEZ_MONTH_CTE + """,
+    calls AS (
+        SELECT operator_id,
+               COUNT(*) FILTER (WHERE NOT cancelled) AS attempts,
+               COUNT(*) FILTER (WHERE auto AND NOT cancelled) AS auto_attempts,
+               COUNT(DISTINCT lead_id) FILTER (WHERE NOT cancelled) AS leads_called,
+               COUNT(DISTINCT lead_id) FILTER (WHERE talked) AS leads_talked,
+               COALESCE(SUM(talk_sec), 0) AS talk_sec,
+               COUNT(*) FILTER (WHERE due_kind = 'online') AS agreements,
+               COUNT(*) FILTER (WHERE due_kind = 'callback') AS callbacks,
+               COUNT(*) FILTER (WHERE wrapup_expired_at IS NOT NULL) AS wrapup_expired,
+               AVG(GREATEST(0, EXTRACT(EPOCH FROM (outcome_at - phone_ended_at))))
+                   FILTER (WHERE outcome_at IS NOT NULL AND phone_ended_at IS NOT NULL
+                             AND outcome_at < phone_ended_at + INTERVAL '1 hour') AS avg_wrapup
+        FROM att GROUP BY operator_id
+    ),
+    suc AS (
+        SELECT success_operator_id AS operator_id, COUNT(*) AS successes
+        FROM went WHERE success_attempt_id IS NOT NULL GROUP BY success_operator_id
+    )
+    SELECT COALESCE(c.operator_id, s.operator_id), COALESCE(u.name, ''),
+           COALESCE(c.attempts, 0), COALESCE(c.auto_attempts, 0), COALESCE(c.leads_called, 0),
+           COALESCE(c.leads_talked, 0), COALESCE(c.talk_sec, 0), COALESCE(c.agreements, 0),
+           COALESCE(c.callbacks, 0), COALESCE(c.wrapup_expired, 0), c.avg_wrapup, COALESCE(s.successes, 0)
+    FROM calls c
+    FULL JOIN suc s ON s.operator_id = c.operator_id
+    LEFT JOIN users u ON u.id = COALESCE(c.operator_id, s.operator_id)
+"""
+
+# Офферы месяца: предложили в звонках месяца, из них — с согласием выйти; вышли — водители с оффером в месяце, у
+# которых успешка в этом же месяце.
+_TEZ_MONTH_OFFERS_SQL = "WITH " + _TEZ_MONTH_CTE + """,
+    ao AS (
+        SELECT x.offer_id, att.lead_id, att.due_kind
+        FROM att JOIN dial_list_attempt_offers x ON x.attempt_id = att.attempt_id
+    )
+    SELECT o.id, o.title, o.is_active,
+           COUNT(ao.offer_id),
+           COUNT(*) FILTER (WHERE ao.due_kind = 'online'),
+           COUNT(DISTINCT ao.lead_id) FILTER (WHERE w.success_attempt_id IS NOT NULL)
+    FROM dial_list_offers o
+    LEFT JOIN ao ON ao.offer_id = o.id
+    LEFT JOIN went w ON w.id = ao.lead_id
+    WHERE o.department_id = %(department_id)s
+    GROUP BY o.id, o.title, o.is_active, o.position
+    ORDER BY o.is_active DESC, o.position
+"""
+
+_TEZ_MONTH_WA_SQL = """
+    SELECT COUNT(*) FILTER (WHERE w.status = 'sent'), COUNT(*) FILTER (WHERE w.status = 'failed')
+    FROM dial_list_wa_messages w
+    JOIN dial_list_leads l ON l.id = w.lead_id
+    WHERE l.department_id = %(department_id)s AND w.created_at >= %(start)s AND w.created_at < %(end)s
+"""
+
+_TEZ_SQL_BY_BASE = {"totals": _TEZ_TOTALS_SQL, "wa": _TEZ_WA_SQL, "outcomes": _TEZ_OUTCOMES_SQL,
+                    "by_day": _TEZ_BY_DAY_SQL, "operators": _TEZ_OPERATORS_SQL, "offers": _TEZ_OFFERS_SQL}
+_TEZ_SQL_BY_MONTH = {"totals": _TEZ_MONTH_TOTALS_SQL, "wa": _TEZ_MONTH_WA_SQL, "outcomes": _TEZ_MONTH_OUTCOMES_SQL,
+                     "by_day": _TEZ_MONTH_BY_DAY_SQL, "operators": _TEZ_MONTH_OPERATORS_SQL,
+                     "offers": _TEZ_MONTH_OFFERS_SQL}
+
+
+def month_bounds(month):
+    """Месяц (date первого дня) → границы [начало, начало следующего) моментами по Алматы."""
+    start = datetime.combine(month, datetime.min.time(), tzinfo=signing.PERIOD_TZ)
+    end = datetime.combine(signing.shift_month(month, 1), datetime.min.time(), tzinfo=signing.PERIOD_TZ)
+    return start, end
+
+
+def tez_month_analytics(cur, department_id, month, today=None):
+    """Дашборд Тез КЦ за календарный месяц `month` (date первого дня) по всей базе отдела — к месяцу база не привязана
+    (12.12.2026). Вид ответа — как у tez_department_analytics; by_month=True."""
+    start, end = month_bounds(month)
+    data = tez_department_analytics(cur, department_id, month, today=today, sqls=_TEZ_SQL_BY_MONTH,
+                                    extra={"start": start, "end": end})
+    data["by_month"] = True
+    return data
 
 
 # ── «Активация водителей» (СЗоВ, 26.11.2026): вторая цель — провайдер ЭДО Sapar ──────────────────────

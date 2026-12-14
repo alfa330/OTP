@@ -3969,9 +3969,13 @@ class DialListService:
             row = cur.fetchone()
         company = ((row[6] or "").strip() if row else "") or DEFAULT_BINOTEL_COMPANY
         active_period = row[7] if row else None
-        effective = active_period or current_period()
         # Колонки автообзвона Тез (15.10.2026) — в конце строки; строки нет — значения по умолчанию.
         tail = tuple(row[8:17]) if row and len(row) >= 17 else (None,) * 9
+        if active_period is None and str(tail[0] or "").strip().lower() == PROFILE_TEZ:
+            # База Тез к месяцу не привязана (владелец, 12.12.2026): она одна, и её строки лежат в месяце, где база
+            # началась. Без этого с 1-го числа «обзваниваемым» стал бы новый пустой месяц.
+            active_period = self._tez_base_period(department_id)
+        effective = active_period or current_period()
         wa_templates = tail[8]
         if isinstance(wa_templates, str):
             wa_templates = json.loads(wa_templates or "[]")
@@ -4018,6 +4022,14 @@ class DialListService:
         settings["target_provider"] = activation.clean_target_provider(row[22] if row and len(row) > 22 else None)
         return settings
 
+    def _tez_base_period(self, department_id):
+        """Месяц, в котором лежит база Тез отдела (первый, где у отдела есть водители), или None — базы ещё нет: первая
+        загрузка ляжет в текущий месяц, и он останется месяцем базы (department_settings)."""
+        with self.db._get_cursor() as cur:
+            cur.execute("SELECT MIN(period) FROM dial_list_leads WHERE department_id = %s", (int(department_id),))
+            row = cur.fetchone()
+        return row[0] if row and row[0] else None
+
     def save_department_settings(self, department_id, payload, changed_by=None):
         """Ключа нет в payload — не менять. Секреты сюда не принимаются вовсе:
         ключ API и токен вебхука задаются в окружении сервера."""
@@ -4051,8 +4063,9 @@ class DialListService:
         for key in ("binotel_api_key", "binotel_api_secret", "webhook_token"):
             if str(payload.get(key) or "").strip():
                 raise DialListError("Это поле не настраивается в iCORE", 400)
-        # active_period: 'YYYY-MM' — обзванивать этот месяц; '' — текущий календарный.
-        if "active_period" in payload:
+        # active_period: 'YYYY-MM' — обзванивать этот месяц; '' — текущий календарный. У Тез база к месяцу не
+        # привязана (12.12.2026): месяц, где она лежит, формой не меняется.
+        if "active_period" in payload and current.get("profile") != PROFILE_TEZ:
             active_period = parse_period(payload.get("active_period"))
         else:
             active_period = parse_period(current["active_period"])
@@ -4615,7 +4628,10 @@ class DialListService:
         водителя активации по phone_norm (activation.parse_activation_file): ID водителя, парк, поездки и
         провайдер из файла. Тот же ID водителя под другим номером — повтор, как ИИН."""
         department_id = int(department_id)
-        period = period or self.department_settings(department_id)["_period"]
+        # База Тез одна, к месяцу не привязана (владелец, 12.12.2026): файл ложится в неё, какой бы месяц ни пришёл, а
+        # водитель, который в ней уже есть, — повтор.
+        if period is None or self.department_profile(department_id) == PROFILE_TEZ:
+            period = self.department_settings(department_id)["_period"]
         counts = {"rows_total": len(rows), "rows_new": 0, "rows_duplicate": 0, "rows_invalid": 0,
                   "rows_bad_iin": 0, "bad_iin_rows": [], "invalid_rows": [], "period": period.isoformat()}
         extras = extras or {}
@@ -4836,7 +4852,8 @@ class DialListService:
         department_id = int(department_id)
         settings = self.department_settings(department_id)
         active = settings["_period"]
-        period = period or active
+        # У Тез база одна (к месяцу не привязана, 12.12.2026): сводка всегда её, какой бы месяц ни спросили.
+        period = active if is_tez(settings) else (period or active)
         with self.db._get_cursor() as cur:
             # Подписавшие — отдельной строкой, а не в своём статусе: их больше не
             # обзванивают, и «Не звонили» / «В работе» с ними врали бы.
@@ -5038,7 +5055,8 @@ class DialListService:
         department_id = int(department_id)
         settings = self.department_settings(department_id)
         active = settings["_period"]
-        period = period or active
+        # У Тез база одна (12.12.2026): отметки — всегда её файлов.
+        period = active if is_tez(settings) else (period or active)
         if period != active:
             raise DialListError(BATCH_FOCUS_OTHER_MONTH.format(period_label(active)), 409)
         if not isinstance(batch_ids, (list, tuple)):
@@ -5086,9 +5104,26 @@ class DialListService:
                      len(current), len(turn_on), len(turn_off), requester_id)
         return self.leads_summary(department_id, period=period)
 
+    def _tez_months(self, department_id, today=None):
+        """Месяцы «Аналитики» Тез (база к месяцу не привязана, 12.12.2026): от месяца первой загрузки водителей отдела до
+        текущего, новые первыми — [{period: 'YYYY-MM-01', label}]. Базы нет — только текущий."""
+        current = current_period() if today is None else today.replace(day=1)
+        with self.db._get_cursor() as cur:
+            cur.execute("""
+                SELECT MIN((created_at AT TIME ZONE 'Asia/Almaty')::date) FROM dial_list_leads WHERE department_id = %s
+            """, (int(department_id),))
+            row = cur.fetchone()
+        first = row[0].replace(day=1) if row and row[0] else current
+        months, month = [], min(first, current)
+        while month <= current:
+            months.append({"period": month.isoformat(), "label": period_label(month)})
+            month = signing.shift_month(month, 1)
+        return list(reversed(months))
+
     def _tez_summary(self, department_id, period):
         """Сводка базы автообзвона Тез (15.10.2026): вышли на линию (всего и «уже работали при
-        загрузке»), сроки к звонку прямо сейчас, проверено TEZ APP, состояние проверки поездок."""
+        загрузке»), сроки к звонку прямо сейчас, проверено TEZ APP, состояние проверки поездок.
+        months — календарные месяцы «Аналитики» (база к месяцу не привязана, 12.12.2026)."""
         with self.db._get_cursor() as cur:
             cur.execute("""
                 SELECT COUNT(*) FILTER (WHERE signed_at IS NOT NULL),
@@ -5120,6 +5155,7 @@ class DialListService:
             "trip_check": {"configured": trip.get("configured", False), "running": trip.get("running", False),
                            "last_run": last.get("at"), "checked": last.get("checked"), "online": last.get("online"),
                            "errors": last.get("errors"), "stopped": last.get("stopped")},
+            "months": self._tez_months(department_id),
         }
 
     # ------------------------------------------------------------ итоги звонка
@@ -6171,14 +6207,17 @@ class DialListService:
 
     def leads_journal(self, department_id, q="", stage="", operator_id=None, batch_id=None,
                       date_from=None, date_to=None, sort="activity", limit=50, offset=0,
-                      period=None, outcome_id=None, outcome_subtype_id=None, sign=""):
+                      period=None, outcome_id=None, outcome_subtype_id=None, sign="", online_month=None):
         """Журнал водителей отдела: страница строк + всего. Все фильтры необязательны.
-        period — date первого дня месяца, 'all' — все месяцы, пусто — обзваниваемый.
-        outcome_subtype_id — тип итога (uuid) либо 'none' — «без типа»; имеет смысл
-        только вместе с outcome_id, без него не учитывается. sign — состояние
-        подписания документов (JOURNAL_SIGN_FILTERS)."""
+        period — date первого дня месяца, 'all' — все месяцы, пусто — обзваниваемый (у Тез — всегда вся база: к
+        месяцу она не привязана, 12.12.2026). outcome_subtype_id — тип итога (uuid) либо 'none' — «без типа»; имеет
+        смысл только вместе с outcome_id, без него не учитывается. sign — состояние подписания документов
+        (JOURNAL_SIGN_FILTERS). online_month — date первого дня: вышли на линию в этом месяце (переход из «Аналитики»
+        Тез за месяц: строка «успешки» месяца открывает ровно их)."""
         department_id = int(department_id)
         settings = self.department_settings(department_id)
+        if is_tez(settings) and period != "all":
+            period = settings["_period"]
         if period is None:
             period = settings["_period"]
         params = {
@@ -6225,6 +6264,11 @@ class DialListService:
             if sign not in JOURNAL_SIGN_FILTERS:
                 raise DialListError("sign: неизвестное состояние подписания")
             filters.append(f"({JOURNAL_SIGN_FILTERS[sign]})")
+        if online_month:
+            # Вышли на линию в этом месяце (по первому заказу, после загрузки) — как «вышли» в «Аналитике» Тез за месяц.
+            from .analytics import month_bounds
+            params["online_from"], params["online_to"] = month_bounds(online_month)
+            filters.append("(signed_at >= %(online_from)s AND signed_at < %(online_to)s AND signed_at > created_at)")
         # Автообзвон Тез (15.10.2026): свои этапы — перезвон, дожим, «вышел на линию».
         # «Активация водителей» (26.11.2026) — те же этапы движка автообзвона, цель — добрал поездки.
         tez = is_autodial(settings)
@@ -8081,14 +8125,52 @@ class DialListService:
         LEFT JOIN users u ON u.id = c.operator_id
     """
 
+    # Те же счётчики у Тез КЦ — за календарный месяц (база к месяцу не привязана, 12.12.2026), как строка оператора в
+    # «Аналитике» за месяц: поговорил и звонил — по звонкам месяца, успешки — вышедшие в месяце (после загрузки).
+    _PROGRESS_CONVERSION_MONTH_SQL = """
+        SELECT
+            (SELECT COUNT(DISTINCT a.lead_id)
+             FROM dial_list_attempts t
+             JOIN dial_list_assignments a ON a.id = t.assignment_id
+             JOIN dial_list_leads l ON l.id = a.lead_id
+             WHERE t.operator_id = %(operator_id)s AND l.department_id = %(department_id)s
+               AND t.requested_at >= %(start)s AND t.requested_at < %(end)s
+               AND t.state = 'finished' AND UPPER(t.disposition) IN %(answered)s
+               AND t.auto_hangup <> 'announcement'
+               AND t.billsec >= %(min_sec)s
+               AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """) AS leads_talked,
+            (SELECT COUNT(*)
+             FROM dial_list_leads l
+             WHERE l.success_operator_id = %(operator_id)s AND l.success_attempt_id IS NOT NULL
+               AND l.department_id = %(department_id)s
+               AND l.signed_at >= %(start)s AND l.signed_at < %(end)s AND l.signed_at > l.created_at
+               AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """) AS successes,
+            (SELECT COUNT(DISTINCT a.lead_id)
+             FROM dial_list_attempts t
+             JOIN dial_list_assignments a ON a.id = t.assignment_id
+             JOIN dial_list_leads l ON l.id = a.lead_id
+             WHERE t.operator_id = %(operator_id)s AND NOT t.cancelled
+               AND l.department_id = %(department_id)s
+               AND t.requested_at >= %(start)s AND t.requested_at < %(end)s
+               AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """) AS leads_called
+    """
+
     def _operator_base_counts(self, ctx):
         """Счётчики оператора за базу обзваниваемого месяца (_PROGRESS_CONVERSION_SQL), своей
-        транзакцией: (период базы, диалоги, подписавшие, обзвонённые)."""
-        period = (ctx.get("settings") or {}).get("_period") or current_period()
+        транзакцией: (период базы, диалоги, подписавшие, обзвонённые). У Тез КЦ — за текущий календарный месяц
+        (_PROGRESS_CONVERSION_MONTH_SQL): база к месяцу не привязана."""
+        settings = ctx.get("settings") or {}
+        period = settings.get("_period") or current_period()
         params = {"operator_id": ctx["user_id"], "department_id": ctx["department_id"], "period": period,
                   "answered": ANSWERED_SQL, "min_sec": signing.SUCCESS_MIN_BILLSEC}
+        sql = self._PROGRESS_CONVERSION_SQL
+        if is_tez(settings):
+            from .analytics import month_bounds
+            period = current_period()
+            params["start"], params["end"] = month_bounds(period)
+            sql = self._PROGRESS_CONVERSION_MONTH_SQL
         with self.db._get_cursor() as cur:
-            cur.execute(self._PROGRESS_CONVERSION_SQL, params)
+            cur.execute(sql, params)
             # Нет строки или колонок в ней меньше — недостающие счётчики нулями.
             r = tuple(cur.fetchone() or ()) + (0, 0, 0)
         return period, int(r[0] or 0), int(r[1] or 0), int(r[2] or 0)
@@ -10815,6 +10897,16 @@ class DialListService:
         from . import analytics as dial_analytics
         department_id = int(department_id)
         settings = self.department_settings(department_id)
+        if is_tez(settings):
+            # Тез КЦ (владелец, 12.12.2026): база к месяцу не привязана — «Аналитика» за календарный месяц (period —
+            # месяц событий, пусто — текущий) по всей базе: звонки месяца, выходы на линию месяца.
+            month = period or current_period()
+            with self.db._get_cursor() as cur:
+                data = dial_analytics.tez_month_analytics(cur, department_id, month)
+            data.update({"department_id": department_id, "period": month.isoformat(),
+                         "period_label": period_label(month), "active_period": None, "is_active_period": True,
+                         "months": self._tez_months(department_id)})
+            return data
         period = period or settings["_period"]
         if is_autodial(settings):
             # Автообзвон Тез (ТЗ, п. 14–15): свой дашборд — объём, обработано / осталось, итоги,

@@ -16,7 +16,8 @@ import {
     summaryMatchesScope, toggledFocus, uploadFocusNote, withFocusDraft,
 } from '../dial_list/batchFocus';
 import {
-    LIMITS, PROFILE_ACTIVATION, PROFILE_REMOTE_CC, RETRY_MINUTES_MAX, RETRY_SCHEDULE_MAX, formatMinutes, formatSchedule,
+    LIMITS, PROFILE_ACTIVATION, PROFILE_REMOTE_CC, PROFILE_TEZ, RETRY_MINUTES_MAX, RETRY_SCHEDULE_MAX, formatMinutes,
+    formatSchedule,
     formatSeconds, isAutodialProfile, mirrorSummary, normalizeProfile, rateLabel, retryPlanText, scheduleFromInputs,
     tezSettingsForm, tezSettingsPayload, tezUploadSummary, validateTezSettings, whenText, wrapupText,
 } from '../dial_list/tezAutodial';
@@ -616,6 +617,8 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
                 </section>
             )}
 
+            {/* У Тез КЦ база к месяцу не привязана (владелец, 12.12.2026): месяца обзвона нет. */}
+            {normalizeProfile(profile) !== PROFILE_TEZ && (
             <section className="space-y-1.5">
                 <div className={iosGroupLabel}>База</div>
                 <div className={`${iosCard} divide-y divide-slate-100`}>
@@ -635,6 +638,7 @@ export const DialListSettingsPanel = ({ apiBaseUrl, authHeaders, departmentId, s
                     </Row>
                 </div>
             </section>
+            )}
 
             <section className="space-y-1.5">
                 <div className={iosGroupLabel}>Звонок</div>
@@ -934,6 +938,8 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
     // Движок автообзвона — Тез и «Активация водителей» (26.11.2026): у активации свой файл, плитки и проверки.
     const isTez = isAutodialProfile(profile);
     const isActivation = normalizeProfile(profile) === PROFILE_ACTIVATION;
+    // Тез КЦ (владелец, 12.12.2026): база одна, к месяцу не привязана — ни выбора месяца, ни «за ноябрь».
+    const unbound = normalizeProfile(profile) === PROFILE_TEZ;
     const [uploading, setUploading] = useState(false);
     const [dragOver, setDragOver] = useState(false);
     // Тез: что сказал сервер о последней загрузке (зеркало в базу успешек — вкладку
@@ -968,8 +974,8 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
         return () => clearTimeout(timer);
     }, [isTez, tripRunning, pollUntil, summary, reloadSummary]);
 
-    const shownPeriod = period || summary?.period || '';
-    const isActive = summary ? summary.is_active_period !== false : true;
+    const shownPeriod = unbound ? '' : (period || summary?.period || '');
+    const isActive = unbound || (summary ? summary.is_active_period !== false : true);
     const periodOptions = buildPeriodOptions(summary?.periods || [], { includeNext: true, activePeriod: summary?.active_period });
 
     const upload = async (file) => {
@@ -999,7 +1005,8 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                 setLastUpload({ fileName: file.name, at: new Date().toISOString(), data, mirror: null });
                 setPollUntil(Date.now() + 90 * 1000);
             } else if (isTez) {
-                toast(withFocusNote(tezUploadSummary(data, monthLabel(data.period || shownPeriod))), failedAll ? 'error' : 'success');
+                toast(withFocusNote(tezUploadSummary(data, unbound ? '' : monthLabel(data.period || shownPeriod))),
+                    failedAll ? 'error' : 'success');
                 // Сбой зеркала загрузку не валит (контракт §5) — но руководитель должен
                 // знать, что во второй базе этого файла нет: отдельным тостом-ошибкой.
                 const mirror = mirrorSummary(data.mirror);
@@ -1100,8 +1107,8 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
         <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 px-1">
                 <div className="flex items-center gap-2">
-                    <div className={iosGroupLabel}>База за месяц</div>
-                    {summary && (
+                    <div className={iosGroupLabel}>{unbound ? 'База' : 'База за месяц'}</div>
+                    {summary && !unbound && (
                         <IosBadge tone={isActive ? 'green' : 'slate'}>{isActive ? 'обзванивается' : 'не обзванивается'}</IosBadge>
                     )}
                 </div>
@@ -1116,13 +1123,15 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                             name={campaignName}
                         />
                     )}
-                    <CustomSelect
-                        value={shownPeriod}
-                        onChange={(v) => onPeriodChange?.(v)}
-                        options={periodOptions}
-                        className="w-full sm:w-72"
-                        ariaLabel="Месяц базы"
-                    />
+                    {!unbound && (
+                        <CustomSelect
+                            value={shownPeriod}
+                            onChange={(v) => onPeriodChange?.(v)}
+                            options={periodOptions}
+                            className="w-full sm:w-72"
+                            ariaLabel="Месяц базы"
+                        />
+                    )}
                 </div>
             </div>
             {summary && !isActive && (
@@ -1159,7 +1168,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                             <div className="min-w-0">
                                 <div className="truncate text-[13.5px] font-medium text-slate-800">{lastUpload.fileName}</div>
                                 <div className="text-[11.5px] text-slate-500">
-                                    {(isActivation ? activationUploadSummary : tezUploadSummary)(lastUpload.data, monthLabel(lastUpload.data.period || shownPeriod))}
+                                    {(isActivation ? activationUploadSummary : tezUploadSummary)(lastUpload.data, unbound ? '' : monthLabel(lastUpload.data.period || shownPeriod))}
                                 </div>
                             </div>
                             {(lastUpload.data.trip_check === 'queued' || lastUpload.data.activation_check === 'queued') && (
@@ -1187,7 +1196,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                     <div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-blue-50 text-blue-600">
                         <FaIcon className={uploading ? 'fas fa-spinner fa-spin' : 'fas fa-file-arrow-up'} style={{ width: 18, height: 18 }} />
                     </div>
-                    <div className="mt-3 text-[14px] font-semibold text-slate-800">Загрузить список водителей{shownPeriod ? ` за ${monthLabel(shownPeriod)}` : ''}</div>
+                    <div className="mt-3 text-[14px] font-semibold text-slate-800">Загрузить список водителей{shownPeriod && !unbound ? ` за ${monthLabel(shownPeriod)}` : ''}</div>
                     {isActivation ? (
                         <div className="mt-1 text-[12.5px] text-slate-500">
                             Перетащите сюда выгрузку «Новички по поездкам с ЭДО» (Excel или CSV) с колонками <b>ID водителя</b>, <b>ФИО</b>, <b>Телефон</b>, <b>Завершено поездок</b> и <b>Провайдер ЭДО</b>, или выберите файл.{' '}
@@ -1206,7 +1215,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
                             <span className="inline-block align-middle">
                                 <IosHint
                                     align="right"
-                                    text="ИИН не нужен: колонку iin, если она есть, сервер пропустит. Колонка «город» необязательна: город виден в карточке водителя у оператора и в журнале, по нему «Воронка ОП» во вкладке «Аналитика» разбивается по городам; если загрузить тот же файл с городами ещё раз, город проставится и уже загруженным водителям. Тот же файл сам попадает в базу успешек этого месяца — по ней во вкладке «Успешки» считаются успешки и зарплата ОП. Сразу после загрузки сервер проверяет поездки в TEZ APP: кто уже вышел на линию, из обзвона уходит. Внутри месяца повторные номера не дублируются; в базе другого месяца тот же водитель допускается."
+                                    text="ИИН не нужен: колонку iin, если она есть, сервер пропустит. Колонка «город» необязательна: город виден в карточке водителя у оператора и в журнале, по нему «Воронка ОП» во вкладке «Аналитика» разбивается по городам; если загрузить тот же файл с городами ещё раз, город проставится и уже загруженным водителям. База одна, без месяца: новые водители добавляются к ней, а кто в ней уже есть — повтор. Водитель остаётся в обзвоне, пока не выйдет на линию, в каком бы месяце это ни случилось. Тот же файл сам попадает в базу успешек текущего месяца — по ней во вкладке «Успешки» считаются успешки и зарплата ОП; не вышедшие водители базы переходят в каждый следующий месяц сами. Сразу после загрузки сервер проверяет поездки в TEZ APP: кто уже вышел на линию, из обзвона уходит."
                                 />
                             </span>
                         </div>
@@ -1257,7 +1266,7 @@ export const DialListLeadsPanel = ({ apiBaseUrl, authHeaders, departmentId, summ
             <section className="space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1">
                     <div className="flex items-center gap-1.5">
-                        <span className={iosGroupLabel}>Загрузки за {monthLabel(shownPeriod) || 'месяц'}</span>
+                        <span className={iosGroupLabel}>{unbound ? 'Загрузки' : `Загрузки за ${monthLabel(shownPeriod) || 'месяц'}`}</span>
                         {focusShown && batches.length > 0 && (
                             <IosHint text={focusHint(isTez, isActivation)} label="Как выбрать файлы для обзвона" />
                         )}

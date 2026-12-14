@@ -304,8 +304,8 @@ from . import calls_export as calls_export_report
 from . import sign_export as sign_export_report
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
                       PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILES, SUBTYPE_NOT_SENT,
-                      VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, parse_period, phone_shows_qr_lock,
-                      pilot_allows, view_only_user, webhook_remote_addr)
+                      VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, current_period, parse_period,
+                      phone_shows_qr_lock, pilot_allows, view_only_user, webhook_remote_addr)
 
 log = logging.getLogger(__name__)
 
@@ -1259,7 +1259,10 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             trip_check = "queued"
         mirror = None
         if tez_leads_mirror is not None:
-            period_date = date.fromisoformat(counts["period"])
+            # База успешек помесячная: файл — в месяц загрузки (база автообзвона Тез к месяцу не привязана, 12.12.2026:
+            # её строки лежат в месяце, где она началась, а успешки месяца считаются по тем, кого грузили и обзванивали
+            # в нём; водители базы, загруженные раньше, переходят в каждый следующий месяц сами — ночная сверка).
+            period_date = current_period()
             try:
                 mirror = tez_leads_mirror(department_id, requester_id, file_name, raw_bytes, file_ext, period_date)
             except Exception:
@@ -1572,6 +1575,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             sort=args.get('sort', 'activity'), limit=args.get('limit', 50), offset=args.get('offset', 0),
             period=parse_period(args.get('period'), allow_all=True), outcome_id=outcome_id,
             outcome_subtype_id=outcome_subtype_id, sign=args.get('sign', ''),
+            # Вышли на линию в этом месяце ('YYYY-MM') — переход из «Аналитики» Тез за месяц (12.12.2026).
+            online_month=parse_period(args.get('online_month')),
         )}), 200
 
     @bp.route('/api/dial_list/leads/<lead_id>', methods=['GET', 'OPTIONS'])

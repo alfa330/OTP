@@ -126,10 +126,12 @@ def test_reset_waits_for_a_call_being_placed_and_leaves_its_row(env):
         'issued',)
 
 
-def test_tez_rows_of_the_previous_month_stay_until_reset_then_the_new_month_comes(env):
-    # Ровно случай 04.12.2026 («Активация» на том же движке автообзвона): месяц сменили, а пачка прошлого месяца —
-    # на экране и держит «Ещё».
+def test_autodial_rows_of_the_previous_month_stay_until_reset_then_the_new_month_comes(env):
+    # Ровно случай 04.12.2026 («Активация водителей» на движке автообзвона): месяц сменили, а пачка прошлого месяца —
+    # на экране и держит «Ещё». У Тез КЦ месяца у базы нет с 12.12.2026 (сменить нечего) — проверяем на «Активации»:
+    # тот же движок, отдел с настройками автообзвона Тез, профиль — «Активация».
     env.svc.enroll_department(TEZ, changed_by=1, profile='tez')
+    env.q("UPDATE dial_list_department_settings SET profile = 'activation' WHERE department_id = %s", (TEZ,))
     env.upload(TEZ, 'Ноябрь.xlsx', ['77030000001', '77030000002'])
     env.upload(TEZ, 'Декабрь.xlsx', ['77040000001', '77040000002'], period=env.next_month)
     first = _issue(env, TEZ_OP)

@@ -138,6 +138,13 @@ class _Env:
         rows = [(i, f'Водитель {p[-4:]}', p, p, '') for i, p in enumerate(phones, start=2)]
         return self.svc.import_leads(department, 1, file_name, rows, period=period, require_iin=False)
 
+    def legacy_row(self, phone, period):
+        """Строка того же водителя в базе другого месяца — как до 12.12.2026, когда у Тез база была помесячной (загрузка
+        файла такую уже не заводит: база одна). Возвращает id строки."""
+        return str(self.one("INSERT INTO dial_list_leads (department_id, phone_norm, full_name, iin, period) "
+                            "VALUES (%s, %s, %s, '', %s) RETURNING id",
+                            (TEZ, phone, f'Водитель {phone[-4:]}', period))[0])
+
     def lead(self, phone, period=None):
         period = period or self.month
         return str(self.one("SELECT id FROM dial_list_leads WHERE phone_norm = %s AND period = %s",
@@ -289,7 +296,7 @@ def test_new_drivers_still_come_first_and_retries_after_them(env):
 
 def test_a_talk_pins_the_driver_and_his_number_in_another_month(env):
     env.upload(PHONES[:2])
-    env.upload(PHONES[:1], period=env.next_month, file_name='декабрь.xlsx')
+    env.legacy_row(PHONES[0], env.next_month)
     assert env.issue(A) == PHONES[:2]
     env.talk(A, PHONES[0], 'Отказ')
     env.no_answer(A)
@@ -509,7 +516,9 @@ def test_old_callback_of_another_operator_does_not_take_the_driver(env, monkeypa
     assert (res["next"]["kind"], res["next"]["lead_id"]) == ('callback', lead)
 
 
-def test_next_month_base_keeps_the_talked_driver_with_his_operator(env):
+def test_next_month_file_keeps_the_talked_driver_with_his_operator_in_the_one_base(env):
+    # База Тез одна (владелец, 12.12.2026): файл «следующего месяца» второй базы не заводит — те же водители в нём
+    # повтор, их строки (и закрепления) остаются, новый ложится в ту же базу свободным.
     env.upload(PHONES[:4])
     assert env.issue(A) == PHONES[:2]
     env.talk(A, PHONES[0], 'Отказ')
@@ -517,26 +526,28 @@ def test_next_month_base_keeps_the_talked_driver_with_his_operator(env):
     assert env.issue(B) == PHONES[2:4]
     env.talk(B, PHONES[2], 'Отказ')
     env.no_answer(B, ready=False)
-    env.q("UPDATE users SET status = 'fired' WHERE id = %s", (B,))
     counts = env.upload(PHONES[:5], period=env.next_month, file_name='декабрь.xlsx')
-    # С кем говорил работающий — за ним; с кем говорил уволенный, недозвон и новые — свободны.
-    assert counts["rows_pinned"] == 2
-    assert [env.pinned(p, env.next_month) for p in PHONES[:5]] == [A, A, None, None, None]
-    # Наоборот: база следующего месяца уже загружена, а поговорили с водителем в этом — закрепляется и там.
-    env.upload(PHONES[5:6], period=env.next_month, file_name='декабрь-2.xlsx')
+    assert (counts["rows_new"], counts["rows_duplicate"], counts["period"]) == (1, 4, env.month.isoformat())
+    assert env.one("SELECT COUNT(*) FROM dial_list_leads WHERE department_id = %s AND period <> %s",
+                   (TEZ, env.month)) == (0,)
+    assert [env.pinned(p) for p in PHONES[:5]] == [A, A, B, None, None]
+    # Строка прошлых месяцев (данные до 12.12.2026): поговорили с водителем в базе — закрепляется и там; закреплённого
+    # за другим, пока тот работает, соседняя строка не перезакрепляет.
     env.upload(PHONES[5:6], file_name='ноябрь-2.xlsx')
-    env.q("UPDATE users SET status = 'working' WHERE id = %s", (B,))
-    assert env.issue(C) == [PHONES[5]]
+    env.legacy_row(PHONES[5], env.next_month)
+    env.legacy_row(PHONES[2], env.next_month)
+    # Свободны новый из файла «декабря» и новый из второго файла — оба уходят свободному C.
+    assert env.issue(C) == PHONES[4:6]
     assert (env.pinned(PHONES[5]), env.pinned(PHONES[5], env.next_month)) == (None, None)
     env.talk(C, PHONES[5], 'Отказ')
     assert (env.pinned(PHONES[5]), env.pinned(PHONES[5], env.next_month)) == (C, C)
-    # Закреплённого за другим, пока тот работает, соседний месяц не перезакрепляет.
     assert env.pinned(PHONES[2], env.next_month) is None
 
 
 def test_one_driver_of_two_monthly_bases_is_one_row_by_the_latest_call(env):
+    # Две строки одного водителя в базах разных месяцев остались с тех пор, как база Тез была помесячной (до 12.12.2026).
     env.upload(PHONES[:1])
-    env.upload(PHONES[:1], period=env.next_month, file_name='декабрь.xlsx')
+    env.legacy_row(PHONES[0], env.next_month)
     assert env.issue(A) == PHONES[:1]
     env.talk(A, PHONES[0], 'Отказ')
     # База следующего месяца: тот же водитель, закреплён за тем же А, звонок свежее — «Перезвонить».

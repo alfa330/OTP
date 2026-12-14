@@ -158,7 +158,7 @@ async function loadAnalyticsModule() {
     return import(pathToFileURL(file).href);
 }
 
-const { TezAnalyticsBody, activationWords } = await loadAnalyticsModule();
+const { TezAnalyticsBody, activationWords, monthCallRange, monthJournalPreset } = await loadAnalyticsModule();
 const DASHBOARD = {
     period_label: 'Ноябрь 2026',
     totals: { leads: 1587, processed: 388, remaining: 1199, answered: 773, talked: 736, agreements: 435,
@@ -191,4 +191,29 @@ test('плитка «Обзвон закончен»: пояснение «i» �
     assert.match(src, /label=\{words\.processed\}\s+value=\{num\(t\.processed\)\}\s+hint=\{`[^`]*`\}\s+help=\{words\.processedHelp\}/);
     assert.equal(activationWords(50).processedHelp,
         'Водители, по которым обзвон закончен: добрали поездки, дозвонились без перезвона, кончились попытки или руководитель исключил.');
+});
+
+/* Тез КЦ (владелец, 12.12.2026: «вообще нужно убрать закрепление базы за какой либо месяц»): «Аналитика» за
+   календарный месяц, и строка ведёт в журнал ровно к тем же водителям — успешки «вышли в этом месяце», итоги и
+   оператор — «Дата звонка» месяца (текущий — по сегодня). */
+test('Тез: переход из «Аналитики» за месяц в журнал несёт месяц', () => {
+    const today = new Date(2026, 11, 14);
+    assert.deepEqual(monthJournalPreset({ sign: 'success' }, '2026-12-01', today), { sign: 'success', onlineMonth: '2026-12-01' });
+    assert.deepEqual(monthJournalPreset({ outcomeId: 'o1' }, '2026-11-01', today),
+        { outcomeId: 'o1', range: { from: '2026-11-01', to: '2026-11-30' } });
+    assert.deepEqual(monthJournalPreset({ operatorId: '530' }, '2026-12-01', today),
+        { operatorId: '530', range: { from: '2026-12-01', to: '2026-12-14' } });
+    assert.deepEqual(monthCallRange('2026-02-01', today), { from: '2026-02-01', to: '2026-02-28' });
+    // Без месяца (сервер ещё не считает по месяцам) — отбор как был.
+    assert.deepEqual(monthJournalPreset({ sign: 'success' }, '', today), { sign: 'success' });
+});
+
+test('Тез: «Объём» за месяц — база на конец месяца, а не «база месяца»', () => {
+    const html = renderToStaticMarkup(React.createElement(TezAnalyticsBody,
+        { data: { ...DASHBOARD, profile: 'tez', by_month: true, period_label: 'Декабрь 2026' } }));
+    assert.deepEqual(tileLabels(html).slice(0, 3), ['Объём', 'Обработано', 'Осталось']);
+    assert.match(html, /Декабрь 2026/);
+    const src = readFileSync(new URL('../src/components/dial_list/TezAutodialAnalytics.jsx', import.meta.url), 'utf8');
+    assert.match(src, /Водители в базе на конец месяца/);
+    assert.doesNotMatch(src, /в месяце базы\) после/);
 });

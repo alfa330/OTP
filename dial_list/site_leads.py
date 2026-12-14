@@ -15,8 +15,8 @@
   * Сырая заявка — строкой dial_list_site_leads (журнал; повторная отправка той же заявки — по tranid, номеру заявки
     Тильды) и сразу раскладывается в базу (process). Не разложилась (ждали замок, сбой) — строка остаётся pending или
     error, её добирает sweep (планировщик раз в 5 минут). Тильде всё равно 200: заявка уже у нас.
-  * Отдел — отдел ключа, если у него автообзвон Тез (profile 'tez'); иначе единственный такой отдел. Месяц — тот, что
-    обзванивается (department_settings._period), как у файла базы без месяца.
+  * Отдел — отдел ключа, если у него автообзвон Тез (profile 'tez'); иначе единственный такой отдел. База — вся база
+    отдела (department_settings._period: к месяцу база Тез не привязана, владелец 12.12.2026), как у файла.
   * Водитель — строкой базы месяца (номер уникален в месяце отдела). Новый — в файл «Заявки с сайта» этого месяца
     (dial_list_lead_batches.source = 'site', один на отдел и месяц); закрепление — как у файла (_INHERIT_PIN_SQL: номер
     закреплён в другом месяце — за тем же оператором). Уже в базе — та же строка, заявка снова «горячая»; обработанного
@@ -30,8 +30,8 @@
   * В iCORE Phone — подпись срока строки и карточки звонка («Заявка с сайта сегодня, 15:58 · приглашение друга,
     рус.»): телефон её только показывает, выпуск телефона не нужен. В журнале на сайте — событие «Заявка с сайта» с
     ответами анкеты и страницей формы.
-  * В базу успешек (tez_leads, вкладка «Успешки») — тот же номер в тот же месяц, загрузкой «Заявки с сайта» (mirror):
-    своим потоком, потому что замок месяца успешек держит ночная сверка, а Тильда ждёт ответа 5 секунд.
+  * В базу успешек (tez_leads, вкладка «Успешки») — тот же номер в месяц заявки (по Алматы), загрузкой «Заявки с сайта»
+    (mirror): своим потоком, потому что замок месяца успешек держит ночная сверка, а Тильда ждёт ответа 5 секунд.
 
 Номера и имена водителей не пишутся ни в журнал вызовов ключа, ни в лог.
 
@@ -514,8 +514,9 @@ class SiteLeadsIntake:
         return True
 
     def mirror_one(self, raw_id):
-        """Заявку — в базу успешек (tez_leads) тем же номером в тот же месяц. Строку берёт себе (mirror_claimed_at):
-        поток после раскладки и добор не положат её дважды. True — положили."""
+        """Заявку — в базу успешек (tez_leads) тем же номером в месяц заявки по Алматы (база успешек помесячная, а база
+        автообзвона к месяцу не привязана — 12.12.2026). Строку берёт себе (mirror_claimed_at): поток после раскладки и
+        добор не положат её дважды. True — положили."""
         if self.mirror is None:
             return False
         with self.db._get_cursor() as cur:
@@ -526,14 +527,15 @@ class SiteLeadsIntake:
                   AND period IS NOT NULL
                   AND (mirror_claimed_at IS NULL
                        OR mirror_claimed_at < CURRENT_TIMESTAMP - make_interval(mins => %s))
-                RETURNING department_id, period, phone_norm, full_name, city
+                RETURNING department_id, (COALESCE(received_at, CURRENT_TIMESTAMP) AT TIME ZONE 'Asia/Almaty')::date,
+                          phone_norm, full_name, city
             """, (int(raw_id), PLACED, MIRROR_CLAIM_MINUTES))
             row = cur.fetchone()
         if row is None:
             return False
-        department_id, period, phone, name, city = row
+        department_id, day, phone, name, city = row
         try:
-            self.mirror(int(department_id), period.year, period.month, phone, name or '', city or '')
+            self.mirror(int(department_id), day.year, day.month, phone, name or '', city or '')
         except Exception as exc:                          # noqa: BLE001
             log.exception('dial_list: заявка с сайта %s не легла в базу успешек', raw_id)
             with self.db._get_cursor() as cur:

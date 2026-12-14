@@ -69,7 +69,8 @@ def _tez_schema_sql():
 
 _TEZ_METHODS = ('create_tez_lead_batch', 'import_tez_lead_rows', 'get_tez_phones_pending_first_order',
                 'save_tez_first_orders', 'save_tez_carry_first_orders', 'delete_tez_lead_batch',
-                'restore_tez_lead_batch', '_lock_tez_lead_batch_for_change_tx')
+                'restore_tez_lead_batch', '_lock_tez_lead_batch_for_change_tx', 'continue_tez_leads_from_autodial')
+_TEZ_CONSTANTS = ('TEZ_LEAD_PERIOD_LOCK_NAMESPACE', 'TEZ_AUTODIAL_CONTINUE_FILE')
 _TEZ_STATIC = ('_tez_actor_name_tx', '_tez_resync_leads_from_rows_tx')
 
 
@@ -81,10 +82,12 @@ def _tez_database_class():
     module = source_cache.parse(SOURCE)
     database = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == 'Database')
     nodes = {n.name: n for n in database.body if isinstance(n, ast.FunctionDef)}
-    lock_ns = next(n for n in database.body if isinstance(n, ast.Assign)
-                   and any(getattr(t, 'id', '') == 'TEZ_LEAD_PERIOD_LOCK_NAMESPACE' for t in n.targets))
     namespace = {'execute_values': execute_values, 'Json': Json, 'datetime': datetime, 'timedelta': timedelta}
-    attrs = {'TEZ_LEAD_PERIOD_LOCK_NAMESPACE': ast.literal_eval(lock_ns.value)}
+    attrs = {}
+    for constant in _TEZ_CONSTANTS:
+        node = next(n for n in database.body if isinstance(n, ast.Assign)
+                    and any(getattr(t, 'id', '') == constant for t in n.targets))
+        attrs[constant] = ast.literal_eval(node.value)
     for name in _TEZ_METHODS + _TEZ_STATIC + ('_lock_tez_lead_period_tx',):
         node = nodes[name]
         lines = list(_LINES[node.lineno - 1:node.end_lineno])
@@ -194,14 +197,15 @@ class _Env:
                             (outcome_id, TEZ, name, position, active))[0])
 
     def autodial_outcome(self, phone, when, outcome, reason=None, period=PERIOD):
-        """Итог попытки автообзвона отдела по водителю с этим номером (карточка iCORE Phone). period — месяц
-        базы автообзвона: у одного номера в отделе строка на каждый месяц (uq_dial_list_leads_period_phone)."""
+        """Итог попытки автообзвона отдела по водителю с этим номером (карточка iCORE Phone). period — месяц, в
+        котором лежит строка водителя в базе автообзвона: до 12.12.2026 у номера в отделе была строка на каждый
+        месяц (uq_dial_list_leads_period_phone), и такие данные остались. Строка заводится прямо в таблице:
+        загрузка файла у Тез кладёт водителя в единую базу отдела, месяц ей не задать."""
         find = "SELECT id FROM dial_list_leads WHERE department_id = %s AND phone_norm = %s AND period = %s"
         lead = self.one(find, (TEZ, phone, period))
         if lead is None:
-            self.svc.import_leads(TEZ, 1, 'обзвон.xlsx', [(2, 'Водитель', '8' + phone[1:], phone, '', '')],
-                                  period=period, require_iin=False)
-            lead = self.one(find, (TEZ, phone, period))
+            lead = self.one("INSERT INTO dial_list_leads (department_id, phone_norm, full_name, iin, period) "
+                            "VALUES (%s, %s, 'Водитель', '', %s) RETURNING id", (TEZ, phone, period))
         if self.portion is None:
             self.portion = str(self.one("INSERT INTO dial_list_portions (operator_id, department_id, size) "
                                         "VALUES (%s, %s, 50) RETURNING id", (OPERATOR, TEZ))[0])
@@ -719,3 +723,87 @@ def test_city_survives_deleting_and_restoring_the_file(env):
     assert env.q("SELECT phone_norm, city, account_checked_at IS NULL FROM tez_leads ORDER BY phone_norm") == [
         ('77010000001', 'Тараз', True), ('77010000002', '', True)]
     assert env.db.get_tez_phones_pending_first_order(2026, 10) == ['77010000001', '77010000002']
+
+
+# ── база Тез без месяца (владелец, 12.12.2026: «вообще нужно убрать закрепление базы за какой либо месяц») ──
+
+def _base_lead(env, phone, created, period=date(2026, 11, 1), signed=None, status='new'):
+    """Водитель базы автообзвона Тез: загружен created, лежит в месяце period (у Тез — месяце, где база началась)."""
+    return str(env.one("INSERT INTO dial_list_leads (department_id, phone_norm, full_name, iin, period, created_at, "
+                       "status, signed_at, sign_status) VALUES (%s, %s, %s, '', %s, %s, %s, %s, %s) RETURNING id",
+                       (TEZ, phone, f'Водитель {phone[-2:]}', period, created, status, signed,
+                        'online' if signed else ''))[0])
+
+
+def test_autodial_base_continues_into_every_next_month_of_successes(env):
+    """База успешек помесячная и дорабатывает лида прошлого месяца только месяц; база автообзвона — одна. Не вышедшие
+    к началу месяца водители базы попадают в базу успешек месяца своей загрузкой — по тем же правилам успешки."""
+    nov, dec = date(2026, 11, 1), date(2026, 12, 1)
+    _base_lead(env, '77010000001', _at(6, month=11))                                # не вышел — в декабрь
+    _base_lead(env, '77010000002', _at(6, month=11), signed=_at(20, month=11))      # вышел в ноябре — нет
+    _base_lead(env, '77010000003', _at(6, month=11), signed=_at(3, month=12))       # вышел в декабре — в декабрь
+    _base_lead(env, '77010000004', _at(6, month=11), status='excluded')             # исключён — нет
+    _base_lead(env, '77010000005', _at(8, month=12))                                # файл декабря в базе — в декабрь
+    _base_lead(env, '77019999999', _at(6, month=11))                                # тестовый номер — нет
+    env.q("INSERT INTO test_phone_numbers (phone_key) VALUES ('7019999999')")
+    env.base([('77010000006', 'Тараз')], period=dec)                                # уже в базе успешек декабря
+    _base_lead(env, '77010000006', _at(9, month=12))
+
+    assert env.db.continue_tez_leads_from_autodial(2026, 12) == {TEZ: 3}
+    assert [r[0] for r in env.q("SELECT phone_norm FROM tez_leads WHERE year = 2026 AND month = 12 ORDER BY 1")] == [
+        '77010000001', '77010000003', '77010000005', '77010000006']
+    name = env.db.TEZ_AUTODIAL_CONTINUE_FILE
+    assert env.one("SELECT file_name, uploaded_by, check_status, rows_total, rows_new, department_id "
+                   "FROM tez_lead_batches WHERE file_name = %s", (name,)) == (name, None, 'done', 3, 3, TEZ)
+    assert env.one("SELECT COUNT(*) FROM tez_lead_batch_rows r JOIN tez_lead_batches b ON b.id = r.batch_id "
+                   "WHERE b.file_name = %s AND r.row_status = 'new' AND r.lead_id IS NOT NULL", (name,))[0] == 3
+    # Повтор ничего не добавляет; до начала базы продлевать некого.
+    assert env.db.continue_tez_leads_from_autodial(2026, 12) == {}
+    assert env.db.continue_tez_leads_from_autodial(2026, 10) == {}
+    # Январь: все, кто не вышел до 1 января, — сколько бы месяцев ни прошло с загрузки.
+    assert env.db.continue_tez_leads_from_autodial(2027, 1) == {TEZ: 3}
+    assert [r[0] for r in env.q("SELECT phone_norm FROM tez_leads WHERE year = 2027 AND month = 1 ORDER BY 1")] == [
+        '77010000001', '77010000005', '77010000006']
+    assert nov  # месяц, где база началась, сам не продлевается — в нём водители и так есть (файл, загрузка)
+
+
+def test_tez_analytics_counts_the_calendar_month_of_the_whole_base(env):
+    """«Аналитика» Тез за месяц — события месяца по всей базе: звонки месяца, вышли на линию в месяце (11.12.2026
+    ноябрьская база в декабре показывала только ноябрьские выходы). Строки ведут в журнал с тем же отбором."""
+    nov, dec = date(2026, 11, 1), date(2026, 12, 1)
+    a = _base_lead(env, '77010000001', _at(6, month=11))
+    b = _base_lead(env, '77010000002', _at(6, month=11))
+    _base_lead(env, '77010000003', _at(8, month=12))
+    agree, refuse = env.outcome('Согласен выйти на линию'), env.outcome('Отказ')
+    env.autodial_outcome('77010000001', _at(25, month=11), agree, period=nov)
+    env.autodial_outcome('77010000002', _at(10, month=11), agree, period=nov)
+    env.autodial_outcome('77010000003', _at(9, month=12), refuse, period=nov)
+
+    def went(lead_id, when):
+        attempt = env.one("SELECT t.id FROM dial_list_attempts t JOIN dial_list_assignments x ON x.id = t.assignment_id "
+                          "WHERE x.lead_id = %s ORDER BY t.requested_at DESC LIMIT 1", (lead_id,))[0]
+        env.q("UPDATE dial_list_leads SET signed_at = %s, sign_status = 'online', success_attempt_id = %s, "
+              "success_operator_id = %s, success_resolved_at = now() WHERE id = %s", (when, attempt, OPERATOR, lead_id))
+    went(a, _at(6, month=12))   # ноябрьский водитель вышел в декабре после ноябрьского разговора
+    went(b, _at(20, month=11))
+
+    data = env.svc.analytics(TEZ, period=dec)
+    t = data["totals"]
+    assert (data["profile"], data["by_month"], data["period"], data["is_active_period"]) == ('tez', True, '2026-12-01',
+                                                                                             True)
+    assert (t["leads"], t["called"], t["talked"], t["agreements"], t["went_online"], t["successes"]) == (3, 1, 1, 0, 1, 1)
+    assert [o["successes"] for o in data["operators"] if o["operator_id"] == OPERATOR] == [1]
+    assert [d["went_online"] for d in data["by_day"] if d["day"] == '2026-12-06'] == [1]
+    assert [(o["name"], o["count"]) for o in data["by_outcome"]] == [('Отказ', 1)]
+    months = [m["period"] for m in data["months"]]
+    assert '2026-12-01' in months and months[-1] == '2026-11-01'
+
+    t = env.svc.analytics(TEZ, period=nov)["totals"]
+    assert (t["leads"], t["called"], t["talked"], t["agreements"], t["went_online"], t["successes"]) == (2, 2, 2, 2, 1, 1)
+
+    # Журнал: успешки месяца — ровно те же водители; месяц базы у Тез не выбирается — журнал по всей базе.
+    assert [i["full_name"] for i in env.svc.leads_journal(TEZ, sign='success', online_month=dec)["items"]] == [
+        'Водитель 01']
+    assert env.svc.leads_journal(TEZ, sign='success', online_month=nov)["total"] == 1
+    assert env.svc.leads_journal(TEZ, period=date(2099, 1, 1))["total"] == 3
+    assert env.svc.leads_journal(TEZ, outcome_id=refuse, date_from='2026-12-01', date_to='2026-12-31')["total"] == 1

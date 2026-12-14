@@ -18,8 +18,8 @@ import { operatorsForFilter } from './linePicker';
 import { PARKED_STAGE } from './batchFocus';
 import { responsibleOf, responsibleSub } from './leadPin';
 import {
-    PROFILE_ACTIVATION, TEZ_STAGES, WA_STATUS_LABEL, attemptDueText, attemptModeText, isAutodialProfile, leadDue,
-    normalizeProfile, registrationLabel, tezStageLabel, tezSuccessText, tripLabel,
+    PROFILE_ACTIVATION, PROFILE_TEZ, TEZ_STAGES, WA_STATUS_LABEL, attemptDueText, attemptModeText, isAutodialProfile,
+    leadDue, normalizeProfile, registrationLabel, tezStageLabel, tezSuccessText, tripLabel,
 } from './tezAutodial';
 import {
     activationGoalFilterName, activationStageLabel, activationStages, providerLabel, providerSourceText, providerTone,
@@ -1507,6 +1507,8 @@ const DialListJournal = ({
     // Движок автообзвона — Тез и «Активация водителей» (26.11.2026): свои этапы и сроки; у активации — поездки и ЭДО.
     const tez = isAutodialProfile(profile);
     const activation = normalizeProfile(profile) === PROFILE_ACTIVATION;
+    // Тез КЦ (владелец, 12.12.2026): база к месяцу не привязана — журнал всегда по всей базе, без выбора месяца.
+    const tezOnly = normalizeProfile(profile) === PROFILE_TEZ;
     const [q, setQ] = useState('');
     const [qDebounced, setQDebounced] = useState('');
     // Отбор из «Аналитики» применяется сразу при открытии — без запроса с пустыми фильтрами.
@@ -1516,7 +1518,9 @@ const DialListJournal = ({
     const [outcomeId, setOutcomeId] = useState(() => preset?.outcomeId || '');
     // Тип итога: '' — все, uuid — тип, 'none' — «Без типа». Имеет смысл только при outcomeId.
     const [outcomeSubtypeId, setOutcomeSubtypeId] = useState(() => (preset?.outcomeId && preset?.outcomeSubtypeId) || '');
-    const [range, setRange] = useState({ from: '', to: '' });
+    const [range, setRange] = useState(() => ({ from: preset?.range?.from || '', to: preset?.range?.to || '' }));
+    // Вышли на линию в этом месяце ('YYYY-MM-01') — переход из «Аналитики» Тез за месяц: строка успешек месяца.
+    const [onlineMonth, setOnlineMonth] = useState(() => preset?.onlineMonth || '');
     // Подписание документов: '' — любые, иначе ключ service.JOURNAL_SIGN_FILTERS.
     const [sign, setSign] = useState(() => preset?.sign || '');
     const appliedPreset = useRef(preset?.nonce || 0);
@@ -1563,7 +1567,10 @@ const DialListJournal = ({
     useEffect(() => {
         if (!preset?.nonce || preset.nonce === appliedPreset.current) return;
         appliedPreset.current = preset.nonce;
-        setQ(''); setQDebounced(''); setBatchId(''); setRange({ from: '', to: '' });
+        setQ(''); setQDebounced(''); setBatchId('');
+        // «Аналитика» Тез за месяц: итоги и операторы — с «Датой звонка» месяца, успешки — «вышли в месяце».
+        setRange({ from: preset.range?.from || '', to: preset.range?.to || '' });
+        setOnlineMonth(preset.onlineMonth || '');
         // Итог (и его тип) — из «Аналитики» Тез: нажатие на строку итога.
         setOutcomeId(preset.outcomeId || '');
         setOutcomeSubtypeId((preset.outcomeId && preset.outcomeSubtypeId) || '');
@@ -1605,8 +1612,10 @@ const DialListJournal = ({
         if (range.from) qs.set('date_from', range.from);
         if (range.to) qs.set('date_to', range.to);
         if (sign) qs.set('sign', sign);
+        if (onlineMonth) qs.set('online_month', onlineMonth.slice(0, 7));
         return qs;
-    }, [qDebounced, stage, operatorId, batchId, outcomeId, outcomeSubtypeId, period, range.from, range.to, sort, sign]);
+    }, [qDebounced, stage, operatorId, batchId, outcomeId, outcomeSubtypeId, period, range.from, range.to, sort, sign,
+        onlineMonth]);
 
     const applySummary = (data) => {
         setTotal(Number(data.total) || 0);
@@ -1843,6 +1852,10 @@ const DialListJournal = ({
             key: 'range', name: 'Звонили', label: rangeLabel(range.from, range.to),
             clear: () => setRange({ from: '', to: '' }),
         },
+        onlineMonth && {
+            key: 'online', name: 'Вышли на линию', label: monthLabel(onlineMonth),
+            clear: () => setOnlineMonth(''),
+        },
         sign && {
             // У Тез отбор приходит только из «Аналитики» (успешки): документов там нет.
             key: 'sign', name: activation ? activationGoalFilterName(check) : tez ? 'Вышли на линию' : 'Документы',
@@ -1854,7 +1867,7 @@ const DialListJournal = ({
     const hasFilters = Boolean(qDebounced || stage || outcomeId || outcomeSubtypeId || chips.length);
     const resetFilters = () => {
         setQ(''); setStage(''); setOperatorId(''); setBatchId(''); setOutcomeId(''); setOutcomeSubtypeId(''); setRange({ from: '', to: '' });
-        setSign('');
+        setSign(''); setOnlineMonth('');
     };
     /* Тип принадлежит итогу: сменили итог — тип сбрасываем здесь же, в
        обработчике, а не эффектом (эффект дал бы лишний запрос со старым типом). */
@@ -1862,7 +1875,7 @@ const DialListJournal = ({
         setOutcomeId(id);
         setOutcomeSubtypeId('');
     };
-    const viewingOtherMonth = shownPeriod && shownPeriod !== 'all' && activePeriod && shownPeriod !== activePeriod;
+    const viewingOtherMonth = !tezOnly && shownPeriod && shownPeriod !== 'all' && activePeriod && shownPeriod !== activePeriod;
 
     return (
         <section className="space-y-3">
@@ -1880,14 +1893,16 @@ const DialListJournal = ({
                     />
                 </div>
                 <div className="flex items-center gap-2">
-                    <CustomSelect
-                        value={shownPeriod}
-                        onChange={(v) => onPeriodChange?.(v)}
-                        options={periodOptions}
-                        variant="ios"
-                        className="min-w-0 flex-1 sm:w-64 sm:flex-none"
-                        ariaLabel="Месяц базы"
-                    />
+                    {!tezOnly && (
+                        <CustomSelect
+                            value={shownPeriod}
+                            onChange={(v) => onPeriodChange?.(v)}
+                            options={periodOptions}
+                            variant="ios"
+                            className="min-w-0 flex-1 sm:w-64 sm:flex-none"
+                            ariaLabel="Месяц базы"
+                        />
+                    )}
                     <button
                         type="button"
                         onClick={() => setFiltersOpen((v) => !v)}
@@ -1927,7 +1942,7 @@ const DialListJournal = ({
                     ))}
                     <button
                         type="button"
-                        onClick={() => { setOperatorId(''); setBatchId(''); setRange({ from: '', to: '' }); setSign(''); }}
+                        onClick={() => { setOperatorId(''); setBatchId(''); setRange({ from: '', to: '' }); setSign(''); setOnlineMonth(''); }}
                         className="px-1.5 text-[12.5px] text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
                     >
                         сбросить всё

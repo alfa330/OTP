@@ -212,8 +212,11 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     // «Новый обзвон» (05.12.2026, «Обзвон СЗоК»): окно открыто.
     const [creatingCampaign, setCreatingCampaign] = useState(false);
     // Месяц базы, который смотрим во вкладках «База водителей» и «Журнал»
-    // ('' — обзваниваемый месяц отдела). Сбрасывается при смене отдела.
+    // ('' — обзваниваемый месяц отдела). Сбрасывается при смене отдела. У Тез КЦ база к месяцу
+    // не привязана (владелец, 12.12.2026): месяца базы нет вовсе, а «Аналитика» выбирает
+    // календарный месяц событий — свой tezMonth ('' — текущий).
     const [period, setPeriod] = useState('');
+    const [tezMonth, setTezMonth] = useState('');
     // Месяц вкладки «Успешки» ('YYYY-MM') — свой: успешки смотрят и за месяцы до раздела
     // (базы с июля 2026 грузили в «Учёте часов»), а месяц базы обзвона — только из своих баз.
     // Живёт здесь, а не во вкладке, — чтобы пережить переход на другие вкладки и обратно.
@@ -267,7 +270,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     }, [apiBaseUrl, authHeaders, sectionProfile]);
 
     useEffect(() => { loadDepartments(); }, [loadDepartments]);
-    useEffect(() => { writeLastDept(sectionProfile, departmentId); setPeriod(''); }, [departmentId, sectionProfile]);
+    useEffect(() => { writeLastDept(sectionProfile, departmentId); setPeriod(''); setTezMonth(''); }, [departmentId, sectionProfile]);
 
     // Кандидаты приходят только админу: по ним же понимаем, что отключать отдел можно.
     const candidatesAdmin = Array.isArray(candidates);
@@ -338,7 +341,8 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
     useEffect(() => { loadOverview(); }, [loadOverview]);
 
     const dept = useDialListDepartment({
-        apiBaseUrl, authHeaders, departmentId: (!reportsOnly && departmentId) || null, period: period === 'all' ? '' : period,
+        apiBaseUrl, authHeaders, departmentId: (!reportsOnly && departmentId) || null,
+        period: tezOnly || period === 'all' ? '' : period,
         profile: sectionProfile,
     });
     const selected = (departments || []).find((d) => String(d.department_id) === String(departmentId));
@@ -453,7 +457,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                         ) : (
                             <IosBadge tone={enabled ? 'green' : 'slate'}>{enabled ? 'Включён' : 'Выключен'}</IosBadge>
                         ))}
-                        {selected && dept.settings?.period && (
+                        {selected && dept.settings?.period && !tezOnly && (
                             <IosBadge tone="blue" title="Какой месяц базы сейчас обзванивается">
                                 <FaIcon className="fas fa-calendar" style={{ width: 10, height: 10 }} />
                                 {monthLabel(dept.settings.period)}
@@ -689,10 +693,10 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             apiBaseUrl={apiBaseUrl}
                             authHeaders={authHeaders}
                             departmentId={selected.department_id}
-                            periods={dept.summary?.periods || []}
-                            activePeriod={dept.summary?.active_period || dept.settings?.period || ''}
-                            period={period}
-                            onPeriodChange={setPeriod}
+                            periods={tezOnly ? (dept.summary?.months || []) : (dept.summary?.periods || [])}
+                            activePeriod={tezOnly ? '' : (dept.summary?.active_period || dept.settings?.period || '')}
+                            period={tezOnly ? tezMonth : period}
+                            onPeriodChange={tezOnly ? setTezMonth : setPeriod}
                             onOpenJournal={openJournal}
                         />
                     )}
@@ -745,7 +749,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             authHeaders={authHeaders}
                             departmentId={selected.department_id}
                             summary={dept.summary}
-                            period={period === 'all' ? '' : period}
+                            period={tezOnly || period === 'all' ? '' : period}
                             onPeriodChange={setPeriod}
                             onChanged={dept.reload}
                             onSummary={dept.applySummary}
@@ -764,7 +768,7 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                             batches={dept.summary?.batches || []}
                             periods={dept.summary?.periods || []}
                             activePeriod={dept.summary?.active_period || dept.settings?.period || ''}
-                            period={period}
+                            period={tezOnly ? '' : period}
                             onPeriodChange={setPeriod}
                             onChanged={dept.reload}
                             canEdit={canEdit}

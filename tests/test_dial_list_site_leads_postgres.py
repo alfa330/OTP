@@ -402,11 +402,15 @@ def test_row_with_an_operator_stays_with_him(env):
 
 
 def test_driver_pinned_in_another_month_waits_for_his_operator(env):
+    # База Тез одна (владелец, 12.12.2026): водитель, закреплённый за оператором, уже в ней (строка прошлого месяца —
+    # месяца, где база началась) — заявка с сайта ложится в его же строку и возвращает её в обзвон, а ждёт он своего
+    # оператора. Второй строки того же водителя в другом месяце больше не бывает.
     with env.db._get_cursor() as cur:
         cur.execute("INSERT INTO dial_list_leads (department_id, phone_norm, period, status, pinned_operator_id) "
                     "VALUES (560, %s, %s, 'done', %s)", (SITE[0], env.prev_month, B))
-    env.receive(SITE[0])
-    assert env.one("SELECT pinned_operator_id FROM dial_list_leads WHERE period = %s", (env.month,))[0] == B
+    assert env.receive(SITE[0])['status'] == SL.REOPENED
+    assert env.q("SELECT period, status, pinned_operator_id FROM dial_list_leads WHERE phone_norm = %s",
+                 (SITE[0],)) == [(env.prev_month, 'new', B)]
     assert env.auto(A)["next"] is None
     nxt = env.auto(B)["next"]
     assert nxt["kind"] == 'site' and env.phone_of(nxt["lead_id"]) == SITE[0]

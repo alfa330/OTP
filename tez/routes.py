@@ -584,6 +584,8 @@ def build_tez_blueprint(
             # джобы) не сломал бы данные — их защищает advisory-лок периода, — но
             # заново потратил бы лимиты Binotel и TEZ APP.
             with tez_lead_service.sync_lock():
+                # База автообзвона к месяцу не привязана (12.12.2026): не вышедшие водители — в базу месяца.
+                continued = tez_lead_service.continue_autodial_base(db, year, month)
                 orders = tez_lead_service.sync_first_orders(db, year, month, first_orders_client)
                 # Перенос: у лидов прошлого месяца спрашиваем поездку за этот.
                 carry = tez_lead_service.sync_carry_first_orders(
@@ -617,6 +619,7 @@ def build_tez_blueprint(
             return jsonify({"error": "Не удалось выполнить сверку"}), 502
 
         return jsonify({
+            "continued": continued,
             "first_orders": orders,
             "carry_first_orders": carry,
             "calls_mirror": mirror,

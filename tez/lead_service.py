@@ -146,6 +146,21 @@ def check_batch_already_working(db, batch_id, year, month, first_orders_client, 
         raise
 
 
+def continue_autodial_base(db, year, month):
+    """Шаг 0: водители базы автообзвона Тез, не вышедшие на линию к началу месяца, — в базу успешек месяца (владелец,
+    12.12.2026: база к месяцу не привязана; db.continue_tez_leads_from_autodial). Без раздела обзвона (старая база,
+    тестовая подделка) — ничего. Возвращает {'added': сколько добавлено}."""
+    continue_base = getattr(db, 'continue_tez_leads_from_autodial', None)
+    if continue_base is None:
+        return {'added': 0}
+    added = continue_base(year, month) or {}
+    total = sum(int(n or 0) for n in added.values())
+    if total:
+        log.info('Успешки TEZ ОП %s-%02d: база автообзвона продлена на месяц — добавлено водителей %s',
+                 int(year), int(month), total)
+    return {'added': total}
+
+
 def sync_first_orders(db, year, month, first_orders_client):
     """Шаг 1 ночной джобы: спрашиваем TEZ APP по всем ещё не выехавшим лидам месяца.
 
@@ -547,6 +562,7 @@ def _run_nightly_periods(db, periods, first_orders_client, binotel_client, resol
     for year, month in periods:
         key = f"{year}-{month:02d}"
         try:
+            continued = continue_autodial_base(db, year, month)
             orders = sync_first_orders(db, year, month, first_orders_client)
             carry = sync_carry_first_orders(db, year, month, first_orders_client)
             mirror = sync_calls_for_period(
@@ -559,7 +575,7 @@ def _run_nightly_periods(db, periods, first_orders_client, binotel_client, resol
                 db, year, month, resolve_operator, min_billsec=min_billsec
             )
             outcomes = recompute_outcomes(db, year, month, min_billsec=min_billsec)
-            report[key] = {'first_orders': orders, 'carry_first_orders': carry,
+            report[key] = {'continued': continued, 'first_orders': orders, 'carry_first_orders': carry,
                            'calls_mirror': mirror, 'calls': calls,
                            'restored_calls': restored, 'outcomes': outcomes}
             log.info('Успешки TEZ ОП %s: проверено %s, выехали %s, перенос %s/%s, '

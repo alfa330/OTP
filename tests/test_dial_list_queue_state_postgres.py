@@ -212,10 +212,23 @@ def test_nobody_to_call_now_when_the_rest_waits_for_the_retry(env):
 
 
 def test_other_month_has_no_breakdown(env):
-    env.upload(P[:1], period=env.next_month, file_name='next.xlsx')
-    summary = env.svc.leads_summary(TEZ, period=env.next_month)
+    # Месяц, который не обзванивается, — без разбивки: пул из него никого не выдаёт (удалённый КЦ).
+    env.svc.enroll_department(RCC, changed_by=1)
+    env.upload(['77020000201'], department=RCC, period=env.next_month, file_name='next.xlsx')
+    summary = env.svc.leads_summary(RCC, period=env.next_month)
     assert summary["queue"] is None
     assert all(b["queue"] is None for b in summary["batches"])
+
+
+def test_tez_base_has_no_other_month(env):
+    # Тез КЦ (владелец, 12.12.2026): база к месяцу не привязана — файл «следующего месяца» ложится в неё же, а сводка
+    # за любой месяц — сводка базы с разбивкой «кому звонить сейчас».
+    env.upload(P[:1], period=env.next_month, file_name='next.xlsx')
+    summary = env.svc.leads_summary(TEZ, period=env.next_month)
+    assert (summary["period"], summary["is_active_period"], summary["total"]) == (
+        env.svc.department_settings(TEZ)["period"], True, 1)
+    assert _parts(summary["queue"]) == {"now": 1}
+    assert all(b["queue"] is not None for b in summary["batches"])
 
 
 def test_remote_cc_waits_by_retry_hours(env):

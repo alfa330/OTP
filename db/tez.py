@@ -671,6 +671,122 @@ class TezMixin:
             )
         return str(lead_id), bool(inserted)
 
+    TEZ_AUTODIAL_CONTINUE_FILE = 'База автообзвона: продолжение'
+
+    def continue_tez_leads_from_autodial(self, year, month):
+        """Водители базы автообзвона Тез КЦ, загруженные раньше этого месяца и не вышедшие на линию к его началу, — в базу
+        успешек месяца (владелец, 12.12.2026: «вообще нужно убрать закрепление базы за какой либо месяц»).
+
+        База автообзвона к месяцу не привязана: её обзванивают, пока водитель не выйдет, а база успешек помесячная, и
+        лида прошлого месяца она дорабатывает только один месяц (перенос). Без продления водитель ноябрьской базы,
+        вышедший в январе после разговора, успешкой не стал бы нигде. Продлённый лид — обычный лид месяца: те же
+        правила (звонок в месяце поездки или в последние 7 дней прошлого, разрыв 30 дней), а одна поездка — одна
+        успешка (_drop_duplicate_successes: своя строка месяца важнее переноса).
+
+        Своя загрузка на отдел и месяц, без автора: TEZ_AUTODIAL_CONTINUE_FILE; проверка «кто уже работает» ей не
+        нужна — это водители, которые не вышли. Кого: строки отделов профиля tez, загруженные до конца месяца, не
+        исключённые, не вышедшие до начала месяца (вышедший в этом месяце — тоже: он в базе месяца), без тестовых
+        номеров; кто уже есть в базе успешек месяца (файл этого месяца, заявка с сайта), не трогаем. Загруженные в самом
+        месяце обычно уже там (файл — в месяц загрузки); до 12.12.2026 файлы декабря ложились в ноябрьскую базу
+        успешек — их месяц сюда и доберёт. Идемпотентно: повтор ничего не добавит. Возвращает {отдел: сколько
+        добавлено}."""
+        from datetime import datetime as _dt
+        from test_numbers import keys as test_keys
+        from tez.op_leads import ALMATY_TZ
+        year, month = int(year), int(month)
+        start = _dt(year, month, 1, tzinfo=ALMATY_TZ)
+        end = _dt(year + (month == 12), month % 12 + 1, 1, tzinfo=ALMATY_TZ)
+        added = {}
+        with self._get_cursor() as cursor:
+            cursor.execute("SELECT to_regclass('dial_list_leads') IS NOT NULL")
+            if not cursor.fetchone()[0]:
+                return added
+            self._lock_tez_lead_period_tx(cursor, year, month)
+            cursor.execute(
+                """
+                SELECT l.department_id, l.phone_norm, MIN(l.full_name), MIN(l.city)
+                FROM dial_list_leads l
+                JOIN dial_list_department_settings s ON s.department_id = l.department_id AND s.profile = 'tez'
+                WHERE l.created_at < %(end)s
+                  AND l.status <> 'excluded'
+                  AND (l.signed_at IS NULL OR l.signed_at >= %(start)s)
+                  AND l.phone_norm <> ''
+                  AND NOT EXISTS (SELECT 1 FROM tez_leads t
+                                  WHERE t.year = %(year)s AND t.month = %(month)s AND t.phone_norm = l.phone_norm)
+                  AND """ + test_keys.sql_not_test('l.phone_norm', digits=True) + """
+                GROUP BY l.department_id, l.phone_norm
+                ORDER BY l.department_id, l.phone_norm
+                """,
+                {'start': start, 'end': end, 'year': year, 'month': month},
+            )
+            by_department = {}
+            for department_id, phone_norm, full_name, city in cursor.fetchall():
+                by_department.setdefault(int(department_id), {}).setdefault(
+                    phone_norm, (str(full_name or '').strip()[:255], str(city or '').strip()[:64]))
+            for department_id, people in by_department.items():
+                cursor.execute(
+                    """
+                    SELECT id FROM tez_lead_batches
+                    WHERE year = %s AND month = %s AND file_name = %s AND uploaded_by IS NULL AND deleted_at IS NULL
+                      AND department_id IS NOT DISTINCT FROM %s
+                    ORDER BY created_at LIMIT 1
+                    FOR UPDATE
+                    """,
+                    (year, month, self.TEZ_AUTODIAL_CONTINUE_FILE, department_id),
+                )
+                row = cursor.fetchone()
+                if row:
+                    batch_id = str(row[0])
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO tez_lead_batches (department_id, year, month, uploaded_by, file_name, check_status)
+                        VALUES (%s, %s, %s, NULL, %s, 'done')
+                        RETURNING id
+                        """,
+                        (department_id, year, month, self.TEZ_AUTODIAL_CONTINUE_FILE),
+                    )
+                    batch_id = str(cursor.fetchone()[0])
+                phones = list(people)
+                execute_values(cursor, "INSERT INTO tez_drivers (phone_norm) VALUES %s ON CONFLICT (phone_norm) DO NOTHING",
+                               [(p,) for p in phones], page_size=1000)
+                inserted = execute_values(
+                    cursor,
+                    """
+                    INSERT INTO tez_leads
+                        (year, month, phone_norm, full_name, first_batch_id, last_batch_id, upload_count, city)
+                    VALUES %s
+                    ON CONFLICT (year, month, phone_norm) DO NOTHING
+                    RETURNING id, phone_norm
+                    """,
+                    [(year, month, p, people[p][0], batch_id, batch_id, 1, people[p][1]) for p in phones],
+                    template="(%s, %s, %s, %s, %s::uuid, %s::uuid, %s, %s)",
+                    page_size=1000,
+                    fetch=True,
+                ) or []
+                if not inserted:
+                    continue
+                cursor.execute("SELECT rows_total FROM tez_lead_batches WHERE id = %s", (batch_id,))
+                offset = int(cursor.fetchone()[0] or 0)
+                execute_values(
+                    cursor,
+                    """
+                    INSERT INTO tez_lead_batch_rows
+                        (batch_id, row_number, raw_full_name, raw_phone, phone_norm, lead_id, row_status)
+                    VALUES %s
+                    """,
+                    [(batch_id, offset + i, people[phone][0], phone, phone, str(lead_id), 'new')
+                     for i, (lead_id, phone) in enumerate(sorted(inserted, key=lambda r: r[1]), start=1)],
+                    template="(%s::uuid, %s, %s, %s, %s, %s::uuid, %s)",
+                    page_size=1000,
+                )
+                cursor.execute(
+                    "UPDATE tez_lead_batches SET rows_total = rows_total + %s, rows_new = rows_new + %s WHERE id = %s",
+                    (len(inserted), len(inserted), batch_id),
+                )
+                added[department_id] = len(inserted)
+        return added
+
     def set_tez_lead_batch_check_state(self, batch_id, check_status, error=None, already_working=None):
         """Отмечает стадию фоновой проверки базы на «уже работающих»."""
         with self._get_cursor() as cursor:

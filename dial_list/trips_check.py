@@ -2,22 +2,29 @@
 """Проверка поездок водителей базы автообзвона Тез КЦ (TEZ APP): вышел ли водитель на линию.
 
 Решение владельца 15.10.2026: «цель» лида отдела профиля tez — водитель ВЫШЕЛ НА ЛИНИЮ, то
-есть у TEZ APP есть его завершённый заказ в месяце базы (month_first_order_at). Хранится в тех
-же колонках, что «подписал» у удалённого КЦ: signed_at = month_first_order_at, sign_status =
-'online'. Поэтому без правок работают выход из пула (_POOL_SQL), снятие строк со списков
-(SignChecker.close_signed_rows), успешка оператору (SignChecker.resolve_successes: последний
-разговор ≥10 с ДО signed_at), этап журнала и конверсия. Sapar лидов Тез не видит: у них нет ИИН.
+есть у TEZ APP есть его завершённый заказ (month_first_order_at — первый заказ в месяце выхода).
+Хранится в тех же колонках, что «подписал» у удалённого КЦ: signed_at = month_first_order_at,
+sign_status = 'online'. Поэтому без правок работают выход из пула (_POOL_SQL), снятие строк со
+списков (SignChecker.close_signed_rows), успешка оператору (SignChecker.resolve_successes:
+последний разговор ≥10 с ДО signed_at), этап журнала и конверсия. Sapar лидов Тез не видит: у них
+нет ИИН.
+
+База Тез к месяцу не привязана (владелец, 12.12.2026: «вообще нужно убрать закрепление базы за какой
+либо месяц»; до того поездки спрашивались только за месяц базы, и выход водителя ноябрьской базы в
+декабре не видели ни карточка, ни журнал, ни «Аналитика»). Водителя спрашиваем за ТЕКУЩИЙ месяц, пока
+он не выйдет на линию, сколько бы месяцев он ни был в базе. Поздний заказ последних дней прошлого
+месяца (TEZ APP отдаёт его не сразу) ищем отдельным запросом за прошлый месяц — только у тех, кто был
+в базе ещё в прошлом месяце и у кого ответ за текущий показывает заказ в прошлом (late_month_phones).
 
 Устроено по образцу sign_check.py:
 
-  1. Кому пора. Лиды отделов профиля tez, ещё не вышедшие на линию и не исключённые, из базы
-     обзваниваемого месяца отдела (1–7 числа — и прошлого: поздний заказ последних дней месяца
-     TEZ APP отдаёт не сразу), которых не проверяли дольше RECHECK_MINUTES; сначала никогда не
-     проверенные — свежая база проверяется первой. Номера реестра тестовых не спрашиваем.
-  2. Пачками по BATCH_SIZE номеров одного месяца (предел TEZ APP — 100 за запрос). Итог пишется
-     сразу после пачки: оборвавшийся прогон уже проверенное не теряет. Сбой пачки — trip_error,
-     время проверки не двигается (водитель снова «пора»); MAX_ERRORS_IN_ROW сбоев подряд —
-     TEZ APP лежит, прогон прекращается.
+  1. Кому пора. Лиды отделов профиля tez, ещё не вышедшие на линию и не исключённые (вся база
+     отдела), которых не проверяли дольше RECHECK_MINUTES; сначала никогда не проверенные — свежая
+     база проверяется первой. Номера реестра тестовых не спрашиваем.
+  2. Пачками по BATCH_SIZE номеров (предел TEZ APP — 100 за запрос). Итог пишется сразу после
+     пачки: оборвавшийся прогон уже проверенное не теряет. Сбой пачки — trip_error, время проверки
+     не двигается (водитель снова «пора»); MAX_ERRORS_IN_ROW сбоев подряд — TEZ APP лежит, прогон
+     прекращается.
   3. Вышедшим — успешка и снятие открытых строк со списков операторов (методы SignChecker —
      правило одно на оба профиля).
 
@@ -42,7 +49,6 @@ import logging
 import queue
 import threading
 import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -60,8 +66,6 @@ PROFILE_TEZ = "tez"
 ONLINE_STATUS = "online"
 # Не вышедшего водителя переспрашиваем не чаще раза в час: поездка — событие дня, а не минуты.
 RECHECK_MINUTES = 60
-# 1–7 числа проверяется и база прошлого месяца (как ночная сверка «Базы лидов ОП TEZ»).
-PREVIOUS_MONTH_DAYS = 7
 RUN_BUDGET_SEC = 25 * 60
 RUN_MAX_LEADS = 20000
 # Предел эндпоинта TEZ APP — 100 водителей за запрос.
@@ -84,8 +88,33 @@ def _utcnow():
 
 
 def month_key(period):
-    """База месяца (date первого дня) → 'YYYY-MM' для запроса в TEZ APP."""
+    """Месяц (date любого его дня) → 'YYYY-MM' для запроса в TEZ APP."""
     return f"{period.year:04d}-{period.month:02d}"
+
+
+def late_month_phones(chunk, answer, month_start):
+    """Номера пачки, о которых надо спросить TEZ APP ещё и за прошлый месяц: заказ в прошлом месяце мог прийти
+    поздно, а водитель тогда уже был в базе. chunk — [(lead_id, номер, created_at)]; answer — ответ за текущий месяц
+    (month_start — его первый день, date). Берём тех, кто загружен до начала текущего месяца, без заказа в текущем и
+    с последним заказом до него — в прошлом месяце. Заказ прошлого месяца у загруженного в этом месяце — до загрузки:
+    это не выход на линию после разговора, его не ищем."""
+    start = datetime.combine(month_start, datetime.min.time(), tzinfo=PERIOD_TZ)
+    previous = datetime.combine(signing.shift_month(month_start, -1), datetime.min.time(), tzinfo=PERIOD_TZ)
+    phones = []
+    for _lead_id, phone, created_at in chunk:
+        if created_at is None:
+            continue
+        created = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=timezone.utc)
+        if created >= start:
+            continue
+        info = answer.get(phone) if isinstance(answer, dict) else None
+        info = info if isinstance(info, dict) else {}
+        if _moment(info.get("month")) is not None:
+            continue
+        last_before = _moment(info.get("last_before"))
+        if last_before is not None and last_before >= previous:
+            phones.append(phone)
+    return phones
 
 
 def _moment(value):
@@ -132,27 +161,26 @@ class TripChecker:
         self._now_backoff_until = 0.0
         self._now_slots = threading.BoundedSemaphore(NOW_CONCURRENT)
 
-    # Дополнительные номера водителей (задача #469, п. 5): основной → [доп.] у отделов Тез; номер, который в базе месяца
-    # сам стоит отдельным водителем, не берём — его поездки остаются его строке, дублей нет.
+    # Дополнительные номера водителей (задача #469, п. 5): основной → [доп.] у отделов Тез; номер, который в базе отдела
+    # сам стоит отдельным водителем, не берём — его поездки остаются его строке, дублей нет. База Тез к месяцу не
+    # привязана (12.12.2026) — смотрим всю базу отдела.
     _EXTRA_PHONES_SQL = """
         SELECT e.phone_norm, e.extra_phone
         FROM dial_list_driver_phones e
         JOIN dial_list_department_settings s ON s.department_id = e.department_id AND s.profile = %(profile)s
         WHERE e.phone_norm = ANY(%(phones)s)
           AND NOT EXISTS (SELECT 1 FROM dial_list_leads x
-                          WHERE x.department_id = e.department_id AND x.period = %(period)s
-                            AND x.phone_norm = e.extra_phone)
+                          WHERE x.department_id = e.department_id AND x.phone_norm = e.extra_phone)
         ORDER BY e.phone_norm, e.id
     """
 
-    def _extra_phones(self, phones, month):
-        """{основной номер: [дополнительные]} для этих номеров базы месяца month ('YYYY-MM'). Сбой — без них."""
+    def _extra_phones(self, phones):
+        """{основной номер: [дополнительные]} для этих номеров базы. Сбой — без них."""
         if not phones:
             return {}
         try:
-            period = datetime.strptime(str(month) + "-01", "%Y-%m-%d").date()
             with self.db._get_cursor() as cur:
-                cur.execute(self._EXTRA_PHONES_SQL, {"profile": PROFILE_TEZ, "phones": list(phones), "period": period})
+                cur.execute(self._EXTRA_PHONES_SQL, {"profile": PROFILE_TEZ, "phones": list(phones)})
                 rows = cur.fetchall()
         except Exception:
             log.exception("dial_list: дополнительные номера водителей не прочитаны — сверка по основным")
@@ -165,7 +193,7 @@ class TripChecker:
     def _fetch_merged(self, phones, month, timeout=None):
         """Поездки водителей по всем их номерам (common/driver_phones.py): основной и дополнительные — одним ответом
         на основной номер. Пачки — не больше BATCH_SIZE номеров (предел TEZ APP)."""
-        extras = self._extra_phones(phones, month)
+        extras = self._extra_phones(phones)
         asked = driver_phones.phones_with_extras(phones, extras)
         answers = {}
         for start in range(0, len(asked), BATCH_SIZE):
@@ -174,6 +202,23 @@ class TripChecker:
                       else self._fetch(part, month))
             answers.update(answer or {})
         return driver_phones.merge_answers(answers, extras) if extras else answers
+
+    def _ask(self, chunk, today, timeout=None):
+        """Поездки пачки водителей (chunk — [(lead_id, номер, created_at)]) на сегодня (date по Алматы): ответ за текущий
+        месяц, а у кого заказ мог прийти поздно в прошлом (late_month_phones) — ответ за прошлый, если в нём есть заказ
+        месяца: водитель вышел на линию тогда. Вид ответа — как у fetch, по основному номеру."""
+        current = signing.month_start(today)
+        answer = dict(self._fetch_merged([phone for _, phone, _ in chunk], month_key(current), timeout=timeout) or {})
+        late = late_month_phones(chunk, answer, current)
+        if late:
+            earlier = self._fetch_merged(late, month_key(signing.shift_month(current, -1)), timeout=timeout) or {}
+            for phone in late:
+                info = earlier.get(phone) if isinstance(earlier, dict) else None
+                if isinstance(info, dict) and _moment(info.get("month")) is not None:
+                    merged = dict(answer.get(phone) or {})
+                    merged.update({"month": info.get("month"), "last_before": info.get("last_before")})
+                    answer[phone] = merged
+        return answer
 
     def recheck_leads_soon(self, lead_ids):
         """Новый номер водителя (#469, п. 5): его заказ мог уже быть — отметку проверки сбрасываем, прогон спросит TEZ APP
@@ -235,16 +280,14 @@ class TripChecker:
             reason = "повтор после прогона"
 
     # ------------------------------------------------------------ прогон
-    # Кому пора: лиды отделов tez, не вышедшие и не исключённые, база обзваниваемого месяца отдела
-    # (1–7 числа — и прошлого календарного), проверка старше RECHECK_MINUTES или её не было.
+    # Кому пора: лиды отделов tez, не вышедшие и не исключённые, — вся база отдела (к месяцу не привязана,
+    # 12.12.2026), проверка старше RECHECK_MINUTES или её не было.
     _DUE_SQL = """
-        SELECT l.id, l.phone_norm, l.period
+        SELECT l.id, l.phone_norm, l.created_at
         FROM dial_list_leads l
         JOIN dial_list_department_settings s ON s.department_id = l.department_id
         WHERE s.profile = %(profile)s
           AND l.signed_at IS NULL AND l.status <> 'excluded'
-          AND (l.period = COALESCE(s.active_period, %(current)s)
-               OR (%(with_previous)s AND l.period = %(previous)s))
           AND (l.trip_checked_at IS NULL OR l.trip_checked_at < %(due_before)s)
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """
         ORDER BY l.trip_checked_at ASC NULLS FIRST, l.created_at ASC
@@ -258,6 +301,32 @@ class TripChecker:
         WHERE s.profile = %s AND l.signed_at IS NOT NULL AND l.success_resolved_at IS NULL
         LIMIT %s
     """
+    # «Вышел на линию» по заказу ДО месяца, в котором водителя загрузили, — след месячной привязки базы (до 12.12.2026):
+    # файлы декабря ложились в ноябрьскую базу, о них спрашивали ноябрь, и водитель, ездивший в ноябре, выпадал из
+    # обзвона как «уже работал при загрузке» (11.12.2026 таких 139 из 3 512). Новой проверкой так не бывает: о
+    # загруженном спрашиваем месяц загрузки и позже. Такому водителю возвращаем «не проверен» — прогон спросит текущий
+    # месяц; успешки у таких нет (звонков до заказа не было), а со строкой успешки не трогаем.
+    _STALE_ONLINE_SQL = """
+        UPDATE dial_list_leads l
+        SET signed_at = NULL, signed_detected_at = NULL, sign_status = '', month_first_order_at = NULL,
+            trip_checked_at = NULL, success_resolved_at = NULL, success_operator_id = NULL,
+            updated_at = CURRENT_TIMESTAMP
+        FROM dial_list_department_settings s
+        WHERE s.department_id = l.department_id AND s.profile = %(profile)s
+          AND l.sign_status = %(online)s AND l.signed_at IS NOT NULL AND l.success_attempt_id IS NULL
+          AND l.signed_at < (date_trunc('month', l.created_at AT TIME ZONE 'Asia/Almaty') AT TIME ZONE 'Asia/Almaty')
+        RETURNING l.id
+    """
+
+    def reopen_stale_online(self):
+        """Вернуть в обзвон водителей, «вышедших» по заказу до месяца загрузки (_STALE_ONLINE_SQL). Сколько вернули."""
+        with self.db._get_cursor() as cur:
+            cur.execute(self._STALE_ONLINE_SQL, {"profile": PROFILE_TEZ, "online": ONLINE_STATUS})
+            reopened = len(cur.fetchall())
+        if reopened:
+            log.info("dial_list: проверка поездок — вернули в обзвон %d водителей, «вышедших» по заказу до месяца "
+                     "загрузки (база к месяцу не привязана)", reopened)
+        return reopened
 
     def run(self, reason="", now=None, budget_sec=RUN_BUDGET_SEC):
         """Проверить всех, кому пора. Возвращает сводку прогона (она же — last_run)."""
@@ -271,45 +340,39 @@ class TripChecker:
         now = now or _utcnow()
         summary["at"] = now.isoformat()
         today = now.astimezone(PERIOD_TZ).date()
-        current = signing.month_start(today)
-        params = {"profile": PROFILE_TEZ, "current": current, "previous": signing.shift_month(current, -1),
-                  "with_previous": today.day <= PREVIOUS_MONTH_DAYS, "limit": RUN_MAX_LEADS,
+        summary["reopened"] = self.reopen_stale_online()
+        params = {"profile": PROFILE_TEZ, "limit": RUN_MAX_LEADS,
                   "due_before": now - timedelta(minutes=RECHECK_MINUTES)}
         with self.db._get_cursor() as cur:
             cur.execute(self._DUE_SQL, params)
             due = cur.fetchall()
-        # Месяц базы → [(id, номер)]: один запрос — номера одного месяца (окно TEZ APP месячное).
-        months = OrderedDict()
-        for lead_id, phone, period in due:
-            months.setdefault(month_key(period), []).append((str(lead_id), str(phone or "")))
+        # [(id, номер, загружен)]: окно TEZ APP месячное — спрашиваем за текущий месяц (_ask).
+        leads = [(str(lead_id), str(phone or ""), created_at) for lead_id, phone, created_at in due]
         started = time.monotonic()
         newly_online, errors_in_row, first = [], 0, True
-        for month, leads in months.items():
-            for start in range(0, len(leads), BATCH_SIZE):
-                if time.monotonic() - started > budget_sec:
-                    summary["stopped"] = "budget"
-                    break
-                if not first and BATCH_PAUSE_SEC:
-                    self._sleep(BATCH_PAUSE_SEC)
-                first = False
-                chunk = leads[start:start + BATCH_SIZE]
-                try:
-                    answer = self._fetch_merged([phone for _, phone in chunk], month)
-                except Exception as exc:
-                    summary["errors"] += len(chunk)
-                    errors_in_row += 1
-                    log.warning("dial_list: TEZ APP не ответил по пачке %d номеров за %s: %s", len(chunk), month,
-                                str(exc)[:300])
-                    self._write_error([lead_id for lead_id, _ in chunk], str(exc))
-                    if errors_in_row >= MAX_ERRORS_IN_ROW:
-                        summary["stopped"] = "tez_app_unavailable"
-                        break
-                    continue
-                errors_in_row = 0
-                newly_online.extend(self._write(chunk, answer or {}, now))
-                summary["checked"] += len(chunk)
-            if summary["stopped"]:
+        for start in range(0, len(leads), BATCH_SIZE):
+            if time.monotonic() - started > budget_sec:
+                summary["stopped"] = "budget"
                 break
+            if not first and BATCH_PAUSE_SEC:
+                self._sleep(BATCH_PAUSE_SEC)
+            first = False
+            chunk = leads[start:start + BATCH_SIZE]
+            try:
+                answer = self._ask(chunk, today)
+            except Exception as exc:
+                summary["errors"] += len(chunk)
+                errors_in_row += 1
+                log.warning("dial_list: TEZ APP не ответил по пачке %d номеров за %s: %s", len(chunk),
+                            month_key(today), str(exc)[:300])
+                self._write_error([lead_id for lead_id, _, _ in chunk], str(exc))
+                if errors_in_row >= MAX_ERRORS_IN_ROW:
+                    summary["stopped"] = "tez_app_unavailable"
+                    break
+                continue
+            errors_in_row = 0
+            newly_online.extend(self._write(chunk, answer or {}, now))
+            summary["checked"] += len(chunk)
         summary["online"] = len(newly_online)
         outcomes = self._outcomes()
         if newly_online:
@@ -330,7 +393,7 @@ class TripChecker:
 
     # ------------------------------------------------------------ проверка «сейчас»
     _NOW_LEADS_SQL = """
-        SELECT l.id, l.phone_norm, l.period, l.trip_checked_at, l.trip_error
+        SELECT l.id, l.phone_norm, l.created_at, l.trip_checked_at, l.trip_error
         FROM dial_list_leads l
         WHERE l.id = ANY(%s::uuid[]) AND l.signed_at IS NULL
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """
@@ -355,28 +418,27 @@ class TripChecker:
             summary["stopped"] = "backoff"
             return summary
         now = now or _utcnow()
+        today = now.astimezone(PERIOD_TZ).date()
         with self.db._get_cursor() as cur:
             cur.execute(self._NOW_LEADS_SQL, (ids,))
             rows = cur.fetchall()
-        months = OrderedDict()
-        for lead_id, phone, period, checked_at, trip_error in rows:
-            if phone and is_due(checked_at, trip_error, now, fresh_minutes):
-                months.setdefault(month_key(period), []).append((str(lead_id), str(phone)))
-        if not months:
+        leads = [(str(lead_id), str(phone), created_at)
+                 for lead_id, phone, created_at, checked_at, trip_error in rows
+                 if phone and is_due(checked_at, trip_error, now, fresh_minutes)]
+        if not leads:
             return summary
         if not self._now_slots.acquire(blocking=False):
             summary["stopped"] = "busy"
             return summary
         started = time.monotonic()
-        work = [(month, leads[i:i + BATCH_SIZE]) for month, leads in months.items()
-                for i in range(0, len(leads), BATCH_SIZE)]
+        work = [leads[i:i + BATCH_SIZE] for i in range(0, len(leads), BATCH_SIZE)]
         answers = queue.Queue()
 
         def lane():
             try:
-                for month, chunk in work:
+                for chunk in work:
                     try:
-                        result = self._fetch_merged([phone for _, phone in chunk], month, timeout=timeout)
+                        result = self._ask(chunk, today, timeout=timeout)
                     except Exception as exc:
                         answers.put((chunk, exc))
                         return
@@ -403,7 +465,7 @@ class TripChecker:
             if isinstance(result, Exception):
                 summary["errors"] += len(chunk)
                 summary["stopped"] = "tez_app_unavailable"
-                self._write_error([lead_id for lead_id, _ in chunk], str(result))
+                self._write_error([lead_id for lead_id, _, _ in chunk], str(result))
                 break
             summary["checked"] += len(chunk)
             summary["online"].extend(self._write(chunk, result or {}, now))
@@ -416,13 +478,14 @@ class TripChecker:
 
     # ------------------------------------------------------------ запись
     def _write(self, chunk, answer, now):
-        """Ответ TEZ APP по пачке → строки лидов: даты заказов, время проверки, ошибка пуста.
-        Заказ в месяце базы — вышел на линию: signed_at = month_first_order_at (только у ещё не
-        вышедших). Номера, которого нет в ответе, у TEZ APP нет — проверен, заказов нет.
-        Аккаунт (account_*) — только по строке ответа с полем registered_at: его нет — прежнее
-        значение остаётся. Возвращает id тех, кто вышел на линию этой записью."""
+        """Ответ TEZ APP по пачке (chunk — [(lead_id, номер, created_at)]) → строки лидов: даты заказов, время
+        проверки, ошибка пуста. Заказ в месяце ответа (_ask: текущий или поздний прошлого) — вышел на линию:
+        signed_at = month_first_order_at (только у ещё не вышедших); нет заказа — month_first_order_at пуст, а
+        last_order_before_at — последний заказ до текущего месяца (карточка: «Отток», «Заказов не было»). Номера,
+        которого нет в ответе, у TEZ APP нет — проверен, заказов нет. Аккаунт (account_*) — только по строке ответа с
+        полем registered_at: его нет — прежнее значение остаётся. Возвращает id тех, кто вышел на линию этой записью."""
         values = []
-        for lead_id, phone in chunk:
+        for lead_id, phone, _created_at in chunk:
             info = answer.get(phone) if isinstance(answer, dict) else None
             info = info if isinstance(info, dict) else {}
             values.append((lead_id, _moment(info.get("month")), _moment(info.get("last_before")),
