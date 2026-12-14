@@ -9730,12 +9730,17 @@ def api_syntony_op_analytics():
             not_before = syntony_verifiers.first_day()
             window = syntony_op_analytics.period(date_from, date_to, today=today, earliest=earliest,
                                                  not_before=not_before)
-            events, people, hours = [], {}, {}
+            events, people, hours, chat_days = [], {}, {}, []
             if window is not None:
                 events = syntony_op_analytics.load_events(
                     cursor, start=window[2], end=window[3], channels=syntony_verifiers.channel_ids(),
                     is_test_sql=_op_chat_test_is_test_sql)
                 people = syntony_op_analytics.load_people(cursor, AI_QA_OP_DEPARTMENT_ID)
+                # «Кто отвечал клиентам» (IC-374): чаты тех же номеров по тому, кто ответил, — ИИ сам,
+                # ИИ и сотрудник, только сотрудник, передан без ответа, без ответа.
+                chat_days = syntony_op_analytics.load_chat_days(
+                    cursor, start=window[2], end=window[3], channels=syntony_verifiers.channel_ids(),
+                    is_test_sql=_op_chat_test_is_test_sql)
         resolve = syntony_op_analytics.make_resolver(people, _op_chat_syntony_matcher)
         rows = syntony_op_analytics.compute(events, resolve)
         user_ids = [key[1] for key in rows if key[0] == 'u']
@@ -9748,6 +9753,7 @@ def api_syntony_op_analytics():
         covered = syntony_op_analytics.data_start(earliest, not_before)
         return jsonify({
             "status": "success", "items": items, "summary": summary, "groups": groups,
+            "aiShare": syntony_op_analytics.ai_share(chat_days),
             "from": window[0].isoformat() if window else raw_from,
             "to": window[1].isoformat() if window else raw_to,
             "dataFrom": covered.isoformat() if covered else None,

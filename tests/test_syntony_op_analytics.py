@@ -340,6 +340,60 @@ class ReportTests(unittest.TestCase):
         self.assertEqual([group['key'] for group in groups], ['verifier', 'potok'])
 
 
+class AiShareTests(unittest.TestCase):
+    """«Кто отвечал клиентам» (IC-374, владелец 14.12.2026): чат × сутки, где писал клиент, по тому,
+    кто ему ответил."""
+
+    def test_kind_of_chat_day(self):
+        cases = [
+            # (ИИ, сотрудник, передача) → вид
+            ((3, 0, False), A.AI_ONLY),
+            ((2, 1, False), A.AI_AND_HUMAN),        # отвечали вместе, передачи нет
+            ((1, 2, True), A.AI_AND_HUMAN),         # ИИ передал — сотрудник ответил
+            ((0, 2, True), A.AI_AND_HUMAN),         # передача без реплики ИИ в эти сутки
+            ((0, 4, False), A.HUMAN_ONLY),
+            ((2, 0, True), A.HANDOFF_UNANSWERED),   # передал, а сотрудник в эти сутки не ответил
+            ((0, 0, True), A.HANDOFF_UNANSWERED),
+            ((0, 0, False), A.UNANSWERED),
+        ]
+        for (ai, human, handoff), kind in cases:
+            with self.subTest(ai=ai, human=human, handoff=handoff):
+                self.assertEqual(A.chat_kind(ai, human, handoff), kind)
+
+    def test_share_counts_only_days_where_client_wrote(self):
+        d20, d21 = date(2026, 11, 20), date(2026, 11, 21)
+        share = A.ai_share([
+            A.ChatDay(chat=(CH, 'c1'), day=d20, client=2, ai=3),
+            A.ChatDay(chat=(CH, 'c1'), day=d21, client=1, ai=1, human=2, handoff=True),
+            A.ChatDay(chat=(CH, 'c2'), day=d20, client=1, human=1),
+            A.ChatDay(chat=(CH, 'c3'), day=d20, client=4, ai=1, handoff=True),
+            A.ChatDay(chat=(CH, 'c4'), day=d20, client=1),
+            # Рассылка или ответ на вчерашнее: клиент в эти сутки не писал — не в счёт вовсе.
+            A.ChatDay(chat=(CH, 'c5'), day=d20, client=0, human=5),
+            A.ChatDay(chat=(CH, 'c6'), day=d20, client=0, ai=2),
+        ])
+        self.assertEqual(share, {
+            'chats': 5, 'aiOnly': 1, 'aiAndHuman': 1, 'humanOnly': 1, 'handoffUnanswered': 1, 'unanswered': 1,
+            # Ответы — только в тех чатах, где клиент писал: 3 + 1 + 1 от ИИ, 2 + 1 от сотрудников.
+            'aiReplies': 5, 'humanReplies': 3,
+        })
+
+    def test_days_add_up_to_the_period(self):
+        days = [A.ChatDay(chat=(CH, 'c%s' % n), day=date(2026, 11, 20 + n % 3), client=1, ai=n % 2, human=n % 3)
+                for n in range(12)]
+        whole = A.ai_share(days)
+        by_day = [A.ai_share([row for row in days if row.day == day]) for day in sorted({row.day for row in days})]
+        for key, value in whole.items():
+            self.assertEqual(sum(part[key] for part in by_day), value, key)
+
+    def test_empty(self):
+        self.assertEqual(A.ai_share([]), {'chats': 0, 'aiOnly': 0, 'aiAndHuman': 0, 'humanOnly': 0,
+                                          'handoffUnanswered': 0, 'unanswered': 0, 'aiReplies': 0,
+                                          'humanReplies': 0})
+        self.assertEqual(A.AI_SHARE_KINDS, (A.AI_ONLY, A.AI_AND_HUMAN, A.HUMAN_ONLY, A.HANDOFF_UNANSWERED,
+                                            A.UNANSWERED))
+
+
 class WiringTests(unittest.TestCase):
     def route_source(self):
         start = BOT_SOURCE.index("@app.route('/api/syntony/op_analytics'")
@@ -370,6 +424,19 @@ class WiringTests(unittest.TestCase):
         self.assertIn("m.delete_scope IS DISTINCT FROM 'unsent'", A._EVENTS_SQL)
         self.assertIn('AND NOT {is_test}', A._EVENTS_SQL)
         self.assertIn('c.channel_id = ANY(%(channels)s)', A._EVENTS_SQL)
+
+    def test_ai_share_on_the_same_numbers_and_window(self):
+        # «Кто отвечал клиентам» — те же номера, тот же реестр тестовых и то же окно, что у строк.
+        source = self.route_source()
+        call = source[source.index('load_chat_days('):]
+        call = call[:call.index(')\n') + 1]
+        self.assertIn('start=window[2], end=window[3]', call)
+        self.assertIn('channels=syntony_verifiers.channel_ids()', call)
+        self.assertIn('is_test_sql=_op_chat_test_is_test_sql', call)
+        self.assertIn('"aiShare": syntony_op_analytics.ai_share(chat_days)', source)
+        self.assertIn("m.delete_scope IS DISTINCT FROM 'unsent'", A._CHAT_DAYS_SQL)
+        self.assertIn('AND NOT {is_test}', A._CHAT_DAYS_SQL)
+        self.assertIn('c.channel_id = ANY(%(channels)s)', A._CHAT_DAYS_SQL)
 
 
 if __name__ == '__main__':

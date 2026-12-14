@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
-import { AlertCircle, ArrowUpDown, Download, Loader2, RefreshCw, Search } from 'lucide-react';
+import { AlertCircle, AlertTriangle, ArrowUpDown, Download, Loader2, RefreshCw, Search } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import { IosDateRangePicker } from '../ui/DateRangePicker';
 import { IosSegmented, iosBtnGhost, iosCard, iosInput } from '../ui/ios';
 import {
-    ALL_GROUP, PERIOD_PRESETS, activePreset, csvFileName, csvRows, csvText, formatActivity, formatDay,
-    formatDuration, formatHours, formatRate, groupsOf, isoDay, nextSort, presetRange, visibleRows,
+    ALL_GROUP, PERIOD_PRESETS, activePreset, aiReplyPercent, aiShareParts, chatsLabel, csvFileName, csvRows,
+    csvText, formatActivity, formatCount, formatDay, formatDuration, formatHours, formatRate, formatShare, groupsOf,
+    isoDay, nextSort, presetRange, visibleRows,
 } from './opAnalytics';
 import { saveBlob } from './syntonyRules';
 
@@ -20,6 +21,9 @@ import { saveBlob } from './syntonyRules';
  * сопоставляются по ФИО, как на «Табло ОП · Чат»), поэтому нет и плашки «авторы не привязаны».
  * Ряд бейджей над таблицей не повторён: те же цифры уже есть в карточке группы и в строке «Итого».
  * Пояснения к колонкам — под «i», а не абзацем под таблицей.
+ *
+ * «Кто отвечал клиентам» (IC-374, владелец 14.12.2026: «доля обработанных чатов с ИИ») — карточка над
+ * группами: доля чатов, которые ИИ Syntony закрыл сам, против переданных сотрудникам и оставшихся без ответа.
  */
 
 /* «i» — только у колонок, которые без пояснения читаются неверно (новые и посчитанные по
@@ -56,6 +60,70 @@ const Avatar = ({ name, muted }) => (
         {initials(name)}
     </div>
 );
+
+/* «Кто отвечал клиентам» (IC-374): тонкая составная полоса без цифр — цифры в подписях под ней.
+   ИИ — две ступени одного синего (темнее — больше ИИ), без ИИ — серый, «беда» — янтарь и розовый, и в
+   подписи у неё значок, а не только цвет. Между частями — 2 px фона; часть без чатов не рисуется. */
+const AI_SHARE_TONES = {
+    aiOnly: 'bg-blue-700',
+    aiAndHuman: 'bg-blue-400',
+    humanOnly: 'bg-slate-300',
+    handoffUnanswered: 'bg-amber-400',
+    unanswered: 'bg-rose-500',
+};
+
+const AI_SHARE_HINT = 'Чаты номеров ОП, где клиент писал, — по тому, кто ему ответил. Чат — клиент на номере за сутки, '
+    + 'как в «Диалогах». «ИИ сам» — отвечал только ИИ Syntony. «ИИ и сотрудник» — ИИ передал чат сотруднику или они '
+    + 'отвечали вместе. «Только сотрудник» — ИИ не отвечал. «ИИ передал, нет ответа» — сотрудник в те сутки так и не '
+    + 'ответил. Справа — какую часть всех ответов клиентам написал ИИ. Группы ниже на эти цифры не влияют.';
+
+function AiShareCard({ share }) {
+    const parts = aiShareParts(share);
+    const total = Math.max(0, Number(share?.chats) || 0);
+    const replies = aiReplyPercent(share);
+    const drawn = parts.filter((part) => part.count > 0);
+    return (
+        <section className={`${iosCard} shrink-0 px-4 py-3`} aria-label="Кто отвечал клиентам" data-testid="syntony-ai-share">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                <div className="flex items-center gap-1.5">
+                    <h3 className="text-[13px] font-semibold text-slate-900">Кто отвечал клиентам</h3>
+                    <InfoHint text={AI_SHARE_HINT} side="left" />
+                </div>
+                <div className="text-[12px] tabular-nums text-slate-500">
+                    {chatsLabel(total)}
+                    {replies !== null && <> · ИИ написал {replies} % ответов</>}
+                </div>
+            </div>
+            {total > 0 ? (
+                <>
+                    <div className="mt-2.5 flex h-2 w-full gap-[2px] overflow-hidden rounded-full" role="img"
+                        aria-label={drawn.map((part) => `${part.label}: ${formatShare(part)}, ${chatsLabel(part.count)}`).join('; ')}>
+                        {drawn.map((part) => (
+                            <div key={part.key} title={`${part.label}: ${formatShare(part)} · ${chatsLabel(part.count)}`}
+                                className={`h-full ${AI_SHARE_TONES[part.key]}`}
+                                style={{ flexGrow: part.count, flexBasis: 0, minWidth: 3 }} />
+                        ))}
+                    </div>
+                    <ul className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-[12px]">
+                        {parts.map((part) => (
+                            <li key={part.key} className="flex items-center gap-1.5">
+                                {part.problem
+                                    ? <AlertTriangle size={11} aria-hidden="true"
+                                        className={part.key === 'unanswered' ? 'text-rose-500' : 'text-amber-500'} />
+                                    : <span className={`h-2 w-2 shrink-0 rounded-full ${AI_SHARE_TONES[part.key]}`} aria-hidden="true" />}
+                                <span className="text-slate-600">{part.label}</span>
+                                <span className="font-semibold tabular-nums text-slate-900">{formatShare(part)}</span>
+                                <span className="tabular-nums text-slate-400">{formatCount(part.count)}</span>
+                            </li>
+                        ))}
+                    </ul>
+                </>
+            ) : (
+                <p className="mt-1 text-[12px] text-slate-400">За выбранный период клиенты не писали</p>
+            )}
+        </section>
+    );
+}
 
 const errorText = (failure) => {
     const status = failure?.response?.status;
@@ -162,6 +230,10 @@ export default function SyntonyOpAnalytics({ apiBaseUrl, withAccessTokenHeader, 
                     </button>
                 </div>
             </div>
+
+            {/* Над группами: это про номера, а не про людей, и переключатель групп его не меняет. Старый
+                сервер поля не присылает — карточки нет. */}
+            {data?.aiShare && <AiShareCard share={data.aiShare} />}
 
             {/* Деление по направлениям — как в «Чатах ОП»: карточки сразу дают итоги групп и
                 служат переключателем таблицы. */}

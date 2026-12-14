@@ -31,6 +31,10 @@
 * **Отработанные часы** — сумма Work time «Учёта часов» (daily_hours.work_time — в «Учёте часов» так
   и подписано: «Отработанные часы») за те же сутки периода. **Чаты/час** — диалоги ÷ часы; в итоге
   группы — только у тех, у кого часы есть: иначе диалоги человека без часов подняли бы итог.
+* **Кто отвечал клиентам** (IC-374, владелец 14.12.2026: «доля обработанных чатов с ИИ» — «да
+  добавь») — чаты номеров по тому, кто ответил клиенту: ИИ сам, ИИ и сотрудник, только сотрудник,
+  ИИ передал без ответа, без ответа. Это про номера, а не про людей: чат, который ИИ закрыл сам,
+  ничьей строки не имеет. Правила — у chat_kind ниже.
 
 Период — сутки Алматы, обе границы включены. Переписка Syntony хранится 30 дней (sync.KEEP_DAYS) и
 лежит в базе с запуска сторожа, а переписка ОП в ней — с дня перехода (verifiers.first_day(), 17.11;
@@ -180,6 +184,114 @@ def load_hours(cursor, user_ids, first_day, last_day):
         return {}
     cursor.execute(_HOURS_SQL, (ids, first_day, last_day))
     return {int(user_id): float(hours or 0) for user_id, hours in cursor.fetchall()}
+
+
+# ── Кто отвечал клиентам (IC-374) ────────────────────────────────────────────────────────────
+#
+# Единица — та же, что у «Диалогов»: чат (собеседник на номере) × сутки Алматы, но сутки, где писал
+# клиент, — кто бы ему ни ответил: события выше берут только чаты с ответом сотрудника, а здесь нужны
+# и те, что ИИ закрыл сам. Поэтому свой запрос, и счёт — в базе: за 30 дней на номерах ОП это сотни
+# тысяч сообщений, а в Python едут тысячи строк «чат × сутки».
+
+AI_ONLY = 'ai_only'                        # отвечал только ИИ, человеку не передавал
+AI_AND_HUMAN = 'ai_and_human'              # ИИ и сотрудник (в том числе ИИ передал — сотрудник ответил)
+HUMAN_ONLY = 'human_only'                  # только сотрудник: ИИ не отвечал и не передавал
+HANDOFF_UNANSWERED = 'handoff_unanswered'  # ИИ передал человеку, а сотрудник в эти сутки не ответил
+UNANSWERED = 'unanswered'                  # клиенту не ответил никто
+AI_SHARE_KINDS = (AI_ONLY, AI_AND_HUMAN, HUMAN_ONLY, HANDOFF_UNANSWERED, UNANSWERED)
+
+# Сутки — номером от начала окна, а не AT TIME ZONE базы: так они совпадают с сутками «Диалогов»
+# (_local_day, пояс Python) при любой базе часовых поясов у Postgres. У Алматы нет перевода часов —
+# в сутках ровно 86 400 секунд. Передачи — снимок диалога помнит последнюю (handoff.requestedAt),
+# как и у времени ответа; к каким суткам она относится, решает Python.
+_CHAT_DAYS_SQL = """
+    SELECT c.channel_id,
+           COALESCE(NULLIF(c.contact_id, ''), c.id),
+           floor(extract(epoch FROM (m.created_at - %(start)s)) / 86400)::int,
+           count(*) FILTER (WHERE m.direction = 'inbound' AND COALESCE(m.sender_type, '') IN ('', 'contact')),
+           count(*) FILTER (WHERE m.direction = 'outbound' AND m.sender_type = 'ai'
+                                  AND m.delete_scope IS DISTINCT FROM 'unsent'),
+           count(*) FILTER (WHERE m.direction = 'outbound' AND m.sender_type = 'human'
+                                  AND m.delete_scope IS DISTINCT FROM 'unsent'),
+           array_agg(DISTINCT c.handoff ->> 'requestedAt')
+               FILTER (WHERE c.handoff ->> 'requestedAt' IS NOT NULL)
+      FROM syntony_chat_messages m
+      JOIN syntony_chat_conversations c ON c.id = m.conversation_id
+     WHERE m.created_at >= %(start)s AND m.created_at < %(end)s
+       AND c.channel_id = ANY(%(channels)s)
+       AND NOT {is_test}
+     GROUP BY 1, 2, 3
+"""
+
+
+@dataclass(frozen=True)
+class ChatDay:
+    """Чат за сутки: сколько написал клиент, сколько ответили ИИ и сотрудники, была ли передача."""
+    chat: tuple            # (канал, ключ чата)
+    day: object            # сутки Алматы (date)
+    client: int = 0
+    ai: int = 0
+    human: int = 0
+    handoff: bool = False
+
+
+def load_chat_days(cursor, *, start, end, channels, is_test_sql=None):
+    """Чаты номеров за [start, end) по суткам → [ChatDay]. start — полночь Алматы (day_start)."""
+    if not channels:
+        return []
+    is_test = is_test_sql('c.contact_phone') if is_test_sql else 'FALSE'
+    cursor.execute(_CHAT_DAYS_SQL.format(is_test=is_test),
+                   {'start': start, 'end': end, 'channels': sorted(channels)})
+    first = _local_day(start)
+    counts, handoffs = [], defaultdict(set)
+    for channel_id, chat_key, index, client, ai, human, requested in cursor.fetchall():
+        chat = (channel_id, chat_key)
+        counts.append((chat, first + timedelta(days=int(index)), int(client or 0), int(ai or 0),
+                       int(human or 0)))
+        for value in requested or ():
+            at = rules.parse_time(value)
+            if at is not None and start <= at < end:
+                handoffs[chat].add(_local_day(at))
+    return [ChatDay(chat=chat, day=day, client=client, ai=ai, human=human, handoff=day in handoffs[chat])
+            for chat, day, client, ai, human in counts]
+
+
+def chat_kind(ai, human, handoff):
+    """Кто ответил клиенту за сутки → один из AI_SHARE_KINDS.
+
+    Ответ сотрудника решает: был он — «только сотрудник», а если рядом отвечал ИИ или ИИ передал чат —
+    «ИИ и сотрудник». Без сотрудника передача — «передан без ответа» (клиент ждёт человека), иначе
+    отвечал только ИИ — или никто. Ответ сотрудника без имени (с телефона мимо Syntony) — тоже ответ."""
+    if human:
+        return AI_AND_HUMAN if (ai or handoff) else HUMAN_ONLY
+    if handoff:
+        return HANDOFF_UNANSWERED
+    return AI_ONLY if ai else UNANSWERED
+
+
+def ai_share(chat_days):
+    """[ChatDay] → поле ответа aiShare: чаты, где писал клиент, по видам и ответы ИИ и людей в них.
+
+    Чат без реплики клиента в эти сутки (рассылка, ответ на вчерашнее) не в счёт: вопрос — кто
+    отвечал клиентам. Сутки складываются: сумма по дням равна периоду."""
+    counts = dict.fromkeys(AI_SHARE_KINDS, 0)
+    ai_replies = human_replies = 0
+    for row in chat_days or ():
+        if not row.client:
+            continue
+        counts[chat_kind(row.ai, row.human, row.handoff)] += 1
+        ai_replies += row.ai
+        human_replies += row.human
+    return {
+        'chats': sum(counts.values()),
+        'aiOnly': counts[AI_ONLY],
+        'aiAndHuman': counts[AI_AND_HUMAN],
+        'humanOnly': counts[HUMAN_ONLY],
+        'handoffUnanswered': counts[HANDOFF_UNANSWERED],
+        'unanswered': counts[UNANSWERED],
+        'aiReplies': ai_replies,
+        'humanReplies': human_replies,
+    }
 
 
 def make_resolver(people, matcher):

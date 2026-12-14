@@ -79,6 +79,63 @@ export const formatDay = (iso) => {
     return match ? `${match[3]}.${match[2]}.${match[1]}` : '';
 };
 
+export const plural = (n, one, few, many) => {
+    const tail = Math.abs(n) % 100;
+    const last = tail % 10;
+    if (tail > 10 && tail < 20) return many;
+    if (last === 1) return one;
+    if (last >= 2 && last <= 4) return few;
+    return many;
+};
+
+/* «Кто отвечал клиентам» (IC-374, владелец 14.12.2026): чаты номеров по тому, кто ответил клиенту
+   за сутки; считает сервер (op_analytics.ai_share). Части — в порядке полосы. «Беда» (ИИ передал, а
+   сотрудник не ответил; не ответил никто) видна, только когда она есть: нулевая — не новость, а шум. */
+export const AI_SHARE_PARTS = Object.freeze([
+    { key: 'aiOnly', label: 'ИИ сам' },
+    { key: 'aiAndHuman', label: 'ИИ и сотрудник' },
+    { key: 'humanOnly', label: 'Только сотрудник' },
+    { key: 'handoffUnanswered', label: 'ИИ передал, нет ответа', problem: true },
+    { key: 'unanswered', label: 'Без ответа', problem: true },
+]);
+
+/* Доли целыми процентами, в сумме ровно 100 — наибольшим остатком: «41 + 45 + 13» не должно давать 99. */
+export const aiShareParts = (share) => {
+    const total = Math.max(0, Number(share?.chats) || 0);
+    const parts = AI_SHARE_PARTS.map((part) => ({ ...part, count: Math.max(0, Number(share?.[part.key]) || 0) }));
+    const exact = parts.map((part) => (total ? (part.count * 100) / total : 0));
+    const percents = exact.map((value) => Math.floor(value));
+    let rest = total ? 100 - percents.reduce((sum, value) => sum + value, 0) : 0;
+    exact.map((value, index) => ({ index, remainder: value - percents[index] }))
+        .filter(({ index }) => parts[index].count > 0)
+        .sort((a, b) => b.remainder - a.remainder || a.index - b.index)
+        .forEach(({ index }) => {
+            if (rest > 0) {
+                percents[index] += 1;
+                rest -= 1;
+            }
+        });
+    return parts
+        .map((part, index) => ({ ...part, percent: percents[index] }))
+        .filter((part) => !part.problem || part.count > 0);
+};
+
+/* «46 %», а у редкой, но не нулевой части — «<1 %»: ноль процентов при двух чатах читался бы как «нет». */
+export const formatShare = (part) => (part.count > 0 && part.percent === 0 ? '<1 %' : `${part.percent} %`);
+
+/* Доля ответов клиентам, которую написал ИИ, — целым процентом; ответов нет — null. */
+export const aiReplyPercent = (share) => {
+    const ai = Math.max(0, Number(share?.aiReplies) || 0);
+    const total = ai + Math.max(0, Number(share?.humanReplies) || 0);
+    return total ? Math.round((ai * 100) / total) : null;
+};
+
+const RU_INT = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 0 });
+
+export const formatCount = (n) => RU_INT.format(Math.max(0, Number(n) || 0));
+
+export const chatsLabel = (n) => `${formatCount(n)} ${plural(Math.max(0, Number(n) || 0), 'чат', 'чата', 'чатов')}`;
+
 /* Группы для переключателя: «Все» и то, что прислал сервер. Пустые группы остаются на месте —
    «Поток: 0 диалогов» это ответ, а не поломка (как в «Чатах ОП»). */
 export const groupsOf = (data) => ([

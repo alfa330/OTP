@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    ALL_GROUP, PERIOD_PRESETS, activePreset, csvFileName, csvRows, csvText, formatActivity, formatDay,
-    formatDuration, formatHours, formatRate, groupsOf, nextSort, presetRange, visibleRows,
+    AI_SHARE_PARTS, ALL_GROUP, PERIOD_PRESETS, activePreset, aiReplyPercent, aiShareParts, chatsLabel, csvFileName,
+    csvRows, csvText, formatActivity, formatCount, formatDay, formatDuration, formatHours, formatRate, formatShare,
+    groupsOf, nextSort, presetRange, visibleRows,
 } from '../src/components/syntony/opAnalytics.js';
 import {
     headedDepartmentId, isDepartmentHead, isSupervisorRole, normalizeRole,
@@ -143,6 +144,50 @@ const PEOPLE = [
     ['рядовой маркетолог', { id: 12, role: 'marketing_manager', department_code: 'marketing' }, false],
     ['никто', null, false],
 ];
+
+test('«Кто отвечал клиентам» (IC-374): доли целыми процентами ровно на 100, «беда» — только когда есть', () => {
+    assert.deepEqual(AI_SHARE_PARTS.map((part) => part.key),
+        ['aiOnly', 'aiAndHuman', 'humanOnly', 'handoffUnanswered', 'unanswered']);
+    // Замер 13.12.2026 на номерах верификаторов: 212 + 237 + 70 + 2 + 0 из 521.
+    const parts = aiShareParts({ chats: 521, aiOnly: 212, aiAndHuman: 237, humanOnly: 70, handoffUnanswered: 2,
+        unanswered: 0 });
+    assert.deepEqual(parts.map((part) => [part.key, part.count, part.percent]), [
+        ['aiOnly', 212, 41], ['aiAndHuman', 237, 46], ['humanOnly', 70, 13], ['handoffUnanswered', 2, 0],
+    ]);
+    // Наибольший остаток: 40,7 + 45,5 + 13,4 + 0,4 округлением дали бы 41 + 45 + 13 + 0 = 99, а здесь — ровно
+    // 100 (лишний процент — у 45,5); два чата — не «0 %», а «<1 %».
+    assert.equal(parts.reduce((sum, part) => sum + part.percent, 0), 100);
+    assert.equal(formatShare(parts[3]), '<1 %');
+    assert.equal(formatShare(parts[0]), '41 %');
+    // Три трети: остаток уходит первой части по порядку полосы.
+    const thirds = aiShareParts({ chats: 3, aiOnly: 1, aiAndHuman: 1, humanOnly: 1 });
+    assert.deepEqual(thirds.map((part) => part.percent), [34, 33, 33]);
+    // Основные три — всегда, даже пустые; без чатов — нули, а не NaN.
+    const empty = aiShareParts({ chats: 0 });
+    assert.deepEqual(empty.map((part) => [part.key, part.count, part.percent]),
+        [['aiOnly', 0, 0], ['aiAndHuman', 0, 0], ['humanOnly', 0, 0]]);
+    assert.deepEqual(aiShareParts(undefined).map((part) => part.percent), [0, 0, 0]);
+    assert.equal(formatShare(empty[0]), '0 %');
+    const unanswered = aiShareParts({ chats: 4, aiOnly: 3, unanswered: 1 });
+    assert.deepEqual(unanswered.map((part) => part.key), ['aiOnly', 'aiAndHuman', 'humanOnly', 'unanswered']);
+    assert.ok(unanswered.find((part) => part.key === 'unanswered').problem);
+});
+
+test('«Кто отвечал клиентам»: доля ответов ИИ и подписи чисел', () => {
+    assert.equal(aiReplyPercent({ aiReplies: 2672, humanReplies: 1342 }), 67);
+    assert.equal(aiReplyPercent({ aiReplies: 0, humanReplies: 5 }), 0);
+    assert.equal(aiReplyPercent({ aiReplies: 0, humanReplies: 0 }), null);
+    assert.equal(aiReplyPercent(undefined), null);
+    assert.equal(chatsLabel(1), '1 чат');
+    assert.equal(chatsLabel(2), '2 чата');
+    assert.equal(chatsLabel(5), '5 чатов');
+    assert.equal(chatsLabel(11), '11 чатов');
+    assert.equal(chatsLabel(21), '21 чат');
+    assert.equal(chatsLabel(112), '112 чатов');
+    assert.match(chatsLabel(1234), /^1\s234 чата$/u);
+    assert.equal(chatsLabel(0), '0 чатов');
+    assert.match(formatCount(15000), /^15\s000$/u);
+});
 
 test('аналитика «Чатов Syntony» открыта тому же кругу, что «Аналитика» «Чатов ОП»', () => {
     const { canAccessVerifierChatsForUser, canAccessOpChatAnalyticsForUser } = predicates();

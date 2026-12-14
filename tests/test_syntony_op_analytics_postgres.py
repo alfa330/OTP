@@ -169,6 +169,51 @@ def test_day_bounds_are_almaty(db):
     assert sorted(event.id for event in events) == ['m3', 'm4']
 
 
+def test_chat_days_for_ai_share(db):
+    """«Кто отвечал клиентам» (IC-374): чат × сутки Алматы, ответы ИИ и людей, передача — в свои сутки."""
+    with db._get_cursor() as cur:
+        # Водитель 1: два диалога в одни сутки — один чат; передача во втором, на следующий день он пишет снова.
+        _conversation(cur, 'cv1', OP, 'driver-1', _local(9))
+        _conversation(cur, 'cv2', OP, 'driver-1', _local(9, 40), handoff=_local(9, 41))
+        _conversation(cur, 'cv3', OP, 'driver-2', _local(10))                 # только ИИ
+        _conversation(cur, 'cv4', OP, '', _local(11))                         # без собеседника, без ответа
+        _conversation(cur, 'cv5', OTHER, 'driver-3', _local(10))              # номер не ОП
+        _conversation(cur, 'cv6', OP, 'driver-4', _local(10), phone=TEST_PHONE)
+        _conversation(cur, 'cv7', OP, 'driver-5', _local(12))                 # ответ с телефона, без имени
+        _message(cur, 'm1', 'cv1', 'inbound', 'contact', _local(9))
+        _message(cur, 'm2', 'cv1', 'outbound', 'ai', _local(9, 1))
+        _message(cur, 'm3', 'cv2', 'inbound', 'contact', _local(9, 40))
+        _message(cur, 'm4', 'cv2', 'outbound', 'ai', _local(9, 41))
+        _message(cur, 'm5', 'cv2', 'outbound', 'human', _local(9, 45), 'Сейтова Дана')
+        _message(cur, 'm6', 'cv2', 'outbound', 'human', _local(9, 46), 'Сейтова Дана', deleted='unsent')
+        _message(cur, 'm7', 'cv2', 'outbound', 'system', _local(9, 47))
+        _message(cur, 'm8', 'cv2', 'inbound', 'contact', _local(10, day=26))
+        _message(cur, 'm9', 'cv2', 'outbound', 'ai', _local(10, 1, day=26))
+        _message(cur, 'm10', 'cv3', 'inbound', 'contact', _local(10))
+        _message(cur, 'm11', 'cv3', 'outbound', 'ai', _local(10, 1))
+        _message(cur, 'm12', 'cv4', 'inbound', None, _local(11))
+        _message(cur, 'm13', 'cv5', 'inbound', 'contact', _local(10))
+        _message(cur, 'm14', 'cv6', 'inbound', 'contact', _local(10))
+        _message(cur, 'm15', 'cv7', 'inbound', 'contact', _local(12))
+        _message(cur, 'm16', 'cv7', 'outbound', 'human', _local(12, 3))
+        _message(cur, 'm17', 'cv3', 'inbound', 'contact', _local(23, 55, day=24))  # накануне — вне окна
+    with db._get_cursor() as cur:
+        days = A.load_chat_days(cur, start=_local(0), end=_local(0, day=27), channels={OP}, is_test_sql=_is_test)
+    got = {(row.chat[1], row.day.isoformat()): (row.client, row.ai, row.human, row.handoff) for row in days}
+    assert got == {
+        ('driver-1', '2026-11-25'): (2, 2, 1, True),     # unsent и служебная — не ответы
+        ('driver-1', '2026-11-26'): (1, 1, 0, False),    # передача была вчера — в эти сутки её нет
+        ('driver-2', '2026-11-25'): (1, 1, 0, False),
+        ('cv4', '2026-11-25'): (1, 0, 0, False),
+        ('driver-5', '2026-11-25'): (1, 0, 1, False),
+    }
+    share = A.ai_share(days)
+    assert (share['chats'], share['aiOnly'], share['aiAndHuman'], share['humanOnly'], share['unanswered']) == \
+        (5, 2, 1, 1, 1)
+    with db._get_cursor() as cur:
+        assert A.load_chat_days(cur, start=_local(0), end=_local(24), channels=set()) == []
+
+
 def test_people_and_hours(db):
     with db._get_cursor() as cur:
         cur.execute("INSERT INTO directions VALUES (71, 'Верификатор', 367), (74, 'Поток', 367), (5, 'Чат', 1)")
