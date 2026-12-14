@@ -30,6 +30,12 @@ const ICON_LABELS = {
     HeartHandshake: 'Забота', MessageCircleHeart: 'Чат', Headphones: 'Звонки', BadgeCheck: 'Галочка', Car: 'Машина',
 };
 
+/* Карточка с реакциями на сенсорном экране: долгое нажатие открывает реакции
+   (как по сообщению в Telegram), поэтому текст карточки не выделяется и iPhone
+   не показывает своё меню фото. Мышь (устройства с наведением) — как прежде:
+   текст выделяется и копируется. */
+const TOUCH_CARD = '[@media(hover:none)]:select-none [@media(hover:none)]:[-webkit-touch-callout:none]';
+
 export const NominationIcon = ({ name, ...props }) => {
     const Icon = ICONS[name] || Award;
     return <Icon aria-hidden="true" {...props} />;
@@ -204,7 +210,7 @@ export const NominationBadge = ({ meta, collected = null, className = '' }) => (
             }`}
         >
             <NominationIcon name={meta.icon} size={15} strokeWidth={2.2} className="mt-[2px] shrink-0" />
-            <span className="min-w-0 break-words">{meta.title}</span>
+            <span className="min-w-0 break-words hyphens-auto">{meta.title}</span>
         </span>
         <CollectedMark collected={collected} title={meta.title} className={meta.main ? 'text-amber-800' : 'text-blue-700'} />
         {meta.reason && <InfoHint text={`За что: ${meta.reason}`} side="left" />}
@@ -220,10 +226,14 @@ export const NominationBadge = ({ meta, collected = null, className = '' }) => (
    его же стиха.
 
    footer — ряд реакций под описанием (доска даёт его опубликованным
-   карточкам); onContextMenu — правый щелчок по карточке открывает реакции,
-   как по сообщению в Telegram. */
+   карточкам); cardProps — обработчики карточки: правый щелчок и долгое
+   нажатие открывают реакции, как по сообщению в Telegram.
+
+   Имя и номинация переносятся по слогам (hyphens: auto, у страницы lang="ru"):
+   в узкой плитке телефона длинная фамилия иначе рвалась посреди слова
+   («Нурмагамбет / ова»). */
 export const HonorTile = ({
-    entry, meta, tone, photo, height = 320, compact = false, dense = false, footer = null, onContextMenu, className = '', style,
+    entry, meta, tone, photo, height = 320, compact = false, dense = false, footer = null, cardProps = null, className = '', style,
 }) => {
     // compact — превью в окне тренера (без описания); dense — узкая плитка доски
     // (две в ряд на телефоне): та же плитка с подписью и описанием помельче.
@@ -232,9 +242,9 @@ export const HonorTile = ({
         <article
             data-honor-card=""
             className={`flex min-w-0 flex-col overflow-hidden bg-white shadow-[0_18px_44px_-30px_rgba(15,23,42,0.35)] ring-1 ring-slate-200/70 ${
-                small ? 'rounded-[22px]' : 'rounded-[28px]'} ${className}`}
+                small ? 'rounded-[22px]' : 'rounded-[28px]'} ${footer ? TOUCH_CARD : ''} ${className}`}
             style={style}
-            onContextMenu={onContextMenu}
+            {...(cardProps || {})}
         >
             <div className={`flex flex-col overflow-hidden ${tone.tile}`} style={{ height }}>
                 {/* grow basis-0, а не flex-1: мобильная оболочка ставит в столбик
@@ -245,11 +255,11 @@ export const HonorTile = ({
                         <p
                             role="heading"
                             aria-level={3}
-                            className={`break-words font-semibold leading-tight text-slate-900 ${small ? 'text-[15px]' : 'text-[19px]'}`}
+                            className={`break-words hyphens-auto font-semibold leading-tight text-slate-900 ${small ? 'text-[15px]' : 'text-[19px]'}`}
                         >
                             {entry.name || 'Имя и фамилия'}
                         </p>
-                        <p className={`mt-1 break-words font-medium leading-snug ${tone.ink} ${small ? 'text-[12px]' : 'text-[13.5px]'}`}>
+                        <p className={`mt-1 break-words hyphens-auto font-medium leading-snug ${tone.ink} ${small ? 'text-[12px]' : 'text-[13.5px]'}`}>
                             {meta.title}
                             {!compact && <CollectedMark collected={entry.collected} title={meta.title} small={small} className="ml-1.5" />}
                         </p>
@@ -296,13 +306,14 @@ export const HonorMainPhoto = ({ entry, tone, photo, className = '', style }) =>
    (gridStyle и height — из tileLayout), текст — справа; узкая доска — одно
    под другим. */
 export const HonorMainCard = ({
-    entry, meta, tone, photo, gridStyle, height = 320, footer = null, onContextMenu, className = '', style,
+    entry, meta, tone, photo, gridStyle, height = 320, footer = null, cardProps = null, className = '', style,
 }) => (
     <article
         data-honor-card="main"
-        className={`overflow-hidden rounded-[32px] bg-amber-50 ring-2 ring-amber-300 shadow-[0_30px_70px_-38px_rgba(217,119,6,0.75)] ${className}`}
+        className={`overflow-hidden rounded-[32px] bg-amber-50 ring-2 ring-amber-300 shadow-[0_30px_70px_-38px_rgba(217,119,6,0.75)] ${
+            footer ? TOUCH_CARD : ''} ${className}`}
         style={style}
-        onContextMenu={onContextMenu}
+        {...(cardProps || {})}
     >
         <div className="grid h-full" style={gridStyle}>
             <HonorMainPhoto entry={entry} tone={tone} photo={photo} style={{ minHeight: height }} />
@@ -313,7 +324,7 @@ export const HonorMainCard = ({
                 <p
                     role="heading"
                     aria-level={3}
-                    className="break-words text-[24px] font-semibold leading-tight tracking-tight text-slate-900 sm:text-[28px]"
+                    className="break-words hyphens-auto text-[24px] font-semibold leading-tight tracking-tight text-slate-900 sm:text-[28px]"
                 >
                     {entry.name}
                 </p>

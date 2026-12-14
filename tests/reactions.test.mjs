@@ -7,7 +7,7 @@ import { existsSync, readFileSync } from 'node:fs';
 
 import {
     QUICK_COUNT, QUICK_REACTIONS, REACTIONS, STATIC_ONLY, applyReaction, formatCount, isAnimated, isReaction,
-    myReaction, quickReactions, reactionAnimation, reactionImage,
+    myReaction, pickerSizing, quickReactions, reactionAnimation, reactionImage,
 } from '../src/components/reactions/reactionCatalog.js';
 import {
     collectedHint, lastWin, monthsPhrase, ordinalFeminine,
@@ -89,4 +89,17 @@ test('«уже вторая номинация» и месяцы по-русск
     assert.deepEqual(lastWin({ wins: [{ period: '2026-08', department: 'op' }, { period: '2026-10', department: 'szov' }] }),
         { period: '2026-10', department: 'szov' });
     assert.equal(lastWin({}), null);
+});
+
+test('панель реакций на телефоне целиком в экране: ряд из семи со стрелкой и сетка', () => {
+    // Владелец 14.12.2026: «нужно сделать и адаптив для телефона» — ряд уезжал за правый край.
+    for (const width of [320, 360, 375, 390, 414, 768, 1680]) {
+        const { cell, columns, more } = pickerSizing(width, QUICK_COUNT);
+        const room = width - 16;
+        assert.ok(QUICK_COUNT * cell + 12 + more + 2 <= room, `быстрый ряд на ${width}`);
+        assert.ok(columns * cell + 16 <= room, `сетка на ${width}`);
+        assert.ok(cell >= 32 && cell <= 40 && columns >= 6 && columns <= 8, `пределы на ${width}`);
+    }
+    assert.deepEqual(pickerSizing(1680), { cell: 40, columns: 8, emoji: 30, more: 36 });
+    assert.deepEqual(pickerSizing(320), { cell: 36, columns: 8, emoji: 27, more: 32 });
 });

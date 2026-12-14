@@ -41,6 +41,10 @@ import {
 
 const HonorBoardEditor = lazyWithRetry(() => import('./HonorBoardEditor'));
 
+// Долгое нажатие на карточку (телефон): сколько держать и на сколько можно сдвинуть палец.
+const LONG_PRESS_MS = 450;
+const PRESS_SLOP = 10;
+
 /* Память страницы: последний ответ по каждому месяцу. Повторный заход во
    вкладку рисуется сразу готовым, запрос обновляет его фоном. В хранилище
    браузера не кладём — там имена. */
@@ -388,15 +392,55 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
         { headers: authHeaders(), params: { period, department: departmentKey, card: entry.card, reaction: code } },
     ).then((response) => response?.data || {}), [apiRoot, authHeaders, period]);
 
-    /* Правый щелчок по карточке — панель реакций у курсора, как по сообщению
-       в Telegram. Выделенный текст — меню браузера: человек хочет копировать. */
-    const openReactionsAt = (card) => (event) => {
-        const bar = card ? reactionBars.current.get(card) : null;
-        const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
-        if (!bar || (selection && !selection.isCollapsed)) return;
-        event.preventDefault();
-        bar.openAt(event.clientX, event.clientY);
+    /* Карточка открывает панель реакций там, где её коснулись, — как
+       сообщение в Telegram:
+         правый щелчок мышью — у курсора (выделенный текст — меню браузера:
+           человек хочет копировать);
+         долгое нажатие пальцем (телефон) — у пальца; сдвинул палец — это
+           прокрутка, а не нажатие. Кнопки внутри карточки («×2», реакции)
+           держат своё долгое нажатие сами. */
+    const press = useRef(null);
+    const cancelPress = () => {
+        if (press.current) window.clearTimeout(press.current.timer);
+        press.current = null;
     };
+    useEffect(() => cancelPress, []);
+    const cardEvents = (card) => (card ? {
+        onContextMenu: (event) => {
+            // Долгое нажатие на Android присылает и contextmenu — его панель уже открыло само нажатие.
+            if (event.nativeEvent?.pointerType && event.nativeEvent.pointerType !== 'mouse') {
+                event.preventDefault();
+                return;
+            }
+            const bar = reactionBars.current.get(card);
+            const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+            if (!bar || (selection && !selection.isCollapsed)) return;
+            event.preventDefault();
+            bar.openAt(event.clientX, event.clientY);
+        },
+        onPointerDown: (event) => {
+            if (event.pointerType === 'mouse' || event.target.closest?.('button, a, input, textarea')) return;
+            cancelPress();
+            const { clientX: x, clientY: y } = event;
+            press.current = {
+                x,
+                y,
+                timer: window.setTimeout(() => {
+                    press.current = null;
+                    const bar = reactionBars.current.get(card);
+                    if (!bar) return;
+                    navigator.vibrate?.(8);
+                    bar.openAt(x, y);
+                }, LONG_PRESS_MS),
+            };
+        },
+        onPointerMove: (event) => {
+            const start = press.current;
+            if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > PRESS_SLOP) cancelPress();
+        },
+        onPointerUp: cancelPress,
+        onPointerCancel: cancelPress,
+    } : null);
 
     // key — месяц и карточка: плитка того же места в другом месяце — другой ряд
     // (свой кэш «кто поставил», своя панель), а не тот же с чужими данными.
@@ -469,7 +513,7 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
                 height={layout.height}
                 className={layout.inline ? 'h-full' : ''}
                 footer={reactionsOf(main)}
-                onContextMenu={openReactionsAt(main.card)}
+                cardProps={cardEvents(main.card)}
             />
         );
         const tiles = others.map((entry, index) => {
@@ -486,7 +530,7 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
                     tone={toneOf(entry, index)}
                     photo={entryPhoto(entry, honorPhotos, avatars)}
                     footer={reactionsOf(entry, dense)}
-                    onContextMenu={openReactionsAt(entry.card)}
+                    cardProps={cardEvents(entry.card)}
                 />
             );
         });

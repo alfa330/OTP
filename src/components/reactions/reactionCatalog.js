@@ -193,3 +193,26 @@ export const formatCount = (value) => {
     const thousands = Math.floor(count / 100) / 10;
     return `${String(thousands).replace('.', ',')} тыс.`;
 };
+
+// ── Панель на телефоне ─────────────────────────────────────────────────
+
+const PICKER_MARGIN = 8;
+const PICKER_CELL = 40;
+const PICKER_MIN_CELL = 32;
+const PICKER_COLUMNS = 8;
+const PICKER_MIN_COLUMNS = 6;
+// Поля быстрого ряда (по 6 px с двух сторон) и стрелка «все» (36 px) с отступом 2 px; поля сетки — по 8 px.
+const BAR_CHROME = 12 + 36 + 2;
+const GRID_CHROME = 16;
+
+const clampTo = (value, low, high) => Math.min(Math.max(value, low), Math.max(low, high));
+
+/* Клетка реакции и столбцы сетки — от ширины экрана: быстрый ряд из семи и
+   стрелка должны влезть целиком (на 360 px — впритык, на 320 px клетка ужимается
+   до 32 px), сетка «все реакции» — от шести до восьми столбцов. */
+export const pickerSizing = (viewportWidth, quickCount = QUICK_COUNT) => {
+    const room = Math.max(0, Number(viewportWidth) || 0) - PICKER_MARGIN * 2;
+    const cell = clampTo(Math.floor((room - BAR_CHROME) / Math.max(1, quickCount)), PICKER_MIN_CELL, PICKER_CELL);
+    const columns = clampTo(Math.floor((room - GRID_CHROME) / cell), PICKER_MIN_COLUMNS, PICKER_COLUMNS);
+    return { cell, columns, emoji: Math.round(cell * 0.75), more: Math.min(36, cell - 4) };
+};

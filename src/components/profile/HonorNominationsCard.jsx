@@ -41,8 +41,8 @@ const Square = ({ nomination, tone, small = false }) => (
     </span>
 );
 
-const Times = ({ count }) => (count > 1 ? (
-    <span className="ml-1.5 inline-flex h-5 items-center rounded-full bg-slate-100 px-1.5 align-middle text-[12px] font-semibold tabular-nums text-slate-600">
+const Times = ({ count, className = 'ml-1.5' }) => (count > 1 ? (
+    <span className={`inline-flex h-5 shrink-0 items-center rounded-full bg-slate-100 px-1.5 align-middle text-[12px] font-semibold tabular-nums text-slate-600 ${className}`}>
         ×{count}
     </span>
 ) : null);
@@ -122,12 +122,14 @@ export default function HonorNominationsCard({ apiBaseUrl, userId, withAccessTok
                     <>
                         <Square nomination={nomination} tone={toneOf(nomination, index)} small />
                         <div style={{ minWidth: 0, flex: '1 1 0%' }}>
-                            <div className={`break-words text-slate-900 ${isMobileShell ? 'text-[16px] leading-[22px]' : 'text-[14px] leading-5'}`}>
+                            <div className={`break-words hyphens-auto text-slate-900 ${isMobileShell ? 'text-[16px] leading-[22px]' : 'text-[14px] leading-5'}`}>
                                 {nomination.title}
-                                <Times count={nomination.count} />
                             </div>
                             <div className="break-words text-[13px] leading-[18px] text-slate-500">{months(nomination)}</div>
                         </div>
+                        {/* «×2» — справа, как значение строки в «Настройках»: в узкой
+                            строке телефона после длинного названия он уходил на свою строку. */}
+                        <Times count={nomination.count} className="" />
                         {opens && <FaIcon className="fas fa-chevron-right text-[12px] text-slate-300" aria-hidden="true" />}
                     </>
                 );

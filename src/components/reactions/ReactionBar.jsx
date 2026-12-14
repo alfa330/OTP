@@ -218,9 +218,11 @@ const ReactionBar = forwardRef(function ReactionBar(
         };
     }, [who]);
 
-    const size = dense ? 17 : 19;
+    // dense — узкая плитка (две в ряд на телефоне): кнопки компактнее, чтобы в
+    // ряд вставало больше реакций и ряд реже переносился.
+    const size = dense ? 16 : 19;
     return (
-        <div className={`flex flex-wrap items-center gap-1.5 ${className}`} data-reaction-bar="">
+        <div className={`flex flex-wrap items-center ${dense ? 'gap-1' : 'gap-1.5'} ${className}`} data-reaction-bar="">
             {reactions.map((item) => {
                 const label = reactionOf(item.reaction)?.label || item.reaction;
                 return (
@@ -234,8 +236,10 @@ const ReactionBar = forwardRef(function ReactionBar(
                         disabled={disabled}
                         aria-pressed={item.mine}
                         aria-label={`${label}: ${item.count}${item.mine ? ', ваша реакция — нажмите, чтобы снять' : ''}`}
-                        className={`inline-flex select-none items-center gap-1 rounded-full font-semibold tabular-nums transition-colors duration-150 active:scale-95 disabled:opacity-60 ${
-                            dense ? 'h-7 pl-1.5 pr-2 text-[12.5px]' : 'h-8 pl-2 pr-2.5 text-[13.5px]'} ${
+                        // Долгое нажатие на телефоне — «кто поставил»: без выделения текста и
+                        // без системного меню картинки (iPhone).
+                        className={`inline-flex select-none items-center rounded-full font-semibold tabular-nums transition-colors duration-150 [-webkit-touch-callout:none] active:scale-95 disabled:opacity-60 ${
+                            dense ? 'h-7 gap-0.5 pl-1 pr-1.5 text-[12px]' : 'h-8 gap-1 pl-2 pr-2.5 text-[13.5px]'} ${
                             item.mine
                                 ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200 hover:bg-blue-100'
                                 : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}

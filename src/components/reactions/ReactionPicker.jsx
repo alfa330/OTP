@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { createPortal } from 'react-dom';
 import { ChevronDown } from 'lucide-react';
 import ReactionEmoji from './ReactionEmoji';
-import { REACTIONS, quickReactions, reactionOf, readRecent } from './reactionCatalog';
+import { REACTIONS, pickerSizing, quickReactions, reactionOf, readRecent } from './reactionCatalog';
 import { warmUp } from './reactionMotion';
 
 /*
@@ -11,9 +11,14 @@ import { warmUp } from './reactionMotion';
  * сеткой по восемь. Реакции быстрого ряда при открытии оживают по одной,
  * любая — при наведении; выбранная сейчас — в голубом кружке.
  *
- * Панель — порталом в body над кнопкой (или над точкой правого щелчка), под
- * кнопкой — если сверху нет места. Закрывается щелчком мимо, Escape,
- * прокруткой страницы и выбором.
+ * Панель — порталом в body над кнопкой (или над точкой правого щелчка и
+ * долгого нажатия), под кнопкой — если сверху нет места; всегда целиком в
+ * пределах экрана. Закрывается щелчком мимо, Escape, прокруткой страницы и
+ * выбором.
+ *
+ * Телефон: ряд из семи и стрелка должны влезть в ширину экрана — на узком
+ * экране клетка реакции ужимается с 40 до 32 px, а сетка «все реакции» берёт
+ * столько столбцов, сколько помещается (от шести до восьми).
  *
  * anchor — прямоугольник {left, top, width, height} в координатах окна;
  * owner — кнопка, открывшая панель (её щелчок панель закрывает сам);
@@ -23,8 +28,6 @@ import { warmUp } from './reactionMotion';
 
 const MARGIN = 8;
 const GAP = 8;
-const COLUMNS = 8;
-const CELL = 40;
 
 const clamp = (value, low, high) => Math.min(Math.max(value, low), Math.max(low, high));
 
@@ -48,17 +51,20 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
     const [pos, setPos] = useState(null);
     const [plays, setPlays] = useState({});
     const quick = useMemo(() => quickReactions(readRecent()), []);
+    const sizing = useMemo(() => pickerSizing(window.innerWidth, quick.length), [quick.length]);
     const timers = useRef([]);
 
     const bump = useCallback((code) => setPlays((prev) => ({ ...prev, [code]: (prev[code] || 0) + 1 })), []);
 
     // Место — по настоящему размеру панели, до показа кадра; при раскрытии
     // сторона (над кнопкой или под ней) остаётся прежней: панель растёт от ряда.
+    // Размер — offsetWidth/offsetHeight, а не getBoundingClientRect: панель
+    // появляется из масштаба 0,82, и рамка с учётом трансформации была бы на
+    // пятую часть меньше — на телефоне ряд уезжал за правый край экрана.
     useLayoutEffect(() => {
         const node = panelRef.current;
         if (!node || !anchor) return;
-        const box = node.getBoundingClientRect();
-        setPos((prev) => placeFor(anchor, { width: box.width, height: box.height }, prev?.side || null));
+        setPos((prev) => placeFor(anchor, { width: node.offsetWidth, height: node.offsetHeight }, prev?.side || null));
     }, [anchor, expanded]);
 
     // Быстрый ряд оживает по одной реакции, как у Telegram.
@@ -84,7 +90,12 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
             if (panelRef.current?.contains(event.target)) return;
             onClose(false);
         };
-        const onResize = () => onClose(false);
+        // На телефоне при прокрутке прячется и появляется строка адреса — высота
+        // окна меняется. Закрываем только при смене ширины (поворот экрана).
+        const width = window.innerWidth;
+        const onResize = () => {
+            if (Math.abs(window.innerWidth - width) > 1) onClose(false);
+        };
         document.addEventListener('pointerdown', onDown, true);
         document.addEventListener('keydown', onKey, true);
         window.addEventListener('scroll', onScroll, true);
@@ -108,7 +119,7 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
     const onKeyDown = (event) => {
         const buttons = [...(panelRef.current?.querySelectorAll('[data-reaction-code], [data-reaction-more]') || [])];
         const index = buttons.indexOf(document.activeElement);
-        const row = expanded ? COLUMNS : 1;
+        const row = expanded ? sizing.columns : 1;
         const steps = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: row, ArrowUp: -row };
         if (!(event.key in steps) || index < 0) return;
         event.preventDefault();
@@ -132,7 +143,7 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
                 onFocus={(event) => { if (event.target.matches(':focus-visible')) bump(code); }}
                 className={`grid shrink-0 place-items-center rounded-full outline-none transition-transform duration-150 ease-out hover:scale-[1.22] focus-visible:scale-[1.22] focus-visible:ring-2 focus-visible:ring-blue-400/70 active:scale-95 ${
                     expanded ? '' : 'rx-item-in'} ${selected ? 'bg-blue-50 ring-1 ring-blue-200' : ''}`}
-                style={{ width: CELL, height: CELL, '--rx-i': index }}
+                style={{ width: sizing.cell, height: sizing.cell, '--rx-i': index }}
             >
                 <ReactionEmoji code={code} size={size} play={plays[code] || 0} lazy={expanded} />
             </button>
@@ -158,16 +169,16 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
                 <div
                     className="rx-grid-in grid overflow-y-auto overscroll-contain"
                     style={{
-                        gridTemplateColumns: `repeat(${COLUMNS}, ${CELL}px)`,
-                        maxHeight: `min(${Math.ceil(REACTIONS.length / COLUMNS) * CELL}px, calc(100vh - ${MARGIN * 2 + 16}px))`,
+                        gridTemplateColumns: `repeat(${sizing.columns}, ${sizing.cell}px)`,
+                        maxHeight: `min(${Math.ceil(REACTIONS.length / sizing.columns) * sizing.cell}px, calc(100vh - ${MARGIN * 2 + 16}px))`,
                         '--rx-from': pos?.side === 'below' ? '-8px' : '8px',
                     }}
                 >
-                    {REACTIONS.map((reaction, index) => item(reaction.code, index, 30))}
+                    {REACTIONS.map((reaction, index) => item(reaction.code, index, sizing.emoji))}
                 </div>
             ) : (
                 <div className="flex items-center">
-                    {quick.map((code, index) => item(code, index, 30))}
+                    {quick.map((code, index) => item(code, index, sizing.emoji))}
                     <button
                         type="button"
                         data-reaction-more=""
@@ -175,8 +186,8 @@ export default function ReactionPicker({ anchor, owner = null, current = null, k
                         aria-expanded={false}
                         title="Все реакции"
                         onClick={() => setExpanded(true)}
-                        className="rx-item-in ml-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-full bg-slate-100 text-slate-500 outline-none transition hover:bg-slate-200 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-blue-400/70 active:scale-95"
-                        style={{ '--rx-i': quick.length }}
+                        className="rx-item-in ml-0.5 grid shrink-0 place-items-center rounded-full bg-slate-100 text-slate-500 outline-none transition hover:bg-slate-200 hover:text-slate-700 focus-visible:ring-2 focus-visible:ring-blue-400/70 active:scale-95"
+                        style={{ width: sizing.more, height: sizing.more, '--rx-i': quick.length }}
                     >
                         <ChevronDown size={18} strokeWidth={2.4} aria-hidden="true" />
                     </button>

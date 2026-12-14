@@ -49,7 +49,9 @@ export default function ReactionEmoji({ code, size = 24, play = 0, lazy = false,
                 loading={lazy ? 'lazy' : undefined}
                 decoding="async"
                 draggable={false}
-                className={`block h-full w-full select-none ${jiggle ? 'rx-jiggle' : ''}`}
+                // Картинка не ловит касания: долгое нажатие на телефоне — жест кнопки
+                // реакции, а не «Сохранить изображение».
+                className={`pointer-events-none block h-full w-full select-none [-webkit-touch-callout:none] ${jiggle ? 'rx-jiggle' : ''}`}
                 style={playing ? { visibility: 'hidden' } : undefined}
             />
             <span ref={stageRef} className="pointer-events-none absolute inset-0" />
