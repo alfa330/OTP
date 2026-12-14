@@ -107,7 +107,7 @@ def _build_database():
     for source in _module_members(
         ["normalize_role_value", "role_has_min", "ROLE_ALIASES", "ROLE_HIERARCHY", "_UNSET",
          "TASK_MANAGER_PRIVATE_DEPARTMENT_CODES", "_TASK_MANAGER_PRIVATE_SQL", "_TASK_PROJECT_LEAD_SQL",
-         "_TASK_PERSONAL_LEAD_SQL"]
+         "_TASK_PERSONAL_LEAD_SQL", "_TASK_SUBORDINATE_SQL"]
     ).values():
         exec(source, namespace)
     body = _database_members(NAMES)
@@ -415,17 +415,26 @@ class ProjectAccessExecutionTests(unittest.TestCase):
         sql, params = cursor.queries[0]
         self.assertIn("(t.project_id IS NULL AND EXISTS (SELECT 1 FROM users task_sv_creator", sql)
         # Коллега-СВ, исполнитель доски, руководитель доски, наблюдатель, руководитель
-        # владельца личной доски (IC-8) — по id смотрящего.
-        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER))
+        # владельца личной доски (IC-8) и руководитель сотрудника задачи (IC-8, 14.12.2026:
+        # два подзапроса) — по id смотрящего.
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER))
+        self.assertIn("task_sub.supervisor_id = task_sub_boss.id", sql)
         self.assertIn("task_pb.board_type = 'personal'", sql)
         cursor = _RowCursor((False,))
         self.assertFalse(self.db._task_observable_tx(cursor, "hr_manager", VIEWER, 77, OWNER))
         sql, params = cursor.queries[0]
-        # Не СВ — пути коллеги нет вовсе, остаются исполнитель и руководитель доски и наблюдатель.
+        # Не СВ — пути коллеги нет вовсе, остаются исполнитель и руководитель доски, наблюдатель
+        # и руководители — владельца личной доски и сотрудника задачи.
         self.assertNotIn("task_sv_creator", sql)
         self.assertIn("task_pm_me.is_executor", sql)
         self.assertIn("SELECT task_lead_d.head_user_id FROM departments task_lead_d", sql)
-        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER))
+        self.assertEqual(params, (77, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER, VIEWER))
+        # Для права на действия путь руководителя сотрудника не идёт: задачу своих людей на
+        # чужой доске руководитель только смотрит (владелец 14.12.2026).
+        cursor = _RowCursor((False,))
+        self.db._task_observable_tx(cursor, "admin", VIEWER, 77, OWNER, include_subordinates=False)
+        self.assertNotIn("task_sub", cursor.queries[0][0])
+        self.assertEqual(cursor.queries[0][1], (77, VIEWER, VIEWER, VIEWER, VIEWER))
 
     def test_only_super_admin_sees_every_task_as_a_participant(self):
         """Владелец 01.12.2026: «…кроме суперадминов». Админ раздела больше не проходит
@@ -494,8 +503,10 @@ class ProjectSqlContractTests(unittest.TestCase):
         self.assertIn(
             'f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"', block
         )
-        self.assertIn(' OR {_TASK_PERSONAL_LEAD_SQL}"', block)
-        self.assertIn("project_params = [requester_id, requester_id, requester_id, requester_id]", block)
+        self.assertIn(' OR {_TASK_PERSONAL_LEAD_SQL} OR {_TASK_SUBORDINATE_SQL}"', block)
+        self.assertIn(
+            "project_params = [requester_id, requester_id, requester_id, requester_id, requester_id, requester_id]",
+            block)
         self.assertIn("(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL}) OR {project_sql}", block)
         self.assertIn('conditions.append(f"({participant_sql} OR {project_sql})")', block)
         # Без условий охвата — только суперадмин; админ идёт тем же охватом, что остальные.

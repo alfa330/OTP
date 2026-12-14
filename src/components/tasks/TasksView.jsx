@@ -70,6 +70,8 @@ import {
 } from './productionBrief';
 // Телефонный слой раздела: всё в нём заперто на body.mobile-shell.
 import './tasks-mobile.css';
+import TaskAnalyticsPanel from './TaskAnalyticsPanel';
+import { deadlinePostponedInForm, dueReasonIssues } from './taskDueReason';
 import { boardQueryParams, scopeQueryParams } from './boardQuery';
 import { columnOfTask } from './boardColumns';
 import { highlightSegments, isSearchResultList, withSearchSeparators } from './taskSearch';
@@ -102,6 +104,7 @@ import {
   isAllBoardAssigneesSelection,
   isPersonalBoard,
   isPersonalSectionView,
+  isSubordinatesOnlyProject,
   keepAssigneesForProject,
   mergeSelectedProject,
   normalizeSectionValue,
@@ -728,6 +731,10 @@ styleTag.textContent = `
   .tv-composer-deadline.is-invalid .tv-due-field .tv-person-select > button:not([aria-expanded="true"]),
   .tv-composer-deadline.is-invalid .tv-due-field .tv-input:not(:focus) {
     box-shadow: 0 0 0 2px #fda4af;
+  }
+  .tv-composer-due-reason.is-invalid .tv-input:not(:focus) {
+    border-color: #fda4af;
+    box-shadow: 0 0 0 2px #ffe4e6;
   }
   .tv-stat-card {
     background: var(--surface);
@@ -3509,21 +3516,17 @@ styleTag.textContent = `
     box-shadow: 0 1px 2px rgba(37, 99, 235, .25), 0 4px 12px rgba(37, 99, 235, .18);
   }
 
-  /* ── Сегменты «Обзор · Бэклог · Доска · Таймлайн» ── */
+  /* ── Сегменты «Обзор · Бэклог · Доска · Таймлайн · Аналитика» — по числу вкладок
+     (--tv-tabs на самом ряду), каждой по 170 px, как было у четырёх в 680 px ── */
   body:not(.mobile-shell) .tv-root .tv-workspace-tabs {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    width: min(100%, 680px);
+    grid-template-columns: repeat(var(--tv-tabs, 4), minmax(0, 1fr));
+    width: min(100%, calc(var(--tv-tabs, 4) * 170px));
     gap: 0;
     padding: 2px;
     margin-bottom: 26px;
     border-radius: 11px;
     background: var(--ios-fill);
-  }
-  /* Пятый сегмент — «Процессы» (08.12.2026): у кого они есть, сегменты те же, пять в ряд. */
-  body:not(.mobile-shell) .tv-root .tv-workspace-tabs.has-flows {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    width: min(100%, 850px);
   }
   body:not(.mobile-shell) .tv-root .tv-workspace-tab {
     justify-content: center;
@@ -4505,6 +4508,15 @@ const HISTORY_LABELS = {
   reopened:    'Возобновлён',
 };
 
+/* Смена срока в «Истории» (IC-8, 14.12.2026): «Срок: 12.12, 18:00 → 15.12, 18:00»;
+   причина — строкой комментария под ней. */
+const historyItemLabel = (item) => {
+  if (item?.status_code !== 'due_changed') return HISTORY_LABELS[item?.status_code] || item?.status_code;
+  const was = item.old_due_at ? fmtShortDateTime(item.old_due_at) : 'без срока';
+  const now = item.new_due_at ? fmtShortDateTime(item.new_due_at) : 'без срока';
+  return `Срок: ${was} → ${now}`;
+};
+
 /* Подпись рядом с именем в списке исполнителей. Фолбэк печатает СЫРОЕ значение
    из базы, поэтому карту дополняем вместе с каждой ролью, попадающей в
    получатели: без строк бэк-офиса в выпадашке стояло бы «Иванова (hr_manager)». */
@@ -4596,7 +4608,14 @@ const WORKSPACE_TABS = [
   // «Процессы» (владелец 08.12.2026: «flow задачи») — видна, только когда сервер их знает
   // и человеку есть что в них делать (useTaskFlowsOverview).
   { id: 'flows',    label: 'Процессы' },
+  // «Аналитика» (IC-8, ТЗ §11; владелец 14.12.2026: «отдельной вкладкой») — у всех, кому открыт
+  // раздел: каждый видит цифры по тем задачам, что видны ему на досках.
+  { id: 'analytics', label: 'Аналитика' },
 ];
+
+/* Вкладки без доски: на них нет ни выбора доски, ни её колонок. «Аналитика» — по всем
+   доступным доскам сразу, независимо от выбранного проекта (ТЗ §11). */
+const BOARDLESS_TABS = new Set(['overview', 'flows', 'analytics']);
 
 /**
  * Итог принимает поручитель (или постановщик, если поручителя нет) — исполнитель
@@ -4946,6 +4965,9 @@ const EMPTY_TASK_FORM = {
   dueAt: '',
   initialDueAt: '',
   initialReminderMinutes: '',
+  /* Причина переноса (IC-8, владелец 14.12.2026): обязательна, когда срок сдвигают
+     позже или снимают; уходит вместе со сроком (due_reason) и встаёт в «Историю». */
+  dueReason: '',
   /* У повторяющейся задачи (шаблона регламента) — начало ближайшего повтора:
      её «Дедлайн» в форме — срок этого повтора, а на сервер уходит смещение от
      его начала (deadline_duration_minutes). '' — задача не повторяется. */
@@ -5080,6 +5102,7 @@ const deadlineChangedInForm = (values) => String(values?.dueAt || '') !== String
    «Повтор» — срок снова срок самой задачи. */
 const repeatAnchorOf = (values) => (values?.isRegulation && values?.repeatFrom ? String(values.repeatFrom) : '');
 
+
 /* Дедлайн уходит днём и временем (`due_at`), а не «через N дней, часов и минут»,
    и только когда его правда меняли. Прежняя форма слала «через N» при каждой
    правке, и сервер отсчитывал его от минуты правки: поправили описание на третий
@@ -5097,6 +5120,8 @@ const deadlinePayload = (values) => {
     const repeatFrom = repeatAnchorOf(values);
     if (repeatFrom) Object.assign(payload, deadlineDurationFields(dueAt ? minutesBetweenLocal(repeatFrom, dueAt) : 0));
     else payload.due_at = dueAt || null;
+    const reason = String(values?.dueReason || '').trim();
+    if (reason) payload.due_reason = reason;
   }
   const deadlineSent = 'due_at' in payload || 'deadline_days' in payload;
   if (deadlineSent || reminder !== (normalizeReminderMinutes(values?.initialReminderMinutes) || 0)) {
@@ -6771,6 +6796,7 @@ const TaskComposerForm = ({
   const isOpen = (id) => openIds.has(id);
   const tagIssue = issueFor('tag');
   const deadlineIssue = issueFor('deadline');
+  const dueReasonIssue = issueFor('dueReason');
   const repeatFrom = repeatAnchorOf(values);
 
   /* Заявка в IT: выбрана доска IT Helpdesk — вместо заголовка, описания и
@@ -7177,6 +7203,31 @@ const TaskComposerForm = ({
                     onChange={(next) => onChange({ reminderMinutes: String(next) })}
                   />
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Срок сдвинули позже или сняли (IC-8, владелец 14.12.2026) — почему. Строка вне
+              «Дедлайна»: свернуть его — значит снять срок, а причина нужна и тогда. */}
+          {deadlinePostponedInForm(values) && (
+            <div
+              className={`tv-composer-row tv-composer-due-reason${dueReasonIssue ? ' is-invalid' : ''}`}
+              data-issue-anchor="dueReason"
+            >
+              <span className="tv-composer-row-label">
+                Причина переноса
+                <InfoHint text="Срок сдвинули позже или сняли — напишите коротко почему. Причина встанет в «Историю» задачи: было → стало, кто и когда." />
+              </span>
+              <div className="tv-composer-row-body">
+                <input
+                  className="tv-input"
+                  maxLength={500}
+                  placeholder={values.dueAt ? 'Почему срок сдвинулся' : 'Почему срок снят'}
+                  value={values.dueReason || ''}
+                  disabled={disabled}
+                  onChange={(event) => onChange({ dueReason: event.target.value })}
+                />
+                {dueReasonIssue && <p className="tv-brief-issue">{dueReasonIssue}</p>}
               </div>
             </div>
           )}
@@ -8434,7 +8485,7 @@ const TaskDrawer = React.memo(({
                   {history.map((item, i) => (
                     <div key={i} className={`tv-history-item tv-history-item-${resolveHistorySide(item)}`}>
                       <div className="tv-history-bubble">
-                        <span className="tv-history-status">{HISTORY_LABELS[item.status_code] || item.status_code}</span>
+                        <span className="tv-history-status">{historyItemLabel(item)}</span>
                         <span className="tv-history-time">{fmt(item.changed_at)}{item.changed_by_name ? ` · ${item.changed_by_name}` : ''}</span>
                         {item.comment && <span className="tv-history-comment">{item.comment}</span>}
                       </div>
@@ -8983,6 +9034,11 @@ export const PinnedTaskWidget = React.memo(({
       setQuickFormError(pastDeadline.text);
       return;
     }
+    const [missingReason] = dueReasonIssues(quickForm);
+    if (missingReason) {
+      setQuickFormError(missingReason.text);
+      return;
+    }
     const payload = buildTaskJsonPayload(quickForm);
     setQuickFormLoading(true);
     setQuickFormError('');
@@ -9432,6 +9488,19 @@ export const PinnedTaskWidget = React.memo(({
           onChange={(next) => updateQuickFormField('dueAt', next || '')}
         />
       </div>
+      {deadlinePostponedInForm(quickForm) && (
+        <div className="tv-form-field">
+          <label>Причина переноса</label>
+          <input
+            className="tv-input"
+            maxLength={500}
+            placeholder={quickForm.dueAt ? 'Почему срок сдвинулся' : 'Почему срок снят'}
+            value={quickForm.dueReason || ''}
+            disabled={quickFormLoading}
+            onChange={(event) => updateQuickFormField('dueReason', event.target.value)}
+          />
+        </div>
+      )}
       {/* У повтора регламента (итерации) расписания нет — оно у шаблона. */}
       {!quickForm.regulationParentId && (
       <div className="tv-soft-block">
@@ -10711,7 +10780,7 @@ const TasksView = ({
           project: projectToLink(projectFilter, projects),
           section: sectionToLink(effectiveSectionFilter),
           // На «Обзоре» и в «Процессах» выбора доски нет — и метки нет.
-          board: workspaceTab === 'overview' || workspaceTab === 'flows' ? '' : boardScopeToLink(boardScope),
+          board: BOARDLESS_TABS.has(workspaceTab) ? '' : boardScopeToLink(boardScope),
         });
       }
       const next = `${url.pathname}${url.search}${url.hash}`;
@@ -11212,7 +11281,7 @@ const TasksView = ({
      сохранении, а не запоминается вместе с формой: форму со сроком «сегодня,
      18:00», открытую в 17:50, могут сохранить и в 18:10. */
   const createIssues = [...createBaseIssues, ...(createIsHelpdesk ? [] : deadlineIssues(form))];
-  const editIssues = [...editBaseIssues, ...deadlineIssues(editForm)];
+  const editIssues = [...editBaseIssues, ...deadlineIssues(editForm), ...dueReasonIssues(editForm)];
   const createIssueNav = useBriefIssueNav(createBodyRef, createIssues.map((issue) => issue.key));
   const editIssueNav = useBriefIssueNav(editBodyRef, editIssues.map((issue) => issue.key));
   const createIssueFor = useCallback(
@@ -11382,7 +11451,8 @@ const TasksView = ({
     if (!editModal.taskId) return;
     if (!editForm.subject.trim()) { notify('Укажите тему задачи', 'error'); return; }
     if (!(editForm.assigneeIds || []).length) { notify('Выберите исполнителя', 'error'); return; }
-    if (editBaseIssues.length || deadlineIssues(editForm).length) {
+    // Причина переноса (IC-8, 14.12.2026) — тем же «чего не хватает»: красным у поля, к нему прокрутка.
+    if (editBaseIssues.length || deadlineIssues(editForm).length || dueReasonIssues(editForm).length) {
       setEditIssuesShown(true);
       editIssueNav.first();
       return;
@@ -12159,8 +12229,10 @@ const TasksView = ({
   const isAnyTasksLoading = isTasksLoading || isPagedTasksLoading || isPersonTasksLoading;
 
 
+  const visibleWorkspaceTabs = WORKSPACE_TABS.filter((tab) => tab.id !== 'flows' || taskFlows.available);
+
   return (
-    <div className={`tv-root ${workspaceTab === 'overview' || workspaceTab === 'flows' ? '' : 'is-board-mode'}`}>
+    <div className={`tv-root ${BOARDLESS_TABS.has(workspaceTab) ? '' : 'is-board-mode'}`}>
       {/* Top bar */}
       <div className="tv-topbar">
         <div className="tv-topbar-lead">
@@ -12168,7 +12240,7 @@ const TasksView = ({
           {/* Доска проекта (задача #401). «Мои задачи» переключатель не сужает:
               там задачи и так всегда ваши. */}
           {/* В «Процессах» доска не выбирается — переключателей доски там нет. */}
-          {showProjectSwitcher && workspaceTab !== 'flows' && (
+          {showProjectSwitcher && workspaceTab !== 'flows' && workspaceTab !== 'analytics' && (
             <CustomSelect
               className="tv-project-select"
               variant="ios"
@@ -12183,7 +12255,7 @@ const TasksView = ({
             />
           )}
           {/* «Личные доски» людей проекта (IC-8): у руководителей по иерархии и суперадмина. */}
-          {showPersonalViewSwitch && workspaceTab !== 'flows' && (
+          {showPersonalViewSwitch && workspaceTab !== 'flows' && workspaceTab !== 'analytics' && (
             <div className="tv-board-view">
               <div className="tv-board-view-seg" role="group" aria-label="Задачи проекта или личные доски его людей">
                 <button
@@ -12210,7 +12282,7 @@ const TasksView = ({
             </div>
           )}
           {/* Разделы открытой доски — только у досок, где они заведены. */}
-          {showSectionSwitcher && workspaceTab !== 'flows' && (
+          {showSectionSwitcher && workspaceTab !== 'flows' && workspaceTab !== 'analytics' && (
             <CustomSelect
               className="tv-section-select"
               variant="ios"
@@ -12346,9 +12418,12 @@ const TasksView = ({
         <TaskNotesPanel notesState={notesState} wide />
       </FullscreenSheet>
 
-      {/* Обзор / Бэклог / Доска / Таймлайн */}
-      <div className={`tv-workspace-tabs${taskFlows.available ? ' has-flows' : ''}`}>
-        {WORKSPACE_TABS.filter((tab) => tab.id !== 'flows' || taskFlows.available).map((tab) => (
+      {/* Обзор / Бэклог / Доска / Таймлайн / (Процессы) / Аналитика — ряд делится на число вкладок. */}
+      <div
+        className={`tv-workspace-tabs${taskFlows.available ? ' has-flows' : ''}`}
+        style={{ '--tv-tabs': visibleWorkspaceTabs.length }}
+      >
+        {visibleWorkspaceTabs.map((tab) => (
           <button
             key={tab.id}
             type="button"
@@ -12377,7 +12452,18 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab !== 'overview' && workspaceTab !== 'flows' && !isProjectResolved && (
+      {workspaceTab === 'analytics' && (
+        <div className="tv-section">
+          <TaskAnalyticsPanel
+            apiBaseUrl={apiBaseUrl}
+            buildHeaders={buildHeaders}
+            notify={notify}
+            onOpenTask={setDrawerTask}
+          />
+        </div>
+      )}
+
+      {!BOARDLESS_TABS.has(workspaceTab) && !isProjectResolved && (
         <div className="tv-section">
           {/* Доску не монтируем, пока не знаем проект: иначе она успела бы
               сходить за всеми задачами и тут же перезагрузиться на свою доску. */}
@@ -12389,7 +12475,7 @@ const TasksView = ({
         </div>
       )}
 
-      {workspaceTab !== 'overview' && workspaceTab !== 'flows' && isProjectResolved && (
+      {!BOARDLESS_TABS.has(workspaceTab) && isProjectResolved && (
         <div className="tv-section">
           <TaskBoardWorkspace
             mode={workspaceTab}
@@ -12397,6 +12483,7 @@ const TasksView = ({
             initialScope={boardScope}
             onScopeChange={setBoardScope}
             peopleBoardsView={isPeoplePersonalView}
+            employeesBoard={!isPeoplePersonalView && isSubordinatesOnlyProject(currentProject)}
             personalBoardId={projectsMeta.personalBoardId}
             personalPeople={isPeoplePersonalView ? (currentProject?.personal_people || []) : []}
             projectId={projectFilter}

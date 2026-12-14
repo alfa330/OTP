@@ -85,7 +85,8 @@ class DesktopOnlyTests(unittest.TestCase):
 
 class OverviewTests(unittest.TestCase):
     def test_segments_tiles_and_large_title(self):
-        self.assertIn('grid-template-columns: repeat(4, minmax(0, 1fr));', LOOK)
+        # Сегментов столько, сколько вкладок (IC-8: «Аналитика» у всех, «Процессы» — не у всех).
+        self.assertIn('grid-template-columns: repeat(var(--tv-tabs, 4), minmax(0, 1fr));', LOOK)
         self.assertIn('font-size: 34px;', LOOK)
         for icon in ('<Layers', '<Timer', '<CheckCircle2', '<Undo2', '<ListTodo'):
             self.assertIn(icon, VIEW[VIEW.index('<div className="tv-stats-strip">'):VIEW.index('{/* My tasks */}')])

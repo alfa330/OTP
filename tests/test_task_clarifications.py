@@ -174,7 +174,8 @@ def _make_db(cursor, observable=False):
         def _task_now(self):
             return "2026-08-20 10:00:00"
 
-        def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by):
+        def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by,
+                                include_subordinates=True):
             # Видна ли чужая задача через доску (исполнитель, руководитель) или наблюдение —
             # решает SQL (tests/test_task_board_visibility_postgres.py); здесь — его ответ.
             return observable

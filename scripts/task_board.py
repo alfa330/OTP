@@ -961,6 +961,11 @@ def _print_history(task, indent='  '):
         code = item.get('status_code') or '—'
         label = STATUS_LABELS.get(code, code)
         when = str(item.get('changed_at') or '')[:16].replace('T', ' ')
+        if code == 'due_changed':
+            # Смена срока (IC-8): было → стало, причина — строкой ниже.
+            old_due = str(item.get('old_due_at') or 'без срока')[:16].replace('T', ' ')
+            new_due = str(item.get('new_due_at') or 'без срока')[:16].replace('T', ' ')
+            label = f'срок {old_due} → {new_due}'
         print(f'{indent}  {when}  {code:<12} {label:<24} {item.get("changed_by_name") or "—"}')
         # Комментарий перехода — здесь пишут, почему вернули на доработку.
         for line in str(item.get('comment') or '').splitlines():
@@ -1542,6 +1547,8 @@ def cmd_deadline(client, args):
         payload['reminder_minutes_before'] = parse_reminder_argument(args.remind)
     if not payload:
         raise SystemExit('Нечего менять: укажите --due / --in / --clear / --estimate / --planned-start / --remind')
+    if getattr(args, 'reason', None):
+        payload['due_reason'] = args.reason
 
     result = client.board_update([{'task_id': args.task_id, **payload}])
     if args.json:
@@ -1823,6 +1830,8 @@ def build_parser():
     deadline.add_argument('--estimate', nargs='?', const='', help='оценка (пусто — сбросить)')
     deadline.add_argument('--planned-start', help='плановый старт для таймлайна')
     deadline.add_argument('--remind', help='напоминание в Telegram: 1d, 3h, off (максимум сутки)')
+    deadline.add_argument('--reason', help='причина переноса: обязательна, когда срок сдвигают позже '
+                                           'или снимают (IC-8, 14.12.2026)')
     deadline.set_defaults(func=cmd_deadline)
 
     promote = sub.add_parser('promote', help='из бэклога на доску (уведомит исполнителя)')

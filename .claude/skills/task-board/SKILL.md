@@ -510,7 +510,9 @@ python -X utf8 scripts/task_board.py log "Тема" --report "итог" --spent 
 # дедлайн / оценка / плановый старт
 python -X utf8 scripts/task_board.py deadline 412 --due "2026-08-05 18:00"
 python -X utf8 scripts/task_board.py deadline 412 --in 3d4h --estimate 90
-python -X utf8 scripts/task_board.py deadline 412 --clear
+# перенос позже и снятие срока — только с причиной (IC-8, 14.12.2026), она в «Истории» карточки
+python -X utf8 scripts/task_board.py deadline 412 --due "2026-08-07 18:00" --reason "ждём доступ от IT"
+python -X utf8 scripts/task_board.py deadline 412 --clear --reason "срок перенесён на совещании"
 
 # бэклог ↔ доска
 python -X utf8 scripts/task_board.py promote 412     # в работу (уведомит исполнителя)

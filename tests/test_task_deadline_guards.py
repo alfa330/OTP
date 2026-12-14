@@ -31,7 +31,9 @@ class DeadlineSubmitGuardTests(unittest.TestCase):
         body = block('const submitEditTask = useCallback(', 'const key = `${editModal.taskId}:edit`;')
         self.assertRegex(
             body,
-            r'if \(editBaseIssues\.length \|\| deadlineIssues\(editForm\)\.length\) \{\s*'
+            # С 14.12.2026 (IC-8) там же — причина переноса срока.
+            r'if \(editBaseIssues\.length \|\| deadlineIssues\(editForm\)\.length'
+            r' \|\| dueReasonIssues\(editForm\)\.length\) \{\s*'
             r'setEditIssuesShown\(true\);\s*editIssueNav\.first\(\);\s*return;',
         )
 
@@ -49,7 +51,12 @@ class DeadlineSubmitGuardTests(unittest.TestCase):
         # доски, — скрытое поле, и упираться в него отправка заявки не должна.
         self.assertIn(
             'const createIssues = [...createBaseIssues, ...(createIsHelpdesk ? [] : deadlineIssues(form))];', VIEW)
-        self.assertIn('const editIssues = [...editBaseIssues, ...deadlineIssues(editForm)];', VIEW)
+        # Причина переноса (IC-8, 14.12.2026) — тем же списком «чего не хватает», и сохранение
+        # без неё останавливается у поля, а не уходит на сервер за отказом.
+        self.assertIn('const editIssues = [...editBaseIssues, ...deadlineIssues(editForm), ...dueReasonIssues(editForm)];',
+                      VIEW)
+        self.assertIn('if (editBaseIssues.length || deadlineIssues(editForm).length || dueReasonIssues(editForm).length) {',
+                      VIEW)
 
 
 class DeadlineLayoutTests(unittest.TestCase):

@@ -13,6 +13,7 @@ from db.core import (  # noqa: F401
     _TASK_PROJECT_PEOPLE_PERSONAL_SQL,
     _TASK_RECIPIENT_ROLES_SQL,
     _TASK_SECTION_PEOPLE_SQL,
+    _TASK_SUBORDINATE_SQL,
     _UNSET,
     calendar,
     datetime,
@@ -197,21 +198,29 @@ class TasksMixin:
             return False
         return not is_participant
 
-    def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by):
+    def _task_observable_tx(self, cursor, requester_role, requester_id, task_id, created_by,
+                            include_subordinates=True):
         """Задачу можно ЧИТАТЬ, хотя участником её человек не является.
 
-        Пять путей, все только на чтение: СВ-коллега постановщика (задача #298) —
+        Шесть путей, все только на чтение: СВ-коллега постановщика (задача #298) —
         только у задач вне проектов; исполнитель доски задачи с уровнем member
         (любой роли; участнику доски чужие её задачи не видны — владелец 01.12.2026);
         руководитель доски — глава её отдела (01.12.2026); наблюдатель (задача #401;
         с 01.12.2026 — и не из состава доски); руководитель владельца личной доски
-        (IC-8, 07.12.2026). Тот же набор, что в охвате списка (_task_scope_filters), —
-        иначе карточка открывалась бы, а её отчёты и файлы отвечали бы 403. Один
-        запрос на все пути.
+        (IC-8, 07.12.2026); руководитель постановщика, поручителя или исполнителя —
+        задача его сотрудника на любой доске (IC-8, 14.12.2026). Тот же набор, что в
+        охвате списка (_task_scope_filters), — иначе карточка открывалась бы, а её
+        отчёты и файлы отвечали бы 403. Один запрос на все пути.
+
+        include_subordinates=False — для права на действия (_task_actor_tx): задачу
+        сотрудника на чужой доске руководитель только смотрит (владелец 14.12.2026).
         """
         clauses = [self._TASK_PROJECT_MEMBER_SQL, _TASK_PROJECT_LEAD_SQL, self._TASK_WATCHER_SQL,
                    _TASK_PERSONAL_LEAD_SQL]
         params = [int(task_id), int(requester_id), int(requester_id), int(requester_id), int(requester_id)]
+        if include_subordinates:
+            clauses.append(_TASK_SUBORDINATE_SQL)
+            params.extend([int(requester_id), int(requester_id)])
         if normalize_role_value(requester_role) == 'sv' and created_by is not None:
             clauses.insert(0, f"(t.project_id IS NULL AND {self._TASK_COLLEAGUE_SV_SQL})")
             params.insert(1, int(requester_id))
@@ -252,7 +261,10 @@ class TasksMixin:
             return not self._task_personal_bystander_tx(cursor, requester_id, task_id)
         if not role_has_min(normalize_role_value(requester_role), 'admin'):
             return False
-        return (self._task_observable_tx(cursor, requester_role, requester_id, task_id, created_by)
+        # Задача сотрудника на чужой доске (IC-8, 14.12.2026) админу видна, но
+        # действовать по ней путь руководителя не даёт — только остальные пути.
+        return (self._task_observable_tx(cursor, requester_role, requester_id, task_id, created_by,
+                                         include_subordinates=False)
                 and not self._task_personal_bystander_tx(cursor, requester_id, task_id))
 
     def _task_personal_bystander_tx(self, cursor, requester_id, task_id):
@@ -278,6 +290,63 @@ class TasksMixin:
         """, (int(task_id), requester_id, requester_id, requester_id, requester_id, requester_id))
         row = cursor.fetchone()
         return bool(row and row[0])
+
+    # ─── Сроки: первый срок и переносы (IC-8, ТЗ §12; владелец 14.12.2026) ───
+    # Причина обязательна, когда срок сдвигают позже или убирают; раньше — по желанию.
+    # Сдвиг меньше минуты переносом не считается: форма и доска знают срок с точностью
+    # до минуты и, сохраняя другое поле, могут прислать тот же срок без секунд.
+    TASK_DUE_REASON_MAX = 500
+    # Набор id в одном запросе списка (?ids=…): столько показывает список за числом «Аналитики».
+    TASK_IDS_FILTER_MAX = 500
+    TASK_DUE_TOLERANCE = timedelta(seconds=59)
+
+    @classmethod
+    def _task_due_changed(cls, old_due, new_due):
+        if old_due is None or new_due is None:
+            return old_due is not new_due
+        return abs(new_due - old_due) > cls.TASK_DUE_TOLERANCE
+
+    @classmethod
+    def _task_due_postponed(cls, old_due, new_due):
+        """Перенос: срок был и его сдвинули позже или убрали."""
+        if old_due is None:
+            return False
+        return new_due is None or new_due - old_due > cls.TASK_DUE_TOLERANCE
+
+    @classmethod
+    def _task_normalize_due_reason(cls, reason):
+        if reason is None or reason is _UNSET:
+            return None
+        text = ' '.join(str(reason).split())
+        if len(text) > cls.TASK_DUE_REASON_MAX:
+            raise ValueError("DUE_REASON_TOO_LONG")
+        return text or None
+
+    def _task_require_due_reason(self, old_due, new_due, reason):
+        """Перенос без причины не записывается — до любой записи в базу."""
+        if self._task_due_postponed(old_due, new_due) and not reason:
+            raise ValueError("DUE_REASON_REQUIRED")
+
+    def _task_record_due_change_tx(self, cursor, task_id, old_due, new_due, actor_id, reason):
+        """Смена срока человеком — строка журнала; первый срок — если срок дали впервые.
+
+        Первый срок ставится, только когда до этого срока не было вовсе: у задачи, чей
+        срок уже убирали (строка с old_due_at), прежний срок старше журнала и неизвестен.
+        """
+        if not self._task_due_changed(old_due, new_due):
+            return False
+        cursor.execute("""
+            INSERT INTO task_due_changes (task_id, old_due_at, new_due_at, reason, changed_by)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (int(task_id), old_due, new_due, reason, int(actor_id) if actor_id else None))
+        if old_due is None and new_due is not None:
+            cursor.execute("""
+                UPDATE tasks SET initial_due_at = %s
+                 WHERE id = %s AND initial_due_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM task_due_changes c
+                                    WHERE c.task_id = %s AND c.old_due_at IS NOT NULL)
+            """, (new_due, int(task_id), int(task_id)))
+        return True
 
     def _task_review_authority(self, created_by, assigned_to, requested_by):
         # assigned_to в расчёте не участвует и оставлен только ради единой формы
@@ -931,6 +1000,20 @@ class TasksMixin:
                 counts[project_key] += int(count or 0)
                 section_counts[(project_key, section_key)] = int(count or 0)
 
+            # Доски, где смотрящему видны задачи его сотрудников (IC-8, 14.12.2026: задачу
+            # сотрудника на чужой доске руководитель видит, но не всю доску). Такая доска
+            # встаёт в переключатель уровнем 'subordinates' — с одними этими задачами и
+            # только смотреть. Админу и суперадмину все доски и так открыты.
+            subordinate_counts = {}
+            if not is_admin:
+                cursor.execute(f"""
+                    SELECT t.project_id, COUNT(*)::INT
+                      FROM tasks t
+                     WHERE t.project_id IS NOT NULL AND {_TASK_SUBORDINATE_SQL}
+                     GROUP BY t.project_id
+                """, (requester_id, requester_id))
+                subordinate_counts = {int(row[0]): int(row[1] or 0) for row in cursor.fetchall()}
+
             cursor.execute(f"""
                 SELECT p.id, p.code, p.name, p.department_id, d.name, p.is_archived,
                        me.access_level, task_lead.id, task_lead.name,
@@ -963,6 +1046,8 @@ class TasksMixin:
                     # Чужая доска: на живую можно попросить доступ (заявка руководителю).
                     if not row[5]:
                         joinable_rows.append(row)
+                    if subordinate_counts.get(row[0]):
+                        project_rows.append((row, 'subordinates', False))
                     continue
                 project_rows.append((row, access, is_lead))
 
@@ -1127,7 +1212,8 @@ class TasksMixin:
                 # board — уровень в составе; lead — руководитель доски не в её
                 # составе: ведёт состав и видит все задачи, но задачи туда не ставит.
                 # owner — своя личная доска (ставит туда себе), personal — чужая
-                # личная: только смотреть (IC-8).
+                # личная: только смотреть (IC-8). subordinates — чужая доска, где видны
+                # только задачи сотрудников смотрящего, тоже только смотреть (14.12.2026).
                 "access": access,
                 "can_create": access in ('admin', 'owner', task_projects.ACCESS_MEMBER,
                                          task_projects.ACCESS_BOARD)
@@ -1142,7 +1228,9 @@ class TasksMixin:
                 "can_view_personal": not is_personal and bool(personal_people.get(row[0])),
                 "personal_people": [] if is_personal else personal_people.get(row[0], []),
                 "task_count": counts.get(row[0], 0),
-                "members": members_by_project.get(row[0], []),
+                # Состав чужой доски тому, кто видит на ней только задачи своих
+                # сотрудников, не показываем: доска ему не открыта.
+                "members": [] if access == 'subordinates' else members_by_project.get(row[0], []),
                 "sections": sections_by_project.get(row[0], []),
                 # Задачи доски без раздела — чтобы фильтр «Без раздела» появлялся,
                 # только когда в нём что-то есть.
@@ -1999,6 +2087,12 @@ class TasksMixin:
                 # Сроки SLA заявки в IT (ТЗ §4) — в той же транзакции, что задача.
                 from it_tickets import sla as it_sla_rules
                 it_sla_rules.insert_tx(cursor, task_id, it_sla)
+            # Первый срок (IC-8, ТЗ §12) — тот, с которым задачу поставили; у заявки в IT —
+            # срок решения по SLA, который только что записан.
+            cursor.execute("""
+                UPDATE tasks SET initial_due_at = due_at
+                 WHERE id = %s AND due_at IS NOT NULL AND initial_due_at IS NULL
+            """, (task_id,))
 
             self._sync_task_assignees_tx(cursor, task_id, assignee_ids_norm, added_by=created_by_id)
             if it_level_norm and it_sla and not is_backlog_norm:
@@ -2144,7 +2238,8 @@ class TasksMixin:
             watcher_ids=_UNSET,
             section_id=_UNSET,
             new_attachments=_UNSET,
-            remove_attachment_ids=_UNSET
+            remove_attachment_ids=_UNSET,
+            due_reason=_UNSET
     ):
         task_id = int(task_id)
         requester_id = int(requester_id)
@@ -2353,6 +2448,13 @@ class TasksMixin:
             else:
                 deadline_minutes_new = current_deadline_minutes
                 due_at_new = current_due_at
+            # Перенос срока позже или снятие срока — только с причиной (IC-8, 14.12.2026).
+            # Требуем её у срока датой (due_at): «через N» форма шлёт только у повторяющейся
+            # задачи, и это смещение от начала повтора — правило расписания, а не перенос
+            # обязательства. Такая смена тоже пишется в журнал, причина — если прислали.
+            due_reason_norm = self._task_normalize_due_reason(due_reason)
+            if has_due_at:
+                self._task_require_due_reason(current_due_at, due_at_new, due_reason_norm)
 
             estimate_minutes_new = (
                 self._normalize_task_estimate_minutes(estimate_minutes) if has_estimate else current_estimate_minutes
@@ -2563,6 +2665,8 @@ class TasksMixin:
             updated_row = cursor.fetchone()
             updated_at = updated_row[0] if updated_row else None
             it_level_new = updated_row[1] if updated_row else None
+            self._task_record_due_change_tx(cursor, task_id, current_due_at, due_at_new, requester_id,
+                                            due_reason_norm)
             if it_level_new and priority_new != current_priority:
                 # Уровень сменился — невыполненные сроки SLA заново от создания заявки, заявителю —
                 # уведомление (ТЗ §9; комментарий IT пишут в «Изменить уровень» блока SLA).
@@ -3118,7 +3222,8 @@ class TasksMixin:
             planned_start_at=_UNSET,
             due_at=_UNSET,
             reminder_minutes_before=_UNSET,
-            priority_score=_UNSET
+            priority_score=_UNSET,
+            due_reason=_UNSET
     ):
         """
         Планирующие правки с доски: бэклог ↔ доска, порядок приоритезации, оценка, сроки.
@@ -3266,6 +3371,9 @@ class TasksMixin:
             else:
                 due_at_new = current_due_at
                 deadline_minutes_new = current_deadline_minutes
+            # Перенос срока позже или снятие срока — только с причиной (IC-8, 14.12.2026).
+            due_reason_norm = self._task_normalize_due_reason(due_reason)
+            self._task_require_due_reason(current_due_at, due_at_new, due_reason_norm)
 
             reminder_new = (
                 self._normalize_task_reminder_minutes(reminder_minutes_before) if has_reminder else current_reminder
@@ -3324,6 +3432,8 @@ class TasksMixin:
                     priority_score_new,
                     task_id
                 ))
+                self._task_record_due_change_tx(cursor, task_id, current_due_at, due_at_new, requester_id,
+                                                due_reason_norm)
 
             return {
                 "task_id": task_id,
@@ -3704,7 +3814,7 @@ class TasksMixin:
                             recurrence_type, recurrence_interval, recurrence_next_at,
                             regulation_parent_id, regulation_iteration, estimate_minutes,
                             production_brief, project_id, project_number, section_id,
-                            created_at, updated_at
+                            created_at, updated_at, initial_due_at
                         )
                         VALUES (
                             %s, %s, %s, %s, 'assigned', %s, %s,
@@ -3713,7 +3823,8 @@ class TasksMixin:
                             %s, %s, %s,
                             %s, %s, %s, %s,
                             (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
-                            (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                            (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                            %s
                         )
                         RETURNING id
                     """, (
@@ -3731,7 +3842,8 @@ class TasksMixin:
                         Json(template_production_brief) if template_production_brief is not None else None,
                         template_project_id,
                         iteration_project_number,
-                        template_section_id
+                        template_section_id,
+                        due_at
                     ))
                     created_id = cursor.fetchone()[0]
                     created_task_ids.append(created_id)
@@ -3975,13 +4087,14 @@ class TasksMixin:
             # Доска проекта (задача #401): все её задачи видят исполнители и руководитель
             # доски — глава её отдела; участник доски — только свои (01.12.2026);
             # наблюдатель — свою задачу (с 01.12.2026 и не из состава доски); личную
-            # доску сотрудника — его руководители (IC-8, 07.12.2026).
+            # доску сотрудника — его руководители (IC-8, 07.12.2026); задачу сотрудника
+            # на любой доске — его руководители (IC-8, 14.12.2026).
             # Тоже только на просмотр.
             project_sql = (
                 f"{self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL} OR {self._TASK_WATCHER_SQL}"
-                f" OR {_TASK_PERSONAL_LEAD_SQL}"
+                f" OR {_TASK_PERSONAL_LEAD_SQL} OR {_TASK_SUBORDINATE_SQL}"
             )
-            project_params = [requester_id, requester_id, requester_id, requester_id]
+            project_params = [requester_id, requester_id, requester_id, requester_id, requester_id, requester_id]
             if role == 'sv':
                 # СВ видит и задачи, поставленные коллегами-СВ своего отдела, — на
                 # просмотр (задача #298). Действия над чужой задачей по-прежнему
@@ -4083,7 +4196,8 @@ class TasksMixin:
             include_summary=True,
             project_id=None,
             task_key=None,
-            section_id=None
+            section_id=None,
+            task_ids=None
     ):
         requester_id = int(requester_id)
         role = normalize_role_value(requester_role)
@@ -4167,6 +4281,24 @@ class TasksMixin:
                 raise ValueError("INVALID_TASK_ID_FILTER")
             filtered_conditions.append("t.id = %s")
             filtered_params.append(task_id_norm)
+
+        # Набор задач по id — список за числом «Аналитики» (IC-8, 14.12.2026). Тем же
+        # охватом, что весь раздел: чужое в набор не попадёт, даже если id прислали.
+        if task_ids is not None:
+            ids_norm = []
+            for part in (task_ids if isinstance(task_ids, (list, tuple)) else str(task_ids).split(',')):
+                try:
+                    value = int(str(part).strip())
+                except (TypeError, ValueError):
+                    raise ValueError("INVALID_TASK_ID_FILTER")
+                if value <= 0:
+                    raise ValueError("INVALID_TASK_ID_FILTER")
+                if value not in ids_norm:
+                    ids_norm.append(value)
+            if len(ids_norm) > self.TASK_IDS_FILTER_MAX:
+                raise ValueError("INVALID_TASK_ID_FILTER")
+            filtered_conditions.append("t.id = ANY(%s)")
+            filtered_params.append(ids_norm)
 
         # Ссылка по ключу (?task=HR-125): текущему или прежнему, если задачу
         # переносили в другой проект (задача #401).
@@ -4404,6 +4536,8 @@ class TasksMixin:
             assignee_rows = []
             watcher_rows = []
             flow_info = {}
+            due_change_rows = []
+            subordinate_only_ids = set()
             if task_rows:
                 task_ids = [row[0] for row in task_rows]
 
@@ -4450,6 +4584,34 @@ class TasksMixin:
                 """, (task_ids,))
                 history_rows = cursor.fetchall()
 
+                # Переносы срока (IC-8, 14.12.2026) — в «Историю» карточки рядом со
+                # статусами: было → стало, причина, кто и когда.
+                cursor.execute("""
+                    SELECT c.id, c.task_id, c.old_due_at, c.new_due_at, c.reason, c.changed_at,
+                           c.changed_by, u.name
+                      FROM task_due_changes c
+                      LEFT JOIN users u ON u.id = c.changed_by
+                     WHERE c.task_id = ANY(%s)
+                     ORDER BY c.changed_at ASC, c.id ASC
+                """, (task_ids,))
+                due_change_rows = cursor.fetchall()
+
+                # Задачу сотрудника на чужой доске (IC-8, 14.12.2026) админ раздела только
+                # смотрит, хотя в остальном видимом действует по роли (_task_actor_tx):
+                # такие задачи карточка получает с флагом «только просмотр».
+                if role_has_min(role, 'admin') and not role_has_min(role, 'super_admin'):
+                    cursor.execute(f"""
+                        SELECT t.id FROM tasks t
+                         WHERE t.id = ANY(%s)
+                           AND t.created_by IS DISTINCT FROM %s
+                           AND t.requested_by_id IS DISTINCT FROM %s
+                           AND NOT {self._TASK_ASSIGNEE_EXISTS_SQL}
+                           AND NOT ({self._TASK_PROJECT_MEMBER_SQL} OR {_TASK_PROJECT_LEAD_SQL}
+                                    OR {self._TASK_WATCHER_SQL} OR {_TASK_PERSONAL_LEAD_SQL})
+                    """, (task_ids, requester_id, requester_id, requester_id, requester_id,
+                          requester_id, requester_id, requester_id, requester_id))
+                    subordinate_only_ids = {int(row[0]) for row in cursor.fetchall()}
+
                 cursor.execute("""
                     SELECT
                         a.id, a.task_id, a.file_name, a.content_type, a.file_size, a.created_at,
@@ -4495,6 +4657,30 @@ class TasksMixin:
                 "changed_by": row[5],
                 "changed_by_name": row[6]
             })
+        # Переносы срока — той же лентой, по времени среди статусов (IC-8, 14.12.2026).
+        if due_change_rows:
+            history_at = {}
+            for row in history_rows:
+                history_at[('status', row[0])] = row[4]
+            for row in due_change_rows:
+                history_map[row[1]].append({
+                    "id": f"due-{row[0]}",
+                    "status_code": "due_changed",
+                    "comment": row[4],
+                    "old_due_at": self._task_dt_to_iso(row[2]),
+                    "new_due_at": self._task_dt_to_iso(row[3]),
+                    "changed_at": row[5].isoformat() if hasattr(row[5], 'isoformat') else row[5],
+                    "changed_by": row[6],
+                    "changed_by_name": row[7]
+                })
+                history_at[('due', f"due-{row[0]}")] = row[5]
+
+            def _history_moment(item):
+                kind = 'due' if item['status_code'] == 'due_changed' else 'status'
+                return history_at.get((kind, item['id'])) or datetime.min
+
+            for items in history_map.values():
+                items.sort(key=_history_moment)
 
         attachment_map = defaultdict(list)
         for row in attachment_rows:
@@ -4613,11 +4799,12 @@ class TasksMixin:
                 # Полный состав по порядку показа. Права у исполнителей равные,
                 # первый в списке — просто первый.
                 "assignees": assignee_map.get(task_id, []),
-                # Задача коллеги-СВ: видна, но только на просмотр (задача #298).
+                # Задача коллеги-СВ: видна, но только на просмотр (задача #298). Задача
+                # сотрудника на чужой доске — тоже, и админу раздела (IC-8, 14.12.2026).
                 "viewer_is_observer": self._task_viewer_is_observer(
                     role, requester_id, row[26], row[36], assignee_map.get(task_id, []),
                     personal_board=row[70] == task_projects.BOARD_PERSONAL,
-                ),
+                ) or int(task_id) in subordinate_only_ids,
                 "creator": {
                     "id": row[26],
                     "name": row[27],

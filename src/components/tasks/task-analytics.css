@@ -1,0 +1,162 @@
+/*
+ * Вкладка «Аналитика» раздела «Задачи» (IC-8, ТЗ §11–12). Дизайн-система раздела:
+ * серое полотно macOS, белые карточки, выбор — мягкий голубой; переменные — из
+ * .tv-root (TasksView). Перенесено из ветки IC-8 (ic8.css) под своим префиксом ta-.
+ */
+.tv-root .ta-root {
+  display: flex; flex-direction: column; gap: 14px;
+  /* Цвета серий динамики — первые три слота проверенной палитры. */
+  --ta-created: #257de0; --ta-done: #00b894; --ta-overdue: #f47230;
+}
+html[data-otp-theme="dark"] .tv-root .ta-root { --ta-created: #338ced; --ta-done: #00a888; --ta-overdue: #e76624; }
+
+.tv-root .ta-card {
+  background: var(--surface); border-radius: var(--radius);
+  box-shadow: 0 0 0 1px rgba(15,23,42,.06), 0 1px 3px rgba(15,23,42,.04);
+  padding: 18px 20px;
+}
+.tv-root .ta-card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap; }
+.tv-root .ta-card-title { font-size: 15px; font-weight: 650; color: var(--ink); margin: 0; letter-spacing: -.01em; }
+.tv-root .ta-card-sub { font-size: 12.5px; color: var(--ink-3); margin: 2px 0 0; line-height: 1.45; }
+.tv-root .ta-section-title { font-size: 13px; font-weight: 650; color: var(--ink); margin: 0; }
+.tv-root .ta-spacer { flex: 1; }
+.tv-root .ta-muted { color: var(--ink-3); }
+.tv-root .ta-nowrap { white-space: nowrap; }
+.tv-root .ta-empty { padding: 26px 10px; text-align: center; color: var(--ink-3); font-size: 13px; }
+.tv-root .ta-label {
+  font-size: 11px; font-weight: 600; color: var(--ink-3);
+  letter-spacing: .04em; text-transform: uppercase;
+  display: inline-flex; align-items: center; gap: 4px;
+}
+.tv-root .ta-link-btn {
+  border: 0; background: none; padding: 4px 2px; cursor: pointer;
+  font-size: 13px; font-weight: 600; color: var(--accent); align-self: flex-end;
+}
+.tv-root .ta-link-btn:hover { text-decoration: underline; }
+.tv-root .ta-note {
+  padding: 12px 14px; border-radius: 12px; font-size: 13px; color: var(--ink-2);
+  background: #fffbeb; box-shadow: inset 0 0 0 1px #fde68a;
+}
+
+/* ── Управление ── */
+.tv-root .ta-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.tv-root .ta-toolbar-sub { margin-top: 12px; }
+.tv-root .ta-mode { width: 230px; }
+.tv-root .ta-basis { width: 190px; }
+.tv-root .ta-subject { width: 260px; }
+.tv-root .ta-basis-label { margin-left: 6px; }
+.tv-root .ta-filters-btn.is-active { background: var(--select-bg); color: var(--select-ink); box-shadow: 0 0 0 1px var(--select-border); }
+.tv-root .ta-filters {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 12px 14px; align-items: end;
+  margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);
+}
+.tv-root .ta-filter { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.tv-root .ta-period-line { margin: 12px 0 0; font-size: 12.5px; color: var(--ink-3); }
+
+/* ── Четыре главных показателя — ровным рядом по ширине блока ── */
+.tv-root .ta-cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.tv-root .ta-kpi-wrap { position: relative; min-width: 0; }
+.tv-root .ta-kpi {
+  width: 100%; height: 100%; text-align: left; border: 0; cursor: pointer;
+  background: var(--surface); border-radius: 16px; padding: 16px 18px 15px;
+  box-shadow: 0 0 0 1px rgba(15,23,42,.06), 0 1px 3px rgba(15,23,42,.04);
+  display: flex; flex-direction: column; gap: 4px; transition: box-shadow .15s;
+}
+.tv-root .ta-kpi:hover:not(:disabled) { box-shadow: 0 0 0 1px var(--select-border), 0 6px 18px rgba(37,99,235,.10); }
+.tv-root .ta-kpi:disabled { cursor: default; }
+.tv-root .ta-kpi-label { font-size: 13px; color: var(--ink-2); font-weight: 500; line-height: 1.3; padding-right: 22px; }
+.tv-root .ta-kpi-value { font-size: 30px; font-weight: 700; color: var(--ink); letter-spacing: -.02em; font-variant-numeric: tabular-nums; line-height: 1.15; margin-top: 4px; }
+.tv-root .ta-kpi-value.is-empty { font-size: 17px; font-weight: 600; color: var(--ink-3); letter-spacing: 0; padding: 8px 0 6px; }
+.tv-root .ta-kpi-foot { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.tv-root .ta-kpi-hint { position: absolute; top: 12px; right: 12px; }
+.tv-root .ta-delta.is-up { color: #047857; }
+.tv-root .ta-delta.is-down { color: #be123c; }
+.tv-root .ta-overdue { color: var(--rose); }
+
+/* «Все показатели» свёрнутыми — просто ссылкой под карточками, без пустой широкой карточки. */
+.tv-root .ta-more { padding: 0 4px; }
+.tv-root .ta-more-btn {
+  display: inline-flex; align-items: center; gap: 6px; border: 0; background: none; padding: 4px 2px;
+  cursor: pointer; font-size: 13px; font-weight: 600; color: var(--accent);
+}
+.tv-root .ta-more-btn:hover { text-decoration: underline; }
+.tv-root .ta-more-btn svg { transition: transform .18s; }
+.tv-root .ta-more-btn.is-open svg { transform: rotate(180deg); }
+.tv-root .ta-all-metrics { margin-top: 10px; }
+.tv-root .ta-metric-name { display: inline-flex; align-items: center; gap: 4px; }
+
+/* ── Таблицы ── */
+.tv-root .ta-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 13px; }
+.tv-root .ta-table th {
+  text-align: left; font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--ink-3); padding: 0 10px 8px; border-bottom: 1px solid var(--border); white-space: nowrap;
+}
+.tv-root .ta-table td { padding: 9px 10px; border-bottom: 1px solid var(--border); color: var(--ink); vertical-align: top; }
+.tv-root .ta-table tr:last-child td { border-bottom: 0; }
+.tv-root .ta-table td.is-num, .tv-root .ta-table th.is-num { text-align: right; font-variant-numeric: tabular-nums; }
+.tv-root .ta-table tr.is-clickable { cursor: pointer; }
+.tv-root .ta-table tr.is-clickable:hover td { background: var(--surface-2); }
+.tv-root .ta-table-wrap { overflow-x: auto; margin: 0 -4px; padding: 0 4px; }
+.tv-root .ta-rate { display: inline-flex; align-items: center; gap: 8px; min-width: 120px; width: 100%; }
+.tv-root .ta-rate-value { font-variant-numeric: tabular-nums; min-width: 46px; text-align: right; }
+.tv-root .ta-bar { flex: 1; height: 6px; border-radius: 99px; background: var(--fill); overflow: hidden; min-width: 60px; }
+.tv-root .ta-bar > span { display: block; height: 100%; border-radius: 99px; background: #3b82f6; }
+.tv-root .ta-drill-card { box-shadow: inset 0 0 0 1px var(--select-border); }
+
+/* ── Динамика ── */
+.tv-root .ta-chart { display: block; }
+.tv-root .ta-chart path { transition: opacity .12s; }
+.tv-root .ta-chart-grid { stroke: var(--border); stroke-width: 1; }
+.tv-root .ta-chart-axis { stroke: var(--ink-3); stroke-width: 1; opacity: .5; }
+.tv-root .ta-chart-tick { font-size: 11px; fill: var(--ink-3); font-variant-numeric: tabular-nums; }
+.tv-root .ta-chart-legend { display: flex; gap: 14px; font-size: 12px; color: var(--ink-2); margin-top: 6px; flex-wrap: wrap; }
+.tv-root .ta-chart-legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
+.tv-root .ta-chart-tip {
+  position: absolute; transform: translate(-50%, -100%); pointer-events: none; z-index: 5;
+  min-width: 170px; padding: 9px 11px; border-radius: 10px; background: var(--surface);
+  box-shadow: 0 0 0 1px rgba(15,23,42,.08), 0 10px 28px rgba(15,23,42,.16); font-size: 12px; color: var(--ink);
+}
+.tv-root .ta-chart-tip-title { font-weight: 650; margin-bottom: 6px; }
+.tv-root .ta-chart-tip-row { display: flex; align-items: center; gap: 7px; line-height: 1.7; }
+.tv-root .ta-chart-tip-row i { width: 9px; height: 9px; border-radius: 3px; flex: none; }
+.tv-root .ta-chart-tip-row span { flex: 1; color: var(--ink-2); }
+.tv-root .ta-chart-tip-row b { font-variant-numeric: tabular-nums; }
+
+@media (max-width: 1100px) {
+  .tv-root .ta-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 900px) {
+  .tv-root .ta-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tv-root .ta-more-btn svg, .tv-root .ta-chart path { transition: none; }
+}
+
+/* Тёмная тема — поверхности. */
+html[data-otp-theme="dark"] .tv-root .ta-card,
+html[data-otp-theme="dark"] .tv-root .ta-kpi { background: #1f242c; box-shadow: 0 0 0 1px rgba(255,255,255,.08); }
+html[data-otp-theme="dark"] .tv-root .ta-chart-tip { background: #262c35; box-shadow: 0 0 0 1px rgba(255,255,255,.1), 0 10px 28px rgba(0,0,0,.4); }
+html[data-otp-theme="dark"] .tv-root .ta-note { background: #2b2616; box-shadow: inset 0 0 0 1px #5c4a17; }
+
+/* ── Телефон (body.mobile-shell; слой раздела — tasks-mobile.css): управление во всю
+   ширину, период и разрезы — прокруткой вбок, без вылета за край. ── */
+body.mobile-shell .tv-root .ta-card { padding: 14px; }
+body.mobile-shell .tv-root .ta-mode,
+body.mobile-shell .tv-root .ta-basis,
+body.mobile-shell .tv-root .ta-subject { width: 100%; }
+body.mobile-shell .tv-root .ta-toolbar .ta-spacer { display: none; }
+body.mobile-shell .tv-root .ta-basis-label { margin-left: 0; }
+body.mobile-shell .tv-root .ta-toolbar > .tv-btn { flex: 1 1 0; justify-content: center; }
+body.mobile-shell .tv-root .ta-toolbar > .tv-composer-segmented,
+body.mobile-shell .tv-root .ta-card-head > .ta-groups {
+  display: flex; width: 100%; max-width: 100%; overflow-x: auto; scrollbar-width: none;
+}
+body.mobile-shell .tv-root .ta-toolbar > .tv-composer-segmented::-webkit-scrollbar,
+body.mobile-shell .tv-root .ta-card-head > .ta-groups::-webkit-scrollbar { display: none; }
+body.mobile-shell .tv-root .ta-toolbar > .tv-composer-segmented > button,
+body.mobile-shell .tv-root .ta-card-head > .ta-groups > button { flex: 1 0 auto; padding: 5px 8px; }
+/* Оболочка ставит всем [class*="-tabs"] и рядам кнопок перенос с !important — разрезам нужна прокрутка. */
+body.mobile-shell .main-content .tv-root .ta-card-head > .ta-groups { flex-wrap: nowrap !important; }
+body.mobile-shell .tv-root .ta-filters { grid-template-columns: 1fr; }
+body.mobile-shell .tv-root .ta-kpi { padding: 13px 14px 12px; }
+body.mobile-shell .tv-root .ta-kpi-value { font-size: 24px; }

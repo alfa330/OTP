@@ -198,23 +198,26 @@ body.mobile-shell .tv-root .tv-round-btn .tv-inbox-count {
 
 /* ── Вкладки раздела и «Принятые / Исходящие» — сегменты во всю ширину ── */
 
+/* Сегментов столько, сколько вкладок (--tv-tabs на самом ряду): «Аналитика» (IC-8) — у всех,
+   «Процессы» (08.12.2026) — у кого они есть. Пять и шесть в ряд — подписи мельче. */
 body.mobile-shell .main-content .tv-root .tv-workspace-tabs {
     display: grid !important;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(var(--tv-tabs, 4), minmax(0, 1fr));
     width: 100%;
     margin-bottom: 18px;
     padding: 2px;
     border-radius: 9px;
 }
 
-/* «Процессы» (08.12.2026) — пятый сегмент: пять в ряд, подписи чуть мельче. */
-body.mobile-shell .main-content .tv-root .tv-workspace-tabs.has-flows {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+body.mobile-shell .tv-root .tv-workspace-tabs .tv-workspace-tab {
+    font-size: 12px;
+    padding: 0 2px;
 }
 
 body.mobile-shell .tv-root .tv-workspace-tabs.has-flows .tv-workspace-tab {
-    font-size: 12px;
-    padding: 0 2px;
+    font-size: 11px;
+    padding: 0 1px;
+    letter-spacing: -.01em;
 }
 
 body.mobile-shell .tv-root .tv-workspace-tab,

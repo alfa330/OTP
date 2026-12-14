@@ -257,6 +257,7 @@ from db.shifts import ShiftsMixin
 from db.schedules import SchedulesMixin
 from db.group_late import GroupLateMixin
 from db.tasks import TasksMixin
+from db.task_analytics import TaskAnalyticsMixin
 from db.tez import TezMixin
 from db.operator_status import OperatorStatusMixin
 from db.supervisors import SupervisorsMixin
@@ -290,7 +291,7 @@ from db.ai_feedback import AiFeedbackMixin
 from db.baiga import BaigaMixin
 
 
-class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, BreaksMixin, ShiftsMixin, SchedulesMixin, GroupLateMixin, TasksMixin, TezMixin, OperatorStatusMixin, SupervisorsMixin, GroupsMixin, SurveysMixin, ChatRatingsMixin, WazzupMixin, ChatappMixin, SzovWallboardMixin, CallsMixin, ItTicketsMixin, TrainingsMixin, EventsMixin, SipMixin, RegContestMixin, WorkHoursMixin, ResourceFteMixin, LmsMixin, RecruitingMixin, FrontOfficeMixin, ReportsMixin, DepartmentsMixin, UsersMixin, OperatorsMixin, SalaryMixin, DialListMixin, AmoLeadsMixin, DriverChatsMixin, TelephonyMixin, AiFeedbackMixin, BaigaMixin):
+class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, BreaksMixin, ShiftsMixin, SchedulesMixin, GroupLateMixin, TasksMixin, TaskAnalyticsMixin, TezMixin, OperatorStatusMixin, SupervisorsMixin, GroupsMixin, SurveysMixin, ChatRatingsMixin, WazzupMixin, ChatappMixin, SzovWallboardMixin, CallsMixin, ItTicketsMixin, TrainingsMixin, EventsMixin, SipMixin, RegContestMixin, WorkHoursMixin, ResourceFteMixin, LmsMixin, RecruitingMixin, FrontOfficeMixin, ReportsMixin, DepartmentsMixin, UsersMixin, OperatorsMixin, SalaryMixin, DialListMixin, AmoLeadsMixin, DriverChatsMixin, TelephonyMixin, AiFeedbackMixin, BaigaMixin):
     SURVEY_OTHER_ANSWER_MAX_LENGTH = 500
     SCHEMA_INIT_LOCK_KEY = 915904137
     SCHEMA_INIT_LOCK_TIMEOUT_SEC = 120

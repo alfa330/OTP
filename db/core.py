@@ -1004,6 +1004,35 @@ _TASK_PERSONAL_LEAD_SQL = (
     " OR task_pb_owner.supervisor_id = task_pb_viewer.id))"
 )
 
+# «t — задача сотрудника смотрящего на любой доске» (IC-8, ТЗ §06 и сценарий 04:
+# «подчинённый ставит внешнюю задачу — руководитель автоматически видит её, не весь
+# внешний проект»; владелец 14.12.2026: «да» — открыть руководителю задачи его людей на
+# чужих досках только для просмотра). Руководитель — тот же, что у личных досок
+# (_TASK_PERSONAL_LEAD_SQL): глава активного отдела сотрудника и «Руководитель» из его
+# карточки (users.supervisor_id), один уровень. Задача сотрудника — где он постановщик,
+# поручитель или любой из исполнителей; наблюдение задачу руководителю не открывает
+# (ТЗ §06: «наблюдение само по себе не должно транзитивно раскрывать задачу всем
+# руководителям наблюдателя»). Только чтение: действовать решают участие и роль, и путь
+# в праве на действия не участвует (_task_actor_tx). Сотрудник находится по задаче —
+# три поиска по ключу users и короткий список её исполнителей, без перебора людей.
+# Плейсхолдеры: id смотрящего дважды; задача — t.
+_TASK_SUBORDINATE_SQL = (
+    "(EXISTS (SELECT 1 FROM users task_sub"
+    " JOIN users task_sub_boss ON task_sub_boss.id = %s"
+    " LEFT JOIN departments task_sub_dept ON task_sub_dept.id = task_sub.department_id"
+    " WHERE task_sub.id IN (t.created_by, t.requested_by_id, t.assigned_to)"
+    " AND task_sub.id <> task_sub_boss.id"
+    " AND ((task_sub_dept.is_active AND task_sub_dept.head_user_id = task_sub_boss.id)"
+    " OR task_sub.supervisor_id = task_sub_boss.id))"
+    " OR EXISTS (SELECT 1 FROM task_assignees task_sub_ta"
+    " JOIN users task_sub ON task_sub.id = task_sub_ta.user_id"
+    " JOIN users task_sub_boss ON task_sub_boss.id = %s"
+    " LEFT JOIN departments task_sub_dept ON task_sub_dept.id = task_sub.department_id"
+    " WHERE task_sub_ta.task_id = t.id AND task_sub.id <> task_sub_boss.id"
+    " AND ((task_sub_dept.is_active AND task_sub_dept.head_user_id = task_sub_boss.id)"
+    " OR task_sub.supervisor_id = task_sub_boss.id)))"
+)
+
 # «t — задача с личной доски человека выбранного проекта»: фильтр «Личные доски» под
 # доской проекта (владелец 07.12.2026: «суперадмин выбирает проект и хочет по данному
 # проекту увидеть фильтр личные доски»). Люди проекта — его состав (исполнители и

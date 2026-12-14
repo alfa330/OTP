@@ -13,7 +13,7 @@ import re
 import textwrap
 import unittest
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import List, Optional
 
 from tests import source_cache
@@ -23,8 +23,11 @@ DATABASE_SOURCE = source_cache.database_flat_path().read_text(encoding='utf-8-si
 SUPER_ADMIN, ADMIN, CREATOR, ASSIGNEE = 1, 2, 3, 4
 NEXT_RANK = 8  # что ответит «SELECT COALESCE(MAX(backlog_rank), 0) + 1»
 
-METHODS = ['update_task_board_state', '_normalize_task_priority_score']
-CLASS_ATTRS = ['TASK_PRIORITY_SCORES']
+METHODS = ['update_task_board_state', '_normalize_task_priority_score',
+           # Срок и причина переноса (IC-8, 14.12.2026) — правка доски их проверяет и пишет.
+           '_task_due_changed', '_task_due_postponed', '_task_normalize_due_reason', '_task_require_due_reason',
+           '_task_record_due_change_tx']
+CLASS_ATTRS = ['TASK_PRIORITY_SCORES', 'TASK_DUE_REASON_MAX', 'TASK_DUE_TOLERANCE']
 MODULE_NAMES = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET'}
 
 STUBS = '''
@@ -59,7 +62,7 @@ def _task_dt_to_iso(self, value):
 
 def _build_database_class():
     module = source_cache.parse(DATABASE_SOURCE)
-    namespace = {'contextlib': contextlib, 'datetime': datetime, 'ASSIGNEE': ASSIGNEE,
+    namespace = {'contextlib': contextlib, 'datetime': datetime, 'timedelta': timedelta, 'ASSIGNEE': ASSIGNEE,
                  'Optional': Optional, 'List': List}
     for node in module.body:
         names = ([node.name] if isinstance(node, ast.FunctionDef)

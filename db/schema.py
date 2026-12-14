@@ -3976,6 +3976,36 @@ class SchemaMixin:
                 CREATE INDEX IF NOT EXISTS idx_tasks_section
                 ON tasks(section_id) WHERE section_id IS NOT NULL;
             """)
+            # Сроки задачи (IC-8, ТЗ §12: «первый дедлайн неизменяем; каждый перенос
+            # фиксирует старый и новый срок, причину, автора и время»; владелец 14.12.2026 —
+            # причина обязательна, когда срок сдвигают позже или убирают). Первый срок —
+            # tasks.initial_due_at: ставится при постановке и когда задаче без срока срок
+            # дают впервые; у задач старше журнала он неизвестен (NULL), и выдумывать его
+            # из нынешнего срока нельзя — тот мог уже переноситься. Каждая смена срока
+            # человеком — строка task_due_changes (окно правки, доска, CLI); срок SLA
+            # заявки в IT двигает система, и переносом это не считается (it_tickets/sla.py,
+            # у SLA свой журнал it_ticket_sla_events). Колонки — как в ветке IC-8 (ic8-org).
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS initial_due_at TIMESTAMP;")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS task_due_changes (
+                    id SERIAL PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    old_due_at TIMESTAMP,
+                    new_due_at TIMESTAMP,
+                    reason TEXT,
+                    changed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    changed_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                );
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_due_changes_task
+                ON task_due_changes(task_id, changed_at);
+            """)
+            # Аналитика задач (IC-8) читает историю статусов пачкой задач по времени.
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_status_history_task_time
+                ON task_status_history(task_id, changed_at, id);
+            """)
             # Заявки на участие в доске (владелец 01.12.2026: «сотруднику отправлять
             # запрос… стать участником доски, запрос попадает руководителю данной
             # доски и уже подтверждается»). Решает руководитель доски — глава её

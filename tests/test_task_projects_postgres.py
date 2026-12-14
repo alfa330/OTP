@@ -103,7 +103,7 @@ def _build_database():
     wanted = {'normalize_role_value', 'role_has_min', 'ROLE_ALIASES', 'ROLE_HIERARCHY', '_UNSET',
               'BACK_OFFICE_EMPLOYEE_ROLES', 'TASK_EMPLOYEE_ROLES', 'TASK_PERSONAL_SCOPE_ROLES',
               'TASK_MANAGER_PRIVATE_DEPARTMENT_CODES', '_TASK_MANAGER_PRIVATE_SQL', '_TASK_PROJECT_LEAD_SQL',
-              '_TASK_PERSONAL_LEAD_SQL'}
+              '_TASK_PERSONAL_LEAD_SQL', '_TASK_SUBORDINATE_SQL'}
     for node in module.body:
         names = ([node.name] if isinstance(node, ast.FunctionDef)
                  else [t.id for t in getattr(node, 'targets', []) if isinstance(t, ast.Name)])
@@ -194,6 +194,12 @@ def test_only_executors_lead_and_super_admin_see_what_is_not_theirs(cur):
     cur.execute('UPDATE task_project_members SET is_executor = TRUE WHERE user_id = %s', (HR_PARTICIPANT,))
     assert _visible(cur, HR_PARTICIPANT, 'hr_manager') == [101, 103, 105]
     cur.execute('UPDATE task_projects SET department_id = NULL WHERE id = %s', (HR,))
+    # Доску без отдела глава больше не ведёт, но задачи своих сотрудников (исполнители 3 и 4 —
+    # отдел HR) видит и так: руководитель видит задачи своих людей на любой доске, только
+    # для просмотра (IC-8, владелец 14.12.2026).
+    assert _visible(cur, HR_HEAD, 'sv') == [101, 103, 105]
+    # Ушли люди из отдела — и их задачи главе больше не видны.
+    cur.execute('UPDATE users SET department_id = 300 WHERE id IN (3, 4)')
     assert _visible(cur, HR_HEAD, 'sv') == []
 
 

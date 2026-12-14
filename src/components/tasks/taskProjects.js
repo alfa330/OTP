@@ -76,6 +76,12 @@ export const projectLabel = (project) => {
    своему проекту»), поэтому она и в переключателе, и в окне «Доски». */
 export const isLeadOnlyProject = (project) => project?.access === 'lead';
 
+/* Чужая доска, где руководителю видны задачи его сотрудников (IC-8, 14.12.2026: «открыть
+   руководителю задачи его людей на чужих досках только для просмотра»): уровень
+   'subordinates'. В переключателе — с пометкой: остальные задачи доски ему не видны,
+   ставить туда задачи и вести её состав он не может. */
+export const isSubordinatesOnlyProject = (project) => project?.access === 'subordinates';
+
 /* Архивная доска остаётся в переключателе, пока на ней есть задачи: их надо
    где-то смотреть. Пустую архивную не показываем — это пункт в никуда. Личных досок
    (IC-8) в переключателе нет (владелец 07.12.2026: «по доскам сделать как сейчас на
@@ -97,10 +103,12 @@ export const buildProjectOptions = (projects, unassignedCount = 0, selectedValue
     .sort(byCode);
   const options = [
     { value: TASK_PROJECT_ALL, label: 'Все проекты' },
-    ...list.map((project) => ({
-      value: String(project.id),
-      label: project?.is_archived ? `${projectLabel(project)} · архив` : projectLabel(project),
-    })),
+    ...list.map((project) => {
+      const base = isSubordinatesOnlyProject(project)
+        ? `${projectLabel(project)} · задачи сотрудников`
+        : projectLabel(project);
+      return { value: String(project.id), label: project?.is_archived ? `${base} · архив` : base };
+    }),
   ];
   if (Number(unassignedCount) > 0 || selected === TASK_PROJECT_NONE) {
     options.push({ value: TASK_PROJECT_NONE, label: 'Без проекта' });

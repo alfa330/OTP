@@ -257,7 +257,9 @@ class WorkspaceFrontendTests(unittest.TestCase):
     def test_admin_can_open_a_named_employee_board(self):
         self.assertIn("import CustomSelect from '../ui/CustomSelect';", self.src)
         self.assertIn("people = [],", self.src)
-        self.assertIn(") : isAdmin ? (", self.src)
+        # Чужая доска с задачами сотрудников (IC-8, 14.12.2026) открывается целиком — выбора нет.
+        self.assertIn(") : employeesBoard ? null : isAdmin ? (", self.src)
+        self.assertIn("scope: peopleBoardsView ? personalValue : (employeesBoard ? 'all' : pickedScope),", self.src)
         # «Личная доска» (IC-8) — пунктом того же выбора, у всех, у кого она есть.
         self.assertIn("...(personalBoardId ? [{ value: 'personal', label: 'Личная доска' }] : []),", self.src)
         # В «Личных досках» проекта выбор свой: «Все» и сотрудники проекта (07.12.2026).
@@ -324,8 +326,11 @@ class TasksViewIntegrationTests(unittest.TestCase):
         start = self.src.index("const WORKSPACE_TABS = [")
         block = self.src[start:self.src.index("];", start)]
         ids = re.findall(r"id: '([a-z]+)'", block)
-        # «Процессы» (08.12.2026) — пятой: видна, только когда сервер их знает и человеку есть что в них делать.
-        self.assertEqual(ids, ["overview", "backlog", "board", "timeline", "flows"])
+        # «Процессы» (08.12.2026) — видна, только когда сервер их знает и человеку есть что в них делать;
+        # «Аналитика» (IC-8, 14.12.2026) — у всех, последней.
+        self.assertEqual(ids, ["overview", "backlog", "board", "timeline", "flows", "analytics"])
+        # Ряд вкладок делится на их число: «Процессы» есть не у всех.
+        self.assertIn("style={{ '--tv-tabs': visibleWorkspaceTabs.length }}", self.src)
 
     def test_workspace_is_mounted_with_handlers(self):
         self.assertIn("import TaskBoardWorkspace from './TaskBoardWorkspace';", self.src)
@@ -1928,7 +1933,9 @@ class ProjectSwitcherTests(unittest.TestCase):
         self.assertIn("onChange={changeProjectFilter}", block)
         # Без единой доски переключатель не рисуем: кнопка с одним «Все проекты» — шум.
         # Во вкладке «Процессы» (08.12.2026) доска не выбирается — переключателя там нет.
-        self.assertIn("{showProjectSwitcher && workspaceTab !== 'flows' && (", self.view_src)
+        # На «Процессах» и «Аналитике» (IC-8) доска не выбирается — по всем доступным сразу.
+        self.assertIn("{showProjectSwitcher && workspaceTab !== 'flows' && workspaceTab !== 'analytics' && (",
+                      self.view_src)
 
     def test_project_reaches_every_task_query_of_the_section(self):
         # Список «Все задачи».
@@ -1956,7 +1963,8 @@ class ProjectSwitcherTests(unittest.TestCase):
         self.assertIn("const isProjectResolved = projectFilter !== null;", self.view_src)
         self.assertIn("if (!user || !canAccessTasks || !isProjectResolved) return;", self.view_src)
         # Доска не монтируется и во вкладке «Процессы» (08.12.2026): там своя вкладка, не доска.
-        self.assertIn("{workspaceTab !== 'overview' && workspaceTab !== 'flows' && isProjectResolved && (", self.view_src)
+        self.assertIn("{!BOARDLESS_TABS.has(workspaceTab) && isProjectResolved && (", self.view_src)
+        self.assertIn("const BOARDLESS_TABS = new Set(['overview', 'flows', 'analytics']);", self.view_src)
 
     def test_stale_or_unknown_project_falls_back_instead_of_showing_nothing(self):
         start = self.projects_src.index("export const resolveInitialProject =")

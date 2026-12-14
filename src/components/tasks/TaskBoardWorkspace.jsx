@@ -23,6 +23,7 @@ import {
 } from './backlogOrder';
 import PriorityScoreControl, { PriorityScoreBadge, PriorityScoreDot } from './PriorityScoreControl';
 import TaskDateTimeField from './TaskDateTimeField';
+import { DUE_REASON_ISSUE, DUE_REASON_MAX, isDuePostponed } from './taskDueReason';
 import { groupTasksByDay } from './boardGrouping';
 import { taskAssignees, taskAssigneesLabel } from './taskAssignees';
 import { taskKeyOf } from './taskProjects';
@@ -702,8 +703,13 @@ const PLAN_POPOVER_WIDTH = 248;
 const PlanPopover = ({ task, canPlan, anchorRef, onApply, onClose }) => {
   const [estimate, setEstimate] = useState(task?.estimate_minutes ? String(task.estimate_minutes) : '');
   const [due, setDue] = useState(toDatetimeLocalValue(task?.due_at));
+  // Причина переноса (IC-8, владелец 14.12.2026): срок сдвинули позже или сняли.
+  const [dueReason, setDueReason] = useState('');
+  const [reasonMissing, setReasonMissing] = useState(false);
   const [position, setPosition] = useState(null);
   const ref = useRef(null);
+  const initialDue = toDatetimeLocalValue(task?.due_at);
+  const postponed = canPlan && due !== initialDue && isDuePostponed(initialDue, due);
 
   // Поповер живёт в портале: колонки доски скроллятся по горизонтали и обрезали бы его.
   useLayoutEffect(() => {
@@ -749,10 +755,17 @@ const PlanPopover = ({ task, canPlan, anchorRef, onApply, onClose }) => {
     const patch = {};
     const nextEstimate = estimate.trim() === '' ? null : Number(estimate);
     if ((task?.estimate_minutes ?? null) !== nextEstimate) patch.estimate_minutes = nextEstimate;
-    if (canPlan) {
-      const nextDue = due ? new Date(due).toISOString() : null;
-      const currentDue = task?.due_at ? new Date(task.due_at).toISOString() : null;
-      if (nextDue !== currentDue) patch.due_at = nextDue;
+    if (canPlan && due !== initialDue) {
+      // Срок поля — с точностью до минуты: тот же срок без секунд — не правка.
+      patch.due_at = due ? new Date(due).toISOString() : null;
+      if (postponed) {
+        const reason = dueReason.trim();
+        if (!reason) {
+          setReasonMissing(true);
+          return;
+        }
+        patch.due_reason = reason;
+      }
     }
     onApply(patch);
     onClose();
@@ -808,6 +821,23 @@ const PlanPopover = ({ task, canPlan, anchorRef, onApply, onClose }) => {
             <button type="button" onClick={() => quickDue(7)} className="rounded-lg bg-slate-100 px-2 py-1 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-200">+неделя</button>
           </div>
           <TaskDateTimeField size="sm" className="mt-1.5" value={due} onChange={setDue} ariaLabel="Дедлайн" />
+          {postponed && (
+            <>
+              <p className="mt-3 px-0.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Причина переноса</p>
+              <input
+                type="text"
+                value={dueReason}
+                maxLength={DUE_REASON_MAX}
+                onChange={(event) => { setDueReason(event.target.value); setReasonMissing(false); }}
+                placeholder={due ? 'Почему срок сдвинулся' : 'Почему срок снят'}
+                aria-invalid={reasonMissing}
+                className={`mt-1.5 w-full rounded-lg border bg-white px-2.5 py-1.5 text-[12.5px] text-slate-800 outline-none transition focus:border-blue-400 ${
+                  reasonMissing ? 'border-rose-300 ring-2 ring-rose-100' : 'border-slate-200'
+                }`}
+              />
+              {reasonMissing && <p className="mt-1 px-0.5 text-[11.5px] font-medium text-rose-600">{DUE_REASON_ISSUE}</p>}
+            </>
+          )}
         </>
       )}
 
@@ -2038,6 +2068,10 @@ const TaskBoardWorkspace = ({
      проекта. «Мои» и «На мне» там всегда пусты — открываются целиком, а выбор охвата
      прячется. */
   peopleBoardsView = false,
+  /* Чужая доска, где смотрящему видны только задачи его сотрудников (IC-8, 14.12.2026,
+     уровень 'subordinates'): «Мои» и «На мне» там пусты — открывается целиком, выбора
+     охвата нет, карточки не переносят. */
+  employeesBoard = false,
   /* Своя личная доска (IC-8) — пункт «Личная доска» в выборе над доской; null — её нет. */
   personalBoardId = null,
   /* «Личные доски» людей проекта — кого из них выбрать: люди проекта, видные смотрящему
@@ -2068,7 +2102,7 @@ const TaskBoardWorkspace = ({
   /* Что открыть: «Личная доска» — своя личная доска вместо проекта и раздела из шапки
      (владелец 07.12.2026: «по фильтрам пусть остаётся как сейчас, но добавить личная доска»). */
   const { scope, projectId, sectionId } = resolveScopeTarget({
-    scope: peopleBoardsView ? personalValue : pickedScope,
+    scope: peopleBoardsView ? personalValue : (employeesBoard ? 'all' : pickedScope),
     projectId: pickedProjectId,
     sectionId: pickedSectionId,
     personalBoardId,
@@ -2696,7 +2730,7 @@ const TaskBoardWorkspace = ({
               searchable={personalOptions.length > 8}
               searchPlaceholder="Найти сотрудника…"
             />
-          ) : isAdmin ? (
+          ) : employeesBoard ? null : isAdmin ? (
             <CustomSelect
               className="tb-scope-select w-full sm:w-[240px]"
               variant="ios"
@@ -2732,8 +2766,9 @@ const TaskBoardWorkspace = ({
           />
         </div>
         <div className="tb-toolbar-side flex items-center gap-3">
-          {/* На чужих личных досках (IC-8) карточки не переносят — подсказки нет. */}
-          {mode === 'board' && !peopleBoardsView && (
+          {/* На чужих личных досках и досках с задачами сотрудников (IC-8) карточки не
+              переносят — подсказки нет. */}
+          {mode === 'board' && !peopleBoardsView && !employeesBoard && (
             <span
               className={`tb-drag-hint text-[11.5px] text-slate-400${isSearching ? ' invisible' : ''}`}
               aria-hidden={isSearching || undefined}

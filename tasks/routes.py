@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import requests
+import task_analytics_export
 import task_projects
 import threading
 import time
@@ -1650,6 +1651,54 @@ def build_tasks_blueprint(
             download_name='Задачи_%s.xlsx' % now.strftime('%Y-%m-%d')
         )
 
+    # ─── «Аналитика» (IC-8, ТЗ §11–12) ──────────────────────────────────────
+    # Отбор — охват раздела (db/task_analytics.py): в отчёт и в файл не попадает
+    # ничего сверх того, что человек видит на досках.
+    _TASK_ANALYTICS_ARGS = ('mode', 'basis', 'date_from', 'date_to', 'sub_role', 'subject_id',
+                            'project_ids', 'department_ids', 'person_ids', 'statuses', 'tags', 'priorities')
+
+    def _task_analytics_query():
+        return {key: request.args.get(key) for key in _TASK_ANALYTICS_ARGS}
+
+    @bp.route('/tasks/analytics', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    def task_analytics_report():
+        requester_id, requester, guard_response, guard_status = _task_route_guard()
+        if guard_response is not None:
+            return guard_response, guard_status
+        requester_role = getattr(g, 'effective_task_role', requester[3])
+        try:
+            report = db.get_task_analytics(requester_id, requester_role, _task_analytics_query())
+        except PermissionError:
+            return jsonify({"error": "You do not have access to this task"}), 403
+        except Exception:
+            logging.exception('tasks: аналитика не посчиталась')
+            return jsonify({"error": "Internal server error"}), 500
+        return jsonify({"status": "success", **report}), 200
+
+    @bp.route('/tasks/analytics/export', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    def task_analytics_export_excel():
+        requester_id, requester, guard_response, guard_status = _task_route_guard()
+        if guard_response is not None:
+            return guard_response, guard_status
+        requester_role = getattr(g, 'effective_task_role', requester[3])
+        try:
+            report = db.get_task_analytics(requester_id, requester_role, _task_analytics_query(),
+                                           include_tasks=True)
+            stream = task_analytics_export.build_workbook(report)
+        except PermissionError:
+            return jsonify({"error": "You do not have access to this task"}), 403
+        except Exception:
+            logging.exception('tasks: выгрузка аналитики не удалась')
+            return jsonify({"error": "Internal server error"}), 500
+        return send_file(
+            stream,
+            mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            as_attachment=True,
+            download_name='Аналитика_задач_%s.xlsx' % datetime.now().strftime('%Y-%m-%d')
+        )
+
     @bp.route('/tasks', methods=['GET', 'POST', 'OPTIONS'])
     @require_api_key
     def handle_tasks():
@@ -1717,6 +1766,8 @@ def build_tasks_blueprint(
                 backlog_filter = (request.args.get('backlog') or '').strip().lower() or None
                 mine_filter = (request.args.get('mine') or '').strip().lower() or None
                 task_id_filter = (request.args.get('task_id') or '').strip() or None
+                # Набор задач по id — список за числом «Аналитики» (IC-8): «12,40,41».
+                task_ids_filter = (request.args.get('ids') or '').strip() or None
                 sort_order = (request.args.get('sort') or '').strip().lower() or None
                 # Отдел задачи = отдел её постановщика; 'none' — постановщики без отдела.
                 department_filter = (request.args.get('department_id') or '').strip().lower() or None
@@ -1778,7 +1829,8 @@ def build_tasks_blueprint(
                         include_summary=include_summary,
                         project_id=project_filter,
                         task_key=task_key_filter,
-                        section_id=section_filter
+                        section_id=section_filter,
+                        task_ids=task_ids_filter
                     )
                 except ValueError as e:
                     error_code = str(e)
@@ -2301,6 +2353,8 @@ def build_tasks_blueprint(
                         edit_kwargs["checklist_items"] = checklist_items
                     if has_due_at:
                         edit_kwargs["due_at"] = data.get('due_at')
+                    if 'due_reason' in data:
+                        edit_kwargs["due_reason"] = data.get('due_reason')
                     if has_estimate:
                         edit_kwargs["estimate_minutes"] = estimate_minutes
                     if has_planned_start:
@@ -2345,6 +2399,10 @@ def build_tasks_blueprint(
                         return jsonify({"error": "Invalid priority"}), 400
                     if code == 'INVALID_DEADLINE':
                         return jsonify({"error": "Invalid deadline"}), 400
+                    if code == 'DUE_REASON_REQUIRED':
+                        return jsonify({"error": "Укажите причину переноса срока", "code": code}), 400
+                    if code == 'DUE_REASON_TOO_LONG':
+                        return jsonify({"error": "Причина переноса — не длиннее 500 символов", "code": code}), 400
                     if code == 'INVALID_RECURRENCE_TYPE':
                         return jsonify({"error": "Invalid recurrence_type"}), 400
                     if code == 'INVALID_RECURRENCE_INTERVAL':
@@ -2538,7 +2596,10 @@ def build_tasks_blueprint(
                 'TASK_FORBIDDEN': ("You do not have access to this task", 403),
                 'ONLY_CREATOR_CAN_PLAN': ("Сроки задачи меняет постановщик или админ", 403),
                 'INVALID_PRIORITY_SCORE': ("Балл — число от 1 до 5", 400),
-                'ONLY_SUPER_ADMIN_SCORE': ("Балл ставят только суперадмины", 403)
+                'ONLY_SUPER_ADMIN_SCORE': ("Балл ставят только суперадмины", 403),
+                # Перенос срока позже или снятие срока — с причиной (IC-8, 14.12.2026).
+                'DUE_REASON_REQUIRED': ("Укажите причину переноса срока", 400),
+                'DUE_REASON_TOO_LONG': ("Причина переноса — не длиннее 500 символов", 400)
             }
 
             results = []
@@ -2573,12 +2634,14 @@ def build_tasks_blueprint(
                     kwargs["reminder_minutes_before"] = raw_item.get('reminder_minutes_before')
                 if 'priority_score' in raw_item:
                     kwargs["priority_score"] = raw_item.get('priority_score')
+                if 'due_reason' in raw_item:
+                    kwargs["due_reason"] = raw_item.get('due_reason')
 
                 try:
                     result = db.update_task_board_state(**kwargs)
                 except ValueError as value_error:
                     message, code = error_map.get(str(value_error), (str(value_error), 400))
-                    return jsonify({"error": message, "task_id": item_task_id}), code
+                    return jsonify({"error": message, "task_id": item_task_id, "code": str(value_error)}), code
                 except PermissionError as permission_error:
                     message, code = error_map.get(str(permission_error), (str(permission_error), 403))
                     return jsonify({"error": message, "task_id": item_task_id}), code
