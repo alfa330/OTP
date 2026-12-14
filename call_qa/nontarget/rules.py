@@ -512,6 +512,11 @@ def decide_verdict(facts, ai, checklist, sla):
         return VERDICT_NO_DATA
     if status.get('reason_match') == STATUS_VIOLATED:
         return VERDICT_WRONG_REASON
+    # 🟡 и 🟢 по БФТ — «причина верная». Если фактическую причину назвать нельзя, подтверждать
+    # нечего: заявка уходит на ручную проверку, а не в «подтверждённые» (живой случай 13.12 —
+    # «Нет 18 лет» без единого слова клиента о возрасте).
+    if status.get('reason_match') != STATUS_MET:
+        return VERDICT_NO_DATA
     if any(status.get(code) == STATUS_VIOLATED for code in SLA_CODES):
         return VERDICT_SLA
     return VERDICT_CONFIRMED

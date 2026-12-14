@@ -118,11 +118,13 @@ def test_insufficient_data_from_model_is_gray():
     assert _verdict(facts, _ai(data_sufficient=False))[0] == rules.VERDICT_NO_DATA
 
 
-def test_unknown_model_reason_does_not_break_reason_match():
+def test_unknown_actual_reason_is_not_confirmed():
     facts = _facts([_call(2, talk=95, transcribed=True)])
     verdict, checklist = _verdict(facts, _ai(actual_reason='что-то своё'))
     assert {item['code']: item['status'] for item in checklist}['reason_match'] == rules.STATUS_NO_DATA
-    assert verdict == rules.VERDICT_CONFIRMED
+    assert verdict == rules.VERDICT_NO_DATA                     # «причина верная» не доказана — не 🟢 и не 🟡
+    ai = _ai(actual_reason='unknown', criteria=[{'code': 'reason_confirmed', 'status': 'violated', 'evidence': '—'}])
+    assert _verdict(facts, ai)[0] == rules.VERDICT_NO_DATA
 
 
 def test_reason_compare_ignores_spacing_and_yo():
