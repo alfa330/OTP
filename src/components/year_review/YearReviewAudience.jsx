@@ -1,0 +1,319 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import FaIcon from '../common/FaIcon';
+import InfoHint from '../common/InfoHint';
+import { IosSegmented, IosToggle, iosCard, iosInput } from '../ui/ios';
+import { PixelDisc } from './PixelArt';
+import { fetchYearReviewAudience, saveYearReviewHidden, saveYearReviewShow } from './yearReviewApi';
+
+/* «Итоги года» → «Кому показываются» (вкладка «Ивентов», только админы; владелец 14.12.2026: «сделай список у кого
+ * отображается, так же возможность им их отключать»).
+ *
+ * Список собирает сервер по правилу (year_review/audience.py): СВ СЗоВ и ОП и операторы их групп; стажёрам,
+ * тренерам, главам отделов, Тез КЦ и остальным — нет. Сверху — показ сезона: пока он выключен, итоги не видит
+ * никто, и список можно спокойно сверить; у каждого человека — свой переключатель «показывать» и просмотр его
+ * итогов (так же, как увидит он сам). */
+
+const RULE_TEXT = 'Супервайзеры СЗоВ и ОП и операторы их групп — чат-менеджеры и верификаторы тоже. '
+    + 'Не попадают: стажёры, тренеры, главы отделов, Тез КЦ и другие отделы, операторы без группы. '
+    + 'Состав — на сегодня, по группам.';
+const SHOW_OPTIONS = [{ value: 'off', label: 'Выключен' }, { value: 'on', label: 'Включён' }];
+const DEPARTMENTS = [{ value: 'all', label: 'Все' }, { value: 'szov', label: 'СЗоВ' }, { value: 'op', label: 'ОП' }];
+const STATES = [{ value: 'all', label: 'Все' }, { value: 'hidden', label: 'Скрытые' }];
+const DEPARTMENT_TITLES = { szov: 'СЗоВ', op: 'ОП' };
+
+const normalize = (value) => String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
+
+const plural = (count, forms) => {
+    const n = Math.abs(Number(count) || 0) % 100;
+    const last = n % 10;
+    if (n > 10 && n < 20) return forms[2];
+    if (last > 1 && last < 5) return forms[1];
+    if (last === 1) return forms[0];
+    return forms[2];
+};
+
+const errorText = (error, fallback) => error?.response?.data?.error || fallback;
+
+function initials(name) {
+    const parts = String(name || '').split(/\s+/).filter(Boolean);
+    return (parts[1] ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2)).toUpperCase();
+}
+
+function Counter({ value, label, tone = 'slate' }) {
+    const tones = {
+        blue: 'bg-blue-50 text-blue-700 ring-blue-100',
+        slate: 'bg-slate-50 text-slate-700 ring-slate-200/70',
+        amber: 'bg-amber-50 text-amber-700 ring-amber-100',
+    };
+    return (
+        <div className={`flex min-w-0 flex-col rounded-2xl px-4 py-3 ring-1 ${tones[tone] || tones.slate}`}>
+            <span className="text-[22px] font-bold leading-none tabular-nums">{value}</span>
+            <span className="mt-1.5 truncate text-[12px] font-medium opacity-80">{label}</span>
+        </div>
+    );
+}
+
+function PersonRow({ person, busy, onToggle, onOpen }) {
+    const shown = !person.hidden;
+    return (
+        <li className="flex items-center gap-3 px-4 py-3 sm:px-5">
+            <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold ${
+                person.role === 'sv' ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700'} ${shown ? '' : 'opacity-40'}`}>
+                {initials(person.name)}
+            </div>
+            <div className={`min-w-0 flex-1 ${shown ? '' : 'opacity-50'}`}>
+                <div className="truncate text-[14.5px] font-semibold text-slate-900">{person.name}</div>
+                <div className="truncate text-[12.5px] text-slate-500">
+                    {person.title}
+                    {person.groups?.length ? ` · ${person.groups.join(', ')}` : ''}
+                </div>
+            </div>
+            {!shown && (
+                <span className="hidden shrink-0 rounded-full bg-slate-100 px-2.5 py-1 text-[11.5px] font-medium text-slate-500 sm:inline-flex">
+                    Скрыто
+                </span>
+            )}
+            <button
+                type="button"
+                onClick={() => onOpen(person)}
+                className="inline-flex h-9 shrink-0 items-center gap-2 rounded-xl px-3 text-[13px] font-medium text-blue-700 transition hover:bg-blue-50 active:scale-[0.98]"
+                aria-label={`Посмотреть итоги: ${person.name}`}
+                title="Посмотреть итоги так, как их увидит сотрудник"
+            >
+                <FaIcon className="fas fa-play text-[11px]" />
+                <span className="hidden md:inline">Посмотреть</span>
+            </button>
+            <IosToggle
+                checked={shown}
+                disabled={busy}
+                onChange={(next) => onToggle(person, next)}
+                ariaLabel={`${shown ? 'Скрыть' : 'Показывать'} итоги: ${person.name}`}
+            />
+        </li>
+    );
+}
+
+export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, notify, onOpenReview }) {
+    const headersRef = useRef(withAccessTokenHeader);
+    headersRef.current = withAccessTokenHeader;
+    const headers = useCallback(() => headersRef.current?.() || {}, []);
+    const [load, setLoad] = useState({ status: 'loading', data: null, error: '' });
+    const [showBusy, setShowBusy] = useState(false);
+    const [busyIds, setBusyIds] = useState(() => new Set());
+    const [query, setQuery] = useState('');
+    const [department, setDepartment] = useState('all');
+    const [state, setState] = useState('all');
+
+    const reload = useCallback(() => {
+        let alive = true;
+        setLoad((prev) => ({ ...prev, status: prev.data ? 'ready' : 'loading', error: '' }));
+        fetchYearReviewAudience({ apiBaseUrl, withAccessTokenHeader: headers })
+            .then((data) => alive && setLoad({ status: 'ready', data, error: '' }))
+            .catch((error) => alive && setLoad({ status: 'error', data: null, error: errorText(error, 'Не удалось загрузить список') }));
+        return () => {
+            alive = false;
+        };
+    }, [apiBaseUrl, headers]);
+
+    useEffect(() => reload(), [reload]);
+
+    const data = load.data;
+    const people = useMemo(() => data?.people || [], [data]);
+    const counts = useMemo(() => {
+        const shown = people.filter((person) => !person.hidden);
+        return {
+            total: people.length,
+            shown: shown.length,
+            hidden: people.length - shown.length,
+            sv: shown.filter((person) => person.role === 'sv').length,
+            operators: shown.filter((person) => person.role !== 'sv').length,
+            szov: shown.filter((person) => person.department === 'szov').length,
+            op: shown.filter((person) => person.department === 'op').length,
+        };
+    }, [people]);
+
+    const visible = useMemo(() => {
+        const needle = normalize(query);
+        return people.filter((person) => {
+            if (department !== 'all' && person.department !== department) return false;
+            if (state === 'hidden' && !person.hidden) return false;
+            if (!needle) return true;
+            return normalize(person.name).includes(needle) || (person.groups || []).some((group) => normalize(group).includes(needle));
+        });
+    }, [people, query, department, state]);
+
+    const sections = useMemo(() => ['szov', 'op']
+        .map((code) => ({ code, people: visible.filter((person) => person.department === code) }))
+        .filter((section) => section.people.length > 0), [visible]);
+
+    const switchShow = useCallback((value) => {
+        const enabled = value === 'on';
+        if (!data || data.enabled === enabled || showBusy) return;
+        setShowBusy(true);
+        setLoad((prev) => ({ ...prev, data: { ...prev.data, enabled } }));
+        saveYearReviewShow({ apiBaseUrl, withAccessTokenHeader: headers, enabled })
+            .then(() => notify?.(enabled
+                ? `Показ включён: итоги видят ${counts.shown} ${plural(counts.shown, ['сотрудник', 'сотрудника', 'сотрудников'])}`
+                : 'Показ выключен: итоги никто не видит'))
+            .catch((error) => {
+                setLoad((prev) => ({ ...prev, data: { ...prev.data, enabled: !enabled } }));
+                notify?.(errorText(error, 'Не удалось переключить показ'), 'error');
+            })
+            .finally(() => setShowBusy(false));
+    }, [apiBaseUrl, counts.shown, data, headers, notify, showBusy]);
+
+    const togglePerson = useCallback((person, show) => {
+        const hidden = !show;
+        setBusyIds((prev) => new Set(prev).add(person.id));
+        const patch = (value) => setLoad((prev) => ({
+            ...prev,
+            data: { ...prev.data, people: prev.data.people.map((item) => (item.id === person.id ? { ...item, hidden: value } : item)) },
+        }));
+        patch(hidden);
+        saveYearReviewHidden({ apiBaseUrl, withAccessTokenHeader: headers, personId: person.id, hidden })
+            .catch((error) => {
+                patch(!hidden);
+                notify?.(errorText(error, 'Не удалось сохранить'), 'error');
+            })
+            .finally(() => setBusyIds((prev) => {
+                const next = new Set(prev);
+                next.delete(person.id);
+                return next;
+            }));
+    }, [apiBaseUrl, headers, notify]);
+
+    const year = data?.year || new Date().getFullYear();
+    const digits = String(year).split('');
+    const enabled = Boolean(data?.enabled);
+
+    return (
+        <div className="mx-auto w-full max-w-5xl space-y-4">
+            <section className={`${iosCard} overflow-hidden`}>
+                <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-5 sm:px-6">
+                    <div className="flex min-w-0 items-center gap-4">
+                        <div className="flex shrink-0 items-center -space-x-1.5" aria-hidden="true">
+                            {digits.map((digit, index) => (
+                                <div key={`${digit}-${index}`} className="w-8">
+                                    <PixelDisc digit={digit} variant={index === 1 || index === 2 ? 'white' : 'orange'} />
+                                </div>
+                            ))}
+                        </div>
+                        <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                                <h3 className="text-[19px] font-bold leading-tight text-slate-900">Итоги {year}</h3>
+                                <InfoHint title="Кому положены итоги" text={RULE_TEXT} />
+                            </div>
+                            <p className="mt-0.5 text-[13px] text-slate-500">Кому показываются истории</p>
+                        </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3">
+                        <span className="text-[13px] font-medium text-slate-600">Показ сотрудникам</span>
+                        <IosSegmented
+                            value={enabled ? 'on' : 'off'}
+                            options={SHOW_OPTIONS}
+                            onChange={switchShow}
+                            ariaLabel="Показ итогов сотрудникам"
+                            slide
+                        />
+                        <InfoHint
+                            side="right"
+                            title="Показ сотрудникам"
+                            text={'Выключен — итоги не видит никто: сверьте список и включите. Включён — баннер в «Моих часах» '
+                                + 'и «Профиле» и истории у всех из списка, кроме скрытых переключателем. Админ смотрит итоги '
+                                + 'любого кнопкой «Посмотреть» в любом случае.'}
+                        />
+                    </div>
+                </div>
+                {load.status === 'ready' && (
+                    <div className={`border-t px-5 py-3 text-[13px] sm:px-6 ${enabled
+                        ? 'border-emerald-100 bg-emerald-50/70 text-emerald-800'
+                        : 'border-amber-100 bg-amber-50/70 text-amber-800'}`}
+                    >
+                        {enabled
+                            ? `Итоги видят ${counts.shown} ${plural(counts.shown, ['сотрудник', 'сотрудника', 'сотрудников'])}.`
+                            : `Сейчас итоги не видит никто. После включения их увидят ${counts.shown} ${
+                                plural(counts.shown, ['сотрудник', 'сотрудника', 'сотрудников'])}.`}
+                    </div>
+                )}
+            </section>
+
+            {load.status === 'error' && (
+                <div className={`${iosCard} flex items-center justify-between gap-3 px-5 py-4`}>
+                    <span className="text-[14px] text-slate-700">{load.error}</span>
+                    <button type="button" onClick={reload} className="rounded-xl bg-slate-100 px-4 py-2 text-[13px] font-semibold text-slate-700 hover:bg-slate-200">
+                        Повторить
+                    </button>
+                </div>
+            )}
+
+            {load.status === 'loading' && (
+                <div className={`${iosCard} space-y-3 p-5`} aria-busy="true">
+                    {Array.from({ length: 6 }).map((_, index) => (
+                        <div key={index} className="flex items-center gap-3">
+                            <div className="h-10 w-10 animate-pulse rounded-full bg-slate-100" />
+                            <div className="flex-1 space-y-2">
+                                <div className="h-3 w-1/3 animate-pulse rounded bg-slate-100" />
+                                <div className="h-3 w-1/2 animate-pulse rounded bg-slate-100" />
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            )}
+
+            {load.status === 'ready' && (
+                <>
+                    <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                        <Counter value={counts.shown} label={enabled ? 'видят итоги' : 'увидят после включения'} tone="blue" />
+                        <Counter value={counts.hidden} label="скрыто" tone={counts.hidden ? 'amber' : 'slate'} />
+                        <Counter value={`${counts.szov} · ${counts.op}`} label="СЗоВ · ОП" />
+                        <Counter value={`${counts.sv} · ${counts.operators}`} label="супервайзеры · операторы" />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3">
+                        <div className="relative min-w-[220px] flex-1">
+                            <FaIcon className="fas fa-magnifying-glass pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[13px] text-slate-400" />
+                            <input
+                                type="search"
+                                value={query}
+                                onChange={(event) => setQuery(event.target.value)}
+                                placeholder="ФИО или группа"
+                                className={`${iosInput} pl-10`}
+                                aria-label="Поиск по ФИО или группе"
+                            />
+                        </div>
+                        <IosSegmented value={department} options={DEPARTMENTS} onChange={setDepartment} ariaLabel="Отдел" slide />
+                        <IosSegmented value={state} options={STATES} onChange={setState} ariaLabel="Показ" slide />
+                    </div>
+
+                    {sections.length === 0 ? (
+                        <div className={`${iosCard} px-5 py-10 text-center text-[14px] text-slate-500`}>
+                            {people.length ? 'Никого не нашлось — измените поиск или фильтр' : 'По правилу итоги сейчас не положены никому'}
+                        </div>
+                    ) : sections.map((section) => (
+                        <section key={section.code} className="space-y-1.5">
+                            <div className="flex items-baseline justify-between px-1">
+                                <span className="text-[12px] font-semibold uppercase tracking-wider text-slate-500">
+                                    {DEPARTMENT_TITLES[section.code]}
+                                </span>
+                                <span className="text-[12px] text-slate-400">
+                                    {section.people.length} {plural(section.people.length, ['человек', 'человека', 'человек'])}
+                                </span>
+                            </div>
+                            <ul className={`${iosCard} divide-y divide-slate-100`}>
+                                {section.people.map((person) => (
+                                    <PersonRow
+                                        key={person.id}
+                                        person={person}
+                                        busy={busyIds.has(person.id)}
+                                        onToggle={togglePerson}
+                                        onOpen={(item) => onOpenReview?.(item.id)}
+                                    />
+                                ))}
+                            </ul>
+                        </section>
+                    ))}
+                </>
+            )}
+        </div>
+    );
+}

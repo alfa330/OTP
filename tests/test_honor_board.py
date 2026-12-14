@@ -1471,7 +1471,10 @@ class WiringTests(unittest.TestCase):
         events = (ROOT / 'src' / 'components' / 'events' / 'EventsView.jsx').read_text(encoding='utf-8')
         self.assertIn('const honorHidden = honorBoardHiddenFor(user);', events)
         self.assertIn("const bellFocus = !honorHidden && focusRequest?.tab === 'honor'", events)
-        self.assertIn('{!honorHidden && (\n                <div>\n                    <IosSegmented', events)
+        # Вкладка доски — только тем, кому она показывается; ряд вкладок — когда их больше одной (у админа в сезон
+        # итогов есть ещё «Итоги года», 14.12.2026).
+        self.assertIn("...EVENTS_TABS.filter((item) => item.value !== 'honor' || !honorHidden),", events)
+        self.assertIn('{tabs.length > 1 && (\n                <div>\n                    <IosSegmented', events)
         self.assertIn('{honorMounted && !honorHidden && (', events)
 
     def test_events_view_has_honor_tab_and_bell_focus(self):

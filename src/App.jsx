@@ -161,6 +161,7 @@ import IosDatePicker from './components/ui/DatePicker';
 import CustomSelect from './components/ui/CustomSelect';
 import MonthPicker from './components/trainings/MonthPicker';
 import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, isDepartmentHead, headedDepartmentId, headedDepartmentsOf } from './utils/roles';
+import { yearReviewSeason } from './components/year_review/yearReviewModel';
 import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, isRestrictedTrainee, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed, traineeViewsAllow } from './utils/departmentViews';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
@@ -373,6 +374,10 @@ const HiringView = lazyWithRetry(() => import('./components/hiring/HiringView'))
 const ClientCardsView = lazyWithRetry(() => import('./components/client_cards/ClientCardsView'));
 const DressCodeView = lazyWithRetry(() => import('./components/dress_code/DressCodeView'));
 const SecretSantaView = lazyWithRetry(() => import('./components/secret_santa/SecretSantaView'));
+// «Итоги года» оператора (11.12.2026): истории поверх портала и баннер-вход в «Моих часах» — отдельными чанками,
+// шрифты брендбука и музыка качаются, только когда их открывают.
+const YearReviewStories = lazyWithRetry(() => import('./components/year_review/YearReviewStories'));
+const YearReviewBanner = lazyWithRetry(() => import('./components/year_review/YearReviewBanner'));
 const HrOfficeView = lazyWithRetry(() => import('./components/hr_office/HrOfficeView'));
 const MailView = lazyWithRetry(() => import('./components/mail/MailView'));
 const FixedAssetsView = lazyWithRetry(() => import('./components/fixed_assets/FixedAssetsView'));
@@ -3567,6 +3572,34 @@ const readAppViewFromUrl = (locationLike = null) => {
     } catch (error) {
         console.warn('Failed to read app view from URL', error);
         return '';
+    }
+};
+
+/* «Итоги года»: ?year_review=1 открывает истории сразу после входа, year_review_operator=<id> — итоги
+   другого оператора (ручка пускает только супер-админа и админа). Читается один раз при запуске. */
+const readYearReviewRequestFromUrl = () => {
+    if (typeof window === 'undefined') return { open: false, operatorId: null };
+    try {
+        const params = new URLSearchParams(window.location.search || '');
+        const operatorId = Number(params.get('year_review_operator') || 0);
+        return {
+            open: params.has('year_review') || operatorId > 0,
+            operatorId: Number.isInteger(operatorId) && operatorId > 0 ? operatorId : null,
+        };
+    } catch {
+        return { open: false, operatorId: null };
+    }
+};
+
+const clearYearReviewParamsFromUrl = () => {
+    try {
+        const url = new URL(window.location.href);
+        if (!url.searchParams.has('year_review') && !url.searchParams.has('year_review_operator')) return;
+        url.searchParams.delete('year_review');
+        url.searchParams.delete('year_review_operator');
+        window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+        // Адрес не переписался — не страшно, истории уже закрыты.
     }
 };
 
@@ -46401,6 +46434,18 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 const initialViewFromUrl = readAppViewFromUrl();
                 return initialViewFromUrl || 'hours';
             });
+            // «Итоги года»: открыты ли истории и чьи (null — свои).
+            const [yearReviewRequest, setYearReviewRequest] = useState(readYearReviewRequestFromUrl);
+            // Полоса «Итогов» над «Журналом оценок» показана — iframe журнала ниже на её высоту (64 px + отступ).
+            const [yearReviewStripShown, setYearReviewStripShown] = useState(false);
+            const openYearReview = useCallback(() => setYearReviewRequest({ open: true, operatorId: null }), []);
+            // «Ивенты» → «Итоги года»: админ смотрит итоги сотрудника так, как их увидит он сам.
+            const openYearReviewOf = useCallback(
+                (operatorId) => setYearReviewRequest({ open: true, operatorId: Number(operatorId) || null }), []);
+            const closeYearReview = useCallback(() => {
+                setYearReviewRequest({ open: false, operatorId: null });
+                clearYearReviewParamsFromUrl();
+            }, []);
             // Текущий раздел для колбэков, которые переживают рендер: опрос
             // статуса QR тикает интервалом и решает по НЫНЕШНЕМУ разделу, а не
             // по тому, в котором его завели.
@@ -60857,12 +60902,26 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         )}
                         {canSeeCallEvaluation && (callEvaluationMounted || isCallEvaluationView) && (
                         <div className="w-full h-full px-2 md:px-3 py-3" style={{ backgroundColor: callEvaluationCanvas, display: isCallEvaluationView ? undefined : 'none' }}>
+                            {/* «Итоги года» супервайзеру (13.12.2026): «Журнал оценок» — его страница после входа, поэтому
+                                полоса «Кто вы в 2026-м?» — здесь, над журналом; журнал ниже ровно на высоту полосы. */}
+                            {isCallEvaluationView && user && normalizeRole(user.role) === 'sv' && yearReviewSeason() !== null && (
+                                <Suspense fallback={null}>
+                                    <YearReviewBanner
+                                        strip
+                                        apiBaseUrl={API_BASE_URL}
+                                        withAccessTokenHeader={withAccessTokenHeader}
+                                        viewerId={user.id}
+                                        onOpen={openYearReview}
+                                        onShown={setYearReviewStripShown}
+                                    />
+                                </Suspense>
+                            )}
                             <iframe
                                 ref={callEvaluationFrameRef}
                                 title="Журнал оценок"
                                 src={callEvaluationIframeUrl}
                                 className="block w-full"
-                                style={{ height: 'calc(100vh - 24px)', border: 'none', backgroundColor: callEvaluationCanvas }}
+                                style={{ height: yearReviewStripShown && isCallEvaluationView ? 'calc(100vh - 24px - 76px)' : 'calc(100vh - 24px)', border: 'none', backgroundColor: callEvaluationCanvas }}
                             />
                         </div>
                         )}
@@ -62701,6 +62760,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             withAccessTokenHeader={withAccessTokenHeader}
                                             onSeen={() => setEventsUnreadCount(0)}
                                             focusRequest={eventsFocusRequest}
+                                            onOpenYearReview={openYearReviewOf}
                                         />
                                     </Suspense>
                                 ))}
@@ -63861,6 +63921,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             withAccessTokenHeader={withAccessTokenHeader}
                                             onSeen={() => setEventsUnreadCount(0)}
                                             focusRequest={eventsFocusRequest}
+                                            onOpenYearReview={openYearReviewOf}
                                         />
                                     </Suspense>
                                 ))}
@@ -63946,9 +64007,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             withAccessTokenHeader={withAccessTokenHeader}
                                             onSeen={() => setEventsUnreadCount(0)}
                                             focusRequest={eventsFocusRequest}
+                                            onOpenYearReview={openYearReviewOf}
                                         />
                                     </Suspense>
                                 ))}
+                                {view === 'profile' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null && (
+                                    <Suspense fallback={null}>
+                                        <YearReviewBanner
+                                            apiBaseUrl={API_BASE_URL}
+                                            withAccessTokenHeader={withAccessTokenHeader}
+                                            viewerId={user.id}
+                                            onOpen={openYearReview}
+                                            compact={isMobileShell}
+                                        />
+                                    </Suspense>
+                                )}
                                 {view === 'profile' && (() => {
                                   const profileRateLabel = profileData ? formatRateValue(profileData.rate) : '';
                                   // Общее для обоих видов «Профиля»: одни данные, один расчёт
@@ -64072,6 +64145,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 {/* На телефоне месяц «Моих часов» и «Моих оценок» выбирается в шапке
                                     самого раздела (MyHoursPhoneHeader, MyEvaluationsPhoneHeader):
                                     стрелками и колесом месяцев. */}
+                                {/* «Итоги года» (11.12.2026, чат-менеджеры и СВ — 13.12.2026): баннер «Кто вы в 2026-м?» —
+                                    в сезон (декабрь — январь), оператору и супервайзеру, в «Моих часах» и в «Профиле»
+                                    (у СВ «Моих часов» в меню нет); сам баннер не рисуется, если за год нечего показать. */}
+                                {view === 'hours' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null && (
+                                    <Suspense fallback={null}>
+                                        <YearReviewBanner
+                                            apiBaseUrl={API_BASE_URL}
+                                            withAccessTokenHeader={withAccessTokenHeader}
+                                            viewerId={user.id}
+                                            onOpen={openYearReview}
+                                            compact={isMobileShell}
+                                        />
+                                    </Suspense>
+                                )}
                                 {((view === 'evaluation' || view === 'hours') && !isMobileShell) && (
                                   <div className="mb-6">
                                     <label className="block mb-2 font-semibold text-gray-700 flex items-center gap-2">
@@ -68072,6 +68159,18 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 mayProcess
                                 operator={isWazzupChatOperator(user) || isWazzupChatPotok(user)}
                                 userId={user.id}
+                            />
+                        </Suspense>
+                    )}
+                    {/* «Итоги года»: истории поверх портала (баннер в «Моих часах» или ссылка ?year_review=1). */}
+                    {user && yearReviewRequest.open && (
+                        <Suspense fallback={null}>
+                            <YearReviewStories
+                                apiBaseUrl={API_BASE_URL}
+                                withAccessTokenHeader={withAccessTokenHeader}
+                                viewerId={user.id}
+                                operatorId={yearReviewRequest.operatorId}
+                                onClose={closeYearReview}
                             />
                         </Suspense>
                     )}

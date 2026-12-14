@@ -1,0 +1,342 @@
+"""«Итоги года»: сборка ответа — вид итогов, выборки человека, показатели коллег (с кэшем) и правила.
+
+Вид (rules.review_kind): супервайзер — по роли; чат-менеджер — по модели группы, в которой человек дольше всего
+был за год (без групп — по данным: чаты есть, звонков нет); остальные — оператор линии. Показатели коллег нужны
+для «вы в топ-N%» и образа; они одни на всех и за день меняются мало, поэтому считаются раз в
+POPULATION_TTL_SECONDS на процесс и вид, а не на каждого открывшего истории.
+
+Кому показываются (владелец 14.12.2026) — audience.py; показ сезона включает админ, он же скрывает людям
+(availability, load_audience). У ОП звонки — из «Касаний» (queries.load_touch_table), а не из «Учёта часов».
+"""
+import logging
+import threading
+import time
+from datetime import datetime, timedelta
+from datetime import time as day_time
+
+from . import audience, queries, rules
+
+log = logging.getLogger(__name__)
+
+POPULATION_TTL_SECONDS = 15 * 60
+_ALMATY_OFFSET = timedelta(hours=5)
+_cache = {}
+_cache_lock = threading.Lock()
+
+
+class YearReviewError(Exception):
+    def __init__(self, message, code, status=400):
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status = status
+
+
+def today_almaty():
+    """Сегодня по Алматы — сдвигом, как в secret_santa/queries.py: с 01.03.2024 у Казахстана одна
+    зона без перевода часов, а tzdata на контейнере может не быть."""
+    return (datetime.utcnow() + _ALMATY_OFFSET).date()
+
+
+def reset_cache():
+    with _cache_lock:
+        _cache.clear()
+
+
+def _quality_by_operator(quality_loader, start, end):
+    """{id: {'count', 'avg'}} — оценки за период из журнала (последние версии, без тестовых номеров).
+    Журнал недоступен — итоги показываются без экрана оценок, а не падают."""
+    if quality_loader is None:
+        return {}
+    try:
+        data = quality_loader(datetime.combine(start, day_time.min), datetime.combine(end, day_time.max))
+    except Exception:  # noqa: BLE001
+        log.exception('year_review: не удалось прочитать оценки за %s — %s', start, end)
+        return {}
+    result = {}
+    for operator_id, item in ((data or {}).get('operators') or {}).items():
+        avg = (item or {}).get('avg_score')
+        if avg is None:
+            continue
+        result[int(operator_id)] = {'count': int(item.get('count') or 0), 'avg': float(avg)}
+    return result
+
+
+def team_quality(members, quality):
+    """Средняя оценка команды за год: по операторам, взвешенно по числу их оценок. None — оценок нет."""
+    total = 0.0
+    count = 0
+    for operator_id in members:
+        item = quality.get(int(operator_id))
+        if item and item['count'] > 0:
+            total += item['avg'] * item['count']
+            count += item['count']
+    return {'count': count, 'avg': total / count} if count else None
+
+
+def _cached(key, clock):
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit and clock() - hit[0] < POPULATION_TTL_SECONDS:
+            return hit[1]
+    return None
+
+
+def _remember(key, value, clock):
+    with _cache_lock:
+        if len(_cache) > 12:
+            _cache.clear()
+        _cache[key] = (clock(), value)
+
+
+def _operator_population(raw, quality):
+    talk, calls, hours = raw['talk'], raw['calls'], raw['hours']
+    raw['pace'] = {op: rules.pace(calls.get(op), hours.get(op)) for op in talk}
+    raw['avg_call'] = {op: rules.avg_call_seconds(talk.get(op), calls.get(op)) for op in talk}
+    raw['quality_raw'] = quality
+    raw['quality'] = {op: item['avg'] for op, item in quality.items() if item['count'] >= rules.MIN_QUALITY_EVALS}
+    return raw
+
+
+def _chat_population(raw):
+    raw['rating'] = {op: value for op, value in raw['rating'].items()
+                     if raw['rating_count'].get(op, 0) >= rules.MIN_RATINGS}
+    return raw
+
+
+def _sv_population(raw, quality):
+    raw['quality_raw'] = quality
+    raw['team_quality'] = {}
+    for sv_id, members in raw['members'].items():
+        value = team_quality(members, quality)
+        if value and value['count'] >= rules.MIN_QUALITY_EVALS:
+            raw['team_quality'][sv_id] = value['avg']
+    return raw
+
+
+def audience_entry(cursor, person_id, today):
+    """Человек по правилу аудитории (audience.build_audience) или None — итоги ему не положены."""
+    users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS, [person_id])
+    people = audience.build_audience(users, memberships, heads)
+    return people[0] if people else None
+
+
+def _show_state(db, year):
+    """(показ включён, скрытые) сезона. Таблиц нет (схема не развернулась) — показ выключен, а не ошибка."""
+    try:
+        with db._get_cursor() as cursor:
+            return queries.load_show_state(cursor, year)
+    except Exception:  # noqa: BLE001
+        log.exception('year_review: не удалось прочитать показ сезона %s', year)
+        return False, set()
+
+
+def availability(db, person_id, today):
+    """(человек по правилу или None, причина отказа или None — показывать).
+
+    Причины: 'season' — сезон закрыт, 'audience' — не по правилу, 'disabled' — показ сезона не включён,
+    'hidden' — админ скрыл итоги этому человеку."""
+    season = rules.season_year(today)
+    if season is None:
+        return None, 'season'
+    with db._get_cursor() as cursor:
+        entry = audience_entry(cursor, person_id, today)
+    if entry is None:
+        return None, 'audience'
+    enabled, hidden = _show_state(db, season)
+    if not enabled:
+        return entry, 'disabled'
+    if int(person_id) in hidden:
+        return entry, 'hidden'
+    return entry, None
+
+
+def load_audience(db, today):
+    """Список «Кому показываются» сезона (или года по умолчанию вне сезона) с показом и скрытыми."""
+    year = rules.season_year(today) or rules.default_year(today)
+    with db._get_cursor() as cursor:
+        users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS)
+    people = audience.build_audience(users, memberships, heads)
+    enabled, hidden = _show_state(db, year)
+    for person in people:
+        person['hidden'] = person['id'] in hidden
+    return {'year': year, 'enabled': enabled, 'people': people, 'counts': audience.summarize(people, hidden)}
+
+
+def _touches(cursor, start, end, clock):
+    """«Касания» периода (queries.load_touch_table) — раз в POPULATION_TTL_SECONDS: один разрез на всех."""
+    key = ('touches', start.isoformat(), end.isoformat())
+    hit = _cached(key, clock)
+    if hit is None:
+        hit = queries.load_touch_table(cursor, start, end)
+        _remember(key, hit, clock)
+    return hit
+
+
+def _touch_months(per_day):
+    """{«ГГГГ-ММ»: (часы разговора, звонки)} из дней «Касаний»."""
+    months = {}
+    for day, (calls, seconds) in per_day.items():
+        key = day.strftime('%Y-%m')
+        talk, total = months.get(key, (0.0, 0))
+        months[key] = (talk + seconds / 3600.0, total + calls)
+    return months
+
+
+def _op_months(months, per_day):
+    """Месяцы оператора ОП: разговор и звонки — из «Касаний», часы на линии — из «Учёта часов»."""
+    touch = _touch_months(per_day)
+    hours = {month: line_hours for month, _talk, _calls, line_hours in months}
+    out = []
+    for month in sorted(set(hours) | set(touch)):
+        talk, calls = touch.get(month, (0.0, 0))
+        out.append((month, talk, calls, hours.get(month, 0.0)))
+    return out
+
+
+def _op_days(days, per_day):
+    """Дни оператора ОП: звонки — из «Касаний», часы — из daily_hours."""
+    hours = {day: day_hours for day, _calls, day_hours in days}
+    return [(day, per_day.get(day, (0, 0))[0], hours.get(day, 0.0)) for day in sorted(set(hours) | set(per_day))]
+
+
+def _op_population(cursor, today, start, end, touch_first, touches):
+    """Коллеги оператора ОП — операторы ОП по правилу аудитории: звонки и разговор — из «Касаний», темп — по часам
+    того же периода, смены — дни с часами или звонками за год."""
+    users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS)
+    people = [person for person in audience.build_audience(users, memberships, heads)
+              if person['role'] == 'operator' and person['department'] == 'op']
+    talk, calls = {}, {}
+    for person in people:
+        per_day = touches.get(queries.normalize_name(person['name']), {})
+        total = sum(item[0] for item in per_day.values())
+        if total:
+            calls[person['id']] = total
+            talk[person['id']] = int(round(sum(item[1] for item in per_day.values()) / 60))
+    hours = queries.load_hours_by_operator(cursor, list(talk), touch_first or start, end)
+    work_days = queries.load_work_days(cursor, list(talk), start, end)
+    days = {}
+    for person in people:
+        if person['id'] in talk:
+            touched = set(touches.get(queries.normalize_name(person['name']), {}))
+            days[person['id']] = len(touched | work_days.get(person['id'], set()))
+    return {'talk': talk, 'calls': calls, 'hours': {op: hours.get(op, 0.0) for op in talk}, 'days': days}
+
+
+def _op_team(members, intervals, touches):
+    """Команда СВ ОП по «Касаниям»: (дни [(дата, часы разговора, звонки, 0)], участники с минутами и звонками).
+    Звонок оператора идёт в команду, только если в тот день он был в группе, пока её вёл этот СВ."""
+    by_day = {}
+    out = []
+    for operator_id, name, _minutes, _calls, chats, current in members:
+        spans = intervals.get(int(operator_id), [])
+        seconds = calls = 0
+        for day, (day_calls, day_seconds) in touches.get(queries.normalize_name(name), {}).items():
+            if not any(since <= day <= until for since, until in spans):
+                continue
+            calls += day_calls
+            seconds += day_seconds
+            slot = by_day.setdefault(day, [0.0, 0])
+            slot[0] += day_seconds / 3600.0
+            slot[1] += day_calls
+        out.append((operator_id, name, int(round(seconds / 60)), calls, chats, current))
+    return sorted((day, talk, calls, 0) for day, (talk, calls) in by_day.items()), out
+
+
+def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.monotonic, department=None):
+    """Итоги человека за год (rules.compose / compose_chat / compose_sv). YearReviewError(404) — человека нет.
+
+    department — отдел по правилу аудитории ('szov' | 'op' | None): у ОП звонки из «Касаний»."""
+    start, end = rules.year_bounds(year, today)
+    person_id = int(person_id)
+    op_mode = department == 'op'
+    touch_first, touches = None, {}
+    with db._get_cursor() as cursor:
+        person = queries.load_person(cursor, person_id)
+        if not person:
+            raise YearReviewError('Сотрудник не найден', 'YEAR_REVIEW_NOT_FOUND', 404)
+        model = None
+        if person['role'] in rules.SV_ROLES:
+            kind = 'sv'
+        else:
+            model = queries.load_operator_model(cursor, person_id, start, end)
+            kind = rules.review_kind(person['role'], model)
+        months = queries.load_months(cursor, person_id, year) if kind != 'sv' else []
+        chat_days = queries.load_chat_days(cursor, person_id, start, end) if kind != 'sv' else []
+        if kind == 'operator' and model is None and sum(row[1] for row in chat_days) > 0 \
+                and not any(calls for _month, _talk, calls, _hours in months):
+            kind = 'chat'  # без групп: чаты есть, звонков нет
+        op_calls = op_mode and kind in ('operator', 'sv')
+        if op_calls:
+            touch_first, touches = _touches(cursor, start, end, clock)
+        key = (kind + ('_op' if op_calls else ''), year, end.isoformat())
+        population = _cached(key, clock)
+        raw = None
+        data = {}
+        if kind == 'operator':
+            data['days'] = queries.load_days(cursor, person_id, start, end)
+            if population is None:
+                raw = (_op_population(cursor, today, start, end, touch_first, touches) if op_calls
+                       else queries.load_population(cursor, year, start, end))
+        elif kind == 'chat':
+            data['work_days'] = queries.load_days(cursor, person_id, start, end)
+            data['messages'] = queries.load_chat_messages(cursor, person_id, person.get('name'), start, end)
+            if population is None:
+                raw = queries.load_chat_population(cursor, start, end)
+        else:
+            data['sv_kind'] = queries.load_sv_kind(cursor, person_id, start, end, rules.CHAT_GROUP_MODELS)
+            if data['sv_kind'] == 'chats':
+                data['team_chat'] = queries.load_team_chat_stats(cursor, person_id, start, end)
+                data['team_messages'] = queries.load_team_messages(cursor, person_id, start, end)
+            data['team_days'] = queries.load_team_days(cursor, person_id, start, end)
+            data['members'] = queries.load_team_members(cursor, person_id, start, end)
+            if op_calls and data['sv_kind'] == 'calls':
+                intervals = queries.load_team_intervals(cursor, person_id, start, end)
+                data['team_days'], data['members'] = _op_team(data['members'], intervals, touches)
+            data['evaluations'] = queries.load_evaluations_by(cursor, person_id, start, end)
+            data['feedbacks'] = queries.load_feedbacks_by(cursor, person_id, start, end)
+            if population is None:
+                raw = queries.load_sv_population(cursor, start, end, rules.CHAT_GROUP_MODELS)
+        if op_calls and kind == 'operator':
+            touch_hours = queries.load_hours_by_operator(cursor, [person_id], touch_first or start, end)
+    if population is None:
+        # Журнал читается своим курсором — уже после выхода из нашего.
+        if kind == 'operator':
+            population = _operator_population(raw, _quality_by_operator(quality_loader, start, end))
+        elif kind == 'chat':
+            population = _chat_population(raw)
+        else:
+            population = _sv_population(raw, _quality_by_operator(quality_loader, start, end))
+        _remember(key, population, clock)
+
+    # «С какого дня» звонки ОП: «Касания» есть не за весь год. Нанятому позже — не нужно: его звонки все.
+    hire_date = person.get('hire_date')
+    since = touch_first if op_calls and touch_first and touch_first > start \
+        and not (hire_date and hire_date >= touch_first) else None
+    if kind == 'operator':
+        days = data['days']
+        pace_hours = None
+        if op_calls:
+            per_day = touches.get(queries.normalize_name(person.get('name')), {})
+            months = _op_months(months, per_day)
+            days = _op_days(days, per_day)
+            pace_hours = touch_hours.get(person_id, 0.0)
+        return rules.compose(
+            person=person, year=year, start=start, end=end, months=months, days=days,
+            quality=population['quality_raw'].get(person_id), population=population,
+            calls_since=since, pace_hours=pace_hours,
+        )
+    if kind == 'chat':
+        return rules.compose_chat(
+            person=person, year=year, start=start, end=end, chat_days=chat_days, work_days=data['work_days'],
+            line_hours=sum(hours for _month, _talk, _calls, hours in months), population=population,
+            messages_by_day=data['messages'],
+        )
+    member_ids = [member[0] for member in data['members']]
+    return rules.compose_sv(
+        person=person, year=year, start=start, end=end, team_days=data['team_days'], members=data['members'],
+        evaluations=data['evaluations'], feedbacks=data['feedbacks'],
+        team_quality=team_quality(member_ids, population['quality_raw']), population=population,
+        sv_kind=data['sv_kind'], team_chat=data.get('team_chat'), team_messages=data.get('team_messages'),
+        team_since=since if data['sv_kind'] == 'calls' else None,
+    )

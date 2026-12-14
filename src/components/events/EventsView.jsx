@@ -4,8 +4,14 @@ import FaIcon from '../common/FaIcon';
 import useIsMobileShell from '../common/useIsMobileShell';
 import useScreenBackGesture from '../common/useScreenBackGesture';
 import { IosSegmented } from '../ui/ios';
+import { yearReviewSeason } from '../year_review/yearReviewModel';
 import HonorBoard from './HonorBoard';
 import { honorBoardHiddenFor } from './honorBoardMeta';
+
+/* «Итоги года» → «Кому показываются» — только админам и только в сезон итогов (владелец 14.12.2026): своим
+   куском, остальным его не грузить. */
+const YearReviewAudience = React.lazy(() => import('../year_review/YearReviewAudience'));
+const YEAR_REVIEW_ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super-admin', 'super admin']);
 
 /* ──────────────────────────────────────────────────────────────────────
  * Раздел «Ивенты»: общедоступная лента постов с фото/видео, лайками и
@@ -26,6 +32,7 @@ const EVENTS_TABS = [
     { value: 'feed', label: 'Лента' },
     { value: 'honor', label: 'Доска почёта' },
 ];
+const YEAR_REVIEW_TAB = { value: 'year_review', label: 'Итоги года' };
 
 const cls = (...values) => values.filter(Boolean).join(' ');
 
@@ -521,7 +528,8 @@ const CommentItem = ({ comment, onDelete }) => (
 
 /* focusRequest — {tab: 'honor', period, nonce}: колокол позвал на доску почёта
    конкретного месяца (notifications/sources.py: honor_board). */
-const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessTokenHeader, onSeen, focusRequest = null }) => {
+const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessTokenHeader, onSeen, focusRequest = null,
+    onOpenYearReview = null }) => {
     const [events, setEvents] = useState([]);
     /* Закреплённые держим отдельным списком, а не флагом внутри events:
        лента листается курсором по id, и всплывший наверх пост ломал бы
@@ -557,6 +565,13 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
         setTab(next);
         if (next === 'honor') setHonorMounted(true);
     }, []);
+    // «Итоги года» → «Кому показываются»: админ в сезон итогов (декабрь — январь).
+    const yearReviewTabShown = YEAR_REVIEW_ADMIN_ROLES.has(String(user?.role || '').trim().toLowerCase())
+        && yearReviewSeason() !== null;
+    const tabs = useMemo(() => [
+        ...EVENTS_TABS.filter((item) => item.value !== 'honor' || !honorHidden),
+        ...(yearReviewTabShown ? [YEAR_REVIEW_TAB] : []),
+    ], [honorHidden, yearReviewTabShown]);
     // Месяц из уведомления. Тот же nonce повторно не открывает — иначе возврат
     // на ленту и обратно снова уводил бы на доску.
     const [honorFocus, setHonorFocus] = useState(() => (bellFocus ? {
@@ -805,7 +820,8 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
                         <div>
                             <h2 className="text-xl font-bold text-gray-900 leading-tight">Ивенты</h2>
                             <p className="text-xs text-gray-500 mt-0.5">
-                                {tab === 'honor' ? 'Лучшие сотрудники месяца' : 'Новости, события и анонсы компании'}
+                                {tab === 'honor' ? 'Лучшие сотрудники месяца'
+                                    : tab === 'year_review' ? 'Кому показываются итоги года' : 'Новости, события и анонсы компании'}
                             </p>
                         </div>
                     </div>
@@ -813,11 +829,11 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
                 </div>
             </div>
 
-            {!honorHidden && (
+            {tabs.length > 1 && (
                 <div>
                     <IosSegmented
                         value={tab}
-                        options={EVENTS_TABS}
+                        options={tabs}
                         onChange={switchTab}
                         size="lg"
                         stretch
@@ -832,6 +848,17 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
                 <div hidden={tab !== 'honor'}>
                     <HonorBoard user={user} apiRoot={apiRoot} authHeaders={authHeaders} notify={notify} focus={honorFocus} />
                 </div>
+            )}
+
+            {yearReviewTabShown && tab === 'year_review' && (
+                <React.Suspense fallback={<div className="p-6 text-sm text-slate-500">Загрузка списка...</div>}>
+                    <YearReviewAudience
+                        apiBaseUrl={apiRoot}
+                        withAccessTokenHeader={authHeaders}
+                        notify={notify}
+                        onOpenReview={onOpenYearReview}
+                    />
+                </React.Suspense>
             )}
 
             {/* Лента */}

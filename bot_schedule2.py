@@ -57290,6 +57290,44 @@ except Exception:
     logging.exception("Раздел «Тайный Санта»: Blueprint НЕ подключён")
 
 
+# ── «Итоги года» оператора (истории как «музыкальные итоги», 11.12.2026) ─────────
+# Только чтение «Учёта часов» (work_hours, daily_hours) и журнала оценок; итоги свои,
+# чужие — супер-админу и админу для просмотра (year_review/routes.py).
+YEAR_REVIEW_MUSIC_BLOB = 'year_review/music.m4a'
+
+
+def _year_review_music_bytes():
+    """Фрагмент трека для историй: файл YEAR_REVIEW_MUSIC_FILE (стенд) или объект YEAR_REVIEW_MUSIC_BLOB
+    в бакете портала. В git трека нет: музыка чужая, а репозиторий открытый."""
+    path = (os.getenv('YEAR_REVIEW_MUSIC_FILE') or '').strip()
+    if path:
+        with open(path, 'rb') as handle:
+            return handle.read()
+    bucket_name = (os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip()
+    if not bucket_name:
+        return None
+    blob = get_gcs_client().bucket(bucket_name).blob(YEAR_REVIEW_MUSIC_BLOB)
+    if not blob.exists():
+        return None
+    return blob.download_as_bytes()
+
+
+try:
+    from year_review.routes import build_year_review_blueprint  # noqa: E402
+
+    app.register_blueprint(build_year_review_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        quality_loader=lambda start, end: db.get_average_scores_for_period(start, end),
+        music_loader=lambda: _year_review_music_bytes(),
+    ))
+    logging.info("«Итоги года»: Blueprint подключён на /api/year_review")
+except Exception:
+    logging.exception("«Итоги года»: Blueprint НЕ подключён")
+
+
 def _secret_santa_section_open_for(user_id):
     """Открыт ли «Тайный Санта»: отдел играет в этом сезоне или человек ведёт игру —
     то же правило, что у ручек раздела (secret_santa/access.py)."""
