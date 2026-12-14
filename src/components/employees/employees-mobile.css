@@ -90,6 +90,37 @@ body.mobile-shell .emp-m-round:disabled {
     color: var(--sheet-muted);
 }
 
+/* «Выбрать» и три круглые кнопки с крупным заголовком в одну строку на телефоне не помещаются — заголовок
+   резался в «Сотруд…». Как в приложениях iOS: кнопки строкой сверху, крупный заголовок под ними. Раскладка одна во
+   всех режимах (список, «Выбрать», «Уведомления»), иначе заголовок прыгал бы между строками. */
+body.mobile-shell .emp-m-head.is-stacked {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: 4px;
+}
+
+body.mobile-shell .emp-m-head.is-stacked .emp-m-title {
+    order: 1;
+    flex-basis: 100%;
+}
+
+/* Строка кнопок одной высоты с «Выбрать» и без него (36 px, как круглые): иначе нажатие самолётика, который прячет
+   «Выбрать», сдвигало бы заголовок на 2 px. */
+body.mobile-shell .emp-m-head.is-stacked .emp-m-link {
+    padding: 7px 0;
+}
+
+/* Нажатая кнопка «Уведомлений в Telegram» — мягкая голубая, как в шапке на компьютере. */
+body.mobile-shell .emp-m-round.is-on {
+    background: rgba(0, 122, 255, 0.12);
+    box-shadow: 0 0 0 0.5px rgba(0, 122, 255, 0.35);
+}
+
+/* Панель «Уведомлений» — на месте отдела, поиска и списка. */
+body.mobile-shell .emp-m-notify {
+    margin-top: 16px;
+}
+
 /* ── Отдел: строка-уточнение под заголовком ── */
 
 body.mobile-shell .emp-m-dept {

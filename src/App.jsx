@@ -13,6 +13,7 @@ import { attachmentCache } from './components/wazzup/attachmentCache';
 import { runPageTransition, usesViewTransitions } from './components/employees/pageTransition';
 import { employeeListParamsFor, groupPageRows } from './components/employees/employeesPaging';
 import useEmployeesPage from './components/employees/useEmployeesPage';
+import PaperPlaneIcon from './components/employees/PaperPlaneIcon';
 import SalaryCalculationResult from './components/salary/SalaryCalculationResult';
 import DualPeriodBreakdown from './components/salary/DualPeriodBreakdown';
 import SalaryComingSoon from './components/salary/SalaryComingSoon';
@@ -313,6 +314,7 @@ const VideoTtsAccessPanel = lazyWithRetry(() => import('./components/videoTts/Vi
 const PhoneDiagPanel = lazyWithRetry(() => import('./components/sessions/PhoneDiagPanel'));
 const RegContestCeremony = lazyWithRetry(() => import('./components/contests/RegContestCeremony'));
 const EmployeesMobileView = lazyWithRetry(() => import('./components/employees/EmployeesMobileView'));
+const BirthdayNotifyPanel = lazyWithRetry(() => import('./components/employees/BirthdayNotifyPanel'));
 const EmployeeCardPage = lazyWithRetry(() => import('./components/employees/EmployeeCardPage'));
 const HoursAccountingMobileView = lazyWithRetry(() => import('./components/hours/HoursAccountingMobile'));
 const AccountAvatarModal = lazyWithRetry(() => import('./components/modals/AccountAvatarModal'));
@@ -46777,6 +46779,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             // открывается в том же списке, и «назад» приводит на ту же страницу.
             const [employeeListPage, setEmployeeListPage] = useState(1);
             const employeeListTopRef = useRef(null);
+            // «Уведомления в Telegram» списка «Сотрудники» (IC-2, владелец 14.12.2026: «давай сделаем это в учете
+            // сотрудников»): отбивка о днях рождения сотрудников выбранных групп — панель на месте списка, по круглой
+            // кнопке-самолётику в углу шапки. Смена раздела её закрывает (эффект ниже).
+            const [employeesNotifyShown, setEmployeesNotifyShown] = useState(false);
             // Когда начался последний перечитанный запрос полного списка
             // (performance.now()): по нему страница с сервера узнаёт о правке.
             const [employeeListStamp, setEmployeeListStamp] = useState(0);
@@ -54882,6 +54888,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 employeeListRestoreRef.current = false;
             }, [view, isMobileShell]);
 
+            // Ушли из «Сотрудников» — панель «Уведомлений» закрывается: вернувшись, человек видит список.
+            useEffect(() => {
+                setEmployeesNotifyShown(false);
+            }, [view]);
+
             // Кусок страницы — заранее, пока человек смотрит на список: иначе
             // первый переход ждал бы его загрузки на пустом месте.
             useEffect(() => {
@@ -61801,6 +61812,22 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     addLabel: 'Добавить сотрудника',
                                     onReport: openUsersReportModal,
                                     reportBusy: isLoading,
+                                    // «Уведомления в Telegram» (IC-2) — то же состояние, что у кнопки на компьютере. Своя
+                                    // Suspense: без неё загрузка панели гасила бы весь список (у раскладки fallback={null}).
+                                    notify: {
+                                        shown: employeesNotifyShown,
+                                        onToggle: () => setEmployeesNotifyShown((shown) => !shown),
+                                        panel: employeesNotifyShown ? (
+                                            <Suspense fallback={<div className="py-16 text-center text-[13px] text-slate-500">Загружаем уведомления…</div>}>
+                                                <BirthdayNotifyPanel
+                                                    apiBaseUrl={API_BASE_URL}
+                                                    withAccessTokenHeader={withAccessTokenHeader}
+                                                    userId={user?.id}
+                                                    toast={showToast}
+                                                />
+                                            </Suspense>
+                                        ) : null,
+                                    },
                                     // Массовая правка — те же поля, что у панели Ctrl + клик:
                                     // группа и направление только у отдела с линией.
                                     selection: {
@@ -61847,7 +61874,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     <h2 className="text-2xl font-semibold text-gray-800">Сотрудники</h2>
 
                                     <div className="flex items-center gap-3">
-                                        {canFilterByDepartment && (departments || []).length > 0 && (
+                                        {/* Отдел — фильтр списка; на панели «Уведомлений» ему нечего делать. */}
+                                        {canFilterByDepartment && (departments || []).length > 0 && !employeesNotifyShown && (
                                         <div className="flex items-center gap-2">
                                             <FaIcon className="fa-solid fa-layer-group text-gray-400" />
                                             <select
@@ -61881,9 +61909,36 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         <FaIcon className="fas fa-file-excel mr-2"></FaIcon>
                                         {isLoading ? "Загрузка..." : "Сформировать отчет"}
                                         </button>
+
+                                        {/* «Уведомления в Telegram» (IC-2) — круглая, в углу шапки, как «Уведомления»
+                                            «Воронки найма»: нажата — на месте списка панель отбивки о днях рождения. */}
+                                        <button
+                                            type="button"
+                                            onClick={() => setEmployeesNotifyShown((shown) => !shown)}
+                                            title="Уведомления в Telegram"
+                                            aria-label="Уведомления в Telegram"
+                                            aria-pressed={employeesNotifyShown}
+                                            data-employees-notify-button
+                                            className={`grid h-11 w-11 shrink-0 place-items-center rounded-full transition active:scale-95 ${employeesNotifyShown
+                                                ? 'bg-blue-50 text-blue-600 ring-1 ring-blue-200'
+                                                : 'bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-800'}`}
+                                        >
+                                            <PaperPlaneIcon className="h-[18px] w-[18px]" />
+                                        </button>
                                     </div>
                                     </div>
 
+                                    {employeesNotifyShown ? (
+                                    <Suspense fallback={<div className="py-16 text-center text-[13px] text-slate-500">Загружаем уведомления…</div>}>
+                                        <BirthdayNotifyPanel
+                                            apiBaseUrl={API_BASE_URL}
+                                            withAccessTokenHeader={withAccessTokenHeader}
+                                            userId={user?.id}
+                                            toast={showToast}
+                                        />
+                                    </Suspense>
+                                    ) : (
+                                    <>
                                     {renderUpcomingBirthdaysCard(
                                         upcomingManageUsersBirthdays,
                                         'Сотрудники',
@@ -62126,6 +62181,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     })()
                                     )}
                                     {renderEmployeeTableSectionSwitcher()}
+                                    </>
+                                    )}
                                 </div>
                                 )))}
                                 {view === 'manage_admins' && (isSuperAdmin || isEmployeeAccountingManager) && renderEmployeeDirectorySection({

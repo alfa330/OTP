@@ -4552,6 +4552,25 @@ def _birthdays_viewer_scope(requester_id, role, known_department_id=_BIRTHDAYS_D
     return False, _department_scope_id_for_requester(requester_id)
 
 
+def _birthday_notify_scope(requester_id, role):
+    """(видит всех, id отдела) для отбивки о днях рождения в Telegram (IC-2): чьи группы человек выбирает в
+    «Уведомлениях» и о ком ему пишут.
+
+    Настройка живёт в списке «Сотрудники» раздела «Учет сотрудников» (владелец 14.12.2026: «давай сделаем это в учете
+    сотрудников»), поэтому граница — та же, что у этого списка с его карточкой «Ближайшие дни рождения»: «Учет
+    сотрудников» целиком — отдел кадров и поимённый допуск (_has_full_employee_accounting) — вся компания, как у
+    глобального админа. Остальным — правило колокола (_birthdays_viewer_scope): глобальный админ — все, глава и
+    прочие — свой отдел. Без первой ветки кадровик получил бы группы отдела кадров, а их у отдела без линии не
+    бывает, — пустую панель.
+
+    Зовётся и вне запроса (рассылка по расписанию): предикаты раздела запоминают ответ во flask.g и без запроса
+    просто спрашивают базу.
+    """
+    if _has_full_employee_accounting(requester_id):
+        return True, None
+    return _birthdays_viewer_scope(requester_id, role)
+
+
 
 
 
@@ -56573,6 +56592,33 @@ except Exception:
     logging.exception("Табель фронт-офисов: Blueprint НЕ подключён")
 
 
+# ── Отбивка о днях рождения: «Уведомления в Telegram» в «Учете сотрудников» (IC-2) ─────────────────
+# Каждый сам выбирает группы, о днях рождения в которых бот пишет ему в Telegram (владелец 14.12.2026); панель — в
+# списке «Сотрудники». Какие группы можно выбрать — граница этого списка: _birthday_notify_scope. Рассылка — задание
+# birthday_notify_job ниже по файлу.
+try:
+    from birthday_notify.routes import build_birthday_notify_blueprint  # noqa: E402
+
+    try:
+        from hiring.routes import BotName as _BirthdayBotName, bot_username_from_env as _birthday_bot_username
+        _birthday_bot_name = _BirthdayBotName(_birthday_bot_username).get
+    except Exception:
+        logging.exception("Дни рождения: имя бота недоступно — «Открыть бота» будет без ссылки")
+        _birthday_bot_name = lambda: None  # noqa: E731
+
+    app.register_blueprint(build_birthday_notify_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        scope_of=lambda user_id, role: _birthday_notify_scope(user_id, role),
+        bot_username=_birthday_bot_name,
+    ))
+    logging.info("Дни рождения: Blueprint подключён на /api/birthday_notify")
+except Exception:
+    logging.exception("Дни рождения: Blueprint НЕ подключён")
+
+
 # ── «Прием», «Табель учета рабочего времени», «АВР» (ТЗ HR «iCore 4», 10.11.2026) ───
 # «Прием» и «Табель учета рабочего времени» — отдел кадров (членство в отделе, как у «Учета
 # сотрудников») и суперадмины; глобальные админы — нет: там ИИН, удостоверения и суммы договоров.
@@ -62288,6 +62334,37 @@ async def run_it_ticket_notices_async():
         logging.exception("IT-заявки: задание уведомлений упало")
 
 
+# Отбивка о днях рождения (IC-2): каждые 10 минут с 09:00 до 20:50 — тем, кто выбрал группы в «Уведомлениях в
+# Telegram» списка «Сотрудники» («Учет сотрудников»). Своим потоком, как у IT-заявок: зависшая отправка в Telegram не
+# держит общий пул бота.
+_BIRTHDAY_NOTIFY_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='birthday-notify')
+BIRTHDAY_NOTIFY_TZ = ZoneInfo('Asia/Almaty')
+
+
+def birthday_notify_job():
+    from birthday_notify import service as birthday_notify_service
+
+    try:
+        stats = birthday_notify_service.send_due(
+            db,
+            today=datetime.now(BIRTHDAY_NOTIFY_TZ).date(),
+            scope_of=lambda user_id, role: _birthday_notify_scope(user_id, role),
+            send=lambda chat_id, text: _send_telegram_text_message(chat_id, text, parse_mode='HTML'),
+        )
+        if any(stats.values()):
+            logging.info("Дни рождения: отбивка — %s", stats)
+    except Exception:
+        logging.exception("Дни рождения: отбивка не прошла")
+
+
+async def run_birthday_notify_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(_BIRTHDAY_NOTIFY_POOL, birthday_notify_job)
+    except Exception:
+        logging.exception("Дни рождения: задание отбивки упало")
+
+
 # «Процессы» (task_flows): задачи «поступает через N часов», страховочный переход этапов и
 # Telegram о поступивших задачах — своим потоком, как у IT-заявок: зависшая отправка в
 # Telegram не держит общий пул бота.
@@ -63810,6 +63887,17 @@ if __name__ == '__main__':
         CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
         id='it_ticket_notices',
         misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Дни рождения (IC-2): первое письмо в 09:00, дальше заход каждые 10 минут до 20:50. Отправленное помечено на
+    # человека и день — повторов нет, а выкладка в 09:00 не съедает напоминание целого дня: дошлёт следующий заход.
+    scheduler.add_job(
+        run_birthday_notify_async,
+        CronTrigger(hour='9-20', minute='*/10', timezone=BIRTHDAY_NOTIFY_TZ),
+        id='birthday_notify',
+        misfire_grace_time=300,
         max_instances=1,
         coalesce=True
     )

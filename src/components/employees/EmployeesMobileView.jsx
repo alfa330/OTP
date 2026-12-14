@@ -9,6 +9,7 @@ import {
     sortOptionsFromColumns,
     visibleStatusChips,
 } from './employeesPhoneList';
+import PaperPlaneIcon from './PaperPlaneIcon';
 import './employees-mobile.css';
 
 /**
@@ -130,6 +131,9 @@ export default function EmployeesMobileView({
     addLabel = 'Добавить',
     onReport = null,
     reportBusy = false,
+    // «Уведомления в Telegram» (IC-2) — { shown, onToggle, panel }: круглая кнопка-самолётик в шапке, нажата — на месте
+    // списка панель (panel). Состояние держит App.jsx, общее с компьютером.
+    notify = null,
     selection = null,
     actionsFor = null,
     Avatar,
@@ -334,9 +338,9 @@ export default function EmployeesMobileView({
 
     return (
         <div className={`emp-m${selecting ? ' is-selecting' : ''}`}>
-            <div className="emp-m-head">
+            <div className={`emp-m-head${notify ? ' is-stacked' : ''}`}>
                 <div className="emp-m-title" role="heading" aria-level={1}>{title}</div>
-                {selection && (listTotal > 0 || selecting) && (
+                {selection && !notify?.shown && (listTotal > 0 || selecting) && (
                     <button type="button" className="emp-m-link" onClick={toggleSelecting} disabled={bulkSaving}>
                         {selecting ? 'Готово' : 'Выбрать'}
                     </button>
@@ -355,8 +359,18 @@ export default function EmployeesMobileView({
                         </svg>
                     </button>
                 )}
+                {!selecting && notify && (
+                    <button type="button" className={`emp-m-round${notify.shown ? ' is-on' : ''}`} onClick={notify.onToggle}
+                            aria-label="Уведомления в Telegram" aria-pressed={Boolean(notify.shown)} data-employees-notify-button>
+                        <PaperPlaneIcon />
+                    </button>
+                )}
             </div>
 
+            {notify?.shown ? (
+                <div className="emp-m-notify">{notify.panel}</div>
+            ) : (
+            <>
             {department && (
                 /* Отдел — строкой под заголовком, а не полем во всю ширину:
                    это уточнение того, чей список, как «Входящие ⌄» в «Почте».
@@ -542,6 +556,8 @@ export default function EmployeesMobileView({
                         Изменить
                     </button>
                 </div>
+            )}
+            </>
             )}
 
             <IosModal open={cardEmployee != null} onClose={() => setCardId(null)} title="">
