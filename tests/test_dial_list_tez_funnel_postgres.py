@@ -69,8 +69,10 @@ def _tez_schema_sql():
 
 _TEZ_METHODS = ('create_tez_lead_batch', 'import_tez_lead_rows', 'get_tez_phones_pending_first_order',
                 'save_tez_first_orders', 'save_tez_carry_first_orders', 'delete_tez_lead_batch',
-                'restore_tez_lead_batch', '_lock_tez_lead_batch_for_change_tx', 'continue_tez_leads_from_autodial')
-_TEZ_CONSTANTS = ('TEZ_LEAD_PERIOD_LOCK_NAMESPACE', 'TEZ_AUTODIAL_CONTINUE_FILE')
+                'restore_tez_lead_batch', '_lock_tez_lead_batch_for_change_tx', 'continue_tez_leads_from_autodial',
+                'add_tez_success_corrections', 'get_tez_leads_for_recompute', 'apply_tez_lead_outcomes',
+                'count_tez_successes', '_tez_extra_phones_tx')
+_TEZ_CONSTANTS = ('TEZ_LEAD_PERIOD_LOCK_NAMESPACE', 'TEZ_AUTODIAL_CONTINUE_FILE', 'TEZ_CORRECTION_RULE')
 _TEZ_STATIC = ('_tez_actor_name_tx', '_tez_resync_leads_from_rows_tx')
 
 
@@ -82,7 +84,9 @@ def _tez_database_class():
     module = source_cache.parse(SOURCE)
     database = next(n for n in module.body if isinstance(n, ast.ClassDef) and n.name == 'Database')
     nodes = {n.name: n for n in database.body if isinstance(n, ast.FunctionDef)}
-    namespace = {'execute_values': execute_values, 'Json': Json, 'datetime': datetime, 'timedelta': timedelta}
+    import logging
+    namespace = {'execute_values': execute_values, 'Json': Json, 'datetime': datetime, 'timedelta': timedelta,
+                 'logging': logging}
     attrs = {}
     for constant in _TEZ_CONSTANTS:
         node = next(n for n in database.body if isinstance(n, ast.Assign)
@@ -807,3 +811,116 @@ def test_tez_analytics_counts_the_calendar_month_of_the_whole_base(env):
     assert env.svc.leads_journal(TEZ, sign='success', online_month=nov)["total"] == 1
     assert env.svc.leads_journal(TEZ, period=date(2099, 1, 1))["total"] == 3
     assert env.svc.leads_journal(TEZ, outcome_id=refuse, date_from='2026-12-01', date_to='2026-12-31')["total"] == 1
+
+
+# ── недочёт (владелец, 14.12.2026: «надо добавить их в декабрь как недочёт») ─────────────────────────────
+
+CORRECTION_FILE = 'Недочёт за ноябрь: сбой Binotel 21.11'
+
+
+def _correction(phone, success_day=14):
+    return {'phone_norm': phone, 'full_name': f'Водитель {phone[-2:]}', 'operator_id': OPERATOR,
+            'operator_name': 'Ашимова Айгерим', 'call_at': _at(21, 10, month=11), 'first_order_at': _at(22, month=11),
+            'success_date': date(2026, 12, success_day)}
+
+
+def test_correction_counts_in_its_month_and_the_recompute_keeps_it(env):
+    """Binotel не записал разговор 21.11 — правило успешку не видит. Недочёт вносится в декабрь своей загрузкой: он
+    в счёте оператора за декабрь, ночной пересчёт его не снимает и не задваивает, повтор ничего не добавляет."""
+    from tez import lead_service
+    nov, _batch = env.base([('77010000001', 'Алматы')], period=date(2026, 11, 1))
+    # Ноябрьский лид: поездка 22.11, звонка до неё в истории нет — «вышел сам».
+    env.q("UPDATE tez_leads SET month_first_order_at = %s, last_order_before_at = %s WHERE id = %s",
+          (_at(22, month=11), _at(1, month=6), nov['77010000001']))
+    result = env.db.add_tez_success_corrections(TEZ, 2026, 12, CORRECTION_FILE, [_correction('77010000001')],
+                                                actor_id=1)
+    assert (result['added'], result['skipped']) == (1, {})
+    assert env.db.add_tez_success_corrections(TEZ, 2026, 12, CORRECTION_FILE, [_correction('77010000001')],
+                                              actor_id=1)['skipped'] == {'77010000001': 'недочёт уже внесён'}
+    assert env.one("SELECT file_name, rows_total, rows_new, rows_duplicate FROM tez_lead_batches WHERE file_name = %s",
+                   (CORRECTION_FILE,)) == (CORRECTION_FILE, 2, 1, 1)
+    successes = "SELECT operator_id, rule_code, success_date, year, month FROM tez_lead_successes ORDER BY year, month"
+    assert env.q(successes) == [(OPERATOR, 'correction', date(2026, 12, 14), 2026, 12)]
+    assert env.db.count_tez_successes(2026, 12) == 0      # сторож убыли считает только посчитанные правилом
+    # Ночная сверка декабря и ноября: недочёт на месте, лид недочёта не пересчитан.
+    lead_service.recompute_outcomes(env.db, 2026, 12)
+    lead_service.recompute_outcomes(env.db, 2026, 11)
+    assert env.q(successes) == [(OPERATOR, 'correction', date(2026, 12, 14), 2026, 12)]
+    assert env.one("SELECT status, status_rule FROM tez_leads WHERE year = 2026 AND month = 12") == ('success',
+                                                                                                    'correction')
+
+
+def test_computed_success_on_the_day_of_a_correction_does_not_break_the_recompute(env):
+    """Тот же номер, перенос ноября: правило посчитало успешку на день недочёта (уникальный ключ «номер, дата») —
+    её не пишем (недочёт уже засчитан), а пересчёт месяца не падает."""
+    from tez import lead_service
+    nov, _batch = env.base([('77010000001', 'Алматы'), ('77010000002', 'Алматы')], period=date(2026, 11, 1))
+    env.db.add_tez_success_corrections(TEZ, 2026, 12, CORRECTION_FILE, [_correction('77010000001')], actor_id=1)
+    for phone in ('77010000001', '77010000002'):
+        env.q("UPDATE tez_leads SET carry_first_order_at = %s, carry_last_order_before_at = %s WHERE id = %s",
+              (_at(14, 18, month=12), _at(1, month=9), nov[phone]))
+        env.call(phone, _at(13, month=12))
+    lead_service.recompute_outcomes(env.db, 2026, 12)
+    assert env.q("SELECT phone_norm, rule_code, success_date FROM tez_lead_successes ORDER BY phone_norm") == [
+        ('77010000001', 'correction', date(2026, 12, 14)), ('77010000002', 'reactivated_30d', date(2026, 12, 14))]
+
+
+# ── возврат в обзвон повторной загрузкой (владелец, 14.12.2026) ─────────────────────────────────────────
+
+def test_reupload_returns_finished_drivers_to_dialing_with_a_mark_or_as_new(env):
+    """«Вернуть в обзвон с пометкой что он уже был. Если с последней загрузки этого водителя прошло больше 1 месяца
+    то он попадает как новый». Обзвон закончен (итог, попытки, вышел на линию) — файл возвращает в обзвон; в работе и
+    исключённого — не трогает. Выход на линию прошлого круга — в историю: «Аналитика» его месяца не меняется, а
+    успешку нового круга даёт только разговор после возврата."""
+    from dial_list.sign_check import SignChecker
+    now = datetime.now(timezone.utc)
+    nov = date(2026, 11, 1)
+    a = _base_lead(env, '77010000001', now - timedelta(days=10), status='done')       # итог — с пометкой
+    b = _base_lead(env, '77010000002', now - timedelta(days=40))                      # выходил на линию — как новый
+    c = _base_lead(env, '77010000003', now - timedelta(days=10), status='in_progress')  # в работе — не трогаем
+    _base_lead(env, '77010000004', now - timedelta(days=10), status='excluded')       # исключён — не трогаем
+    env.q("UPDATE dial_list_leads SET attempts_total = 1 WHERE id = %s", (c,))
+    agree = env.outcome('Согласен выйти на линию')
+    env.autodial_outcome('77010000002', now - timedelta(days=38), agree, period=nov)
+    went = now - timedelta(days=35)
+    talk = env.one("SELECT t.id FROM dial_list_attempts t JOIN dial_list_assignments x ON x.id = t.assignment_id "
+                   "WHERE x.lead_id = %s", (b,))[0]
+    env.q("UPDATE dial_list_leads SET signed_at = %s, sign_status = 'online', success_attempt_id = %s, "
+          "success_operator_id = %s, success_resolved_at = now(), status = 'done' WHERE id = %s", (went, talk, OPERATOR, b))
+    went_month = went.astimezone(ALMATY).date().replace(day=1)
+    before = env.svc.analytics(TEZ, period=went_month)["totals"]
+    assert (before["went_online"], before["successes"]) == (1, 1)
+
+    rows = [(i, f'Водитель {p[-2:]}', '8' + p[1:], p, '', '') for i, p in enumerate(
+        ['77010000001', '77010000002', '77010000003', '77010000004', '77010000005'], start=2)]
+    counts = env.svc.import_leads(TEZ, 1, 'повтор.xlsx', rows, require_iin=False)
+    assert (counts["rows_new"], counts["rows_duplicate"], counts["rows_returned"], counts["rows_returned_marked"]) == (
+        1, 4, 2, 1)
+    state = {r[0]: r[1:] for r in env.q(
+        "SELECT phone_norm, status, attempts_total, signed_at IS NULL, success_attempt_id IS NULL, returned_at IS NOT NULL,"
+        " returned_mark FROM dial_list_leads")}
+    assert state['77010000001'] == ('new', 0, True, True, True, True)
+    assert state['77010000002'] == ('new', 0, True, True, True, False)
+    assert state['77010000003'] == ('in_progress', 1, True, True, False, False)
+    assert state['77010000004'] == ('excluded', 0, True, True, False, False)
+    assert env.q("SELECT lead_id::text, signed_at, success_operator_id FROM dial_list_lead_cycles") == [(b, went, OPERATOR)]
+    # Пометка — в журнале и в строке телефона.
+    journal = {i["full_name"]: i for i in env.svc.leads_journal(TEZ)["items"]}
+    assert journal['Водитель 01']["returned"]["label"].startswith('Уже был в базе · загружен ')
+    assert (journal['Водитель 02']["returned"]["marked"], journal['Водитель 02']["returned"]["label"]) == (False, '')
+    assert journal['Водитель 03']["returned"] is None
+    with env.db._get_cursor() as cur:
+        items = env.svc._attach_return_labels(cur, [{"lead_id": a}, {"lead_id": b}, {"lead_id": c}])
+    assert [bool(i.get("due_label")) for i in items] == [True, False, False]
+    # Месяц прошлого выхода на линию — как был; журнал его успешек — тот же водитель.
+    after = env.svc.analytics(TEZ, period=went_month)["totals"]
+    assert (after["went_online"], after["successes"]) == (1, 1)
+    assert env.svc.leads_journal(TEZ, sign='success', online_month=went_month)["total"] == 1
+    # Тот же файл ещё раз (так советуют лечить сбой зеркала): вернувшиеся уже в обзвоне — повтор, второй раз не
+    # возвращаются.
+    assert env.svc.import_leads(TEZ, 1, 'повтор.xlsx', rows, require_iin=False).get("rows_returned", 0) == 0
+    # Снова вышел на линию — разговор прошлого круга успешку не даёт.
+    env.q("UPDATE dial_list_leads SET signed_at = now(), sign_status = 'online' WHERE id = %s", (b,))
+    assert SignChecker(env.db).resolve_successes(lead_ids=[b]) == 0
+    assert env.one("SELECT success_attempt_id, success_resolved_at IS NOT NULL FROM dial_list_leads WHERE id = %s",
+                   (b,)) == (None, True)

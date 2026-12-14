@@ -283,7 +283,7 @@ class TripChecker:
     # Кому пора: лиды отделов tez, не вышедшие и не исключённые, — вся база отдела (к месяцу не привязана,
     # 12.12.2026), проверка старше RECHECK_MINUTES или её не было.
     _DUE_SQL = """
-        SELECT l.id, l.phone_norm, l.created_at
+        SELECT l.id, l.phone_norm, COALESCE(l.returned_at, l.created_at)
         FROM dial_list_leads l
         JOIN dial_list_department_settings s ON s.department_id = l.department_id
         WHERE s.profile = %(profile)s
@@ -314,7 +314,8 @@ class TripChecker:
         FROM dial_list_department_settings s
         WHERE s.department_id = l.department_id AND s.profile = %(profile)s
           AND l.sign_status = %(online)s AND l.signed_at IS NOT NULL AND l.success_attempt_id IS NULL
-          AND l.signed_at < (date_trunc('month', l.created_at AT TIME ZONE 'Asia/Almaty') AT TIME ZONE 'Asia/Almaty')
+          AND l.signed_at < (date_trunc('month', COALESCE(l.returned_at, l.created_at) AT TIME ZONE 'Asia/Almaty')
+                             AT TIME ZONE 'Asia/Almaty')
         RETURNING l.id
     """
 
@@ -346,7 +347,8 @@ class TripChecker:
         with self.db._get_cursor() as cur:
             cur.execute(self._DUE_SQL, params)
             due = cur.fetchall()
-        # [(id, номер, загружен)]: окно TEZ APP месячное — спрашиваем за текущий месяц (_ask).
+        # [(id, номер, загружен)]: окно TEZ APP месячное — спрашиваем за текущий месяц (_ask). «Загружен» — начало круга:
+        # возврат в обзвон повторной загрузкой (returned_at, 14.12.2026) или первая загрузка.
         leads = [(str(lead_id), str(phone or ""), created_at) for lead_id, phone, created_at in due]
         started = time.monotonic()
         newly_online, errors_in_row, first = [], 0, True
@@ -393,7 +395,7 @@ class TripChecker:
 
     # ------------------------------------------------------------ проверка «сейчас»
     _NOW_LEADS_SQL = """
-        SELECT l.id, l.phone_norm, l.created_at, l.trip_checked_at, l.trip_error
+        SELECT l.id, l.phone_norm, COALESCE(l.returned_at, l.created_at), l.trip_checked_at, l.trip_error
         FROM dial_list_leads l
         WHERE l.id = ANY(%s::uuid[]) AND l.signed_at IS NULL
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """

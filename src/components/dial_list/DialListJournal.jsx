@@ -322,7 +322,11 @@ const detailWithSign = (lead, tez = false, activation = false) => {
         if (block?.check_kind === 'provider') return [detail, providerLabel(block)].filter(Boolean).join(' · ');
         return [detail, lead.stage !== 'signed' ? tripsLabel(block) : ''].filter(Boolean).join(' · ');
     }
-    if (tez) return [detail, lead.stage !== 'signed' ? tripLabel(lead.trip) : ''].filter(Boolean).join(' · ');
+    // Вернулся в обзвон повторной загрузкой с пометкой (14.12.2026): «Уже был в базе · загружен 06.11».
+    if (tez) {
+        return [detail, lead.returned?.label || '', lead.stage !== 'signed' ? tripLabel(lead.trip) : '']
+            .filter(Boolean).join(' · ');
+    }
     // У подписавшего и у ждущего Яндекс состояние документов уже названо этапом —
     // второй раз «на проверке у Яндекса» в той же строке был бы повтором.
     const note = lead.stage !== 'signed' && lead.stage !== 'sign_wait' ? SIGN_NOTE[lead.sign?.status] : '';
@@ -1062,7 +1066,7 @@ const TripSection = ({ lead }) => {
         <section className="space-y-1.5">
             <div className="flex items-center gap-1.5">
                 <span className={iosGroupLabel}>Поездки в TEZ APP</span>
-                <IosHint text="Сервер спрашивает TEZ APP по номеру раз в час и перед звонком: был ли у водителя завершённый заказ в месяце базы и есть ли у него аккаунт. Вышел на линию — водитель уходит из обзвона; успешка — оператору, который последним поговорил с ним не меньше 10 секунд до первого заказа. «Зарегистрирован» — когда создан аккаунт в TEZ APP; «Не зарегистрирован» — аккаунта нет или он удалён." />
+                <IosHint text="Сервер спрашивает TEZ APP по номеру раз в час и перед звонком: был ли у водителя завершённый заказ в этом месяце и есть ли у него аккаунт. Вышел на линию — водитель уходит из обзвона; успешка — оператору, который последним поговорил с ним не меньше 10 секунд до первого заказа. Если файл вернул водителя в обзвон, считаются разговоры после возврата. «Зарегистрирован» — когда создан аккаунт в TEZ APP; «Не зарегистрирован» — аккаунта нет или он удалён." />
             </div>
             <div className={`${iosCard} overflow-hidden`}>
                 <div className="ml-4 divide-y divide-slate-100">
@@ -1084,6 +1088,11 @@ const TripSection = ({ lead }) => {
                     </InfoRow>
                     {lead.promised_online_at && (
                         <InfoRow label="Обещал выйти">{fmtWhen(lead.promised_online_at)}</InfoRow>
+                    )}
+                    {lead.returned?.at && (
+                        <InfoRow label="Снова в обзвоне" sub={lead.returned.label || 'как новый'}>
+                            {fmtWhen(lead.returned.at)}
+                        </InfoRow>
                     )}
                     <InfoRow label="Проверено">
                         {trip.checked_at ? fmtWhen(trip.checked_at) : <span className="text-slate-400">ещё нет</span>}

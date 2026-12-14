@@ -412,6 +412,12 @@ const rowsText = (rows = [], total = 0) => {
 export const tezUploadSummary = (data, periodText = '') => {
     const parts = [`новых ${data?.rows_new ?? 0}`];
     if (data?.rows_duplicate) parts.push(`повторов ${data.rows_duplicate}`);
+    // Повтор, по которому обзвон был закончен, файл возвращает в обзвон (14.12.2026): с пометкой «уже был в базе» —
+    // если прошлая загрузка была не раньше месяца назад, иначе как нового.
+    if (data?.rows_returned) {
+        const marked = Number(data.rows_returned_marked) || 0;
+        parts.push(`вернули в обзвон ${data.rows_returned}${marked ? ` (с пометкой «уже был» — ${marked})` : ''}`);
+    }
     if (data?.rows_invalid) {
         const where = rowsText(data.invalid_rows, data.rows_invalid);
         parts.push(`без номера ${data.rows_invalid}${where ? ` (${where})` : ''}`);

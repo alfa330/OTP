@@ -1253,6 +1253,19 @@ def driver_label(month_first_order_at, last_order_before_at, checked_at, now=Non
     return ""
 
 
+def return_block(returned_at, marked, prev_uploaded_at):
+    """Возврат водителя Тез в обзвон повторной загрузкой (владелец, 14.12.2026) — для журнала и карточки: когда вернули,
+    стоит ли пометка «уже был в базе» и её подпись («Уже был в базе · загружен 06.11»); без пометки — пришёл «как
+    новый», подписи нет."""
+    label = ""
+    if marked:
+        label = "Уже был в базе"
+        if isinstance(prev_uploaded_at, datetime):
+            label += f" · загружен {prev_uploaded_at.astimezone(PERIOD_TZ):%d.%m}"
+    return {"at": _iso(returned_at), "marked": bool(marked), "prev_uploaded_at": _iso(prev_uploaded_at),
+            "label": label}
+
+
 def driver_profile_url(driver_id):
     """Ссылка на аккаунт водителя (или клиента) в админке TEZ APP; нет — ''. driver_id у Тез — ID из TEZ APP:
     «123» — водитель, «client:456» — у номера только аккаунт клиента (driver_accounts.py, задача #469, п. 4). Адрес —
@@ -2281,6 +2294,11 @@ LEAD_STAGES = {
 # документов (не сформированы / отклонены); истёкший срок — отдельно: звонить поздно.
 # «processing» — подписавшие, чьи документы ещё у Яндекса (успешка у них уже засчитана,
 # 19.11.2026), вместе со строками, которые проверка ещё не обновила.
+# Те же отборы по выходу на линию прошлого круга вернувшегося водителя Тез (dial_list_lead_cycles c, 14.12.2026).
+JOURNAL_CYCLE_SIGN_FILTERS = {
+    "success": " AND c.success_attempt_id IS NOT NULL",
+    "self": " AND c.success_attempt_id IS NULL",
+}
 JOURNAL_SIGN_FILTERS = {
     "success": "signed_at IS NOT NULL AND success_attempt_id IS NOT NULL",
     "self": "signed_at IS NOT NULL AND success_resolved_at IS NOT NULL AND success_attempt_id IS NULL",
@@ -4629,9 +4647,13 @@ class DialListService:
         провайдер из файла. Тот же ID водителя под другим номером — повтор, как ИИН."""
         department_id = int(department_id)
         # База Тез одна, к месяцу не привязана (владелец, 12.12.2026): файл ложится в неё, какой бы месяц ни пришёл, а
-        # водитель, который в ней уже есть, — повтор.
+        # водитель, который в ней уже есть, — повтор; закончен обзвон по нему — файл возвращает его в обзвон (14.12.2026,
+        # _RETURN_CANDIDATES_SQL).
+        tez_settings = None
         if period is None or self.department_profile(department_id) == PROFILE_TEZ:
-            period = self.department_settings(department_id)["_period"]
+            settings = self.department_settings(department_id)
+            period = settings["_period"]
+            tez_settings = settings if is_tez(settings) else None
         counts = {"rows_total": len(rows), "rows_new": 0, "rows_duplicate": 0, "rows_invalid": 0,
                   "rows_bad_iin": 0, "bad_iin_rows": [], "invalid_rows": [], "period": period.isoformat()}
         extras = extras or {}
@@ -4648,6 +4670,14 @@ class DialListService:
                 WHERE department_id = %s AND period = %s
             """, (department_id, period))
             base_rows = cur.fetchall()
+            # Тез: кого этот файл вернёт в обзвон — до записи файла (запись сдвигает «последнюю загрузку»).
+            returning = []
+            if tez_settings is not None:
+                cur.execute(self._RETURN_CANDIDATES_SQL, {
+                    "department_id": department_id, "period": period, "now": _utcnow(),
+                    "phones": sorted({str(row[3]) for row in rows if row[3]}),
+                    "max_attempts": tez_settings["max_attempts"]})
+                returning = cur.fetchall()
             iin_owner = {r[1]: r[0] for r in base_rows if r[1]}
             driver_owner = {r[2]: r[0] for r in base_rows if len(r) > 2 and r[2]} if extras else {}
             base_phones = {r[0] for r in base_rows}
@@ -4722,6 +4752,8 @@ class DialListService:
                     cur.execute(self._INHERIT_PIN_SQL, {"department_id": department_id, "period": period,
                                                         "lead_ids": [str(i) for i in in_file]})
                     counts["rows_pinned"] = cur.rowcount
+            if returning:
+                self._return_to_dialing(cur, department_id, batch_id, returning, counts)
             if extras and (values or attach):
                 now = _utcnow()
                 loaded = {v[1] for v in values} | {a[0] for a in attach}
@@ -4741,6 +4773,61 @@ class DialListService:
                   batch_id))
         counts["batch_id"] = batch_id
         return counts
+
+    # Тез КЦ: кого файл возвращает в обзвон (владелец, 14.12.2026: «Вернуть в обзвон с пометкой что он уже был. Если с
+    # последней загрузки этого водителя прошло больше 1 месяца то он попадает как новый»). Водители базы из файла, по
+    # которым обзвон закончен: итог без перезвона (done), попытки кончились или вышел на линию. Исключённых руководителем
+    # и строку, которая сейчас у оператора, не трогаем. Прошлая загрузка — самое позднее из: загрузка или прошлый
+    # возврат, последний файл водителя, последняя заявка с сайта; не раньше месяца назад — пометка «уже был в базе».
+    _RETURN_CANDIDATES_SQL = """
+        SELECT l.id, l.signed_at, COALESCE(l.returned_at, l.created_at), l.success_attempt_id, l.success_operator_id,
+               l.month_first_order_at, x.last_upload_at, x.last_upload_at >= %(now)s - INTERVAL '1 month'
+        FROM dial_list_leads l
+        LEFT JOIN dial_list_lead_batches lb ON lb.id = l.last_batch_id
+        CROSS JOIN LATERAL (
+            SELECT GREATEST(COALESCE(l.returned_at, l.created_at), COALESCE(lb.created_at, l.created_at),
+                            COALESCE(l.site_lead_at, l.created_at)) AS last_upload_at
+        ) x
+        WHERE l.department_id = %(department_id)s AND l.period = %(period)s AND l.phone_norm = ANY(%(phones)s)
+          AND l.status <> 'excluded'
+          AND (l.status = 'done' OR l.signed_at IS NOT NULL OR l.attempts_total >= %(max_attempts)s)
+          AND NOT EXISTS (SELECT 1 FROM dial_list_assignments a WHERE a.lead_id = l.id AND a.state = 'issued')
+    """
+    # Возврат: водитель снова в обзвоне с нуля попыток, без сроков и без выхода на линию (его проверка поездок — с
+    # начала нового круга, returned_at); выход на линию прошлого круга — в историю (dial_list_lead_cycles).
+    _RETURN_SQL = """
+        UPDATE dial_list_leads l
+        SET status = 'new', attempts_total = 0, last_attempt_at = NULL, next_call_at = NULL,
+            owner_operator_id = NULL, owner_call_at = NULL, due_kind = '', promised_online_at = NULL,
+            signed_at = NULL, signed_detected_at = NULL, sign_status = '', month_first_order_at = NULL,
+            success_attempt_id = NULL, success_operator_id = NULL, success_resolved_at = NULL,
+            trip_checked_at = NULL, trip_error = '',
+            returned_at = v.returned_at, returned_mark = v.marked, prev_uploaded_at = v.prev_uploaded_at,
+            updated_at = CURRENT_TIMESTAMP
+        FROM (VALUES %s) AS v(id, marked, prev_uploaded_at, returned_at)
+        WHERE l.id = v.id
+    """
+    _ARCHIVE_CYCLE_SQL = """
+        INSERT INTO dial_list_lead_cycles (lead_id, department_id, started_at, signed_at, success_attempt_id,
+                                           success_operator_id, month_first_order_at, closed_at, batch_id)
+        VALUES %s
+    """
+
+    def _return_to_dialing(self, cur, department_id, batch_id, returning, counts):
+        """Вернуть в обзвон водителей Тез из файла, по которым обзвон закончен (_RETURN_CANDIDATES_SQL; строки — до
+        записи файла), в транзакции загрузки. counts — сводка загрузки: rows_returned и rows_returned_marked."""
+        now = _utcnow()
+        cycles = [(str(r[0]), int(department_id), r[2], r[1], str(r[3]) if r[3] else None, r[4], r[5], now, batch_id)
+                  for r in returning if r[1] is not None]
+        if cycles:
+            execute_values(cur, self._ARCHIVE_CYCLE_SQL, cycles,
+                           template="(%s::uuid, %s, %s, %s, %s::uuid, %s, %s, %s, %s::uuid)", page_size=500)
+        execute_values(cur, self._RETURN_SQL, [(str(r[0]), bool(r[7]), r[6], now) for r in returning],
+                       template="(%s::uuid, %s::boolean, %s::timestamptz, %s::timestamptz)", page_size=500)
+        counts["rows_returned"] = len(returning)
+        counts["rows_returned_marked"] = sum(1 for r in returning if r[7])
+        log.info("dial_list: отдел %s — файл вернул в обзвон %d водителей (с пометкой «уже был» %d, выходили на линию "
+                 "%d)", department_id, len(returning), counts["rows_returned_marked"], len(cycles))
 
     # Закрепление водителя Тез из базы другого месяца (import_leads, 05.12.2026): строки файла, свободные (pins.free_sql),
     # берут оператора, за которым тот же номер закреплён в другом месяце отдела и закрепление в силе; несколько таких
@@ -5127,7 +5214,8 @@ class DialListService:
         with self.db._get_cursor() as cur:
             cur.execute("""
                 SELECT COUNT(*) FILTER (WHERE signed_at IS NOT NULL),
-                       COUNT(*) FILTER (WHERE signed_at IS NOT NULL AND signed_at <= created_at),
+                       COUNT(*) FILTER (WHERE signed_at IS NOT NULL
+                                          AND signed_at <= COALESCE(returned_at, created_at)),
                        COUNT(*) FILTER (WHERE due_kind = 'callback' AND owner_call_at <= CURRENT_TIMESTAMP
                                           AND status IN ('new', 'in_progress') AND signed_at IS NULL),
                        COUNT(*) FILTER (WHERE due_kind = 'online' AND owner_call_at <= CURRENT_TIMESTAMP
@@ -5953,7 +6041,9 @@ class DialListService:
                    -- «Активация водителей» (26.11.2026): поездки (CRM), провайдер ЭДО (Fleet), успешка за Sapar.
                    l.trips_total, l.trip_error, l.fleet_park_id, l.park_name, l.edm_provider, l.edm_source,
                    l.edm_checked_at, l.edm_error, l.sapar_at, l.sapar_attempt_id, l.sapar_operator_id,
-                   spu.name AS sapar_operator_name, l.sapar_resolved_at
+                   spu.name AS sapar_operator_name, l.sapar_resolved_at,
+                   -- Тез: возврат в обзвон повторной загрузкой (14.12.2026).
+                   l.returned_at, l.returned_mark, l.prev_uploaded_at
             FROM dial_list_leads l
             LEFT JOIN users owu ON owu.id = l.owner_operator_id
             LEFT JOIN users pnu ON pnu.id = l.pinned_operator_id
@@ -6008,7 +6098,7 @@ class DialListService:
                pinned_operator_id, pinned_operator_name,
                trips_total, trip_error, fleet_park_id, park_name, edm_provider, edm_source,
                edm_checked_at, edm_error, sapar_at, sapar_attempt_id, sapar_operator_id,
-               sapar_operator_name, sapar_resolved_at"""
+               sapar_operator_name, sapar_resolved_at, returned_at, returned_mark, prev_uploaded_at"""
     # Сколько колонок у строки журнала: сразу за ними идёт total (индекс не
     # зашит числом — иначе новая колонка молча сдвигала бы «всего» на rn).
     _JOURNAL_COLUMN_COUNT = len([c for c in _JOURNAL_COLUMNS.split(",") if c.strip()])
@@ -6131,6 +6221,9 @@ class DialListService:
                            "registered_at": _iso(r[60]), "account_checked_at": _iso(r[61]),
                            "registration_label": registration_label(r[60], r[61])}
             row["profile_url"] = driver_profile_url(r[58])
+            # Вернулся в обзвон повторной загрузкой (14.12.2026): пометка «уже был в базе» — если прошлая загрузка была
+            # не раньше месяца назад; иначе пришёл «как новый» — без пометки.
+            row["returned"] = (return_block(r[77], r[78], r[79]) if len(r) > 79 and r[77] is not None else None)
         if goal is not None:
             # «Активация водителей» (26.11.2026): цель — поездки (signed_at), вторая цель — провайдер Sapar.
             # TEZ APP у отдела нет — его метки не нужны.
@@ -6260,15 +6353,24 @@ class DialListService:
             else:
                 filters.append("full_name ILIKE %(q_name)s")
         sign = str(sign or "").strip()
-        if sign:
-            if sign not in JOURNAL_SIGN_FILTERS:
-                raise DialListError("sign: неизвестное состояние подписания")
-            filters.append(f"({JOURNAL_SIGN_FILTERS[sign]})")
+        if sign and sign not in JOURNAL_SIGN_FILTERS:
+            raise DialListError("sign: неизвестное состояние подписания")
         if online_month:
-            # Вышли на линию в этом месяце (по первому заказу, после загрузки) — как «вышли» в «Аналитике» Тез за месяц.
+            # Вышли на линию в этом месяце (по первому заказу, после загрузки или возврата в обзвон) — как «вышли» в
+            # «Аналитике» Тез за месяц; выход прошлого круга вернувшегося водителя — из истории (dial_list_lead_cycles).
             from .analytics import month_bounds
             params["online_from"], params["online_to"] = month_bounds(online_month)
-            filters.append("(signed_at >= %(online_from)s AND signed_at < %(online_to)s AND signed_at > created_at)")
+            current = ("signed_at >= %(online_from)s AND signed_at < %(online_to)s"
+                       " AND signed_at > COALESCE(returned_at, created_at)")
+            archived = ("EXISTS (SELECT 1 FROM dial_list_lead_cycles c WHERE c.lead_id = base.id"
+                        " AND c.signed_at >= %(online_from)s AND c.signed_at < %(online_to)s"
+                        " AND c.signed_at > c.started_at{})")
+            if sign:
+                current += f" AND ({JOURNAL_SIGN_FILTERS[sign]})"
+            archived = archived.format(JOURNAL_CYCLE_SIGN_FILTERS.get(sign, " AND FALSE") if sign else "")
+            filters.append(f"(({current}) OR {archived})")
+        elif sign:
+            filters.append(f"({JOURNAL_SIGN_FILTERS[sign]})")
         # Автообзвон Тез (15.10.2026): свои этапы — перезвон, дожим, «вышел на линию».
         # «Активация водителей» (26.11.2026) — те же этапы движка автообзвона, цель — добрал поездки.
         tez = is_autodial(settings)
@@ -7721,6 +7823,8 @@ class DialListService:
             if items and is_tez(settings):
                 # Заявка с сайта (09.12.2026): «Заявка с сайта сегодня, 15:58 · тариф Комфорт…» — подписью строки.
                 self._attach_site_labels(cur, items, today)
+                # Вернулся в обзвон повторной загрузкой (14.12.2026): «Уже был в базе · загружен 06.11».
+                self._attach_return_labels(cur, items)
             active = self._active_attempt(cur, user_id, include_ended=not guarded)
             if active:
                 # Что оператор записал по этому водителю раньше — в карточку звонка.
@@ -7731,6 +7835,7 @@ class DialListService:
                                                         driver_id_in_label=id_in_label, check=check))
                     if is_tez(settings):
                         self._attach_site_labels(cur, [active], today)
+                        self._attach_return_labels(cur, [active])
                     if own_number:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
                         self._attach_extra_phones(cur, [active])
@@ -8143,8 +8248,16 @@ class DialListService:
              FROM dial_list_leads l
              WHERE l.success_operator_id = %(operator_id)s AND l.success_attempt_id IS NOT NULL
                AND l.department_id = %(department_id)s
-               AND l.signed_at >= %(start)s AND l.signed_at < %(end)s AND l.signed_at > l.created_at
-               AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """) AS successes,
+               AND l.signed_at >= %(start)s AND l.signed_at < %(end)s
+               AND l.signed_at > COALESCE(l.returned_at, l.created_at)
+               AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """)
+            + (SELECT COUNT(*)
+               FROM dial_list_lead_cycles c
+               JOIN dial_list_leads l ON l.id = c.lead_id
+               WHERE c.success_operator_id = %(operator_id)s AND c.success_attempt_id IS NOT NULL
+                 AND c.department_id = %(department_id)s
+                 AND c.signed_at >= %(start)s AND c.signed_at < %(end)s AND c.signed_at > c.started_at
+                 AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """) AS successes,
             (SELECT COUNT(DISTINCT a.lead_id)
              FROM dial_list_attempts t
              JOIN dial_list_assignments a ON a.id = t.assignment_id
@@ -12184,6 +12297,30 @@ class DialListService:
                  str(removed[0] if removed else "")[-2:], "оператор" if operator else "руководитель", actor_id)
         return {"lead_id": lead_id,
                 "phones": self._extra_phone_rows(rows, masked, viewer_id=actor_id if operator else None)}
+
+    def _attach_return_labels(self, cur, items):
+        """Водитель Тез, вернувшийся в обзвон повторной загрузкой с пометкой (владелец, 14.12.2026: «Вернуть в обзвон с
+        пометкой что он уже был»), — подписью срока строки телефона и карточки звонка: «Уже был в базе · загружен 06.11».
+        Как подпись заявки с сайта: телефон только показывает due_label, выпуск не нужен; свой срок оператора и горячая
+        заявка важнее. Колонок нет (стенд без схемы раздела) — без подписей."""
+        leads = sorted({str(item.get("lead_id")) for item in items if item.get("lead_id") and not item.get("due_label")})
+        if not leads:
+            return items
+        cur.execute("SAVEPOINT return_labels")
+        try:
+            cur.execute("SELECT id, returned_at, returned_mark, prev_uploaded_at FROM dial_list_leads "
+                        "WHERE id = ANY(%s::uuid[]) AND returned_mark", (leads,))
+            rows = cur.fetchall()
+            cur.execute("RELEASE SAVEPOINT return_labels")
+        except (psycopg2.errors.UndefinedColumn, psycopg2.errors.UndefinedTable):
+            cur.execute("ROLLBACK TO SAVEPOINT return_labels")
+            rows = []
+        labels = {str(r[0]): return_block(r[1], r[2], r[3])["label"] for r in rows}
+        for item in items:
+            label = labels.get(str(item.get("lead_id") or ""))
+            if label and not item.get("due_label"):
+                item["due_label"] = label
+        return items
 
     def _attach_site_labels(self, cur, items, today):
         """Заявка с сайта (09.12.2026, site_leads.py) — подписью срока строк телефона Тез (очередь, идущий звонок):

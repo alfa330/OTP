@@ -502,10 +502,13 @@ def tez_department_analytics(cur, department_id, period, today=None, sqls=None, 
 #   уже работали при загрузке  — загруженные в этом месяце, у кого заказ был до загрузки;
 #   обещали и не вышли         — срок выхода в месяце уже прошёл, а водитель не вышел;
 #   осталось                   — сколько из этих водителей ещё в обзвоне сейчас.
+# «Загружен» у водителя — начало его круга: возврат в обзвон повторной загрузкой (returned_at, 14.12.2026) или первая
+# загрузка; выход на линию прошлого круга возвращённого водителя — из истории (dial_list_lead_cycles), месяцы до
+# возврата от него не меняются.
 _TEZ_MONTH_CTE = """
     leads AS (
-        SELECT l.id, l.status, l.signed_at, l.created_at, l.success_attempt_id, l.success_operator_id,
-               l.promised_online_at
+        SELECT l.id, l.status, l.signed_at, COALESCE(l.returned_at, l.created_at) AS created_at,
+               l.success_attempt_id, l.success_operator_id, l.promised_online_at
         FROM dial_list_leads l
         WHERE l.department_id = %(department_id)s AND l.created_at < %(end)s
           AND """ + test_keys.DIAL_LIST_LEAD_NOT_TEST_SQL + """
@@ -532,6 +535,11 @@ _TEZ_MONTH_CTE = """
         SELECT l.id, l.signed_at, l.success_attempt_id, l.success_operator_id
         FROM leads l
         WHERE l.signed_at >= %(start)s AND l.signed_at < %(end)s AND l.signed_at > l.created_at
+        UNION ALL
+        SELECT c.lead_id, c.signed_at, c.success_attempt_id, c.success_operator_id
+        FROM dial_list_lead_cycles c
+        JOIN leads l ON l.id = c.lead_id
+        WHERE c.signed_at >= %(start)s AND c.signed_at < %(end)s AND c.signed_at > c.started_at
     )
 """
 
@@ -643,10 +651,10 @@ _TEZ_MONTH_OFFERS_SQL = "WITH " + _TEZ_MONTH_CTE + """,
     SELECT o.id, o.title, o.is_active,
            COUNT(ao.offer_id),
            COUNT(*) FILTER (WHERE ao.due_kind = 'online'),
-           COUNT(DISTINCT ao.lead_id) FILTER (WHERE w.success_attempt_id IS NOT NULL)
+           COUNT(DISTINCT ao.lead_id) FILTER (WHERE EXISTS (SELECT 1 FROM went w WHERE w.id = ao.lead_id
+                                                                AND w.success_attempt_id IS NOT NULL))
     FROM dial_list_offers o
     LEFT JOIN ao ON ao.offer_id = o.id
-    LEFT JOIN went w ON w.id = ao.lead_id
     WHERE o.department_id = %(department_id)s
     GROUP BY o.id, o.title, o.is_active, o.position
     ORDER BY o.is_active DESC, o.position

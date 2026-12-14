@@ -1515,9 +1515,11 @@ class OutcomeSubtypesTests(unittest.TestCase):
                                           'trip_checked_at', 'driver_id'])
         self.assertEqual(columns[59:62], ['city', 'account_registered_at', 'account_checked_at'])
         self.assertEqual(columns[62:64], ['pinned_operator_id', 'pinned_operator_name'])
-        self.assertEqual(columns[64:], ['trips_total', 'trip_error', 'fleet_park_id', 'park_name', 'edm_provider',
-                                        'edm_source', 'edm_checked_at', 'edm_error', 'sapar_at', 'sapar_attempt_id',
-                                        'sapar_operator_id', 'sapar_operator_name', 'sapar_resolved_at'])
+        self.assertEqual(columns[64:77], ['trips_total', 'trip_error', 'fleet_park_id', 'park_name', 'edm_provider',
+                                          'edm_source', 'edm_checked_at', 'edm_error', 'sapar_at', 'sapar_attempt_id',
+                                          'sapar_operator_id', 'sapar_operator_name', 'sapar_resolved_at'])
+        # Тез: возврат в обзвон повторной загрузкой (14.12.2026).
+        self.assertEqual(columns[77:], ['returned_at', 'returned_mark', 'prev_uploaded_at'])
         # stage, outcome, subtype, for_stage, for_outcome
         summary = [['answered', self.R, self.S1, 2, 3], ['answered', self.R, None, 1, 1],
                    ['exhausted', self.R, self.S2, 0, 2], ['queue', None, None, 5, 5],

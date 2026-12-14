@@ -738,7 +738,7 @@ class SignChecker:
     # 12.10.2026; то же условие — service.ATTEMPT_TALK_SQL и analytics._LEADS_CTE).
     _RESOLVE_SQL = """
         WITH cand AS (
-            SELECT l.id, l.signed_at
+            SELECT l.id, l.signed_at, l.returned_at
             FROM dial_list_leads l
             WHERE l.signed_at IS NOT NULL AND l.success_resolved_at IS NULL
               {lead_filter}
@@ -761,6 +761,9 @@ class SignChecker:
               AND t.auto_hangup <> 'announcement'
               AND t.billsec >= %(min_sec)s
               AND t.requested_at <= c.signed_at
+              -- Водитель Тез, вернувшийся в обзвон повторной загрузкой (14.12.2026): успешку нового круга дают только
+              -- разговоры после возврата — за прошлый круг она уже решена.
+              AND (c.returned_at IS NULL OR t.requested_at >= c.returned_at)
             ORDER BY c.id, t.requested_at DESC
         )
         UPDATE dial_list_leads l

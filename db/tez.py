@@ -787,6 +787,117 @@ class TezMixin:
                 added[department_id] = len(inserted)
         return added
 
+    TEZ_CORRECTION_RULE = 'correction'
+
+    def add_tez_success_corrections(self, department_id, year, month, file_name, items, actor_id=None):
+        """Недочёт (владелец, 14.12.2026: «надо добавить их в декабрь как недочёт»): успешки, которых правило не увидит,
+        вносятся вручную в месяц year/month своей загрузкой file_name — в её имени причина (например, Binotel не записал
+        звонки 21.11.2026 с 00:00 до 13:00, и разговор оператора до поездки в историю не попал).
+
+        items — [{phone_norm, full_name, operator_id, operator_name, call_at, first_order_at, success_date}];
+        success_date — день месяца недочёта, когда его внесли (по нему успешка видна в учёте часов и «по дням»).
+        Успешка — rule_code 'correction': пересчёт месяца её не снимает и не переписывает, а лид недочёта не
+        пересчитывает (get_tez_leads_for_recompute); удаление загрузки снимает недочёт вместе с лидами (архив его
+        хранит), возврат загрузки — возвращает. Номер, у которого в этом месяце уже есть успешка, или день, занятый
+        другой успешкой этого номера, — пропуск с причиной. Повтор того же номера ничего не добавляет.
+        Возвращает {'batch_id', 'added', 'skipped': {номер: причина}}."""
+        year, month = int(year), int(month)
+        file_name = str(file_name or '').strip()[:255] or 'Недочёт'
+        department_id = int(department_id) if department_id is not None else None
+        result = {'batch_id': None, 'added': 0, 'skipped': {}}
+        with self._get_cursor() as cursor:
+            self._lock_tez_lead_period_tx(cursor, year, month)
+            cursor.execute(
+                """
+                SELECT id FROM tez_lead_batches
+                WHERE year = %s AND month = %s AND file_name = %s AND deleted_at IS NULL
+                  AND department_id IS NOT DISTINCT FROM %s
+                ORDER BY created_at LIMIT 1
+                FOR UPDATE
+                """,
+                (year, month, file_name, department_id),
+            )
+            row = cursor.fetchone()
+            if row:
+                batch_id = str(row[0])
+            else:
+                cursor.execute(
+                    """
+                    INSERT INTO tez_lead_batches (department_id, year, month, uploaded_by, file_name, check_status)
+                    VALUES (%s, %s, %s, %s, %s, 'done')
+                    RETURNING id
+                    """,
+                    (department_id, year, month, int(actor_id) if actor_id is not None else None, file_name),
+                )
+                batch_id = str(cursor.fetchone()[0])
+            result['batch_id'] = batch_id
+            new_rows = duplicate_rows = 0
+            for item in items or []:
+                phone = str(item.get('phone_norm') or '').strip()
+                if not phone:
+                    continue
+                name = str(item.get('full_name') or '').strip()[:255]
+                cursor.execute("INSERT INTO tez_drivers (phone_norm) VALUES (%s) ON CONFLICT (phone_norm) DO NOTHING",
+                               (phone,))
+                cursor.execute(
+                    """
+                    INSERT INTO tez_leads (year, month, phone_norm, full_name, first_batch_id, last_batch_id,
+                                           upload_count, status, status_rule)
+                    VALUES (%s, %s, %s, %s, %s, %s, 1, 'success', %s)
+                    ON CONFLICT (year, month, phone_norm) DO NOTHING
+                    RETURNING id
+                    """,
+                    (year, month, phone, name, batch_id, batch_id, self.TEZ_CORRECTION_RULE),
+                )
+                inserted = cursor.fetchone()
+                if inserted:
+                    lead_id, row_status = str(inserted[0]), 'new'
+                    new_rows += 1
+                else:
+                    cursor.execute("SELECT id FROM tez_leads WHERE year = %s AND month = %s AND phone_norm = %s",
+                                   (year, month, phone))
+                    lead_id, row_status = str(cursor.fetchone()[0]), 'duplicate'
+                    duplicate_rows += 1
+                cursor.execute("SELECT rule_code FROM tez_lead_successes WHERE lead_id = %s", (lead_id,))
+                taken = cursor.fetchone()
+                cursor.execute("SELECT 1 FROM tez_lead_successes WHERE phone_norm = %s AND success_date = %s",
+                               (phone, item.get('success_date')))
+                day_taken = cursor.fetchone()
+                if taken or day_taken:
+                    result['skipped'][phone] = ('недочёт уже внесён' if taken and taken[0] == self.TEZ_CORRECTION_RULE
+                                                else 'у номера уже есть успешка в этом месяце' if taken
+                                                else 'день занят другой успешкой номера')
+                else:
+                    cursor.execute(
+                        """
+                        INSERT INTO tez_lead_successes
+                            (lead_id, phone_norm, operator_id, operator_name, call_general_id, call_at, first_order_at,
+                             success_date, year, month, rule_code, is_late)
+                        VALUES (%s, %s, %s, %s, NULL, %s, %s, %s, %s, %s, %s, FALSE)
+                        """,
+                        (lead_id, phone, int(item['operator_id']) if item.get('operator_id') else None,
+                         str(item.get('operator_name') or '')[:255], item.get('call_at'), item.get('first_order_at'),
+                         item.get('success_date'), year, month, self.TEZ_CORRECTION_RULE),
+                    )
+                    cursor.execute(
+                        "UPDATE tez_leads SET status = 'success', status_rule = %s, updated_at = CURRENT_TIMESTAMP "
+                        "WHERE id = %s", (self.TEZ_CORRECTION_RULE, lead_id))
+                    result['added'] += 1
+                cursor.execute(
+                    """
+                    INSERT INTO tez_lead_batch_rows
+                        (batch_id, row_number, raw_full_name, raw_phone, phone_norm, lead_id, row_status)
+                    SELECT %s, rows_total + 1, %s, %s, %s, %s, %s FROM tez_lead_batches WHERE id = %s
+                    """,
+                    (batch_id, name, phone, phone, lead_id, row_status, batch_id),
+                )
+                cursor.execute(
+                    "UPDATE tez_lead_batches SET rows_total = rows_total + 1 WHERE id = %s", (batch_id,))
+            cursor.execute(
+                "UPDATE tez_lead_batches SET rows_new = rows_new + %s, rows_duplicate = rows_duplicate + %s "
+                "WHERE id = %s", (new_rows, duplicate_rows, batch_id))
+        return result
+
     def set_tez_lead_batch_check_state(self, batch_id, check_status, error=None, already_working=None):
         """Отмечает стадию фоновой проверки базы на «уже работающих»."""
         with self._get_cursor() as cursor:
@@ -2224,6 +2335,8 @@ class TezMixin:
                        NULL::timestamptz AS carry_last_order_before_at
                 FROM tez_leads l
                 WHERE l.year = %s AND l.month = %s
+                  AND NOT EXISTS (SELECT 1 FROM tez_lead_successes c
+                                  WHERE c.lead_id = l.id AND c.rule_code = 'correction')
                 UNION ALL
                 SELECT l.id, l.phone_norm, l.full_name,
                        l.month_first_order_at, l.prev_month_first_order_at,
@@ -2233,6 +2346,8 @@ class TezMixin:
                 FROM tez_leads l
                 WHERE l.year = %s AND l.month = %s
                   AND l.status <> 'success'
+                  AND NOT EXISTS (SELECT 1 FROM tez_lead_successes c
+                                  WHERE c.lead_id = l.id AND c.rule_code = 'correction')
                 """,
                 (year, month, prev_year, prev_month)
             )
@@ -2417,10 +2532,13 @@ class TezMixin:
             doomed = [lid for lid in applied_ids
                       if str(by_id[lid].get('status') or 'new') != 'success']
             if doomed:
+                # Недочёт (rule_code 'correction', add_tez_success_corrections) пересчёт не снимает: его внесли
+                # руками за то, чего правило не видит (сбой Binotel 21.11).
                 cursor.execute(
                     """
                     DELETE FROM tez_lead_successes
                     WHERE lead_id = ANY(%s::uuid[]) AND year = %s AND month = %s
+                      AND rule_code <> 'correction'
                     """,
                     (doomed, int(year), int(month)),
                 )
@@ -2442,6 +2560,26 @@ class TezMixin:
                     bool(item.get('is_late')),
                 ))
             if success_rows:
+                # Недочёт (rule_code 'correction') занимает и лид, и (номер, дата): посчитанная успешка на его месте
+                # уронила бы весь пересчёт уникальным ключом. Такую не пишем — недочёт уже засчитан, — и говорим в лог.
+                cursor.execute(
+                    """
+                    SELECT lead_id::text, phone_norm, success_date FROM tez_lead_successes
+                    WHERE rule_code = 'correction'
+                      AND (lead_id = ANY(%s::uuid[]) OR phone_norm = ANY(%s))
+                    """,
+                    ([row[0] for row in success_rows], [row[1] for row in success_rows]),
+                )
+                corrections = cursor.fetchall()
+                taken_leads = {str(r[0]).lower() for r in corrections}
+                taken_days = {(r[1], r[2]) for r in corrections}
+                blocked = [row for row in success_rows
+                           if str(row[0]).lower() in taken_leads or (row[1], row[7]) in taken_days]
+                if blocked:
+                    logging.warning('Успешки TEZ ОП %s-%02d: %s успешек не записаны — на их месте недочёт, внесённый '
+                                    'вручную', int(year), int(month), len(blocked))
+                    success_rows = [row for row in success_rows if row not in blocked]
+            if success_rows:
                 # У таблицы ДВА уникальных ключа: lead_id и (phone_norm,
                 # success_date). ON CONFLICT умеет держать только один, и держит
                 # lead_id — поэтому смена владельца успешки роняет весь пересчёт.
@@ -2462,6 +2600,7 @@ class TezMixin:
                     WHERE s.phone_norm = w.phone_norm
                       AND s.success_date = w.success_date
                       AND s.lead_id <> w.lead_id
+                      AND s.rule_code <> 'correction'
                     """,
                     [(row[0], row[1], row[7]) for row in success_rows],
                     template="(%s::uuid, %s::varchar, %s::date)",
@@ -2486,6 +2625,7 @@ class TezMixin:
                         rule_code = EXCLUDED.rule_code,
                         is_late = EXCLUDED.is_late,
                         updated_at = CURRENT_TIMESTAMP
+                    WHERE tez_lead_successes.rule_code <> 'correction'
                     """,
                     success_rows,
                     page_size=500,
@@ -2496,11 +2636,13 @@ class TezMixin:
         """Сколько успешек сейчас засчитано за период (для контроля убыли).
 
         Без номеров «Реестра тестовых номеров»: их успешки пересчёт снимает намеренно,
-        и сторож убыли сравнивал бы несопоставимые числа."""
+        и сторож убыли сравнивал бы несопоставимые числа. Без недочётов (rule_code 'correction'):
+        пересчёт их не считает и не трогает."""
         from test_numbers import keys as test_keys
         with self._get_cursor() as cursor:
             cursor.execute(
-                "SELECT COUNT(*) FROM tez_lead_successes s WHERE s.year = %s AND s.month = %s AND "
+                "SELECT COUNT(*) FROM tez_lead_successes s WHERE s.year = %s AND s.month = %s "
+                "AND s.rule_code <> 'correction' AND "
                 + test_keys.sql_not_test('s.phone_norm', digits=True),
                 (int(year), int(month))
             )

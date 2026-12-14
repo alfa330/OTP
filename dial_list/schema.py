@@ -874,6 +874,35 @@ DDL = [
     WHERE s.profile = 'activation' AND s.host_department_id IS NOT NULL
     ON CONFLICT (id) DO NOTHING
     """,
+    # Тез КЦ: возврат в обзвон повторной загрузкой (владелец, 14.12.2026: «Вернуть в обзвон с пометкой что он уже был.
+    # Если с последней загрузки этого водителя прошло больше 1 месяца то он попадает как новый»). База к месяцу не
+    # привязана (12.12.2026), и водитель, по которому обзвон закончен (итог, попытки кончились, вышел на линию), в новом
+    # файле был просто повтором.
+    #   returned_at       когда файл вернул водителя в обзвон — начало его нового круга: успешку дают разговоры после
+    #                     него, «уже работал при загрузке» — заказ до него; NULL — не возвращали
+    #   returned_mark     пометка «уже был в базе» (прошлая загрузка — не раньше месяца назад); FALSE — «как новый»
+    #   prev_uploaded_at  когда водителя загружали до возврата (для пометки)
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS returned_at TIMESTAMP WITH TIME ZONE",
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS returned_mark BOOLEAN NOT NULL DEFAULT FALSE",
+    "ALTER TABLE dial_list_leads ADD COLUMN IF NOT EXISTS prev_uploaded_at TIMESTAMP WITH TIME ZONE",
+    # Прежний выход на линию возвращённого водителя — в историю (круг: от загрузки или прошлого возврата до нового
+    # возврата): «Аналитика» прошлых месяцев и успешки операторов в них от возврата не меняются.
+    """
+    CREATE TABLE IF NOT EXISTS dial_list_lead_cycles (
+        id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        lead_id UUID NOT NULL REFERENCES dial_list_leads(id) ON DELETE CASCADE,
+        department_id INTEGER NOT NULL,
+        started_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        signed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        success_attempt_id UUID,
+        success_operator_id INTEGER,
+        month_first_order_at TIMESTAMP WITH TIME ZONE,
+        closed_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        batch_id UUID
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_lead_cycles_lead ON dial_list_lead_cycles(lead_id)",
+    "CREATE INDEX IF NOT EXISTS idx_dial_list_lead_cycles_signed ON dial_list_lead_cycles(department_id, signed_at)",
     # Один лид — максимум в одной ОТКРЫТОЙ выдаче: два оператора не должны
     # звонить одному водителю одновременно.
     """
