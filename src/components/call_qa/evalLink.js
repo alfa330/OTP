@@ -73,7 +73,63 @@ export const readEvalLink = (search) => {
 export const stripAiQaParams = (url) => {
     url.searchParams.delete(AI_QA_EVAL_QUERY_PARAM);
     url.searchParams.delete(AI_QA_REEVAL_QUERY_PARAM);
+    url.searchParams.delete(AI_QA_NT_QUERY_PARAM);
+    url.searchParams.delete(AI_QA_NT_DAY_QUERY_PARAM);
     return url;
+};
+
+/* Вкладка «Маркетинг» (разбор нецелевых, IC-365): ссылка на разбор заявки из отбивки —
+   ?view=ai_qa&nt=<id заявки Syntony>, на день — ?view=ai_qa&nt_day=2026-12-13. */
+export const AI_QA_NT_QUERY_PARAM = 'nt';
+export const AI_QA_NT_DAY_QUERY_PARAM = 'nt_day';
+const NT_LEAD_RE = /^[A-Za-z0-9-]{6,64}$/;
+const NT_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** { lead, day } из строки запроса раздела; null — меток нет. */
+export const readNtLink = (search) => {
+    try {
+        const params = new URLSearchParams(String(search ?? ''));
+        if (params.get(APP_VIEW_QUERY_PARAM) !== AI_QA_VIEW) return null;
+        const lead = String(params.get(AI_QA_NT_QUERY_PARAM) || '').trim();
+        const day = String(params.get(AI_QA_NT_DAY_QUERY_PARAM) || '').trim();
+        const out = { lead: NT_LEAD_RE.test(lead) ? lead : null, day: NT_DAY_RE.test(day) ? day : null };
+        return out.lead || out.day ? out : null;
+    } catch (error) {
+        return null;
+    }
+};
+
+/** Открытый разбор или день «Маркетинга» — в адресную строку (как syncEvalLink). */
+export const syncNtLink = ({ lead = null, day = null } = {}) => {
+    if (typeof window === 'undefined') return;
+    try {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get(APP_VIEW_QUERY_PARAM) !== AI_QA_VIEW) return;
+        if (lead && NT_LEAD_RE.test(lead)) url.searchParams.set(AI_QA_NT_QUERY_PARAM, lead);
+        else url.searchParams.delete(AI_QA_NT_QUERY_PARAM);
+        if (!lead && day && NT_DAY_RE.test(day)) url.searchParams.set(AI_QA_NT_DAY_QUERY_PARAM, day);
+        else url.searchParams.delete(AI_QA_NT_DAY_QUERY_PARAM);
+        const next = `${url.pathname}${url.search}${url.hash}`;
+        const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+        if (next !== current) window.history.replaceState(window.history.state, '', next);
+    } catch (error) {
+        // адресная строка недоступна — не беда
+    }
+};
+
+/** Ссылка на разбор заявки — копировать и отправлять. */
+export const buildNtLink = (leadId, href = typeof window === 'undefined' ? '' : window.location.href) => {
+    if (!leadId || !NT_LEAD_RE.test(String(leadId)) || !href) return '';
+    try {
+        const url = new URL(href);
+        url.search = '';
+        url.hash = '';
+        url.searchParams.set(APP_VIEW_QUERY_PARAM, AI_QA_VIEW);
+        url.searchParams.set(AI_QA_NT_QUERY_PARAM, String(leadId));
+        return url.toString();
+    } catch (error) {
+        return '';
+    }
 };
 
 /** Ссылка, которую копируют и отправляют: только раздел и оценка. Метки,

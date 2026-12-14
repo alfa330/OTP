@@ -7805,10 +7805,105 @@ def api_ai_qa_departments():
                         "can_switch": len(items) > 1,
                         # Показывать ли модуль маркетинга (ТЗ #317, раздел 3):
                         # решает сервер, фронт лишь прячет то, чего не дадут.
-                        "marketing": _ai_qa_can_use_marketing(requester_id)}), 200
+                        "marketing": _ai_qa_can_use_marketing(requester_id),
+                        # Вкладка «Маркетинг» — разбор нецелевых заявок (IC-365).
+                        "nontarget": _ai_qa_nontarget_access(requester_id)}), 200
     except Exception:
         logging.exception("ai-qa departments failed")
         return jsonify({"error": "не удалось получить список отделов"}), 500
+
+
+# ── «Маркетинг»: разбор нецелевых заявок Syntony (IC-365, БФТ Сейтақын Т.) ─────
+# Код — в пакете call_qa/nontarget; здесь только права и подключение к приложению, боту и
+# расписанию. Права — по тем же осям, что у раздела: маркетинг (наблюдатели и глава) и глобальные
+# админы — как модуль маркетинга (#317); глава и СВ отдела продаж — их заявки и реакция на 🔴.
+
+def _ai_qa_nontarget_access(requester_id):
+    """{view, manage, review, react} вкладки «Маркетинг».
+
+    view   — маркетинг (наблюдатели и глава), глава и СВ отдела продаж, глобальные админы;
+    manage — настройки, ручной проход и повтор сводки: глава маркетинга (заказчик) и админы;
+    review — разметка РОП (правильный вердикт для сверки с ИИ): глава ОП, глава маркетинга, админы;
+    react  — «Вернули в работу» / «Оспорить» из портала: глава и СВ отдела продаж, админы."""
+    rights = {'view': False, 'manage': False, 'review': False, 'react': False}
+    if requester_id is None:
+        return rights
+    if int(requester_id) in AI_QA_EXTRA_ACCESS_USER_IDS:
+        return {key: True for key in rights}
+    user = db.get_user(id=requester_id)
+    role = _normalize_user_role(user[3]) if user else None
+    if _is_global_admin_requester(role, requester_id):
+        return {key: True for key in rights}
+    headed = set(_headed_department_codes(requester_id))
+    marketing_head = 'marketing' in headed
+    op_head = 'op' in headed
+    op_sv = role == 'sv' and not headed and _department_code_of_user(requester_id) == 'op'
+    rights['view'] = bool(_ai_qa_can_use_marketing(requester_id) or op_head or op_sv)
+    rights['manage'] = marketing_head
+    rights['review'] = marketing_head or op_head
+    rights['react'] = op_head or op_sv
+    return rights
+
+
+def _ai_qa_nontarget_actor(telegram_id):
+    """Кто нажал кнопку срочной в Telegram: (id, ФИО) сотрудника отдела продаж (любая роль —
+    отмечает и сам ответственный менеджер) или админа; иначе None."""
+    try:
+        user = db.get_user(telegram_id=int(telegram_id))
+    except Exception:
+        logging.exception("nontarget: не удалось найти сотрудника по Telegram")
+        return None
+    if not user or str(user[11] or '').strip() in ('fired', 'dismissal'):
+        return None
+    user_id, name, role = int(user[0]), user[2], _normalize_user_role(user[3])
+    if (_is_global_admin_requester(role, user_id)
+            or _department_code_of_user(user_id) == 'op'
+            or 'op' in set(_headed_department_codes(user_id))):
+        return user_id, name
+    return None
+
+
+def _ai_qa_nontarget_user_names(ids):
+    ids = sorted({int(value) for value in ids if value})
+    if not ids:
+        return {}
+    with db._get_cursor() as cursor:
+        cursor.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (ids,))
+        return {int(row[0]): row[1] for row in cursor.fetchall()}
+
+
+def _ai_qa_nontarget_chats():
+    """Группы, куда добавлен бот (реестр пополняет сам бот, _register_bot_chat_discovery)."""
+    try:
+        channels = db.list_it_ticket_channels(active_only=True) or []
+    except Exception:
+        logging.exception("nontarget: реестр чатов бота не прочитан")
+        return []
+    return [{'chat_id': item.get('chat_id'), 'title': item.get('title') or 'Чат %s' % item.get('chat_id')}
+            for item in channels if item.get('chat_type') in ('group', 'supergroup')]
+
+
+def _ai_qa_nontarget_run_day(day, triggered_by):
+    from call_qa.nontarget import pipeline as nt_pipeline
+    return nt_pipeline.run_day(db, day, triggered_by=triggered_by)
+
+
+def _ai_qa_nontarget_reanalyze(lead_id):
+    from call_qa.nontarget import pipeline as nt_pipeline
+    return nt_pipeline.reanalyze(db, lead_id)
+
+
+from call_qa.nontarget.routes import build_nontarget_blueprint  # noqa: E402
+app.register_blueprint(build_nontarget_blueprint(
+    db=db,
+    require_api_key=require_api_key,
+    build_cors_preflight=_build_cors_preflight_response,
+    access=_ai_qa_nontarget_access,
+    user_names=_ai_qa_nontarget_user_names,
+    chat_channels=_ai_qa_nontarget_chats,
+    run_day=_ai_qa_nontarget_run_day,
+    reanalyze=_ai_qa_nontarget_reanalyze,
+))
 
 
 @app.route('/api/ai-qa/evaluations', methods=['GET', 'OPTIONS'])
@@ -46241,6 +46336,24 @@ async def handle_twofa_callback(callback_query: types.CallbackQuery):
     await callback_query.answer(text, show_alert=alert)
 
 
+# Кнопки срочной отбивки «Маркетинга» (IC-365): «Вернули в работу» / «Оспорить» по заявке 🔴.
+# state='*' — по той же причине, что у кнопок 2FA: посреди диалога бота нажатие иначе ушло бы
+# обработчику этого диалога. Запись реакции и правка сообщения — в пуле отбивок раздела.
+@dp.callback_query_handler(lambda c: bool(c.data) and c.data.startswith('ntl:'), state='*')
+async def handle_ai_qa_nontarget_callback(callback_query: types.CallbackQuery):
+    from call_qa.nontarget import notify as nt_notify
+    loop = asyncio.get_event_loop()
+    try:
+        text, alert = await loop.run_in_executor(
+            ai_qa_nontarget_notify_pool,
+            functools.partial(nt_notify.handle_callback, db, callback_query.from_user.id,
+                              callback_query.data, resolve_actor=_ai_qa_nontarget_actor))
+    except Exception:
+        logging.exception('nontarget: нажатие кнопки срочной не обработано')
+        text, alert = 'Не получилось — попробуйте ещё раз', True
+    await callback_query.answer(text, show_alert=alert)
+
+
 # «Запросить код 🔐» в главном меню (_main_menu_keyboard): бот присылает выбор из выданных
 # человеку аккаунтов, нажатие на аккаунт отправляет запрос (twofa:req — обработчик выше).
 # Первый из message_handler и со state='*' — по той же причине, что кнопки выше: посреди
@@ -62006,6 +62119,43 @@ async def run_ai_qa_daily_sample_async():
         logging.exception("ai-qa daily sample failed")
 
 
+# Разбор нецелевых заявок Syntony (IC-365): разбор и отбивки — в своих пулах на одно место.
+# Разбор идёт минутами (записи, Soniox, модель); отбивки не должны ждать его: сводка — к своему часу.
+ai_qa_nontarget_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ai-qa-nt')
+ai_qa_nontarget_notify_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='ai-qa-nt-notify')
+
+
+def ai_qa_nontarget_tick_job():
+    from call_qa.nontarget import tick as nt_tick
+    try:
+        result = nt_tick.tick(db)
+    except Exception:
+        logging.exception("nontarget: тик разбора упал")
+        return {'status': 'failed'}
+    if result.get('status') not in ('success', 'disabled'):
+        logging.info("nontarget: тик разбора — %s", result.get('status'))
+    return result
+
+
+def ai_qa_nontarget_deliver_job():
+    from call_qa.nontarget import tick as nt_tick
+    try:
+        return nt_tick.deliver(db)
+    except Exception:
+        logging.exception("nontarget: отбивки упали")
+        return {'status': 'failed'}
+
+
+async def run_ai_qa_nontarget_tick_async():
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(ai_qa_nontarget_pool, ai_qa_nontarget_tick_job)
+
+
+async def run_ai_qa_nontarget_deliver_async():
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(ai_qa_nontarget_notify_pool, ai_qa_nontarget_deliver_job)
+
+
 def _build_task_reminder_html(reminder):
     """Напоминание о приближающемся дедлайне заметки или задачи."""
     is_note = reminder.get('kind') == 'note'
@@ -63565,6 +63715,25 @@ if __name__ == '__main__':
         id='ai_qa_daily_sample',
         misfire_grace_time=3600,
         max_instances=2,
+        coalesce=True
+    )
+    # «Маркетинг»: разбор нецелевых заявок Syntony (IC-365). Разбор — раз в 10 минут (с 06:00
+    # вчерашний день, раз в час — выгрузка сегодняшних закрытий), отбивки — раз в 5 минут, чтобы
+    # сводка ушла к своему часу (по умолчанию 10:00), даже пока идёт долгий проход.
+    scheduler.add_job(
+        run_ai_qa_nontarget_tick_async,
+        CronTrigger(minute='2-59/10', timezone=ZoneInfo('Asia/Almaty')),
+        id='ai_qa_nontarget_tick',
+        misfire_grace_time=300,
+        max_instances=1,
+        coalesce=True
+    )
+    scheduler.add_job(
+        run_ai_qa_nontarget_deliver_async,
+        CronTrigger(minute='*/5', timezone=ZoneInfo('Asia/Almaty')),
+        id='ai_qa_nontarget_deliver',
+        misfire_grace_time=240,
+        max_instances=1,
         coalesce=True
     )
     # Оценки ИИ в качестве оператора (SZOV-7): сверка строк ИИ журнала с настройками

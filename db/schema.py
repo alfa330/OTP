@@ -6521,6 +6521,7 @@ class SchemaMixin:
             self._init_hr_process_schema_tx(cursor)
             self._init_syntony_window_schema_tx(cursor)
             self._init_syntony_chats_schema_tx(cursor)
+            self._init_qa_nontarget_schema_tx(cursor)
             self._init_client_cards_schema_tx(cursor)
             self._init_wazzup_workspace_schema_tx(cursor)
             self._init_dress_code_schema_tx(cursor)
@@ -9670,6 +9671,29 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT syntony_chats_schema")
+
+    def _init_qa_nontarget_schema_tx(self, cursor):
+        """Схема разбора нецелевых заявок (вкладка «Маркетинг» «ИИ-оценки», IC-365) — своим SAVEPOINT'ом.
+
+        DDL живёт в пакете call_qa/nontarget/schema.py; импорт локальный, иначе цикл. Не
+        развернулась — вкладка отвечает «ещё не развёрнут», остальное приложение работает штатно.
+        """
+        import logging
+
+        cursor.execute("SAVEPOINT qa_nontarget_schema")
+        try:
+            from call_qa.nontarget.schema import init_qa_nontarget_schema
+            init_qa_nontarget_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT qa_nontarget_schema")
+            logging.exception(
+                "Схема разбора нецелевых не применилась — вкладки «Маркетинг» не будет, "
+                "остальное приложение работает штатно"
+            )
+        else:
+            cursor.execute("RELEASE SAVEPOINT qa_nontarget_schema")
 
     def _init_dress_code_schema_tx(self, cursor):
         """Схема раздела «Дресс-код» (#418) — своим SAVEPOINT'ом, как у «Карточки клиента».

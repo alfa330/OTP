@@ -4,7 +4,7 @@ import { motion } from 'framer-motion';
 import {
     Sparkles, ListChecks, SlidersHorizontal, Database, ChevronLeft, Gauge,
     Loader2, AlertCircle, RotateCcw, CheckCircle2, MessageSquare, PhoneCall, ScrollText, Ban, Link2,
-    Settings2,
+    Settings2, Megaphone,
 } from 'lucide-react';
 import { APPLE_FONT, iosCard, iosBtnGhost, iosBtnSecondary, IosBadge, IosSegmented } from '../ui/ios';
 import { isDepartmentHead, normalizeRole } from '../../utils/roles';
@@ -32,7 +32,8 @@ import AudioPendingCard from './AudioPendingCard';
 import ExcludeModal from './ExcludeModal';
 import QualitySettings from './QualitySettings';
 import { exclusionAuthor, exclusionLabel } from './exclusionRules';
-import { buildEvalLink, copyText, readEvalLink, syncEvalLink } from './evalLink';
+import { buildEvalLink, copyText, readEvalLink, readNtLink, syncEvalLink } from './evalLink';
+import NonTargetView from './nontarget/NonTargetView';
 import {
     EMPTY_FILTERS, filtersToParams, filtersKey, hasActiveFilters, periodOnlyFilters, sectionStripMode,
     doubtHighlightMax,
@@ -61,6 +62,9 @@ const TABS = [
     // Два блока оценённого — по субъекту: переписки Верификаторов и звонки
     // остальных направлений ОП. Раньше здесь были «Оценки» вперемешку.
     { key: 'evals',     label: 'Звонки',         Icon: PhoneCall },
+    // Разбор нецелевых заявок Syntony для маркетинга (IC-365). Видна тем, кому её открыл
+    // сервер (/departments → nontarget.view), — остальным раздел прежний.
+    { key: 'marketing', label: 'Маркетинг',      Icon: Megaphone },
     { key: 'criteria',  label: 'Критерии',       Icon: SlidersHorizontal },
     { key: 'rag',       label: 'База разборов',  Icon: Database },
     // Оценки ИИ в качестве оператора (SZOV-7): «Все / Не учитывать» для звонков и
@@ -155,9 +159,13 @@ export default function CallQaView(props) {
     // СВ ОП оценивает только свои направления: конфигурация критериев и база разборов
     // ему не показываются (бэкенд их тоже ограничивает/запрещает).
     const isScopedSupervisor = normalizeRole(user?.role) === 'sv' && !isDepartmentHead(user);
-    const visibleTabs = isScopedSupervisor
+    /* Вкладка «Маркетинг» — по ответу сервера (/departments → nontarget), а не по роли здесь:
+       её видят маркетинг, глава и СВ отдела продаж и админы, и правило одно — на сервере. */
+    const [nontargetAccess, setNontargetAccess] = useState(null);
+    const [nontargetCard, setNontargetCard] = useState(false);
+    const visibleTabs = (isScopedSupervisor
         ? TABS.filter((t) => t.key !== 'criteria' && t.key !== 'rag' && t.key !== 'settings')
-        : TABS;
+        : TABS).filter((t) => t.key !== 'marketing' || nontargetAccess?.view);
 
     /* Селектор отдела. Раздел оценивает три отдела (ОП, СЗоВ, Тез КЦ), и у
      * каждого свои направления, своя телефония и свой источник переписки.
@@ -179,6 +187,8 @@ export default function CallQaView(props) {
        adoptFor — разговор, открытый ссылкой: когда придёт его карточка, раздел
        перейдёт на его отдел (у супер-админа по умолчанию выбран другой). */
     const linkTarget = useRef(typeof window === 'undefined' ? null : readEvalLink(window.location.search));
+    // Ссылка из отбивки «Маркетинга» (?nt=<заявка> или ?nt_day=<день>) — вкладка откроется сама.
+    const ntLink = useRef(typeof window === 'undefined' ? null : readNtLink(window.location.search));
     const linkPending = useRef(Boolean(linkTarget.current));
     const adoptFor = useRef(null);
     /* Пришли переоценить из «Журнала оценок» (IC-361, метка reeval): карточка этого
@@ -296,6 +306,8 @@ export default function CallQaView(props) {
         if (sectionInteraction.editing &&
             !window.confirm('Перейти в другой раздел? Несохранённые изменения будут потеряны.')) return;
         setSectionInteraction({ editing: false, busy: false });
+        // Ссылка из отбивки отработала: вернувшись на вкладку, человек видит её список, а не ту же заявку.
+        if (tab === 'marketing') ntLink.current = null;
         setTab(nextTab);
     };
 
@@ -314,6 +326,8 @@ export default function CallQaView(props) {
                 const items = r.data?.items || [];
                 setDepartments(items);
                 setMarketingAccess(!!r.data?.marketing);
+                setNontargetAccess(r.data?.nontarget || { view: false });
+                if (ntLink.current && r.data?.nontarget?.view && !linkTarget.current) setTab('marketing');
                 setDepartment(r.data?.current || items[0]?.code || null);
                 setDepartmentsErr(!items.length);
             })
@@ -1029,7 +1043,7 @@ export default function CallQaView(props) {
             {/* Шапка раздела — только над списками. В открытой карточке разговора
                 она отнимала высоту у транскрипта и оценки, а вкладок и выбора отдела
                 там всё равно нет; заголовок для экранного диктора — в строке «Назад». */}
-            {!selected && (
+            {!selected && !(tab === 'marketing' && nontargetCard) && (
             <div className="flex flex-wrap items-center gap-3">
                 <div className="grid h-10 w-10 place-items-center rounded-2xl bg-gradient-to-br from-blue-500 to-indigo-500 text-white shadow-sm">
                     <Sparkles size={20} />
@@ -1037,14 +1051,17 @@ export default function CallQaView(props) {
                 <div className="min-w-0">
                     <h1 className="text-[19px] font-semibold text-slate-900">ИИ-оценка</h1>
                     <p className="text-[12.5px] text-slate-400">
-                        {isScopedSupervisor
-                            ? `Звонки и чаты · ваши направления${departmentName ? ` · ${departmentName}` : ''}`
-                            : `Звонки и чаты${departmentName ? ` · ${departmentName}` : ''}`}
+                        {tab === 'marketing'
+                            ? 'Нецелевые заявки Syntony · разбор по SLA отдела продаж'
+                            : isScopedSupervisor
+                                ? `Звонки и чаты · ваши направления${departmentName ? ` · ${departmentName}` : ''}`
+                                : `Звонки и чаты${departmentName ? ` · ${departmentName}` : ''}`}
                     </p>
                 </div>
                 {/* Селектор показываем только тем, кому открыт больше одного отдела:
                     у главы и СВ он был бы одной неактивной кнопкой. */}
-                {canSwitchDepartment && (
+                {/* У «Маркетинга» отдела нет: заявки Syntony — отдела продаж. */}
+                {canSwitchDepartment && tab !== 'marketing' && (
                     <div className="ml-auto">
                         <IosSegmented value={department} options={departmentOptions}
                                       onChange={changeDepartment} ariaLabel="Отдел" />
@@ -1060,7 +1077,9 @@ export default function CallQaView(props) {
                            onRetry={() => { setDepartments(null); setDepartmentsReload((n) => n + 1); }} />
             ) : (
             <>
-            {!selected && <Segmented tabs={visibleTabs} tab={tab} setTab={changeTab} />}
+            {!selected && !(tab === 'marketing' && nontargetCard) && (
+                <Segmented tabs={visibleTabs} tab={tab} setTab={changeTab} />
+            )}
 
             {/* Панель — под вкладками и только там, где под ней список: у обзора,
                 классификации критериев и базы разборов своя выборка, и фильтр по
@@ -1275,6 +1294,10 @@ export default function CallQaView(props) {
             ) : tab === 'settings' ? (
                 <QualitySettings apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
                                  department={department} showToast={showToast} />
+            ) : tab === 'marketing' ? (
+                <NonTargetView apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
+                               showToast={showToast} user={user} initial={ntLink.current}
+                               onCardChange={setNontargetCard} />
             ) : (
                 <AdjudicationsRag key={department} apiBaseUrl={apiBaseUrl} withAccessTokenHeader={withAccessTokenHeader}
                                    showToast={showToast} canManage={canManageRag}
