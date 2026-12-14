@@ -438,3 +438,22 @@ def test_retention_purges_transcripts_but_keeps_verdicts(db):
         cur.execute("SELECT count(*) FROM qa_nt_calls WHERE transcript IS NOT NULL")
         left = cur.fetchone()[0]
     assert purged['calls'] == 1 and purged['leads'] == 3 and kept == 3 and left == 0
+
+
+def test_manager_call_phone_only_soon_after_deadline(db):
+    """Номер по звонку ответственного — только в час после срока первого касания: поздний звонок
+    с теми же двумя цифрами чаще чужой клиент (самопроверка на живых данных 14.12)."""
+    from call_qa.nontarget import contacts, syntony as nt_syntony
+    _seed_contacts(db)
+    form = _item('eeeeeeee-0000-4000-8000-000000000005', createdByChannel='web_form', phoneMasked='+7 (***) ***-**-77',
+                 createdAt='2026-12-13T06:00:00Z',                 # 11:00 по Алматы, срок касания 11:10
+                 stage={'stageType': 'lost', 'enteredAt': '2026-12-13T12:00:00Z', 'movedBy': 'human', 'name': 'Закрыт'})
+    lead, _why = nt_syntony.map_closure(form, DAY, [])
+    with db._get_cursor() as cur:
+        directory = {'6701': {'periods': [{'since': None, 'name': 'Тестова Айгерим', 'direction': 'ОП'}]}}
+        cur.execute("""INSERT INTO cdr_touches (linkedid, phone, call_day, started_at, ext, call_type, result, talk_seconds)
+                       VALUES ('late.1', '7015550077', '2026-12-13', '2026-12-13 13:30:00', '6701', 'Исходящий', 'Разговор', 40)""")
+        assert contacts.resolve_phone(cur, lead, directory) == (None, None)          # 13:30 — позже 12:10
+        cur.execute("""INSERT INTO cdr_touches (linkedid, phone, call_day, started_at, ext, call_type, result, talk_seconds)
+                       VALUES ('soon.1', '7015550077', '2026-12-13', '2026-12-13 11:05:00', '6701', 'Исходящий', 'Не ответил', 0)""")
+        assert contacts.resolve_phone(cur, lead, directory) == ('77015550077', 'manager_call')

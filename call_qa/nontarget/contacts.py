@@ -7,10 +7,13 @@
 2. у заявки, заведённой звонком на линию, — по заводящему звонку: звонок станции в минуту создания
    (от трёх минут до, минута после) с теми же двумя последними цифрами. Syntony заводит заявку
    через 9–82 с после начала звонка (сверка 01.12.2026), бывает и по исходящему оператора;
-3. у остальных — по исходящим ответственного менеджера между созданием и закрытием на номер с
-   теми же двумя цифрами. Менеджер Syntony сопоставляется с внутренним номером станции по ФИО
-   справочника «Касаний» (написания в Syntony и в портале расходятся: «Максуткызы» и «Махсұтқызы»
-   — поэтому сравнение мягкое, как в выгрузках по сделкам).
+3. у остальных — по исходящим ответственного менеджера на номер с теми же двумя цифрами — только
+   в первый час после срока первого касания (днём — создание + 10 минут, ночью — 10:00 утра).
+   Менеджер Syntony сопоставляется с внутренним номером станции по ФИО справочника «Касаний»
+   (написания в Syntony и в портале расходятся: «Максуткызы» и «Махсұтқызы» — сравнение мягкое).
+   Окно ограничено намеренно: самопроверка 14.12 на заявках с известным номером — верные звонки
+   шли в первые 48 минут, а неверный (чужой клиент с теми же цифрами) — через 98: менеджер так и
+   не позвонил настоящему клиенту, и совпал случайный звонок.
 Номер берётся, только если кандидат РОВНО один: чужой разговор в разборе хуже, чем «нет данных».
 
 Окно заявки — от создания (минус 2 минуты: заявку-звонок Syntony заводит после начала звонка) до
@@ -27,6 +30,7 @@ from difflib import SequenceMatcher
 from .syntony import ALMATY
 
 CREATING_BEFORE = timedelta(minutes=3)
+MANAGER_CALL_GRACE = timedelta(minutes=60)
 CREATING_AFTER = timedelta(minutes=1)
 WINDOW_BEFORE = timedelta(minutes=2)
 WINDOW_AFTER = timedelta(minutes=1)
@@ -126,7 +130,13 @@ def manager_exts(directory, manager_name, day_iso):
     return out
 
 
-def resolve_phone(cursor, lead, directory=None):
+def manager_window_end(created, closed, sla):
+    """Докуда искать звонок ответственного: час после срока первого касания, не позже закрытия."""
+    from . import rules
+    return min(closed + WINDOW_AFTER, rules.touch_deadline(created, sla) + MANAGER_CALL_GRACE)
+
+
+def resolve_phone(cursor, lead, directory=None, sla=None):
     """→ (номер 7XXXXXXXXXX | None, источник 'api'|'chat'|'call'|'manager_call' | None)."""
     if lead.get('phone'):
         return norm11(lead['phone']), lead.get('phone_source') or 'api'
@@ -146,7 +156,9 @@ def resolve_phone(cursor, lead, directory=None):
             return found.pop(), 'call'
     exts = manager_exts(directory, lead.get('assigned_name'), created.date().isoformat()) if directory else []
     if exts:
-        cursor.execute(MANAGER_CALLS_SQL, (created - WINDOW_BEFORE, closed + WINDOW_AFTER, tail, TYPE_OUT, exts))
+        from . import rules
+        end = manager_window_end(created, closed, sla or rules.DEFAULT_SETTINGS['sla'])
+        cursor.execute(MANAGER_CALLS_SQL, (created - WINDOW_BEFORE, end, tail, TYPE_OUT, exts))
         found = {norm11(row[0]) for row in cursor.fetchall() if norm11(row[0])}
         if len(found) == 1:
             return found.pop(), 'manager_call'

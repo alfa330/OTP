@@ -147,13 +147,13 @@ def _operator_id(cursor, assigned_id):
     return None
 
 
-def _resolve_phones(db, day, leads, directory):
+def _resolve_phones(db, day, leads, directory, sla=None):
     for lead in leads:
         if lead.get('phone') and lead.get('operator_id'):
             continue
         with db._get_cursor() as cursor:
             if not lead.get('phone'):
-                phone, source = contacts.resolve_phone(cursor, lead, directory)
+                phone, source = contacts.resolve_phone(cursor, lead, directory, sla)
                 if phone:
                     store.set_phone(cursor, lead['lead_id'], phone, source)
                     lead['phone'], lead['phone_source'] = phone, source
@@ -336,7 +336,7 @@ def run_day(db, day, *, triggered_by='scheduler', do_collect=True, deps=None, bu
         resolver = _resolver(directory)
         tally = {'leads': len(leads), 'done': 0, 'waiting': 0, 'failed': 0, 'merged': 0}
         try:
-            merged, day_leads = _resolve_phones(db, day, leads, directory)
+            merged, day_leads = _resolve_phones(db, day, leads, directory, settings['sla'])
             tally['merged'] = len(merged)
             todo = [lead for lead in leads if lead['lead_id'] not in merged]
 
