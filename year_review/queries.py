@@ -736,3 +736,92 @@ def load_team_intervals(cursor, sv_id, start, end):
     for operator_id, since, until in cursor.fetchall():
         out.setdefault(int(operator_id), []).append((since, until))
     return out
+
+
+# ── Человек не в списке: причина и включение вручную (владелец 15.12.2026) ─────────────────────
+
+def load_included(cursor, year):
+    """{id} — кому админ включил итоги сезона вручную, хотя правило их не берёт."""
+    cursor.execute('SELECT user_id FROM year_review_included WHERE year = %s', (int(year),))
+    return {int(row[0]) for row in cursor.fetchall()}
+
+
+def save_included(cursor, year, user_id, included, actor_id):
+    if included:
+        cursor.execute(
+            """
+            INSERT INTO year_review_included (year, user_id, included_by) VALUES (%s, %s, %s)
+            ON CONFLICT (year, user_id) DO NOTHING
+            """,
+            (int(year), int(user_id), actor_id),
+        )
+    else:
+        cursor.execute('DELETE FROM year_review_included WHERE year = %s AND user_id = %s', (int(year), int(user_id)))
+
+
+def load_people(cursor, user_ids=None, name_query=None, limit=30):
+    """[{'id', 'name', 'role', 'status', 'department_code', 'department_name'}] — по id или по части ФИО (поиск во
+    вкладке: строчные, «ё» как «е», пробелы схлопнуты). Уволенные тоже: причина «уволен» понятнее пустоты."""
+    clauses, params = [], {'limit': int(limit)}
+    if user_ids is not None:
+        clauses.append('u.id = ANY(%(ids)s)')
+        params['ids'] = sorted({int(value) for value in user_ids})
+    if name_query is not None:
+        pattern = normalize_name(name_query).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        clauses.append(f"{_NAME_SQL.format(column='u.name')} LIKE %(pattern)s")
+        params['pattern'] = f'%{pattern}%'
+    where = ' AND '.join(clauses) if clauses else 'TRUE'
+    cursor.execute(
+        f"""
+        SELECT u.id, u.name, u.role, u.status, d.code, d.name
+        FROM users u
+        LEFT JOIN departments d ON d.id = u.department_id
+        WHERE {where}
+        ORDER BY COALESCE(u.status, '') IN ('fired', 'dismissal'), u.name, u.id
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+    return [{'id': int(row[0]), 'name': row[1] or '', 'role': row[2], 'status': row[3], 'department_code': row[4],
+             'department_name': row[5] or ''} for row in cursor.fetchall()]
+
+
+def load_explain_inputs(cursor, today, user_ids):
+    """(memberships, headed) для audience.explain: группы людей на сегодня в ЛЮБЫХ отделах — {id: [{'kind', 'group_name',
+    'model', 'department_code', 'department_name'}]} — и отделы, которыми они руководят, — {id: [название]}."""
+    ids = sorted({int(value) for value in user_ids or ()})
+    if not ids:
+        return {}, {}
+    cursor.execute(
+        """
+        SELECT m.user_id, m.kind, g.id, g.name, g.calculation_model_code, d.code, d.name
+        FROM (
+            SELECT operator_id AS user_id, 'operator' AS kind, group_id, start_date, end_date
+            FROM group_operator_memberships
+            UNION ALL
+            SELECT supervisor_id, 'sv', group_id, start_date, end_date
+            FROM group_supervisor_memberships
+        ) m
+        JOIN groups g ON g.id = m.group_id
+        LEFT JOIN departments d ON d.id = g.department_id
+        WHERE m.user_id = ANY(%(ids)s)
+          AND m.start_date <= %(today)s AND (m.end_date IS NULL OR m.end_date >= %(today)s)
+          AND COALESCE(g.status, 'active') = 'active'
+        ORDER BY g.name, g.id
+        """,
+        {'ids': ids, 'today': today},
+    )
+    memberships = {}
+    for user_id, kind, group_id, group_name, model, code, name in cursor.fetchall():
+        memberships.setdefault(int(user_id), []).append({
+            'kind': kind, 'group_id': int(group_id), 'group_name': group_name or '', 'model': model,
+            'department_code': code, 'department_name': name or '',
+        })
+    cursor.execute(
+        "SELECT head_user_id, name FROM departments WHERE head_user_id = ANY(%s) AND COALESCE(is_active, TRUE) ORDER BY name",
+        (ids,),
+    )
+    headed = {}
+    for user_id, name in cursor.fetchall():
+        headed.setdefault(int(user_id), []).append(name or '')
+    return memberships, headed

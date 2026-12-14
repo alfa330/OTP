@@ -97,3 +97,96 @@ def summarize(people, hidden):
         'operators': len([person for person in shown if person['role'] == 'operator']),
         'by_department': {code: len([p for p in shown if p['department'] == code]) for code in AUDIENCE_DEPARTMENTS},
     }
+
+
+# ── Человек не в списке: почему и запись «вручную» (владелец 15.12.2026: «почему у супервайзера … его нету?» → «да
+# сделай»: при поиске вкладка пишет причину и даёт включить итоги вручную) ─────────────────────────────────────────
+
+ROLE_LABELS = {
+    'operator': 'Оператор', 'sv': 'Супервайзер', 'supervisor': 'Супервайзер', 'trainee': 'Стажёр', 'trainer': 'Тренер',
+    'admin': 'Админ', 'super_admin': 'Суперадмин', 'hr_manager': 'HR-менеджер',
+    'accounting_manager': 'Менеджер бухгалтерии', 'marketing_manager': 'Менеджер маркетинга',
+}
+FIRED_STATUSES = frozenset({'fired', 'dismissal'})
+
+
+def short_department(name):
+    """«СЗоВ — Служба заботы о водителях» → «СЗоВ»: в строке причины хватает короткого названия."""
+    text = str(name or '').strip()
+    return text.split(' — ')[0].strip() if ' — ' in text else text
+
+
+def _quoted(names):
+    names = [short_department(name) for name in names if str(name or '').strip()]
+    return ', '.join(f'«{name}»' for name in names)
+
+
+def role_title(role):
+    code = _code(role)
+    return ROLE_LABELS.get(code, str(role or '').strip() or 'Без роли')
+
+
+def explain(user, memberships, headed):
+    """Почему правило не берёт человека — строка для вкладки; None — правило его берёт.
+
+    user — {'role', 'status', 'department_code', 'department_name'}; memberships — его группы на сегодня в любых
+    отделах (queries.load_explain_inputs); headed — названия отделов, которыми он руководит."""
+    role = _code(user.get('role'))
+    if _code(user.get('status')) in FIRED_STATUSES:
+        return 'Уволен'
+    if headed:
+        return f'Глава отдела {_quoted(headed)} — руководителям итоги не показываются'
+    if role not in SV_ROLES and role != OPERATOR_ROLE:
+        return f'{role_title(role)} — итоги только супервайзерам и операторам'
+    kind = 'sv' if role in SV_ROLES else 'operator'
+    mine = [item for item in memberships or () if item.get('kind') == kind]
+    inside = [item for item in mine if _code(item.get('department_code')) in AUDIENCE_DEPARTMENTS]
+    if kind == 'sv':
+        if _code(user.get('department_code')) in AUDIENCE_DEPARTMENTS or inside:
+            return None
+        department = short_department(user.get('department_name')) or 'не указан'
+        if mine:
+            groups = ', '.join(f"«{item['group_name']}» ({short_department(item['department_name']) or 'без отдела'})"
+                               for item in mine)
+            return f'Отдел «{department}», ведёт {groups} — итоги только СЗоВ и ОП'
+        return f'Отдел «{department}», групп СЗоВ и ОП сейчас не ведёт'
+    if inside:
+        return None
+    if mine:
+        groups = ', '.join(f"«{item['group_name']}» ({short_department(item['department_name']) or 'без отдела'})"
+                           for item in mine)
+        return f'В группе {groups} — итоги только СЗоВ и ОП'
+    return 'Сейчас не состоит ни в одной группе'
+
+
+def manual_entry(user, memberships, reason):
+    """Строка списка для включённого вручную: отдел — из карточки, если это СЗоВ или ОП, иначе отдел его групп
+    (у ОП звонки — из «Касаний»); 'other' — ни то ни другое."""
+    role = _code(user.get('role'))
+    kind = 'sv' if role in SV_ROLES else 'operator'
+    mine = [item for item in memberships or () if item.get('kind') == kind]
+    own = _code(user.get('department_code'))
+    codes = [own] + [_code(item.get('department_code')) for item in mine]
+    department = next((code for code in codes if code in AUDIENCE_DEPARTMENTS), 'other')
+    if role in SV_ROLES:
+        title = SV_TITLE
+    elif role == OPERATOR_ROLE:
+        title = MODEL_TITLES.get(_code(mine[0].get('model')), OPERATOR_TITLE) if mine else OPERATOR_TITLE
+    else:
+        title = role_title(role)
+    names = []
+    for item in mine:
+        name = str(item.get('group_name') or '').strip()
+        if name and name not in names:
+            names.append(name)
+    return {
+        'id': int(user['id']),
+        'name': str(user.get('name') or '').strip(),
+        'role': 'sv' if role in SV_ROLES else 'operator',
+        'title': title,
+        'department': department,
+        'department_label': DEPARTMENT_LABELS.get(department, short_department(user.get('department_name')) or 'Другие'),
+        'groups': names,
+        'manual': True,
+        'reason': reason,
+    }

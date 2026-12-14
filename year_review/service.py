@@ -122,28 +122,47 @@ def audience_entry(cursor, person_id, today):
 
 
 def _show_state(db, year):
-    """(показ включён, скрытые) сезона. Таблиц нет (схема не развернулась) — показ выключен, а не ошибка."""
+    """(показ включён, скрытые, включённые вручную) сезона. Таблиц нет (схема не развернулась) — показ выключен, а не
+    ошибка."""
     try:
         with db._get_cursor() as cursor:
-            return queries.load_show_state(cursor, year)
+            enabled, hidden = queries.load_show_state(cursor, year)
+            included = queries.load_included(cursor, year)
+        return enabled, hidden, included
     except Exception:  # noqa: BLE001
         log.exception('year_review: не удалось прочитать показ сезона %s', year)
-        return False, set()
+        return False, set(), set()
+
+
+def _manual_entries(cursor, today, user_ids):
+    """Строки списка для включённых вручную (audience.manual_entry) — с причиной, почему правило их не берёт."""
+    if not user_ids:
+        return []
+    people = queries.load_people(cursor, user_ids=user_ids, limit=len(user_ids) + 1)
+    memberships, headed = queries.load_explain_inputs(cursor, today, [person['id'] for person in people])
+    return [audience.manual_entry(person, memberships.get(person['id'], []),
+                                  audience.explain(person, memberships.get(person['id'], []),
+                                                   headed.get(person['id'], [])) or '')
+            for person in people]
 
 
 def availability(db, person_id, today):
-    """(человек по правилу или None, причина отказа или None — показывать).
+    """(человек по правилу или включённый вручную, или None; причина отказа или None — показывать).
 
-    Причины: 'season' — сезон закрыт, 'audience' — не по правилу, 'disabled' — показ сезона не включён,
-    'hidden' — админ скрыл итоги этому человеку."""
+    Причины: 'season' — сезон закрыт, 'audience' — не по правилу и не включён вручную, 'disabled' — показ сезона не
+    включён, 'hidden' — админ скрыл итоги этому человеку."""
     season = rules.season_year(today)
     if season is None:
         return None, 'season'
     with db._get_cursor() as cursor:
         entry = audience_entry(cursor, person_id, today)
+    enabled, hidden, included = _show_state(db, season)
+    if entry is None and int(person_id) in included:
+        with db._get_cursor() as cursor:
+            manual = _manual_entries(cursor, today, [int(person_id)])
+        entry = manual[0] if manual else None
     if entry is None:
         return None, 'audience'
-    enabled, hidden = _show_state(db, season)
     if not enabled:
         return entry, 'disabled'
     if int(person_id) in hidden:
@@ -152,15 +171,67 @@ def availability(db, person_id, today):
 
 
 def load_audience(db, today):
-    """Список «Кому показываются» сезона (или года по умолчанию вне сезона) с показом и скрытыми."""
+    """Список «Кому показываются» сезона (или года по умолчанию вне сезона): по правилу и включённые вручную."""
     year = rules.season_year(today) or rules.default_year(today)
     with db._get_cursor() as cursor:
         users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS)
     people = audience.build_audience(users, memberships, heads)
-    enabled, hidden = _show_state(db, year)
+    enabled, hidden, included = _show_state(db, year)
     for person in people:
         person['hidden'] = person['id'] in hidden
+        person['manual'] = False
+    in_rule = {person['id'] for person in people}
+    extra = sorted(included - in_rule)
+    if extra:
+        with db._get_cursor() as cursor:
+            for person in _manual_entries(cursor, today, extra):
+                person['hidden'] = person['id'] in hidden
+                people.append(person)
     return {'year': year, 'enabled': enabled, 'people': people, 'counts': audience.summarize(people, hidden)}
+
+
+def lookup(db, today, query, limit=20):
+    """Поиск во вкладке: люди НЕ из правила по части ФИО — с причиной и отметкой «включён вручную»."""
+    text = queries.normalize_name(query)
+    if len(text) < 2:
+        return []
+    year = rules.season_year(today) or rules.default_year(today)
+    with db._get_cursor() as cursor:
+        found = queries.load_people(cursor, name_query=text, limit=limit * 3)
+        if not found:
+            return []
+        ids = [person['id'] for person in found]
+        users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS, ids)
+        in_rule = {person['id'] for person in audience.build_audience(users, memberships, heads)}
+        rest = [person for person in found if person['id'] not in in_rule]
+        any_groups, headed = queries.load_explain_inputs(cursor, today, [person['id'] for person in rest])
+    _enabled, _hidden, included = _show_state(db, year)
+    out = []
+    for person in rest[:limit]:
+        groups = any_groups.get(person['id'], [])
+        reason = audience.explain(person, groups, headed.get(person['id'], [])) or ''
+        entry = audience.manual_entry(person, groups, reason)
+        entry['department_label'] = audience.short_department(person.get('department_name')) or entry['department_label']
+        entry['included'] = person['id'] in included
+        entry['fired'] = str(person.get('status') or '').strip().lower() in audience.FIRED_STATUSES
+        out.append(entry)
+    return out
+
+
+def set_person_show(db, today, person_id, show, actor_id):
+    """Переключатель у человека: по правилу — скрыть/вернуть (year_review_hidden), не по правилу — включить вручную или
+    убрать (year_review_included). Отвечает, что записано."""
+    year = rules.season_year(today) or rules.default_year(today)
+    with db._get_cursor() as cursor:
+        in_rule = audience_entry(cursor, person_id, today) is not None
+        if in_rule:
+            queries.save_hidden(cursor, year, person_id, not show, actor_id)
+            queries.save_included(cursor, year, person_id, False, actor_id)
+        else:
+            queries.save_included(cursor, year, person_id, show, actor_id)
+            queries.save_hidden(cursor, year, person_id, False, actor_id)
+    return {'year': year, 'id': int(person_id), 'show': bool(show), 'in_rule': in_rule,
+            'hidden': in_rule and not show, 'included': (not in_rule) and bool(show)}
 
 
 def _touches(cursor, start, end, clock):

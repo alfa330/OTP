@@ -64011,7 +64011,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         />
                                     </Suspense>
                                 ))}
-                                {view === 'profile' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null && (
+                                {view === 'profile' && user && yearReviewSeason() !== null && (
                                     <Suspense fallback={null}>
                                         <YearReviewBanner
                                             apiBaseUrl={API_BASE_URL}
@@ -64146,9 +64146,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     самого раздела (MyHoursPhoneHeader, MyEvaluationsPhoneHeader):
                                     стрелками и колесом месяцев. */}
                                 {/* «Итоги года» (11.12.2026, чат-менеджеры и СВ — 13.12.2026): баннер «Кто вы в 2026-м?» —
-                                    в сезон (декабрь — январь), оператору и супервайзеру, в «Моих часах» и в «Профиле»
-                                    (у СВ «Моих часов» в меню нет); сам баннер не рисуется, если за год нечего показать. */}
-                                {view === 'hours' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null && (
+                                    в сезон (декабрь — январь), в «Моих часах» и в «Профиле» (у СВ «Моих часов» в меню нет).
+                                    Кому — решает сервер (14–15.12.2026: правило СЗоВ и ОП, показ сезона, скрытые и включённые
+                                    вручную админом): «итогов для вас нет» — баннера нет; нечего показать за год — тоже. */}
+                                {view === 'hours' && user && yearReviewSeason() !== null && (
                                     <Suspense fallback={null}>
                                         <YearReviewBanner
                                             apiBaseUrl={API_BASE_URL}

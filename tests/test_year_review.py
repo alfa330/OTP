@@ -389,6 +389,24 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(response.status_code, 404)
         save_hidden.assert_not_called()
 
+    def test_lookup_and_show_switch(self):
+        client = self.make_client(role='admin')
+        found = [{'id': 9, 'name': 'Азанов Сабыр', 'reason': 'Глава отдела «Отдел продаж» — руководителям итоги не показываются'}]
+        with mock.patch.object(queries, 'load_person', side_effect=self.person), \
+                mock.patch.object(service, 'lookup', return_value=found) as lookup, \
+                mock.patch.object(service, 'set_person_show', return_value={'show': True, 'included': True}) as switch:
+            got = client.get('/api/year_review/audience/lookup?q=Азан')
+            shown = client.post('/api/year_review/audience/9', json={'show': True, 'hidden': False})
+        self.assertEqual(got.get_json(), {'people': found})
+        self.assertEqual(lookup.call_args[0][1:], (date(2026, 12, 11), 'Азан'))
+        self.assertEqual(shown.get_json(), {'show': True, 'included': True})
+        self.assertEqual(switch.call_args[0][1:], (date(2026, 12, 11), 9, True, 7))
+        client = self.make_client(role='sv')
+        with mock.patch.object(queries, 'load_person', side_effect=self.person), \
+                mock.patch.object(service, 'lookup') as lookup:
+            self.assertEqual(client.get('/api/year_review/audience/lookup?q=Азан').status_code, 403)
+        lookup.assert_not_called()
+
     def test_music_served_and_miss_cached(self):
         client = self.make_client(music=b'\x00\x00\x00\x18ftypM4A ')
         response = client.get('/api/year_review/music')
@@ -672,8 +690,9 @@ class WiringTest(unittest.TestCase):
         app = (ROOT / 'src' / 'App.jsx').read_text(encoding='utf-8')
         self.assertIn("import('./components/year_review/YearReviewStories')", app)
         self.assertIn("import('./components/year_review/YearReviewBanner')", app)
-        self.assertIn("view === 'hours' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null", app)
-        self.assertIn("view === 'profile' && user && ['operator', 'sv'].includes(normalizeRole(user.role)) && yearReviewSeason() !== null", app)
+        # Кому баннер — решает сервер (15.12.2026: включённый вручную тренер или глава тоже его видит).
+        self.assertIn("view === 'hours' && user && yearReviewSeason() !== null", app)
+        self.assertIn("view === 'profile' && user && yearReviewSeason() !== null", app)
         self.assertEqual(app.count('<YearReviewBanner'), 3)
         # СВ после входа попадает в «Журнал оценок» — полоса над ним, журнал ниже на её высоту.
         self.assertIn("isCallEvaluationView && user && normalizeRole(user.role) === 'sv' && yearReviewSeason() !== null", app)
@@ -772,9 +791,11 @@ class AudienceTest(unittest.TestCase):
 class AvailabilityTest(unittest.TestCase):
     ENTRY = {'id': 7, 'department': 'szov'}
 
-    def check(self, today, entry, enabled, hidden):
+    def check(self, today, entry, enabled, hidden, included=frozenset()):
         with mock.patch.object(service, 'audience_entry', return_value=entry), \
-                mock.patch.object(queries, 'load_show_state', return_value=(enabled, hidden)):
+                mock.patch.object(queries, 'load_show_state', return_value=(enabled, hidden)), \
+                mock.patch.object(queries, 'load_included', return_value=set(included)), \
+                mock.patch.object(service, '_manual_entries', return_value=[{'id': 7, 'department': 'tez', 'manual': True}]):
             return service.availability(FakeCursorDb(), 7, today)
 
     def test_reasons(self):
@@ -784,6 +805,11 @@ class AvailabilityTest(unittest.TestCase):
         self.assertEqual(self.check(season, self.ENTRY, False, set()), (self.ENTRY, 'disabled'))
         self.assertEqual(self.check(season, self.ENTRY, True, {7}), (self.ENTRY, 'hidden'))
         self.assertEqual(self.check(season, self.ENTRY, True, {8}), (self.ENTRY, None))
+        # Не по правилу, но включён вручную (владелец 15.12.2026) — показ и скрытие действуют так же.
+        manual = {'id': 7, 'department': 'tez', 'manual': True}
+        self.assertEqual(self.check(season, None, True, set(), included={7}), (manual, None))
+        self.assertEqual(self.check(season, None, False, set(), included={7}), (manual, 'disabled'))
+        self.assertEqual(self.check(season, None, True, set(), included={8}), (None, 'audience'))
 
     def test_missing_tables_mean_not_shown(self):
         with mock.patch.object(service, 'audience_entry', return_value=self.ENTRY), \
@@ -794,7 +820,8 @@ class AvailabilityTest(unittest.TestCase):
         users = [{'id': 1, 'name': 'Б', 'role': 'sv', 'department_code': 'szov'},
                  {'id': 2, 'name': 'А', 'role': 'sv', 'department_code': 'op'}]
         with mock.patch.object(queries, 'load_audience_inputs', return_value=(users, [], set())), \
-                mock.patch.object(queries, 'load_show_state', return_value=(True, {2})):
+                mock.patch.object(queries, 'load_show_state', return_value=(True, {2})), \
+                mock.patch.object(queries, 'load_included', return_value=set()):
             listing = service.load_audience(FakeCursorDb(), date(2026, 12, 14))
         self.assertEqual((listing['year'], listing['enabled']), (2026, True))
         self.assertEqual([(person['id'], person['hidden']) for person in listing['people']], [(1, False), (2, True)])
@@ -879,3 +906,67 @@ class OpCallsTest(unittest.TestCase):
         self.assertEqual(review['talk']['minutes'], 100)
         self.assertEqual(review['calls']['per_hour'], 2.5)  # 60 звонков / 24 часа с 01.10, а не 80 часов октября
         self.assertEqual(review['shifts']['days'], 2)
+
+
+class ExplainTest(unittest.TestCase):
+    """Почему человека нет в списке (владелец 15.12.2026: «почему у супервайзера … его нету?» → «да сделай»)."""
+
+    def explain(self, role='sv', status='working', department_code='szov', department_name='СЗоВ — Служба заботы о водителях',
+                memberships=(), headed=()):
+        user = {'id': 9, 'name': 'Человек', 'role': role, 'status': status, 'department_code': department_code,
+                'department_name': department_name}
+        return audience.explain(user, list(memberships), list(headed))
+
+    def test_reasons(self):
+        self.assertEqual(self.explain(status='fired'), 'Уволен')
+        self.assertEqual(self.explain(headed=['Отдел продаж']),
+                         'Глава отдела «Отдел продаж» — руководителям итоги не показываются')
+        self.assertEqual(self.explain(headed=['СЗоВ — Служба заботы о водителях']),
+                         'Глава отдела «СЗоВ» — руководителям итоги не показываются')
+        self.assertEqual(self.explain(role='trainer'), 'Тренер — итоги только супервайзерам и операторам')
+        self.assertEqual(self.explain(role='trainee'), 'Стажёр — итоги только супервайзерам и операторам')
+        self.assertEqual(self.explain(role='admin'), 'Админ — итоги только супервайзерам и операторам')
+        tez_group = {'kind': 'sv', 'group_name': 'Тез линия', 'model': 'tez_line', 'department_code': 'tez',
+                     'department_name': 'Тез КЦ'}
+        self.assertEqual(self.explain(department_code='tez', department_name='Тез КЦ', memberships=[tez_group]),
+                         'Отдел «Тез КЦ», ведёт «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП')
+        self.assertEqual(self.explain(department_code=None, department_name=''),
+                         'Отдел «не указан», групп СЗоВ и ОП сейчас не ведёт')
+        self.assertIsNone(self.explain())  # СВ СЗоВ — в правиле
+        operator_tez = dict(tez_group, kind='operator')
+        self.assertEqual(self.explain(role='operator', memberships=[operator_tez]),
+                         'В группе «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП')
+        self.assertEqual(self.explain(role='operator'), 'Сейчас не состоит ни в одной группе')
+        szov_group = dict(operator_tez, group_name='Линия', department_code='szov')
+        self.assertIsNone(self.explain(role='operator', memberships=[szov_group]))
+
+    def test_manual_entry(self):
+        user = {'id': 9, 'name': 'Азанов Сабыр', 'role': 'sv', 'status': 'working', 'department_code': 'op',
+                'department_name': 'Отдел продаж'}
+        entry = audience.manual_entry(user, [], 'Глава отдела «Отдел продаж» — руководителям итоги не показываются')
+        self.assertEqual((entry['department'], entry['department_label'], entry['title'], entry['manual']),
+                         ('op', 'ОП', 'Супервайзер', True))
+        tez = audience.manual_entry(dict(user, role='operator', department_code='tez', department_name='Тез КЦ'),
+                                    [{'kind': 'operator', 'group_name': 'Тез линия', 'model': 'tez_line',
+                                      'department_code': 'tez', 'department_name': 'Тез КЦ'}], 'причина')
+        self.assertEqual((tez['department'], tez['department_label'], tez['groups']), ('other', 'Тез КЦ', ['Тез линия']))
+        trainer = audience.manual_entry(dict(user, role='trainer'), [], 'причина')
+        self.assertEqual(trainer['title'], 'Тренер')
+
+
+class PersonSwitchTest(unittest.TestCase):
+    def test_rule_person_is_hidden_and_others_included(self):
+        for in_rule, show, hidden, included in ((True, False, True, False), (True, True, False, False),
+                                                (False, True, False, True), (False, False, False, False)):
+            with mock.patch.object(service, 'audience_entry', return_value={'id': 5} if in_rule else None), \
+                    mock.patch.object(queries, 'save_hidden') as save_hidden, \
+                    mock.patch.object(queries, 'save_included') as save_included:
+                result = service.set_person_show(FakeCursorDb(), date(2026, 12, 15), 5, show, 1)
+            self.assertEqual((result['hidden'], result['included'], result['in_rule']), (hidden, included, in_rule))
+            self.assertEqual(save_hidden.call_args[0][1:4], (2026, 5, hidden))
+            self.assertEqual(save_included.call_args[0][1:4], (2026, 5, included))
+
+    def test_lookup_needs_two_letters(self):
+        with mock.patch.object(queries, 'load_people') as load:
+            self.assertEqual(service.lookup(FakeCursorDb(), date(2026, 12, 15), ' а '), [])
+        load.assert_not_called()

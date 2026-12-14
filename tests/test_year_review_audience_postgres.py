@@ -232,3 +232,42 @@ def test_team_intervals_hours_and_work_days(db):
         assert queries.load_hours_by_operator(cur, [5, 6], date(2026, 10, 1), TODAY) == {5: 7.5, 6: 6.0}
         assert queries.load_work_days(cur, [5, 6, 99], date(2026, 1, 1), TODAY) == {
             5: {date(2026, 9, 30), date(2026, 10, 1)}, 6: {date(2026, 11, 3)}}
+
+
+def test_lookup_explains_and_manual_include(db):
+    # Владелец 15.12.2026: «почему у супервайзера … его нету?» → причина при поиске и включение вручную.
+    found = {person['name']: person for person in service.lookup(db, TODAY, 'глава')}
+    assert found['Глава Отдела']['reason'] == 'Глава отдела «СЗоВ» — руководителям итоги не показываются'
+    assert found['Глава Отдела']['included'] is False
+    tez = {person['name']: person for person in service.lookup(db, TODAY, 'тезов')}
+    assert tez['Тезов СВ']['reason'] == 'Отдел «Тез КЦ», ведёт «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП'
+    assert tez['Тезова Оператор']['reason'] == 'В группе «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП'
+    # Люди из правила в поиске «не в списке» не появляются; «ё» и лишние пробелы не мешают.
+    assert service.lookup(db, TODAY, 'арманова') == []
+    trainee = service.lookup(db, TODAY, 'стажер  новый')
+    assert [(person['name'], person['reason']) for person in trainee] == [
+        ('Стажёр Новый', 'Стажёр — итоги только супервайзерам и операторам')]
+    fired = service.lookup(db, TODAY, 'уволенный')
+    assert fired[0]['fired'] is True and fired[0]['reason'] == 'Уволен'
+
+    with db._get_cursor() as cur:
+        queries.save_enabled(cur, 2026, True, 1)
+    assert service.availability(db, 7, TODAY) == (None, 'audience')
+    assert service.set_person_show(db, TODAY, 7, True, 1)['included'] is True
+    entry, reason = service.availability(db, 7, TODAY)
+    assert reason is None and entry['manual'] is True and entry['department'] == 'szov'
+    listing = service.load_audience(db, TODAY)
+    manual = [person for person in listing['people'] if person.get('manual')]
+    assert [(person['id'], person['hidden'], person['reason']) for person in manual] == [
+        (7, False, 'Глава отдела «СЗоВ» — руководителям итоги не показываются')]
+    assert listing['counts']['shown'] == 8
+    assert service.lookup(db, TODAY, 'глава')[0]['included'] is True
+    # Убрать — человек уходит из списка, правило не тронуто; человек из правила — скрывается, а не «убирается».
+    assert service.set_person_show(db, TODAY, 7, False, 1)['included'] is False
+    assert service.availability(db, 7, TODAY) == (None, 'audience')
+    assert service.set_person_show(db, TODAY, 2, False, 1) == {
+        'year': 2026, 'id': 2, 'show': False, 'in_rule': True, 'hidden': True, 'included': False}
+    assert service.availability(db, 2, TODAY)[1] == 'hidden'
+    with db._get_cursor() as cur:
+        assert queries.load_included(cur, 2026) == set()
+        assert queries.load_show_state(cur, 2026) == (True, {2})

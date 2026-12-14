@@ -4,6 +4,8 @@ year_review_settings — включён ли показ сотрудникам �
 сверяет список «Кому показываются» (Ивенты → Итоги года), потом включает.
 year_review_hidden — кому админ скрыл итоги сезона `year`: человек из правила аудитории, которому
 итоги не нужны. По сезонам — скрытие одного года не переходит на следующий.
+year_review_included — кому админ включил итоги вручную, хотя правило его не берёт (владелец 15.12.2026: «почему у
+супервайзера … его нету?» → «да сделай»: причина при поиске и включение вручную). Тоже по сезонам.
 DDL разворачивает db/schema.py (_init_year_review_schema_tx) своим SAVEPOINT'ом.
 """
 
@@ -22,6 +24,15 @@ STATEMENTS = (
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         hidden_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
         hidden_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+        PRIMARY KEY (year, user_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS year_review_included (
+        year INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        included_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        included_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
         PRIMARY KEY (year, user_id)
     )
     """,

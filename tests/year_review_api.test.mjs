@@ -117,13 +117,13 @@ test('«итогов для вас нет» помнится до перезаг
 });
 
 test('список «Кому показываются»: показ и скрытие — свои запросы, без кэша', async () => {
-    const { fetchYearReviewAudience, saveYearReviewHidden, saveYearReviewShow } = await import('../src/components/year_review/yearReviewApi.js');
+    const { fetchYearReviewAudience, lookupYearReviewPeople, saveYearReviewPerson, saveYearReviewShow } = await import('../src/components/year_review/yearReviewApi.js');
     const calls = [];
     const originalGet = axios.get;
     const originalPost = axios.post;
     axios.get = async (url, options) => {
-        calls.push(['get', url, options.headers]);
-        return { data: { year: 2026, enabled: false, people: [] } };
+        calls.push(['get', url, options.params ? options.params : options.headers]);
+        return { data: { year: 2026, enabled: false, people: options.params ? [{ id: 9 }] : [] } };
     };
     axios.post = async (url, body, options) => {
         calls.push(['post', url, body, options.headers]);
@@ -133,13 +133,17 @@ test('список «Кому показываются»: показ и скры
         const listing = await fetchYearReviewAudience({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin') });
         await fetchYearReviewAudience({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin') });
         await saveYearReviewShow({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin'), enabled: 1 });
-        await saveYearReviewHidden({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin'), personId: '41', hidden: true });
+        await saveYearReviewPerson({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin'), personId: '41', show: false });
+        const found = await lookupYearReviewPeople({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin'), query: 'Азан' });
         assert.equal(listing.enabled, false);
+        assert.deepEqual(found, [{ id: 9 }]);
         assert.deepEqual(calls.map((call) => call.slice(0, 3)), [
             ['get', `${API}/api/year_review/audience`, { Authorization: 'Bearer admin' }],
             ['get', `${API}/api/year_review/audience`, { Authorization: 'Bearer admin' }],
             ['post', `${API}/api/year_review/audience/settings`, { enabled: true }],
-            ['post', `${API}/api/year_review/audience/41`, { hidden: true }],
+            // show — новый сервер; hidden — сервер до 15.12 (фронт Pages выезжает раньше сервера).
+            ['post', `${API}/api/year_review/audience/41`, { show: false, hidden: true }],
+            ['get', `${API}/api/year_review/audience/lookup`, { q: 'Азан' }],
         ]);
     } finally {
         axios.get = originalGet;

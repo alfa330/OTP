@@ -5,7 +5,9 @@ operator_id — чужие итоги, только PREVIEW_ROLES (посмот�
 Свои итоги — только тем, кому положены (audience.py: СВ СЗоВ и ОП и операторы их групп), в открытый сезон, когда
 админ включил показ и не скрыл итоги этому человеку; иначе 404 YEAR_REVIEW_NOT_AVAILABLE — баннера нет.
 «Кому показываются» (PREVIEW_ROLES): GET /api/year_review/audience — список по правилу, показ и скрытые;
-POST /api/year_review/audience/settings {"enabled"} — показ сезона; POST /api/year_review/audience/<id> {"hidden"}.
+POST /api/year_review/audience/settings {"enabled"} — показ сезона; POST /api/year_review/audience/<id> {"show"} —
+человек из правила скрыт/возвращён, не из правила — включён вручную или убран ({"hidden"} — прежний вид, только правило);
+GET /api/year_review/audience/lookup?q= — люди не из правила по части ФИО с причиной (владелец 15.12.2026).
 Музыка — фрагмент трека за авторизацией портала (music_loader: файл стенда или объект бакета);
 в репозитории трека нет — музыка чужая, а репозиторий открытый.
 Соглашения портала: OPTIONS отдаёт preflight, авторизация — require_api_key,
@@ -157,16 +159,36 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
         admin_id, refusal = _admin_requester()
         if refusal:
             return refusal
-        hidden = (request.get_json(silent=True) or {}).get('hidden')
-        if not isinstance(hidden, bool):
-            return _bad('hidden — true или false', 'YEAR_REVIEW_BAD_HIDDEN')
+        body = request.get_json(silent=True) or {}
+        show = body.get('show')
+        hidden = body.get('hidden')
+        if not isinstance(show, bool) and not isinstance(hidden, bool):
+            return _bad('show — true или false', 'YEAR_REVIEW_BAD_HIDDEN')
         current = today_fn()
         year = rules.season_year(current) or rules.default_year(current)
         with db._get_cursor() as cursor:
             if not queries.load_person(cursor, user_id):
                 return _bad('Сотрудник не найден', 'YEAR_REVIEW_NOT_FOUND', 404)
-            queries.save_hidden(cursor, year, user_id, hidden, admin_id)
-        return jsonify({'year': year, 'id': user_id, 'hidden': hidden})
+            if not isinstance(show, bool):
+                # Прежний вид запроса (фронт до 15.12): только скрыть/вернуть человека из правила.
+                queries.save_hidden(cursor, year, user_id, hidden, admin_id)
+                return jsonify({'year': year, 'id': user_id, 'hidden': hidden})
+        return jsonify(service.set_person_show(db, current, user_id, show, admin_id))
+
+    @bp.route('/audience/lookup', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    def year_review_audience_lookup():
+        if request.method == 'OPTIONS':
+            return build_cors_preflight_response()
+        try:
+            _admin_id, refusal = _admin_requester()
+            if refusal:
+                return refusal
+            query = str(request.args.get('q') or '')[:80]
+            return jsonify({'people': service.lookup(db, today_fn(), query)})
+        except Exception as exc:  # noqa: BLE001
+            log.exception('year_review: поиск во вкладке «Итоги года»')
+            return jsonify({'error': 'Не удалось найти сотрудника', 'detail': str(exc)[:200]}), 500
 
     @bp.route('/music', methods=['GET', 'OPTIONS'])
     @require_api_key

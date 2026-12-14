@@ -3,7 +3,7 @@ import FaIcon from '../common/FaIcon';
 import InfoHint from '../common/InfoHint';
 import { IosSegmented, IosToggle, iosCard, iosInput } from '../ui/ios';
 import { PixelDisc } from './PixelArt';
-import { fetchYearReviewAudience, saveYearReviewHidden, saveYearReviewShow } from './yearReviewApi';
+import { fetchYearReviewAudience, lookupYearReviewPeople, saveYearReviewPerson, saveYearReviewShow } from './yearReviewApi';
 
 /* «Итоги года» → «Кому показываются» (вкладка «Ивентов», только админы; владелец 14.12.2026: «сделай список у кого
  * отображается, так же возможность им их отключать»).
@@ -11,7 +11,11 @@ import { fetchYearReviewAudience, saveYearReviewHidden, saveYearReviewShow } fro
  * Список собирает сервер по правилу (year_review/audience.py): СВ СЗоВ и ОП и операторы их групп; стажёрам,
  * тренерам, главам отделов, Тез КЦ и остальным — нет. Сверху — показ сезона: пока он выключен, итоги не видит
  * никто, и список можно спокойно сверить; у каждого человека — свой переключатель «показывать» и просмотр его
- * итогов (так же, как увидит он сам). */
+ * итогов (так же, как увидит он сам).
+ *
+ * Человека нет в списке (владелец 15.12.2026: «почему у супервайзера … его нету?» → «да сделай»): поиск показывает
+ * ниже «Не в списке» — с причиной, почему правило его не берёт, и тем же переключателем: включить итоги вручную.
+ * Включённые вручную стоят в списке с пометкой «Вручную» и причиной. */
 
 const RULE_TEXT = 'Супервайзеры СЗоВ и ОП и операторы их групп — чат-менеджеры и верификаторы тоже. '
     + 'Не попадают: стажёры, тренеры, главы отделов, Тез КЦ и другие отделы, операторы без группы. '
@@ -19,7 +23,7 @@ const RULE_TEXT = 'Супервайзеры СЗоВ и ОП и оператор
 const SHOW_OPTIONS = [{ value: 'off', label: 'Выключен' }, { value: 'on', label: 'Включён' }];
 const DEPARTMENTS = [{ value: 'all', label: 'Все' }, { value: 'szov', label: 'СЗоВ' }, { value: 'op', label: 'ОП' }];
 const STATES = [{ value: 'all', label: 'Все' }, { value: 'hidden', label: 'Скрытые' }];
-const DEPARTMENT_TITLES = { szov: 'СЗоВ', op: 'ОП' };
+const DEPARTMENT_TITLES = { szov: 'СЗоВ', op: 'ОП', other: 'Добавлены вручную' };
 
 const normalize = (value) => String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
 
@@ -53,7 +57,7 @@ function Counter({ value, label, tone = 'slate' }) {
     );
 }
 
-function PersonRow({ person, busy, onToggle, onOpen }) {
+function PersonRow({ person, busy, onToggle, onOpen, outside = false }) {
     const shown = !person.hidden;
     return (
         <li className="flex items-center gap-3 px-4 py-3 sm:px-5">
@@ -65,12 +69,23 @@ function PersonRow({ person, busy, onToggle, onOpen }) {
                 <div className="truncate text-[14.5px] font-semibold text-slate-900">{person.name}</div>
                 <div className="truncate text-[12.5px] text-slate-500">
                     {person.title}
+                    {outside && person.department_label ? ` · ${person.department_label}` : ''}
                     {person.groups?.length ? ` · ${person.groups.join(', ')}` : ''}
                 </div>
+                {person.reason && (
+                    <div className={`mt-0.5 truncate text-[12px] ${outside ? 'text-slate-500' : 'text-amber-700'}`} title={person.reason}>
+                        {outside ? person.reason : `По правилу не попадает: ${person.reason}`}
+                    </div>
+                )}
             </div>
-            {!shown && (
+            {person.manual && !outside && (
+                <span className="hidden shrink-0 rounded-full bg-blue-50 px-2.5 py-1 text-[11.5px] font-medium text-blue-700 sm:inline-flex">
+                    Вручную
+                </span>
+            )}
+            {!shown && !outside && (
                 <span className="hidden shrink-0 rounded-full bg-slate-100 px-2.5 py-1 text-[11.5px] font-medium text-slate-500 sm:inline-flex">
-                    Скрыто
+                    {person.manual ? 'Убран' : 'Скрыто'}
                 </span>
             )}
             <button
@@ -85,7 +100,7 @@ function PersonRow({ person, busy, onToggle, onOpen }) {
             </button>
             <IosToggle
                 checked={shown}
-                disabled={busy}
+                disabled={busy || person.fired}
                 onChange={(next) => onToggle(person, next)}
                 ariaLabel={`${shown ? 'Скрыть' : 'Показывать'} итоги: ${person.name}`}
             />
@@ -103,6 +118,8 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     const [query, setQuery] = useState('');
     const [department, setDepartment] = useState('all');
     const [state, setState] = useState('all');
+    // «Не в списке»: люди не из правила по части ФИО — с причиной (сервер), ищутся после паузы в наборе.
+    const [outside, setOutside] = useState({ query: '', people: [], status: 'idle' });
 
     const reload = useCallback(() => {
         let alive = true;
@@ -116,6 +133,25 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     }, [apiBaseUrl, headers]);
 
     useEffect(() => reload(), [reload]);
+
+    const needle = normalize(query);
+    useEffect(() => {
+        if (needle.length < 2) {
+            setOutside({ query: '', people: [], status: 'idle' });
+            return undefined;
+        }
+        let alive = true;
+        setOutside((prev) => ({ ...prev, status: 'loading' }));
+        const timer = window.setTimeout(() => {
+            lookupYearReviewPeople({ apiBaseUrl, withAccessTokenHeader: headers, query: needle })
+                .then((people) => alive && setOutside({ query: needle, people, status: 'ready' }))
+                .catch(() => alive && setOutside({ query: needle, people: [], status: 'error' }));
+        }, 350);
+        return () => {
+            alive = false;
+            window.clearTimeout(timer);
+        };
+    }, [apiBaseUrl, headers, needle]);
 
     const data = load.data;
     const people = useMemo(() => data?.people || [], [data]);
@@ -133,16 +169,15 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     }, [people]);
 
     const visible = useMemo(() => {
-        const needle = normalize(query);
         return people.filter((person) => {
             if (department !== 'all' && person.department !== department) return false;
             if (state === 'hidden' && !person.hidden) return false;
             if (!needle) return true;
             return normalize(person.name).includes(needle) || (person.groups || []).some((group) => normalize(group).includes(needle));
         });
-    }, [people, query, department, state]);
+    }, [people, needle, department, state]);
 
-    const sections = useMemo(() => ['szov', 'op']
+    const sections = useMemo(() => ['szov', 'op', 'other']
         .map((code) => ({ code, people: visible.filter((person) => person.department === code) }))
         .filter((section) => section.people.length > 0), [visible]);
 
@@ -163,16 +198,26 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     }, [apiBaseUrl, counts.shown, data, headers, notify, showBusy]);
 
     const togglePerson = useCallback((person, show) => {
-        const hidden = !show;
         setBusyIds((prev) => new Set(prev).add(person.id));
+        const inList = (data?.people || []).some((item) => item.id === person.id);
         const patch = (value) => setLoad((prev) => ({
             ...prev,
             data: { ...prev.data, people: prev.data.people.map((item) => (item.id === person.id ? { ...item, hidden: value } : item)) },
         }));
-        patch(hidden);
-        saveYearReviewHidden({ apiBaseUrl, withAccessTokenHeader: headers, personId: person.id, hidden })
+        if (inList) patch(!show);
+        saveYearReviewPerson({ apiBaseUrl, withAccessTokenHeader: headers, personId: person.id, show })
+            .then(() => {
+                if (inList) return;
+                // Включили человека не из правила — он встаёт в список с пометкой «Вручную» и уходит из «Не в списке».
+                setLoad((prev) => ({
+                    ...prev,
+                    data: { ...prev.data, people: [...prev.data.people, { ...person, manual: true, hidden: false }] },
+                }));
+                setOutside((prev) => ({ ...prev, people: prev.people.filter((item) => item.id !== person.id) }));
+                notify?.(`${person.name}: итоги включены вручную`);
+            })
             .catch((error) => {
-                patch(!hidden);
+                if (inList) patch(show);
                 notify?.(errorText(error, 'Не удалось сохранить'), 'error');
             })
             .finally(() => setBusyIds((prev) => {
@@ -180,7 +225,12 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                 next.delete(person.id);
                 return next;
             }));
-    }, [apiBaseUrl, headers, notify]);
+    }, [apiBaseUrl, data, headers, notify]);
+
+    const listedIds = useMemo(() => new Set(people.map((person) => person.id)), [people]);
+    const outsidePeople = useMemo(() => outside.people
+        .filter((person) => !listedIds.has(person.id))
+        .map((person) => ({ ...person, hidden: true })), [outside.people, listedIds]);
 
     const year = data?.year || new Date().getFullYear();
     const digits = String(year).split('');
@@ -285,11 +335,11 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                         <IosSegmented value={state} options={STATES} onChange={setState} ariaLabel="Показ" slide />
                     </div>
 
-                    {sections.length === 0 ? (
+                    {sections.length === 0 ? (needle.length < 2 && (
                         <div className={`${iosCard} px-5 py-10 text-center text-[14px] text-slate-500`}>
                             {people.length ? 'Никого не нашлось — измените поиск или фильтр' : 'По правилу итоги сейчас не положены никому'}
                         </div>
-                    ) : sections.map((section) => (
+                    )) : sections.map((section) => (
                         <section key={section.code} className="space-y-1.5">
                             <div className="flex items-baseline justify-between px-1">
                                 <span className="text-[12px] font-semibold uppercase tracking-wider text-slate-500">
@@ -312,6 +362,35 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                             </ul>
                         </section>
                     ))}
+
+                    {needle.length >= 2 && (
+                        <section className="space-y-1.5">
+                            <div className="flex items-baseline justify-between px-1">
+                                <span className="text-[12px] font-semibold uppercase tracking-wider text-slate-500">Не в списке</span>
+                                <span className="text-[12px] text-slate-400">
+                                    {outside.status === 'loading' ? 'Ищем…' : 'переключатель включает итоги вручную'}
+                                </span>
+                            </div>
+                            {outsidePeople.length > 0 ? (
+                                <ul className={`${iosCard} divide-y divide-slate-100`}>
+                                    {outsidePeople.map((person) => (
+                                        <PersonRow
+                                            key={person.id}
+                                            person={person}
+                                            outside
+                                            busy={busyIds.has(person.id)}
+                                            onToggle={togglePerson}
+                                            onOpen={(item) => onOpenReview?.(item.id)}
+                                        />
+                                    ))}
+                                </ul>
+                            ) : outside.status !== 'loading' && (
+                                <div className={`${iosCard} px-5 py-4 text-[13px] text-slate-500`}>
+                                    {outside.status === 'error' ? 'Не удалось проверить — попробуйте ещё раз' : 'Других сотрудников с таким ФИО нет'}
+                                </div>
+                            )}
+                        </section>
+                    )}
                 </>
             )}
         </div>

@@ -72,9 +72,18 @@ export function saveYearReviewShow({ apiBaseUrl, withAccessTokenHeader, enabled 
         .then((response) => response.data);
 }
 
-export function saveYearReviewHidden({ apiBaseUrl, withAccessTokenHeader, personId, hidden }) {
+/* Переключатель у человека: из правила — скрыть/вернуть, не из правила — включить вручную/убрать (сервер решает сам).
+ * hidden — для сервера до 15.12, который знал только скрытие. */
+export function saveYearReviewPerson({ apiBaseUrl, withAccessTokenHeader, personId, show }) {
     return axios
-        .post(`${apiBaseUrl}/api/year_review/audience/${Number(personId)}`, { hidden: Boolean(hidden) },
+        .post(`${apiBaseUrl}/api/year_review/audience/${Number(personId)}`, { show: Boolean(show), hidden: !show },
             { headers: headersOf(withAccessTokenHeader) })
         .then((response) => response.data);
+}
+
+/* Люди не из списка по части ФИО — с причиной, почему правило их не берёт (владелец 15.12.2026). */
+export function lookupYearReviewPeople({ apiBaseUrl, withAccessTokenHeader, query }) {
+    return axios
+        .get(`${apiBaseUrl}/api/year_review/audience/lookup`, { params: { q: query }, headers: headersOf(withAccessTokenHeader) })
+        .then((response) => response.data?.people || []);
 }
