@@ -124,22 +124,23 @@ def _notify(db, now, settings):
         failed = (now >= notify.summary_due_at(yesterday, settings)
                   and yesterday not in days and _collect_failed(cursor, yesterday)
                   and store.summary_row(cursor, yesterday) is None)
+    # Срочные — только по вчерашнему дню: «вернуть в работу до 14:00» по заявке недельной давности
+    # уже не срочно, а при первом выборе чата сводки трёх прошлых дней не должны тянуть за собой
+    # десятки старых срочных. Старые 🔴 остаются в сводке и во вкладке.
     for day in days:
         ok, _error = notify.send_summary(db, day, settings)
         if ok:
             result['summaries'] += 1
-            result['urgent'] += notify.send_urgent(db, day, settings)
+            if day >= yesterday:
+                result['urgent'] += notify.send_urgent(db, day, settings)
     if failed:
         notify.send_failure(db, yesterday, settings)
     # 🔴, разобранные уже после сводки своего дня, — следующими тиками.
-    with db._get_cursor() as cursor:
-        cursor.execute("""
-            SELECT day FROM qa_nt_summaries WHERE sent_at IS NOT NULL AND day >= %s ORDER BY day
-        """, (now.date() - timedelta(days=notify.CATCH_UP_DAYS),))
-        sent_days = [row[0] for row in cursor.fetchall()]
-    for day in sent_days:
-        if day not in days:
-            result['urgent'] += notify.send_urgent(db, day, settings)
+    if yesterday not in days:
+        with db._get_cursor() as cursor:
+            summary = store.summary_row(cursor, yesterday)
+        if summary and summary.get('sent_at'):
+            result['urgent'] += notify.send_urgent(db, yesterday, settings)
     return result
 
 

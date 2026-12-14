@@ -397,3 +397,25 @@ def test_phone_not_taken_from_chat_when_two_numbers(db):
         assert contacts.resolve_phone(cur, lead, {}) == (None, None)
         cur.execute("DELETE FROM syntony_chat_conversations WHERE id = 'c2'")
         assert contacts.resolve_phone(cur, lead, {}) == ('77015550031', 'chat')
+
+
+def test_deliver_sends_summary_and_only_fresh_urgent(db, monkeypatch):
+    _seed_contacts(db)
+    deps = _Deps(ITEMS)
+    pipeline.run_day(db, DAY, triggered_by='test', deps=deps)
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE cdr_audio_jobs SET status = 'done', audio_path = 'bucket/freepbx-1.wav'")
+    pipeline.run_day(db, DAY, triggered_by='test', deps=deps, do_collect=False)
+    with db._get_cursor() as cur:
+        store.save_settings(cur, {'notify': {'chat_id': -100123}}, 5)
+    calls = []
+    monkeypatch.setattr(notify, 'telegram', lambda method, payload, post=None: (calls.append(method) or {'message_id': 1}, None))
+    # Чат выбран через три дня: сводка дня уходит, срочные по нему — уже нет.
+    late = tick.deliver(db, now=datetime(2026, 12, 16, 10, 0, tzinfo=ALMATY))
+    assert late['notify'] == {'summaries': 1, 'urgent': 0} and calls == ['sendMessage']
+    with db._get_cursor() as cur:
+        cur.execute("DELETE FROM qa_nt_summaries")
+    calls.clear()
+    fresh = tick.deliver(db, now=datetime(2026, 12, 14, 10, 0, tzinfo=ALMATY))
+    assert fresh['notify'] == {'summaries': 1, 'urgent': 2}
+    assert tick.deliver(db, now=datetime(2026, 12, 14, 10, 5, tzinfo=ALMATY))['notify'] == {'summaries': 0, 'urgent': 0}
