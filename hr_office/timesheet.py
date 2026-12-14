@@ -12,8 +12,10 @@
   2. график 2/2 — плановые дни из «Отметок» (Workpace/Clockster);
   3. иначе — календарь 5/2 (или 6/1) с праздниками РК.
 
-Из «Отметок» берётся только факт прошедших дней: минуты опоздания (под ячейкой,
-со знаком минус, как в образце HR) и переработка (в комментарий). Ручная правка
+Из «Отметок» берётся факт: минуты опоздания (под ячейкой, со знаком минус, как в
+образце HR) и переработка (в комментарий). Прошедшие дни — из кэша «Отметок»;
+сегодняшний на экране и в выгрузке — как в самих «Отметках», на момент открытия
+(решение владельца 14.12.2026), закрытие месяца — по вчерашний день. Ручная правка
 HR главнее расчёта; закрытый месяц отдаётся из снимка и не пересчитывается.
 """
 
@@ -26,6 +28,14 @@ from datetime import date, datetime, timedelta
 from . import defaults, queries, rules
 
 logger = logging.getLogger(__name__)
+
+# Сегодняшние отметки сервер помнит столько секунд: табель перечитывается целиком после
+# каждой правки ячейки, и без памяти каждая правка ждала бы Workpace и Clockster (~5 с).
+LIVE_TODAY_MEMO_SECONDS = 120
+# Статус строки «Отметок» «Не отметился» (group_late.attendance.STATUS_ABSENT): смена по
+# плану началась и прошёл порог GROUP_LATE_MISSING_IN_MINUTES, а прихода нет. Раньше этого
+# сегодняшний день янтарной точкой не помечается — вечерняя смена утром ещё не опоздала.
+ABSENT_STATUS = 'absent'
 
 
 class TimesheetError(Exception):
@@ -139,6 +149,7 @@ def day_fact(rows):
     late = max(int(row.get('late_minutes') or 0) for row in rows)
     over = max(int(row.get('overwork_minutes') or 0) for row in rows)
     present = any(row.get('fact_in') or row.get('fact_out') for row in rows)
+    absent = any(row.get('status') == ABSENT_STATUS for row in rows)
     planned = [row for row in rows if row.get('plan_in') and row.get('plan_out')]
     plan_hours = None
     if planned:
@@ -152,7 +163,7 @@ def day_fact(rows):
                 plan_hours = max(0.0, span - _lunch_hours(span))
     elif any(row.get('plan_mode') == 'hours' and row.get('hours_norm') for row in rows):
         plan_hours = float(next(row['hours_norm'] for row in rows if row.get('hours_norm')))
-    return {'late': late, 'over': over, 'present': present, 'planned': plan_hours is not None,
+    return {'late': late, 'over': over, 'present': present, 'absent': absent, 'planned': plan_hours is not None,
             'plan_hours': plan_hours}
 
 
@@ -259,7 +270,7 @@ def original_info(period, employment_type, names=None, requests=None):
 
 
 def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_source, pattern, periods, facts,
-                     edits, note, editor_names=None, original_names=None, original_requests=None):
+                     edits, note, editor_names=None, original_names=None, original_requests=None, live_day=None):
     hired = person.get('hire_date')
     dismissals = dismissal_starts(person, periods)
     kind = rules.clean_employment_type(person.get('contract_employment_type') or person.get('employment_type'))
@@ -294,9 +305,11 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
                 if fact and day <= fact_until:
                     if fact['late'] > 0:
                         cell['cm'] = -int(fact['late'])
-                    if not fact['present']:
+                    # Сегодня день ещё идёт: «нет отметок» — только когда «Отметки» уже
+                    # считают человека не отметившимся (смена началась, порог прошёл).
+                    if not fact['present'] and (day != live_day or fact.get('absent')):
                         cell['no_marks'] = True
-                elif day <= fact_until and person.get('has_card'):
+                elif day <= fact_until and day != live_day and person.get('has_card'):
                     cell['no_marks'] = True
             else:
                 cell['cv'] = rules.CODE_DAY_OFF
@@ -381,7 +394,36 @@ def _contract_label(person, companies_by_id, company_index):
     return ' '.join(part for part in parts if part)
 
 
-def collect(db, *, month, project, until=None, user_ids=None, today=None, with_facts=True):
+def read_facts(db, start, until, today, live_today=False):
+    """Строки «Отметок» для табеля и по какой день показывать по ним факт.
+
+    Прошедшие дни — из кэша «Отметок». live_today (экран и выгрузка, не закрытие) —
+    ещё и сегодняшний: живьём, как в самих «Отметках», с памятью LIVE_TODAY_MEMO_SECONDS.
+    Не ответили Workpace или Clockster — сегодняшний день как раньше, без отметок: иначе
+    у тех, чей план берётся из «Отметок», он стал бы выходным."""
+    yesterday_edge = min(until, today - timedelta(days=1))
+    live_day = today if live_today and start <= today <= until else None
+    fact_until = today if live_day else yesterday_edge
+    result = {'rows': [], 'pending': [], 'ok': True, 'fact_until': fact_until, 'live_day': live_day,
+              'live_failed': False}
+    if fact_until < start:
+        return result
+    try:
+        from group_late import attendance_cache
+        payload = attendance_cache.rows_for(
+            db, start, fact_until, live_memo_seconds=LIVE_TODAY_MEMO_SECONDS if live_day else None)
+    except Exception:  # noqa: BLE001 — табель собирается, но закрыть его так нельзя
+        logger.exception('Табель: строки «Отметок» не прочитались')
+        return {**result, 'ok': False, 'fact_until': yesterday_edge, 'live_day': None}
+    rows = payload.get('rows') or []
+    if live_day and not payload.get('live_ok', True):
+        rows = [row for row in rows if rules.parse_day(row.get('date')) != live_day]
+        result.update(fact_until=yesterday_edge, live_day=None, live_failed=True)
+    result.update(rows=rows, pending=list(payload.get('pending_days') or []))
+    return result
+
+
+def collect(db, *, month, project, until=None, user_ids=None, today=None, with_facts=True, live_today=False):
     bounds = rules.parse_month(month)
     if not bounds:
         raise TimesheetError('Месяц нужен в виде ГГГГ-ММ', code='HR_TIMESHEET_BAD_MONTH')
@@ -393,6 +435,7 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
     if project not in rules.PROJECTS and not user_ids:
         raise TimesheetError('Выберите проект', code='HR_TIMESHEET_BAD_PROJECT')
     fact_until = min(until, today - timedelta(days=1))
+    live_day = None
     days = rules.month_days(start, end)
     holidays = kz_holidays()
 
@@ -417,16 +460,11 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
         original_requests = queries.leave_request_numbers(cursor, [original['period_id'] for original in originals])
     # Сбор дней «Отметок» ходит в Workpace/Clockster и бывает долгим — без открытого курсора:
     # иначе слот пула занят на всё время сборки (так же устроен табель фронт-офисов).
-    rows, pending, facts_ok = [], [], True
-    if with_facts and fact_until >= start and ids:
-        try:
-            from group_late import attendance_cache
-            payload = attendance_cache.rows_for(db, start, fact_until)
-            rows = payload.get('rows') or []
-            pending = list(payload.get('pending_days') or [])
-        except Exception:  # noqa: BLE001 — табель собирается, но закрыть его так нельзя
-            logger.exception('Табель: строки «Отметок» не прочитались')
-            facts_ok = False
+    rows, pending, facts_ok, live_failed = [], [], True, False
+    if with_facts and ids:
+        facts_read = read_facts(db, start, until, today, live_today=live_today)
+        rows, pending, facts_ok = facts_read['rows'], facts_read['pending'], facts_read['ok']
+        fact_until, live_day, live_failed = facts_read['fact_until'], facts_read['live_day'], facts_read['live_failed']
     roster_ids = set(ids)
     facts_by_key, with_card = (match_rows_to_people(db, roster_ids, everyone, rows, cards, links)
                                if rows else ({}, set()))
@@ -460,7 +498,8 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
         row = build_person_row(person, days, holidays=holidays, until=until, fact_until=fact_until, plan=plan,
                                plan_source=source, pattern=pattern, periods=periods.get(user_id, ()),
                                facts=facts, edits=person_edits, note=notes.get(user_id), editor_names=editor_names,
-                               original_names=original_names, original_requests=original_requests)
+                               original_names=original_names, original_requests=original_requests,
+                               live_day=live_day)
         groups[person['group_value']].append(row)
 
     ordered = []
@@ -478,6 +517,8 @@ def collect(db, *, month, project, until=None, user_ids=None, today=None, with_f
         'groups': ordered,
         'pending_days': pending,
         'facts_ok': facts_ok,
+        # Сегодняшние отметки сейчас не прочитались — день показан без них (экран говорит об этом).
+        'live_failed': live_failed,
         'closed': None,
     }
 

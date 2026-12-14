@@ -195,6 +195,63 @@ class DayRoutingTests(unittest.TestCase):
         self.assertEqual([r["employee"] for r in result["rows"]], ["Петров"])
 
 
+class LiveMemoTests(unittest.TestCase):
+    """Память сегодняшнего дня (табель «Кадров», 14.12.2026): только по просьбе и только удачный сбор."""
+
+    TODAY = date(2026, 9, 14)
+
+    def setUp(self):
+        now = datetime(2026, 9, 14, 12, 0, tzinfo=TZ)
+        for name, value in (("_now", now), ("_clock", 1000.0)):
+            patcher = mock.patch.object(attendance_cache, name, return_value=value)
+            setattr(self, name.strip("_"), patcher.start())
+            self.addCleanup(patcher.stop)
+        attendance_cache._live_memo.clear()
+        self.addCleanup(attendance_cache._live_memo.clear)
+
+    def _rows(self, payload=None, error=None, **kwargs):
+        side = error or None
+        with mock.patch.object(attendance_cache.attendance, "collect", side_effect=side,
+                               return_value=payload or {"rows": [_live_row(self.TODAY)],
+                                                        "clockster_error": None}) as collect:
+            result = attendance_cache.rows_for(FakeDb(), self.TODAY, self.TODAY, **kwargs)
+        return result, collect.call_count
+
+    def test_otmetki_section_stays_live_on_every_request(self):
+        self._rows()
+        _result, calls = self._rows()
+        self.assertEqual(calls, 1)
+        self.assertEqual(attendance_cache._live_memo, {})
+
+    def test_remembered_day_is_served_inside_the_window_and_refetched_after(self):
+        first, calls = self._rows(live_memo_seconds=120)
+        self.assertEqual((calls, first["live_ok"], len(first["rows"])), (1, True, 1))
+        self.clock.return_value = 1119.0
+        second, calls = self._rows(live_memo_seconds=120)
+        self.assertEqual((calls, len(second["rows"])), (0, 1))
+        self.clock.return_value = 1121.0
+        _third, calls = self._rows(live_memo_seconds=120)
+        self.assertEqual(calls, 1)
+
+    def test_clockster_failure_is_not_remembered(self):
+        broken = {"rows": [_live_row(self.TODAY)], "clockster_error": "timeout"}
+        result, _calls = self._rows(payload=broken, live_memo_seconds=120)
+        self.assertFalse(result["live_ok"])
+        _result, calls = self._rows(live_memo_seconds=120)
+        self.assertEqual(calls, 1)
+
+    def test_workpace_failure_says_today_is_missing(self):
+        result, _calls = self._rows(error=RuntimeError("workpace 502"), live_memo_seconds=120)
+        self.assertEqual((result["live_ok"], result["rows"]), (False, []))
+        self.assertEqual(attendance_cache._live_memo, {})
+
+    def test_period_without_today_is_live_ok(self):
+        yesterday = self.TODAY - timedelta(days=1)
+        db = FakeDb(built=[yesterday], cached=[_cached_record(yesterday)])
+        result = attendance_cache.rows_for(db, yesterday, yesterday, live_memo_seconds=120)
+        self.assertTrue(result["live_ok"])
+
+
 class LatestMarksTests(unittest.TestCase):
     """Режим «Последние отметки» (30.09.2026): без периода, один человек — одна строка."""
 

@@ -371,8 +371,9 @@ def build_hr_office_blueprint(*, db, require_api_key, build_cors_preflight_respo
                                        for group in model['groups']]
                     model['groups'] = [group for group in model['groups'] if group['people']]
                 return model
+        # Экран и выгрузка — с сегодняшним днём на момент открытия, как в «Отметках».
         return timesheet.collect(db, month=month, project=project, until=until, user_ids=user_ids or None,
-                                 today=today)
+                                 today=today, live_today=True)
 
     @route('/timesheet')
     def hr_timesheet(*, ctx, today):
@@ -485,6 +486,7 @@ def build_hr_office_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 # Уже закрыт: снимок не переснимается молча (сменились бы и «кто закрыл», и цифры).
                 raise HrError('Табель за этот месяц уже закрыт — сначала откройте его заново',
                               status=409, code='HR_TIMESHEET_ALREADY_CLOSED')
+        # Снимок — по вчерашний день: неполный сегодняшний (уход и переработка ещё впереди) в него не попадает.
         model = timesheet.collect(db, month=month, project=project, today=today)
         # Закрытый табель уходит в бухгалтерию и дальше не пересчитывается: без полного факта
         # «Отметок» (сбой Workpace/Clockster, недобранные дни) закрывать его нельзя.

@@ -4,6 +4,7 @@
 перенос праздника), опоздание — минусом под ячейкой, переработка — в комментарий."""
 import unittest
 from datetime import date, time
+from unittest import mock
 
 from hr_office import rules, timesheet
 
@@ -102,6 +103,106 @@ class CellTests(unittest.TestCase):
         result = row(person={'has_card': True}, facts={date(2026, 10, 6): fact(present=False)})
         self.assertTrue(result['cells'][4]['no_marks'])
         self.assertTrue(result['cells'][5]['no_marks'])
+
+
+class LiveTodayCellTests(unittest.TestCase):
+    """Сегодняшний день на экране (14.12.2026): опоздание сразу после прихода, точка — после начала смены."""
+
+    TODAY = date(2026, 10, 14)
+
+    def cell(self, result, day):
+        return result['cells'][day.day - 1]
+
+    def test_lateness_is_shown_as_soon_as_the_person_came(self):
+        result = timesheet.build_person_row(
+            {'user_id': 1, 'name': 'Тестов Тест', 'status': 'working'}, OCTOBER, holidays=HOLIDAYS,
+            until=date(2026, 10, 31), fact_until=self.TODAY, plan={self.TODAY: 8.0}, plan_source='otmetki',
+            pattern='', periods=(), facts={self.TODAY: fact(late=12, plan_hours=8.0)}, edits={}, note=None,
+            live_day=self.TODAY)
+        self.assertEqual((self.cell(result, self.TODAY)['v'], self.cell(result, self.TODAY)['m']), ('8', -12))
+
+    def build(self, facts, person=None):
+        person = {'user_id': 1, 'name': 'Тестов Тест', 'status': 'working', **(person or {})}
+        plan, *_ = timesheet.person_plan(person, OCTOBER, HOLIDAYS, None, set(), {}, self.TODAY)
+        return timesheet.build_person_row(person, OCTOBER, holidays=HOLIDAYS, until=date(2026, 10, 31),
+                                          fact_until=self.TODAY, plan=plan, plan_source='calendar', pattern='5/2',
+                                          periods=(), facts=facts, edits={}, note=None, live_day=self.TODAY)
+
+    def test_not_arrived_yet_is_not_flagged_before_the_shift_starts(self):
+        result = self.build({self.TODAY: fact(present=False)})
+        self.assertFalse(self.cell(result, self.TODAY)['no_marks'])
+
+    def test_no_show_after_the_threshold_is_flagged(self):
+        absent = {**fact(present=False), 'absent': True}
+        result = self.build({self.TODAY: absent})
+        self.assertTrue(self.cell(result, self.TODAY)['no_marks'])
+
+    def test_card_owner_without_a_row_today_waits_but_yesterday_is_flagged(self):
+        result = self.build({}, person={'has_card': True})
+        self.assertFalse(self.cell(result, self.TODAY)['no_marks'])
+        self.assertTrue(self.cell(result, date(2026, 10, 13))['no_marks'])
+
+    def test_overwork_after_leaving_today_goes_to_comment(self):
+        result = self.build({self.TODAY: fact(over=30)})
+        self.assertIn('Переработка 30 мин', result['note_auto'])
+
+    def test_absent_status_is_the_otmetki_one(self):
+        from group_late import attendance
+        self.assertEqual(timesheet.ABSENT_STATUS, attendance.STATUS_ABSENT)
+        self.assertTrue(timesheet.day_fact([{'status': attendance.STATUS_ABSENT}])['absent'])
+        self.assertFalse(timesheet.day_fact([{'status': attendance.STATUS_PENDING}])['absent'])
+
+
+class ReadFactsTests(unittest.TestCase):
+    """Окно факта: экран — по сегодня с памятью, закрытие — по вчера, сбой источников — как раньше."""
+
+    START, END, TODAY = date(2026, 10, 1), date(2026, 10, 31), date(2026, 10, 14)
+
+    def read(self, payload=None, error=None, **kwargs):
+        from group_late import attendance_cache
+        kwargs = {'until': self.END, 'today': self.TODAY, **kwargs}
+        with mock.patch.object(attendance_cache, 'rows_for', side_effect=error,
+                               return_value=payload or {'rows': [], 'pending_days': [], 'live_ok': True}) as rows_for:
+            result = timesheet.read_facts(object(), self.START, kwargs['until'], kwargs['today'],
+                                          live_today=kwargs.get('live_today', False))
+        return result, rows_for
+
+    def test_screen_reads_through_today_with_memory(self):
+        result, rows_for = self.read(live_today=True)
+        self.assertEqual(rows_for.call_args.args[1:], (self.START, self.TODAY))
+        self.assertEqual(rows_for.call_args.kwargs, {'live_memo_seconds': timesheet.LIVE_TODAY_MEMO_SECONDS})
+        self.assertEqual((result['fact_until'], result['live_day'], result['live_failed']),
+                         (self.TODAY, self.TODAY, False))
+
+    def test_closing_stops_at_yesterday_without_sources(self):
+        result, rows_for = self.read()
+        self.assertEqual(rows_for.call_args.args[1:], (self.START, date(2026, 10, 13)))
+        self.assertEqual(rows_for.call_args.kwargs, {'live_memo_seconds': None})
+        self.assertIsNone(result['live_day'])
+
+    def test_failed_today_is_shown_as_before(self):
+        rows = [{'date': '2026-10-13', 'employee_id': 'wp:1'}, {'date': '2026-10-14', 'employee_id': 'wp:1'}]
+        result, _ = self.read(payload={'rows': rows, 'pending_days': [], 'live_ok': False}, live_today=True)
+        self.assertEqual([item['date'] for item in result['rows']], ['2026-10-13'])
+        self.assertEqual((result['fact_until'], result['live_day'], result['live_failed'], result['ok']),
+                         (date(2026, 10, 13), None, True, True))
+
+    def test_until_before_today_has_no_live_day(self):
+        result, rows_for = self.read(until=date(2026, 10, 10), live_today=True)
+        self.assertEqual(rows_for.call_args.args[1:], (self.START, date(2026, 10, 10)))
+        self.assertEqual(rows_for.call_args.kwargs, {'live_memo_seconds': None})
+        self.assertIsNone(result['live_day'])
+
+    def test_first_day_of_month(self):
+        result, rows_for = self.read(today=self.START, live_today=True)
+        self.assertEqual(rows_for.call_args.args[1:], (self.START, self.START))
+        self.assertEqual(result['live_day'], self.START)
+        result, rows_for = self.read(today=self.START)
+        self.assertEqual((rows_for.call_count, result['rows']), (0, []))
+
+    def test_broken_cache_is_not_ok_and_has_no_live_day(self):
+        result, _ = self.read(error=RuntimeError('база'), live_today=True)
+        self.assertEqual((result['ok'], result['live_day'], result['fact_until']), (False, None, date(2026, 10, 13)))
 
 
 class DismissalTests(unittest.TestCase):

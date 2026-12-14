@@ -18,6 +18,8 @@
 """
 
 import logging
+import threading
+import time
 from datetime import date as date_cls, datetime, timedelta
 
 from group_late import attendance, icore_plan
@@ -45,6 +47,15 @@ SETTLE_NEXT_DAY_HOUR = 16
 # Неокончательный день пересобирается не чаще, чем раз в столько минут: иначе
 # каждое утреннее открытие раздела тянуло бы вчерашний день из Workpace заново.
 UNSETTLED_REBUILD_MINUTES = 30
+
+# Память сегодняшнего дня — для тех, кто просит её явно (`live_memo_seconds`): табель
+# «Кадров» перечитывается целиком после каждой правки ячейки, и без памяти каждая правка
+# ждала бы Workpace и Clockster заново (решение владельца 14.12.2026). Раздел «Отметки»
+# её не просит: у него сегодняшний день, как и раньше, живой на каждый запрос. Хранится
+# только удачный сбор — со сбоем Clockster следующий заход спросит источники заново.
+_live_memo = {}
+_live_memo_lock = threading.Lock()
+_clock = time.monotonic
 
 
 def _now():
@@ -163,12 +174,31 @@ def _built_days(db, start, end):
         fresh_minutes=UNSETTLED_REBUILD_MINUTES)
 
 
-def rows_for(db, date_start, date_end, department=None, refresh=False):
+def _collect_live(db, first, last, rules, roster, memo_seconds=None):
+    """Сегодняшний день из источников; с `memo_seconds` — из памяти, если она свежее."""
+    key = (first, last)
+    if memo_seconds:
+        with _live_memo_lock:
+            hit = _live_memo.get(key)
+        if hit and _clock() - hit[0] < memo_seconds:
+            return hit[1]
+    payload = attendance.collect(db, first, last, now_local=_now(), rules=rules, roster=roster)
+    if memo_seconds and not payload.get("clockster_error"):
+        with _live_memo_lock:
+            # Один день: после полуночи вчерашняя запись никому не нужна.
+            _live_memo.clear()
+            _live_memo[key] = (_clock(), payload)
+    return payload
+
+
+def rows_for(db, date_start, date_end, department=None, refresh=False, live_memo_seconds=None):
     """Строки периода: прошлое — из кэша, сегодняшний день — живьём.
 
     Возвращает `rows`, `clockster_error` и `pending_days` — дни, которые в этот
     заход добрать не успели. Молча обрезать период нельзя: кадровик решит, что в
-    эти дни никто не отмечался."""
+    эти дни никто не отмечался. `live_ok` — сегодняшний день собран из обоих
+    источников без сбоя (или его в периоде нет). `live_memo_seconds` — сколько
+    секунд помнить сегодняшний день вместо нового похода в Workpace и Clockster."""
     start, end = _as_date(date_start), _as_date(date_end)
     if end < start:
         start, end = end, start
@@ -217,16 +247,18 @@ def rows_for(db, date_start, date_end, department=None, refresh=False):
         clockster_error = clockster_error or day_error
         fresh_rows.extend(rows)
 
+    live_ok = True
     if live_days:
         try:
-            payload = attendance.collect(
-                db, live_days[0], live_days[-1], now_local=_now(),
-                rules=rules, roster=roster)
+            payload = _collect_live(db, live_days[0], live_days[-1], rules, roster,
+                                    memo_seconds=live_memo_seconds)
             fresh_rows.extend(payload.get("rows") or [])
             clockster_error = clockster_error or payload.get("clockster_error")
+            live_ok = not payload.get("clockster_error")
         except Exception as exc:
             logger.exception("Отметки: не удалось собрать сегодняшний день")
             clockster_error = clockster_error or str(exc)[:300]
+            live_ok = False
 
     cached_days = [day for day in past_days if day not in rebuilt and day not in set(pending)]
     rows: list[dict] = []
@@ -245,6 +277,7 @@ def rows_for(db, date_start, date_end, department=None, refresh=False):
         "pending_days": [day.isoformat() for day in sorted(pending)],
         "built_days": len(rebuilt),
         "cached_days": len(cached_days),
+        "live_ok": live_ok,
     }
 
 

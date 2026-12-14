@@ -288,6 +288,24 @@ class ExportRouteTests(unittest.TestCase):
             response = self._client(_Db()).get('/api/hr_office/people/export')
         self.assertEqual((response.status_code, response.get_json()['code']), (404, 'HR_LIST_EMPTY'))
 
+    def test_screen_and_export_take_today_but_closing_does_not(self):
+        """Сегодняшний день — на экране и в выгрузке; снимок закрытия — по вчерашний (14.12.2026)."""
+        from hr_office import timesheet
+        calls = []
+
+        def fake(_db, **kwargs):
+            calls.append(kwargs.get('live_today', False))
+            return {'month': '2026-10', 'title': 'Октябрь 2026', 'project': 'ЦО', 'until': '2026-10-31',
+                    'fact_until': '2026-10-13', 'days': [], 'groups': [], 'pending_days': [], 'facts_ok': True,
+                    'live_failed': False, 'closed': None}
+        client = self._client(_Db())
+        with mock.patch.object(timesheet, 'collect', fake):
+            self.assertEqual(client.get('/api/hr_office/timesheet?month=2026-10&project=ЦО').status_code, 200)
+            client.get('/api/hr_office/timesheet/export?month=2026-10&project=ЦО')
+            response = client.post('/api/hr_office/timesheet/close', json={'month': '2026-10', 'project': 'ЦО'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(calls, [True, True, False])
+
     def test_people_page_route_passes_window(self):
         seen = {}
 

@@ -361,7 +361,8 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
     const peopleOptions = everyone.map((person) => ({ value: person.user_id, label: person.name, meta: person.job_title }));
     const legend = (boot.legend || []).map((item) => `${item.code} — ${item.text}`).join('\n')
         + '\nПесочные часы — Б/С или приостановление ждёт оригинала заявления: «А» встанет, когда HR отметит «Оригинал получен».'
-        + '\nПод ячейкой — минуты опоздания по «Отметкам». Точка — ручная правка HR; янтарная — в «Отметках» нет отметок.';
+        + '\nПод ячейкой — минуты опоздания по «Отметкам». Точка — ручная правка HR; янтарная — в «Отметках» нет отметок.'
+        + '\nСегодняшний день — по отметкам на момент открытия, не старше 2 минут; янтарная точка — когда смена уже началась, а прихода нет.';
 
     const printNow = () => {
         if (model && !printModel(model, shown)) toast?.('Разрешите всплывающие окна для печати', 'warning');
@@ -418,7 +419,8 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                 <div className="flex w-full items-center justify-between gap-2 sm:contents">
                     <span className="flex items-center gap-1.5 text-[13px] text-slate-500">
                         <span className="sm:hidden">Обозначения</span>
-                        <InfoHint title="Обозначения" text={legend} />
+                        {/* Строки легенды — каждая своей строкой: одним абзацем «8 — … В — … О — …» не читалось. */}
+                        <InfoHint title="Обозначения"><span className="whitespace-pre-line">{legend}</span></InfoHint>
                     </span>
                     <div className="sm:hidden">
                         <IosMenu label="Действия табеля" align="right" items={actions}
@@ -462,6 +464,11 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
             {model?.pending_days?.length > 0 && (
                 <div className={`${iosCard} px-4 py-2.5 text-[13px] text-amber-700`}>
                     «Отметки» ещё не собрали {model.pending_days.length} дн. — опоздания за них появятся позже.
+                </div>
+            )}
+            {model?.live_failed && (
+                <div className={`${iosCard} px-4 py-2.5 text-[13px] text-amber-700`}>
+                    Сегодняшние отметки сейчас не загрузились — опоздания за сегодня появятся при следующем открытии.
                 </div>
             )}
             {error && <div className={`${iosCard} p-4 text-[13.5px] text-rose-600`}>{error}</div>}
