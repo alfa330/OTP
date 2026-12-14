@@ -40,7 +40,19 @@ function Group({ title, hint, children }) {
     );
 }
 
+/* Без права менять настройки значение показывается текстом, как в «Настройках» iOS: выключенное
+   поле ввода выглядело бы так же, как рабочее, и звало бы нажать. */
+function ReadValue({ children }) {
+    return <span className="text-[13.5px] tabular-nums text-slate-700">{children}</span>;
+}
+
+function TimeField({ value, disabled, ariaLabel, onChange }) {
+    if (disabled) return <ReadValue>{value || '—'}</ReadValue>;
+    return <IosTimePicker value={value} allowEmpty={false} ariaLabel={ariaLabel} onChange={onChange} />;
+}
+
 function NumberField({ value, onChange, min, max, suffix, disabled, label }) {
+    if (disabled) return <ReadValue>{value ?? '—'}{suffix ? ` ${suffix}` : ''}</ReadValue>;
     return (
         <span className="inline-flex items-center gap-1.5">
             <input type="number" inputMode="numeric" value={value ?? ''} min={min} max={max} disabled={disabled}
@@ -208,14 +220,14 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                                          label="Первое касание, минут" onChange={(v) => set(['sla', 'first_touch_minutes'], v)} />
                         </Row>
                         <Row label="Рабочее время" hint="Заявка вне рабочего времени — ночная: коснуться её надо до часа ниже.">
-                            <IosTimePicker value={sla.work_start} allowEmpty={false} disabled={disabled} ariaLabel="Начало рабочего дня"
+                            <TimeField value={sla.work_start} disabled={disabled} ariaLabel="Начало рабочего дня"
                                            onChange={(v) => set(['sla', 'work_start'], v)} />
                             <span className="text-slate-400">–</span>
-                            <IosTimePicker value={sla.work_end} allowEmpty={false} disabled={disabled} ariaLabel="Конец рабочего дня"
+                            <TimeField value={sla.work_end} disabled={disabled} ariaLabel="Конец рабочего дня"
                                            onChange={(v) => set(['sla', 'work_end'], v)} />
                         </Row>
                         <Row label="Ночную заявку — коснуться до">
-                            <IosTimePicker value={sla.night_deadline} allowEmpty={false} disabled={disabled} ariaLabel="Срок для ночных заявок"
+                            <TimeField value={sla.night_deadline} disabled={disabled} ariaLabel="Срок для ночных заявок"
                                            onChange={(v) => set(['sla', 'night_deadline'], v)} />
                         </Row>
                         <Row label="Попыток дозвона, если контакта не было" hint="Меньше — вердикт «Закрыт без контакта».">
@@ -297,8 +309,12 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                     <Group title="Регламент для ИИ"
                            hint="Правила отдела продаж, по которым ИИ проверяет разговор: альтернативы, запрещённые вопросы, документы, акции. Пишите обычным текстом.">
                         <div className="py-2.5">
-                            <textarea value={draft.guidance || ''} onChange={(e) => set(['guidance'], e.target.value)} rows={6}
-                                      maxLength={4000} disabled={disabled} className={`${iosInput} resize-y leading-snug`} />
+                            {disabled ? (
+                                <p className="whitespace-pre-wrap text-[13px] leading-snug text-slate-700">{draft.guidance || '—'}</p>
+                            ) : (
+                                <textarea value={draft.guidance || ''} onChange={(e) => set(['guidance'], e.target.value)} rows={6}
+                                          maxLength={4000} className={`${iosInput} resize-y leading-snug`} />
+                            )}
                         </div>
                     </Group>
 
@@ -322,11 +338,11 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                             <IosToggle checked={notify.urgent} disabled={disabled} onChange={(v) => set(['notify', 'urgent'], v)} ariaLabel="Срочные отбивки" />
                         </Row>
                         <Row label="Время отправки">
-                            <IosTimePicker value={notify.send_time} allowEmpty={false} disabled={disabled} ariaLabel="Время отправки"
+                            <TimeField value={notify.send_time} disabled={disabled} ariaLabel="Время отправки"
                                            onChange={(v) => set(['notify', 'send_time'], v)} />
                         </Row>
                         <Row label="Реагировать на срочные до">
-                            <IosTimePicker value={notify.react_until} allowEmpty={false} disabled={disabled} ariaLabel="Срок реакции"
+                            <TimeField value={notify.react_until} disabled={disabled} ariaLabel="Срок реакции"
                                            onChange={(v) => set(['notify', 'react_until'], v)} />
                         </Row>
                         <Row label="Субботу и воскресенье — в понедельник" hint="Сводки выходных уйдут в понедельник двумя сообщениями.">

@@ -313,15 +313,19 @@ export default function NonTargetView({ apiBaseUrl, withAccessTokenHeader, showT
         );
     }
 
+    /* Окно настроек — вне контейнера с отступами: space-y-4 даёт своим детям margin-top, и
+       затемнение окна (fixed, inset-0) съезжало на 16 px вниз — над ним белела полоса. */
     return (
-        <div className="space-y-4">
-            {toolbar}
-            {warning}
-            {body}
+        <>
+            <div className="space-y-4">
+                {toolbar}
+                {warning}
+                {body}
+            </div>
             <NtSettings open={settingsOpen} onClose={() => setSettingsOpen(false)} apiBaseUrl={apiBaseUrl} headers={headers}
                         showToast={showToast} currentUser={user}
                         onSaved={(settings) => setMeta((current) => ({ ...current, chatReady: Boolean(settings?.notify?.chat_id),
                             enabled: settings?.enabled }))} />
-        </div>
+        </>
     );
 }
