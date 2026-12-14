@@ -230,6 +230,9 @@ DEFAULT_SETTINGS = {
         'user_id': None,          # учётка iCORE, связанная с сотрудником Syntony
     },
     'enabled': True,              # ежедневный проход по расписанию
+    # Сколько дней хранить расшифровки и ленту общения (НФТ БФТ: «аудио и транскрипты — 90 дней»).
+    # Вердикт, чек-лист и цифры остаются — по ним считаются недели и месяцы.
+    'retention_days': 90,
 }
 
 _TIME_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
@@ -328,6 +331,7 @@ def normalize_settings(doc):
         'syntony_note': {'enabled': bool(note_in.get('enabled', False)) and note_user is not None,
                          'user_id': note_user},
         'enabled': bool(doc.get('enabled', defaults['enabled'])),
+        'retention_days': _int_in(doc.get('retention_days'), 7, 3650, defaults['retention_days']),
     }
 
 

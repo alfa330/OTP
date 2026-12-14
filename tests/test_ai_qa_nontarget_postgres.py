@@ -419,3 +419,22 @@ def test_deliver_sends_summary_and_only_fresh_urgent(db, monkeypatch):
     fresh = tick.deliver(db, now=datetime(2026, 12, 14, 10, 0, tzinfo=ALMATY))
     assert fresh['notify'] == {'summaries': 1, 'urgent': 2}
     assert tick.deliver(db, now=datetime(2026, 12, 14, 10, 5, tzinfo=ALMATY))['notify'] == {'summaries': 0, 'urgent': 0}
+
+
+def test_retention_purges_transcripts_but_keeps_verdicts(db):
+    _seed_contacts(db)
+    deps = _Deps(ITEMS)
+    pipeline.run_day(db, DAY, triggered_by='test', deps=deps)
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE cdr_audio_jobs SET status = 'done', audio_path = 'bucket/freepbx-1.wav'")
+    pipeline.run_day(db, DAY, triggered_by='test', deps=deps, do_collect=False)
+    with db._get_cursor() as cur:
+        assert store.purge_old(cur, 90) == {'calls': 0, 'voices': 0, 'leads': 0}
+        cur.execute("UPDATE qa_nt_calls SET transcribed_at = now() - interval '91 days'")
+        cur.execute("UPDATE qa_nt_leads SET report_day = report_day - 120")
+        purged = store.purge_old(cur, 90)
+        cur.execute("SELECT count(*) FROM qa_nt_leads WHERE verdict IS NOT NULL AND timeline IS NULL")
+        kept = cur.fetchone()[0]
+        cur.execute("SELECT count(*) FROM qa_nt_calls WHERE transcript IS NOT NULL")
+        left = cur.fetchone()[0]
+    assert purged['calls'] == 1 and purged['leads'] == 3 and kept == 3 and left == 0

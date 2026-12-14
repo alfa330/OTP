@@ -346,7 +346,7 @@ def build_nontarget_blueprint(*, db, require_api_key, build_cors_preflight, acce
                 for key in ('sla', 'notify', 'syntony_note'):
                     if isinstance(body.get(key), dict):
                         merged[key] = dict(current[key], **body[key])
-                for key in ('extra_reasons', 'reasons', 'guidance', 'enabled'):
+                for key in ('extra_reasons', 'reasons', 'guidance', 'enabled', 'retention_days'):
                     if key in body:
                         merged[key] = body[key]
                 chat_id = (merged.get('notify') or {}).get('chat_id')

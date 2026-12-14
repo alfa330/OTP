@@ -179,6 +179,9 @@ def test_settings_fall_back_on_garbage():
     assert clean['notify']['chat_id'] is None and clean['notify']['send_time'] == '09:05'
     assert clean['reasons'] == [{'group': 'Нецелевой', 'name': 'Нецелевой: Нет прав', 'hint': ''}]
     assert clean['syntony_note']['enabled'] is False          # без учётки комментарий не включается
+    assert clean['retention_days'] == 90
+    assert rules.normalize_settings({'retention_days': 3})['retention_days'] == 90
+    assert rules.normalize_settings({'retention_days': 30})['retention_days'] == 30
 
 
 def test_defaults_are_not_mutated():

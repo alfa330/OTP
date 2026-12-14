@@ -192,6 +192,11 @@ export default function NtSettings({ open, onClose, apiBaseUrl, headers, showToa
                              hint="С 06:00 — заявки, закрытые вчера нецелевыми: звонки, переписка, расшифровка и ИИ-проверка. Выключено — разбор только вручную.">
                             <IosToggle checked={draft.enabled} disabled={disabled} onChange={(v) => set(['enabled'], v)} ariaLabel="Разбор по расписанию" />
                         </Row>
+                        <Row label="Хранить расшифровки"
+                             hint="Расшифровки звонков и голосовых и лента общения старше срока стираются; вердикт, чек-лист и цифры остаются.">
+                            <NumberField value={draft.retention_days} min={7} max={3650} suffix="дн." disabled={disabled}
+                                         label="Срок хранения расшифровок, дней" onChange={(v) => set(['retention_days'], v)} />
+                        </Row>
                         <button type="button" onClick={() => setScreen('runs')} className="flex w-full items-center justify-between py-2.5 text-left text-[13.5px] text-blue-600">
                             Журнал запусков<span aria-hidden="true" className="text-slate-300">›</span>
                         </button>

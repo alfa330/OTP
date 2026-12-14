@@ -9,7 +9,8 @@ deliver() раз в 5 минут — отбивки (БФТ, раздел 3: в�
     * раз в час — выгрузка сегодняшних закрытий без разбора: строка заявки появится, даже если до
       утра её вернут в работу, и состояние уже разобранных (возврат, регистрация) свежее;
     * в час сводки — сводка дня и срочные по 🔴; поздно разобранные 🔴 — следующими тиками;
-    * комментарий с итогом в переписку Syntony — если включён в настройках.
+    * комментарий с итогом в переписку Syntony — если включён в настройках;
+    * в 04:xx — срок хранения: расшифровки и лента старше срока из настроек стираются (НФТ).
 Сбой одной части не останавливает другие.
 """
 
@@ -80,6 +81,14 @@ def tick(db, *, now=None, deps=None, triggered_by='scheduler'):
                     do_collect=(day == yesterday and collect_yesterday))
             except Exception:  # noqa: BLE001
                 logger.exception('nontarget: проход за %s упал', day)
+
+    # Срок хранения расшифровок — раз в сутки, ночью перед разбором (тик 04:xx).
+    if now.hour == 4 and now.minute < 10:
+        try:
+            with db._get_cursor() as cursor:
+                out['purged'] = store.purge_old(cursor, settings['retention_days'])
+        except Exception:  # noqa: BLE001
+            logger.exception('nontarget: чистка старых расшифровок упала')
 
     try:
         with db._get_cursor() as cursor:

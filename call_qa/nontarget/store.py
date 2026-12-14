@@ -306,6 +306,23 @@ def replace_day_totals(cursor, day, totals):
                        (day, dimension, value, int(total)))
 
 
+def purge_old(cursor, days):
+    """Срок хранения (НФТ): расшифровки звонков и голосовых и лента общения старше `days` дней
+    стираются; вердикт, чек-лист, факты и реакция остаются. → сколько строк тронуто."""
+    cursor.execute("""
+        UPDATE qa_nt_calls SET transcript = NULL, asr_meta = NULL, state = 'purged', updated_at = now()
+         WHERE transcribed_at < now() - make_interval(days => %s) AND transcript IS NOT NULL
+    """, (int(days),))
+    calls = cursor.rowcount
+    cursor.execute("DELETE FROM qa_nt_voice WHERE transcribed_at < now() - make_interval(days => %s)", (int(days),))
+    voices = cursor.rowcount
+    cursor.execute("""
+        UPDATE qa_nt_leads SET timeline = NULL, updated_at = now()
+         WHERE report_day < (now() AT TIME ZONE 'Asia/Almaty')::date - %s AND timeline IS NOT NULL
+    """, (int(days),))
+    return {'calls': calls, 'voices': voices, 'leads': cursor.rowcount}
+
+
 # ── Журнал прохода ───────────────────────────────────────────────────────────
 
 def run_start(cursor, day, step, triggered_by):
