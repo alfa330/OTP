@@ -83,6 +83,29 @@ _allow_cache = {'at': 0.0, 'value': None}
 _schema_ready = {'ok': False}
 _queues_schema_ready = {'ok': False}
 
+# Пустые звонки коннектора (queries.is_noise_call) в журнал — сводкой не чаще раза в столько
+# секунд: при переборе номеров их сотни в минуту, по строке на пачку журнал утонул бы.
+NOISE_LOG_SECONDS = 600
+
+
+def _count_noise(stats, noise, now=None):
+    """Учесть пустые звонки пачки; вернуть текст сводки, когда подошло время, иначе None.
+    stats — словарь в замыкании ручки (процесс считает свои пачки сам)."""
+    now = time.monotonic() if now is None else now
+    if stats.get('since') is None:
+        stats.update(count=0, exts={}, since=now)
+    stats['count'] += len(noise)
+    for call in noise:
+        ext = call.get('ext') or '?'
+        stats['exts'][ext] = stats['exts'].get(ext, 0) + 1
+    if not stats['count'] or now - stats['since'] < NOISE_LOG_SECONDS:
+        return None
+    top = sorted(stats['exts'].items(), key=lambda kv: (-kv[1], kv[0]))[:5]
+    text = 'АТС: за %d мин отброшено %d пустых звонков (без направления и набора), с номеров: %s' % (
+        round((now - stats['since']) / 60), stats['count'], ', '.join('%s — %d' % kv for kv in top))
+    stats.update(count=0, exts={}, since=now)
+    return text
+
 
 def _queues_ready(cursor):
     if not _queues_schema_ready['ok']:
@@ -117,6 +140,8 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
     потоков нет: ручки потоков отвечают 503, коннектор и браузер остаются на запасном опросе."""
     bp = Blueprint('pbx', __name__, url_prefix='/api/pbx')
     live_hub = hub or realtime.hub
+    # Сводка отброшенных пустых звонков для журнала (_count_noise): одна на экземпляр ручки.
+    noise_stats = {}
 
     def _ready(cursor):
         if not _schema_ready['ok']:
@@ -240,6 +265,13 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         # раздай их здесь, и команда ушла бы дважды разными путями (сюда и в канал).
         has_stream = bool(payload.get('stream'))
         calls = [call for call in (queries.clean_call(item) for item in events) if call]
+        # Перебор номеров с подобранного внутреннего — не звонки: ни в базу, ни зрителям.
+        noise = [call for call in calls if queries.is_noise_call(call)]
+        if noise:
+            calls = [call for call in calls if not queries.is_noise_call(call)]
+            summary = _count_noise(noise_stats, noise)
+            if summary:
+                log.warning(summary)
         version = str(payload.get('version') or '')[:40] or None
         with db._get_cursor() as cursor:
             queries.connector_seen(

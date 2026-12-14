@@ -250,6 +250,65 @@ class PbxRoutesTests(unittest.TestCase):
         self.assertEqual(self.recorder.closed, ['1.100'])
         self.assertTrue(self.recorder.seen[0]['snapshot'])
 
+    def test_noise_calls_are_not_stored_and_real_kinds_are(self):
+        """Перебор номеров с подобранного внутреннего (12–13.12.2026, ~118 тыс. попыток) — не
+        звонки: ни в pbx_calls, ни зрителям. Всё, у чего есть направление или признак, — как было."""
+        noise = dict(talking_call(linkedid='9.1', direction='', phone='', did='', queue='', ext='222',
+                                  state='new', queued_at='', ringing_at='', answered_at='', wait_seconds=None,
+                                  channel='PJSIP/222-00002e8b', agent_channel='PJSIP/222-00002e8b'))
+        noise_ended = dict(noise, state='ended', ended_at='2026-10-22T12:00:01', hangup_cause=1)
+        bare = dict(noise, linkedid='', ext='', channel='', agent_channel='')
+        real = [
+            talking_call(),                                                  # входящий в очереди
+            dict(noise, linkedid='9.2', direction='out', phone='7015550001', dial_prefix='3333'),
+            dict(noise, linkedid='9.3', direction='internal', did='6727'),
+            dict(noise, linkedid='9.4', direction='autodial', queue='3010'),
+            dict(noise, linkedid='9.5', origin='portal', command_id=5),       # набор/подключение отсюда
+            dict(noise, linkedid='9.6', ringing=['6726']),                   # чужой Originate: звонит телефон
+            dict(noise, linkedid='9.7', answered_at='2026-10-22T12:00:03'),  # перехват звонка
+            dict(noise, linkedid='9.8', queue='3034', queued_at='2026-10-22T12:00:02'),
+            dict(noise, linkedid='9.9', peer_ext='6727'),
+        ]
+        response = self.sync({'events': [noise, noise_ended, bare] + real})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        stored = [c['linkedid'] for c in self.recorder.stored]
+        self.assertEqual(stored, [c['linkedid'] for c in real])
+        self.assertEqual(response.get_json()['stored'], len(real))
+
+    def test_every_sign_alone_keeps_the_call(self):
+        """Каждый признак сам по себе делает звонок звонком — правило не держится на соседних полях."""
+        base = queries.clean_call(talking_call(
+            linkedid='9.1', direction='', phone='', did='', queue='', ext='222', state='new', queued_at='',
+            ringing_at='', answered_at='', wait_seconds=None, channel='PJSIP/222-1', agent_channel='PJSIP/222-1'))
+        self.assertTrue(queries.is_noise_call(base))
+        signs = {'direction': 'out', 'origin': 'portal', 'command_id': 5, 'phone': '7015550001', 'queue': '3034',
+                 'dial_prefix': '3333', 'ringing': ['6726'], 'ringing_at': '2026-10-22T12:00:02',
+                 'answered_at': '2026-10-22T12:00:03', 'queued_at': '2026-10-22T12:00:01', 'peer_ext': '6727'}
+        for field, value in signs.items():
+            self.assertFalse(queries.is_noise_call(dict(base, **{field: value})), field)
+
+    def test_batch_of_only_noise_stores_nothing_and_wakes_nobody(self):
+        noise = talking_call(linkedid='9.1', direction='', phone='', did='', queue='', ext='222', state='ended',
+                             queued_at='', ringing_at='', answered_at='', ended_at='2026-10-22T12:00:01')
+        response = self.sync({'events': [noise, dict(noise, linkedid='9.2')]})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        self.assertEqual(self.recorder.stored, [])
+        self.assertEqual([n['k'] for n in self.db.cursor.notified], ['conn'],
+                         'пустые звонки не будят «Сейчас на линии»')
+
+    def test_noise_goes_to_the_log_as_a_summary_not_per_batch(self):
+        stats = {}
+        calls = [{'ext': '222'}] * 40 + [{'ext': '6726'}]
+        self.assertIsNone(pbx_routes._count_noise(stats, calls, now=1000.0))
+        self.assertIsNone(pbx_routes._count_noise(stats, [{'ext': '222'}] * 9, now=1000.0 + 599))
+        text = pbx_routes._count_noise(stats, [{'ext': ''}], now=1000.0 + pbx_routes.NOISE_LOG_SECONDS)
+        self.assertIn('отброшено 51 пустых звонков', text)
+        self.assertIn('222 — 49', text)
+        self.assertIn('6726 — 1', text)
+        self.assertIn('? — 1', text)
+        self.assertEqual(stats['count'], 0, 'после сводки счёт сначала')
+        self.assertIsNone(pbx_routes._count_noise(stats, [{'ext': '222'}], now=1000.0 + 700))
+
     def test_too_many_events_is_a_bad_request(self):
         response = self.sync({'events': [talking_call()] * (pbx_routes.MAX_EVENTS + 1)})
         self.assertEqual(response.status_code, 400)
@@ -407,6 +466,46 @@ class HubCatchUpTests(unittest.TestCase):
 
 
 class CleanCallTests(unittest.TestCase):
+    def test_noise_rule_on_snapshots_of_the_real_tracker(self):
+        """Снимки настоящего CallTracker по событиям AMI: перебор с внутреннего — пустой на каждом
+        шаге; набор клиента и чужой Originate (Exten пустой) — нет, как только есть признак."""
+        from cdr import pbx_calls
+        tracker = pbx_calls.CallTracker(now=lambda: datetime(2026, 12, 12, 14, 30, 33))
+
+        def feed(**event):
+            return [queries.clean_call(call) for call in tracker.feed(event)]
+
+        # Перебор: канал внутреннего, набран международный номер без префикса линии — станция рвёт сразу.
+        for i, exten in enumerate(('9001155501234', '0009001155501234', '81009001155501234')):
+            uid = '1797067833.%d' % (17361 + i)
+            snapshots = feed(Event='Newchannel', Channel='PJSIP/222-00002e9%d' % i, Uniqueid=uid, Linkedid=uid,
+                             Context='from-internal', Exten=exten, CallerIDNum='222')
+            snapshots += feed(Event='Hangup', Channel='PJSIP/222-00002e9%d' % i, Uniqueid=uid, Linkedid=uid,
+                              Cause='1')
+            self.assertEqual([s['state'] for s in snapshots], ['new', 'ended'])
+            self.assertTrue(all(queries.is_noise_call(s) for s in snapshots), exten)
+        # Оператор набирает клиента с префиксом линии — исходящий с первого снимка.
+        out = feed(Event='Newchannel', Channel='PJSIP/6726-00000001', Uniqueid='2.1', Linkedid='2.1',
+                   Context='from-internal', Exten='3333*77015550001', CallerIDNum='6726')
+        self.assertEqual(out[0]['direction'], 'out')
+        self.assertFalse(queries.is_noise_call(out[0]))
+        # Внутренний звонок коллеге.
+        internal = feed(Event='Newchannel', Channel='PJSIP/6726-00000002', Uniqueid='3.1', Linkedid='3.1',
+                        Context='from-internal', Exten='6727', CallerIDNum='6726')
+        self.assertFalse(queries.is_noise_call(internal[0]))
+        # Чужой Originate (FOP2): первый снимок пустой — его не храним, но набор на транк делает его звонком.
+        first = feed(Event='Newchannel', Channel='PJSIP/6726-00000003', Uniqueid='4.1', Linkedid='4.1',
+                     Context='from-internal', Exten='', CallerIDNum='6726')
+        self.assertTrue(queries.is_noise_call(first[0]))
+        dialled = feed(Event='DialBegin', Channel='PJSIP/6726-00000003', Uniqueid='4.1', Linkedid='4.1',
+                       DestChannel='PJSIP/+77475550000_jana-00000004', DestCallerIDNum='3333*77015550001')
+        self.assertEqual(dialled[0]['direction'], 'out')
+        self.assertFalse(queries.is_noise_call(dialled[0]))
+        # Входящий с транка — направление сразу.
+        incoming = feed(Event='Newchannel', Channel='PJSIP/+77475550000_jana-00000005', Uniqueid='5.1',
+                        Linkedid='5.1', Context='from-pstn', Exten='+77475550000', CallerIDNum='+77015550002')
+        self.assertFalse(queries.is_noise_call(incoming[0]))
+
     def test_clean_call_normalises_and_rejects(self):
         self.assertIsNone(queries.clean_call('мусор'))
         self.assertIsNone(queries.clean_call({'linkedid': '1.1', 'started_at': 'вчера'}))

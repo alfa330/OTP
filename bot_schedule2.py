@@ -59219,6 +59219,24 @@ try:
             db.set_imported_call_audio_path(int(imported_call_id), audio_path)
         return audio_path
 
+    # Архив записей станции в облаке: записи до переезда АТС в облако 11.12.2026 новая станция
+    # не отдаёт (они остались на офисном хранилище старой), часть их залита сюда — cdr/archive.py.
+    FREEPBX_RECORDINGS_ARCHIVE_BUCKET = (os.getenv('FREEPBX_RECORDINGS_ARCHIVE_BUCKET')
+                                         or 'otp-freepbx-archive').strip()
+
+    def _cdr_archived_audio(recording_url):
+        """Запись ОП, которой нет на станции, — из архива: (байты, тип) или None, если объекта нет.
+        Ошибки облака (доступ, сеть) уходят вызывающему: ручка приёма их глотает и закрывает
+        заказ «нет файла», как раньше."""
+        from cdr import archive as cdr_archive
+        name = cdr_archive.object_name(recording_url)
+        if not name or not FREEPBX_RECORDINGS_ARCHIVE_BUCKET:
+            return None
+        blob = get_gcs_client().bucket(FREEPBX_RECORDINGS_ARCHIVE_BUCKET).get_blob(name, timeout=(10, 30))
+        if blob is None:
+            return None
+        return blob.download_as_bytes(timeout=(10, 120)), (blob.content_type or 'audio/wav')
+
     # Номера линий отдела продаж по очередям — колонка «Номера» «Отчёта по входу»
     # (cdr/inbound_report.py), как в образце владельца от 11.11.2026. Собственные линии
     # компании живут здесь, а не в пакете: репозиторий публичный, и таблица номеров
@@ -59257,6 +59275,7 @@ try:
         resolve_requester=_resolve_requester,
         excel_text_warning=_excel_suppress_number_as_text_warning,
         store_audio=_cdr_store_audio,
+        archived_audio=_cdr_archived_audio,
         # Кто положил трубку — звонкам ОП, взятым в журнал оценок до того, как мост это узнал.
         share_call_end_parties=db.update_cdr_call_end_parties,
         inbound_line_numbers=_CDR_INBOUND_REPORT_LINES,

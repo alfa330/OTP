@@ -138,7 +138,8 @@ _LEAD_AUTO = {}
 
 def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
                         resolve_requester, excel_text_warning=None, store_audio=None,
-                        share_call_end_parties=None, inbound_line_numbers=None):
+                        archived_audio=None, share_call_end_parties=None,
+                        inbound_line_numbers=None):
     """Своего пула у раздела нет и не нужно: тяжёлую работу делает мост внутри
     корпоративной сети, а портал только читает свою базу и собирает книгу.
 
@@ -146,6 +147,11 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
     куда класть присланную мостом запись разговора (облако портала) и кому её
     приписать. Своего хранилища у раздела нет; без этого аргумента ручка приёма
     записей отвечает отказом, а заказы остаются в очереди.
+
+    archived_audio(recording_url) -> (байты, тип) или None — запись из архива в облаке,
+    когда станции её нет (мост получил 404): записи до переезда АТС 11.12.2026 остались
+    на офисном хранилище старой станции, часть их лежит в архиве (cdr/archive.py). Без
+    этого аргумента «файла нет» закрывает заказ, как раньше.
 
     share_call_end_parties() -> сколько обновлено — дописать, кто положил трубку, звонкам
     журнала оценок, взятым раньше, чем это стало известно (исходящим до моста 1.6.0
@@ -1148,6 +1154,39 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         return jsonify({'jobs': [{'id': job['id'], 'linkedid': job['linkedid'],
                                   'recording_url': job['recording_url']} for job in jobs]})
 
+    def _restore_from_archive(job):
+        """Станции файла нет (404) — запись могла остаться в архиве в облаке (cdr/archive.py).
+
+        → (audio_path, None) — нашлась и легла в облако портала тем же store_audio, что и
+        присланная мостом, заказ закрыт; (None, причина) — в архиве есть, но в облако портала не
+        легла: повторить; (None, None) — в архиве нет или архив не ответил: заказ закрывается
+        «нет файла», как раньше. Наружу не бросает: архив — запасной путь, не обязательный."""
+        if archived_audio is None or store_audio is None:
+            return None, None
+        try:
+            found = archived_audio(job['recording_url'])
+        except Exception:  # noqa: BLE001 — недоступный архив не должен ронять приём отказа
+            log.warning('Касания: архив записей не ответил по %s', job['linkedid'], exc_info=True)
+            return None, None
+        if not found:
+            return None, None
+        audio_bytes, content_type = found
+        if not audio_bytes or len(audio_bytes) > MAX_AUDIO_BYTES:
+            log.warning('Касания: запись %s в архиве размером %d байт — вне допустимого',
+                        job['linkedid'], len(audio_bytes or b''))
+            return None, None
+        try:
+            audio_path = store_audio(job['linkedid'], audio_bytes, content_type or 'audio/wav',
+                                     job.get('imported_call_id'))
+        except Exception as exc:  # noqa: BLE001
+            log.warning('Касания: запись %s из архива не легла в облако: %s', job['linkedid'], exc)
+            return None, 'портал: запись из архива не сохранилась: %s' % str(exc)[:300]
+        with db._get_cursor() as cursor:
+            queries.mark_audio_done(cursor, job['id'], audio_path, len(audio_bytes))
+        log.info('Касания: запись %s взята из архива (станции её нет), %d байт → %s',
+                 job['linkedid'], len(audio_bytes), audio_path)
+        return audio_path, None
+
     @agent_route('/agent/audio')
     def audio(payload):
         """Мост присылает запись (base64) или отказ по заказу.
@@ -1165,6 +1204,16 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         status = str(payload.get('status') or 'ok')
         if status != 'ok':
             error = str(payload.get('error') or status)[:500]
+            if status == 'missing':
+                restored, retry_error = _restore_from_archive(job)
+                if restored:
+                    return jsonify({'status': 'ok', 'audio_path': restored, 'source': 'archive'})
+                if retry_error:
+                    # Запись в архиве есть, а в облако портала не легла: это не «файла нет», а
+                    # сбой, — заказ вернётся мосту следующей попыткой и снова дойдёт сюда.
+                    with db._get_cursor() as cursor:
+                        queries.mark_audio_failed(cursor, job_id, retry_error)
+                    return jsonify({'status': 'failure_recorded'})
             with db._get_cursor() as cursor:
                 queries.mark_audio_failed(cursor, job_id, error, missing=(status == 'missing'))
             log.warning('Касания: запись %s не забралась (%s): %s', job['linkedid'], status, error)
