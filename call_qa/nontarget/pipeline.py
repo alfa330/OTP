@@ -290,7 +290,11 @@ def finish(db, lead, timeline, settings, deps):
 def _facts_json(facts):
     out = {}
     for key, value in facts.items():
-        out[key] = value.strftime('%Y-%m-%dT%H:%M:%S') if isinstance(value, datetime) else value
+        if isinstance(value, datetime):
+            value = value.strftime('%Y-%m-%dT%H:%M:%S')
+        elif isinstance(value, float):
+            value = round(value, 1)          # минуты — до десятых, 17 знаков дроби экрану не нужны
+        out[key] = value
     return out
 
 
