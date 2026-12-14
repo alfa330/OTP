@@ -2,14 +2,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import FaIcon from '../common/FaIcon';
 import useStableCallback from '../wiki/useStableCallback';
 import {
-    iosCard, iosInput,
-    IosBadge, IosHint, IosSection, IosSegmented, IosToggle,
+    iosBtnPrimary, iosBtnSecondary, iosCard, iosInput,
+    IosBadge, IosHint, IosModal, IosSection, IosSegmented, IosToggle,
 } from '../ui/ios';
 import { fmtDateTime, fmtDay, fmtMinutes, fmtTime, isoDaysAgo } from './oktellGuardFormat.js';
 import {
-    PHONE_DEPARTMENT_CODE, PHONE_GROUP_ALL, PHONE_IDLE_GROUPS, PHONE_THRESHOLD_PRESETS,
+    PHONE_DEPARTMENT_CODE, PHONE_GROUP_ALL, PHONE_IDLE_GROUPS,
+    PHONE_PERSONAL_CUSTOM, PHONE_PERSONAL_DEFAULT, PHONE_PERSONAL_PRESETS, PHONE_THRESHOLD_PRESETS,
     filterPhoneEmployees, phoneEmployeeStats, phoneGroupLabel,
-    phoneGroupOptions, phoneGroupTone, phoneRuleSummary, phoneWarnBlurDecision, phoneWarnUpperBound,
+    phoneGroupOptions, phoneGroupTone, phonePersonalChoiceValue, phonePersonalPayload,
+    phoneRuleSummary, phoneThresholdCell, phoneWarnBlurDecision, phoneWarnUpperBound,
     togglePhoneGroup,
 } from './oktellGuardPhone.js';
 
@@ -26,11 +28,13 @@ import {
  * часы не идёт.
  *
  * Три вкладки, как у СЗоВ:
- *   Сотрудники — кто в какой группе, участвует ли, сколько раз выкидывало.
+ *   Сотрудники — кто в какой группе, через сколько его выкинет, сколько раз выкидывало;
+ *                выбранным — личный срок (владелец 14.12.2026).
  *   Общие      — правило: включено, порог, предупреждение, группы.
  *   Отчёт      — выбросы по дням.
- * Правило одно на весь отдел: личных порогов, агента и версий программы здесь
- * нет (телефон обновляется сам, а правило забирает вместе с настройками SIP).
+ * Правило одно на весь отдел; личный срок сотрудника важнее его порога, но
+ * выключенное правило не включает и группы не меняет. Агента и версий программы
+ * здесь нет (телефон обновляется сам, а правило забирает вместе с настройками SIP).
  *
  * Права решает сервер: can_manage — у глобального админа и главы ОП, у СВ
  * раздел на просмотр.
@@ -43,6 +47,28 @@ const TABS = [
 ];
 
 const DEPARTMENT = `department=${PHONE_DEPARTMENT_CODE}`;
+
+/*
+ * Срок у сотрудника одной меткой, как личный порог у СЗоВ: участвует — через
+ * сколько выкинет (личный срок синим, общий серым текстом); не участвует — так и
+ * сказано, а заданный личный срок виден в подсказке.
+ */
+function ThresholdChip({ cell }) {
+    if (cell.kind === 'personal') {
+        return <IosBadge tone="blue" title="Личный срок — важнее общего">{cell.text}</IosBadge>;
+    }
+    if (cell.kind === 'default') {
+        return <span className="text-[12.5px] text-slate-400" title="Общий срок отдела">{cell.text}</span>;
+    }
+    return (
+        <IosBadge
+            tone="slate"
+            title={cell.personal ? `Личный срок ${cell.personal} заработает, когда группа будет под правилом` : undefined}
+        >
+            не участвует
+        </IosBadge>
+    );
+}
 
 export default function OktellGuardPhonePanel({
     request: requestProp, toast: toastProp, tab, onTabChange, initialSettings, initialEmployees,
@@ -63,6 +89,14 @@ export default function OktellGuardPhonePanel({
 
     const [search, setSearch] = useState('');
     const [group, setGroup] = useState(PHONE_GROUP_ALL);
+
+    // Личный срок: выбранные во вкладке «Сотрудники» и окно правки. Выбор в окне
+    // каждый раз пустой: «Применить» без явного выбора ничего не сбрасывает.
+    const [selected, setSelected] = useState(() => new Set());
+    const [bulkOpen, setBulkOpen] = useState(false);
+    const [bulkChoice, setBulkChoice] = useState('');
+    const [bulkCustom, setBulkCustom] = useState('');
+    const [bulkSaving, setBulkSaving] = useState(false);
 
     const [reportRows, setReportRows] = useState([]);
     const [reportTotal, setReportTotal] = useState(0);
@@ -148,6 +182,42 @@ export default function OktellGuardPhonePanel({
         }
     }, [request, toast, loadEmployees, loadSettings, applyServerRule]);
 
+    const bulkValue = phonePersonalChoiceValue(bulkChoice, bulkCustom);
+
+    const openBulk = () => {
+        setBulkChoice('');
+        setBulkCustom('');
+        setBulkOpen(true);
+    };
+
+    const applyBulk = useCallback(async () => {
+        const payload = phonePersonalPayload(selected, bulkValue);
+        if (!payload) return;
+        setBulkSaving(true);
+        try {
+            const data = await request(`/phone/employees/bulk?${DEPARTMENT}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const label = bulkValue === PHONE_PERSONAL_DEFAULT ? 'как у всех' : fmtMinutes(bulkValue);
+            toast(`Срок «${label}» сохранён: сотрудников ${Number(data.changed || 0)}`, 'success');
+            setBulkOpen(false);
+            setSelected(new Set());
+            loadEmployees();
+        } catch (error) {
+            toast(`Не сохранилось: ${error.message}`, 'error');
+        } finally {
+            setBulkSaving(false);
+        }
+    }, [request, toast, selected, bulkValue, loadEmployees]);
+
+    const toggleRow = (id) => setSelected((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id); else next.add(id);
+        return next;
+    });
+
     /* ─── производные ─── */
 
     const stats = useMemo(() => phoneEmployeeStats(employees), [employees]);
@@ -158,6 +228,10 @@ export default function OktellGuardPhonePanel({
     );
 
     const threshold = Number(rule?.threshold_s || 300);
+    // Фронт уезжает пушем раньше сервера прода. Сервер с личным сроком присылает его в
+    // каждой строке (null — «как у всех»); старый поля не знает — тогда галочек нет, и
+    // «Применить» не упирается в несуществующую ручку.
+    const canEditPersonal = canManage && employees.some((row) => row && 'personal_threshold_s' in row);
     const warnMax = phoneWarnUpperBound(threshold);
     const ruleGroups = Array.isArray(rule?.groups) ? rule.groups : [];
     const reportSum = reportTotal || reportRows.reduce((sum, row) => sum + Number(row.kicks || 0), 0);
@@ -233,7 +307,7 @@ export default function OktellGuardPhonePanel({
             {tab === 'employees' && (
                 <IosSection
                     title="Сотрудники"
-                    hint="Под правилом — группы, выбранные в «Общих», пока правило включено. Справа — сколько раз выкидывало за 30 дней и когда в последний раз."
+                    hint="Под правилом — группы, выбранные в «Общих», пока правило включено. Справа — через сколько минут без звонков в «Исходе» телефон ставит «Офлайн» (синим — личный срок), сколько раз выкидывало за 30 дней и когда в последний раз. Личный срок задают глава отдела продаж и администраторы: отметьте людей и нажмите «Изменить»."
                     right={(
                         <input
                             value={search}
@@ -262,8 +336,27 @@ export default function OktellGuardPhonePanel({
                         <div className="divide-y divide-slate-100">
                             {filtered.map((row) => {
                                 const label = row.group_label || phoneGroupLabel(row.status_group, groupLabels);
+                                const cell = phoneThresholdCell(row, threshold);
+                                const checked = selected.has(row.id);
                                 return (
-                                    <div key={row.id} className="flex items-center gap-3 px-1 py-2.5 hover:bg-slate-50">
+                                    <div
+                                        key={row.id}
+                                        className={`flex items-center gap-3 px-1 py-2.5 transition-colors ${
+                                            checked ? 'bg-blue-50/60' : 'hover:bg-slate-50'
+                                        }`}
+                                    >
+                                        {/* Галочки — только тем, кто правит: единственное действие над
+                                            выбранными — личный срок, и он под canManage. Иначе СВ
+                                            выделял бы людей и упирался в «Выбрано: 3» без кнопки. */}
+                                        {canEditPersonal && (
+                                            <input
+                                                type="checkbox"
+                                                checked={checked}
+                                                onChange={() => toggleRow(row.id)}
+                                                aria-label={`Выбрать: ${row.name}`}
+                                                className="h-4 w-4 shrink-0 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                            />
+                                        )}
                                         <div className="min-w-0 flex-1">
                                             <div className="truncate text-[14px] font-medium text-slate-900">{row.name}</div>
                                             <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-slate-500">
@@ -279,12 +372,10 @@ export default function OktellGuardPhonePanel({
                                                     <span>· {row.group_name}</span>
                                                 )}
                                                 {/* На узком экране колонок справа нет (они sm:block) —
-                                                    участие и последний выброс переезжают сюда, иначе
+                                                    срок и последний выброс переезжают сюда, иначе
                                                     с телефона не видно, кто под правилом. */}
                                                 <span className="sm:hidden">
-                                                    {row.participates
-                                                        ? <IosBadge tone="blue">участвует</IosBadge>
-                                                        : <IosBadge tone="slate">не участвует</IosBadge>}
+                                                    <ThresholdChip cell={cell} />
                                                 </span>
                                                 {row.last_kick_at && (
                                                     <span className="sm:hidden">· последний {fmtDateTime(row.last_kick_at)}</span>
@@ -292,9 +383,7 @@ export default function OktellGuardPhonePanel({
                                             </div>
                                         </div>
                                         <div className="hidden shrink-0 sm:block">
-                                            {row.participates
-                                                ? <IosBadge tone="blue">участвует</IosBadge>
-                                                : <IosBadge tone="slate">не участвует</IosBadge>}
+                                            <ThresholdChip cell={cell} />
                                         </div>
                                         <div className="hidden w-[130px] shrink-0 text-right text-[12px] text-slate-500 sm:block">
                                             {row.last_kick_at ? `последний ${fmtDateTime(row.last_kick_at)}` : ''}
@@ -341,7 +430,7 @@ export default function OktellGuardPhonePanel({
                         <div className="space-y-1.5">
                             <div className="flex items-center gap-2 text-[13.5px] text-slate-700">
                                 Порог простоя
-                                <IosHint text="Таймер считает только в «Исходе» и обнуляется только звонком; в других статусах замирает. Дошёл до порога — телефон сам ставит «Офлайн»." />
+                                <IosHint text="Таймер считает только в «Исходе» и обнуляется только звонком; в других статусах замирает. Дошёл до порога — телефон сам ставит «Офлайн». Личный срок сотрудника (вкладка «Сотрудники») важнее этого порога." />
                             </div>
                             <div className="flex flex-wrap gap-1.5">
                                 {PHONE_THRESHOLD_PRESETS.map((value) => (
@@ -477,6 +566,105 @@ export default function OktellGuardPhonePanel({
                     )}
                 </IosSection>
             )}
+
+            {/* Полоска выбранных — как у СЗоВ */}
+            {tab === 'employees' && canEditPersonal && selected.size > 0 && (
+                <div className="pointer-events-none fixed inset-x-0 bottom-6 z-30 flex justify-center px-4">
+                    <div className="pointer-events-auto flex items-center gap-1.5 rounded-2xl bg-slate-900/90 px-3 py-2 text-white shadow-2xl ring-1 ring-white/10 backdrop-blur-xl">
+                        <span className="px-1.5 text-[13px] font-medium">Выбрано: {selected.size}</span>
+                        <button
+                            type="button"
+                            onClick={openBulk}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3 py-1.5 text-[13px] font-semibold transition hover:bg-blue-500 active:scale-[0.98]"
+                        >
+                            <FaIcon className="fas fa-sliders-h" style={{ width: 12, height: 12 }} />
+                            Изменить
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setSelected(new Set(filtered.map((row) => row.id)))}
+                            className="rounded-xl px-3 py-1.5 text-[13px] font-medium text-slate-300 transition hover:bg-white/10 hover:text-white"
+                        >
+                            Все ({filtered.length})
+                        </button>
+                        <button
+                            type="button"
+                            onClick={() => setSelected(new Set())}
+                            className="rounded-xl px-3 py-1.5 text-[13px] font-medium text-slate-300 transition hover:bg-white/10 hover:text-white"
+                        >
+                            Снять
+                        </button>
+                    </div>
+                </div>
+            )}
+
+            {/* Личный срок выбранным */}
+            <IosModal
+                open={bulkOpen}
+                onClose={() => setBulkOpen(false)}
+                title="Срок простоя в «Исходе»"
+                subtitle={`Сотрудников: ${selected.size}`}
+                footer={(
+                    <div className="flex justify-end gap-2">
+                        <button type="button" className={iosBtnSecondary} onClick={() => setBulkOpen(false)}>Отмена</button>
+                        <button
+                            type="button"
+                            className={iosBtnPrimary}
+                            disabled={bulkSaving || bulkValue === null}
+                            onClick={applyBulk}
+                        >
+                            Применить
+                        </button>
+                    </div>
+                )}
+            >
+                <div className="space-y-2">
+                    <div className="flex items-center gap-2 text-[13.5px] text-slate-700">
+                        Через сколько без звонков — «Офлайн»
+                        <IosHint text="Личный срок важнее общего порога из «Общих»; «Как у всех» возвращает общий. Включено ли правило и для каких групп — решают «Общие». Телефоны забирают срок в течение 10 минут." />
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                        {[
+                            { value: PHONE_PERSONAL_DEFAULT, label: `Как у всех · ${fmtMinutes(threshold)}` },
+                            ...PHONE_PERSONAL_PRESETS.map((value) => ({ value: String(value), label: fmtMinutes(value) })),
+                            { value: PHONE_PERSONAL_CUSTOM, label: 'Своё' },
+                        ].map((option) => (
+                            <button
+                                key={option.value}
+                                type="button"
+                                onClick={() => setBulkChoice(option.value)}
+                                className={`rounded-xl px-3 py-2 text-[13px] font-semibold transition ${
+                                    bulkChoice === option.value
+                                        ? 'bg-blue-600 text-white shadow-sm'
+                                        : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                                }`}
+                            >
+                                {option.label}
+                            </button>
+                        ))}
+                    </div>
+                    {bulkChoice === PHONE_PERSONAL_CUSTOM && (
+                        <div className="flex items-center gap-2">
+                            {/* iosInput несёт w-full и в собранном CSS стоит после w-20 — ширину
+                                задаёт обёртка. */}
+                            <div className="w-20 shrink-0">
+                                <input
+                                    type="number"
+                                    min="1"
+                                    max="60"
+                                    inputMode="numeric"
+                                    autoFocus
+                                    value={bulkCustom}
+                                    onChange={(event) => setBulkCustom(event.target.value)}
+                                    aria-label="Своё число минут"
+                                    className={iosInput}
+                                />
+                            </div>
+                            <span className="text-[13px] text-slate-500">мин, от 1 до 60</span>
+                        </div>
+                    )}
+                </div>
+            </IosModal>
         </>
     );
 }

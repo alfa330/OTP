@@ -17,6 +17,7 @@
 
     Отдел продаж (iCORE Phone, без Oktell):
     oktell_guard_phone_settings правило автоофлайна, строка на отдел ('op').
+    oktell_guard_phone_user_rules личный срок простоя «Исхода» (строка — только у кого задан).
     oktell_guard_phone_kicks    выбросы в «Офлайн», которые сделал сам телефон.
 
 Почему файл в GCS, а не на диске и не в базе. Диск на Render эфемерный —
@@ -297,4 +298,19 @@ def init_oktell_guard_schema(cursor) -> None:
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS oktell_guard_phone_kicks_day_idx
         ON oktell_guard_phone_kicks (happened_at DESC);
+    """)
+
+    # Личный срок простоя «Исхода» (владелец 14.12.2026: одному оператору Потока —
+    # минута вместо общих пяти). Своя таблица, а не oktell_guard_user_rules: та —
+    # личный порог «Перезвона» Oktell, её читают агент и сверка СЗоВ, и строка
+    # продавца стала бы его порогом Oktell при переводе в СЗоВ. Строка есть только у
+    # того, кому срок задан; «как у всех» — строки нет. Включено ли правило и каких
+    # групп касается — решает правило отдела (oktell_guard_phone_settings).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS oktell_guard_phone_user_rules (
+            user_id     INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            threshold_s INTEGER NOT NULL,
+            updated_by  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            updated_at  TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+        );
     """)

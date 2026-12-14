@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 
 import {
     PHONE_GROUP_ALL,
+    PHONE_PERSONAL_CUSTOM,
+    PHONE_PERSONAL_DEFAULT,
+    PHONE_PERSONAL_PRESETS,
     PHONE_THRESHOLD_PRESETS,
     clampPhoneWarn,
     filterPhoneEmployees,
@@ -10,7 +13,11 @@ import {
     phoneGroupLabel,
     phoneGroupOptions,
     phoneGroupTone,
+    phonePersonalChoiceValue,
+    phonePersonalMinutes,
+    phonePersonalPayload,
     phoneRuleSummary,
+    phoneThresholdCell,
     phoneWarnBlurDecision,
     phoneWarnUpperBound,
     togglePhoneGroup,
@@ -37,6 +44,55 @@ test('в порогах есть 5 минут из ТЗ и все они про�
     for (const value of PHONE_THRESHOLD_PRESETS) {
         assert.ok(value >= 60 && value <= 3600, String(value));
     }
+});
+
+test('личный срок: есть минута из просьбы владельца, все варианты в границах сервера', () => {
+    assert.ok(PHONE_PERSONAL_PRESETS.includes(60));
+    assert.deepEqual(PHONE_PERSONAL_PRESETS.map(fmtMinutes), ['1 мин', '2 мин', '3 мин', '5 мин', '10 мин']);
+    for (const value of PHONE_PERSONAL_PRESETS) {
+        assert.ok(value >= 60 && value <= 3600, String(value));
+    }
+});
+
+test('своё число минут: целое от 1 до 60, остальное — не выбор', () => {
+    assert.equal(phonePersonalMinutes('1'), 60);
+    assert.equal(phonePersonalMinutes(' 7 '), 420);
+    assert.equal(phonePersonalMinutes('60'), 3600);
+    for (const bad of ['', '  ', '0', '61', '1.5', '1,5', '-1', 'мин', null, undefined, '1e1', '0x10']) {
+        assert.equal(phonePersonalMinutes(bad), null, String(bad));
+    }
+});
+
+test('выбор в окне → значение для сервера', () => {
+    assert.equal(phonePersonalChoiceValue(PHONE_PERSONAL_DEFAULT, ''), PHONE_PERSONAL_DEFAULT);
+    assert.equal(phonePersonalChoiceValue('60', ''), 60);
+    assert.equal(phonePersonalChoiceValue('600', '3'), 600, 'поле «Своё» без выбора «Своё» не в счёт');
+    assert.equal(phonePersonalChoiceValue(PHONE_PERSONAL_CUSTOM, '4'), 240);
+    assert.equal(phonePersonalChoiceValue(PHONE_PERSONAL_CUSTOM, ''), null);
+    // Ничего не выбрано — сохранять нечего: «Применить» не сбрасывает срок само.
+    assert.equal(phonePersonalChoiceValue('', ''), null);
+    assert.equal(phonePersonalChoiceValue('30', ''), null);
+    assert.equal(phonePersonalChoiceValue('3601', ''), null);
+});
+
+test('тело запроса: id без повторов и мусора, без выбора — ничего', () => {
+    assert.deepEqual(phonePersonalPayload(new Set([71, 72]), 60), { user_ids: [71, 72], threshold_s: 60 });
+    assert.deepEqual(phonePersonalPayload([71, '71', 0, -1, 'x'], PHONE_PERSONAL_DEFAULT),
+        { user_ids: [71], threshold_s: PHONE_PERSONAL_DEFAULT });
+    assert.equal(phonePersonalPayload([], 60), null);
+    assert.equal(phonePersonalPayload([71], null), null);
+});
+
+test('ячейка срока: личный синим, общий серым, не участвует — так и сказано', () => {
+    assert.deepEqual(phoneThresholdCell({ participates: true, personal_threshold_s: 60, threshold_s: 60 }, 300),
+        { kind: 'personal', text: '1 мин', personal: '1 мин' });
+    assert.deepEqual(phoneThresholdCell({ participates: true, personal_threshold_s: null, threshold_s: 300 }, 300),
+        { kind: 'default', text: '5 мин', personal: null });
+    // Старый ответ сервера без threshold_s — общий порог правила.
+    assert.equal(phoneThresholdCell({ participates: true }, 240).text, '4 мин');
+    assert.deepEqual(phoneThresholdCell({ participates: false, personal_threshold_s: 120 }, 300),
+        { kind: 'off', text: 'не участвует', personal: '2 мин' });
+    assert.equal(phoneThresholdCell({ participates: false }, 300).personal, null);
 });
 
 test('«Предупреждать за» не может начаться раньше полминуты простоя', () => {

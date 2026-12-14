@@ -277,6 +277,12 @@ class SipSettingsStatusProfileTests(unittest.TestCase):
                                     side_effect=lambda cursor, code='op': dict(self.rule))
         self.get_settings = patcher.start()
         self.addCleanup(patcher.stop)
+        # Личный срок простоя (14.12.2026): по умолчанию не задан — «как у всех».
+        self.personal = {}
+        patcher = mock.patch.object(guard_queries, 'get_phone_personal_threshold', create=True,
+                                    side_effect=lambda cursor, user_id: self.personal.get(user_id))
+        self.get_personal = patcher.start()
+        self.addCleanup(patcher.stop)
         env = mock.patch.dict(os.environ, {}, clear=False)
         env.start()
         self.addCleanup(env.stop)
@@ -507,6 +513,32 @@ class SipSettingsStatusProfileTests(unittest.TestCase):
         self.assertEqual(ns['_icore_phone_idle_rule'](), self.rule)
         self.rule['enabled'] = False
         self.assertFalse(ns['_icore_phone_idle_rule']()['enabled'])
+        # Без id личный срок не читается вовсе.
+        self.get_personal.assert_not_called()
+
+    def test_personal_threshold_reaches_the_phone(self):
+        """Владелец 14.12.2026: оператору Потока — минута вместо общего порога. Телефон
+        получает личный срок и предупреждение, подрезанное под него; соседи — общий."""
+        self.personal = {5: 60}
+        ns = _bot_namespace(_StubDb({5: {'status_group': 'potok'}, 6: {'status_group': 'potok'}}))
+        self.assertEqual(ns['_icore_phone_status_profile'](5, 'asterisk')['idle_offline'],
+                         {'enabled': True, 'threshold_s': 60, 'warn_before_s': 30})
+        self.assertEqual(ns['_icore_phone_status_profile'](6, 'asterisk')['idle_offline'],
+                         {'enabled': True, 'threshold_s': 240, 'warn_before_s': 45})
+        self.assertEqual([call.args[1] for call in self.get_personal.call_args_list], [5, 6])
+        # Личный срок выключенное правило не включает.
+        self.rule['enabled'] = False
+        self.assertFalse(ns['_icore_phone_status_profile'](5, 'asterisk')['idle_offline']['enabled'])
+
+    def test_unread_personal_threshold_pauses_the_kick(self):
+        """Сбой чтения личного срока — как сбой правила: выброс выключен, а не общие
+        пять минут вместо личной одной (или личных десяти)."""
+        self.get_personal.side_effect = RuntimeError('relation does not exist')
+        ns = _bot_namespace(_StubDb({5: {'status_group': 'potok'}}))
+        with self.assertLogs(level='ERROR'):
+            profile = ns['_icore_phone_status_profile'](5, 'asterisk')
+        self.assertEqual(profile['group'], 'potok')
+        self.assertFalse(profile['idle_offline']['enabled'])
 
 
 # ── /api/operator/status_event: запись выброса ──────────────────────────────────
@@ -522,10 +554,12 @@ class KickHookTests(unittest.TestCase):
             self.kicks.append(kwargs)
             return self.inserted
 
+        self.personal = {}
         for name, side_effect in (
                 ('get_phone_settings', lambda cursor, code='op': {
                     'enabled': True, 'threshold_s': 300, 'warn_before_s': 60,
                     'groups': ['yar', 'potok']}),
+                ('get_phone_personal_threshold', lambda cursor, user_id: self.personal.get(user_id)),
                 ('record_phone_kick', _record)):
             patcher = mock.patch.object(guard_queries, name, create=True, side_effect=side_effect)
             patcher.start()
@@ -594,6 +628,16 @@ class KickHookTests(unittest.TestCase):
             'enabled': False, 'threshold_s': 600, 'warn_before_s': 60, 'groups': ['yar']}
         self.assertTrue(self.hook(9, 'офлайн', 'авто', datetime(2026, 10, 5, 9), 'G', {}))
         self.assertEqual(self.kicks[0]['threshold_s'], 600)
+
+    def test_kick_stores_the_personal_threshold(self):
+        """Действовавший срок у человека с личным сроком — личный (14.12.2026)."""
+        self.personal = {9: 60}
+        self.assertTrue(self.hook(9, 'офлайн', 'авто', datetime(2026, 10, 5, 9), 'G', {}))
+        self.assertEqual(self.kicks[0]['threshold_s'], 60)
+        guard_queries.get_phone_personal_threshold.side_effect = RuntimeError('pool timeout')
+        with self.assertLogs(level='ERROR'):
+            self.assertTrue(self.hook(9, 'офлайн', 'авто', datetime(2026, 10, 5, 9, 5), 'G2', {}))
+        self.assertEqual(self.kicks[1]['threshold_s'], 0, 'не прочитался — честный ноль, не общий срок')
 
     def test_unknown_group_still_records_the_kick(self):
         self.ns['db'] = _StubDb(error=RuntimeError('group lookup failed'))

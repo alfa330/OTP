@@ -857,6 +857,100 @@ def save_phone_settings(cursor, department_code, changes, updated_by=None) -> di
     return get_phone_settings(cursor, code)
 
 
+def get_phone_personal_threshold(cursor, user_id):
+    """Личный срок простоя «Исхода» человека в секундах или None — «как у всех».
+
+    Ошибку базы не глотаем: вызывающий решает, что делать без правила (ручка
+    настроек телефона тогда выключает выброс, а не ставит общий срок вместо
+    личного)."""
+    cursor.execute(
+        "SELECT threshold_s FROM oktell_guard_phone_user_rules WHERE user_id = %(user_id)s",
+        {'user_id': int(user_id)},
+    )
+    row = fetch_one(cursor)
+    if not row or row.get('threshold_s') is None:
+        return None
+    return int(row['threshold_s'])
+
+
+def get_phone_rule_for_user(cursor, user_id, department_code=phone.PHONE_DEPARTMENT_CODE) -> dict:
+    """Правило автоофлайна, которое уходит телефону этого человека: правило отдела с
+    его личным сроком (phone.rule_for_person). personal_threshold_s — личный срок
+    или None; threshold_s — итоговый."""
+    rule = get_phone_settings(cursor, department_code)
+    personal = get_phone_personal_threshold(cursor, user_id)
+    out = phone.rule_for_person(rule, personal)
+    out['personal_threshold_s'] = personal
+    return out
+
+
+# Кому можно задать личный срок: операторы и стажёры отдела — тот же круг, что
+# вкладка «Сотрудники» части ОП (_PHONE_EMPLOYEES_SQL).
+_PHONE_RULE_TARGETS_SQL = """
+    SELECT u.id
+      FROM users u
+      JOIN departments d ON d.id = u.department_id
+     WHERE u.id = ANY(%(ids)s)
+       AND LOWER(COALESCE(u.role, '')) = ANY(%(roles)s)
+       AND LOWER(COALESCE(u.status, '')) <> ALL(%(inactive)s)
+       AND """ + _DEPARTMENT_CODE_SQL.format(d='d') + """ = %(department_code)s
+"""
+
+
+def set_phone_personal_thresholds(cursor, user_ids, threshold_s, *, updated_by=None,
+                                  department_code=phone.PHONE_DEPARTMENT_CODE) -> dict:
+    """Задать выбранным личный срок (секунды) или снять его (phone.PERSONAL_THRESHOLD_DEFAULT).
+
+    Значение проверяется до базы (phone.validate_personal_threshold, ошибка —
+    PhoneSettingsError). Пишется только операторам и стажёрам отдела: чужой id
+    (другой отдел, уволенный, опечатка) не пишется и возвращается в skipped —
+    правило из этой таблицы читает только телефон ОП, и строка чужому человеку
+    молча легла бы до его перевода в ОП. → {'changed': [id…], 'skipped': [id…]}.
+    """
+    value = phone.validate_personal_threshold(threshold_s)
+    wanted = []
+    for raw in user_ids or ():
+        text = str(raw).strip()
+        if isinstance(raw, bool) or not text.isdigit():
+            raise phone.PhoneSettingsError('Сотрудники — списком id')
+        if int(text) not in wanted:
+            wanted.append(int(text))
+    if not wanted:
+        raise phone.PhoneSettingsError('Не выбран ни один сотрудник')
+    code = str(department_code or '').strip().lower()
+    cursor.execute(_PHONE_RULE_TARGETS_SQL, {
+        'ids': wanted,
+        'roles': list(EMPLOYEE_ROLES),
+        'inactive': list(INACTIVE_STATUSES),
+        'department_code': code,
+        'op_department_id': OP_DEPARTMENT_FALLBACK_ID,
+    })
+    allowed = {int(row['id']) for row in fetch_all(cursor)}
+    targets = [uid for uid in wanted if uid in allowed]
+    skipped = [uid for uid in wanted if uid not in allowed]
+    if targets:
+        if value == phone.PERSONAL_THRESHOLD_DEFAULT:
+            cursor.execute(
+                "DELETE FROM oktell_guard_phone_user_rules WHERE user_id = ANY(%(ids)s)",
+                {'ids': targets},
+            )
+        else:
+            cursor.execute(
+                """
+                INSERT INTO oktell_guard_phone_user_rules (user_id, threshold_s, updated_by, updated_at)
+                SELECT uid, %(threshold_s)s, %(updated_by)s, """ + _NOW + """
+                  FROM UNNEST(%(ids)s::int[]) AS uid
+                ON CONFLICT (user_id) DO UPDATE SET
+                       threshold_s = EXCLUDED.threshold_s,
+                       updated_by  = EXCLUDED.updated_by,
+                       updated_at  = EXCLUDED.updated_at
+                 WHERE oktell_guard_phone_user_rules.threshold_s IS DISTINCT FROM EXCLUDED.threshold_s
+                """,
+                {'ids': targets, 'threshold_s': value, 'updated_by': updated_by},
+            )
+    return {'changed': targets, 'skipped': skipped}
+
+
 def record_phone_kick(cursor, *, user_id, happened_at, client_key,
                       department_code=phone.PHONE_DEPARTMENT_CODE, status_group='',
                       threshold_s=0) -> bool:
@@ -911,10 +1005,12 @@ _PHONE_EMPLOYEES_SQL = """
            LOWER(COALESCE(g.calculation_model_code, ''))  AS group_model,
            LOWER(COALESCE(dir.calculation_model_code, '')) AS direction_model,
            COALESCE(k.kicks, 0)                           AS kicks_30d,
-           k.last_kick_at                                 AS last_kick_at
+           k.last_kick_at                                 AS last_kick_at,
+           r.threshold_s                                  AS personal_threshold_s
       FROM users u
       JOIN departments d ON d.id = u.department_id
       LEFT JOIN directions dir ON dir.id = u.direction_id
+      LEFT JOIN oktell_guard_phone_user_rules r ON r.user_id = u.id
       LEFT JOIN LATERAL (
             SELECT gr.name AS group_name, gr.calculation_model_code
               FROM group_operator_memberships gom
@@ -945,6 +1041,7 @@ def list_phone_employees(cursor, department_code, since, as_of, rule=None):
     прятать того, кого ограничитель не покрывает, значит прятать вопрос.
 
     participates = правило включено и группа человека в правиле.
+    personal_threshold_s — личный срок (None — как у всех), threshold_s — итоговый.
     """
     code = str(department_code or '').strip().lower()
     if rule is None:
@@ -962,6 +1059,8 @@ def list_phone_employees(cursor, department_code, since, as_of, rule=None):
     for row in fetch_all(cursor):
         group = phone.status_group_for(row.get('role'), row.get('group_model'),
                                        row.get('direction_model')) or ''
+        personal = row.get('personal_threshold_s')
+        personal = int(personal) if personal is not None else None
         out.append({
             'id': row.get('id'),
             'name': row.get('name'),
@@ -974,6 +1073,8 @@ def list_phone_employees(cursor, department_code, since, as_of, rule=None):
             'participates': bool(rule.get('enabled')) and group in rule_groups,
             'kicks_30d': int(row.get('kicks_30d') or 0),
             'last_kick_at': row.get('last_kick_at'),
+            'personal_threshold_s': personal,
+            'threshold_s': phone.rule_for_person(rule, personal)['threshold_s'],
         })
     return out
 
