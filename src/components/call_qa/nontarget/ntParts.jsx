@@ -81,9 +81,11 @@ export function Stat({ label, value, sub = null, tone = null, onClick = null, ac
         </>
     );
     if (!onClick) return <div className="min-w-0 bg-white px-4 py-3.5">{body}</div>;
+    // flex-col + justify-start: кнопка иначе центрирует содержимое по высоте, и у плитки без
+    // пояснения число съезжало ниже соседних.
     return (
         <button type="button" onClick={onClick} aria-pressed={active}
-                className={`min-w-0 px-4 py-3.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/60 ${
+                className={`flex min-w-0 flex-col items-stretch justify-start px-4 py-3.5 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/60 ${
                     active ? 'bg-blue-50/70' : 'bg-white hover:bg-slate-50'}`}>
             {body}
         </button>

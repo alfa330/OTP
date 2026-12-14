@@ -391,19 +391,10 @@ export default function NtLeadCard({ apiBaseUrl, headers, leadId, onClose, showT
                 <p className="text-[13px] font-medium text-slate-500">Заявка закрыта {fmtDateTime(lead.closed_at)} · {lead.assigned_name || 'менеджер не указан'}</p>
                 <h2 className="mt-0.5 text-[22px] font-semibold leading-tight text-slate-900">{place}</h2>
             </header>
-            <div className="grid gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:items-start">
-                <div className="order-2 space-y-1.5 lg:order-1">
-                    <div className="flex items-center justify-between px-1">
-                        <span className={iosGroupLabel}>Общение с клиентом</span>
-                        <span className="text-[12px] tabular-nums text-slate-400">
-                            {facts.calls || 0} зв. · {facts.messages || 0} сообщ.
-                        </span>
-                    </div>
-                    <div className={`${iosCard} p-3 sm:p-4`}>
-                        <Timeline items={lead.timeline} />
-                    </div>
-                </div>
-                <div className="order-1 space-y-4 lg:order-2">
+            {/* Три части сеткой: на телефоне — вердикт и реакция, потом общение, потом чек-лист и поля;
+                на компьютере общение — слева во всю высоту и прилипает при прокрутке правой колонки. */}
+            <div className="grid gap-4 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] lg:grid-rows-[auto_1fr] lg:items-start">
+                <div className="space-y-4 lg:col-start-2 lg:row-start-1">
                     <div className={`${iosCard} space-y-3 p-4`}>
                         {lead.state === 'done' && verdict ? (
                             <>
@@ -439,6 +430,19 @@ export default function NtLeadCard({ apiBaseUrl, headers, leadId, onClose, showT
                         )}
                     </div>
                     <ReactionBlock lead={lead} canReact={rights.react} onReact={react} />
+                </div>
+                <div className="space-y-1.5 lg:sticky lg:top-4 lg:col-start-1 lg:row-span-2 lg:row-start-1">
+                    <div className="flex items-center justify-between px-1">
+                        <span className={iosGroupLabel}>Общение с клиентом</span>
+                        <span className="text-[12px] tabular-nums text-slate-400">
+                            {facts.calls || 0} зв. · {facts.messages || 0} сообщ.
+                        </span>
+                    </div>
+                    <div className={`${iosCard} p-3 sm:p-4`}>
+                        <Timeline items={lead.timeline} />
+                    </div>
+                </div>
+                <div className="space-y-4 lg:col-start-2 lg:row-start-2">
                     {lead.checklist?.length > 0 && (
                         <Section title="Чек-лист SLA" hint="Пункты 1–2 посчитаны по данным станции и Syntony, 8 — сверкой причин, остальные проверил ИИ по разговору.">
                             <Checklist items={lead.checklist} />
