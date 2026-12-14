@@ -426,7 +426,7 @@ function DesktopTop({
  * для прямого ребёнка-кнопки, а его старый нижний отступ снят.
  */
 export default function ProfileView(props) {
-    const { isMobileShell, loading, profile, rateBanner = null, myData = null, myAssets = null } = props;
+    const { isMobileShell, loading, profile, rateBanner = null, myData = null, myAssets = null, honorNominations = null } = props;
     const firstLoad = Boolean(loading && !profile);
     const failed = !loading && !profile;
     return (
@@ -446,6 +446,9 @@ export default function ProfileView(props) {
                 : <DesktopTop {...props} firstLoad={firstLoad} failed={failed} />}
             {failed ? null : myData}
             {failed ? null : myAssets}
+            {/* Номинации доски почёта — последними: блок приходит своим запросом,
+                и всё, что выше, от его появления не сдвигается. */}
+            {failed ? null : honorNominations}
         </div>
     );
 }

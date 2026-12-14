@@ -1,0 +1,59 @@
+/*
+ * Движение реакций «как в Telegram» (src/components/reactions). Пружина —
+ * cubic-bezier(0.34, 1.56, 0.64, 1): тот же «прыжок с перелётом», что у
+ * панели реакций Telegram. Настройка системы «уменьшить движение» выключает всё.
+ */
+
+/* Реакция без своей анимации (🎄, 🎅, …): покачивание вместо анимации. */
+.rx-jiggle {
+    animation: rx-jiggle 900ms ease-in-out both;
+}
+
+@keyframes rx-jiggle {
+    0% { transform: scale(1) rotate(0deg); }
+    25% { transform: scale(1.18) rotate(-10deg); }
+    50% { transform: scale(1.12) rotate(9deg); }
+    72% { transform: scale(1.06) rotate(-5deg); }
+    100% { transform: scale(1) rotate(0deg); }
+}
+
+/* Панель реакций: выпрыгивает от кнопки, реакции быстрого ряда — по одной.
+   Заполнение — только «до» (backwards): с «после» последний кадр держал бы
+   transform, и реакция не увеличивалась бы при наведении. */
+.rx-panel-in {
+    animation: rx-panel-in 260ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
+}
+
+@keyframes rx-panel-in {
+    from { opacity: 0; transform: scale(0.82); }
+    to { opacity: 1; transform: scale(1); }
+}
+
+.rx-item-in {
+    animation: rx-item-in 320ms cubic-bezier(0.34, 1.56, 0.64, 1) backwards;
+    animation-delay: calc(var(--rx-i, 0) * 28ms + 60ms);
+}
+
+@keyframes rx-item-in {
+    from { opacity: 0; transform: scale(0.3); }
+    to { opacity: 1; transform: scale(1); }
+}
+
+/* Все реакции: панель вырастает из быстрого ряда вниз или вверх. */
+.rx-grid-in {
+    animation: rx-grid-in 220ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
+}
+
+@keyframes rx-grid-in {
+    from { opacity: 0; transform: translateY(var(--rx-from, 8px)) scale(0.96); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .rx-jiggle,
+    .rx-panel-in,
+    .rx-item-in,
+    .rx-grid-in {
+        animation: none;
+    }
+}

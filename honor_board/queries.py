@@ -71,11 +71,98 @@ def published_periods(cursor):
 
 def published_boards(cursor, period):
     cursor.execute("""
-        SELECT department_key, published_entries, published_at
+        SELECT id, department_key, published_entries, published_at
           FROM honor_boards
          WHERE period_month = %s AND published_at IS NOT NULL
     """, (period,))
     return _rows(cursor)
+
+
+def winner_history(cursor, user_ids, last_period=None):
+    """Победы этих людей на опубликованных досках — по месяц last_period
+    включительно (None — все): [{period_month, department_key, nomination,
+    title, icon, user_id}]. Строки — из опубликованных снимков, так их видели
+    все; черновики не в счёт. Записи разбираются в базе, и в ответ уходят
+    только строки этих людей, а не все доски за годы с описаниями заслуг."""
+    ids = [str(value) for value in _ids(user_ids)]
+    if not ids:
+        return []
+    cursor.execute("""
+        SELECT b.period_month, b.department_key,
+               e.value->>'nomination' AS nomination, e.value->>'title' AS title,
+               e.value->>'icon' AS icon, e.value->>'user_id' AS user_id
+          FROM honor_boards b
+          CROSS JOIN LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(b.published_entries) = 'array'
+                     THEN b.published_entries ELSE '[]'::jsonb END) e
+         WHERE b.published_at IS NOT NULL
+           AND (%(last)s::date IS NULL OR b.period_month <= %(last)s::date)
+           AND jsonb_typeof(e.value) = 'object'
+           AND e.value->>'user_id' = ANY(%(ids)s)
+         ORDER BY b.period_month, b.department_key
+    """, {'ids': ids, 'last': last_period})
+    return _rows(cursor)
+
+
+# ── Реакции на карточках ────────────────────────────────────────────────
+
+def reaction_counts(cursor, board_ids, user_id):
+    """[{board_id, card, reaction, total, mine, first_at}] — реакции досок
+    одним запросом: сколько раз поставлена каждая и стоит ли среди них своя."""
+    ids = _ids(board_ids)
+    if not ids:
+        return []
+    cursor.execute("""
+        SELECT board_id, card, reaction, COUNT(*) AS total,
+               BOOL_OR(user_id = %(user_id)s) AS mine, MIN(created_at) AS first_at
+          FROM honor_board_reactions
+         WHERE board_id = ANY(%(ids)s)
+         GROUP BY board_id, card, reaction
+    """, {'ids': ids, 'user_id': int(user_id)})
+    return _rows(cursor)
+
+
+def set_reaction(cursor, board_id, card, user_id, reaction):
+    """Своя реакция на карточку: одна на человека — новая заменяет прежнюю."""
+    cursor.execute(f"""
+        INSERT INTO honor_board_reactions (board_id, card, user_id, reaction)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (board_id, card, user_id) DO UPDATE
+           SET reaction = EXCLUDED.reaction, created_at = {_NOW}
+         WHERE honor_board_reactions.reaction IS DISTINCT FROM EXCLUDED.reaction
+    """, (int(board_id), card, int(user_id), reaction))
+
+
+def remove_reaction(cursor, board_id, card, user_id):
+    cursor.execute("""
+        DELETE FROM honor_board_reactions
+         WHERE board_id = %s AND card = %s AND user_id = %s
+    """, (int(board_id), card, int(user_id)))
+
+
+def move_reactions(cursor, board_id, old_card, new_card):
+    """Правка опубликованной доски переименовала карточку — её реакции
+    переходят на новое имя (catalog.renamed_cards)."""
+    cursor.execute("""
+        UPDATE honor_board_reactions
+           SET card = %s
+         WHERE board_id = %s AND card = %s
+    """, (new_card, int(board_id), old_card))
+
+
+def reactors(cursor, board_id, card, reaction, limit):
+    """(сколько всего, [{id, name, avatar_bucket, avatar_blob_path}]) — кто
+    поставил эту реакцию на карточку, последние первыми."""
+    cursor.execute("""
+        SELECT u.id, u.name, u.avatar_bucket, u.avatar_blob_path, COUNT(*) OVER () AS total
+          FROM honor_board_reactions r
+          JOIN users u ON u.id = r.user_id
+         WHERE r.board_id = %s AND r.card = %s AND r.reaction = %s
+         ORDER BY r.created_at DESC, r.user_id
+         LIMIT %s
+    """, (int(board_id), card, reaction, int(limit)))
+    rows = _rows(cursor)
+    return (int(rows[0]['total']) if rows else 0), rows
 
 
 def boards_between(cursor, first, last):

@@ -46,6 +46,7 @@ except ImportError:  # pragma: no cover
 from honor_board import catalog  # noqa: E402
 from honor_board import photos as honor_photos  # noqa: E402
 from honor_board import queries as honor_queries  # noqa: E402
+from honor_board import reactions as honor_reactions  # noqa: E402
 from honor_board import routes as honor_routes  # noqa: E402
 
 META_JS = ROOT / 'src' / 'components' / 'events' / 'honorBoardMeta.js'
@@ -115,6 +116,25 @@ class CatalogMirrorTests(unittest.TestCase):
                 [tuple(n) for n in server_department['presets']],
                 server_department['key'],
             )
+
+    @unittest.skipUnless(shutil.which('node'), 'Node.js is required')
+    def test_frontend_reactions_match_server(self):
+        """Реакции «как в Telegram»: набор и порядок фронта — те же, что принимает сервер."""
+        catalog_js = ROOT / 'src' / 'components' / 'reactions' / 'reactionCatalog.js'
+        script = (
+            "import('" + catalog_js.as_uri() + "').then((m) => console.log(JSON.stringify({"
+            "reactions: m.REACTIONS.map((r) => [r.code, r.emoji]), staticOnly: m.STATIC_ONLY})))"
+        )
+        result = subprocess.run([shutil.which('node'), '--input-type=module', '-e', script],
+                                capture_output=True, text=True, encoding='utf-8', check=True)
+        front = json.loads(result.stdout)
+        self.assertEqual([tuple(item) for item in front['reactions']], list(honor_reactions.REACTIONS))
+        self.assertEqual(set(front['staticOnly']), set(honor_reactions.STATIC_ONLY))
+        self.assertNotIn('1f595', honor_reactions.CODES)
+        for code in honor_reactions.CODES:
+            self.assertTrue((ROOT / 'public' / 'reactions' / f'{code}.svg').is_file(), code)
+            self.assertEqual((ROOT / 'public' / 'reactions' / f'{code}.json').is_file(),
+                             code not in honor_reactions.STATIC_ONLY, code)
 
     def test_department_names(self):
         """Владелец 10.12.2026: «переименовать ОП на ОАК, а СЗоВ на СЗоК», полные названия — «Отдел активации
@@ -386,6 +406,47 @@ class EntryRulesTests(unittest.TestCase):
 
 
 @unittest.skipIf(Image is None, 'Pillow is required')
+class CollectionRulesTests(unittest.TestCase):
+    """«Собирание» номинаций и карточки реакций — правила без базы."""
+
+    def test_nomination_key_ignores_case_yo_and_spaces(self):
+        self.assertEqual(catalog.nomination_key('best_employee', 'что угодно'), 'best_employee')
+        self.assertEqual(catalog.nomination_key('custom', '  Звёздный   Час '), 'custom:звездный час')
+        self.assertEqual(catalog.nomination_key('custom', 'ЗВЕЗДНЫЙ ЧАС'), 'custom:звездный час')
+        self.assertEqual(catalog.nomination_key('custom', '   '), '')
+        self.assertEqual(catalog.card_key({'nomination': 'custom', 'title': 'Мастер ЯР', 'user_id': 5}),
+                         '5:custom:мастер яр')
+        self.assertEqual(catalog.card_key({'nomination': 'best_employee', 'title': '', 'user_id': None}), '')
+        self.assertEqual(catalog.card_key({'nomination': 'custom', 'title': '', 'user_id': 5}), '')
+
+    def test_renamed_cards_only_for_the_same_winner(self):
+        before = [{'nomination': 'best_employee', 'title': 'Лучший сотрудник отдела', 'user_id': 4},
+                  {'nomination': 'custom', 'title': 'Гуру продж', 'user_id': 5},
+                  {'nomination': 'custom', 'title': 'Мастер ЯР', 'user_id': 6}]
+        after = [dict(before[0]), dict(before[1], title='Гуру продаж'), dict(before[2], title='Король ЯР', user_id=4)]
+        self.assertEqual(catalog.renamed_cards(before, after), [('5:custom:гуру продж', '5:custom:гуру продаж')])
+        # Переставили — карточки те же, переносить нечего.
+        self.assertEqual(catalog.renamed_cards(before, [before[0], before[2], before[1]]), [])
+
+    def test_collection_order_for_profile(self):
+        rows = [
+            (date(2026, 8, 1), 'op', {'nomination': 'custom', 'title': 'Б', 'icon': 'Star', 'user_id': 4}),
+            (date(2026, 9, 1), 'op', {'nomination': 'custom', 'title': 'А', 'icon': 'Zap', 'user_id': 4}),
+            (date(2026, 10, 1), 'szov', {'nomination': 'best_employee', 'title': 'Лучший сотрудник отдела',
+                                         'icon': 'Crown', 'user_id': 4}),
+            (date(2026, 10, 1), 'op', {'nomination': 'custom', 'title': 'б', 'icon': 'Gem', 'user_id': 4}),
+            (date(2026, 10, 1), 'op', {'nomination': 'custom', 'title': 'В', 'icon': 'Gem', 'user_id': 5}),
+        ]
+        wins = catalog.collect_wins(rows)
+        mine = catalog.user_collection(wins, 4)
+        self.assertEqual([(item['key'], item['title'], item['icon'], item['count']) for item in mine], [
+            ('best_employee', 'Лучший сотрудник отдела', 'Crown', 1), ('custom:б', 'б', 'Gem', 2),
+            ('custom:а', 'А', 'Zap', 1)])
+        # В одном месяце ОАК идёт раньше СЗоК — как на доске.
+        self.assertEqual(catalog.collected(wins, date(2026, 10, 1), 'op', rows[3][2]),
+                         {'count': 2, 'periods': ['2026-08', '2026-10']})
+
+
 class PhotoPrepareTests(unittest.TestCase):
     @staticmethod
     def image_bytes(mode='RGBA', size=(300, 400), fmt='PNG', figure=True, exif=None):
@@ -472,6 +533,7 @@ class Store:
         self.departments = {'op': {'id': 20, 'name': 'Отдел продаж'}, 'front_office': {'id': 30, 'name': 'Фронт-офис'}}
         self.photos = {}
         self.reads = {}
+        self.reactions = {}
         self.clock = datetime(2026, 11, 4, 10, 0)
 
     def tick(self):
@@ -497,9 +559,58 @@ class Store:
         return sorted({period for (period, _key), row in self.boards.items() if row['published_at']}, reverse=True)
 
     def published_boards(self, _cursor, period):
-        return [{'department_key': key, 'published_entries': row['published_entries'],
+        return [{'id': row['id'], 'department_key': key, 'published_entries': row['published_entries'],
                  'published_at': row['published_at']}
                 for (row_period, key), row in self.boards.items() if row_period == period and row['published_at']]
+
+    def winner_history(self, _cursor, user_ids, last_period=None):
+        # Как ->> в SQL: user_id приходит строкой.
+        wanted = {str(value) for value in user_ids if value}
+        rows = []
+        for (period, key), row in sorted(self.boards.items(), key=lambda item: (item[0][0], item[0][1])):
+            if not row['published_at'] or (last_period is not None and period > last_period):
+                continue
+            for raw in row['published_entries'] or []:
+                if raw.get('user_id') is not None and str(raw['user_id']) in wanted:
+                    rows.append({'period_month': period, 'department_key': key,
+                                 'nomination': raw.get('nomination'), 'title': raw.get('title'),
+                                 'icon': raw.get('icon'), 'user_id': str(raw['user_id'])})
+        return rows
+
+    def reaction_counts(self, _cursor, board_ids, user_id):
+        ids = set(board_ids)
+        grouped = {}
+        for (board_id, card, person), item in self.reactions.items():
+            if board_id not in ids:
+                continue
+            row = grouped.setdefault((board_id, card, item['reaction']), {
+                'board_id': board_id, 'card': card, 'reaction': item['reaction'], 'total': 0, 'mine': False,
+                'first_at': item['created_at']})
+            row['total'] += 1
+            row['mine'] = row['mine'] or person == user_id
+            row['first_at'] = min(row['first_at'], item['created_at'])
+        return list(grouped.values())
+
+    def set_reaction(self, _cursor, board_id, card, user_id, reaction):
+        current = self.reactions.get((board_id, card, user_id))
+        if current and current['reaction'] == reaction:
+            return
+        self.reactions[(board_id, card, user_id)] = {'reaction': reaction, 'created_at': self.tick()}
+
+    def remove_reaction(self, _cursor, board_id, card, user_id):
+        self.reactions.pop((board_id, card, user_id), None)
+
+    def move_reactions(self, _cursor, board_id, old_card, new_card):
+        for (row_board, card, person) in list(self.reactions):
+            if row_board == board_id and card == old_card:
+                self.reactions[(board_id, new_card, person)] = self.reactions.pop((row_board, card, person))
+
+    def reactors(self, _cursor, board_id, card, reaction, limit):
+        rows = sorted(((item['created_at'], person) for (row_board, row_card, person), item in self.reactions.items()
+                       if row_board == board_id and row_card == card and item['reaction'] == reaction), reverse=True)
+        people = [{'id': person, 'name': PEOPLE[person]['name'], 'avatar_bucket': 'stand',
+                   'avatar_blob_path': f'avatars/{person}.webp'} for _moment, person in rows[:limit]]
+        return len(rows), people
 
     def boards_between(self, _cursor, first, last):
         return [{'period_month': period, 'department_key': key, 'draft_entries': row['draft_entries'],
@@ -639,6 +750,7 @@ QUERY_NAMES = (
     'insert_board', 'update_draft', 'publish', 'unpublish', 'existing_user_ids', 'user_avatars',
     'people_cards', 'department_by_code', 'candidates', 'user_department_code', 'insert_photo',
     'photos_by_ids', 'latest_photos', 'user_on_boards', 'unseen_periods', 'has_unseen', 'mark_seen',
+    'winner_history', 'reaction_counts', 'set_reaction', 'remove_reaction', 'move_reactions', 'reactors',
 )
 
 
@@ -1120,6 +1232,162 @@ class HonorBoardRoutesTests(unittest.TestCase):
         self.post('publish', 1, department='szov')
         self.as_user(3)
         self.assertTrue(self.client.get('/api/events/honor_board').get_json()['unseen'])
+
+    # ── «Собирание» номинаций, «Профиль» и реакции (владелец 14.12.2026) ──
+
+    def publish_board(self, entries, period='2026-10', department='op'):
+        self.as_user(1)
+        current = self.client.get(f'/api/events/honor_board/edit?period={period}&department={department}')
+        saved = self.put(entries, current.get_json()['board']['revision'], period=period, department=department)
+        self.assertEqual(saved.status_code, 200, saved.get_json())
+        published = self.post('publish', saved.get_json()['board']['revision'], period=period, department=department)
+        self.assertEqual(published.status_code, 200, published.get_json())
+
+    def react(self, card, reaction, period='2026-10', department='op'):
+        return self.client.post('/api/events/honor_board/react', json={
+            'period': period, 'department': department, 'card': card, 'reaction': reaction})
+
+    def cards(self, period='2026-10', department='op'):
+        data = self.client.get(f'/api/events/honor_board?period={period}').get_json()
+        return data['boards'][department]['entries']
+
+    def test_repeat_nomination_is_counted_like_a_collection(self):
+        """«У одного сотрудника две номинации — при наведении показывать, что у него это
+        уже вторая такая номинация»: счёт по опубликованным доскам, по эту доску включительно."""
+        # Сентябрь — доска до доработки 06.11: номинация ОП хранится кодом и без названия.
+        self.store.boards[(date(2026, 9, 1), 'op')] = {
+            'id': 90, 'period_month': date(2026, 9, 1), 'department_key': 'op', 'draft_entries': [],
+            'revision': 1, 'updated_at': datetime(2026, 10, 2, 9, 0), 'updated_by': 1,
+            'published_entries': [{'nomination': 'guru_sales', 'user_id': 5, 'name': 'Ерлан', 'description': 'Рекорд'}],
+            'published_at': datetime(2026, 10, 2, 9, 5), 'published_by': 1,
+            'first_published_at': datetime(2026, 10, 2, 9, 5),
+        }
+        self.publish_board([entry('best_employee', user_id=4, name='Дана', description='Раз'),
+                            entry('custom', title='Гуру продаж', icon='TrendingUp', user_id=5, name='Ерлан',
+                                  description='Снова')], period='2026-08')
+        self.publish_board([entry('best_employee', user_id=6, name='Вика', description='Два'),
+                            entry('custom', title='гуру  продаж', icon='Star', user_id=5, name='Ерлан',
+                                  description='И снова'),
+                            entry('custom', title='Мастер ЯР', icon='Car', user_id=4, name='Дана',
+                                  description='Анкеты')])
+        # Черновик следующей победы не опубликован — не в счёт.
+        self.put([entry('best_employee', user_id=4, name='Дана', description='Черновик')], 0, department='szov')
+        self.as_user(3)
+        self.assertEqual([(card['card'], card['collected']) for card in self.cards()], [
+            ('6:best_employee', {'count': 1, 'periods': ['2026-10']}),
+            ('5:custom:гуру продаж', {'count': 3, 'periods': ['2026-08', '2026-09', '2026-10']}),
+            ('4:custom:мастер яр', {'count': 1, 'periods': ['2026-10']}),
+        ])
+        # Доска августа говорит «первая»: победы после неё на ней не считаются.
+        self.assertEqual([card['collected']['count'] for card in self.cards('2026-08')], [1, 1])
+        self.assertEqual([card['collected']['count'] for card in self.cards('2026-09')], [2])
+
+    def test_profile_shows_own_nominations(self):
+        self.publish_board([entry('best_employee', user_id=4, name='Дана', description='Раз'),
+                            entry('custom', title='Гуру продаж', icon='TrendingUp', user_id=5, name='Ерлан',
+                                  description='Рекорд')], period='2026-08')
+        self.publish_board([entry('best_employee', user_id=4, name='Дана', description='Два'),
+                            entry('custom', title='Звёздный чат', icon='Star', user_id=4, name='Дана',
+                                  description='Чат')], period='2026-09', department='szov')
+        self.publish_board([entry('best_employee', user_id=4, name='Дана', description='Три'),
+                            entry('custom', title='Гуру продаж', icon='TrendingUp', user_id=4, name='Дана',
+                                  description='Тоже'),
+                            entry('custom', title='звёздный  ЧАТ', icon='Rocket', user_id=4, name='Дана',
+                                  description='Опять')])
+        self.put([entry('best_employee', user_id=4, name='Дана', description='Черновик')], 0, period='2026-07')
+        self.as_user(4)
+        response = self.client.get('/api/events/honor_board/mine')
+        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+        self.assertEqual(response.get_json()['nominations'], [
+            {'key': 'best_employee', 'title': 'Лучший сотрудник отдела', 'icon': 'Crown', 'main': True, 'count': 3,
+             'wins': [{'period': '2026-08', 'department': 'op'}, {'period': '2026-09', 'department': 'szov'},
+                      {'period': '2026-10', 'department': 'op'}]},
+            # Название и значок — как в последний раз.
+            {'key': 'custom:звездный чат', 'title': 'звёздный ЧАТ', 'icon': 'Rocket', 'main': False, 'count': 2,
+             'wins': [{'period': '2026-09', 'department': 'szov'}, {'period': '2026-10', 'department': 'op'}]},
+            {'key': 'custom:гуру продаж', 'title': 'Гуру продаж', 'icon': 'TrendingUp', 'main': False, 'count': 1,
+             'wins': [{'period': '2026-10', 'department': 'op'}]},
+        ])
+        self.as_user(3)
+        self.assertEqual(self.client.get('/api/events/honor_board/mine').get_json()['nominations'], [])
+        # Сняли доску с публикации — её номинации из профиля уходят.
+        self.as_user(1)
+        self.post('unpublish', period='2026-08')
+        self.as_user(5)
+        self.assertEqual(self.client.get('/api/events/honor_board/mine').get_json()['nominations'], [])
+
+    def test_reactions_like_telegram(self):
+        self.publish_board(self.FULL)
+        card = '4:best_employee'
+        self.as_user(3)
+        first = self.react(card, '1f44f')
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.get_json(), {'status': 'success', 'card': card,
+                                            'reactions': [{'reaction': '1f44f', 'count': 1, 'mine': True}]})
+        # Одна реакция человека на карточку: новая заменяет прежнюю.
+        self.as_user(8)
+        self.react(card, '1f44f')
+        self.assertEqual(self.react(card, '2764_fe0f').get_json()['reactions'], [
+            {'reaction': '1f44f', 'count': 1, 'mine': False}, {'reaction': '2764_fe0f', 'count': 1, 'mine': True}])
+        self.as_user(7)
+        self.react(card, '2764_fe0f')
+        self.as_user(3)
+        cards = self.cards()
+        self.assertEqual(cards[0]['reactions'], [{'reaction': '1f44f', 'count': 1, 'mine': True},
+                                                 {'reaction': '2764_fe0f', 'count': 2, 'mine': False}])
+        self.assertEqual((cards[1]['card'], cards[1]['reactions']), ('5:custom:мастер яр', []))
+        # Пусто — снять свою.
+        self.assertEqual(self.react(card, None).get_json()['reactions'],
+                         [{'reaction': '2764_fe0f', 'count': 2, 'mine': False}])
+        self.assertEqual(self.react(card, '').status_code, 200)
+        # Кто поставил — последние первыми, с фото профиля.
+        who = self.client.get('/api/events/honor_board/reactors', query_string={
+            'period': '2026-10', 'department': 'op', 'card': card, 'reaction': '2764_fe0f'}).get_json()
+        self.assertEqual(who['total'], 2)
+        self.assertEqual([(person['id'], person['photo_url']) for person in who['people']],
+                         [(7, 'https://photos.example/avatars/7.webp'), (8, 'https://photos.example/avatars/8.webp')])
+        # 🖕 в наборе нет, неизвестной карточки и снятой доски — тоже.
+        bad = self.react(card, '1f595')
+        self.assertEqual((bad.status_code, bad.get_json()['code']), (400, 'HONOR_BAD_REACTION'))
+        self.assertEqual(self.react('6:best_employee', '1f44d').get_json()['code'], 'HONOR_CARD_GONE')
+        self.assertEqual(self.react(card, '1f44d', period='2026-09').status_code, 404)
+        self.assertEqual(self.react(card, '1f44d', department='szov').status_code, 404)
+        for body in ({'period': '2026-10', 'department': 'op', 'reaction': '1f44d'},
+                     {'period': '2026-10', 'department': 'op', 'card': 4, 'reaction': '1f44d'}, [1]):
+            self.assertEqual(self.client.post('/api/events/honor_board/react', json=body).status_code, 400, body)
+        self.as_user(1)
+        self.post('unpublish')
+        self.as_user(3)
+        self.assertEqual(self.react(card, '1f44d').status_code, 404)
+        # Реакции ждут в базе и возвращаются с повторной публикацией.
+        self.publish_board(self.FULL)
+        self.as_user(3)
+        self.assertEqual(self.cards()[0]['reactions'], [{'reaction': '2764_fe0f', 'count': 2, 'mine': False}])
+
+    def test_tez_kc_cannot_react(self):
+        self.publish_board(self.FULL)
+        with mock.patch.dict(PEOPLE, {40: {'name': 'Тезова Айгерим', 'role': 'operator', 'department_id': 40}}), \
+                mock.patch.dict(DEPARTMENT_CODES, {40: 'tez'}):
+            self.as_user(40)
+            for response in (self.react('4:best_employee', '1f44d'), self.client.get('/api/events/honor_board/mine')):
+                self.assertEqual((response.status_code, response.get_json()['code']), (403, 'HONOR_HIDDEN'))
+        self.assertEqual(self.store.reactions, {})
+
+    def test_renamed_nomination_keeps_its_reactions(self):
+        self.publish_board(self.FULL)
+        self.as_user(3)
+        self.react('5:custom:мастер яр', '1f525')
+        # Тренер поправил название — реакции остаются на карточке.
+        self.publish_board([self.FULL[0], dict(self.FULL[1], title='Мастер Яндекс Регистрации')])
+        self.as_user(3)
+        renamed = self.cards()[1]
+        self.assertEqual((renamed['card'], renamed['reactions']),
+                         ('5:custom:мастер яндекс регистрации', [{'reaction': '1f525', 'count': 1, 'mine': True}]))
+        # Сменился победитель — реакции были не ему.
+        self.publish_board([self.FULL[0], dict(self.FULL[1], title='Мастер Яндекс Регистрации', user_id=6,
+                                               name='Виктория Ким')])
+        self.as_user(3)
+        self.assertEqual(self.cards()[1]['reactions'], [])
 
 
 class BellSourceTests(unittest.TestCase):

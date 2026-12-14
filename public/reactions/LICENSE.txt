@@ -1,0 +1,14 @@
+Картинки и анимации реакций «Доски почёта» iCORE.
+
+Анимации (*.json, Lottie): Noto Emoji Animation, Google — CC BY 4.0
+  https://googlefonts.github.io/noto-emoji-animation/
+  https://creativecommons.org/licenses/by/4.0/
+  Изменения: числа округлены до трёх знаков после запятой; у 🕊️ ссылки
+  масок на контуры перьев (выражения After Effects) заменены копией контуров.
+
+Картинки (*.svg): Noto Emoji, Google — Apache License 2.0
+  https://github.com/googlefonts/noto-emoji
+  https://www.apache.org/licenses/LICENSE-2.0
+
+Набор реакций повторяет стандартные реакции Telegram; анимации и картинки
+Telegram здесь не используются. Скачивает scripts/fetch_reaction_emoji.py.

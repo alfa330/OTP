@@ -448,6 +448,56 @@ export const entryPhoto = (entry, honorPhotos = {}, avatars = {}) => {
     return { kind: 'initials', url: '' };
 };
 
+// ── «Собирание» номинаций (владелец 14.12.2026) ────────────────────────
+/* «У одного сотрудника две номинации — при наведении показывать, что у него
+   это уже вторая такая номинация». Счёт ведёт сервер (honor_board/catalog.py:
+   collected): {count, periods} у карточки — которая это по счёту такая
+   номинация и в каких месяцах. */
+
+const ORDINALS = ['первая', 'вторая', 'третья', 'четвёртая', 'пятая', 'шестая', 'седьмая', 'восьмая',
+    'девятая', 'десятая', 'одиннадцатая', 'двенадцатая'];
+
+/** 2 → «вторая», 15 → «15-я». */
+export const ordinalFeminine = (count) => ORDINALS[(Number(count) || 0) - 1] || `${Number(count) || 0}-я`;
+
+const joinRu = (items) => (items.length > 1
+    ? `${items.slice(0, -1).join(', ')} и ${items[items.length - 1]}`
+    : items[0] || '');
+
+/** ['2025-12', '2026-08', '2026-10'] → «декабрь 2025, август и октябрь 2026». */
+export const monthsPhrase = (periods) => {
+    const groups = [];
+    for (const key of periods || []) {
+        const parsed = parsePeriod(key);
+        if (!parsed) continue;
+        const month = MONTHS[parsed.month - 1].toLowerCase();
+        const last = groups[groups.length - 1];
+        if (last && last.year === parsed.year) last.months.push(month);
+        else groups.push({ year: parsed.year, months: [month] });
+    }
+    return groups.map((group) => `${joinRu(group.months)} ${group.year}`).join(', ');
+};
+
+/* Подсказка у «×2»: {title: «Уже вторая номинация «Гуру продаж»», months: «Август и октябрь 2026»}
+   или null — номинация у человека первая, показывать нечего. */
+export const collectedHint = (collected, title) => {
+    const count = Number(collected?.count) || 0;
+    if (count < 2) return null;
+    const months = monthsPhrase(collected.periods);
+    return {
+        count,
+        title: `Уже ${ordinalFeminine(count)} номинация «${title}»`,
+        months: months ? months.charAt(0).toUpperCase() + months.slice(1) : '',
+    };
+};
+
+/* Номинации человека в «Профиле»: месяц последней победы — по нему плитка
+   открывает доску почёта того месяца. */
+export const lastWin = (nomination) => {
+    const wins = Array.isArray(nomination?.wins) ? nomination.wins : [];
+    return wins[wins.length - 1] || null;
+};
+
 /* Отметка месяца в окне тренера (состояние доски направления). */
 export const BOARD_STATE_LABELS = {
     draft: 'черновик',

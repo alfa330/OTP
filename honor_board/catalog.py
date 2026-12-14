@@ -469,3 +469,103 @@ SNAPSHOT_FIELDS = ('nomination', 'title', 'icon', 'user_id', 'name', 'descriptio
 def published_snapshot(entries):
     """То, что увидят сотрудники: заполненные строки в порядке доски."""
     return [{key: entry[key] for key in SNAPSHOT_FIELDS} for entry in entries if entry_has_content(entry)]
+
+
+# ── «Собирание» номинаций и карточки реакций (владелец 14.12.2026) ──────
+# «У одного сотрудника две номинации — при наведении показывать, что у него
+# это уже вторая такая номинация» и «в профиле сотрудника отображать данные
+# номинации». Номинации считаются по опубликованным доскам — так, как их
+# видели все.
+
+def nomination_key(nomination, title):
+    """Какая это номинация для счёта: ключевая — одна на все направления, своя —
+    по названию без регистра, «ё» и лишних пробелов («Гуру продаж» в августе и
+    «гуру  продаж» в октябре — одна номинация). '' — названия нет."""
+    if nomination == MAIN_NOMINATION:
+        return MAIN_NOMINATION
+    folded = clean_line(title).casefold().replace('ё', 'е')
+    return f'{CUSTOM_NOMINATION}:{folded}' if folded else ''
+
+
+def card_key(entry):
+    """Карточка опубликованной доски, на которую ставят реакции: победитель и
+    его номинация («4:best_employee», «5:custom:мастер яр»). Один человек может
+    стоять на доске в двух номинациях — это две карточки. '' — без победителя."""
+    user_id = entry.get('user_id') if isinstance(entry, dict) else None
+    key = nomination_key(entry.get('nomination'), entry.get('title')) if user_id else ''
+    return f'{int(user_id)}:{key}' if key else ''
+
+
+def renamed_cards(before, after):
+    """Карточки, которые правка опубликованной доски лишь переименовала:
+    [(старый ключ, новый)]. Тренер поправил опечатку в названии номинации
+    («Гуру продж» → «Гуру продаж») — реакции коллег остаются на карточке, а не
+    пропадают. Сопоставление — по месту на доске и тому же победителю; сменился
+    победитель — реакции были не ему, их не переносим."""
+    old_keys = {card_key(entry) for entry in before}
+    new_keys = {card_key(entry) for entry in after}
+    moves = []
+    for old, new in zip(before, after):
+        old_key, new_key = card_key(old), card_key(new)
+        if (old_key and new_key and old_key != new_key and old.get('user_id') == new.get('user_id')
+                and old.get('nomination') == new.get('nomination')
+                and old_key not in new_keys and new_key not in old_keys):
+            moves.append((old_key, new_key))
+    return moves
+
+
+def _board_order(period, department_key):
+    order = DEPARTMENT_KEYS.index(department_key) if department_key in DEPARTMENT_KEYS else len(DEPARTMENT_KEYS)
+    return period, order
+
+
+def collect_wins(history):
+    """history — [(месяц, ключ направления, карточка)] опубликованных досок,
+    карточка — в виде public_entries (номинация, название, значок, user_id).
+    -> {(user_id, ключ номинации): [(месяц, направление, карточка), …]} в
+    порядке досок: месяц, затем направление в порядке доски."""
+    wins = {}
+    for period, department_key, entry in sorted(history, key=lambda item: _board_order(item[0], item[1])):
+        user_id = entry.get('user_id')
+        key = nomination_key(entry.get('nomination'), entry.get('title')) if user_id else ''
+        if key:
+            wins.setdefault((user_id, key), []).append((period, department_key, entry))
+    return wins
+
+
+def collected(wins, period, department_key, entry):
+    """Которая по счёту эта номинация у победителя на доске этого месяца:
+    {'count': n, 'periods': ['ГГГГ-ММ', …]} — все его такие номинации по эту
+    доску включительно. Доска августа и после октябрьской победы говорит
+    «первая»: «уже вторая» — это про октябрь."""
+    user_id = entry.get('user_id')
+    key = nomination_key(entry.get('nomination'), entry.get('title')) if user_id else ''
+    here = _board_order(period, department_key)
+    earlier = [item for item in wins.get((user_id, key), ()) if _board_order(item[0], item[1]) <= here]
+    if not earlier:
+        return {'count': 1, 'periods': [period_key(period)]}
+    return {'count': len(earlier), 'periods': [period_key(item[0]) for item in earlier]}
+
+
+def user_collection(wins, user_id):
+    """Номинации одного человека для «Профиля»: [{key, title, icon, main,
+    count, wins: [{period, department}]}] — ключевая первой, дальше чаще
+    полученные, при равенстве — свежие. Название и значок — как в последний
+    раз: тренер мог поправить написание."""
+    result = []
+    for (owner, key), items in wins.items():
+        if owner != user_id or not items:
+            continue
+        last = items[-1][2]
+        result.append({
+            'key': key,
+            'title': str(last.get('title') or ''),
+            'icon': last.get('icon') or DEFAULT_ICON,
+            'main': key == MAIN_NOMINATION,
+            'count': len(items),
+            'wins': [{'period': period_key(period), 'department': department_key}
+                     for period, department_key, _entry in items],
+        })
+    result.sort(key=lambda item: (not item['main'], -item['count'],
+                                  -int(item['wins'][-1]['period'].replace('-', '')), item['title']))
+    return result

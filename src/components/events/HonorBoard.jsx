@@ -4,6 +4,8 @@ import { Pencil, Trophy } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import { IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
 import lazyWithRetry from '../../utils/lazyWithRetry';
+import ReactionBar from '../reactions/ReactionBar';
+import { applyReaction } from '../reactions/reactionCatalog';
 import { HonorMainCard, HonorTile } from './honorUi';
 import {
     DENSE_TILE, HONOR_DEPARTMENTS, defaultDepartmentKey, entryPhoto, honorDepartment, managesHonorBoard, nominationMeta,
@@ -28,6 +30,13 @@ import {
  * Итоги ведёт тренер (сервер решает can_manage): кнопка «Заполнить итоги»
  * открывает окно ввода. Окно грузится отдельным чанком — остальным
  * сотрудникам его код не нужен.
+ *
+ * Владелец 14.12.2026: «собирание» номинаций — у второй и следующей такой же
+ * номинации человека «×2» с подсказкой (honorUi.jsx: CollectedMark), и
+ * реакции «как в Telegram» под каждой карточкой (src/components/reactions).
+ * Своя реакция встаёт сразу, запрос уходит следом; запросы одной карточки —
+ * по очереди, чтобы быстрые «поставил — передумал» дошли до сервера в том же
+ * порядке.
  */
 
 const HonorBoardEditor = lazyWithRetry(() => import('./HonorBoardEditor'));
@@ -226,6 +235,13 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
     const viewportHeight = useViewportHeight();
     const boardText = useBoardText(boardRef);
     const ticket = useRef(0);
+    // Реакции: очередь запросов и номер последнего своего выбора по каждой
+    // карточке, ряды реакций — для правого щелчка по карточке.
+    const reactQueues = useRef(new Map());
+    const reactVersions = useRef(new Map());
+    const reactionBars = useRef(new Map());
+    // Показанный месяц — для ответов на реакции, пришедших после переключения месяца.
+    const shownPeriod = useRef('');
 
     /* Вышедшие доски видны — колокол больше не зовёт сюда. Только когда сервер
        сказал, что гасить есть что: заход во вкладку не пишет в базу зря. */
@@ -287,6 +303,7 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
     }, [focusNonce]);
 
     const period = data?.period || '';
+    shownPeriod.current = period;
     const periods = useMemo(() => (Array.isArray(data?.periods) ? data.periods : []), [data]);
     const periodOptions = useMemo(() => periods.map((value) => ({ value, label: periodLabel(value) })), [periods]);
     // Направления, которые человек ведёт: тренер — все, глава Фронт-офиса — своё.
@@ -310,6 +327,92 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
         });
         setEditorOpen(true);
     }, [data, department.key, manageDepartments, period]);
+
+    /* Реакции карточки месяца — в памяти страницы (под обоими ключами месяца:
+       и «последний», и сам месяц) и на экране, если показан тот же месяц: у
+       того же человека с той же номинацией в другом месяце — своя карточка. */
+    const patchReactions = useCallback((periodKey, departmentKey, card, reactions) => {
+        const patch = (value) => {
+            const board = value?.boards?.[departmentKey];
+            if (!board) return value;
+            return {
+                ...value,
+                boards: {
+                    ...value.boards,
+                    [departmentKey]: {
+                        ...board,
+                        entries: board.entries.map((entry) => (entry.card === card ? { ...entry, reactions } : entry)),
+                    },
+                },
+            };
+        };
+        for (const [key, value] of memory) {
+            if (value?.period === periodKey) memory.set(key, patch(value));
+        }
+        setData((prev) => (prev?.period === periodKey ? patch(prev) : prev));
+    }, []);
+
+    const react = useCallback((departmentKey, entry, code) => {
+        const card = entry?.card;
+        if (!card || !period) return;
+        const { reactions, sent } = applyReaction(entry.reactions, code);
+        patchReactions(period, departmentKey, card, reactions);
+        const key = `${period}|${departmentKey}|${card}`;
+        const version = (reactVersions.current.get(key) || 0) + 1;
+        reactVersions.current.set(key, version);
+        const previous = reactQueues.current.get(key) || Promise.resolve();
+        const run = previous.catch(() => {}).then(() => axios.post(
+            `${apiRoot}/api/events/honor_board/react`,
+            { period, department: departmentKey, card, reaction: sent },
+            { headers: authHeaders() },
+        )).then((response) => {
+            // Ответ на устаревший выбор не перебивает более свежий, ещё не отправленный.
+            if (reactVersions.current.get(key) === version) {
+                patchReactions(period, departmentKey, card,
+                    Array.isArray(response?.data?.reactions) ? response.data.reactions : []);
+            }
+        }).catch((requestError) => {
+            if (reactVersions.current.get(key) !== version) return;
+            notify?.(requestError?.response?.data?.error || 'Не удалось поставить реакцию', 'error');
+            // Правду знает сервер: месяц перечитывается, если он на экране, иначе — при заходе.
+            for (const [memoryKeyOf, value] of memory) {
+                if (value?.period === period) memory.delete(memoryKeyOf);
+            }
+            if (shownPeriod.current === period) loadRef.current(period);
+        });
+        reactQueues.current.set(key, run);
+    }, [apiRoot, authHeaders, notify, patchReactions, period]);
+
+    const loadReactors = useCallback((departmentKey, entry, code) => axios.get(
+        `${apiRoot}/api/events/honor_board/reactors`,
+        { headers: authHeaders(), params: { period, department: departmentKey, card: entry.card, reaction: code } },
+    ).then((response) => response?.data || {}), [apiRoot, authHeaders, period]);
+
+    /* Правый щелчок по карточке — панель реакций у курсора, как по сообщению
+       в Telegram. Выделенный текст — меню браузера: человек хочет копировать. */
+    const openReactionsAt = (card) => (event) => {
+        const bar = card ? reactionBars.current.get(card) : null;
+        const selection = typeof window.getSelection === 'function' ? window.getSelection() : null;
+        if (!bar || (selection && !selection.isCollapsed)) return;
+        event.preventDefault();
+        bar.openAt(event.clientX, event.clientY);
+    };
+
+    // key — месяц и карточка: плитка того же места в другом месяце — другой ряд
+    // (свой кэш «кто поставил», своя панель), а не тот же с чужими данными.
+    const reactionsOf = (entry, dense = false) => (entry?.card ? (
+        <ReactionBar
+            key={`${period}|${department.key}|${entry.card}`}
+            ref={(node) => {
+                if (node) reactionBars.current.set(entry.card, node);
+                else reactionBars.current.delete(entry.card);
+            }}
+            reactions={Array.isArray(entry.reactions) ? entry.reactions : []}
+            onToggle={(code) => react(department.key, entry, code)}
+            loadReactors={(code) => loadReactors(department.key, entry, code)}
+            dense={dense}
+        />
+    ) : null);
 
     /* Окно опубликовало, сняло или откатило доску — вкладка показывает
        её же: тот месяц и то направление, что в окне. */
@@ -365,21 +468,28 @@ export default function HonorBoard({ user, apiRoot, authHeaders, notify, focus =
                 gridStyle={mainGridStyle(layout)}
                 height={layout.height}
                 className={layout.inline ? 'h-full' : ''}
+                footer={reactionsOf(main)}
+                onContextMenu={openReactionsAt(main.card)}
             />
         );
-        const tiles = others.map((entry, index) => (
-            <HonorTile
-                key={`${entry.nomination}-${entry.title}-${index}`}
-                style={layout.inline ? { width: layout.tileWidth } : tileStyle(layout)}
-                className={layout.inline ? 'shrink-0' : ''}
-                height={layout.height}
-                dense={layout.tileWidth > 0 && layout.tileWidth < DENSE_TILE}
-                entry={entry}
-                meta={nominationMeta(department.key, entry.nomination, entry.title, entry.icon)}
-                tone={toneOf(entry, index)}
-                photo={entryPhoto(entry, honorPhotos, avatars)}
-            />
-        ));
+        const tiles = others.map((entry, index) => {
+            const dense = layout.tileWidth > 0 && layout.tileWidth < DENSE_TILE;
+            return (
+                <HonorTile
+                    key={`${entry.nomination}-${entry.title}-${index}`}
+                    style={layout.inline ? { width: layout.tileWidth } : tileStyle(layout)}
+                    className={layout.inline ? 'shrink-0' : ''}
+                    height={layout.height}
+                    dense={dense}
+                    entry={entry}
+                    meta={nominationMeta(department.key, entry.nomination, entry.title, entry.icon)}
+                    tone={toneOf(entry, index)}
+                    photo={entryPhoto(entry, honorPhotos, avatars)}
+                    footer={reactionsOf(entry, dense)}
+                    onContextMenu={openReactionsAt(entry.card)}
+                />
+            );
+        });
         content = layout.inline ? (
             // Одна-две свои номинации: золотая карточка и плитки — одним рядом.
             <div className="flex items-stretch" style={{ gap: layout.gap, ...frame(layout) }} data-honor-layout="row">

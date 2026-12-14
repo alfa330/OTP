@@ -5,7 +5,7 @@ import {
     Sparkles, Star, Target, TrendingUp, Trophy, Zap,
 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
-import { HONOR_ICONS, initialsOf } from './honorBoardMeta';
+import { HONOR_ICONS, collectedHint, initialsOf } from './honorBoardMeta';
 
 /*
  * Общие кусочки «Доски почёта»: плитка победителя, главная карточка, бейдж
@@ -169,12 +169,34 @@ export const HonorPortrait = ({ photo, name, ink = 'text-slate-500', figure = 0.
     );
 };
 
+/* «×2» у повторной номинации — «собирание» номинаций (владелец 14.12.2026:
+   «у одного сотрудника две номинации — при наведении показывать, что у него
+   это уже вторая такая номинация»). Значок стоит только у второй и дальше;
+   по наведению (на телефоне — касанием) — «Уже вторая номинация «…»» и
+   месяцы. Поведение — общего InfoHint, вид — маленькая плашка цвета подписи. */
+export const CollectedMark = ({ collected, title, small = false, className = '' }) => {
+    const hint = collectedHint(collected, title);
+    if (!hint) return null;
+    return (
+        <InfoHint
+            side="left"
+            title={hint.title}
+            text={hint.months}
+            ariaLabel={`${hint.title}. ${hint.months}`}
+            className={`align-middle ${className}`}
+            trigger={<span data-honor-collected={hint.count}>×{hint.count}</span>}
+            triggerClassName={`inline-flex items-center rounded-full bg-white/85 px-1.5 font-semibold tabular-nums leading-none shadow-sm ring-1 ring-black/5 transition hover:bg-white ${
+                small ? 'h-[18px] text-[11px]' : 'h-5 text-[12px]'}`}
+        />
+    );
+};
+
 /* Бейдж номинации — «название с тематической иконкой» (ТЗ, п. 3). У ключевой
    номинации — золото и корона. Название своей номинации бывает длинным (до
    60 знаков) — оно переносится, а не обрезается многоточием: прочитать его
    больше негде. За что дают номинацию — под «i» рядом, общим InfoHint:
    подсказка браузера по наведению на телефоне не открывается вовсе. */
-export const NominationBadge = ({ meta, className = '' }) => (
+export const NominationBadge = ({ meta, collected = null, className = '' }) => (
     <span className={`inline-flex max-w-full items-center gap-1.5 ${className}`}>
         <span
             className={`inline-flex min-w-0 items-start gap-1.5 rounded-[14px] px-2.5 py-1 text-[13px] font-semibold leading-snug ${
@@ -184,6 +206,7 @@ export const NominationBadge = ({ meta, className = '' }) => (
             <NominationIcon name={meta.icon} size={15} strokeWidth={2.2} className="mt-[2px] shrink-0" />
             <span className="min-w-0 break-words">{meta.title}</span>
         </span>
+        <CollectedMark collected={collected} title={meta.title} className={meta.main ? 'text-amber-800' : 'text-blue-700'} />
         {meta.reason && <InfoHint text={`За что: ${meta.reason}`} side="left" />}
     </span>
 );
@@ -194,8 +217,14 @@ export const NominationBadge = ({ meta, className = '' }) => (
 
    Имя — <p role="heading">, а не <h3>: мобильная оболочка (mobile-shell.css)
    ставит всем h3 в разделах 16 px, и имя «Лучшего сотрудника» вышло бы мельче
-   его же стиха. */
-export const HonorTile = ({ entry, meta, tone, photo, height = 320, compact = false, dense = false, className = '', style }) => {
+   его же стиха.
+
+   footer — ряд реакций под описанием (доска даёт его опубликованным
+   карточкам); onContextMenu — правый щелчок по карточке открывает реакции,
+   как по сообщению в Telegram. */
+export const HonorTile = ({
+    entry, meta, tone, photo, height = 320, compact = false, dense = false, footer = null, onContextMenu, className = '', style,
+}) => {
     // compact — превью в окне тренера (без описания); dense — узкая плитка доски
     // (две в ряд на телефоне): та же плитка с подписью и описанием помельче.
     const small = compact || dense;
@@ -205,6 +234,7 @@ export const HonorTile = ({ entry, meta, tone, photo, height = 320, compact = fa
             className={`flex min-w-0 flex-col overflow-hidden bg-white shadow-[0_18px_44px_-30px_rgba(15,23,42,0.35)] ring-1 ring-slate-200/70 ${
                 small ? 'rounded-[22px]' : 'rounded-[28px]'} ${className}`}
             style={style}
+            onContextMenu={onContextMenu}
         >
             <div className={`flex flex-col overflow-hidden ${tone.tile}`} style={{ height }}>
                 {/* grow basis-0, а не flex-1: мобильная оболочка ставит в столбик
@@ -221,6 +251,7 @@ export const HonorTile = ({ entry, meta, tone, photo, height = 320, compact = fa
                         </p>
                         <p className={`mt-1 break-words font-medium leading-snug ${tone.ink} ${small ? 'text-[12px]' : 'text-[13.5px]'}`}>
                             {meta.title}
+                            {!compact && <CollectedMark collected={entry.collected} title={meta.title} small={small} className="ml-1.5" />}
                         </p>
                     </div>
                     <span
@@ -235,12 +266,18 @@ export const HonorTile = ({ entry, meta, tone, photo, height = 320, compact = fa
                         inset={small ? 8 : 16} />
                 </div>
             </div>
-            {!compact && entry.description && (
-                <p data-honor-caption="" className={`whitespace-pre-line break-words leading-relaxed text-slate-600 ${
-                    dense ? 'px-3 pb-3.5 pt-3 text-[13px]' : 'px-5 pb-5 pt-4 text-[14.5px]'}`}
-                >
-                    {entry.description}
-                </p>
+            {/* Описание и реакции — одним блоком: доска замеряет его рост
+                (data-honor-caption), чтобы ряд плиток уместился на экране;
+                реакции соседних плиток стоят на одной линии — внизу. */}
+            {!compact && (entry.description || footer) && (
+                <div data-honor-caption="" className={`flex grow flex-col ${dense ? 'gap-2.5 px-3 pb-3 pt-3' : 'gap-3.5 px-5 pb-4 pt-4'}`}>
+                    {entry.description && (
+                        <p className={`whitespace-pre-line break-words leading-relaxed text-slate-600 ${dense ? 'text-[13px]' : 'text-[14.5px]'}`}>
+                            {entry.description}
+                        </p>
+                    )}
+                    {footer && <div className="mt-auto">{footer}</div>}
+                </div>
             )}
         </article>
     );
@@ -258,18 +295,21 @@ export const HonorMainPhoto = ({ entry, tone, photo, className = '', style }) =>
    золотой колонкой шириной в одну плитку ряда под ней и того же роста
    (gridStyle и height — из tileLayout), текст — справа; узкая доска — одно
    под другим. */
-export const HonorMainCard = ({ entry, meta, tone, photo, gridStyle, height = 320, className = '', style }) => (
+export const HonorMainCard = ({
+    entry, meta, tone, photo, gridStyle, height = 320, footer = null, onContextMenu, className = '', style,
+}) => (
     <article
         data-honor-card="main"
         className={`overflow-hidden rounded-[32px] bg-amber-50 ring-2 ring-amber-300 shadow-[0_30px_70px_-38px_rgba(217,119,6,0.75)] ${className}`}
         style={style}
+        onContextMenu={onContextMenu}
     >
         <div className="grid h-full" style={gridStyle}>
             <HonorMainPhoto entry={entry} tone={tone} photo={photo} style={{ minHeight: height }} />
             {/* Текст — компактно: карточка не выше плиток ряда (рост задаёт экран;
                 доска замеряет текст по data-honor-main-text). */}
             <div data-honor-main-text="" className="flex min-w-0 flex-col justify-center gap-3 px-6 py-5 sm:px-8 sm:py-6">
-                <NominationBadge meta={meta} className="self-start" />
+                <NominationBadge meta={meta} collected={entry.collected} className="self-start" />
                 <p
                     role="heading"
                     aria-level={3}
@@ -282,6 +322,7 @@ export const HonorMainCard = ({ entry, meta, tone, photo, gridStyle, height = 32
                         {entry.description}
                     </p>
                 )}
+                {footer && <div className="pt-1">{footer}</div>}
             </div>
         </div>
     </article>

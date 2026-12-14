@@ -68,6 +68,7 @@ import LegacyProfileView from './components/profile/LegacyProfileView';
 import { usesRedesignedProfile } from './components/profile/profileScope';
 import MyDataCard from './components/profile/MyDataCard';
 import MyAssetsCard from './components/profile/MyAssetsCard';
+import HonorNominationsCard from './components/profile/HonorNominationsCard';
 import { canEditOwnData } from './components/profile/myData';
 import OrazAitSplash from './components/common/OrazAitSplash';
 import ScheduleTimelineTooltip from './components/common/ScheduleTimelineTooltip';
@@ -63963,6 +63964,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                           withAccessTokenHeader={withAccessTokenHeader}
                                         />
                                       )}
+                                      // Номинации доски почёта (владелец 14.12.2026); нет их — блока нет.
+                                      honorNominations={(
+                                        <HonorNominationsCard
+                                          apiBaseUrl={API_BASE_URL}
+                                          userId={user?.id}
+                                          withAccessTokenHeader={withAccessTokenHeader}
+                                          onOpenBoard={eventsSectionShown
+                                            ? (period, department) => stableNotificationsNavigate('events', `honor:${period}:${department}`)
+                                            : null}
+                                        />
+                                      )}
                                     />
                                   );
                                 })()}
@@ -63974,6 +63986,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                         apiBaseUrl={API_BASE_URL}
                                         userId={user?.id}
                                         withAccessTokenHeader={withAccessTokenHeader}
+                                    />
+                                )}
+                                {/* Номинации доски почёта в прежнем виде «Профиля» (Фронт-офис и
+                                    другие отделы) — последним блоком, как у нового вида. */}
+                                {view === 'profile' && !usesRedesignedProfile(user) && (
+                                    <HonorNominationsCard
+                                        legacy
+                                        apiBaseUrl={API_BASE_URL}
+                                        userId={user?.id}
+                                        withAccessTokenHeader={withAccessTokenHeader}
+                                        onOpenBoard={eventsSectionShown
+                                            ? (period, department) => stableNotificationsNavigate('events', `honor:${period}:${department}`)
+                                            : null}
                                     />
                                 )}
                                 {( view === "trainings" && (

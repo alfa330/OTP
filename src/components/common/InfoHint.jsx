@@ -36,6 +36,9 @@ import { clickClosesHint, hoverOpensHint } from './infoHintPress';
  *  - text: текст подсказки строкой (альтернатива children)
  *  - children: содержимое подсказки
  *  - side: 'left' | 'right' — к какому краю кнопки прижимать
+ *  - trigger: своё содержимое кнопки вместо «i» (например, «×2» у повторной
+ *    номинации доски почёта) — поведение то же: наведение мышью, касание,
+ *    фокус; triggerClassName — её вид, ariaLabel — подпись для читалки
  */
 
 // Потолок ширины, а не ширина: подсказка «Ровно 12 цифр» в пузыре на 288 пикселей
@@ -46,7 +49,10 @@ const MARGIN = 8;
 // Задержка перед закрытием: без неё поповер исчезает, пока курсор до него едет.
 const CLOSE_DELAY_MS = 120;
 
-const InfoHint = ({ title = '', text = '', children, side = 'right', className = '' }) => {
+const InfoHint = ({
+  title = '', text = '', children, side = 'right', className = '', trigger = null, triggerClassName = '',
+  ariaLabel = 'Подробнее',
+}) => {
   const [pos, setPos] = useState(null);
   const btnRef = useRef(null);
   const popRef = useRef(null);
@@ -160,7 +166,7 @@ const InfoHint = ({ title = '', text = '', children, side = 'right', className =
       <button
         ref={btnRef}
         type="button"
-        aria-label="Подробнее"
+        aria-label={ariaLabel}
         aria-expanded={open}
         aria-controls={popId}
         onPointerEnter={(event) => { if (hoverOpensHint(event.pointerType)) place(); }}
@@ -175,13 +181,13 @@ const InfoHint = ({ title = '', text = '', children, side = 'right', className =
           openOnPress.current = null;
           if (closes) close(); else place();
         }}
-        className={`inline-flex h-5 w-5 items-center justify-center rounded-full border text-[11px] transition ${
+        className={trigger ? triggerClassName : `inline-flex h-5 w-5 items-center justify-center rounded-full border text-[11px] transition ${
           open
             ? 'border-indigo-400 bg-indigo-500 text-white shadow-sm'
             : 'border-slate-300 bg-white text-slate-500 hover:border-indigo-300 hover:text-indigo-600'
         }`}
       >
-        <FaIcon className="fas fa-circle-info" aria-hidden="true" />
+        {trigger || <FaIcon className="fas fa-circle-info" aria-hidden="true" />}
       </button>
       {open && typeof document !== 'undefined' && createPortal(
         <div

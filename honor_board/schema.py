@@ -32,6 +32,14 @@ honor_board_photos — фото для доски, которое загрузи
 honor_board_reads — водяной знак «видел вышедшие доски» для колокола (как
 event_reads у ленты «Ивентов»).
 
+honor_board_reactions — реакции «как в Telegram» на карточках опубликованной
+доски (владелец 14.12.2026): одна реакция человека на карточку, повторный выбор
+той же снимает её, другой — заменяет. Карточка — победитель и его номинация
+(catalog.card_key), а не номер строки: тренер переставит номинации — реакции
+останутся у своих людей. Код реакции — строкой без CHECK, список живёт в
+honor_board/reactions.py. Сняли доску с публикации — реакции ждут в базе и
+вернутся с повторной публикацией.
+
 Направление — строкой без CHECK: список живёт в honor_board/catalog.py, и
 четвёртое направление не потребует миграции констрейнта.
 """
@@ -86,9 +94,21 @@ _STATEMENTS = (
         last_seen_at TIMESTAMP NOT NULL
     )
     """,
+    # Ключ — (доска, карточка, человек): читаются реакции всей доски разом
+    # (board_id — первая колонка ключа), пишется одна строка человека.
+    """
+    CREATE TABLE IF NOT EXISTS honor_board_reactions (
+        board_id INTEGER NOT NULL REFERENCES honor_boards(id) ON DELETE CASCADE,
+        card TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        reaction TEXT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT %(now)s,
+        PRIMARY KEY (board_id, card, user_id)
+    )
+    """,
 )
 
-TABLES = ('honor_boards', 'honor_board_photos', 'honor_board_reads')
+TABLES = ('honor_boards', 'honor_board_photos', 'honor_board_reads', 'honor_board_reactions')
 
 
 def _table_exists(cursor, name):

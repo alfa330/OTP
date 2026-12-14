@@ -395,3 +395,61 @@ def test_old_table_is_migrated(db):
         schema.init_honor_board_schema(cur)
         cur.execute("SELECT department_key, first_published_at FROM honor_boards ORDER BY department_key")
         assert cur.fetchall() == [('op', datetime(2026, 11, 5, 11, 0)), ('szov', None)]
+
+
+def test_winner_history_and_reactions(db):
+    """«Собирание» номинаций и реакции (владелец 14.12.2026): победы берутся из
+    опубликованных снимков, реакция — одна на человека и карточку."""
+    august = date(2026, 8, 1)
+    with db.cursor() as cur:
+        first = catalog.normalize_entries('op', [
+            {'nomination': 'best_employee', 'user_id': 4, 'name': 'Дана', 'description': 'Раз'},
+            {'nomination': 'custom', 'title': 'Гуру продаж', 'user_id': 5, 'name': 'Ерлан', 'description': 'Два'}])
+        board_id = queries.insert_board(cur, august, 'op', first, 1)
+        queries.publish(cur, board_id, catalog.published_snapshot(first), 1)
+        # Черновик не в счёт; снимок не массивом (порча руками) запрос не роняет.
+        queries.insert_board(cur, SEPTEMBER, 'op', first, 1)
+        cur.execute("""
+            INSERT INTO honor_boards (period_month, department_key, published_entries, published_at)
+            VALUES (%s, 'szov', '{"user_id": 4}'::jsonb, now())
+        """, (SEPTEMBER,))
+        second = catalog.normalize_entries('op', [
+            {'nomination': 'best_employee', 'user_id': 4, 'name': 'Дана', 'description': 'Снова'}])
+        october_id = queries.insert_board(cur, OCTOBER, 'op', second, 1)
+        queries.publish(cur, october_id, catalog.published_snapshot(second), 1)
+    with db.cursor() as cur:
+        rows = queries.winner_history(cur, [4, 5])
+        assert [(row['period_month'], row['nomination'], row['title'], row['user_id']) for row in rows] == [
+            (august, 'best_employee', 'Лучший сотрудник отдела', '4'),
+            (august, 'custom', 'Гуру продаж', '5'),
+            (OCTOBER, 'best_employee', 'Лучший сотрудник отдела', '4'),
+        ]
+        assert [row['period_month'] for row in queries.winner_history(cur, [4], SEPTEMBER)] == [august]
+        assert queries.winner_history(cur, [6]) == []
+        assert queries.winner_history(cur, []) == []
+
+        card = '4:best_employee'
+        queries.set_reaction(cur, board_id, card, 5, '1f44d')
+        queries.set_reaction(cur, board_id, card, 6, '1f44d')
+        queries.set_reaction(cur, board_id, card, 6, '2764_fe0f')   # новая заменяет прежнюю
+        cur.execute('SELECT created_at FROM honor_board_reactions WHERE user_id = 5')
+        placed = cur.fetchone()[0]
+        queries.set_reaction(cur, board_id, card, 5, '1f44d')        # та же — строка не трогается
+        cur.execute('SELECT created_at FROM honor_board_reactions WHERE user_id = 5')
+        assert cur.fetchone()[0] == placed
+    with db.cursor() as cur:
+        counts = sorted(queries.reaction_counts(cur, [board_id, october_id], 5), key=lambda row: row['reaction'])
+        assert [(row['board_id'], row['card'], row['reaction'], row['total'], row['mine']) for row in counts] == [
+            (board_id, card, '1f44d', 1, True), (board_id, card, '2764_fe0f', 1, False)]
+        total, people = queries.reactors(cur, board_id, card, '2764_fe0f', 50)
+        assert (total, [person['name'] for person in people]) == (1, ['ёлкина Вера'])
+        assert queries.reactors(cur, board_id, card, '1f525', 50) == (0, [])
+        queries.move_reactions(cur, board_id, card, '4:custom:лучшая')
+        queries.remove_reaction(cur, board_id, '4:custom:лучшая', 5)
+    with db.cursor() as cur:
+        assert [(row['card'], row['reaction'], row['total']) for row in queries.reaction_counts(cur, [board_id], 5)] \
+            == [('4:custom:лучшая', '2764_fe0f', 1)]
+        # Доску удалили — реакции уходят вместе с ней.
+        cur.execute('DELETE FROM honor_boards WHERE id = %s', (board_id,))
+        cur.execute('SELECT COUNT(*) FROM honor_board_reactions')
+        assert cur.fetchone()[0] == 0

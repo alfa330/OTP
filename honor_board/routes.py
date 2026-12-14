@@ -10,6 +10,10 @@
     POST /api/events/honor_board/revert      {period, department, revision} — черновик = опубликованное
     GET  /api/events/honor_board/candidates  ?department= — сотрудники направления с фото
     POST /api/events/honor_board/photos      multipart {user_id, cutout, photo} — фото для доски
+    POST /api/events/honor_board/react       {period, department, card, reaction} — своя реакция
+                                             на карточку (reaction пусто — снять)
+    GET  /api/events/honor_board/reactors    ?period=&department=&card=&reaction= — кто поставил
+    GET  /api/events/honor_board/mine        номинации человека — для «Профиля»
 
 КТО ВИДИТ — все сотрудники: «Раздел «Доска почёта» виден всем сотрудникам
 компании без ограничений» (ТЗ, п. 1). Опубликованная доска одна для всех,
@@ -39,6 +43,12 @@
 КОЛОКОЛ — первая публикация доски будит всех (notifications/sources.py:
 honor_board); заход на доску гасит уведомление водяным знаком.
 
+«СОБИРАНИЕ» НОМИНАЦИЙ И РЕАКЦИИ (владелец 14.12.2026). У каждой карточки
+доски — collected: которая это по счёту такая номинация у победителя
+(catalog.collected), и reactions: реакции «как в Telegram» — одна своя на
+карточку (honor_board/reactions.py). Ставит реакции каждый, кто видит доску.
+«Профиль» показывает номинации человека ручкой /mine.
+
 Фабрика получает зависимости аргументами и не импортирует bot_schedule2 —
 тот сам подключает этот модуль (тот же приём, что у library и news).
 """
@@ -51,7 +61,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
 
-from . import catalog, queries
+from . import catalog, queries, reactions
 from .photos import CONTENT_TYPE as PHOTO_CONTENT_TYPE, MAX_UPLOAD_BYTES, PhotoError, prepare_photo
 from .schema import schema_is_ready
 
@@ -403,6 +413,39 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
                                 "code": "HONOR_BAD_PHOTO"}), 400
         return None
 
+    def _history(cursor, user_ids, last_period=None):
+        """[(месяц, направление, карточка)] — победы этих людей на опубликованных досках."""
+        result = []
+        for row in queries.winner_history(cursor, user_ids, last_period):
+            for card in public_entries([{key: row[key] for key in ('nomination', 'title', 'icon', 'user_id')}]):
+                result.append((row['period_month'], row['department_key'], card))
+        return result
+
+    def _reaction_list(rows):
+        """[{reaction, count, mine}] одной карточки в порядке появления: новая
+        реакция встаёт в конец ряда, и ряд не перестраивается от каждого клика."""
+        known = [row for row in rows if row['reaction'] in reactions.CODES and int(row['total'] or 0) > 0]
+        known.sort(key=lambda row: (row['first_at'] or datetime.min, reactions.CODES.index(row['reaction'])))
+        return [{'reaction': row['reaction'], 'count': int(row['total']), 'mine': bool(row['mine'])}
+                for row in known]
+
+    def _decorate(cursor, requester_id, period, boards, board_ids):
+        """Карточкам доски — ключ карточки, «которая по счёту» номинация и
+        реакции: два запроса на весь ответ, а не по запросу на карточку."""
+        if not boards:
+            return
+        winners = {entry['user_id'] for board in boards.values() for entry in board['entries'] if entry['user_id']}
+        wins = catalog.collect_wins(_history(cursor, winners, period))
+        grouped = {}
+        for row in queries.reaction_counts(cursor, board_ids.values(), requester_id):
+            grouped.setdefault((row['board_id'], row['card']), []).append(row)
+        for key, board in boards.items():
+            for entry in board['entries']:
+                card = catalog.card_key(entry)
+                entry['card'] = card or None
+                entry['collected'] = catalog.collected(wins, period, key, entry) if card else None
+                entry['reactions'] = _reaction_list(grouped.get((board_ids.get(key), card), [])) if card else []
+
     @honor_route('', ['GET'])
     def honor_board_view(cursor, requester_id, access):
         today = today_fn()
@@ -413,6 +456,7 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
         # иначе показал бы пустую заглушку вместо названия.
         period = requested if requested in periods else (periods[0] if periods else None)
         boards = {}
+        board_ids = {}
         if period is not None:
             for row in queries.published_boards(cursor, period):
                 if catalog.department(row['department_key']):
@@ -420,7 +464,9 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
                         'entries': public_entries(row['published_entries']),
                         'published_at': _iso(row['published_at']),
                     }
+                    board_ids[row['department_key']] = row['id']
         entries = [entry for board in boards.values() for entry in board['entries']]
+        _decorate(cursor, requester_id, period, boards, board_ids)
         response = jsonify({
             'status': 'success', 'schema_ready': True,
             'periods': [catalog.period_key(value) for value in periods],
@@ -513,7 +559,14 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
         )
         if issues:
             return jsonify({"error": "Не всё заполнено", "code": "HONOR_INCOMPLETE", "issues": issues}), 400
-        queries.publish(cursor, row['id'], catalog.published_snapshot(entries), requester_id)
+        snapshot = catalog.published_snapshot(entries)
+        # Правка опубликованной доски лишь переименовала номинацию — реакции
+        # коллег остаются на карточке (catalog.renamed_cards).
+        if row['published_entries'] is not None:
+            for old_card, new_card in catalog.renamed_cards(public_entries(row['published_entries']),
+                                                            public_entries(snapshot)):
+                queries.move_reactions(cursor, row['id'], old_card, new_card)
+        queries.publish(cursor, row['id'], snapshot, requester_id)
         # Себе о своей же публикации колокол не звонит.
         queries.mark_seen(cursor, requester_id)
         return jsonify({'status': 'success', **_fresh(cursor, period, department_key)}), 200
@@ -549,6 +602,75 @@ def build_honor_board_blueprint(*, db, require_api_key, build_cors_preflight_res
         if entries != catalog.restore_slots(department_key, row['draft_entries']):
             queries.update_draft(cursor, row['id'], entries, requester_id)
         return jsonify({'status': 'success', **_fresh(cursor, period, department_key)}), 200
+
+    def _published_board(cursor, source):
+        """(доска, ключ направления, None) опубликованной доски из запроса или
+        (None, None, ответ 400/404)."""
+        period = catalog.parse_period(source.get('period'), today_fn())
+        item = catalog.department(source.get('department'))
+        if period is None or item is None:
+            return None, None, _bad_payload()
+        row = queries.board(cursor, period, item['key'])
+        if row is None or row['published_at'] is None:
+            return None, None, (jsonify({"error": "Доску сняли с публикации — обновите страницу",
+                                         "code": "HONOR_CARD_GONE"}), 404)
+        return row, item['key'], None
+
+    @honor_route('/react', ['POST'])
+    def honor_board_react(cursor, requester_id, access):
+        """Своя реакция на карточку: reaction — код из reactions.REACTIONS
+        (заменяет прежнюю), пусто — снять. Ответ — реакции этой карточки."""
+        payload = _payload()
+        if payload is None:
+            return _bad_payload()
+        card = payload.get('card')
+        if not isinstance(card, str) or not card:
+            return _bad_payload()
+        try:
+            reaction = reactions.clean_reaction(payload.get('reaction'))
+        except ValueError:
+            return jsonify({"error": "Такой реакции нет — обновите страницу", "code": "HONOR_BAD_REACTION"}), 400
+        row, _key, error = _published_board(cursor, payload)
+        if error:
+            return error
+        if card not in {catalog.card_key(entry) for entry in public_entries(row['published_entries'])}:
+            return jsonify({"error": "Карточку уже убрали с доски — обновите страницу",
+                            "code": "HONOR_CARD_GONE"}), 404
+        if reaction is None:
+            queries.remove_reaction(cursor, row['id'], card, requester_id)
+        else:
+            queries.set_reaction(cursor, row['id'], card, requester_id, reaction)
+        rows = [item for item in queries.reaction_counts(cursor, [row['id']], requester_id) if item['card'] == card]
+        return jsonify({'status': 'success', 'card': card, 'reactions': _reaction_list(rows)}), 200
+
+    @honor_route('/reactors', ['GET'])
+    def honor_board_reactors(cursor, requester_id, access):
+        """Кто поставил реакцию на карточку — подсказка у реакции, как в Telegram."""
+        card = str(request.args.get('card') or '')
+        try:
+            reaction = reactions.clean_reaction(request.args.get('reaction') or None)
+        except ValueError:
+            reaction = None
+        if not card or reaction is None:
+            return _bad_payload()
+        row, _key, error = _published_board(cursor, request.args)
+        if error:
+            return error
+        total, people = queries.reactors(cursor, row['id'], card, reaction, reactions.REACTORS_LIMIT)
+        return jsonify({
+            'status': 'success', 'total': total,
+            'people': [{'id': person['id'], 'name': person['name'] or '',
+                        'photo_url': _sign(person['avatar_bucket'], person['avatar_blob_path'])}
+                       for person in people],
+        }), 200
+
+    @honor_route('/mine', ['GET'])
+    def honor_board_mine(cursor, requester_id, access):
+        """Номинации человека на опубликованных досках — блок в «Профиле»."""
+        wins = catalog.collect_wins(_history(cursor, [requester_id]))
+        response = jsonify({'status': 'success', 'nominations': catalog.user_collection(wins, requester_id)})
+        response.headers['Cache-Control'] = 'no-store'
+        return response, 200
 
     @honor_route('/candidates', ['GET'], manage=True)
     def honor_board_candidates(cursor, requester_id, access):
