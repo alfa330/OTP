@@ -5,6 +5,7 @@
 FOR UPDATE SKIP LOCKED, сеть идёт при закрытой транзакции, брошенная аренда кончается сама.
 """
 
+from collections import defaultdict
 from datetime import timedelta
 
 from syntony_chats.sync import MARK_CONVERSATIONS
@@ -14,6 +15,8 @@ from . import rules
 ALERT_LEASE = '90 seconds'       # расшифровка голосового — до минуты
 DELIVERY_LEASE = '2 minutes'
 MAX_DECIDE_ATTEMPTS = 5
+CONTEXT_LIMIT = 80               # сообщений переписки до случая
+REPLY_WITHIN = timedelta(days=3)  # ответ сотрудника позже — уже про другое
 
 _ALERT_COLUMNS = (
     'id', 'conversation_id', 'message_id', 'kind', 'detail', 'certain', 'event_at', 'ai_text', 'state', 'topic',
@@ -135,7 +138,7 @@ def get_conversation(cursor, conversation_id):
     return _row(_CONVERSATION_COLUMNS, cursor.fetchone())
 
 
-def load_messages(cursor, conversation_id, until, limit=80):
+def load_messages(cursor, conversation_id, until, limit=CONTEXT_LIMIT):
     """Переписка диалога за сутки до момента until — последние limit сообщений, старые первыми.
     Удалённое водителем и не ушедшее — не слова переписки."""
     cursor.execute("""
@@ -169,20 +172,116 @@ def silent_conversations(cursor, now, limit=200):
     return cursor.fetchall()
 
 
-def fill_human_replies(cursor, now):
-    """Первый ответ сотрудника после случая — для таблицы: ответили или водитель потерян."""
+def fill_human_replies(cursor, since):
+    """Первый ответ сотрудника после случая — для таблицы: ответили или водитель потерян. since —
+    случаи с какого момента проверять."""
     cursor.execute("""
         UPDATE syntony_ai_alerts a SET human_reply_at = r.created_at, human_name = r.author_name
           FROM (SELECT DISTINCT ON (x.id) x.id, m.created_at, m.author_name
                   FROM syntony_ai_alerts x
                   JOIN syntony_chat_messages m
                     ON m.conversation_id = x.conversation_id AND m.created_at > x.event_at
+                   AND m.created_at <= x.event_at + %s
                    AND m.direction = 'outbound' AND m.sender_type = 'human'
                  WHERE x.state = 'alert' AND x.human_reply_at IS NULL AND x.event_at >= %s
                  ORDER BY x.id, m.created_at) r
          WHERE a.id = r.id
-    """, (now - rules.CONTEXT_WINDOW * 3,))
+    """, (REPLY_WITHIN, since))
     return cursor.rowcount
+
+
+# ── Прошлые дни (history.py) ────────────────────────────────────────────────
+def oldest_message(cursor):
+    """Самое раннее сообщение в базе — с него таблица и может быть полной."""
+    cursor.execute('SELECT min(created_at) FROM syntony_chat_messages')
+    return cursor.fetchone()[0]
+
+
+def first_case_at(cursor):
+    """Когда отбивка завела первую строку — с этого момента она видит случаи сама."""
+    cursor.execute('SELECT min(created_at) FROM syntony_ai_alerts')
+    return cursor.fetchone()[0]
+
+
+_ANSWER_COLUMNS = ('id', 'conversation_id', 'direction', 'sender_type', 'text', 'created_at', 'delete_scope')
+
+
+def ai_answers(cursor, start, end):
+    """Ответы ИИ за [start, end)."""
+    cursor.execute("""
+        SELECT {columns} FROM syntony_chat_messages
+         WHERE created_at >= %s AND created_at < %s AND direction = 'outbound' AND sender_type = 'ai'
+           AND text <> '' AND delete_scope IS NULL
+    """.format(columns=', '.join(_ANSWER_COLUMNS)), (start, end))
+    return [_row(_ANSWER_COLUMNS, row) for row in cursor.fetchall()]
+
+
+def handoff_snapshots(cursor, since):
+    """Последняя передача каждого диалога, в котором писали с момента since."""
+    cursor.execute("""
+        SELECT id, handoff FROM syntony_chat_conversations
+         WHERE last_message_at >= %s AND (handoff ->> 'requestedAt') IS NOT NULL
+    """, (since,))
+    return [{'id': row[0], 'handoff': row[1]} for row in cursor.fetchall()]
+
+
+def known_sources(cursor, source_keys):
+    cursor.execute('SELECT source_key FROM syntony_ai_alerts WHERE source_key = ANY(%s)', (list(source_keys),))
+    return {row[0] for row in cursor.fetchall()}
+
+
+def get_conversations(cursor, ids):
+    """{id: диалог} — сразу несколько."""
+    cursor.execute('SELECT %s FROM syntony_chat_conversations WHERE id = ANY(%%s)' % ', '.join(_CONVERSATION_COLUMNS),
+                   (list(ids),))
+    return {row[0]: _row(_CONVERSATION_COLUMNS, row) for row in cursor.fetchall()}
+
+
+def load_messages_of(cursor, ids, start, end):
+    """{id диалога: переписка за [start, end), старые первыми} — сразу несколько диалогов."""
+    cursor.execute("""
+        SELECT conversation_id, {columns} FROM syntony_chat_messages
+         WHERE conversation_id = ANY(%s) AND created_at >= %s AND created_at < %s AND delete_scope IS NULL
+         ORDER BY created_at, id
+    """.format(columns=', '.join(_MESSAGE_COLUMNS)), (list(ids), start, end))
+    found = defaultdict(list)
+    for row in cursor.fetchall():
+        found[row[0]].append(_row(_MESSAGE_COLUMNS, row[1:]))
+    return found
+
+
+def alerts_of(cursor, ids, start, end):
+    """{id диалога: [{'id', 'kind', 'event_at'}]} — случаи, которые уже есть."""
+    cursor.execute("""
+        SELECT conversation_id, id, kind, event_at FROM syntony_ai_alerts
+         WHERE state = 'alert' AND conversation_id = ANY(%s) AND event_at > %s AND event_at < %s ORDER BY event_at
+    """, (list(ids), start, end))
+    found = defaultdict(list)
+    for conversation_id, alert_id, kind, event_at in cursor.fetchall():
+        found[conversation_id].append({'id': alert_id, 'kind': kind, 'event_at': event_at})
+    return found
+
+
+_PAST_COLUMNS = ('source_key', 'conversation_id', 'message_id', 'kind', 'detail', 'certain', 'event_at', 'ai_text',
+                 'topic', 'park', 'channel_phone', 'phone', 'contact_name', 'client_text', 'summary', 'reason')
+
+
+def add_past(cursor, case, state):
+    """Случай прошлых дней — сразу разобранным, мимо очереди: в группу он не уходит → id."""
+    cursor.execute("""
+        INSERT INTO syntony_ai_alerts ({columns}, state) VALUES ({places}, %s)
+        ON CONFLICT (source_key) DO UPDATE SET source_key = EXCLUDED.source_key RETURNING id
+    """.format(columns=', '.join(_PAST_COLUMNS), places=', '.join(['%s'] * len(_PAST_COLUMNS))),
+        [case.get(name) if isinstance(case.get(name), bool) else (case.get(name) or None) for name in _PAST_COLUMNS]
+        + [state])
+    return cursor.fetchone()[0]
+
+
+def count_alerts(cursor, start, end):
+    """{вид: сколько случаев} за [start, end]."""
+    cursor.execute("SELECT kind, count(*) FROM syntony_ai_alerts WHERE state = 'alert' AND event_at >= %s "
+                   "AND event_at <= %s GROUP BY kind", (start, end))
+    return dict(cursor.fetchall())
 
 
 # ── Группы ──────────────────────────────────────────────────────────────────

@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from syntony_alerts import bot, phrases, report, rules, service, telegram, voice  # noqa: E402
+from syntony_alerts import bot, history, phrases, report, rules, service, telegram, voice  # noqa: E402
 
 N = '+7 700 555 01 01'          # номер, куда ИИ отправляет звонить
 NOW = datetime(2026, 12, 15, 7, 46, tzinfo=timezone.utc)      # 12:46 по Алматы
@@ -467,11 +467,16 @@ def test_voice_failure_is_silent_and_the_daily_limit_holds(monkeypatch, caplog):
 
 # ── Таблица за период ─────────────────────────────────────────────────────────
 
+# Таблица полная с 14.12, отбивка включена 15.12 — раньше молчание ИИ не отслеживалось.
+COVERED = history.Coverage(datetime(2026, 12, 13, 22, 11, tzinfo=timezone.utc), datetime(2026, 12, 15, 9, 39, tzinfo=timezone.utc))
+ALL_COVERED = history.Coverage(datetime(2026, 11, 1, tzinfo=timezone.utc), datetime(2026, 11, 1, tzinfo=timezone.utc))
+
+
 def test_report_book_and_caption():
     answered = alert(human_reply_at=NOW + timedelta(minutes=17), human_name='Тестовый Оператор', repeats=2)
     lost = alert(kind=rules.KIND_HANDOFF, detail=phrases.HANDED_OFF, client_text='=1+1', event_at=NOW - timedelta(days=1))
     start, end = date(2026, 12, 13), date(2026, 12, 15)
-    book = load_workbook(BytesIO(report.build([lost, answered], start, end)))
+    book = load_workbook(BytesIO(report.build([lost, answered], start, end, ALL_COVERED)))
     rows = list(book['Чаты'].iter_rows(values_only=True))
     assert rows[0][0] == 'Дата и время' and len(rows) == 3
     assert rows[1][8] == "'=1+1", 'слова водителя не должны стать формулой'
@@ -482,11 +487,42 @@ def test_report_book_and_caption():
     assert book['Чаты'].cell(row=3, column=16).hyperlink.target == rules.chat_url(answered['conversation_id'])
     days = [row[1:] for row in book['По дням'].iter_rows(min_row=2, values_only=True)]
     assert days == [(0, 0, 0, 0, 0, 0), (0, 0, 1, 0, 1, 1), (1, 0, 0, 0, 1, 0)]
-    caption = report.caption([lost, answered], start, end)
+    caption = report.caption([lost, answered], start, end, ALL_COVERED)
     assert '13.12.2026 — 15.12.2026' in caption and 'Чатов: 2' in caption
-    assert 'Оператор так и не ответил: 1 из 2' in caption
-    assert report.caption([], end, end).endswith('За этот период таких чатов нет.')
+    assert caption.endswith('Оператор так и не ответил: 1 из 2')
+    assert report.caption([], end, end, ALL_COVERED).endswith('За этот период таких чатов нет.')
     assert report.file_name(end, end) == 'Отказы ИИ Syntony 15.12.2026.xlsx'
+
+
+def test_days_without_data_are_blank_and_not_zero():
+    """15.12.2026: за 1–14 декабря бот ответил «таких чатов нет», хотя данных за эти дни у него не было."""
+    case = alert(event_at=datetime(2026, 12, 14, 8, 0, tzinfo=timezone.utc))
+    book = load_workbook(BytesIO(report.build([case], date(2026, 12, 12), date(2026, 12, 16), COVERED)))
+    days = [row[1:] for row in book['По дням'].iter_rows(min_row=2, values_only=True)]
+    assert days == [(None,) * 6, (None,) * 6, (1, 0, 0, None, 1, 1), (0, 0, 0, 0, 0, 0), (0, 0, 0, 0, 0, 0)]
+
+
+@pytest.mark.parametrize('start, end, covered, expected', [
+    (date(2026, 12, 1), date(2026, 12, 10), COVERED,
+     ['За эти дни данных нет: переписка Syntony хранится у нас с 14.12.2026.']),
+    (date(2026, 12, 1), date(2026, 12, 14), COVERED,
+     ['За этот период таких чатов нет.', 'Данные есть с 14.12.2026: более ранней переписки Syntony у нас нет.',
+      '«Не ответил» считается с 15.12.2026.']),
+    (date(2026, 12, 14), date(2026, 12, 14), COVERED,
+     ['За этот период таких чатов нет.', '«Не ответил» считается с 15.12.2026.']),
+    (date(2026, 12, 15), date(2026, 12, 15), COVERED, ['За этот период таких чатов нет.']),
+    (date(2026, 12, 1), date(2026, 12, 14), history.Coverage(None, None),
+     ['Прошлые дни ещё загружаются — повторите через несколько минут.']),
+])
+def test_empty_answer_says_whether_there_is_data(start, end, covered, expected):
+    assert report.caption([], start, end, covered).split('\n\n', 1)[1].split('\n') == expected
+
+
+def test_caption_with_cases_names_what_is_missing():
+    text = report.caption([alert()], date(2026, 12, 1), date(2026, 12, 15), COVERED)
+    assert text.endswith('Оператор так и не ответил: 1 из 1\n\n'
+                         'Данные есть с 14.12.2026: более ранней переписки Syntony у нас нет.\n'
+                         '«Не ответил» считается с 15.12.2026.')
 
 
 # ── Команды бота ──────────────────────────────────────────────────────────────
@@ -601,6 +637,7 @@ def commands(monkeypatch):
     monkeypatch.setattr(bot.store, 'remove_chat', lambda cursor, chat_id: cursor.chats.pop(chat_id, None) is not None)
     monkeypatch.setattr(bot.store, 'toggle_kind', toggle)
     monkeypatch.setattr(bot.store, 'load_report', lambda cursor, start, end: [alert()] if end > NOW >= start else [])
+    monkeypatch.setattr(bot.history, 'coverage', lambda cursor: ALL_COVERED)
     bot.register(dispatcher, db, TYPES, lambda role: role == 'super_admin')
     return SimpleNamespace(db=db, run=lambda name, message: asyncio.run(dispatcher.commands[name](message)),
                            press=lambda callback: asyncio.run(dispatcher.callback[1](callback)),
@@ -710,6 +747,9 @@ def test_monolith_wires_the_alerts():
     blueprint = source.index('build_syntony_chats_blueprint(db=db, on_message=_syntony_alerts_kick)')
     assert listener < blueprint < source.index('syntony_chats_sync.start_worker(db)')
     assert 'if ROLE_RUNS_BACKGROUND and syntony_alerts.start_worker(db, watch=ROLE_RUNS_BOT):' in source
+    # Прошлые дни заполняет один процесс — тот, где бот.
+    history_at = source.index('syntony_alerts_history.start(db)')
+    assert source.rindex('if ROLE_RUNS_BOT:', 0, history_at) > listener
     assert 'syntony_alerts_bot.register(dp, db, types, lambda role: _is_super_admin_role(role))' in source
     assert source.index('syntony_alerts_bot.register(') < source.index("@dp.message_handler(commands=['help']")
     schema_source = (ROOT / 'db' / 'schema.py').read_text(encoding='utf-8-sig')

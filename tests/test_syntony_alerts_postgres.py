@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from syntony_alerts import phrases, rules, schema, service, store  # noqa: E402
+from syntony_alerts import history, phrases, report, rules, schema, service, store  # noqa: E402
 from syntony_chats import routes, rules as chat_rules, store as chat_store, sync  # noqa: E402
 from test_syntony_alerts import ASKS_TO_REGISTER, N, Post, token  # noqa: E402,F401
 from test_syntony_chats import SECRET, body_of, signed  # noqa: E402
@@ -485,12 +485,122 @@ def test_first_answer_of_an_employee_is_noted(net):
     net.hook('c-answered', 'human', 'Ещё одно', ago(minutes=10))
     net.hook('c-lost', 'ai', 'Чем ещё помочь?', ago(minutes=9))      # ИИ — не ответ сотрудника
     with net.db._get_cursor() as cur:
-        assert store.fill_human_replies(cur, ago()) == 1
-        assert store.fill_human_replies(cur, ago()) == 0
+        assert store.fill_human_replies(cur, ago(days=3)) == 1
+        assert store.fill_human_replies(cur, ago(days=3)) == 0
     with net.db._get_cursor() as cur:
         found = {item['conversation_id']: item for item in store.load_report(cur, ago(days=1), ago())}
     minutes = (found['c-answered']['human_reply_at'] - found['c-answered']['event_at']).total_seconds() / 60
     assert 9 < minutes < 11 and found['c-lost']['human_reply_at'] is None
+
+
+# ── Прошлые дни ───────────────────────────────────────────────────────────────
+
+@pytest.fixture()
+def past(net):
+    """Переписка, которая была до включения отбивки: слушателя нет, таблица пустая."""
+    chat_store.set_listener(None)
+    net.hook('c-old', 'contact', 'Хочу зарегистрироваться', ago(days=9, minutes=3))
+    net.hook('c-old', 'ai', REDIRECT, ago(days=9, minutes=2))
+    net.hook('c-old', 'ai', 'Бұл чатта тіркеу жүргізілмейді.', ago(days=9, minutes=1))
+    net.hook('c-old', 'contact', 'Понял, позвоню', ago(days=9))      # сказано после отказа — не причина
+    net.hook('c-old', 'human', 'Здравствуйте, помогу', ago(days=8, hours=23))
+    net.hook('c-reg', 'contact', 'Мені қайта тіркеп беріңізші', ago(days=5, minutes=3))
+    at = ago(days=5, minutes=2)
+    net.hook('c-reg', 'ai', TO_SPECIALIST, at, handoff={
+        'requestedAt': iso(at), 'reason': 'crm_action_required', 'summary': 'Просит восстановить аккаунт'})
+    net.hook('c-docs', 'contact', 'Не могу подписать документы', ago(days=5))
+    net.hook('c-docs', 'ai', TO_SPECIALIST, ago(days=5))
+    net.hook('c-late', 'ai', REDIRECT, ago(days=2))
+    net.hook('c-late', 'human', 'Ответили через четыре дня', ago(days=-2))
+    chat_store.set_listener(service.capture)
+    return net
+
+
+def _fill(net):
+    return history.fill(net.db, sleep=lambda seconds: None)
+
+
+def _table(net):
+    with net.db._get_cursor() as cur:
+        return store.load_report(cur, ago(days=40), ago(days=-1))
+
+
+def test_past_days_are_filled_by_the_same_rules_and_never_go_to_the_group(past):
+    past.bind()
+    assert _fill(past) == 3
+    rows = {item['conversation_id']: item for item in _table(past)}
+    assert {cid: (item['kind'], item['topic']) for cid, item in rows.items()} == {
+        'c-old': ('refusal', 'registration'), 'c-reg': ('handoff', 'reregistration'), 'c-late': ('refusal', 'registration')}
+    old, reg = rows['c-old'], rows['c-reg']
+    assert (old['repeats'], old['client_text'], old['phone']) == (1, 'Хочу зарегистрироваться', PHONE)
+    assert (old['ai_text'], old['park'], old['contact_name']) == (REDIRECT, 'Ноль такси', 'Тестовый Водитель')
+    assert 55 < (old['human_reply_at'] - old['event_at']).total_seconds() / 60 < 65
+    assert (reg['summary'], reg['reason']) == ('Просит восстановить аккаунт', 'нужно действие в системе')
+    assert rows['c-late']['human_reply_at'] is None, 'ответ через четыре дня — уже про другое'
+    assert past.work(chores=service._Chores()) == [], 'в группу прошлое не уходит'
+
+
+def test_past_days_are_filled_once_and_a_restart_changes_nothing(past):
+    _fill(past)
+    before = _table(past)
+    assert _fill(past) is None
+    with past.db._get_cursor() as cur:             # под перезапустили до отметки «готово»
+        cur.execute('DELETE FROM syntony_chat_sync_marks')
+    assert _fill(past) == 0
+    assert _table(past) == before
+
+
+def test_past_days_join_the_live_cases_without_doubles(past):
+    """Отбивку включили днём: утренний отказ приходит из истории, дневной уже записан вживую."""
+    past.bind()
+    past.hook('c-today', 'ai', REDIRECT, ago(minutes=1), mid='m-live')
+    assert len(past.work()) == 1
+    chat_store.set_listener(None)
+    past.hook('c-today', 'ai', REDIRECT, ago(hours=5), mid='m-morning')
+    chat_store.set_listener(service.capture)
+    _fill(past)
+    today = [item for item in _table(past) if item['conversation_id'] == 'c-today']
+    assert [(item['message_id'], item['repeats']) for item in today] == [('m-live', 1)]
+    assert past.work() == []
+
+
+def test_coverage_is_known_only_after_the_fill(past):
+    def covered():
+        with past.db._get_cursor() as cur:
+            return history.coverage(cur)
+
+    past.hook('c-live', 'ai', REDIRECT)
+    past.work()
+    assert covered() == history.Coverage(None, None)
+    _fill(past)
+    since, live = covered()
+    assert abs(since - ago(days=9, minutes=3)) < timedelta(minutes=1)
+    assert abs(live - ago()) < timedelta(minutes=2)
+    start, end = rules.local(ago(days=14)).date(), rules.local(ago(days=1)).date()
+    text = report.caption(_table(past), start, end, covered())
+    assert 'Данные есть с %s' % rules.local(since).strftime('%d.%m.%Y') in text
+    assert '«Не ответил» считается с %s' % rules.local(live).strftime('%d.%m.%Y') in text
+
+
+def test_empty_database_is_not_marked_as_filled(net):
+    assert _fill(net) is None
+    with net.db._get_cursor() as cur:
+        assert history.coverage(cur).since is None
+
+
+def test_history_failure_is_logged_without_the_messages_and_retried(past, monkeypatch, caplog):
+    pauses, calls = [], []
+
+    def broken(db):
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError('переписка водителя')
+
+    monkeypatch.setattr(history, 'fill', broken)
+    monkeypatch.setattr(history.time, 'sleep', pauses.append)
+    history._run(past.db)
+    assert len(calls) == 3 and pauses == [history.START_AFTER_SECONDS, 300, 1800]
+    assert 'прошлые дни не заполнены (RuntimeError' in caplog.text and 'водителя' not in caplog.text
 
 
 def test_cleanup_keeps_cases_for_a_year_and_the_rest_for_two_weeks(net):

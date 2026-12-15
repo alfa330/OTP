@@ -58120,6 +58120,10 @@ try:
         _syntony_alerts_kick = syntony_alerts.kick
         if ROLE_RUNS_BACKGROUND and syntony_alerts.start_worker(db, watch=ROLE_RUNS_BOT):
             logging.info("Отказы ИИ Syntony: отбивка в группу включена")
+        if ROLE_RUNS_BOT:
+            # Прошлые дни таблицы /otkazy — один раз на стенд, из переписки за 30 дней.
+            from syntony_alerts import history as syntony_alerts_history  # noqa: E402
+            syntony_alerts_history.start(db)
 except Exception:
     logging.exception("Отказы ИИ Syntony: отбивка НЕ включена")
 

@@ -66,24 +66,31 @@ def _case(item):
     ]
 
 
-def by_day(items, start, end):
-    """{день: {вид: сколько, 'total', 'lost'}} — дни без случаев тоже, нулями."""
+def by_day(items, start, end, covered):
+    """{день: {вид: сколько, 'total', 'lost'}}. Дни без случаев — нулями, а дни, за которые данных нет,
+    — пусто: ноль читался бы как «таких чатов не было». То же с «Не ответил» до включения отбивки."""
+    first = rules.local(covered.since).date() if covered.since else None
+    live = rules.local(covered.live).date() if covered.live else None
     days = OrderedDict()
     day = start
     while day <= end:
-        days[day] = dict({kind: 0 for kind in rules.KINDS}, total=0, lost=0)
+        if first is not None and day < first:
+            days[day] = dict.fromkeys(rules.KINDS + ('total', 'lost'))
+        else:
+            days[day] = dict({kind: 0 for kind in rules.KINDS}, total=0, lost=0)
+            if live is not None and day < live:
+                days[day][rules.KIND_SILENT] = None
         day += timedelta(days=1)
     for item in items:
         row = days.get(rules.local(item['event_at']).date())
         if row is not None:
-            row[item['kind']] += 1
-            row['total'] += 1
-            row['lost'] += item.get('human_reply_at') is None
+            for key, plus in ((item['kind'], 1), ('total', 1), ('lost', int(item.get('human_reply_at') is None))):
+                row[key] = (row[key] or 0) + plus
     return days
 
 
-def build(items, start, end):
-    """Книга xlsx → байты. start, end — даты периода включительно."""
+def build(items, start, end, covered):
+    """Книга xlsx → байты. start, end — даты периода включительно; covered — history.Coverage."""
     book = Workbook()
     sheet = book.active
     sheet.title = 'Чаты'
@@ -102,7 +109,7 @@ def build(items, start, end):
     days = book.create_sheet('По дням')
     _header(days, (('День', 13),) + tuple((rules.KIND_LABELS[kind], 18) for kind in rules.KINDS)
             + (('Всего чатов', 14), ('Оператор так и не ответил', 18)))
-    for day, row in by_day(items, start, end).items():
+    for day, row in by_day(items, start, end, covered).items():
         days.append([day] + [row[kind] for kind in rules.KINDS] + [row['total'], row['lost']])
         days.cell(row=days.max_row, column=1).number_format = 'DD.MM.YYYY'
     stream = BytesIO()
@@ -119,11 +126,30 @@ def file_name(start, end):
     return 'Отказы ИИ Syntony %s.xlsx' % period_text(start, end)
 
 
-def caption(items, start, end):
+def coverage_notes(start, end, covered):
+    """Чего в таблице нет — чтобы пустое место не читалось как «таких чатов не было»."""
+    if covered.since is None:
+        return ['Прошлые дни ещё загружаются — повторите через несколько минут.']
+    first = rules.local(covered.since).date()
+    if end < first:
+        return ['За эти дни данных нет: переписка Syntony хранится у нас с %s.' % first.strftime('%d.%m.%Y')]
+    notes = []
+    if start < first:
+        notes.append('Данные есть с %s: более ранней переписки Syntony у нас нет.' % first.strftime('%d.%m.%Y'))
+    live = rules.local(covered.live).date() if covered.live else None
+    if live is not None and start < live:
+        notes.append('«%s» считается с %s.' % (rules.KIND_LABELS[rules.KIND_SILENT], live.strftime('%d.%m.%Y')))
+    return notes
+
+
+def caption(items, start, end, covered):
     """Подпись к файлу: период, сколько чатов, по видам и сколько водителей без ответа."""
     lines = ['<b>ИИ Syntony не зарегистрировал водителя</b>', period_text(start, end), '']
+    notes = coverage_notes(start, end, covered)
     if not items:
-        return '\n'.join(lines + ['За этот период таких чатов нет.'])
+        # «Таких чатов нет» — только про дни, за которые данные есть.
+        known = covered.since is not None and end >= rules.local(covered.since).date()
+        return '\n'.join(lines + (['За этот период таких чатов нет.'] if known else []) + notes)
     lines.append('Чатов: %d' % len(items))
     for kind in rules.KINDS:
         count = sum(1 for item in items if item['kind'] == kind)
@@ -131,4 +157,4 @@ def caption(items, start, end):
             lines.append('%s: %d' % (rules.KIND_LABELS[kind], count))
     lost = sum(1 for item in items if item.get('human_reply_at') is None)
     lines += ['', 'Оператор так и не ответил: %d из %d' % (lost, len(items))]
-    return '\n'.join(lines)
+    return '\n'.join(lines + ([''] + notes if notes else []))

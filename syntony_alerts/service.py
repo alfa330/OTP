@@ -55,7 +55,7 @@ def _utcnow():
 
 
 # ── Запись случая вместе с перепиской ───────────────────────────────────────
-def _from_message(row, now):
+def case_from_message(row, now):
     """Сообщение → случай или None: только ответ самого ИИ, который что-то не сделал."""
     if row.get('direction') != 'outbound' or row.get('sender_type') != 'ai' or not row.get('text') \
             or row.get('delete_scope') or not row.get('conversation_id') or not row.get('created_at') \
@@ -69,11 +69,11 @@ def _from_message(row, now):
             'kind': kind, 'detail': detail, 'certain': certain, 'event_at': row['created_at'], 'ai_text': row['text']}
 
 
-def _from_conversation(row, now):
-    """Снимок диалога → случай «передал оператору» или None."""
+def case_from_conversation(row, now):
+    """Снимок диалога → случай «передал оператору» или None. now=None — возраст не важен (history)."""
     handoff = row.get('handoff')
     requested = parse_time(handoff.get('requestedAt')) if isinstance(handoff, dict) else None
-    if requested is None or now - requested > CAPTURE_FOR:
+    if requested is None or (now is not None and now - requested > CAPTURE_FOR):
         return None
     return {'source_key': 'handoff:%s:%s' % (row['id'], requested.astimezone(timezone.utc).isoformat()),
             'conversation_id': row['id'], 'kind': rules.KIND_HANDOFF, 'detail': phrases.HANDED_OFF,
@@ -87,7 +87,7 @@ def capture(cursor, *, message=None, conversation=None, now=None):
         return False
     now = now or _utcnow()
     try:
-        case = _from_message(message, now) if message is not None else _from_conversation(conversation, now)
+        case = case_from_message(message, now) if message is not None else case_from_conversation(conversation, now)
     except Exception:  # noqa: BLE001
         logger.exception('Отказы ИИ Syntony: сообщение не разобрано')
         return False
@@ -297,7 +297,7 @@ def run_once(db, *, chores=None, post=None, recognize=voice.transcribe):
     deliver(db, post=post)
     if chores is not None and chores.due('replies', REPLIES_EVERY_SECONDS):
         with db._get_cursor() as cursor:
-            store.fill_human_replies(cursor, _utcnow())
+            store.fill_human_replies(cursor, _utcnow() - store.REPLY_WITHIN)
     if chores is not None and chores.due('cleanup', CLEANUP_EVERY_SECONDS):
         with db._get_cursor() as cursor:
             store.cleanup(cursor, _utcnow(), keep_days=KEEP_DAYS, keep_rest_days=KEEP_REST_DAYS)
