@@ -87,3 +87,12 @@ export function lookupYearReviewPeople({ apiBaseUrl, withAccessTokenHeader, quer
         .get(`${apiBaseUrl}/api/year_review/audience/lookup`, { params: { q: query }, headers: headersOf(withAccessTokenHeader) })
         .then((response) => response.data?.people || []);
 }
+
+/* Музыка историй — админ кладёт фрагмент трека (m4a или mp3) во вкладке; сервер пишет его в своё хранилище. */
+export function uploadYearReviewMusic({ apiBaseUrl, withAccessTokenHeader, file }) {
+    const form = new FormData();
+    form.append('file', file);
+    return axios
+        .post(`${apiBaseUrl}/api/year_review/music`, form, { headers: headersOf(withAccessTokenHeader) })
+        .then((response) => response.data);
+}

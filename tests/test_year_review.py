@@ -273,6 +273,7 @@ class RoutesTest(unittest.TestCase):
         app = Flask(__name__)
         db = FakeCursorDb()
         self.music_loader = mock.Mock(return_value=music)
+        self.music_saver = mock.Mock()
         self.clock = mock.Mock(return_value=1000.0)
         app.register_blueprint(routes.build_year_review_blueprint(
             db=db,
@@ -280,6 +281,7 @@ class RoutesTest(unittest.TestCase):
             build_cors_preflight_response=lambda: ('', 204),
             resolve_requester=lambda: (requester_id, None, None),
             music_loader=self.music_loader,
+            music_saver=self.music_saver,
             today=lambda: date(2026, 12, 11),
             clock=self.clock,
         ))
@@ -349,6 +351,7 @@ class RoutesTest(unittest.TestCase):
 
     def test_audience_only_for_admins(self):
         listing = {'year': 2026, 'enabled': False, 'people': [], 'counts': {}}
+        expected = dict(listing, music=False)
         for role, status in (('operator', 403), ('sv', 403), ('admin', 200), ('super_admin', 200)):
             client = self.make_client(role=role)
             with mock.patch.object(queries, 'load_person', side_effect=self.person), \
@@ -365,7 +368,7 @@ class RoutesTest(unittest.TestCase):
                 save_enabled.assert_not_called()
                 save_hidden.assert_not_called()
                 continue
-            self.assertEqual(got.get_json(), listing)
+            self.assertEqual(got.get_json(), expected)
             self.assertEqual(load.call_args[0][1], date(2026, 12, 11))
             self.assertEqual(switched.get_json(), {'year': 2026, 'enabled': True})
             self.assertEqual(save_enabled.call_args[0][1:], (2026, True, 7))
@@ -406,6 +409,54 @@ class RoutesTest(unittest.TestCase):
                 mock.patch.object(service, 'lookup') as lookup:
             self.assertEqual(client.get('/api/year_review/audience/lookup?q=Азан').status_code, 403)
         lookup.assert_not_called()
+
+    M4A = b'\x00\x00\x00\x18ftypM4A ' + b'\x00' * (routes.MUSIC_MIN_BYTES + 100)
+    MP3 = b'ID3\x04\x00' + b'\x00' * (routes.MUSIC_MIN_BYTES + 100)
+
+    def upload(self, client, data, name='music.m4a'):
+        import io
+        return client.post('/api/year_review/music', data={'file': (io.BytesIO(data), name)},
+                           content_type='multipart/form-data')
+
+    def test_music_upload_by_admin_is_served_at_once(self):
+        # Владелец 15.12.2026: «нужно добавить музыку» — файл кладёт админ во вкладке, ключи хранилища — у сервера.
+        client = self.make_client(role='operator', music=None)
+        with mock.patch.object(queries, 'load_person', side_effect=self.person):
+            self.assertEqual(self.upload(client, self.M4A).status_code, 403)
+        self.music_saver.assert_not_called()
+
+        client = self.make_client(role='admin', music=None)
+        with mock.patch.object(queries, 'load_person', side_effect=self.person):
+            self.assertEqual(client.get('/api/year_review/music').status_code, 404)  # промах запомнен
+            self.assertEqual(self.upload(client, b'tiny').get_json()['code'], 'YEAR_REVIEW_MUSIC_EMPTY')
+            self.assertEqual(self.upload(client, b'<html>' + b'x' * routes.MUSIC_MIN_BYTES).get_json()['code'],
+                             'YEAR_REVIEW_MUSIC_TYPE')
+            big = self.upload(client, b'\x00\x00\x00\x18ftyp' + b'\x00' * (routes.MUSIC_MAX_BYTES + 1))
+            self.assertEqual((big.status_code, big.get_json()['code']), (413, 'YEAR_REVIEW_MUSIC_TOO_BIG'))
+            self.music_saver.assert_not_called()
+            done = self.upload(client, self.M4A)
+            self.assertEqual(done.get_json(), {'music': True, 'size': len(self.M4A), 'type': 'audio/mp4'})
+            self.music_saver.assert_called_once_with(self.M4A, 'audio/mp4')
+            served = client.get('/api/year_review/music')  # сразу, без ожидания промаха
+            self.assertEqual((served.status_code, served.mimetype, served.data), (200, 'audio/mp4', self.M4A))
+            self.upload(client, self.MP3, 'music.mp3')
+            self.assertEqual(client.get('/api/year_review/music').mimetype, 'audio/mpeg')
+        self.assertEqual(self.music_loader.call_count, 1)
+
+    def test_music_save_failure_and_no_storage(self):
+        client = self.make_client(role='admin')
+        self.music_saver.side_effect = RuntimeError('бакет недоступен')
+        with mock.patch.object(queries, 'load_person', side_effect=self.person):
+            failed = self.upload(client, self.M4A)
+        self.assertEqual((failed.status_code, failed.get_json()['code']), (500, 'YEAR_REVIEW_MUSIC_SAVE_FAILED'))
+        self.assertEqual(client.get('/api/year_review/music').status_code, 404)
+
+    def test_audience_listing_tells_if_music_is_there(self):
+        for music, expected in ((None, False), (self.M4A, True)):
+            client = self.make_client(role='admin', music=music)
+            with mock.patch.object(queries, 'load_person', side_effect=self.person), \
+                    mock.patch.object(service, 'load_audience', return_value={'people': []}):
+                self.assertEqual(client.get('/api/year_review/audience').get_json()['music'], expected)
 
     def test_music_served_and_miss_cached(self):
         client = self.make_client(music=b'\x00\x00\x00\x18ftypM4A ')
@@ -684,6 +735,11 @@ class WiringTest(unittest.TestCase):
         block = source[source.index('build_year_review_blueprint(\n'):][:700]
         self.assertIn('quality_loader=lambda start, end: db.get_average_scores_for_period(start, end)', block)
         self.assertIn('music_loader=lambda: _year_review_music_bytes()', block)
+        self.assertIn('music_saver=lambda data, content_type: _year_review_music_save(data, content_type)', block)
+        saver = source[source.index('def _year_review_music_save('):][:900]
+        self.assertIn("os.getenv('YEAR_REVIEW_MUSIC_FILE')", saver)
+        self.assertIn('blob(YEAR_REVIEW_MUSIC_BLOB)', saver)
+        self.assertIn('upload_from_string(data, content_type=content_type)', saver)
         self.assertIn("YEAR_REVIEW_MUSIC_BLOB = 'year_review/music.m4a'", source)
 
     def test_app_shows_banner_to_operator_in_season_and_stories_on_top(self):

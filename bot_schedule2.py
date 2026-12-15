@@ -57312,6 +57312,21 @@ def _year_review_music_bytes():
     return blob.download_as_bytes()
 
 
+def _year_review_music_save(data, content_type):
+    """Админ загрузил фрагмент трека во вкладке «Итоги года» (15.12.2026): туда же, откуда его читает
+    _year_review_music_bytes, — файл стенда или объект бакета портала."""
+    path = (os.getenv('YEAR_REVIEW_MUSIC_FILE') or '').strip()
+    if path:
+        with open(path, 'wb') as handle:
+            handle.write(data)
+        return
+    bucket_name = (os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip()
+    if not bucket_name:
+        raise RuntimeError('GOOGLE_CLOUD_STORAGE_BUCKET is not configured')
+    blob = get_gcs_client().bucket(bucket_name).blob(YEAR_REVIEW_MUSIC_BLOB)
+    blob.upload_from_string(data, content_type=content_type)
+
+
 try:
     from year_review.routes import build_year_review_blueprint  # noqa: E402
 
@@ -57322,6 +57337,7 @@ try:
         resolve_requester=_resolve_requester,
         quality_loader=lambda start, end: db.get_average_scores_for_period(start, end),
         music_loader=lambda: _year_review_music_bytes(),
+        music_saver=lambda data, content_type: _year_review_music_save(data, content_type),
     ))
     logging.info("«Итоги года»: Blueprint подключён на /api/year_review")
 except Exception:

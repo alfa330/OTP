@@ -9,7 +9,8 @@ POST /api/year_review/audience/settings {"enabled"} — показ сезона;
 человек из правила скрыт/возвращён, не из правила — включён вручную или убран ({"hidden"} — прежний вид, только правило);
 GET /api/year_review/audience/lookup?q= — люди не из правила по части ФИО с причиной (владелец 15.12.2026).
 Музыка — фрагмент трека за авторизацией портала (music_loader: файл стенда или объект бакета);
-в репозитории трека нет — музыка чужая, а репозиторий открытый.
+в репозитории трека нет — музыка чужая, а репозиторий открытый. Кладёт её админ во вкладке: POST /api/year_review/music
+(файл m4a или mp3, music_saver) — владелец 15.12.2026: «нужно добавить музыку».
 Соглашения портала: OPTIONS отдаёт preflight, авторизация — require_api_key,
 ошибка — {"error": "...", "code": "..."}. Ручки только читают.
 """
@@ -31,12 +32,28 @@ def _bad(message, code, status=400):
 
 # Нет музыки — повторная проверка не раньше чем через столько секунд (файл могут положить в бакет без перезапуска).
 MUSIC_MISS_TTL_SECONDS = 10 * 60
+# Загрузка музыки админом (Ивенты → Итоги года, владелец 15.12.2026: «нужно добавить музыку»): фрагмент трека — пара
+# мегабайт; больше — значит, прислали целый альбом или видео.
+MUSIC_MIN_BYTES = 16 * 1024
+MUSIC_MAX_BYTES = 12 * 1024 * 1024
+
+
+def music_type(data):
+    """Тип звука по первым байтам: 'audio/mp4' (m4a — контейнер MP4, «ftyp» с 4-го байта), 'audio/mpeg' (mp3 — тег ID3
+    или кадр MPEG) или None — не звук, который играют браузеры."""
+    head = bytes(data[:12] or b'')
+    if len(head) >= 8 and head[4:8] == b'ftyp':
+        return 'audio/mp4'
+    if head[:3] == b'ID3' or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        return 'audio/mpeg'
+    return None
 
 
 def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_response, resolve_requester,
-                                quality_loader=None, music_loader=None, today=None, clock=time.monotonic):
+                                quality_loader=None, music_loader=None, music_saver=None, today=None, clock=time.monotonic):
     """quality_loader(start, end) — оценки журнала по операторам (db.get_average_scores_for_period);
-    music_loader() — байты фрагмента трека или None; today — «сегодня по Алматы» (тесты подставляют свою дату)."""
+    music_loader() — байты фрагмента трека или None; music_saver(байты, тип) — положить фрагмент туда же (файл стенда
+    или объект бакета); today — «сегодня по Алматы» (тесты подставляют свою дату)."""
     bp = Blueprint('year_review', __name__, url_prefix='/api/year_review')
     today_fn = today or service.today_almaty
     music_state = {'data': None, 'checked_at': None}
@@ -128,7 +145,9 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
             _admin_id, refusal = _admin_requester()
             if refusal:
                 return refusal
-            return jsonify(service.load_audience(db, today_fn()))
+            listing = service.load_audience(db, today_fn())
+            listing['music'] = bool(_music())
+            return jsonify(listing)
         except Exception as exc:  # noqa: BLE001
             log.exception('year_review: список «Кому показываются»')
             return jsonify({'error': 'Не удалось собрать список', 'detail': str(exc)[:200]}), 500
@@ -190,11 +209,13 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
             log.exception('year_review: поиск во вкладке «Итоги года»')
             return jsonify({'error': 'Не удалось найти сотрудника', 'detail': str(exc)[:200]}), 500
 
-    @bp.route('/music', methods=['GET', 'OPTIONS'])
+    @bp.route('/music', methods=['GET', 'POST', 'OPTIONS'])
     @require_api_key
     def year_review_music():
         if request.method == 'OPTIONS':
             return build_cors_preflight_response()
+        if request.method == 'POST':
+            return _upload_music()
         _requester_id, _requester, error = resolve_requester()
         if error:
             message, status = error
@@ -202,8 +223,39 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
         data = _music()
         if not data:
             return _bad('Музыки для итогов нет', 'YEAR_REVIEW_NO_MUSIC', 404)
-        response = send_file(io.BytesIO(data), mimetype='audio/mp4', download_name='year-review.m4a', conditional=False)
+        kind = music_type(data) or 'audio/mp4'
+        name = 'year-review.mp3' if kind == 'audio/mpeg' else 'year-review.m4a'
+        response = send_file(io.BytesIO(data), mimetype=kind, download_name=name, conditional=False)
         response.headers['Cache-Control'] = 'private, max-age=86400'
         return response
+
+    def _upload_music():
+        """Админ кладёт фрагмент трека (m4a или mp3): сервер пишет его в своё хранилище (music_saver) и сразу отдаёт
+        новым открывшим истории. Другие процессы найдут файл после MUSIC_MISS_TTL_SECONDS — так же, как положенный в
+        бакет руками."""
+        admin_id, refusal = _admin_requester()
+        if refusal:
+            return refusal
+        upload = request.files.get('file')
+        data = upload.read(MUSIC_MAX_BYTES + 1) if upload else b''
+        if len(data) > MUSIC_MAX_BYTES:
+            return _bad('Файл больше 12 МБ — нужен фрагмент трека, а не целый альбом', 'YEAR_REVIEW_MUSIC_TOO_BIG', 413)
+        if len(data) < MUSIC_MIN_BYTES:
+            return _bad('Пришёл пустой или слишком короткий файл', 'YEAR_REVIEW_MUSIC_EMPTY')
+        kind = music_type(data)
+        if not kind:
+            return _bad('Нужен звук в m4a или mp3', 'YEAR_REVIEW_MUSIC_TYPE')
+        if music_saver is None:
+            return _bad('Хранилище для музыки не настроено', 'YEAR_REVIEW_MUSIC_NO_STORAGE', 503)
+        try:
+            music_saver(data, kind)
+        except Exception:  # noqa: BLE001
+            log.exception('year_review: музыку не удалось сохранить')
+            return _bad('Не удалось сохранить музыку — попробуйте ещё раз', 'YEAR_REVIEW_MUSIC_SAVE_FAILED', 500)
+        with music_lock:
+            music_state['data'] = data
+            music_state['checked_at'] = clock()
+        log.info('year_review: музыка загружена админом %s (%s байт, %s)', admin_id, len(data), kind)
+        return jsonify({'music': True, 'size': len(data), 'type': kind})
 
     return bp

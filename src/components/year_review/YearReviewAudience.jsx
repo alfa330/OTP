@@ -3,7 +3,9 @@ import FaIcon from '../common/FaIcon';
 import InfoHint from '../common/InfoHint';
 import { IosSegmented, IosToggle, iosCard, iosInput } from '../ui/ios';
 import { PixelDisc } from './PixelArt';
-import { fetchYearReviewAudience, lookupYearReviewPeople, saveYearReviewPerson, saveYearReviewShow } from './yearReviewApi';
+import {
+    fetchYearReviewAudience, lookupYearReviewPeople, saveYearReviewPerson, saveYearReviewShow, uploadYearReviewMusic,
+} from './yearReviewApi';
 
 /* «Итоги года» → «Кому показываются» (вкладка «Ивентов», только админы; владелец 14.12.2026: «сделай список у кого
  * отображается, так же возможность им их отключать»).
@@ -120,6 +122,9 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     const [state, setState] = useState('all');
     // «Не в списке»: люди не из правила по части ФИО — с причиной (сервер), ищутся после паузы в наборе.
     const [outside, setOutside] = useState({ query: '', people: [], status: 'idle' });
+    // Музыка историй: есть ли файл на сервере и идёт ли загрузка (владелец 15.12.2026: «нужно добавить музыку»).
+    const [musicBusy, setMusicBusy] = useState(false);
+    const musicInputRef = useRef(null);
 
     const reload = useCallback(() => {
         let alive = true;
@@ -227,6 +232,21 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
             }));
     }, [apiBaseUrl, data, headers, notify]);
 
+    const uploadMusic = useCallback((file) => {
+        if (!file) return;
+        setMusicBusy(true);
+        uploadYearReviewMusic({ apiBaseUrl, withAccessTokenHeader: headers, file })
+            .then(() => {
+                setLoad((prev) => ({ ...prev, data: { ...prev.data, music: true } }));
+                notify?.('Музыка загружена: истории играют с ней у всех, кто откроет их заново');
+            })
+            .catch((error) => notify?.(errorText(error, 'Не удалось загрузить музыку'), 'error'))
+            .finally(() => {
+                setMusicBusy(false);
+                if (musicInputRef.current) musicInputRef.current.value = '';
+            });
+    }, [apiBaseUrl, headers, notify]);
+
     const listedIds = useMemo(() => new Set(people.map((person) => person.id)), [people]);
     const outsidePeople = useMemo(() => outside.people
         .filter((person) => !listedIds.has(person.id))
@@ -274,6 +294,33 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                         />
                     </div>
                 </div>
+                {load.status === 'ready' && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 px-5 py-3 sm:px-6">
+                        <div className="flex min-w-0 items-center gap-2.5 text-[13px]">
+                            <FaIcon className={`fas fa-headphones text-[13px] ${data?.music ? 'text-blue-600' : 'text-slate-400'}`} />
+                            <span className="font-medium text-slate-700">Музыка историй</span>
+                            <span className={data?.music ? 'text-emerald-700' : 'text-slate-500'}>
+                                {data?.music ? '— загружена' : '— нет, истории идут без звука'}
+                            </span>
+                        </div>
+                        <input
+                            ref={musicInputRef}
+                            type="file"
+                            accept=".m4a,.mp4,.mp3,audio/mp4,audio/x-m4a,audio/mpeg"
+                            className="hidden"
+                            onChange={(event) => uploadMusic(event.target.files?.[0])}
+                        />
+                        <button
+                            type="button"
+                            disabled={musicBusy}
+                            onClick={() => musicInputRef.current?.click()}
+                            className="inline-flex h-9 items-center gap-2 rounded-xl bg-slate-100 px-3.5 text-[13px] font-semibold text-slate-700 transition hover:bg-slate-200 active:scale-[0.98] disabled:opacity-50"
+                        >
+                            <FaIcon className={`fas ${musicBusy ? 'fa-spinner fa-spin' : 'fa-upload'} text-[12px]`} />
+                            {musicBusy ? 'Загружаем…' : data?.music ? 'Заменить файл' : 'Загрузить файл'}
+                        </button>
+                    </div>
+                )}
                 {load.status === 'ready' && (
                     <div className={`border-t px-5 py-3 text-[13px] sm:px-6 ${enabled
                         ? 'border-emerald-100 bg-emerald-50/70 text-emerald-800'

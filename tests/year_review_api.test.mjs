@@ -150,3 +150,24 @@ test('список «Кому показываются»: показ и скры
         axios.post = originalPost;
     }
 });
+
+test('музыка историй: админ отправляет файл формой на /api/year_review/music', async () => {
+    const { uploadYearReviewMusic } = await import('../src/components/year_review/yearReviewApi.js');
+    const original = axios.post;
+    let seen = null;
+    axios.post = async (url, body, options) => {
+        seen = { url, body, headers: options.headers };
+        return { data: { music: true, size: 3 } };
+    };
+    try {
+        const file = new Blob([new Uint8Array([1, 2, 3])], { type: 'audio/mp4' });
+        const answer = await uploadYearReviewMusic({ apiBaseUrl: API, withAccessTokenHeader: headersOf('admin'), file });
+        assert.deepEqual(answer, { music: true, size: 3 });
+        assert.equal(seen.url, `${API}/api/year_review/music`);
+        assert.ok(seen.body instanceof FormData);
+        assert.equal(seen.body.get('file').size, 3);
+        assert.deepEqual(seen.headers, { Authorization: 'Bearer admin' });
+    } finally {
+        axios.post = original;
+    }
+});
