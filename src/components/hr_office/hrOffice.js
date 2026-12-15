@@ -97,6 +97,19 @@ export function cellTone(value) {
     return 'work';
 }
 
+/* Минуты опоздания и переработки — как в «Отметках»: «47 мин», «1 ч 05 мин». */
+export function minutesText(value) {
+    const total = Math.max(0, Math.round(Number(value) || 0));
+    if (total < 60) return `${total} мин`;
+    return `${Math.floor(total / 60)} ч ${pad(total % 60)} мин`;
+}
+
+/* У дня есть что показать по «Отметкам»: отметки, смена по плану или «отметок нет». Такой день
+   открывается и в закрытом месяце — окном без правки. */
+export function hasDayFacts(cell) {
+    return Boolean(cell?.fact || cell?.no_marks);
+}
+
 /* «1 сотрудник», «2 сотрудника», «5 сотрудников» — forms: [один, два-четыре, пять и больше]. */
 export function plural(count, forms) {
     const number = Math.abs(Math.trunc(Number(count) || 0));

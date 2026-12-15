@@ -2,8 +2,10 @@
 
 Числа взяты из сверки с образцом HR за октябрь 2026: 5/2 — 21 плановый день (26.10 —
 перенос праздника), опоздание — минусом под ячейкой, переработка — в комментарий."""
+import re
 import unittest
 from datetime import date, time
+from pathlib import Path
 from unittest import mock
 
 from hr_office import rules, timesheet
@@ -103,6 +105,129 @@ class CellTests(unittest.TestCase):
         result = row(person={'has_card': True}, facts={date(2026, 10, 6): fact(present=False)})
         self.assertTrue(result['cells'][4]['no_marks'])
         self.assertTrue(result['cells'][5]['no_marks'])
+
+
+class DayFactTests(unittest.TestCase):
+    """Окно дня (15.12.2026): приход и уход против плана — из строк «Отметок»."""
+
+    def test_two_rows_give_first_in_and_last_out(self):
+        rows = [{'plan_in': '2026-10-05T09:00:00+05:00', 'plan_out': '2026-10-05T13:00:00+05:00',
+                 'fact_in': '2026-10-05T09:14:00+05:00', 'fact_out': '2026-10-05T13:02:00+05:00', 'late_minutes': 14},
+                {'plan_in': '2026-10-05T14:00:00+05:00', 'plan_out': '2026-10-05T18:00:00+05:00',
+                 'fact_in': '2026-10-05T13:58:00+05:00', 'fact_out': '2026-10-05T19:05:00+05:00',
+                 'overwork_minutes': 51}]
+        result = timesheet.day_fact(rows)
+        self.assertEqual((result['plan_in'], result['plan_out'], result['in'], result['out']),
+                         ('09:00', '18:00', '09:14', '19:05'))
+        self.assertEqual((result['late'], result['over'], result['norm']), (14, 51, None))
+
+    def test_utc_time_is_shown_on_almaty_clock(self):
+        result = timesheet.day_fact([{'plan_in': '2026-10-05T04:00:00Z', 'fact_in': '2026-10-05T04:14:00+00:00'}])
+        self.assertEqual((result['plan_in'], result['in']), ('09:00', '09:14'))
+
+    def test_night_shift_keeps_its_own_clock(self):
+        result = timesheet.day_fact([{'plan_in': '2026-10-05T20:00:00+05:00', 'plan_out': '2026-10-06T08:00:00+05:00',
+                                      'fact_in': '2026-10-05T19:55:00+05:00', 'fact_out': '2026-10-06T08:40:00+05:00'}])
+        self.assertEqual((result['plan_in'], result['plan_out'], result['in'], result['out']),
+                         ('20:00', '08:00', '19:55', '08:40'))
+
+    def test_hourly_worker_has_norm_instead_of_shift(self):
+        result = timesheet.day_fact([{'plan_mode': 'hours', 'hours_norm': 2.5, 'fact_in': '2026-10-05T10:00:00+05:00'}])
+        self.assertEqual((result['norm'], result['plan_in'], result['in'], result['out']), (2.5, None, '10:00', None))
+
+    def test_cell_keeps_only_filled_fields(self):
+        self.assertEqual(timesheet.cell_fact({'plan_in': '09:00', 'plan_out': '18:00', 'in': None, 'out': None,
+                                              'norm': None, 'late': 0, 'over': 0, 'present': False}),
+                         {'plan_in': '09:00', 'plan_out': '18:00'})
+        self.assertIsNone(timesheet.cell_fact(fact()))
+
+    def test_day_window_gets_facts_up_to_fact_until(self):
+        facts = {date(2026, 10, 5): {**fact(late=14, over=30), 'plan_in': '09:00', 'plan_out': '18:00',
+                                     'in': '09:14', 'out': '18:44'},
+                 date(2026, 10, 20): {**fact(), 'in': '09:00'}}
+        result = row(facts=facts, fact_until=date(2026, 10, 15))
+        self.assertEqual(result['cells'][4]['fact'], {'plan_in': '09:00', 'plan_out': '18:00', 'in': '09:14',
+                                                      'out': '18:44', 'late': 14, 'over': 30})
+        self.assertNotIn('fact', result['cells'][19])
+        self.assertNotIn('fact', result['cells'][5])
+
+
+class MonthTotalsTests(unittest.TestCase):
+    """Конец строки (15.12.2026): сколько раз за месяц опоздал и переработал и сколько минут."""
+
+    def test_counts_and_minutes(self):
+        facts = {date(2026, 10, 5): fact(late=14), date(2026, 10, 6): fact(late=31, over=20),
+                 date(2026, 10, 7): fact(over=45)}
+        totals = row(facts=facts)['totals']
+        self.assertEqual((totals['late_days'], totals['late_minutes']), (2, 45))
+        self.assertEqual((totals['over_days'], totals['over_minutes']), (2, 65))
+
+    def test_hr_edit_under_the_cell_wins(self):
+        # «+40» — переработка дня по HR вместо расчёта; пустая правка снимает опоздание; «−5» — опоздание по HR,
+        # переработка дня при этом остаётся по расчёту.
+        facts = {date(2026, 10, 5): fact(late=14, over=90), date(2026, 10, 6): fact(late=31),
+                 date(2026, 10, 7): fact(over=45)}
+        edits = {date(2026, 10, 5): {'minutes': '40'}, date(2026, 10, 6): {'minutes': ''},
+                 date(2026, 10, 7): {'minutes': '-5'}}
+        result = row(facts=facts, edits=edits)
+        totals = result['totals']
+        self.assertEqual((totals['late_days'], totals['late_minutes']), (1, 5))
+        self.assertEqual((totals['over_days'], totals['over_minutes']), (2, 85))
+        self.assertEqual(result['overwork'], 85)
+        self.assertIn('Переработка 85 мин', result['note_auto'])
+
+    def test_text_under_the_cell_is_not_lateness(self):
+        result = row(facts={date(2026, 10, 5): fact(late=14)}, edits={date(2026, 10, 5): {'minutes': 'в офисе'}})
+        self.assertEqual((result['totals']['late_days'], result['totals']['late_minutes']), (0, 0))
+
+    def test_overwork_in_vacation_is_not_counted(self):
+        result = row(facts={date(2026, 10, 5): fact(over=60)},
+                     periods=[('annual_leave', date(2026, 10, 5), date(2026, 10, 5))])
+        self.assertEqual((result['totals']['over_days'], result['totals']['over_minutes'], result['overwork']), (0, 0, 0))
+
+    def test_screen_comment_has_no_overwork_but_file_comment_does(self):
+        result = row(person={'hire_date': date(2026, 10, 12)}, facts={date(2026, 10, 13): fact(over=45)})
+        self.assertEqual(result['note_events'], 'Прием 12.10.2026')
+        self.assertEqual(result['note_auto'], 'Прием 12.10.2026; Переработка 45 мин')
+
+
+class DayWindowHintsTests(unittest.TestCase):
+    """Окно дня (владелец 15.12.2026: «не понятно — нужны значки i, расшифровка»): у каждой кнопки «Значения
+    дня» есть расшифровка — строка легенды табеля, а у каждого блока окна — своя «i»."""
+
+    SOURCE = (Path(__file__).resolve().parents[1] / 'src' / 'components' / 'hr_office' / 'HrTimesheetTab.jsx')
+
+    def test_quick_values_are_exactly_the_legend_codes(self):
+        source = self.SOURCE.read_text(encoding='utf-8')
+        quick = re.search(r"const QUICK = \[([^\]]*)\]", source).group(1)
+        self.assertEqual(re.findall(r"'([^']+)'", quick), [code for code, _text in rules.LEGEND])
+        self.assertIn('legend={boot.legend || []}', source)
+
+    def test_every_block_of_the_window_has_its_i(self):
+        source = self.SOURCE.read_text(encoding='utf-8')
+        for label in ('<WindowLabel text="По «Отметкам»"', '<WindowLabel text="Значение дня"',
+                      '<WindowLabel text="Под ячейкой"', 'title="По расчёту"'):
+            self.assertIn(label, source)
+
+
+class SnapshotTotalsTests(unittest.TestCase):
+    """Табель, закрытый до 15.12.2026: итоги опозданий и переработки досчитываются по самому снимку."""
+
+    def test_old_snapshot_gets_totals_from_its_cells(self):
+        person = {'cells': [{'m': -14}, {'m': 'в офисе'}, {'m': -31}, {'m': 40}, {'m': None}, {}],
+                  'totals': {'minutes': -5}, 'overwork': 95, 'note_auto': 'Прием 12.10.2026; Переработка 95 мин'}
+        timesheet.fill_day_totals({'groups': [{'people': [person]}]})
+        totals = person['totals']
+        self.assertEqual((totals['late_days'], totals['late_minutes']), (2, 45))
+        self.assertEqual((totals['over_days'], totals['over_minutes']), (None, 95))
+        self.assertEqual((totals['minutes'], person['note_events']), (-5, 'Прием 12.10.2026'))
+
+    def test_new_snapshot_is_left_as_is(self):
+        totals = {'late_days': 0, 'late_minutes': 0, 'over_days': 0, 'over_minutes': 0}
+        person = {'cells': [{'m': -14}], 'totals': dict(totals), 'overwork': 10, 'note_events': '',
+                  'note_auto': 'Переработка 10 мин'}
+        timesheet.fill_day_totals({'groups': [{'people': [person]}]})
+        self.assertEqual((person['totals'], person['note_events']), (totals, ''))
 
 
 class LiveTodayCellTests(unittest.TestCase):

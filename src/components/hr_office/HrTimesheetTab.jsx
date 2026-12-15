@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight, Download, History, Hourglass, Loader2, Lock, MoreHorizontal, Printer, Unlock } from 'lucide-react';
-import InfoHint from '../common/InfoHint';
+import InfoHint, { InfoHintLines } from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import IosDatePicker from '../ui/DatePicker';
 import { IosMenu, IosModal, IosPager, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard } from '../ui/ios';
-import { blobErrorText, cellTone, dateText, errorText, monthBounds, monthLabel, periodText, shiftMonth, todayIso } from './hrOffice';
+import { blobErrorText, cellTone, dateText, errorText, hasDayFacts, minutesText, monthBounds, monthLabel, periodText, shiftMonth, todayIso } from './hrOffice';
 import { CELL_TONE, Empty, FIELD, Loading, OriginalSource, OriginalWaitMark, PAGE_SIZE, TOOLBAR_BTN, TOOLBAR_BTN_PRIMARY, pagerProps, useNarrowScreen, useReloadOnRules, useSheetState } from './hrUi';
 import { PersonMonthSheet, TimesheetPhoneList } from './HrTimesheetPhone';
 import HrJournalSheet from './HrJournalSheet';
@@ -13,9 +13,11 @@ import HrOriginalsSheet from './HrOriginalsSheet';
 /*
  * Табель учёта рабочего времени (ТЗ п. 6–10). Ячейка — как в табеле HR: часы по графику
  * у «Работает», «В» — выходной или праздник, «О»/«А»/«Б» — по статусу. Под ячейкой —
- * минуты опоздания по «Отметкам» (со знаком минус, как в образце), переработка за месяц —
- * в комментарии. Любую ячейку HR правит руками (правка помечена точкой и главнее расчёта),
- * закрытый месяц отдаётся из снимка и не меняется.
+ * минуты опоздания по «Отметкам» (со знаком минус, как в образце). Нажатие на день — окно
+ * дня: приход и уход против плана, опоздание и переработка; в конце строки — сколько раз
+ * за месяц опоздал и переработал и сколько минут (владелец, 15.12.2026). Любую ячейку HR
+ * правит руками (правка помечена точкой и главнее расчёта), закрытый месяц отдаётся из
+ * снимка и не меняется — его дни открываются только посмотреть.
  */
 const QUICK = ['8', 'В', 'О', 'А', 'Б'];
 
@@ -144,8 +146,116 @@ function OriginalBox({ api, toast, original, onDone }) {
     );
 }
 
-function CellEditor({ open = true, api, toast, target, onClose, onSaved }) {
-    const { person, day, cell, month } = target;
+/* Расшифровки окна дня под «i» (владелец 15.12.2026: «не понятно — нужны значки i, расшифровка»).
+   Строка «Название — смысл» выходит с жирным названием; в пояснении без названия « — » не ставить. */
+const FACTS_HINT = [
+    'Приход и уход — первая и последняя отметка за день; серым под ними — время смены по плану',
+    'Опоздание — на сколько минут позже начала смены пришёл',
+    'Переработка — сколько отработано сверх плана, без обеда; считается, когда есть и приход, и уход',
+    'Это данные «Отметок» как есть: правка HR их не меняет.',
+];
+const VALUE_HINT_TAIL = 'Можно вписать своё: число часов (4 или 7,5) или букву. Правка HR главнее расчёта, в табеле у неё синяя точка.';
+const MINUTES_HINT = [
+    '−15 — опоздание на 15 минут; обычно его ставят «Отметки»',
+    '+40 — переработка за день, 40 минут',
+    'Пусто — опоздания нет, например по уважительной причине',
+    'Текст — короткая пометка, например «в офисе»',
+    'Отсюда считаются «Опоздания» и «Переработки» в конце строки табеля.',
+];
+const COMPUTED_HINT = 'Что табель ставит сам: по графику, статусам и «Отметкам». Если значение или минуты изменены вручную, '
+    + '«Вернуть расчёт» снимет правку.';
+
+/* Подпись блока окна дня с «i»: расшифровка открывается наведением или касанием, а не стоит строкой под полем. */
+function WindowLabel({ text, lines }) {
+    return (
+        <div className="flex items-center px-1 text-[12px] font-medium text-slate-500">
+            <span className="whitespace-nowrap">{text}</span>
+            <InfoHint title={text} side="left" className="ml-1.5 align-middle"><InfoHintLines lines={lines} /></InfoHint>
+        </div>
+    );
+}
+
+function FactTile({ label, value, tone, note = '' }) {
+    return (
+        <div className="min-w-0 grow basis-0 rounded-2xl bg-white px-3.5 py-2.5 ring-1 ring-slate-200/70">
+            <div className="text-[12px] text-slate-500">{label}</div>
+            <div className={`mt-0.5 truncate text-[19px] font-semibold leading-tight tabular-nums ${tone}`}>{value}</div>
+            {note && <div className="mt-0.5 text-[11px] text-slate-400">{note}</div>}
+        </div>
+    );
+}
+
+function FactRow({ label, value, hint = '' }) {
+    return (
+        <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+            <span className="text-[13.5px] text-slate-600">{label}</span>
+            <span className="text-right">
+                <span className="block text-[13.5px] font-medium tabular-nums text-slate-900">{value}</span>
+                {hint && <span className="block text-[11.5px] tabular-nums text-slate-400">{hint}</span>}
+            </span>
+        </div>
+    );
+}
+
+const normText = (hours) => `${String(hours).replace('.', ',')} ч`;
+
+/* День по «Отметкам» — что было на самом деле, без правок HR: опоздание и переработка плитками,
+   приход и уход против плана — строками, как в карточке дня «Отметок». Переработка считается,
+   когда есть и приход, и уход; сегодня до ухода её ещё нет. */
+function DayFacts({ cell, live }) {
+    const fact = cell.fact || {};
+    if (!fact.in && !fact.out) {
+        const plan = fact.plan_in && fact.plan_out ? `Смена по плану ${fact.plan_in}–${fact.plan_out}` : '';
+        return (
+            <div className="rounded-2xl bg-white px-3.5 py-3 ring-1 ring-slate-200/70">
+                <div className="flex items-center gap-2 text-[13.5px] text-slate-700">
+                    {cell.no_marks && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />}
+                    {live ? 'Отметок пока нет' : 'Отметок за день нет'}
+                </div>
+                {(plan || fact.norm) && (
+                    <div className="mt-0.5 text-[12px] tabular-nums text-slate-500">{plan || `Норма ${normText(fact.norm)}`}</div>
+                )}
+            </div>
+        );
+    }
+    const overOpen = !fact.out;
+    return (
+        <div className="flex flex-col gap-2">
+            <div className="flex gap-2">
+                <FactTile label="Опоздание" value={fact.late ? minutesText(fact.late) : 'Нет'}
+                          tone={fact.late ? 'text-rose-600' : 'text-slate-400'} />
+                <FactTile label="Переработка" value={overOpen ? '—' : (fact.over ? minutesText(fact.over) : 'Нет')}
+                          tone={fact.over ? 'text-slate-900' : 'text-slate-400'} note={overOpen && live ? 'после ухода' : ''} />
+            </div>
+            <div className="divide-y divide-slate-100 rounded-2xl bg-white ring-1 ring-slate-200/70">
+                <FactRow label="Приход" value={fact.in || '—'}
+                         hint={fact.plan_in ? `план ${fact.plan_in}` : (fact.norm ? `норма ${normText(fact.norm)}` : '')} />
+                <FactRow label="Уход" value={fact.out || '—'}
+                         hint={fact.plan_out ? `план ${fact.plan_out}` : (overOpen && !live ? 'нет отметки' : '')} />
+            </div>
+        </div>
+    );
+}
+
+/* Конец строки: сколько раз за месяц и сколько всего — число, а под ним время, как минуты под днём.
+   У снимков, закрытых до 15.12.2026, переработка по дням не записана — там только время. */
+function MonthCount({ count, minutes, late = false }) {
+    if (!minutes) return <span className="text-[12.5px] text-slate-300">0</span>;
+    const text = minutesText(minutes);
+    return (
+        <span className="flex flex-col items-center gap-0.5 leading-none" title={count == null ? text : `${count} · ${text}`}>
+            <span className={`text-[12.5px] font-semibold tabular-nums ${late ? 'text-rose-500' : 'text-slate-800'}`}>
+                {count == null ? text : count}
+            </span>
+            {count != null && (
+                <span className={`whitespace-nowrap text-[10.5px] tabular-nums ${late ? 'text-rose-400' : 'text-slate-500'}`}>{text}</span>
+            )}
+        </span>
+    );
+}
+
+function CellEditor({ open = true, api, toast, target, legend = [], onClose, onSaved }) {
+    const { person, day, cell, month, readOnly = false } = target;
     const original = cell.original ? (person.originals || []).find((item) => item.id === cell.original.id) : null;
     const [value, setValue] = useState(cell.v ?? '');
     const [minutes, setMinutes] = useState(cell.m === null || cell.m === undefined ? '' : String(cell.m));
@@ -177,43 +287,70 @@ function CellEditor({ open = true, api, toast, target, onClose, onSaved }) {
         }
     };
     const computedText = [cell.cv || 'пусто', cell.cm ? `${cell.cm} мин` : ''].filter(Boolean).join(' · ');
+    const hasMinutes = cell.m !== null && cell.m !== undefined && cell.m !== '';
+    const tableText = [cell.v || 'пусто', hasMinutes ? `${cell.m}${typeof cell.m === 'number' ? ' мин' : ''}` : '']
+        .filter(Boolean).join(' · ');
+    // Сегодняшний день ещё идёт: переработка будет после ухода, а «нет отметок» — «пока нет».
+    const live = !readOnly && day.date === todayIso();
+    /* Закрытый месяц: окно только показывает день — правки выключены вместе с таблицей. */
+    const footer = readOnly ? (
+        <div className="flex justify-end">
+            <button type="button" className={iosBtnPrimary} onClick={onClose}>Готово</button>
+        </div>
+    ) : (
+        <div className="flex items-center justify-between gap-2">
+            {cell.edited
+                ? <button type="button" className={iosBtnGhost} onClick={reset} disabled={busy}>Вернуть расчёт</button>
+                : <span />}
+            <div className="flex gap-2">
+                <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
+                <button type="button" className={iosBtnPrimary} onClick={save} disabled={busy || (!changedValue && !changedMinutes)}>
+                    {busy && <Loader2 size={14} className="animate-spin" />} Сохранить
+                </button>
+            </div>
+        </div>
+    );
     return (
         <IosModal open={open} onClose={onClose} maxWidth="max-w-sm" title={person.name}
                   subtitle={`${dateText(day.date)} · ${day.weekday}${month ? '' : ''}`}
-                  footer={(
-                      <div className="flex items-center justify-between gap-2">
-                          {cell.edited
-                              ? <button type="button" className={iosBtnGhost} onClick={reset} disabled={busy}>Вернуть расчёт</button>
-                              : <span />}
-                          <div className="flex gap-2">
-                              <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
-                              <button type="button" className={iosBtnPrimary} onClick={save} disabled={busy || (!changedValue && !changedMinutes)}>
-                                  {busy && <Loader2 size={14} className="animate-spin" />} Сохранить
-                              </button>
-                          </div>
-                      </div>
-                  )}>
+                  footer={footer}>
             <div className="space-y-3">
-                {original && <OriginalBox api={api} toast={toast} original={original} onDone={onSaved} />}
-                <div className="space-y-1">
-                    <div className="px-1 text-[12px] font-medium text-slate-500">Значение дня</div>
-                    <div className="flex gap-1.5">
-                        {QUICK.map((item) => (
-                            <button key={item} type="button" onClick={() => setValue(item)}
-                                    className={`h-9 flex-1 rounded-xl text-[13.5px] font-semibold transition ${String(value) === item ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>
-                                {item}
-                            </button>
-                        ))}
+                {original && !readOnly && <OriginalBox api={api} toast={toast} original={original} onDone={onSaved} />}
+                {hasDayFacts(cell) && (
+                    <div className="space-y-1">
+                        <WindowLabel text="По «Отметкам»" lines={FACTS_HINT} />
+                        <DayFacts cell={cell} live={live} />
                     </div>
-                    <input className={FIELD} value={value} onChange={(event) => setValue(event.target.value)}
-                           placeholder="Часы числом или буква" aria-label="Значение дня" />
-                </div>
-                <div className="space-y-1">
-                    <div className="px-1 text-[12px] font-medium text-slate-500">Под ячейкой</div>
-                    <input className={FIELD} value={minutes} onChange={(event) => setMinutes(event.target.value)}
-                           placeholder="Минуты: −15 опоздание, +40 переработка" aria-label="Минуты" />
-                </div>
-                <div className="px-1 text-[12px] text-slate-500">По расчёту: {computedText}</div>
+                )}
+                {readOnly ? (
+                    cell.edited && <div className="px-1 text-[12px] text-slate-500">В табеле — правка HR: {tableText}</div>
+                ) : (
+                    <>
+                        <div className="space-y-1">
+                            <WindowLabel text="Значение дня"
+                                         lines={[...legend.map((item) => `${item.code} — ${item.text}`), VALUE_HINT_TAIL]} />
+                            <div className="flex gap-1.5">
+                                {QUICK.map((item) => (
+                                    <button key={item} type="button" onClick={() => setValue(item)}
+                                            className={`h-9 flex-1 rounded-xl text-[13.5px] font-semibold transition ${String(value) === item ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>
+                                        {item}
+                                    </button>
+                                ))}
+                            </div>
+                            <input className={FIELD} value={value} onChange={(event) => setValue(event.target.value)}
+                                   placeholder="Часы числом или буква" aria-label="Значение дня" />
+                        </div>
+                        <div className="space-y-1">
+                            <WindowLabel text="Под ячейкой" lines={MINUTES_HINT} />
+                            <input className={FIELD} value={minutes} onChange={(event) => setMinutes(event.target.value)}
+                                   placeholder="Минуты: −15 опоздание, +40 переработка" aria-label="Минуты" />
+                        </div>
+                        <div className="flex items-center px-1 text-[12px] text-slate-500">
+                            <span>По расчёту: {computedText}</span>
+                            <InfoHint title="По расчёту" text={COMPUTED_HINT} side="left" className="ml-1.5 align-middle" />
+                        </div>
+                    </>
+                )}
                 {cell.edited && (cell.edited_by || cell.edited_at) && (
                     <div className="px-1 text-[12px] text-slate-500">
                         Изменено: {[cell.edited_by, dateText(cell.edited_at)].filter(Boolean).join(' · ')}
@@ -362,11 +499,16 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
     const legend = (boot.legend || []).map((item) => `${item.code} — ${item.text}`).join('\n')
         + '\nПесочные часы — Б/С или приостановление ждёт оригинала заявления: «А» встанет, когда HR отметит «Оригинал получен».'
         + '\nПод ячейкой — минуты опоздания по «Отметкам». Точка — ручная правка HR; янтарная — в «Отметках» нет отметок.'
+        + '\nНажмите на день — приход и уход против плана, опоздание и переработка. «Опоздания» и «Переработки» в конце строки — сколько раз за месяц и сколько всего.'
         + '\nСегодняшний день — по отметкам на момент открытия, не старше 2 минут; янтарная точка — когда смена уже началась, а прихода нет.';
 
     const printNow = () => {
         if (model && !printModel(model, shown)) toast?.('Разрешите всплывающие окна для печати', 'warning');
     };
+    /* День открывается правкой в открытом месяце и окном «посмотреть» в закрытом — если там есть
+       что показать по «Отметкам». */
+    const canOpenCell = (cell) => !stale && (!closed || hasDayFacts(cell));
+    const openDay = (person, day, cell) => openCell({ person, day, cell, month: model.month, readOnly: Boolean(closed) });
     const closeOrReopen = () => (closed ? toggleClose() : setConfirmClose(true));
     /* Телефон: печать, журнал, Excel и закрытие месяца — одним меню «Действия», а не четырьмя рядами кнопок. */
     const actions = [
@@ -497,7 +639,7 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                                             <div className="text-[10px] font-medium">{day.weekday}</div>
                                         </th>
                                     ))}
-                                    {['Смен', 'Часов', 'Пропуск.', 'Минут', 'Комментарий'].map((label) => (
+                                    {['Смен', 'Часов', 'Пропуск.', 'Опоздания', 'Переработки', 'Комментарий'].map((label) => (
                                         <th key={label} className="border-b border-l border-slate-100 px-2 py-2 text-center">{label}</th>
                                     ))}
                                 </tr>
@@ -508,7 +650,7 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                                     return (
                                         <React.Fragment key={group.name}>
                                             <tr>
-                                                <td colSpan={model.days.length + 7}
+                                                <td colSpan={model.days.length + 8}
                                                     className="sticky left-0 border-b border-slate-100 bg-slate-50/80 px-3 py-1.5 text-[11.5px] font-semibold uppercase tracking-wide text-slate-500">
                                                     {group.name} · {group.count}
                                                 </td>
@@ -528,12 +670,12 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                                                     {person.cells.map((cell, index) => {
                                                         const day = model.days[index];
                                                         const tone = cellTone(cell.v);
-                                                        const clickable = !closed && !stale;
+                                                        const clickable = canOpenCell(cell);
                                                         return (
                                                             <td key={day.date}
                                                                 className={`relative border-b border-l border-slate-100 p-0 text-center ${day.weekend || day.holiday ? 'bg-slate-50/70' : ''}`}>
                                                                 <button type="button" disabled={!clickable}
-                                                                        onClick={() => openCell({ person, day, cell, month: model.month })}
+                                                                        onClick={() => openDay(person, day, cell)}
                                                                         className={`flex h-full min-h-[40px] w-full flex-col items-center justify-center gap-0.5 leading-none ${clickable ? 'hover:bg-blue-50/60' : 'cursor-default'}`}>
                                                                     {cell.edited && <span className="absolute left-1 top-1 h-1.5 w-1.5 rounded-full bg-blue-500" />}
                                                                     {cell.no_marks && !cell.edited && <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-amber-400" title="Нет отметок в «Отметках»" />}
@@ -550,11 +692,17 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
                                                     <td className="border-b border-l border-slate-100 px-2 py-2 text-center text-[12.5px] font-medium text-slate-800">{person.totals.shifts}</td>
                                                     <td className="border-b border-l border-slate-100 px-2 py-2 text-center text-[12.5px] text-slate-700">{person.totals.hours}</td>
                                                     <td className={`border-b border-l border-slate-100 px-2 py-2 text-center text-[12.5px] ${person.totals.absences ? 'text-slate-800' : 'text-slate-300'}`}>{person.totals.absences}</td>
-                                                    <td className={`border-b border-l border-slate-100 px-2 py-2 text-center text-[12.5px] tabular-nums ${person.totals.minutes < 0 ? 'font-semibold text-rose-500' : 'text-slate-300'}`}>{person.totals.minutes}</td>
+                                                    <td className="border-b border-l border-slate-100 px-2 py-2 text-center">
+                                                        <MonthCount count={person.totals.late_days} minutes={person.totals.late_minutes} late />
+                                                    </td>
+                                                    <td className="border-b border-l border-slate-100 px-2 py-2 text-center">
+                                                        <MonthCount count={person.totals.over_days} minutes={person.totals.over_minutes} />
+                                                    </td>
                                                     <td className="border-b border-l border-slate-100 p-0">
                                                         <button type="button" disabled={!!closed || stale} onClick={() => openNote({ person, month: model.month })}
                                                                 className="block h-full min-h-10 w-full min-w-40 max-w-56 px-2 py-2 text-left text-[12px] text-slate-600 hover:bg-blue-50/60 disabled:hover:bg-transparent">
-                                                            <span className="line-clamp-2">{person.note || <span className="text-slate-400">{person.note_auto}</span>}</span>
+                                                            {/* Переработка стоит своей колонкой — в комментарии на экране её не повторяем. */}
+                                                            <span className="line-clamp-2">{person.note || <span className="text-slate-400">{person.note_events ?? person.note_auto}</span>}</span>
                                                         </button>
                                                     </td>
                                                 </tr>
@@ -580,12 +728,13 @@ export default function HrTimesheetTab({ api, boot, toast, rulesVersion }) {
             {keptMonthPerson && model && (
                 <PersonMonthSheet key={monthToken} open={monthPersonId === keptMonthPerson} model={model}
                                   person={everyone.find((person) => person.user_id === keptMonthPerson)}
-                                  editable={!closed && !stale} onClose={closeMonthPerson}
-                                  onEditCell={(person, day, cell) => openCell({ person, day, cell, month: model.month })}
+                                  editable={!closed && !stale} canOpenCell={canOpenCell} onClose={closeMonthPerson}
+                                  onEditCell={openDay}
                                   onEditNote={(person) => openNote({ person, month: model.month })} />
             )}
             {keptCell && (
-                <CellEditor key={cellToken} open={editCell === keptCell} api={api} toast={toast} target={keptCell} onClose={closeCell}
+                <CellEditor key={cellToken} open={editCell === keptCell} api={api} toast={toast} target={keptCell}
+                            legend={boot.legend || []} onClose={closeCell}
                             onSaved={() => { closeCell(); load(); loadOriginals(); }} />
             )}
             {keptOriginals && (

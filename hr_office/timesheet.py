@@ -13,7 +13,9 @@
   3. иначе — календарь 5/2 (или 6/1) с праздниками РК.
 
 Из «Отметок» берётся факт: минуты опоздания (под ячейкой, со знаком минус, как в
-образце HR) и переработка (в комментарий). Прошедшие дни — из кэша «Отметок»;
+образце HR) и переработка (в комментарий). Окно дня показывает отметки дня — приход и
+уход против плана, опоздание, переработку; в конце строки экрана — сколько было
+опозданий и переработок за месяц и их минуты (владелец, 15.12.2026). Прошедшие дни — из кэша «Отметок»;
 сегодняшний на экране и в выгрузке — как в самих «Отметках», на момент открытия
 (решение владельца 14.12.2026), закрытие месяца — по вчерашний день. Ручная правка
 HR главнее расчёта; закрытый месяц отдаётся из снимка и не пересчитывается.
@@ -21,6 +23,7 @@ HR главнее расчёта; закрытый месяц отдаётся �
 
 import json
 import logging
+import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
@@ -89,6 +92,32 @@ def _parse_dt(value):
         return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
     except ValueError:
         return None
+
+
+def _local_tz():
+    try:
+        from group_late import config
+        return config.TZ
+    except Exception:  # noqa: BLE001
+        from zoneinfo import ZoneInfo
+        return ZoneInfo('Asia/Almaty')
+
+
+def _moment(value):
+    """Время строки «Отметок» в поясе компании: в кэше оно с поясом (+05:00), но срез строки
+    показал бы UTC, будь там «Z»."""
+    moment = _parse_dt(value)
+    if moment is None:
+        return None
+    zone = _local_tz()
+    return moment.astimezone(zone) if moment.tzinfo else moment.replace(tzinfo=zone)
+
+
+def _clock(rows, key, pick):
+    """«ЧЧ:ММ» самого раннего (pick=min) или позднего (max) значения поля среди строк дня: у дня из
+    двух строк приход — первый, уход — последний."""
+    moments = [moment for moment in (_moment(row.get(key)) for row in rows) if moment]
+    return pick(moments).strftime('%H:%M') if moments else None
 
 
 # ── Состав ──────────────────────────────────────────────────────────────────
@@ -163,8 +192,25 @@ def day_fact(rows):
                 plan_hours = max(0.0, span - _lunch_hours(span))
     elif any(row.get('plan_mode') == 'hours' and row.get('hours_norm') for row in rows):
         plan_hours = float(next(row['hours_norm'] for row in rows if row.get('hours_norm')))
+    norm = next((float(row['hours_norm']) for row in rows
+                 if row.get('plan_mode') == 'hours' and row.get('hours_norm')), None)
     return {'late': late, 'over': over, 'present': present, 'absent': absent, 'planned': plan_hours is not None,
-            'plan_hours': plan_hours}
+            'plan_hours': plan_hours,
+            # Для окна дня: смена по плану, приход и уход (у почасовика вместо смены — норма часов).
+            'plan_in': _clock(rows, 'plan_in', min), 'plan_out': _clock(rows, 'plan_out', max),
+            'in': _clock(rows, 'fact_in', min), 'out': _clock(rows, 'fact_out', max), 'norm': norm}
+
+
+# Что из факта дня уходит в ячейку для окна дня. Пустое не пишется: ячеек в месяце сотни, а снимок
+# закрытого табеля хранится целиком.
+DAY_FACT_KEYS = ('plan_in', 'plan_out', 'in', 'out', 'norm', 'late', 'over')
+
+
+def cell_fact(fact):
+    """Отметки дня для окна ячейки — как их записали «Отметки», без правок HR (правку окно
+    показывает отдельно): план, приход и уход, опоздание и переработка."""
+    details = {key: fact[key] for key in DAY_FACT_KEYS if fact.get(key)}
+    return details or None
 
 
 # ── План ────────────────────────────────────────────────────────────────────
@@ -276,9 +322,11 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
     kind = rules.clean_employment_type(person.get('contract_employment_type') or person.get('employment_type'))
     originals = {}
     cells = []
-    over_total = 0
+    # Переработка каждого дня — как она идёт в итог: по «Отметкам» или «+N» HR под ячейкой.
+    day_over = []
     for day in days:
         cell = {'v': '', 'm': None, 'cv': '', 'cm': None, 'edited': False, 'no_marks': False}
+        over = 0
         employed = not not_employed(day, hired, dismissals)
         if not employed:
             # Выгрузка пишет поверх таких дней «Прием дд/мм/гггг» / «Увольнение …» — как табель HR.
@@ -313,8 +361,12 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
                     cell['no_marks'] = True
             else:
                 cell['cv'] = rules.CODE_DAY_OFF
-            if fact and day <= fact_until and fact['over'] > 0 and period not in rules.EXCUSED_PERIODS:
-                over_total += int(fact['over'])
+            if fact and day <= fact_until:
+                details = cell_fact(fact)
+                if details:
+                    cell['fact'] = details
+                if fact['over'] > 0 and period not in rules.EXCUSED_PERIODS:
+                    over = int(fact['over'])
         edit = edits.get(day)
         cell['v'] = cell['cv']
         cell['m'] = cell['cm']
@@ -331,9 +383,17 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
                 minutes = edit['minutes']
                 cell['m'] = int(minutes) if str(minutes).lstrip('+-').isdigit() else minutes
                 cell['edited'] = True
+                if isinstance(cell['m'], int) and cell['m'] > 0:
+                    # «+40» под ячейкой — переработка дня по HR (так подсказывает поле окна), главнее расчёта.
+                    over = cell['m']
+        day_over.append(over)
         cells.append(cell)
 
     numbers = [rules.number_or_none(cell['v']) for cell in cells]
+    # Опоздание дня — то, что стоит под ячейкой со знаком минус, с правками HR: пустая правка снимает
+    # опоздание по уважительной причине, и в итог оно не идёт.
+    late = [-cell['m'] for cell in cells if isinstance(cell['m'], int) and cell['m'] < 0]
+    over_total = sum(day_over)
     plan_days = len(plan)
     plan_hours = sum(plan.values())
     auto_parts = []
@@ -342,6 +402,7 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
     for start, _end in dismissals:
         if days[0] <= start <= days[-1]:
             auto_parts.append(f'Увольнение {rules.date_dots(start)}')
+    events = '; '.join(auto_parts)
     if over_total:
         auto_parts.append(f'Переработка {over_total} мин')
     return {
@@ -360,15 +421,44 @@ def build_person_row(person, days, *, holidays, until, fact_until, plan, plan_so
             'hours': _round_hours(sum(value for value in numbers if value is not None)),
             'absences': sum(1 for cell in cells if cell['v'] in rules.ABSENCE_CODES),
             'minutes': sum(cell['m'] for cell in cells if isinstance(cell['m'], int)),
+            # Конец строки на экране: сколько раз опоздал и переработал за месяц и сколько минут.
+            'late_days': len(late),
+            'late_minutes': sum(late),
+            'over_days': sum(1 for minutes in day_over if minutes > 0),
+            'over_minutes': over_total,
         },
         'overwork': over_total,
         'hired_on': hired.isoformat() if hired and days[0] <= hired <= days[-1] else None,
         'dismissed_on': next((start.isoformat() for start, _end in dismissals if days[0] <= start <= days[-1]), None),
         'note': note if note is not None else '',
         'note_auto': '; '.join(auto_parts),
+        # Тот же комментарий без «Переработка N мин»: на экране у переработки своя колонка, а в файле
+        # и печати HR она по-прежнему в комментарии.
+        'note_events': events,
         'active': person.get('status') not in ('fired', 'dismissal'),
         'originals': list(originals.values()),
     }
+
+
+OVERWORK_NOTE = re.compile(r'Переработка \d+ мин')
+
+
+def fill_day_totals(model):
+    """Снимок табеля, закрытого раньше итогов опозданий и переработок (15.12.2026): итоги считаются
+    по самому снимку — опоздания по минутам под ячейками, переработка — итог месяца из снимка (по дням
+    её там нет, число дней неизвестно). В базе снимок не меняется."""
+    for group in model.get('groups') or ():
+        for person in group.get('people') or ():
+            totals = person.setdefault('totals', {})
+            if 'late_days' not in totals:
+                late = [-cell['m'] for cell in person.get('cells') or ()
+                        if isinstance(cell.get('m'), int) and not isinstance(cell.get('m'), bool) and cell['m'] < 0]
+                totals.update(late_days=len(late), late_minutes=sum(late), over_days=None,
+                              over_minutes=int(person.get('overwork') or 0))
+            if 'note_events' not in person:
+                parts = str(person.get('note_auto') or '').split('; ')
+                person['note_events'] = '; '.join(part for part in parts if part and not OVERWORK_NOTE.fullmatch(part))
+    return model
 
 
 def unresolved_originals(model):

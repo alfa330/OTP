@@ -363,6 +363,8 @@ def build_hr_office_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 # Закрытый месяц — только из снимка, и выгрузка по выбранным людям тоже: иначе
                 # файл для бухгалтерии разошёлся бы с закрытым табелем.
                 model = closure['snapshot'] if isinstance(closure['snapshot'], dict) else json.loads(closure['snapshot'])
+                # Снимки до 15.12.2026 — без итогов опозданий и переработок: досчитываются по самому снимку.
+                timesheet.fill_day_totals(model)
                 model['closed'] = {'by': names.get(closure['closed_by']), 'at': _iso(closure['closed_at'])}
                 if user_ids:
                     wanted = set(user_ids)

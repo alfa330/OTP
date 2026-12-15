@@ -1,15 +1,16 @@
 import React from 'react';
 import { ChevronRight } from 'lucide-react';
 import { IosModal, iosCard } from '../ui/ios';
-import { cellTone } from './hrOffice';
+import { cellTone, minutesText } from './hrOffice';
 import { CELL_TONE, Empty, OriginalWaitMark } from './hrUi';
 
 /*
  * Табель на телефоне (владелец 12.11.2026: «адаптив … и для телефона тоже»). Таблица на 31 день в
  * 390 px — это колонка имён и дни за краем экрана, поэтому на узком экране табель — список людей с
  * итогами месяца, а месяц человека — отдельным экраном: день строкой, значение и минуты опоздания,
- * правка — тем же окном ячейки, что на компьютере. Сетка (flex, а не grid-cols-[…]) — оболочка
- * телефона (mobile-shell.css) схлопывает произвольные сетки в одну колонку.
+ * нажатие на день — то же окно дня, что на компьютере (отметки, опоздание, переработка, правка).
+ * Сетка (flex, а не grid-cols-[…]) — оболочка телефона (mobile-shell.css) схлопывает произвольные
+ * сетки в одну колонку.
  */
 
 const MONTH_DAY = { ПН: 'пн', ВТ: 'вт', СР: 'ср', ЧТ: 'чт', ПТ: 'пт', СБ: 'сб', ВС: 'вс' };
@@ -39,10 +40,19 @@ export function TimesheetPhoneList({ groups, onOpen }) {
                                 <span className="block truncate text-[12.5px] text-slate-500">
                                     {[person.job_title, person.contract_label].filter(Boolean).join(' · ') || '—'}
                                 </span>
-                                <span className="mt-0.5 block truncate text-[12.5px] tabular-nums text-slate-600">
+                                {/* Без обрезки: с опозданиями и переработками итоги переносятся на вторую строку —
+                                    частями целиком, а не посреди числа. Время — на экране месяца человека. */}
+                                <span className="mt-0.5 block text-[12.5px] tabular-nums text-slate-600">
                                     {totalsLine(person)}
-                                    {person.totals.minutes < 0 && (
-                                        <span className="font-medium text-rose-500"> · {person.totals.minutes} мин</span>
+                                    {person.totals.late_minutes > 0 && (
+                                        <span className="whitespace-nowrap font-medium text-rose-500"> · опозданий {person.totals.late_days}</span>
+                                    )}
+                                    {person.totals.over_minutes > 0 && (
+                                        <span className="whitespace-nowrap">
+                                            {person.totals.over_days != null
+                                                ? ` · переработок ${person.totals.over_days}`
+                                                : ` · переработка ${minutesText(person.totals.over_minutes)}`}
+                                        </span>
                                     )}
                                 </span>
                             </span>
@@ -58,16 +68,28 @@ export function TimesheetPhoneList({ groups, onOpen }) {
 function Stat({ label, value, tone = 'text-slate-900' }) {
     return (
         <div className="min-w-0 grow basis-0 rounded-2xl bg-white px-2 py-2.5 text-center ring-1 ring-slate-200/60">
-            <div className={`text-[17px] font-semibold tabular-nums ${tone}`}>{value}</div>
+            <div className={`truncate text-[17px] font-semibold tabular-nums ${tone}`}>{value}</div>
             <div className="truncate text-[11px] text-slate-500">{label}</div>
         </div>
     );
 }
 
-/* Месяц человека экраном: итоги плитками, дни строками; день и комментарий правятся окнами табеля. */
-export function PersonMonthSheet({ open = true, model, person, editable, onClose, onEditCell, onEditNote }) {
+/* Опоздания или переработки за месяц плиткой: сколько раз — крупно, всего времени — подписью. У снимков,
+   закрытых до 15.12.2026, переработка по дням не записана — там крупно само время. */
+function MonthStat({ label, count, minutes, late = false }) {
+    if (!minutes) return <Stat label={label} value={0} />;
+    const text = minutesText(minutes);
+    return (
+        <Stat label={count == null ? label : `${label} · ${text}`} value={count == null ? text : count}
+              tone={late ? 'text-rose-500' : 'text-slate-900'} />
+    );
+}
+
+/* Месяц человека экраном: итоги плитками, дни строками; день и комментарий открываются окнами табеля. */
+export function PersonMonthSheet({ open = true, model, person, editable, canOpenCell = () => editable, onClose, onEditCell, onEditNote }) {
     if (!person) return null;
-    const comment = person.note || person.note_auto || '';
+    // Переработка стоит своей плиткой — в комментарии её не повторяем.
+    const comment = person.note || (person.note_events ?? person.note_auto) || '';
     return (
         <IosModal open={open} onClose={onClose} maxWidth="max-w-lg" title={person.name}
                   subtitle={[person.job_title, person.contract_label].filter(Boolean).join(' · ') || model.title}>
@@ -75,12 +97,16 @@ export function PersonMonthSheet({ open = true, model, person, editable, onClose
                 <div className="px-1 text-[13px] text-slate-500">
                     {model.title} · план {person.plan_days} дн · {String(person.plan_hours).replace('.', ',')} ч{person.schedule ? ` · ${person.schedule}` : ''}
                 </div>
-                <div className="flex gap-2">
-                    <Stat label="смен" value={person.totals.shifts} />
-                    <Stat label="часов" value={String(person.totals.hours).replace('.', ',')} />
-                    <Stat label="пропусков" value={person.totals.absences} />
-                    <Stat label="минут" value={person.totals.minutes}
-                          tone={person.totals.minutes < 0 ? 'text-rose-500' : 'text-slate-900'} />
+                <div className="flex flex-col gap-2">
+                    <div className="flex gap-2">
+                        <Stat label="смен" value={person.totals.shifts} />
+                        <Stat label="часов" value={String(person.totals.hours).replace('.', ',')} />
+                        <Stat label="пропусков" value={person.totals.absences} />
+                    </div>
+                    <div className="flex gap-2">
+                        <MonthStat label="опозданий" count={person.totals.late_days} minutes={person.totals.late_minutes} late />
+                        <MonthStat label="переработок" count={person.totals.over_days} minutes={person.totals.over_minutes} />
+                    </div>
                 </div>
                 <button type="button" disabled={!editable} onClick={() => onEditNote(person)}
                         className={`${iosCard} flex w-full items-center gap-3 px-4 py-3 text-left disabled:opacity-100`}>
@@ -99,7 +125,7 @@ export function PersonMonthSheet({ open = true, model, person, editable, onClose
                         const tone = cellTone(cell.v);
                         const minutes = cell.m !== null && cell.m !== undefined && cell.m !== '' ? cell.m : null;
                         return (
-                            <button key={day.date} type="button" disabled={!editable} onClick={() => onEditCell(person, day, cell)}
+                            <button key={day.date} type="button" disabled={!canOpenCell(cell)} onClick={() => onEditCell(person, day, cell)}
                                     className="relative flex w-full items-center gap-3 px-4 py-2.5 text-left transition active:bg-slate-50 disabled:active:bg-transparent">
                                 <span className={`w-14 shrink-0 tabular-nums ${off ? 'text-slate-400' : 'text-slate-700'}`}>
                                     <span className="text-[15px] font-medium">{day.day}</span>

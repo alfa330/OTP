@@ -306,6 +306,23 @@ class ExportRouteTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(calls, [True, True, False])
 
+    def test_closed_month_snapshot_gets_late_and_overwork_totals(self):
+        """Снимок, закрытый до итогов опозданий и переработок (15.12.2026), досчитывается при открытии."""
+        from hr_office import queries
+        snapshot = {'month': '2026-10', 'title': 'Октябрь 2026', 'project': 'ЦО', 'until': '2026-10-31', 'days': [],
+                    'pending_days': [], 'facts_ok': True, 'groups': [{'name': 'ЦО', 'people': [
+                        {'user_id': 1, 'name': 'Тестова Анна', 'cells': [{'m': -14}, {'m': None}],
+                         'totals': {'minutes': -14}, 'overwork': 30, 'note_auto': 'Переработка 30 мин'}]}]}
+        closure = {'snapshot': snapshot, 'closed_by': 1, 'closed_at': None}
+        with mock.patch.object(queries, 'get_closure', lambda *_args: closure), \
+                mock.patch.object(queries, 'user_names', lambda *_args: {}):
+            response = self._client(_Db()).get('/api/hr_office/timesheet?month=2026-10&project=ЦО')
+        self.assertEqual(response.status_code, 200)
+        person = response.get_json()['groups'][0]['people'][0]
+        self.assertEqual((person['totals']['late_days'], person['totals']['late_minutes']), (1, 14))
+        self.assertEqual((person['totals']['over_days'], person['totals']['over_minutes']), (None, 30))
+        self.assertEqual(person['note_events'], '')
+
     def test_people_page_route_passes_window(self):
         seen = {}
 
