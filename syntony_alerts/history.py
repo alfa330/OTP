@@ -14,12 +14,15 @@
   ноль, а пусто.
 * **Голосовые не расшифровываются:** за месяц их тысячи, а просьба водителя почти всегда видна и
   из ответа ИИ.
+
+Правила отбора меняются — таблица идёт за ними: recheck перепроверяет передачи, заведённые прежними
+(поднять RULES), и лишние из таблицы уходят.
 """
 
 import logging
 import threading
 import time
-from collections import defaultdict, namedtuple
+from collections import Counter, defaultdict, namedtuple
 from datetime import timedelta
 
 from syntony_chats import store as chat_store
@@ -30,6 +33,10 @@ logger = logging.getLogger(__name__)
 
 MARK_SINCE = 'ai_alerts_since'
 MARK_LIVE = 'ai_alerts_live'
+# Номер правил отбора. 1 — 15.12.2026; 2 — в тот же день: по описанию «просит подключить тариф к
+# аккаунту» передача техподдержки считалась регистрацией.
+RULES = 2
+MARK_RULES = 'ai_alerts_rules_%d' % RULES
 START_AFTER_SECONDS = 60        # приложение поднимается, бот и вебхуки — раньше истории
 BATCH = 100                     # диалогов за один запрос переписки
 PAUSE_SECONDS = 0.2             # между пачками: один поток не должен занимать базу сплошь
@@ -58,6 +65,14 @@ def _cases(db, start, end, snapshots):
     return sorted(cases, key=lambda case: (case['event_at'], case['source_key'].startswith('msg:'), case['source_key']))
 
 
+def _described(case, conversation, messages):
+    """Случай с темой и словами водителя из переписки за сутки до него или None: не про регистрацию."""
+    item, at = dict({'certain': False, 'ai_text': None, 'summary': None, 'reason': None}, **case), case['event_at']
+    context = [message for message in messages if at - rules.CONTEXT_WINDOW <= message['created_at'] <= at]
+    found = service.describe(item, conversation or {}, context[-store.CONTEXT_LIMIT:])
+    return None if found is None else dict(item, **found)
+
+
 def _fill_batch(db, cases, start, end):
     """Случаи нескольких диалогов → сколько заведено. Повтор в том же чате — к прежнему случаю.
     Чтение, разбор и запись — по отдельности: разбор не держит транзакцию открытой."""
@@ -67,16 +82,9 @@ def _fill_batch(db, cases, start, end):
         conversations = store.get_conversations(cursor, ids)
         messages = store.load_messages_of(cursor, ids, start - rules.CONTEXT_WINDOW, end)
         alerts = store.alerts_of(cursor, ids, start - rules.REPEAT_WINDOW, end + rules.REPEAT_WINDOW)
-    found = []
-    for case in cases:
-        if case['source_key'] in known:
-            continue
-        cid, at = case['conversation_id'], case['event_at']
-        context = [item for item in messages[cid] if at - rules.CONTEXT_WINDOW <= item['created_at'] <= at]
-        item = dict({'certain': False, 'ai_text': None, 'summary': None, 'reason': None}, **case)
-        described = service.describe(item, conversations.get(cid) or {}, context[-store.CONTEXT_LIMIT:])
-        if described is not None:
-            found.append(dict(item, **described))
+    found = [_described(case, conversations.get(case['conversation_id']), messages[case['conversation_id']])
+             for case in cases if case['source_key'] not in known]
+    found = [case for case in found if case is not None]
     if not found:
         return 0
     added = 0
@@ -124,6 +132,7 @@ def fill(db, *, now=None, sleep=time.sleep):
     with db._get_cursor() as cursor:
         store.fill_human_replies(cursor, since)
         chat_store.set_mark(cursor, MARK_LIVE, live)
+        chat_store.set_mark(cursor, MARK_RULES, now)
         chat_store.set_mark(cursor, MARK_SINCE, since)
         counts = store.count_alerts(cursor, since, now)
     logger.info('Отказы ИИ Syntony: прошлые дни заполнены с %s — заведено случаев %s, всего в таблице: %s',
@@ -132,11 +141,82 @@ def fill(db, *, now=None, sleep=time.sleep):
     return added
 
 
+def _next_handoff(removed, conversation, messages):
+    """Передача, которая числилась повтором снятого случая: первая в том же чате за 12 часов после
+    него, если она про регистрацию, → случай или None. Иначе вместе с вопросом о тарифе из таблицы
+    ушёл бы и водитель, который через час попросил его зарегистрировать."""
+    since = removed['event_at']
+    for message in messages:
+        if not since < message['created_at'] < since + rules.REPEAT_WINDOW:
+            continue
+        case = service.case_from_message(dict(message, conversation_id=removed['conversation_id']),
+                                         now=message['created_at'])
+        if case is not None and case['kind'] == rules.KIND_HANDOFF:
+            found = _described(case, conversation, messages)
+            if found is not None:
+                return found
+    return None
+
+
+def recheck(db, *, now=None, sleep=time.sleep):
+    """Передачи, заведённые прежними правилами, — по нынешним → сколько снято или None: уже
+    перепроверены. Снятое остаётся строкой «не про регистрацию» и уходит с уборкой."""
+    now = now or service._utcnow()
+    with db._get_cursor() as cursor:
+        if MARK_RULES in chat_store.get_marks(cursor):
+            return None
+        since, items = store.oldest_message(cursor) or now, store.handoffs_to_recheck(cursor)
+    seen, removed, instead = Counter(), Counter(), 0
+    for index in range(0, len(items), BATCH):
+        batch = items[index:index + BATCH]
+        ids = sorted({item['conversation_id'] for item in batch})
+        with db._get_cursor() as cursor:
+            conversations = store.get_conversations(cursor, ids)
+            messages = store.load_messages_of(cursor, ids, batch[0]['event_at'] - rules.CONTEXT_WINDOW,
+                                              batch[-1]['event_at'] + rules.REPEAT_WINDOW)
+        gone, renamed, added = [], [], []
+        for item in batch:
+            cid, said = item['conversation_id'], item['client_text'] or ''
+            conversation = conversations.get(cid)
+            support = rules.is_support((conversation or {}).get('channel_id'))
+            found = _described(item, conversation, messages[cid])
+            seen[support] += 1
+            # Начало разговора убрали вместе со старой перепиской, или просьба была голосом: того,
+            # что решило дело, в переписке нет — остаются слова, записанные в самом случае.
+            partial = (conversation is None or item['event_at'] - rules.CONTEXT_WINDOW < since
+                       or rules.VOICE_PREFIX in said)
+            if partial and (found or not support or rules.asked_in(said, support)):
+                continue
+            if found is None:
+                removed[support] += 1
+                gone.append(item['id'])
+                added.append(_next_handoff(item, conversation, messages[cid]))
+            elif found['topic'] != item['topic']:
+                renamed.append((item['id'], found['topic']))
+        with db._get_cursor() as cursor:
+            for alert_id in gone:
+                store.set_state(cursor, alert_id, 'skipped')
+            for alert_id, topic in renamed:
+                store.set_topic(cursor, alert_id, topic)
+            for case in filter(None, added):
+                store.confirm(cursor, store.add_past(cursor, case, 'alert'), **case)
+                instead += 1
+        sleep(PAUSE_SECONDS)
+    with db._get_cursor() as cursor:
+        store.fill_human_replies(cursor, since)
+        chat_store.set_mark(cursor, MARK_RULES, now)
+    logger.info('Отказы ИИ Syntony: передачи перепроверены по новым правилам — про регистрацию на номерах '
+                'техподдержки %s из %s, на остальных %s из %s; вместо снятых взято следующих в чате %s',
+                seen[True] - removed[True], seen[True], seen[False] - removed[False], seen[False], instead)
+    return sum(removed.values())
+
+
 def _run(db):
     time.sleep(START_AFTER_SECONDS)
     for pause in (300, 1800, None):
         try:
             fill(db)
+            recheck(db)
             return
         except Exception as exc:  # noqa: BLE001 — в следе SQL с параметрами, то есть переписка
             logger.error('Отказы ИИ Syntony: прошлые дни не заполнены (%s %s)%s', type(exc).__name__,

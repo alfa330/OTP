@@ -23,7 +23,8 @@ from syntony_alerts import history, phrases, report, rules, schema, service, sto
 from syntony_chats import routes, rules as chat_rules, store as chat_store, sync  # noqa: E402
 from test_syntony_alerts import ASKS_TO_REGISTER, N, Post, token  # noqa: E402,F401
 from test_syntony_chats import SECRET, body_of, signed  # noqa: E402
-from test_szov_chat_syntony_postgres import PORT, api_conversation, api_message, db  # noqa: E402,F401
+from test_szov_chat_syntony_postgres import (  # noqa: E402,F401
+    OP_CHANNEL, PORT, SZOV_CHANNEL, api_conversation, api_message, db)
 
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SYNTONY_CHATS_TEST_PORT)')
 
@@ -52,14 +53,14 @@ class Net:
             db=db, environ={chat_rules.ENV_SECRET: SECRET}, on_message=lambda: self.kicks.append(1)))
         self.client = app.test_client()
 
-    def hook(self, cid, who, text, at=None, *, kind='text', handoff=None, assigned='ai', mid=None):
+    def hook(self, cid, who, text, at=None, *, kind='text', handoff=None, assigned='ai', mid=None, channel=OP_CHANNEL):
         """Сообщение диалога вебхуком Syntony — как на проде: подпись, снимок диалога, сообщение."""
         at = at or ago(seconds=1)
         self._number += 1
         message = api_message(mid or 'm-%d' % self._number, cid, iso(at),
                               direction='inbound' if who == 'contact' else 'outbound', sender=who)
         message.update(text=text, contentType=kind)
-        conversation = api_conversation(cid, iso(at), handoff=handoff, phone=PHONE)
+        conversation = api_conversation(cid, iso(at), channel, handoff=handoff, phone=PHONE)
         conversation.update(assignedTo={'kind': assigned} if assigned else None, lastMessageAt=iso(at),
                             lastInboundAt=iso(at) if who == 'contact' else iso(at - timedelta(minutes=1)))
         conversation['contact']['name'] = 'Тестовый Водитель'
@@ -173,6 +174,19 @@ def test_handoff_about_registration_is_sent_and_about_documents_is_not(net):
     assert [row[2:] for row in net.rows()] == [(None, 'skipped'), ('registration', 'alert')]
 
 
+def test_support_line_passes_only_direct_requests(net):
+    """Номер техподдержки: просьба о тарифе — не случай, даже если ИИ описал её «подключить к аккаунту»."""
+    net.bind()
+    for cid, words, summary in (
+            ('c-tariff', 'Грузовой тариф тіркеп беріңізші', 'Водитель просит подключить тариф к аккаунту'),
+            ('c-work', 'Хочу работать на комфорте', 'Водитель просит подключить комфорт'),
+            ('c-join', 'Мені тіркеп беріңізші', 'Вопрос водителя')):
+        at = ago(seconds=20)
+        net.hook(cid, 'contact', words, ago(seconds=40), channel=SZOV_CHANNEL)
+        net.hook(cid, 'ai', TO_SPECIALIST, at, channel=SZOV_CHANNEL, handoff={'requestedAt': iso(at), 'summary': summary})
+    assert ['c-join' in item['text'] for item in net.work()] == [True]
+
+
 def test_handoff_from_the_snapshot_brings_the_reason_and_the_summary(net):
     net.bind()
     at = ago(seconds=20)
@@ -280,6 +294,21 @@ def test_silence_about_registration_is_reported_once(net):
     assert net.work(chores=service._Chores()) == []
     service._silent_seen.clear()                        # worker перезапустили
     assert net.work(chores=service._Chores()) == []
+
+
+def test_silence_on_a_support_line_needs_a_direct_request(net):
+    net.bind()
+    _sync_ran(net)
+    net.hook('c-work', 'contact', 'Хочу работать на комфорте', ago(minutes=12), channel=SZOV_CHANNEL)
+    net.hook('c-join', 'contact', 'Мені тіркеп беріңізші', ago(minutes=12), channel=SZOV_CHANNEL)
+    net.hook('c-voice', 'contact', '', ago(minutes=12), kind='audio', channel=SZOV_CHANNEL)
+    net.hook('c-asked', 'contact', 'Мені тіркеп беріңізші', ago(minutes=14), channel=SZOV_CHANNEL)
+    net.hook('c-asked', 'ai', 'Қай қаладансыз?', ago(minutes=13), channel=SZOV_CHANNEL)
+    net.hook('c-asked', 'contact', 'Хочу работать на комфорте', ago(minutes=12), channel=SZOV_CHANNEL)
+    assert service.scan_silent(net.db) == 3, 'о чём голосовое, покажет расшифровка'
+    sent = net.work(recognize=lambda message_id: 'Грузовой тариф тіркеп беріңізші')
+    assert sorted(cid for cid in ('c-work', 'c-join', 'c-voice', 'c-asked') for item in sent if cid in item['text']) == [
+        'c-asked', 'c-join']
 
 
 def test_silence_is_not_guessed_when_our_copy_is_stale(net):
@@ -550,6 +579,87 @@ def test_past_days_are_filled_once_and_a_restart_changes_nothing(past):
     assert _table(past) == before
 
 
+def _fill_by_old_rules(past, monkeypatch):
+    """Таблица, какой её оставил прежний отбор: за регистрацию сошла каждая передача."""
+    chat_store.set_listener(service.capture)
+    with monkeypatch.context() as old:
+        old.setattr(service.rules, 'topic', lambda *args, **kwargs: rules.TOPIC_REGISTRATION)
+        _fill(past)
+    with past.db._get_cursor() as cur:
+        cur.execute('DELETE FROM syntony_chat_sync_marks WHERE name = %s', (history.MARK_RULES,))
+
+
+def _recheck(net):
+    return history.recheck(net.db, sleep=lambda seconds: None)
+
+
+def test_saved_handoffs_are_rechecked_when_the_rules_change(past, monkeypatch, caplog):
+    """Лишние передачи уходят из таблицы, тема уточняется; отказы не трогаем."""
+    at = ago(days=3)
+    chat_store.set_listener(None)
+    past.hook('c-tariff', 'contact', 'Грузовой тариф тіркеп беріңізші', ago(days=3, minutes=1), channel=SZOV_CHANNEL)
+    past.hook('c-tariff', 'ai', TO_SPECIALIST, at, channel=SZOV_CHANNEL, handoff={
+        'requestedAt': iso(at), 'summary': 'Водитель просит подключить тариф к аккаунту'})
+    past.hook('c-join', 'contact', 'Мені тіркеп беріңізші', ago(days=3, minutes=1), channel=SZOV_CHANNEL)
+    past.hook('c-join', 'ai', TO_SPECIALIST, at, channel=SZOV_CHANNEL)
+    _fill_by_old_rules(past, monkeypatch)
+    assert {item['conversation_id'] for item in _table(past)} == {'c-old', 'c-reg', 'c-docs', 'c-late', 'c-tariff', 'c-join'}
+    with caplog.at_level('INFO'):
+        assert _recheck(past) == 2
+    assert 'на номерах техподдержки 1 из 2, на остальных 1 из 2; вместо снятых взято следующих в чате 0' in caplog.text
+    assert {item['conversation_id']: item['topic'] for item in _table(past)} == {
+        'c-old': 'registration', 'c-reg': 'reregistration', 'c-late': 'registration', 'c-join': 'registration'}
+    assert _recheck(past) is None, 'второй раз не перепроверяем'
+
+
+def test_request_hidden_behind_a_removed_handoff_takes_its_place(past, monkeypatch, caplog):
+    """Сначала спросил про тариф, через час попросил регистрацию: вторая передача была «повтором»."""
+    past.bind()
+    chat_store.set_listener(None)
+    past.hook('c-two', 'contact', 'Грузовой тариф тіркеп беріңізші', ago(days=3, hours=5), channel=SZOV_CHANNEL)
+    past.hook('c-two', 'ai', TO_SPECIALIST, ago(days=3, hours=4, minutes=59), channel=SZOV_CHANNEL)
+    past.hook('c-two', 'ai', TO_SPECIALIST, ago(days=3, hours=4, minutes=30), channel=SZOV_CHANNEL)
+    past.hook('c-two', 'contact', 'Мені қайта тіркеп беріңізші', ago(days=3, hours=4), channel=SZOV_CHANNEL)
+    past.hook('c-two', 'ai', TO_SPECIALIST, ago(days=3, hours=3), channel=SZOV_CHANNEL, mid='m-asked')
+    past.hook('c-two', 'human', 'Здравствуйте, помогу', ago(days=3, hours=2), channel=SZOV_CHANNEL)
+    _fill_by_old_rules(past, monkeypatch)
+    with caplog.at_level('INFO'):
+        _recheck(past)
+    assert 'вместо снятых взято следующих в чате 1' in caplog.text
+    found = [item for item in _table(past) if item['conversation_id'] == 'c-two']
+    assert [(item['message_id'], item['topic'], item['phone']) for item in found] == [('m-asked', 'reregistration', PHONE)]
+    assert 'Мені қайта тіркеп беріңізші' in found[0]['client_text']
+    assert 55 < (found[0]['human_reply_at'] - found[0]['event_at']).total_seconds() / 60 < 65
+    assert past.work() == [], 'в группу прошлое не уходит'
+
+
+def test_recheck_trusts_the_saved_words_when_the_chat_is_already_trimmed(past, monkeypatch):
+    """Переписку старше 30 дней убирают, голосовые в ней — без текста: нет доказательства в переписке
+    — не значит, что его не было."""
+    at = ago(days=20)
+    chat_store.set_listener(None)
+    words = {'c-asked': 'Мені тіркеп беріңізші', 'c-tariff': 'Грузовой тариф тіркеп беріңізші',
+             'c-voice': 'голосовое: Тіркеп беріңізші', 'c-sales': 'Алматы', 'c-gone': 'Алматы'}
+    for cid in words:
+        channel = OP_CHANNEL if cid == 'c-sales' else SZOV_CHANNEL
+        moment = ago(days=3) if cid == 'c-voice' else at
+        past.hook(cid, 'contact', 'Здравствуйте', moment - timedelta(minutes=1), channel=channel)
+        past.hook(cid, 'ai', TO_SPECIALIST, moment, channel=channel)
+    _fill_by_old_rules(past, monkeypatch)
+    with past.db._get_cursor() as cur:
+        for cid, text in words.items():
+            cur.execute('UPDATE syntony_ai_alerts SET client_text = %s WHERE conversation_id = %s', (text, cid))
+        cur.execute('DELETE FROM syntony_chat_messages WHERE created_at < %s', (ago(days=19),))
+        cur.execute("DELETE FROM syntony_chat_conversations WHERE id = 'c-gone'")
+    _recheck(past)
+    assert {item['conversation_id'] for item in _table(past)} & set(words) == {'c-asked', 'c-voice', 'c-sales', 'c-gone'}
+
+
+def test_fresh_table_needs_no_recheck(past):
+    _fill(past)
+    assert _recheck(past) is None
+
+
 def test_past_days_join_the_live_cases_without_doubles(past):
     """Отбивку включили днём: утренний отказ приходит из истории, дневной уже записан вживую."""
     past.bind()
@@ -597,9 +707,10 @@ def test_history_failure_is_logged_without_the_messages_and_retried(past, monkey
             raise RuntimeError('переписка водителя')
 
     monkeypatch.setattr(history, 'fill', broken)
+    monkeypatch.setattr(history, 'recheck', lambda db: calls.append('recheck'))
     monkeypatch.setattr(history.time, 'sleep', pauses.append)
     history._run(past.db)
-    assert len(calls) == 3 and pauses == [history.START_AFTER_SECONDS, 300, 1800]
+    assert calls == [1, 1, 1, 'recheck'] and pauses == [history.START_AFTER_SECONDS, 300, 1800]
     assert 'прошлые дни не заполнены (RuntimeError' in caplog.text and 'водителя' not in caplog.text
 
 

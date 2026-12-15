@@ -127,8 +127,8 @@ def number_today(cursor, alert):
 
 
 # ── Переписка Syntony ───────────────────────────────────────────────────────
-_CONVERSATION_COLUMNS = ('id', 'park_name', 'channel_phone', 'contact_phone', 'contact_name', 'contact_external_id',
-                         'assigned_kind', 'handoff')
+_CONVERSATION_COLUMNS = ('id', 'park_name', 'channel_id', 'channel_phone', 'contact_phone', 'contact_name',
+                         'contact_external_id', 'assigned_kind', 'handoff')
 _MESSAGE_COLUMNS = ('id', 'direction', 'sender_type', 'content_type', 'text', 'created_at')
 
 
@@ -161,9 +161,9 @@ def snapshots_are_fresh(cursor):
 
 def silent_conversations(cursor, now, limit=200):
     """Чаты у ИИ, где последнее слово — водителя, и оно ждёт дольше положенного →
-    [(id диалога, когда написал)]. Открытая передача — не молчание: её ждёт сотрудник."""
+    [(id диалога, когда написал, id номера)]. Открытая передача — не молчание: её ждёт сотрудник."""
     cursor.execute("""
-        SELECT c.id, c.last_inbound_at FROM syntony_chat_conversations c
+        SELECT c.id, c.last_inbound_at, c.channel_id FROM syntony_chat_conversations c
          WHERE c.last_message_at >= %s AND c.last_message_at <= %s
            AND c.status = 'active' AND c.assigned_kind = 'ai' AND c.last_inbound_at >= c.last_message_at
            AND ((c.handoff ->> 'requestedAt') IS NULL OR (c.handoff ->> 'resolvedAt') IS NOT NULL)
@@ -275,6 +275,19 @@ def add_past(cursor, case, state):
         [case.get(name) if isinstance(case.get(name), bool) else (case.get(name) or None) for name in _PAST_COLUMNS]
         + [state])
     return cursor.fetchone()[0]
+
+
+def handoffs_to_recheck(cursor):
+    """Все передачи оператору в таблице, старые первыми."""
+    cursor.execute("""
+        SELECT {columns} FROM syntony_ai_alerts
+         WHERE state = 'alert' AND kind = %s ORDER BY event_at, id
+    """.format(columns=', '.join(_ALERT_COLUMNS)), (rules.KIND_HANDOFF,))
+    return [_row(_ALERT_COLUMNS, row) for row in cursor.fetchall()]
+
+
+def set_topic(cursor, alert_id, topic):
+    cursor.execute('UPDATE syntony_ai_alerts SET topic = %s WHERE id = %s', (topic, alert_id))
 
 
 def count_alerts(cursor, start, end):
