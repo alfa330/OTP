@@ -213,8 +213,19 @@ class FakeCursorDb:
         yield object()
 
 
-class ServiceCacheTest(unittest.TestCase):
+class NoHeadsMixin:
+    """Итоги руководителя (15.12.2026) — своя ветка build_review: в этих тестах человек ничем не руководит."""
+
     def setUp(self):
+        super().setUp()
+        patcher = mock.patch.object(queries, 'load_headed_departments', return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class ServiceCacheTest(NoHeadsMixin, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
         service.reset_cache()
 
     def tearDown(self):
@@ -394,7 +405,7 @@ class RoutesTest(unittest.TestCase):
 
     def test_lookup_and_show_switch(self):
         client = self.make_client(role='admin')
-        found = [{'id': 9, 'name': 'Азанов Сабыр', 'reason': 'Глава отдела «Отдел продаж» — руководителям итоги не показываются'}]
+        found = [{'id': 9, 'name': 'Азанов Сабыр', 'reason': 'Глава отдела «Тез КЦ» — итоги руководителей только у СЗоВ и ОП'}]
         with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                 mock.patch.object(service, 'lookup', return_value=found) as lookup, \
                 mock.patch.object(service, 'set_person_show', return_value={'show': True, 'included': True}) as switch:
@@ -650,8 +661,9 @@ class ComposeSvTest(unittest.TestCase):
         self.assertFalse(nobody['has_data'])
 
 
-class ServiceKindTest(unittest.TestCase):
+class ServiceKindTest(NoHeadsMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         service.reset_cache()
 
     def tearDown(self):
@@ -840,7 +852,7 @@ class AudienceTest(unittest.TestCase):
     def test_summary(self):
         people = audience.build_audience(self.USERS, self.MEMBERSHIPS, heads={7})
         counts = audience.summarize(people, hidden={2, 4, 999})
-        self.assertEqual(counts, {'total': 7, 'shown': 5, 'hidden': 2, 'sv': 2, 'operators': 3,
+        self.assertEqual(counts, {'total': 7, 'shown': 5, 'hidden': 2, 'heads': 0, 'sv': 2, 'operators': 3,
                                   'by_department': {'szov': 2, 'op': 3}})
 
 
@@ -884,7 +896,7 @@ class AvailabilityTest(unittest.TestCase):
         self.assertEqual(listing['counts']['shown'], 1)
 
 
-class OpCallsTest(unittest.TestCase):
+class OpCallsTest(NoHeadsMixin, unittest.TestCase):
     """Звонки ОП — из «Касаний» (владелец 14.12.2026: «да можешь добавить»)."""
 
     def test_months_and_days_mix_touches_with_hours(self):
@@ -975,10 +987,10 @@ class ExplainTest(unittest.TestCase):
 
     def test_reasons(self):
         self.assertEqual(self.explain(status='fired'), 'Уволен')
-        self.assertEqual(self.explain(headed=['Отдел продаж']),
-                         'Глава отдела «Отдел продаж» — руководителям итоги не показываются')
-        self.assertEqual(self.explain(headed=['СЗоВ — Служба заботы о водителях']),
-                         'Глава отдела «СЗоВ» — руководителям итоги не показываются')
+        # Глава СЗоВ или ОП — в правиле (свои итоги руководителя); причина — только у глав других отделов.
+        self.assertEqual(self.explain(headed=['Тез КЦ']), 'Глава отдела «Тез КЦ» — итоги руководителей только у СЗоВ и ОП')
+        self.assertEqual(self.explain(headed=['Фронт офисы — Алматы']),
+                         'Глава отдела «Фронт офисы» — итоги руководителей только у СЗоВ и ОП')
         self.assertEqual(self.explain(role='trainer'), 'Тренер — итоги только супервайзерам и операторам')
         self.assertEqual(self.explain(role='trainee'), 'Стажёр — итоги только супервайзерам и операторам')
         self.assertEqual(self.explain(role='admin'), 'Админ — итоги только супервайзерам и операторам')
@@ -999,7 +1011,7 @@ class ExplainTest(unittest.TestCase):
     def test_manual_entry(self):
         user = {'id': 9, 'name': 'Азанов Сабыр', 'role': 'sv', 'status': 'working', 'department_code': 'op',
                 'department_name': 'Отдел продаж'}
-        entry = audience.manual_entry(user, [], 'Глава отдела «Отдел продаж» — руководителям итоги не показываются')
+        entry = audience.manual_entry(user, [], 'Глава отдела «Тез КЦ» — итоги руководителей только у СЗоВ и ОП')
         self.assertEqual((entry['department'], entry['department_label'], entry['title'], entry['manual']),
                          ('op', 'ОП', 'Супервайзер', True))
         tez = audience.manual_entry(dict(user, role='operator', department_code='tez', department_name='Тез КЦ'),
@@ -1026,3 +1038,72 @@ class PersonSwitchTest(unittest.TestCase):
         with mock.patch.object(queries, 'load_people') as load:
             self.assertEqual(service.lookup(FakeCursorDb(), date(2026, 12, 15), ' а '), [])
         load.assert_not_called()
+
+
+class HeadReviewTest(unittest.TestCase):
+    """Итоги руководителя СЗоВ или ОП (владелец 15.12.2026: «отдельно для Ару и Абдраман Зарины»)."""
+
+    PERSON = {'id': 70, 'name': 'Абдраман Зарина', 'department': 'ОП', 'hire_date': date(2022, 1, 10)}
+
+    def compose(self, **overrides):
+        args = dict(
+            person=self.PERSON, year=2026, start=date(2026, 1, 1), end=date(2026, 12, 15),
+            departments=[{'code': 'op', 'name': 'Отдел продаж'}],
+            days=[(date(2026, 10, 6), 10.0, 300, 0, 160.0, 20), (date(2026, 11, 3), 5.0, 150, 0, 80.0, 10)],
+            operators=[(1, 'Асетов Нурлан', date(2026, 5, 4), True, 600, 300, 0),
+                       (2, 'Кайратова Мира', date(2024, 2, 1), True, 300, 150, 0),
+                       (3, 'Бекова Дана', date(2025, 8, 18), False, 0, 0, 0)],
+            supervisors=[(9, 'Оспанов Ержан', True)],
+            quality={'count': 40, 'avg': 88.2}, chat_stats={}, feedbacks={'count': 12, 'minutes': 360},
+            best_team={'name': 'Оспанов Ержан', 'first_name': 'Ержан', 'avg': 91.5, 'count': 40},
+            calls_since=date(2026, 10, 1),
+        )
+        args.update(overrides)
+        return rules.compose_head(**args)
+
+    def test_department_numbers(self):
+        review = self.compose()
+        self.assertEqual((review['kind'], review['department_label']), ('head', 'ОП'))
+        self.assertEqual(review['team'], {'people': 3, 'current': 2, 'newcomers': 1, 'supervisors': 1,
+                                          'initials': ['НА', 'ДБ', 'МК']})  # имя, потом фамилия — как у коллег СВ
+        self.assertEqual((review['talk']['minutes'], review['calls']['total']), (900, 450))
+        self.assertEqual((review['talk']['since'], review['calls']['since']), ('2026-10-01', '2026-10-01'))
+        self.assertIsNone(review['best_month'])  # звонки ОП — не за весь год
+        self.assertIsNone(review['chats'])
+        self.assertEqual(review['hours'], {'total': 240, 'shifts': 30})
+        self.assertEqual(review['busiest_day'], {'date': '2026-10-06', 'contacts': 300, 'calls': 300, 'chats': 0})
+        self.assertEqual(review['quality'], {'count': 40, 'avg': 88.2})
+        self.assertEqual(review['feedbacks'], {'count': 12, 'minutes': 360})
+        self.assertEqual(review['star'], {'name': 'Асетов Нурлан', 'first_name': 'Нурлан', 'metric': 'minutes', 'value': 600})
+        self.assertIsNone(review['chat_star'])
+        self.assertEqual(review['archetype']['code'], 'dept_captain')
+
+    def test_archetype_by_own_numbers(self):
+        self.assertEqual(rules.pick_head_archetype(100, 10, {'count': 500, 'avg': 92.0}), 'dept_quality')
+        self.assertEqual(rules.pick_head_archetype(20, 6, {'count': 500, 'avg': 85.0}), 'dept_growth')
+        self.assertEqual(rules.pick_head_archetype(100, 6, None), 'dept_captain')  # 6 из 100 — не приток
+        self.assertEqual(rules.pick_head_archetype(10, 4, None), 'dept_captain')   # меньше пяти новичков
+
+    def test_szov_full_year_with_chats(self):
+        review = self.compose(
+            departments=[{'code': 'szov', 'name': 'СЗоВ — Служба заботы о водителях'}], calls_since=None,
+            days=[(date(2026, 3, 9), 4.0, 120, 150, 15.5, 2), (date(2026, 7, 1), 1.0, 40, 10, 8.0, 1)],
+            operators=[(1, 'Голосова Айгерим', None, True, 240, 120, 0), (2, 'Чатова Жанель', None, True, 0, 0, 160)],
+            chat_stats={'rating': 4.8, 'rating_count': 30, 'response': 31.4},
+        )
+        self.assertEqual(review['department_label'], 'СЗоВ')
+        self.assertEqual(review['chats'], {'total': 160, 'rating': {'avg': 4.8, 'count': 30, 'scale': 5}, 'response_seconds': 31})
+        self.assertEqual(review['best_month']['month'], '2026-03')
+        self.assertEqual(review['chat_star']['name'], 'Чатова Жанель')
+        self.assertIsNone(review['talk']['since'])
+
+    def test_heads_in_audience(self):
+        users = [{'id': 7, 'name': 'Ару', 'role': 'admin', 'department_code': 'szov'},
+                 {'id': 8, 'name': 'Абдраман Зарина', 'role': 'sv', 'department_code': 'op'},
+                 {'id': 10, 'name': 'Глава Тез', 'role': 'sv', 'department_code': 'tez'}]
+        people = audience.build_audience(users, [], {7: ['szov'], 8: ['op'], 10: ['tez']})
+        self.assertEqual([(person['id'], person['role'], person['title'], person['department']) for person in people],
+                         [(7, 'head', 'Руководитель отдела', 'szov'), (8, 'head', 'Руководитель отдела', 'op')])
+        both = audience.build_audience(users[:1], [], {7: ['szov', 'op']})
+        self.assertEqual(both[0]['department_label'], 'СЗоВ и ОП')
+        self.assertEqual(audience.summarize(people, set())['heads'], 2)

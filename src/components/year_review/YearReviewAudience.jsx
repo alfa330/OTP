@@ -20,9 +20,9 @@ import {
  * ниже «Не в списке» — с причиной, почему правило его не берёт, и тем же переключателем: включить итоги вручную.
  * Включённые вручную стоят в списке с пометкой «Вручную» и причиной. */
 
-const RULE_TEXT = 'Супервайзеры СЗоВ и ОП и операторы их групп — чат-менеджеры и верификаторы тоже. '
-    + 'Не попадают: стажёры, тренеры, главы отделов, Тез КЦ и другие отделы, операторы без группы. '
-    + 'Состав — на сегодня, по группам.';
+const RULE_TEXT = 'Руководители СЗоВ и ОП (итоги по отделу целиком), их супервайзеры и операторы групп — чат-менеджеры '
+    + 'и верификаторы тоже. Не попадают: стажёры, тренеры, главы других отделов, Тез КЦ и другие отделы, операторы без '
+    + 'группы. Руководитель — «Глава» в разделе «Отделы». Состав — на сегодня, по группам.';
 const SHOW_OPTIONS = [{ value: 'off', label: 'Выключен' }, { value: 'on', label: 'Включён' }];
 const DEPARTMENTS = [{ value: 'all', label: 'Все' }, { value: 'szov', label: 'СЗоВ' }, { value: 'op', label: 'ОП' }];
 const STATES = [{ value: 'all', label: 'Все' }, { value: 'hidden', label: 'Скрытые' }];
@@ -66,7 +66,7 @@ function PersonRow({ person, busy, onToggle, onOpen, outside = false }) {
     return (
         <li className="flex items-center gap-3 px-4 py-3 sm:px-5">
             <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold ${
-                person.role === 'sv' ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700'} ${shown ? '' : 'opacity-40'}`}>
+                person.role === 'sv' || person.role === 'head' ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700'} ${shown ? '' : 'opacity-40'}`}>
                 {initials(person.name)}
             </div>
             <div className={`min-w-0 flex-1 ${shown ? '' : 'opacity-50'}`}>
@@ -170,8 +170,8 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
             total: people.length,
             shown: shown.length,
             hidden: people.length - shown.length,
-            sv: shown.filter((person) => person.role === 'sv').length,
-            operators: shown.filter((person) => person.role !== 'sv').length,
+            sv: shown.filter((person) => person.role === 'sv' || person.role === 'head').length,
+            operators: shown.filter((person) => person.role === 'operator').length,
             szov: shown.filter((person) => person.department === 'szov').length,
             op: shown.filter((person) => person.department === 'op').length,
         };
@@ -378,7 +378,7 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                         <Counter value={counts.shown} label={enabled ? 'видят итоги' : 'увидят после включения'} tone="blue" />
                         <Counter value={counts.hidden} label="скрыто" tone={counts.hidden ? 'amber' : 'slate'} />
                         <Counter value={`${counts.szov} · ${counts.op}`} label="СЗоВ · ОП" />
-                        <Counter value={`${counts.sv} · ${counts.operators}`} label="супервайзеры · операторы" />
+                        <Counter value={`${counts.sv} · ${counts.operators}`} label="руководители и СВ · операторы" />
                     </div>
 
                     <div ref={listTopRef} className="flex scroll-mt-4 flex-wrap items-center gap-3">

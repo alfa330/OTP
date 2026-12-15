@@ -142,6 +142,10 @@ export const ARCHETYPES = {
     mentor: { title: 'Наставник', icon: 'mentor' },
     keeper: { title: 'Хранитель качества', icon: 'quality' },
     pillar: { title: 'Опора отдела', icon: 'steady' },
+    // Руководитель СЗоВ или ОП (владелец 15.12.2026): образ по своим числам — сравнивать не с кем.
+    dept_captain: { title: 'Капитан отдела', icon: 'team' },
+    dept_growth: { title: 'Архитектор роста', icon: 'rocket' },
+    dept_quality: { title: 'Гарант качества', icon: 'badge' },
 };
 
 /* Почему именно этот образ — одной фразой из тех же чисел, что на экранах. */
@@ -192,6 +196,16 @@ export function archetypeReason(review) {
             const size = review.team?.size || 0;
             return size ? `Целый год вы вели команду из ${formatInt(size)} ${plural(size, ['человека', 'человек', 'человек'])} — на вас держится отдел.` : 'Целый год вы держали отдел — на вас можно положиться.';
         }
+        case 'dept_captain': {
+            const people = review.team?.people || 0;
+            return `Целый год вы вели ${review.department_label || 'отдел'}: ${formatInt(people)} ${plural(people, ['человек', 'человека', 'человек'])} — и всё держится на вас.`;
+        }
+        case 'dept_growth': {
+            const newcomers = review.team?.newcomers || 0;
+            return `В этом году к вам пришли ${formatInt(newcomers)} ${plural(newcomers, ['новичок', 'новичка', 'новичков'])} — ${review.department_label || 'отдел'} растёт вместе с вами.`;
+        }
+        case 'dept_quality':
+            return `Средний балл отдела — ${formatDecimal(review.quality?.avg)}% по ${formatInt(review.quality?.count)} ${plural(review.quality?.count, ['оценке', 'оценкам', 'оценкам'])}. Качество — ваша подпись.`;
         case 'steady':
         default: {
             const months = activeMonths(review);
@@ -246,6 +260,7 @@ export function buildSlides(review) {
     }
     if (review.kind === 'chat') return buildChatSlides(review);
     if (review.kind === 'sv') return buildSvSlides(review);
+    if (review.kind === 'head') return buildHeadSlides(review);
     return buildOperatorSlides(review);
 }
 
@@ -253,7 +268,7 @@ function opening(review) {
     return [
         // Гарнитура — у оператора линии; чат-менеджеру и СВ — фирменные шары (их модели — в главах дальше).
         { id: 'hello', theme: 'blue', kind: 'hello', auto: 3800, firstName: review.person?.first_name || '',
-          model: review.kind === 'chat' || review.kind === 'sv' ? 'spheres' : 'headset' },
+          model: review.kind === 'operator' || !review.kind ? 'headset' : 'spheres' },
         { id: 'badge', theme: 'blue', kind: 'badge', gate: true, year: review.year },
     ];
 }
@@ -638,4 +653,142 @@ function buildOperatorSlides(review) {
             && { value: monthName(review.best_month.month), text: 'лучший месяц' },
     ]));
     return slides;
+}
+
+/* Руководитель СЗоВ или ОП (владелец 15.12.2026: «такие же итоги для руководителя сзов и оп», вариант А): отдел →
+ * на связи (звонки, чаты) → самый жаркий день → часы → качество и разборы → лучшая команда и звёзды → образ.
+ * У ОП звонки — из «Касаний» с 1 октября: подписи «с 1 октября», без «вашего месяца». */
+function buildHeadSlides(review) {
+    const team = review.team || {};
+    const talk = review.talk || {};
+    const calls = review.calls || {};
+    const chats = review.chats;
+    const hours = review.hours || {};
+    const label = review.department_label || 'отделе';
+    const slides = [...opening(review)];
+    if ((team.people || 0) > 0) {
+        const notes = [];
+        if (team.current) notes.push(`сейчас — ${formatInt(team.current)}`);
+        if (team.supervisors) notes.push(`${formatInt(team.supervisors)} ${plural(team.supervisors, ['супервайзер', 'супервайзера', 'супервайзеров'])}`);
+        slides.push(
+            { id: 'dept-title', theme: 'sky', kind: 'chapter', auto: 3200, title: 'Ваш отдел', decor: 'team' },
+            {
+                id: 'dept-team', theme: 'sky', kind: 'team', lead: `За год в ${label} работали`, value: team.people,
+                unit: plural(team.people, ['человек', 'человека', 'человек']), initials: team.initials || [],
+                note: notes.length ? notes.join(', ').replace(/^./, (letter) => letter.toUpperCase()) : '',
+            },
+        );
+        if ((team.newcomers || 0) > 0) {
+            slides.push({
+                id: 'dept-newcomers', theme: 'sky', kind: 'number', model: 'spheres', lead: 'В этом году в отдел пришли',
+                value: team.newcomers, unit: plural(team.newcomers, ['новичок', 'новичка', 'новичков']), note: '',
+            });
+        }
+    }
+    if ((talk.minutes || 0) > 0 || (calls.total || 0) > 0 || (chats?.total || 0) > 0) {
+        slides.push({ id: 'dept-talk-title', theme: 'orange', kind: 'chapter', auto: 3200, title: 'Отдел на связи', decor: 'rings' });
+    }
+    if ((talk.minutes || 0) > 0) {
+        const span = continuousLabel(talk.continuous_days);
+        slides.push(
+            {
+                id: 'dept-minutes', theme: 'orange', kind: 'number',
+                lead: sinceLead(review, talk.since, 'Вместе отдел разговаривал', 'отдел разговаривал'),
+                value: talk.minutes, unit: plural(talk.minutes, ['минуту', 'минуты', 'минут']), note: '',
+            },
+            {
+                id: 'dept-days', theme: 'orange', kind: 'yearDots', lead: 'Это', value: span.value, valueText: span.text, unit: span.unit,
+                tail: 'непрерывного разговора', filled: span.years ? daysInYear(review.year) : Math.max(1, Math.round(span.value)),
+                total: daysInYear(review.year),
+                note: span.years
+                    ? 'Если сложить все разговоры отдела, они шли бы без пауз больше года'
+                    : `Если сложить все разговоры отдела, они шли бы без пауз ${continuousSpan(review.year, talk.since, talk.continuous_days)}`,
+            },
+        );
+    }
+    if ((calls.total || 0) > 0) {
+        slides.push({
+            id: 'dept-calls', theme: 'sky', kind: 'number', model: 'handset',
+            lead: sinceLead(review, calls.since, 'За год в отделе было', 'в отделе было'),
+            value: calls.total, unit: plural(calls.total, ['звонок', 'звонка', 'звонков']), note: '',
+        });
+    }
+    if (chats && chats.total > 0) {
+        slides.push({ id: 'dept-chats', theme: 'sky', kind: 'number', model: 'chat', lead: 'Отдел ответил в', value: chats.total, unit: inChats(chats.total), note: '' });
+        if (chats.response_seconds) {
+            slides.push({ id: 'dept-speed', theme: 'sky', kind: 'speed', lead: 'Клиенты ждали ответа в среднем', seconds: chats.response_seconds, note: '' });
+        }
+        if (chats.rating) {
+            slides.push({
+                id: 'dept-rating', theme: 'light', kind: 'rating', lead: 'Клиенты оценили чаты отдела', value: chats.rating.avg,
+                scale: chats.rating.scale || 5,
+                countText: `${formatInt(chats.rating.count)} ${plural(chats.rating.count, ['оценка', 'оценки', 'оценок'])} за год`, note: '',
+            });
+        }
+    }
+    const busiest = review.busiest_day;
+    if (busiest) {
+        const both = (busiest.calls || 0) > 0 && (busiest.chats || 0) > 0;
+        const forms = both ? ['обращение', 'обращения', 'обращений'] : (busiest.chats ? ['чат', 'чата', 'чатов'] : ['звонок', 'звонка', 'звонков']);
+        const weekday = weekdayOf(busiest.date);
+        slides.push({
+            id: 'peak', theme: 'sky', kind: 'peak', lead: 'Самый жаркий день отдела', date: busiest.date, dayText: dayMonth(busiest.date),
+            weekday: weekday === null ? '' : WEEKDAYS[weekday],
+            note: `${formatInt(busiest.contacts)} ${plural(busiest.contacts, forms)} за один день — ${lateSince(review, calls.since) ? `рекорд с ${dayMonth(calls.since)}` : 'рекорд года'}`,
+        });
+    }
+    if (!lateSince(review, calls.since)) slides.push(monthsSlide('sky', review, 'contacts', ['обращение', 'обращения', 'обращений']));
+    if ((hours.total || 0) > 0) {
+        slides.push({
+            id: 'dept-hours', theme: 'yellow', kind: 'number', lead: 'Все вместе вы отработали', value: hours.total,
+            unit: plural(hours.total, ['час', 'часа', 'часов']),
+            chips: hours.shifts ? [`${formatInt(hours.shifts)} ${plural(hours.shifts, ['смена', 'смены', 'смен'])}`] : [], note: '',
+        });
+    }
+    if (review.quality || review.feedbacks || review.best_team) {
+        slides.push({ id: 'dept-quality-title', theme: 'orange', kind: 'chapter', auto: 3200, title: 'Качество отдела', decor: 'headset' });
+        if (review.quality) {
+            slides.push({
+                id: 'dept-quality', theme: 'light', kind: 'quality', lead: 'Работу отдела оценили',
+                countText: `${formatInt(review.quality.count)} ${plural(review.quality.count, ['раз', 'раза', 'раз'])}`,
+                value: review.quality.avg, note: '',
+            });
+        }
+        if (review.feedbacks) {
+            const feedbackHours = Math.round((review.feedbacks.minutes || 0) / 60);
+            slides.push({
+                id: 'dept-feedbacks', theme: 'orange', kind: 'number', lead: 'Супервайзеры провели', value: review.feedbacks.count,
+                unit: `${plural(review.feedbacks.count, ['разбор', 'разбора', 'разборов'])} с операторами`,
+                chips: feedbackHours > 0 ? [`≈${formatInt(feedbackHours)} ${plural(feedbackHours, ['час', 'часа', 'часов'])} обратной связи`] : [],
+                note: '',
+            });
+        }
+        if (review.best_team) {
+            slides.push({
+                id: 'dept-best-team', theme: 'blue', kind: 'star', lead: 'Лучшая команда отдела', title: review.best_team.name,
+                reason: `Средняя оценка команды — ${formatDecimal(review.best_team.avg)}% по ${formatInt(review.best_team.count)} ${plural(review.best_team.count, ['оценке', 'оценкам', 'оценкам'])}`,
+            });
+        }
+    }
+    const starForms = { minutes: ['минута', 'минуты', 'минут'], calls: ['звонок', 'звонка', 'звонков'], chats: ['чат', 'чата', 'чатов'] };
+    if (review.star) {
+        slides.push({
+            id: 'star', theme: 'blue', kind: 'star', lead: 'Звезда отдела', title: review.star.name,
+            reason: `${formatInt(review.star.value)} ${plural(review.star.value, starForms[review.star.metric])}${review.star.metric === 'minutes' ? ' на связи' : ''} — больше всех в отделе`,
+        });
+    }
+    if (review.chat_star) {
+        slides.push({
+            id: 'chat-star', theme: 'blue', kind: 'star', lead: 'Мастер переписки отдела', title: review.chat_star.name,
+            reason: `${formatInt(review.chat_star.value)} ${plural(review.chat_star.value, starForms.chats)} — больше всех в отделе`,
+        });
+    }
+    slides.push(...finale(review, [
+        (team.people || 0) > 0 && { value: formatInt(team.people), text: `${plural(team.people, ['человек', 'человека', 'человек'])} в отделе` },
+        (talk.minutes || 0) > 0 && { value: formatInt(talk.minutes), text: `${plural(talk.minutes, ['минута', 'минуты', 'минут'])} на связи` },
+        (chats?.total || 0) > 0 && { value: formatInt(chats.total), text: plural(chats.total, ['чат', 'чата', 'чатов']) },
+        (hours.total || 0) > 0 && { value: formatInt(hours.total), text: `${plural(hours.total, ['час', 'часа', 'часов'])} работы` },
+        review.quality && { value: `${formatDecimal(review.quality.avg)}%`, text: 'средний балл' },
+    ]));
+    return slides.filter(Boolean);
 }

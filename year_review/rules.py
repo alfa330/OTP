@@ -572,3 +572,121 @@ def compose_sv(*, person, year, start, end, team_days, members, evaluations, fee
         'best_month': best_month,
         'archetype': pick_from(tops, SV_ARCHETYPE_ORDER, _hired_in(person, year), 'pillar') if has_data else None,
     }
+
+
+# ── Руководитель отдела (владелец 15.12.2026: «такие же итоги для руководителя сзов и оп … отдельно для Ару и Абдраман
+# Зарины»; вариант А — только надёжные данные). Сравнивать не с кем — руководителей двое, поэтому образ по своим числам:
+# качество отдела, приток новичков, иначе — «Капитан отдела». ─────────────────────────────────────────────────────────
+HEAD_QUALITY_MIN_EVALS = 100
+HEAD_QUALITY_AVG = 90.0
+HEAD_GROWTH_MIN = 5
+HEAD_GROWTH_SHARE = 0.25
+DEPARTMENT_SHORT = {'szov': 'СЗоВ', 'op': 'ОП'}
+
+
+def pick_head_archetype(people, newcomers, quality):
+    if quality and int(quality.get('count') or 0) >= HEAD_QUALITY_MIN_EVALS and float(quality.get('avg') or 0) >= HEAD_QUALITY_AVG:
+        return 'dept_quality'
+    if newcomers >= HEAD_GROWTH_MIN and people and newcomers / people >= HEAD_GROWTH_SHARE:
+        return 'dept_growth'
+    return 'dept_captain'
+
+
+def compose_head(*, person, year, start, end, departments, days, operators, supervisors, quality, chat_stats, feedbacks,
+                 best_team=None, calls_since=None):
+    """Итоги руководителя: отдел целиком.
+
+    departments — [{'code', 'name'}] отделов, которыми он руководит (СЗоВ, ОП);
+    days        — [(дата, часы разговора, звонки, чаты, часы на линии, смены)] отдела;
+    operators   — [(id, ФИО, дата найма, в отделе сейчас, минуты, звонки, чаты)];
+    supervisors — [(id, ФИО, сейчас)];
+    quality     — {'count', 'avg'} оценок операторов отдела в журнале или None;
+    chat_stats  — {'rating', 'rating_count', 'response'} чатов отдела;
+    feedbacks   — {'count', 'minutes'} разборов с операторами отдела;
+    best_team   — {'name', 'avg', 'count'} — СВ с лучшей оценкой команды или None;
+    calls_since — с какого дня известны звонки (ОП — «Касания» с 01.10.2026) или None."""
+    by_month = {key: {'month': key, 'calls': 0, 'chats': 0, 'talk_minutes': 0} for key in _month_keys(year)}
+    talk_hours = line_hours = 0.0
+    calls = chats = shifts = 0
+    best_day = None
+    for day, day_talk, day_calls, day_chats, day_hours, day_shifts in days:
+        talk_hours += float(day_talk or 0)
+        calls += int(day_calls or 0)
+        chats += int(day_chats or 0)
+        line_hours += float(day_hours or 0)
+        shifts += int(day_shifts or 0)
+        contacts = int(day_calls or 0) + int(day_chats or 0)
+        if contacts and (best_day is None or contacts > best_day[1] or (contacts == best_day[1] and day < best_day[0])):
+            best_day = (day, contacts, int(day_calls or 0), int(day_chats or 0))
+        key = day.strftime('%Y-%m')
+        if key in by_month:
+            by_month[key]['calls'] += int(day_calls or 0)
+            by_month[key]['chats'] += int(day_chats or 0)
+            by_month[key]['talk_minutes'] += int(round(float(day_talk or 0) * 60))
+    minutes = int(round(talk_hours * 60))
+    month_list = [by_month[key] for key in _month_keys(year)]
+    best = max(month_list, key=lambda item: (item['calls'] + item['chats'], item['talk_minutes']))
+    best_month = best if best['calls'] + best['chats'] > 0 and not calls_since else None
+
+    people = len(operators)
+    current = len([item for item in operators if item[3]])
+    newcomers = len([item for item in operators if item[2] and item[2].year == year])
+
+    star = None
+    ranked = sorted((item for item in operators if (item[4] or 0) > 0 or (item[5] or 0) > 0),
+                    key=lambda item: (-(item[4] or 0), -(item[5] or 0), str(item[1])))
+    if ranked:
+        top = ranked[0]
+        metric, value = ('minutes', int(top[4])) if (top[4] or 0) > 0 else ('calls', int(top[5]))
+        star = {'name': top[1] or '', 'first_name': first_name(top[1]), 'metric': metric, 'value': value}
+    chat_star = None
+    chatters = sorted((item for item in operators if (item[6] or 0) > 0), key=lambda item: (-(item[6] or 0), str(item[1])))
+    if chatters:
+        chat_star = {'name': chatters[0][1] or '', 'first_name': first_name(chatters[0][1]), 'metric': 'chats',
+                     'value': int(chatters[0][6])}
+
+    chat_stats = chat_stats or {}
+    rating = chat_stats.get('rating')
+    rating_count = int(chat_stats.get('rating_count') or 0)
+    has_quality = bool(quality) and int(quality.get('count') or 0) >= MIN_QUALITY_EVALS
+    feedback_count = int((feedbacks or {}).get('count') or 0)
+    labels = [DEPARTMENT_SHORT.get(item['code'], item['name']) for item in departments]
+    since = calls_since.isoformat() if calls_since else None
+    has_data = people > 0 or minutes > 0 or calls > 0 or chats > 0
+    quality_block = {'count': int(quality['count']), 'avg': round(float(quality['avg']), 1)} if has_quality else None
+    return {
+        'kind': 'head',
+        'year': year,
+        'period': {'from': start.isoformat(), 'to': end.isoformat()},
+        'person': _person_block(person),
+        'has_data': has_data,
+        'departments': [{'code': item['code'], 'label': label} for item, label in zip(departments, labels)],
+        'department_label': ' и '.join(labels),
+        'team': {
+            'people': people,
+            'current': current,
+            'newcomers': newcomers,
+            'supervisors': len(supervisors),
+            'initials': [initials(item[1]) for item in sorted(operators, key=lambda item: str(item[1]))][:48],
+        },
+        'talk': {'minutes': minutes, 'continuous_days': round(minutes / MINUTES_PER_DAY, 1), 'since': since},
+        'calls': {'total': calls, 'since': since},
+        'chats': {
+            'total': chats,
+            'rating': ({'avg': round(float(rating), 2), 'count': rating_count, 'scale': 5 if rating <= 5 else 100}
+                       if rating is not None and rating_count >= MIN_RATINGS else None),
+            'response_seconds': int(round(float(chat_stats['response']))) if chat_stats.get('response') is not None else None,
+        } if chats > 0 else None,
+        'hours': {'total': int(round(line_hours)), 'shifts': shifts},
+        'busiest_day': {'date': best_day[0].isoformat(), 'contacts': best_day[1], 'calls': best_day[2],
+                        'chats': best_day[3]} if best_day else None,
+        'months': month_list,
+        'best_month': best_month,
+        'quality': quality_block,
+        'feedbacks': {'count': feedback_count, 'minutes': int(round(float((feedbacks or {}).get('minutes') or 0)))}
+        if feedback_count else None,
+        'star': star,
+        'chat_star': chat_star if chat_star and (not star or chat_star['name'] != star['name']) else None,
+        'best_team': best_team,
+        'archetype': {'code': pick_head_archetype(people, newcomers, quality_block), 'top_percent': None} if has_data else None,
+    }

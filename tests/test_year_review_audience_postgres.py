@@ -41,7 +41,13 @@ DDL = '''
                                              start_date date NOT NULL, end_date date);
     CREATE TABLE daily_hours (operator_id integer NOT NULL REFERENCES users(id), day date NOT NULL,
                               work_time float NOT NULL DEFAULT 0, calls integer NOT NULL DEFAULT 0,
+                              talk_time float NOT NULL DEFAULT 0, extra_metrics jsonb,
                               UNIQUE (operator_id, day));
+    CREATE TABLE chat_manager_daily_metrics (operator_id integer NOT NULL, day date NOT NULL, chats_count integer NOT NULL DEFAULT 0,
+                                             avg_score float, avg_response_time_seconds float, score_sum float, score_count integer,
+                                             UNIQUE (operator_id, day));
+    CREATE TABLE call_feedbacks (id serial PRIMARY KEY, call_id integer NOT NULL, operator_id integer NOT NULL,
+                                 supervisor_id integer NOT NULL, feedback_date date NOT NULL, start_time time NOT NULL, end_time time NOT NULL);
     INSERT INTO departments (id, code, name) VALUES (1, 'szov', 'СЗоВ — Служба заботы о водителях'), (2, 'op', 'ОП'),
                                                     (3, 'tez', 'Тез КЦ');
 '''
@@ -128,20 +134,23 @@ def test_audience_rule_on_sql(db):
         users, memberships, heads = queries.load_audience_inputs(cur, TODAY, audience.AUDIENCE_DEPARTMENTS)
     people = audience.build_audience(users, memberships, heads)
     by_id = {person['id']: person for person in people}
-    # СЗоВ: Тимур (СВ), Айгерим, Жанель; ОП: Ержан, СВ без отдела в карточке (ведёт «Поток»), Дана, Асет.
-    assert sorted(by_id) == [1, 2, 3, 4, 5, 6, 15]
+    # СЗоВ: глава отдела (итоги руководителя, 15.12.2026), Тимур (СВ), Айгерим, Жанель; ОП: Ержан, СВ без отдела в
+    # карточке (ведёт «Поток»), Дана, Асет.
+    assert sorted(by_id) == [1, 2, 3, 4, 5, 6, 7, 15]
+    assert (by_id[7]['role'], by_id[7]['title'], by_id[7]['department']) == ('head', 'Руководитель отдела', 'szov')
+    assert [person['id'] for person in people][:2] == [7, 1]  # руководитель — первым в отделе
     assert by_id[3]['title'] == 'Чат-менеджер'
     assert by_id[6]['title'] == 'Верификатор'
     assert by_id[6]['groups'] == ['Верификаторы']  # «Основа» у неё закончилась 31.10
     assert by_id[4]['groups'] == ['Верификаторы', 'Основа']
     assert by_id[15]['department'] == 'op'
-    # Глава (7), стажёр (8), тренер (9), Тез КЦ (10, 11), уволенные (12, 16), без группы сегодня (13),
-    # архивная группа (14) — не попадают.
+    # Стажёр (8), тренер (9), Тез КЦ (10, 11), уволенные (12, 16), без группы сегодня (13), архивная группа (14) —
+    # не попадают.
 
 
 def test_one_person_check_matches_listing(db):
     with db._get_cursor() as cur:
-        for person_id, expected in ((2, 'szov'), (5, 'op'), (7, None), (8, None), (11, None), (13, None)):
+        for person_id, expected in ((2, 'szov'), (5, 'op'), (7, 'szov'), (8, None), (11, None), (13, None)):
             entry = service.audience_entry(cur, person_id, TODAY)
             assert (entry['department'] if entry else None) == expected, person_id
 
@@ -160,12 +169,12 @@ def test_show_switch_and_hidden(db):
         assert queries.load_show_state(cur, 2026) == (True, {3})
     assert service.availability(db, 2, TODAY)[1] is None
     assert service.availability(db, 3, TODAY)[1] == 'hidden'
-    assert service.availability(db, 7, TODAY) == (None, 'audience')
+    assert service.availability(db, 9, TODAY) == (None, 'audience')
     assert service.availability(db, 2, date(2026, 6, 1)) == (None, 'season')
     listing = service.load_audience(db, TODAY)
     assert (listing['year'], listing['enabled']) == (2026, True)
     assert [person['id'] for person in listing['people'] if person['hidden']] == [3]
-    assert listing['counts']['shown'] == 6
+    assert listing['counts']['shown'] == 7
     with db._get_cursor() as cur:
         queries.save_hidden(cur, 2026, 3, False, 1)
         queries.save_enabled(cur, 2026, False, 1)
@@ -236,11 +245,11 @@ def test_team_intervals_hours_and_work_days(db):
 
 def test_lookup_explains_and_manual_include(db):
     # Владелец 15.12.2026: «почему у супервайзера … его нету?» → причина при поиске и включение вручную.
-    found = {person['name']: person for person in service.lookup(db, TODAY, 'глава')}
-    assert found['Глава Отдела']['reason'] == 'Глава отдела «СЗоВ» — руководителям итоги не показываются'
-    assert found['Глава Отдела']['included'] is False
+    with db._get_cursor() as cur:
+        cur.execute('UPDATE departments SET head_user_id = 10 WHERE id = 3')
+    assert service.lookup(db, TODAY, 'глава') == []  # глава СЗоВ — в списке как руководитель
     tez = {person['name']: person for person in service.lookup(db, TODAY, 'тезов')}
-    assert tez['Тезов СВ']['reason'] == 'Отдел «Тез КЦ», ведёт «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП'
+    assert tez['Тезов СВ']['reason'] == 'Глава отдела «Тез КЦ» — итоги руководителей только у СЗоВ и ОП'
     assert tez['Тезова Оператор']['reason'] == 'В группе «Тез линия» (Тез КЦ) — итоги только СЗоВ и ОП'
     # Люди из правила в поиске «не в списке» не появляются; «ё» и лишние пробелы не мешают.
     assert service.lookup(db, TODAY, 'арманова') == []
@@ -249,25 +258,61 @@ def test_lookup_explains_and_manual_include(db):
         ('Стажёр Новый', 'Стажёр — итоги только супервайзерам и операторам')]
     fired = service.lookup(db, TODAY, 'уволенный')
     assert fired[0]['fired'] is True and fired[0]['reason'] == 'Уволен'
+    gone = service.lookup(db, TODAY, 'ушедший')
+    assert gone[0]['reason'] == 'Сейчас не состоит ни в одной группе' and gone[0]['included'] is False
 
     with db._get_cursor() as cur:
         queries.save_enabled(cur, 2026, True, 1)
-    assert service.availability(db, 7, TODAY) == (None, 'audience')
-    assert service.set_person_show(db, TODAY, 7, True, 1)['included'] is True
-    entry, reason = service.availability(db, 7, TODAY)
+    assert service.availability(db, 13, TODAY) == (None, 'audience')
+    assert service.set_person_show(db, TODAY, 13, True, 1)['included'] is True
+    entry, reason = service.availability(db, 13, TODAY)
     assert reason is None and entry['manual'] is True and entry['department'] == 'szov'
     listing = service.load_audience(db, TODAY)
     manual = [person for person in listing['people'] if person.get('manual')]
     assert [(person['id'], person['hidden'], person['reason']) for person in manual] == [
-        (7, False, 'Глава отдела «СЗоВ» — руководителям итоги не показываются')]
-    assert listing['counts']['shown'] == 8
-    assert service.lookup(db, TODAY, 'глава')[0]['included'] is True
+        (13, False, 'Сейчас не состоит ни в одной группе')]
+    assert listing['counts']['shown'] == 9
+    assert service.lookup(db, TODAY, 'ушедший')[0]['included'] is True  # в поиске — с отметкой «включён»
     # Убрать — человек уходит из списка, правило не тронуто; человек из правила — скрывается, а не «убирается».
-    assert service.set_person_show(db, TODAY, 7, False, 1)['included'] is False
-    assert service.availability(db, 7, TODAY) == (None, 'audience')
+    assert service.set_person_show(db, TODAY, 13, False, 1)['included'] is False
+    assert service.availability(db, 13, TODAY) == (None, 'audience')
     assert service.set_person_show(db, TODAY, 2, False, 1) == {
         'year': 2026, 'id': 2, 'show': False, 'in_rule': True, 'hidden': True, 'included': False}
     assert service.availability(db, 2, TODAY)[1] == 'hidden'
     with db._get_cursor() as cur:
         assert queries.load_included(cur, 2026) == set()
         assert queries.load_show_state(cur, 2026) == (True, {2})
+
+
+def test_head_review_for_department(db):
+    # Владелец 15.12.2026: «такие же итоги для руководителя сзов и оп … отдельно для Ару и Абдраман Зарины».
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE users SET hire_date = '2026-03-02' WHERE id = 3")
+        cur.executemany('INSERT INTO daily_hours (operator_id, day, work_time, calls, talk_time) VALUES (%s, %s, %s, %s, %s)', [
+            (2, date(2026, 3, 9), 8.0, 120, 4.0), (2, date(2026, 3, 10), 8.0, 80, 3.0),
+            (3, date(2026, 3, 9), 7.5, 0, 0.0),
+            (13, date(2026, 11, 30), 8.0, 50, 2.0), (13, date(2026, 12, 2), 8.0, 999, 9.0),  # 02.12 уже не в отделе
+            (11, date(2026, 3, 9), 8.0, 500, 9.0),  # Тез КЦ — не СЗоВ
+        ])
+        cur.executemany('INSERT INTO chat_manager_daily_metrics (operator_id, day, chats_count, score_sum, score_count, '
+                        'avg_response_time_seconds) VALUES (%s, %s, %s, %s, %s, %s)', [
+            (3, date(2026, 3, 9), 150, 120.0, 25, 30.0), (3, date(2026, 3, 10), 50, None, None, None)])
+        cur.execute("INSERT INTO call_feedbacks (call_id, operator_id, supervisor_id, feedback_date, start_time, end_time) "
+                    "VALUES (1, 2, 1, '2026-04-01', '10:00', '10:30')")
+    review = service.build_review(db, person_id=7, year=2026, today=TODAY)
+    assert review['kind'] == 'head' and review['department_label'] == 'СЗоВ'
+    team = review['team']
+    # За год в группах СЗоВ: Айгерим, Жанель, стажёр, тренер, уволенный, ушедший, архивная группа (не по правилу показа,
+    # но в отделе работали); сейчас — те, кто в группах сегодня.
+    assert (team['people'], team['newcomers'], team['supervisors']) == (7, 1, 2)
+    assert team['current'] == 4  # уволенный с незакрытым членством — не «сейчас»
+    assert review['calls']['total'] == 250 and review['talk']['minutes'] == 540
+    assert review['chats']['total'] == 200 and review['chats']['response_seconds'] == 30
+    assert review['chats']['rating'] == {'avg': 4.8, 'count': 25, 'scale': 5}
+    assert review['busiest_day'] == {'date': '2026-03-09', 'contacts': 270, 'calls': 120, 'chats': 150}
+    assert review['hours'] == {'total': 32, 'shifts': 4}  # 8 + 8 + 7,5 + 8; смена 02.12 — уже не в отделе
+    assert review['feedbacks'] == {'count': 1, 'minutes': 30}
+    assert review['star']['name'] == 'Арманова Айгерим' and review['star']['metric'] == 'minutes'
+    assert review['chat_star']['name'] == 'Ибраева Жанель'
+    assert review['archetype']['code'] == 'dept_captain'
+    assert review['talk']['since'] is None and review['best_month']['month'] == '2026-03'

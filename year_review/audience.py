@@ -6,8 +6,10 @@
 * Супервайзер — роль «Супервайзер» и отдел в карточке СЗоВ или ОП, либо сейчас ведёт группу этих отделов.
 * Оператор — роль «Оператор» и сейчас состоит в группе СЗоВ или ОП (чат-менеджеры и верификаторы — тоже
   операторы своих групп).
-* Не попадают: стажёры и тренеры (по роли), руководители — главы отделов (departments.head_user_id), даже с ролью
-  «Супервайзер», админы и остальные роли; люди Тез КЦ и других отделов; оператор без группы; уволенные.
+* Руководитель — глава СЗоВ или ОП (departments.head_user_id): свои итоги по отделу целиком (владелец 15.12.2026:
+  «такие же итоги для руководителя сзов и оп»), при любой роли в карточке.
+* Не попадают: стажёры и тренеры (по роли), главы других отделов, админы и остальные роли; люди Тез КЦ и других
+  отделов; оператор без группы; уволенные.
 Состав — на сегодня по Алматы. Показ сверх правила решает админ: общий выключатель сезона и скрытые люди
 (year_review/schema.py).
 """
@@ -20,6 +22,8 @@ OPERATOR_ROLE = 'operator'
 MODEL_TITLES = {'chat_manager': 'Чат-менеджер', 'op_verificator': 'Верификатор'}
 SV_TITLE = 'Супервайзер'
 OPERATOR_TITLE = 'Оператор'
+HEAD_TITLE = 'Руководитель отдела'
+ROLE_ORDER = {'head': 0, 'sv': 1, 'operator': 2}
 
 
 def _code(value):
@@ -32,11 +36,12 @@ def build_audience(users, memberships, heads):
     users       — [{'id', 'name', 'role', 'department_code'}] — действующие сотрудники;
     memberships — [{'user_id', 'kind' ('operator' | 'sv'), 'group_id', 'group_name', 'model', 'department_code'}] —
                   членство на сегодня в группах отделов AUDIENCE_DEPARTMENTS;
-    heads       — id глав отделов.
-    → [{'id', 'name', 'role' ('sv' | 'operator'), 'title', 'department' ('szov' | 'op'), 'department_label',
-        'groups': [названия]}] — по отделу (СЗоВ, ОП), СВ раньше операторов, по ФИО.
+    heads       — {id: [коды отделов, которыми он руководит]} (или просто id — тогда отдел неизвестен).
+    → [{'id', 'name', 'role' ('head' | 'sv' | 'operator'), 'title', 'department' ('szov' | 'op'), 'department_label',
+        'groups': [названия]}] — по отделу (СЗоВ, ОП), руководитель, потом СВ, потом операторы, по ФИО.
     """
-    heads = {int(value) for value in heads or () if value is not None}
+    if not isinstance(heads, dict):
+        heads = {int(value): [] for value in heads or () if value is not None}
     by_user = {}
     for item in memberships or ():
         by_user.setdefault(int(item['user_id']), []).append(item)
@@ -44,6 +49,11 @@ def build_audience(users, memberships, heads):
     for user in users or ():
         user_id = int(user['id'])
         if user_id in heads:
+            led = [_code(code) for code in heads[user_id] if _code(code) in AUDIENCE_DEPARTMENTS]
+            if led:
+                entry = _entry(user, 'head', HEAD_TITLE, led[0], [])
+                entry['department_label'] = ' и '.join(DEPARTMENT_LABELS.get(code, code) for code in led)
+                people.append(entry)
             continue
         role = _code(user.get('role'))
         mine = sorted(by_user.get(user_id, []), key=lambda item: (str(item.get('group_name') or ''), item['group_id']))
@@ -64,7 +74,8 @@ def build_audience(users, memberships, heads):
             title = MODEL_TITLES.get(_code(groups[0].get('model')), OPERATOR_TITLE)
             people.append(_entry(user, 'operator', title, _code(groups[0].get('department_code')), groups))
     order = {code: index for index, code in enumerate(AUDIENCE_DEPARTMENTS)}
-    people.sort(key=lambda item: (order.get(item['department'], 99), item['role'] != 'sv', item['name'].lower(), item['id']))
+    people.sort(key=lambda item: (order.get(item['department'], 99), ROLE_ORDER.get(item['role'], 9), item['name'].lower(),
+                                  item['id']))
     return people
 
 
@@ -93,6 +104,7 @@ def summarize(people, hidden):
         'total': len(people),
         'shown': len(shown),
         'hidden': len(people) - len(shown),
+        'heads': len([person for person in shown if person['role'] == 'head']),
         'sv': len([person for person in shown if person['role'] == 'sv']),
         'operators': len([person for person in shown if person['role'] == 'operator']),
         'by_department': {code: len([p for p in shown if p['department'] == code]) for code in AUDIENCE_DEPARTMENTS},
@@ -135,7 +147,7 @@ def explain(user, memberships, headed):
     if _code(user.get('status')) in FIRED_STATUSES:
         return 'Уволен'
     if headed:
-        return f'Глава отдела {_quoted(headed)} — руководителям итоги не показываются'
+        return f'Глава отдела {_quoted(headed)} — итоги руководителей только у СЗоВ и ОП'
     if role not in SV_ROLES and role != OPERATOR_ROLE:
         return f'{role_title(role)} — итоги только супервайзерам и операторам'
     kind = 'sv' if role in SV_ROLES else 'operator'

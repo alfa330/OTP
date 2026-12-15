@@ -563,23 +563,40 @@ def load_sv_population(cursor, start, end, chat_models=('chat_manager', 'op_veri
 
 def load_audience_inputs(cursor, today, departments, user_ids=None):
     """(users, memberships, heads) для audience.build_audience на дату today. user_ids — только эти люди (проверка
-    одного человека при открытии итогов идёт тем же путём, что и список, — правило одно)."""
+    одного человека при открытии итогов идёт тем же путём, что и список, — правило одно).
+
+    heads — {id: [коды отделов, которыми он руководит]}: глава СЗоВ или ОП получает итоги руководителя (15.12.2026),
+    глава другого отдела — нет; поэтому глава СЗоВ/ОП берётся в users при любой роли."""
     ids = None if user_ids is None else sorted({int(value) for value in user_ids})
+    wanted = [str(code).lower() for code in departments]
+    cursor.execute(
+        """
+        SELECT head_user_id, lower(COALESCE(code, ''))
+        FROM departments
+        WHERE head_user_id IS NOT NULL AND COALESCE(is_active, TRUE)
+          AND (%(ids)s::int[] IS NULL OR head_user_id = ANY(%(ids)s::int[]))
+        """,
+        {'ids': ids},
+    )
+    heads = {}
+    for user_id, code in cursor.fetchall():
+        heads.setdefault(int(user_id), []).append(code)
+    leaders = sorted(user_id for user_id, codes in heads.items() if any(code in wanted for code in codes))
     cursor.execute(
         """
         SELECT u.id, u.name, u.role, d.code
         FROM users u
         LEFT JOIN departments d ON d.id = u.department_id
         WHERE COALESCE(u.status, '') NOT IN ('fired', 'dismissal')
-          AND lower(btrim(COALESCE(u.role, ''))) IN ('operator', 'sv', 'supervisor')
+          AND (lower(btrim(COALESCE(u.role, ''))) IN ('operator', 'sv', 'supervisor') OR u.id = ANY(%(leaders)s::int[]))
           AND (%(ids)s::int[] IS NULL OR u.id = ANY(%(ids)s::int[]))
         """,
-        {'ids': ids},
+        {'ids': ids, 'leaders': leaders},
     )
     users = [{'id': int(row[0]), 'name': row[1] or '', 'role': row[2], 'department_code': row[3]}
              for row in cursor.fetchall()]
     if not users:
-        return [], [], set()
+        return [], [], heads
     user_list = [user['id'] for user in users]
     cursor.execute(
         """
@@ -598,15 +615,10 @@ def load_audience_inputs(cursor, today, departments, user_ids=None):
           AND COALESCE(g.status, 'active') = 'active'
           AND lower(d.code) = ANY(%(departments)s)
         """,
-        {'ids': user_list, 'today': today, 'departments': [str(code).lower() for code in departments]},
+        {'ids': user_list, 'today': today, 'departments': wanted},
     )
     memberships = [{'user_id': int(row[0]), 'kind': row[1], 'group_id': int(row[2]), 'group_name': row[3] or '',
                     'model': row[4], 'department_code': row[5]} for row in cursor.fetchall()]
-    cursor.execute(
-        "SELECT head_user_id FROM departments WHERE head_user_id = ANY(%s) AND COALESCE(is_active, TRUE)",
-        (user_list,),
-    )
-    heads = {int(row[0]) for row in cursor.fetchall()}
     return users, memberships, heads
 
 
@@ -825,3 +837,206 @@ def load_explain_inputs(cursor, today, user_ids):
     for user_id, name in cursor.fetchall():
         headed.setdefault(int(user_id), []).append(name or '')
     return memberships, headed
+
+
+# ── Руководитель отдела: итоги по отделу целиком (владелец 15.12.2026: «нужно сделать такие же итоги для руководителя
+# сзов и оп … отдельно для Ару и Абдраман Зарины») ───────────────────────────────────────────────────────────────
+# Человек в отделе в день — оператор группы этого отдела в этот день (EXISTS: дубли пары «оператор — группа» в
+# истории членства не удваивают числа).
+
+_IN_DEPARTMENT = """
+    EXISTS (
+        SELECT 1
+        FROM group_operator_memberships gom
+        JOIN groups g ON g.id = gom.group_id
+        JOIN departments d ON d.id = g.department_id
+        WHERE gom.operator_id = {table}.operator_id
+          AND gom.start_date <= {table}.day AND (gom.end_date IS NULL OR gom.end_date >= {table}.day)
+          AND lower(d.code) = ANY(%(codes)s)
+    )
+"""
+
+
+def load_headed_departments(cursor, user_id, codes):
+    """[{'code', 'name'}] — отделы из codes, которыми человек руководит (поле «Глава» в «Отделах»)."""
+    cursor.execute(
+        """
+        SELECT lower(code), name FROM departments
+        WHERE head_user_id = %s AND COALESCE(is_active, TRUE) AND lower(COALESCE(code, '')) = ANY(%s)
+        ORDER BY id
+        """,
+        (int(user_id), [str(code).lower() for code in codes]),
+    )
+    return [{'code': row[0], 'name': row[1] or ''} for row in cursor.fetchall()]
+
+
+def load_department_days(cursor, codes, start, end):
+    """[(дата, часы разговора, звонки, чаты, часы на линии, смены)] отдела по дням: смена — оператор с часами в этот
+    день. Звонки и разговор — «Учёт часов» (у ОП их заменяют «Касания»)."""
+    params = {'codes': [str(code).lower() for code in codes], 'start': start, 'end': end}
+    cursor.execute(
+        f"""
+        SELECT dh.day, SUM(COALESCE(dh.talk_time, 0)), SUM(COALESCE(dh.calls, 0)), SUM(COALESCE(dh.work_time, 0)),
+               COUNT(*) FILTER (WHERE COALESCE(dh.work_time, 0) > 0)
+        FROM daily_hours dh
+        WHERE dh.day >= %(start)s AND dh.day <= %(end)s AND {_IN_DEPARTMENT.format(table='dh')}
+        GROUP BY dh.day
+        """,
+        params,
+    )
+    days = {row[0]: [float(row[1] or 0), int(row[2] or 0), 0, float(row[3] or 0), int(row[4] or 0)]
+            for row in cursor.fetchall()}
+    cursor.execute(
+        f"""
+        SELECT cm.day, SUM(COALESCE(cm.chats_count, 0))
+        FROM chat_manager_daily_metrics cm
+        WHERE cm.day >= %(start)s AND cm.day <= %(end)s AND {_IN_DEPARTMENT.format(table='cm')}
+        GROUP BY cm.day
+        """,
+        params,
+    )
+    for day, chats in cursor.fetchall():
+        days.setdefault(day, [0.0, 0, 0, 0.0, 0])[2] += int(chats or 0)
+    return sorted((day, *values) for day, values in days.items())
+
+
+def load_department_chat_stats(cursor, codes, start, end):
+    """{'rating', 'rating_count', 'response'} чатов отдела за период (как load_team_chat_stats у СВ)."""
+    cursor.execute(
+        f"""
+        SELECT SUM(cm.score_sum), SUM(cm.score_count),
+               SUM(cm.avg_response_time_seconds * cm.chats_count) FILTER (WHERE cm.avg_response_time_seconds IS NOT NULL),
+               SUM(cm.chats_count) FILTER (WHERE cm.avg_response_time_seconds IS NOT NULL)
+        FROM chat_manager_daily_metrics cm
+        WHERE cm.day >= %(start)s AND cm.day <= %(end)s AND {_IN_DEPARTMENT.format(table='cm')}
+        """,
+        {'codes': [str(code).lower() for code in codes], 'start': start, 'end': end},
+    )
+    row = cursor.fetchone() or (None, None, None, None)
+    score_sum, score_count, response_sum, response_chats = row
+    rating = float(score_sum) / int(score_count) if score_sum is not None and score_count else None
+    response = float(response_sum) / int(response_chats) if response_sum is not None and response_chats else None
+    return {'rating': rating, 'rating_count': int(score_count or 0), 'response': response}
+
+
+def load_department_people(cursor, codes, start, end, today):
+    """(операторы, супервайзеры) отдела за период. Операторы — [(id, ФИО, дата найма, в отделе сейчас, минуты, звонки,
+    чаты)] — минуты и звонки «Учёта часов» и чаты — только за дни в группах отдела; супервайзеры — [(id, ФИО, сейчас)]."""
+    params = {'codes': [str(code).lower() for code in codes], 'start': start, 'end': end, 'today': today}
+    cursor.execute(
+        """
+        SELECT gom.operator_id, u.name, u.hire_date,
+               BOOL_OR(gom.start_date <= %(today)s AND (gom.end_date IS NULL OR gom.end_date >= %(today)s)
+                       AND COALESCE(g.status, 'active') = 'active'
+                       AND COALESCE(u.status, '') NOT IN ('fired', 'dismissal'))
+        FROM group_operator_memberships gom
+        JOIN groups g ON g.id = gom.group_id
+        JOIN departments d ON d.id = g.department_id
+        JOIN users u ON u.id = gom.operator_id
+        WHERE lower(d.code) = ANY(%(codes)s) AND gom.start_date <= %(end)s AND COALESCE(gom.end_date, %(end)s) >= %(start)s
+        GROUP BY gom.operator_id, u.name, u.hire_date
+        """,
+        params,
+    )
+    operators = {int(row[0]): [row[1] or '', row[2], bool(row[3]), 0, 0, 0] for row in cursor.fetchall()}
+    if operators:
+        cursor.execute(
+            f"""
+            SELECT dh.operator_id, SUM(COALESCE(dh.talk_time, 0)) * 60, SUM(COALESCE(dh.calls, 0))
+            FROM daily_hours dh
+            WHERE dh.day >= %(start)s AND dh.day <= %(end)s AND {_IN_DEPARTMENT.format(table='dh')}
+            GROUP BY dh.operator_id
+            """,
+            params,
+        )
+        for operator_id, minutes, calls in cursor.fetchall():
+            if int(operator_id) in operators:
+                operators[int(operator_id)][3] = int(round(float(minutes or 0)))
+                operators[int(operator_id)][4] = int(calls or 0)
+        cursor.execute(
+            f"""
+            SELECT cm.operator_id, SUM(COALESCE(cm.chats_count, 0))
+            FROM chat_manager_daily_metrics cm
+            WHERE cm.day >= %(start)s AND cm.day <= %(end)s AND {_IN_DEPARTMENT.format(table='cm')}
+            GROUP BY cm.operator_id
+            """,
+            params,
+        )
+        for operator_id, chats in cursor.fetchall():
+            if int(operator_id) in operators:
+                operators[int(operator_id)][5] = int(chats or 0)
+    cursor.execute(
+        """
+        SELECT gsm.supervisor_id, u.name,
+               BOOL_OR(gsm.start_date <= %(today)s AND (gsm.end_date IS NULL OR gsm.end_date >= %(today)s)
+                       AND COALESCE(g.status, 'active') = 'active'
+                       AND COALESCE(u.status, '') NOT IN ('fired', 'dismissal'))
+        FROM group_supervisor_memberships gsm
+        JOIN groups g ON g.id = gsm.group_id
+        JOIN departments d ON d.id = g.department_id
+        JOIN users u ON u.id = gsm.supervisor_id
+        WHERE lower(d.code) = ANY(%(codes)s) AND gsm.start_date <= %(end)s AND COALESCE(gsm.end_date, %(end)s) >= %(start)s
+        GROUP BY gsm.supervisor_id, u.name
+        """,
+        params,
+    )
+    supervisors = [(int(row[0]), row[1] or '', bool(row[2])) for row in cursor.fetchall()]
+    return [(operator_id, *values) for operator_id, values in operators.items()], supervisors
+
+
+def load_department_intervals(cursor, codes, start, end):
+    """{id оператора: [(с, по)]} — когда оператор был в группах отдела (в пределах периода): звонки ОП из «Касаний»
+    идут в отдел только за эти дни."""
+    cursor.execute(
+        """
+        SELECT gom.operator_id, GREATEST(gom.start_date, %(start)s), LEAST(COALESCE(gom.end_date, %(end)s), %(end)s)
+        FROM group_operator_memberships gom
+        JOIN groups g ON g.id = gom.group_id
+        JOIN departments d ON d.id = g.department_id
+        WHERE lower(d.code) = ANY(%(codes)s) AND gom.start_date <= %(end)s AND COALESCE(gom.end_date, %(end)s) >= %(start)s
+        """,
+        {'codes': [str(code).lower() for code in codes], 'start': start, 'end': end},
+    )
+    out = {}
+    for operator_id, since, until in cursor.fetchall():
+        out.setdefault(int(operator_id), []).append((since, until))
+    return out
+
+
+def load_supervisor_teams(cursor, sv_ids, start, end):
+    """{id СВ: {id оператора}} — кто за период был в группах СВ, пока он их вёл (лучшая команда отдела)."""
+    ids = sorted({int(value) for value in sv_ids or ()})
+    if not ids:
+        return {}
+    cursor.execute(
+        """
+        SELECT DISTINCT gsm.supervisor_id, gom.operator_id
+        FROM group_supervisor_memberships gsm
+        JOIN group_operator_memberships gom ON gom.group_id = gsm.group_id
+        WHERE gsm.supervisor_id = ANY(%(svs)s) AND gom.operator_id <> gsm.supervisor_id
+          AND GREATEST(gsm.start_date, gom.start_date, %(start)s)
+              <= LEAST(COALESCE(gsm.end_date, %(end)s), COALESCE(gom.end_date, %(end)s), %(end)s)
+        """,
+        {'svs': ids, 'start': start, 'end': end},
+    )
+    out = {}
+    for sv_id, operator_id in cursor.fetchall():
+        out.setdefault(int(sv_id), set()).add(int(operator_id))
+    return out
+
+
+def load_department_feedbacks(cursor, operator_ids, start, end):
+    """{'count', 'minutes'} — разборы с операторами отдела (ОС) за период."""
+    ids = sorted({int(value) for value in operator_ids or ()})
+    if not ids:
+        return {'count': 0, 'minutes': 0.0}
+    cursor.execute(
+        """
+        SELECT COUNT(*), COALESCE(SUM(GREATEST(EXTRACT(EPOCH FROM (end_time - start_time)), 0)), 0) / 60.0
+        FROM call_feedbacks
+        WHERE operator_id = ANY(%s) AND feedback_date >= %s AND feedback_date <= %s
+        """,
+        (ids, start, end),
+    )
+    row = cursor.fetchone() or (0, 0)
+    return {'count': int(row[0] or 0), 'minutes': float(row[1] or 0)}

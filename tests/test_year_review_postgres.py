@@ -23,7 +23,8 @@ PORT = os.environ.get('YEAR_REVIEW_TEST_PORT')
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (YEAR_REVIEW_TEST_PORT)')
 
 DDL = '''
-    CREATE TABLE departments (id integer PRIMARY KEY, code text, name text NOT NULL);
+    CREATE TABLE departments (id integer PRIMARY KEY, code text, name text NOT NULL, is_active boolean NOT NULL DEFAULT TRUE,
+                              head_user_id integer);
     CREATE TABLE users (id integer PRIMARY KEY, name text NOT NULL, role text NOT NULL, status text,
                         department_id integer REFERENCES departments(id), hire_date date);
     CREATE TABLE work_hours (operator_id integer NOT NULL REFERENCES users(id), month varchar(7) NOT NULL,

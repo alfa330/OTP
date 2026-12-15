@@ -348,3 +348,57 @@ test('СВ ОП: разговоры команды с 1 октября — бе�
     assert.equal(byId.months, undefined);
     assert.ok(Object.fromEntries(buildSlides(svReview()).map((slide) => [slide.id, slide])).months);
 });
+
+function headReview(overrides = {}) {
+    return {
+        kind: 'head', year: 2026, has_data: true, department_label: 'СЗоВ',
+        person: { id: 70, name: 'Ару Руководитель', first_name: 'Ару' },
+        team: { people: 140, current: 120, newcomers: 38, supervisors: 9, initials: ['АА', 'КА'] },
+        talk: { minutes: 360740, continuous_days: 250.5, since: null },
+        calls: { total: 132278, since: null },
+        chats: { total: 52000, rating: { avg: 4.86, count: 3200, scale: 5 }, response_seconds: 41 },
+        hours: { total: 182000, shifts: 23000 },
+        busiest_day: { date: '2026-03-09', contacts: 1200, calls: 900, chats: 300 },
+        months: Array.from({ length: 12 }, (_, index) => ({ month: `2026-${String(index + 1).padStart(2, '0')}`, calls: 10000, chats: index === 6 ? 6000 : 4000, talk_minutes: 30000 })),
+        best_month: { month: '2026-07', calls: 10000, chats: 6000, talk_minutes: 30000 },
+        quality: { count: 3020, avg: 90.5 }, feedbacks: { count: 520, minutes: 17650 },
+        star: { name: 'Арманова Айгерим', first_name: 'Айгерим', metric: 'minutes', value: 39633 },
+        chat_star: { name: 'Ибраева Жанель', first_name: 'Жанель', metric: 'chats', value: 9449 },
+        best_team: { name: 'Сапарбеков Тимур', first_name: 'Тимур', avg: 93.1, count: 410 },
+        archetype: { code: 'dept_quality', top_percent: null },
+        ...overrides,
+    };
+}
+
+test('руководитель: отдел → на связи → чаты → день → часы → качество → звёзды → образ (владелец 15.12.2026)', () => {
+    const slides = buildSlides(headReview());
+    assert.deepEqual(slides.map((slide) => slide.id), [
+        'hello', 'badge', 'dept-title', 'dept-team', 'dept-newcomers', 'dept-talk-title', 'dept-minutes', 'dept-days',
+        'dept-calls', 'dept-chats', 'dept-speed', 'dept-rating', 'peak', 'months', 'dept-hours', 'dept-quality-title',
+        'dept-quality', 'dept-feedbacks', 'dept-best-team', 'star', 'chat-star', 'main-title', 'archetype', 'summary',
+    ]);
+    const byId = Object.fromEntries(slides.map((slide) => [slide.id, slide]));
+    assert.equal(byId['dept-team'].lead, 'За год в СЗоВ работали');
+    assert.equal(byId['dept-team'].note, 'Сейчас — 120, 9 супервайзеров');
+    assert.equal(byId.peak.note, `1${NBSP}200 обращений за один день — рекорд года`);
+    assert.equal(byId.archetype.title, 'Гарант качества');
+    assert.equal(byId.archetype.reason, 'Средний балл отдела — 90,5% по 3 020 оценкам. Качество — ваша подпись.'.replace(' 020', `${NBSP}020`));
+    assert.equal(byId.summary.tiles.length, 4);
+});
+
+test('руководитель ОП: звонки из «Касаний» с 1 октября, без чатов и «вашего месяца»', () => {
+    const since = '2026-10-01';
+    const slides = buildSlides(headReview({
+        department_label: 'ОП', chats: null, chat_star: null, best_month: null,
+        talk: { minutes: 13595, continuous_days: 9.4, since }, calls: { total: 3616, since },
+        busiest_day: { date: '2026-10-30', contacts: 120, calls: 120, chats: 0 },
+        archetype: { code: 'dept_growth', top_percent: null },
+    }));
+    const byId = Object.fromEntries(slides.map((slide) => [slide.id, slide]));
+    assert.equal(byId['dept-minutes'].lead, `С 1${NBSP}октября отдел разговаривал`);
+    assert.equal(byId['dept-calls'].lead, `С 1${NBSP}октября в отделе было`);
+    assert.equal(byId.peak.note, `120 звонков за один день — рекорд с 1${NBSP}октября`);
+    assert.equal(byId.months, undefined);
+    assert.equal(byId['dept-chats'], undefined);
+    assert.equal(byId.archetype.reason, 'В этом году к вам пришли 38 новичков — ОП растёт вместе с вами.');
+});

@@ -326,6 +326,11 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
         person = queries.load_person(cursor, person_id)
         if not person:
             raise YearReviewError('Сотрудник не найден', 'YEAR_REVIEW_NOT_FOUND', 404)
+        headed = queries.load_headed_departments(cursor, person_id, audience.AUDIENCE_DEPARTMENTS)
+    if headed:
+        return _build_head_review(db, person=person, headed=headed, year=year, start=start, end=end, today=today,
+                                  quality_loader=quality_loader, clock=clock)
+    with db._get_cursor() as cursor:
         model = None
         if person['role'] in rules.SV_ROLES:
             kind = 'sv'
@@ -410,4 +415,77 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
         team_quality=team_quality(member_ids, population['quality_raw']), population=population,
         sv_kind=data['sv_kind'], team_chat=data.get('team_chat'), team_messages=data.get('team_messages'),
         team_since=since if data['sv_kind'] == 'calls' else None,
+    )
+
+
+def _merge_days(target, rows):
+    """Дни отдела складываются по дате: [(дата, разговор, звонки, чаты, часы, смены)]."""
+    for day, talk, calls, chats, hours, shifts in rows:
+        slot = target.setdefault(day, [0.0, 0, 0, 0.0, 0])
+        slot[0] += float(talk or 0)
+        slot[1] += int(calls or 0)
+        slot[2] += int(chats or 0)
+        slot[3] += float(hours or 0)
+        slot[4] += int(shifts or 0)
+
+
+def _build_head_review(db, *, person, headed, year, start, end, today, quality_loader, clock):
+    """Итоги руководителя СЗоВ или ОП (rules.compose_head): отдел целиком за год. У ОП звонки и разговор — из «Касаний»
+    за дни, когда оператор был в группах отдела (как у СВ ОП)."""
+    codes = [item['code'] for item in headed]
+    days = {}
+    operators = {}
+    supervisors = {}
+    touch_first = None
+    with db._get_cursor() as cursor:
+        for code in codes:
+            rows = queries.load_department_days(cursor, [code], start, end)
+            people, svs = queries.load_department_people(cursor, [code], start, end, today)
+            if code == 'op':
+                touch_first, touches = _touches(cursor, start, end, clock)
+                intervals = queries.load_department_intervals(cursor, [code], start, end)
+                members = [(op_id, name, minutes, calls, chats, current)
+                           for op_id, name, _hire, current, minutes, calls, chats in people]
+                touch_days, members = _op_team(members, intervals, touches)
+                by_touch = {day: (talk, calls) for day, talk, calls, _chats in touch_days}
+                merged = []
+                for day, _talk, _calls, chats, hours, shifts in rows:
+                    talk, calls = by_touch.pop(day, (0.0, 0))
+                    merged.append((day, talk, calls, chats, hours, shifts))
+                merged += [(day, talk, calls, 0, 0.0, 0) for day, (talk, calls) in by_touch.items()]
+                rows = merged
+                touched = {member[0]: member for member in members}
+                people = [(op_id, name, hire, current, touched[op_id][2], touched[op_id][3], chats)
+                          for op_id, name, hire, current, _minutes, _calls, chats in people]
+            _merge_days(days, rows)
+            for item in people:
+                if item[0] in operators:
+                    old = operators[item[0]]
+                    operators[item[0]] = (item[0], item[1], item[2], old[3] or item[3], old[4] + item[4], old[5] + item[5],
+                                          old[6] + item[6])
+                else:
+                    operators[item[0]] = item
+            for sv_id, name, current in svs:
+                supervisors[sv_id] = (sv_id, name, supervisors.get(sv_id, (0, '', False))[2] or current)
+        chat_stats = queries.load_department_chat_stats(cursor, codes, start, end)
+        operator_ids = list(operators)
+        feedbacks = queries.load_department_feedbacks(cursor, operator_ids, start, end)
+        teams = queries.load_supervisor_teams(cursor, list(supervisors), start, end)
+    quality_map = _quality_by_operator(quality_loader, start, end)
+    department_quality = team_quality(operator_ids, quality_map)
+    best_team = None
+    for sv_id, members in teams.items():
+        value = team_quality(members, quality_map)
+        if not value or value['count'] < rules.MIN_QUALITY_EVALS * 4:
+            continue
+        if best_team is None or value['avg'] > best_team['avg']:
+            name = supervisors.get(sv_id, (sv_id, '', False))[1]
+            best_team = {'name': name, 'first_name': rules.first_name(name), 'avg': round(value['avg'], 1),
+                         'count': value['count']}
+    since = touch_first if codes == ['op'] and touch_first and touch_first > start else None
+    return rules.compose_head(
+        person=person, year=year, start=start, end=end, departments=headed,
+        days=sorted((day, *values) for day, values in days.items()), operators=list(operators.values()),
+        supervisors=list(supervisors.values()), quality=department_quality, chat_stats=chat_stats, feedbacks=feedbacks,
+        best_team=best_team, calls_since=since,
     )
