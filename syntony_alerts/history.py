@@ -15,7 +15,7 @@
 * **Голосовые не расшифровываются:** за месяц их тысячи, а просьба водителя почти всегда видна и
   из ответа ИИ.
 
-Правила отбора меняются — таблица идёт за ними: recheck перепроверяет передачи, заведённые прежними
+Правила отбора меняются — таблица идёт за ними: recheck перепроверяет случаи, заведённые прежними
 (поднять RULES), и лишние из таблицы уходят.
 """
 
@@ -33,9 +33,10 @@ logger = logging.getLogger(__name__)
 
 MARK_SINCE = 'ai_alerts_since'
 MARK_LIVE = 'ai_alerts_live'
-# Номер правил отбора. 1 — 15.12.2026; 2 — в тот же день: по описанию «просит подключить тариф к
-# аккаунту» передача техподдержки считалась регистрацией.
-RULES = 2
+# Номер правил отбора. 1 — 15.12.2026. 2 — по описанию «просит подключить тариф к аккаунту»
+# передача техподдержки считалась регистрацией. 3 — отказом считались вопрос ИИ о номере, который
+# назвал сам водитель, и «в Вольт не регистрируем, зарегистрирую вас в „Жана такси“».
+RULES = 3
 MARK_RULES = 'ai_alerts_rules_%d' % RULES
 START_AFTER_SECONDS = 60        # приложение поднимается, бот и вебхуки — раньше истории
 BATCH = 100                     # диалогов за один запрос переписки
@@ -141,17 +142,17 @@ def fill(db, *, now=None, sleep=time.sleep):
     return added
 
 
-def _next_handoff(removed, conversation, messages):
-    """Передача, которая числилась повтором снятого случая: первая в том же чате за 12 часов после
-    него, если она про регистрацию, → случай или None. Иначе вместе с вопросом о тарифе из таблицы
-    ушёл бы и водитель, который через час попросил его зарегистрировать."""
+def _next_case(removed, conversation, messages):
+    """Случай, который числился повтором снятого: первый того же вида в том же чате за 12 часов
+    после него, → случай или None. Иначе вместе с вопросом о тарифе из таблицы ушёл бы и водитель,
+    который через час попросил его зарегистрировать."""
     since = removed['event_at']
     for message in messages:
         if not since < message['created_at'] < since + rules.REPEAT_WINDOW:
             continue
         case = service.case_from_message(dict(message, conversation_id=removed['conversation_id']),
                                          now=message['created_at'])
-        if case is not None and case['kind'] == rules.KIND_HANDOFF:
+        if case is not None and case['kind'] == removed['kind']:
             found = _described(case, conversation, messages)
             if found is not None:
                 return found
@@ -159,13 +160,13 @@ def _next_handoff(removed, conversation, messages):
 
 
 def recheck(db, *, now=None, sleep=time.sleep):
-    """Передачи, заведённые прежними правилами, — по нынешним → сколько снято или None: уже
-    перепроверены. Снятое остаётся строкой «не про регистрацию» и уходит с уборкой."""
+    """Случаи, заведённые прежними правилами, — по нынешним → сколько снято или None: уже
+    перепроверены. Снятое остаётся строкой «не случай» и уходит с уборкой."""
     now = now or service._utcnow()
     with db._get_cursor() as cursor:
         if MARK_RULES in chat_store.get_marks(cursor):
             return None
-        since, items = store.oldest_message(cursor) or now, store.handoffs_to_recheck(cursor)
+        since, items = store.oldest_message(cursor) or now, store.alerts_to_recheck(cursor)
     seen, removed, instead = Counter(), Counter(), 0
     for index in range(0, len(items), BATCH):
         batch = items[index:index + BATCH]
@@ -179,18 +180,20 @@ def recheck(db, *, now=None, sleep=time.sleep):
             cid, said = item['conversation_id'], item['client_text'] or ''
             conversation = conversations.get(cid)
             support = rules.is_support((conversation or {}).get('channel_id'))
-            found = _described(item, conversation, messages[cid])
-            seen[support] += 1
+            seen[item['kind']] += 1
+            # Ответ ИИ записан в самом случае; у передачи из снимка диалога его нет.
+            same = not item['ai_text'] or (rules.classify(item['ai_text']) or (None,))[0] == item['kind']
+            found = _described(item, conversation, messages[cid]) if same else None
             # Начало разговора убрали вместе со старой перепиской, или просьба была голосом: того,
             # что решило дело, в переписке нет — остаются слова, записанные в самом случае.
             partial = (conversation is None or item['event_at'] - rules.CONTEXT_WINDOW < since
                        or rules.VOICE_PREFIX in said)
-            if partial and (found or not support or rules.asked_in(said, support)):
+            if same and partial and (found or not support or rules.asked_in(said, support)):
                 continue
             if found is None:
-                removed[support] += 1
+                removed[item['kind']] += 1
                 gone.append(item['id'])
-                added.append(_next_handoff(item, conversation, messages[cid]))
+                added.append(_next_case(item, conversation, messages[cid]))
             elif found['topic'] != item['topic']:
                 renamed.append((item['id'], found['topic']))
         with db._get_cursor() as cursor:
@@ -205,9 +208,10 @@ def recheck(db, *, now=None, sleep=time.sleep):
     with db._get_cursor() as cursor:
         store.fill_human_replies(cursor, since)
         chat_store.set_mark(cursor, MARK_RULES, now)
-    logger.info('Отказы ИИ Syntony: передачи перепроверены по новым правилам — про регистрацию на номерах '
-                'техподдержки %s из %s, на остальных %s из %s; вместо снятых взято следующих в чате %s',
-                seen[True] - removed[True], seen[True], seen[False] - removed[False], seen[False], instead)
+    logger.info('Отказы ИИ Syntony: случаи перепроверены по новым правилам — осталось: %s; вместо снятых взято '
+                'следующих в чате %s', ', '.join('%s %s из %s' % (
+                    rules.KIND_LABELS[kind].lower(), seen[kind] - removed[kind], seen[kind])
+                    for kind in rules.KINDS if kind != rules.KIND_SILENT), instead)
     return sum(removed.values())
 
 
