@@ -6529,6 +6529,8 @@ class SchemaMixin:
             self._init_dress_code_schema_tx(cursor)
             self._init_secret_santa_schema_tx(cursor)
             self._init_year_review_schema_tx(cursor)
+            # После «Обращений»: выгрузки «Шаттла» ссылаются на crm_tickets.
+            self._init_shuttle_schema_tx(cursor)
             self._init_task_flows_schema_tx(cursor)
             self._init_birthday_notify_schema_tx(cursor)
             self._backfill_shift_auction_history_tables_tx(cursor)
@@ -9828,6 +9830,27 @@ class SchemaMixin:
             logging.exception("Схема показа «Итогов года» не применилась — итоги никому не показываются")
         else:
             cursor.execute("RELEASE SAVEPOINT year_review_schema")
+
+    def _init_shuttle_schema_tx(self, cursor):
+        """Схема раздела «Шаттл» (выгрузки регистраций в тарифе) — своим SAVEPOINT'ом.
+
+        DDL — shuttle/schema.py. Не развернулась — раздел отвечает «ещё не готов»
+        (schema_ready), остальное приложение и сами обращения работают штатно.
+        """
+        import logging
+
+        cursor.execute("SAVEPOINT shuttle_schema")
+        try:
+            from shuttle.schema import init_shuttle_schema
+            init_shuttle_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT shuttle_schema")
+            logging.exception("Схема раздела «Шаттл» не применилась — раздел будет недоступен, "
+                              "остальное приложение работает штатно")
+        else:
+            cursor.execute("RELEASE SAVEPOINT shuttle_schema")
 
     def _init_client_cards_schema_tx(self, cursor):
         """Схема раздела «Карточка клиента» (#335) — своим SAVEPOINT'ом, как у «Аренды авто».

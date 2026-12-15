@@ -349,6 +349,7 @@ const ChatAppChatsView = lazyWithRetry(() => import('./components/chatapp/ChatAp
 const GroupLateBotView = lazyWithRetry(() => import('./components/group_late/GroupLateBotView'));
 const CrmTicketsView = lazyWithRetry(() => import('./components/crm/CrmTicketsView'));
 const ComplaintsView = lazyWithRetry(() => import('./components/complaints/ComplaintsView'));
+const ShuttleView = lazyWithRetry(() => import('./components/shuttle/ShuttleView'));
 const ParcelsView = lazyWithRetry(() => import('./components/parcels/ParcelsView'));
 const WaterView = lazyWithRetry(() => import('./components/water/WaterView'));
 const DisciplineView = lazyWithRetry(() => import('./components/discipline/DisciplineView'));
@@ -704,6 +705,8 @@ const SIDEBAR_SECTION_DEPARTMENTS = {
     // Жалобы принимает СЗоВ, разбирают отделы сотрудников (complaints/catalog.py:
     // HANDLER_DEPARTMENT_CODES) — пункт виден при выборе любого из них.
     complaints: ['szov', 'op', 'front_office', 'remote_cc', 'request_processing_department'],
+    // «Шаттл» — доска СЗоК для регистраций в тарифе (shuttle/access.py).
+    shuttle: ['szov'],
     // «Дисциплина» (#254): нарушения операторов СЗоВ, ОП и Теза.
     discipline: ['szov', 'op', 'tez'],
     // Раздел отдела продаж. У СЗоВ своя переписка в Chat2Desk, поэтому в его
@@ -1108,6 +1111,7 @@ const APP_VIEW_ANALYTICS_NAMES = Object.freeze({
     fleet_edm: 'EDM provider',
     operators: 'Operators',
     parcels: 'Unclaimed parcels',
+    shuttle: 'Shuttle registrations',
     water: 'Water accounting',
     discipline: 'Discipline',
     thermoboxes: 'Thermoboxes',
@@ -2979,6 +2983,23 @@ const canAccessComplaintsSectionForUser = (userLike) => {
     if (headed.some((code) => COMPLAINTS_HANDLER_DEPARTMENT_CODES.includes(code))) return true;
     const own = normalizeDepartmentCode(userLike?.department_code ?? userLike?.departmentCode);
     return isSupervisorRole(role) && COMPLAINTS_HANDLER_DEPARTMENT_CODES.includes(own);
+};
+
+/* «Шаттл» — доска СЗоК для регистраций водителей в тарифе «Шаттл» (владелец
+   15.12.2026). Обращение заводят в «Обращениях»; здесь СВ и глава СЗоК ведут
+   учёт и выгружают новые. Оператор и тренер сюда не ходят. Журнал и откат
+   выгрузок — суперадмину, это решает сервер (capabilities). Зеркало —
+   shuttle/access.py: can_open_section, тест сверяет оба места. */
+const SHUTTLE_SECTION_DEPARTMENT_CODE = 'szov';
+
+const canAccessShuttleSectionForUser = (userLike) => {
+    const role = normalizeRole(userLike?.role);
+    if (role === 'super_admin') return true;
+    if (role === 'admin' && !isDepartmentHead(userLike)) return true;
+    if (isDepartmentHead(userLike)
+        && aiQaHeadDepartmentCodesOf(userLike).includes(SHUTTLE_SECTION_DEPARTMENT_CODE)) return true;
+    const own = normalizeDepartmentCode(userLike?.department_code ?? userLike?.departmentCode);
+    return isSupervisorRole(role) && own === SHUTTLE_SECTION_DEPARTMENT_CODE;
 };
 
 /* «Посылки» — реестр невостребованных посылок фронт-офисов (задача #240).
@@ -46214,6 +46235,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const groupLateMarksOnly = canAccessGroupLateBotSection && !canManageGroupLateBotForUser(user);
             const canAccessCrmSection = canAccessCrmSectionForUser(user) && traineeViewsAllow(user, 'crm_tickets');
             const canAccessComplaintsSection = canAccessComplaintsSectionForUser(user);
+            const canAccessShuttleSection = canAccessShuttleSectionForUser(user);
             const canAccessParcelsSection = canAccessParcelsSectionForUser(user) && traineeViewsAllow(user, 'parcels');
             const canAccessWaterSection = canAccessWaterSectionForUser(user) && traineeViewsAllow(user, 'water');
             const canAccessDisciplineSection = canAccessDisciplineSectionForUser(user) && traineeViewsAllow(user, 'discipline');
@@ -50420,6 +50442,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     (requestedViewFromUrl !== 'library' || canAccessLibrarySection) &&
                     // «Жалобы»: ссылка из группы ведёт на ?view=complaints&complaint_id=<id>.
                     (requestedViewFromUrl !== 'complaints' || canAccessComplaintsSection) &&
+                    (requestedViewFromUrl !== 'shuttle' || canAccessShuttleSection) &&
                     // «Дисциплина»: ссылка из Telegram ведёт на ?view=discipline&record=<id>.
                     (requestedViewFromUrl !== 'discipline' || canAccessDisciplineSection);
                 if (canOpenRequestedView) {
@@ -56959,6 +56982,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // есть allowlist (ОП, Тез, фронт-офисы), и проверка по карте
                 // отдела ниже выбросила бы их из раздела сразу после входа.
                 if (view === 'complaints' && canAccessComplaintsSection) return;
+                // «Шаттл» — свой предикат (СВ и глава СЗоК, админы): в allowlist отделов
+                // раздела нет, и проверка ниже не должна решать за него.
+                if (view === 'shuttle' && canAccessShuttleSection) return;
                 // «Посылки» — тоже свой предикат: раздел общий для двух отделов
                 // (фронт-офисы и СЗоВ), и в allowlist каждого его пришлось бы
                 // вписывать отдельно, а у СЗоВ allowlist'а нет вовсе.
@@ -57006,7 +57032,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // Перенаправляем на первый разрешённый раздел роли (для sv это manage_operators, для оператора — salary).
                 const fallback = firstAllowedView(user, []) || 'salary';
                 if (fallback && fallback !== view) redirectToView(fallback);
-            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
+            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessShuttleSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
 
             /* Временный просмотр всех графиков сняли (WORK_SCHEDULE_VIEW_ONLY_USER_IDS), а
                адрес раздела остался в ссылке или истории — уводим в «Графики работы» роли
@@ -59621,6 +59647,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     {renderDividerIfInner(
                                         canAccessCrmSection && deptAllowsInner('crm_tickets'),
                                         canAccessComplaintsSection && deptAllowsInner('complaints'),
+                                        canAccessShuttleSection && deptAllowsInner('shuttle'),
                                         showDisciplineMenu && deptAllowsInner('discipline'),
                                         canAccessParcelsSection && deptAllowsInner('parcels'),
                                         canAccessWaterSection && deptAllowsInner('water'),
@@ -59711,6 +59738,26 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                         {complaintsBadgeCount}
                                                     </span>
                                                 )}
+                                            </button>
+                                        </li>
+                                    </SidebarDeptScope>
+                                    )}
+
+                                    {/* «Шаттл» — доска СЗоК: регистрации водителей в тарифе
+                                        «Шаттл» из «Обращений», выгрузка новых и журнал.
+                                        Объявлен ОДИН раз в общей части меню: круг (СВ и
+                                        глава СЗоК, админы) не совпадает ни с одной ролевой
+                                        веткой. Что можно внутри, считает shuttle/access.py. */}
+                                    {canAccessShuttleSection && (
+                                    <SidebarDeptScope section="shuttle" activeCode={activeDeptCode}>
+                                        <li>
+                                            <button
+                                                type="button"
+                                                onClick={(e) => handleSidebarViewNavigation(e, 'shuttle')}
+                                                className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'shuttle' ? 'bg-blue-700' : ''}`}
+                                            >
+                                                <FaIcon className="fas fa-van-shuttle"></FaIcon>
+                                                <span className="sidebar-text">Шаттл</span>
                                             </button>
                                         </li>
                                     </SidebarDeptScope>
@@ -60542,6 +60589,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 canAccessCrmSection,
                 complaintsBadgeCount,
                 canAccessComplaintsSection,
+                canAccessShuttleSection,
                 canAccessParcelsSection,
                 canAccessWaterSection,
                 showDisciplineMenu,
@@ -61132,6 +61180,23 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 />
                             </Suspense>
                         ))}
+                        {/* «Шаттл»: QR-замка нет — раздел открыт только СВ, главе СЗоК и
+                            админам, а им подтверждать доступ не у кого. */}
+                        {view === 'shuttle' && canAccessShuttleSection && (
+                            <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка доски «Шаттла»…</div>}>
+                                <ShuttleView
+                                    apiBaseUrl={API_BASE_URL}
+                                    withAccessTokenHeader={withAccessTokenHeader}
+                                    showToast={showToast}
+                                    /* «Открыть в «Обращениях»» из карточки водителя — переписка с
+                                       группой по нему; тот же переход, что у колокола. СВ и глава
+                                       СЗоК в «Обращения» входят своим отделом. */
+                                    onOpenTicket={canAccessCrmSection
+                                        ? (ticketId) => stableNotificationsNavigate('crm_tickets', ticketId)
+                                        : undefined}
+                                />
+                            </Suspense>
+                        )}
                         {view === 'library' && canAccessLibrarySection && (
                             <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка библиотеки…</div>}>
                                 <LibraryView

@@ -56613,6 +56613,25 @@ except Exception:
     logging.exception("Раздел «Жалобы»: Blueprint НЕ подключён")
 
 
+# ── Раздел «Шаттл» — доска СЗоК для регистраций в тарифе (15.12.2026) ────────
+# Обращение заводят в «Обращениях» (тематика shuttle_registration); здесь СВ
+# ведут учёт и выгружают новые файлом. Хелпер <ignoredErrors> — driver_id, ВУ
+# и телефон лежат в файле текстом.
+try:
+    from shuttle.routes import build_shuttle_blueprint  # noqa: E402
+
+    app.register_blueprint(build_shuttle_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        resolve_requester=_resolve_requester,
+        excel_text_warning=_excel_suppress_number_as_text_warning,
+    ))
+    logging.info("Раздел «Шаттл»: Blueprint подключён на /api/shuttle")
+except Exception:
+    logging.exception("Раздел «Шаттл»: Blueprint НЕ подключён")
+
+
 # ── Раздел «Дисциплина» (задача #254) ─────────────────────────────────────────
 # Нарушения, объяснительные, акты и особый контроль операторов СЗоВ, ОП и Теза.
 # Ключ QR-подтверждения тот же, что у «Моих оценок»: рядовые открывают свои
