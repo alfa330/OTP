@@ -22143,9 +22143,8 @@ def delete_draft_evaluation(evaluation_id):
         return jsonify({"error": f"Internal server error"}), 500
 
 
-def _upload_external_record_to_gcs(audio_bytes, filename, content_type='audio/mpeg'):
-    if not audio_bytes:
-        raise ValueError("Audio payload is empty")
+def _external_record_blob_path(filename):
+    """Где в облаке лежат записи звонков из АТС: (бакет, объект)."""
     bucket_name = (os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip()
     if not bucket_name:
         raise RuntimeError("GOOGLE_CLOUD_STORAGE_BUCKET is not configured")
@@ -22153,7 +22152,13 @@ def _upload_external_record_to_gcs(audio_bytes, filename, content_type='audio/mp
     safe_filename = secure_filename(filename)
     if not safe_filename:
         raise ValueError("Audio filename is invalid")
-    blob_path = f"{upload_folder}{safe_filename}"
+    return bucket_name, f"{upload_folder}{safe_filename}"
+
+
+def _upload_external_record_to_gcs(audio_bytes, filename, content_type='audio/mpeg'):
+    if not audio_bytes:
+        raise ValueError("Audio payload is empty")
+    bucket_name, blob_path = _external_record_blob_path(filename)
     blob = get_gcs_client().bucket(bucket_name).blob(blob_path)
     blob.upload_from_string(audio_bytes, content_type=content_type or 'audio/mpeg')
     return f"{bucket_name}/{blob_path}"
@@ -59633,6 +59638,9 @@ def _driver_mailings_start_alerts():
 try:
     from cdr.routes import build_cdr_blueprint  # noqa: E402
 
+    def _cdr_record_filename(linkedid, extension):
+        return 'freepbx-%s.%s' % (re.sub(r'[^0-9A-Za-z.]', '_', str(linkedid)), extension)
+
     def _cdr_store_audio(linkedid, audio_bytes, content_type, imported_call_id=None):
         """Запись разговора ОП, присланная мостом, → облако портала → imported_calls.audio_path.
         Тот же бакет и тот же вид пути, что у записей Oktell и Binotel: журнал и «Оценки ИИ»
@@ -59644,9 +59652,8 @@ try:
             extension, mime = 'gsm', 'audio/gsm'
         else:
             extension, mime = 'wav', 'audio/wav'
-        safe_id = re.sub(r'[^0-9A-Za-z.]', '_', str(linkedid))
         audio_path = _upload_external_record_to_gcs(
-            audio_bytes, 'freepbx-%s.%s' % (safe_id, extension), mime)
+            audio_bytes, _cdr_record_filename(linkedid, extension), mime)
         if imported_call_id:
             db.set_imported_call_audio_path(int(imported_call_id), audio_path)
         return audio_path
@@ -59657,17 +59664,36 @@ try:
                                          or 'otp-freepbx-archive').strip()
 
     def _cdr_archived_audio(recording_url):
-        """Запись ОП, которой нет на станции, — из архива: (байты, тип) или None, если объекта нет.
-        Ошибки облака (доступ, сеть) уходят вызывающему: ручка приёма их глотает и закрывает
-        заказ «нет файла», как раньше."""
+        """Где в архиве лежит запись ОП, которой нет на станции: ('бакет/объект', байт) или None,
+        если её нет и там. Сам файл портал не качает: плеер берёт его по подписанной ссылке, а
+        для журнала копирует облако (_cdr_copy_archived_audio). Ошибки облака (доступ, сеть)
+        уходят вызывающему: ручка приёма их глотает и закрывает заказ «нет файла», как раньше."""
         from cdr import archive as cdr_archive
         name = cdr_archive.object_name(recording_url)
         if not name or not FREEPBX_RECORDINGS_ARCHIVE_BUCKET:
             return None
-        blob = get_gcs_client().bucket(FREEPBX_RECORDINGS_ARCHIVE_BUCKET).get_blob(name, timeout=(10, 30))
+        blob = get_gcs_client().bucket(FREEPBX_RECORDINGS_ARCHIVE_BUCKET).get_blob(name, timeout=(5, 15))
         if blob is None:
             return None
-        return blob.download_as_bytes(timeout=(10, 120)), (blob.content_type or 'audio/wav')
+        return '%s/%s' % (FREEPBX_RECORDINGS_ARCHIVE_BUCKET, name), int(blob.size or 0)
+
+    def _cdr_copy_archived_audio(archive_path, linkedid, imported_call_id):
+        """Запись из архива → к записям портала, строке журнала. Копирует само облако (rewrite):
+        тот же файл через портал шёл минуту и дольше. Имя и место — те же, что у записи от моста."""
+        source_bucket, _, source_name = str(archive_path).partition('/')
+        extension = source_name.rsplit('.', 1)[-1].lower()
+        bucket_name, blob_path = _external_record_blob_path(_cdr_record_filename(linkedid, extension))
+        client = get_gcs_client()
+        source = client.bucket(source_bucket).blob(source_name)
+        target = client.bucket(bucket_name).blob(blob_path)
+        target.content_type = _signed_audio_response_type(blob_path)
+        # Большой файл облако копирует частями: пока есть token, копия не закончена.
+        token, _done, _total = target.rewrite(source, timeout=(5, 60))
+        while token:
+            token, _done, _total = target.rewrite(source, token=token, timeout=(5, 60))
+        audio_path = '%s/%s' % (bucket_name, blob_path)
+        db.set_imported_call_audio_path(int(imported_call_id), audio_path)
+        return audio_path
 
     # Номера линий отдела продаж по очередям — колонка «Номера» «Отчёта по входу»
     # (cdr/inbound_report.py), как в образце владельца от 11.11.2026. Собственные линии
@@ -59708,6 +59734,7 @@ try:
         excel_text_warning=_excel_suppress_number_as_text_warning,
         store_audio=_cdr_store_audio,
         archived_audio=_cdr_archived_audio,
+        copy_archived_audio=_cdr_copy_archived_audio,
         # Запись звонка играет прямо в разделе: подписанная ссылка на копию в облаке.
         sign_audio=_signed_audio_url,
         audio_ttl_seconds=int(AUDIO_SIGNED_URL_TTL.total_seconds()),
