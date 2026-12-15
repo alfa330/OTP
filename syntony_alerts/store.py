@@ -277,12 +277,12 @@ def add_past(cursor, case, state):
     return cursor.fetchone()[0]
 
 
-def handoffs_to_recheck(cursor):
-    """Все передачи оператору в таблице, старые первыми."""
+def alerts_to_recheck(cursor):
+    """Случаи в таблице, старые первыми. Молчание ИИ по прошлой переписке не проверить."""
     cursor.execute("""
         SELECT {columns} FROM syntony_ai_alerts
-         WHERE state = 'alert' AND kind = %s ORDER BY event_at, id
-    """.format(columns=', '.join(_ALERT_COLUMNS)), (rules.KIND_HANDOFF,))
+         WHERE state = 'alert' AND kind <> %s ORDER BY event_at, id
+    """.format(columns=', '.join(_ALERT_COLUMNS)), (rules.KIND_SILENT,))
     return [_row(_ALERT_COLUMNS, row) for row in cursor.fetchall()]
 
 

@@ -31,6 +31,7 @@ pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SYNTON
 GROUP, OTHER = -100500, -100600
 PHONE = '77005550202'
 REDIRECT = 'Регистрацию в этом чате не оформляем. Позвоните по номеру %s — там оформят по документам.' % N
+ASKS_WHICH_NUMBER = 'Қай нөмірге қандай жазылым рәсімделді — %s нөміріне ме?' % N
 TO_MANAGER = 'Передаю ваши данные менеджеру, он напишет здесь.'
 TO_SPECIALIST = 'Передаю ваш вопрос специалисту — он ответит здесь, в чате.'
 
@@ -580,10 +581,14 @@ def test_past_days_are_filled_once_and_a_restart_changes_nothing(past):
 
 
 def _fill_by_old_rules(past, monkeypatch):
-    """Таблица, какой её оставил прежний отбор: за регистрацию сошла каждая передача."""
+    """Таблица, какой её оставил прежний отбор: за регистрацию сошла каждая передача, а за отказ —
+    вопрос о номере."""
     chat_store.set_listener(service.capture)
+    now_means = rules.classify
     with monkeypatch.context() as old:
         old.setattr(service.rules, 'topic', lambda *args, **kwargs: rules.TOPIC_REGISTRATION)
+        old.setattr(service.rules, 'classify', lambda text: (rules.KIND_REFUSAL, phrases.REDIRECTED, True)
+                    if text == ASKS_WHICH_NUMBER else now_means(text))
         _fill(past)
     with past.db._get_cursor() as cur:
         cur.execute('DELETE FROM syntony_chat_sync_marks WHERE name = %s', (history.MARK_RULES,))
@@ -606,7 +611,8 @@ def test_saved_handoffs_are_rechecked_when_the_rules_change(past, monkeypatch, c
     assert {item['conversation_id'] for item in _table(past)} == {'c-old', 'c-reg', 'c-docs', 'c-late', 'c-tariff', 'c-join'}
     with caplog.at_level('INFO'):
         assert _recheck(past) == 2
-    assert 'на номерах техподдержки 1 из 2, на остальных 1 из 2; вместо снятых взято следующих в чате 0' in caplog.text
+    assert ('отказался регистрировать 2 из 2, не смог оформить 0 из 0, передал оператору 2 из 4; '
+            'вместо снятых взято следующих в чате 0') in caplog.text
     assert {item['conversation_id']: item['topic'] for item in _table(past)} == {
         'c-old': 'registration', 'c-reg': 'reregistration', 'c-late': 'registration', 'c-join': 'registration'}
     assert _recheck(past) is None, 'второй раз не перепроверяем'
@@ -631,6 +637,27 @@ def test_request_hidden_behind_a_removed_handoff_takes_its_place(past, monkeypat
     assert 'Мені қайта тіркеп беріңізші' in found[0]['client_text']
     assert 55 < (found[0]['human_reply_at'] - found[0]['event_at']).total_seconds() / 60 < 65
     assert past.work() == [], 'в группу прошлое не уходит'
+
+
+def test_saved_refusal_that_was_only_a_question_leaves_the_table(past, monkeypatch, caplog):
+    """Вопрос ИИ о номере водителя записан отказом. Настоящий отказ после него числился повтором —
+    он и остаётся; переписка старше 30 дней для этого не нужна: ответ ИИ лежит в самом случае."""
+    chat_store.set_listener(None)
+    past.hook('c-asked', 'ai', ASKS_WHICH_NUMBER, ago(days=20))
+    past.hook('c-both', 'ai', ASKS_WHICH_NUMBER, ago(days=3, hours=2))
+    past.hook('c-both', 'ai', TO_MANAGER, ago(days=3, hours=1), mid='m-handoff')
+    past.hook('c-both', 'ai', REDIRECT, ago(days=3), mid='m-refused')
+    _fill_by_old_rules(past, monkeypatch)
+    assert {'c-asked', 'c-both'} <= {item['conversation_id'] for item in _table(past)}
+    with past.db._get_cursor() as cur:
+        cur.execute('DELETE FROM syntony_chat_messages WHERE created_at < %s', (ago(days=19),))
+        cur.execute("DELETE FROM syntony_chat_conversations WHERE id = 'c-asked'")
+    with caplog.at_level('INFO'):
+        _recheck(past)
+    assert 'отказался регистрировать 2 из 4' in caplog.text and 'взято следующих в чате 1' in caplog.text
+    left = [(item['conversation_id'], item['kind'], item['message_id']) for item in _table(past)]
+    assert [row for row in left if row[0] in ('c-asked', 'c-both')] == [
+        ('c-both', 'handoff', 'm-handoff'), ('c-both', 'refusal', 'm-refused')]
 
 
 def test_recheck_trusts_the_saved_words_when_the_chat_is_already_trimmed(past, monkeypatch):
