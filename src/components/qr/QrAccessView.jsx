@@ -10,6 +10,7 @@ import useIsMobileShell from '../common/useIsMobileShell';
 import {
     CHAT_ACCESS_CODE_DIGITS, cleanAccessCode, formatCountdown, isChatAccessQr,
 } from '../wazzup/workspaceStatus';
+import { JSQR_SMOOTHING, boxToFrame, jsQrCanvasSize, jsQrPass } from './qrScanPasses';
 import './qr-access.css';
 
 /* «Зоны» — где действует доступ по QR (10.12.2026). Отдельный кусок сборки: открывает их один
@@ -55,12 +56,13 @@ const zonesLine = (names) => (names.length === 1
  * тоже; ветка OTPW: осталась для кодов, показанных до этого.
  */
 
-/* Как часто дёргаем кадр. Родной BarcodeDetector разбирает его за единицы
-   миллисекунд — там можно и чаще, код ловится заметно живее. jsQR (iPhone и
-   всё, где детектора нет) считает сам, кадр в 1080p стоит ему сотен
-   миллисекунд, и частить бессмысленно: следующий тик всё равно упрётся в
-   незаконченный разбор (frameBusyRef) и только нагреет телефон. */
-const SCAN_INTERVAL_MS = 320;
+/* Как часто берём кадр. Родной BarcodeDetector разбирает его за единицы
+   миллисекунд. jsQR (iPhone и всё, где детектора нет) с 15.12.2026 получает не
+   полный кадр 1080p, а по очереди центр и весь кадр, уменьшенные в canvas
+   (qrScanPasses.js). Каждый проход стоит 5–20 мс, поэтому тик частый:
+   код ловится в первом же годном кадре. Раньше один разбор полного кадра с
+   зерном съедал 0,7–0,9 с, и тики стояли в очереди за ним (frameBusyRef). */
+const SCAN_INTERVAL_MS = 120;
 const DETECTOR_INTERVAL_MS = 180;
 
 /* Какой кадр просим у камеры.
@@ -410,6 +412,10 @@ const QrAccessView = ({
                 return;
             }
 
+            /* Ветка jsQR: какой проход следующий и под какой кадр заведён холст.
+               Кадр меняет стороны, когда телефон повернули. */
+            let passTick = 0;
+            let canvasFor = '';
             timerRef.current = setInterval(async () => {
                 const video = videoRef.current;
                 if (!video || caughtRef.current || frameBusyRef.current) return;
@@ -422,12 +428,24 @@ const QrAccessView = ({
                         if (hit?.rawValue) sightCode(String(hit.rawValue), boxOfDetected(hit));
                         return;
                     }
-                    canvas.width = video.videoWidth;
-                    canvas.height = video.videoHeight;
-                    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-                    const frame = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const frameW = video.videoWidth;
+                    const frameH = video.videoHeight;
+                    if (canvasFor !== `${frameW}x${frameH}`) {
+                        const size = jsQrCanvasSize(frameW, frameH);
+                        canvas.width = size.width;
+                        canvas.height = size.height;
+                        /* Смена размера сбрасывает настройки контекста, поэтому
+                           сглаживание задаём заново после неё. */
+                        ctx.imageSmoothingEnabled = true;
+                        ctx.imageSmoothingQuality = JSQR_SMOOTHING;
+                        canvasFor = `${frameW}x${frameH}`;
+                    }
+                    const pass = jsQrPass(frameW, frameH, passTick);
+                    passTick += 1;
+                    ctx.drawImage(video, pass.sx, pass.sy, pass.sw, pass.sh, 0, 0, pass.dw, pass.dh);
+                    const frame = ctx.getImageData(0, 0, pass.dw, pass.dh);
                     const code = jsQR(frame.data, frame.width, frame.height, { inversionAttempts: 'dontInvert' });
-                    if (code?.data) sightCode(String(code.data), boxOfJsQr(code));
+                    if (code?.data) sightCode(String(code.data), boxToFrame(boxOfJsQr(code), pass));
                 } catch (e) {
                     /* Битый кадр — просто ждём следующий. */
                 } finally {
