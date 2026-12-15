@@ -24,6 +24,7 @@
   sign_check.py  — проверка подписания в Sapar по кругу без перерывов и засчитывание успешек
   driver_ids.py  — ID водителя (Yandex Driver Id) из Sapar для детализации и выгрузок
   driver_info.py — таксопарк и ID водителя из файла базы: строка водителя в телефоне удалённого КЦ
+  syntony_messages.py — сообщение водителю о подписании (WhatsApp через Syntony), кнопка в телефоне удалённого КЦ
   analytics.py   — вкладка «Аналитика»: воронка базы, документы, дни, операторы
   pay.py         — оплата оператора по конверсии и рейтинг дня (чистые правила)
   routes.py      — Flask Blueprint /api/operator/dial_list и /api/dial_list

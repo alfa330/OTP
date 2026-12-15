@@ -130,7 +130,9 @@
                                                              (#469, п. 6); ответ — последний комментарий оператора
                                                              по водителю (last_comment, _label, _outcome)
     POST /api/operator/dial_list/leads/<lead_id>/whatsapp    {template_id, attempt_id?} — шаблон WhatsApp своему
-                                                             водителю (ChatApp); не чаще раза в сутки водителю
+                                                             водителю; не чаще раза в сутки водителю. Тез —
+                                                             через ChatApp, удалённый КЦ — сообщение о подписании
+                                                             через Syntony (15.12.2026)
     POST /api/operator/dial_list/route_call                  {prefix, number} — звонок с номера Тез этого
                                                              префикса (#451, своя маршрутизация): Binotel
                                                              звонит на линию оператора, потом клиенту
@@ -160,7 +162,8 @@ phone_event, outcome и mode — без замка: идущий разгово�
                                                              callback_own_minutes, followup_after_min; profile
                                                              меняет только админ)
     GET/PUT /api/dial_list/departments/<id>/offers           офферы автообзвона Тез {items: [...]}
-    GET/PUT /api/dial_list/departments/<id>/whatsapp         лицензия и разрешённые шаблоны WhatsApp (Тез)
+    GET/PUT /api/dial_list/departments/<id>/whatsapp         разрешённые шаблоны WhatsApp: Тез — лицензия ChatApp,
+                                                             удалённый КЦ — номер в Syntony (provider: syntony)
     GET/PUT /api/dial_list/departments/<id>/whatsapp/media/<template_id>  файл шаблона с картинкой, видео
                                                              или PDF: PUT multipart file, GET — сам файл (Тез)
     POST    /api/dial_list/departments/<id>/trips/check      внеочередная проверка поездок в TEZ APP (Тез)
@@ -760,8 +763,9 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     @require_api_key
     @_guard
     def operator_whatsapp(lead_id):
-        """Шаблон WhatsApp своему водителю из карточки звонка ({template_id, attempt_id?}). Номер
-        водителя телефону не уходит и тут: его знает только сервер, который и шлёт сообщение."""
+        """Шаблон WhatsApp своему водителю ({template_id, attempt_id?}): у Тез — из карточки звонка, у
+        удалённого КЦ — ещё и из списка. Номер водителя телефону не уходит и тут: его знает только
+        сервер, который и шлёт сообщение."""
         user_id, _ = _operator_data()
         payload = request.get_json(silent=True) or {}
         return jsonify({"status": "success", **svc.send_whatsapp(user_id, lead_id, payload.get('template_id'),
@@ -1505,10 +1509,11 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     @require_api_key
     @_guard
     def whatsapp(department_id):
-        """Шаблоны WhatsApp (ChatApp, WABA), которые оператор шлёт из карточки: GET — лицензия,
-        лицензии и шаблоны ChatApp (?refresh=1 — мимо кэша), разрешённые; PUT {license_id,
-        allowed: [{id, title, text, params}]}. Токенов и ключей ChatApp в ответе нет."""
-        requester_id, _scope = _tez_department(department_id)
+        """Шаблоны WhatsApp (WABA), которые оператор шлёт из карточки: GET — лицензия, лицензии и
+        шаблоны ChatApp (?refresh=1 — мимо кэша), разрешённые; PUT {license_id, allowed: [{id, title,
+        text, params}]}. У удалённого КЦ вместо лицензии — номер отправки в Syntony (provider:
+        syntony). Токенов и ключей в ответе нет."""
+        requester_id, _scope = _manager(department_id)
         # Ключи настроек — в корне ответа (error — текст сбоя ChatApp, а не отказ ручки).
         if request.method == 'PUT':
             payload = request.get_json(silent=True) or {}

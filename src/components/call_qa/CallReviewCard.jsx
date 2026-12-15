@@ -1,5 +1,6 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import DealBadge from './DealBadge';
+import RecordAudio from './RecordAudio';
 import TaxiPark from './TaxiPark';
 import {
     Languages, AlertTriangle, BookOpen, Check, Copy, MessageSquare, Paperclip, Phone, PhoneIncoming,
@@ -505,8 +506,8 @@ export default function CallReviewCard({ call, onSave, onSkip, onRefine, onSimil
                             </div>
                         </div>
                         {call.audio_url && (
-                            <audio ref={audioRef} controls preload="none" src={call.audio_url} className="mt-3.5 h-10 w-full"
-                                   aria-label={`Запись звонка ${call.id}`} />
+                            <RecordAudio audioRef={audioRef} src={call.audio_url} label={`Запись звонка ${call.id}`}
+                                         className="mt-3.5 h-10 w-full" />
                         )}
                     </div>
                     <div className="divide-y divide-slate-100 border-t border-slate-100">
