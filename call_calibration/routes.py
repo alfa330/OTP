@@ -4,9 +4,9 @@
 Зависимости от процесса монолита приходят аргументами build_call_calibration_blueprint,
 как у остальных пакетов репозитория."""
 from flask import Blueprint, g, jsonify, request, send_file
+from common import call_records
 from database import db
 from datetime import datetime
-from datetime import timedelta
 from google.cloud import storage as gcs_storage
 from io import BytesIO
 from openpyxl import Workbook
@@ -189,7 +189,6 @@ def build_call_calibration_blueprint(
     _is_global_admin_requester,
     _is_supervisor_role,
     _normalize_user_role,
-    _signed_audio_response_type,
     get_gcs_client,
     require_api_key,
 ):
@@ -218,26 +217,8 @@ def build_call_calibration_blueprint(
         return None
 
     def _build_signed_audio_url(audio_path):
-        if not audio_path:
-            return None
-        try:
-            path_parts = str(audio_path).split('/', 1)
-            if len(path_parts) != 2:
-                return None
-            bucket_name, blob_path = path_parts
-            bucket = get_gcs_client().bucket(bucket_name)
-            blob = bucket.blob(blob_path)
-            if not blob.exists():
-                return None
-            return blob.generate_signed_url(
-                version="v4",
-                expiration=timedelta(minutes=15),
-                method="GET",
-                response_type=_signed_audio_response_type(blob.name)
-            )
-        except Exception as e:
-            logging.error("Error building signed audio URL: %s", e)
-            return None
+        """Запись звонка комнаты для плеера — с адреса портала (common/call_records.py)."""
+        return call_records.link(audio_path, call_records.PAGE_LINK_SECONDS)
 
     @bp.route('/call_calibration/rooms', methods=['GET'])
     @require_api_key
