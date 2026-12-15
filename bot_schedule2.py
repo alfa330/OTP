@@ -7858,13 +7858,24 @@ def api_ai_qa_departments():
 # расписанию. Права — по тем же осям, что у раздела: маркетинг (наблюдатели и глава) и глобальные
 # админы — как модуль маркетинга (#317); глава и СВ отдела продаж — их заявки и реакция на 🔴.
 
+# Права главы «Маркетинга» во вкладке — поимённо, рядовому сотруднику отдела (решение владельца
+# 15.12.2026: «права как у главы маркетинга»): настройки, ручной проход, повтор сводки, переразбор
+# и разметка вердиктов. Реакции ОП здесь нет — у главы маркетинга её тоже нет. Право держится на
+# членстве в «Маркетинге» (_is_marketing_observer): переведённый в другой отдел теряет его, а
+# назначенный главой проходит и без списка.
+#   815 — сотрудница «Маркетинга», выдано 15.12.2026 (ФИО в публичный репозиторий не пишем).
+AI_QA_NONTARGET_HEAD_RIGHTS_USER_IDS = frozenset({815})
+
+
 def _ai_qa_nontarget_access(requester_id):
     """{view, manage, review, react} вкладки «Маркетинг».
 
     view   — маркетинг (наблюдатели и глава), глава и СВ отдела продаж, глобальные админы;
     manage — настройки, ручной проход и повтор сводки: глава маркетинга (заказчик) и админы;
     review — разметка РОП (правильный вердикт для сверки с ИИ): глава ОП, глава маркетинга, админы;
-    react  — «Вернули в работу» / «Оспорить» из портала: глава и СВ отдела продаж, админы."""
+    react  — «Вернули в работу» / «Оспорить» из портала: глава и СВ отдела продаж, админы.
+    manage и review главы маркетинга — ещё у сотрудников отдела из
+    AI_QA_NONTARGET_HEAD_RIGHTS_USER_IDS."""
     rights = {'view': False, 'manage': False, 'review': False, 'react': False}
     if requester_id is None:
         return rights
@@ -7876,11 +7887,13 @@ def _ai_qa_nontarget_access(requester_id):
         return {key: True for key in rights}
     headed = set(_headed_department_codes(requester_id))
     marketing_head = 'marketing' in headed
+    head_rights_by_name = (int(requester_id) in AI_QA_NONTARGET_HEAD_RIGHTS_USER_IDS
+                           and _is_marketing_observer(requester_id, role))
     op_head = 'op' in headed
     op_sv = role == 'sv' and not headed and _department_code_of_user(requester_id) == 'op'
     rights['view'] = bool(_ai_qa_can_use_marketing(requester_id) or op_head or op_sv)
-    rights['manage'] = marketing_head
-    rights['review'] = marketing_head or op_head
+    rights['manage'] = marketing_head or head_rights_by_name
+    rights['review'] = marketing_head or op_head or head_rights_by_name
     rights['react'] = op_head or op_sv
     return rights
 
