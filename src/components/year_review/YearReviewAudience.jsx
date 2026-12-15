@@ -1,8 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import FaIcon from '../common/FaIcon';
 import InfoHint from '../common/InfoHint';
-import { IosSegmented, IosToggle, iosCard, iosInput } from '../ui/ios';
+import { IosPager, IosSegmented, IosToggle, iosCard, iosInput } from '../ui/ios';
 import { PixelDisc } from './PixelArt';
+import { SECTION_ORDER, audiencePage } from './audienceList';
 import {
     fetchYearReviewAudience, lookupYearReviewPeople, saveYearReviewPerson, saveYearReviewShow, uploadYearReviewMusic,
 } from './yearReviewApi';
@@ -26,6 +27,7 @@ const SHOW_OPTIONS = [{ value: 'off', label: 'Выключен' }, { value: 'on'
 const DEPARTMENTS = [{ value: 'all', label: 'Все' }, { value: 'szov', label: 'СЗоВ' }, { value: 'op', label: 'ОП' }];
 const STATES = [{ value: 'all', label: 'Все' }, { value: 'hidden', label: 'Скрытые' }];
 const DEPARTMENT_TITLES = { szov: 'СЗоВ', op: 'ОП', other: 'Добавлены вручную' };
+
 
 const normalize = (value) => String(value || '').toLowerCase().replace(/ё/g, 'е').replace(/\s+/g, ' ').trim();
 
@@ -122,6 +124,8 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
     const [state, setState] = useState('all');
     // «Не в списке»: люди не из правила по части ФИО — с причиной (сервер), ищутся после паузы в наборе.
     const [outside, setOutside] = useState({ query: '', people: [], status: 'idle' });
+    const [page, setPage] = useState(1);
+    const listTopRef = useRef(null);
     // Музыка историй: есть ли файл на сервере и идёт ли загрузка (владелец 15.12.2026: «нужно добавить музыку»).
     const [musicBusy, setMusicBusy] = useState(false);
     const musicInputRef = useRef(null);
@@ -182,9 +186,20 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
         });
     }, [people, needle, department, state]);
 
-    const sections = useMemo(() => ['szov', 'op', 'other']
-        .map((code) => ({ code, people: visible.filter((person) => person.department === code) }))
-        .filter((section) => section.people.length > 0), [visible]);
+    // Новый поиск или фильтр — с первой страницы.
+    useEffect(() => setPage(1), [needle, department, state]);
+    const paged = useMemo(() => audiencePage(visible, page), [visible, page]);
+    const sections = useMemo(() => SECTION_ORDER
+        .map((code) => ({
+            code,
+            people: paged.items.filter((person) => person.department === code),
+            total: visible.filter((person) => person.department === code).length,
+        }))
+        .filter((section) => section.people.length > 0), [paged, visible]);
+    const goToPage = useCallback((next) => {
+        setPage(next);
+        listTopRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, []);
 
     const switchShow = useCallback((value) => {
         const enabled = value === 'on';
@@ -366,7 +381,7 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                         <Counter value={`${counts.sv} · ${counts.operators}`} label="супервайзеры · операторы" />
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-3">
+                    <div ref={listTopRef} className="flex scroll-mt-4 flex-wrap items-center gap-3">
                         <div className="relative min-w-[220px] flex-1">
                             <FaIcon className="fas fa-magnifying-glass pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-[13px] text-slate-400" />
                             <input
@@ -393,7 +408,7 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                                     {DEPARTMENT_TITLES[section.code]}
                                 </span>
                                 <span className="text-[12px] text-slate-400">
-                                    {section.people.length} {plural(section.people.length, ['человек', 'человека', 'человек'])}
+                                    {section.total} {plural(section.total, ['человек', 'человека', 'человек'])}
                                 </span>
                             </div>
                             <ul className={`${iosCard} divide-y divide-slate-100`}>
@@ -409,6 +424,16 @@ export default function YearReviewAudience({ apiBaseUrl, withAccessTokenHeader, 
                             </ul>
                         </section>
                     ))}
+
+                    <IosPager
+                        page={paged.page}
+                        pageCount={paged.pageCount}
+                        total={paged.total}
+                        from={paged.from}
+                        to={paged.to}
+                        onPage={goToPage}
+                        unit="сотрудники"
+                    />
 
                     {needle.length >= 2 && (
                         <section className="space-y-1.5">
