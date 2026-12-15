@@ -8,8 +8,9 @@ import math
 from collections import Counter
 from datetime import date, timedelta
 
-# Чужие итоги смотрят только они — перед показом операторам (?year_review_operator=<id>).
-PREVIEW_ROLES = frozenset({'super_admin', 'admin'})
+# Чужие итоги и настройки показа («Ивенты» → «Итоги года») — только суперадмины (владелец 15.12.2026: «к настройкам
+# данного раздела доступы должны быть у суперадминов только»). Роль в базе бывает записана по-разному.
+PREVIEW_ROLES = frozenset({'super_admin', 'superadmin', 'super-admin', 'super admin'})
 FIRST_YEAR = 2024
 # «Вы в топ-N%» — только когда сравнивать есть с кем и место почётное.
 MIN_POPULATION = 10

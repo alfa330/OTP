@@ -8,10 +8,10 @@ import { yearReviewSeason } from '../year_review/yearReviewModel';
 import HonorBoard from './HonorBoard';
 import { honorBoardHiddenFor } from './honorBoardMeta';
 
-/* «Итоги года» → «Кому показываются» — только админам и только в сезон итогов (владелец 14.12.2026): своим
-   куском, остальным его не грузить. */
+/* «Итоги года» → «Кому показываются» — только суперадминам (владелец 15.12.2026: «к настройкам данного раздела доступы
+   должны быть у суперадминов только») и только в сезон итогов: своим куском, остальным его не грузить. */
 const YearReviewAudience = React.lazy(() => import('../year_review/YearReviewAudience'));
-const YEAR_REVIEW_ADMIN_ROLES = new Set(['admin', 'super_admin', 'superadmin', 'super-admin', 'super admin']);
+const YEAR_REVIEW_ADMIN_ROLES = new Set(['super_admin', 'superadmin', 'super-admin', 'super admin']);
 
 /* ──────────────────────────────────────────────────────────────────────
  * Раздел «Ивенты»: общедоступная лента постов с фото/видео, лайками и
@@ -565,7 +565,7 @@ const EventsView = ({ user, departments = [], showToast, apiBaseUrl, withAccessT
         setTab(next);
         if (next === 'honor') setHonorMounted(true);
     }, []);
-    // «Итоги года» → «Кому показываются»: админ в сезон итогов (декабрь — январь).
+    // «Итоги года» → «Кому показываются»: суперадмин в сезон итогов (декабрь — январь).
     const yearReviewTabShown = YEAR_REVIEW_ADMIN_ROLES.has(String(user?.role || '').trim().toLowerCase())
         && yearReviewSeason() !== null;
     const tabs = useMemo(() => [

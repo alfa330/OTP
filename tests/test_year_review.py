@@ -337,9 +337,15 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(response.get_json()['code'], 'YEAR_REVIEW_FORBIDDEN')
         build.assert_not_called()
 
-        for role in ('super_admin', 'admin'):
+        # Владелец 15.12.2026: настройки и чужие итоги — только суперадминам.
+        client = self.make_client(role='admin')
+        with mock.patch.object(queries, 'load_person', side_effect=self.person), \
+                mock.patch.object(service, 'build_review') as build:
+            self.assertEqual(client.get('/api/year_review?operator_id=8').status_code, 403)
+        build.assert_not_called()
+        for role in ('super_admin', 'superadmin'):
             client = self.make_client(role=role)
-            # Админ смотрит итоги любого — и того, кому показ выключен или скрыт: проверить перед показом.
+            # Суперадмин смотрит итоги любого — и того, кому показ выключен или скрыт: проверить перед показом.
             with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                     mock.patch.object(service, 'availability') as available, \
                     mock.patch.object(service, 'audience_entry', return_value={'id': 8, 'department': 'op'}), \
@@ -363,7 +369,7 @@ class RoutesTest(unittest.TestCase):
     def test_audience_only_for_admins(self):
         listing = {'year': 2026, 'enabled': False, 'people': [], 'counts': {}}
         expected = dict(listing, music=False)
-        for role, status in (('operator', 403), ('sv', 403), ('admin', 200), ('super_admin', 200)):
+        for role, status in (('operator', 403), ('sv', 403), ('admin', 403), ('super_admin', 200)):
             client = self.make_client(role=role)
             with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                     mock.patch.object(service, 'load_audience', return_value=listing) as load, \
@@ -387,7 +393,7 @@ class RoutesTest(unittest.TestCase):
             self.assertEqual(save_hidden.call_args[0][1:], (2026, 41, True, 7))
 
     def test_audience_switches_validate_input(self):
-        client = self.make_client(role='admin')
+        client = self.make_client(role='super_admin')
         with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                 mock.patch.object(queries, 'save_enabled') as save_enabled, \
                 mock.patch.object(queries, 'save_hidden') as save_hidden:
@@ -404,7 +410,7 @@ class RoutesTest(unittest.TestCase):
         save_hidden.assert_not_called()
 
     def test_lookup_and_show_switch(self):
-        client = self.make_client(role='admin')
+        client = self.make_client(role='super_admin')
         found = [{'id': 9, 'name': 'Азанов Сабыр', 'reason': 'Глава отдела «Тез КЦ» — итоги руководителей только у СЗоВ и ОП'}]
         with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                 mock.patch.object(service, 'lookup', return_value=found) as lookup, \
@@ -431,12 +437,13 @@ class RoutesTest(unittest.TestCase):
 
     def test_music_upload_by_admin_is_served_at_once(self):
         # Владелец 15.12.2026: «нужно добавить музыку» — файл кладёт админ во вкладке, ключи хранилища — у сервера.
-        client = self.make_client(role='operator', music=None)
-        with mock.patch.object(queries, 'load_person', side_effect=self.person):
-            self.assertEqual(self.upload(client, self.M4A).status_code, 403)
-        self.music_saver.assert_not_called()
+        for role in ('operator', 'admin'):
+            client = self.make_client(role=role, music=None)
+            with mock.patch.object(queries, 'load_person', side_effect=self.person):
+                self.assertEqual(self.upload(client, self.M4A).status_code, 403, role)
+            self.music_saver.assert_not_called()
 
-        client = self.make_client(role='admin', music=None)
+        client = self.make_client(role='super_admin', music=None)
         with mock.patch.object(queries, 'load_person', side_effect=self.person):
             self.assertEqual(client.get('/api/year_review/music').status_code, 404)  # промах запомнен
             self.assertEqual(self.upload(client, b'tiny').get_json()['code'], 'YEAR_REVIEW_MUSIC_EMPTY')
@@ -455,7 +462,7 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(self.music_loader.call_count, 1)
 
     def test_music_save_failure_and_no_storage(self):
-        client = self.make_client(role='admin')
+        client = self.make_client(role='super_admin')
         self.music_saver.side_effect = RuntimeError('бакет недоступен')
         with mock.patch.object(queries, 'load_person', side_effect=self.person):
             failed = self.upload(client, self.M4A)
@@ -464,7 +471,7 @@ class RoutesTest(unittest.TestCase):
 
     def test_audience_listing_tells_if_music_is_there(self):
         for music, expected in ((None, False), (self.M4A, True)):
-            client = self.make_client(role='admin', music=music)
+            client = self.make_client(role='super_admin', music=music)
             with mock.patch.object(queries, 'load_person', side_effect=self.person), \
                     mock.patch.object(service, 'load_audience', return_value={'people': []}):
                 self.assertEqual(client.get('/api/year_review/audience').get_json()['music'], expected)
@@ -734,6 +741,9 @@ class WiringTest(unittest.TestCase):
         self.assertIn("React.lazy(() => import('../year_review/YearReviewAudience'))", events)
         self.assertIn("{ value: 'year_review', label: 'Итоги года' }", events)
         self.assertIn('YEAR_REVIEW_ADMIN_ROLES.has(', events)
+        # Только суперадмины (владелец 15.12.2026).
+        self.assertIn("const YEAR_REVIEW_ADMIN_ROLES = new Set(['super_admin', 'superadmin', 'super-admin', 'super admin']);", events)
+        self.assertEqual(rules.PREVIEW_ROLES, frozenset({'super_admin', 'superadmin', 'super-admin', 'super admin'}))
         self.assertIn('yearReviewSeason() !== null', events)
         app = (ROOT / 'src' / 'App.jsx').read_text(encoding='utf-8')
         self.assertEqual(app.count('onOpenYearReview={openYearReviewOf}'), app.count('<EventsView\n'))
@@ -763,7 +773,8 @@ class WiringTest(unittest.TestCase):
         self.assertIn("view === 'profile' && user && yearReviewSeason() !== null", app)
         self.assertEqual(app.count('<YearReviewBanner'), 3)
         # СВ после входа попадает в «Журнал оценок» — полоса над ним, журнал ниже на её высоту.
-        self.assertIn("isCallEvaluationView && user && normalizeRole(user.role) === 'sv' && yearReviewSeason() !== null", app)
+        # Полоса — всем, кому итоги положены (15.12.2026: руководитель тоже); кому — решает сервер.
+        self.assertIn("isCallEvaluationView && user && yearReviewSeason() !== null", app)
         self.assertIn("yearReviewStripShown && isCallEvaluationView ? 'calc(100vh - 24px - 76px)'", app)
         self.assertIn('{user && yearReviewRequest.open && (', app)
         self.assertIn("params.get('year_review_operator')", app)

@@ -60950,7 +60950,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         <div className="w-full h-full px-2 md:px-3 py-3" style={{ backgroundColor: callEvaluationCanvas, display: isCallEvaluationView ? undefined : 'none' }}>
                             {/* «Итоги года» супервайзеру (13.12.2026): «Журнал оценок» — его страница после входа, поэтому
                                 полоса «Кто вы в 2026-м?» — здесь, над журналом; журнал ниже ровно на высоту полосы. */}
-                            {isCallEvaluationView && user && normalizeRole(user.role) === 'sv' && yearReviewSeason() !== null && (
+                            {isCallEvaluationView && user && yearReviewSeason() !== null && (
                                 <Suspense fallback={null}>
                                     <YearReviewBanner
                                         strip

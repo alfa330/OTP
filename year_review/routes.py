@@ -1,10 +1,10 @@
 """«Итоги года»: GET /api/year_review — итоги того, кто спрашивает; GET /api/year_review/music — музыка историй.
 
 Параметры итогов: year (по умолчанию — год открытого сезона, вне сезона — прошлый);
-operator_id — чужие итоги, только PREVIEW_ROLES (посмотреть перед показом операторам).
+operator_id — чужие итоги, только PREVIEW_ROLES — суперадмины (посмотреть перед показом).
 Свои итоги — только тем, кому положены (audience.py: СВ СЗоВ и ОП и операторы их групп), в открытый сезон, когда
 админ включил показ и не скрыл итоги этому человеку; иначе 404 YEAR_REVIEW_NOT_AVAILABLE — баннера нет.
-«Кому показываются» (PREVIEW_ROLES): GET /api/year_review/audience — список по правилу, показ и скрытые;
+«Кому показываются» (только суперадмины, 15.12.2026): GET /api/year_review/audience — список по правилу, показ и скрытые;
 POST /api/year_review/audience/settings {"enabled"} — показ сезона; POST /api/year_review/audience/<id> {"show"} —
 человек из правила скрыт/возвращён, не из правила — включён вручную или убран ({"hidden"} — прежний вид, только правило);
 GET /api/year_review/audience/lookup?q= — люди не из правила по части ФИО с причиной (владелец 15.12.2026).
@@ -100,7 +100,7 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
                     return _bad('operator_id — число', 'YEAR_REVIEW_BAD_OPERATOR')
                 if wanted != target_id:
                     if not _is_admin(target_id):
-                        return _bad('Чужие итоги смотрят только администраторы', 'YEAR_REVIEW_FORBIDDEN', 403)
+                        return _bad('Чужие итоги смотрят только суперадмины', 'YEAR_REVIEW_FORBIDDEN', 403)
                     target_id = wanted
             if target_id == int(requester_id):
                 entry, refusal = service.availability(db, target_id, current)
@@ -133,7 +133,7 @@ def build_year_review_blueprint(*, db, require_api_key, build_cors_preflight_res
             message, status = error
             return None, (jsonify({'error': message}), status)
         if not _is_admin(int(requester_id)):
-            return None, _bad('Список итогов года — только администраторам', 'YEAR_REVIEW_FORBIDDEN', 403)
+            return None, _bad('Настройки итогов года — только суперадминам', 'YEAR_REVIEW_FORBIDDEN', 403)
         return int(requester_id), None
 
     @bp.route('/audience', methods=['GET', 'OPTIONS'])
