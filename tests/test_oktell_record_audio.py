@@ -229,11 +229,11 @@ class OktellRecordAudioTests(unittest.TestCase):
 
         frontend = FRONTEND_PATH.read_text(encoding="utf-8")
         effect_start = frontend.index("// Для старых импортов audio_path")
-        effect = frontend[effect_start:effect_start + 900]
+        effect = frontend[effect_start:frontend.index("}, [existingEvaluation, userId, audioRetry]);", effect_start)]
         self.assertNotIn("!existingEvaluation?.audio_path", effect)
         # Ответ ручки — объект: ссылка на копию в облаке или, у записей отдела продаж,
-        # ссылка на сервер записей, пока копию везёт мост (533aeaa4).
-        self.assertIn("getImportedAudio(existingEvaluation.id, userId)", effect)
+        # состояние заказа, пока копию везёт мост (audioLinks.js, importedAudioView).
+        self.assertIn("getImportedAudio(existingEvaluation.id, userId, { again })", effect)
 
     def test_attached_import_audio_hides_upload_and_duration_check(self):
         frontend = FRONTEND_PATH.read_text(encoding="utf-8")

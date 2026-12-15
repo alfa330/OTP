@@ -524,7 +524,8 @@ export default function CallQaView(props) {
                     setCallPending((current) => ({ ...info, polls: (current?.polls || 0) + 1 }));
                     // «Файла нет» — финал: опрашивать дальше бессмысленно.
                     if (info.stage !== 'missing') {
-                        const delay = Math.max(5, Number(info.retry_after) || 10) * 1000;
+                        // Срок называет сервер: записи отдела продаж приезжают за секунды, Binotel — дольше.
+                        const delay = Math.max(2, Number(info.retry_after) || 10) * 1000;
                         pendingTimer.current = window.setTimeout(() => {
                             if (requestId === callRequest.current.id) openCall(c, false, { poll: true });
                         }, delay);

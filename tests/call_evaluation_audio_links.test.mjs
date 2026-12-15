@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-    AUDIO_AUTO_REFRESH_GAP_MS, AUDIO_URL_REUSE_MS, audioUrlReuseMs, cachedAudioUrl, isLocalAudioUrl,
-    rememberAudioUrl, shouldAutoRefreshAudio,
+    AUDIO_AUTO_REFRESH_GAP_MS, AUDIO_URL_REUSE_MS, audioUrlReuseMs, cachedAudioUrl, IMPORTED_AUDIO_GIVE_UP_MS,
+    importedAudioDelay, importedAudioView, isLocalAudioUrl, rememberAudioUrl, shouldAutoRefreshAudio,
 } from '../src/call_evaluation/audioLinks.js';
 
 /**
@@ -54,6 +54,31 @@ test('пустая ссылка в память не кладётся', () => {
     const cache = {};
     assert.equal(rememberAudioUrl(cache, 9, null, { now: T0 }), null);
     assert.deepEqual(cache, {});
+});
+
+/* Записи отдела продаж приносит мост по заказу. До 15.12.2026 журнал спрашивал о них раз в 15
+   секунд, а мост — раз в минуту: запись, которая едет три секунды, ждали минуту-две. */
+test('запись с АТС: спрашиваем часто, пока она обычно едет', () => {
+    assert.equal(importedAudioDelay(0), 1500);
+    assert.equal(importedAudioDelay(19_999), 1500);
+    assert.equal(importedAudioDelay(20_000), 4000);
+    assert.ok(IMPORTED_AUDIO_GIVE_UP_MS >= 4 * MIN);
+});
+
+test('ответ ручки о неоценённом звонке: ссылка, ожидание, отказ', () => {
+    assert.deepEqual(importedAudioView({ status: 'success', url: 'https://x/a.wav' }), { url: 'https://x/a.wav', pending: null });
+    assert.deepEqual(importedAudioView({ status: 'pending_cloud', url: null, state: 'waiting', message: '' }),
+        { url: null, pending: { state: 'waiting', message: '' } });
+    assert.deepEqual(importedAudioView({ status: 'pending_cloud', state: 'missing', message: 'Запись сделана до переезда АТС' }),
+        { url: null, pending: { state: 'missing', message: 'Запись сделана до переезда АТС' } });
+    // Прежний сервер состояния не называет — только статус заказа и ссылку станции.
+    const before = (cloud) => importedAudioView({ status: 'pending_cloud', url: null, lan_url: 'http://192.168.88.251/a.wav', cloud });
+    assert.deepEqual(before('running'), { url: null, pending: { state: 'waiting', message: '' } });
+    assert.equal(before('missing').pending.state, 'missing');
+    assert.equal(before('error').pending.state, 'failed');
+    assert.match(before('error').pending.message, /Не получилось забрать/);
+    assert.deepEqual(importedAudioView({ error: 'нет доступа' }), { url: null, pending: null });
+    assert.deepEqual(importedAudioView(null), { url: null, pending: null });
 });
 
 test('плеер обновляет ссылку сам: первый раз сразу, дальше не чаще раза в 5 минут', () => {

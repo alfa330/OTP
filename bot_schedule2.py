@@ -6043,9 +6043,12 @@ def _ai_qa_audio_pending(imported_id):
               else 'oktell' if notes.endswith(':oktell') else 'pbx')
     job = _cdr_pending_recording(imported_id, rec) or {}
     status = str(job.get('cloud') or '')
-    stage = 'missing' if status == 'missing' else 'error' if status == 'error' else 'downloading'
+    # state различает «едет» и «не вышло, ждёт повтора»: в очереди заказ в обоих случаях pending.
+    stage = ('missing' if status == 'missing'
+             else 'error' if status == 'error' or job.get('state') == 'failed' else 'downloading')
+    # Запись отдела продаж мост привозит за секунды (cdr_bridge 1.8.0) — спрашивать реже незачем.
     return {"stage": stage, "source": source, "job": status or None,
-            "job_error": job.get('cloud_error'), "retry_after": 10}
+            "job_error": job.get('cloud_error'), "retry_after": 3 if source == 'cdr' else 10}
 
 
 @app.route('/api/ai-qa/call/<int:call_id>', methods=['GET', 'OPTIONS'])
@@ -6994,7 +6997,7 @@ def _cdr_import_touch(linkedid, requester_id, requester):
     if new_id:
         with db._get_cursor() as cursor:
             cdr_queries.enqueue_audio_job(cursor, str(touch['linkedid']), touch['recording_url'],
-                                          new_id, requester_id)
+                                          new_id, requester_id, priority=cdr_queries.AUDIO_ORDERED)
         audio_pending = True
     else:
         # Уже в пуле (ON CONFLICT по external_id+month) — открываем существующую строку.
@@ -22856,8 +22859,8 @@ def _cdr_random_call(*, operator_id, operator_name, requester_id, incoming, outg
     (cdr.touches.recording_belongs_to — иначе супервайзер слушал бы чужой разговор).
 
     Запись в облако кладёт не портал: файловый сервер записей виден только из корпоративной
-    сети. Здесь ставится заказ мосту (cdr_audio_jobs), строка пула появляется в журнале
-    сразу, а audio_path — когда мост пришлёт файл (обычно в пределах минуты)."""
+    сети. Здесь ставится срочный заказ мосту (cdr_audio_jobs), строка пула появляется в журнале
+    сразу, а audio_path — когда мост пришлёт файл (с моста 1.8.0 — за несколько секунд)."""
     from cdr import queries as cdr_queries, touches as cdr_touches
     sip = db.get_user_sip_number(operator_id)
     if not sip:
@@ -22932,7 +22935,8 @@ def _cdr_random_call(*, operator_id, operator_name, requester_id, incoming, outg
         if not new_id:
             continue
         with db._get_cursor() as cursor:
-            cdr_queries.enqueue_audio_job(cursor, linkedid, row['recording_url'], new_id, requester_id)
+            cdr_queries.enqueue_audio_job(cursor, linkedid, row['recording_url'], new_id, requester_id,
+                                          priority=cdr_queries.AUDIO_ORDERED)
         created_list.append({
             "id": new_id, "operator_id": operator_id, "operator_name": operator_name,
             "month": month, "datetime": dt_raw, "phone": phone,
@@ -23210,8 +23214,11 @@ def get_audio_file(evaluation_id):
         logging.exception("Error generating signed audio URL (evaluation %s)", evaluation_id)
         return jsonify({"error": "Не удалось получить ссылку на запись — попробуйте ещё раз"}), 500
 
-def _ensure_imported_call_audio(imported_id, rec=None):
+def _ensure_imported_call_audio(imported_id, rec=None, again=False):
     """Докачать запись звонка из АТС по требованию. Возвращает audio_path или None.
+
+    again — человек нажал «Повторить» (только отдел продаж: заказ мосту возвращается в очередь,
+    даже если отказ совсем свежий).
 
     Фоновый поток, который качает запись сразу после подтяжки, — не гарантия:
     Binotel отдаёт ссылку не мгновенно, поток daemon-ный и умирает вместе с
@@ -23257,12 +23264,15 @@ def _ensure_imported_call_audio(imported_id, rec=None):
         # корпоративной сети, файл приносит мост по заказу (cdr_audio_jobs). Пока его
         # нет — честное «запись ещё готовится», а не поход в Oktell по отделу. Заказ,
         # сгоревший на отказах, при этом возвращается в очередь: причина (прокси, сервер
-        # записей) к моменту, когда человек нажал «слушать», обычно уже устранена.
+        # записей) к моменту, когда человек нажал «слушать», обычно уже устранена. А ждущий
+        # своей очереди встаёт вперёд остальных: человек уже у экрана.
         try:
             from cdr import queries as cdr_queries
             with db._get_cursor() as cursor:
-                if cdr_queries.retry_audio_job(cursor, imported_id):
+                if cdr_queries.retry_audio_job(cursor, imported_id, force=again):
                     logging.info("cdr audio job re-queued on demand (imported_call=%s)", imported_id)
+                else:
+                    cdr_queries.hurry_audio_job(cursor, imported_id)
         except Exception:
             logging.exception("cdr audio job retry failed (imported_call=%s)", imported_id)
         return None
@@ -23288,12 +23298,16 @@ def _ensure_imported_call_audio(imported_id, rec=None):
 
 
 def _cdr_pending_recording(imported_id, rec):
-    """Для строки пула отдела продаж без облачной копии — состояние заказа мосту и ссылка
-    на файл на сервере записей (внутренняя сеть). None, если строка не из CDR или заказа нет."""
+    """Для строки пула отдела продаж без облачной копии — состояние заказа мосту: едет, не
+    отдали или файла нет (cdr/recordings.py). None, если строка не из CDR или заказа нет.
+
+    lan_url — ссылка станции. Экрану она не нужна с 15.12.2026: станция с 11.12 в облаке, адрес
+    в ссылке мёртв, а запись приезжает за секунды. Поле осталось для вкладок, открытых до
+    обновления: без него прежний журнал пишет «не удалось» и перестаёт ждать запись."""
     if not str(rec.get('notes') or '').endswith(':cdr'):
         return None
     try:
-        from cdr import queries as cdr_queries
+        from cdr import queries as cdr_queries, recordings as cdr_recordings
         with db._get_cursor() as cursor:
             job = cdr_queries.audio_job_status_for_imported(cursor, imported_id)
     except Exception:
@@ -23301,11 +23315,13 @@ def _cdr_pending_recording(imported_id, rec):
         return None
     if not job:
         return None
+    state = cdr_recordings.state_of(job)
     return {
-        "lan_url": job.get('recording_url') or None,
+        "state": state,
+        "message": cdr_recordings.message_of(job, state),
         "cloud": job.get('status'),
         "cloud_error": job.get('error'),
-        "lan_note": "Открывается только из офисной сети, отдельной вкладкой",
+        "lan_url": job.get('recording_url') or None,
     }
 
 
@@ -23343,12 +23359,11 @@ def get_imported_call_audio_file(imported_id):
         if not _ensure_call_access_for_requester(rec["operator_id"], requester, requester_id):
             return jsonify({"error": "Unauthorized to access this audio"}), 403
 
-        audio_path = rec.get('audio_path') or _ensure_imported_call_audio(imported_id, rec)
+        audio_path = rec.get('audio_path') or _ensure_imported_call_audio(
+            imported_id, rec, again=request.args.get('again') == '1')
         if not audio_path:
-            # Записи отдела продаж приносит мост, обычно за минуту. До этого журнал получает
-            # ссылку на файл на сервере записей: она открывается только из офисной сети и
-            # только отдельной вкладкой (сайт по HTTPS, файл по HTTP — в плеер браузер такое
-            # не вставит), но ждать облака ради прослушки не обязательно.
+            # Записи отдела продаж приносит мост по заказу, за несколько секунд. До этого
+            # журнал получает состояние заказа и переспрашивает: едет, не отдали, файла нет.
             pending = _cdr_pending_recording(imported_id, rec)
             if pending:
                 return jsonify({"status": "pending_cloud", "url": None, **pending})
@@ -59674,6 +59689,12 @@ try:
         excel_text_warning=_excel_suppress_number_as_text_warning,
         store_audio=_cdr_store_audio,
         archived_audio=_cdr_archived_audio,
+        # Запись звонка играет прямо в разделе: подписанная ссылка на копию в облаке.
+        sign_audio=_signed_audio_url,
+        audio_ttl_seconds=int(AUDIO_SIGNED_URL_TTL.total_seconds()),
+        # Ссылки на записи в файлах Excel ведут в раздел, а не на станцию: её адрес снаружи не
+        # открывается и меняется вместе с ней (11.12.2026 так умерли все прежние).
+        portal_url=TASK_WEB_APP_BASE_URL,
         # Кто положил трубку — звонкам ОП, взятым в журнал оценок до того, как мост это узнал.
         share_call_end_parties=db.update_cdr_call_end_parties,
         inbound_line_numbers=_CDR_INBOUND_REPORT_LINES,

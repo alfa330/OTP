@@ -3741,6 +3741,8 @@ const buildAppViewUrl = (nextView) => {
             url.searchParams.delete('cc_request');
             url.searchParams.delete('cc_tab');
         }
+        /* И запись «Касаний» (rec=…, ссылки из файлов Excel — cdr/recordingRules.js). */
+        if (nextView !== 'touches') url.searchParams.delete('rec');
         /* И вкладка «Почты» (mail_tab=…, MailView.jsx). */
         if (nextView !== 'mail') url.searchParams.delete('mail_tab');
         /* И метки «Основных средств»: вкладка и открытая карточка (FixedAssetsView.jsx). */
@@ -3834,6 +3836,9 @@ const syncAppViewWithUrl = (nextView) => {
             url.searchParams.delete('cc_request');
             url.searchParams.delete('cc_tab');
         }
+        /* И запись «Касаний» (rec=…): условие «не touches», иначе ссылка из файла стиралась бы
+           раньше, чем раздел её откроет. */
+        if (nextView !== 'touches') url.searchParams.delete('rec');
         /* И вкладка «Почты» (mail_tab=…, MailView.jsx): условие «не mail», иначе обновление
            страницы теряло бы открытую вкладку раздела. */
         if (nextView !== 'mail') url.searchParams.delete('mail_tab');

@@ -473,9 +473,26 @@ class RecordingTests(unittest.TestCase):
     def test_ready_url_is_preferred(self):
         touch = T.build_touches([row(
             src='6650', dst='4242*77015550070', recording_url='http://rec/a.wav',
+            disposition='ANSWERED', billsec=42, duration=50,
             recordingfile='out-4242*+77015550070-6650-20260824-090000-1.1.wav')])[0]
         self.assertEqual(touch['recording_url'], 'http://rec/a.wav')
         self.assertTrue(touch['has_recording'])
+
+    def test_call_without_talk_has_nothing_to_listen_to(self):
+        """Файл станция заводит на каждый набор, а звука в нём без разговора нет — 44 байта
+        (15.12.2026: 30 из 30). Ссылка остаётся (в «Сделках» по ней считают попытки), но
+        записью для прослушивания это не называется — ни в строке, ни в итогах."""
+        touch = T.build_touches([row(
+            src='6650', dst='4242*77015550074', recording_url='http://rec/empty.wav',
+            recordingfile='out-4242*+77015550074-6650-20260824-090000-1.1.wav')])[0]
+        self.assertEqual((touch['recording_url'], touch['talk_seconds']), ('http://rec/empty.wav', 0))
+        self.assertFalse(touch['has_recording'])
+        self.assertFalse(T.has_recording(touch))
+        talked = dict(touch, talk_seconds=5, phone='7015550075')
+        self.assertTrue(T.has_recording(talked))
+        self.assertFalse(T.has_recording(dict(talked, recording_url='')))
+        self.assertFalse(T.has_recording({'recording_url': None, 'talk_seconds': None}))
+        self.assertEqual(T.summarize([touch, talked])['with_recording'], 1)
 
     def test_url_is_assembled_from_the_date_when_absent(self):
         touch = T.build_touches([row(

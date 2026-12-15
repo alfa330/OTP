@@ -686,7 +686,8 @@ def _row_to_touch(row):
         'answered_at': row[1].strftime('%Y-%m-%d %H:%M:%S') if row[1] else '',
         'phone': row[2], 'ext': row[3] or '', 'call_type': row[4], 'result': row[5],
         'talk_seconds': row[6], 'dial_seconds': row[7], 'queue': row[8] or '',
-        'recording_url': row[9] or '', 'has_recording': bool(row[9]),
+        'recording_url': row[9] or '',
+        'has_recording': touches_mod.has_recording({'recording_url': row[9], 'talk_seconds': row[6]}),
         'linkedid': row[10], 'legs': row[11],
         # Приветствие (или меню) до очереди и ожидание в самой очереди — две разные
         # величины, которые прежняя колонка «Вызов всего» смешивала в одну.
@@ -764,7 +765,7 @@ def summary(cursor, day_from, day_to, filters=None):
                COALESCE(SUM(""" + TALK_SQL + """), 0),
                COUNT(DISTINCT t.ext) FILTER (WHERE t.ext <> '' AND NOT """ + SHORT_DROP_SQL + """),
                COUNT(DISTINCT t.phone) FILTER (WHERE """ + counted + """),
-               COUNT(*) FILTER (WHERE t.recording_url IS NOT NULL),
+               COUNT(*) FILTER (WHERE t.recording_url IS NOT NULL AND """ + TALK_SQL + """ > 0),
                COUNT(*) FILTER (WHERE t.call_type = %(before_queue_type)s),
                COUNT(*) FILTER (WHERE ml.amo_lead_id IS NOT NULL),
                COUNT(*) FILTER (WHERE ml.amo_lead_id IS NULL AND ml.syntony_sent_at IS NOT NULL),
@@ -990,6 +991,16 @@ def station_line_names(cursor):
 AUDIO_MAX_ATTEMPTS = 3
 AUDIO_STALE_MINUTES = 15
 AUDIO_RETRY_MINUTES = 5
+# Кого мост везёт первым. AT_SCREEN — запись открыли и ждут её у экрана; ORDERED — человек
+# взял звонок в журнал (бывает и двадцать разом) и вот-вот откроет; BATCH — ночные партии.
+AUDIO_BATCH, AUDIO_ORDERED, AUDIO_AT_SCREEN = 0, 1, 2
+# Заказ человека брошенным считается раньше ночного: его ждут, а перезапуск моста посреди
+# длинного опроса может унести выданный заказ с собой (cdr/routes.py, audio_poll).
+AUDIO_HUMAN_STALE_MINUTES = 2
+# Свежий отказ сам в очередь не возвращается: экран переспрашивает о записи раз в секунды, и
+# без этой паузы «файла нет» превращалось бы в бесконечное «забираем» — каждый опрос ставил бы
+# тот же заказ заново.
+AUDIO_FAILED_REST_MINUTES = 2
 
 
 def sample_operator_calls(cursor, ext, day_from, day_to, call_types, min_talk=0, max_talk=0,
@@ -1114,22 +1125,84 @@ def operator_sip_and_model(cursor, operator_ids):
             for row in cursor.fetchall()}
 
 
-def enqueue_audio_job(cursor, linkedid, recording_url, imported_call_id=None, requested_by=None):
+def enqueue_audio_job(cursor, linkedid, recording_url, imported_call_id=None, requested_by=None,
+                      priority=AUDIO_BATCH):
     """Заказ мосту на запись разговора. На одну строку пула — один заказ: повторный
-    клик по тому же звонку заказ не дублирует. Возвращает id заказа или None."""
+    клик по тому же звонку заказ не дублирует. Возвращает id заказа или None.
+
+    priority — AUDIO_ORDERED, если звонок взял человек, а не ночная партия («Деление звонков»,
+    выборка ИИ)."""
     cursor.execute("""
-        INSERT INTO cdr_audio_jobs (linkedid, recording_url, imported_call_id, requested_by)
-        VALUES (%s, %s, %s, %s)
+        INSERT INTO cdr_audio_jobs (linkedid, recording_url, imported_call_id, requested_by, priority)
+        VALUES (%s, %s, %s, %s, %s)
         ON CONFLICT (imported_call_id) WHERE imported_call_id IS NOT NULL DO NOTHING
         RETURNING id
-    """, (str(linkedid)[:64], str(recording_url)[:1000], imported_call_id, requested_by))
+    """, (str(linkedid)[:64], str(recording_url)[:1000], imported_call_id, requested_by,
+          int(priority)))
     row = cursor.fetchone()
     return int(row[0]) if row else None
 
 
+_AUDIO_JOB_COLUMNS = ('id', 'linkedid', 'recording_url', 'imported_call_id', 'status', 'attempts',
+                      'audio_path', 'error', 'requested_by')
+
+
+def _audio_job_row(row):
+    job = dict(zip(_AUDIO_JOB_COLUMNS, row))
+    job['id'] = int(job['id'])
+    job['attempts'] = int(job['attempts'] or 0)
+    return job
+
+
+def order_recording(cursor, linkedid, recording_url, requested_by, again=False):
+    """Запись звонка для человека, нажавшего «запись» в «Касаниях». → строка заказа.
+
+    Сначала — что уже есть по этому звонку, чей бы заказ ни был (у звонка станции одна
+    запись, и в облако она ложится под одним именем): готовая отдаётся сразу, едущая —
+    выводится вперёд очереди. Нет ни той, ни другой — свой заказ, сразу первым в очереди.
+
+    again — человек просит ещё раз: запись не открылась (файл из облака удалили вместе со
+    строкой журнала) или заказ сгорел. Тогда готовое не в счёт, и свой заказ начинается
+    заново. Чужие заказы (журнал, разбор «Маркетинга») не трогаем: по их состоянию работают
+    их хозяева."""
+    linkedid = str(linkedid)[:64]
+    cursor.execute("SELECT " + ', '.join(_AUDIO_JOB_COLUMNS) +
+                   " FROM cdr_audio_jobs WHERE linkedid = %s ORDER BY id DESC", (linkedid,))
+    jobs = [_audio_job_row(row) for row in cursor.fetchall()]
+    if not again:
+        for job in jobs:
+            if job['status'] == 'done' and job['audio_path']:
+                return job
+        for job in jobs:
+            # «Ждёт» с ошибкой — отказ, который повторится через минуты: человеку это не
+            # «едет», ниже для него начнётся свой заказ.
+            if job['status'] == 'running' or (job['status'] == 'pending' and not job['error']):
+                cursor.execute("UPDATE cdr_audio_jobs SET priority = %s WHERE id = %s AND priority < %s",
+                               (AUDIO_AT_SCREEN, job['id'], AUDIO_AT_SCREEN))
+                return job
+    own = next((job for job in jobs
+                if job['imported_call_id'] is None and job['requested_by'] is not None), None)
+    if own:
+        cursor.execute("""
+            UPDATE cdr_audio_jobs
+               SET status = 'pending', attempts = 0, priority = %s, error = NULL,
+                   recording_url = %s, requested_by = %s, requested_at = NOW(),
+                   claimed_at = NULL, claimed_by = NULL, finished_at = NULL
+             WHERE id = %s
+        """, (AUDIO_AT_SCREEN, str(recording_url)[:1000], requested_by, own['id']))
+        return dict(own, recording_url=recording_url, status='pending', attempts=0, error=None,
+                    requested_by=requested_by)
+    job_id = enqueue_audio_job(cursor, linkedid, recording_url, requested_by=requested_by,
+                               priority=AUDIO_AT_SCREEN)
+    return {'id': job_id, 'linkedid': linkedid, 'recording_url': recording_url,
+            'imported_call_id': None, 'status': 'pending', 'attempts': 0, 'audio_path': None,
+            'error': None, 'requested_by': requested_by}
+
+
 def claim_audio_jobs(cursor, agent_id, limit=3):
     """Мост забирает заказы записей — тем же приёмом, что сутки (FOR UPDATE SKIP
-    LOCKED, брошенные «в работе» подхватываются по возрасту claimed_at)."""
+    LOCKED, брошенные «в работе» подхватываются по возрасту claimed_at). Первыми — те, кого
+    ждут (priority), внутри ступени — по времени заказа."""
     cursor.execute("""
         WITH next AS (
             SELECT id FROM cdr_audio_jobs
@@ -1141,8 +1214,9 @@ def claim_audio_jobs(cursor, agent_id, limit=3):
                      AND (attempts = 0 OR claimed_at IS NULL
                           OR claimed_at < NOW() - make_interval(mins => %(retry)s)))
                     OR (status = 'running'
-                        AND claimed_at < NOW() - make_interval(mins => %(stale)s)))
-             ORDER BY requested_at
+                        AND claimed_at < NOW() - make_interval(
+                            mins => CASE WHEN priority > 0 THEN %(human_stale)s ELSE %(stale)s END)))
+             ORDER BY priority DESC, requested_at
              LIMIT %(limit)s
              FOR UPDATE SKIP LOCKED
         )
@@ -1153,36 +1227,49 @@ def claim_audio_jobs(cursor, agent_id, limit=3):
          WHERE j.id = next.id
      RETURNING j.id, j.linkedid, j.recording_url, j.attempts
     """, {'max_attempts': AUDIO_MAX_ATTEMPTS, 'stale': AUDIO_STALE_MINUTES,
-          'retry': AUDIO_RETRY_MINUTES, 'limit': int(limit), 'agent': str(agent_id or '')[:120]})
+          'human_stale': AUDIO_HUMAN_STALE_MINUTES, 'retry': AUDIO_RETRY_MINUTES,
+          'limit': int(limit), 'agent': str(agent_id or '')[:120]})
     return [{'id': int(row[0]), 'linkedid': row[1], 'recording_url': row[2], 'attempts': row[3]}
             for row in cursor.fetchall()]
 
 
-def retry_audio_job(cursor, imported_call_id):
+def retry_audio_job(cursor, imported_call_id, force=False):
     """Вернуть заказ записи строки пула в очередь с чистым счётчиком попыток.
 
     Зовётся, когда человек открыл запись, а её нет: причина отказа (прокси, сервер записей)
     могла быть уже устранена, и три сгоревшие попытки не должны хоронить запись навсегда.
-    Возвращает True, если заказ был в финальном состоянии и снова поставлен."""
+    Свежий отказ (AUDIO_FAILED_REST_MINUTES) не трогаем: экран ждёт запись опросом, и каждый
+    опрос приходит сюда же. force — человек нажал «Повторить»: возвращаем и свежий, и тот, что
+    ждёт своего повтора после первой неудачи.
+    Возвращает True, если заказ был в отказе и снова поставлен."""
     cursor.execute("""
         UPDATE cdr_audio_jobs
            SET status = 'pending', attempts = 0, claimed_at = NULL, claimed_by = NULL,
-               finished_at = NULL, error = NULL
-         WHERE imported_call_id = %s AND status IN ('error', 'missing')
-    """, (int(imported_call_id),))
+               finished_at = NULL, error = NULL, priority = %(at_screen)s
+         WHERE imported_call_id = %(id)s
+           AND ((status IN ('error', 'missing')
+                 AND (%(force)s OR finished_at IS NULL
+                      OR finished_at < NOW() - make_interval(mins => %(rest)s)))
+                OR (%(force)s AND status = 'pending' AND error IS NOT NULL))
+    """, {'id': int(imported_call_id), 'force': bool(force), 'rest': AUDIO_FAILED_REST_MINUTES,
+          'at_screen': AUDIO_AT_SCREEN})
+    return bool(cursor.rowcount)
+
+
+def hurry_audio_job(cursor, imported_call_id):
+    """Человек открыл запись, которая ещё ждёт моста, — она едет первой: раньше ночной партии
+    и раньше остальных звонков, взятых в журнал вместе с ней."""
+    cursor.execute("UPDATE cdr_audio_jobs SET priority = %s "
+                   "WHERE imported_call_id = %s AND status = 'pending' AND priority < %s",
+                   (AUDIO_AT_SCREEN, int(imported_call_id), AUDIO_AT_SCREEN))
     return bool(cursor.rowcount)
 
 
 def audio_job(cursor, job_id):
-    cursor.execute("""
-        SELECT id, linkedid, recording_url, imported_call_id, status, attempts
-          FROM cdr_audio_jobs WHERE id = %s
-    """, (int(job_id),))
+    cursor.execute("SELECT " + ', '.join(_AUDIO_JOB_COLUMNS) +
+                   " FROM cdr_audio_jobs WHERE id = %s", (int(job_id),))
     row = cursor.fetchone()
-    if not row:
-        return None
-    return {'id': int(row[0]), 'linkedid': row[1], 'recording_url': row[2],
-            'imported_call_id': row[3], 'status': row[4], 'attempts': row[5]}
+    return _audio_job_row(row) if row else None
 
 
 def mark_audio_done(cursor, job_id, audio_path, audio_bytes):
@@ -1211,11 +1298,13 @@ def mark_audio_failed(cursor, job_id, error, missing=False):
 
 
 def audio_job_status_for_imported(cursor, imported_call_id):
-    """Состояние заказа записи для строки пула: {status, error, recording_url} или None.
-    Ссылка на файл нужна журналу, чтобы дать послушать запись из офиса, пока копии в
-    облаке ещё нет."""
+    """Состояние заказа записи для строки пула: {status, error, recording_url, attempts,
+    audio_path} или None. По ссылке на файл видно, когда звонок записан, — запись до переезда
+    АТС объясняется иначе, чем пропавшая (cdr/recordings.py)."""
     cursor.execute("""
-        SELECT status, error, recording_url FROM cdr_audio_jobs WHERE imported_call_id = %s
+        SELECT status, error, recording_url, attempts, audio_path
+          FROM cdr_audio_jobs WHERE imported_call_id = %s
     """, (int(imported_call_id),))
     row = cursor.fetchone()
-    return {'status': row[0], 'error': row[1], 'recording_url': row[2]} if row else None
+    return {'status': row[0], 'error': row[1], 'recording_url': row[2],
+            'attempts': int(row[3] or 0), 'audio_path': row[4]} if row else None

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {
-    ChevronDown, ChevronRight, Download, FileJson, Filter, Loader2, Phone, PhoneIncoming,
+    ChevronDown, ChevronRight, Download, FileJson, Filter, Loader2, PhoneIncoming,
     PhoneMissed, PhoneOutgoing, PlugZap, RefreshCw, Search, X,
 } from 'lucide-react';
 
@@ -11,6 +11,7 @@ import {
 } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
 import { IosDateRangePicker, isoDate, rangeLabel } from '../ui/DateRangePicker';
+import { RecordingButton, RecordingPlayer, useCallRecording } from './CallRecording';
 import { hms, percent, prettyPhone, resultTone, shortDay, shortTime, silence } from './touchMeta';
 import {
     PRESENCE_OPTIONS, SOURCE_OPTIONS, countActiveFilters, dealsFileName, dealsQuery,
@@ -98,6 +99,8 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
     const [error, setError] = useState(null);
     const [downloading, setDownloading] = useState(null);
     const [syncing, setSyncing] = useState(false);
+    // Запись звонка играет под ним, как в режиме «Звонки» (CallRecording.jsx).
+    const recording = useCallRecording({ apiBaseUrl, headers });
 
     /* Любая смена условий возвращает на первую страницу тем же обновлением
        состояния — эффектом следом получалось два запроса подряд. */
@@ -119,6 +122,10 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
         () => dealsQuery(source, range, filters, { page, page_size: PAGE_SIZE }),
         [source, range.from, range.to, filters, page],
     );
+
+    // Другая страница или условия — плеер закрывается: его звонка на экране больше нет.
+    const closeRecording = recording.close;
+    useEffect(() => { closeRecording(); }, [closeRecording, query]);
 
     const load = useCallback((withSync) => {
         setError(null);
@@ -221,11 +228,18 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
         applyFilters((prev) => ({ ...prev, [key]: key === 'presence' ? 'all' : (typeof EMPTY_FILTERS[key] === 'boolean' ? false : '') }));
     };
 
-    const toggleRow = (key) => setExpanded((prev) => {
-        const next = new Set(prev);
-        if (next.has(key)) next.delete(key); else next.add(key);
-        return next;
-    });
+    const toggleRow = (row) => {
+        // Свернули сделку, чей звонок слушали, — плеер закрывается вместе с ней: иначе, раскрыв
+        // её снова, человек услышал бы запись, которой не просил.
+        if (expanded.has(row.key) && row.touches?.some((touch) => touch.linkedid === recording.current?.linkedid)) {
+            recording.close();
+        }
+        setExpanded((prev) => {
+            const next = new Set(prev);
+            if (next.has(row.key)) next.delete(row.key); else next.add(row.key);
+            return next;
+        });
+    };
 
     return (
         <>
@@ -459,7 +473,7 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
                                     return (
                                         <React.Fragment key={`${row.stream_type}-${row.key}`}>
                                             <tr className={`cursor-pointer hover:bg-slate-50/70 ${open ? 'bg-slate-50/60' : ''}`}
-                                                onClick={() => toggleRow(row.key)}>
+                                                onClick={() => toggleRow(row)}>
                                                 <Td className="text-slate-400">
                                                     {row.touches?.length ? (open ? <ChevronDown size={14} /> : <ChevronRight size={14} />) : null}
                                                 </Td>
@@ -504,7 +518,7 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
                                                 <tr className="bg-slate-50/40">
                                                     <td />
                                                     <td colSpan={8} className="px-3 pb-3 pt-1">
-                                                        <TouchList touches={row.touches} moment={row.moment} />
+                                                        <TouchList touches={row.touches} moment={row.moment} recording={recording} />
                                                     </td>
                                                 </tr>
                                             ) : null}
@@ -520,7 +534,7 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
                             const open = expanded.has(row.key);
                             return (
                                 <div key={`${row.stream_type}-${row.key}`} className={`${iosCard} px-3.5 py-3`}
-                                     onClick={() => toggleRow(row.key)}>
+                                     onClick={() => toggleRow(row)}>
                                     <div className="flex items-baseline justify-between gap-2">
                                         <span className="min-w-0 truncate text-[14px] font-medium text-slate-900">{row.full_name || `#${row.key}`}</span>
                                         <span className="shrink-0 text-[12px] tabular-nums text-slate-400">{row.moment ? shortDay(row.moment) : ''}</span>
@@ -533,7 +547,7 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
                                         {row.agg?.reaction_min != null ? <span>· реакция {reactionLabel(row.agg.reaction_min)}</span> : null}
                                         {row.owner_called ? <span className="ml-auto">отв. звонил: {row.owner_called}</span> : null}
                                     </div>
-                                    {open && row.touches?.length ? <div className="mt-2"><TouchList touches={row.touches} moment={row.moment} compact /></div> : null}
+                                    {open && row.touches?.length ? <div className="mt-2"><TouchList touches={row.touches} moment={row.moment} recording={recording} compact /></div> : null}
                                 </div>
                             );
                         })}
@@ -550,8 +564,8 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
             <p className="mt-4 px-1 text-[11.5px] leading-relaxed text-slate-400">
                 Звонок относится к карточке, если начался не раньше чем за 2 минуты до её появления и раньше
                 следующей карточки с тем же номером — их часто заводят уже после начала разговора.
-                Карточки берутся из ночной выгрузки «Воронки ОП», звонки приносит мост из корпоративной сети;
-                записи разговоров не скачиваются — только ссылки, открываются из внутренней сети.
+                Карточки берутся из ночной выгрузки «Воронки ОП», звонки и записи приносит мост из корпоративной
+                сети. Записи до 11.12.2026 остались на прежней АТС и открываются не все.
                 {data?.period?.touches_to ? ` Звонки взяты по ${shortDay(data.period.touches_to)} включительно.` : ''}
             </p>
         </>
@@ -559,7 +573,7 @@ export default function DealsView({ apiBaseUrl, withAccessTokenHeader, showToast
 }
 
 /* Звонки одной записи под её строкой: время, кто, тип, результат, разговор, запись. */
-function TouchList({ touches, moment, compact = false }) {
+function TouchList({ touches, moment, recording, compact = false }) {
     return (
         <ol className={`divide-y divide-slate-100 rounded-xl bg-white ring-1 ring-slate-200/70 ${compact ? 'text-[12px]' : 'text-[12.5px]'}`}>
             {touches.map((touch, index) => {
@@ -574,12 +588,9 @@ function TouchList({ touches, moment, compact = false }) {
                         <span className="min-w-0 truncate text-slate-700">{touch.operator || '—'}{touch.ext ? <span className="text-slate-400"> · {touch.ext}</span> : null}</span>
                         <span className={`inline-flex rounded-full px-2 py-0.5 text-[11px] font-medium ring-1 ${resultTone(touch.result)}`}>{touch.result}</span>
                         <span className="tabular-nums text-slate-600">{hms(touch.talk_seconds)}</span>
-                        {touch.recording_url ? (
-                            <a href={touch.recording_url} target="_blank" rel="noreferrer" onClick={(event) => event.stopPropagation()}
-                               className="ml-auto inline-flex items-center gap-1 font-medium text-blue-600 hover:underline"
-                               title="Откроется только из внутренней сети">
-                                <Phone size={11} /> запись
-                            </a>
+                        <RecordingButton touch={touch} recording={recording} small className="ml-auto" />
+                        {recording?.current?.linkedid === touch.linkedid ? (
+                            <RecordingPlayer recording={recording} on={compact ? 'narrow' : 'wide'} className="w-full" />
                         ) : null}
                     </li>
                 );
