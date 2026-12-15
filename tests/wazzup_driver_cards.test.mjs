@@ -119,7 +119,9 @@ test('unchanged drafts and changed fields are told apart', () => {
 // ── Отрисовка ───────────────────────────────────────────────────────────────
 
 async function bundle(entry, name, plugins = []) {
-    const stub = join(OUT_DIR, 'axios-stub.mjs');
+    // Своя заглушка на каждую сборку: 15.12.2026 в CI сборка «card-status» прочла общий axios-stub.mjs без default
+    // (локально 3 из 3 зелёные) — общий файл, переписываемый перед каждой сборкой, больше не делим.
+    const stub = join(OUT_DIR, `axios-stub-${name}.mjs`);
     writeFileSync(stub, 'const never = () => new Promise(() => {}); export default { get: never, post: never, isCancel: () => false };');
     const result = await esbuild.build({
         entryPoints: [join(process.cwd(), entry)], bundle: true, write: false, format: 'esm', platform: 'node',
