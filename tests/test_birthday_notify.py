@@ -126,6 +126,32 @@ def test_telegram_answer_decides_sent_dropped_or_retry():
         assert rules.outcome(code) == rules.RETRY
 
 
+def test_chat_member_answer_says_member_not_member_or_unknown():
+    def answer(code, result=None):
+        return SimpleNamespace(status_code=code, json=lambda: {'ok': code == 200, 'result': result})
+    for status in ('creator', 'administrator', 'member'):
+        assert rules.member_state(answer(200, {'status': status})) is True
+    for status in ('left', 'kicked', ''):
+        assert rules.member_state(answer(200, {'status': status})) is False
+    assert rules.member_state(answer(200, {'status': 'restricted', 'is_member': True})) is True
+    assert rules.member_state(answer(200, {'status': 'restricted', 'is_member': False})) is False
+    # Чата или человека Telegram не знает, бота выгнали — не состоит; сеть, 429, сбой — не узнали.
+    assert rules.member_state(answer(400)) is False and rules.member_state(answer(403)) is False
+    for code in (429, 500, None):
+        assert rules.member_state(answer(code)) is None
+    broken = SimpleNamespace(status_code=200, json=lambda: (_ for _ in ()).throw(ValueError('not json')))
+    assert rules.member_state(broken) is None
+
+
+def test_supergroup_migration_is_read_only_from_a_400_with_the_new_id():
+    moved = _response(400, 'Bad Request: group chat was upgraded to a supergroup chat',
+                      parameters={'migrate_to_chat_id': -1001234})
+    assert rules.migrated_chat_id(moved) == -1001234
+    assert rules.migrated_chat_id(_response(400, 'Bad Request: chat not found')) is None
+    assert rules.migrated_chat_id(_response(200)) is None
+    assert rules.migrated_chat_id(_response(400, parameters={'migrate_to_chat_id': 'x'})) is None
+
+
 def test_telegram_error_text_comes_from_description_or_code():
     ok = SimpleNamespace(status_code=400, json=lambda: {'ok': False, 'description': 'Bad Request: chat not found'})
     broken = SimpleNamespace(status_code=403, json=lambda: (_ for _ in ()).throw(ValueError('not json')))
@@ -148,18 +174,30 @@ class _FakeDb:
 
 @pytest.fixture
 def fake_queries(monkeypatch):
-    state = {'subscribed': True, 'rows': [], 'marks': [], 'cleanups': []}
+    state = {'subscribed': True, 'rows': [], 'chat_rows': [], 'marks': [], 'chat_marks': [], 'moves': [],
+             'cleanups': []}
     monkeypatch.setattr(queries, 'has_subscriptions', lambda cursor: state['subscribed'])
     monkeypatch.setattr(queries, 'pending', lambda cursor, day, dates: list(state['rows']))
+    monkeypatch.setattr(queries, 'pending_chats', lambda cursor, day, dates: list(state['chat_rows']))
     monkeypatch.setattr(queries, 'mark', lambda cursor, user_id, employee_ids, day, chat_id, state_, error=None:
                         state['marks'].append((user_id, tuple(employee_ids), day, chat_id, state_, error)))
+    monkeypatch.setattr(queries, 'mark_chat', lambda cursor, chat_id, employee_ids, day, state_, error=None:
+                        state['chat_marks'].append((chat_id, tuple(employee_ids), day, state_, error)))
+    monkeypatch.setattr(queries, 'move_chat', lambda cursor, old, new: state['moves'].append((old, new)))
     monkeypatch.setattr(queries, 'cleanup', lambda cursor, today: state['cleanups'].append(today))
     monkeypatch.setattr(service, '_cleaned_on', {'day': None})
     return state
 
 
-def _response(code, description=None):
-    return SimpleNamespace(status_code=code, json=lambda: {'ok': code == 200, 'description': description})
+def _response(code, description=None, **extra):
+    return SimpleNamespace(status_code=code, json=lambda: dict({'ok': code == 200, 'description': description}, **extra))
+
+
+def _chat_row(chat_id, user_id, employee_id, name, group='Группа Регионы', group_id=37, department=909,
+              groups_total=1, city='Алматы', role='admin'):
+    return {'chat_id': chat_id, 'user_id': user_id, 'role': role, 'groups_total': groups_total,
+            'group_id': group_id, 'group_name': group, 'group_department_id': department,
+            'employee_id': employee_id, 'employee_name': name, 'city': city}
 
 
 def test_nobody_subscribed_means_no_query_and_no_telegram(fake_queries):
@@ -212,6 +250,77 @@ def test_rows_outside_the_scope_are_not_sent(fake_queries):
     assert stats == {'sent': 0, 'dropped': 0, 'retry': 0} and sent == []
 
 
+def test_group_chats_get_one_letter_each_after_the_personal_ones(fake_queries):
+    today = date(2026, 12, 14)
+    fake_queries['rows'] = [_row(1, 10, 'Аманов Арман')]
+    # Группу -100 выбрали двое — именинник в письме один раз; у -200 в неё уходят две группы портала — подписаны.
+    fake_queries['chat_rows'] = [
+        _chat_row(-100, 1, 10, 'Аманов Арман'), _chat_row(-100, 2, 10, 'Аманов Арман'),
+        _chat_row(-200, 1, 10, 'Аманов Арман', groups_total=2), _chat_row(-200, 1, 11, 'Беков Бек', group='Основа',
+                                                                         group_id=5, groups_total=2, city=None),
+    ]
+    sent = []
+    stats = service.send_due(_FakeDb(), today, lambda *_: (True, None),
+                             lambda chat_id, text: sent.append((chat_id, text)) or _response(200))
+    assert stats == {'sent': 3, 'dropped': 0, 'retry': 0}
+    assert [chat_id for chat_id, _ in sent] == [1000, -200, -100]
+    texts = dict(sent)
+    assert texts[-100] == '🎂 <b>Сегодня день рождения</b>\nАманов Арман — Алматы'
+    assert texts[-200] == '🎂 <b>Сегодня день рождения</b>\nАманов Арман — Группа Регионы, Алматы\nБеков Бек — Основа'
+    assert fake_queries['chat_marks'] == [(-200, (10, 11), today, 'sent', None), (-100, (10,), today, 'sent', None)]
+
+
+def test_group_chat_rows_follow_the_scope_of_whoever_chose_the_chat(fake_queries):
+    fake_queries['chat_rows'] = [_chat_row(-100, 2, 11, 'Беков Бек', department=5),
+                                 _chat_row(-100, 2, 10, 'Аманов Арман', department=909)]
+    sent = []
+    service.send_due(_FakeDb(), date(2026, 12, 14), lambda *_: (False, 909),
+                     lambda chat_id, text: sent.append(text) or _response(200))
+    assert sent == ['🎂 <b>Сегодня день рождения</b>\nАманов Арман — Алматы']
+
+
+def test_scope_is_asked_once_per_person_for_personal_and_group_letters(fake_queries):
+    fake_queries['rows'] = [_row(1, 10, 'Аманов Арман')]
+    fake_queries['chat_rows'] = [_chat_row(-100, 1, 10, 'Аманов Арман')]
+    asked = []
+    service.send_due(_FakeDb(), date(2026, 12, 14), lambda user_id, role: asked.append(user_id) or (True, None),
+                     lambda *_: _response(200))
+    assert asked == [1]
+
+
+def test_retry_on_a_personal_letter_leaves_group_chats_for_the_next_round(fake_queries):
+    fake_queries['rows'] = [_row(1, 10, 'Аманов Арман')]
+    fake_queries['chat_rows'] = [_chat_row(-100, 1, 10, 'Аманов Арман')]
+    sent = []
+    stats = service.send_due(_FakeDb(), date(2026, 12, 14), lambda *_: (True, None),
+                             lambda chat_id, text: sent.append(chat_id) or _response(502))
+    assert stats == {'sent': 0, 'dropped': 0, 'retry': 1}
+    assert sent == [1000] and fake_queries['chat_marks'] == []
+
+
+def test_refused_group_chat_is_marked_and_the_round_goes_on(fake_queries):
+    today = date(2026, 12, 14)
+    fake_queries['chat_rows'] = [_chat_row(-200, 1, 10, 'Аманов Арман'), _chat_row(-100, 1, 10, 'Аманов Арман')]
+    answers = {-200: _response(403, 'Forbidden: bot was kicked from the group chat'), -100: _response(200)}
+    stats = service.send_due(_FakeDb(), today, lambda *_: (True, None), lambda chat_id, text: answers[chat_id])
+    assert stats == {'sent': 1, 'dropped': 1, 'retry': 0}
+    assert fake_queries['chat_marks'] == [(-200, (10,), today, 'dropped', 'Forbidden: bot was kicked from the group chat'),
+                                          (-100, (10,), today, 'sent', None)]
+
+
+def test_group_that_became_a_supergroup_moves_the_choice_and_is_sent_next_round(fake_queries):
+    fake_queries['chat_rows'] = [_chat_row(-200, 1, 10, 'Аманов Арман'), _chat_row(-100, 1, 10, 'Аманов Арман')]
+    answers = {-200: _response(400, 'Bad Request: group chat was upgraded to a supergroup chat',
+                               parameters={'migrate_to_chat_id': -1009990001}),
+               -100: _response(200)}
+    stats = service.send_due(_FakeDb(), date(2026, 12, 14), lambda *_: (True, None),
+                             lambda chat_id, text: answers[chat_id])
+    assert stats == {'sent': 1, 'dropped': 0, 'retry': 1}
+    assert fake_queries['moves'] == [(-200, -1009990001)]
+    # Переехавшей группе отметки нет — письмо уйдёт на новый id следующим заходом.
+    assert [mark[0] for mark in fake_queries['chat_marks']] == [-100]
+
+
 def test_log_is_cleaned_once_a_day(fake_queries):
     db = _FakeDb()
     for _ in range(3):
@@ -227,9 +336,13 @@ def test_settings_hide_chosen_groups_that_left_the_scope(monkeypatch):
     monkeypatch.setattr(queries, 'groups_in_scope', lambda cursor, department_id=None, all_departments=False: [
         {'id': 37, 'name': 'Группа Регионы', 'department_id': 909, 'department_name': 'Фронт офисы'}])
     monkeypatch.setattr(queries, 'chosen_group_ids', lambda cursor, user_id: [5, 37])
+    monkeypatch.setattr(queries, 'personal_enabled', lambda cursor, user_id: False)
+    monkeypatch.setattr(queries, 'chosen_chats', lambda cursor, user_id: [
+        {'chat_id': -100, 'title': 'Фронт офис чат', 'bot_in_chat': True, 'error': None}])
     monkeypatch.setattr(queries, 'telegram_state', lambda cursor, user_id: (True, None))
     result = service.settings(_FakeDb(), 532, 'admin', lambda *_: (False, 909))
     assert result['chosen'] == [37]
+    assert result['personal'] is False and [chat['chat_id'] for chat in result['chosen_chats']] == [-100]
     assert result['telegram_linked'] is True and result['telegram_error'] is None
 
 
@@ -250,6 +363,149 @@ def test_enabling_a_foreign_group_is_refused_disabling_is_always_allowed(monkeyp
         with pytest.raises(service.BirthdayNotifyError) as error:
             service.set_group(_FakeDb(), 532, 'admin', scope, bad)
         assert error.value.status == 400
+
+
+@pytest.fixture
+def fake_settings(monkeypatch):
+    """Настройки человека в памяти: что выбрано, что в реестре бота, кто в каких группах Telegram."""
+    state = {'chosen': [37, 6], 'personal': True, 'chats': {-100: 'Фронт офис чат'}, 'telegram_id': 1532,
+             'registry': {-100: 'Фронт офис чат', -200: 'Регионы чат', -300: 'Чужой чат'}, 'writes': []}
+    groups = [{'id': 37, 'name': 'Группа Регионы', 'department_id': 909, 'department_name': 'Фронт офисы'},
+              {'id': 38, 'name': 'Регионы Юг', 'department_id': 909, 'department_name': 'Фронт офисы'}]
+    monkeypatch.setattr(queries, 'groups_in_scope', lambda cursor, department_id=None, all_departments=False: groups)
+    monkeypatch.setattr(queries, 'chosen_group_ids', lambda cursor, user_id: list(state['chosen']))
+    monkeypatch.setattr(queries, 'chosen_chats', lambda cursor, user_id: [
+        {'chat_id': chat_id, 'title': title, 'bot_in_chat': chat_id in state['registry'], 'error': None}
+        for chat_id, title in state['chats'].items()])
+    monkeypatch.setattr(queries, 'bot_group_chats', lambda cursor: [
+        {'chat_id': chat_id, 'title': title} for chat_id, title in state['registry'].items()])
+    monkeypatch.setattr(queries, 'telegram_id', lambda cursor, user_id: state['telegram_id'])
+
+    def set_groups(cursor, user_id, group_ids, visible_ids):
+        state['writes'].append(('groups', sorted(group_ids), sorted(visible_ids)))
+
+    def set_chats(cursor, user_id, chats):
+        state['writes'].append(('chats', [(chat['chat_id'], chat['title']) for chat in chats]))
+
+    monkeypatch.setattr(queries, 'set_groups', set_groups)
+    monkeypatch.setattr(queries, 'set_chats', set_chats)
+    monkeypatch.setattr(queries, 'set_personal', lambda cursor, user_id, personal:
+                        state['writes'].append(('personal', personal)))
+    monkeypatch.setattr(service, 'settings', lambda db, user_id, role, scope_of: {'ok': True})
+    monkeypatch.setattr(service, '_member_cache', {})
+    return state
+
+
+def _member(statuses, asked=None):
+    def chat_member(chat_id, telegram_id):
+        if asked is not None:
+            asked.append((chat_id, telegram_id))
+        status = statuses.get(chat_id)
+        if isinstance(status, Exception):
+            raise status
+        if isinstance(status, int):
+            return SimpleNamespace(status_code=status, json=lambda: {'ok': False})
+        return SimpleNamespace(status_code=200, json=lambda: {'ok': True, 'result': {'status': status or 'left'}})
+    return chat_member
+
+
+def test_group_selector_saves_the_whole_choice_and_keeps_hidden_groups(fake_settings):
+    scope = lambda *_: (False, 909)  # noqa: E731
+    assert service.update(_FakeDb(), 532, 'admin', scope, {'group_ids': [38, '37', 38]}) == {'ok': True}
+    # Видимые — 37 и 38; архивная 6 (выбрана раньше) в список не входит и не трогается.
+    assert fake_settings['writes'] == [('groups', [37, 38], [37, 38])]
+    # Прислали и скрытую выбранную — не отказ: её просто не трогаем.
+    service.update(_FakeDb(), 532, 'admin', scope, {'group_ids': [6, 37]})
+    with pytest.raises(service.BirthdayNotifyError) as refused:
+        service.update(_FakeDb(), 532, 'admin', scope, {'group_ids': [37, 5]})
+    assert refused.value.status == 403 and refused.value.code == 'BIRTHDAY_NOTIFY_GROUP_FORBIDDEN'
+
+
+def test_personal_switch_and_bad_requests(fake_settings):
+    scope = lambda *_: (False, 909)  # noqa: E731
+    service.update(_FakeDb(), 532, 'admin', scope, {'personal': False})
+    assert fake_settings['writes'] == [('personal', False)]
+    for bad in ({}, {'personal': 'нет'}, {'group_ids': 37}, {'group_ids': [0]}, {'group_ids': [-5]},
+                {'group_ids': ['x']}, {'chat_ids': [True]}, {'chat_ids': 'all'}, None):
+        with pytest.raises(service.BirthdayNotifyError) as error:
+            service.update(_FakeDb(), 532, 'admin', scope, bad)
+        assert error.value.status == 400, bad
+
+
+def test_old_single_group_toggle_still_works(fake_settings, monkeypatch):
+    calls = []
+    monkeypatch.setattr(queries, 'set_group', lambda cursor, user_id, group_id, enabled: calls.append((group_id, enabled)))
+    service.update(_FakeDb(), 532, 'admin', lambda *_: (False, 909), {'group_id': 37, 'enabled': False})
+    assert calls == [(37, False)]
+
+
+def test_new_group_chat_needs_the_bot_and_the_person_in_it(fake_settings):
+    scope = lambda *_: (False, 909)  # noqa: E731
+    asked = []
+    member = _member({-200: 'member', -300: 'left'}, asked)
+    service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': [-100, -200]}, chat_member=member)
+    # Уже выбранную -100 Telegram не спрашивают; новая -200 сохраняется с названием из реестра.
+    assert asked == [(-200, 1532)]
+    assert fake_settings['writes'] == [('chats', [(-100, 'Фронт офис чат'), (-200, 'Регионы чат')])]
+
+    with pytest.raises(service.BirthdayNotifyError) as not_member:
+        service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': [-300]}, chat_member=member)
+    assert not_member.value.status == 403 and 'Вас нет в этой группе' in not_member.value.message
+    with pytest.raises(service.BirthdayNotifyError) as no_bot:
+        service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': [-400]}, chat_member=member)
+    assert no_bot.value.status == 403 and 'Бота портала нет' in no_bot.value.message
+    service._member_cache.clear()
+    fake_settings['chats'] = {-100: 'Фронт офис чат'}
+    with pytest.raises(service.BirthdayNotifyError) as offline:
+        service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': [-200]},
+                       chat_member=_member({-200: ConnectionError('timeout')}))
+    assert offline.value.status == 503
+    # Снять можно всегда — даже без Telegram и без бота в группе.
+    fake_settings['telegram_id'] = None
+    fake_settings['writes'].clear()
+    service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': []}, chat_member=None)
+    assert fake_settings['writes'] == [('chats', [])]
+    with pytest.raises(service.BirthdayNotifyError) as unlinked:
+        service.update(_FakeDb(), 532, 'admin', scope, {'chat_ids': [-200]}, chat_member=member)
+    assert unlinked.value.status == 409
+
+
+def test_chat_list_is_only_groups_with_both_the_bot_and_the_person(fake_settings):
+    asked = []
+    member = _member({-100: 'administrator', -200: 'member', -300: 'left'}, asked)
+    shown = service.available_chats(_FakeDb(), 532, member)
+    assert shown == {'chats': [{'chat_id': -100, 'title': 'Фронт офис чат'}, {'chat_id': -200, 'title': 'Регионы чат'}],
+                     'telegram_linked': True, 'incomplete': False}
+    # Ответы помнятся две минуты: второй раз Telegram не спрашивают.
+    service.available_chats(_FakeDb(), 532, member)
+    assert len(asked) == 3
+    fake_settings['telegram_id'] = None
+    assert service.available_chats(_FakeDb(), 532, member) == {'chats': [], 'telegram_linked': False,
+                                                               'incomplete': False}
+
+
+def test_unknown_membership_is_not_remembered_and_marks_the_list_incomplete(fake_settings):
+    flaky = _member({-100: 'member', -200: 429, -300: ConnectionError('timeout')})
+    shown = service.available_chats(_FakeDb(), 532, flaky)
+    assert [chat['chat_id'] for chat in shown['chats']] == [-100] and shown['incomplete'] is True
+    asked = []
+    service.available_chats(_FakeDb(), 532, _member({-200: 'member', -300: 'member'}, asked))
+    assert sorted(asked) == [(-300, 1532), (-200, 1532)]
+    assert service.member_states(None, [-500], 1532) == {-500: None}
+
+
+def test_member_cache_expires(monkeypatch):
+    monkeypatch.setattr(service, '_member_cache', {})
+    clock = [1000.0]
+    asked = []
+    member = _member({-100: 'member'}, asked)
+    assert service.member_states(member, [-100], 7, now=lambda: clock[0]) == {-100: True}
+    clock[0] += service.MEMBER_CACHE_SECONDS - 1
+    service.member_states(member, [-100], 7, now=lambda: clock[0])
+    assert len(asked) == 1
+    clock[0] += 2
+    service.member_states(member, [-100], 7, now=lambda: clock[0])
+    assert len(asked) == 2
 
 
 # ── Проводка в монолите и в «Учете сотрудников» ───────────────────────────────────────────────────────────────
@@ -294,6 +550,15 @@ def test_monolith_registers_blueprint_pool_and_schedule():
     assert "CronTrigger(hour='9-20', minute='*/10', timezone=BIRTHDAY_NOTIFY_TZ)" in text
     assert "id='birthday_notify'" in text
     assert "BIRTHDAY_NOTIFY_TZ = ZoneInfo('Asia/Almaty')" in text
+    # Группу Telegram выбирают, только если в ней есть и бот, и сам человек: Telegram спрашивает функция монолита.
+    assert 'chat_member=_telegram_get_chat_member,' in text
+    member = ast.unparse(function_node(BOT_PATH, '_telegram_get_chat_member'))
+    assert '/getChatMember' in member and 'timeout=TELEGRAM_CHAT_MEMBER_TIMEOUT_SECONDS' in member
+    assert 'TELEGRAM_CHAT_MEMBER_TIMEOUT_SECONDS = 6' in text
+    used = {node.id for node in ast.walk(function_node(BOT_PATH, '_telegram_get_chat_member'))
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)}
+    assert sorted(name for name in used - {'chat_id', 'user_id'} - _module_names(BOT_PATH)
+                  if not hasattr(builtins, name)) == []
     schema = read(os.path.join(ROOT, 'db', 'schema.py'))
     assert 'self._init_birthday_notify_schema_tx(cursor)' in schema
     assert 'from birthday_notify.schema import init_birthday_notify_schema' in schema
@@ -355,6 +620,12 @@ def test_employees_list_has_the_corner_button_and_the_panel_in_place_of_the_list
     assert 'BirthdayNotifyPanel' not in groups and 'notifyShown' not in groups
     panel = read(os.path.join(ROOT, 'src', 'components', 'employees', 'BirthdayNotifyPanel.jsx'))
     assert "api('/api/birthday_notify')" in panel
-    assert "api('/api/birthday_notify', { method: 'PUT', body: { group_id: group.id, enabled } })" in panel
+    assert "api('/api/birthday_notify', { method: 'PUT', body })" in panel
+    assert "api('/api/birthday_notify/chats')" in panel
+    # Группы — общим селектором с поиском (владелец 15.12.2026: «кастомный селектор с поиском»), не тумблерами.
+    assert "import CustomSelect from '../ui/CustomSelect';" in panel
+    assert panel.count('<CustomSelect') == 2 and panel.count('searchable') == 2 and panel.count('multiple') == 2
+    assert 'ariaLabel="Чьи дни рождения"' in panel and 'ariaLabel="В группы Telegram"' in panel
+    assert 'ariaLabel="Мне в личные сообщения"' in panel
     # «i» — общий InfoHint (портал), не IosHint: того режет карточка (владелец 03.11.2026).
     assert "import InfoHint from '../common/InfoHint';" in panel and 'IosHint' not in panel

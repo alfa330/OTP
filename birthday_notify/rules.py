@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Правила отбивки о днях рождения (IC-2) без базы и сети: какие даты сегодня — день рождения, кто из найденного
-виден подписчику, письмо одному человеку, что делать с ответом Telegram."""
+виден подписчику, письмо человеку и группе Telegram, что делать с ответом Telegram."""
 
 import calendar
 import html
@@ -8,6 +8,10 @@ import html
 SENT = 'sent'
 DROPPED = 'dropped'
 RETRY = 'retry'
+MIGRATED = 'migrated'
+
+# Кто из участников группы Telegram в ней состоит (getChatMember). restricted — состоит, если is_member.
+MEMBER_STATUSES = ('creator', 'administrator', 'member')
 
 # Сколько имён в одном письме. В компании в день 2–5 именинников, но человек с десятками групп не должен упереться
 # в предел сообщения Telegram (4096 символов) и не получить ничего: сверх списка — «и ещё N».
@@ -44,16 +48,26 @@ def visible(rows, scope_of):
 
 
 def letters(rows):
-    """Строки «подписчик × именинник × группа» → письма, одно на подписчика.
+    """Строки «подписчик × именинник × группа» → письма, одно на подписчика: {user_id, chat_id, employee_ids, text}.
 
     Именинник в письме один раз, даже если он в нескольких выбранных группах (СВ двух групп): берём группу, что
     первой по алфавиту. Группа в строке — только когда человек выбрал больше одной группы: при одной она одна и та же
     у всех и ничего не добавляет. Порядок писем — по id подписчика, имён — по алфавиту."""
-    by_user = {}
+    return _letters(rows, 'user_id', lambda row: {'user_id': row['user_id'], 'chat_id': row['chat_id']})
+
+
+def chat_letters(rows):
+    """Строки «группа Telegram × выбравший × именинник × группа портала» → письма, одно на группу Telegram:
+    {chat_id, employee_ids, text}. Правила те же, что у личного письма; группа портала подписана, когда в эту группу
+    Telegram их уходит больше одной (от всех выбравших вместе)."""
+    return _letters(rows, 'chat_id', lambda row: {'chat_id': row['chat_id']})
+
+
+def _letters(rows, key, head):
+    by_key = {}
     for row in rows:
-        letter = by_user.setdefault(row['user_id'], {
-            'user_id': row['user_id'],
-            'chat_id': row['chat_id'],
+        letter = by_key.setdefault(row[key], {
+            'head': head(row),
             'show_groups': int(row.get('groups_total') or 0) > 1,
             'people': {},
         })
@@ -67,15 +81,12 @@ def letters(rows):
                 'city': row.get('city') or '',
             }
     result = []
-    for user_id in sorted(by_user):
-        letter = by_user[user_id]
+    for value in sorted(by_key):
+        letter = by_key[value]
         people = sorted(letter['people'].values(), key=lambda item: (item['name'].lower(), item['employee_id']))
-        result.append({
-            'user_id': user_id,
-            'chat_id': letter['chat_id'],
-            'employee_ids': [item['employee_id'] for item in people],
-            'text': letter_html(people, letter['show_groups']),
-        })
+        result.append(dict(letter['head'],
+                           employee_ids=[item['employee_id'] for item in people],
+                           text=letter_html(people, letter['show_groups'])))
     return result
 
 
@@ -112,6 +123,36 @@ def telegram_error(response):
         description = None
     text = str(description or '').strip()
     return (text or 'HTTP %s' % getattr(response, 'status_code', '?'))[:300]
+
+
+def migrated_chat_id(response):
+    """Новый id группы, если Telegram ответил, что она стала супергруппой (400 с migrate_to_chat_id), иначе None."""
+    if getattr(response, 'status_code', None) != 400:
+        return None
+    try:
+        parameters = (response.json() or {}).get('parameters') or {}
+        new_id = int(parameters.get('migrate_to_chat_id'))
+    except Exception:  # noqa: BLE001 — нет нового id: обычный отказ
+        return None
+    return new_id or None
+
+
+def member_state(response):
+    """Ответ getChatMember → состоит ли человек в группе: True, False или None — не узнали (сеть, 429, сбой
+    Telegram; спросим в следующий раз). 400/403 — чата или человека Telegram не знает, бота выгнали: не состоит."""
+    code = getattr(response, 'status_code', None)
+    if code in (400, 403):
+        return False
+    if code != 200:
+        return None
+    try:
+        member = (response.json() or {}).get('result') or {}
+    except Exception:  # noqa: BLE001 — 200 без JSON: не узнали
+        return None
+    status = str(member.get('status') or '')
+    if status == 'restricted':
+        return bool(member.get('is_member'))
+    return status in MEMBER_STATUSES
 
 
 def _esc(text):

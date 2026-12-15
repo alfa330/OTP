@@ -40,6 +40,15 @@ BASE_DDL = '''
                                              start_date date NOT NULL, end_date date);
     CREATE TABLE group_supervisor_memberships (id serial PRIMARY KEY, group_id integer NOT NULL,
                                                supervisor_id integer NOT NULL, start_date date NOT NULL, end_date date);
+    CREATE TABLE it_ticket_channels (id serial PRIMARY KEY, chat_id bigint NOT NULL UNIQUE, title varchar(255),
+                                     chat_type varchar(32), username varchar(255),
+                                     is_active boolean NOT NULL DEFAULT TRUE);
+    INSERT INTO it_ticket_channels (chat_id, title, chat_type, username, is_active) VALUES
+        (-100, 'Фронт офис чат', 'supergroup', NULL, TRUE),
+        (-200, 'Регионы', 'group', NULL, TRUE),
+        (-300, 'Бота выгнали', 'supergroup', NULL, FALSE),
+        (-400, 'Новости компании', 'channel', NULL, TRUE),
+        (-500, '  ', NULL, 'nameless_group', TRUE);
     INSERT INTO departments (id, code, name) VALUES (909, 'front_office', 'Фронт офисы'), (367, 'op', 'Отдел продаж');
     INSERT INTO users (id, name, role, status, department_id, telegram_id, birth_date, city) VALUES
         (183, 'Суперова Сара', 'super_admin', 'working', NULL, 1183, '1990-05-01', NULL),
@@ -269,8 +278,146 @@ def test_later_successful_letter_clears_the_refusal(db):
 def test_old_log_rows_are_cleaned(db):
     db.execute("INSERT INTO birthday_notify_sent (user_id, employee_id, day, chat_id, state) VALUES "
                "(532, 700, '2026-10-01', 1532, 'sent'), (532, 700, '2026-12-01', 1532, 'sent')")
+    db.execute("INSERT INTO birthday_notify_chat_sent (chat_id, employee_id, day, state) VALUES "
+               "(-100, 700, '2026-10-01', 'sent'), (-100, 700, '2026-12-01', 'sent')")
     service.send_due(db, TODAY, _scope_of, _send_recorder()[1])
     assert db.fetch('SELECT day FROM birthday_notify_sent ORDER BY day') == [(date(2026, 12, 1),)]
+    assert db.fetch('SELECT day FROM birthday_notify_chat_sent ORDER BY day') == [(date(2026, 12, 1),)]
+
+
+# ── Лично и в группы Telegram ───────────────────────────────────────────────────────────────────────────────
+
+
+def _choose_chats(db, user_id, *chat_ids):
+    with db._get_cursor() as cur:
+        queries.set_chats(cur, user_id, [{'chat_id': chat_id, 'title': 'снимок %s' % chat_id} for chat_id in chat_ids])
+
+
+def _pending_chats(db, day=TODAY):
+    with db._get_cursor() as cur:
+        return queries.pending_chats(cur, day, rules.birthday_dates(day))
+
+
+def test_personal_off_stops_only_the_personal_letter(db):
+    _subscribe(db, HEAD, REGIONS)
+    _choose_chats(db, HEAD, -100)
+    with db._get_cursor() as cur:
+        assert queries.personal_enabled(cur, HEAD) is True
+        queries.set_personal(cur, HEAD, False)
+        assert queries.personal_enabled(cur, HEAD) is False
+    assert _pending(db) == []
+    assert [row['employee_id'] for row in _pending_chats(db)] == [ARMAN, SV_BIRTHDAY]
+    with db._get_cursor() as cur:
+        queries.set_personal(cur, HEAD, True)
+    assert len(_pending(db)) == 2
+
+
+def test_group_chat_gets_the_birthday_of_whoever_chose_it_and_needs_no_telegram_of_his(db):
+    # Именинник-СВ выбрал группу Telegram: себе лично о себе не пишет, а группе — пишет.
+    _subscribe(db, SV_BIRTHDAY, REGIONS)
+    _choose_chats(db, SV_BIRTHDAY, -100)
+    _subscribe(db, NO_TG, REGIONS)
+    _choose_chats(db, NO_TG, -200)
+    _subscribe(db, FIRED_SUB, REGIONS)
+    _choose_chats(db, FIRED_SUB, -500)
+    rows = _pending_chats(db)
+    assert sorted({(row['chat_id'], row['employee_id']) for row in rows}) == [
+        (-200, SV_BIRTHDAY), (-200, ARMAN), (-100, SV_BIRTHDAY), (-100, ARMAN)]
+    assert all(row['chat_id'] != -500 for row in rows)
+    assert [row['employee_id'] for row in _pending(db)] == [ARMAN]
+
+
+def test_chat_chosen_by_two_people_gets_one_letter_and_groups_are_counted_together(db):
+    _subscribe(db, HEAD, REGIONS)
+    _subscribe(db, SUPER, OSNOVA)
+    _choose_chats(db, HEAD, -100)
+    _choose_chats(db, SUPER, -100)
+    db.execute('UPDATE birthday_notify_settings SET personal = FALSE')
+    with db._get_cursor() as cur:
+        queries.set_personal(cur, HEAD, False)
+        queries.set_personal(cur, SUPER, False)
+    assert {row['groups_total'] for row in _pending_chats(db)} == {2}
+    sent, send = _send_recorder()
+    assert service.send_due(db, TODAY, _scope_of, send) == {'sent': 1, 'dropped': 0, 'retry': 0}
+    assert sent == [(-100, '🎂 <b>Сегодня день рождения</b>\n'
+                           'Аманов Арман — Группа Регионы, Алматы\nИменинный Иван — Группа Регионы, Астана\n'
+                           'Основной Олжас — Основа')]
+    assert db.fetch('SELECT chat_id, employee_id, state FROM birthday_notify_chat_sent ORDER BY 2') == [
+        (-100, SV_BIRTHDAY, 'sent'), (-100, ARMAN, 'sent'), (-100, OSNOVA_OP, 'sent')]
+    # Второй заход — тишина; новый выбравший ту же группу днём не повторяет уже отправленное.
+    _subscribe(db, SALES_SV, OSNOVA)
+    _choose_chats(db, SALES_SV, -100)
+    sent_again, send_again = _send_recorder()
+    service.send_due(db, TODAY, _scope_of, send_again)
+    assert [chat_id for chat_id, _ in sent_again] == [1610]
+
+
+def test_chat_letter_follows_the_scope_of_each_person_who_chose_it(db):
+    _subscribe(db, HEAD, REGIONS, OSNOVA)   # «Основа» главе фронт-офиса не видна — в группу Telegram от него не уйдёт
+    _choose_chats(db, HEAD, -100)
+    with db._get_cursor() as cur:
+        queries.set_personal(cur, HEAD, False)
+    sent, send = _send_recorder()
+    service.send_due(db, TODAY, _scope_of, send)
+    assert [chat_id for chat_id, _ in sent] == [-100]
+    assert 'Основной Олжас' not in sent[0][1] and 'Аманов Арман' in sent[0][1]
+
+
+def test_refused_chat_shows_on_the_screen_until_a_letter_gets_through(db):
+    _subscribe(db, HEAD, REGIONS)
+    _choose_chats(db, HEAD, -100, -300)
+    sent, send = _send_recorder({-100: (403, 'Forbidden: bot was kicked from the supergroup chat')})
+    service.send_due(db, TODAY, _scope_of, send)
+    shown = service.settings(db, HEAD, 'admin', _scope_of)
+    assert shown['chosen_chats'] == [
+        {'chat_id': -300, 'title': 'Бота выгнали', 'bot_in_chat': False, 'error': None},
+        {'chat_id': -100, 'title': 'Фронт офис чат', 'bot_in_chat': True,
+         'error': 'Forbidden: bot was kicked from the supergroup chat'},
+    ]
+    service.send_due(db, date(2026, 12, 15), _scope_of, _send_recorder()[1])
+    assert [chat['error'] for chat in service.settings(db, HEAD, 'admin', _scope_of)['chosen_chats']] == [None, None]
+
+
+def test_supergroup_migration_moves_everyones_choice_and_the_letter_goes_to_the_new_id(db):
+    _subscribe(db, HEAD, REGIONS)
+    _subscribe(db, SUPER, REGIONS)
+    _choose_chats(db, HEAD, -200)
+    _choose_chats(db, SUPER, -200, -100)
+    db.execute("INSERT INTO birthday_notify_chats (user_id, chat_id, title) VALUES (%s, -1009, 'уже выбрана')", (SUPER,))
+    with db._get_cursor() as cur:
+        queries.set_personal(cur, HEAD, False)
+        queries.set_personal(cur, SUPER, False)
+
+    def send(chat_id, text):
+        if chat_id == -200:
+            return SimpleNamespace(status_code=400, json=lambda: {
+                'ok': False, 'description': 'Bad Request: group chat was upgraded to a supergroup chat',
+                'parameters': {'migrate_to_chat_id': -1009}})
+        return SimpleNamespace(status_code=200, json=lambda: {'ok': True})
+
+    assert service.send_due(db, TODAY, _scope_of, send) == {'sent': 2, 'dropped': 0, 'retry': 1}
+    assert db.fetch('SELECT user_id, chat_id FROM birthday_notify_chats ORDER BY 1, 2') == [
+        (SUPER, -1009), (SUPER, -100), (HEAD, -1009)]
+    # Новый id уже получил письмо в этом заходе (его выбрали раньше) — повтора нет.
+    assert service.send_due(db, TODAY, _scope_of, send) == {'sent': 0, 'dropped': 0, 'retry': 0}
+
+
+def test_group_selector_replaces_the_choice_but_keeps_archived_rows(db):
+    _subscribe(db, HEAD, REGIONS, ARCHIVED)
+    with db._get_cursor() as cur:
+        queries.set_groups(cur, HEAD, [], [REGIONS])
+    assert db.fetch('SELECT group_id FROM birthday_notify_groups WHERE user_id = %s', (HEAD,)) == [(ARCHIVED,)]
+    with db._get_cursor() as cur:
+        queries.set_groups(cur, HEAD, [REGIONS, OSNOVA], [REGIONS])
+    assert db.fetch('SELECT group_id FROM birthday_notify_groups WHERE user_id = %s ORDER BY 1', (HEAD,)) == [
+        (ARCHIVED,), (REGIONS,)]
+
+
+def test_bot_chat_registry_lists_only_active_groups(db):
+    with db._get_cursor() as cur:
+        chats = queries.bot_group_chats(cur)
+    assert chats == [{'chat_id': -500, 'title': 'nameless_group'}, {'chat_id': -200, 'title': 'Регионы'},
+                     {'chat_id': -100, 'title': 'Фронт офис чат'}]
 
 
 # ── Настройки и ручки ───────────────────────────────────────────────────────────────────────────────────────
@@ -292,9 +439,16 @@ def _client(db):
         rows = db.fetch('SELECT id, name, NULL, role FROM users WHERE id = %s', (int(raw),))
         return int(raw), rows[0], None
 
+    def chat_member(chat_id, telegram_id):
+        # В «Фронт офис чат» и «Регионы» состоит глава (1532), в безымянной группе — никто.
+        status = 'member' if telegram_id == 1532 and chat_id in (-100, -200) else 'left'
+        return SimpleNamespace(status_code=200, json=lambda: {'ok': True, 'result': {'status': status}})
+
     app.register_blueprint(routes.build_birthday_notify_blueprint(
         db=db, require_api_key=require_api_key, build_cors_preflight_response=lambda: (jsonify({}), 200),
-        resolve_requester=resolve_requester, scope_of=_scope_of, bot_username=lambda: 'icore_test_bot'))
+        resolve_requester=resolve_requester, scope_of=_scope_of, bot_username=lambda: 'icore_test_bot',
+        chat_member=chat_member))
+    service._member_cache.clear()
     return app.test_client()
 
 
@@ -335,3 +489,37 @@ def test_each_person_sets_only_himself(db):
     client.put('/api/birthday_notify', json={'group_id': REGIONS, 'enabled': True}, headers={'X-User-Id': str(SUPER)})
     assert client.get('/api/birthday_notify', headers={'X-User-Id': str(HEAD)}).get_json()['chosen'] == []
     assert db.fetch('SELECT user_id, group_id FROM birthday_notify_groups') == [(SUPER, REGIONS)]
+
+
+def test_selector_personal_switch_and_group_chats_through_the_api(db):
+    client = _client(db)
+    head = {'X-User-Id': str(HEAD)}
+    body = client.get('/api/birthday_notify', headers=head).get_json()
+    assert body['personal'] is True and body['chosen_chats'] == []
+
+    chosen = client.put('/api/birthday_notify', json={'group_ids': [REGIONS]}, headers=head)
+    assert chosen.status_code == 200 and chosen.get_json()['chosen'] == [REGIONS]
+    refused = client.put('/api/birthday_notify', json={'group_ids': [REGIONS, OSNOVA]}, headers=head)
+    assert refused.status_code == 403
+
+    off = client.put('/api/birthday_notify', json={'personal': False}, headers=head).get_json()
+    assert off['personal'] is False and off['chosen'] == [REGIONS]
+
+    listed = client.get('/api/birthday_notify/chats', headers=head).get_json()
+    assert listed['chats'] == [{'chat_id': -200, 'title': 'Регионы'}, {'chat_id': -100, 'title': 'Фронт офис чат'}]
+    assert listed['telegram_linked'] is True and listed['bot_username'] == 'icore_test_bot'
+
+    picked = client.put('/api/birthday_notify', json={'chat_ids': [-100]}, headers=head)
+    assert picked.status_code == 200
+    assert [(chat['chat_id'], chat['title']) for chat in picked.get_json()['chosen_chats']] == [(-100, 'Фронт офис чат')]
+    foreign = client.put('/api/birthday_notify', json={'chat_ids': [-100, -500]}, headers=head)
+    assert foreign.status_code == 403 and foreign.get_json()['code'] == 'BIRTHDAY_NOTIFY_CHAT_FORBIDDEN'
+    gone = client.put('/api/birthday_notify', json={'chat_ids': [-300]}, headers=head)
+    assert gone.status_code == 403
+
+    together = client.put('/api/birthday_notify', json={'group_ids': [], 'personal': True, 'chat_ids': []},
+                          headers=head).get_json()
+    assert together['chosen'] == [] and together['personal'] is True and together['chosen_chats'] == []
+    # Без привязанного Telegram список групп пуст — спросить Telegram не о ком.
+    no_tg = client.get('/api/birthday_notify/chats', headers={'X-User-Id': str(NO_TG)}).get_json()
+    assert no_tg['chats'] == [] and no_tg['telegram_linked'] is False

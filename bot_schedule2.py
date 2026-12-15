@@ -3748,6 +3748,9 @@ TASK_WEB_APP_BASE_URL = (os.getenv('TASK_WEB_APP_BASE_URL') or 'https://icorehub
 TELEGRAM_MAX_MESSAGE_CHARS = 4096
 TELEGRAM_MAX_CAPTION_CHARS = 1024
 TASK_TELEGRAM_TIMEOUT_SECONDS = 20
+# Вопрос «состоит ли человек в группе» — короткий: список групп ждёт ответов разом, и 20 секунд на один зависший
+# держали бы экран.
+TELEGRAM_CHAT_MEMBER_TIMEOUT_SECONDS = 6
 AVATAR_SIGNED_URL_TTL_SECONDS = int(os.getenv('AVATAR_SIGNED_URL_TTL_SECONDS', str(24 * 60 * 60)))
 AVATAR_SIGNED_URL_CACHE_MAX_ITEMS = int(os.getenv('AVATAR_SIGNED_URL_CACHE_MAX_ITEMS', '20000'))
 AVATAR_SIGNED_URL_CACHE_MIN_REMAINING_SECONDS = int(os.getenv('AVATAR_SIGNED_URL_CACHE_MIN_REMAINING_SECONDS', '60'))
@@ -4038,6 +4041,14 @@ def _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=N
     if reply_markup:
         payload["reply_markup"] = reply_markup
     return requests.post(telegram_url, json=payload, timeout=TASK_TELEGRAM_TIMEOUT_SECONDS)
+
+
+def _telegram_get_chat_member(chat_id, user_id):
+    """getChatMember Bot API: состоит ли человек в группе Telegram. Ответ разбирает вызывающий — отбивка о днях
+    рождения (IC-2) даёт выбрать группу Telegram, только если в ней есть и бот, и сам человек."""
+    return requests.get(f"https://api.telegram.org/bot{API_TOKEN}/getChatMember",
+                        params={"chat_id": int(chat_id), "user_id": int(user_id)},
+                        timeout=TELEGRAM_CHAT_MEMBER_TIMEOUT_SECONDS)
 
 
 def _coerce_sensitive_access_datetime(value):
@@ -56593,9 +56604,10 @@ except Exception:
 
 
 # ── Отбивка о днях рождения: «Уведомления в Telegram» в «Учете сотрудников» (IC-2) ─────────────────
-# Каждый сам выбирает группы, о днях рождения в которых бот пишет ему в Telegram (владелец 14.12.2026); панель — в
-# списке «Сотрудники». Какие группы можно выбрать — граница этого списка: _birthday_notify_scope. Рассылка — задание
-# birthday_notify_job ниже по файлу.
+# Каждый сам выбирает группы, о днях рождения в которых бот пишет в Telegram (владелец 14.12.2026), и куда — себе
+# лично и в группы Telegram (15.12.2026); панель — в списке «Сотрудники». Какие группы можно выбрать — граница этого
+# списка: _birthday_notify_scope; группу Telegram — где есть и бот, и сам человек (_telegram_get_chat_member).
+# Рассылка — задание birthday_notify_job ниже по файлу.
 try:
     from birthday_notify.routes import build_birthday_notify_blueprint  # noqa: E402
 
@@ -56613,6 +56625,7 @@ try:
         resolve_requester=_resolve_requester,
         scope_of=lambda user_id, role: _birthday_notify_scope(user_id, role),
         bot_username=_birthday_bot_name,
+        chat_member=_telegram_get_chat_member,
     ))
     logging.info("Дни рождения: Blueprint подключён на /api/birthday_notify")
 except Exception:
@@ -62400,8 +62413,8 @@ async def run_it_ticket_notices_async():
 
 
 # Отбивка о днях рождения (IC-2): каждые 10 минут с 09:00 до 20:50 — тем, кто выбрал группы в «Уведомлениях в
-# Telegram» списка «Сотрудники» («Учет сотрудников»). Своим потоком, как у IT-заявок: зависшая отправка в Telegram не
-# держит общий пул бота.
+# Telegram» списка «Сотрудники» («Учет сотрудников»), и в выбранные ими группы Telegram. Своим потоком, как у
+# IT-заявок: зависшая отправка в Telegram не держит общий пул бота.
 _BIRTHDAY_NOTIFY_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='birthday-notify')
 BIRTHDAY_NOTIFY_TZ = ZoneInfo('Asia/Almaty')
 
