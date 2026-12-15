@@ -156,6 +156,32 @@ test('TouchesTable: отсутствие pbx не мешает показать 
     assert.doesNotMatch(table, /aria-label="Позвонить"/);
 });
 
+/* 15.12.2026, отдел продаж: «запись не открывается на сайте http://192.168.88.251/». Запись играет
+   под своей строкой; у звонка без разговора слушать нечего — прочерк вместо кнопки. */
+test('TouchesTable: запись открывается под своей строкой, а не ссылкой на АТС', () => {
+    const rows = [
+        { ...touch, linkedid: 'talk', has_recording: true, recording_url: 'http://192.168.88.251/recordings/a.wav' },
+        { ...touch, linkedid: 'silent', has_recording: false, talk_seconds: 0, recording_url: 'http://192.168.88.251/recordings/b.wav' },
+    ];
+    const markup = (current) => renderTable({
+        touches: rows, total: 2, page: 1, pageCount: 1, onPage: () => {},
+        recording: { current, open() {}, close() {}, retry() {}, broken() {} },
+    });
+    const closed = markup(null);
+    const table = tableMarkup(closed);
+    assert.doesNotMatch(closed, /192\.168/, 'адреса АТС на экране нет');
+    assert.equal((table.match(/aria-label="Слушать запись разговора"/g) || []).length, 1);
+    assert.equal((table.match(/<td[^>]*><span class="text-slate-300">—<\/span><\/td><\/tr>/g) || []).length, 1,
+        'у звонка без разговора в последней колонке прочерк, а не пустая клетка');
+    assert.doesNotMatch(closed, /<audio/);
+    const open = markup({ linkedid: 'talk', state: 'ready', url: 'https://storage.test/a.wav' });
+    // Плеер — следующей строкой таблицы, на всю её ширину.
+    assert.match(tableMarkup(open), /<\/tr><tr[^>]*><td colSpan="10"[^>]*>[\s\S]*?<audio[^>]*src="https:\/\/storage\.test\/a\.wav"/);
+    /* Карточки телефона лежат на той же странице, их прячет CSS, — а спрятанный <audio autoPlay>
+       звучит. Плеер обязан быть один, иначе запись играет дважды, с эхом. */
+    assert.equal((open.match(/<audio/g) || []).length, 1);
+});
+
 /* Владелец 09.12.2026: «пропущенные без получателя». Под прочерком оператора — почему его нет,
    а не «номер не определён»: станция таким звонкам не звонила никому (cdr/no_operator.py).
    Карточка телефона повторяет ту же подпись. */

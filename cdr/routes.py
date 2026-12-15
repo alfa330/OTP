@@ -34,6 +34,8 @@ JWT. Проверка идёт первой строкой тела. Основ�
     GET  /api/cdr/export   xlsx за период
     GET  /api/cdr/reports/inbound     «Отчёт по входу»: линия по дням и очередям
     POST /api/cdr/directory/refresh   пересобрать справочник номеров
+    POST /api/cdr/recording           запись звонка: ссылка плееру или срочный заказ мосту
+    GET  /api/cdr/recording/<id>      как там заказ (cdr/recordings.py)
 
 Фронт опрашивает /period, пока `coverage.pending` не станет нулём. Перезапуск
 чего угодно — портала, моста, VM — ничего не ломает: незакрытые сутки вернутся в
@@ -50,6 +52,7 @@ import binascii
 import hmac
 import json
 import logging
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -59,8 +62,8 @@ from flask import Blueprint, g, jsonify, request, send_file
 
 from . import (access, agent_auth, config, directory as directory_mod, inbound_report,
                inbound_staffing, lead_queries, lead_report, leads as leads_mod, lines as lines_mod,
-               missed_config, no_operator, queries, queue_facts, report, schema, staffing_queries,
-               sync, touches as touches_mod)
+               missed_config, no_operator, queries, queue_facts, recordings, report, schema,
+               staffing_queries, sync, touches as touches_mod)
 
 log = logging.getLogger(__name__)
 
@@ -104,6 +107,15 @@ LINE_PARKS_TTL_MINUTES = 10
 # заход укладываются в один цикл моста, не задерживая сутки.
 AUDIO_JOBS_PER_POLL = 3
 
+# Мост с 1.8.0 ждёт заказов длинным опросом: портал держит запрос, пока заказа нет, и отвечает,
+# как только он появился. До этого мост спрашивал раз в минуту, и запись, которая едет три
+# секунды, человек ждал минуту-две (15.12.2026, отдел продаж). Заказы такому мосту — по одному:
+# за следующим он приходит сразу, и срочный заказ человека ждёт одну чужую запись, а не партию.
+AUDIO_WAIT_MAX_SECONDS = 20
+# Как часто за время ожидания смотреть в очередь. Заказ мог лечь через другой экземпляр портала,
+# поэтому смотрим в базу, а не в память процесса; запрос — по индексу статуса.
+AUDIO_RECHECK_SECONDS = 1.0
+
 # Потолок одного файла записи: час разговора в WAV 8 кГц — это 58 МБ, у отдела продаж
 # разговоры в минуты. Больше похоже не на запись, а на ошибку.
 MAX_AUDIO_BYTES = 30 * 1024 * 1024
@@ -139,7 +151,8 @@ _LEAD_AUTO = {}
 def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
                         resolve_requester, excel_text_warning=None, store_audio=None,
                         archived_audio=None, share_call_end_parties=None,
-                        inbound_line_numbers=None):
+                        inbound_line_numbers=None, sign_audio=None, audio_ttl_seconds=900,
+                        portal_url=None):
     """Своего пула у раздела нет и не нужно: тяжёлую работу делает мост внутри
     корпоративной сети, а портал только читает свою базу и собирает книгу.
 
@@ -157,6 +170,13 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
     журнала оценок, взятым раньше, чем это стало известно (исходящим до моста 1.6.0
     стороны не знал никто): по всем касаниям, где она уже есть. Своего журнала у раздела
     нет; без этого аргумента сутки просто сохраняются.
+
+    sign_audio(audio_path) -> временная ссылка на запись в облаке для плеера раздела, живёт
+    audio_ttl_seconds. Без этого аргумента готовая запись отдаётся отказом: играть нечего.
+
+    portal_url — адрес портала для ссылок на записи: в файлах Excel и в таблице ссылка ведёт на
+    плеер раздела (?view=touches&rec=<linkedid>), а не на станцию. Без него остаётся ссылка
+    станции, как раньше.
 
     inbound_line_numbers — {очередь: номера линий} для колонки «Номера» «Отчёта по входу».
     Таблица номеров компании лежит в конфиге линий монолита, а не в пакете (репозиторий
@@ -411,6 +431,73 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
             'bridge': _bridge_view(bridge),
         }
 
+    # ── запись звонка: слушать прямо в разделе ───────────────────────────────
+
+    def _with_portal_link(touch):
+        """Наружу ссылка на запись уходит адресом плеера раздела, а не станции: она работает и в
+        файле Excel, и во вкладке, открытой до обновления, — там это по-прежнему ссылка."""
+        if portal_url and touch.get('recording_url'):
+            touch['recording_url'] = recordings.portal_link(portal_url, touch['linkedid'])
+        return touch
+
+    def _recording_out(job, bridge):
+        """Заказ записи → что показать плееру (cdr/recordings.py)."""
+        state = recordings.state_of(job)
+        out = {'id': job['id'], 'state': state}
+        if state == recordings.READY:
+            url = sign_audio(job['audio_path']) if sign_audio is not None else None
+            if url:
+                return dict(out, url=url, expires_in=int(audio_ttl_seconds))
+            log.error('Касания: запись %s в облаке есть, а ссылки на неё нет', job['linkedid'])
+            state = out['state'] = recordings.FAILED
+        if state != recordings.WAITING:
+            return dict(out, message=recordings.message_of(job, state))
+        # Мост молчит — запись не приедет, пока он не вернётся: человеку это надо сказать, а не
+        # крутить «забираем» до бесконечности.
+        return dict(out, bridge_connected=_bridge_view(bridge)['connected'])
+
+    @cdr_route('/recording', methods=('POST',))
+    def cdr_recording_order(ctx):
+        """Человек нажал «запись»: ссылка сразу, если запись уже в облаке, иначе — срочный заказ
+        мосту. Тело: {linkedid, again}; again — «не открылась, заберите ещё раз».
+
+        В ответе и сам звонок: по ссылке из файла Excel раздел открывается без таблицы, и
+        плееру нужно подписать, чей это разговор."""
+        payload = request.get_json(silent=True) or {}
+        linkedid = str(payload.get('linkedid') or '').strip()[:64]
+        if not linkedid:
+            raise ValueError('Не указано, какой звонок слушать')
+        resolve = _resolver()
+        job = bridge = None
+        with db._get_cursor() as cursor:
+            touch = queries.touch_by_linkedid(cursor, linkedid)
+            if touch and touches_mod.has_recording(touch):
+                job = queries.order_recording(cursor, linkedid, touch['recording_url'],
+                                              ctx['user_id'], again=payload.get('again') is True)
+                bridge = queries.agent_state(cursor)
+        if not touch:
+            return jsonify({"error": "Такого звонка в «Касаниях» нет",
+                            "code": "CDR_TOUCH_NOT_FOUND"}), 404
+        touch['operator'], touch['direction'] = resolve(touch['ext'], touch['started_at'])
+        out = _recording_out(job, bridge) if job else {
+            'id': None, 'state': recordings.MISSING, 'message': recordings.TEXT_NO_TALK}
+        return jsonify(dict(out, call={
+            'linkedid': touch['linkedid'], 'phone': touch['phone'],
+            'started_at': _stamp(touch['started_at']) or '', 'ext': touch['ext'],
+            'operator': touch['operator'], 'direction': touch['direction'],
+            'call_type': touch['call_type'], 'talk_seconds': touch['talk_seconds']}))
+
+    @cdr_route('/recording/<int:job_id>')
+    def cdr_recording_state(job_id, ctx):
+        """Экран ждёт запись: приехала, едет или не приедет."""
+        with db._get_cursor() as cursor:
+            job = queries.audio_job(cursor, job_id)
+            bridge = queries.agent_state(cursor) if job else None
+        if not job:
+            return jsonify({"error": "Такой записи не заказывали",
+                            "code": "CDR_RECORDING_NOT_FOUND"}), 404
+        return jsonify(_recording_out(job, bridge))
+
     # ── роуты раздела ────────────────────────────────────────────────────────
 
     @cdr_route('/meta')
@@ -459,6 +546,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
             row['operator'], row['direction'] = resolve(row['ext'], row['started_at'])
             row['line_park'] = lines_mod.park(row, known)
             row['no_operator_reason'] = no_operator.reason(row, dead)
+            _with_portal_link(row)
         # Парки — по тому же правилу, что подписывает строки: фильтр не обещает парк,
         # которого в таблице не окажется.
         values['parks'] = sorted({lines_mod.park(key, known) for key in park_keys} - {''})
@@ -527,7 +615,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
                         touch['ext'], touch['started_at'])
                     touch['line_park'] = lines_mod.park(touch, known)
                     touch['no_operator_reason'] = no_operator.reason(touch, dead)
-                    yield touch
+                    yield _with_portal_link(touch)
 
             days_total = (day_to - day_from).days + 1
             # Считаем «улаженные», а не «закрытые»: сегодняшние сутки complete не
@@ -860,7 +948,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         for key in ('first_at', 'first_out_at', 'last_at'):
             agg[key] = _stamp(agg.get(key))
         return dict(row['lead'], agg=agg, owner_called=row['owner_called'],
-                    touches=[_touch_out(t) for t in row['touches']])
+                    touches=[_with_portal_link(_touch_out(t)) for t in row['touches']])
 
     @cdr_route('/leads')
     def cdr_leads(ctx):
@@ -900,6 +988,9 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
                          "Возьмите период короче." % (len(rows), info['subjects'], MAX_EXPORT_LEADS),
                 "code": "CDR_EXPORT_TOO_BIG",
             }), 400
+        for row in rows:
+            for touch in row['touches']:
+                _with_portal_link(touch)
         common = dict(
             source_info=info, period_from=day_from.isoformat(), period_to=day_to.isoformat(),
             touches_to=touches_to.isoformat(), summary=built['summary'], blocks=built['blocks'],
@@ -1147,12 +1238,28 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
     def audio_poll(payload):
         """Мост спрашивает, какие записи разговоров заказаны (cdr_audio_jobs).
 
+        wait — сколько секунд мост готов ждать (с 1.8.0): пока заказов нет, ответ держим, а
+        появился — отдаём его сразу. Поле wait в ответе говорит мосту, что портал ждать умеет:
+        по прежнему порталу он между опросами делает паузу сам. Соединение с базой берётся на
+        каждую проверку заново — за двадцать секунд ожидания пул не должен его терять.
+
         Без agent_seen: заказ записи — не пульс моста, живость считает /agent/poll."""
         agent_id = str(payload.get('agent_id') or payload.get('hostname') or '')[:120]
-        with db._get_cursor() as cursor:
-            jobs = queries.claim_audio_jobs(cursor, agent_id, AUDIO_JOBS_PER_POLL)
-        return jsonify({'jobs': [{'id': job['id'], 'linkedid': job['linkedid'],
-                                  'recording_url': job['recording_url']} for job in jobs]})
+        wait = _audio_wait(payload.get('wait'))
+        deadline = time.monotonic() + (wait or 0)
+        while True:
+            with db._get_cursor() as cursor:
+                jobs = queries.claim_audio_jobs(cursor, agent_id,
+                                                AUDIO_JOBS_PER_POLL if wait is None else 1)
+            left = deadline - time.monotonic()
+            if jobs or left <= 0:
+                break
+            time.sleep(min(left, AUDIO_RECHECK_SECONDS))
+        answer = {'jobs': [{'id': job['id'], 'linkedid': job['linkedid'],
+                            'recording_url': job['recording_url']} for job in jobs]}
+        if wait is not None:
+            answer['wait'] = wait
+        return jsonify(answer)
 
     def _restore_from_archive(job):
         """Станции файла нет (404) — запись могла остаться в архиве в облаке (cdr/archive.py).
@@ -1264,6 +1371,20 @@ def _settled_days(states, day_from, day_to, today):
     return total - len(sync.days_awaiting(states, day_from, day_to, today))
 
 
+def _audio_wait(value):
+    """Сколько секунд держать опрос записей. None — мост ждать не просил (до 1.8.0): ответ
+    сразу и партией. Чужое или испорченное значение длиннее потолка не станет."""
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds != seconds:   # NaN
+        return None
+    return max(0.0, min(seconds, AUDIO_WAIT_MAX_SECONDS))
+
+
 def _same_token(provided, expected):
     """Сверка токена за постоянное время.
 
@@ -1315,7 +1436,7 @@ def _touch_out(touch):
     out = dict(touch)
     out['started_at'] = _stamp(touch.get('started_at')) or ''
     out['answered_at'] = _stamp(touch.get('answered_at')) or ''
-    out['has_recording'] = bool(touch.get('recording_url'))
+    out['has_recording'] = touches_mod.has_recording(touch)
     return out
 
 

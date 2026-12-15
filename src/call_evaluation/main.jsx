@@ -11,7 +11,9 @@ import { criticalDeficiencyPenalty, journalTotalScore } from './journalScore';
 import { aiReevaluationTooltip, journalStatusMeta } from './journalStatus';
 import { aiQaTargetOf, openInAiQa, requestAwaitsAiQaReevaluation } from './aiQaLink';
 import { evaluationPlanFormulaText, evaluationPlanMeta } from './evaluationPlan';
-import { cachedAudioUrl, isLocalAudioUrl, rememberAudioUrl } from './audioLinks';
+import {
+    cachedAudioUrl, IMPORTED_AUDIO_GIVE_UP_MS, importedAudioDelay, importedAudioView, isLocalAudioUrl, rememberAudioUrl,
+} from './audioLinks';
 import EvaluationAudio from './EvaluationAudio';
 import {
     EMPLOYMENT_STATUS_META, buildEmploymentStatusBuckets, buildEmploymentStatusTabs,
@@ -701,15 +703,13 @@ const audioMimeFor = (url) => (/\.wav(\?|#|$)/i.test(String(url || '')) ? 'audio
 // Аудио неоценённого (импортированного) звонка из Binotel или Oktell.
 // Не кэшируем по общему audioUrlCache: id импортированного звонка живёт в своей
 // таблице и может пересекаться с id обычной оценки.
-// Ответ: url — временная ссылка на копию в облаке (плеер); lanUrl — файл на сервере записей
-// для звонков отдела продаж, пока копию везёт мост (открывается только из офисной сети,
-// отдельной вкладкой); cloud — состояние заказа копии (pending/running/done/error/missing).
-const getImportedAudio = async (importedId, userId) => {
+// Ответ: url — временная ссылка на копию в облаке (плеер); pending — запись отдела продаж ещё
+// везёт мост или не привезёт (importedAudioView). again — «Повторить»: заказать ещё раз.
+const getImportedAudio = async (importedId, userId, { again = false } = {}) => {
     try {
-        const r = await authFetch(`${API_BASE_URL}/api/imported_calls/${importedId}/audio`, { headers: { 'X-User-Id': userId } });
+        const r = await authFetch(`${API_BASE_URL}/api/imported_calls/${importedId}/audio${again ? '?again=1' : ''}`, { headers: { 'X-User-Id': userId } });
         if (!r.ok) return null;
-        const d = await r.json();
-        return { url: d?.url || null, lanUrl: d?.lan_url || null, cloud: d?.cloud || null, note: d?.lan_note || null };
+        return importedAudioView(await r.json());
     } catch { return null; }
 };
 const getImportedAudioUrl = async (importedId, userId) => (await getImportedAudio(importedId, userId))?.url || null;
@@ -3797,8 +3797,11 @@ const EvaluationModal = ({
     const [callFile, setCallFile] = useState(null);
     const [audioUrl, setAudioUrl] = useState(null);
     const [audioError, setAudioError] = useState(null);
-    // Запись отдела продаж, копия которой ещё едет в облако: ссылка на файл во внутренней сети.
-    const [audioLan, setAudioLan] = useState(null);
+    // Запись отдела продаж ещё едет с АТС или не приедет: { state, message } (importedAudioView).
+    const [audioPending, setAudioPending] = useState(null);
+    // «Повторить» — новый заход за записью; сам заказ просит первый запрос захода.
+    const [audioRetry, setAudioRetry] = useState(0);
+    const audioAgainRef = useRef(false);
     const [scores, setScores] = useState([]);
     const [comments, setComments] = useState([]);
     const [commentVisible, setCommentVisible] = useState([]);
@@ -4033,29 +4036,33 @@ const EvaluationModal = ({
 
     // Для старых импортов audio_path может быть пустым: сервер сам докачает запись
     // из Binotel/Oktell, сохранит её в GCS и вернёт временную ссылку. У записей отдела
-    // продаж файл приносит мост (обычно за минуту): пока копии в облаке нет, приходит
-    // ссылка на файл на сервере записей — из офиса её можно открыть сразу, а плеер
-    // появится сам, когда копия доедет (опрос раз в 15 с, не дольше пяти минут).
+    // продаж файл приносит мост по заказу, за несколько секунд: плеер появляется сам, как
+    // только копия легла в облако (importedAudioDelay — частота опроса).
     useEffect(() => {
         if (!existingEvaluation?.is_imported || !existingEvaluation?.id || !userId) return;
         let alive = true;
         let timer = null;
-        let attempts = 0;
-        setAudioError(null); setAudioLan(null);
+        const started = Date.now();
+        setAudioError(null); setAudioPending(null);
         const load = async () => {
-            const audio = await getImportedAudio(existingEvaluation.id, userId);
+            const again = audioAgainRef.current;
+            audioAgainRef.current = false;
+            const audio = await getImportedAudio(existingEvaluation.id, userId, { again });
             if (!alive) return;
-            if (audio?.url) { setAudioLan(null); setAudioUrl(audio.url); return; }
-            if (audio?.lanUrl) {
-                setAudioLan({ url: audio.lanUrl, cloud: audio.cloud, note: audio.note });
-                if (attempts++ < 20) timer = setTimeout(load, 15000);
+            if (audio?.url) { setAudioPending(null); setAudioUrl(audio.url); return; }
+            if (audio?.pending) {
+                const elapsed = Date.now() - started;
+                const givenUp = audio.pending.state === 'waiting' && elapsed >= IMPORTED_AUDIO_GIVE_UP_MS;
+                setAudioPending(givenUp ? { state: 'failed', message: 'АТС не ответила за пять минут.' } : audio.pending);
+                if (audio.pending.state === 'waiting' && !givenUp) timer = setTimeout(load, importedAudioDelay(elapsed));
                 return;
             }
+            setAudioPending(null);
             setAudioError('Не удалось загрузить аудио');
         };
         load();
         return () => { alive = false; if (timer) clearTimeout(timer); };
-    }, [existingEvaluation, userId]);
+    }, [existingEvaluation, userId, audioRetry]);
 
     // Свежая ссылка для плеера окна: подписанная ссылка живёт 15 минут, а окно переоценки
     // держат открытым, пока пишут комментарии. Своё состояние плеер ведёт сам (EvaluationAudio).
@@ -4343,18 +4350,16 @@ const EvaluationModal = ({
                                     <EvaluationAudio src={audioUrl} style={{width:'100%'}} refresh={refreshModalAudio} />
                                 </div>
                             )}
-                            {!audioUrl && audioLan?.url && (
-                                <div className="audio-wrap">
-                                    <div className="audio-label">Запись ещё едет в облако</div>
-                                    <a className="btn btn-secondary btn-sm" href={audioLan.url} target="_blank" rel="noreferrer"
-                                       title={audioLan.note || 'Открывается только из офисной сети'}>
-                                        <FaIcon className="fas fa-play" /> Открыть запись из офисной сети
-                                    </a>
-                                    <div style={{ marginTop: 6, fontSize: 12, color: 'var(--text-3)' }}>
-                                        {audioLan.cloud === 'error' || audioLan.cloud === 'missing'
-                                            ? 'С копией в облаке не вышло, ссылка из офиса всё равно работает.'
-                                            : 'Плеер появится сам, когда копия доедет.'}
-                                    </div>
+                            {!audioUrl && audioPending && (
+                                <div className="audio-wrap" role="status"
+                                     style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '8px 12px', fontSize: 13, color: 'var(--text-2)' }}>
+                                    {audioPending.state === 'waiting' ? 'Забираем запись с АТС…' : audioPending.message}
+                                    {audioPending.state === 'failed' && (
+                                        <button type="button" className="btn btn-secondary btn-sm"
+                                                onClick={() => { audioAgainRef.current = true; setAudioRetry((n) => n + 1); }}>
+                                            <FaIcon className="fas fa-redo" /> Повторить
+                                        </button>
+                                    )}
                                 </div>
                             )}
                             {!hasAttachedImportedAudio && (expectedDuration || actualDuration) && (

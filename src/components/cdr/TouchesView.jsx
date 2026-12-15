@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
 import {
-    Download, ExternalLink, FileSpreadsheet, Filter, Loader2, Phone, PhoneIncoming, PhoneMissed,
+    Download, ExternalLink, FileSpreadsheet, Filter, Loader2, PhoneIncoming, PhoneMissed,
     PhoneOff, PhoneOutgoing, PlugZap, RefreshCw, Search, X,
 } from 'lucide-react';
 
@@ -17,8 +17,10 @@ import {
     REPORTS, reportState, resultTone, ringSeconds, seconds, shortDay, shortTime, silence,
     splitCallType, TYPE_IN_BEFORE_QUEUE, TYPE_IN_SHORT_DROP,
 } from './touchMeta';
+import { RecordingButton, RecordingModal, RecordingPlayer, useCallRecording } from './CallRecording';
 import DealsView from './DealsView';
 import LivePanel, { CallButton, usePbxLive } from './LivePanel';
+import { RECORDING_PARAM, recordingFromSearch } from './recordingRules';
 
 /* Раздел «Касания» — звонки отдела продаж из CDR АТС FreePBX.
  *
@@ -202,6 +204,25 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
        режиме «Звонки»; раздел без коннектора работает как раньше, панель просто не рисуется. */
     const pbx = usePbxLive(apiBaseUrl, headers, mode === 'calls', showToast);
 
+    /* Запись звонка играет прямо здесь (CallRecording.jsx): в таблице — под своей строкой, а по
+       ссылке из файла Excel (?view=touches&rec=…) — своим окном: того звонка может не быть в
+       периоде, который сейчас на экране. Это два плеера, чтобы один разговор не звучал дважды. */
+    const recording = useCallRecording({ apiBaseUrl, headers });
+    const linked = useCallRecording({ apiBaseUrl, headers });
+    useEffect(() => {
+        const linkedid = recordingFromSearch(window.location.search);
+        if (linkedid) linked.open(linkedid);
+        // Ссылка читается один раз — при входе в раздел.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+    const closeLinked = () => {
+        linked.close();
+        // Метка своё отработала: обновление страницы не должно открывать запись снова.
+        const url = new URL(window.location.href);
+        url.searchParams.delete(RECORDING_PARAM);
+        window.history.replaceState(window.history.state, '', url);
+    };
+
     useEffect(() => {
         let alive = true;
         axios.get(`${base}/meta`, { headers: headers() })
@@ -238,6 +259,11 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
         if (phone) params.phone = phone;
         return params;
     }, [range.from, range.to, page, callType, filters, phone]);
+
+    /* Другая страница, фильтр или вкладка — плеер закрывается: его строки на экране больше нет,
+       а с возвратом на неё запись заиграла бы сама. */
+    const closeRecording = recording.close;
+    useEffect(() => { closeRecording(); }, [closeRecording, query, tab, mode]);
 
     const load = useCallback((withSync) => {
         setError(null);
@@ -385,7 +411,7 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
                     <h1 className="text-[19px] font-semibold leading-tight text-slate-900">Касания</h1>
                     <p className="mt-0.5 text-[12.5px] text-slate-500">
                         {mode === 'calls'
-                            ? 'Звонки отдела продаж из CDR АТС: кто звонил, чем закончилось, сколько говорили и где запись.'
+                            ? 'Звонки отдела продаж из CDR АТС: кто звонил, чем закончилось, сколько говорили — и запись разговора.'
                             : 'Сделки, лиды и водители — и все звонки отдела продаж по каждому: позвонили ли, с какой попытки дозвонились и кто.'}
                     </p>
                 </div>
@@ -590,7 +616,7 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
 
             {tab === 'touches' && data ? (
                 <TouchesTable touches={touches} total={total} page={page} pageCount={pageCount}
-                              onPage={setPage} pbx={pbx} />
+                              onPage={setPage} pbx={pbx} recording={recording} />
             ) : null}
             {tab === 'operators' && data ? <OperatorsTable rows={stats?.operators || []} /> : null}
             {tab === 'daily' && data ? <DailyTable rows={stats?.daily || []} /> : null}
@@ -607,7 +633,8 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
                 «В amoCRM» и «в Syntony» — непринятый звонок передан на перезвон: через минуту
                 после звонка клиент так и не дозвонился. У Syntony без ссылки — номера заявки
                 она не отдаёт; заявку там находят по тегу «Пропущенный входящий».
-                Ссылки на записи открываются только из внутренней сети.
+                Запись есть у звонков с разговором; сделанные до 11.12.2026 остались на прежней АТС
+                и открываются не все.
                 {meta?.cached_from ? ` В базе уже есть данные с ${shortDay(meta.cached_from)}.` : ''}
             </p>
 
@@ -616,6 +643,8 @@ export default function TouchesView({ apiBaseUrl, withAccessTokenHeader, showToa
                           downloading={downloading} onDownload={downloadReport} />
             </>
             )}
+
+            <RecordingModal recording={linked} onClose={closeLinked} />
         </div>
     );
 }
@@ -686,7 +715,7 @@ function SyncProgress({ coverage, range }) {
     );
 }
 
-function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
+function TouchesTable({ touches, total, page, pageCount, onPage, pbx, recording }) {
     if (!touches.length) {
         return (
             <div className={`${iosCard} mt-3 px-4 py-10 text-center text-[13px] text-slate-500`}>
@@ -714,7 +743,8 @@ function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
                     </thead>
                     <tbody className="divide-y divide-slate-100">
                         {touches.map((touch) => (
-                            <tr key={`${touch.linkedid}-${touch.phone}`} className="hover:bg-slate-50/70">
+                            <React.Fragment key={`${touch.linkedid}-${touch.phone}`}>
+                            <tr className="hover:bg-slate-50/70">
                                 <Td className="whitespace-nowrap tabular-nums">
                                     <span className="text-slate-500">{shortDay(touch.started_at)}</span>{' '}
                                     {shortTime(touch.started_at)}
@@ -803,17 +833,20 @@ function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
                                     ) : null}
                                 </Td>
                                 <Td>
-                                    {touch.recording_url ? (
-                                        /* Ссылка внутрисетевая, поэтому открывается новой вкладкой и
-                                           честно подписана: снаружи она не откроется. */
-                                        <a href={touch.recording_url} target="_blank" rel="noreferrer"
-                                           title="Откроется только из внутренней сети"
-                                           className="inline-flex items-center gap-1 text-[12.5px] font-medium text-blue-600 hover:underline">
-                                            <Phone size={12} /> запись
-                                        </a>
-                                    ) : <span className="text-slate-300">—</span>}
+                                    {touch.has_recording
+                                        ? <RecordingButton touch={touch} recording={recording} />
+                                        : <span className="text-slate-300">—</span>}
                                 </Td>
                             </tr>
+                            {/* Плеер — под своей строкой, у правого края: там же, где нажали. */}
+                            {recording?.current?.linkedid === touch.linkedid ? (
+                                <tr className="!border-t-0 bg-slate-50/60">
+                                    <td colSpan={10} className="px-2.5 pb-2.5">
+                                        <RecordingPlayer recording={recording} onClose={recording.close} on="wide" className="justify-end" />
+                                    </td>
+                                </tr>
+                            ) : null}
+                            </React.Fragment>
                         ))}
                     </tbody>
                 </table>
@@ -863,11 +896,11 @@ function TouchesTable({ touches, total, page, pageCount, onPage, pbx }) {
                             {ringSeconds(touch.ring_ms) ? (
                                 <span className="text-[12px] tabular-nums text-slate-400">· звонил {ringSeconds(touch.ring_ms)}</span>
                             ) : null}
-                            {touch.recording_url ? (
-                                <a href={touch.recording_url} target="_blank" rel="noreferrer"
-                                   className="ml-auto text-[12.5px] font-medium text-blue-600">запись</a>
-                            ) : null}
+                            <RecordingButton touch={touch} recording={recording} className="ml-auto" />
                         </div>
+                        {recording?.current?.linkedid === touch.linkedid ? (
+                            <RecordingPlayer recording={recording} on="narrow" className="mt-2" />
+                        ) : null}
                         <AmoMark touch={touch} />
                     </div>
                 ))}

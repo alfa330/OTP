@@ -403,14 +403,31 @@ class WiringTests(unittest.TestCase):
         self.assertIn('cdr_queries.enqueue_audio_job(', body)
         self.assertIn('"audio_pending": True', body)
 
-    def test_journal_gets_the_lan_link_while_the_cloud_copy_is_pending(self):
-        """Ждать облака ради прослушки не обязательно: ручка аудио отдаёт ссылку на файл на
-        сервере записей (внутренняя сеть) и состояние заказа, пока копии нет."""
+    def test_journal_gets_the_order_state_while_the_cloud_copy_is_pending(self):
+        """Пока копии в облаке нет, ручка аудио отдаёт состояние заказа: едет, не отдали, файла
+        нет. Ссылка станции осталась только для вкладок, открытых до 15.12.2026: её адрес мёртв
+        с переездом АТС, но без поля прежний журнал перестаёт ждать запись."""
         body = self.source[self.source.index('def _cdr_pending_recording'):]
         body = body[:body.index('\n\n\n')]
         self.assertIn("endswith(':cdr')", body)
-        self.assertIn('audio_job_status_for_imported', body)
-        self.assertIn('"lan_url"', body)
+
+        @contextmanager
+        def cursor():
+            yield object()
+        job = {'status': 'missing', 'error': 'файла нет на сервере записей', 'attempts': 1, 'audio_path': None,
+               'recording_url': REC.replace('09/16', '09/17') + 'out-4242*+77015550001-6740-20260917-090000-1.1.wav'}
+        space = {'db': mock.Mock(_get_cursor=cursor), 'logging': mock.Mock()}
+        exec(body, space)  # noqa: S102 — своя функция из своего исходника
+        with mock.patch('cdr.queries.audio_job_status_for_imported', return_value=job) as lookup:
+            answer = space['_cdr_pending_recording'](555, {'notes': 'random:7:cdr'})
+            self.assertEqual(lookup.call_args.args[1], 555)
+            self.assertEqual((answer['state'], answer['cloud'], answer['lan_url']),
+                             ('missing', 'missing', job['recording_url']))
+            self.assertIn('до переезда АТС', answer['message'])
+            job.update(status='running', error=None)
+            answer = space['_cdr_pending_recording'](555, {'notes': 'random:7:cdr'})
+            self.assertEqual((answer['state'], answer['message']), ('waiting', ''))
+            self.assertIsNone(space['_cdr_pending_recording'](555, {'notes': 'random:7:binotel'}))
         endpoint = self.source[self.source.index('def get_imported_call_audio_file'):]
         endpoint = endpoint[:endpoint.index('\n\n\n')]
         self.assertIn('"status": "pending_cloud"', endpoint)

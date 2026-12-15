@@ -37,6 +37,24 @@ export const cachedAudioUrl = (cache, id, now = Date.now()) => {
     return now - Number(entry.at || 0) < reuseMs ? entry.url : null;
 };
 
+/* Запись звонка отдела продаж приносит мост по заказу — за несколько секунд (cdr_bridge 1.8.0).
+ * Первые двадцать секунд спрашиваем часто, дальше реже; через пять минут перестаём. */
+const IMPORTED_AUDIO_FAST_FOR_MS = 20 * 1000;
+export const IMPORTED_AUDIO_GIVE_UP_MS = 5 * 60 * 1000;
+export const importedAudioDelay = (elapsedMs) => (Number(elapsedMs) < IMPORTED_AUDIO_FAST_FOR_MS ? 1500 : 4000);
+
+/** Ответ ручки о записи неоценённого звонка → { url, pending }.
+ *  pending — запись ещё не в облаке: state 'waiting' (едет), 'failed' (АТС не отдала — есть
+ *  смысл повторить) или 'missing' (файла нет) и объяснение сервера. Прежний сервер состояния
+ *  не называет — выводим его из статуса заказа. */
+export const importedAudioView = (data) => {
+    if (data?.url) return { url: data.url, pending: null };
+    if (data?.status !== 'pending_cloud') return { url: null, pending: null };
+    const state = data.state || (data.cloud === 'missing' ? 'missing' : data.cloud === 'error' ? 'failed' : 'waiting');
+    const fallback = state === 'missing' ? 'На АТС нет файла этой записи.' : 'Не получилось забрать запись с АТС.';
+    return { url: null, pending: { state, message: state === 'waiting' ? '' : (data.message || fallback) } };
+};
+
 export const rememberAudioUrl = (cache, id, url, { now = Date.now(), expiresIn } = {}) => {
     if (!cache || !url) return url || null;
     cache[id] = { url, at: now, reuseMs: audioUrlReuseMs(expiresIn) };

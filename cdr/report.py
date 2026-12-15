@@ -270,7 +270,9 @@ def _touch_row(sheet, touch):
     if answered_value is not None:
         answered.number_format = DATE_FORMAT
 
-    url = touch.get('recording_url') or ''
+    # Ссылка — только у звонка с разговором, как кнопка на экране: у остальных файл станции пуст
+    # (touches.has_recording), и «Есть запись» у них — «нет».
+    url = (touch.get('recording_url') or '') if touch.get('has_recording') else ''
     if url:
         link = WriteOnlyCell(sheet, value='запись')
         link.hyperlink = url
@@ -407,8 +409,9 @@ def _fill_context(sheet, period_from, period_to, summary, generated_at,
         ('ФИО подставлено на дату звонка.',
          'Внутренний номер уволившегося отдают новому сотруднику, поэтому у таких '
          'номеров два владельца, и звонок подписан тем, кто владел номером тогда.'),
-        ('Ссылки на записи открываются только из внутренней сети.',
-         'Записи лежат на сервере станции, наружу он не выведен.'),
+        ('Ссылка на запись открывает её в iCORE, в разделе «Касания».',
+         'Нужен вход и доступ к разделу: запись забирается с АТС и играет прямо там. Записи до '
+         '11.12.2026 остались на хранилище старой АТС — открываются не все.'),
         ('Все времена — Алматы (UTC+5).', 'Так их отдаёт станция.'),
     ]
     for index, (label, value) in enumerate(lines, start=1):

@@ -141,6 +141,15 @@ def is_short_drop(touch):
         return False
 
 
+def has_recording(touch):
+    """Есть ли у касания что слушать: ссылка станции И разговор.
+
+    Станция заводит файл на каждый набор, и у звонка без разговора в нём один заголовок WAV —
+    44 байта без единой секунды звука (15.12.2026 на новой станции: 30 из 30 проверенных; за
+    14.12 таких ссылок 1634 из 3614). Кнопка «запись» у такого звонка открывала бы пустоту."""
+    return bool(touch.get("recording_url")) and int(touch.get("talk_seconds") or 0) > 0
+
+
 def norm_phone(value):
     """Номер клиента к десяти цифрам: 8 705…, +7 705…, 7705… — это один человек."""
     digits = re.sub(r"\D", "", str(value or ""))
@@ -497,7 +506,8 @@ def _before_queue_touch(linkedid, client, legs, prefix_lines=None):
         "queue": "",
         "line_number": _line_number(legs, prefix_lines),
         "recording_url": url,
-        "has_recording": bool(url),
+        # Разговора у такого звонка нет по определению — слушать нечего (has_recording).
+        "has_recording": False,
         "linkedid": linkedid,
         "legs": len(legs),
     }
@@ -610,7 +620,7 @@ def _touch(linkedid, client, legs, resolve_operator, prefix_lines=None):
         "queue": ",".join(sorted({q for leg in legs for q in leg["queues"]})),
         "line_number": _line_number(legs, prefix_lines),
         "recording_url": url,
-        "has_recording": bool(url),
+        "has_recording": bool(url) and billsec > 0,
         "linkedid": linkedid,
         "legs": len(legs),
     }
@@ -701,5 +711,5 @@ def summarize(touches):
         "talk_seconds": sum(t["talk_seconds"] for t in talk),
         "operators": len({t["ext"] for t in touches if t["ext"]}),
         "phones": len({t["phone"] for t in touches if t["phone"]}),
-        "with_recording": sum(1 for t in touches if t["has_recording"]),
+        "with_recording": sum(1 for t in touches if has_recording(t)),
     }

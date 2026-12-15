@@ -19,6 +19,15 @@ Render и до сети не дотягивается — значит, ходи
 склеивает строки в касания ПРЯМО ЗДЕСЬ и отправляет результат. Через интернет
 едут 3,4 тысячи касаний вместо 23 тысяч сырых строк — в десять раз меньше.
 
+Записи разговоров (с 1.8.0 — своим потоком)
+-------------------------------------------
+Портал до записей не дотягивается: станция пускает к ним только адрес шлюза. Поэтому запись,
+которую человек открыл в «Касаниях» или взял в журнал оценок, портал ЗАКАЗЫВАЕТ, а мост
+скачивает файл через прокси записей на этой же машине и присылает. Заказов ждёт отдельный
+поток (`AudioWorker`) длинным опросом: портал держит запрос и отвечает, как только заказ
+появился. До 1.8.0 мост спрашивал о записях раз в минуту, между сутками, — файл, который едет
+три секунды, человек ждал минуту-две (отдел продаж, 15.12.2026).
+
 Откуда CDR (с 1.5.0)
 --------------------
 Из базы самой станции (`cdr_bridge/pbxdb.py`): сырые плечи `cdr`, журнал очередей
@@ -94,6 +103,7 @@ import os
 import platform
 import socket
 import sys
+import threading
 import time
 from datetime import datetime, timedelta
 from urllib.parse import urlsplit
@@ -107,7 +117,7 @@ from cdr import (hangups as hangups_mod, queue_facts as queue_facts_mod,  # noqa
 from cdr_bridge import live, pbxdb, signing  # noqa: E402
 from cdr_bridge.station import Station, StationError  # noqa: E402
 
-VERSION = '1.7.0'
+VERSION = '1.8.0'
 
 # Прокси записей на шлюзе: http://127.0.0.1:8082/rec/<относительный путь файла>.
 RECORDS_DEFAULT = 'http://127.0.0.1:8082'
@@ -132,6 +142,19 @@ ERROR_SLEEP_SECONDS = 30
 ERROR_SLEEP_MAX = 300
 
 PORTAL_TIMEOUT = (10, 120)
+
+# Заказы записей: столько секунд портал держит опрос, пока заказов нет. Меньше таймаута
+# запроса и меньше терпения прокси по дороге — тем же сроком ждёт заданий мост hh.
+AUDIO_WAIT_SECONDS = 20
+# Портал, который ждать не умеет (до 15.12.2026), отвечает сразу и поля wait в ответе не
+# шлёт — тогда между опросами делаем паузу сами, иначе это был бы шторм запросов.
+AUDIO_PLAIN_PAUSE_SECONDS = 15
+# Запись не доехала — короткая пауза: причина обычно общая (станция, прокси), а следующий
+# заказ в очереди наткнулся бы на неё же в ту же секунду.
+AUDIO_FAILED_PAUSE_SECONDS = 3
+# Портал не ответил на опрос — пауза растёт до минуты.
+AUDIO_ERROR_PAUSE_SECONDS = 5
+AUDIO_ERROR_PAUSE_MAX = 60
 
 # Ночной полный проход по вчерашним суткам — в 01:05, когда их часовой хвост уже в базе.
 # Звонок, начатый до полуночи, станция пишет в CDR после отбоя, то есть уже за полночью, а
@@ -239,7 +262,9 @@ class Bridge:
         self.config = config
         self.portal = config['portal']
         self.token = config.get('token') or ''
-        self.session = session or self._build_session(config)
+        # Сессия к порталу у каждого потока своя: requests.Session на два потока не делят.
+        self._sessions = threading.local()
+        self._sessions.portal = session or self._build_session(config)
         self.signer = self._build_signer(config)
         self.station = station or Station(config['station'], config['login'],
                                           config['password'])
@@ -255,6 +280,8 @@ class Bridge:
         self._finalized_day = None
         self._nightly_retry_at = None
         self.records_session = self._build_records_session()
+        # Не отдала ли станция запись в этом заходе — от этого зависит пауза (audio_round).
+        self._audio_trouble = False
         self.agent_id = '%s-%d' % (socket.gethostname()[:60], os.getpid())
         try:
             live_interval = int(str(config.get('live_interval') or '0').strip() or 0)
@@ -262,6 +289,17 @@ class Bridge:
             live_interval = 0
         self.live = (live.LiveTail(self._post, self.cdr, live_interval, pbxdb=self.pbxdb)
                      if live_interval > 0 else None)
+        # Поток записей поднимает рабочий цикл (run). Без него — разовый проход (--once) —
+        # заказы забирает сам tick, как до 1.8.0.
+        self.audio = None
+
+    @property
+    def session(self):
+        """Сессия к порталу текущего потока."""
+        session = getattr(self._sessions, 'portal', None)
+        if session is None:
+            session = self._sessions.portal = self._build_session(self.config)
+        return session
 
     @property
     def cdr_label(self):
@@ -535,12 +573,11 @@ class Bridge:
         jobs = answer.get('jobs') or []
         for job in jobs:
             self.do_day(job)
-        # Записи разговоров для журнала оценок — тем же проходом, после суток: они
-        # нужны людям через минуты, а не через сутки, но сутки важнее.
-        had_audio = self.do_audio_jobs()
+        # Записи разговоров везёт свой поток (AudioWorker); здесь — только без него.
+        had_audio = self.do_audio_jobs() if self.audio is None else False
         return bool(jobs) or had_audio
 
-    # ── записи разговоров для журнала оценок ─────────────────────────────────
+    # ── записи разговоров: «Касания» и журнал оценок ─────────────────────────
 
     @staticmethod
     def _build_records_session():
@@ -568,18 +605,39 @@ class Bridge:
         except Exception as exc:  # noqa: BLE001
             log.warning('Записи: портал не ответил на опрос заказов: %s', exc)
             return False
-        jobs = answer.get('jobs') or []
+        # «Работа была» — только доставленные файлы: отказ не повод идти за следующим
+        # заказом без паузы, иначе попытки сгорают за секунды на одной причине.
+        return self._carry(answer.get('jobs') or []) > 0
+
+    def _carry(self, jobs):
+        """Выполнить выданные заказы. → сколько записей доехало до портала."""
         delivered = 0
         for job in jobs:
             try:
                 delivered += 1 if self.do_audio(job) else 0
             except Exception as exc:  # noqa: BLE001
+                self._audio_trouble = True
                 log.error('Запись %s: заказ не выполнен: %s', job.get('linkedid'), exc)
-        # «Работа была» — только доставленные файлы: отказ не повод идти за следующим
-        # заказом без паузы, иначе попытки сгорают за секунды на одной причине.
-        return delivered > 0
+        return delivered
+
+    def audio_round(self):
+        """Один длинный опрос заказов записей. → сколько секунд выждать до следующего.
+
+        Отказ портала бросает наверх: паузу после него растит поток (AudioWorker)."""
+        answer = self._post('audio_poll', {'agent_id': self.agent_id, 'wait': AUDIO_WAIT_SECONDS})
+        jobs = answer.get('jobs') or []
+        self._audio_trouble = False
+        self._carry(jobs)
+        if self._audio_trouble:
+            return AUDIO_FAILED_PAUSE_SECONDS
+        if 'wait' not in answer and not jobs:
+            return AUDIO_PLAIN_PAUSE_SECONDS
+        return 0
 
     def _report_audio(self, job_id, status, error):
+        # «Файла нет» — ответ станции, а не её отказ: следующий заказ ждать не должен.
+        if status != 'missing':
+            self._audio_trouble = True
         self._post('audio', {'job_id': job_id, 'status': status, 'error': str(error)[:400]})
 
     def do_audio(self, job):
@@ -640,6 +698,8 @@ class Bridge:
     def run(self):
         log.info('Мост «Касания» %s запущен. Портал: %s (%s), CDR: %s, id: %s',
                  VERSION, self.portal, self.auth_label, self.cdr_label, self.agent_id)
+        self.audio = AudioWorker(self)
+        self.audio.start()
         error_sleep = ERROR_SLEEP_SECONDS
         next_poll = 0.0
         while True:
@@ -673,6 +733,39 @@ class Bridge:
                     pass
                 time.sleep(error_sleep)
                 error_sleep = min(error_sleep * 2, ERROR_SLEEP_MAX)
+
+
+class AudioWorker(threading.Thread):
+    """Записи разговоров — своим потоком: человек ждёт их у экрана, а основной цикл в это время
+    читает сутки или спит до следующего опроса.
+
+    Поток один, и записи он везёт по одной: прокси записей держит не больше двух соединений к
+    станции, а файл целиком лежит в памяти, пока едет. Умереть поток не может — любой отказ
+    кончается паузой; вместе с процессом он гаснет сам (daemon)."""
+
+    def __init__(self, bridge, sleep=time.sleep):
+        super().__init__(name='cdr-audio', daemon=True)
+        self.bridge = bridge
+        self.sleep = sleep
+        self.error_pause = 0
+
+    def step(self):
+        """Один опрос и пауза после него."""
+        try:
+            pause = self.bridge.audio_round()
+            self.error_pause = 0
+        except Exception as exc:  # noqa: BLE001 — портал перезапускается, сеть моргнула
+            self.error_pause = min(AUDIO_ERROR_PAUSE_MAX,
+                                   self.error_pause * 2 or AUDIO_ERROR_PAUSE_SECONDS)
+            pause = self.error_pause
+            log.warning('Записи: опрос заказов не удался — следующий через %d с: %s', pause, exc)
+        if pause > 0:
+            self.sleep(pause)
+
+    def run(self):
+        log.info('Записи: жду заказов портала')
+        while True:
+            self.step()
 
 
 def inside_git_checkout(path):
