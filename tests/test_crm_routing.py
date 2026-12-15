@@ -668,5 +668,131 @@ class OfficeSnapshotIsTheServersTest(unittest.TestCase):
         self.assertTrue(response.get_json()['skipped'])
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Регистрация в тарифе «Шаттл»: данные водителя по driver_id из CRM
+# ─────────────────────────────────────────────────────────────────────────────
+
+TARIFF_CHAT = -5300000001
+TARIFFS = queue_row(14, 'tariffs', 'Тарифы', chat_id=TARIFF_CHAT)
+SHUTTLE = 'shuttle_registration'
+DRIVER = '0253f79a86d14b7ab9ac1d5d3017be47'
+FLEET_LINK = 'https://fleet.yandex.kz/contractors/%s/details?park_id=%s' % (DRIVER, 'f' * 32)
+# Карточка, как её раскладывает parcels.drivers.summarize.
+CRM_CARD = {
+    'account_id': DRIVER, 'name': 'Иванов Иван Иванович', 'phone': '77011234567',
+    'license': 'AB123456', 'park': 'Tez Taxi Алматы', 'park_id': 'f' * 32,
+    'callsign': '123', 'car': 'Hyundai Staria · 123ABC02', 'info': {},
+}
+
+
+class ShuttleDriverLookupTest(unittest.TestCase):
+    """Оператор вставил driver_id или ссылку — форма заполняется из CRM."""
+
+    def setUp(self):
+        from parcels import drivers
+
+        self.drivers = drivers
+        self.ctx = admin_ctx()
+        self.asked = []
+        self.created = {}
+        self.card = dict(CRM_CARD)
+        patches = [
+            mock.patch.object(queries, 'load_access_context',
+                              lambda cursor, user_id: self.ctx),
+            mock.patch.object(queries, 'taxi_parks',
+                              lambda cursor, *, space_ids: ['iTaxi', 'Tez Taxi']),
+            mock.patch.object(drivers, 'lookup', self._lookup),
+            mock.patch.object(queries, 'create_ticket', self._create),
+            mock.patch.object(queries, 'add_event', lambda cursor, **kw: None),
+            mock.patch.object(queries, 'get_ticket',
+                              lambda cursor, ticket_id, viewer_id=None: {'id': ticket_id}),
+            mock.patch.object(service, 'deliver_ticket',
+                              lambda db, ticket_id, attachment=None: (True, None)),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def _lookup(self, value):
+        self.asked.append(value)
+        if isinstance(self.card, Exception):
+            raise self.card
+        return self.card
+
+    def _create(self, cursor, **kwargs):
+        self.created = kwargs
+        return 77
+
+    def client(self):
+        return build_client(FakeCursor(ALL_QUEUES + [TARIFFS], (), ALL_CHATS), self.ctx)
+
+    def test_link_gives_the_id_and_the_filled_fields(self):
+        response = self.client().post('/api/crm/scenarios/%s/driver' % SHUTTLE,
+                                      json={'driver_id': FLEET_LINK})
+        self.assertEqual(response.status_code, 200, response.get_json())
+        data = response.get_json()
+        self.assertEqual(self.asked, [FLEET_LINK])
+        self.assertEqual(data['driver_id'], DRIVER, 'ссылку мастер заменит самим ID')
+        self.assertEqual(data['answers'], {
+            'driver_name': 'Иванов Иван Иванович',
+            'driver_licence': 'AB123456',
+            'driver_car': 'Hyundai Staria · 123ABC02',
+            # Парк — справочный, а не как во Флите.
+            'driver_park': 'Tez Taxi',
+            'contact_number': '+7 701 123 45 67',
+        })
+        self.assertEqual(data['unmatched'], {})
+
+    def test_park_unknown_to_the_directory_comes_back_as_a_hint(self):
+        self.card = dict(CRM_CARD, park='Байтерек')
+        data = self.client().post('/api/crm/scenarios/%s/driver' % SHUTTLE,
+                                  json={'driver_id': DRIVER}).get_json()
+        self.assertNotIn('driver_park', data['answers'])
+        self.assertEqual(data['unmatched'], {'driver_park': 'Байтерек'})
+
+    def test_crm_refusal_is_passed_on_as_is(self):
+        self.card = self.drivers.DriverLookupError('Водитель с таким ID не найден',
+                                                   code='driver_not_found', status=404)
+        response = self.client().post('/api/crm/scenarios/%s/driver' % SHUTTLE,
+                                      json={'driver_id': DRIVER})
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.get_json()['code'], 'driver_not_found')
+        self.assertEqual(response.get_json()['error'], 'Водитель с таким ID не найден')
+
+    def test_topic_without_driver_id_does_not_ask_crm(self):
+        response = self.client().post('/api/crm/scenarios/parcel_location/driver',
+                                      json={'driver_id': DRIVER})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.get_json()['skipped'])
+        self.assertEqual(self.asked, [])
+
+    def test_ticket_goes_to_its_group_and_is_findable_by_the_driver(self):
+        answers = {'driver_id': DRIVER, 'driver_name': 'Иванов Иван Иванович',
+                   'driver_licence': 'AB123456', 'driver_car': 'Hyundai Staria · 123ABC02',
+                   'driver_park': 'Tez Taxi', 'contact_number': '+7 701 123 45 67'}
+        response = self.client().post('/api/crm/tickets', json={
+            'scenario_key': SHUTTLE, 'answers': answers})
+        self.assertEqual(response.status_code, 201, response.get_json())
+        self.assertEqual(self.created['queue_id'], 14)
+        self.assertEqual(self.created['tg_chat_id'], TARIFF_CHAT)
+        self.assertEqual(self.created['client_name'], 'Иванов Иван Иванович')
+        self.assertEqual(self.created['client_phone'], '+7 701 123 45 67')
+        self.assertIn('driver_id: %s' % DRIVER, self.created['body'])
+        self.assertEqual(self.asked, [], 'при отправке CRM не спрашивается')
+
+    def test_queue_without_a_group_stops_the_ticket(self):
+        client = build_client(FakeCursor(
+            ALL_QUEUES + [queue_row(14, 'tariffs', 'Тарифы', chat_id=None)], (), ALL_CHATS),
+            self.ctx)
+        response = client.post('/api/crm/tickets', json={
+            'scenario_key': SHUTTLE,
+            'answers': {'driver_id': DRIVER, 'driver_name': 'Иванов', 'driver_licence': 'AB1',
+                        'driver_car': 'Staria', 'driver_park': 'iTaxi',
+                        'contact_number': '87011234567'}})
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('Тарифы', response.get_json()['error'])
+        self.assertFalse(self.created)
+
+
 if __name__ == '__main__':
     unittest.main()

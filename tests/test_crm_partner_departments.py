@@ -449,6 +449,7 @@ class RoutesTest(unittest.TestCase):
             mock.patch.object(sapar, 'driver_snapshot', _driver_data_is_not_asked),
             mock.patch.object(queries, 'parcel_matches', _driver_data_is_not_asked),
             mock.patch.object(queries, 'city_offices', _driver_data_is_not_asked),
+            mock.patch('parcels.drivers.lookup', _driver_data_is_not_asked),
         ]
         for item in patches:
             item.start()
@@ -498,6 +499,9 @@ class RoutesTest(unittest.TestCase):
                         ('/api/crm/scenarios/%s/lookup' % key,
                          {'answers': {'contact_number': '87011234567',
                                       'office_city': 'Алматы'}}),
+                        # Карточка водителя из CRM — те же данные водителей.
+                        ('/api/crm/scenarios/%s/driver' % key,
+                         {'driver_id': '0253f79a86d14b7ab9ac1d5d3017be47'}),
                         ('/api/crm/tickets', {'scenario_key': key, 'answers': {}})):
                     response = client.post(path, json=payload)
                     self.assertEqual(response.status_code, 403, path)
@@ -525,6 +529,10 @@ class RoutesTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.get_json().get('skipped'))
         self.assertNotIn('snapshot', response.get_json())
+        response = client.post('/api/crm/scenarios/%s/driver' % COOP,
+                               json={'driver_id': '0253f79a86d14b7ab9ac1d5d3017be47'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()['answers'], {})
 
     def test_cooperation_is_created_in_the_authors_department(self):
         response = self.client().post('/api/crm/tickets',

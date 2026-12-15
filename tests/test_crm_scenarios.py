@@ -64,6 +64,10 @@ OFFICE_SNAPSHOT = {
 }
 
 
+# Вид настоящего id водителя во Флите: 32 знака, цифры и латинские a–f.
+DRIVER_ID = '0253f79a86d14b7ab9ac1d5d3017be47'
+
+
 def closed_offices(**overrides):
     """Тот же снимок, но офис в городе закрыт."""
     office = dict(OFFICE_SNAPSHOT['offices'][0],
@@ -97,6 +101,8 @@ def full(scenario_key, **overrides):
             answers[key] = '2026-07-15T10:00'
         elif kind == sc.EMAIL:
             answers[key] = 'partner@company.kz'
+        elif kind == sc.DRIVER_ID:
+            answers[key] = DRIVER_ID
         elif kind == sc.CITY:
             # Тот же город, что в снимке офисов: у статуса офиса они обязаны
             # совпадать, иначе тест проверял бы несуществующую пару.
@@ -127,7 +133,7 @@ class CatalogTest(unittest.TestCase):
             [item['key'] for item in sc.SCENARIOS],
             ['sapar_docs_missing', 'sapar_sign_error', 'sapar_payment_required',
              'sapar_sign_status', 'sapar_service_error', 'parcel_location',
-             'office_status', 'yandex_termobox', 'cooperation'],
+             'office_status', 'yandex_termobox', 'cooperation', 'shuttle_registration'],
         )
 
     def test_sapar_topics_go_to_the_sapar_group(self):
@@ -164,6 +170,8 @@ class CatalogTest(unittest.TestCase):
             # «Загрузить файл» (#297): коммерческое предложение — PDF или Word,
             # картинкой его не ограничишь.
             'cooperation': sc.ATTACH_ANY,
+            # Владелец назвал шесть полей данных — файла среди них нет.
+            'shuttle_registration': sc.ATTACH_NONE,
         }
         for key, kind in expected.items():
             self.assertEqual(sc.get(key)['attachment'], kind, key)
@@ -329,6 +337,176 @@ class CooperationTest(unittest.TestCase):
         """Окно называется «Сотрудничество» — экран полей назван иначе, иначе
         подпись «Сотрудничество · шаг 1 из 2» повторяла бы заголовок."""
         self.assertNotIn('Сотрудничество', sc.all_groups(sc.get(self.KEY)))
+
+
+class ShuttleRegistrationTest(unittest.TestCase):
+    """Регистрация водителя в тарифе «Шаттл» (владелец, 15.12.2026).
+
+    Состав полей — его список: «Водитель, driver_id, ВУ, Машина, Парк и телефон
+    водителя». Сторожим его буква в букву: поле, выпавшее из формы или из
+    сообщения, группа заметит только тогда, когда не сможет зарегистрировать
+    водителя.
+    """
+
+    KEY = 'shuttle_registration'
+    ANSWERS = {
+        'driver_id': DRIVER_ID,
+        'driver_name': 'Иванов Иван Иванович',
+        'driver_licence': 'AB123456',
+        'driver_car': 'Hyundai Staria · 123ABC02',
+        'driver_park': 'iTaxi',
+        'contact_number': '+7 701 123 45 67',
+    }
+
+    def test_goes_to_its_own_queue(self):
+        self.assertEqual(sc.get(self.KEY)['queue_code'], 'tariffs')
+        self.assertIn('tariffs', {code for code, *_ in schema._SEED_QUEUES})
+
+    def test_asks_exactly_the_owners_six_fields_on_one_screen(self):
+        """driver_id — первым: из него заполняются остальные (CRM)."""
+        scenario = sc.get(self.KEY)
+        self.assertEqual([step['key'] for step in scenario['steps']],
+                         ['driver_id', 'driver_name', 'driver_licence', 'driver_car',
+                          'driver_park', 'contact_number'])
+        self.assertEqual(sc.groups_of(scenario), ['Водитель'])
+        self.assertTrue(all(not step.get('optional') for step in scenario['steps']),
+                        'все шесть — обязательные')
+        self.assertEqual(scenario['attachment'], sc.ATTACH_NONE)
+
+    def test_park_is_picked_from_the_directory(self):
+        kinds = {step['key']: step['kind'] for step in sc.get(self.KEY)['steps']}
+        self.assertEqual(kinds['driver_park'], sc.TAXI_PARK)
+        self.assertEqual(kinds['driver_id'], sc.DRIVER_ID)
+
+    def test_message_lists_the_fields_in_the_owners_order(self):
+        body = sc.render_body(self.KEY, self.ANSWERS)
+        self.assertEqual(body.split(chr(10)), [
+            'ФИО водителя: Иванов Иван Иванович',
+            'driver_id: %s' % DRIVER_ID,
+            'Номер ВУ: AB123456',
+            'Машина: Hyundai Staria · 123ABC02',
+            'Таксопарк: iTaxi',
+            'Телефон: +7 701 123 45 67',
+        ])
+
+    def test_group_is_asked_to_register_and_subject_names_the_driver(self):
+        self.assertEqual(sc.get(self.KEY)['group_title'],
+                         'Просьба зарегистрировать водителя в тарифе «Шаттл»')
+        self.assertEqual(sc.render_subject(self.KEY, self.ANSWERS),
+                         'Регистрация в тарифе «Шаттл» · Иванов Иван Иванович')
+
+    def test_full_answers_are_ready_to_send(self):
+        self.assertEqual(sc.evaluate(self.KEY, dict(self.ANSWERS))['outcome'], sc.READY)
+
+    def test_every_field_is_required(self):
+        for key in self.ANSWERS:
+            with self.subTest(key=key):
+                answers = dict(self.ANSWERS, **{key: '  '})
+                found = sc.evaluate(self.KEY, answers)
+                self.assertEqual(found['outcome'], sc.INCOMPLETE)
+                self.assertEqual(found['missing'], {key: 'Не заполнено'})
+
+    def test_driver_id_must_be_32_hex_characters(self):
+        """Опечатку в driver_id группа не исправит: водителя по ней не найти."""
+        for bad in (DRIVER_ID[:-1], DRIVER_ID + '0', DRIVER_ID[:-1] + 'g',
+                    'https://fleet.yandex.kz/contractors/%s/details' % DRIVER_ID):
+            with self.subTest(bad=bad):
+                found = sc.evaluate(self.KEY, dict(self.ANSWERS, driver_id=bad))
+                self.assertEqual(found['outcome'], sc.INCOMPLETE)
+                self.assertIn('32 знака', found['missing']['driver_id'])
+
+    def test_driver_id_goes_lowercase_as_in_fleet(self):
+        answers = dict(self.ANSWERS, driver_id=' %s ' % DRIVER_ID.upper())
+        self.assertEqual(sc.evaluate(self.KEY, answers)['outcome'], sc.READY)
+        self.assertIn('driver_id: %s' % DRIVER_ID, sc.render_body(self.KEY, answers))
+
+    def test_goes_as_text_without_tags_and_without_author(self):
+        self.assertFalse(sc.sends_card(self.KEY))
+        self.assertIsNone(sc.mention_target(self.KEY, self.ANSWERS))
+        self.assertFalse(sc.shows_author_in_group(self.KEY))
+
+
+class DriverFillTest(unittest.TestCase):
+    """Карточка водителя из CRM → поля формы регистрации в тарифе."""
+
+    KEY = 'shuttle_registration'
+    PARKS = ['iTaxi', 'Tez Taxi', 'Eazy Go Rent']
+    # Как её раскладывает parcels.drivers.summarize.
+    FOUND = {
+        'account_id': DRIVER_ID,
+        'name': 'Иванов  Иван Иванович',
+        'phone': '77011234567',
+        'license': 'AB123456',
+        'park': 'iTaxi',
+        'car': 'Hyundai Staria · 123ABC02',
+        'callsign': '123',
+        'info': {'driver': {}},
+    }
+
+    def test_fills_every_field_but_the_id_itself(self):
+        answers, unmatched = sc.driver_fill(self.KEY, self.FOUND, self.PARKS)
+        self.assertEqual(answers, {
+            'driver_name': 'Иванов Иван Иванович',
+            'driver_licence': 'AB123456',
+            'driver_car': 'Hyundai Staria · 123ABC02',
+            'driver_park': 'iTaxi',
+            'contact_number': '+7 701 123 45 67',
+        })
+        self.assertEqual(unmatched, {})
+
+    def test_every_filled_key_is_a_question_of_the_topic(self):
+        """Карта fills с опечаткой в ключе заполняла бы поле, которого нет."""
+        step = sc.driver_step(self.KEY)
+        keys = {item['key'] for item in sc.get(self.KEY)['steps']}
+        self.assertTrue(step)
+        self.assertLessEqual(set(step['fills']), keys - {step['key']})
+
+    def test_unknown_park_is_not_written_into_the_directory_field(self):
+        found = dict(self.FOUND, park='ТОО Байтерек Транс')
+        answers, unmatched = sc.driver_fill(self.KEY, found, self.PARKS)
+        self.assertNotIn('driver_park', answers)
+        self.assertEqual(unmatched, {'driver_park': 'ТОО Байтерек Транс'})
+
+    def test_what_crm_does_not_know_is_left_to_the_operator(self):
+        found = dict(self.FOUND, car=None, license='  ')
+        answers, _ = sc.driver_fill(self.KEY, found, self.PARKS)
+        self.assertNotIn('driver_car', answers)
+        self.assertNotIn('driver_licence', answers)
+
+    def test_topics_without_driver_id_fill_nothing(self):
+        self.assertIsNone(sc.driver_step('cooperation'))
+        self.assertIsNone(sc.driver_step('нет такой тематики'))
+        self.assertEqual(sc.driver_fill('parcel_location', self.FOUND, self.PARKS), ({}, {}))
+        self.assertEqual(sc.driver_fill(self.KEY, None, self.PARKS), ({}, {}))
+
+    def test_park_matching(self):
+        cases = [
+            ('iTaxi', 'iTaxi'),
+            ('ITAXI', 'iTaxi'),
+            ('«Tez Taxi»', 'Tez Taxi'),
+            ('Tez-Taxi', 'Tez Taxi'),
+            ('Tez Taxi Алматы', 'Tez Taxi'),
+            ('ТОО "iTaxi"', 'iTaxi'),
+            # Слово внутри слова — не совпадение: «itaxi» не «taxi».
+            ('Taxi', None),
+            ('Байтерек', None),
+            ('', None),
+        ]
+        for name, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(sc.match_park(name, self.PARKS), expected)
+
+    def test_longest_park_wins_and_a_tie_is_not_guessed(self):
+        self.assertEqual(sc.match_park('Tez Taxi Express', ['Tez', 'Tez Taxi']), 'Tez Taxi')
+        # Два разных парка одной длины в одном названии — не угадываем.
+        self.assertIsNone(sc.match_park('Alfa Beta', ['Alfa', 'Beta']))
+
+    def test_phone_is_written_the_way_we_dial_it(self):
+        for raw in ('77011234567', '87011234567', '+7 (701) 123-45-67'):
+            with self.subTest(raw=raw):
+                self.assertEqual(sc.phone_text(raw), '+7 701 123 45 67')
+        self.assertEqual(sc.phone_text('+996 555 123 456'), '+996 555 123 456')
+        self.assertEqual(sc.phone_text(None), '')
 
 
 class CommonMandatoryDataTest(unittest.TestCase):

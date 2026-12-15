@@ -697,6 +697,42 @@ def build_crm_blueprint(*, db, require_api_key, build_cors_preflight_response,
             "verdict": _lookup_verdict(kind, snapshot, answers),
         })
 
+    @crm_route('/scenarios/<key>/driver', methods=('POST',))
+    def crm_scenario_driver(key, ctx):
+        """driver_id (или ссылка на водителя во Флите) → данные водителя для формы.
+
+        Карточка та же, что у «Реестра посылок» и жалоб (parcels/drivers.py):
+        оператор вставляет ID, а ФИО, ВУ, машину, таксопарк и телефон система
+        берёт сама. Решения здесь никакого нет — это заполнение формы, поэтому
+        ручка своя, а не проверка тематики (/lookup): поля остаются обычными
+        ответами, их правит оператор, а отправку решает evaluate.
+
+        Отвечает данными водителя — поэтому гейт тематики, как у проверок: гость
+        раздела, которому тематика закрыта, водителя по ID не получит.
+        """
+        closed = _topic_closed(ctx, key)
+        if closed:
+            return closed
+        if not scenarios.driver_step(key):
+            return jsonify({"skipped": True, "answers": {}, "unmatched": {}})
+        from parcels import drivers
+
+        raw = _payload().get('driver_id')
+        # Сеть — без открытого курсора: пул делят потоки колокола и аукциона.
+        try:
+            found = drivers.lookup(raw)
+        except drivers.DriverLookupError as exc:
+            return jsonify({"error": exc.message, "code": exc.code}), exc.status
+        with db._get_cursor() as cursor:
+            parks = queries.taxi_parks(cursor, space_ids=queries.section_space_ids(cursor))
+        answers, unmatched = scenarios.driver_fill(key, found, parks)
+        return jsonify({
+            # ID — разобранный из того, что вставили: ссылку мастер заменит им.
+            "driver_id": drivers.extract_account_id(raw),
+            "answers": answers,
+            "unmatched": unmatched,
+        })
+
     @crm_route('/reports/scenarios')
     def crm_scenario_report(ctx):
         """Разбивка обращений по тематикам (ТЗ #29)."""

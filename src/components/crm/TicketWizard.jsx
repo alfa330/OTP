@@ -18,7 +18,9 @@ import {
     CHECKS_AFTER_GROUP, MISSING_ATTACHMENT, afterCategory, afterChecks, answerValue,
     attachmentAccept, blockedLabel, carryOver, checksAreComplete, checksPayload,
     createdToast, deliveryWording,
-    describeSnapshot, entryCategories, entryIsComplete, groupCatalog, groupHeading,
+    describeSnapshot, driverFillPatch, driverIdInput, driverLookupId, driverNote,
+    driverPlaceholder, driverStep,
+    entryCategories, entryIsComplete, groupCatalog, groupHeading,
     groupIsComplete, groupsOf, hasChecks,
     localVerdict, lookupKey, missingGroup, needsLookup, needsSaparCheck, nextStop,
     officeOptions, openStop, pairRows, periodLabel, periodOptions, previousStop,
@@ -75,6 +77,8 @@ const errorText = (error, fallback) => (
     error?.response?.data?.error || error?.message || fallback
 );
 
+const EMPTY_DRIVER_LOOKUP = { id: '', loading: false, error: '', retry: false, unmatched: {} };
+
 /* '2026-08-31' → '31.08'. Год не пишем: закрытие офиса «до» — это дни, а не
    годы, и четыре лишних знака в строке ничего не уточняют. */
 const formatDayShort = (iso) => {
@@ -85,7 +89,7 @@ const formatDayShort = (iso) => {
 /* ─── Поле одного вопроса ─────────────────────────────────────────────────── */
 
 const Field = ({ step, value, onChange, autoFocus, problem, options = null,
-                offices = null }) => {
+                offices = null, busy = false, note = null, placeholder = null }) => {
     const raw = value;
     const current = raw && typeof raw === 'object' ? raw.value : raw;
     const detail = raw && typeof raw === 'object' ? raw.detail : '';
@@ -156,7 +160,7 @@ const Field = ({ step, value, onChange, autoFocus, problem, options = null,
             return (
                 <CustomSelect variant="ios" value={current || ''} options={options}
                               onChange={onChange} searchable
-                              placeholder={step.placeholder || 'Выберите'}
+                              placeholder={placeholder || step.placeholder || 'Выберите'}
                               searchPlaceholder={`Поиск: ${step.label.toLowerCase()}`}
                               ariaLabel={step.label} />
             );
@@ -248,6 +252,25 @@ const Field = ({ step, value, onChange, autoFocus, problem, options = null,
                        className={iosInput} />
             );
         }
+        if (step.kind === 'driver_id') {
+            /* Ссылку на водителя во Флите поле сразу превращает в сам ID
+               (driverIdInput), а по ID мастер берёт из CRM остальные данные —
+               крутилка справа говорит, что запрос идёт. Формат проверяет
+               сервер, как у ИИН. */
+            return (
+                <div className="relative">
+                    <input ref={inputRef} type="text" value={current || ''}
+                           placeholder={step.placeholder || undefined}
+                           autoComplete="off" spellCheck={false}
+                           onChange={(e) => onChange(driverIdInput(e.target.value))}
+                           className={`${iosInput} pr-9 tabular-nums tracking-wider`} />
+                    {busy && (
+                        <Loader2 size={15}
+                                 className="absolute right-3 top-1/2 -translate-y-1/2 animate-spin text-slate-400" />
+                    )}
+                </div>
+            );
+        }
         if (step.kind === 'email') {
             // Почта — своей клавиатурой с «@» на телефоне; проверку формата
             // делает сервер (scenarios.validate_step), как у ИИН.
@@ -290,6 +313,20 @@ const Field = ({ step, value, onChange, autoFocus, problem, options = null,
             <div className="mt-auto">{control}</div>
             {problem && (
                 <div className="mt-1 text-[11.5px] text-rose-600">{problem}</div>
+            )}
+            {/* Подпись от CRM — не ошибка поля: красным её не красим. Янтарным —
+                «CRM не знает водителя» (стоит перепроверить ID), серым — справка. */}
+            {!problem && note && (
+                <div className={`mt-1 text-[11.5px] leading-snug ${
+                    note.tone === 'warn' ? 'text-amber-600' : 'text-slate-500'}`}>
+                    {note.text}
+                    {note.action && (
+                        <button type="button" onClick={note.action.onClick}
+                                className="ml-1.5 font-semibold text-blue-600 hover:text-blue-700">
+                            {note.action.label}
+                        </button>
+                    )}
+                </div>
             )}
         </div>
     );
@@ -577,6 +614,13 @@ export default function TicketWizard({
     // каким ответам мы его спрашивали.
     const [lookup, setLookup] = useState(null);
     const [lookupChecked, setLookupChecked] = useState('');
+    /* Карточка водителя из CRM по driver_id: по какому ID спросили, идёт ли
+       запрос, что не так и какой парк CRM назвала, а справочник не узнал.
+       driverFilled — что подставили по прошлому ID (driverFillPatch стирает
+       только это), driverSeq — чтобы ответ на прежний ID не лёг поверх нового. */
+    const [driverLookup, setDriverLookup] = useState(EMPTY_DRIVER_LOOKUP);
+    const driverFilled = useRef({});
+    const driverSeq = useRef(0);
     // Вход в тематику: сначала проверка по ИИН, категория — после неё.
     const [entry, setEntry] = useState(null);
     const [entryVerdict, setEntryVerdict] = useState(null);
@@ -630,6 +674,7 @@ export default function TicketWizard({
         setDismissed(null); setMissing({}); setPreview(null);
         setSaparSnapshot(null); setSaparChecked('');
         setLookup(null); setLookupChecked('');
+        setDriverLookup(EMPTY_DRIVER_LOOKUP); driverFilled.current = {}; driverSeq.current += 1;
         setEntry(null); setEntryVerdict(null); setCategoryVerdicts({});
         setStartGroup(0); setCategoryPicked(false); setHandoff(null); setCopied(false);
         setComplaintTarget(null);
@@ -690,6 +735,61 @@ export default function TicketWizard({
         askLookup(answers);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [scenario, answers, phase, lookupChecked]);
+
+    /* driver_id разобрался — сразу спрашиваем CRM, без кнопки «Найти»: ID
+       вставляют целиком, и лишнее нажатие посреди разговора ни к чему. Тот же
+       ID второй раз не спрашиваем — поправленное оператором остаётся. */
+    useEffect(() => {
+        if (phase !== 'form') return;
+        const id = driverLookupId(scenario, answers);
+        if (!id || id === driverLookup.id) return;
+        askDriver(id);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [scenario, answers, phase, driverLookup.id]);
+
+    const askDriver = async (id) => {
+        const step = driverStep(scenario);
+        const seq = ++driverSeq.current;
+        setDriverLookup({ ...EMPTY_DRIVER_LOOKUP, id, loading: true });
+        try {
+            const response = await axios.post(
+                `${apiBaseUrl}/api/crm/scenarios/${scenarioKey}/driver`,
+                { driver_id: id },
+                { headers: headers() },
+            );
+            if (seq !== driverSeq.current) return;
+            const data = response.data || {};
+            const filled = data.answers || {};
+            setAnswers((prev) => ({
+                ...prev, ...driverFillPatch(step, prev, filled, driverFilled.current),
+            }));
+            // Красное «не заполнено» у подставленных полей больше неправда.
+            setMissing((prev) => {
+                const next = { ...prev };
+                Object.keys(filled).forEach((key) => { delete next[key]; });
+                return next;
+            });
+            driverFilled.current = filled;
+            setDriverLookup({ ...EMPTY_DRIVER_LOOKUP, id, unmatched: data.unmatched || {} });
+        } catch (error) {
+            if (seq !== driverSeq.current) return;
+            // ID уже другой, а в полях — подставленное по прошлому: снимаем,
+            // иначе ушли бы driver_id одного водителя с машиной другого.
+            // Набранное руками остаётся (driverFillPatch).
+            setAnswers((prev) => ({
+                ...prev, ...driverFillPatch(step, prev, {}, driverFilled.current),
+            }));
+            driverFilled.current = {};
+            // «Не найден» и «не тот формат» повтором не лечатся, а молчание
+            // CRM — может быть: тогда под полем кнопка «Повторить».
+            const status = error?.response?.status || 0;
+            setDriverLookup({
+                ...EMPTY_DRIVER_LOOKUP, id,
+                error: errorText(error, 'Не удалось получить данные водителя из CRM'),
+                retry: !status || status >= 500,
+            });
+        }
+    };
 
     const startScenario = (key, { carried = null } = {}) => {
         const next = (catalog || []).find((item) => item.key === key) || null;
@@ -827,6 +927,16 @@ export default function TicketWizard({
     const setAnswer = (key, value) => {
         setMissing((prev) => (prev[key] ? { ...prev, [key]: undefined } : prev));
         setAnswers((prev) => ({ ...prev, [key]: value }));
+    };
+
+    /* Подпись под полем от CRM (driverNote) и, если CRM просто не ответила, —
+       «Повторить»: тот же ID сам второй раз не спрашивается. */
+    const driverNoteFor = (step) => {
+        const note = driverNote(step, driverLookup);
+        if (note && step.kind === 'driver_id' && driverLookup.retry) {
+            return { ...note, action: { label: 'Повторить', onClick: () => askDriver(driverLookup.id) } };
+        }
+        return note;
     };
 
     const canLeaveGroup = scenario && group
@@ -1500,6 +1610,9 @@ export default function TicketWizard({
                                        problem={missing[step.key]}
                                        options={referenceOptions(step, { taxiParks })}
                                        offices={officeOptions(step, lookup)}
+                                       busy={step.kind === 'driver_id' && driverLookup.loading}
+                                       note={driverNoteFor(step)}
+                                       placeholder={driverPlaceholder(step, driverLookup)}
                                        onChange={(value) => setAnswer(step.key, value)} />
                             )
                                 ))}

@@ -14,6 +14,7 @@
 // Расширение в пути обязательно: модуль проверяется `node --test`, а его
 // ESM-резолвер, в отличие от Vite, безрасширочный путь не находит.
 import { KAZAKHSTAN_CITY_OPTIONS } from '../../utils/kazakhstanCities.js';
+import { extractAccountId } from '../parcels/parcelMeta.js';
 
 // Синтетические ключи сервера: они не соответствуют ни одному шагу, поэтому
 // подсветить их «под вопросом» нельзя — им нужен свой адресат.
@@ -331,6 +332,65 @@ export const referenceOptions = (step, { taxiParks = [] } = {}) => {
 export const officeOptions = (step, snapshot) => (
     step?.kind === 'office' ? (snapshot?.offices || []) : null
 );
+
+/* ─── driver_id: данные водителя из CRM ───────────────────────────────────── */
+
+/* Шаг driver_id, по которому форма заполняется из CRM (регистрация в тарифе
+ * «Шаттл»). Какие ответы он заполняет, шаг объявляет сам (fills) — мастер не
+ * знает названий тематик. null — у тематики такого шага нет. */
+export const driverStep = (scenario) => (
+    ((scenario && scenario.steps) || [])
+        .find((step) => step.kind === 'driver_id' && step.fills) || null
+);
+
+/* Что положить в ответ, когда в поле driver_id что-то вставили. Ссылка на
+ * водителя во Флите сразу становится самим ID: группе нужен ID, а не адрес, и
+ * копируют чаще адресную строку, чем 32 знака из неё. Неразобранное остаётся
+ * как набрано — оператор видит, что вставил, а сервер скажет, что не так. */
+export const driverIdInput = (text) => extractAccountId(text) || String(text ?? '');
+
+/* ID, по которому сейчас спросить CRM, или '' — спрашивать не о чем. */
+export const driverLookupId = (scenario, answers) => {
+    const step = driverStep(scenario);
+    if (!step) return '';
+    return extractAccountId(answerValue(answers, step.key)) || '';
+};
+
+/* Что подставить в ответы, когда CRM ответила.
+ *
+ * filled — что CRM знает о водителе; previous — что подставили по прошлому
+ * driver_id. Известное CRM перезаписывается: она надёжнее набранного на слух.
+ * Неизвестное — стирается, только если в поле всё ещё стоит подставленное по
+ * ПРОШЛОМУ водителю: иначе в обращение ушла бы машина одного водителя с ФИО
+ * другого. Набранное оператором руками остаётся. */
+export const driverFillPatch = (step, answers, filled, previous = {}) => {
+    const patch = {};
+    for (const key of Object.keys((step && step.fills) || {})) {
+        const value = (filled || {})[key];
+        if (value) {
+            patch[key] = value;
+        } else if ((previous || {})[key] && (answers || {})[key] === previous[key]) {
+            patch[key] = '';
+        }
+    }
+    return patch;
+};
+
+/* Подпись под полем driver_id: почему остальные поля не заполнились (CRM не
+ * знает водителя или не ответила). null — сказать нечего. */
+export const driverNote = (step, lookup) => {
+    if (!step || !lookup || step.kind !== 'driver_id') return null;
+    return lookup.error ? { tone: 'warn', text: lookup.error } : null;
+};
+
+/* Подсказка в пустом поле-справочнике: как CRM назвала парк, которого в
+ * справочнике не узнали, — выбрать проще, видя исходное название. Стоит в
+ * самом поле вместо «Выберите», а не строкой под ним: строка под одним из
+ * двух полей в ряд сдвигала бы соседнее вниз. Выбрали парк — её не видно. */
+export const driverPlaceholder = (step, lookup) => {
+    const crmName = step && ((lookup && lookup.unmatched) || {})[step.key];
+    return crmName ? `Во Флите: ${crmName}` : null;
+};
 
 /* Вопросы экрана, разложенные по строкам.
  *

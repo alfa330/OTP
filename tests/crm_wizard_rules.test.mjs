@@ -23,6 +23,7 @@ import {
   blockedLabel, previousStop, routeNote, saparGroup, saparKey,
   lookupInputs, lookupIsReady, lookupKey, needsLookup, officeOptions,
   attachmentAccept, groupHeading,
+  driverFillPatch, driverIdInput, driverLookupId, driverNote, driverPlaceholder, driverStep,
 } from '../src/components/crm/wizardRules.js';
 
 /* Эти тесты написаны по следам реальной поломки: шаг с вложением никогда не
@@ -763,4 +764,88 @@ test('поле файла ограничено тем, что нужно тем�
 test('необязательное вложение не держит экран', () => {
   const scenario = { attachment: 'any', steps: [{ key: 'coop_file', kind: 'attachment', optional: true }] };
   assert.equal(stepIsComplete(scenario.steps[0], { attachment: null, scenario }), true);
+});
+
+/* ─── Регистрация в тарифе «Шаттл»: driver_id и данные из CRM ───────────── */
+
+const DRIVER = '0253f79a86d14b7ab9ac1d5d3017be47';
+const SHUTTLE = {
+  key: 'shuttle_registration',
+  attachment: 'none',
+  steps: [
+    { key: 'driver_id', kind: 'driver_id',
+      fills: { driver_name: 'name', driver_licence: 'license', driver_car: 'car',
+               driver_park: 'park', contact_number: 'phone' } },
+    { key: 'driver_name', kind: 'text' },
+    { key: 'driver_licence', kind: 'text', half: true },
+    { key: 'driver_car', kind: 'text', half: true },
+    { key: 'driver_park', kind: 'taxi_park', half: true },
+    { key: 'contact_number', kind: 'text', half: true },
+  ],
+};
+
+test('driver_id: ссылка на водителя во Флите сразу становится самим ID', () => {
+  assert.equal(driverIdInput(`https://fleet.yandex.kz/contractors/${DRIVER}/details?park_id=${'f'.repeat(32)}`),
+    DRIVER);
+  assert.equal(driverIdInput(`https://fleet.yandex.kz/contractors?park_id=${'f'.repeat(32)}&contractor_id=${DRIVER}`),
+    DRIVER, 'парк в той же ссылке за водителя не принимается');
+  assert.equal(driverIdInput(DRIVER.toUpperCase()), DRIVER);
+  // Недонабранное остаётся как есть: оператор видит, что ввёл.
+  assert.equal(driverIdInput('0253f79a'), '0253f79a');
+  assert.equal(driverIdInput(''), '');
+});
+
+test('CRM спрашиваем только у тематики с driver_id и только по целому ID', () => {
+  assert.equal(driverStep(SHUTTLE), SHUTTLE.steps[0]);
+  assert.equal(driverStep({ steps: [{ key: 'driver_id', kind: 'driver_id' }] }), null,
+    'без карты fills заполнять нечего');
+  assert.equal(driverStep(null), null);
+  assert.equal(driverLookupId(SHUTTLE, { driver_id: DRIVER }), DRIVER);
+  assert.equal(driverLookupId(SHUTTLE, { driver_id: DRIVER.slice(1) }), '');
+  assert.equal(driverLookupId(SHUTTLE, {}), '');
+  assert.equal(driverLookupId({ steps: [{ key: 'iin', kind: 'iin' }] }, { driver_id: DRIVER }), '');
+});
+
+test('ответ CRM заполняет поля и перебивает набранное на слух', () => {
+  const step = SHUTTLE.steps[0];
+  const patch = driverFillPatch(step, { driver_name: 'Иванов' },
+    { driver_name: 'Иванов Иван Иванович', driver_park: 'iTaxi' });
+  assert.deepEqual(patch, { driver_name: 'Иванов Иван Иванович', driver_park: 'iTaxi' });
+});
+
+test('новый водитель не наследует машину прошлого, а набранное руками остаётся', () => {
+  const step = SHUTTLE.steps[0];
+  const previous = { driver_name: 'Петров Пётр', driver_car: 'Staria · 111AAA02',
+                     contact_number: '+7 701 000 00 00' };
+  const answers = { ...previous, contact_number: '+7 777 123 45 67' }; // телефон поправил оператор
+  const patch = driverFillPatch(step, answers, { driver_name: 'Иванов Иван' }, previous);
+  assert.deepEqual(patch, { driver_name: 'Иванов Иван', driver_car: '' });
+  // CRM не узнала новый ID — подставленное по прошлому снимается целиком.
+  assert.deepEqual(driverFillPatch(step, answers, {}, previous),
+    { driver_name: '', driver_car: '' });
+});
+
+test('подписи от CRM: почему не заполнилось и как парк назван во Флите', () => {
+  const [idStep, nameStep, , , parkStep] = SHUTTLE.steps;
+  assert.deepEqual(driverNote(idStep, { error: 'Водитель с таким ID не найден' }),
+    { tone: 'warn', text: 'Водитель с таким ID не найден' });
+  assert.equal(driverNote(idStep, { error: '' }), null);
+  assert.equal(driverNote(nameStep, { error: 'Водитель с таким ID не найден' }), null,
+    'причина — одна, под самим driver_id');
+  assert.equal(driverNote(idStep, null), null);
+  // Парк, которого нет в справочнике, — подсказкой в самом поле, а не строкой
+  // под ним: строка под одним из двух полей в ряд сдвигала бы соседнее.
+  const lookup = { unmatched: { driver_park: 'Tez Taxi Алматы' } };
+  assert.equal(driverPlaceholder(parkStep, lookup), 'Во Флите: Tez Taxi Алматы');
+  assert.equal(driverPlaceholder(nameStep, lookup), null);
+  assert.equal(driverPlaceholder(parkStep, { unmatched: {} }), null);
+  assert.equal(driverPlaceholder(parkStep, null), null);
+});
+
+test('шесть полей регистрации — четыре строки одного экрана', () => {
+  const rows = rowsOfGroup({ ...SHUTTLE, steps: SHUTTLE.steps.map((step) => ({ ...step, group: 'Водитель' })) },
+    'Водитель', {});
+  assert.deepEqual(rows.map((row) => row.map((step) => step.key)), [
+    ['driver_id'], ['driver_name'], ['driver_licence', 'driver_car'], ['driver_park', 'contact_number'],
+  ]);
 });
